@@ -39,7 +39,6 @@ struct PlayerSurfaceSnapshot: Equatable {
     var isPlaying = false
     var canSeek = false
     var duration: TimeInterval?
-    var playbackRate: BiliPlaybackRate = .x10
     var isPreparing = true
     var isBuffering = false
     var isUserSeeking = false
@@ -57,7 +56,6 @@ struct PlayerSurfaceSnapshot: Equatable {
         isPlaying = viewModel.isPlaying
         canSeek = viewModel.canSeek
         duration = viewModel.duration
-        playbackRate = viewModel.playbackRate
         isPreparing = viewModel.isPreparing
         isBuffering = viewModel.isBuffering
         isUserSeeking = viewModel.isUserSeeking
@@ -83,7 +81,6 @@ struct PlayerSurfaceSnapshot: Equatable {
     var isPlaying: Bool { snapshot.isPlaying }
     var canSeek: Bool { snapshot.canSeek }
     var duration: TimeInterval? { snapshot.duration }
-    var playbackRate: BiliPlaybackRate { snapshot.playbackRate }
     var isPreparing: Bool { snapshot.isPreparing }
     var isBuffering: Bool { snapshot.isBuffering }
     var isUserSeeking: Bool { snapshot.isUserSeeking }
@@ -114,7 +111,6 @@ struct PlayerSurfaceSnapshot: Equatable {
         observe(viewModel.$duration)
         observe(viewModel.$isAwaitingInitialManualPlayback)
         observe(viewModel.$isAwaitingRelatedVideoReturnPlayback)
-        observe(viewModel.$playbackRate)
         observe(viewModel.$isPreparing)
         observe(viewModel.$isBuffering)
         observe(viewModel.$isUserSeeking)
@@ -803,7 +799,14 @@ struct BiliPlayerViewRuntimeContextBuilder {
                 guard !viewModel.isAwaitingAppBackgroundSurfaceRecovery else { return }
                 let keepsBackgroundAudio = viewModel.shouldContinuePlaybackInBackgroundForLifecycle
                 viewModel.recoverPlaybackAfterAppResume()
-                if keepsBackgroundAudio {
+                if viewModel.isAwaitingAppBackgroundSurfaceRecovery {
+                    recoveryModel.releaseForAppBackgroundPlaybackRecovery(
+                        isReadyForReveal: { viewModel.isAppBackgroundSurfaceRecoveryReadyForReveal() },
+                        shouldKeepWaiting: {
+                            !viewModel.isTerminated && viewModel.errorMessage == nil && viewModel.wantsAutoplay
+                                && ActivePlaybackCoordinator.shared.isActive(viewModel)
+                        }, onReleased: { viewModel.finishAppBackgroundSurfaceRecoveryReveal() })
+                } else if keepsBackgroundAudio {
                     recoveryModel.releaseForStableSurfaceTransition(isReadyForReveal: {
                         viewModel.validateCurrentPlaybackSurfaceReadyForReveal()
                     })

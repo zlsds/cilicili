@@ -22,6 +22,8 @@ struct DanmakuOverlayConfiguration {
     /// Draws every lane inside this rect of the renderer instead of over the picture, e.g. the band above a
     /// landscape picture in the portrait player. The display-area setting does not shrink it further.
     var contentFrameOverride: CGRect? = nil
+    /// When true (fullscreen), allows danmaku lanes to span the full viewport including black bars around the video.
+    var usesFullViewportCanvas = false
 }
 
 struct DanmakuOverlayView: UIViewRepresentable {
@@ -533,8 +535,8 @@ enum DanmakuVideoViewport {
         return CGRect(x: bounds.minX + (bounds.width - width) / 2, y: bounds.minY, width: width, height: bounds.height)
     }
     static func insetContentFrame(in bounds: CGRect, aspectRatio: CGFloat?, topInset: CGFloat, bottomInset: CGFloat,
-        settings: DanmakuKitRenderSettings) -> CGRect {
-        let canvas = scrollingCanvas(in: bounds, aspectRatio: aspectRatio)
+        settings: DanmakuKitRenderSettings, usesFullViewportCanvas: Bool = false) -> CGRect {
+        let canvas = usesFullViewportCanvas ? bounds : scrollingCanvas(in: bounds, aspectRatio: aspectRatio)
         let clampedTop = min(max(topInset + CGFloat(settings.topPadding), 0), canvas.height)
         let clampedBottom = min(
             max(bottomInset + CGFloat(settings.bottomPadding), 0), max(0, canvas.height - clampedTop))

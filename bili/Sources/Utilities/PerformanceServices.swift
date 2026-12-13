@@ -2707,6 +2707,10 @@ private struct PlayableMediaWarmupSource: Sendable {
     private static let lightImpactGenerator = UIImpactFeedbackGenerator(style: .light)
     private static let mediumImpactGenerator = UIImpactFeedbackGenerator(style: .medium)
     private static let notificationGenerator = UINotificationFeedbackGenerator()
+    static func prepareForSpeedBoost() {
+        mediumImpactGenerator.prepare()
+        lightImpactGenerator.prepare()
+    }
     static func light() {
         lightImpactGenerator.impactOccurred(intensity: 0.65)
         lightImpactGenerator.prepare()

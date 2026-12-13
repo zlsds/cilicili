@@ -125,7 +125,9 @@ import UIKit
     var hasMedia: Bool { !isStopped && player.currentItem != nil }
     var needsMediaRecovery: Bool {
         guard let item = player.currentItem else { return false }
-        return item.status == .failed
+        if item.status == .failed { return true }
+        if let hlsBridge, !hlsBridge.isServerAlive { return true }
+        return false
     }
     var playbackErrorMessage: String? { player.currentItem?.error?.localizedDescription }
     var lastFailureReason: HLSBridgeFailureReason? { lastPlaybackFailureReason }
@@ -327,7 +329,7 @@ import UIKit
         return true
     }
     @discardableResult func rebuildPlayerItemForPlaybackRecovery(at time: TimeInterval) -> TimeInterval? {
-        guard !isStopped, let source, let bridge = hlsBridge, !isDirectLiveHLS,
+        guard !isStopped, let source, let bridge = hlsBridge, bridge.isServerAlive, !isDirectLiveHLS,
             let oldItem = playerItem, player.currentItem === oldItem else { return nil }
         let startedAt = CACurrentMediaTime()
         let targetTime = time.isFinite ? max(time, 0) : 0
@@ -755,9 +757,15 @@ import UIKit
     func setTemporaryPlaybackRate(_ rate: Double) {
         let normalizedRate = max(Float(rate), 0.1)
         guard abs(currentRate - normalizedRate) > 0.001 else { return }
+        let previousRate = currentRate
         currentRate = normalizedRate
         player.defaultRate = normalizedRate
-        if player.rate > 0 { player.rate = normalizedRate }
+        if (player.timeControlStatus == .playing && player.rate > 0)
+            || (wantsPlayback && player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                && normalizedRate < previousRate)
+        {
+            player.playImmediately(atRate: normalizedRate)
+        }
     }
     func setPreferredPeakBitRate(_ bitRate: Double?) {
         guard !isDirectLiveHLS else { return }
@@ -2790,6 +2798,7 @@ struct LocalHLSBridge: Sendable {
             videoVariantDetails: videoVariantDetails, routePlanCacheState: routePlanState,
             serverCacheState: serverState, seekPlanner: seekPlanner, server: server)
     }
+    nonisolated var isServerAlive: Bool { server.isListenerAlive }
     nonisolated func stop() { server.stop() }
     nonisolated func alignedSeekTime(near playbackTime: TimeInterval) -> TimeInterval? {
         seekPlanner?.alignedSeekTime(near: playbackTime)
@@ -4654,8 +4663,14 @@ private actor LocalHLSBridgeInstanceCache {
     ) async throws -> (bridge: LocalHLSBridge, state: State) {
         memory.trimExpired { $0.stop() }
         if storesForReuse {
-            if let hit = memory.value(for: key) { return (hit, .hit) }
-        } else if let hit = memory.removeValue(forKey: key) { return (hit, .hit) }
+            if let hit = memory.value(for: key) {
+                if hit.isServerAlive { return (hit, .hit) }
+                memory.removeValue(forKey: key)?.stop()
+            }
+        } else if let hit = memory.removeValue(forKey: key) {
+            if hit.isServerAlive { return (hit, .hit) }
+            hit.stop()
+        }
         if let pendingBuild = pendingBuilds[key] {
             if !storesForReuse, pendingBuild.storesForReuse { pendingBuilds[key] = nil }
             do {
@@ -5096,7 +5111,9 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
     // 启动期（首帧前）让任意媒体段（含恢复位置 segment-N）都享受 CDN 对冲；
     // 首帧后关闭，正常播放中段不再对冲。代理按 bridge 实例隔离，标志天然按视频 scoped。
     nonisolated private let startupMediaHedgeState = OSAllocatedUnfairLock(initialState: true)
+    nonisolated private let listenerAliveState = OSAllocatedUnfairLock(initialState: false)
     nonisolated var isStartupMediaHedgeActive: Bool { startupMediaHedgeState.withLock { $0 } }
+    nonisolated var isListenerAlive: Bool { listenerAliveState.withLock { $0 } }
     nonisolated func endStartupMediaHedge() { startupMediaHedgeState.withLock { $0 = false } }
     nonisolated private init(headers: [String: String], metricsID: String?, onRemoteFailure: HLSRemoteFailureHandler?)
         throws {
@@ -5120,6 +5137,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
             }
             self.isClosed = true
             self.isStarted = false
+            self.listenerAliveState.withLock { $0 = false }
             self.routes.removeAll(keepingCapacity: false)
             self.listener.cancel()
             self.activeConnections.values.forEach { $0.cancel() }
@@ -5160,20 +5178,27 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                     return }
                 self.isStarted = true
                 let resumeGate = HLSContinuationResumeGate()
-                self.listener.stateUpdateHandler = { state in
+                self.listener.stateUpdateHandler = { [weak self] state in
+                    guard let self else { return }
                     switch state {
-                    case .ready: guard resumeGate.claim() else { return }
+                    case .ready:
+                        self.listenerAliveState.withLock { $0 = true }
+                        guard resumeGate.claim() else { return }
                         guard let port = self.listener.port,
                             let baseURL = URL(string: "http://127.0.0.1:\(port.rawValue)") else {
+                            self.listenerAliveState.withLock { $0 = false }
                             self.listener.cancel()
                             continuation.resume(throwing: PlayerEngineError.unsupportedMedia)
                             return }
                         let renderedPlaylists = renderPlaylists(baseURL)
                         self.routes = renderedPlaylists.routes
                         continuation.resume(returning: renderedPlaylists)
-                    case .failed(let error): guard resumeGate.claim() else { return }
+                    case .failed(let error):
+                        self.listenerAliveState.withLock { $0 = false }
+                        guard resumeGate.claim() else { return }
                         continuation.resume(throwing: error)
-                    case .cancelled: break
+                    case .cancelled:
+                        self.listenerAliveState.withLock { $0 = false }
                     default: break
                     }
                 }

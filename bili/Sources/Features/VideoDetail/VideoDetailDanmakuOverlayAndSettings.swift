@@ -404,11 +404,14 @@ final class VideoDetailNativeDanmakuContainerView: UIView {
         let bottomInsetTenths: Int
         let maskURLString: String?
         let contentFrameOverride: CGRect?
+        let usesFullViewportCanvas: Bool
 
         init(itemsRevision: Int, videoAspectRatio: CGFloat?, isPlaying: Bool, playbackRate: Double,
             isEnabled: Bool, hasPresentedPlayback: Bool, isLoadShedding: Bool, settings: DanmakuSettings,
-            topInset: CGFloat, bottomInset: CGFloat, maskURLString: String?, contentFrameOverride: CGRect? = nil) {
+            topInset: CGFloat, bottomInset: CGFloat, maskURLString: String?, contentFrameOverride: CGRect? = nil,
+            usesFullViewportCanvas: Bool = false) {
             self.contentFrameOverride = contentFrameOverride
+            self.usesFullViewportCanvas = usesFullViewportCanvas
             self.itemsRevision = itemsRevision
             self.videoAspectRatioMilli = videoAspectRatio.flatMap { $0.isFinite ? Int(($0 * 1_000).rounded()) : nil }
             self.isPlaying = isPlaying
@@ -597,12 +600,14 @@ final class VideoDetailNativeDanmakuContainerView: UIView {
         let isLoadShedding = snapshot.isLoadShedding || PlaybackDiagnosticsExperiment.forceDanmakuLoadShedding
         // The band lies outside the picture, so the person mask (picture coordinates) does not apply there.
         let effectiveMaskInfo = stressOverlay == nil && portraitFeedBand == nil ? snapshot.danmakuMaskInfo : nil
+        let usesFullViewportCanvas = isFullscreenActive && !isPortraitFullscreen
 
         let signature = AppliedConfigurationSignature(
             itemsRevision: effectiveRevision, videoAspectRatio: videoAspectRatio, isPlaying: snapshot.isPlaying,
             playbackRate: snapshot.playbackRate, isEnabled: visible, hasPresentedPlayback: snapshot.hasPresentedPlayback,
             isLoadShedding: isLoadShedding, settings: effectiveSettings, topInset: topInset, bottomInset: bottomInset,
-            maskURLString: effectiveMaskInfo?.maskURL, contentFrameOverride: portraitFeedBand)
+            maskURLString: effectiveMaskInfo?.maskURL, contentFrameOverride: portraitFeedBand,
+            usesFullViewportCanvas: usesFullViewportCanvas)
         guard lastAppliedSignature != signature else { return }
         lastAppliedSignature = signature
 
@@ -616,7 +621,8 @@ final class VideoDetailNativeDanmakuContainerView: UIView {
             hasPresentedPlayback: snapshot.hasPresentedPlayback, isLoadShedding: isLoadShedding,
             settings: effectiveSettings, topInset: topInset, bottomInset: bottomInset,
             videoAspectRatio: videoAspectRatio, itemsAreSortedUnique: true,
-            danmakuMaskInfo: effectiveMaskInfo, contentFrameOverride: portraitFeedBand))
+            danmakuMaskInfo: effectiveMaskInfo, contentFrameOverride: portraitFeedBand,
+            usesFullViewportCanvas: usesFullViewportCanvas))
     }
 
     private func reportPlaybackTime(_ playbackTime: TimeInterval, force: Bool = false) {

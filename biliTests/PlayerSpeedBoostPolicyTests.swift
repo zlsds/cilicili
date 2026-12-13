@@ -1,4 +1,6 @@
 import AVFoundation
+import Combine
+import UIKit
 import XCTest
 
 @testable import bili
@@ -61,17 +63,21 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
         current = PlayerSpeedBoostPolicy.resolvedBoostRate(
             forHorizontalOffset: 60, baselineRate: .x10, currentRate: current)
         XCTAssertEqual(current, 2.0)
-        // Sliding left past -48pt steps down to 1.5x
+        // Sliding left past -36pt steps down to 1.5x
         current = PlayerSpeedBoostPolicy.resolvedBoostRate(
-            forHorizontalOffset: -60, baselineRate: .x10, currentRate: current)
+            forHorizontalOffset: -36, baselineRate: .x10, currentRate: current)
         XCTAssertEqual(current, 1.5)
-        // Near -48pt boundary within hysteresis margin (-48 ..< -40) stays at 1.5x
+        // Near -36pt boundary within hysteresis margin (-36 ..< -30) stays at 1.5x
         current = PlayerSpeedBoostPolicy.resolvedBoostRate(
-            forHorizontalOffset: -42, baselineRate: .x10, currentRate: current)
+            forHorizontalOffset: -32, baselineRate: .x10, currentRate: current)
         XCTAssertEqual(current, 1.5)
-        // Sliding further left past -96pt steps down to 1.25x
+        // Sliding further left past -72pt steps down to 1.25x
         current = PlayerSpeedBoostPolicy.resolvedBoostRate(
-            forHorizontalOffset: -108, baselineRate: .x10, currentRate: current)
+            forHorizontalOffset: -72, baselineRate: .x10, currentRate: current)
+        XCTAssertEqual(current, 1.25)
+        // Near -72pt boundary within hysteresis margin (-72 ..< -66) stays at 1.25x
+        current = PlayerSpeedBoostPolicy.resolvedBoostRate(
+            forHorizontalOffset: -68, baselineRate: .x10, currentRate: current)
         XCTAssertEqual(current, 1.25)
         // Returning to center restores 2.0x
         current = PlayerSpeedBoostPolicy.resolvedBoostRate(
@@ -117,13 +123,13 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
         XCTAssertFalse(didShowControls)
     }
     @MainActor func testSlideDownLocksSpeedBoostWithSymmetricHysteresis() {
-        XCTAssertFalse(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: 40, currentlyHighlighted: false))
-        XCTAssertTrue(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: 52, currentlyHighlighted: false))
-        XCTAssertTrue(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: 40, currentlyHighlighted: true))
-        XCTAssertFalse(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: 30, currentlyHighlighted: true))
-        XCTAssertTrue(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: -52, currentlyHighlighted: false))
-        XCTAssertTrue(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: -40, currentlyHighlighted: true))
-        XCTAssertFalse(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: -30, currentlyHighlighted: true))
+        XCTAssertFalse(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: 32, currentlyHighlighted: false))
+        XCTAssertTrue(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: 40, currentlyHighlighted: false))
+        XCTAssertTrue(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: 32, currentlyHighlighted: true))
+        XCTAssertFalse(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: 24, currentlyHighlighted: true))
+        XCTAssertTrue(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: -40, currentlyHighlighted: false))
+        XCTAssertTrue(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: -32, currentlyHighlighted: true))
+        XCTAssertFalse(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: -24, currentlyHighlighted: true))
 
         let player = PlayerStateViewModel(
             videoURL: nil, audioURL: nil, title: "Slide Down Lock Probe", referer: "https://www.bilibili.com")
@@ -207,5 +213,87 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
         XCTAssertEqual(engine.debugDefaultRate, 1.0, accuracy: 0.001)
         XCTAssertEqual(item.audioTimePitchAlgorithm, .timeDomain)
         XCTAssertEqual(item.preferredForwardBufferDuration, 6.0, accuracy: 0.001)
+    }
+    @MainActor func testRePressingDuringRestoringPhaseCancelsIdleTransitionAndReboostsImmediately() async throws {
+        let player = PlayerStateViewModel(
+            videoURL: nil, audioURL: nil, title: "Restoring Reboost Probe", referer: "https://www.bilibili.com")
+        defer { player.stop() }
+        player.setPlaybackRate(.x10)
+        let model = PlayerSpeedBoostModel()
+        XCTAssertTrue(model.beginIfNeeded(playerViewModel: player, isSurfacePlaying: true, hidePlaybackControls: {}))
+        XCTAssertEqual(model.phase, .boosting)
+        XCTAssertEqual(player.playbackRate, .x20)
+        model.end(reason: .gestureEnded, playerViewModel: player, showPlaybackControls: {})
+        XCTAssertEqual(model.phase, .restoring)
+        XCTAssertEqual(player.playbackRate, .x10)
+        // Immediately press again while still in .restoring: must re-enter .boosting without waiting for idle.
+        XCTAssertTrue(model.beginIfNeeded(playerViewModel: player, isSurfacePlaying: true, hidePlaybackControls: {}))
+        XCTAssertEqual(model.phase, .boosting)
+        XCTAssertEqual(player.playbackRate, .x20)
+        try await Task.sleep(for: .milliseconds(160))
+        XCTAssertEqual(model.phase, .boosting, "Cancelled restore task must not reset an active re-boost to idle")
+        XCTAssertEqual(player.playbackRate, .x20)
+        model.end(reason: .gestureEnded, playerViewModel: player, showPlaybackControls: {})
+        XCTAssertEqual(player.playbackRate, .x10)
+    }
+    @MainActor func testSurfaceGestureOverlayLongPressUsesSnappyThresholdAndToleratesMicroDrift() {
+        var seekStartCount = 0
+        let clock = PlayerPlaybackClock()
+        let overlay = BiliPlayerUIKitSurfaceGestureOverlay(
+            clock: clock, durationHint: 120, canSeek: true, allowsDoubleTapPlaybackToggle: true,
+            onSingleTap: {}, onDoubleTap: {}, onBeginSpeedBoost: { true },
+            onUpdateSpeedBoost: { _, _ in }, onEndSpeedBoost: { _ in },
+            onHorizontalSeekStart: { _ in seekStartCount += 1 }, onHorizontalSeekChanged: { _, _ in },
+            onHorizontalSeekEnded: { _ in }, onHorizontalSeekCancelled: {},
+            onHorizontalSeekCancelPendingChanged: { _ in },
+            threeZoneVerticalGestureEnabled: false, pinchFullscreenGestureEnabled: false,
+            isFullscreenActive: false, onRequestFullscreen: nil, onExitFullscreen: nil,
+            systemValueProvider: { _ in 0.5 },
+            onVerticalAdjustmentBegan: { _, _ in }, onVerticalAdjustmentChanged: { _, _ in },
+            onVerticalAdjustmentEnded: {}
+        )
+        let coordinator = overlay.makeCoordinator()
+        let view = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 220))
+        coordinator.install(on: view)
+        XCTAssertEqual(
+            coordinator.debugLongPressGesture.minimumPressDuration,
+            PlayerSpeedBoostPolicy.minimumPressDuration, accuracy: 0.001)
+        XCTAssertEqual(coordinator.debugLongPressGesture.minimumPressDuration, 0.20, accuracy: 0.001)
+        XCTAssertEqual(
+            coordinator.debugLongPressGesture.allowableMovement,
+            PlayerSpeedBoostPolicy.allowableMovement, accuracy: 0.001)
+        XCTAssertEqual(coordinator.debugLongPressGesture.allowableMovement, 32, accuracy: 0.001)
+        // Small 9pt thumb roll during press-down must not prematurely hijack pan into seeking.
+        coordinator.debugRecordPanTouchBegan(at: CGPoint(x: 195, y: 110))
+        coordinator.debugSimulatePan(state: .began, location: CGPoint(x: 195, y: 110), translation: .zero, in: view)
+        coordinator.debugSimulatePan(
+            state: .changed, location: CGPoint(x: 204, y: 110), translation: CGPoint(x: 9, y: 0), in: view)
+        XCTAssertEqual(seekStartCount, 0)
+        // Intentional horizontal drag past 12pt still enters seek cleanly.
+        coordinator.debugSimulatePan(
+            state: .changed, location: CGPoint(x: 215, y: 110), translation: CGPoint(x: 20, y: 0), in: view)
+        XCTAssertEqual(seekStartCount, 1)
+        coordinator.debugSimulatePan(
+            state: .ended, location: CGPoint(x: 215, y: 110), translation: CGPoint(x: 20, y: 0), in: view)
+    }
+    @MainActor func testTemporarySpeedBoostDoesNotTriggerPlayerSurfaceSnapshotRebuild() async throws {
+        let engine = PlayerLifecycleEngineSpy(isPlaying: true)
+        let player = PlayerStateViewModel(
+            videoURL: nil, audioURL: nil, title: "Surface Snapshot Rate Isolation",
+            referer: "https://www.bilibili.com", engine: engine)
+        defer { player.stop() }
+        player.setPlaybackRate(.x10)
+        engine.onPlaybackStateChange?(.playing)
+        let surfaceState = PlayerSurfaceStateModel(viewModel: player)
+        surfaceState.bind(viewModel: player)
+        var snapshotChangeCount = 0
+        let cancellable = surfaceState.objectWillChange.sink { _ in snapshotChangeCount += 1 }
+        defer { cancellable.cancel() }
+        let model = PlayerSpeedBoostModel()
+        XCTAssertTrue(model.beginIfNeeded(playerViewModel: player, isSurfacePlaying: true, hidePlaybackControls: {}))
+        model.updateGestureOffset(horizontalOffset: -40, verticalOffset: 0, playerViewModel: player)
+        model.end(reason: .gestureEnded, playerViewModel: player, showPlaybackControls: {})
+        try await Task.sleep(for: .milliseconds(35))
+        XCTAssertEqual(snapshotChangeCount, 0)
     }
 }

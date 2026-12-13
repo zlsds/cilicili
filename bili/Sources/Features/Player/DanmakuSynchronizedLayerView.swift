@@ -2144,7 +2144,8 @@ enum DanmakuSharedTextGlyphCache {
             .flatMap { $0.isNull || $0.height < 1 ? nil : $0 }
         let contentFrame = overrideFrame ?? DanmakuVideoViewport.insetContentFrame(
             in: bounds, aspectRatio: configuration.videoAspectRatio, topInset: configuration.topInset,
-            bottomInset: configuration.bottomInset, settings: settings.danmakuKit)
+            bottomInset: configuration.bottomInset, settings: settings.danmakuKit,
+            usesFullViewportCanvas: configuration.usesFullViewportCanvas)
         let displayAreaFraction = overrideFrame == nil ? CGFloat(settings.danmakuKit.displayArea.fraction) : 1
         let font = DanmakuRenderPolicy.font(
             for: DanmakuItem(id: "probe", time: 0, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "0"),

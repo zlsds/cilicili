@@ -263,7 +263,8 @@ struct LiveDanmakuOverlay: View {
                 isLoadShedding: false, settings: snapshot.settings, topInset: usesLandscapeChrome ? 28 : 8,
                 bottomInset: usesLandscapeChrome ? 84 : 54, isLayoutTransitioning: isLayoutTransitioning,
                 playbackClock: nil, onPlaybackTime: nil, clockMode: .standalone
-            ).padding(videoContentInsets(in: proxy.size)).padding(.horizontal, usesLandscapeChrome ? 18 : 4)
+            ).padding(usesLandscapeChrome ? EdgeInsets() : videoContentInsets(in: proxy.size))
+                .padding(.horizontal, usesLandscapeChrome ? 0 : 4)
         }.frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
     }
     private func videoContentInsets(in size: CGSize) -> EdgeInsets {

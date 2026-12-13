@@ -1455,9 +1455,16 @@ enum PlayerScrubInteractionSource: String, Sendable {
         guard ActivePlaybackCoordinator.shared.isActive(self) else { return }
         let baselineSurfaceGeneration = surfaceAttachmentGeneration
         if timeObserver == nil { startTimeObserver() }
+        var needsActiveSurfaceRecovery = false
         if hasCurrentSurface(generation: baselineSurfaceGeneration) {
             engine.recoverSurface()
             refreshSurfaceLayout()
+            if !engine.isCurrentVideoSurfaceHealthyForDisplay, wantsAutoplay {
+                needsActiveSurfaceRecovery = true
+                beginAppBackgroundSurfaceRecovery(at: currentTime)
+                isBuffering = true
+                playbackPhase = .recovering
+            }
         }
         configurePictureInPictureIfNeeded()
         invalidatePictureInPicturePlaybackState()
@@ -1469,7 +1476,14 @@ enum PlayerScrubInteractionSource: String, Sendable {
         guard engine.hasMedia else {
             if wantsAutoplay { prepareMediaAndPlay() }
             return }
-        if wantsAutoplay { startPreparedPlayback() } else { refreshPlaybackState() }
+        if wantsAutoplay {
+            startPreparedPlayback()
+            if needsActiveSurfaceRecovery {
+                scheduleAppBackgroundResumeRecovery(from: currentTime)
+            }
+        } else {
+            refreshPlaybackState()
+        }
     }
     @discardableResult func pauseForAppBackground(pausesActivePictureInPicture: Bool = false) -> Bool {
         recoveryTestRunnerStorage?.cancel(reason: "播放页面离开或播放器停止", pausePlayback: false)
@@ -1479,8 +1493,12 @@ enum PlayerScrubInteractionSource: String, Sendable {
         #endif
         guard !isTerminated else { return false }
         // 系统全屏展示会让内嵌播放器视图消失，SwiftUI 生命周期会把这误判为
-        // 应用退后台并暂停/回收渲染表面（真机黑屏根因）；全屏期间不响应。
-        guard !isNativeFullScreenPresented else { return false }
+        // 应用退后台并暂停/回收渲染表面（真机黑屏根因）；仅在应用仍处前台活跃时忽略。
+        // 真正熄屏/退后台时 applicationState != .active，必须走正常后台恢复链路。
+        guard !Self.shouldIgnoreNativeFullscreenBackgroundPause(
+            isNativeFullScreenPresented: isNativeFullScreenPresented,
+            applicationState: UIApplication.shared.applicationState
+        ) else { return false }
         guard ActivePlaybackCoordinator.shared.isActive(self) else { return false }
         syncPictureInPictureState()
         if isPictureInPictureActive, !pausesActivePictureInPicture { return false }
@@ -1514,7 +1532,12 @@ enum PlayerScrubInteractionSource: String, Sendable {
         #endif
         // Retain the paused-recovery path if recorded-video background audio is disabled.
         if !isLiveStream {
-            if isPlaybackStoppedForAppBackground { return true }
+            if isPlaybackStoppedForAppBackground {
+                didPrepareStoppedAppBackgroundPlayback = false
+                cancelAppBackgroundResumeRecovery()
+                beginAppBackgroundSurfaceRecovery(at: appBackgroundPlaybackRestoreTime ?? currentTime)
+                return true
+            }
             let snapshot = playbackSnapshot()
             let shouldStop = wantsAutoplay || isPlaying || isPreparing || snapshot.isPlaying || engine.hasMedia
             guard shouldStop else {
@@ -1554,6 +1577,12 @@ enum PlayerScrubInteractionSource: String, Sendable {
         shouldResumePlaybackAfterAppBackground = true
         pause(retainingAppBackgroundResumeIntent: true)
         return true
+    }
+    nonisolated static func shouldIgnoreNativeFullscreenBackgroundPause(
+        isNativeFullScreenPresented: Bool,
+        applicationState: UIApplication.State
+    ) -> Bool {
+        isNativeFullScreenPresented && applicationState == .active
     }
     func restoreVideoSurfaceForAppForegroundIfNeeded() {
         guard !isTerminated else { return }
@@ -1608,6 +1637,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         appBackgroundSurfaceRecoveryBaselineTime = restoredTime
         resetAppBackgroundSurfaceRecoverySamples()
         updatePlaybackTime(restoredTime, force: true, countsAsNaturalPlayback: false)
+        schedulePausedAppBackgroundSurfaceRecoveryWatchdog(at: restoredTime)
         PlayerMetricsLog.record(.playbackRecovery, metricsID: metricsID, title: title, message:
                 "stage=foregroundPausedWarm status=ready item=retained output=\(didRefreshVideoOutput ? "refreshed" : "unchanged") preroll=\(didWarmPausedPlayback ? "started" : "unavailable") target=\(String(format: "%.2fs", restoredTime))"
         )
@@ -1728,9 +1758,11 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 ActivePlaybackCoordinator.shared.isActive(self) else { return }
             switch reason {
             case .firstFrame: guard !self.hasPresentedPlayback else { return }
-            case .stall: guard self.isBuffering || self.playbackPhase == .recovering else { return }
+            case .stall:
+                let surfaceUnhealthy = !self.engine.isCurrentVideoSurfaceHealthyForDisplay
+                guard self.isBuffering || self.playbackPhase == .recovering || surfaceUnhealthy else { return }
                 let snapshotTime = self.engine.snapshot(durationHint: self.durationHint).currentTime ?? self.currentTime
-                guard abs(snapshotTime - baselineTime) < 0.25 else { return }
+                guard surfaceUnhealthy || abs(snapshotTime - baselineTime) < 0.25 else { return }
             }
             guard self.recoveryAttemptCount == baselineAttempt else { return }
             self.performPlaybackRecovery(
@@ -1754,6 +1786,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
     private func isBackgroundRecoveryStillStalled(near targetTime: TimeInterval, recoveryGeneration: Int) -> Bool {
         if isAppBackgroundSurfaceRecoveryReadyForReveal() {
+            finishAppBackgroundSurfaceRecoveryReveal()
             clearAppBackgroundResumeRecoveryTaskIfCurrent(generation: recoveryGeneration)
             return false
         }
@@ -1809,6 +1842,30 @@ enum PlayerScrubInteractionSource: String, Sendable {
             else { return }
             self.startFullAppBackgroundMediaRebuild(
                 reason: "player-item-no-frame", baselineTime: restoredTime, recoveryGeneration: recoveryGen)
+        }
+    }
+    private func schedulePausedAppBackgroundSurfaceRecoveryWatchdog(at restoreTime: TimeInterval) {
+        cancelAppBackgroundResumeRecovery()
+        let recoveryGen = appBackgroundResumeRecoveryGeneration
+        let mediaGen = mediaPreparationGeneration
+        let surfaceGen = surfaceAttachmentGeneration
+        appBackgroundResumeRecoveryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, !Task.isCancelled,
+                self.appBackgroundResumeRecoveryGeneration == recoveryGen,
+                !self.isTerminated,
+                self.isPlaybackStoppedForAppBackground,
+                self.isAwaitingAppBackgroundSurfaceRecovery,
+                self.errorMessage == nil,
+                self.mediaPreparationGeneration == mediaGen,
+                self.hasCurrentSurface(generation: surfaceGen),
+                ActivePlaybackCoordinator.shared.isActive(self)
+            else { return }
+            self.clearAppBackgroundResumeRecoveryTaskIfCurrent(generation: recoveryGen)
+            guard !self.isStoppedAppBackgroundSurfaceRecoveryReadyForReveal() else { return }
+            PlayerMetricsLog.record(.playbackRecovery, metricsID: self.metricsID, title: self.title, message:
+                    "stage=foregroundPausedMediaRebuild status=started reason=surface-stalled-black target=\(String(format: "%.2fs", restoreTime))")
+            self.rebuildMediaAfterPlaybackInterruption()
         }
     }
     private func scheduleStoppedAppBackgroundResumeRecovery(from baselineTime: TimeInterval) {
@@ -1873,6 +1930,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if let renderedTime = engine.currentRenderedVideoTime(), renderedTime.isFinite,
             renderedTime > baselineTime + 0.008
         { return true }
+        guard engine.isCurrentVideoSurfaceHealthyForDisplay else { return false }
         let playbackTime = engine.snapshot(durationHint: durationHint).currentTime ?? currentTime
         return playbackTime.isFinite && playbackTime > baselineTime + 0.2
     }
@@ -2009,6 +2067,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
             ActivePlaybackCoordinator.shared.isActive(self) else { return }
         let restoreTime = currentTime
         isPreparing = false
+        if !isCurrentPlaybackSurfaceReadyForDisplay || isAwaitingAppBackgroundSurfaceRecovery || !hasPresentedPlayback {
+            isBuffering = true
+            playbackPhase = .recovering
+        }
         mediaPreparationGeneration &+= 1
         let preparationGeneration = mediaPreparationGeneration
         mediaPreparationTask = Task(priority: .userInitiated) { [weak self] in
@@ -2024,7 +2086,13 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 if restoreTime > 0, let time = self.engine.seek(toTime: restoreTime) {
                     self.updatePlaybackTime(time, force: true, countsAsNaturalPlayback: false)
                 }
-                if self.wantsAutoplay { self.startPreparedPlayback() } else { self.refreshPlaybackState() }
+                if self.wantsAutoplay {
+                    self.startPreparedPlayback()
+                } else {
+                    _ = self.engine.warmPausedPlaybackForRecovery()
+                    self.refreshSurfaceLayout()
+                    self.refreshPlaybackState()
+                }
             } catch {
                 guard !Task.isCancelled, !self.isTerminated, preparationGeneration == self.mediaPreparationGeneration,
                     allowsDetachedSurface || self.hasCurrentSurface(generation: baselineSurfaceGeneration),
@@ -4283,7 +4351,22 @@ enum PlayerScrubInteractionSource: String, Sendable {
             if engine.hasMedia { engine.play() }
             return }
         wantsAutoplay = wantsPlayback
-        if !wantsPlayback {
+        if wantsPlayback {
+            if isPlaybackStoppedForAppBackground {
+                let resumeTime = max(
+                    appBackgroundPlaybackRestoreTime ?? engine.snapshot(durationHint: durationHint).currentTime
+                        ?? currentTime,
+                    0)
+                isPlaybackStoppedForAppBackground = false
+                didPrepareStoppedAppBackgroundPlayback = false
+                appBackgroundPlaybackRestoreTime = nil
+                shouldResumePlaybackAfterAppBackground = false
+                cancelAppBackgroundResumeRecovery()
+                if isAwaitingAppBackgroundSurfaceRecovery {
+                    scheduleStoppedAppBackgroundResumeRecovery(from: resumeTime)
+                }
+            }
+        } else {
             cancelDeferredBufferingIndicator()
             cancelSeekRecoveryTracking()
             isPlaying = false

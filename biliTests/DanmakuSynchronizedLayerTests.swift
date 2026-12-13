@@ -997,6 +997,35 @@ import XCTest
                 bottomInset: 84, videoAspectRatio: 9.0 / 16.0))
         XCTAssertEqual(syncView.debugContentFrameHeight, nineSixteenHeight - 8 - 84, accuracy: 0.5)
     }
+    func testFullscreenFullViewportCanvasSpansBlackBarsOnIPad() {
+        let ipadBounds = CGRect(x: 0, y: 0, width: 1210, height: 834)
+        let settings = DanmakuKitRenderSettings(displayArea: .full, allowsDanmakuOverlap: true, topPadding: 0, bottomPadding: 0)
+        // Inline (non-fullscreen) keeps letterboxed picture vertical bounds for 16:9 video.
+        let inlineFrame = DanmakuVideoViewport.insetContentFrame(
+            in: ipadBounds, aspectRatio: 16.0 / 9.0, topInset: 0, bottomInset: 84, settings: settings,
+            usesFullViewportCanvas: false)
+        XCTAssertGreaterThan(inlineFrame.minY, 70)
+        // Fullscreen spans full viewport including top/bottom and side black bars.
+        let fullscreenFrame = DanmakuVideoViewport.insetContentFrame(
+            in: ipadBounds, aspectRatio: 16.0 / 9.0, topInset: 0, bottomInset: 84, settings: settings,
+            usesFullViewportCanvas: true)
+        XCTAssertEqual(fullscreenFrame.minX, 0, accuracy: 0.01)
+        XCTAssertEqual(fullscreenFrame.minY, 0, accuracy: 0.01)
+        XCTAssertEqual(fullscreenFrame.width, 1210, accuracy: 0.01)
+        XCTAssertEqual(fullscreenFrame.height, 834 - 84, accuracy: 0.01)
+
+        let syncView = DanmakuSynchronizedLayerView(frame: ipadBounds)
+        syncView.apply(
+            configuration: DanmakuOverlayConfiguration(
+                items: [], itemsRevision: 1, currentTime: 0, isPlaying: false, playbackRate: 1, isEnabled: true,
+                hasPresentedPlayback: true, isLoadShedding: false,
+                settings: DanmakuSettings(hidesInPortrait: false, danmakuKit: settings),
+                topInset: 0, bottomInset: 84, videoAspectRatio: 16.0 / 9.0, usesFullViewportCanvas: true))
+        XCTAssertEqual(syncView.debugContentFrame?.minX ?? -1, 0, accuracy: 0.5)
+        XCTAssertEqual(syncView.debugContentFrame?.minY ?? -1, 0, accuracy: 0.5)
+        XCTAssertEqual(syncView.debugContentFrame?.width ?? 0, 1210, accuracy: 0.5)
+        XCTAssertEqual(syncView.debugContentFrameHeight, 834 - 84, accuracy: 0.5)
+    }
     func testContainerDisablesGroupOpacityAndFlattensBulletSublayers() throws {
         let (view, window) = try makeAttachedView(width: 430, height: 242)
         defer {

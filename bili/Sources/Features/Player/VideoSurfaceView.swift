@@ -979,8 +979,8 @@ extension UIView {
             hostedView.addGestureRecognizer(panGesture)
         }
         if longPressGesture.view == nil {
-            longPressGesture.minimumPressDuration = 0.28
-            longPressGesture.allowableMovement = 24
+            longPressGesture.minimumPressDuration = PlayerSpeedBoostPolicy.minimumPressDuration
+            longPressGesture.allowableMovement = PlayerSpeedBoostPolicy.allowableMovement
             longPressGesture.cancelsTouchesInView = true
             longPressGesture.delaysTouchesBegan = false
             longPressGesture.delaysTouchesEnded = true
@@ -1071,7 +1071,7 @@ extension UIView {
         translation: CGPoint, startLocation: CGPoint, view: UIView, viewModel: PlayerStateViewModel) {
         let size = view.bounds.size
         guard let axis = PlayerSurfaceGestureAxisPolicy.axis(
-                translation: CGSize(width: translation.x, height: translation.y), activationDistance: 8,
+                translation: CGSize(width: translation.x, height: translation.y), activationDistance: 12,
                 dominanceRatio: 3) else { return }
         switch axis {
         case .horizontal:
@@ -1344,7 +1344,9 @@ extension NativePlayerSurfaceGestureController: UIGestureRecognizerDelegate {
             if currentView is UIControl { return false }
             touchedView = currentView.superview
         }
-        if gestureRecognizer === panGesture, let view = gestureRecognizer.view {
+        if gestureRecognizer === longPressGesture {
+            Haptics.prepareForSpeedBoost()
+        } else if gestureRecognizer === panGesture, let view = gestureRecognizer.view {
             panTouchBeganLocation = touch.location(in: view)
         }
         return true

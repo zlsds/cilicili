@@ -1009,6 +1009,100 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
         XCTAssertFalse(player.prepareStoppedPlaybackAfterAppBackgroundIfNeeded())
         XCTAssertEqual(engine.backgroundPauseCallCount, 0)
     }
+    @MainActor func testFullscreenBackgroundPauseIgnoresOnlyActiveAppAndRebuildsDeadMediaWithLoadingState() {
+        XCTAssertTrue(
+            PlayerStateViewModel.shouldIgnoreNativeFullscreenBackgroundPause(
+                isNativeFullScreenPresented: true, applicationState: .active))
+        XCTAssertFalse(
+            PlayerStateViewModel.shouldIgnoreNativeFullscreenBackgroundPause(
+                isNativeFullScreenPresented: true, applicationState: .background))
+        XCTAssertFalse(
+            PlayerStateViewModel.shouldIgnoreNativeFullscreenBackgroundPause(
+                isNativeFullScreenPresented: true, applicationState: .inactive))
+        XCTAssertFalse(
+            PlayerStateViewModel.shouldIgnoreNativeFullscreenBackgroundPause(
+                isNativeFullScreenPresented: false, applicationState: .active))
+
+        let coordinator = ActivePlaybackCoordinator.shared
+        let engine = PlayerLifecycleEngineSpy(isPlaying: true)
+        let player = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/fullscreen-lock-recovery.m4s"), audioURL: nil,
+            title: "全屏熄屏黑屏恢复测试", referer: "https://www.bilibili.com", engine: engine)
+        defer {
+            player.stop()
+            coordinator.stopActivePlayback()
+        }
+        coordinator.activate(player)
+        let surface = VideoSurfaceContainerView(frame: CGRect(x: 0, y: 0, width: 1210, height: 834))
+        player.attachSurface(surface)
+        player.setBackgroundPlaybackEnabled(false)
+        player.setPlaybackIntent(true)
+        engine.onFirstFrame?(42)
+        XCTAssertTrue(player.pauseForAppBackground())
+
+        // Simulate dead local HLS listener / failed item after screen lock.
+        engine.needsMediaRecovery = true
+        XCTAssertTrue(player.prepareStoppedPlaybackAfterAppBackgroundIfNeeded())
+        XCTAssertTrue(player.isBuffering)
+        XCTAssertEqual(player.playbackPhase, .recovering)
+
+        // Consecutive screen lock while still paused must re-arm foreground recovery check.
+        engine.needsMediaRecovery = false
+        let refreshBefore = engine.videoOutputRefreshCallCount
+        let warmBefore = engine.pausedPlaybackWarmCallCount
+        XCTAssertTrue(player.pauseForAppBackground())
+        XCTAssertTrue(player.prepareStoppedPlaybackAfterAppBackgroundIfNeeded())
+        XCTAssertGreaterThan(engine.videoOutputRefreshCallCount, refreshBefore)
+        XCTAssertGreaterThan(engine.pausedPlaybackWarmCallCount, warmBefore)
+
+        // Native play intent from AVKit controls clears stopped-background state and hands off cleanly,
+        // while keeping recovery active when audio advances without a healthy video surface.
+        engine.isCurrentVideoSurfaceHealthyForDisplay = false
+        engine.renderedVideoTime = nil
+        engine.snapshotTime = 45
+        engine.onPlaybackIntentChange?(true)
+        XCTAssertTrue(player.wantsAutoplay)
+        XCTAssertFalse(player.prepareStoppedPlaybackAfterAppBackgroundIfNeeded())
+        XCTAssertTrue(player.isAwaitingAppBackgroundSurfaceRecovery)
+        XCTAssertFalse(player.isAppBackgroundSurfaceRecoveryReadyForReveal())
+    }
+    @MainActor func testForegroundResumeKeepsRecoveryActiveWhenAudioAdvancesWithUnhealthyVideoSurface() {
+        let coordinator = ActivePlaybackCoordinator.shared
+        let engine = PlayerLifecycleEngineSpy(isPlaying: true)
+        engine.isCurrentVideoSurfaceHealthyForDisplay = false
+        engine.renderedVideoTime = nil
+        let player = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/audio-advances-black-surface.m4s"), audioURL: nil,
+            title: "音频推进画面异常恢复测试", referer: "https://www.bilibili.com", engine: engine)
+        defer {
+            player.stop()
+            coordinator.stopActivePlayback()
+        }
+        coordinator.activate(player)
+        let surface = VideoSurfaceContainerView(frame: CGRect(x: 0, y: 0, width: 1210, height: 834))
+        player.attachSurface(surface)
+        player.setBackgroundPlaybackEnabled(true)
+        player.setPlaybackIntent(true)
+        engine.onFirstFrame?(30)
+        // Simulate audio advancing while video surface remains unhealthy after unlock.
+        engine.snapshotTime = 35
+        player.recoverPlaybackAfterAppResume()
+        XCTAssertTrue(player.isAwaitingAppBackgroundSurfaceRecovery)
+        XCTAssertTrue(player.isBuffering)
+        XCTAssertNotEqual(player.playbackPhase, .playing)
+        XCTAssertFalse(player.isAppBackgroundSurfaceRecoveryReadyForReveal())
+
+        // Once two rendered video frame samples advance, reveal readiness succeeds and exits buffering.
+        engine.isCurrentVideoSurfaceHealthyForDisplay = true
+        engine.renderedVideoTime = 35.1
+        XCTAssertFalse(player.isAppBackgroundSurfaceRecoveryReadyForReveal())
+        engine.renderedVideoTime = 35.2
+        XCTAssertTrue(player.isAppBackgroundSurfaceRecoveryReadyForReveal())
+        player.finishAppBackgroundSurfaceRecoveryReveal()
+        XCTAssertFalse(player.isAwaitingAppBackgroundSurfaceRecovery)
+        XCTAssertFalse(player.isBuffering)
+        XCTAssertEqual(player.playbackPhase, .playing)
+    }
     @MainActor func testForegroundPictureInPictureRecoveryReusesCurrentPlaybackPage() async {
         let engine = PlayerLifecycleEngineSpy(isPlaying: true)
         engine.supportsPictureInPicture = true
@@ -1453,7 +1547,12 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
         XCTAssertTrue(longPressGesture?.cancelsTouchesInView ?? false)
         XCTAssertFalse(longPressGesture?.delaysTouchesBegan ?? true)
         XCTAssertTrue(longPressGesture?.delaysTouchesEnded ?? false)
-        XCTAssertEqual(longPressGesture?.minimumPressDuration ?? 0, 0.28, accuracy: 0.001)
+        XCTAssertEqual(
+            longPressGesture?.minimumPressDuration ?? 0,
+            PlayerSpeedBoostPolicy.minimumPressDuration, accuracy: 0.001)
+        XCTAssertEqual(
+            longPressGesture?.allowableMovement ?? 0,
+            PlayerSpeedBoostPolicy.allowableMovement, accuracy: 0.001)
         XCTAssertTrue(surface.nativePlayerViewController.contentOverlayView?.isUserInteractionEnabled == true)
         surface.setShowsSystemPlaybackControls(false)
         let recognizersWhenControlsHidden =
@@ -1464,7 +1563,8 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
             recognizersWhenControlsHidden.contains { ($0 as? UITapGestureRecognizer)?.numberOfTapsRequired == 2 })
         XCTAssertTrue(
             recognizersWhenControlsHidden.contains {
-                ($0 as? UILongPressGestureRecognizer)?.minimumPressDuration == 0.28
+                ($0 as? UILongPressGestureRecognizer)?.minimumPressDuration
+                    == PlayerSpeedBoostPolicy.minimumPressDuration
             })
         XCTAssertTrue(surface.nativePlayerViewController.contentOverlayView?.isUserInteractionEnabled == true)
     }
@@ -1499,7 +1599,12 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
         engine.onPlaybackStateChange?(.playing)
         hostVC.view.layoutIfNeeded()
         let controller = surface.debugNativeSurfaceGestureController
-        XCTAssertEqual(controller.debugLongPressGesture.minimumPressDuration, 0.28, accuracy: 0.001)
+        XCTAssertEqual(
+            controller.debugLongPressGesture.minimumPressDuration,
+            PlayerSpeedBoostPolicy.minimumPressDuration, accuracy: 0.001)
+        XCTAssertEqual(
+            controller.debugLongPressGesture.allowableMovement,
+            PlayerSpeedBoostPolicy.allowableMovement, accuracy: 0.001)
         XCTAssertEqual(controller.debugHostingViewController.overrideUserInterfaceStyle, .dark)
         XCTAssertEqual(player.playbackRate, .x10)
         XCTAssertEqual(controller.debugSpeedBoostPhase, .idle)

@@ -637,10 +637,13 @@ enum PlayerSpeedBoostEndReason: String {
 nonisolated enum PlayerSpeedBoostPolicy {
     enum RejectionReason: String, Equatable { case terminated, live, paused, alreadyAtMaximumRate }
     static let defaultBoostRate: Double = 2.0
-    static let stepHorizontalDistance: CGFloat = 48
-    static let hysteresisMargin: CGFloat = 8
-    static let lockTriggerVerticalOffset: CGFloat = -52
-    static let lockReleaseVerticalOffset: CGFloat = -36
+    static let minimumPressDuration: TimeInterval = 0.20
+    static let allowableMovement: CGFloat = 32
+    static let stepHorizontalDistance: CGFloat = 36
+    static let hysteresisMargin: CGFloat = 6
+    static let lockTriggerVerticalOffset: CGFloat = -40
+    static let lockReleaseVerticalOffset: CGFloat = -28
+    static let phaseAnimationDuration: TimeInterval = 0.09
     static func defaultBoostRate(for baselineRate: BiliPlaybackRate) -> Double { 2.0 }
     static func rejectionReason(isTerminated: Bool, isLiveStream: Bool, isPlaying: Bool, currentRate: BiliPlaybackRate
     ) -> RejectionReason? {
@@ -702,7 +705,7 @@ nonisolated enum PlayerSpeedBoostPolicy {
     private weak var boostedPlayerViewModel: PlayerStateViewModel?
     private var restoreTransitionTask: Task<Void, Never>?
     private var restoreTransitionGeneration = 0
-    private let transitionDurationNanoseconds: UInt64 = 140_000_000
+    private let transitionDurationNanoseconds: UInt64 = 100_000_000
     var isIndicatorVisible: Bool { phase != .idle }
     @discardableResult func beginIfNeeded(
         playerViewModel: PlayerStateViewModel, isSurfacePlaying: Bool, hidePlaybackControls: () -> Void) -> Bool {
@@ -729,11 +732,12 @@ nonisolated enum PlayerSpeedBoostPolicy {
         let initialBoostRate = PlayerSpeedBoostPolicy.defaultBoostRate(for: baselineRate)
         state = PlayerSpeedBoostState(restoredRate: baselineRate, beganAt: beganAt, activeBoostRate: initialBoostRate)
         boostedPlayerViewModel = playerViewModel
-        displayedRate = BiliPlaybackRate(rawValue: initialBoostRate) ?? .x20
-        displayedRateValue = initialBoostRate
-        isLockTargetHighlighted = false
         playerViewModel.setTemporaryPlaybackRate(initialBoostRate)
         let rateElapsed = PlayerMetricsLog.elapsedMilliseconds(since: beganAt)
+        let matchedRate = BiliPlaybackRate(rawValue: initialBoostRate) ?? .x20
+        if displayedRate != matchedRate { displayedRate = matchedRate }
+        if displayedRateValue != initialBoostRate { displayedRateValue = initialBoostRate }
+        if isLockTargetHighlighted { isLockTargetHighlighted = false }
         setPhase(.boosting)
         hidePlaybackControls()
         Haptics.medium()
@@ -785,14 +789,14 @@ nonisolated enum PlayerSpeedBoostPolicy {
             return }
         if phase == .locked, reason == .supersededBySeek { return }
         self.state = nil
-        isLockTargetHighlighted = false
         let targetPlayer = boostedPlayerViewModel ?? playerViewModel
         boostedPlayerViewModel = nil
         let releasedAt = CACurrentMediaTime()
         let holdElapsed = PlayerMetricsLog.elapsedMilliseconds(since: state.beganAt)
-        displayedRate = state.restoredRate
-        displayedRateValue = state.restoredRate.rawValue
         guard !targetPlayer.isTerminated else {
+            if isLockTargetHighlighted { isLockTargetHighlighted = false }
+            if displayedRate != state.restoredRate { displayedRate = state.restoredRate }
+            if displayedRateValue != state.restoredRate.rawValue { displayedRateValue = state.restoredRate.rawValue }
             setPhase(.restoring)
             targetPlayer.recordSpeedBoostMetric(
                 "event=end phase=restoring reason=\(reason.rawValue) interrupted=true hold=\(String(format: "%.0fms", holdElapsed)) restoreSkipped=terminated"
@@ -801,6 +805,9 @@ nonisolated enum PlayerSpeedBoostPolicy {
             return }
         targetPlayer.setTemporaryPlaybackRate(state.restoredRate)
         let restoreElapsed = PlayerMetricsLog.elapsedMilliseconds(since: releasedAt)
+        if isLockTargetHighlighted { isLockTargetHighlighted = false }
+        if displayedRate != state.restoredRate { displayedRate = state.restoredRate }
+        if displayedRateValue != state.restoredRate.rawValue { displayedRateValue = state.restoredRate.rawValue }
         setPhase(.restoring)
         targetPlayer.recordSpeedBoostMetric(
             "event=end phase=restoring reason=\(reason.rawValue) interrupted=\(reason.isInterruption) hold=\(String(format: "%.0fms", holdElapsed)) releaseToRestore=\(String(format: "%.0fms", restoreElapsed)) restore=\(state.restoredRate.title)"
@@ -826,8 +833,13 @@ nonisolated enum PlayerSpeedBoostPolicy {
         }
     }
     private func setPhase(_ phase: PlayerSpeedBoostPhase) {
+        guard self.phase != phase else { return }
         let update = { self.phase = phase }
-        if UIAccessibility.isReduceMotionEnabled { update() } else { withAnimation(.easeInOut(duration: 0.14), update) }
+        if UIAccessibility.isReduceMotionEnabled {
+            update()
+        } else {
+            withAnimation(.easeOut(duration: PlayerSpeedBoostPolicy.phaseAnimationDuration), update)
+        }
     }
 }
 
@@ -846,7 +858,8 @@ struct PlayerSpeedBoostIndicator: View {
     var onUnlock: (() -> Void)? = nil
     private var rateTitle: String { displayedRateTitle ?? displayedRate.title }
     var body: some View {
-        let animation: Animation? = reduceMotion ? nil : .easeInOut(duration: 0.14)
+        let animation: Animation? = reduceMotion
+            ? nil : .easeOut(duration: PlayerSpeedBoostPolicy.phaseAnimationDuration)
         Group {
             if phase == .locked, let onUnlock {
                 Button(action: onUnlock) {
