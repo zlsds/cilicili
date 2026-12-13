@@ -760,9 +760,14 @@ import UIKit
         let previousRate = currentRate
         currentRate = normalizedRate
         player.defaultRate = normalizedRate
-        if (player.timeControlStatus == .playing && player.rate > 0)
-            || (wantsPlayback && player.timeControlStatus == .waitingToPlayAtSpecifiedRate
-                && normalizedRate < previousRate)
+        if player.timeControlStatus == .playing && player.rate > 0 {
+            if normalizedRate > previousRate {
+                player.playImmediately(atRate: normalizedRate)
+            } else {
+                player.rate = normalizedRate
+            }
+        } else if wantsPlayback && player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            && normalizedRate < previousRate
         {
             player.playImmediately(atRate: normalizedRate)
         }

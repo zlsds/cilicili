@@ -34,6 +34,15 @@ nonisolated enum HomeTopBannerPresentationPolicy {
     }
 }
 
+nonisolated enum HomeFloatingRefreshPolicy {
+    static func showsFloatingRefreshButton(userInterfaceIdiom: UIUserInterfaceIdiom) -> Bool {
+        userInterfaceIdiom == .pad
+    }
+    static func hidesLastSeenMarkerCard(userInterfaceIdiom: UIUserInterfaceIdiom) -> Bool {
+        userInterfaceIdiom == .pad
+    }
+}
+
 nonisolated enum HomeFeedMode: String, CaseIterable, Hashable, Identifiable, Sendable {
     case recommend, popular
     var id: String { rawValue }
@@ -231,18 +240,34 @@ struct HomeFeedScreenContent: View {
         let metrics = viewportState.layoutMetrics(for: layout, horizontalSizeClass: horizontalSizeClass)
         let prefetchProfile = HomeFeedCoverPrefetchProfile.make(
             layout: layout, metrics: metrics, displayScale: displayScale)
+        let idiom = UIDevice.current.userInterfaceIdiom
+        let visibleLastSeenMarkerIndex =
+            HomeFloatingRefreshPolicy.hidesLastSeenMarkerCard(userInterfaceIdiom: idiom)
+            ? nil : viewModel.lastSeenMarkerIndex
         HomeFeedScrollView(
             viewModel: viewModel, viewportState: $viewportState, scrollActions: actionStore.scroll,
             nativeRefreshActionStore: actionStore.nativeRefresh, layout: layout
         ) {
             HomeFeedContentSection(
-                metrics: metrics, cells: viewModel.videoCells, lastSeenMarkerIndex: viewModel.lastSeenMarkerIndex,
+                metrics: metrics, cells: viewModel.videoCells, lastSeenMarkerIndex: visibleLastSeenMarkerIndex,
                 isLoadingMore: viewModel.state.isLoading && !viewModel.isRefreshing && !viewModel.isUserRefreshing,
                 loadMoreErrorMessage: viewModel.loadMoreErrorMessage,
                 actions: contentActions, viewportHeight: viewportState.viewportHeight)
         }.frame(maxWidth: .infinity, maxHeight: .infinity).task(id: prefetchProfile.cacheIdentity) {
             viewModel.updateImagePrefetchProfile(prefetchProfile)
-        }.background(layout.homeFeedBackground).overlay(alignment: .top) { topBannerOverlay }.task {
+        }.background(layout.homeFeedBackground).overlay(alignment: .top) { topBannerOverlay }
+            .overlay(alignment: .bottomTrailing) {
+                if HomeFloatingRefreshPolicy.showsFloatingRefreshButton(userInterfaceIdiom: idiom) {
+                    HomeFloatingRefreshButton(
+                        isRefreshing: viewModel.isRefreshing || viewModel.isUserRefreshing
+                    ) {
+                        actionStore.scroll.requestScrollToTop(animated: true)
+                        Task { await viewModel.refreshFromUserPull() }
+                    }
+                    .padding(.trailing, 24)
+                    .padding(.bottom, 24)
+                }
+            }.task {
             runtimeSettings.bind(dependencies.libraryStore)
             await viewModel.loadInitial()
             actionStore.mode.openFirstDetailIfNeeded(
@@ -400,5 +425,35 @@ struct HomeRecommendationFeedbackNoticeView: View {
                     .accessibilityAction(named: Text("关闭提示")) { onDismiss?() }
             }
         }.padding(.top, 10).padding(.horizontal, 16)
+    }
+}
+
+private struct HomeFloatingRefreshButton: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.appThemeTintColor) private var appTintColor
+    let isRefreshing: Bool
+    let action: () -> Void
+    @State private var spinCount = 0
+    var body: some View {
+        Button {
+            guard !isRefreshing else { return }
+            Haptics.light()
+            spinCount &+= 1
+            action()
+        } label: {
+            Image(systemName: "arrow.clockwise")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(isRefreshing ? appTintColor : Color.primary)
+                .rotationEffect(.degrees(reduceMotion ? 0 : Double(spinCount) * 360))
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: spinCount)
+                .frame(width: 50, height: 50)
+                .biliGlassEffect(interactive: true, in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isRefreshing)
+        .opacity(isRefreshing ? 0.72 : 1)
+        .accessibilityLabel("刷新推荐")
+        .accessibilityIdentifier("home.feed.floatingRefreshButton")
     }
 }

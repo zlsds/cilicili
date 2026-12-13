@@ -858,10 +858,6 @@ struct RootTabView: View {
 
 private extension View {
     @ViewBuilder func adaptiveRootTabViewStyle() -> some View {
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            tabViewStyle(.sidebarAdaptable)
-        } else {
-            tabViewStyle(.tabBarOnly)
-        }
+        tabViewStyle(.tabBarOnly)
     }
 }

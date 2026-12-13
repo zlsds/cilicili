@@ -3092,6 +3092,15 @@ enum PlayerScrubInteractionSource: String, Sendable {
         engine.setTemporaryPlaybackRate(rawRate)
         if let matched = BiliPlaybackRate(rawValue: rawRate), playbackRate != matched { playbackRate = matched }
     }
+    func restoreLogicalPlaybackRate(_ rate: BiliPlaybackRate, initialEngineRate: Double) {
+        guard !isTerminated else { return }
+        if playbackRate != rate { playbackRate = rate }
+        engine.setTemporaryPlaybackRate(initialEngineRate)
+    }
+    func setTemporaryEnginePlaybackRate(_ rawRate: Double) {
+        guard !isTerminated else { return }
+        engine.setTemporaryPlaybackRate(rawRate)
+    }
     func recordSpeedBoostMetric(_ message: String) {
         PlayerMetricsLog.signpostEvent("PlayerSpeedBoost", message: message)
         PlayerMetricsLog.record(.speedBoost, metricsID: metricsID, title: title, message: message)

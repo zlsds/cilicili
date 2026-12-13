@@ -183,6 +183,41 @@ final class HomeConsecutivePullRefreshTests: XCTestCase {
         XCTAssertEqual(Set(recorded).count, recorded.count, "Every fallback pull should send a distinct fresh_idx")
     }
 
+    @MainActor func testUserRefreshDoublesBatchCountAndFloatingRefreshIsPadOnly() async throws {
+        XCTAssertEqual(HomeViewModel.userRefreshRecommendationCount, 20)
+        XCTAssertTrue(HomeFloatingRefreshPolicy.showsFloatingRefreshButton(userInterfaceIdiom: .pad))
+        XCTAssertTrue(HomeFloatingRefreshPolicy.hidesLastSeenMarkerCard(userInterfaceIdiom: .pad))
+        XCTAssertFalse(HomeFloatingRefreshPolicy.showsFloatingRefreshButton(userInterfaceIdiom: .phone))
+        XCTAssertFalse(HomeFloatingRefreshPolicy.hidesLastSeenMarkerCard(userInterfaceIdiom: .phone))
+
+        await BiliAPIResponseMemoryCache.shared.clear()
+        let callSeq = OSAllocatedUnfairLock(initialState: 0)
+        PullRefreshMockURLProtocol.install { request in
+            if request.url?.path == "/x/web-interface/nav" {
+                return (
+                    200,
+                    Data(
+                        #"{"code":0,"data":{"wbi_img":{"img_url":"https://i.example.com/abc.png","sub_url":"https://i.example.com/def.png"}}}"#
+                            .utf8)
+                )
+            }
+            let seq = callSeq.withLock { c -> Int in
+                c += 1
+                return c
+            }
+            let items = (1...12).map { i in
+                #"{"id":\#(seq * 100 + i),"bvid":"BV1dbl\#(seq)x\#(i)","title":"双倍刷新 \#(seq)-\#(i)","goto":"av"}"#
+            }.joined(separator: ",")
+            return (200, Data(#"{"code":0,"data":{"item":[\#(items)]}}"#.utf8))
+        }
+        let api = makeAPI(recommendSource: .web)
+        let viewModel = HomeViewModel(api: api, libraryStore: api.libraryStore, sessionStore: api.sessionStore)
+        await viewModel.loadInitial()
+        viewModel.lastUserRefreshDate = nil
+        await viewModel.refreshFromUserPull()
+        XCTAssertEqual(viewModel.lastSeenMarkerIndex, 20)
+    }
+
     @MainActor private func makeAPI(recommendSource: HomeRecommendFeedSourcePreference) -> BiliAPIClient {
         let suiteName = "HomeConsecutivePullRefreshTests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!

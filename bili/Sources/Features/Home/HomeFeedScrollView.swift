@@ -378,7 +378,11 @@ struct NativeFeedRefreshControlTrigger: UIViewRepresentable {
 private struct HomeFeedBottomSafeAreaPadding: ViewModifier {
     let isRegularWidth: Bool
     @ViewBuilder func body(content: Content) -> some View {
-        if isRegularWidth { content.safeAreaPadding(.bottom, 20) } else { content.rootFloatingTabBarContentPadding() }
+        if isRegularWidth {
+            content.safeAreaPadding(.bottom, UIDevice.current.userInterfaceIdiom == .pad ? 84 : 20)
+        } else {
+            content.rootFloatingTabBarContentPadding()
+        }
     }
 }
 

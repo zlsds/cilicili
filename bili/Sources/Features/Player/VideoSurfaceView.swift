@@ -1163,7 +1163,9 @@ extension UIView {
     }
     private func endSpeedBoostIfActive(reason: PlayerSpeedBoostEndReason) {
         let shouldEndLocked = reason != .gestureEnded && speedBoostModel.phase == .locked
+        let shouldFlushRestoring = reason.isInterruption && speedBoostModel.phase == .restoring
         let wasActive = isSpeedBoostGestureActive || speedBoostModel.phase == .boosting || shouldEndLocked
+            || shouldFlushRestoring
         isSpeedBoostGestureActive = false
         if wasActive, let viewModel {
             speedBoostModel.end(reason: reason, playerViewModel: viewModel, showPlaybackControls: {})

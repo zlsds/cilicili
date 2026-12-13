@@ -147,7 +147,8 @@ nonisolated enum HomeFeedVisibleChangeDetector {
                     appDuplicatePullOffset = 0
                     lastAppDuplicatePullAt = nil
                 }
-                let maxAttempts = excluded.isEmpty ? 1 : 3
+                let maxAttempts = excluded.isEmpty ? 1 : 4
+                let targetCount = minimumFreshCount ?? 6
                 for attempt in 0..<maxAttempts {
                     if attempt > 0 {
                         appDuplicatePullOffset += 1
@@ -163,7 +164,7 @@ nonisolated enum HomeFeedVisibleChangeDetector {
                         if collectedIDs.insert(video.id).inserted { collected.append(video) }
                     }
                     if !collected.isEmpty,
-                        minimumFreshCount == nil || collected.count >= min(minimumFreshCount ?? 0, 6)
+                        minimumFreshCount == nil || collected.count >= targetCount
                     {
                         if attempt == 0 && !continuingDuplicateWalk {
                             appDuplicatePullOffset = 0

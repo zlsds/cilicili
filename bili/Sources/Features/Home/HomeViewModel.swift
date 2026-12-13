@@ -28,7 +28,7 @@ private enum RecommendationUndoRecord {
     @Published private(set) var loadMoreErrorMessage: String?
     @Published private(set) var canUndoRecommendationFeedback = false
     @Published private(set) var isSubmittingRecommendationFeedback = false
-    static let userRefreshRecommendationCount = 10
+    static let userRefreshRecommendationCount = 20
     private static let paginationPrefetchWindow = 6
     var isDisplayingColdStartSnapshot = false
     var hasUserScrolledDuringColdStartRefresh = false

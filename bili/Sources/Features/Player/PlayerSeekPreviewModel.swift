@@ -644,7 +644,13 @@ nonisolated enum PlayerSpeedBoostPolicy {
     static let lockTriggerVerticalOffset: CGFloat = -40
     static let lockReleaseVerticalOffset: CGFloat = -28
     static let phaseAnimationDuration: TimeInterval = 0.09
+    static let releaseDecelerationStepNanoseconds: UInt64 = 45_000_000
     static func defaultBoostRate(for baselineRate: BiliPlaybackRate) -> Double { 2.0 }
+    static func releaseDecelerationSteps(from startRate: Double, to targetRate: Double) -> [Double] {
+        let delta = startRate - targetRate
+        guard delta > 0.25 else { return [targetRate] }
+        return [targetRate + delta * 0.58, targetRate + delta * 0.24, targetRate]
+    }
     static func rejectionReason(isTerminated: Bool, isLiveStream: Bool, isPlaying: Bool, currentRate: BiliPlaybackRate
     ) -> RejectionReason? {
         if isTerminated { return .terminated }
@@ -704,7 +710,11 @@ nonisolated enum PlayerSpeedBoostPolicy {
     private var state: PlayerSpeedBoostState?
     private weak var boostedPlayerViewModel: PlayerStateViewModel?
     private var restoreTransitionTask: Task<Void, Never>?
+    private var releaseRampTask: Task<Void, Never>?
+    private weak var releaseRampPlayer: PlayerStateViewModel?
+    private var releaseRampTargetRate: BiliPlaybackRate?
     private var restoreTransitionGeneration = 0
+    private var releaseRampGeneration = 0
     private let transitionDurationNanoseconds: UInt64 = 100_000_000
     var isIndicatorVisible: Bool { phase != .idle }
     @discardableResult func beginIfNeeded(
@@ -779,7 +789,10 @@ nonisolated enum PlayerSpeedBoostPolicy {
     }
     func end(reason: PlayerSpeedBoostEndReason, playerViewModel: PlayerStateViewModel, showPlaybackControls: () -> Void)
     {
-        guard let state else { return }
+        guard let state else {
+            if reason.isInterruption { flushPendingReleaseDecelerationIfNeeded() }
+            return
+        }
         if phase == .boosting, reason == .gestureEnded, isLockTargetHighlighted {
             isLockTargetHighlighted = false
             setPhase(.locked)
@@ -803,7 +816,18 @@ nonisolated enum PlayerSpeedBoostPolicy {
             )
             scheduleIdleTransition()
             return }
-        targetPlayer.setTemporaryPlaybackRate(state.restoredRate)
+        let steps = reason.isInterruption
+            ? [state.restoredRate.rawValue]
+            : PlayerSpeedBoostPolicy.releaseDecelerationSteps(
+                from: state.activeBoostRate, to: state.restoredRate.rawValue)
+        if steps.count > 1 {
+            targetPlayer.restoreLogicalPlaybackRate(state.restoredRate, initialEngineRate: steps[0])
+            scheduleReleaseDecelerationRamp(
+                remainingSteps: Array(steps.dropFirst()), restoredRate: state.restoredRate, playerViewModel: targetPlayer)
+        } else {
+            cancelReleaseDecelerationRamp()
+            targetPlayer.setTemporaryPlaybackRate(state.restoredRate)
+        }
         let restoreElapsed = PlayerMetricsLog.elapsedMilliseconds(since: releasedAt)
         if isLockTargetHighlighted { isLockTargetHighlighted = false }
         if displayedRate != state.restoredRate { displayedRate = state.restoredRate }
@@ -815,7 +839,59 @@ nonisolated enum PlayerSpeedBoostPolicy {
         if reason.shouldShowPlaybackControls { showPlaybackControls() }
         scheduleIdleTransition()
     }
+    private func cancelReleaseDecelerationRamp() {
+        releaseRampTask?.cancel()
+        releaseRampTask = nil
+        releaseRampPlayer = nil
+        releaseRampTargetRate = nil
+        releaseRampGeneration &+= 1
+    }
+    private func flushPendingReleaseDecelerationIfNeeded() {
+        let player = releaseRampPlayer
+        let targetRate = releaseRampTargetRate
+        cancelReleaseDecelerationRamp()
+        guard let player, let targetRate, !player.isTerminated, player.playbackRate == targetRate else { return }
+        player.setTemporaryEnginePlaybackRate(targetRate.rawValue)
+    }
+    private func scheduleReleaseDecelerationRamp(
+        remainingSteps: [Double], restoredRate: BiliPlaybackRate, playerViewModel: PlayerStateViewModel
+    ) {
+        cancelReleaseDecelerationRamp()
+        releaseRampPlayer = playerViewModel
+        releaseRampTargetRate = restoredRate
+        let generation = releaseRampGeneration
+        releaseRampTask = Task { @MainActor [weak self, weak playerViewModel] in
+            for (offset, stepRate) in remainingSteps.enumerated() {
+                try? await Task.sleep(nanoseconds: PlayerSpeedBoostPolicy.releaseDecelerationStepNanoseconds)
+                guard !Task.isCancelled, let playerViewModel, !playerViewModel.isTerminated else { return }
+                guard let self else {
+                    if playerViewModel.playbackRate == restoredRate {
+                        playerViewModel.setTemporaryEnginePlaybackRate(restoredRate.rawValue)
+                    }
+                    return
+                }
+                guard self.releaseRampGeneration == generation, self.state == nil,
+                    playerViewModel.playbackRate == restoredRate
+                else { return }
+                let isFinalStep = offset == remainingSteps.count - 1
+                if !isFinalStep, !playerViewModel.isPlaying {
+                    playerViewModel.setTemporaryEnginePlaybackRate(restoredRate.rawValue)
+                    self.releaseRampTask = nil
+                    self.releaseRampPlayer = nil
+                    self.releaseRampTargetRate = nil
+                    return
+                }
+                playerViewModel.setTemporaryEnginePlaybackRate(stepRate)
+            }
+            if let self, self.releaseRampGeneration == generation {
+                self.releaseRampTask = nil
+                self.releaseRampPlayer = nil
+                self.releaseRampTargetRate = nil
+            }
+        }
+    }
     private func cancelRestoreTransition() {
+        cancelReleaseDecelerationRamp()
         restoreTransitionTask?.cancel()
         restoreTransitionTask = nil
         restoreTransitionGeneration &+= 1

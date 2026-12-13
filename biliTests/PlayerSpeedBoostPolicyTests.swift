@@ -296,4 +296,39 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(35))
         XCTAssertEqual(snapshotChangeCount, 0)
     }
+    @MainActor func testReleaseDecelerationStepsSmoothlyFromTwoTimesToOneTimes() async throws {
+        let steps = PlayerSpeedBoostPolicy.releaseDecelerationSteps(from: 2.0, to: 1.0)
+        XCTAssertEqual(steps.count, 3)
+        XCTAssertEqual(steps[0], 1.58, accuracy: 0.001)
+        XCTAssertEqual(steps[1], 1.24, accuracy: 0.001)
+        XCTAssertEqual(steps[2], 1.0, accuracy: 0.001)
+        XCTAssertEqual(PlayerSpeedBoostPolicy.releaseDecelerationSteps(from: 1.25, to: 1.0), [1.0])
+
+        let engine = AVPlayerHLSBridgeEngine()
+        defer { engine.stop() }
+        let player = PlayerStateViewModel(
+            videoURL: nil, audioURL: nil, title: "Smooth Release Probe", referer: "https://www.bilibili.com",
+            engine: engine)
+        defer { player.stop() }
+        player.setPlaybackRate(.x10)
+        engine.onPlaybackStateChange?(.playing)
+        let model = PlayerSpeedBoostModel()
+        XCTAssertTrue(model.beginIfNeeded(playerViewModel: player, isSurfacePlaying: true, hidePlaybackControls: {}))
+        XCTAssertEqual(engine.debugDefaultRate, 2.0, accuracy: 0.001)
+        model.end(reason: .gestureEnded, playerViewModel: player, showPlaybackControls: {})
+        // Logical rate restores immediately while engine begins ease-out deceleration.
+        XCTAssertEqual(player.playbackRate, .x10)
+        XCTAssertEqual(engine.debugDefaultRate, 1.58, accuracy: 0.001)
+        try await Task.sleep(for: .milliseconds(55))
+        XCTAssertEqual(engine.debugDefaultRate, 1.24, accuracy: 0.001)
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(engine.debugDefaultRate, 1.0, accuracy: 0.001)
+
+        // Interruption mid-deceleration immediately snaps engine to baseline.
+        XCTAssertTrue(model.beginIfNeeded(playerViewModel: player, isSurfacePlaying: true, hidePlaybackControls: {}))
+        model.end(reason: .gestureEnded, playerViewModel: player, showPlaybackControls: {})
+        XCTAssertEqual(engine.debugDefaultRate, 1.58, accuracy: 0.001)
+        model.end(reason: .background, playerViewModel: player, showPlaybackControls: {})
+        XCTAssertEqual(engine.debugDefaultRate, 1.0, accuracy: 0.001)
+    }
 }

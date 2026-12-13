@@ -294,15 +294,14 @@ actor BiliAPIClientState {
         }
     }
     func nextAppFallbackWebFreshIndex(for requestedFreshIndex: Int, scope: RecommendFeedCursorScope = .home) -> Int {
-        guard requestedFreshIndex == 0 else { return requestedFreshIndex }
         switch scope {
         case .home:
-            let current = appFallbackWebFreshIndex
-            appFallbackWebFreshIndex += 1
+            let current = max(appFallbackWebFreshIndex, requestedFreshIndex)
+            appFallbackWebFreshIndex = current + 1
             return current
         case .portraitFeed:
-            let current = portraitAppFallbackWebFreshIndex
-            portraitAppFallbackWebFreshIndex += 1
+            let current = max(portraitAppFallbackWebFreshIndex, requestedFreshIndex)
+            portraitAppFallbackWebFreshIndex = current + 1
             return current
         }
     }
