@@ -1523,20 +1523,24 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
         XCTAssertEqual(player.playbackRate, .x10)
         XCTAssertEqual(controller.debugSpeedBoostPhase, .idle)
         controller.debugSimulatePanActive(isSeeking: false)
-        // Begin long-press -> temporary 1.5x default boost & top capsule HUD visible, pan blocked.
+        // Begin long-press -> temporary 2.0x default boost & top capsule HUD visible, pan blocked.
         controller.debugTriggerLongPress(state: .began, location: CGPoint(x: 195, y: 110), containerWidth: bounds.width)
-        XCTAssertEqual(player.playbackRate, .x15)
+        XCTAssertEqual(player.playbackRate, .x20)
         XCTAssertEqual(controller.debugSpeedBoostPhase, .boosting)
-        XCTAssertEqual(controller.debugSpeedBoostDisplayedRate, .x15)
+        XCTAssertEqual(controller.debugSpeedBoostDisplayedRate, .x20)
         XCTAssertTrue(controller.debugIsSpeedBoostIndicatorVisible)
         XCTAssertFalse(controller.gestureRecognizerShouldBegin(controller.debugPanGesture))
-        // Slide right -> 2.0x; slide left -> 1.25x.
+        // Slide right -> stays 2.0x; slide left -> 1.5x, further left -> 1.25x.
         controller.debugTriggerLongPress(
             state: .changed, location: CGPoint(x: 255, y: 110), containerWidth: bounds.width)
         XCTAssertEqual(player.playbackRate, .x20)
         XCTAssertEqual(controller.debugSpeedBoostDisplayedRate, .x20)
         controller.debugTriggerLongPress(
             state: .changed, location: CGPoint(x: 135, y: 110), containerWidth: bounds.width)
+        XCTAssertEqual(player.playbackRate, .x15)
+        XCTAssertEqual(controller.debugSpeedBoostDisplayedRate, .x15)
+        controller.debugTriggerLongPress(
+            state: .changed, location: CGPoint(x: 85, y: 110), containerWidth: bounds.width)
         XCTAssertEqual(player.playbackRate, .x125)
         XCTAssertEqual(controller.debugSpeedBoostDisplayedRate, .x125)
         // End long-press -> restores 1.0x immediately and transitions restoring -> idle.

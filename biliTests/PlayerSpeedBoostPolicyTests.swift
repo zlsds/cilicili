@@ -55,20 +55,27 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
         XCTAssertTrue(PlayerSpeedBoostPolicy.allowsGestureStart(at: 195, containerWidth: 390))
     }
     func testHorizontalSlideResolvesMultiTierSpeedsWithHysteresis() {
-        // Default 1.0x baseline unlocks [1.25, 1.5, 2.0] starting at 1.5x
-        var current = 1.5
-        current = PlayerSpeedBoostPolicy.resolvedBoostRate(
-            forHorizontalOffset: -60, baselineRate: .x10, currentRate: current)
-        XCTAssertEqual(current, 1.25)
-        // Near -48pt boundary within hysteresis margin (-48 ..< -40) stays at 1.25
-        current = PlayerSpeedBoostPolicy.resolvedBoostRate(
-            forHorizontalOffset: -42, baselineRate: .x10, currentRate: current)
-        XCTAssertEqual(current, 1.25)
-        current = PlayerSpeedBoostPolicy.resolvedBoostRate(
-            forHorizontalOffset: 0, baselineRate: .x10, currentRate: current)
-        XCTAssertEqual(current, 1.5)
+        // Default 1.0x baseline unlocks [1.25, 1.5, 2.0] starting at 2.0x
+        var current = 2.0
+        // Sliding right from 2.0x clamps at 2.0x
         current = PlayerSpeedBoostPolicy.resolvedBoostRate(
             forHorizontalOffset: 60, baselineRate: .x10, currentRate: current)
+        XCTAssertEqual(current, 2.0)
+        // Sliding left past -48pt steps down to 1.5x
+        current = PlayerSpeedBoostPolicy.resolvedBoostRate(
+            forHorizontalOffset: -60, baselineRate: .x10, currentRate: current)
+        XCTAssertEqual(current, 1.5)
+        // Near -48pt boundary within hysteresis margin (-48 ..< -40) stays at 1.5x
+        current = PlayerSpeedBoostPolicy.resolvedBoostRate(
+            forHorizontalOffset: -42, baselineRate: .x10, currentRate: current)
+        XCTAssertEqual(current, 1.5)
+        // Sliding further left past -96pt steps down to 1.25x
+        current = PlayerSpeedBoostPolicy.resolvedBoostRate(
+            forHorizontalOffset: -108, baselineRate: .x10, currentRate: current)
+        XCTAssertEqual(current, 1.25)
+        // Returning to center restores 2.0x
+        current = PlayerSpeedBoostPolicy.resolvedBoostRate(
+            forHorizontalOffset: 0, baselineRate: .x10, currentRate: current)
         XCTAssertEqual(current, 2.0)
         // Baseline 1.5x starts at 2.0x and clamps at 2.0x
         let from15 = PlayerSpeedBoostPolicy.resolvedBoostRate(
@@ -83,9 +90,10 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
         let model = PlayerSpeedBoostModel()
         XCTAssertTrue(model.beginIfNeeded(playerViewModel: player, isSurfacePlaying: true, hidePlaybackControls: {}))
         XCTAssertEqual(model.phase, .boosting)
-        XCTAssertEqual(model.displayedRateTitle, "1.5x")
-        // Slide right to 2x and slide up past lock threshold (-52pt)
-        model.updateGestureOffset(horizontalOffset: 60, verticalOffset: -60, playerViewModel: player)
+        XCTAssertEqual(model.displayedRateValue, 2.0)
+        XCTAssertEqual(model.displayedRateTitle, "2x")
+        // Slide up past lock threshold (-52pt) while staying at 2x
+        model.updateGestureOffset(horizontalOffset: 0, verticalOffset: -60, playerViewModel: player)
         XCTAssertEqual(model.displayedRateValue, 2.0)
         XCTAssertEqual(model.displayedRateTitle, "2x")
         XCTAssertTrue(model.isLockTargetHighlighted)
@@ -108,6 +116,29 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
         XCTAssertEqual(player.playbackRate, .x10)
         XCTAssertFalse(didShowControls)
     }
+    @MainActor func testSlideDownLocksSpeedBoostWithSymmetricHysteresis() {
+        XCTAssertFalse(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: 40, currentlyHighlighted: false))
+        XCTAssertTrue(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: 52, currentlyHighlighted: false))
+        XCTAssertTrue(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: 40, currentlyHighlighted: true))
+        XCTAssertFalse(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: 30, currentlyHighlighted: true))
+        XCTAssertTrue(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: -52, currentlyHighlighted: false))
+        XCTAssertTrue(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: -40, currentlyHighlighted: true))
+        XCTAssertFalse(PlayerSpeedBoostPolicy.isLockTargetHighlighted(forVerticalOffset: -30, currentlyHighlighted: true))
+
+        let player = PlayerStateViewModel(
+            videoURL: nil, audioURL: nil, title: "Slide Down Lock Probe", referer: "https://www.bilibili.com")
+        defer { player.stop() }
+        player.setPlaybackRate(.x10)
+        let model = PlayerSpeedBoostModel()
+        XCTAssertTrue(model.beginIfNeeded(playerViewModel: player, isSurfacePlaying: true, hidePlaybackControls: {}))
+        model.updateGestureOffset(horizontalOffset: 0, verticalOffset: 60, playerViewModel: player)
+        XCTAssertTrue(model.isLockTargetHighlighted)
+        model.end(reason: .gestureEnded, playerViewModel: player, showPlaybackControls: {})
+        XCTAssertEqual(model.phase, .locked)
+        XCTAssertEqual(player.playbackRate, .x20)
+        model.unlock(playerViewModel: player) {}
+        XCTAssertEqual(player.playbackRate, .x10)
+    }
     @MainActor func testSpeedBoostActionsKeepControlsHiddenAcrossBeginLockAndUnlock() {
         let engine = PlayerLifecycleEngineSpy(isPlaying: true)
         let player = PlayerStateViewModel(
@@ -118,8 +149,8 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
         engine.onPlaybackStateChange?(.playing)
         let surfaceState = PlayerSurfaceStateModel(viewModel: player)
         let speedBoostModel = PlayerSpeedBoostModel()
-        XCTAssertEqual(speedBoostModel.displayedRate, .x15)
-        XCTAssertEqual(speedBoostModel.displayedRateValue, 1.5)
+        XCTAssertEqual(speedBoostModel.displayedRate, .x20)
+        XCTAssertEqual(speedBoostModel.displayedRateValue, 2.0)
         let visibilityModel = PlayerPlaybackControlsVisibilityModel()
         visibilityModel.hide(animated: false)
         let configuration = BiliPlayerViewOptions(showsPlaybackControls: true).configuration()
@@ -128,10 +159,10 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
             visibilityActions: BiliPlayerPlaybackControlsVisibilityActions(
                 playbackControlsVisibility: visibilityModel, configuration: configuration))
         XCTAssertTrue(actions.beginIfNeeded())
-        XCTAssertEqual(player.playbackRate, .x15)
-        XCTAssertFalse(visibilityModel.isVisible)
-        actions.updateGestureOffset(horizontalOffset: 60, verticalOffset: -60)
         XCTAssertEqual(player.playbackRate, .x20)
+        XCTAssertFalse(visibilityModel.isVisible)
+        actions.updateGestureOffset(horizontalOffset: -60, verticalOffset: -60)
+        XCTAssertEqual(player.playbackRate, .x15)
         actions.end(reason: .gestureEnded)
         XCTAssertEqual(speedBoostModel.phase, .locked)
         XCTAssertFalse(visibilityModel.isVisible)

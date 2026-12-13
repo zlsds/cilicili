@@ -636,12 +636,12 @@ enum PlayerSpeedBoostEndReason: String {
 
 nonisolated enum PlayerSpeedBoostPolicy {
     enum RejectionReason: String, Equatable { case terminated, live, paused, alreadyAtMaximumRate }
-    static let defaultBoostRate: Double = 1.5
+    static let defaultBoostRate: Double = 2.0
     static let stepHorizontalDistance: CGFloat = 48
     static let hysteresisMargin: CGFloat = 8
     static let lockTriggerVerticalOffset: CGFloat = -52
     static let lockReleaseVerticalOffset: CGFloat = -36
-    static func defaultBoostRate(for baselineRate: BiliPlaybackRate) -> Double { baselineRate == .x15 ? 2.0 : 1.5 }
+    static func defaultBoostRate(for baselineRate: BiliPlaybackRate) -> Double { 2.0 }
     static func rejectionReason(isTerminated: Bool, isLiveStream: Bool, isPlaying: Bool, currentRate: BiliPlaybackRate
     ) -> RejectionReason? {
         if isTerminated { return .terminated }
@@ -684,7 +684,7 @@ nonisolated enum PlayerSpeedBoostPolicy {
         return tiers[targetIndex]
     }
     static func isLockTargetHighlighted(forVerticalOffset deltaY: CGFloat, currentlyHighlighted: Bool) -> Bool {
-        deltaY <= (currentlyHighlighted ? lockReleaseVerticalOffset : lockTriggerVerticalOffset)
+        abs(deltaY) >= abs(currentlyHighlighted ? lockReleaseVerticalOffset : lockTriggerVerticalOffset)
     }
     static func formattedRateTitle(_ rate: Double) -> String {
         "\(rate.formatted(.number.precision(.fractionLength(0...2))))x"
@@ -694,7 +694,7 @@ nonisolated enum PlayerSpeedBoostPolicy {
 @MainActor final class PlayerSpeedBoostModel: ObservableObject {
     @Published private(set) var phase: PlayerSpeedBoostPhase = .idle
     @Published private(set) var displayedRate: BiliPlaybackRate =
-        BiliPlaybackRate(rawValue: PlayerSpeedBoostPolicy.defaultBoostRate) ?? .x15
+        BiliPlaybackRate(rawValue: PlayerSpeedBoostPolicy.defaultBoostRate) ?? .x20
     @Published private(set) var displayedRateValue: Double = PlayerSpeedBoostPolicy.defaultBoostRate
     @Published private(set) var isLockTargetHighlighted = false
     var displayedRateTitle: String { PlayerSpeedBoostPolicy.formattedRateTitle(displayedRateValue) }
@@ -729,7 +729,7 @@ nonisolated enum PlayerSpeedBoostPolicy {
         let initialBoostRate = PlayerSpeedBoostPolicy.defaultBoostRate(for: baselineRate)
         state = PlayerSpeedBoostState(restoredRate: baselineRate, beganAt: beganAt, activeBoostRate: initialBoostRate)
         boostedPlayerViewModel = playerViewModel
-        displayedRate = BiliPlaybackRate(rawValue: initialBoostRate) ?? .x15
+        displayedRate = BiliPlaybackRate(rawValue: initialBoostRate) ?? .x20
         displayedRateValue = initialBoostRate
         isLockTargetHighlighted = false
         playerViewModel.setTemporaryPlaybackRate(initialBoostRate)
@@ -876,7 +876,7 @@ struct PlayerSpeedBoostIndicator: View {
                     }
                 }
             if phase == .boosting {
-                Text(isLockTargetHighlighted ? "松手锁定倍速" : "左右滑调速 · 上滑锁定").font(.caption2.weight(.medium))
+                Text(isLockTargetHighlighted ? "松手锁定倍速" : "左右滑调速 · 上下滑锁定").font(.caption2.weight(.medium))
                     .foregroundStyle(.white.opacity(0.95)).padding(.horizontal, 9).padding(.vertical, 3.5)
                     .background(.black.opacity(0.54), in: Capsule())
             }

@@ -720,6 +720,45 @@ import XCTest
         XCTAssertFalse(host.pausedHeaderClipContainerForTesting.isHidden)
         XCTAssertEqual(host.pausedHeaderFadeCoverForTesting.alpha, 1, accuracy: 0.001)
     }
+    func testInPlaceFullscreenClearsInlineDanmakuCanvasSizeAndFillsStageBounds() throws {
+        let dependencies = AppDependencies()
+        let detail = try makeDetail(dependencies: dependencies)
+        let player = makePlayer()
+        defer { player.stop() }
+        let runtime = VideoDetailRuntimeSettingsStore()
+        let rotationCoordinator = PlaybackRotationCoordinator()
+        let host = makeShellHost(
+            player: player, detail: detail, dependencies: dependencies, runtime: runtime,
+            rotationCoordinator: rotationCoordinator)
+        let inlineSize = CGSize(width: 730, height: 410)
+        let fullscreenSize = CGSize(width: 1210, height: 834)
+        host.frame = CGRect(origin: .zero, size: inlineSize)
+        host.setDanmakuCanvasSize(inlineSize)
+        host.layoutIfNeeded()
+
+        let danmakuHost = try XCTUnwrap(findDanmakuHost(in: host))
+        let renderer = try XCTUnwrap(danmakuHost.subviews.first as? DanmakuSynchronizedLayerView)
+        XCTAssertEqual(renderer.frame.size, inlineSize)
+
+        let stage = UIView(frame: CGRect(origin: .zero, size: fullscreenSize))
+        let loaned = try XCTUnwrap(host.loanContentContainerForFullscreenStage())
+        rotationCoordinator.setInPlaceFullscreen(true)
+        stage.addSubview(loaned)
+        loaned.frame = stage.bounds
+        stage.layoutIfNeeded()
+        XCTAssertEqual(danmakuHost.bounds.size, fullscreenSize)
+        XCTAssertEqual(renderer.frame.size, fullscreenSize)
+
+        // Late inline canvas-size updates while loaned must stay ignored in fullscreen.
+        host.setDanmakuCanvasSize(CGSize(width: 720, height: 405))
+        stage.layoutIfNeeded()
+        XCTAssertEqual(renderer.frame.size, fullscreenSize)
+
+        rotationCoordinator.setInPlaceFullscreen(false)
+        host.reclaimContentContainerFromFullscreenStage()
+        host.layoutIfNeeded()
+        XCTAssertEqual(renderer.frame.size, CGSize(width: 720, height: 405))
+    }
     private func makeDetail(dependencies: AppDependencies) throws -> VideoDetailViewModel {
         let video = try JSONDecoder.bili.decode(
             VideoItem.self,

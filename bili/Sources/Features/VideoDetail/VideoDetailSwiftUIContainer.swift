@@ -1556,7 +1556,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
                     playerViewModel: playerViewModel, detailViewModel: viewModel, dependencies: dependencies,
                     runtimeSettings: runtimeSettings, rotationCoordinator: rotationCoordinator,
                     videoAspectRatio: model.videoAspectRatio,
-                    danmakuCanvasSize: layout.usesFullscreenLayout ? nil : layout.danmakuCanvasSize,
+                    danmakuCanvasSize: (layout.usesFullscreenLayout || model.isFullscreenStageActive
+                        || playerViewModel.isNativeFullScreenPresented) ? nil : layout.danmakuCanvasSize,
                     isBareSurfaceTransitionActive: model.isBareSurfaceTransitionActive,
                     retainsChromeDuringBareSurfaceTransition: model.retainsChromeDuringBareSurfaceTransition,
                     isCollapsedChromeActive: false, pageColorScheme: pageColorScheme,

@@ -1004,7 +1004,42 @@ nonisolated enum VideoFullscreenTransitionGeometry {
                 surfaceHost?.setTransitionChromeHidden(true, animated: true, duration: 0.10)
                 animateRotationTransition(to: size, isEntering: false, with: coordinator)
             }
-        case .activeInPlace, .enteringInPlace, .exitingInPlace, .inactive:
+        case .enteringInPlace(let isPortraitVideo):
+            mode = .activeInPlace(isPortraitVideo: isPortraitVideo)
+            backdropView.alpha = 1
+            surfaceHost?.setTransitionChromeHidden(false, animated: false)
+            coordinator.animate(alongsideTransition: { [weak self] _ in
+                guard let self, case .activeInPlace = self.mode else { return }
+                let targetBounds = CGRect(origin: .zero, size: size)
+                self.stageRootView.frame = targetBounds
+                self.backdropView.frame = targetBounds
+                self.stageClipView.transform = .identity
+                self.stageClipView.frame = targetBounds
+                self.stageView.transform = .identity
+                self.stageView.frame = targetBounds
+                self.layoutLoanedContent(in: targetBounds)
+                self.stageView.layoutIfNeeded()
+            })
+        case .activeInPlace:
+            coordinator.animate(alongsideTransition: { [weak self] _ in
+                guard let self, case .activeInPlace = self.mode else { return }
+                let targetBounds = CGRect(origin: .zero, size: size)
+                self.stageRootView.frame = targetBounds
+                self.backdropView.frame = targetBounds
+                self.stageClipView.transform = .identity
+                self.stageClipView.frame = targetBounds
+                self.stageView.transform = .identity
+                self.stageView.frame = targetBounds
+                self.layoutLoanedContent(in: targetBounds)
+                self.stageView.layoutIfNeeded()
+            })
+        case .exitingInPlace:
+            if !keepsPortraitFullscreenAfterExit() {
+                rotationCoordinator.setPortraitFullscreen(false)
+            }
+            rotationCoordinator.setInPlaceFullscreen(false)
+            completeExitToInline()
+        case .inactive:
             break
         }
     }

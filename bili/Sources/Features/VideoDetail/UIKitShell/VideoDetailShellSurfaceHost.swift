@@ -1844,6 +1844,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
     func loanContentContainerForFullscreenStage() -> UIView? {
         guard !isTornDown, !isTransferredToSystemMiniPlayer else { return nil }
         isContentLoanedToFullscreenStage = true
+        syncNativeDanmakuLayoutContext()
         playerContentContainerView.layer.removeAllAnimations()
         playerContentContainerView.transform = .identity
         resetPortraitFeedVideoLift()
@@ -1854,6 +1855,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
     func reclaimContentContainerFromFullscreenStage() {
         guard isContentLoanedToFullscreenStage else { return }
         isContentLoanedToFullscreenStage = false
+        syncNativeDanmakuLayoutContext()
         UIView.performWithoutAnimation {
             playerContentContainerView.layer.removeAllAnimations()
             playerContentContainerView.transform = .identity
@@ -2169,22 +2171,30 @@ struct VideoDetailFullscreenBatteryStatus: View {
         isAudioOnlyOverride: Bool? = nil
     ) {
         let isAudioOnly = isAudioOnlyOverride ?? (overlayState.snapshot.playbackContentMode == .audioOnly)
+        let isFullscreenActive = isContentLoanedToFullscreenStage
+            || state.playerViewModel.isNativeFullScreenPresented
+            || rotationCoordinator.layoutLandscape
+            || rotationCoordinator.isLandscape
+            || rotationCoordinator.isPortraitFullscreen
+            || rotationCoordinator.isInPlaceFullscreen
         let usesLandscapeChrome: Bool = {
+            if isContentLoanedToFullscreenStage
+                || state.playerViewModel.isNativeFullScreenPresented
+                || rotationCoordinator.isInPlaceFullscreen
+            {
+                return true
+            }
             if rotationCoordinator.prewarmLandscape != nil {
                 return rotationCoordinator.isLandscape || rotationCoordinator.isPortraitFullscreen
             }
             return rotationCoordinator.layoutLandscape || rotationCoordinator.isPortraitFullscreen
         }()
-        let isFullscreenActive = state.playerViewModel.isNativeFullScreenPresented
-            || rotationCoordinator.layoutLandscape
-            || rotationCoordinator.isLandscape
-            || rotationCoordinator.isPortraitFullscreen
-            || rotationCoordinator.isInPlaceFullscreen
+        let logicalCanvasSize = isFullscreenActive ? nil : (danmakuCanvasSizeOverride ?? state.danmakuCanvasSize)
         nativeDanmakuController.updateLayoutContext(
             usesLandscapePlaybackChrome: usesLandscapeChrome,
             isPortraitFullscreen: rotationCoordinator.isPortraitFullscreen,
             isFullscreenActive: isFullscreenActive,
-            logicalCanvasSize: danmakuCanvasSizeOverride ?? state.danmakuCanvasSize,
+            logicalCanvasSize: logicalCanvasSize,
             videoAspectRatio: videoAspectRatioOverride ?? state.videoAspectRatio,
             isLayoutTransitioning: rotationCoordinator.isSystemRotationTransitioning,
             isAudioOnlyPlayback: isAudioOnly)

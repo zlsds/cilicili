@@ -5162,7 +5162,16 @@ extension PlayerStateViewModel: AVPlayerViewControllerDelegate {
             player.isNativeFullScreenPresented = false
         }
         coordinator.animate(alongsideTransition: nil) { context in
-            guard !context.isCancelled else { return }
+            if context.isCancelled {
+                self.dispatchIfCurrentNativeController(playerViewController) { player in
+                    NativeFullscreenOrientationLease.shared.restoreFullscreenAfterCancelledExit(
+                        scene: playerViewController.viewIfLoaded?.window?.windowScene,
+                        orientationController: playerViewController
+                    )
+                    player.isNativeFullScreenPresented = true
+                }
+                return
+            }
             self.dispatchIfCurrentNativeController(playerViewController) { _ in
                 NativeFullscreenOrientationLease.shared.finishRestoreIfNeeded()
             }

@@ -687,6 +687,23 @@ extension UIView {
             scene?.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
         }
     }
+    func restoreFullscreenAfterCancelledExit(
+        scene fallbackScene: UIWindowScene?,
+        orientationController fallbackController: UIViewController?
+    ) {
+        if phase != nil {
+            beginFullscreenRotation()
+            return
+        }
+        cancelTasks()
+        self.scene = fallbackScene
+        self.orientationController = fallbackController
+        phase = .fullscreen
+        pendingRequestMask = nil
+        observeGeometry()
+        AppOrientationLock.update(to: .allButUpsideDown, in: fallbackScene)
+        fallbackController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+    }
     func beginRestore() {
         guard phase != nil else { return }
         let target = Self.exitOrientation(
