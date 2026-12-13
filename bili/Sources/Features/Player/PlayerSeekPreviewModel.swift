@@ -877,23 +877,16 @@ struct PlayerSpeedBoostIndicator: View {
             .animation(animation, value: isLockTargetHighlighted)
     }
     private var pillContent: some View {
-        VStack(spacing: 4) {
-            HStack(spacing: 6) {
-                Image(systemName: systemImage).font(.caption.weight(.bold))
-                Text(primaryText).font(.caption.weight(.bold)).monospacedDigit()
-                    .contentTransition(reduceMotion ? .identity : .numericText())
-            }.biliLiquidGlassForeground(shadowOpacity: 0.24).padding(.horizontal, 13).frame(height: 32)
-                .biliPlayerLegibleClearGlass(interactive: phase == .locked && onUnlock != nil, in: Capsule()).overlay {
-                    if phase == .boosting && isLockTargetHighlighted {
-                        Capsule().strokeBorder(Color.white.opacity(0.80), lineWidth: 1.2)
-                    }
+        HStack(spacing: 6) {
+            Image(systemName: systemImage).font(.caption.weight(.bold))
+            Text(primaryText).font(.caption.weight(.bold)).monospacedDigit()
+                .contentTransition(reduceMotion ? .identity : .numericText())
+        }.biliLiquidGlassForeground(shadowOpacity: 0.24).padding(.horizontal, 13).frame(height: 32)
+            .biliPlayerLegibleClearGlass(interactive: phase == .locked && onUnlock != nil, in: Capsule()).overlay {
+                if phase == .boosting && isLockTargetHighlighted {
+                    Capsule().strokeBorder(Color.white.opacity(0.80), lineWidth: 1.2)
                 }
-            if phase == .boosting {
-                Text(isLockTargetHighlighted ? "松手锁定倍速" : "左右滑调速 · 上下滑锁定").font(.caption2.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.95)).padding(.horizontal, 9).padding(.vertical, 3.5)
-                    .background(.black.opacity(0.54), in: Capsule())
             }
-        }
     }
     private var primaryText: String { phase == .locked ? "\(rateTitle) · 点击恢复" : rateTitle }
     private var systemImage: String {
