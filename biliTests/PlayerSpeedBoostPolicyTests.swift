@@ -188,12 +188,12 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
         XCTAssertEqual(player.playbackRate, .x10)
         XCTAssertFalse(visibilityModel.isVisible)
     }
-    @MainActor func testAudioTimePitchAlgorithmStaysSpectralAcrossSmoothRates() {
-        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 0.75), .spectral)
-        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 1.0), .spectral)
-        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 1.25), .spectral)
-        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 1.5), .spectral)
-        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 2.0), .spectral)
+    @MainActor func testAudioTimePitchAlgorithmStaysTimeDomainAcrossSmoothRates() {
+        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 0.75), .timeDomain)
+        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 1.0), .timeDomain)
+        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 1.25), .timeDomain)
+        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 1.5), .timeDomain)
+        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 2.0), .timeDomain)
         XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 2.5), .varispeed)
     }
     @MainActor func testLockedIndicatorPrimaryTextOmitsCancelHint() {
@@ -411,18 +411,18 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
             resumeTime: 0, dynamicRange: .sdr, cdnPreference: .automatic)
         // Already-large buffer (6.0s) must never be shrunk by temporary rate switches.
         engine.debugInstallCurrentItemForRateTest(
-            item, preferredForwardBufferDuration: 6.0, audioTimePitchAlgorithm: .spectral, source: source)
+            item, preferredForwardBufferDuration: 6.0, audioTimePitchAlgorithm: .timeDomain, source: source)
         engine.setTemporaryPlaybackRate(1.5)
         XCTAssertEqual(engine.debugDefaultRate, 1.5, accuracy: 0.001)
-        XCTAssertEqual(item.audioTimePitchAlgorithm, .spectral)
+        XCTAssertEqual(item.audioTimePitchAlgorithm, .timeDomain)
         XCTAssertEqual(item.preferredForwardBufferDuration, 6.0, accuracy: 0.001)
         engine.setTemporaryPlaybackRate(2.0)
         XCTAssertEqual(engine.debugDefaultRate, 2.0, accuracy: 0.001)
-        XCTAssertEqual(item.audioTimePitchAlgorithm, .spectral)
+        XCTAssertEqual(item.audioTimePitchAlgorithm, .timeDomain)
         XCTAssertEqual(item.preferredForwardBufferDuration, 6.0, accuracy: 0.001)
         engine.setTemporaryPlaybackRate(1.0)
         XCTAssertEqual(engine.debugDefaultRate, 1.0, accuracy: 0.001)
-        XCTAssertEqual(item.audioTimePitchAlgorithm, .spectral)
+        XCTAssertEqual(item.audioTimePitchAlgorithm, .timeDomain)
         XCTAssertEqual(item.preferredForwardBufferDuration, 6.0, accuracy: 0.001)
 
         // Tiny separated-track buffer (0.6s) must lift to highRateForwardBufferDuration at 2.0x.
@@ -430,7 +430,7 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
         engine.setTemporaryPlaybackRate(2.0)
         XCTAssertGreaterThanOrEqual(
             item.preferredForwardBufferDuration, PlaybackEnvironment.current.highRateForwardBufferDuration - 0.001)
-        XCTAssertEqual(item.audioTimePitchAlgorithm, .spectral)
+        XCTAssertEqual(item.audioTimePitchAlgorithm, .timeDomain)
 
         // Keep-up KVO must not call beginPlayback when player is already playing at the target rate.
         XCTAssertFalse(
@@ -547,5 +547,58 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
         // Both logical rate and engine defaultRate restore directly in one clean step (no 3-step ramp).
         XCTAssertEqual(player.playbackRate, .x10)
         XCTAssertEqual(engine.debugDefaultRate, 1.0, accuracy: 0.001)
+    }
+    @MainActor func testDefaultPlayerRenderingEngineRouting() {
+        let liveEngine = DefaultPlayerRenderingEngine.make(
+            preference: .mpv, isLiveStream: true, playbackContentMode: .video, prefersAirPlay: false)
+        defer { liveEngine.stop() }
+        XCTAssertTrue(liveEngine is AVPlayerHLSBridgeEngine)
+        XCTAssertTrue(liveEngine.prefersLocalHLSWarmup)
+
+        let audioOnlyEngine = DefaultPlayerRenderingEngine.make(
+            preference: .mpv, isLiveStream: false, playbackContentMode: .audioOnly, prefersAirPlay: false)
+        defer { audioOnlyEngine.stop() }
+        XCTAssertTrue(audioOnlyEngine is AVPlayerHLSBridgeEngine)
+
+        let airPlayEngine = DefaultPlayerRenderingEngine.make(
+            preference: .mpv, isLiveStream: false, playbackContentMode: .video, prefersAirPlay: true)
+        defer { airPlayEngine.stop() }
+        XCTAssertTrue(airPlayEngine is AVPlayerHLSBridgeEngine)
+
+        let vodAVPlayerEngine = DefaultPlayerRenderingEngine.make(
+            preference: .avPlayer, isLiveStream: false, playbackContentMode: .video, prefersAirPlay: false)
+        defer { vodAVPlayerEngine.stop() }
+        XCTAssertTrue(vodAVPlayerEngine is AVPlayerHLSBridgeEngine)
+
+        let vodMPVEngine = DefaultPlayerRenderingEngine.make(
+            preference: .mpv, isLiveStream: false, playbackContentMode: .video, prefersAirPlay: false)
+        defer { vodMPVEngine.stop() }
+        #if canImport(Libmpv)
+            XCTAssertTrue(vodMPVEngine is MPVPlayerRenderingEngine)
+            XCTAssertFalse(vodMPVEngine.prefersLocalHLSWarmup)
+        #else
+            XCTAssertTrue(vodMPVEngine is AVPlayerHLSBridgeEngine)
+        #endif
+    }
+    @MainActor func testExitPictureInPictureIneligibleWhenEngineDoesNotSupportPictureInPicture() {
+        let avEngine = AVPlayerHLSBridgeEngine()
+        let avPlayer = PlayerStateViewModel(
+            videoURL: nil, audioURL: nil, title: "AVPlayer PiP Eligible Probe", referer: "https://www.bilibili.com",
+            engine: avEngine)
+        defer { avPlayer.stop() }
+        avEngine.onPlaybackStateChange?(.playing)
+        XCTAssertTrue(avEngine.canHandOffToSystemPictureInPicture)
+        XCTAssertTrue(avPlayer.isEligibleForExitPictureInPicture)
+
+        #if canImport(Libmpv)
+            let mpvEngine = MPVPlayerRenderingEngine()
+            let mpvPlayer = PlayerStateViewModel(
+                videoURL: nil, audioURL: nil, title: "MPV PiP Ineligible Probe", referer: "https://www.bilibili.com",
+                engine: mpvEngine)
+            defer { mpvPlayer.stop() }
+            mpvEngine.onPlaybackStateChange?(.playing)
+            XCTAssertFalse(mpvEngine.canHandOffToSystemPictureInPicture)
+            XCTAssertFalse(mpvPlayer.isEligibleForExitPictureInPicture)
+        #endif
     }
 }

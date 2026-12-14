@@ -84,19 +84,27 @@ struct PlayerPlaybackSnapshot: Equatable, Sendable {
 
 struct PlayerEngineDiagnostics: Equatable, Sendable {
     enum PlaybackPipeline: String, Sendable {
-        case unknown, dashLocalHLS, liveHLSProxy, directAVURLAsset
+        case unknown, dashLocalHLS, liveHLSProxy, directAVURLAsset, mpvDirect
         var title: String {
             switch self {
             case .unknown: "未知"
             case .dashLocalHLS: "DASH/fMP4 -> 本地 HLS -> AVPlayer"
             case .liveHLSProxy: "远端 HLS -> 本地代理 -> AVPlayer"
             case .directAVURLAsset: "直连 AVURLAsset -> AVPlayer"
+            case .mpvDirect: "DASH/直连 -> mpv"
             }
         }
     }
     enum DecodePath: String, Sendable {
-        case unknown, avPlayer
-        var title: String { self == .avPlayer ? "AVPlayer / 系统解码" : "未知" }
+        case unknown, avPlayer, mpvVideoToolbox, mpvSoftware
+        var title: String {
+            switch self {
+            case .unknown: "未知"
+            case .avPlayer: "AVPlayer / 系统解码"
+            case .mpvVideoToolbox: "mpv / VideoToolbox 硬解"
+            case .mpvSoftware: "mpv / 软解"
+            }
+        }
     }
     var engineName: String
     var playbackContentMode: PlayerPlaybackContentMode = .video
@@ -221,8 +229,10 @@ struct PlayerQualityControlItem: Identifiable {
     var playbackErrorMessage: String? { get }
     var lastFailureReason: HLSBridgeFailureReason? { get }
     var supportsPictureInPicture: Bool { get }
+    var canHandOffToSystemPictureInPicture: Bool { get }
     var isPictureInPictureActive: Bool { get }
     var usesNativePlaybackControls: Bool { get }
+    var prefersLocalHLSWarmup: Bool { get }
     var diagnostics: PlayerEngineDiagnostics { get }
     var presentationSize: CGSize { get }
     var danmakuSyncPlayer: AVPlayer? { get }
@@ -298,6 +308,8 @@ struct PlayerQualityControlItem: Identifiable {
 }
 
 extension PlayerRenderingEngine {
+    var canHandOffToSystemPictureInPicture: Bool { true }
+    var prefersLocalHLSWarmup: Bool { false }
     var isVideoSurfaceSuspendedForBackgroundPlayback: Bool { false }
     var isCurrentVideoSurfaceHealthyForDisplay: Bool { true }
     func recoveryBufferSnapshot() -> PlayerPlaybackSnapshot? { nil }
@@ -394,7 +406,21 @@ extension UIImage {
 }
 
 @MainActor enum DefaultPlayerRenderingEngine {
-    static func make() -> PlayerRenderingEngine { AVPlayerHLSBridgeEngine() }
+    static func make(
+        preference: PlaybackEnginePreference = PlayerSettings.shared.playbackEnginePreference,
+        isLiveStream: Bool = false,
+        playbackContentMode: PlayerPlaybackContentMode = .video,
+        prefersAirPlay: Bool = false
+    ) -> PlayerRenderingEngine {
+        guard preference == .mpv, !isLiveStream, playbackContentMode == .video, !prefersAirPlay else {
+            return AVPlayerHLSBridgeEngine()
+        }
+        #if canImport(Libmpv)
+            return MPVPlayerRenderingEngine()
+        #else
+            return AVPlayerHLSBridgeEngine()
+        #endif
+    }
 }
 
 enum PlayerMetricsLog {

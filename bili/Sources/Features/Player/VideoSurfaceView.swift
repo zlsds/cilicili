@@ -1,6 +1,8 @@
+import AVFoundation
 import AVKit
 import Combine
 import MediaPlayer
+import QuartzCore
 import SwiftUI
 import UIKit
 
@@ -395,11 +397,15 @@ final class VideoSurfaceContainerView: UIView {
     }
     #if DEBUG
         func reportVideoDetailGeometryIfCorrect() {
-            guard let playerViewModel, bounds.width > 1, bounds.height > 1,
-                let playerLayer = drawableView.layer.sublayers?.compactMap({ $0 as? AVPlayerLayer }).first
-            else { return }
+            guard let playerViewModel, bounds.width > 1, bounds.height > 1 else { return }
+            let nativeView = nativePlayerViewController.viewIfLoaded
+            let renderLayer: CALayer? =
+                drawableView.layer.sublayers?.first(where: {
+                    $0 is AVPlayerLayer || $0 is CAMetalLayer || $0 is AVSampleBufferDisplayLayer
+                }) ?? drawableView.subviews.first(where: { $0 !== nativeView })?.layer
+            guard let renderLayer else { return }
             let expectedSize = drawableView.bounds.size
-            let layerSize = playerLayer.frame.size
+            let layerSize = renderLayer.frame.size
             guard abs(expectedSize.width - bounds.width) < 0.5, abs(expectedSize.height - bounds.height) < 0.5,
                 abs(layerSize.width - expectedSize.width) < 0.5, abs(layerSize.height - expectedSize.height) < 0.5
             else { return }
@@ -429,21 +435,36 @@ final class VideoSurfaceContainerView: UIView {
     private func synchronizePlayerLayerFrames() {
         guard drawableView.bounds.width > 1, drawableView.bounds.height > 1 else { return }
         if disablesImplicitLayoutAnimations { drawableView.layer.removeAllAnimations() }
-        guard let sublayers = drawableView.layer.sublayers, !sublayers.isEmpty else { return }
         let target = CGRect(origin: .zero, size: drawableView.bounds.size)
         let targetPosition = CGPoint(x: target.midX, y: target.midY)
-        for case let playerLayer as AVPlayerLayer in sublayers {
-            let hasAnimations = !(playerLayer.animationKeys()?.isEmpty ?? true)
-            guard playerLayer.frame != target || playerLayer.position != targetPosition || hasAnimations else {
+        let nativeView = nativePlayerViewController.viewIfLoaded
+        for subview in drawableView.subviews where subview !== nativeView {
+            let hasAnimations = !(subview.layer.animationKeys()?.isEmpty ?? true)
+            guard subview.frame != target || hasAnimations else { continue }
+            UIView.performWithoutAnimation {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                subview.layer.removeAllAnimations()
+                subview.frame = target
+                subview.setNeedsLayout()
+                subview.layoutIfNeeded()
+                CATransaction.commit()
+            }
+        }
+        guard let sublayers = drawableView.layer.sublayers, !sublayers.isEmpty else { return }
+        for layer in sublayers
+        where layer is AVPlayerLayer || layer is CAMetalLayer || layer is AVSampleBufferDisplayLayer {
+            let hasAnimations = !(layer.animationKeys()?.isEmpty ?? true)
+            guard layer.frame != target || layer.position != targetPosition || hasAnimations else {
                 continue
             }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            playerLayer.removeAllAnimations()
-            playerLayer.frame = target
-            playerLayer.position = targetPosition
-            playerLayer.setNeedsLayout()
-            playerLayer.layoutIfNeeded()
+            layer.removeAllAnimations()
+            layer.frame = target
+            layer.position = targetPosition
+            layer.setNeedsLayout()
+            layer.layoutIfNeeded()
             CATransaction.commit()
         }
     }

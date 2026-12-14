@@ -61,6 +61,9 @@ struct MinePlaybackSettingsView: View {
                     MinePlaybackPreferenceChip(
                         title: LibraryStore.videoQualityTitle(libraryStore.preferredVideoQuality))
                     MinePlaybackPreferenceChip(title: libraryStore.videoCodecPreference.title)
+                    if libraryStore.playbackEnginePreference == .mpv {
+                        MinePlaybackPreferenceChip(title: libraryStore.playbackEnginePreference.title)
+                    }
                     if libraryStore.forceHardwareDecodeEnabled { MinePlaybackPreferenceChip(title: "硬解优先") }
                     MinePlaybackPreferenceChip(
                         title: BiliPlaybackRate(rawValue: libraryStore.defaultPlaybackRate)?.title
@@ -114,6 +117,17 @@ struct MinePlaybackSettingsView: View {
             MineSettingsToggle(
                 "硬解优先", get: { libraryStore.forceHardwareDecodeEnabled },
                 set: { libraryStore.setForceHardwareDecodeEnabled($0) })
+            MineSettingsMenuPicker(
+                "播放引擎",
+                info: "下次打开视频或切清晰度时生效；mpv 采用 scaletempo2 丝滑变速（当前暂不支持画中画与隔空播放，直播与听视频仍使用系统引擎）。",
+                get: { libraryStore.playbackEnginePreference },
+                set: { libraryStore.setPlaybackEnginePreference($0) }
+            ) {
+                ForEach(PlaybackEnginePreference.allCases) { engine in
+                    Text(engine.title).tag(engine)
+                }
+            }
+            .accessibilityIdentifier("mine.settings.playback.enginePreference")
         }
         Section("手势与播放参数") {
             MineSettingsToggle(

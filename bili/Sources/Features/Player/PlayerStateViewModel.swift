@@ -557,7 +557,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
         self.playbackClock.update(time: 0, duration: durationHint, force: true)
         self.resumeTime = resumeTime
         self.startupResumePolicy = startupResumePolicy
-        self.engine = engine ?? DefaultPlayerRenderingEngine.make()
+        self.engine = engine ?? DefaultPlayerRenderingEngine.make(
+            isLiveStream: isLiveStream,
+            playbackContentMode: playbackContentMode,
+            prefersAirPlay: DLNACastSessionManager.shared.isAirPlayRouteActive && playbackContentMode == .video)
         super.init()
         bindEngine(self.engine, restoreVolumeState: false)
         configureAudioSessionNotificationsIfNeeded()
@@ -1519,7 +1522,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
             // handle backgrounding, so AVPlayer keeps audio running without stalling.
             engine.setBackgroundPlaybackEnabled(true)
             let allowsAutoInlineSystemPictureInPicture =
-                isPictureInPictureEnabled && allowsAutomaticPictureInPictureFromInline
+                engine.canHandOffToSystemPictureInPicture
+                && isPictureInPictureEnabled && allowsAutomaticPictureInPictureFromInline
                 && AVPictureInPictureController.isPictureInPictureSupported()
             if !allowsAutoInlineSystemPictureInPicture { engine.suspendVideoSurfaceForBackgroundPlayback() }
             let now = CACurrentMediaTime()
@@ -3247,6 +3251,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
     var isEligibleForExitPictureInPicture: Bool {
         guard !isTerminated, playbackContentMode == .video else { return false }
+        guard engine.canHandOffToSystemPictureInPicture else { return false }
         return isPlaying || (wantsAutoplay && (hasPresentedPlayback || isBuffering))
     }
     func setAutomaticPictureInPictureFromInlineAllowed(_ allowed: Bool) {
@@ -3570,6 +3575,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private func startStartupMediaWarmup(for source: PlayerStreamSource) {
         startupMediaWarmupTask?.cancel()
         startupMediaWarmupTask = nil
+        guard engine.prefersLocalHLSWarmup else { return }
         let playbackTime = source.resumeTime > 0.25 ? source.resumeTime : nil
         guard let videoURL = source.videoURL, let audioURL = source.audioURL, let videoStream = source.videoStream,
             let audioStream = source.audioStream, videoStream.segmentBase?.indexByteRange != nil,

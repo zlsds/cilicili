@@ -120,6 +120,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     }
     @Published private(set) var videoCodecPreference: VideoCodecPreference
     @Published private(set) var forceHardwareDecodeEnabled = PlaybackHardwareDecodePolicy.defaultValue
+    @Published private(set) var playbackEnginePreference: PlaybackEnginePreference = PlaybackEnginePreference.defaultValue
     @Published private(set) var playerThreeZoneVerticalGestureEnabled = false
     @Published private(set) var playerPinchFullscreenGestureEnabled = false
     @Published private(set) var playbackCDNPreference: PlaybackCDNPreference = .automatic
@@ -262,6 +263,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let playbackStreamSourcePreferenceKey = "cc.bili.playback.streamSourcePreference.v1"
     private static let videoCodecPreferenceKey = VideoCodecPreference.storageKey
     private static let forceHardwareDecodeKey = PlaybackHardwareDecodePolicy.storageKey
+    private static let playbackEnginePreferenceKey = PlaybackEnginePreference.storageKey
     private static let playerThreeZoneVerticalGestureKey = "cc.bili.playback.threeZoneVerticalGesture.v1"
     private static let playerPinchFullscreenGestureKey = "cc.bili.player.pinchFullscreenGesture.v1"
     private static let playbackCDNPreferenceKey = "cc.bili.playback.cdnPreference.v1"
@@ -631,6 +633,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             videoCodecPreference = VideoCodecPreference.stored(in: userDefaults)
         }
         forceHardwareDecodeEnabled = PlaybackHardwareDecodePolicy.stored(in: userDefaults)
+        playbackEnginePreference = PlaybackEnginePreference.stored(in: userDefaults)
         playerThreeZoneVerticalGestureEnabled = userDefaults.bool(forKey: Self.playerThreeZoneVerticalGestureKey)
         playerPinchFullscreenGestureEnabled = userDefaults.bool(forKey: Self.playerPinchFullscreenGestureKey)
         playbackCDNPreference = readRaw(Self.playbackCDNPreferenceKey, default: .automatic)
@@ -895,6 +898,10 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     }
     func setForceHardwareDecodeEnabled(_ isEnabled: Bool) {
         store(\.forceHardwareDecodeEnabled, isEnabled, key: Self.forceHardwareDecodeKey)
+        PlayerSettings.shared.reload()
+    }
+    func setPlaybackEnginePreference(_ preference: PlaybackEnginePreference) {
+        storeRaw(\.playbackEnginePreference, preference, key: Self.playbackEnginePreferenceKey)
         PlayerSettings.shared.reload()
     }
     func setPlayerThreeZoneVerticalGestureEnabled(_ isEnabled: Bool) {

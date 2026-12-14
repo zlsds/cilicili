@@ -134,6 +134,7 @@ import UIKit
     var supportsPictureInPicture: Bool { false }
     var isPictureInPictureActive: Bool { false }
     var usesNativePlaybackControls: Bool { true }
+    var prefersLocalHLSWarmup: Bool { true }
     var diagnostics: PlayerEngineDiagnostics {
         let isAudioOnly = source?.playbackContentMode == .audioOnly
         return PlayerEngineDiagnostics(
@@ -1634,7 +1635,7 @@ import UIKit
         item.preferredForwardBufferDuration = preferredForwardBufferDuration(for: source)
     }
     static func preferredAudioTimePitchAlgorithm(forRate rate: Float) -> AVAudioTimePitchAlgorithm {
-        rate > 2.0 ? .varispeed : .spectral
+        rate > 2.0 ? .varispeed : .timeDomain
     }
     static func shouldTriggerBeginPlaybackOnKeepUp(
         timeControlStatus: AVPlayer.TimeControlStatus, actualRate: Float, targetRate: Float

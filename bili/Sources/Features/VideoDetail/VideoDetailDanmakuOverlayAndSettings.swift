@@ -326,6 +326,8 @@ private struct VideoDetailDanmakuOverlayBody: View {
             ? !snapshot.isPictureInPictureActive
             : (snapshot.isEnabled && (usesLandscapePlaybackChrome || !snapshot.settings.hidesInPortrait)
                 && !snapshot.isPictureInPictureActive)
+        let syncPlayer = playerViewModel.danmakuSyncPlayer
+        let clockMode: DanmakuTimelineClockMode = syncPlayer != nil ? .avPlayer : .standalone
         DanmakuOverlayView(
             items: effectiveItems, itemsRevision: effectiveRevision, currentTime: clock.currentTime,
             isPlaying: snapshot.isPlaying, playbackRate: snapshot.playbackRate, isEnabled: visible,
@@ -334,7 +336,7 @@ private struct VideoDetailDanmakuOverlayBody: View {
             settings: effectiveSettings, topInset: (usesLandscapePlaybackChrome ? 0 : 8) + max(0, additionalTopInset),
             bottomInset: (usesLandscapePlaybackChrome ? 84 : 54) + max(0, additionalBottomInset),
             isLayoutTransitioning: isLayoutTransitioning, playbackClock: clock, onPlaybackTime: onPlaybackTime,
-            clockMode: .avPlayer, syncPlayer: playerViewModel.danmakuSyncPlayer, logicalCanvasSize: logicalCanvasSize,
+            clockMode: clockMode, syncPlayer: syncPlayer, logicalCanvasSize: logicalCanvasSize,
             videoAspectRatio: videoAspectRatio, itemsAreSortedUnique: true,
             danmakuMaskInfo: stressOverlay == nil ? snapshot.danmakuMaskInfo : nil
         ).frame(maxWidth: .infinity, maxHeight: .infinity).clipped().onAppear {
@@ -405,13 +407,15 @@ final class VideoDetailNativeDanmakuContainerView: UIView {
         let maskURLString: String?
         let contentFrameOverride: CGRect?
         let usesFullViewportCanvas: Bool
+        let clockMode: DanmakuTimelineClockMode
 
         init(itemsRevision: Int, videoAspectRatio: CGFloat?, isPlaying: Bool, playbackRate: Double,
             isEnabled: Bool, hasPresentedPlayback: Bool, isLoadShedding: Bool, settings: DanmakuSettings,
             topInset: CGFloat, bottomInset: CGFloat, maskURLString: String?, contentFrameOverride: CGRect? = nil,
-            usesFullViewportCanvas: Bool = false) {
+            usesFullViewportCanvas: Bool = false, clockMode: DanmakuTimelineClockMode = .standalone) {
             self.contentFrameOverride = contentFrameOverride
             self.usesFullViewportCanvas = usesFullViewportCanvas
+            self.clockMode = clockMode
             self.itemsRevision = itemsRevision
             self.videoAspectRatioMilli = videoAspectRatio.flatMap { $0.isFinite ? Int(($0 * 1_000).rounded()) : nil }
             self.isPlaying = isPlaying
@@ -435,6 +439,7 @@ final class VideoDetailNativeDanmakuContainerView: UIView {
     private var onPlaybackTime: ((TimeInterval, Bool) -> Void)?
     private var lastReportedPlaybackSecond: Int?
     private var lastSyncedClockTime: TimeInterval?
+    private var clockMode: DanmakuTimelineClockMode = .standalone
     private var lastAppliedSignature: AppliedConfigurationSignature?
     private var lastReportedHitchContext: (count: Int, visible: Bool)?
 
@@ -452,7 +457,7 @@ final class VideoDetailNativeDanmakuContainerView: UIView {
     var debugAppliedLoadShedding: Bool? { lastAppliedSignature?.isLoadShedding }
 
     init() {
-        containerView.rendererHostView.setClockMode(.avPlayer)
+        containerView.rendererHostView.setClockMode(clockMode)
         containerView.onBoundsSizeChanged = { [weak self] in
             self?.applyCurrentConfigurationIfNeeded()
         }
@@ -478,8 +483,7 @@ final class VideoDetailNativeDanmakuContainerView: UIView {
         let needsRebind = boundStore !== store || boundPlayerViewModel !== playerViewModel || clockCancellable == nil
         boundStore = store
         boundPlayerViewModel = playerViewModel
-        containerView.rendererHostView.setClockMode(.avPlayer)
-        containerView.rendererHostView.setPlaybackPlayer(playerViewModel.danmakuSyncPlayer)
+        synchronizeClockBinding(for: playerViewModel)
         if needsRebind {
             overlayState.bind(store: store, playerViewModel: playerViewModel)
             bindPlaybackClock(playerViewModel: playerViewModel)
@@ -538,19 +542,32 @@ final class VideoDetailNativeDanmakuContainerView: UIView {
         clockCancellable = playerViewModel.playbackClock.$currentTime.removeDuplicates { abs($0 - $1) < 0.05 }.sink {
             [weak self] time in
             guard let self else { return }
-            let shouldCheckDiscontinuity: Bool
-            if let previous = self.lastSyncedClockTime {
-                shouldCheckDiscontinuity =
-                    (time + 0.35 < previous) || (time - previous > 1.25) || (previous > 0 && time == 0)
-            } else {
-                shouldCheckDiscontinuity = true
-            }
-            self.lastSyncedClockTime = time
-            if shouldCheckDiscontinuity {
+            if self.clockMode == .standalone {
+                self.lastSyncedClockTime = time
                 self.containerView.rendererHostView.synchronizePlaybackTime(time)
+            } else {
+                let shouldCheckDiscontinuity: Bool
+                if let previous = self.lastSyncedClockTime {
+                    shouldCheckDiscontinuity =
+                        (time + 0.35 < previous) || (time - previous > 1.25) || (previous > 0 && time == 0)
+                } else {
+                    shouldCheckDiscontinuity = true
+                }
+                self.lastSyncedClockTime = time
+                if shouldCheckDiscontinuity {
+                    self.containerView.rendererHostView.synchronizePlaybackTime(time)
+                }
             }
             self.reportPlaybackTime(time)
         }
+    }
+
+    private func synchronizeClockBinding(for playerViewModel: PlayerStateViewModel?) {
+        let syncPlayer = playerViewModel?.danmakuSyncPlayer
+        let nextClockMode: DanmakuTimelineClockMode = syncPlayer != nil ? .avPlayer : .standalone
+        clockMode = nextClockMode
+        containerView.rendererHostView.setClockMode(nextClockMode)
+        containerView.rendererHostView.setPlaybackPlayer(syncPlayer)
     }
 
     private func unbindPlayerClock() {
@@ -559,6 +576,7 @@ final class VideoDetailNativeDanmakuContainerView: UIView {
         boundPlayerViewModel = nil
         lastSyncedClockTime = nil
         lastReportedPlaybackSecond = nil
+        synchronizeClockBinding(for: nil)
     }
 
     private func applyCurrentConfigurationIfNeeded(
@@ -602,19 +620,17 @@ final class VideoDetailNativeDanmakuContainerView: UIView {
         let effectiveMaskInfo = stressOverlay == nil && portraitFeedBand == nil ? snapshot.danmakuMaskInfo : nil
         let usesFullViewportCanvas = isFullscreenActive && !isPortraitFullscreen
 
+        synchronizeClockBinding(for: boundPlayerViewModel)
         let signature = AppliedConfigurationSignature(
             itemsRevision: effectiveRevision, videoAspectRatio: videoAspectRatio, isPlaying: snapshot.isPlaying,
             playbackRate: snapshot.playbackRate, isEnabled: visible, hasPresentedPlayback: snapshot.hasPresentedPlayback,
             isLoadShedding: isLoadShedding, settings: effectiveSettings, topInset: topInset, bottomInset: bottomInset,
             maskURLString: effectiveMaskInfo?.maskURL, contentFrameOverride: portraitFeedBand,
-            usesFullViewportCanvas: usesFullViewportCanvas)
+            usesFullViewportCanvas: usesFullViewportCanvas, clockMode: clockMode)
         guard lastAppliedSignature != signature else { return }
         lastAppliedSignature = signature
 
         let currentTime = boundPlayerViewModel?.playbackClock.currentTime ?? 0
-        if let player = boundPlayerViewModel?.danmakuSyncPlayer {
-            containerView.rendererHostView.setPlaybackPlayer(player)
-        }
         containerView.rendererHostView.apply(configuration: DanmakuOverlayConfiguration(
             items: effectiveItems, itemsRevision: effectiveRevision, currentTime: currentTime,
             isPlaying: snapshot.isPlaying, playbackRate: snapshot.playbackRate, isEnabled: visible,

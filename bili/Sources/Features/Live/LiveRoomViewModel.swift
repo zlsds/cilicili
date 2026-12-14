@@ -646,7 +646,7 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
             title: title, authorName: anchorName, referer: "https://live.bilibili.com/\(roomID)", isLiveStream: true,
             isLiveHLS: candidate.isLikelyHLS, liveHLSFormat: candidate.formatName, metricsID: "live-\(roomID)",
             httpHeaders: streamHTTPHeaders.isEmpty ? nil : streamHTTPHeaders, artworkURL: displayCoverImageURL,
-            playbackContentMode: playbackContentMode, engine: DefaultPlayerRenderingEngine.make())
+            playbackContentMode: playbackContentMode, engine: AVPlayerHLSBridgeEngine())
         viewModel.onPlaybackFailure = { [weak self] message in
             self?.handlePlaybackFailure(message: message, generation: generation)
         }

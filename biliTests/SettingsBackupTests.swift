@@ -14,6 +14,7 @@ final class SettingsBackupTests: XCTestCase {
         XCTAssertTrue(SettingsBackupKeyFilter.isEligibleKey("cc.bili.playback.sponsorBlockEnabled.v1"))
         XCTAssertTrue(SettingsBackupKeyFilter.isEligibleKey("cc.bili.playback.historySyncThresholdSeconds.v1"))
         XCTAssertTrue(SettingsBackupKeyFilter.isEligibleKey("cc.bili.playback.cdnProbeRefreshPolicy.v1"))
+        XCTAssertTrue(SettingsBackupKeyFilter.isEligibleKey(PlaybackEnginePreference.storageKey))
         XCTAssertTrue(SettingsBackupKeyFilter.isEligibleKey("cc.bili.home.blockedUPNames.v1"))
         XCTAssertTrue(SettingsBackupKeyFilter.isEligibleKey("cc.bili.content.blockedCommentKeywords.v1"))
         XCTAssertFalse(SettingsBackupKeyFilter.isEligibleKey("AppleLanguages"))
@@ -153,5 +154,32 @@ final class SettingsBackupTests: XCTestCase {
         XCTAssertTrue(destStore.sponsorBlockLocalCommentsEnabled)
         XCTAssertFalse(destStore.sponsorBlockLocalDanmakuEnabled)
         XCTAssertFalse(destStore.sponsorBlockLocalSubtitlesEnabled)
+    }
+    @MainActor func testPlaybackEnginePreferenceRoundTripsThroughSettingsBackup() throws {
+        let (sourceDefaults, sourceSuite) = makeIsolatedDefaults()
+        let (destDefaults, destSuite) = makeIsolatedDefaults()
+        defer {
+            sourceDefaults.removePersistentDomain(forName: sourceSuite)
+            destDefaults.removePersistentDomain(forName: destSuite)
+        }
+        let sourceStore = LibraryStore(userDefaults: sourceDefaults)
+        XCTAssertEqual(sourceStore.playbackEnginePreference, .avPlayer)
+        sourceStore.setPlaybackEnginePreference(.mpv)
+        XCTAssertEqual(sourceStore.playbackEnginePreference, .mpv)
+        XCTAssertEqual(PlaybackEnginePreference.stored(in: sourceDefaults), .mpv)
+
+        let archive = SettingsBackupService.exportArchive(from: sourceDefaults)
+        XCTAssertEqual(archive.entries[PlaybackEnginePreference.storageKey], .string("mpv"))
+
+        let json = try SettingsBackupService.encodeJSON(archive)
+        let decoded = try SettingsBackupService.decodeJSON(json)
+        let destStore = LibraryStore(userDefaults: destDefaults)
+        XCTAssertEqual(destStore.playbackEnginePreference, .avPlayer)
+        try SettingsBackupService.importArchive(decoded, into: destDefaults)
+        destStore.reloadPreferencesFromUserDefaults()
+
+        XCTAssertEqual(destStore.playbackEnginePreference, .mpv)
+        XCTAssertEqual(PlaybackEnginePreference.stored(in: destDefaults), .mpv)
+        XCTAssertEqual(PlayerSettings(userDefaults: destDefaults).playbackEnginePreference, .mpv)
     }
 }

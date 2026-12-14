@@ -144,7 +144,12 @@ enum PlaybackSettingsSummaryFormatter {
         var parts = [String]()
         if let codec = diagnostics.codec, !codec.isEmpty { parts.append(codec.uppercased()) }
         if !isListenMode, let frameRate = diagnostics.frameRate, !frameRate.isEmpty { parts.append(frameRate) }
-        parts.append(forceHardwareDecode ? "硬解优先" : diagnostics.decodePath.title)
+        switch diagnostics.decodePath {
+        case .mpvVideoToolbox, .mpvSoftware:
+            parts.append(diagnostics.decodePath.title)
+        case .avPlayer, .unknown:
+            parts.append(forceHardwareDecode ? "硬解优先" : diagnostics.decodePath.title)
+        }
         return parts.joined(separator: " · ")
     }
     static func sleepTimerTileTitle(option: VideoListenSleepTimerOption, deadline: Date?, now: Date) -> String {
@@ -575,12 +580,17 @@ struct PlaybackSettingsInlineSelectorsCard: View {
 
 enum SurfaceOnlyPlaybackFormatText {
     static func decodeTitle(for diagnostics: PlayerEngineDiagnostics) -> String {
-        var parts = [diagnostics.decodePath.title]
-        if diagnostics.hardwareDecodeRequested { parts.append("硬解") }
-        if let isHardwareDecodeCompatible = diagnostics.isHardwareDecodeCompatible {
-            parts.append(isHardwareDecodeCompatible ? "硬解兼容" : "硬解不兼容")
+        switch diagnostics.decodePath {
+        case .mpvVideoToolbox, .mpvSoftware:
+            return diagnostics.decodePath.title
+        case .avPlayer, .unknown:
+            var parts = [diagnostics.decodePath.title]
+            if diagnostics.hardwareDecodeRequested { parts.append("硬解") }
+            if let isHardwareDecodeCompatible = diagnostics.isHardwareDecodeCompatible {
+                parts.append(isHardwareDecodeCompatible ? "硬解兼容" : "硬解不兼容")
+            }
+            return parts.joined(separator: " · ")
         }
-        return parts.joined(separator: " · ")
     }
     static func videoFormatTitle(for diagnostics: PlayerEngineDiagnostics) -> String {
         var parts = [String]()
@@ -636,6 +646,9 @@ struct SurfaceOnlyPlaybackDiagnosticsAndInfoPage: View {
                 VStack(spacing: 12) {
                     VStack(spacing: 0) {
                         SurfaceOnlyLandscapeInfoRow(
+                            title: "播放引擎", systemImage: "play.rectangle", value: engineNameTitle)
+                        Divider().padding(.leading, 44)
+                        SurfaceOnlyLandscapeInfoRow(
                             title: mediaFormatLabel, systemImage: mediaFormatSystemImage, value: videoFormatTitle)
                         Divider().padding(.leading, 44)
                         SurfaceOnlyLandscapeInfoRow(title: "解码路径", systemImage: "cpu", value: decodeTitle)
@@ -661,6 +674,7 @@ struct SurfaceOnlyPlaybackDiagnosticsAndInfoPage: View {
         } else {
             Form {
                 Section("当前流媒体信息") {
+                    LabeledContent("播放引擎", value: engineNameTitle)
                     LabeledContent(mediaFormatLabel, value: videoFormatTitle)
                     LabeledContent("解码路径", value: decodeTitle)
                     LabeledContent("动态范围", value: dynamicRangeTitle)
@@ -693,6 +707,7 @@ struct SurfaceOnlyPlaybackDiagnosticsAndInfoPage: View {
     private var edgeScrimBinding: Binding<Bool> {
         storeToggle(\.playerControlEdgeScrimEnabled, libraryStore.setPlayerControlEdgeScrimEnabled)
     }
+    private var engineNameTitle: String { viewModel.engineDiagnostics.engineName }
     private var decodeTitle: String { SurfaceOnlyPlaybackFormatText.decodeTitle(for: viewModel.engineDiagnostics) }
     private var videoFormatTitle: String {
         SurfaceOnlyPlaybackFormatText.videoFormatTitle(for: viewModel.engineDiagnostics)
