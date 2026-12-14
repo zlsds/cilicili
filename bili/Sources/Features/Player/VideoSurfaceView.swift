@@ -440,20 +440,26 @@ final class VideoSurfaceContainerView: UIView {
         let nativeView = nativePlayerViewController.viewIfLoaded
         for subview in drawableView.subviews where subview !== nativeView {
             let hasAnimations = !(subview.layer.animationKeys()?.isEmpty ?? true)
-            guard subview.frame != target || hasAnimations else { continue }
-            UIView.performWithoutAnimation {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                subview.layer.removeAllAnimations()
-                subview.frame = target
-                subview.setNeedsLayout()
-                subview.layoutIfNeeded()
-                CATransaction.commit()
+            if subview.frame != target || hasAnimations {
+                UIView.performWithoutAnimation {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    subview.layer.removeAllAnimations()
+                    subview.frame = target
+                    subview.setNeedsLayout()
+                    subview.layoutIfNeeded()
+                    CATransaction.commit()
+                }
+            } else {
+                UIView.performWithoutAnimation {
+                    subview.layoutIfNeeded()
+                }
             }
         }
         guard let sublayers = drawableView.layer.sublayers, !sublayers.isEmpty else { return }
         for layer in sublayers
         where layer is AVPlayerLayer || layer is CAMetalLayer || layer is AVSampleBufferDisplayLayer {
+            guard !(layer.delegate is UIView) else { continue }
             let hasAnimations = !(layer.animationKeys()?.isEmpty ?? true)
             guard layer.frame != target || layer.position != targetPosition || hasAnimations else {
                 continue

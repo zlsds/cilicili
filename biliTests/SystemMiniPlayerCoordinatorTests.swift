@@ -1104,6 +1104,115 @@ import XCTest
         XCTAssertFalse(coordinator.hasRetainedLiveSession(for: roomA.roomID))
         XCTAssertEqual(engineA.stopCallCount, 1)
     }
+    func testHybridMPVMiniPlayerHandoffPreservesLockedSpeedBoostAndReturnsToMPV() {
+        libraryStore.setAutoPictureInPictureOnExitEnabled(true)
+        libraryStore.setPlaybackEnginePreference(.mpv)
+        libraryStore.setDefaultPlaybackRate(1.0)
+
+        let video = makeVideo(bvid: "BV1HybridMPVPiP", cid: 901)
+        let mpvLikeEngine = StubMiniPlayerRenderingEngine()
+        mpvLikeEngine.supportsPictureInPicture = false
+        mpvLikeEngine.canHandOffToSystemPictureInPicture = false
+
+        let (detailVM, _, originalPlayer) = makePlayingDetailViewModel(video: video, customEngine: mpvLikeEngine)
+        XCTAssertFalse(originalPlayer.engineCanHandOffToSystemPictureInPicture)
+        XCTAssertFalse(originalPlayer.isEligibleForExitPictureInPicture)
+        XCTAssertTrue(originalPlayer.isEligibleForHybridMiniPlayerHandoff)
+
+        // Verify audio-only and standard AVPlayer engines are not eligible for hybrid mini-player handoff.
+        let (_, _, audioOnlyMPVPlayer) = makePlayingDetailViewModel(
+            video: video, contentMode: .audioOnly, customEngine: {
+                let engine = StubMiniPlayerRenderingEngine()
+                engine.supportsPictureInPicture = false
+                engine.canHandOffToSystemPictureInPicture = false
+                return engine
+            }())
+        XCTAssertFalse(audioOnlyMPVPlayer.isEligibleForHybridMiniPlayerHandoff)
+        audioOnlyMPVPlayer.stop()
+
+        let (_, _, standardAVPlayer) = makePlayingDetailViewModel(video: video)
+        XCTAssertTrue(standardAVPlayer.engineCanHandOffToSystemPictureInPicture)
+        XCTAssertFalse(standardAVPlayer.isEligibleForHybridMiniPlayerHandoff)
+        standardAVPlayer.stop()
+
+        // Re-activate our MPV player, set custom volume, and lock 2.0x speed boost.
+        originalPlayer.play()
+        mpvLikeEngine.play()
+        originalPlayer.setVolume(0.65)
+        originalPlayer.setMuted(false)
+        originalPlayer.applyDefaultPlaybackRateIfNeeded(.x10)
+        XCTAssertTrue(
+            originalPlayer.speedBoostModel.beginIfNeeded(
+                playerViewModel: originalPlayer, isSurfacePlaying: true, hidePlaybackControls: {}))
+        originalPlayer.speedBoostModel.updateGestureOffset(
+            horizontalOffset: 0, verticalOffset: -60, playerViewModel: originalPlayer)
+        originalPlayer.speedBoostModel.end(
+            reason: .gestureEnded, playerViewModel: originalPlayer, showPlaybackControls: {})
+        XCTAssertEqual(originalPlayer.speedBoostModel.phase, .locked)
+        XCTAssertEqual(originalPlayer.playbackRate, .x20)
+        XCTAssertEqual(originalPlayer.speedBoostModel.lockedStateSnapshot?.restoredRate, .x10)
+        XCTAssertEqual(originalPlayer.speedBoostModel.lockedStateSnapshot?.activeBoostRate, 2.0)
+
+        let coordinator = SystemMiniPlayerCoordinator.shared
+        coordinator.supportsPictureInPicture = { true }
+        var attachCallCount = 0
+        var startPiPCallCount = 0
+        coordinator.onAttachStagingSurface = { _, _, _, _ in attachCallCount += 1 }
+        coordinator.onDetachStagingSurface = { _, _ in }
+        coordinator.onStartPictureInPicture = { _, _ in startPiPCallCount += 1 }
+
+        detailVM.markExitingVideoDetailRoute()
+        detailVM.stopPlaybackForNavigation()
+
+        XCTAssertEqual(attachCallCount, 1)
+        XCTAssertEqual(startPiPCallCount, 1)
+        XCTAssertEqual(mpvLikeEngine.stopCallCount, 1)
+        XCTAssertTrue(originalPlayer.isTerminated)
+        XCTAssertFalse(originalPlayer.isEligibleForHybridMiniPlayerHandoff)
+
+        guard let handoffPlayer = coordinator.activeSession?.playerViewModel else {
+            XCTFail("Expected hybrid AVPlayer mini-player session to be active")
+            return
+        }
+        XCTAssertFalse(handoffPlayer === originalPlayer)
+        XCTAssertTrue(handoffPlayer.engineCanHandOffToSystemPictureInPicture)
+        XCTAssertEqual(handoffPlayer.configuredResumeTime, 12, accuracy: 0.01)
+        XCTAssertEqual(handoffPlayer.volume, 0.65, accuracy: 0.001)
+        XCTAssertFalse(handoffPlayer.isMuted)
+        XCTAssertEqual(handoffPlayer.playbackRate, .x20)
+        XCTAssertEqual(handoffPlayer.speedBoostModel.phase, .locked)
+        XCTAssertEqual(handoffPlayer.speedBoostModel.lockedStateSnapshot?.restoredRate, .x10)
+        XCTAssertEqual(handoffPlayer.speedBoostModel.lockedStateSnapshot?.activeBoostRate, 2.0)
+
+        // Return to VideoDetail -> adopts AVPlayer immediately, then swaps back to MPV preserving locked speed boost.
+        let sessionStore = SessionStore()
+        let holder = VideoDetailViewModelHolder()
+        holder.configure(
+            seedVideo: video,
+            api: BiliAPIClient(
+                sessionStore: sessionStore, libraryStore: libraryStore, homeRecommendDiagnosticsStore: .shared),
+            libraryStore: libraryStore, sessionStore: sessionStore, sponsorBlockService: SponsorBlockService())
+        XCTAssertNil(coordinator.activeSession)
+        XCTAssertTrue(holder.viewModel?.stablePlayerViewModel === handoffPlayer)
+        XCTAssertEqual(handoffPlayer.speedBoostModel.phase, .locked)
+
+        #if canImport(Libmpv)
+            holder.viewModel?.swapAdoptedMiniPlayerBackToMPVIfNeeded(from: handoffPlayer)
+            guard let swappedMPVPlayer = holder.viewModel?.stablePlayerViewModel else {
+                XCTFail("Expected swapped MPV player after returning from hybrid mini-player")
+                return
+            }
+            XCTAssertFalse(swappedMPVPlayer === handoffPlayer)
+            XCTAssertFalse(swappedMPVPlayer.engineCanHandOffToSystemPictureInPicture)
+            XCTAssertEqual(swappedMPVPlayer.configuredResumeTime, 12, accuracy: 0.01)
+            XCTAssertEqual(swappedMPVPlayer.playbackRate, .x20)
+            XCTAssertEqual(swappedMPVPlayer.speedBoostModel.phase, .locked)
+            XCTAssertEqual(swappedMPVPlayer.speedBoostModel.lockedStateSnapshot?.restoredRate, .x10)
+            XCTAssertEqual(swappedMPVPlayer.speedBoostModel.lockedStateSnapshot?.activeBoostRate, 2.0)
+        #endif
+
+        holder.viewModel?.stopPlaybackForDeallocation()
+    }
     private func makeLiveRoom(roomID: Int) -> LiveRoom {
         LiveRoom(
             roomID: roomID, title: "小窗测试直播间 \(roomID)", uname: "主播\(roomID)", uid: roomID, face: nil,
@@ -1141,10 +1250,13 @@ import XCTest
             owner: nil, stat: nil, cid: cid,
             pages: [VideoPage(cid: cid, page: 1, part: "P1", duration: 180, dimension: nil)], dimension: nil)
     }
-    private func makePlayingDetailViewModel(video: VideoItem, contentMode: PlayerPlaybackContentMode = .video) -> (
+    private func makePlayingDetailViewModel(
+        video: VideoItem, contentMode: PlayerPlaybackContentMode = .video,
+        customEngine: StubMiniPlayerRenderingEngine? = nil
+    ) -> (
         VideoDetailViewModel, StubMiniPlayerRenderingEngine, PlayerStateViewModel
     ) {
-        let engine = StubMiniPlayerRenderingEngine()
+        let engine = customEngine ?? StubMiniPlayerRenderingEngine()
         let player = PlayerStateViewModel(
             videoURL: contentMode == .video ? URL(string: "https://example.com/v.m4s") : nil,
             audioURL: URL(string: "https://example.com/a.m4s"), title: video.title,
@@ -1182,7 +1294,8 @@ import XCTest
     var playbackErrorMessage: String? { nil }
     var needsMediaRecovery: Bool { false }
     var lastFailureReason: HLSBridgeFailureReason? { nil }
-    var supportsPictureInPicture: Bool { true }
+    var supportsPictureInPicture = true
+    var canHandOffToSystemPictureInPicture = true
     var isPictureInPictureActive = false
     var keepsPictureInPictureActiveOnStopRequest = false
     var usesNativePlaybackControls: Bool { false }

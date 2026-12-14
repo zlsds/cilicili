@@ -95,33 +95,47 @@ nonisolated final class MPVMetalLayer: CAMetalLayer {
     }
 
     func syncMetalLayerGeometry() {
-        let scale = resolvedNativeScale
+        let scale = resolvedDisplayScale
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         metalLayer.contentsScale = scale
+        if bounds.width > 1, bounds.height > 1 {
+            let targetSize = CGSize(
+                width: floor(bounds.width * scale),
+                height: floor(bounds.height * scale))
+            if targetSize.width > 1, targetSize.height > 1 {
+                let currentSize = metalLayer.drawableSize
+                if abs(currentSize.width - targetSize.width) > 0.5 || abs(currentSize.height - targetSize.height) > 0.5 {
+                    metalLayer.drawableSize = targetSize
+                }
+            }
+        }
         CATransaction.commit()
     }
 
     private func configureView() {
         backgroundColor = .black
+        clipsToBounds = true
         isUserInteractionEnabled = false
         autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        metalLayer.contentsScale = resolvedNativeScale
+        metalLayer.contentsScale = resolvedDisplayScale
+        metalLayer.contentsGravity = .resizeAspect
         metalLayer.framebufferOnly = true
         metalLayer.backgroundColor = UIColor.black.cgColor
+        syncMetalLayerGeometry()
     }
 
-    private var resolvedNativeScale: CGFloat {
-        if let scale = window?.windowScene?.screen.nativeScale, scale > 0 { return scale }
+    private var resolvedDisplayScale: CGFloat {
+        if let scale = window?.windowScene?.screen.scale, scale > 0 { return scale }
         let traitScale = traitCollection.displayScale
         if traitScale > 0 { return traitScale }
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        if let activeScale = scenes.first(where: { $0.activationState == .foregroundActive })?.screen.nativeScale,
+        if let activeScale = scenes.first(where: { $0.activationState == .foregroundActive })?.screen.scale,
            activeScale > 0
         {
             return activeScale
         }
-        if let fallbackScale = scenes.first?.screen.nativeScale, fallbackScale > 0 { return fallbackScale }
+        if let fallbackScale = scenes.first?.screen.scale, fallbackScale > 0 { return fallbackScale }
         return 2.0
     }
 }
@@ -144,6 +158,7 @@ nonisolated private enum MPVRuntimeEvent: Sendable {
     case videoHeight(Int)
     case hwdecCurrent(String?)
     case coreIdle(Bool)
+    case videoSigPeak(Double)
 }
 
 nonisolated private struct MPVLoadRequest: Sendable {
@@ -151,7 +166,6 @@ nonisolated private struct MPVLoadRequest: Sendable {
     let audioFiles: [String]
     let headers: MPVHTTPHeaderConfiguration
     let resumeTime: TimeInterval
-    let isHDR: Bool
     let isVideoEnabled: Bool
     let forceHardwareDecode: Bool
     let playbackRate: Double
@@ -173,6 +187,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         case videoHeight = 8
         case hwdecCurrent = 9
         case coreIdle = 10
+        case videoSigPeak = 11
 
         var name: String {
             switch self {
@@ -186,12 +201,13 @@ nonisolated private struct MPVLoadRequest: Sendable {
             case .videoHeight: "video-params/h"
             case .hwdecCurrent: "hwdec-current"
             case .coreIdle: "core-idle"
+            case .videoSigPeak: "video-params/sig-peak"
             }
         }
 
         var format: mpv_format {
             switch self {
-            case .timePos, .duration, .demuxerCacheTime: MPV_FORMAT_DOUBLE
+            case .timePos, .duration, .demuxerCacheTime, .videoSigPeak: MPV_FORMAT_DOUBLE
             case .pause, .pausedForCache, .eofReached, .coreIdle: MPV_FORMAT_FLAG
             case .videoWidth, .videoHeight: MPV_FORMAT_INT64
             case .hwdecCurrent: MPV_FORMAT_STRING
@@ -228,6 +244,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
     nonisolated private final class MPVRuntimeBridge: @unchecked Sendable {
         typealias EventBatchHandler = @Sendable (Int, [MPVRuntimeEvent]) -> Void
 
+        private static let queueKey = DispatchSpecificKey<UInt8>()
+        private static let queueValue: UInt8 = 1
+
         let queue = DispatchQueue(label: "cc.bili.mpv-engine", qos: .userInitiated)
         private let drainStateLock = OSAllocatedUnfairLock(initialState: false)
         private let eventHandler: EventBatchHandler
@@ -241,13 +260,13 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
         init(eventHandler: @escaping EventBatchHandler) {
             self.eventHandler = eventHandler
+            queue.setSpecific(key: Self.queueKey, value: Self.queueValue)
         }
 
         func initializeIfNeeded(
             layerBox: RetainedMPVLayerBox,
             widValue: Int64,
             forceHardwareDecode: Bool,
-            isHDR: Bool,
             generation: Int
         ) async throws {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -288,9 +307,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     Self.setOptionString(handle, "ytdl", "no")
                     Self.setOptionString(handle, "load-scripts", "no")
 
-                    // Smooth rate changes with scaletempo2
+                    // Smooth rate changes up to 4.0x with scaletempo2 (keeps 3.0x pitch-preserved).
                     Self.setOptionString(handle, "audio-pitch-correction", "yes")
-                    Self.setOptionString(handle, "af", "scaletempo2")
+                    Self.setOptionString(handle, "af", MPVPlayerRenderingEngine.audioFilterOption)
 
                     // Buffering & responsive high-resolution seeking
                     Self.setOptionString(handle, "cache", "yes")
@@ -300,8 +319,11 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     Self.setOptionString(handle, "hr-seek", "yes")
                     Self.setOptionString(handle, "hr-seek-framedrop", "yes")
 
-                    // HDR / EDR colorspace hint
-                    Self.setOptionString(handle, "target-colorspace-hint", isHDR ? "yes" : "no")
+                    // Always enable target-colorspace-hint once before mpv_initialize (never toggle at runtime).
+                    Self.setOptionString(
+                        handle,
+                        "target-colorspace-hint",
+                        MPVPlayerRenderingEngine.initialTargetColorspaceHintOption)
 
                     // Start paused until `play()` is explicitly invoked.
                     Self.setOptionString(handle, "pause", "yes")
@@ -345,7 +367,6 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 self.currentGeneration = request.generation
 
                 Self.setFlagProperty(handle, "pause", true)
-                Self.setPropertyString(handle, "target-colorspace-hint", request.isHDR ? "yes" : "no")
                 Self.setPropertyString(handle, "hwdec", request.forceHardwareDecode ? "videotoolbox" : "auto")
                 Self.setPropertyString(handle, "vid", request.isVideoEnabled ? "auto" : "no")
 
@@ -408,6 +429,27 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
         }
 
+        func suspendVideoOutputSynchronously(pausePlayback: Bool, timeoutSeconds: TimeInterval = 1.5) {
+            let work = {
+                guard !self.isShutDown, let handle = self.mpv else { return }
+                if pausePlayback {
+                    Self.setFlagProperty(handle, "pause", true)
+                }
+                Self.setPropertyString(handle, "vid", "no")
+            }
+            if DispatchQueue.getSpecific(key: Self.queueKey) == Self.queueValue {
+                work()
+            } else {
+                let semaphore = DispatchSemaphore(value: 0)
+                queue.async { [weak self] in
+                    defer { semaphore.signal() }
+                    guard self != nil else { return }
+                    work()
+                }
+                _ = semaphore.wait(timeout: .now() + timeoutSeconds)
+            }
+        }
+
         func seek(to target: TimeInterval, keyframesOnly: Bool = false, completion: (@Sendable () -> Void)? = nil) {
             let mode = keyframesOnly ? "absolute+keyframes" : "absolute"
             let targetString = String(format: "%.3f", max(target, 0))
@@ -418,9 +460,16 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
         }
 
-        func shutdownAsync() {
+        func shutdownAsync(onMainCleanup: (@MainActor @Sendable () -> Void)? = nil) {
             queue.async { [self] in
-                guard !self.isShutDown else { return }
+                guard !self.isShutDown else {
+                    if let onMainCleanup {
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated { onMainCleanup() }
+                        }
+                    }
+                    return
+                }
                 self.isShutDown = true
                 if let handle = self.mpv {
                     mpv_set_wakeup_callback(handle, nil, nil)
@@ -431,14 +480,18 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     self.wakeupToken = nil
                     Unmanaged<MPVWakeupBox>.fromOpaque(token).release()
                 }
-                self.releaseLayerBoxOnMain()
+                self.releaseLayerBoxOnMain(additionalCleanup: onMainCleanup)
             }
         }
 
-        private func releaseLayerBoxOnMain() {
-            guard let layerBox = retainedLayerBox else { return }
+        private func releaseLayerBoxOnMain(additionalCleanup: (@MainActor @Sendable () -> Void)? = nil) {
+            let layerBox = retainedLayerBox
             retainedLayerBox = nil
+            guard layerBox != nil || additionalCleanup != nil else { return }
             DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    additionalCleanup?()
+                }
                 _ = layerBox
             }
         }
@@ -548,6 +601,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
             case .coreIdle:
                 guard prop.format == MPV_FORMAT_FLAG, let data = prop.data else { return nil }
                 return .coreIdle(data.assumingMemoryBound(to: Int32.self).pointee != 0)
+            case .videoSigPeak:
+                guard prop.format == MPV_FORMAT_DOUBLE, let data = prop.data else { return nil }
+                return .videoSigPeak(data.assumingMemoryBound(to: Double.self).pointee)
             }
         }
 
@@ -626,11 +682,14 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
 @MainActor final class MPVPlayerRenderingEngine: PlayerRenderingEngine {
     private static let logger = Logger(subsystem: "cc.bili", category: "MPVPlayerRenderingEngine")
+    nonisolated static let audioFilterOption = "scaletempo2=max-speed=4.0"
+    nonisolated static let initialTargetColorspaceHintOption = "yes"
 
     private let audioSession: PlaybackAudioSession
-    private let hostView: MPVMetalHostView
+    let hostView: MPVMetalHostView
     private weak var surfaceView: UIView?
     private weak var viewModel: PlayerStateViewModel?
+    private nonisolated(unsafe) var lifecycleObservers: [NSObjectProtocol] = []
 
     #if canImport(Libmpv)
         private nonisolated(unsafe) var runtime: MPVRuntimeBridge?
@@ -741,16 +800,27 @@ nonisolated private struct MPVLoadRequest: Sendable {
         self.audioSession = audioSession
         // Non-1x1 initial frame ensures MoltenVK has a valid initial geometry if prepared before attachSurface.
         self.hostView = MPVMetalHostView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+        registerAppLifecycleObserversIfNeeded()
     }
 
     deinit {
+        removeAppLifecycleObservers()
         #if canImport(Libmpv)
-            runtime?.shutdownAsync()
-            runtime = nil
+            if let activeRuntime = runtime {
+                runtime = nil
+                activeRuntime.shutdownAsync()
+            }
         #endif
     }
 
     // MARK: - Pure Static Helpers (Unit-Testable)
+
+    nonisolated static func shouldEnableExtendedDynamicRange(
+        sigPeak: Double,
+        isAudioOnly: Bool = false
+    ) -> Bool {
+        !isAudioOnly && sigPeak.isFinite && sigPeak > 1.0
+    }
 
     nonisolated static func buildHTTPHeaderConfiguration(
         referer: String,
@@ -876,10 +946,13 @@ nonisolated private struct MPVLoadRequest: Sendable {
         surfaceView = surface
         if hostView.superview !== surface {
             hostView.removeFromSuperview()
-            hostView.frame = surface.bounds
+            if surface.bounds.width > 1, surface.bounds.height > 1 {
+                hostView.frame = surface.bounds
+            }
             hostView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             surface.insertSubview(hostView, at: 0)
         }
+        hostView.isHidden = false
         refreshSurfaceLayout()
     }
 
@@ -893,12 +966,21 @@ nonisolated private struct MPVLoadRequest: Sendable {
     }
 
     func refreshSurfaceLayout() {
-        if let superview = hostView.superview {
-            if hostView.frame != superview.bounds {
-                hostView.frame = superview.bounds
+        UIView.performWithoutAnimation {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if let superview = hostView.superview,
+               superview.bounds.width > 1, superview.bounds.height > 1
+            {
+                if hostView.frame != superview.bounds {
+                    hostView.frame = superview.bounds
+                }
             }
+            hostView.layer.removeAllAnimations()
+            hostView.layoutIfNeeded()
+            hostView.syncMetalLayerGeometry()
+            CATransaction.commit()
         }
-        hostView.syncMetalLayerGeometry()
     }
 
     func recoverSurface() {
@@ -978,8 +1060,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
         playbackGeneration &+= 1
         let generation = playbackGeneration
+        registerAppLifecycleObserversIfNeeded()
 
         isStopped = false
+        hostView.isHidden = false
         hasLoadedOrLoadingMedia = true
         hasFileLoaded = false
         hasObservedPlaybackRestart = false
@@ -992,10 +1076,15 @@ nonisolated private struct MPVLoadRequest: Sendable {
         isPausedForCache = false
         isCoreIdle = true
         isEOFReached = false
+        if UIApplication.shared.applicationState == .background {
+            isVideoSurfaceSuspendedForBackgroundPlayback = true
+        }
         cancelLiveScrubPreview()
         invalidateAudioSessionActivation()
 
         self.source = source
+        // Pre-arm EDR on the main actor before the first HDR frame presents so MoltenVK has the right headroom.
+        hostView.metalLayer.wantsExtendedDynamicRangeContent = !isAudioOnly && source.dynamicRange != .sdr
         cachedCurrentTime = source.resumeTime > 0.1 ? source.resumeTime : 0
         cachedRenderedVideoTime = nil
         cachedDuration = source.durationHint
@@ -1010,7 +1099,6 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
         #if canImport(Libmpv)
             let forceHardwareDecode = PlayerSettings.shared.forceHardwareDecodeEnabled
-            let isHDR = !isAudioOnly && source.dynamicRange != .sdr
             let bridge = ensureRuntimeBridge()
             let metalLayer = hostView.metalLayer
             let layerBox = RetainedMPVLayerBox(metalLayer)
@@ -1021,7 +1109,6 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     layerBox: layerBox,
                     widValue: widValue,
                     forceHardwareDecode: forceHardwareDecode,
-                    isHDR: isHDR,
                     generation: generation)
             } catch {
                 guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
@@ -1049,7 +1136,6 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 audioFiles: audioFiles,
                 headers: headers,
                 resumeTime: source.resumeTime,
-                isHDR: isHDR,
                 isVideoEnabled: !isAudioOnly && !isVideoSurfaceSuspendedForBackgroundPlayback,
                 forceHardwareDecode: forceHardwareDecode,
                 playbackRate: currentRate,
@@ -1103,7 +1189,16 @@ nonisolated private struct MPVLoadRequest: Sendable {
     }
 
     func pauseForAppBackground() {
-        pauseInternal(deactivatesAudioSession: true, notifiesStateChange: true)
+        guard !isStopped else { return }
+        isVideoSurfaceSuspendedForBackgroundPlayback = true
+        invalidateAudioSessionActivation()
+        wantsPlayback = false
+        onPlaybackIntentChange?(false)
+        #if canImport(Libmpv)
+            runtime?.suspendVideoOutputSynchronously(pausePlayback: true)
+        #endif
+        deactivateAudioSessionIfPossible()
+        publishPlaybackState(.paused)
     }
 
     func pauseForNavigation() {
@@ -1116,7 +1211,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
     }
 
     func stop() {
+        removeAppLifecycleObservers()
         playbackGeneration &+= 1
+        let stopGeneration = playbackGeneration
         isStopped = true
         hasLoadedOrLoadingMedia = false
         hasFileLoaded = false
@@ -1143,15 +1240,24 @@ nonisolated private struct MPVLoadRequest: Sendable {
         cachedVideoHeight = 0
         cachedHwdecCurrent = nil
 
-        hostView.removeFromSuperview()
+        hostView.isHidden = true
         surfaceView = nil
         deactivateAudioSessionIfPossible()
 
         #if canImport(Libmpv)
             if let activeRuntime = runtime {
                 runtime = nil
-                activeRuntime.shutdownAsync()
+                activeRuntime.suspendVideoOutputSynchronously(pausePlayback: true)
+                let metalHostView = hostView
+                activeRuntime.shutdownAsync { [weak self, weak metalHostView] in
+                    guard self == nil || self?.playbackGeneration == stopGeneration else { return }
+                    metalHostView?.removeFromSuperview()
+                }
+            } else {
+                hostView.removeFromSuperview()
             }
+        #else
+            hostView.removeFromSuperview()
         #endif
 
         publishPlaybackState(.idle)
@@ -1206,7 +1312,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
     func suspendVideoSurfaceForBackgroundPlayback() {
         isVideoSurfaceSuspendedForBackgroundPlayback = true
         #if canImport(Libmpv)
-            runtime?.setVideoTrackMode("no")
+            runtime?.suspendVideoOutputSynchronously(pausePlayback: false)
         #endif
     }
 
@@ -1214,7 +1320,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         guard isVideoSurfaceSuspendedForBackgroundPlayback else { return }
         isVideoSurfaceSuspendedForBackgroundPlayback = false
         #if canImport(Libmpv)
-            if source?.playbackContentMode != .audioOnly {
+            if !isStopped, source?.playbackContentMode != .audioOnly {
                 runtime?.setVideoTrackMode("auto")
             }
         #endif
@@ -1331,7 +1437,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
     }
 
     func currentSurfaceSnapshotImage() -> UIImage? {
-        surfaceView?.biliRenderedSnapshotImage() ?? hostView.biliRenderedSnapshotImage()
+        // Never invoke `drawHierarchy`/`layer.render` on a live `framebufferOnly = true` CAMetalLayer.
+        nil
     }
 
     func pictureInPictureContentSource() -> AVPictureInPictureController.ContentSource? {
@@ -1469,12 +1576,105 @@ nonisolated private struct MPVLoadRequest: Sendable {
             case let .coreIdle(idle):
                 isCoreIdle = idle
                 shouldSyncState = true
+
+            case let .videoSigPeak(sigPeak):
+                applyObservedVideoSigPeak(sigPeak)
             }
         }
 
         if shouldSyncState {
             syncDerivedPlaybackState()
         }
+    }
+
+    func applyObservedVideoSigPeak(_ sigPeak: Double) {
+        guard sigPeak.isFinite, sigPeak > 0 else { return }
+        let wantsEDR = Self.shouldEnableExtendedDynamicRange(
+            sigPeak: sigPeak,
+            isAudioOnly: source?.playbackContentMode == .audioOnly)
+        if hostView.metalLayer.wantsExtendedDynamicRangeContent != wantsEDR {
+            hostView.metalLayer.wantsExtendedDynamicRangeContent = wantsEDR
+        }
+    }
+
+    // MARK: - App Lifecycle GPU Protection
+
+    private func registerAppLifecycleObserversIfNeeded() {
+        guard lifecycleObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        let resignObserver = center.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.handleAppWillResignActive() }
+            } else {
+                DispatchQueue.main.sync {
+                    MainActor.assumeIsolated { self?.handleAppWillResignActive() }
+                }
+            }
+        }
+        let backgroundObserver = center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.handleAppDidEnterBackground() }
+            } else {
+                DispatchQueue.main.sync {
+                    MainActor.assumeIsolated { self?.handleAppDidEnterBackground() }
+                }
+            }
+        }
+        let activeObserver = center.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.handleAppDidBecomeActive() }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self?.handleAppDidBecomeActive() }
+                }
+            }
+        }
+        lifecycleObservers = [resignObserver, backgroundObserver, activeObserver]
+    }
+
+    nonisolated private func removeAppLifecycleObservers() {
+        let observers = lifecycleObservers
+        lifecycleObservers = []
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func handleAppWillResignActive() {
+        // Keep video output alive across transient inactive overlays (Control Center,
+        // Notification Center, Face ID, permission alerts). GPU suspension runs
+        // synchronously on `didEnterBackground`, which is when iOS forbids Metal submits.
+    }
+
+    private func handleAppDidEnterBackground() {
+        guard !isStopped else { return }
+        isVideoSurfaceSuspendedForBackgroundPlayback = true
+        #if canImport(Libmpv)
+            runtime?.suspendVideoOutputSynchronously(pausePlayback: !isBackgroundPlaybackEnabled)
+        #endif
+    }
+
+    private func handleAppDidBecomeActive() {
+        guard !isStopped, isVideoSurfaceSuspendedForBackgroundPlayback else { return }
+        isVideoSurfaceSuspendedForBackgroundPlayback = false
+        #if canImport(Libmpv)
+            if source?.playbackContentMode != .audioOnly {
+                runtime?.setVideoTrackMode("auto")
+            }
+        #endif
+        refreshSurfaceLayout()
     }
 
     private func syncDerivedPlaybackState() {

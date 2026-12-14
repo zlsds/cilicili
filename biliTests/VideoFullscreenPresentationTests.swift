@@ -1534,6 +1534,146 @@ import XCTest
         toPortrait.completeTransition(cancelled: false)
     }
 
+    func testFullscreenStageSettledContainersUseFlexibleAutoresizingAndExitNotifiesStageInactiveBeforeReclaim()
+        async throws
+    {
+        let dependencies = AppDependencies()
+        let player = PlayerStateViewModel(
+            videoURL: nil,
+            audioURL: nil,
+            title: "Settled Stage Alignment Probe",
+            referer: "https://www.bilibili.com",
+            engine: PlayerLifecycleEngineSpy(isPlaying: true)
+        )
+        let video = try JSONDecoder().decode(
+            VideoItem.self,
+            from: Data(#"{"bvid":"BV1STAGEALIGN","aid":1004,"cid":2005,"title":"Settled Stage Alignment Probe","duration":10,"dimension":{"width":1920,"height":1080}}"#.utf8)
+        )
+        let detailVM = VideoDetailViewModel(
+            seedVideo: video,
+            api: dependencies.api,
+            libraryStore: dependencies.libraryStore,
+            sessionStore: dependencies.sessionStore,
+            sponsorBlockService: dependencies.sponsorBlockService
+        )
+        let runtimeSettings = VideoDetailRuntimeSettingsStore()
+        let rotationCoordinator = PlaybackRotationCoordinator()
+        let host = VideoDetailShellSurfaceHost(
+            playerViewModel: player,
+            detailViewModel: detailVM,
+            dependencies: dependencies,
+            runtimeSettings: runtimeSettings,
+            rotationCoordinator: rotationCoordinator,
+            onShowMoreControls: { $0() },
+            onDismissMoreControls: {},
+            onRequestFullscreen: {},
+            onExitFullscreen: {},
+            onToggleDanmaku: {},
+            onShowDanmakuSettings: {}
+        )
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let bridgeVC = UIViewController()
+        bridgeVC.view.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        bridgeVC.view.addSubview(host)
+        host.frame = CGRect(x: 0, y: 62, width: 402, height: 226)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = bridgeVC
+        window.makeKeyAndVisible()
+        defer {
+            host.tearDown()
+            window.isHidden = true
+            window.rootViewController = nil
+            player.stop()
+        }
+
+        var loanedStateWhenStageInactiveFired: Bool?
+        let stage = VideoFullscreenStageController(
+            bridgeController: bridgeVC,
+            rotationCoordinator: rotationCoordinator,
+            libraryStore: dependencies.libraryStore,
+            onImmersiveChanged: { _ in },
+            onStageActiveChanged: { active in
+                if !active {
+                    loanedStateWhenStageInactiveFired = host.isContentLoanedToFullscreenStage
+                }
+            },
+            expectedPortraitInlineFrameProvider: { _, _ in CGRect(x: 0, y: 62, width: 402, height: 226) }
+        )
+        defer { stage.forceAbortAndRestore() }
+
+        let enterCoordinator = StatusBarMockTransitionCoordinator()
+        stage.handlePhysicalRotationToLandscape(
+            surfaceHost: host,
+            to: CGSize(width: 874, height: 402),
+            with: enterCoordinator
+        )
+        enterCoordinator.completeTransition(cancelled: false)
+
+        let loaned = host.pausedHeaderContentContainerForTesting
+        let stageView = try XCTUnwrap(loaned.superview)
+        let stageClipView = try XCTUnwrap(stageView.superview)
+        XCTAssertTrue(host.isContentLoanedToFullscreenStage)
+        XCTAssertEqual(loaned.autoresizingMask, [.flexibleWidth, .flexibleHeight])
+        XCTAssertEqual(stageView.autoresizingMask, [.flexibleWidth, .flexibleHeight])
+        XCTAssertEqual(stageClipView.autoresizingMask, [.flexibleWidth, .flexibleHeight])
+
+        let exitCoordinator = StatusBarMockTransitionCoordinator()
+        stage.handleViewWillTransition(to: CGSize(width: 402, height: 874), with: exitCoordinator)
+        exitCoordinator.completeTransition(cancelled: false)
+
+        XCTAssertEqual(
+            loanedStateWhenStageInactiveFired, true,
+            "onStageActiveChanged(false) must run before reclaiming content container so inline layout updates first.")
+        XCTAssertFalse(host.isContentLoanedToFullscreenStage)
+        XCTAssertEqual(loaned.autoresizingMask, [])
+        XCTAssertTrue(loaned.superview === host.pausedHeaderClipContainerForTesting)
+    }
+
+    func testOrientationLeaseBeginEntryInvalidatesChildControllersEvenWhenLandscapeAlreadyAllowed() throws {
+        final class OrientationInvalidationSpyViewController: UIViewController {
+            var invalidationCount = 0
+            override func setNeedsUpdateOfSupportedInterfaceOrientations() {
+                invalidationCount += 1
+                super.setNeedsUpdateOfSupportedInterfaceOrientations()
+            }
+        }
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let rootVC = UIViewController()
+        let childVC = OrientationInvalidationSpyViewController()
+        rootVC.addChild(childVC)
+        rootVC.view.addSubview(childVC.view)
+        childVC.didMove(toParent: rootVC)
+
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = rootVC
+        window.makeKeyAndVisible()
+        let ownerToken = NSObject()
+        let ownerID = ObjectIdentifier(ownerToken)
+        defer {
+            VideoFullscreenOrientationLease.shared.release(ownerID: ownerID)
+            AppOrientationLock.restorePortrait(in: scene)
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        // Simulate allowLandscape already having widened AppOrientationLock before beginEntry.
+        AppOrientationLock.update(to: .allButUpsideDown, in: scene)
+        childVC.invalidationCount = 0
+
+        let requested = VideoFullscreenOrientationLease.shared.beginEntry(
+            ownerID: ownerID,
+            target: .landscapeRight,
+            entry: .portrait,
+            scene: scene
+        )
+        XCTAssertTrue(requested)
+        XCTAssertGreaterThan(
+            childVC.invalidationCount, 0,
+            "beginEntry must still invalidate child view controllers even when beforeMask == nextMask.")
+    }
+
     private func findAVPlayerViewController(in view: UIView) -> AVPlayerViewController? {
         for subview in view.subviews {
             if let controller = subview.next as? AVPlayerViewController { return controller }

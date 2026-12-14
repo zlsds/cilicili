@@ -464,6 +464,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private var pictureInPictureController: AVPictureInPictureController?
     private var configuredPictureInPictureLayerID: ObjectIdentifier?
     private var didConfigurePictureInPicture = false
+    private(set) var isHybridMiniPlayerHandoffTarget = false
     private var lastBackgroundPlaybackNowPlayingSyncAt: CFTimeInterval = 0
     private var sponsorBlockSegments: [SponsorBlockSegment] = []
     private var sponsorBlockSearchIndex = 0
@@ -2555,6 +2556,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             return }
         isStopping = true
         isTerminated = true
+        isHybridMiniPlayerHandoffTarget = false
         speedBoostModel.end(reason: .terminated, playerViewModel: self, showPlaybackControls: {})
         isPlaybackStoppedForAppBackground = false
         didPrepareStoppedAppBackgroundPlayback = false
@@ -3249,10 +3251,27 @@ enum PlayerScrubInteractionSource: String, Sendable {
             }
         }
     }
+    var configuredResumeTime: TimeInterval {
+        resumeTime
+    }
+    var engineCanHandOffToSystemPictureInPicture: Bool {
+        engine.canHandOffToSystemPictureInPicture
+    }
     var isEligibleForExitPictureInPicture: Bool {
         guard !isTerminated, playbackContentMode == .video else { return false }
         guard engine.canHandOffToSystemPictureInPicture else { return false }
+        return isPlaying || (wantsAutoplay && (hasPresentedPlayback || isBuffering || isHybridMiniPlayerHandoffTarget))
+    }
+    var isEligibleForHybridMiniPlayerHandoff: Bool {
+        guard !isTerminated, playbackContentMode == .video else { return false }
+        guard !engine.canHandOffToSystemPictureInPicture else { return false }
         return isPlaying || (wantsAutoplay && (hasPresentedPlayback || isBuffering))
+    }
+    func markAsHybridMiniPlayerHandoffTarget() {
+        isHybridMiniPlayerHandoffTarget = true
+    }
+    func clearHybridMiniPlayerHandoffTarget() {
+        isHybridMiniPlayerHandoffTarget = false
     }
     func setAutomaticPictureInPictureFromInlineAllowed(_ allowed: Bool) {
         guard allowsAutomaticPictureInPictureFromInline != allowed else { return }
@@ -3355,8 +3374,11 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 attemptIssueStart("retry")
             }
             let elapsedNanoseconds = UInt64(max(0, CACurrentMediaTime() - settleStartUptime) * 1_000_000_000)
+            let effectiveMaxWaitNanoseconds =
+                self.isHybridMiniPlayerHandoffTarget ? max(maxWaitNanoseconds, 5_000_000_000) : maxWaitNanoseconds
             let remainingNanoseconds =
-                maxWaitNanoseconds > elapsedNanoseconds ? maxWaitNanoseconds - elapsedNanoseconds : 200_000_000
+                effectiveMaxWaitNanoseconds > elapsedNanoseconds
+                ? effectiveMaxWaitNanoseconds - elapsedNanoseconds : 200_000_000
             try? await Task.sleep(nanoseconds: remainingNanoseconds)
             guard !Task.isCancelled, !self.isTerminated, self.pictureInPictureStartRetryGeneration == retryGeneration,
                 !cancelIfStarted(self) else { return }
@@ -4122,6 +4144,23 @@ enum PlayerScrubInteractionSource: String, Sendable {
         recordStartupResumeRecoveryIfNeeded(currentTime: time, source: source)
         recordSeekRecoveryIfNeeded(currentTime: time, source: source)
         if time > 0 { _ = updatePlaybackTime(time, force: currentTime <= 0, countsAsNaturalPlayback: false) }
+        retryPendingMiniPlayerPictureInPictureStartIfNeeded(reason: "firstFrame")
+    }
+    private func retryPendingMiniPlayerPictureInPictureStartIfNeeded(reason: String) {
+        guard !isTerminated, isTrackingMiniPlayerPictureInPictureStart, !didReceiveMiniPlayerPictureInPictureWillStart,
+            !isPictureInPictureActive
+        else { return }
+        configurePictureInPictureIfNeeded()
+        guard let controller = pictureInPictureController, !controller.isPictureInPictureActive,
+            controller.isPictureInPicturePossible
+        else { return }
+        miniPlayerPictureInPictureIssueCount += 1
+        let layerReady = engine.pictureInPictureContentSource()?.playerLayer?.isReadyForDisplay == true
+        let hasWindow = surfaceView?.window != nil
+        PlayerMetricsLog.diagnostic(
+            "pipMiniStart issue=\(reason) attempt=\(miniPlayerPictureInPictureIssueCount) layerReady=\(layerReady) possible=\(controller.isPictureInPicturePossible) hasWindow=\(hasWindow)"
+        )
+        controller.startPictureInPicture()
     }
     private func recordFirstFrameIfNeeded(currentTime: TimeInterval, source: String) {
         guard !didRecordFirstFrameEvent else { return }
@@ -5153,6 +5192,7 @@ extension PlayerStateViewModel: AVPictureInPictureControllerDelegate {
                 pictureInPictureController.stopPictureInPicture()
                 return }
             PlayerMetricsLog.diagnostic("pipDelegate willStart id=\(self.metricsID)")
+            self.isHybridMiniPlayerHandoffTarget = false
             self.didReceiveMiniPlayerPictureInPictureWillStart = true
             self.isPictureInPictureActive = true
             self.cancelMiniPlayerPictureInPictureStartTracking()

@@ -1635,19 +1635,19 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
         XCTAssertEqual(controller.debugSpeedBoostDisplayedRate, .x20)
         XCTAssertTrue(controller.debugIsSpeedBoostIndicatorVisible)
         XCTAssertFalse(controller.gestureRecognizerShouldBegin(controller.debugPanGesture))
-        // Slide right -> stays 2.0x; slide left -> 1.5x, further left -> 1.25x.
+        // Slide right -> 3.0x; slide left -> 1.5x, further left clamps at 1.5x.
         controller.debugTriggerLongPress(
             state: .changed, location: CGPoint(x: 255, y: 110), containerWidth: bounds.width)
-        XCTAssertEqual(player.playbackRate, .x20)
-        XCTAssertEqual(controller.debugSpeedBoostDisplayedRate, .x20)
+        XCTAssertEqual(player.playbackRate, .x30)
+        XCTAssertEqual(controller.debugSpeedBoostDisplayedRate, .x30)
         controller.debugTriggerLongPress(
             state: .changed, location: CGPoint(x: 135, y: 110), containerWidth: bounds.width)
         XCTAssertEqual(player.playbackRate, .x15)
         XCTAssertEqual(controller.debugSpeedBoostDisplayedRate, .x15)
         controller.debugTriggerLongPress(
             state: .changed, location: CGPoint(x: 85, y: 110), containerWidth: bounds.width)
-        XCTAssertEqual(player.playbackRate, .x125)
-        XCTAssertEqual(controller.debugSpeedBoostDisplayedRate, .x125)
+        XCTAssertEqual(player.playbackRate, .x15)
+        XCTAssertEqual(controller.debugSpeedBoostDisplayedRate, .x15)
         // End long-press -> restores 1.0x immediately and transitions restoring -> idle.
         controller.debugTriggerLongPress(state: .ended)
         XCTAssertEqual(player.playbackRate, .x10)

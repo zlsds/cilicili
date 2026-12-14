@@ -719,6 +719,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
     /// Portrait player paging (Issue #78); only installed on pages opened from the home portrait feed.
     private var portraitFeedPagingViews: PortraitFeedSurfacePagingViews?
     private var portraitFeedPagingOffset: CGFloat = 0
+    private var lastLaidOutBounds = CGRect.null
     var isTransferredToSystemMiniPlayer: Bool { detailViewModel?.didTransferToSystemMiniPlayer == true }
     private var canMutateBoundPlayer: Bool { !isTornDown && !isTransferredToSystemMiniPlayer }
     #if DEBUG
@@ -1712,7 +1713,12 @@ struct VideoDetailFullscreenBatteryStatus: View {
         let didReconcileFullscreenFrame = reconcileFullscreenBoundsIfNeeded()
         updatePausedHeaderClipLayout()
         super.layoutSubviews()
-        if didReconcileFullscreenFrame, canMutateBoundPlayer { surfaceHostView.refreshLayoutImmediately() }
+        let didBoundsChange =
+            !isContentLoanedToFullscreenStage && bounds.width > 1 && bounds.height > 1 && bounds != lastLaidOutBounds
+        if didBoundsChange { lastLaidOutBounds = bounds }
+        if (didReconcileFullscreenFrame || didBoundsChange), canMutateBoundPlayer {
+            surfaceHostView.refreshLayoutImmediately()
+        }
         if nativeOptionsContainerView != nil {
             updateNativeOptionsButtonPosition(for: surfaceHostView.nativePlayerViewController)
             nativeControlsVisibilitySynchronizer?.rebind(force: false)
@@ -1858,6 +1864,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
         syncNativeDanmakuLayoutContext()
         UIView.performWithoutAnimation {
             playerContentContainerView.layer.removeAllAnimations()
+            playerContentContainerView.autoresizingMask = []
             playerContentContainerView.transform = .identity
             playerContentContainerView.isHidden = false
             playerContentContainerView.alpha = 1
@@ -1872,6 +1879,9 @@ struct VideoDetailFullscreenBatteryStatus: View {
         }
         setNeedsLayout()
         layoutIfNeeded()
+        if canMutateBoundPlayer {
+            surfaceHostView.refreshLayoutImmediately()
+        }
     }
     func setTransitionChromeHidden(_ hidden: Bool, animated: Bool, duration: TimeInterval = 0.14) {
         guard !isTornDown else { return }

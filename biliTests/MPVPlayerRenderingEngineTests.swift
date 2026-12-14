@@ -144,15 +144,23 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
 
         XCTAssertFalse(engine.usesNativePlaybackControls)
         XCTAssertFalse(engine.supportsPictureInPicture)
+        XCTAssertFalse(engine.canHandOffToSystemPictureInPicture)
         XCTAssertFalse(engine.isPictureInPictureActive)
         XCTAssertFalse(engine.prefersLocalHLSWarmup)
         XCTAssertNil(engine.danmakuSyncPlayer)
         XCTAssertFalse(engine.isExternalPlaybackActive)
         XCTAssertNil(engine.pictureInPictureContentSource())
+        XCTAssertNil(engine.currentSurfaceSnapshotImage())
         XCTAssertFalse(engine.switchToExternalDirectStream(url: URL(string: "https://example.com/a.mp4")!, headers: [:]))
         XCTAssertFalse(engine.hasMedia)
         XCTAssertEqual(engine.diagnostics.engineName, "MPV")
         XCTAssertEqual(engine.diagnostics.playbackPipeline, .mpvDirect)
+
+        // Attaching a zero-sized surface must not clobber the 320x180 initial safeguard frame.
+        let zeroSurface = UIView(frame: .zero)
+        engine.attachSurface(zeroSurface)
+        XCTAssertEqual(engine.hostView.frame.size, CGSize(width: 320, height: 180))
+        XCTAssertNil(engine.currentSurfaceSnapshotImage())
 
         let surfaceA = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 220))
         let surfaceB = UIView(frame: CGRect(x: 0, y: 0, width: 844, height: 390))
@@ -160,6 +168,7 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
         engine.attachSurface(surfaceA)
         XCTAssertEqual(surfaceA.subviews.count, 1)
         XCTAssertTrue(surfaceA.subviews.first is MPVMetalHostView)
+        XCTAssertNil(engine.currentSurfaceSnapshotImage())
 
         // Detaching an unrelated surface must not remove the attached Metal host view.
         engine.detachSurface(surfaceB)
@@ -224,5 +233,46 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
         let updatedValidSize = CGSize(width: 1280, height: 720)
         metalLayer.drawableSize = updatedValidSize
         XCTAssertEqual(metalLayer.drawableSize, updatedValidSize)
+    }
+
+    @MainActor func testScaletempo2AndTargetColorspaceHintHDRHandling() {
+        XCTAssertEqual(MPVPlayerRenderingEngine.audioFilterOption, "scaletempo2=max-speed=4.0")
+        XCTAssertEqual(MPVPlayerRenderingEngine.initialTargetColorspaceHintOption, "yes")
+
+        XCTAssertFalse(MPVPlayerRenderingEngine.shouldEnableExtendedDynamicRange(sigPeak: 1.0))
+        XCTAssertFalse(MPVPlayerRenderingEngine.shouldEnableExtendedDynamicRange(sigPeak: 0.0))
+        XCTAssertFalse(MPVPlayerRenderingEngine.shouldEnableExtendedDynamicRange(sigPeak: -1.0))
+        XCTAssertFalse(MPVPlayerRenderingEngine.shouldEnableExtendedDynamicRange(sigPeak: .nan))
+        XCTAssertFalse(MPVPlayerRenderingEngine.shouldEnableExtendedDynamicRange(sigPeak: .infinity))
+        XCTAssertTrue(MPVPlayerRenderingEngine.shouldEnableExtendedDynamicRange(sigPeak: 4.926))
+        XCTAssertTrue(MPVPlayerRenderingEngine.shouldEnableExtendedDynamicRange(sigPeak: 10.0))
+        XCTAssertFalse(MPVPlayerRenderingEngine.shouldEnableExtendedDynamicRange(sigPeak: 10.0, isAudioOnly: true))
+
+        let audioSession = PlaybackAudioSession(deactivate: { true }, activate: { true })
+        let engine = MPVPlayerRenderingEngine(audioSession: audioSession)
+        engine.applyObservedVideoSigPeak(10.0)
+        XCTAssertTrue(engine.hostView.metalLayer.wantsExtendedDynamicRangeContent)
+        engine.applyObservedVideoSigPeak(1.0)
+        XCTAssertFalse(engine.hostView.metalLayer.wantsExtendedDynamicRangeContent)
+        engine.stop()
+    }
+
+    @MainActor func testSyncMetalLayerGeometryUpdatesDrawableSizeAndAspectGravity() {
+        let hostView = MPVMetalHostView(frame: CGRect(x: 0, y: 0, width: 390, height: 220))
+        XCTAssertTrue(hostView.clipsToBounds)
+        XCTAssertEqual(hostView.metalLayer.contentsGravity, .resizeAspect)
+
+        let scale = hostView.metalLayer.contentsScale
+        XCTAssertGreaterThan(scale, 0)
+        XCTAssertEqual(
+            hostView.metalLayer.drawableSize,
+            CGSize(width: floor(390 * scale), height: floor(220 * scale)))
+
+        hostView.frame = CGRect(x: 0, y: 0, width: 844, height: 390)
+        hostView.syncMetalLayerGeometry()
+        let updatedScale = hostView.metalLayer.contentsScale
+        XCTAssertEqual(
+            hostView.metalLayer.drawableSize,
+            CGSize(width: floor(844 * updatedScale), height: floor(390 * updatedScale)))
     }
 }

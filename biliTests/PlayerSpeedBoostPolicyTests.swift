@@ -22,10 +22,26 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
             PlayerSpeedBoostPolicy.rejectionReason(
                 isTerminated: false, isLiveStream: false, isPlaying: false, currentRate: .x10), .paused)
     }
-    func testRejectsWhenAlreadyAtTwoTimesSpeed() {
+    @MainActor func testRejectsWhenAlreadyAtThreeTimesSpeedAndAllowsTwoTimesSpeed() {
+        XCTAssertNil(
+            PlayerSpeedBoostPolicy.rejectionReason(
+                isTerminated: false, isLiveStream: false, isPlaying: true, currentRate: .x20))
+        XCTAssertEqual(PlayerSpeedBoostPolicy.defaultBoostRate(for: .x20), 3.0)
         XCTAssertEqual(
             PlayerSpeedBoostPolicy.rejectionReason(
-                isTerminated: false, isLiveStream: false, isPlaying: true, currentRate: .x20), .alreadyAtMaximumRate)
+                isTerminated: false, isLiveStream: false, isPlaying: true, currentRate: .x30), .alreadyAtMaximumRate)
+
+        let player = PlayerStateViewModel(
+            videoURL: nil, audioURL: nil, title: "2x Baseline Boost Probe", referer: "https://www.bilibili.com")
+        defer { player.stop() }
+        player.setPlaybackRate(.x20)
+        let model = PlayerSpeedBoostModel()
+        XCTAssertTrue(model.beginIfNeeded(playerViewModel: player, isSurfacePlaying: true, hidePlaybackControls: {}))
+        XCTAssertEqual(player.playbackRate, .x30)
+        XCTAssertEqual(model.displayedRate, .x30)
+        XCTAssertEqual(model.displayedRateTitle, "3x")
+        model.end(reason: .gestureEnded, playerViewModel: player, showPlaybackControls: {})
+        XCTAssertEqual(player.playbackRate, .x20)
     }
     func testAllowsPlayingVideoOnARegularRate() {
         XCTAssertNil(
@@ -58,11 +74,14 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
         XCTAssertTrue(PlayerSpeedBoostPolicy.allowsGestureStart(at: 195, containerWidth: 390))
     }
     func testHorizontalSlideResolvesMultiTierSpeedsWithHysteresis() {
-        // Default 1.0x baseline unlocks [1.25, 1.5, 2.0] starting at 2.0x
+        // Default 1.0x baseline unlocks [1.5, 2.0, 3.0] starting at center 2.0x
+        XCTAssertEqual(PlayerSpeedBoostPolicy.availableBoostRates(for: .x075), [1.5, 2.0, 3.0])
+        XCTAssertEqual(PlayerSpeedBoostPolicy.availableBoostRates(for: .x10), [1.5, 2.0, 3.0])
+        XCTAssertEqual(PlayerSpeedBoostPolicy.availableBoostRates(for: .x125), [1.5, 2.0, 3.0])
         var current = 2.0
-        // Sliding right from 2.0x clamps at 2.0x
+        // Center stays at 2.0x
         current = PlayerSpeedBoostPolicy.resolvedBoostRate(
-            forHorizontalOffset: 60, baselineRate: .x10, currentRate: current)
+            forHorizontalOffset: 0, baselineRate: .x10, currentRate: current)
         XCTAssertEqual(current, 2.0)
         // Sliding left past -36pt steps down to 1.5x
         current = PlayerSpeedBoostPolicy.resolvedBoostRate(
@@ -72,22 +91,96 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
         current = PlayerSpeedBoostPolicy.resolvedBoostRate(
             forHorizontalOffset: -32, baselineRate: .x10, currentRate: current)
         XCTAssertEqual(current, 1.5)
-        // Sliding further left past -72pt steps down to 1.25x
+        // Sliding further left clamps at 1.5x
         current = PlayerSpeedBoostPolicy.resolvedBoostRate(
             forHorizontalOffset: -72, baselineRate: .x10, currentRate: current)
-        XCTAssertEqual(current, 1.25)
-        // Near -72pt boundary within hysteresis margin (-72 ..< -66) stays at 1.25x
-        current = PlayerSpeedBoostPolicy.resolvedBoostRate(
-            forHorizontalOffset: -68, baselineRate: .x10, currentRate: current)
-        XCTAssertEqual(current, 1.25)
+        XCTAssertEqual(current, 1.5)
         // Returning to center restores 2.0x
         current = PlayerSpeedBoostPolicy.resolvedBoostRate(
             forHorizontalOffset: 0, baselineRate: .x10, currentRate: current)
         XCTAssertEqual(current, 2.0)
-        // Baseline 1.5x starts at 2.0x and clamps at 2.0x
-        let from15 = PlayerSpeedBoostPolicy.resolvedBoostRate(
+        // Sliding right past +36pt steps up to 3.0x
+        current = PlayerSpeedBoostPolicy.resolvedBoostRate(
+            forHorizontalOffset: 36, baselineRate: .x10, currentRate: current)
+        XCTAssertEqual(current, 3.0)
+        // Near +36pt boundary within hysteresis margin (30 < deltaX <= 36) stays at 3.0x
+        current = PlayerSpeedBoostPolicy.resolvedBoostRate(
+            forHorizontalOffset: 32, baselineRate: .x10, currentRate: current)
+        XCTAssertEqual(current, 3.0)
+        // Sliding further right clamps at 3.0x
+        current = PlayerSpeedBoostPolicy.resolvedBoostRate(
+            forHorizontalOffset: 72, baselineRate: .x10, currentRate: current)
+        XCTAssertEqual(current, 3.0)
+        // Returning to center restores 2.0x
+        current = PlayerSpeedBoostPolicy.resolvedBoostRate(
+            forHorizontalOffset: 0, baselineRate: .x10, currentRate: current)
+        XCTAssertEqual(current, 2.0)
+        // Baseline 1.5x unlocks [2.0, 3.0] starting at 2.0x
+        XCTAssertEqual(PlayerSpeedBoostPolicy.availableBoostRates(for: .x15), [2.0, 3.0])
+        let from15Left = PlayerSpeedBoostPolicy.resolvedBoostRate(
             forHorizontalOffset: -80, baselineRate: .x15, currentRate: 2.0)
-        XCTAssertEqual(from15, 2.0)
+        XCTAssertEqual(from15Left, 2.0)
+        let from15Right = PlayerSpeedBoostPolicy.resolvedBoostRate(
+            forHorizontalOffset: 36, baselineRate: .x15, currentRate: 2.0)
+        XCTAssertEqual(from15Right, 3.0)
+        // Baseline 2.0x unlocks [3.0] starting at 3.0x and clamps on both sides
+        XCTAssertEqual(PlayerSpeedBoostPolicy.availableBoostRates(for: .x20), [3.0])
+        XCTAssertEqual(
+            PlayerSpeedBoostPolicy.resolvedBoostRate(forHorizontalOffset: -80, baselineRate: .x20, currentRate: 3.0),
+            3.0)
+        XCTAssertEqual(
+            PlayerSpeedBoostPolicy.resolvedBoostRate(forHorizontalOffset: 80, baselineRate: .x20, currentRate: 3.0),
+            3.0)
+    }
+    @MainActor func testLockingThreeTimesSpeedAndRestoringLockedStateSnapshot() {
+        let engine = PlayerLifecycleEngineSpy(isPlaying: true)
+        let player = PlayerStateViewModel(
+            videoURL: nil, audioURL: nil, title: "3x Lock Snapshot Probe", referer: "https://www.bilibili.com",
+            engine: engine)
+        defer { player.stop() }
+        player.setPlaybackRate(.x10)
+        engine.onPlaybackStateChange?(.playing)
+
+        let model = PlayerSpeedBoostModel()
+        XCTAssertNil(model.lockedStateSnapshot)
+        XCTAssertTrue(model.beginIfNeeded(playerViewModel: player, isSurfacePlaying: true, hidePlaybackControls: {}))
+        XCTAssertNil(model.lockedStateSnapshot)
+        model.updateGestureOffset(horizontalOffset: 36, verticalOffset: -60, playerViewModel: player)
+        XCTAssertEqual(player.playbackRate, .x30)
+        XCTAssertEqual(model.displayedRate, .x30)
+        XCTAssertEqual(model.displayedRateTitle, "3x")
+        XCTAssertTrue(model.isLockTargetHighlighted)
+
+        model.end(reason: .gestureEnded, playerViewModel: player, showPlaybackControls: {})
+        XCTAssertEqual(model.phase, .locked)
+        XCTAssertEqual(player.playbackRate, .x30)
+        XCTAssertEqual(model.lockedStateSnapshot?.restoredRate, .x10)
+        XCTAssertEqual(model.lockedStateSnapshot?.activeBoostRate, 3.0)
+
+        let restoredEngine = PlayerLifecycleEngineSpy(isPlaying: true)
+        let restoredPlayer = PlayerStateViewModel(
+            videoURL: nil, audioURL: nil, title: "Restored 3x Probe", referer: "https://www.bilibili.com",
+            engine: restoredEngine)
+        defer { restoredPlayer.stop() }
+        restoredPlayer.setPlaybackRate(.x30)
+        let restoredModel = PlayerSpeedBoostModel()
+        restoredModel.restoreLockedState(restoredRate: .x10, activeBoostRate: 3.0, playerViewModel: restoredPlayer)
+        XCTAssertEqual(restoredModel.phase, .locked)
+        XCTAssertEqual(restoredModel.displayedRate, .x30)
+        XCTAssertEqual(restoredModel.displayedRateValue, 3.0)
+        XCTAssertEqual(restoredModel.displayedRateTitle, "3x")
+        XCTAssertFalse(restoredModel.isLockTargetHighlighted)
+        XCTAssertEqual(restoredModel.lockedStateSnapshot?.restoredRate, .x10)
+        XCTAssertEqual(restoredModel.lockedStateSnapshot?.activeBoostRate, 3.0)
+
+        restoredModel.unlock(playerViewModel: restoredPlayer) {}
+        XCTAssertEqual(restoredPlayer.playbackRate, .x10)
+        XCTAssertNil(restoredModel.lockedStateSnapshot)
+        XCTAssertEqual(restoredEngine.syncPlaybackRateMetadataRates.last, 1.0)
+
+        model.unlock(playerViewModel: player) {}
+        XCTAssertEqual(player.playbackRate, .x10)
+        XCTAssertNil(model.lockedStateSnapshot)
     }
     @MainActor func testSlideUpToLockPreservesBoostAndUnlockRestoresOriginalRate() {
         let player = PlayerStateViewModel(
@@ -415,6 +508,15 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
         engine.setTemporaryPlaybackRate(1.5)
         XCTAssertEqual(engine.debugDefaultRate, 1.5, accuracy: 0.001)
         XCTAssertEqual(item.audioTimePitchAlgorithm, .timeDomain)
+        XCTAssertEqual(item.preferredForwardBufferDuration, 6.0, accuracy: 0.001)
+        engine.setTemporaryPlaybackRate(2.0)
+        XCTAssertEqual(engine.debugDefaultRate, 2.0, accuracy: 0.001)
+        XCTAssertEqual(item.audioTimePitchAlgorithm, .timeDomain)
+        XCTAssertEqual(item.preferredForwardBufferDuration, 6.0, accuracy: 0.001)
+        // Sliding above 2.0x switches to .varispeed, and returning <= 2.0x restores .timeDomain.
+        engine.setTemporaryPlaybackRate(3.0)
+        XCTAssertEqual(engine.debugDefaultRate, 3.0, accuracy: 0.001)
+        XCTAssertEqual(item.audioTimePitchAlgorithm, .varispeed)
         XCTAssertEqual(item.preferredForwardBufferDuration, 6.0, accuracy: 0.001)
         engine.setTemporaryPlaybackRate(2.0)
         XCTAssertEqual(engine.debugDefaultRate, 2.0, accuracy: 0.001)

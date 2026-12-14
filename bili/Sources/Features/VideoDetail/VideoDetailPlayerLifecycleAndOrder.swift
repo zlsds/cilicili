@@ -280,7 +280,8 @@ extension VideoDetailViewModel {
         }
     }
     private func makeStablePlayerViewModel(
-        variant: PlayVariant, alternateVideoRenditions: [PlayerVideoRenditionSource], resumeTime: TimeInterval
+        variant: PlayVariant, alternateVideoRenditions: [PlayerVideoRenditionSource], resumeTime: TimeInterval,
+        forcedEngine: PlayerRenderingEngine? = nil
     ) -> PlayerStateViewModel {
         let isAudioOnly = playbackContentMode == .audioOnly
         let listenAudioVariant = isAudioOnly ? resolvedVideoListenAudioVariant : nil
@@ -296,6 +297,7 @@ extension VideoDetailViewModel {
         #else
             let fixtureEngine: PlayerRenderingEngine? = nil
         #endif
+        let resolvedEngine = forcedEngine ?? fixtureEngine
         return PlayerStateViewModel(
             videoURL: isAudioOnly ? nil : variant.videoURL, audioURL: listenAudioVariant?.url ?? variant.audioURL,
             videoStream: isAudioOnly ? nil : variant.videoStream,
@@ -308,7 +310,7 @@ extension VideoDetailViewModel {
             cdnPreference: libraryStore.effectivePlaybackCDNPreference, metricsID: detail.bvid,
             httpHeaders: BiliHLSManifestBuilder.httpHeaders(
                 referer: "https://www.bilibili.com/video/\(detail.bvid)", cookieHeader: sessionStore.cookieHeader()),
-            artworkURL: playbackTransitionCoverURL(), playbackContentMode: playbackContentMode, engine: fixtureEngine)
+            artworkURL: playbackTransitionCoverURL(), playbackContentMode: playbackContentMode, engine: resolvedEngine)
     }
     func configureStablePlayerStartupCallbacks(_ playerViewModel: PlayerStateViewModel) {
         playerViewModel.setBackgroundPlaybackEnabled(libraryStore.backgroundPlaybackEnabled)
@@ -403,6 +405,7 @@ extension VideoDetailViewModel {
         isAwaitingRelatedVideoReturnPlayback = false
         state = .loaded
         playURLState = .loaded
+        playerViewModel.clearHybridMiniPlayerHandoffTarget()
         configureStablePlayerStartupCallbacks(playerViewModel)
         playerViewModel.setAutomaticPictureInPictureFromInlineAllowed(libraryStore.pictureInPictureEnabled)
         playerViewModel.setPictureInPictureEnabled(libraryStore.allowsPictureInPictureController)
@@ -419,7 +422,113 @@ extension VideoDetailViewModel {
                 playerViewModel?.stopPictureInPictureIfNeeded()
             }
         }
+        #if canImport(Libmpv)
+            let shouldRestoreMPVAfterMiniPlayer =
+                libraryStore.playbackEnginePreference == .mpv
+                && playbackContentMode == .video
+                && !DLNACastSessionManager.shared.isAirPlayRouteActive
+                && playerViewModel.engineCanHandOffToSystemPictureInPicture
+                && selectedPlayVariant?.isPlayable == true
+            if shouldRestoreMPVAfterMiniPlayer {
+                scheduleReturnToMPVAfterMiniPlayerAdoption(
+                    adoptedPlayerViewModel: playerViewModel,
+                    waitsForPictureInPictureStop: session.isRestoringUserInterface || playerViewModel.isPictureInPictureActive)
+            }
+        #endif
     }
+    #if canImport(Libmpv)
+        private func scheduleReturnToMPVAfterMiniPlayerAdoption(
+            adoptedPlayerViewModel: PlayerStateViewModel, waitsForPictureInPictureStop: Bool
+        ) {
+            if waitsForPictureInPictureStop {
+                let previousOnStop = adoptedPlayerViewModel.onPictureInPictureDidStop
+                adoptedPlayerViewModel.onPictureInPictureDidStop = { [weak self, weak adoptedPlayerViewModel] in
+                    previousOnStop?()
+                    guard let self, let adoptedPlayerViewModel else { return }
+                    adoptedPlayerViewModel.onPictureInPictureDidStop = previousOnStop
+                    Task { @MainActor [weak self, weak adoptedPlayerViewModel] in
+                        try? await Task.sleep(nanoseconds: 120_000_000)
+                        guard let self, let adoptedPlayerViewModel else { return }
+                        self.swapAdoptedMiniPlayerBackToMPVIfNeeded(from: adoptedPlayerViewModel)
+                    }
+                }
+                Task { @MainActor [weak self, weak adoptedPlayerViewModel] in
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    guard let self, let adoptedPlayerViewModel, !adoptedPlayerViewModel.isPictureInPictureActive else {
+                        return
+                    }
+                    self.swapAdoptedMiniPlayerBackToMPVIfNeeded(from: adoptedPlayerViewModel)
+                }
+            } else {
+                Task { @MainActor [weak self, weak adoptedPlayerViewModel] in
+                    await Task.yield()
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    guard let self, let adoptedPlayerViewModel else { return }
+                    self.swapAdoptedMiniPlayerBackToMPVIfNeeded(from: adoptedPlayerViewModel)
+                }
+            }
+        }
+        func swapAdoptedMiniPlayerBackToMPVIfNeeded(from adoptedPlayerViewModel: PlayerStateViewModel) {
+            guard !isPlaybackInvalidatedForNavigation,
+                stablePlayerViewModel === adoptedPlayerViewModel,
+                !adoptedPlayerViewModel.isTerminated,
+                !adoptedPlayerViewModel.isPictureInPictureActive,
+                libraryStore.playbackEnginePreference == .mpv,
+                playbackContentMode == .video,
+                !DLNACastSessionManager.shared.isAirPlayRouteActive,
+                adoptedPlayerViewModel.engineCanHandOffToSystemPictureInPicture,
+                let variant = selectedPlayVariant, variant.isPlayable
+            else { return }
+            let currentPos = max(currentPlaybackResumeTime(), adoptedPlayerViewModel.currentTime)
+            let resumeTime = (currentPos > 0.25 || adoptedPlayerViewModel.hasPresentedPlayback)
+                ? currentPos
+                : max(currentPos, adoptedPlayerViewModel.configuredResumeTime)
+            let shouldAutoplay = currentPlaybackIntent()
+            let playbackRate = adoptedPlayerViewModel.playbackRate
+            let lockedSpeed = adoptedPlayerViewModel.speedBoostModel.lockedStateSnapshot
+            let volume = adoptedPlayerViewModel.volume
+            let isMuted = adoptedPlayerViewModel.isMuted
+
+            beginPlaybackTransition(from: adoptedPlayerViewModel, keepsPlaybackActive: false)
+            if playbackTransitionPlayerViewModel !== adoptedPlayerViewModel {
+                adoptedPlayerViewModel.stop(reason: .replacedByAnotherPlayer)
+            }
+            stablePlayerIdentity = playerIdentity(for: variant)
+            stablePlayerErrorCancellable = nil
+            stablePlayerFirstFrameCancellable = nil
+
+            let mpvPlayerViewModel = makeStablePlayerViewModel(
+                variant: variant,
+                alternateVideoRenditions: [],
+                resumeTime: resumeTime,
+                forcedEngine: MPVPlayerRenderingEngine())
+            mpvPlayerViewModel.setVolume(volume)
+            mpvPlayerViewModel.setMuted(isMuted)
+
+            let resumeCandidate = PlaybackResumeCandidate(
+                time: resumeTime,
+                sourceTitle: "小窗返回 MPV",
+                reason: "miniPlayerReturnToMPV",
+                cid: selectedCID)
+
+            installStablePlayerViewModel(
+                mpvPlayerViewModel,
+                variant: variant,
+                resumeCandidate: resumeCandidate,
+                resumeTime: resumeTime,
+                playbackRate: playbackRate,
+                shouldAutoplay: shouldAutoplay,
+                playbackHandoffSource: nil)
+
+            if let lockedSpeed {
+                mpvPlayerViewModel.speedBoostModel.restoreLockedState(
+                    restoredRate: lockedSpeed.restoredRate,
+                    activeBoostRate: lockedSpeed.activeBoostRate,
+                    playerViewModel: mpvPlayerViewModel)
+                mpvPlayerViewModel.commitLockedPlaybackRate(lockedSpeed.activeBoostRate)
+            }
+        }
+    #endif
     func beginPlaybackTransition(from player: PlayerStateViewModel?, keepsPlaybackActive: Bool = false) {
         guard !isPlaybackInvalidatedForNavigation else {
             clearPlaybackTransitionPlayer()
@@ -565,9 +674,51 @@ extension VideoDetailViewModel {
         if !isExitingVideoDetailRoute, isRouteRemovedFromNavigationStack?() == true { isExitingVideoDetailRoute = true }
         guard isExitingVideoDetailRoute, !isAwaitingRelatedVideoReturnPlayback,
             libraryStore.autoPictureInPictureOnExitEnabled, playbackOptions != .performanceTest,
-            playbackContentMode == .video, let playerViewModel = stablePlayerViewModel,
-            SystemMiniPlayerCoordinator.shared.canStartMiniPlayer(for: playerViewModel)
+            playbackContentMode == .video, let playerViewModel = stablePlayerViewModel
         else { return false }
+
+        let handoffPlayerViewModel: PlayerStateViewModel
+        let didCreateHybridPlayer: Bool
+        if SystemMiniPlayerCoordinator.shared.canStartMiniPlayer(for: playerViewModel) {
+            handoffPlayerViewModel = playerViewModel
+            didCreateHybridPlayer = false
+        } else if playerViewModel.isEligibleForHybridMiniPlayerHandoff,
+            SystemMiniPlayerCoordinator.shared.supportsPictureInPicture(),
+            let variant = selectedPlayVariant, variant.isPlayable
+        {
+            let resumeTime = currentPlaybackResumeTime()
+            let rate = playerViewModel.playbackRate
+            let lockedSpeed = playerViewModel.speedBoostModel.lockedStateSnapshot
+            let isMuted = playerViewModel.isMuted
+            let volume = playerViewModel.volume
+
+            let avPlayerVM = makeStablePlayerViewModel(
+                variant: variant,
+                alternateVideoRenditions: [],
+                resumeTime: resumeTime,
+                forcedEngine: AVPlayerHLSBridgeEngine())
+            avPlayerVM.markAsHybridMiniPlayerHandoffTarget()
+            avPlayerVM.setBackgroundPlaybackEnabled(libraryStore.backgroundPlaybackEnabled)
+            avPlayerVM.setAutomaticPictureInPictureFromInlineAllowed(libraryStore.pictureInPictureEnabled)
+            avPlayerVM.setPictureInPictureEnabled(true)
+            avPlayerVM.setVolume(volume)
+            avPlayerVM.setMuted(isMuted)
+            avPlayerVM.setPlaybackRate(rate)
+            if let lockedSpeed {
+                avPlayerVM.speedBoostModel.restoreLockedState(
+                    restoredRate: lockedSpeed.restoredRate,
+                    activeBoostRate: lockedSpeed.activeBoostRate,
+                    playerViewModel: avPlayerVM)
+                avPlayerVM.commitLockedPlaybackRate(lockedSpeed.activeBoostRate)
+            }
+            avPlayerVM.setPlaybackIntent(true)
+            avPlayerVM.play()
+            handoffPlayerViewModel = avPlayerVM
+            didCreateHybridPlayer = true
+        } else {
+            return false
+        }
+
         let providedGeometry =
             (preferredFrameInWindow == nil || preferredWindow == nil) ? playerWindowFrameProvider?() : nil
         let outgoingSnapshot = playerViewModel.makePlaybackTransitionSnapshot()
@@ -575,13 +726,21 @@ extension VideoDetailViewModel {
             video: detail, selectedCID: selectedCID, playVariants: playVariants,
             selectedPlayVariant: selectedPlayVariant, currentPlayURLData: currentPlayURLData,
             isDanmakuEnabled: isDanmakuEnabled, hasResolvedDetailMetadata: hasResolvedDetailMetadata,
-            stablePlayerIdentity: stablePlayerIdentity, playerViewModel: playerViewModel,
+            stablePlayerIdentity: stablePlayerIdentity, playerViewModel: handoffPlayerViewModel,
             recordsPlaybackHistory: playbackOptions.recordsPlaybackHistory, api: api, libraryStore: libraryStore)
         guard
             SystemMiniPlayerCoordinator.shared.beginMiniPlayer(
                 with: session, preferredFrameInWindow: preferredFrameInWindow ?? providedGeometry?.frame,
                 preferredWindow: preferredWindow ?? providedGeometry?.window)
-        else { return false }
+        else {
+            if didCreateHybridPlayer {
+                handoffPlayerViewModel.stop(reason: .navigation)
+            }
+            return false
+        }
+        if didCreateHybridPlayer {
+            playerViewModel.stop(reason: .replacedByAnotherPlayer)
+        }
         didTransferToSystemMiniPlayer = true
         isPlaybackInvalidatedForNavigation = true
         isPlaybackTerminatedForNavigation = true

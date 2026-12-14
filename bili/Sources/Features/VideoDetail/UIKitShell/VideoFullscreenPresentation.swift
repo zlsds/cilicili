@@ -244,7 +244,6 @@ nonisolated enum VideoFullscreenTransitionGeometry {
     ) -> Bool {
         guard let scene else { return false }
         let sceneID = ObjectIdentifier(scene)
-        let beforeMask = AppOrientationLock.resolvedSupportedOrientations(for: scene)
         cancelReleaseTimeout(for: sceneID)
         nextRevision &+= 1
         let lease = LeaseState(
@@ -259,7 +258,9 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         )
         leases[sceneID] = lease
         refreshDeviceOrientationObservation()
-        invalidateSupportedOrientationsIfMaskChanged(in: scene, previousMask: beforeMask)
+        // Always invalidate recursively before requesting a geometry update, even when
+        // AppOrientationLock already allowed landscape (e.g. allowLandscape called before beginEntry).
+        invalidateSupportedOrientations(in: scene)
         if currentInterfaceOrientation(in: scene) != target {
             requestGeometryUpdate(for: lease, onRejected: onRejected)
         }
@@ -360,9 +361,11 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         lease.revision = nextRevision
         leases[resolvedSceneID] = lease
         refreshDeviceOrientationObservation()
-        invalidateSupportedOrientationsIfMaskChanged(in: resolvedScene, previousMask: beforeMask)
         if current != target {
+            invalidateSupportedOrientations(in: resolvedScene)
             requestGeometryUpdate(for: lease, onRejected: onRejected)
+        } else {
+            invalidateSupportedOrientationsIfMaskChanged(in: resolvedScene, previousMask: beforeMask)
         }
         return target
     }
@@ -843,6 +846,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         )
 
         UIView.performWithoutAnimation {
+            disableStageContainerAutoresizingForTransition()
             stageRootView.frame = targetBounds
             backdropView.frame = targetBounds
             stageClipView.frame = savedInlineFrameInHostView
@@ -869,6 +873,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
             else { return }
             self.activePropertyAnimator = nil
             self.mode = .activeInPlace(isPortraitVideo: portrait)
+            self.settleFullscreenStageLayout()
             self.surfaceHost?.setTransitionChromeHidden(false, animated: true, duration: 0.18)
         }
         activePropertyAnimator = animator
@@ -992,6 +997,9 @@ nonisolated enum VideoFullscreenTransitionGeometry {
                     self.stageView.frame = targetBounds
                     self.layoutLoanedContent(in: targetBounds)
                     self.stageView.layoutIfNeeded()
+                }, completion: { [weak self] _ in
+                    guard let self, self.mode == .activeLandscape else { return }
+                    self.settleFullscreenStageLayout()
                 })
             } else if !PlayerFullscreenScreenLockPolicy.allowsAutoOrientationExit(
                 isLocked: surfaceHost?.isScreenLocked == true
@@ -1019,6 +1027,9 @@ nonisolated enum VideoFullscreenTransitionGeometry {
                 self.stageView.frame = targetBounds
                 self.layoutLoanedContent(in: targetBounds)
                 self.stageView.layoutIfNeeded()
+            }, completion: { [weak self] _ in
+                guard let self, case .activeInPlace = self.mode else { return }
+                self.settleFullscreenStageLayout()
             })
         case .activeInPlace:
             coordinator.animate(alongsideTransition: { [weak self] _ in
@@ -1032,6 +1043,9 @@ nonisolated enum VideoFullscreenTransitionGeometry {
                 self.stageView.frame = targetBounds
                 self.layoutLoanedContent(in: targetBounds)
                 self.stageView.layoutIfNeeded()
+            }, completion: { [weak self] _ in
+                guard let self, case .activeInPlace = self.mode else { return }
+                self.settleFullscreenStageLayout()
             })
         case .exitingInPlace:
             if !keepsPortraitFullscreenAfterExit() {
@@ -1055,20 +1069,23 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         VideoFullscreenOrientationLease.shared.setOrientationLocked(false, in: mountedHostView?.window?.windowScene)
         VideoFullscreenOrientationLease.shared.release(ownerID: leaseOwnerID)
 
-        if let surfaceHost {
-            surfaceHost.reclaimContentContainerFromFullscreenStage()
-            surfaceHost.setTransitionChromeHidden(false, animated: false)
-        }
-        stageClipView.transform = .identity
-        stageClipView.layer.cornerRadius = 0
-        stageView.transform = .identity
-        stageRootView.removeFromSuperview()
+        let reclaimedSurfaceHost = surfaceHost
         mountedHostView = nil
         surfaceHost = nil
         mode = .inactive
         onImmersiveChanged(false)
         if !keepsPortraitFullscreenAfterExit() { rotationCoordinator.setPortraitFullscreen(false) }
         rotationCoordinator.setInPlaceFullscreen(false)
+        if let reclaimedSurfaceHost {
+            reclaimedSurfaceHost.reclaimContentContainerFromFullscreenStage()
+            reclaimedSurfaceHost.setTransitionChromeHidden(false, animated: false)
+            reclaimedSurfaceHost.refreshLayoutImmediately()
+        }
+        disableStageContainerAutoresizingForTransition()
+        stageClipView.transform = .identity
+        stageClipView.layer.cornerRadius = 0
+        stageView.transform = .identity
+        stageRootView.removeFromSuperview()
     }
 
     private func resolvedHostView() -> UIView? {
@@ -1095,6 +1112,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
             for leftover in stageView.subviews where leftover !== loaned {
                 leftover.removeFromSuperview()
             }
+            disableStageContainerAutoresizingForTransition()
             stageRootView.frame = hostView.bounds
             backdropView.frame = stageRootView.bounds
             backdropView.alpha = 0
@@ -1109,6 +1127,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
             if loaned.superview !== stageView {
                 stageView.addSubview(loaned)
             }
+            loaned.autoresizingMask = []
             loaned.frame = stageView.bounds
             loaned.layoutIfNeeded()
         }
@@ -1132,6 +1151,37 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         return reloaned
     }
 
+    private func disableStageContainerAutoresizingForTransition() {
+        stageClipView.autoresizingMask = []
+        stageView.autoresizingMask = []
+    }
+
+    private func settleFullscreenStageLayout() {
+        let targetBounds = stageRootView.bounds
+        guard targetBounds.width > 1, targetBounds.height > 1 else {
+            surfaceHost?.refreshLayoutImmediately()
+            return
+        }
+        UIView.performWithoutAnimation {
+            backdropView.frame = targetBounds
+            stageClipView.transform = .identity
+            stageClipView.layer.cornerRadius = 0
+            stageClipView.frame = targetBounds
+            stageClipView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            stageView.transform = .identity
+            stageView.frame = stageClipView.bounds
+            stageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            for subview in stageView.subviews {
+                subview.transform = .identity
+                subview.frame = stageView.bounds
+                subview.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                subview.layoutIfNeeded()
+            }
+            stageView.layoutIfNeeded()
+        }
+        surfaceHost?.refreshLayoutImmediately()
+    }
+
     private func layoutLoanedContent(in bounds: CGRect) {
         for subview in stageView.subviews {
             subview.transform = .identity
@@ -1152,6 +1202,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         )
 
         UIView.performWithoutAnimation {
+            disableStageContainerAutoresizingForTransition()
             stageView.bounds = CGRect(origin: .zero, size: targetBounds.size)
             stageView.center = CGPoint(x: stageClipView.bounds.midX, y: stageClipView.bounds.midY)
             stageView.transform = CGAffineTransform(scaleX: scale, y: scale)
@@ -1174,6 +1225,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
             else { return }
             self.activePropertyAnimator = nil
             self.mode = .activeLandscape
+            self.settleFullscreenStageLayout()
             self.surfaceHost?.setTransitionChromeHidden(false, animated: true, duration: 0.18)
         }
         activePropertyAnimator = animator
@@ -1201,6 +1253,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
                 videoGravity: surfaceHost.currentVideoGravity
             )
             UIView.performWithoutAnimation {
+                disableStageContainerAutoresizingForTransition()
                 stageView.bounds = targetBounds
                 stageView.center = CGPoint(x: stageClipView.bounds.midX, y: stageClipView.bounds.midY)
                 stageView.transform = CGAffineTransform(scaleX: scale, y: scale)
@@ -1230,11 +1283,13 @@ nonisolated enum VideoFullscreenTransitionGeometry {
                 guard self.mode == .enteringLandscape else { return }
                 self.mode = .activeLandscape
                 onEntered?()
+                self.settleFullscreenStageLayout()
                 self.surfaceHost?.setTransitionChromeHidden(false, animated: true, duration: 0.18)
             })
         } else {
             rotationCoordinator.beginSystemTransition(toLandscape: false)
             onImmersiveChanged(false)
+            disableStageContainerAutoresizingForTransition()
             let targetInlineRect: CGRect
             if abs(savedInlineFrameInHostView.width - size.width) <= 2,
                savedInlineFrameInHostView.height > 1
@@ -1273,6 +1328,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
                 if context.isCancelled {
                     self.mode = .activeLandscape
                     self.onImmersiveChanged(true)
+                    self.settleFullscreenStageLayout()
                     self.surfaceHost?.setTransitionChromeHidden(false, animated: true, duration: 0.16)
                     return
                 }
@@ -1289,6 +1345,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
             return
         }
         onImmersiveChanged(false)
+        disableStageContainerAutoresizingForTransition()
         let targetInlineRect = savedInlineFrameInHostView.width > 1
             ? savedInlineFrameInHostView
             : expectedPortraitInlineFrameProvider(hostView.bounds.size, hostView)
@@ -1333,6 +1390,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         surfaceHost.requestPlaybackControlsHideForRotation()
         surfaceHost.setTransitionChromeHidden(true, animated: true, duration: 0.10)
         onImmersiveChanged(false)
+        disableStageContainerAutoresizingForTransition()
         let targetInlineRect = savedInlineFrameInHostView.width > 1
             ? savedInlineFrameInHostView
             : expectedPortraitInlineFrameProvider(hostView.bounds.size, hostView)
@@ -1377,16 +1435,19 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         entryWatchdogTask = nil
         exitWatchdogTask?.cancel()
         exitWatchdogTask = nil
-        surfaceHost?.reclaimContentContainerFromFullscreenStage()
-        surfaceHost?.setTransitionChromeHidden(false, animated: true, duration: 0.16)
-        stageClipView.transform = .identity
-        stageClipView.layer.cornerRadius = 0
-        stageView.transform = .identity
-        stageRootView.removeFromSuperview()
+        let reclaimedSurfaceHost = surfaceHost
         mountedHostView = nil
         surfaceHost = nil
         mode = .inactive
         onImmersiveChanged(false)
+        reclaimedSurfaceHost?.reclaimContentContainerFromFullscreenStage()
+        reclaimedSurfaceHost?.setTransitionChromeHidden(false, animated: true, duration: 0.16)
+        reclaimedSurfaceHost?.refreshLayoutImmediately()
+        disableStageContainerAutoresizingForTransition()
+        stageClipView.transform = .identity
+        stageClipView.layer.cornerRadius = 0
+        stageView.transform = .identity
+        stageRootView.removeFromSuperview()
     }
 
     private func handleExitOrientationRejected() {
@@ -1419,6 +1480,9 @@ nonisolated enum VideoFullscreenTransitionGeometry {
             self.stageClipView.transform = .identity
             self.stageClipView.layer.cornerRadius = 0
             self.backdropView.alpha = 1
+        } completion: { [weak self] _ in
+            guard let self, self.mode == .activeLandscape else { return }
+            self.settleFullscreenStageLayout()
         }
         mode = .activeLandscape
         surfaceHost?.setTransitionChromeHidden(false, animated: true, duration: 0.16)
@@ -1442,18 +1506,12 @@ nonisolated enum VideoFullscreenTransitionGeometry {
                     self.stageRootView.frame = targetBounds
                     self.backdropView.frame = targetBounds
                     self.backdropView.alpha = 1
-                    self.stageClipView.transform = .identity
-                    self.stageClipView.layer.cornerRadius = 0
-                    self.stageClipView.frame = targetBounds
-                    self.stageView.transform = .identity
-                    self.stageView.frame = targetBounds
-                    self.layoutLoanedContent(in: targetBounds)
-                    self.stageView.layoutIfNeeded()
                 }
                 self.rotationCoordinator.reconcileStableState(isLandscape: true, isPortraitFullscreen: false)
                 VideoFullscreenOrientationLease.shared.beginInteractiveRotation(ownerID: self.leaseOwnerID)
                 self.onImmersiveChanged(true)
                 self.mode = .activeLandscape
+                self.settleFullscreenStageLayout()
                 self.surfaceHost?.setTransitionChromeHidden(false, animated: true, duration: 0.18)
                 return
             }

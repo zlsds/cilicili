@@ -768,6 +768,9 @@ import UIKit
         let previousRate = currentRate
         currentRate = normalizedRate
         player.defaultRate = normalizedRate
+        if normalizedRate > 2.0 || previousRate > 2.0 {
+            applyRateAwareAudioPitchAlgorithm()
+        }
         if normalizedRate >= 1.75, !isDirectLiveHLS, !isSeekProtectionActive,
             let item = player.currentItem, let source
         {

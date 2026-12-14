@@ -650,14 +650,19 @@ nonisolated enum PlayerSpeedBoostPolicy {
     static let lockTriggerVerticalOffset: CGFloat = -40
     static let lockReleaseVerticalOffset: CGFloat = -28
     static let phaseAnimationDuration: TimeInterval = 0.09
-    static func defaultBoostRate(for baselineRate: BiliPlaybackRate) -> Double { 2.0 }
+    static func defaultBoostRate(for baselineRate: BiliPlaybackRate) -> Double {
+        switch baselineRate {
+        case .x20, .x30: 3.0
+        case .x075, .x10, .x125, .x15: 2.0
+        }
+    }
     static func releaseDecelerationSteps(from _: Double, to targetRate: Double) -> [Double] { [targetRate] }
     static func rejectionReason(isTerminated: Bool, isLiveStream: Bool, isPlaying: Bool, currentRate: BiliPlaybackRate
     ) -> RejectionReason? {
         if isTerminated { return .terminated }
         if isLiveStream { return .live }
         if !isPlaying { return .paused }
-        return currentRate == .x20 ? .alreadyAtMaximumRate : nil
+        return currentRate == .x30 ? .alreadyAtMaximumRate : nil
     }
     static func allowsGestureStart(at locationX: CGFloat, containerWidth: CGFloat) -> Bool {
         guard containerWidth > 0 else { return true }
@@ -666,9 +671,9 @@ nonisolated enum PlayerSpeedBoostPolicy {
     }
     static func availableBoostRates(for baselineRate: BiliPlaybackRate) -> [Double] {
         switch baselineRate {
-        case .x075, .x10: [1.25, 1.5, 2.0]
-        case .x125: [1.5, 2.0]
-        case .x15, .x20: [2.0]
+        case .x075, .x10, .x125: [1.5, 2.0, 3.0]
+        case .x15: [2.0, 3.0]
+        case .x20, .x30: [3.0]
         }
     }
     static func resolvedBoostRate(
@@ -714,6 +719,24 @@ nonisolated enum PlayerSpeedBoostPolicy {
     private var restoreTransitionGeneration = 0
     private let transitionDurationNanoseconds: UInt64 = 100_000_000
     var isIndicatorVisible: Bool { phase != .idle }
+    var lockedStateSnapshot: (restoredRate: BiliPlaybackRate, activeBoostRate: Double)? {
+        guard phase == .locked, let state else { return nil }
+        return (state.restoredRate, state.activeBoostRate)
+    }
+    func restoreLockedState(
+        restoredRate: BiliPlaybackRate, activeBoostRate: Double, playerViewModel: PlayerStateViewModel
+    ) {
+        cancelRestoreTransition()
+        state = PlayerSpeedBoostState(
+            restoredRate: restoredRate, beganAt: CACurrentMediaTime(), activeBoostRate: activeBoostRate,
+            didCommitLockedMetadata: true)
+        boostedPlayerViewModel = playerViewModel
+        let matchedRate = BiliPlaybackRate(rawValue: activeBoostRate) ?? .x20
+        if displayedRate != matchedRate { displayedRate = matchedRate }
+        if displayedRateValue != activeBoostRate { displayedRateValue = activeBoostRate }
+        if isLockTargetHighlighted { isLockTargetHighlighted = false }
+        if phase != .locked { phase = .locked }
+    }
     @discardableResult func beginIfNeeded(
         playerViewModel: PlayerStateViewModel, isSurfacePlaying: Bool, hidePlaybackControls: () -> Void) -> Bool {
         let baselineRate: BiliPlaybackRate
