@@ -1,3 +1,4 @@
+import AVFoundation
 import AVKit
 import Combine
 import SwiftUI
@@ -1212,6 +1213,145 @@ import XCTest
         #endif
 
         holder.viewModel?.stopPlaybackForDeallocation()
+    }
+    func testStandbyPictureInPictureClipCacheGeneratesValidVideoOnlyMP4() async throws {
+        let clipURL = try await StandbyPictureInPictureClipCache.ensureClipURL()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: clipURL.path))
+        let attributes = try FileManager.default.attributesOfItem(atPath: clipURL.path)
+        let fileSize = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+        XCTAssertGreaterThan(fileSize, 512)
+
+        let asset = AVURLAsset(url: clipURL)
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        XCTAssertEqual(videoTracks.count, 1)
+        XCTAssertEqual(audioTracks.count, 0)
+
+        let cachedAgainURL = try await StandbyPictureInPictureClipCache.ensureClipURL()
+        XCTAssertEqual(cachedAgainURL, clipURL)
+    }
+    func testAVPlayerHLSBridgeEnginePreservesAdoptedItemDuringTearDownUntilReplacement() async throws {
+        let clipURL = try await StandbyPictureInPictureClipCache.ensureClipURL()
+        let standbyItem = AVPlayerItem(url: clipURL)
+        let adoptedPlayer = AVPlayer(playerItem: standbyItem)
+        let adoptedLayer = AVPlayerLayer(player: adoptedPlayer)
+        let hostView = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+        hostView.layer.insertSublayer(adoptedLayer, at: 0)
+
+        var willReplaceCallCount = 0
+        var itemWasStillPresentAtCallback = false
+        let engine = AVPlayerHLSBridgeEngine(
+            adoptedPlayer: adoptedPlayer,
+            adoptedPlayerLayer: adoptedLayer,
+            preservesExistingPlayerItemUntilReplacement: true,
+            onWillReplaceAdoptedItem: {
+                willReplaceCallCount += 1
+                itemWasStillPresentAtCallback = (adoptedPlayer.currentItem === standbyItem)
+            }
+        )
+        defer { engine.stop() }
+
+        engine.debugTearDownCurrentItemForReplacement()
+        XCTAssertTrue(adoptedPlayer.currentItem === standbyItem)
+        XCTAssertEqual(willReplaceCallCount, 0)
+
+        let source = PlayerStreamSource(
+            metricsID: "adopted-replace-test",
+            videoURL: clipURL,
+            audioURL: nil,
+            videoStream: nil,
+            audioStream: nil,
+            alternateVideoRenditions: [],
+            referer: "https://www.bilibili.com",
+            httpHeaders: [:],
+            title: "Adopted Replace Test",
+            durationHint: 10,
+            isLiveStream: false,
+            isLiveHLS: false,
+            liveHLSFormat: nil,
+            resumeTime: 0,
+            dynamicRange: .sdr,
+            cdnPreference: .automatic
+        )
+        try await engine.prepare(source: source)
+
+        XCTAssertEqual(willReplaceCallCount, 1)
+        XCTAssertTrue(itemWasStillPresentAtCallback)
+        XCTAssertNotNil(adoptedPlayer.currentItem)
+        XCTAssertFalse(adoptedPlayer.currentItem === standbyItem)
+        XCTAssertTrue(engine.pictureInPictureContentSource()?.playerLayer === adoptedLayer)
+    }
+    func testMPVStandbyPictureInPictureAnchorArmingGateAndPlayPauseSync() throws {
+        try XCTSkipUnless(
+            AVPictureInPictureController.isPictureInPictureSupported(),
+            "AVPictureInPictureController is not supported in this test environment"
+        )
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 430, height: 932)
+        let rootVC = UIViewController()
+        window.rootViewController = rootVC
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousWindow?.makeKey()
+        }
+
+        let mpvLikeEngine = StubMiniPlayerRenderingEngine()
+        mpvLikeEngine.supportsPictureInPicture = false
+        mpvLikeEngine.canHandOffToSystemPictureInPicture = false
+
+        let player = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/v.m4s"),
+            audioURL: URL(string: "https://example.com/a.m4s"),
+            title: "MPV Standby PiP Gate Test",
+            referer: "https://www.bilibili.com",
+            durationHint: 180,
+            engine: mpvLikeEngine
+        )
+        let surface = VideoSurfaceContainerView(frame: CGRect(x: 0, y: 59, width: 430, height: 242))
+        rootVC.view.addSubview(surface)
+        rootVC.view.layoutIfNeeded()
+        defer {
+            player.detachSurface(surface)
+            surface.removeFromSuperview()
+            player.stop()
+        }
+
+        player.attachSurface(surface, prefersNativePlaybackControls: false)
+        player.play()
+        XCTAssertFalse(player.debugHasStandbyPictureInPictureAnchor)
+
+        // Only exit mini-player (auto-inline disabled) must NOT arm the standby anchor.
+        player.setAutomaticPictureInPictureFromInlineAllowed(false)
+        player.setPictureInPictureEnabled(true)
+        XCTAssertFalse(player.debugHasStandbyPictureInPictureAnchor)
+
+        // Enabling both PiP + automatic inline arms the standby anchor behind MPV.
+        player.setAutomaticPictureInPictureFromInlineAllowed(true)
+        XCTAssertTrue(player.debugHasStandbyPictureInPictureAnchor)
+        XCTAssertTrue(player.debugStandbyPictureInPictureAnchorDesiredPlaying)
+
+        // Pausing MPV pauses the standby anchor; resuming MPV resumes it.
+        player.pause()
+        XCTAssertTrue(player.debugHasStandbyPictureInPictureAnchor)
+        XCTAssertFalse(player.debugStandbyPictureInPictureAnchorDesiredPlaying)
+
+        player.play()
+        XCTAssertTrue(player.debugHasStandbyPictureInPictureAnchor)
+        XCTAssertTrue(player.debugStandbyPictureInPictureAnchorDesiredPlaying)
+
+        // Explicit deactivation tears down cleanly; re-syncing re-arms; disabling PiP tears down.
+        player.deactivateStandbyPictureInPictureAnchor()
+        XCTAssertFalse(player.debugHasStandbyPictureInPictureAnchor)
+
+        player.syncStandbyPictureInPictureAnchorIfNeeded()
+        XCTAssertTrue(player.debugHasStandbyPictureInPictureAnchor)
+
+        player.setPictureInPictureEnabled(false)
+        XCTAssertFalse(player.debugHasStandbyPictureInPictureAnchor)
     }
     private func makeLiveRoom(roomID: Int) -> LiveRoom {
         LiveRoom(

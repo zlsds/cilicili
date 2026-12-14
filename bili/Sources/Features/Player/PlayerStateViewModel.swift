@@ -444,6 +444,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private var isSurfaceMigrating = false
     private var isNativePictureInPictureActive = false
     @Published private(set) var isNativeFullScreenPresented = false
+    @Published private(set) var engineBindingRevision = 0
     private var allowsAutomaticPictureInPictureFromInline = true
     private var shouldPausePlaybackAfterPictureInPictureStops = false
     private var pictureInPictureStartRetryTask, pictureInPictureInlineRecoveryTask: Task<Void, Never>?
@@ -464,6 +465,16 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private var pictureInPictureController: AVPictureInPictureController?
     private var configuredPictureInPictureLayerID: ObjectIdentifier?
     private var didConfigurePictureInPicture = false
+    private var isCustomPictureInPictureStarting = false
+    private var isSwappedToAVPlayerForMPVBackgroundPiP = false
+    private var needsRestoreMPVOnForeground = false
+    private var didFailStandbyPiPHandoff = false
+    private var standbyPiPPendingResumeTime: TimeInterval?
+    private var standbyPiPAnchor: MPVStandbyPictureInPictureAnchor?
+    private var standbyPiPHandoffTask: Task<Void, Never>?
+    private var standbyPiPReturnToMPVTask: Task<Void, Never>?
+    private var standbyPiPBackgroundGraceTask: Task<Void, Never>?
+    private var standbyPiPBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private(set) var isHybridMiniPlayerHandoffTarget = false
     private var lastBackgroundPlaybackNowPlayingSyncAt: CFTimeInterval = 0
     private var sponsorBlockSegments: [SponsorBlockSegment] = []
@@ -606,6 +617,15 @@ enum PlayerScrubInteractionSource: String, Sendable {
         cancelPictureInPictureStartRetryTask()
         pictureInPictureInlineRecoveryTask?.cancel()
         pictureInPictureInlineRecoveryTask = nil
+        standbyPiPHandoffTask?.cancel()
+        standbyPiPHandoffTask = nil
+        standbyPiPReturnToMPVTask?.cancel()
+        standbyPiPReturnToMPVTask = nil
+        standbyPiPBackgroundGraceTask?.cancel()
+        standbyPiPBackgroundGraceTask = nil
+        endStandbyPiPBackgroundTask()
+        standbyPiPAnchor?.tearDown()
+        standbyPiPAnchor = nil
         audioSessionCancellables.removeAll()
         airPlayRouteCancellable = nil
         airPlayDirectSwitchTask?.cancel()
@@ -902,7 +922,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
         surfaceReadinessResetTask?.cancel()
         surfaceReadinessResetTask = nil
         let isNewSurface = surfaceView !== view
-        let preservesActiveCustomPictureInPictureLayer = pictureInPictureController?.isPictureInPictureActive == true
+        let preservesActiveCustomPictureInPictureLayer =
+            pictureInPictureController?.isPictureInPictureActive == true
+            || isCustomPictureInPictureStarting
+            || isSwappedToAVPlayerForMPVBackgroundPiP
         let usesNativePlaybackControls = engine.usesNativePlaybackControls && prefersNativePlaybackControls
             && !preservesActiveCustomPictureInPictureLayer
         let shouldAttachDirectSurface = (!usesNativePlaybackControls && nativePlaybackController != nil)
@@ -945,6 +968,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if isNewSurface || shouldAttachDirectSurface { engine.attachSurface(view.drawableView) }
         view.setPictureInPictureEnabled(isPictureInPictureEnabled)
         configurePictureInPictureIfNeeded()
+        syncStandbyPictureInPictureAnchorIfNeeded()
         if isNewSurface || shouldAttachDirectSurface, engine.hasMedia { engine.refreshSurfaceLayout() }
         markSurfaceLayoutRefreshed()
         if isNewSurface || shouldAttachDirectSurface {
@@ -1245,6 +1269,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             isNativePictureInPictureActive = false
         }
         surfaceView = nil
+        syncStandbyPictureInPictureAnchorIfNeeded()
     }
     func beginSurfaceMigrationHold() {
         guard !isTerminated, hasPresentedPlayback, engine.hasMedia else { return }
@@ -1345,6 +1370,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
     func refreshSurfaceLayout() {
         guard !isTerminated, surfaceView != nil else { return }
         engine.refreshSurfaceLayout()
+        if let drawableView = surfaceView?.drawableView {
+            standbyPiPAnchor?.reattachIfNeeded(to: drawableView)
+        }
+        syncStandbyPictureInPictureAnchorIfNeeded()
         markSurfaceLayoutRefreshed()
     }
     func stabilizeSurfaceLayoutAfterGeometryChange() {
@@ -1459,6 +1488,18 @@ enum PlayerScrubInteractionSource: String, Sendable {
     func recoverPlaybackAfterAppResume() {
         guard !isTerminated else { return }
         guard ActivePlaybackCoordinator.shared.isActive(self) else { return }
+        let hadPendingStandbyPiPGrace = standbyPiPBackgroundGraceTask != nil
+        standbyPiPBackgroundGraceTask?.cancel()
+        standbyPiPBackgroundGraceTask = nil
+        if hadPendingStandbyPiPGrace {
+            engine.restoreVideoSurfaceAfterBackgroundPlayback()
+        }
+        if needsRestoreMPVOnForeground, !isPictureInPictureActive,
+            UIApplication.shared.applicationState != .background
+        {
+            scheduleReturnFromStandbyPiPToMPV(immediate: true)
+            return
+        }
         let baselineSurfaceGeneration = surfaceAttachmentGeneration
         if timeObserver == nil { startTimeObserver() }
         var needsActiveSurfaceRecovery = false
@@ -1534,6 +1575,34 @@ enum PlayerScrubInteractionSource: String, Sendable {
             }
             return false
         }
+        if !isPictureInPictureActive,
+            !continuesPlaybackInBackground,
+            !engine.canHandOffToSystemPictureInPicture,
+            isPictureInPictureEnabled,
+            allowsAutomaticPictureInPictureFromInline,
+            standbyPiPAnchor?.isPrepared == true,
+            standbyPiPAnchor?.desiredPlaying == true
+        {
+            engine.suspendVideoSurfaceForBackgroundPlayback()
+            if standbyPiPBackgroundGraceTask == nil {
+                standbyPiPBackgroundGraceTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    guard let self, !Task.isCancelled, !self.isTerminated else { return }
+                    self.standbyPiPBackgroundGraceTask = nil
+                    guard !self.isPictureInPictureActive,
+                        !self.isCustomPictureInPictureStarting,
+                        !self.isSwappedToAVPlayerForMPVBackgroundPiP,
+                        UIApplication.shared.applicationState == .background
+                    else { return }
+                    self.standbyPiPAnchor?.setPlaying(false)
+                    _ = self.performStandardAppBackgroundPause()
+                }
+            }
+            return false
+        }
+        return performStandardAppBackgroundPause()
+    }
+    private func performStandardAppBackgroundPause() -> Bool {
         #if DEBUG
             engine.debugRecoveryEvent("sessionEnded", fields: ["reason": "systemTransition"])
         #endif
@@ -1593,7 +1662,16 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
     func restoreVideoSurfaceForAppForegroundIfNeeded() {
         guard !isTerminated else { return }
-        guard continuesPlaybackInBackground else { return }
+        let hadPendingStandbyPiPGrace = standbyPiPBackgroundGraceTask != nil
+        standbyPiPBackgroundGraceTask?.cancel()
+        standbyPiPBackgroundGraceTask = nil
+        if needsRestoreMPVOnForeground, !isPictureInPictureActive,
+            UIApplication.shared.applicationState != .background
+        {
+            scheduleReturnFromStandbyPiPToMPV(immediate: true)
+            return
+        }
+        guard continuesPlaybackInBackground || hadPendingStandbyPiPGrace else { return }
         engine.restoreVideoSurfaceAfterBackgroundPlayback()
         if surfaceView != nil { refreshSurfaceLayout() }
     }
@@ -2128,6 +2206,14 @@ enum PlayerScrubInteractionSource: String, Sendable {
         guard allowsPlaybackInCurrentApplicationState else {
             _ = pauseForAppBackground()
             return }
+        if needsRestoreMPVOnForeground, !isPictureInPictureActive,
+            UIApplication.shared.applicationState != .background
+        {
+            wantsAutoplay = true
+            ActivePlaybackCoordinator.shared.activate(self)
+            scheduleReturnFromStandbyPiPToMPV(immediate: true)
+            return
+        }
         let isRestartingStoppedBackgroundPlayback = isPlaybackStoppedForAppBackground
         let stoppedBackgroundResumeTime: TimeInterval? = isRestartingStoppedBackgroundPlayback
             ? max(appBackgroundPlaybackRestoreTime ?? engine.snapshot(durationHint: durationHint).currentTime
@@ -2150,6 +2236,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         errorMessage = nil
         lastFailureReason = nil
         syncRemotePlaybackControls()
+        syncStandbyPictureInPictureAnchorIfNeeded()
         let hasPlayableSource =
             playbackContentMode == .audioOnly ? streamSource.audioURL != nil : streamSource.videoURL != nil
         guard hasPlayableSource else {
@@ -2169,6 +2256,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             return }
         startPausedSeekRecoveryForPlaybackIfNeeded()
         startPreparedPlayback()
+        syncStandbyPictureInPictureAnchorIfNeeded()
         if let stoppedBackgroundResumeTime {
             scheduleStoppedAppBackgroundResumeRecovery(from: stoppedBackgroundResumeTime)
         }
@@ -2428,6 +2516,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         isBuffering = false
         playbackPhase = .paused
         invalidatePictureInPicturePlaybackState()
+        syncStandbyPictureInPictureAnchorIfNeeded()
         syncRemotePlaybackControls()
         rescheduleTimeObserverIfNeeded()
     }
@@ -2457,6 +2546,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         isBuffering = false
         playbackPhase = .paused
         invalidatePictureInPicturePlaybackState()
+        syncStandbyPictureInPictureAnchorIfNeeded()
         syncRemotePlaybackControls()
         rescheduleTimeObserverIfNeeded()
     }
@@ -2557,6 +2647,19 @@ enum PlayerScrubInteractionSource: String, Sendable {
         isStopping = true
         isTerminated = true
         isHybridMiniPlayerHandoffTarget = false
+        isCustomPictureInPictureStarting = false
+        isSwappedToAVPlayerForMPVBackgroundPiP = false
+        needsRestoreMPVOnForeground = false
+        didFailStandbyPiPHandoff = false
+        standbyPiPPendingResumeTime = nil
+        standbyPiPHandoffTask?.cancel()
+        standbyPiPHandoffTask = nil
+        standbyPiPReturnToMPVTask?.cancel()
+        standbyPiPReturnToMPVTask = nil
+        standbyPiPBackgroundGraceTask?.cancel()
+        standbyPiPBackgroundGraceTask = nil
+        endStandbyPiPBackgroundTask()
+        deactivateStandbyPictureInPictureAnchor()
         speedBoostModel.end(reason: .terminated, playerViewModel: self, showPlaybackControls: {})
         isPlaybackStoppedForAppBackground = false
         didPrepareStoppedAppBackgroundPlayback = false
@@ -3281,9 +3384,12 @@ enum PlayerScrubInteractionSource: String, Sendable {
         engine.setAutomaticPictureInPictureFromInlineAllowed(allowed)
         surfaceView?.setAutomaticPictureInPictureFromInlineAllowed(allowed)
         applyPictureInPicturePreferenceToNativePlaybackController()
+        syncStandbyPictureInPictureAnchorIfNeeded()
     }
     func startPictureInPictureForMiniPlayer(
         maxWaitNanoseconds: UInt64 = 1_500_000_000, onFailure: @escaping @MainActor () -> Void) {
+        standbyPiPReturnToMPVTask?.cancel()
+        standbyPiPReturnToMPVTask = nil
         cancelMiniPlayerPictureInPictureStartTracking()
         guard !isTerminated, playbackContentMode == .video else {
             onFailure()
@@ -3407,6 +3513,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             stopPictureInPictureIfNeeded()
             if !wasCustomPictureInPictureActive { releasePictureInPictureControllerIfDisabled() }
         } else { configurePictureInPictureIfNeeded() }
+        syncStandbyPictureInPictureAnchorIfNeeded()
         invalidatePictureInPicturePlaybackState()
     }
     func stopPictureInPictureIfNeeded() {
@@ -3428,7 +3535,12 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if shouldPausePlaybackAfterPictureInPictureStops { pauseForBackgroundPictureInPictureDismissal() }
     }
     private func handlePictureInPictureDidStop(isNativeController: Bool) {
-        if isNativeController { isNativePictureInPictureActive = false }
+        didFailStandbyPiPHandoff = false
+        if isNativeController {
+            isNativePictureInPictureActive = false
+        } else {
+            isCustomPictureInPictureStarting = false
+        }
         let shouldPause = shouldPausePlaybackAfterPictureInPictureStops || isAppInBackground
         shouldPausePlaybackAfterPictureInPictureStops = false
         syncPictureInPictureState()
@@ -3436,6 +3548,20 @@ enum PlayerScrubInteractionSource: String, Sendable {
         cancelMiniPlayerPictureInPictureStartTracking()
         onPictureInPictureDidStop?()
         guard !isTerminated else { return }
+        if isSwappedToAVPlayerForMPVBackgroundPiP {
+            pictureInPictureInlineRecoveryTask?.cancel()
+            pictureInPictureInlineRecoveryTask = nil
+            if shouldPause {
+                standbyPiPHandoffTask?.cancel()
+                standbyPiPHandoffTask = nil
+                endStandbyPiPBackgroundTask()
+                needsRestoreMPVOnForeground = true
+                pauseForBackgroundPictureInPictureDismissal()
+            } else {
+                scheduleReturnFromStandbyPiPToMPV(immediate: false)
+            }
+            return
+        }
         guard !shouldPause else {
             pauseForBackgroundPictureInPictureDismissal()
             return }
@@ -3864,9 +3990,11 @@ enum PlayerScrubInteractionSource: String, Sendable {
             if self.isExternalPlaybackActivePublished != isActive {
                 self.isExternalPlaybackActivePublished = isActive
             }
+            self.syncStandbyPictureInPictureAnchorIfNeeded()
         }
         isExternalPlaybackActivePublished = engine.isExternalPlaybackActive
         engine.setViewModel(self)
+        engineBindingRevision &+= 1
         syncEngineDiagnostics(force: true)
     }
     private func isCurrentEngineCallbackGeneration(_ generation: Int) -> Bool {
@@ -3920,6 +4048,11 @@ enum PlayerScrubInteractionSource: String, Sendable {
             syncRemotePlaybackControls()
             return }
         let snapshot = engine.snapshot(durationHint: durationHint)
+        if isSwappedToAVPlayerForMPVBackgroundPiP, standbyPiPPendingResumeTime != nil,
+            engine.hasMedia, snapshot.isPlaying, let snapshotTime = snapshot.currentTime, snapshotTime > 0.25
+        {
+            standbyPiPPendingResumeTime = nil
+        }
         if snapshot.isPlaying { recordManualResumeTransportPlaying(at: CACurrentMediaTime()) }
         updateSeekBufferProgressIfNeeded(snapshot)
         var acceptedSnapshotTime: TimeInterval?
@@ -4097,6 +4230,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
     private func handleEngineFirstFrame(_ time: TimeInterval) {
         guard !isTerminated else { return }
+        standbyPiPPendingResumeTime = nil
         syncEnginePresentationSize()
         guard surfaceView != nil else {
             pendingEngineFirstFrameTime = max(time, 0)
@@ -4206,6 +4340,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             return }
         isBuffering = false
         playbackPhase = .playing
+        syncStandbyPictureInPictureAnchorIfNeeded()
     }
     private func installForcedPlaybackTimeGuard(for time: TimeInterval) {
         guard time > forcedPlaybackTimeGuardTolerance else {
@@ -4401,6 +4536,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             onPlaybackFailure?(errorMessage)
             wantsAutoplay = false
         }
+        syncStandbyPictureInPictureAnchorIfNeeded()
         syncRemotePlaybackControls()
         rescheduleTimeObserverIfNeeded()
         if case .ended = state, !wasPlaybackEnded {
@@ -4446,6 +4582,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             invalidatePictureInPicturePlaybackState()
             syncRemotePlaybackControls()
         }
+        syncStandbyPictureInPictureAnchorIfNeeded()
     }
     @discardableResult private func clearUserSeekOverlayAfterPlaybackStartsIfNeeded(snapshot: PlayerPlaybackSnapshot)
         -> Bool {
@@ -5106,12 +5243,312 @@ enum PlayerScrubInteractionSource: String, Sendable {
         syncPictureInPictureState()
     }
     private func syncPictureInPictureState() {
-        let nextActive = isNativePictureInPictureActive || pictureInPictureController?.isPictureInPictureActive == true
-            || engine.isPictureInPictureActive
+        let nextActive = isNativePictureInPictureActive || isCustomPictureInPictureStarting
+            || pictureInPictureController?.isPictureInPictureActive == true || engine.isPictureInPictureActive
         if isPictureInPictureActive != nextActive { isPictureInPictureActive = nextActive }
+    }
+    private func currentStandbyStreamSource() -> PlayerStreamSource? {
+        let source = streamSourceForPreparation()
+        guard source.videoURL != nil || source.audioURL != nil else { return nil }
+        return source
+    }
+    func syncStandbyPictureInPictureAnchorIfNeeded() {
+        let canPrepareStandbyAVPlayer = currentStandbyStreamSource().map(AVPlayerHLSBridgeEngine.canPrepareStreamSource) == true
+        let shouldArmStandbyPiP =
+            !isTerminated
+            && !isSwappedToAVPlayerForMPVBackgroundPiP
+            && !engine.canHandOffToSystemPictureInPicture
+            && playbackContentMode == .video
+            && canPrepareStandbyAVPlayer
+            && isPictureInPictureEnabled
+            && allowsAutomaticPictureInPictureFromInline
+            && AVPictureInPictureController.isPictureInPictureSupported()
+            && surfaceView?.window != nil
+            && ActivePlaybackCoordinator.shared.isActive(self)
+            && !isExternalPlaybackActive
+
+        if shouldArmStandbyPiP, let drawableView = surfaceView?.drawableView {
+            let anchor = standbyPiPAnchor ?? MPVStandbyPictureInPictureAnchor()
+            standbyPiPAnchor = anchor
+            anchor.arm(in: drawableView, delegate: self, allowsAutomaticInline: true)
+            anchor.setPlaying(isPlaying && !isBuffering)
+        } else if standbyPiPAnchor != nil, !isCustomPictureInPictureStarting, !isSwappedToAVPlayerForMPVBackgroundPiP {
+            deactivateStandbyPictureInPictureAnchor()
+        }
+    }
+    func deactivateStandbyPictureInPictureAnchor() {
+        standbyPiPAnchor?.tearDown()
+        standbyPiPAnchor = nil
+    }
+    private func beginStandbyPictureInPictureHandoffToAVPlayer() {
+        guard !isTerminated, !isSwappedToAVPlayerForMPVBackgroundPiP else { return }
+        guard let anchor = standbyPiPAnchor,
+            let handoff = anchor.detachAndTakeOwnershipForHandoff()
+        else { return }
+
+        let source = streamSourceForPreparation()
+        let resumeTime = max(currentTime, engine.snapshot(durationHint: durationHint).currentTime ?? 0)
+        let targetRate = playbackRate
+        let targetVolume = volume
+        let targetMuted = isMuted
+
+        PlayerMetricsLog.diagnostic(
+            "mpvStandbyPiP handoffBegin id=\(metricsID) resume=\(String(format: "%.2fs", resumeTime)) rate=\(targetRate.rawValue)"
+        )
+
+        standbyPiPBackgroundGraceTask?.cancel()
+        standbyPiPBackgroundGraceTask = nil
+        isPlaybackStoppedForAppBackground = false
+        didPrepareStoppedAppBackgroundPlayback = false
+        shouldResumePlaybackAfterAppBackground = false
+        appBackgroundPlaybackRestoreTime = nil
+        cancelAppBackgroundSurfaceRecovery()
+        didFailStandbyPiPHandoff = false
+        standbyPiPPendingResumeTime = resumeTime > 0.25 ? resumeTime : nil
+        if resumeTime > 0.25 {
+            _ = updatePlaybackTime(resumeTime, force: true, countsAsNaturalPlayback: false)
+        }
+
+        standbyPiPReturnToMPVTask?.cancel()
+        standbyPiPReturnToMPVTask = nil
+        standbyPiPHandoffTask?.cancel()
+        standbyPiPHandoffTask = nil
+        mediaPreparationTask?.cancel()
+        mediaPreparationTask = nil
+        mediaPreparationGeneration &+= 1
+        cancelActivePlaybackTracking()
+
+        pictureInPictureController = handoff.controller
+        configuredPictureInPictureLayerID = ObjectIdentifier(handoff.layer)
+        didConfigurePictureInPicture = true
+        isSwappedToAVPlayerForMPVBackgroundPiP = true
+        needsRestoreMPVOnForeground = false
+        standbyPiPAnchor = nil
+
+        let oldEngine = self.engine
+        oldEngine.onPlaybackStateChange = nil
+        oldEngine.onPlaybackIntentChange = nil
+        oldEngine.onLoadingProgressChange = nil
+        oldEngine.onFirstFrame = nil
+        oldEngine.onExternalPlaybackActiveChange = nil
+        oldEngine.setViewModel(nil)
+        oldEngine.stop()
+
+        let avEngine = AVPlayerHLSBridgeEngine(
+            adoptedPlayer: handoff.player,
+            adoptedPlayerLayer: handoff.layer,
+            preservesExistingPlayerItemUntilReplacement: true,
+            onWillReplaceAdoptedItem: {
+                anchor.disableLooping()
+            }
+        )
+        self.engine = avEngine
+        bindEngine(avEngine, restoreVolumeState: true)
+        avEngine.setVideoGravity(currentVideoGravity)
+        avEngine.setBackgroundPlaybackEnabled(true)
+        avEngine.setPictureInPictureEnabled(true)
+        avEngine.setAutomaticPictureInPictureFromInlineAllowed(allowsAutomaticPictureInPictureFromInline)
+        wantsAutoplay = true
+
+        beginStandbyPiPBackgroundTask()
+
+        standbyPiPHandoffTask = Task { @MainActor [weak self, weak avEngine] in
+            defer {
+                self?.endStandbyPiPBackgroundTask()
+                if let self, !Task.isCancelled {
+                    self.standbyPiPHandoffTask = nil
+                }
+            }
+            guard let self, let avEngine else {
+                anchor.disableLooping()
+                return
+            }
+            do {
+                try await avEngine.prepare(source: source.withResumeTime(resumeTime))
+                guard !Task.isCancelled, !self.isTerminated, self.engine === avEngine else {
+                    anchor.disableLooping()
+                    return
+                }
+                if resumeTime > 0.25 {
+                    _ = avEngine.seek(toTime: resumeTime)
+                }
+                avEngine.setVolume(targetVolume)
+                avEngine.setMuted(targetMuted)
+                avEngine.setTemporaryAudioSuppressed(false)
+                avEngine.setPlaybackRate(targetRate.rawValue)
+                if self.wantsAutoplay {
+                    avEngine.play()
+                }
+                self.syncRemotePlaybackControls(forceNowPlayingTimeUpdate: true)
+                self.invalidatePictureInPicturePlaybackState()
+                PlayerMetricsLog.diagnostic(
+                    "mpvStandbyPiP handoffReady id=\(self.metricsID) resume=\(String(format: "%.2fs", resumeTime))"
+                )
+            } catch {
+                anchor.disableLooping()
+                guard !Task.isCancelled, !self.isTerminated, self.engine === avEngine else { return }
+                PlayerMetricsLog.diagnostic(
+                    "mpvStandbyPiP handoffFailed id=\(self.metricsID) err=\(error.localizedDescription)"
+                )
+                self.didFailStandbyPiPHandoff = true
+                self.isCustomPictureInPictureStarting = false
+                avEngine.pause()
+                self.pictureInPictureController?.stopPictureInPicture()
+                self.needsRestoreMPVOnForeground = true
+                self.syncPictureInPictureState()
+            }
+        }
+    }
+    private func beginStandbyPiPBackgroundTask() {
+        endStandbyPiPBackgroundTask()
+        standbyPiPBackgroundTaskID = UIApplication.shared.beginBackgroundTask(
+            withName: "cc.bili.mpv-pip-handoff"
+        ) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endStandbyPiPBackgroundTask()
+            }
+        }
+    }
+    private func endStandbyPiPBackgroundTask() {
+        guard standbyPiPBackgroundTaskID != .invalid else { return }
+        let taskID = standbyPiPBackgroundTaskID
+        standbyPiPBackgroundTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(taskID)
+    }
+    private func scheduleReturnFromStandbyPiPToMPV(immediate: Bool = false) {
+        guard !isTerminated, isSwappedToAVPlayerForMPVBackgroundPiP else { return }
+        standbyPiPReturnToMPVTask?.cancel()
+        if immediate {
+            standbyPiPReturnToMPVTask = nil
+            returnFromStandbyPiPToMPV()
+            return
+        }
+        standbyPiPReturnToMPVTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard let self, !Task.isCancelled, !self.isTerminated else { return }
+            self.standbyPiPReturnToMPVTask = nil
+            self.returnFromStandbyPiPToMPV()
+        }
+    }
+    private func returnFromStandbyPiPToMPV() {
+        guard !isTerminated, isSwappedToAVPlayerForMPVBackgroundPiP else { return }
+        guard !isPictureInPictureActive, !isTrackingMiniPlayerPictureInPictureStart else { return }
+        guard UIApplication.shared.applicationState != .background else {
+            needsRestoreMPVOnForeground = true
+            return
+        }
+
+        pictureInPictureInlineRecoveryTask?.cancel()
+        pictureInPictureInlineRecoveryTask = nil
+        standbyPiPHandoffTask?.cancel()
+        standbyPiPHandoffTask = nil
+        endStandbyPiPBackgroundTask()
+
+        let pendingResumeTime = standbyPiPPendingResumeTime
+        standbyPiPPendingResumeTime = nil
+        let returnTime: TimeInterval
+        if let pendingResumeTime {
+            returnTime = max(pendingResumeTime, 0)
+        } else {
+            returnTime = max(engine.snapshot(durationHint: durationHint).currentTime ?? currentTime, 0)
+        }
+        let shouldResume = wantsAutoplay
+        let targetRate = playbackRate
+        let targetVolume = volume
+        let targetMuted = isMuted
+        let source = streamSourceForPreparation()
+
+        PlayerMetricsLog.diagnostic(
+            "mpvStandbyPiP returnBegin id=\(metricsID) resume=\(String(format: "%.2fs", returnTime)) shouldResume=\(shouldResume)"
+        )
+
+        isSwappedToAVPlayerForMPVBackgroundPiP = false
+        needsRestoreMPVOnForeground = false
+        didFailStandbyPiPHandoff = false
+        isCustomPictureInPictureStarting = false
+        releasePictureInPictureController()
+
+        let oldAVEngine = self.engine
+        oldAVEngine.onPlaybackStateChange = nil
+        oldAVEngine.onPlaybackIntentChange = nil
+        oldAVEngine.onLoadingProgressChange = nil
+        oldAVEngine.onFirstFrame = nil
+        oldAVEngine.onExternalPlaybackActiveChange = nil
+        oldAVEngine.setViewModel(nil)
+        if let frame = oldAVEngine.currentVideoFrameImage() {
+            rememberUsablePlaybackSnapshotImage(frame)
+        }
+        isCurrentPlaybackSurfaceReadyForDisplay = false
+        oldAVEngine.stop()
+
+        #if canImport(Libmpv)
+            let mpvEngine: PlayerRenderingEngine = MPVPlayerRenderingEngine()
+        #else
+            let mpvEngine: PlayerRenderingEngine = AVPlayerHLSBridgeEngine()
+        #endif
+        self.engine = mpvEngine
+        bindEngine(mpvEngine, restoreVolumeState: true)
+        if let surfaceView {
+            surfaceView.setNativePlaybackControllerEnabled(false)
+            mpvEngine.attachSurface(surfaceView.drawableView)
+            mpvEngine.setVideoGravity(currentVideoGravity)
+            mpvEngine.refreshSurfaceLayout()
+        } else {
+            mpvEngine.setVideoGravity(currentVideoGravity)
+        }
+        mpvEngine.setVolume(targetVolume)
+        mpvEngine.setMuted(targetMuted)
+        mpvEngine.setTemporaryAudioSuppressed(false)
+        mpvEngine.setPlaybackRate(targetRate.rawValue)
+
+        if timeObserver == nil { startTimeObserver() }
+        if returnTime > 0.25 {
+            _ = updatePlaybackTime(returnTime, force: true, countsAsNaturalPlayback: false)
+        }
+
+        mediaPreparationTask?.cancel()
+        mediaPreparationGeneration &+= 1
+        let generation = mediaPreparationGeneration
+        mediaPreparationTask = Task { @MainActor [weak self, weak mpvEngine] in
+            defer {
+                if let self, self.mediaPreparationGeneration == generation {
+                    self.mediaPreparationTask = nil
+                }
+            }
+            guard let self, let mpvEngine else { return }
+            do {
+                try await mpvEngine.prepare(source: source.withResumeTime(returnTime))
+                guard !Task.isCancelled, !self.isTerminated, self.engine === mpvEngine else { return }
+                mpvEngine.setVolume(targetVolume)
+                mpvEngine.setMuted(targetMuted)
+                mpvEngine.setTemporaryAudioSuppressed(false)
+                mpvEngine.setPlaybackRate(targetRate.rawValue)
+                if shouldResume, self.wantsAutoplay {
+                    mpvEngine.play()
+                }
+                self.syncStandbyPictureInPictureAnchorIfNeeded()
+                self.syncRemotePlaybackControls(forceNowPlayingTimeUpdate: true)
+                self.rescheduleTimeObserverIfNeeded(force: true)
+                PlayerMetricsLog.diagnostic(
+                    "mpvStandbyPiP returnedToMPV id=\(self.metricsID) resume=\(String(format: "%.2fs", returnTime)) shouldResume=\(shouldResume)"
+                )
+            } catch {
+                guard !Task.isCancelled, !self.isTerminated, self.engine === mpvEngine else { return }
+                PlayerMetricsLog.diagnostic(
+                    "mpvStandbyPiP returnToMPVFailed id=\(self.metricsID) err=\(error.localizedDescription)"
+                )
+                self.recordPlaybackFailure(message: error.localizedDescription, reason: mpvEngine.lastFailureReason)
+            }
+        }
+        syncStandbyPictureInPictureAnchorIfNeeded()
     }
     #if DEBUG
         var hasConfiguredPictureInPictureControllerForTesting: Bool { pictureInPictureController != nil }
+        var debugHasStandbyPictureInPictureAnchor: Bool { standbyPiPAnchor != nil }
+        var debugStandbyPictureInPictureAnchorDesiredPlaying: Bool { standbyPiPAnchor?.desiredPlaying ?? false }
+        var debugStandbyPictureInPictureAnchorPlayer: AVPlayer? { standbyPiPAnchor?.player }
+        var debugIsSwappedToAVPlayerForMPVBackgroundPiP: Bool { isSwappedToAVPlayerForMPVBackgroundPiP }
+        var debugNeedsRestoreMPVOnForeground: Bool { needsRestoreMPVOnForeground }
     #endif
     private func elapsedMessage() -> String { "\(elapsedMilliseconds())ms" }
     private func elapsedMilliseconds() -> Int {
@@ -5186,21 +5623,43 @@ extension PlayerStateViewModel: AVPictureInPictureControllerDelegate {
     }
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
-        Task { @MainActor [weak self] in
-            guard let self, !self.isTerminated, self.pictureInPictureController === pictureInPictureController,
-                self.isPictureInPictureEnabled else {
+        let handleWillStart: @MainActor () -> Void = { [weak self] in
+            guard let self, !self.isTerminated else {
                 pictureInPictureController.stopPictureInPicture()
-                return }
-            PlayerMetricsLog.diagnostic("pipDelegate willStart id=\(self.metricsID)")
+                return
+            }
+            let isStandbyController = self.standbyPiPAnchor?.pictureInPictureController === pictureInPictureController
+            let isCurrentController = self.pictureInPictureController === pictureInPictureController
+            guard (isStandbyController || isCurrentController), self.isPictureInPictureEnabled else {
+                pictureInPictureController.stopPictureInPicture()
+                return
+            }
+            PlayerMetricsLog.diagnostic(
+                "pipDelegate willStart id=\(self.metricsID) standby=\(isStandbyController)"
+            )
+            self.isCustomPictureInPictureStarting = true
             self.isHybridMiniPlayerHandoffTarget = false
             self.didReceiveMiniPlayerPictureInPictureWillStart = true
             self.isPictureInPictureActive = true
             self.cancelMiniPlayerPictureInPictureStartTracking()
+            if isStandbyController {
+                self.beginStandbyPictureInPictureHandoffToAVPlayer()
+            }
+        }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { handleWillStart() }
+        } else {
+            Task { @MainActor in handleWillStart() }
         }
     }
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
         dispatchIfCurrentPiPController(pictureInPictureController) { player in
+            if player.didFailStandbyPiPHandoff {
+                pictureInPictureController.stopPictureInPicture()
+                return
+            }
+            player.isCustomPictureInPictureStarting = false
             player.didReceiveMiniPlayerPictureInPictureWillStart = true
             player.isPictureInPictureActive = true
             player.cancelMiniPlayerPictureInPictureStartTracking()
@@ -5231,21 +5690,41 @@ extension PlayerStateViewModel: AVPictureInPictureControllerDelegate {
     nonisolated func pictureInPictureController(
         _ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error
     ) {
-        dispatchIfCurrentPiPController(pictureInPictureController) { player in
+        Task { @MainActor [weak self] in
+            guard let self, !self.isTerminated else { return }
+            let isStandbyController = self.standbyPiPAnchor?.pictureInPictureController === pictureInPictureController
+            let isCurrentController = self.pictureInPictureController === pictureInPictureController
+            guard isStandbyController || isCurrentController else { return }
+
             let nsError = error as NSError
-            let layerReady = player.engine.pictureInPictureContentSource()?.playerLayer?.isReadyForDisplay == true
+            let layerReady = self.engine.pictureInPictureContentSource()?.playerLayer?.isReadyForDisplay == true
             PlayerMetricsLog.diagnostic(
-                "pipDelegate failedToStart id=\(player.metricsID) domain=\(nsError.domain) code=\(nsError.code) desc=\(nsError.localizedDescription) issueCount=\(player.miniPlayerPictureInPictureIssueCount) tracking=\(player.isTrackingMiniPlayerPictureInPictureStart) layerReady=\(layerReady) hasWindow=\(player.surfaceView?.window != nil)"
+                "pipDelegate failedToStart id=\(self.metricsID) standby=\(isStandbyController) swapped=\(self.isSwappedToAVPlayerForMPVBackgroundPiP) domain=\(nsError.domain) code=\(nsError.code) desc=\(nsError.localizedDescription) issueCount=\(self.miniPlayerPictureInPictureIssueCount) tracking=\(self.isTrackingMiniPlayerPictureInPictureStart) layerReady=\(layerReady) hasWindow=\(self.surfaceView?.window != nil)"
             )
-            player.isPictureInPictureActive = false
-            if player.isTrackingMiniPlayerPictureInPictureStart && player.miniPlayerPictureInPictureIssueCount < 2 {
+            self.isCustomPictureInPictureStarting = false
+            self.isPictureInPictureActive = false
+            if isStandbyController {
+                self.syncPictureInPictureState()
+                return
+            }
+            if self.isSwappedToAVPlayerForMPVBackgroundPiP {
+                self.standbyPiPHandoffTask?.cancel()
+                self.standbyPiPHandoffTask = nil
+                self.endStandbyPiPBackgroundTask()
+                self.needsRestoreMPVOnForeground = true
+                if UIApplication.shared.applicationState != .background {
+                    self.scheduleReturnFromStandbyPiPToMPV(immediate: true)
+                }
+                return
+            }
+            if self.isTrackingMiniPlayerPictureInPictureStart && self.miniPlayerPictureInPictureIssueCount < 2 {
                 return }
-            player.releasePictureInPictureControllerIfDisabled()
-            player.errorMessage = "画中画启动失败：\(error.localizedDescription)"
-            let failureHandler = player.pictureInPictureMiniPlayerFailureHandler
-            player.cancelMiniPlayerPictureInPictureStartTracking()
+            self.releasePictureInPictureControllerIfDisabled()
+            self.errorMessage = "画中画启动失败：\(error.localizedDescription)"
+            let failureHandler = self.pictureInPictureMiniPlayerFailureHandler
+            self.cancelMiniPlayerPictureInPictureStartTracking()
             failureHandler?()
-            player.onPictureInPictureFailedToStart?()
+            self.onPictureInPictureFailedToStart?()
         }
     }
 }

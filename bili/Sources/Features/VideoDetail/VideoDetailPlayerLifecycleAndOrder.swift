@@ -728,6 +728,9 @@ extension VideoDetailViewModel {
             isDanmakuEnabled: isDanmakuEnabled, hasResolvedDetailMetadata: hasResolvedDetailMetadata,
             stablePlayerIdentity: stablePlayerIdentity, playerViewModel: handoffPlayerViewModel,
             recordsPlaybackHistory: playbackOptions.recordsPlaybackHistory, api: api, libraryStore: libraryStore)
+        if didCreateHybridPlayer {
+            playerViewModel.deactivateStandbyPictureInPictureAnchor()
+        }
         guard
             SystemMiniPlayerCoordinator.shared.beginMiniPlayer(
                 with: session, preferredFrameInWindow: preferredFrameInWindow ?? providedGeometry?.frame,
@@ -735,6 +738,7 @@ extension VideoDetailViewModel {
         else {
             if didCreateHybridPlayer {
                 handoffPlayerViewModel.stop(reason: .navigation)
+                playerViewModel.syncStandbyPictureInPictureAnchorIfNeeded()
             }
             return false
         }

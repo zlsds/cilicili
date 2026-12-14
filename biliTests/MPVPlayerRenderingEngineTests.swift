@@ -260,19 +260,78 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
     @MainActor func testSyncMetalLayerGeometryUpdatesDrawableSizeAndAspectGravity() {
         let hostView = MPVMetalHostView(frame: CGRect(x: 0, y: 0, width: 390, height: 220))
         XCTAssertTrue(hostView.clipsToBounds)
-        XCTAssertEqual(hostView.metalLayer.contentsGravity, .resizeAspect)
+        XCTAssertEqual(hostView.metalLayer.contentsGravity, .resize)
+        XCTAssertEqual(hostView.contentScaleFactor, hostView.metalLayer.contentsScale)
 
         let scale = hostView.metalLayer.contentsScale
         XCTAssertGreaterThan(scale, 0)
-        XCTAssertEqual(
-            hostView.metalLayer.drawableSize,
-            CGSize(width: floor(390 * scale), height: floor(220 * scale)))
+        let initialExpectedSize = CGSize(width: trunc(390 * scale), height: trunc(220 * scale))
+        XCTAssertEqual(hostView.metalLayer.drawableSize, initialExpectedSize)
+        XCTAssertEqual(hostView.currentDrawablePixelSize, initialExpectedSize)
+
+        var observedSizes: [CGSize] = []
+        hostView.onDrawableSizeChanged = { observedSizes.append($0) }
+
+        // Re-syncing with the same geometry must not emit a duplicate resize callback.
+        hostView.syncMetalLayerGeometry()
+        XCTAssertTrue(observedSizes.isEmpty)
 
         hostView.frame = CGRect(x: 0, y: 0, width: 844, height: 390)
         hostView.syncMetalLayerGeometry()
         let updatedScale = hostView.metalLayer.contentsScale
+        let updatedExpectedSize = CGSize(width: trunc(844 * updatedScale), height: trunc(390 * updatedScale))
+        XCTAssertEqual(hostView.contentScaleFactor, updatedScale)
+        XCTAssertEqual(hostView.metalLayer.drawableSize, updatedExpectedSize)
+        XCTAssertEqual(hostView.currentDrawablePixelSize, updatedExpectedSize)
+        XCTAssertEqual(observedSizes, [updatedExpectedSize])
+
+        // Calling sync again without another size change must remain deduplicated.
+        hostView.syncMetalLayerGeometry()
+        XCTAssertEqual(observedSizes, [updatedExpectedSize])
+    }
+
+    func testSurfaceResizeCropOptionAlternatesOnePixelAndClearsCleanly() {
         XCTAssertEqual(
-            hostView.metalLayer.drawableSize,
-            CGSize(width: floor(844 * updatedScale), height: floor(390 * updatedScale)))
+            MPVPlayerRenderingEngine.surfaceResizeCropOption(
+                videoWidth: 1920,
+                videoHeight: 1080,
+                useAlternateCrop: true),
+            "1919x1080+0+0")
+        XCTAssertEqual(
+            MPVPlayerRenderingEngine.surfaceResizeCropOption(
+                videoWidth: 1920,
+                videoHeight: 1080,
+                useAlternateCrop: false),
+            "")
+        XCTAssertEqual(
+            MPVPlayerRenderingEngine.surfaceResizeCropOption(
+                videoWidth: 3840,
+                videoHeight: 2160,
+                useAlternateCrop: true),
+            "3839x2160+0+0")
+        XCTAssertEqual(
+            MPVPlayerRenderingEngine.surfaceResizeCropOption(
+                videoWidth: 2,
+                videoHeight: 1080,
+                useAlternateCrop: true),
+            "")
+        XCTAssertEqual(
+            MPVPlayerRenderingEngine.surfaceResizeCropOption(
+                videoWidth: 1920,
+                videoHeight: 2,
+                useAlternateCrop: true),
+            "")
+        XCTAssertEqual(
+            MPVPlayerRenderingEngine.surfaceResizeCropOption(
+                videoWidth: 0,
+                videoHeight: 0,
+                useAlternateCrop: true),
+            "")
+        XCTAssertEqual(
+            MPVPlayerRenderingEngine.surfaceResizeCropOption(
+                videoWidth: -10,
+                videoHeight: 720,
+                useAlternateCrop: true),
+            "")
     }
 }

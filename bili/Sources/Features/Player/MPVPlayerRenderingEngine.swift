@@ -69,9 +69,15 @@ nonisolated final class MPVMetalLayer: CAMetalLayer {
 @MainActor final class MPVMetalHostView: UIView {
     override class var layerClass: AnyClass { MPVMetalLayer.self }
 
+    var onDrawableSizeChanged: ((CGSize) -> Void)?
+
     var metalLayer: MPVMetalLayer {
         // Guaranteed by `layerClass`.
         layer as! MPVMetalLayer
+    }
+
+    var currentDrawablePixelSize: CGSize {
+        metalLayer.drawableSize
     }
 
     override init(frame: CGRect) {
@@ -96,21 +102,31 @@ nonisolated final class MPVMetalLayer: CAMetalLayer {
 
     func syncMetalLayerGeometry() {
         let scale = resolvedDisplayScale
+        var changedDrawableSize: CGSize?
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        if contentScaleFactor != scale {
+            contentScaleFactor = scale
+        }
         metalLayer.contentsScale = scale
         if bounds.width > 1, bounds.height > 1 {
-            let targetSize = CGSize(
-                width: floor(bounds.width * scale),
-                height: floor(bounds.height * scale))
-            if targetSize.width > 1, targetSize.height > 1 {
+            let targetDrawableSize = CGSize(
+                width: trunc(bounds.width * scale),
+                height: trunc(bounds.height * scale))
+            if Int(targetDrawableSize.width) > 1, Int(targetDrawableSize.height) > 1 {
                 let currentSize = metalLayer.drawableSize
-                if abs(currentSize.width - targetSize.width) > 0.5 || abs(currentSize.height - targetSize.height) > 0.5 {
-                    metalLayer.drawableSize = targetSize
+                if abs(currentSize.width - targetDrawableSize.width) > 0.5
+                    || abs(currentSize.height - targetDrawableSize.height) > 0.5
+                {
+                    metalLayer.drawableSize = targetDrawableSize
+                    changedDrawableSize = targetDrawableSize
                 }
             }
         }
         CATransaction.commit()
+        if let changedDrawableSize {
+            onDrawableSizeChanged?(changedDrawableSize)
+        }
     }
 
     private func configureView() {
@@ -118,25 +134,27 @@ nonisolated final class MPVMetalLayer: CAMetalLayer {
         clipsToBounds = true
         isUserInteractionEnabled = false
         autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        metalLayer.contentsScale = resolvedDisplayScale
-        metalLayer.contentsGravity = .resizeAspect
+        let scale = resolvedDisplayScale
+        contentScaleFactor = scale
+        metalLayer.contentsScale = scale
+        metalLayer.contentsGravity = .resize
         metalLayer.framebufferOnly = true
         metalLayer.backgroundColor = UIColor.black.cgColor
         syncMetalLayerGeometry()
     }
 
     private var resolvedDisplayScale: CGFloat {
-        if let scale = window?.windowScene?.screen.scale, scale > 0 { return scale }
+        if let scale = window?.windowScene?.screen.nativeScale, scale > 0 { return scale }
         let traitScale = traitCollection.displayScale
         if traitScale > 0 { return traitScale }
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        if let activeScale = scenes.first(where: { $0.activationState == .foregroundActive })?.screen.scale,
+        if let activeScale = scenes.first(where: { $0.activationState == .foregroundActive })?.screen.nativeScale,
            activeScale > 0
         {
             return activeScale
         }
-        if let fallbackScale = scenes.first?.screen.scale, fallbackScale > 0 { return fallbackScale }
-        return 2.0
+        if let fallbackScale = scenes.first?.screen.nativeScale, fallbackScale > 0 { return fallbackScale }
+        return 3.0
     }
 }
 
@@ -387,6 +405,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 Self.setFlagProperty(handle, "mute", request.isMuted)
                 Self.setFlagProperty(handle, "keepaspect", request.aspect.keepAspect)
                 Self.setDoubleProperty(handle, "panscan", request.aspect.panscan)
+                Self.setPropertyString(handle, "video-crop", "")
 
                 _ = Self.runCommand(handle, ["loadfile", request.primaryURL, "replace"])
             }
@@ -426,6 +445,16 @@ nonisolated private struct MPVLoadRequest: Sendable {
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
                 Self.setPropertyString(handle, "vid", mode)
+            }
+        }
+
+        func triggerSurfaceResizeReconfig(cropOption: String, refreshPausedFrame: Bool) {
+            queue.async { [weak self] in
+                guard let self, !self.isShutDown, let handle = self.mpv else { return }
+                Self.setPropertyString(handle, "video-crop", cropOption)
+                if refreshPausedFrame {
+                    _ = Self.runCommand(handle, ["seek", "0", "relative+exact"])
+                }
             }
         }
 
@@ -731,6 +760,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
     private var videoGravity: AVLayerVideoGravity = .resizeAspect
     private var isBackgroundPlaybackEnabled = false
     private(set) var isVideoSurfaceSuspendedForBackgroundPlayback = false
+    private var lastReconfiguredDrawableSize: CGSize = .zero
+    private var usesAlternateResizeCrop = false
+    private var pendingSurfaceResizeReconfig = false
 
     private var liveScrubGeneration = 0
     private var isLiveScrubInFlight = false
@@ -800,6 +832,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
         self.audioSession = audioSession
         // Non-1x1 initial frame ensures MoltenVK has a valid initial geometry if prepared before attachSurface.
         self.hostView = MPVMetalHostView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+        self.hostView.onDrawableSizeChanged = { [weak self] size in
+            self?.handleMetalDrawableSizeChanged(size)
+        }
         registerAppLifecycleObserversIfNeeded()
     }
 
@@ -876,6 +911,15 @@ nonisolated private struct MPVLoadRequest: Sendable {
         }
     }
 
+    nonisolated static func surfaceResizeCropOption(
+        videoWidth: Int,
+        videoHeight: Int,
+        useAlternateCrop: Bool
+    ) -> String {
+        guard useAlternateCrop, videoWidth > 2, videoHeight > 2 else { return "" }
+        return "\(videoWidth - 1)x\(videoHeight)+0+0"
+    }
+
     static func resolveDecodePath(
         hwdecCurrent: String?,
         isAudioOnly: Bool,
@@ -947,11 +991,14 @@ nonisolated private struct MPVLoadRequest: Sendable {
         if hostView.superview !== surface {
             hostView.removeFromSuperview()
             if surface.bounds.width > 1, surface.bounds.height > 1 {
-                hostView.frame = surface.bounds
+                UIView.performWithoutAnimation {
+                    hostView.frame = surface.bounds
+                }
             }
             hostView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            surface.insertSubview(hostView, at: 0)
+            surface.addSubview(hostView)
         }
+        surface.bringSubviewToFront(hostView)
         hostView.isHidden = false
         refreshSurfaceLayout()
     }
@@ -966,12 +1013,14 @@ nonisolated private struct MPVLoadRequest: Sendable {
     }
 
     func refreshSurfaceLayout() {
+        var hasValidSuperviewBounds = false
         UIView.performWithoutAnimation {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             if let superview = hostView.superview,
                superview.bounds.width > 1, superview.bounds.height > 1
             {
+                hasValidSuperviewBounds = true
                 if hostView.frame != superview.bounds {
                     hostView.frame = superview.bounds
                 }
@@ -980,6 +1029,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
             hostView.layoutIfNeeded()
             hostView.syncMetalLayerGeometry()
             CATransaction.commit()
+        }
+        if hasValidSuperviewBounds {
+            handleMetalDrawableSizeChanged(hostView.currentDrawablePixelSize)
         }
     }
 
@@ -1076,6 +1128,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         isPausedForCache = false
         isCoreIdle = true
         isEOFReached = false
+        usesAlternateResizeCrop = false
         if UIApplication.shared.applicationState == .background {
             isVideoSurfaceSuspendedForBackgroundPlayback = true
         }
@@ -1143,6 +1196,14 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 isMuted: effectiveAudio.isMuted,
                 aspect: Self.videoAspectConfiguration(for: videoGravity),
                 generation: generation)
+
+            let currentDrawableSize = hostView.currentDrawablePixelSize
+            if currentDrawableSize.width.isFinite, currentDrawableSize.height.isFinite,
+               currentDrawableSize.width > 1, currentDrawableSize.height > 1
+            {
+                lastReconfiguredDrawableSize = currentDrawableSize
+                pendingSurfaceResizeReconfig = false
+            }
 
             bridge.loadMedia(request)
             onLoadingProgressChange?(0.55)
@@ -1228,6 +1289,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
         isCoreIdle = true
         isEOFReached = false
         isVideoSurfaceSuspendedForBackgroundPlayback = false
+        lastReconfiguredDrawableSize = .zero
+        usesAlternateResizeCrop = false
+        pendingSurfaceResizeReconfig = false
         cancelLiveScrubPreview()
         invalidateAudioSessionActivation()
 
@@ -1325,6 +1389,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
         #endif
         refreshSurfaceLayout()
+        pendingSurfaceResizeReconfig = true
+        flushPendingSurfaceResizeReconfigIfNeeded()
     }
 
     // MARK: - Seeking & Buffering
@@ -1475,11 +1541,21 @@ nonisolated private struct MPVLoadRequest: Sendable {
         guard !isStopped, isCurrentGeneration(generation) else { return }
 
         var shouldSyncState = false
+        var shouldFlushSurfaceResizeReconfig = false
         for event in events {
             switch event {
             case .fileLoaded:
                 hasFileLoaded = true
                 hasFailedCurrentMedia = false
+                usesAlternateResizeCrop = false
+                if !pendingSurfaceResizeReconfig {
+                    let currentSize = hostView.currentDrawablePixelSize
+                    if currentSize.width.isFinite, currentSize.height.isFinite,
+                       currentSize.width > 1, currentSize.height > 1
+                    {
+                        lastReconfiguredDrawableSize = currentSize
+                    }
+                }
                 onLoadingProgressChange?(0.86)
                 if source?.playbackContentMode == .audioOnly {
                     reportFirstFrameIfNeeded(at: cachedCurrentTime ?? 0)
@@ -1490,11 +1566,13 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     publishPlaybackState(.ready)
                 }
                 shouldSyncState = true
+                shouldFlushSurfaceResizeReconfig = true
 
             case .videoReconfig:
                 if hasFileLoaded, !isVideoSurfaceSuspendedForBackgroundPlayback {
                     cachedRenderedVideoTime = cachedCurrentTime ?? cachedRenderedVideoTime
                 }
+                shouldFlushSurfaceResizeReconfig = true
 
             case .playbackRestart:
                 hasObservedPlaybackRestart = true
@@ -1504,6 +1582,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     reportFirstFrameIfNeeded(at: current)
                 }
                 shouldSyncState = true
+                shouldFlushSurfaceResizeReconfig = true
 
             case .endFileEOF:
                 isEOFReached = true
@@ -1565,10 +1644,16 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 }
 
             case let .videoWidth(width):
-                if width > 0 { cachedVideoWidth = width }
+                if width > 0 {
+                    cachedVideoWidth = width
+                    shouldFlushSurfaceResizeReconfig = true
+                }
 
             case let .videoHeight(height):
-                if height > 0 { cachedVideoHeight = height }
+                if height > 0 {
+                    cachedVideoHeight = height
+                    shouldFlushSurfaceResizeReconfig = true
+                }
 
             case let .hwdecCurrent(value):
                 cachedHwdecCurrent = value
@@ -1582,9 +1667,69 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
         }
 
+        if shouldFlushSurfaceResizeReconfig {
+            flushPendingSurfaceResizeReconfigIfNeeded()
+        }
         if shouldSyncState {
             syncDerivedPlaybackState()
         }
+    }
+
+    private func handleMetalDrawableSizeChanged(_ size: CGSize) {
+        guard size.width.isFinite, size.height.isFinite, size.width > 1, size.height > 1 else { return }
+        if !pendingSurfaceResizeReconfig,
+           abs(size.width - lastReconfiguredDrawableSize.width) <= 1.0,
+           abs(size.height - lastReconfiguredDrawableSize.height) <= 1.0
+        {
+            return
+        }
+
+        guard hasFileLoaded,
+              !isVideoSurfaceSuspendedForBackgroundPlayback,
+              source?.playbackContentMode != .audioOnly,
+              cachedVideoWidth > 2,
+              cachedVideoHeight > 2,
+              !isStopped
+        else {
+            pendingSurfaceResizeReconfig = true
+            return
+        }
+
+        lastReconfiguredDrawableSize = size
+        pendingSurfaceResizeReconfig = false
+        usesAlternateResizeCrop.toggle()
+        let crop = Self.surfaceResizeCropOption(
+            videoWidth: cachedVideoWidth,
+            videoHeight: cachedVideoHeight,
+            useAlternateCrop: usesAlternateResizeCrop)
+        #if canImport(Libmpv)
+            runtime?.triggerSurfaceResizeReconfig(
+                cropOption: crop,
+                refreshPausedFrame: isMPVPaused && !wantsPlayback)
+        #else
+            _ = crop
+        #endif
+    }
+
+    private func flushPendingSurfaceResizeReconfigIfNeeded() {
+        guard hasFileLoaded,
+              !isVideoSurfaceSuspendedForBackgroundPlayback,
+              source?.playbackContentMode != .audioOnly,
+              cachedVideoWidth > 2,
+              cachedVideoHeight > 2,
+              !isStopped
+        else { return }
+
+        let currentSize = hostView.currentDrawablePixelSize
+        guard currentSize.width.isFinite, currentSize.height.isFinite,
+              currentSize.width > 1, currentSize.height > 1
+        else { return }
+
+        let differsFromLastReconfig =
+            abs(currentSize.width - lastReconfiguredDrawableSize.width) > 1.0
+            || abs(currentSize.height - lastReconfiguredDrawableSize.height) > 1.0
+        guard pendingSurfaceResizeReconfig || differsFromLastReconfig else { return }
+        handleMetalDrawableSizeChanged(currentSize)
     }
 
     func applyObservedVideoSigPeak(_ sigPeak: Double) {
@@ -1675,6 +1820,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
         #endif
         refreshSurfaceLayout()
+        pendingSurfaceResizeReconfig = true
+        flushPendingSurfaceResizeReconfigIfNeeded()
     }
 
     private func syncDerivedPlaybackState() {

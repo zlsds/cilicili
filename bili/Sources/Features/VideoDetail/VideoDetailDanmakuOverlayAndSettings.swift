@@ -67,12 +67,14 @@ struct VideoDetailDanmakuOverlaySnapshot: Equatable {
     var hasPresentedPlayback = false
     var isLoadShedding = false
     var isPictureInPictureActive = false
+    var engineBindingRevision = 0
     var settings: DanmakuSettings = .default
     var danmakuMaskInfo: VideoPlayerDanmakuMaskInfo?
     static func == (lhs: VideoDetailDanmakuOverlaySnapshot, rhs: VideoDetailDanmakuOverlaySnapshot) -> Bool {
         lhs.itemsRevision == rhs.itemsRevision && lhs.isPlaying == rhs.isPlaying && lhs.playbackRate == rhs.playbackRate
             && lhs.isEnabled == rhs.isEnabled && lhs.hasPresentedPlayback == rhs.hasPresentedPlayback
             && lhs.isLoadShedding == rhs.isLoadShedding && lhs.isPictureInPictureActive == rhs.isPictureInPictureActive
+            && lhs.engineBindingRevision == rhs.engineBindingRevision
             && lhs.settings == rhs.settings && lhs.danmakuMaskInfo == rhs.danmakuMaskInfo
     }
 }
@@ -128,6 +130,7 @@ struct VideoDetailDanmakuOverlaySnapshot: Equatable {
             $0.hasPresentedPlayback = Self.canRenderDanmaku(for: playerViewModel)
             $0.isLoadShedding = Self.loadSheddingState(for: playerViewModel)
             $0.isPictureInPictureActive = playerViewModel.isPictureInPictureActive
+            $0.engineBindingRevision = playerViewModel.engineBindingRevision
         }
         bindRenderStoreUpdates(store: store, playerViewModel: playerViewModel)
         bindPlaybackClock(playerViewModel: playerViewModel)
@@ -254,6 +257,10 @@ struct VideoDetailDanmakuOverlaySnapshot: Equatable {
                 self.updateWindow(around: playerViewModel.playbackClock.currentTime, force: true)
             }
         }.store(in: &cancellables)
+        playerViewModel.$engineBindingRevision.removeDuplicates().sink { [weak self, weak playerViewModel] revision in
+            guard playerViewModel?.isTerminated != true else { return }
+            self?.updateSnapshot { $0.engineBindingRevision = revision }
+        }.store(in: &cancellables)
     }
     private func bindLoadSheddingState(playerViewModel: PlayerStateViewModel) {
         playerViewModel.$playbackRate.removeDuplicates().sink { [weak self, weak playerViewModel] rate in
@@ -326,6 +333,7 @@ private struct VideoDetailDanmakuOverlayBody: View {
             ? !snapshot.isPictureInPictureActive
             : (snapshot.isEnabled && (usesLandscapePlaybackChrome || !snapshot.settings.hidesInPortrait)
                 && !snapshot.isPictureInPictureActive)
+        let _ = (snapshot.engineBindingRevision, playerViewModel.engineBindingRevision)
         let syncPlayer = playerViewModel.danmakuSyncPlayer
         let clockMode: DanmakuTimelineClockMode = syncPlayer != nil ? .avPlayer : .standalone
         DanmakuOverlayView(
@@ -434,6 +442,7 @@ final class VideoDetailNativeDanmakuContainerView: UIView {
     private let overlayState = VideoDetailDanmakuOverlayState()
     private var cancellables = Set<AnyCancellable>()
     private var clockCancellable: AnyCancellable?
+    private var engineBindingCancellable: AnyCancellable?
     private weak var boundStore: VideoDetailDanmakuRenderStore?
     private weak var boundPlayerViewModel: PlayerStateViewModel?
     private var onPlaybackTime: ((TimeInterval, Bool) -> Void)?
@@ -481,6 +490,7 @@ final class VideoDetailNativeDanmakuContainerView: UIView {
             return
         }
         let needsRebind = boundStore !== store || boundPlayerViewModel !== playerViewModel || clockCancellable == nil
+            || engineBindingCancellable == nil
         boundStore = store
         boundPlayerViewModel = playerViewModel
         synchronizeClockBinding(for: playerViewModel)
@@ -560,6 +570,13 @@ final class VideoDetailNativeDanmakuContainerView: UIView {
             }
             self.reportPlaybackTime(time)
         }
+        engineBindingCancellable?.cancel()
+        engineBindingCancellable = playerViewModel.$engineBindingRevision.dropFirst().sink {
+            [weak self, weak playerViewModel] _ in
+            guard let self, let playerViewModel, !playerViewModel.isTerminated else { return }
+            self.synchronizeClockBinding(for: playerViewModel)
+            self.applyCurrentConfigurationIfNeeded()
+        }
     }
 
     private func synchronizeClockBinding(for playerViewModel: PlayerStateViewModel?) {
@@ -573,6 +590,8 @@ final class VideoDetailNativeDanmakuContainerView: UIView {
     private func unbindPlayerClock() {
         clockCancellable?.cancel()
         clockCancellable = nil
+        engineBindingCancellable?.cancel()
+        engineBindingCancellable = nil
         boundPlayerViewModel = nil
         lastSyncedClockTime = nil
         lastReportedPlaybackSecond = nil
