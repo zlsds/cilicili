@@ -152,6 +152,59 @@ import XCTest
         XCTAssertEqual(holder.viewModel?.state, .loaded)
         XCTAssertEqual(engine.stopCallCount, 0)
     }
+    func testLockedSpeedBoostPersistsAcrossMiniPlayerHandoffRestoreAndDefaultRateAppear() {
+        libraryStore.setAutoPictureInPictureOnExitEnabled(true)
+        libraryStore.setDefaultPlaybackRate(1.0)
+        let video = makeVideo(bvid: "BV1LockedSpeedPiP", cid: 202)
+        let (detailVM, engine, originalPlayer) = makePlayingDetailViewModel(video: video)
+        // Apply initial default rate (simulating first appear) then lock 2.0x speed boost.
+        originalPlayer.applyDefaultPlaybackRateIfNeeded(.x10)
+        XCTAssertEqual(originalPlayer.playbackRate, .x10)
+        XCTAssertTrue(
+            originalPlayer.speedBoostModel.beginIfNeeded(
+                playerViewModel: originalPlayer, isSurfacePlaying: true, hidePlaybackControls: {}))
+        originalPlayer.speedBoostModel.updateGestureOffset(
+            horizontalOffset: 0, verticalOffset: -60, playerViewModel: originalPlayer)
+        originalPlayer.speedBoostModel.end(
+            reason: .gestureEnded, playerViewModel: originalPlayer, showPlaybackControls: {})
+        XCTAssertEqual(originalPlayer.speedBoostModel.phase, .locked)
+        XCTAssertEqual(originalPlayer.playbackRate, .x20)
+
+        // Exit detail page -> transfer into system mini-player (PiP) + simulate view disappear.
+        let coordinator = SystemMiniPlayerCoordinator.shared
+        coordinator.supportsPictureInPicture = { true }
+        coordinator.onAttachStagingSurface = { _, _, _, _ in }
+        coordinator.onDetachStagingSurface = { _, _ in }
+        coordinator.onStartPictureInPicture = { _, _ in }
+        originalPlayer.speedBoostModel.end(
+            reason: .disappear, playerViewModel: originalPlayer, showPlaybackControls: {})
+        detailVM.markExitingVideoDetailRoute()
+        detailVM.stopPlaybackForNavigation()
+        XCTAssertNotNil(coordinator.activeSession)
+        XCTAssertEqual(originalPlayer.speedBoostModel.phase, .locked)
+        XCTAssertEqual(originalPlayer.playbackRate, .x20)
+
+        // Return to the same video -> adopts retained session and re-runs handleAppear default-rate guard.
+        let sessionStore = SessionStore()
+        let holder = VideoDetailViewModelHolder()
+        holder.configure(
+            seedVideo: video,
+            api: BiliAPIClient(
+                sessionStore: sessionStore, libraryStore: libraryStore, homeRecommendDiagnosticsStore: .shared),
+            libraryStore: libraryStore, sessionStore: sessionStore, sponsorBlockService: SponsorBlockService())
+        let adoptedPlayer = holder.viewModel?.stablePlayerViewModel
+        XCTAssertTrue(adoptedPlayer === originalPlayer)
+        adoptedPlayer?.applyDefaultPlaybackRateIfNeeded(BiliPlaybackRate(rawValue: libraryStore.defaultPlaybackRate) ?? .x10)
+        XCTAssertEqual(adoptedPlayer?.speedBoostModel.phase, .locked)
+        XCTAssertEqual(adoptedPlayer?.speedBoostModel.displayedRate, .x20)
+        XCTAssertEqual(adoptedPlayer?.playbackRate, .x20)
+        XCTAssertEqual(engine.stopCallCount, 0)
+
+        // Unlocking after returning from PiP restores original 1.0x baseline cleanly.
+        adoptedPlayer?.speedBoostModel.unlock(playerViewModel: originalPlayer) {}
+        XCTAssertEqual(adoptedPlayer?.playbackRate, .x10)
+        XCTAssertEqual(adoptedPlayer?.speedBoostModel.phase, .restoring)
+    }
     func testOpeningDifferentVideoStopsRetainedMiniPlayerSession() {
         libraryStore.setAutoPictureInPictureOnExitEnabled(true)
         let videoA = makeVideo(bvid: "BV1VideoA", cid: 301)

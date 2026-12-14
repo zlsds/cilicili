@@ -2319,7 +2319,6 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
     @StateObject private var rotationTransitionSnapshotModel = PlayerRotationTransitionSnapshotModel()
     @StateObject private var seekTransitionSnapshotModel = PlayerRotationTransitionSnapshotModel()
     @StateObject private var appBackgroundRecoverySnapshotModel = PlayerRotationTransitionSnapshotModel()
-    @StateObject private var speedBoostModel = PlayerSpeedBoostModel()
     @StateObject private var seekPreviewBox = PlayerSeekPreviewModelBox()
     @StateObject private var playbackProgressCoordinator = PlayerPlaybackProgressCoordinator()
     private var seekPreviewModel: PlayerSeekPreviewModel { seekPreviewBox.model }
@@ -2338,6 +2337,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
     @StateObject private var screenLockModel = PlayerFullscreenScreenLockModel()
     @State private var isScreenLocked = false
     private var viewModel: PlayerStateViewModel { state.playerViewModel }
+    private var speedBoostModel: PlayerSpeedBoostModel { viewModel.speedBoostModel }
     private var overlaySnapshot: VideoDetailShellOverlaySnapshot { overlayState.snapshot }
     private var isBareSurfaceTransitionActive: Bool { state.isBareSurfaceTransitionActive }
     private var retainsChromeDuringBareSurfaceTransition: Bool { state.retainsChromeDuringBareSurfaceTransition }

@@ -129,7 +129,6 @@ struct BiliPlayerView: View {
     @StateObject private var rotationTransitionSnapshotModel = PlayerRotationTransitionSnapshotModel()
     @StateObject private var seekTransitionSnapshotModel = PlayerRotationTransitionSnapshotModel()
     @StateObject private var appBackgroundRecoverySnapshotModel = PlayerRotationTransitionSnapshotModel()
-    @StateObject private var speedBoostModel = PlayerSpeedBoostModel()
     @StateObject private var seekPreviewBox = PlayerSeekPreviewModelBox()
     @StateObject private var playbackProgressCoordinator = PlayerPlaybackProgressCoordinator()
     @State private var lastPreparedScrubProgress = -1.0
@@ -140,6 +139,7 @@ struct BiliPlayerView: View {
     private let historyDuration: TimeInterval?
     private let configuration: BiliPlayerViewConfiguration
     private var viewModel: PlayerStateViewModel { viewModelBox.viewModel }
+    private var speedBoostModel: PlayerSpeedBoostModel { viewModel.speedBoostModel }
     private var libraryStore: LibraryStore { dependencies.libraryStore }
     init(viewModel: PlayerStateViewModel, historyVideo: VideoItem? = nil, historyCID: Int? = nil,
         duration: TimeInterval? = nil, presentation: BiliPlayerPresentation = .fullScreen,

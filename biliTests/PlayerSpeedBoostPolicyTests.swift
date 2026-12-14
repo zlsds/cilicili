@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import SwiftUI
 import UIKit
 import XCTest
 
@@ -195,12 +196,222 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
         XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 2.0), .timeDomain)
         XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 2.5), .varispeed)
     }
-    @MainActor func testTemporaryPlaybackRatePreservesPitchAlgorithmAndForwardBufferDuration() {
+    @MainActor func testLockedIndicatorPrimaryTextOmitsCancelHint() {
+        let locked = PlayerSpeedBoostIndicator(phase: .locked, displayedRate: .x20, displayedRateTitle: "2x")
+        XCTAssertEqual(locked.primaryText, "2x")
+        let locked15 = PlayerSpeedBoostIndicator(phase: .locked, displayedRate: .x15, displayedRateTitle: "1.5x")
+        XCTAssertEqual(locked15.primaryText, "1.5x")
+        let boosting = PlayerSpeedBoostIndicator(phase: .boosting, displayedRate: .x20, displayedRateTitle: "2x")
+        XCTAssertEqual(boosting.primaryText, "2x")
+        let restoring = PlayerSpeedBoostIndicator(phase: .restoring, displayedRate: .x10, displayedRateTitle: "1x")
+        XCTAssertEqual(restoring.primaryText, "1x")
+    }
+    @MainActor func testLockedSpeedBoostPersistsAcrossTransientInterruptionsAndClearsOnExplicitOrTerminalEvents() {
+        let engine = PlayerLifecycleEngineSpy(isPlaying: true)
+        let player = PlayerStateViewModel(
+            videoURL: nil, audioURL: nil, title: "Locked Persistence Probe", referer: "https://www.bilibili.com",
+            engine: engine)
+        defer { player.stop() }
+        player.setPlaybackRate(.x10)
+        engine.onPlaybackStateChange?(.playing)
+        let model = player.speedBoostModel
+        XCTAssertTrue(model.beginIfNeeded(playerViewModel: player, isSurfacePlaying: true, hidePlaybackControls: {}))
+        model.updateGestureOffset(horizontalOffset: 0, verticalOffset: -60, playerViewModel: player)
+        model.end(reason: .gestureEnded, playerViewModel: player, showPlaybackControls: {})
+        XCTAssertEqual(model.phase, .locked)
+        XCTAssertEqual(player.playbackRate, .x20)
+        XCTAssertEqual(engine.syncPlaybackRateMetadataRates.last, 2.0)
+        let pipInvalidationsAfterLock = engine.invalidatePictureInPicturePlaybackStateCallCount
+        XCTAssertGreaterThan(pipInvalidationsAfterLock, 0)
+
+        // All transient interruptions (seek, rotation/layout, background, disappear) preserve locked speed.
+        for reason in [
+            PlayerSpeedBoostEndReason.supersededBySeek,
+            .systemInterrupted,
+            .background,
+            .disappear,
+            .gestureEnded,
+        ] {
+            model.end(reason: reason, playerViewModel: player, showPlaybackControls: {})
+            XCTAssertEqual(model.phase, .locked, "Locked boost must survive \(reason.rawValue)")
+            XCTAssertEqual(player.playbackRate, .x20, "Locked rate must survive \(reason.rawValue)")
+        }
+
+        // Unlocking restores baseline and syncs restored rate metadata.
+        model.unlock(playerViewModel: player) {}
+        XCTAssertEqual(model.phase, .restoring)
+        XCTAssertEqual(player.playbackRate, .x10)
+        XCTAssertEqual(engine.syncPlaybackRateMetadataRates.last, 1.0)
+        XCTAssertGreaterThan(engine.invalidatePictureInPicturePlaybackStateCallCount, pipInvalidationsAfterLock)
+
+        // Explicit rate change clears locked boost without reverting to baseline.
+        XCTAssertTrue(model.beginIfNeeded(playerViewModel: player, isSurfacePlaying: true, hidePlaybackControls: {}))
+        model.updateGestureOffset(horizontalOffset: 0, verticalOffset: -60, playerViewModel: player)
+        model.end(reason: .gestureEnded, playerViewModel: player, showPlaybackControls: {})
+        XCTAssertEqual(model.phase, .locked)
+        XCTAssertEqual(player.playbackRate, .x20)
+        player.setPlaybackRate(.x15)
+        XCTAssertEqual(model.phase, .idle)
+        XCTAssertEqual(player.playbackRate, .x15)
+
+        // Explicit selection of the same locked rate also clears the locked pill.
+        XCTAssertTrue(model.beginIfNeeded(playerViewModel: player, isSurfacePlaying: true, hidePlaybackControls: {}))
+        model.updateGestureOffset(horizontalOffset: 0, verticalOffset: -60, playerViewModel: player)
+        model.end(reason: .gestureEnded, playerViewModel: player, showPlaybackControls: {})
+        XCTAssertEqual(model.phase, .locked)
+        player.setPlaybackRate(.x20)
+        XCTAssertEqual(model.phase, .idle)
+        XCTAssertEqual(player.playbackRate, .x20)
+
+        // Active (unlocked) boosting still cancels on transient interruptions and restores baseline.
+        player.setPlaybackRate(.x10)
+        for reason in [
+            PlayerSpeedBoostEndReason.systemInterrupted,
+            .background,
+            .disappear,
+            .supersededBySeek,
+        ] {
+            XCTAssertTrue(model.beginIfNeeded(playerViewModel: player, isSurfacePlaying: true, hidePlaybackControls: {}))
+            XCTAssertEqual(model.phase, .boosting)
+            XCTAssertEqual(player.playbackRate, .x20)
+            model.end(reason: reason, playerViewModel: player, showPlaybackControls: {})
+            XCTAssertEqual(model.phase, .restoring, "Active boosting must cancel on \(reason.rawValue)")
+            XCTAssertEqual(player.playbackRate, .x10, "Active boosting must restore baseline on \(reason.rawValue)")
+        }
+
+        // Stopping the player ends a locked speed boost via .terminated.
+        XCTAssertTrue(model.beginIfNeeded(playerViewModel: player, isSurfacePlaying: true, hidePlaybackControls: {}))
+        model.updateGestureOffset(horizontalOffset: 0, verticalOffset: -60, playerViewModel: player)
+        model.end(reason: .gestureEnded, playerViewModel: player, showPlaybackControls: {})
+        XCTAssertEqual(model.phase, .locked)
+        player.stop()
+        XCTAssertNotEqual(model.phase, .locked)
+        XCTAssertNotEqual(model.phase, .boosting)
+    }
+    @MainActor func testApplyDefaultPlaybackRateRunsOnceAndFullscreenLifecyclePreservesLockedSpeed() {
+        let suiteName = "cc.bili.tests.SpeedBoostLifecycle.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let libraryStore = LibraryStore(userDefaults: defaults)
+        libraryStore.setDefaultPlaybackRate(1.25)
+        let dependencies = AppDependencies()
+
+        let engine = PlayerLifecycleEngineSpy(isPlaying: true)
+        let player = PlayerStateViewModel(
+            videoURL: nil, audioURL: nil, title: "Fullscreen Locked Speed Probe", referer: "https://www.bilibili.com",
+            engine: engine)
+        defer { player.stop() }
+        engine.onPlaybackStateChange?(.playing)
+
+        let surfaceState = PlayerSurfaceStateModel(viewModel: player)
+        let visibility = PlayerPlaybackControlsVisibilityModel()
+        let rotationSnap = PlayerRotationTransitionSnapshotModel()
+        let seekSnap = PlayerRotationTransitionSnapshotModel()
+        let bgSnap = PlayerRotationTransitionSnapshotModel()
+        let seekPreview = PlayerSeekPreviewModel()
+        let progressCoordinator = PlayerPlaybackProgressCoordinator()
+        let progressReporter = PlayerPlaybackProgressReporter()
+
+        func makeLifecycle(isFullscreen: Bool, isTransitioning: Bool) -> BiliPlayerLifecycleActions {
+            let config = BiliPlayerViewConfiguration(
+                presentation: isFullscreen ? .fullScreen : .embedded,
+                showsNavigationChrome: false, showsPlaybackControls: true, showsStartupLoadingIndicator: false,
+                pausesOnDisappear: false, surfaceOverlay: nil, controlsAccessory: nil,
+                topLeadingControlsAccessory: nil, controlsBottomLift: 0, isDanmakuEnabled: false,
+                onToggleDanmaku: nil, onShowDanmakuSettings: nil, isSecondaryControlsPresented: false,
+                durationHint: 120, embeddedAspectRatio: 16 / 9, ignoresContainerSafeArea: true,
+                keepsPlayerSurfaceStable: true,
+                fullscreenMode: isFullscreen ? .landscape(.landscapeLeft) : nil,
+                isLayoutTransitioning: isTransitioning, usesLiveSurfaceDuringLayoutTransition: true,
+                disablesSurfaceImplicitLayoutAnimations: true, showsRotationTransitionSnapshot: false,
+                onPrepareForUserSeek: nil, onRequestFullscreen: nil, onExitFullscreen: nil,
+                allowsPlaybackActivation: { true })
+            return BiliPlayerViewRuntimeContextBuilder(
+                dependencies: dependencies, libraryStore: libraryStore, viewModel: player,
+                surfaceState: surfaceState, playbackControlsVisibility: visibility,
+                rotationTransitionSnapshotModel: rotationSnap, seekTransitionSnapshotModel: seekSnap,
+                appBackgroundRecoverySnapshotModel: bgSnap, speedBoostModel: player.speedBoostModel,
+                seekPreviewModel: seekPreview, playbackProgressCoordinator: progressCoordinator,
+                progressReporter: progressReporter, historyVideo: nil, historyCID: nil, historyDuration: nil,
+                configuration: config, isPictureInPictureEnabled: true, videoGravity: .resizeAspect,
+                holdCurrentFrameForSeek: {}, prepareUserSeekWarmup: { _, _ in }, resetPreparedScrubProgress: {}
+            ).context.lifecycleActions
+        }
+
+        // First appear applies the user's configured default playback rate once.
+        let inlineLifecycle = makeLifecycle(isFullscreen: false, isTransitioning: false)
+        inlineLifecycle.onAppear()
+        XCTAssertEqual(player.playbackRate, .x125)
+
+        // Lock 2.0x speed boost on the player's shared speedBoostModel.
+        XCTAssertTrue(
+            player.speedBoostModel.beginIfNeeded(playerViewModel: player, isSurfacePlaying: true, hidePlaybackControls: {}))
+        player.speedBoostModel.updateGestureOffset(horizontalOffset: 0, verticalOffset: -60, playerViewModel: player)
+        player.speedBoostModel.end(reason: .gestureEnded, playerViewModel: player, showPlaybackControls: {})
+        XCTAssertEqual(player.speedBoostModel.phase, .locked)
+        XCTAssertEqual(player.playbackRate, .x20)
+
+        // Enter fullscreen (layout transition + disappear/re-appear + fullscreen/presentation change + player rebind).
+        let enteringFS = makeLifecycle(isFullscreen: true, isTransitioning: true)
+        enteringFS.onLayoutTransitionChanged(true)
+        enteringFS.onDisappear()
+        let activeFS = makeLifecycle(isFullscreen: true, isTransitioning: false)
+        activeFS.onAppear()
+        activeFS.onFullscreenActiveChanged()
+        activeFS.onPresentationChanged()
+        activeFS.onLayoutTransitionChanged(false)
+        activeFS.onPlayerChanged()
+        XCTAssertEqual(player.speedBoostModel.phase, .locked)
+        XCTAssertEqual(player.playbackRate, .x20)
+        XCTAssertTrue(player.speedBoostModel.isIndicatorVisible)
+
+        // Exit fullscreen back to inline + transient scene inactive/background.
+        let exitingFS = makeLifecycle(isFullscreen: false, isTransitioning: true)
+        exitingFS.onLayoutTransitionChanged(true)
+        exitingFS.onDisappear()
+        inlineLifecycle.onAppear()
+        inlineLifecycle.onFullscreenActiveChanged()
+        inlineLifecycle.onPresentationChanged()
+        inlineLifecycle.onLayoutTransitionChanged(false)
+        inlineLifecycle.onScenePhaseChanged(.inactive, false)
+        inlineLifecycle.onScenePhaseChanged(.background, false)
+        inlineLifecycle.onScenePhaseChanged(.active, true)
+        XCTAssertEqual(player.speedBoostModel.phase, .locked)
+        XCTAssertEqual(player.playbackRate, .x20)
+
+        // Unlocking after fullscreen round-trip restores the 1.25x baseline.
+        player.speedBoostModel.unlock(playerViewModel: player) {}
+        XCTAssertEqual(player.playbackRate, .x125)
+
+        // Also verify applyDefaultPlaybackRateIfNeeded skips if speedBoostModel is already locked before first appear.
+        let freshPlayer = PlayerStateViewModel(
+            videoURL: nil, audioURL: nil, title: "Fresh Locked Probe", referer: "https://www.bilibili.com",
+            engine: PlayerLifecycleEngineSpy(isPlaying: true))
+        defer { freshPlayer.stop() }
+        XCTAssertTrue(
+            freshPlayer.speedBoostModel.beginIfNeeded(
+                playerViewModel: freshPlayer, isSurfacePlaying: true, hidePlaybackControls: {}))
+        freshPlayer.speedBoostModel.updateGestureOffset(horizontalOffset: 0, verticalOffset: -60, playerViewModel: freshPlayer)
+        freshPlayer.speedBoostModel.end(reason: .gestureEnded, playerViewModel: freshPlayer, showPlaybackControls: {})
+        freshPlayer.applyDefaultPlaybackRateIfNeeded(.x125)
+        XCTAssertEqual(freshPlayer.speedBoostModel.phase, .locked)
+        XCTAssertEqual(freshPlayer.playbackRate, .x20)
+    }
+    @MainActor func testTemporaryPlaybackRatePreservesPitchAlgorithmAndLiftsTinyBufferMonotonically() {
         let engine = AVPlayerHLSBridgeEngine()
         defer { engine.stop() }
         let item = AVPlayerItem(url: URL(string: "https://example.com/speed-boost-probe.m3u8")!)
+        let source = PlayerStreamSource(
+            metricsID: "speed-boost-buffer-probe",
+            videoURL: URL(string: "https://example.com/video.m4s"),
+            audioURL: URL(string: "https://example.com/audio.m4s"),
+            videoStream: nil, audioStream: nil, alternateVideoRenditions: [],
+            referer: "https://www.bilibili.com", httpHeaders: [:], title: "Buffer Lift Probe",
+            durationHint: 120, isLiveStream: false, isLiveHLS: false, liveHLSFormat: nil,
+            resumeTime: 0, dynamicRange: .sdr, cdnPreference: .automatic)
+        // Already-large buffer (6.0s) must never be shrunk by temporary rate switches.
         engine.debugInstallCurrentItemForRateTest(
-            item, preferredForwardBufferDuration: 6.0, audioTimePitchAlgorithm: .timeDomain)
+            item, preferredForwardBufferDuration: 6.0, audioTimePitchAlgorithm: .timeDomain, source: source)
         engine.setTemporaryPlaybackRate(1.5)
         XCTAssertEqual(engine.debugDefaultRate, 1.5, accuracy: 0.001)
         XCTAssertEqual(item.audioTimePitchAlgorithm, .timeDomain)
@@ -213,6 +424,27 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
         XCTAssertEqual(engine.debugDefaultRate, 1.0, accuracy: 0.001)
         XCTAssertEqual(item.audioTimePitchAlgorithm, .timeDomain)
         XCTAssertEqual(item.preferredForwardBufferDuration, 6.0, accuracy: 0.001)
+
+        // Tiny separated-track buffer (0.6s) must lift to highRateForwardBufferDuration at 2.0x.
+        item.preferredForwardBufferDuration = 0.6
+        engine.setTemporaryPlaybackRate(2.0)
+        XCTAssertGreaterThanOrEqual(
+            item.preferredForwardBufferDuration, PlaybackEnvironment.current.highRateForwardBufferDuration - 0.001)
+        XCTAssertEqual(item.audioTimePitchAlgorithm, .timeDomain)
+
+        // Keep-up KVO must not call beginPlayback when player is already playing at the target rate.
+        XCTAssertFalse(
+            AVPlayerHLSBridgeEngine.shouldTriggerBeginPlaybackOnKeepUp(
+                timeControlStatus: .playing, actualRate: 2.0, targetRate: 2.0))
+        XCTAssertTrue(
+            AVPlayerHLSBridgeEngine.shouldTriggerBeginPlaybackOnKeepUp(
+                timeControlStatus: .playing, actualRate: 1.0, targetRate: 2.0))
+        XCTAssertTrue(
+            AVPlayerHLSBridgeEngine.shouldTriggerBeginPlaybackOnKeepUp(
+                timeControlStatus: .waitingToPlayAtSpecifiedRate, actualRate: 0.0, targetRate: 2.0))
+        XCTAssertTrue(
+            AVPlayerHLSBridgeEngine.shouldTriggerBeginPlaybackOnKeepUp(
+                timeControlStatus: .paused, actualRate: 0.0, targetRate: 1.0))
     }
     @MainActor func testRePressingDuringRestoringPhaseCancelsIdleTransitionAndReboostsImmediately() async throws {
         let player = PlayerStateViewModel(
@@ -296,39 +528,24 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(35))
         XCTAssertEqual(snapshotChangeCount, 0)
     }
-    @MainActor func testReleaseDecelerationStepsSmoothlyFromTwoTimesToOneTimes() async throws {
-        let steps = PlayerSpeedBoostPolicy.releaseDecelerationSteps(from: 2.0, to: 1.0)
-        XCTAssertEqual(steps.count, 3)
-        XCTAssertEqual(steps[0], 1.58, accuracy: 0.001)
-        XCTAssertEqual(steps[1], 1.24, accuracy: 0.001)
-        XCTAssertEqual(steps[2], 1.0, accuracy: 0.001)
+    @MainActor func testReleaseRestoresDirectlyToBaselineInSingleStep() {
+        XCTAssertEqual(PlayerSpeedBoostPolicy.releaseDecelerationSteps(from: 2.0, to: 1.0), [1.0])
         XCTAssertEqual(PlayerSpeedBoostPolicy.releaseDecelerationSteps(from: 1.25, to: 1.0), [1.0])
 
         let engine = AVPlayerHLSBridgeEngine()
         defer { engine.stop() }
         let player = PlayerStateViewModel(
-            videoURL: nil, audioURL: nil, title: "Smooth Release Probe", referer: "https://www.bilibili.com",
+            videoURL: nil, audioURL: nil, title: "Direct Release Probe", referer: "https://www.bilibili.com",
             engine: engine)
         defer { player.stop() }
         player.setPlaybackRate(.x10)
         engine.onPlaybackStateChange?(.playing)
-        let model = PlayerSpeedBoostModel()
+        let model = player.speedBoostModel
         XCTAssertTrue(model.beginIfNeeded(playerViewModel: player, isSurfacePlaying: true, hidePlaybackControls: {}))
         XCTAssertEqual(engine.debugDefaultRate, 2.0, accuracy: 0.001)
         model.end(reason: .gestureEnded, playerViewModel: player, showPlaybackControls: {})
-        // Logical rate restores immediately while engine begins ease-out deceleration.
+        // Both logical rate and engine defaultRate restore directly in one clean step (no 3-step ramp).
         XCTAssertEqual(player.playbackRate, .x10)
-        XCTAssertEqual(engine.debugDefaultRate, 1.58, accuracy: 0.001)
-        try await Task.sleep(for: .milliseconds(55))
-        XCTAssertEqual(engine.debugDefaultRate, 1.24, accuracy: 0.001)
-        try await Task.sleep(for: .milliseconds(60))
-        XCTAssertEqual(engine.debugDefaultRate, 1.0, accuracy: 0.001)
-
-        // Interruption mid-deceleration immediately snaps engine to baseline.
-        XCTAssertTrue(model.beginIfNeeded(playerViewModel: player, isSurfacePlaying: true, hidePlaybackControls: {}))
-        model.end(reason: .gestureEnded, playerViewModel: player, showPlaybackControls: {})
-        XCTAssertEqual(engine.debugDefaultRate, 1.58, accuracy: 0.001)
-        model.end(reason: .background, playerViewModel: player, showPlaybackControls: {})
         XCTAssertEqual(engine.debugDefaultRate, 1.0, accuracy: 0.001)
     }
 }

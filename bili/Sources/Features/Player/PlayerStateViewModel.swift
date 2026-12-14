@@ -387,6 +387,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
     var requestedAudioStream: DASHStream? { streamSource.audioStream }
     private(set) var lastUserSeekAt: Date?
     let playbackClock = PlayerPlaybackClock()
+    let speedBoostModel = PlayerSpeedBoostModel()
+    private var hasAppliedInitialDefaultPlaybackRate = false
     private(set) var wantsAutoplay = true
     #if DEBUG
         private var debugManualPauseStartedAt: Double?
@@ -2549,6 +2551,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             return }
         isStopping = true
         isTerminated = true
+        speedBoostModel.end(reason: .terminated, playerViewModel: self, showPlaybackControls: {})
         isPlaybackStoppedForAppBackground = false
         didPrepareStoppedAppBackgroundPlayback = false
         shouldResumePlaybackAfterAppBackground = false
@@ -3073,9 +3076,17 @@ enum PlayerScrubInteractionSource: String, Sendable {
         } else { signpostMessage = "mode=step delta=\(String(format: "%.2f", interval)) skipped" }
         invalidatePictureInPicturePlaybackState()
     }
+    func applyDefaultPlaybackRateIfNeeded(_ rate: BiliPlaybackRate) {
+        guard !isTerminated, !hasAppliedInitialDefaultPlaybackRate else { return }
+        hasAppliedInitialDefaultPlaybackRate = true
+        guard speedBoostModel.phase == .idle else { return }
+        setPlaybackRate(rate)
+    }
     func setPlaybackRate(_ rate: BiliPlaybackRate) {
         guard !isTerminated else { return }
+        speedBoostModel.clearForExplicitRateChange()
         guard playbackRate != rate else { return }
+        hasAppliedInitialDefaultPlaybackRate = true
         playbackRate = rate
         engine.setPlaybackRate(rate.rawValue)
         syncRemotePlaybackControls()
@@ -3092,14 +3103,20 @@ enum PlayerScrubInteractionSource: String, Sendable {
         engine.setTemporaryPlaybackRate(rawRate)
         if let matched = BiliPlaybackRate(rawValue: rawRate), playbackRate != matched { playbackRate = matched }
     }
-    func restoreLogicalPlaybackRate(_ rate: BiliPlaybackRate, initialEngineRate: Double) {
+    func commitLockedPlaybackRate(_ rawRate: Double) {
         guard !isTerminated else { return }
-        if playbackRate != rate { playbackRate = rate }
-        engine.setTemporaryPlaybackRate(initialEngineRate)
+        if let matched = BiliPlaybackRate(rawValue: rawRate), playbackRate != matched { playbackRate = matched }
+        engine.syncPlaybackRateMetadata(rawRate)
+        syncRemotePlaybackControls()
+        rescheduleTimeObserverIfNeeded()
+        invalidatePictureInPicturePlaybackState()
     }
-    func setTemporaryEnginePlaybackRate(_ rawRate: Double) {
+    func syncRestoredPlaybackRateMetadata(_ rate: BiliPlaybackRate) {
         guard !isTerminated else { return }
-        engine.setTemporaryPlaybackRate(rawRate)
+        engine.syncPlaybackRateMetadata(rate.rawValue)
+        syncRemotePlaybackControls()
+        rescheduleTimeObserverIfNeeded()
+        invalidatePictureInPicturePlaybackState()
     }
     func recordSpeedBoostMetric(_ message: String) {
         PlayerMetricsLog.signpostEvent("PlayerSpeedBoost", message: message)

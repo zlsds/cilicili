@@ -265,6 +265,7 @@ struct PlayerQualityControlItem: Identifiable {
     func stop()
     func setPlaybackRate(_ rate: Double)
     func setTemporaryPlaybackRate(_ rate: Double)
+    func syncPlaybackRateMetadata(_ rate: Double)
     func setPreferredPeakBitRate(_ bitRate: Double?)
     func setVolume(_ volume: Float)
     func setMuted(_ isMuted: Bool)
@@ -344,6 +345,7 @@ extension PlayerRenderingEngine {
     func setDanmakuControls(isEnabled _: Bool, onToggle _: (() -> Void)?, onShowSettings _: (() -> Void)?) {}
     func setQualityControls(_: PlayerQualityControls?) {}
     func setTemporaryPlaybackRate(_ rate: Double) { setPlaybackRate(rate) }
+    func syncPlaybackRateMetadata(_: Double) {}
     var isExternalPlaybackActive: Bool { false }
     var onExternalPlaybackActiveChange: (@MainActor (Bool) -> Void)? {
         get { nil }

@@ -841,17 +841,21 @@ extension UIView {
     private weak var playerViewController: AVPlayerViewController?
     private weak var viewModel: PlayerStateViewModel?
     private let hudModel = NativePlayerSurfaceGestureHUDModel()
-    private let speedBoostModel = PlayerSpeedBoostModel()
+    private let fallbackSpeedBoostModel = PlayerSpeedBoostModel()
+    private var speedBoostModel: PlayerSpeedBoostModel { viewModel?.speedBoostModel ?? fallbackSpeedBoostModel }
     private let systemControlsController = PlayerSystemControlsController()
     private let volumeHostView = UIView(frame: .zero)
     private let volumeView = MPVolumeView(frame: PlayerSystemControlsHostView.hiddenVolumeViewFrame)
     private lazy var hostingController: UIHostingController<NativePlayerSurfaceGestureHUD> = {
-        let controller = UIHostingController(rootView: NativePlayerSurfaceGestureHUD(
-                model: hudModel, speedBoostModel: speedBoostModel,
-                onUnlockSpeedBoost: { [weak self] in self?.unlockSpeedBoost() }))
+        let controller = UIHostingController(rootView: makeHUDRootView())
         controller.overrideUserInterfaceStyle = .dark
         return controller
     }()
+    private func makeHUDRootView() -> NativePlayerSurfaceGestureHUD {
+        NativePlayerSurfaceGestureHUD(
+            model: hudModel, speedBoostModel: speedBoostModel,
+            onUnlockSpeedBoost: { [weak self] in self?.unlockSpeedBoost() })
+    }
     private lazy var doubleTapGesture = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
     private lazy var panGesture = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
     private lazy var longPressGesture = UILongPressGestureRecognizer(
@@ -912,6 +916,7 @@ extension UIView {
         if self.viewModel !== viewModel {
             cancelActiveInteraction(speedBoostReason: .playerChanged)
             self.viewModel = viewModel
+            hostingController.rootView = makeHUDRootView()
         }
         guard let containerView = playerViewController.contentOverlayView else { return }
         if self.playerViewController === playerViewController, hostingController.view.superview === containerView {
@@ -960,6 +965,7 @@ extension UIView {
         removeHostedViews()
         playerViewController = nil
         viewModel = nil
+        hostingController.rootView = makeHUDRootView()
     }
     private func configureGestureRecognizersIfNeeded() {
         let hostedView = hostingController.view!
@@ -1162,10 +1168,8 @@ extension UIView {
         endCustomGestureControlsSuppressionIfNeeded()
     }
     private func endSpeedBoostIfActive(reason: PlayerSpeedBoostEndReason) {
-        let shouldEndLocked = reason != .gestureEnded && speedBoostModel.phase == .locked
-        let shouldFlushRestoring = reason.isInterruption && speedBoostModel.phase == .restoring
+        let shouldEndLocked = reason.endsLockedBoost && speedBoostModel.phase == .locked
         let wasActive = isSpeedBoostGestureActive || speedBoostModel.phase == .boosting || shouldEndLocked
-            || shouldFlushRestoring
         isSpeedBoostGestureActive = false
         if wasActive, let viewModel {
             speedBoostModel.end(reason: reason, playerViewModel: viewModel, showPlaybackControls: {})

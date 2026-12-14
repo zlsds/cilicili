@@ -647,7 +647,7 @@ struct BiliPlayerViewRuntimeContextBuilder {
         visibilityActions.syncSecondaryControlsPresentation(configuration.isSecondaryControlsPresented)
         viewModel.setPictureInPictureEnabled(isPictureInPictureEnabled)
         viewModel.setVideoGravity(videoGravity)
-        viewModel.setPlaybackRate(BiliPlaybackRate(rawValue: libraryStore.defaultPlaybackRate) ?? .x10)
+        viewModel.applyDefaultPlaybackRateIfNeeded(BiliPlaybackRate(rawValue: libraryStore.defaultPlaybackRate) ?? .x10)
         if viewModel.wantsAutoplay { viewModel.play() }
         startProgressReporter()
         if configuration.isLayoutTransitioning {
@@ -655,7 +655,9 @@ struct BiliPlayerViewRuntimeContextBuilder {
         } else { visibilityActions.scheduleAutoHide() }
     }
     private func handlePlayerChange() {
-        speedBoostActions.end(reason: .playerChanged)
+        if speedBoostModel.phase != .locked {
+            speedBoostActions.end(reason: .playerChanged)
+        }
         seekPreviewModel.endScrub()
         seekTransitionSnapshotModel.release(immediate: true)
         rotationTransitionSnapshotModel.release(immediate: true)

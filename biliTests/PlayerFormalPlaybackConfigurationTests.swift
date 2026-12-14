@@ -1656,7 +1656,8 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
         for _ in 0..<25 where controller.debugSpeedBoostPhase != .idle { try await Task.sleep(for: .milliseconds(40)) }
         XCTAssertEqual(controller.debugSpeedBoostPhase, .idle)
         XCTAssertFalse(controller.debugIsSpeedBoostIndicatorVisible)
-        // Slide up to lock, then verify detaching while locked still restores original rate (1.5x).
+        // Slide up to lock, then verify detaching & re-attaching (e.g. native fullscreen / PiP reparenting)
+        // preserves locked speed and HUD, while unlock & stop restore/clear cleanly.
         player.setPlaybackRate(.x15)
         controller.debugTriggerLongPress(state: .began, location: CGPoint(x: 195, y: 110), containerWidth: bounds.width)
         XCTAssertEqual(player.playbackRate, .x20)
@@ -1665,16 +1666,37 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
             state: .changed, location: CGPoint(x: 195, y: 50), containerWidth: bounds.width)
         controller.debugTriggerLongPress(state: .ended)
         XCTAssertEqual(controller.debugSpeedBoostPhase, .locked)
+        XCTAssertEqual(player.speedBoostModel.phase, .locked)
         XCTAssertEqual(player.playbackRate, .x20)
         // A rejected edge long-press ending must not disrupt the locked boost.
         controller.debugTriggerLongPress(state: .began, location: CGPoint(x: 8, y: 110), containerWidth: bounds.width)
         controller.debugTriggerLongPress(state: .ended)
         XCTAssertEqual(controller.debugSpeedBoostPhase, .locked)
         XCTAssertEqual(player.playbackRate, .x20)
+        // Detaching surface preserves locked speed on the player while detached controller falls back to idle.
         surface.detachPlayerSurface()
+        XCTAssertEqual(player.playbackRate, .x20)
+        XCTAssertEqual(player.speedBoostModel.phase, .locked)
+        XCTAssertEqual(controller.debugSpeedBoostPhase, .idle)
+        // Re-attaching surface rebinds controller HUD to the player's locked speed boost.
+        surface.setPlayerViewModel(player, prefersNativePlaybackControls: true)
+        player.attachSurface(surface, prefersNativePlaybackControls: true)
+        XCTAssertEqual(controller.debugSpeedBoostPhase, .locked)
+        XCTAssertEqual(controller.debugSpeedBoostDisplayedRate, .x20)
+        XCTAssertTrue(controller.debugIsSpeedBoostIndicatorVisible)
+        // Explicit unlock restores original 1.5x baseline rate.
+        player.speedBoostModel.unlock(playerViewModel: player) {}
         XCTAssertEqual(player.playbackRate, .x15)
-        XCTAssertNotEqual(controller.debugSpeedBoostPhase, .boosting)
-        XCTAssertNotEqual(controller.debugSpeedBoostPhase, .locked)
+        XCTAssertEqual(controller.debugSpeedBoostPhase, .restoring)
+        // Locking again and stopping the player ends locked state via .terminated.
+        controller.debugTriggerLongPress(state: .began, location: CGPoint(x: 195, y: 110), containerWidth: bounds.width)
+        controller.debugTriggerLongPress(
+            state: .changed, location: CGPoint(x: 195, y: 50), containerWidth: bounds.width)
+        controller.debugTriggerLongPress(state: .ended)
+        XCTAssertEqual(player.speedBoostModel.phase, .locked)
+        player.stop()
+        XCTAssertNotEqual(player.speedBoostModel.phase, .boosting)
+        XCTAssertNotEqual(player.speedBoostModel.phase, .locked)
     }
     @MainActor func testCoreVideoPlayerManagerUsesAVPlayer() {
         let manager = CoreVideoPlayerManager()
@@ -2040,6 +2062,8 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
     private(set) var pictureInPictureEnabledValues: [Bool] = []
     private(set) var backgroundPlaybackEnabledValues: [Bool] = []
     private(set) var stopPictureInPictureCallCount = 0
+    private(set) var invalidatePictureInPicturePlaybackStateCallCount = 0
+    private(set) var syncPlaybackRateMetadataRates: [Double] = []
     var switchToExternalDirectStreamResult = true
     private(set) var switchedExternalDirectStreamURLs: [URL] = []
     private(set) var switchedExternalDirectStreamHeaders: [[String: String]] = []
@@ -2124,6 +2148,7 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
         isPlaying = false
     }
     func setPlaybackRate(_: Double) {}
+    func syncPlaybackRateMetadata(_ rate: Double) { syncPlaybackRateMetadataRates.append(rate) }
     func setPreferredPeakBitRate(_: Double?) {}
     func setVolume(_ volume: Float) { self.volume = volume }
     func setMuted(_ isMuted: Bool) { self.isMuted = isMuted }
@@ -2171,7 +2196,7 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
         stopPictureInPictureCallCount += 1
         isPictureInPictureActive = false
     }
-    func invalidatePictureInPicturePlaybackState() {}
+    func invalidatePictureInPicturePlaybackState() { invalidatePictureInPicturePlaybackStateCallCount += 1 }
 }
 
 private struct ScrubButtonRowUIKitProbe: UIViewRepresentable {

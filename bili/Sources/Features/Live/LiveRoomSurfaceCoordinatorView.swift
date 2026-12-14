@@ -260,7 +260,6 @@ private struct LiveRoomSurfaceOnlyOverlay: View {
     @StateObject private var rotationTransitionSnapshotModel = PlayerRotationTransitionSnapshotModel()
     @StateObject private var seekTransitionSnapshotModel = PlayerRotationTransitionSnapshotModel()
     @StateObject private var appBackgroundRecoverySnapshotModel = PlayerRotationTransitionSnapshotModel()
-    @StateObject private var speedBoostModel = PlayerSpeedBoostModel()
     @StateObject private var seekPreviewBox = PlayerSeekPreviewModelBox()
     @StateObject private var playbackProgressCoordinator = PlayerPlaybackProgressCoordinator()
     @StateObject private var progressReporter = PlayerPlaybackProgressReporter()
@@ -270,6 +269,7 @@ private struct LiveRoomSurfaceOnlyOverlay: View {
     @State private var pendingPortraitCastTask: Task<Void, Never>?
     @StateObject private var screenLockModel = PlayerFullscreenScreenLockModel()
     @State private var isScreenLocked = false
+    private var speedBoostModel: PlayerSpeedBoostModel { playerViewModel.speedBoostModel }
     init(playerViewModel: PlayerStateViewModel, state: LiveRoomSurfaceHost.State,
         playbackControlsVisibility: PlayerPlaybackControlsVisibilityModel,
         danmakuOverlayState: LiveDanmakuOverlayState, viewModel: LiveRoomViewModel, dependencies: AppDependencies,

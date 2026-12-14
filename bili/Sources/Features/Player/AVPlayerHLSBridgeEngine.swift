@@ -754,17 +754,35 @@ import UIKit
         applyRateAwareAudioPitchAlgorithm()
         if player.rate > 0 { player.rate = currentRate }
     }
+    func syncPlaybackRateMetadata(_ rate: Double) {
+        let normalizedRate = max(Float(rate), 0.1)
+        currentRate = normalizedRate
+        player.defaultRate = normalizedRate
+        if !isSeekProtectionActive { applyRateAwareBuffering() }
+        applyRateAwareAudioPitchAlgorithm()
+    }
     func setTemporaryPlaybackRate(_ rate: Double) {
         let normalizedRate = max(Float(rate), 0.1)
         guard abs(currentRate - normalizedRate) > 0.001 else { return }
         let previousRate = currentRate
         currentRate = normalizedRate
         player.defaultRate = normalizedRate
+        if normalizedRate >= 1.75, !isDirectLiveHLS, !isSeekProtectionActive,
+            let item = player.currentItem, let source
+        {
+            let targetDuration = preferredForwardBufferDuration(for: source)
+            let liftedDuration = max(item.preferredForwardBufferDuration, targetDuration)
+            if abs(item.preferredForwardBufferDuration - liftedDuration) > 0.001 {
+                item.preferredForwardBufferDuration = liftedDuration
+            }
+        }
         if player.timeControlStatus == .playing && player.rate > 0 {
-            if normalizedRate > previousRate {
+            player.rate = normalizedRate
+            if normalizedRate > previousRate,
+                player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+                let item = player.currentItem, !item.isPlaybackBufferEmpty
+            {
                 player.playImmediately(atRate: normalizedRate)
-            } else {
-                player.rate = normalizedRate
             }
         } else if wantsPlayback && player.timeControlStatus == .waitingToPlayAtSpecifiedRate
             && normalizedRate < previousRate
@@ -1618,6 +1636,11 @@ import UIKit
     static func preferredAudioTimePitchAlgorithm(forRate rate: Float) -> AVAudioTimePitchAlgorithm {
         rate > 2.0 ? .varispeed : .timeDomain
     }
+    static func shouldTriggerBeginPlaybackOnKeepUp(
+        timeControlStatus: AVPlayer.TimeControlStatus, actualRate: Float, targetRate: Float
+    ) -> Bool {
+        timeControlStatus != .playing || abs(actualRate - targetRate) > 0.001
+    }
     private func applyRateAwareAudioPitchAlgorithm() {
         guard let item = player.currentItem else { return }
         applyRateAwareAudioPitchAlgorithm(to: item)
@@ -1628,7 +1651,8 @@ import UIKit
     }
     #if DEBUG
         func debugInstallCurrentItemForRateTest(_ item: AVPlayerItem, preferredForwardBufferDuration: TimeInterval,
-            audioTimePitchAlgorithm: AVAudioTimePitchAlgorithm? = nil) {
+            audioTimePitchAlgorithm: AVAudioTimePitchAlgorithm? = nil, source: PlayerStreamSource? = nil) {
+            self.source = source
             playerItem = item
             item.preferredForwardBufferDuration = preferredForwardBufferDuration
             if let audioTimePitchAlgorithm {
@@ -1722,7 +1746,13 @@ import UIKit
                     guard let self, self.wantsPlayback, self.isCurrentPlayerItem(item) else { return }
                     if isPlaybackLikelyToKeepUp {
                         self.cancelTerminalStallWatchdog()
-                        self.beginPlayback()
+                        if Self.shouldTriggerBeginPlaybackOnKeepUp(
+                            timeControlStatus: self.player.timeControlStatus,
+                            actualRate: self.player.rate,
+                            targetRate: self.currentRate
+                        ) {
+                            self.beginPlayback()
+                        }
                         self.publishPlaybackState(.playing)
                         self.maybeReleaseSeekProtectionIfReady(for: item, reason: "keepup")
                     } else {
