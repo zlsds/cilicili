@@ -1634,7 +1634,7 @@ import UIKit
         item.preferredForwardBufferDuration = preferredForwardBufferDuration(for: source)
     }
     static func preferredAudioTimePitchAlgorithm(forRate rate: Float) -> AVAudioTimePitchAlgorithm {
-        rate > 2.0 ? .varispeed : .timeDomain
+        rate > 2.0 ? .varispeed : .spectral
     }
     static func shouldTriggerBeginPlaybackOnKeepUp(
         timeControlStatus: AVPlayer.TimeControlStatus, actualRate: Float, targetRate: Float

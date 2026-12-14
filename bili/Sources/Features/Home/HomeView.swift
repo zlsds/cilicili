@@ -36,10 +36,10 @@ nonisolated enum HomeTopBannerPresentationPolicy {
 
 nonisolated enum HomeFloatingRefreshPolicy {
     static func showsFloatingRefreshButton(userInterfaceIdiom: UIUserInterfaceIdiom) -> Bool {
-        userInterfaceIdiom == .pad
+        userInterfaceIdiom == .pad || userInterfaceIdiom == .phone
     }
     static func hidesLastSeenMarkerCard(userInterfaceIdiom: UIUserInterfaceIdiom) -> Bool {
-        userInterfaceIdiom == .pad
+        userInterfaceIdiom == .pad || userInterfaceIdiom == .phone
     }
 }
 
@@ -258,14 +258,16 @@ struct HomeFeedScreenContent: View {
         }.background(layout.homeFeedBackground).overlay(alignment: .top) { topBannerOverlay }
             .overlay(alignment: .bottomTrailing) {
                 if HomeFloatingRefreshPolicy.showsFloatingRefreshButton(userInterfaceIdiom: idiom) {
+                    let isCompactWidth = horizontalSizeClass == .compact
                     HomeFloatingRefreshButton(
-                        isRefreshing: viewModel.isRefreshing || viewModel.isUserRefreshing
+                        isRefreshing: viewModel.isRefreshing || viewModel.isUserRefreshing,
+                        accessibilityLabel: viewModel.mode == .popular ? "刷新热门" : "刷新推荐"
                     ) {
                         actionStore.scroll.requestScrollToTop(animated: true)
                         Task { await viewModel.refreshFromUserPull() }
                     }
-                    .padding(.trailing, 24)
-                    .padding(.bottom, 24)
+                    .padding(.trailing, isCompactWidth ? 16 : 24)
+                    .padding(.bottom, isCompactWidth ? 16 : 24)
                 }
             }.task {
             runtimeSettings.bind(dependencies.libraryStore)
@@ -432,6 +434,7 @@ private struct HomeFloatingRefreshButton: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.appThemeTintColor) private var appTintColor
     let isRefreshing: Bool
+    var accessibilityLabel: String = "刷新推荐"
     let action: () -> Void
     @State private var spinCount = 0
     var body: some View {
@@ -453,7 +456,7 @@ private struct HomeFloatingRefreshButton: View {
         .buttonStyle(.plain)
         .disabled(isRefreshing)
         .opacity(isRefreshing ? 0.72 : 1)
-        .accessibilityLabel("刷新推荐")
+        .accessibilityLabel(accessibilityLabel)
         .accessibilityIdentifier("home.feed.floatingRefreshButton")
     }
 }

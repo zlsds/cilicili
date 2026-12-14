@@ -379,7 +379,10 @@ private struct HomeFeedBottomSafeAreaPadding: ViewModifier {
     let isRegularWidth: Bool
     @ViewBuilder func body(content: Content) -> some View {
         if isRegularWidth {
-            content.safeAreaPadding(.bottom, UIDevice.current.userInterfaceIdiom == .pad ? 84 : 20)
+            content.safeAreaPadding(
+                .bottom,
+                HomeFloatingRefreshPolicy.showsFloatingRefreshButton(
+                    userInterfaceIdiom: UIDevice.current.userInterfaceIdiom) ? 84 : 20)
         } else {
             content.rootFloatingTabBarContentPadding()
         }

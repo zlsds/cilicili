@@ -184,7 +184,7 @@ struct PlaybackSessionSnapshot: Equatable {
     private nonisolated static func defaultActivate() -> Bool {
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .moviePlayback, options: [])
+            try session.setCategory(.playback, mode: .default, options: [])
             try session.setActive(true)
             return true
         } catch { return false }

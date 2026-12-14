@@ -188,12 +188,12 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
         XCTAssertEqual(player.playbackRate, .x10)
         XCTAssertFalse(visibilityModel.isVisible)
     }
-    @MainActor func testAudioTimePitchAlgorithmStaysTimeDomainAcrossSmoothRates() {
-        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 0.75), .timeDomain)
-        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 1.0), .timeDomain)
-        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 1.25), .timeDomain)
-        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 1.5), .timeDomain)
-        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 2.0), .timeDomain)
+    @MainActor func testAudioTimePitchAlgorithmStaysSpectralAcrossSmoothRates() {
+        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 0.75), .spectral)
+        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 1.0), .spectral)
+        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 1.25), .spectral)
+        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 1.5), .spectral)
+        XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 2.0), .spectral)
         XCTAssertEqual(AVPlayerHLSBridgeEngine.preferredAudioTimePitchAlgorithm(forRate: 2.5), .varispeed)
     }
     @MainActor func testLockedIndicatorPrimaryTextOmitsCancelHint() {
@@ -411,18 +411,18 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
             resumeTime: 0, dynamicRange: .sdr, cdnPreference: .automatic)
         // Already-large buffer (6.0s) must never be shrunk by temporary rate switches.
         engine.debugInstallCurrentItemForRateTest(
-            item, preferredForwardBufferDuration: 6.0, audioTimePitchAlgorithm: .timeDomain, source: source)
+            item, preferredForwardBufferDuration: 6.0, audioTimePitchAlgorithm: .spectral, source: source)
         engine.setTemporaryPlaybackRate(1.5)
         XCTAssertEqual(engine.debugDefaultRate, 1.5, accuracy: 0.001)
-        XCTAssertEqual(item.audioTimePitchAlgorithm, .timeDomain)
+        XCTAssertEqual(item.audioTimePitchAlgorithm, .spectral)
         XCTAssertEqual(item.preferredForwardBufferDuration, 6.0, accuracy: 0.001)
         engine.setTemporaryPlaybackRate(2.0)
         XCTAssertEqual(engine.debugDefaultRate, 2.0, accuracy: 0.001)
-        XCTAssertEqual(item.audioTimePitchAlgorithm, .timeDomain)
+        XCTAssertEqual(item.audioTimePitchAlgorithm, .spectral)
         XCTAssertEqual(item.preferredForwardBufferDuration, 6.0, accuracy: 0.001)
         engine.setTemporaryPlaybackRate(1.0)
         XCTAssertEqual(engine.debugDefaultRate, 1.0, accuracy: 0.001)
-        XCTAssertEqual(item.audioTimePitchAlgorithm, .timeDomain)
+        XCTAssertEqual(item.audioTimePitchAlgorithm, .spectral)
         XCTAssertEqual(item.preferredForwardBufferDuration, 6.0, accuracy: 0.001)
 
         // Tiny separated-track buffer (0.6s) must lift to highRateForwardBufferDuration at 2.0x.
@@ -430,7 +430,7 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
         engine.setTemporaryPlaybackRate(2.0)
         XCTAssertGreaterThanOrEqual(
             item.preferredForwardBufferDuration, PlaybackEnvironment.current.highRateForwardBufferDuration - 0.001)
-        XCTAssertEqual(item.audioTimePitchAlgorithm, .timeDomain)
+        XCTAssertEqual(item.audioTimePitchAlgorithm, .spectral)
 
         // Keep-up KVO must not call beginPlayback when player is already playing at the target rate.
         XCTAssertFalse(
