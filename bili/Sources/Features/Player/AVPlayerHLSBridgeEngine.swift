@@ -77,10 +77,14 @@ import UIKit
     private var terminalStallTask: Task<Void, Never>?
     private var terminalStallGeneration = 0
     private var isStartupFastStartActive = false
+    private var isStandbyPrewarmMode = false
+    nonisolated static let standbyForwardBufferDuration: TimeInterval = 2.0
     private var manualPreferredPeakBitRate: Double?
     private var lastRecordedAccessLogStallCount = 0
     private var lastPlaybackFailureReason: HLSBridgeFailureReason?
     private var playbackGeneration = 0
+    private var prepareRequestGeneration = 0
+    private var playbackIntentResetGeneration = 0
     private var playbackFailureRecoveryAttempts: [String: Int] = [:]
     private var isPlaybackFailureRecoveryInProgress = false
     private var isStopped = true
@@ -194,11 +198,23 @@ import UIKit
         var debugLocalBridgeRequestCounts: (total: Int, manifests: Int)? { hlsBridge?.requestCountSnapshot() }
         var debugPlaybackRate: Float { currentRate }
         var debugActualPlayerRate: Float { player.rate }
+        var debugHasAttachedVideoOutput: Bool { videoOutput != nil }
+        var debugHasFirstFrameWatchdogTask: Bool { firstFrameWatchdogTask != nil }
+        var debugIsExternalPlaybackActiveOverride: Bool?
         func debugTearDownCurrentItemForReplacement() {
             tearDownCurrentItemForReplacement()
         }
     #endif
-    var isExternalPlaybackActive: Bool { player.isExternalPlaybackActive }
+    var isExternalPlaybackActive: Bool {
+        #if DEBUG
+            if let debugIsExternalPlaybackActiveOverride { return debugIsExternalPlaybackActiveOverride }
+        #endif
+        return player.isExternalPlaybackActive
+    }
+    private var shouldPreserveCurrentItemForActiveSessionRecovery: Bool {
+        !isStopped && player.currentItem != nil
+            && (isPictureInPictureActive || viewModel?.isPictureInPictureActive == true || isExternalPlaybackActive)
+    }
     func setExternalPlaybackAllowed(_ allowed: Bool) {
         player.allowsExternalPlayback = allowed
         player.usesExternalPlaybackWhileExternalScreenIsActive = allowed
@@ -251,7 +267,6 @@ import UIKit
     func attachSurface(_ surface: UIView) {
         pendingSurfaceDetachTask?.cancel()
         pendingSurfaceDetachTask = nil
-        isVideoSurfaceSuspendedForBackgroundPlayback = false
         surfaceView = surface
         PlaybackDiagnosticsExperiment.onDisplayPolicyChange = { [weak self] in self?.refreshDisplayDynamicRangePolicy()
         }
@@ -261,9 +276,18 @@ import UIKit
         if let playerViewController {
             configureNativePlaybackController(playerViewController)
             removePlayerLayer()
-        } else {
+        } else if !isVideoSurfaceSuspendedForBackgroundPlayback {
             let layer = ensurePlayerLayer(in: surface)
             if layer.player !== player { layer.player = player }
+        } else if let playerLayer {
+            if playerLayer.superlayer !== surface.layer {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                playerLayer.removeFromSuperlayer()
+                surface.layer.insertSublayer(playerLayer, at: 0)
+                CATransaction.commit()
+            }
+            if playerLayer.player != nil { playerLayer.player = nil }
         }
         refreshSurfaceLayout()
     }
@@ -298,6 +322,10 @@ import UIKit
             }
         #endif
         configureAudioSession()
+        if let item = playerItem, player.currentItem === item {
+            ensureVideoOutputAttached(to: item)
+            if !didReportFirstFrame { ensurePeriodicTimeObserver() }
+        }
         if let playerViewController {
             let needsControllerRebind = forcingControllerRebind || playerViewController.player !== player
                 || !playerViewController.isReadyForDisplay
@@ -313,6 +341,7 @@ import UIKit
                 playerViewController.view.setNeedsDisplay()
                 playerViewController.view.layer.setNeedsDisplay()
             }
+            scheduleFirstFrameWatchdogIfNeeded(reason: "surface-recovered")
             return }
         guard let surfaceView else { return }
         let layer = ensurePlayerLayer(in: surfaceView)
@@ -323,6 +352,7 @@ import UIKit
         refreshSurfaceLayout()
         layer.setNeedsLayout()
         layer.setNeedsDisplay()
+        scheduleFirstFrameWatchdogIfNeeded(reason: "surface-recovered")
     }
     private func cancelFrameSeedTasks() {
         asyncFirstFrameSeedTask?.cancel()
@@ -350,6 +380,7 @@ import UIKit
             recoverSurface()
             return false
         }
+        isVideoSurfaceSuspendedForBackgroundPlayback = false
         cancelFrameSeedTasks()
         if let videoOutput { item.remove(videoOutput) }
         videoOutput = nil
@@ -375,6 +406,7 @@ import UIKit
         let item = AVPlayerItem(asset: asset)
         Self.applyDolbyVisionMetadataPolicy(to: item, source: source)
         playbackGeneration = recoveryGeneration
+        prepareRequestGeneration &+= 1
         silencePlayerImmediately()
         player.cancelPendingPrerolls()
         oldItem.cancelPendingSeeks()
@@ -422,6 +454,7 @@ import UIKit
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
         playbackGeneration &+= 1
+        prepareRequestGeneration &+= 1
         let generation = playbackGeneration
         let oldItem = playerItem
         itemReadinessTimeoutTask?.cancel()
@@ -485,9 +518,9 @@ import UIKit
         installContentOverlayIfPossible()
     }
     func attachNativePlaybackController(_ controller: AVPlayerViewController) {
-        isVideoSurfaceSuspendedForBackgroundPlayback = false
         if playerViewController !== controller { releaseNativePlaybackController() }
         playerViewController = controller
+        if isVideoSurfaceSuspendedForBackgroundPlayback, controller.player === player { controller.player = nil }
         configureNativePlaybackController(controller)
         installContentOverlayIfPossible()
         removePlayerLayer()
@@ -511,12 +544,17 @@ import UIKit
         // Disconnect visual sinks before AVKit/WindowServer tears down foreground
         // video surfaces so AVPlayer continues audio-only playback without stalling.
         isVideoSurfaceSuspendedForBackgroundPlayback = true
+        cancelFirstFrameWatchdog()
         if let playerViewController, playerViewController.player != nil { playerViewController.player = nil }
         if let playerLayer, playerLayer.player != nil { playerLayer.player = nil }
     }
     func restoreVideoSurfaceAfterBackgroundPlayback() {
         guard isVideoSurfaceSuspendedForBackgroundPlayback else { return }
         isVideoSurfaceSuspendedForBackgroundPlayback = false
+        if !isStopped, let item = playerItem, player.currentItem === item {
+            ensureVideoOutputAttached(to: item)
+            if !didReportFirstFrame { ensurePeriodicTimeObserver() }
+        }
         if let playerViewController {
             if playerViewController.player !== player { playerViewController.player = player }
             configureNativePlaybackController(playerViewController)
@@ -528,6 +566,7 @@ import UIKit
             if layer.player !== player { layer.player = player }
             refreshSurfaceLayout()
         }
+        scheduleFirstFrameWatchdogIfNeeded(reason: "surface-restored")
     }
     func detachNativePlaybackController(_ controller: AVPlayerViewController) {
         guard playerViewController === controller else { return }
@@ -543,6 +582,14 @@ import UIKit
         if let controller, controller.player === player { controller.player = nil }
     }
     func prepare(source: PlayerStreamSource) async throws {
+        try await prepare(source: source, preservesCurrentItemUntilReplacement: false)
+    }
+    func preparePreservingCurrentItemUntilReplacement(source: PlayerStreamSource) async throws {
+        try await prepare(
+            source: source,
+            preservesCurrentItemUntilReplacement: shouldPreserveCurrentItemForActiveSessionRecovery)
+    }
+    private func prepare(source: PlayerStreamSource, preservesCurrentItemUntilReplacement: Bool) async throws {
         let prepareStart = CACurrentMediaTime()
         let signpostState = PlayerMetricsLog.beginSignpostedInterval(
             "AVPlayerBridgePrepare", message: "id=\(source.metricsID) dash=\(source.audioURL != nil)")
@@ -550,44 +597,71 @@ import UIKit
         defer {
             PlayerMetricsLog.endSignpostedInterval("AVPlayerBridgePrepare", signpostState, message: signpostMessage)
         }
-        playbackGeneration &+= 1
-        let generation = playbackGeneration
-        isStopped = false
-        isVideoSurfaceSuspendedForBackgroundPlayback = false
-        invalidateAudioSessionActivation()
-        tearDownCurrentItemForReplacement()
+        prepareRequestGeneration &+= 1
+        let requestGeneration = prepareRequestGeneration
+        let baselinePlaybackGeneration = playbackGeneration
+        let targetGeneration = baselinePlaybackGeneration &+ 1
+        if !preservesCurrentItemUntilReplacement {
+            playbackGeneration = targetGeneration
+            isStopped = false
+            invalidateAudioSessionActivation()
+            tearDownCurrentItemForReplacement()
+            self.source = source
+            let recoveryKey = playbackFailureRecoveryKey(for: source)
+            if !isPlaybackFailureRecoveryInProgress { playbackFailureRecoveryAttempts[recoveryKey] = 0 }
+            wantsPlayback = false
+            didReportFirstFrame = false
+            didSeekDirectLiveHLS = false
+            isStartupFastStartActive = false
+            manualPreferredPeakBitRate = nil
+            lastRecordedAccessLogStallCount = 0
+            lastPlaybackFailureReason = nil
+            seekWarmupTask?.cancel()
+            seekWarmupTask = nil
+            resetSeekProtectionAndWatchdogs()
+            applyTargetAudioState()
+        }
         audioSession.prewarmIfNeeded()
-        self.source = source
         PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID, title: source.title,
             message: "streamInfo" + " video=\(source.videoStream?.codecs ?? "-")"
                 + " res=\(source.videoStream?.resolutionLabel ?? "-")" + " fps=\(source.videoStream?.frameRate ?? "-")"
                 + " audio=\(source.audioStream?.codecs ?? "-")" + " range=\(source.dynamicRange.rawValue)"
                 + " hw=\(source.videoStream?.isHardwareDecodingCompatibleVideo ?? false)")
-        let recoveryKey = playbackFailureRecoveryKey(for: source)
-        if !isPlaybackFailureRecoveryInProgress { playbackFailureRecoveryAttempts[recoveryKey] = 0 }
-        wantsPlayback = false
-        didReportFirstFrame = false
-        didSeekDirectLiveHLS = false
-        isStartupFastStartActive = false
-        manualPreferredPeakBitRate = nil
-        lastRecordedAccessLogStallCount = 0
-        lastPlaybackFailureReason = nil
-        seekWarmupTask?.cancel()
-        seekWarmupTask = nil
-        resetSeekProtectionAndWatchdogs()
-        applyTargetAudioState()
         onLoadingProgressChange?(0.18)
         recordPrepareStage(source: source, stage: "start", startedAt: prepareStart)
-        publishPlaybackState(.preparing)
+        if !preservesCurrentItemUntilReplacement { publishPlaybackState(.preparing) }
         let prepared: PreparedPlayerItem
         do {
             prepared = try await Self.makePlayerItem(source: source,
-                onRemoteFailure: { [weak self] reason in self?.handleHLSRemoteFailure(reason, generation: generation) })
+                onRemoteFailure: { [weak self] reason in
+                    self?.handleHLSRemoteFailure(reason, generation: targetGeneration)
+                })
         } catch {
-            lastPlaybackFailureReason = prepareFailureReason(for: error, source: source)
+            if !preservesCurrentItemUntilReplacement {
+                if isCurrentPlaybackGeneration(targetGeneration) {
+                    lastPlaybackFailureReason = prepareFailureReason(for: error, source: source)
+                }
+            } else if !isStopped,
+                prepareRequestGeneration == requestGeneration,
+                playbackGeneration == baselinePlaybackGeneration
+            {
+                lastPlaybackFailureReason = prepareFailureReason(for: error, source: source)
+            }
             throw error
         }
-        guard !Task.isCancelled, isCurrentPlaybackGeneration(generation) else {
+        let isStillCurrentPrepare: Bool
+        if preservesCurrentItemUntilReplacement {
+            isStillCurrentPrepare =
+                !Task.isCancelled && !isStopped
+                && prepareRequestGeneration == requestGeneration
+                && playbackGeneration == baselinePlaybackGeneration
+        } else {
+            isStillCurrentPrepare =
+                !Task.isCancelled
+                && isCurrentPlaybackGeneration(targetGeneration)
+                && prepareRequestGeneration == requestGeneration
+        }
+        guard isStillCurrentPrepare else {
             discardPreparedPlayerItem(prepared)
             signpostMessage = "id=\(source.metricsID) cancelled"
             return }
@@ -595,7 +669,47 @@ import UIKit
         recordPrepareStage(source: source, stage: "item", startedAt: prepareStart, extra:
                 "directLive=\(prepared.isDirectLiveHLS) bridge=\(prepared.bridge != nil) assets=\(prepared.assets.count)"
         )
-        removeCurrentItemObservers()
+        let oldItem = preservesCurrentItemUntilReplacement ? (player.currentItem ?? playerItem) : nil
+        let oldBridge = preservesCurrentItemUntilReplacement ? hlsBridge : nil
+        let oldVideoOutput = preservesCurrentItemUntilReplacement ? videoOutput : nil
+        let preservesAdoptedItem = preservesExistingPlayerItemUntilReplacement
+        if preservesCurrentItemUntilReplacement {
+            #if DEBUG
+                debugRecoveryEvent("sessionEnded", fields: ["reason": "itemOrSessionTransition"])
+            #endif
+            playbackGeneration = targetGeneration
+            invalidateAudioSessionActivation()
+            if !preservesAdoptedItem, let oldVideoOutput {
+                oldItem?.remove(oldVideoOutput)
+            }
+            itemReadinessTimeoutTask?.cancel()
+            itemReadinessTimeoutTask = nil
+            cancelFrameSeedTasks()
+            videoOutput = nil
+            lastVideoFrameImage = nil
+            removeCurrentItemObservers()
+            removePeriodicTimeObserver()
+            cancelLiveScrubPreview()
+            isPerformingSeek = false
+            seekGeneration &+= 1
+            seekWarmupTask?.cancel()
+            seekWarmupTask = nil
+            resetSeekProtectionAndWatchdogs()
+            self.source = source
+            let recoveryKey = playbackFailureRecoveryKey(for: source)
+            if !isPlaybackFailureRecoveryInProgress { playbackFailureRecoveryAttempts[recoveryKey] = 0 }
+            wantsPlayback = false
+            didReportFirstFrame = false
+            didSeekDirectLiveHLS = false
+            isStartupFastStartActive = false
+            manualPreferredPeakBitRate = nil
+            lastRecordedAccessLogStallCount = 0
+            lastPlaybackFailureReason = nil
+            applyTargetAudioState()
+            publishPlaybackState(.preparing)
+        } else {
+            removeCurrentItemObservers()
+        }
         playerItem = prepared.item
         hlsBridge = prepared.bridge
         pendingExternalDirectStreamResumeTime = nil
@@ -612,7 +726,11 @@ import UIKit
                 isDirectLiveHLS: prepared.isDirectLiveHLS, isLiveStream: source.isLiveStream)
         let item = prepared.item
         configureStartupBuffering(for: item, source: source)
-        attachVideoOutput(to: item)
+        if !isVideoSurfaceSuspendedForBackgroundPlayback {
+            attachVideoOutput(to: item)
+        } else {
+            videoOutput = nil
+        }
         if preservesExistingPlayerItemUntilReplacement {
             preservesExistingPlayerItemUntilReplacement = false
             let callback = onWillReplaceAdoptedItem
@@ -620,22 +738,35 @@ import UIKit
             callback?()
         }
         player.replaceCurrentItem(with: item)
+        if preservesCurrentItemUntilReplacement {
+            if !preservesAdoptedItem, oldItem !== item {
+                oldItem?.cancelPendingSeeks()
+                oldItem?.asset.cancelLoading()
+            }
+            oldBridge?.stop()
+        }
         recordPrepareStage(source: source, stage: "installed", startedAt: prepareStart, extra:
                 "buffer=\(String(format: "%.2f", item.preferredForwardBufferDuration))s peak=\(Int(item.preferredPeakBitRate.rounded())) fastStart=\(isStartupFastStartActive)"
         )
-        player.automaticallyWaitsToMinimizeStalling = NativePlaybackControlsExperiment.stored()
+        player.automaticallyWaitsToMinimizeStalling =
+            LiveHLSFastStartPolicy.waitsToMinimizeStallingDuringStartup(
+                isDirectLiveHLS: isDirectLiveHLS, isLiveStream: source.isLiveStream,
+                isStartupFastStartActive: isStartupFastStartActive,
+                fallback: NativePlaybackControlsExperiment.stored())
         ensurePeriodicTimeObserver()
-        if let playerViewController {
-            configureNativePlaybackController(playerViewController)
-        } else if let surfaceView {
-            let layer = ensurePlayerLayer(in: surfaceView)
-            if layer.player !== player { layer.player = player }
-            refreshSurfaceLayout()
+        if !isVideoSurfaceSuspendedForBackgroundPlayback {
+            if let playerViewController {
+                configureNativePlaybackController(playerViewController)
+            } else if let surfaceView {
+                let layer = ensurePlayerLayer(in: surfaceView)
+                if layer.player !== player { layer.player = player }
+                refreshSurfaceLayout()
+            }
         }
         observeCurrentItem(item)
-        scheduleItemReadinessTimeout(for: item, generation: generation)
+        scheduleItemReadinessTimeout(for: item, generation: targetGeneration)
         onLoadingProgressChange?(0.72)
-        guard !Task.isCancelled, isCurrentPlaybackGeneration(generation), isCurrentPlayerItem(item) else {
+        guard !Task.isCancelled, isCurrentPlaybackGeneration(targetGeneration), isCurrentPlayerItem(item) else {
             signpostMessage = "id=\(source.metricsID) cancelled"
             return }
         if item.status == .readyToPlay {
@@ -706,6 +837,7 @@ import UIKit
         reportFirstFrameIfPossible(currentTime: currentTime)
     }
     private func resetActivePlaybackIntentState() {
+        playbackIntentResetGeneration &+= 1
         invalidateAudioSessionActivation()
         shouldPrerollPausedRecoveryAfterSeek = false
         wantsPlayback = false
@@ -769,6 +901,7 @@ import UIKit
         PlaybackHitchMonitor.shared.stop(owner: self)
         PlaybackHitchMonitor.shared.setNetworkSnapshotProvider(nil)
         playbackGeneration &+= 1
+        prepareRequestGeneration &+= 1
         isStopped = true
         isVideoSurfaceSuspendedForBackgroundPlayback = false
         resetActivePlaybackIntentState()
@@ -1235,7 +1368,7 @@ import UIKit
         lastRecordedAccessLogStallCount = 0
     }
     private func attachVideoOutput(to item: AVPlayerItem) {
-        guard source?.playbackContentMode != .audioOnly else {
+        guard source?.playbackContentMode != .audioOnly, !isVideoSurfaceSuspendedForBackgroundPlayback else {
             videoOutput = nil
             return }
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
@@ -1244,11 +1377,16 @@ import UIKit
         videoOutput = output
     }
     private func ensureVideoOutputAttached(to item: AVPlayerItem) {
-        guard source?.playbackContentMode != .audioOnly else { return }
+        guard source?.playbackContentMode != .audioOnly, !isVideoSurfaceSuspendedForBackgroundPlayback else { return }
         if let existing = videoOutput, item.outputs.contains(where: { $0 === existing }) { return }
         attachVideoOutput(to: item)
     }
+    /// Keeping `AVPlayerItemVideoOutput` attached for the lifetime of its `AVPlayerItem` avoids forcing
+    /// AVFoundation / FigVideoQueue to rebuild the active display pipeline (which causes a 2–6 frame black flash
+    /// ~16–50ms after first frame presentation on iOS 26/27). Cleanup still occurs on item replacement / stop.
+    nonisolated static let shouldDetachVideoOutputDuringActivePlayback = false
     private func detachVideoOutputIfIdle(reason: String) {
+        guard Self.shouldDetachVideoOutputDuringActivePlayback else { return }
         guard didReportFirstFrame, !shouldReportRenderedVideoTimeForSeekRecovery,
             recoveryFrameCacheTask == nil, asyncFirstFrameSeedTask == nil,
             lastVideoFrameImage != nil || didAttemptInitialRecoveryFrameSeed
@@ -1468,7 +1606,12 @@ import UIKit
                 publishPlaybackState(.buffering)
                 scheduleTerminalStallWatchdog(reason: "item-ready-waiting")
             }
-        } else { publishPlaybackState(.ready) }
+        } else {
+            publishPlaybackState(.ready)
+            if isStandbyPrewarmMode && !wantsPlayback && !isStopped {
+                player.preroll(atRate: 1.0) { _ in }
+            }
+        }
     }
     private func isCurrentPlayerLayer(_ identity: ObjectIdentifier) -> Bool {
         guard let playerLayer else { return false }
@@ -1512,7 +1655,7 @@ import UIKit
         }
     }
     private func configureNativePlaybackController(_ controller: AVPlayerViewController) {
-        if controller.player !== player { controller.player = player }
+        if !isVideoSurfaceSuspendedForBackgroundPlayback, controller.player !== player { controller.player = player }
         applyDisplayDynamicRangePolicy(to: controller)
         if controller.videoGravity != videoGravity { controller.videoGravity = videoGravity }
         let effectivePictureInPictureEnabled =
@@ -1581,13 +1724,13 @@ import UIKit
                 surface.layer.insertSublayer(playerLayer, at: 0)
                 CATransaction.commit()
             }
-            if playerLayer.player == nil { playerLayer.player = player }
+            if !isVideoSurfaceSuspendedForBackgroundPlayback, playerLayer.player == nil { playerLayer.player = player }
             if layerReadyForDisplayObserver == nil { observeLayerReadyForDisplay(playerLayer) }
             applyDisplayDynamicRangePolicy(to: playerLayer)
             AVPlayerLayoutCoordinator.shared.apply(playerLayer: playerLayer, in: surface, gravity: videoGravity)
             return playerLayer
         }
-        let layer = AVPlayerLayer(player: player)
+        let layer = AVPlayerLayer(player: isVideoSurfaceSuspendedForBackgroundPlayback ? nil : player)
         layer.videoGravity = videoGravity
         layer.backgroundColor = UIColor.black.cgColor
         applyDisplayDynamicRangePolicy(to: layer)
@@ -1681,9 +1824,24 @@ import UIKit
                 milliseconds: milliseconds, succeeded: succeeded, sampleID: sampleID)
         }
     }
+    func setStandbyPrewarmMode(_ enabled: Bool) {
+        guard isStandbyPrewarmMode != enabled else { return }
+        isStandbyPrewarmMode = enabled
+        guard let item = playerItem else { return }
+        if enabled {
+            player.automaticallyWaitsToMinimizeStalling = true
+            item.preferredForwardBufferDuration = Self.standbyForwardBufferDuration
+        } else if let source {
+            configureStartupBuffering(for: item, source: source)
+        }
+    }
     private func configureStartupBuffering(for item: AVPlayerItem, source: PlayerStreamSource) {
         let environment = PlaybackEnvironment.current
-        item.preferredForwardBufferDuration = preferredForwardBufferDuration(for: source, environment: environment)
+        if isStandbyPrewarmMode {
+            item.preferredForwardBufferDuration = Self.standbyForwardBufferDuration
+        } else {
+            item.preferredForwardBufferDuration = preferredForwardBufferDuration(for: source, environment: environment)
+        }
         applyRateAwareAudioPitchAlgorithm(to: item)
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = isDirectLiveHLS
         if let manualPreferredPeakBitRate {
@@ -1791,6 +1949,7 @@ import UIKit
             }, player.observe(\.isExternalPlaybackActive, options: [.initial, .new]) { [weak self] player, _ in
                 Task { @MainActor [weak self] in
                     guard let self, !self.isStopped else { return }
+                    if player.isExternalPlaybackActive { self.cancelFirstFrameWatchdog() }
                     self.onExternalPlaybackActiveChange?(player.isExternalPlaybackActive)
                 }
             }, ]
@@ -1997,27 +2156,47 @@ import UIKit
         let restoreTime = snapshot(durationHint: source.durationHint).currentTime
             ?? displayTime(fromPlayerTime: player.currentTime().seconds)
         let recoverySource = source.withResumeTime(max(restoreTime, 0))
+        let initialPlaybackIntentResetGeneration = playbackIntentResetGeneration
         let shouldResume = wantsPlayback || player.rate > 0
         let restoreRate = currentRate
         publishPlaybackState(.buffering)
         onLoadingProgressChange?(0.16)
         await recordPlaybackFailureAvoidance(source: source, reason: reason, errorMessage: errorMessage)
         guard isCurrentPlayerItem(item), recoveryGeneration == playbackGeneration else { return true }
+        let shouldResumeBeforePrepare =
+            shouldResume && playbackIntentResetGeneration == initialPlaybackIntentResetGeneration
+            && (wantsPlayback || player.rate > 0)
         PlayerMetricsLog.record(.network, metricsID: source.metricsID, title: source.title, message:
                 "hlsRecover reason=\(reason) attempt=\(attempt + 1) time=\(String(format: "%.2fs", max(restoreTime, 0)))"
         )
         let preparedRecoveryGeneration = recoveryGeneration &+ 1
+        let expectedPrepareRequestGeneration = prepareRequestGeneration &+ 1
+        let preservesCurrentItem = shouldPreserveCurrentItemForActiveSessionRecovery
         do {
-            try await prepare(source: recoverySource)
-            guard !Task.isCancelled, !isStopped, playbackGeneration == preparedRecoveryGeneration else { return true }
+            if preservesCurrentItem {
+                try await preparePreservingCurrentItemUntilReplacement(source: recoverySource)
+            } else {
+                try await prepare(source: recoverySource)
+            }
+            guard !Task.isCancelled, !isStopped,
+                playbackGeneration == preparedRecoveryGeneration,
+                prepareRequestGeneration == expectedPrepareRequestGeneration
+            else { return true }
             setPlaybackRate(Double(restoreRate))
             if restoreTime > 0.35 { _ = seek(toTime: restoreTime) }
-            if shouldResume { play() } else { pause() }
+            let shouldResumeAfterPrepare = viewModel?.allowsRecoveredPlaybackResume
+                ?? (shouldResumeBeforePrepare
+                    && playbackIntentResetGeneration == initialPlaybackIntentResetGeneration)
+            if shouldResumeAfterPrepare { play() } else { pause() }
             PlayerMetricsLog.record(.network, metricsID: source.metricsID, title: source.title,
                 message: "hlsRecover=ok attempt=\(attempt + 1)")
             return true
         } catch {
-            guard !Task.isCancelled, !isStopped, playbackGeneration == preparedRecoveryGeneration else { return true }
+            let expectedFailureGeneration = preservesCurrentItem ? recoveryGeneration : preparedRecoveryGeneration
+            guard !Task.isCancelled, !isStopped,
+                playbackGeneration == expectedFailureGeneration,
+                prepareRequestGeneration == expectedPrepareRequestGeneration
+            else { return true }
             PlayerMetricsLog.logger.error(
                 "hlsRecoverFailed attempt=\(attempt + 1, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
             )
@@ -2190,7 +2369,7 @@ import UIKit
                     self.isCurrentPlayerItem(item) else { return }
                 self.onLoadingProgressChange?(0.92)
                 self.publishPlaybackState(.ready)
-                self.recoverSurface()
+                if !self.isVideoSurfaceSuspendedForBackgroundPlayback { self.recoverSurface() }
                 self.deactivateAudioSessionIfPossible()
                 guard let source = self.source else { return }
                 self.recordPrepareStage(source: source, stage: "paused-recovery-preroll", startedAt: startedAt)
@@ -2198,7 +2377,7 @@ import UIKit
         }
     }
     private var shouldReportRenderedVideoTimeForSeekRecovery: Bool {
-        guard source?.playbackContentMode != .audioOnly else { return false }
+        guard source?.playbackContentMode != .audioOnly, !isVideoSurfaceSuspendedForBackgroundPlayback else { return false }
         if isPerformingSeek || isSeekProtectionActive || viewModel?.isUserSeeking == true { return true }
         guard let lastSeekFinishedAt else { return false }
         return CACurrentMediaTime() - lastSeekFinishedAt <= 1.2
@@ -2425,6 +2604,7 @@ import UIKit
     private func updatePlaybackIntent(_ wantsPlayback: Bool) {
         guard self.wantsPlayback != wantsPlayback else { return }
         self.wantsPlayback = wantsPlayback
+        if !wantsPlayback { playbackIntentResetGeneration &+= 1 }
         onPlaybackIntentChange?(wantsPlayback)
     }
     private func reportFirstFrameIfPossible(currentTime: TimeInterval? = nil) {
@@ -2486,7 +2666,8 @@ import UIKit
             // recovery without continuously converting video frames to UIImage.
             for delay: UInt64 in [40_000_000, 140_000_000, 420_000_000, 900_000_000] {
                 try? await Task.sleep(nanoseconds: delay)
-                guard let self, !Task.isCancelled, self.isCurrentPlaybackGeneration(generation),
+                guard let self, !Task.isCancelled, !self.isVideoSurfaceSuspendedForBackgroundPlayback,
+                    self.isCurrentPlaybackGeneration(generation),
                     self.playerItem === item, self.player.currentItem === item else { return }
                 if self.lastVideoFrameImage != nil {
                     self.recoveryFrameCacheTask = nil
@@ -2506,8 +2687,17 @@ import UIKit
             self.detachVideoOutputIfIdle(reason: "recoverySeedExhausted")
         }
     }
+    private var shouldMonitorLocalHDRFirstFrame: Bool {
+        guard !isStopped, !isVideoSurfaceSuspendedForBackgroundPlayback,
+            source?.playbackContentMode != .audioOnly,
+            source?.dynamicRange.isHDR == true,
+            !isExternalPlaybackActive, !isPictureInPictureActive
+        else { return false }
+        if let viewModel, !viewModel.expectsForegroundLocalVideoDisplay { return false }
+        return true
+    }
     private func scheduleFirstFrameWatchdogIfNeeded(reason: String) {
-        guard firstFrameWatchdogTask == nil, !didReportFirstFrame, wantsPlayback, source?.dynamicRange.isHDR == true,
+        guard firstFrameWatchdogTask == nil, !didReportFirstFrame, wantsPlayback, shouldMonitorLocalHDRFirstFrame,
             let item = player.currentItem, isCurrentPlayerItem(item) else { return }
         firstFrameWatchdogGeneration &+= 1
         let generation = playbackGeneration
@@ -2518,8 +2708,8 @@ import UIKit
             guard let self else { return }
             defer { if self.firstFrameWatchdogGeneration == watchdogGeneration { self.firstFrameWatchdogTask = nil } }
             guard let item, !Task.isCancelled, !self.didReportFirstFrame, self.wantsPlayback,
-                self.isCurrentPlaybackGeneration(generation), self.isCurrentPlayerItem(item),
-                self.source?.dynamicRange.isHDR == true else { return }
+                self.shouldMonitorLocalHDRFirstFrame,
+                self.isCurrentPlaybackGeneration(generation), self.isCurrentPlayerItem(item) else { return }
             await self.handleHDRFirstFrameTimeout(item: item, reason: reason, startedAt: startedAt)
         }
     }
@@ -2529,7 +2719,7 @@ import UIKit
         firstFrameWatchdogTask = nil
     }
     private func handleHDRFirstFrameTimeout(item: AVPlayerItem, reason: String, startedAt: CFTimeInterval) async {
-        guard isCurrentPlayerItem(item), let source else { return }
+        guard shouldMonitorLocalHDRFirstFrame, isCurrentPlayerItem(item), let source else { return }
         let elapsedMilliseconds = Int(PlayerMetricsLog.elapsedMilliseconds(since: startedAt).rounded())
         let dynamicRangeTitle = source.dynamicRange == .dolbyVision ? "杜比视界" : "HDR"
         let message = "\(dynamicRangeTitle) 首帧超时"

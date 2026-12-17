@@ -4,20 +4,63 @@ import XCTest
 @testable import bili
 
 @MainActor final class LiveDanmakuRenderStoreTests: XCTestCase {
-    func testChatFollowsLatestOnlyAfterUserReturnsToBottom() {
+    func testChatFollowsLatestOnlyAfterUserReturnsToTop() {
         var state = LiveRoomChatFollowState()
         XCTAssertTrue(state.shouldScrollToLatest)
-        state.update(phase: .interacting, distanceToBottom: 140)
-        state.update(phase: .decelerating, distanceToBottom: 90)
+        state.update(phase: .interacting, distanceFromLatest: 140)
+        state.update(phase: .decelerating, distanceFromLatest: 90)
         XCTAssertFalse(state.shouldScrollToLatest)
-        state.update(phase: .idle, distanceToBottom: 90)
+        state.update(phase: .idle, distanceFromLatest: 90)
         XCTAssertFalse(state.followsLatest)
-        state.update(phase: .animating, distanceToBottom: 0)
-        state.update(phase: .idle, distanceToBottom: 0)
+        state.update(phase: .animating, distanceFromLatest: 0)
+        state.update(phase: .idle, distanceFromLatest: 0)
         XCTAssertFalse(state.followsLatest)
-        state.update(phase: .interacting, distanceToBottom: 40)
-        state.update(phase: .idle, distanceToBottom: 8)
+        state.update(phase: .interacting, distanceFromLatest: 40)
+        state.update(phase: .idle, distanceFromLatest: 8)
         XCTAssertTrue(state.shouldScrollToLatest)
+    }
+    func testChatDisplayOrderPlacesNewestDanmakuAtTopAndOlderBelow() {
+        let chronological = [makeItem(id: "old-1"), makeItem(id: "mid-2"), makeItem(id: "new-3")]
+        let displayed = LiveRoomChatDisplayOrder.newestFirst(ArraySlice(chronological))
+        XCTAssertEqual(displayed.map(\.id), ["new-3", "mid-2", "old-1"])
+    }
+    func testChatFollowStateTracksUnreadCountWhileScrolledAwayAndResetsOnJumpOrReturn() {
+        var state = LiveRoomChatFollowState()
+        let initial = [makeItem(id: "m1"), makeItem(id: "m2")]
+        state.recordVisibleItems(ArraySlice(initial))
+        XCTAssertEqual(state.unreadCount, 0)
+        XCTAssertEqual(state.jumpToLatestTitle, "最新弹幕")
+
+        state.update(phase: .interacting, distanceFromLatest: 120)
+        state.update(phase: .idle, distanceFromLatest: 120)
+        XCTAssertFalse(state.followsLatest)
+
+        let burst = initial + [makeItem(id: "m3"), makeItem(id: "m4"), makeItem(id: "m5")]
+        state.recordVisibleItems(ArraySlice(burst))
+        XCTAssertEqual(state.unreadCount, 3)
+        XCTAssertEqual(state.jumpToLatestTitle, "3 条新弹幕")
+
+        let burst2 = burst + [makeItem(id: "m6")]
+        state.recordVisibleItems(ArraySlice(burst2))
+        XCTAssertEqual(state.unreadCount, 4)
+        XCTAssertEqual(state.jumpToLatestTitle, "4 条新弹幕")
+
+        state.jumpToLatest()
+        XCTAssertTrue(state.followsLatest)
+        XCTAssertEqual(state.unreadCount, 0)
+        XCTAssertEqual(state.jumpToLatestTitle, "最新弹幕")
+
+        state.update(phase: .interacting, distanceFromLatest: 100)
+        state.update(phase: .idle, distanceFromLatest: 100)
+        let overflow = (1...105).map { makeItem(id: "o-\($0)") }
+        state.recordVisibleItems(ArraySlice(overflow))
+        XCTAssertGreaterThan(state.unreadCount, 99)
+        XCTAssertEqual(state.jumpToLatestTitle, "99+ 条新弹幕")
+
+        state.update(phase: .interacting, distanceFromLatest: 10)
+        state.update(phase: .idle, distanceFromLatest: 10)
+        XCTAssertTrue(state.followsLatest)
+        XCTAssertEqual(state.unreadCount, 0)
     }
     func testConnectionStatePublishesWaitingWithoutRenderedItems() {
         let store = makeStore()
@@ -198,6 +241,27 @@ import XCTest
         store.clearOverlayItems()
         XCTAssertTrue(store.items.isEmpty)
         XCTAssertEqual(store.chatItems.map(\.id), ["history", "live"])
+    }
+    func testLiveDanmakuCanvasUsesFullPlayerAreaWithoutLetterboxCropping() {
+        let landscapePadding = LiveDanmakuCanvasPolicy.outerPadding(
+            in: CGSize(width: 852, height: 393), videoAspectRatio: 16.0 / 9.0)
+        XCTAssertEqual(landscapePadding, EdgeInsets())
+
+        let duoPadding = LiveDanmakuCanvasPolicy.outerPadding(
+            in: CGSize(width: 951, height: 669), videoAspectRatio: 16.0 / 9.0)
+        XCTAssertEqual(duoPadding, EdgeInsets())
+
+        let portraitStreamPadding = LiveDanmakuCanvasPolicy.outerPadding(
+            in: CGSize(width: 852, height: 393), videoAspectRatio: 9.0 / 16.0)
+        XCTAssertEqual(portraitStreamPadding, EdgeInsets())
+
+        let landscapeInsets = LiveDanmakuCanvasPolicy.insets(usesLandscapeChrome: true)
+        XCTAssertEqual(landscapeInsets.top, 0)
+        XCTAssertEqual(landscapeInsets.bottom, 84)
+
+        let portraitInsets = LiveDanmakuCanvasPolicy.insets(usesLandscapeChrome: false)
+        XCTAssertEqual(portraitInsets.top, 8)
+        XCTAssertEqual(portraitInsets.bottom, 54)
     }
     private func makeStore() -> LiveDanmakuRenderStore {
         LiveDanmakuRenderStore(

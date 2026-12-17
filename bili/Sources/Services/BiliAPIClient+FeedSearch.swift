@@ -58,6 +58,47 @@ nonisolated enum DynamicFeedKind: String, CaseIterable, Hashable, Sendable {
     }
 }
 
+nonisolated struct LiveDanmakuPostRequest: Equatable, Sendable {
+    let roomID: Int
+    let message: String
+    let mode: DanmakuSendMode
+    let fontSize: DanmakuSendFontSize
+    let colorRGB: UInt32
+    let bubble: Int
+
+    init(
+        roomID: Int,
+        message: String,
+        mode: DanmakuSendMode = .scroll,
+        fontSize: DanmakuSendFontSize = .standard,
+        colorRGB: UInt32 = DanmakuSendStylePreference.defaultColorRGB,
+        bubble: Int = 0
+    ) {
+        self.roomID = roomID
+        self.message = message
+        self.mode = mode
+        self.fontSize = fontSize
+        self.colorRGB = colorRGB & 0xFF_FF_FF
+        self.bubble = bubble
+    }
+
+    func formFields(csrf: String, rndSeconds: Int64) -> [String: String] {
+        [
+            "roomid": String(roomID),
+            "msg": message,
+            "rnd": String(rndSeconds),
+            "fontsize": String(fontSize.rawValue),
+            "color": String(colorRGB & 0xFF_FF_FF),
+            "mode": String(mode.rawValue),
+            "bubble": String(bubble),
+            "csrf": csrf,
+            "csrf_token": csrf,
+        ]
+    }
+}
+
+nonisolated struct LiveDanmakuPostResponse: Decodable, Sendable {}
+
 nonisolated struct LiveDanmakuClientContext: Sendable {
     let uid: Int
     let buvid, cookieHeader: String
@@ -73,6 +114,7 @@ nonisolated private struct LiveStreamAttemptOutcome {
 
 extension BiliAPIClient {
     private static let appRecommendProfiles: [BiliAppSigner.Profile] = [.androidHD, .androidPhone]
+    private static let appStoryRecommendProfiles: [BiliAppSigner.Profile] = [.androidPhone, .androidHD]
     private static let primaryAppRecommendProfile: BiliAppSigner.Profile = .androidHD
     private static let recommendLogger = Logger(subsystem: "cc.bili", category: "HomeRecommend")
     private struct RecommendFallbackContext {
@@ -363,6 +405,92 @@ extension BiliAPIClient {
             "source=app response endpoint=/x/v2/feed/index auth=\(authDiagnostics.mode, privacy: .public) profile=\(profile.displayName, privacy: .public) idx=\(requestedIndex, privacy: .public) nextIdx=\(nextIndex ?? -1, privacy: .public) nextIdxSource=\(nextIndexResult.source ?? "-", privacy: .public) rawCount=\(payload.feedItems.count, privacy: .public) videoCardCount=\(videoCardCount, privacy: .public) videoCount=\(videos.count, privacy: .public) liveCardCount=\(liveCardCount, privacy: .public) droppedCardCount=\(droppedCardCount, privacy: .public) recommendReasonCount=\(recommendReasonCount, privacy: .public)"
         )
         return videos
+    }
+    static func storyRecommendQuery(
+        displayID: Int, seedAID: Int?, accessKey: String?, profile: BiliAppSigner.Profile
+    ) -> [String: String] {
+        let resolvedDisplayID = max(1, displayID)
+        var query: [String: String] = [
+            "display_id": String(resolvedDisplayID),
+            "mobi_app": profile.mobiApp,
+            "platform": profile.platform,
+            "build": profile.build,
+            "device": profile.device,
+            "c_locale": "zh_CN",
+            "s_locale": "zh_CN",
+            "statistics": profile.statistics,
+            "qn": "32",
+            "fnval": "976",
+            "fnver": "0",
+            "fourk": "1",
+            "pull": resolvedDisplayID <= 1 ? "1" : "0",
+        ]
+        if let seedAID, seedAID > 0 { query["aid"] = String(seedAID) }
+        if let accessKey, !accessKey.isEmpty { query["access_key"] = accessKey }
+        return query
+    }
+    func fetchStoryRecommendFeed(displayID: Int = 1, seedAID: Int? = nil) async throws -> [VideoItem] {
+        let context = await homeRecommendRequestContext()
+        let cookieHeader = context.guestModeEnabled ? context.anonymousCookieHeader : context.cookieHeader
+        let accessKey = context.guestModeEnabled ? nil : context.appAccessKey
+        let authDiagnostics = Self.recommendAuthDiagnostics(
+            cookieHeader: cookieHeader, accessKey: accessKey, isLoggedIn: context.isLoggedIn,
+            guestModeEnabled: context.guestModeEnabled)
+        let resolvedDisplayID = max(1, displayID)
+        let diagnosticsRequestID = UUID()
+        let initialProfileName = Self.appStoryRecommendProfiles.first?.displayName ?? "android-phone"
+        homeRecommendDiagnosticsStore.recordStoryRequest(
+            endpoint: "/x/v2/feed/index/story", profile: initialProfileName, authMode: authDiagnostics.mode,
+            isLoggedIn: authDiagnostics.isLoggedIn, guestModeEnabled: context.guestModeEnabled,
+            hasAccessKey: authDiagnostics.hasAccessKey, hasBuvid: authDiagnostics.hasBuvid,
+            displayID: resolvedDisplayID, requestID: diagnosticsRequestID)
+        var lastError: Error?
+        var lastProfileName = initialProfileName
+        var lastRawCount: Int?
+        for profile in Self.appStoryRecommendProfiles {
+            lastProfileName = profile.displayName
+            let query = Self.storyRecommendQuery(
+                displayID: resolvedDisplayID, seedAID: seedAID, accessKey: accessKey, profile: profile)
+            let headerContext = Self.piliPodStyleAppRecommendHeaders(cookieHeader: cookieHeader, profile: profile)
+            do {
+                let response: BiliResponse<StoryFeedData> = try await get(
+                    base: appURL, path: "/x/v2/feed/index/story",
+                    query: BiliAppSigner.sign(query, profile: profile),
+                    referer: "https://www.bilibili.com",
+                    userAgent: profile.userAgent,
+                    cookieHeader: cookieHeader,
+                    additionalHeaders: headerContext.headers,
+                    cachePolicy: .reloadIgnoringLocalCacheData,
+                    priority: URLSessionTask.highPriority)
+                guard response.code == 0 else {
+                    throw BiliAPIError.api(code: response.code, message: response.displayMessage)
+                }
+                let rawItems = response.payload?.items ?? []
+                lastRawCount = rawItems.count
+                let videos = rawItems.compactMap { $0.asVideoItem() }
+                Self.recommendLogger.info(
+                    "source=story endpoint=/x/v2/feed/index/story profile=\(profile.displayName, privacy: .public) displayID=\(resolvedDisplayID, privacy: .public) rawCount=\(rawItems.count, privacy: .public) organicCount=\(videos.count, privacy: .public)"
+                )
+                if !videos.isEmpty {
+                    homeRecommendDiagnosticsStore.recordStoryResponse(
+                        status: .succeeded, profile: profile.displayName, displayID: resolvedDisplayID,
+                        rawCount: rawItems.count, organicCount: videos.count, requestID: diagnosticsRequestID)
+                    return videos
+                }
+            } catch {
+                lastError = error
+                Self.recommendLogger.error(
+                    "source=story endpoint=/x/v2/feed/index/story profile=\(profile.displayName, privacy: .public) displayID=\(resolvedDisplayID, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
+                )
+            }
+        }
+        homeRecommendDiagnosticsStore.recordStoryResponse(
+            status: .failed, profile: lastProfileName, displayID: resolvedDisplayID,
+            rawCount: lastRawCount, organicCount: 0,
+            errorMessage: lastError?.localizedDescription ?? "Story 接口返回为空",
+            requestID: diagnosticsRequestID)
+        if let lastError { throw lastError }
+        return []
     }
     private static func piliPlusStyleAppRecommendQuery(
         freshIndex: Int, accessKey: String?, limit: Int?, profile: BiliAppSigner.Profile) -> [String: String] {
@@ -731,17 +859,22 @@ extension BiliAPIClient {
     nonisolated static func uploaderDynamicCookieHeader(
         isLoggedIn: Bool, authenticatedCookieHeader: String, anonymousCookieHeader: String
     ) -> String { isLoggedIn ? authenticatedCookieHeader : anonymousCookieHeader }
-    func fetchDynamicFeed(offset: String? = nil, kind: DynamicFeedKind = .all, hostMID: Int? = nil,
-        bypassCache: Bool = false) async throws -> DynamicFeedData {
+    func fetchDynamicFeed(
+        offset: String? = nil, kind: DynamicFeedKind = .all, hostMID: Int? = nil,
+        bypassCache: Bool = false, priority: Float? = nil, expectedAccountIdentityKey: String? = nil
+    ) async throws -> DynamicFeedData {
         if kind == .up, (hostMID ?? 0) <= 0 { throw BiliAPIError.api(code: -1, message: "请先选择 UP 主") }
-        let context = await dynamicFeedRequestContext()
-        guard context.isLoggedIn else { throw BiliAPIError.missingSESSDATA }
+        let authSnapshot = dynamicFeedAuthSnapshot()
+        guard authSnapshot.isLoggedIn else { throw BiliAPIError.missingSESSDATA }
+        if let expectedAccountIdentityKey, authSnapshot.identityKey != expectedAccountIdentityKey {
+            throw CancellationError()
+        }
         var query = ["platform": "web", "features": dynamicWebFeatures, "web_location": "333.1365"]
         if kind == .up, let hostMID { query["host_mid"] = String(hostMID) } else { query["type"] = kind.rawValue }
         if let offset, !offset.isEmpty { query["offset"] = offset }
         let isInitialRequest = offset?.isEmpty != false
         let diskSnapshotIdentity = isInitialRequest && kind == .all
-            ? DynamicFeedDiskSnapshotStore.accountIdentity(for: context.currentUserMID) : nil
+            ? DynamicFeedDiskSnapshotStore.accountIdentity(for: authSnapshot.currentUserMID) : nil
         if !bypassCache, let diskSnapshotIdentity,
             let cachedData = await DynamicFeedDiskSnapshotStore.shared.freshData(for: diskSnapshotIdentity) {
             if let cachedResponse: BiliResponse<DynamicFeedData> = try? await Self.decode(
@@ -750,16 +883,26 @@ extension BiliAPIClient {
                 Task(priority: .utility) { [weak self] in
                     guard let self else { return }
                     _ = try? await self.fetchDynamicFeedFromNetwork(
-                        query: query, cookieHeader: context.cookieHeader, diskSnapshotIdentity: diskSnapshotIdentity,
+                        query: query, cookieHeader: authSnapshot.cookieHeader,
+                        diskSnapshotIdentity: diskSnapshotIdentity,
                         bypassCache: true, priority: URLSessionTask.lowPriority)
                 }
                 return cachedPage
             }
             await DynamicFeedDiskSnapshotStore.shared.removeData(for: diskSnapshotIdentity)
         }
-        return try await fetchDynamicFeedFromNetwork(query: query, cookieHeader: context.cookieHeader,
+        let requestPriority = priority ?? (isInitialRequest ? URLSessionTask.highPriority : URLSessionTask.defaultPriority)
+        let page = try await fetchDynamicFeedFromNetwork(
+            query: query, cookieHeader: authSnapshot.cookieHeader,
             diskSnapshotIdentity: diskSnapshotIdentity, bypassCache: bypassCache,
-            priority: isInitialRequest ? URLSessionTask.highPriority : URLSessionTask.defaultPriority)
+            priority: requestPriority)
+        if let expectedAccountIdentityKey {
+            let postSnapshot = dynamicFeedAuthSnapshot()
+            guard postSnapshot.isLoggedIn, postSnapshot.identityKey == expectedAccountIdentityKey else {
+                throw CancellationError()
+            }
+        }
+        return page
     }
     private func fetchDynamicFeedFromNetwork(query: [String: String], cookieHeader: String,
         diskSnapshotIdentity: String?, bypassCache: Bool, priority: Float = URLSessionTask.highPriority
@@ -778,14 +921,18 @@ extension BiliAPIClient {
             cachePolicy: bypassCache ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy,
             responseCachePolicy: bypassCache ? nil : .brief, priority: priority, responseDataObserver: observer)
     }
-    func fetchDynamicPortal() async throws -> DynamicPortalData {
+    func fetchDynamicPortal(bypassCache: Bool = false) async throws -> DynamicPortalData {
         let context = await dynamicFeedRequestContext()
         guard context.isLoggedIn else { throw BiliAPIError.missingSESSDATA }
         return try await getPayload(
             path: "/x/polymer/web-dynamic/v1/portal", query: ["up_list_more": "1", "web_location": "333.1365"],
-            cookieHeader: context.cookieHeader, responseCachePolicy: .brief)
+            cookieHeader: context.cookieHeader,
+            cachePolicy: bypassCache ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy,
+            responseCachePolicy: bypassCache ? nil : .brief)
     }
-    func fetchDynamicFollowings(page: Int = 1, name: String? = nil) async throws -> DynamicFollowingPage {
+    func fetchDynamicFollowings(page: Int = 1, name: String? = nil, bypassCache: Bool = false) async throws
+        -> DynamicFollowingPage
+    {
         let context = await dynamicFeedRequestContext()
         guard context.isLoggedIn, let mid = context.currentUserMID, mid > 0 else { throw BiliAPIError.missingSESSDATA }
         let keyword = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -797,11 +944,12 @@ extension BiliAPIClient {
             query["web_location"] = "333.999"
             query = try await signedWBIQuery(query)
         }
+        let ignoresCache = bypassCache || !keyword.isEmpty
         return try await getPayload(
             path: keyword.isEmpty ? "/x/relation/followings" : "/x/relation/followings/search", query: query,
             cookieHeader: context.cookieHeader,
-            cachePolicy: keyword.isEmpty ? .useProtocolCachePolicy : .reloadIgnoringLocalCacheData,
-            responseCachePolicy: keyword.isEmpty ? .brief : nil)
+            cachePolicy: ignoresCache ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy,
+            responseCachePolicy: ignoresCache ? nil : .brief)
     }
     func fetchDynamicDetail(id: String) async throws -> DynamicFeedItem {
         let dynamicID = id.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1046,6 +1194,66 @@ extension BiliAPIClient {
         var headers = ["Referer": "https://live.bilibili.com/\(roomID)", "Origin": "https://live.bilibili.com"]
         if !cookieHeader.isEmpty { headers["Cookie"] = cookieHeader }
         return LiveDanmakuClientContext(uid: uid, buvid: buvid, cookieHeader: cookieHeader, headers: headers)
+    }
+    private nonisolated static let liveDanmakuErrorMessages: [Int: String] = [
+        -101: "请先登录账号后再发送弹幕",
+        -102: "账号已被封禁，暂无法发送弹幕",
+        -111: "登录校验已失效，请重新登录",
+        -400: "弹幕参数无效",
+        10_030: "发送弹幕过于频繁，请稍后再试",
+        10_031: "发送弹幕过于频繁，请稍后再试",
+        1_003_212: "弹幕字数超出当前直播间限制",
+        1_990_000: "弹幕包含敏感词，无法发送",
+    ]
+    nonisolated static func liveDanmakuPostErrorMessage(code: Int, fallback: String) -> String {
+        if let mapped = liveDanmakuErrorMessages[code] { return mapped }
+        if let soft = liveDanmakuSoftRejectMessage(for: fallback) { return soft }
+        return fallback.isEmpty ? "发送弹幕失败（错误码 \(code)）" : fallback
+    }
+    nonisolated static func liveDanmakuSoftRejectMessage(for rawMessage: String?) -> String? {
+        guard let trimmed = rawMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        switch trimmed.lowercased() {
+        case "f", "fire": return "弹幕触发风控，暂无法发送"
+        case "k": return "弹幕包含房间屏蔽词，无法发送"
+        case "msg in 1s": return "发送过于频繁，请稍后再试"
+        case "msg repeat": return "请勿重复发送相同弹幕"
+        case "max limit exceeded": return "弹幕字数超出当前直播间限制"
+        case "room_mute", "you are banned msg": return "当前直播间已开启禁言，暂无法发送弹幕"
+        default: return nil
+        }
+    }
+    func sendLiveDanmaku(_ request: LiveDanmakuPostRequest) async throws {
+        let trimmed = request.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw BiliAPIError.api(code: -400, message: "请输入弹幕内容") }
+        guard trimmed.count <= DanmakuSendStylePreference.maxMessageLength else {
+            throw BiliAPIError.api(code: 1_003_212, message: Self.liveDanmakuPostErrorMessage(code: 1_003_212, fallback: ""))
+        }
+        guard request.roomID > 0 else { throw BiliAPIError.missingPayload }
+        let normalizedRequest = LiveDanmakuPostRequest(
+            roomID: request.roomID, message: trimmed, mode: request.mode,
+            fontSize: request.fontSize, colorRGB: request.colorRGB, bubble: request.bubble)
+        let (csrf, context) = try await requireInteractionCSRF()
+        let body = normalizedRequest.formFields(
+            csrf: csrf, rndSeconds: Int64(Date().timeIntervalSince1970))
+        let response: BiliResponse<LiveDanmakuPostResponse> = try await postForm(
+            base: liveAPIURL, path: "/msg/send", body: body,
+            referer: "https://live.bilibili.com/\(normalizedRequest.roomID)",
+            userAgent: Self.webUserAgent, cookieHeader: context.cookieHeader,
+            retryPolicy: BiliNetworkRetryPolicy(
+                label: "liveDanmakuPost", attempts: 1, baseDelayNanoseconds: 0, maxDelayNanoseconds: 0,
+                jitterNanoseconds: 0, retryMethods: []))
+        guard response.code == 0 else {
+            throw BiliAPIError.api(
+                code: response.code,
+                message: Self.liveDanmakuPostErrorMessage(code: response.code, fallback: response.displayMessage ?? ""))
+        }
+        if let softReject = Self.liveDanmakuSoftRejectMessage(for: response.msg)
+            ?? Self.liveDanmakuSoftRejectMessage(for: response.message)
+        {
+            throw BiliAPIError.api(code: 1_990_000, message: softReject)
+        }
     }
     func fetchFollowedLiveRooms(page: Int, pageSize: Int) async throws -> FollowedLiveRoomsData {
         let identity = requestSnapshot(purpose: .main)

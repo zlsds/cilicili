@@ -183,11 +183,11 @@ final class HomeConsecutivePullRefreshTests: XCTestCase {
         XCTAssertEqual(Set(recorded).count, recorded.count, "Every fallback pull should send a distinct fresh_idx")
     }
 
-    @MainActor func testUserRefreshDoublesBatchCountAndFloatingRefreshSupportsPadAndPhone() async throws {
+    @MainActor func testUserRefreshDoublesBatchCountAndFloatingRefreshIsPadOnly() async throws {
         XCTAssertEqual(HomeViewModel.userRefreshRecommendationCount, 20)
         XCTAssertTrue(HomeFloatingRefreshPolicy.showsFloatingRefreshButton(userInterfaceIdiom: .pad))
         XCTAssertTrue(HomeFloatingRefreshPolicy.hidesLastSeenMarkerCard(userInterfaceIdiom: .pad))
-        XCTAssertTrue(HomeFloatingRefreshPolicy.showsFloatingRefreshButton(userInterfaceIdiom: .phone))
+        XCTAssertFalse(HomeFloatingRefreshPolicy.showsFloatingRefreshButton(userInterfaceIdiom: .phone))
         XCTAssertTrue(HomeFloatingRefreshPolicy.hidesLastSeenMarkerCard(userInterfaceIdiom: .phone))
 
         await BiliAPIResponseMemoryCache.shared.clear()

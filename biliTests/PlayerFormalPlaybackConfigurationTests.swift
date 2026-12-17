@@ -36,6 +36,44 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
         XCTAssertEqual(
             PlayerNativeProgressSlider.resolvedTrackHeight(for: .telegram, isEditing: true, sliderVisualScale: 0.92),
             10.0, accuracy: 0.001)
+
+        // All full-height bottom progress bars (portrait/landscape/swipe-feed/audio) use pure clear glass with a
+        // transparent unplayed track, no redundant manual white border, and restrained translucent played fill.
+        XCTAssertTrue(
+            PlayerNativeProgressTrackStylePolicy.usesClearGlassTrack(
+                style: .bottomEdgeHairline, usesCompactTrack: false, isEditing: false))
+        XCTAssertEqual(
+            PlayerNativeProgressTrackStylePolicy.unplayedTrackOpacity(
+                style: .bottomEdgeHairline, usesCompactTrack: false, isEditing: false), 0, accuracy: 0.001)
+        XCTAssertEqual(
+            PlayerNativeProgressTrackStylePolicy.unplayedTrackOpacity(
+                style: .bottomEdgeHairline, usesCompactTrack: false, isEditing: true), 0, accuracy: 0.001)
+        XCTAssertEqual(
+            PlayerNativeProgressTrackStylePolicy.unplayedTrackOpacity(
+                style: .telegram, usesCompactTrack: false, isEditing: false), 0, accuracy: 0.001)
+        XCTAssertFalse(
+            PlayerNativeProgressTrackStylePolicy.drawsManualStroke(
+                style: .bottomEdgeHairline, usesCompactTrack: false, isEditing: false))
+        XCTAssertLessThanOrEqual(
+            PlayerNativeProgressTrackStylePolicy.playedTrackOpacity(isEditing: false, highContrast: false), 0.60)
+        XCTAssertGreaterThan(
+            PlayerNativeProgressTrackStylePolicy.playedTrackOpacity(isEditing: true, highContrast: false),
+            PlayerNativeProgressTrackStylePolicy.playedTrackOpacity(isEditing: false, highContrast: false))
+        XCTAssertGreaterThan(
+            PlayerNativeProgressTrackStylePolicy.playedTrackOpacity(isEditing: false, highContrast: true), 0.80)
+        // Compact 3.5 pt idle hairline retains subtle unplayed visibility, switching to clear glass when expanded.
+        XCTAssertFalse(
+            PlayerNativeProgressTrackStylePolicy.usesClearGlassTrack(
+                style: .bottomEdgeHairline, usesCompactTrack: true, isEditing: false))
+        XCTAssertGreaterThan(
+            PlayerNativeProgressTrackStylePolicy.unplayedTrackOpacity(
+                style: .bottomEdgeHairline, usesCompactTrack: true, isEditing: false), 0)
+        XCTAssertTrue(
+            PlayerNativeProgressTrackStylePolicy.usesClearGlassTrack(
+                style: .bottomEdgeHairline, usesCompactTrack: true, isEditing: true))
+        XCTAssertEqual(
+            PlayerNativeProgressTrackStylePolicy.unplayedTrackOpacity(
+                style: .bottomEdgeHairline, usesCompactTrack: true, isEditing: true), 0, accuracy: 0.001)
     }
     @MainActor func testAdaptivePlayerControlMetricsScaleAcrossPhoneDuoAndIPad() {
         let duoCover = PlayerNativeControlMetrics.adaptive(
@@ -323,7 +361,7 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
         XCTAssertTrue(BiliPlayerControlLayout.standard.showsPlaybackToggle)
         XCTAssertTrue(BiliPlayerControlLayout.standard.showsTimeLabel)
     }
-    @MainActor func testSystemNowPlayingPublicationIncludesEligibleVideoPlayback() {
+    @MainActor func testSystemNowPlayingPublicationRequiresBackgroundAndListenOrBackgroundPlaybackMode() {
         XCTAssertTrue(PlayerSystemMediaPresentationPolicy.publishesNowPlayingInfo)
         XCTAssertFalse(
             PlayerSystemMediaPresentationPolicy.continuesPlaybackInBackground(
@@ -339,21 +377,59 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
                 playbackContentMode: .audioOnly, isLiveStream: false, backgroundPlaybackEnabled: false))
         XCTAssertEqual(PlayerSystemMediaPresentationPolicy.mediaType(for: .video), .video)
         XCTAssertEqual(PlayerSystemMediaPresentationPolicy.mediaType(for: .audioOnly), .audio)
+
+        // Foreground playback must never publish Now Playing / Dynamic Island, even in listen or background-playback mode.
+        XCTAssertFalse(
+            PlayerNowPlayingPublicationPolicy.shouldPublish(
+                isActive: true, wantsAutoplay: true, isPlaying: true, isTerminated: false, hasPlaybackFailure: false,
+                playbackContentMode: .video, isLiveStream: false, backgroundPlaybackEnabled: false,
+                isAppInBackground: false))
+        XCTAssertFalse(
+            PlayerNowPlayingPublicationPolicy.shouldPublish(
+                isActive: true, wantsAutoplay: true, isPlaying: true, isTerminated: false, hasPlaybackFailure: false,
+                playbackContentMode: .video, isLiveStream: false, backgroundPlaybackEnabled: true,
+                isAppInBackground: false))
+        XCTAssertFalse(
+            PlayerNowPlayingPublicationPolicy.shouldPublish(
+                isActive: true, wantsAutoplay: true, isPlaying: true, isTerminated: false, hasPlaybackFailure: false,
+                playbackContentMode: .audioOnly, isLiveStream: false, backgroundPlaybackEnabled: false,
+                isAppInBackground: false))
+
+        // Background playback without listen mode or background-playback toggle must not publish.
+        XCTAssertFalse(
+            PlayerNowPlayingPublicationPolicy.shouldPublish(
+                isActive: true, wantsAutoplay: true, isPlaying: true, isTerminated: false, hasPlaybackFailure: false,
+                playbackContentMode: .video, isLiveStream: false, backgroundPlaybackEnabled: false,
+                isAppInBackground: true))
+        XCTAssertFalse(
+            PlayerNowPlayingPublicationPolicy.shouldPublish(
+                isActive: true, wantsAutoplay: true, isPlaying: true, isTerminated: false, hasPlaybackFailure: false,
+                playbackContentMode: .video, isLiveStream: true, backgroundPlaybackEnabled: false,
+                isAppInBackground: true))
+
+        // Background playback with background-playback enabled publishes only when active, healthy, and playing (or retained pause).
         let playbackStates = [
-            (true, true, false, false, false, true), (true, false, true, false, false, true),
-            (true, false, false, false, false, false), (false, true, true, false, false, false),
-            (true, true, true, true, false, false), (true, true, true, false, true, false),
+            (true, true, false, false, false, false, true),
+            (true, false, true, false, false, false, true),
+            (true, false, false, false, false, false, false),
+            (true, false, false, false, false, true, true),
+            (false, true, true, false, false, false, false),
+            (true, true, true, true, false, false, false),
+            (true, true, true, false, true, false, false),
         ]
         for state in playbackStates {
             XCTAssertEqual(
                 PlayerNowPlayingPublicationPolicy.shouldPublish(
                     isActive: state.0, wantsAutoplay: state.1, isPlaying: state.2, isTerminated: state.3,
-                    hasPlaybackFailure: state.4), state.5)
+                    hasPlaybackFailure: state.4, playbackContentMode: .video, isLiveStream: false,
+                    backgroundPlaybackEnabled: true, isAppInBackground: true,
+                    retainsPausedSessionInBackground: state.5), state.6)
         }
         XCTAssertTrue(
             PlayerNowPlayingPublicationPolicy.shouldPublish(
                 isActive: true, wantsAutoplay: true, isPlaying: true, isTerminated: false, hasPlaybackFailure: false,
-                playbackContentMode: .video, isLiveStream: true))
+                playbackContentMode: .video, isLiveStream: true, backgroundPlaybackEnabled: true,
+                isAppInBackground: true))
     }
     @MainActor func testBackgroundPlaybackPreferenceDefaultsOffAndPersists() {
         let suite = "PlayerFormalPlaybackConfigurationTests.backgroundPlayback.\(UUID().uuidString)"
@@ -366,15 +442,90 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
         store.setBackgroundPlaybackEnabled(false)
         XCTAssertFalse(LibraryStore(userDefaults: defaults).backgroundPlaybackEnabled)
     }
-    @MainActor func testAudioOnlyPlaybackPublishesNowPlayingWhileActivelyPlaying() {
+    @MainActor func testAudioOnlyPlaybackPublishesNowPlayingOnlyWhenActiveInBackground() {
+        XCTAssertFalse(
+            PlayerNowPlayingPublicationPolicy.shouldPublish(
+                isActive: true, wantsAutoplay: true, isPlaying: true, isTerminated: false, hasPlaybackFailure: false,
+                playbackContentMode: .audioOnly, isAppInBackground: false))
         XCTAssertTrue(
             PlayerNowPlayingPublicationPolicy.shouldPublish(
                 isActive: true, wantsAutoplay: true, isPlaying: true, isTerminated: false, hasPlaybackFailure: false,
-                playbackContentMode: .audioOnly))
-        XCTAssertTrue(
+                playbackContentMode: .audioOnly, isAppInBackground: true))
+        XCTAssertFalse(
             PlayerNowPlayingPublicationPolicy.shouldPublish(
                 isActive: false, wantsAutoplay: true, isPlaying: true, isTerminated: false, hasPlaybackFailure: false,
-                playbackContentMode: .audioOnly))
+                playbackContentMode: .audioOnly, isAppInBackground: true))
+    }
+    @MainActor func testPlayerRemoteControlSessionPublishesOnlyInBackgroundAndUnregistersOnForeground() {
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        PlayerSystemMediaControls.clear()
+        defer {
+            coordinator.stopActivePlayback()
+            PlayerSystemMediaControls.clear()
+        }
+
+        let standardEngine = PlayerLifecycleEngineSpy(isPlaying: true)
+        let standardPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/video.mp4"), audioURL: nil, title: "普通视频",
+            authorName: "UP主A", referer: "https://www.bilibili.com", playbackContentMode: .video,
+            engine: standardEngine)
+        defer { standardPlayer.stop() }
+        coordinator.activate(standardPlayer)
+        standardPlayer.setBackgroundPlaybackEnabled(false)
+        standardPlayer.setPlaybackIntent(true)
+        standardEngine.onPlaybackStateChange?(.playing)
+        XCTAssertFalse(PlayerSystemMediaControls.hasActiveNowPlayingSession)
+        XCTAssertFalse(PlayerSystemMediaControls.hasRegisteredRemoteCommands)
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+
+        // Exiting to background with backgroundPlaybackEnabled == false must not publish Now Playing.
+        standardPlayer.setAppInBackgroundForNowPlaying(true)
+        XCTAssertFalse(PlayerSystemMediaControls.hasActiveNowPlayingSession)
+        XCTAssertFalse(PlayerSystemMediaControls.hasRegisteredRemoteCommands)
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+
+        // Enabling background playback while in background publishes Now Playing & registers remote controls.
+        standardPlayer.setBackgroundPlaybackEnabled(true)
+        XCTAssertTrue(PlayerSystemMediaControls.hasActiveNowPlayingSession)
+        XCTAssertTrue(PlayerSystemMediaControls.hasRegisteredRemoteCommands)
+        XCTAssertNotNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+
+        // Pausing while in background retains paused Now Playing session so Lock Screen / Dynamic Island resume works.
+        standardPlayer.pause()
+        XCTAssertTrue(PlayerSystemMediaControls.hasActiveNowPlayingSession)
+        XCTAssertEqual(MPNowPlayingInfoCenter.default().playbackState, .paused)
+
+        // Returning to foreground clears Now Playing and unregisters all remote commands cleanly.
+        standardPlayer.setAppInBackgroundForNowPlaying(false)
+        XCTAssertFalse(PlayerSystemMediaControls.hasActiveNowPlayingSession)
+        XCTAssertFalse(PlayerSystemMediaControls.hasRegisteredRemoteCommands)
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        XCTAssertEqual(MPNowPlayingInfoCenter.default().playbackState, .stopped)
+
+        // Listen mode (audioOnly) stays silent in foreground and publishes upon entering background.
+        let listenEngine = PlayerLifecycleEngineSpy(isPlaying: true)
+        let listenPlayer = PlayerStateViewModel(
+            videoURL: nil, audioURL: URL(string: "https://example.com/audio.m4a"), title: "听视频内容",
+            authorName: "UP主B", referer: "https://www.bilibili.com", playbackContentMode: .audioOnly,
+            engine: listenEngine)
+        defer { listenPlayer.stop() }
+        coordinator.activate(listenPlayer)
+        listenPlayer.setPlaybackIntent(true)
+        listenEngine.onPlaybackStateChange?(.playing)
+        XCTAssertFalse(PlayerSystemMediaControls.hasActiveNowPlayingSession)
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+
+        listenPlayer.setAppInBackgroundForNowPlaying(true)
+        XCTAssertTrue(PlayerSystemMediaControls.hasActiveNowPlayingSession)
+        XCTAssertTrue(PlayerSystemMediaControls.hasRegisteredRemoteCommands)
+        XCTAssertEqual(
+            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "听视频内容")
+
+        listenPlayer.restoreVideoSurfaceForAppForegroundIfNeeded()
+        XCTAssertFalse(PlayerSystemMediaControls.hasActiveNowPlayingSession)
+        XCTAssertFalse(PlayerSystemMediaControls.hasRegisteredRemoteCommands)
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
     }
     @MainActor func testNowPlayingMetadataUsesVideoAuthorWhenAvailable() {
         let player = PlayerStateViewModel(
@@ -1995,6 +2146,1164 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
         try await Task.sleep(nanoseconds: 140_000_000)
         XCTAssertEqual(engine.liveScrubPreviewProgresses, [0.25])
     }
+    @MainActor func testStallWatchdogDoesNotFalseTriggerInBackgroundWhenAudioAdvancesWithSuspendedVideoSurface()
+        async throws
+    {
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        let engine = PlayerLifecycleEngineSpy(isPlaying: true)
+        engine.snapshotTime = 12
+        let player = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/bg-stall-guard.m4s"), audioURL: nil,
+            title: "后台音频推进不误触发恢复测试", referer: "https://www.bilibili.com", engine: engine)
+        player.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let surface = VideoSurfaceContainerView()
+        player.attachSurface(surface, prefersNativePlaybackControls: false)
+        coordinator.activate(player)
+        player.setBackgroundPlaybackEnabled(true)
+        player.setAutomaticPictureInPictureFromInlineAllowed(false)
+        player.setPlaybackIntent(true)
+        engine.onFirstFrame?(12)
+        defer {
+            player.stop()
+            coordinator.stopActivePlayback()
+        }
+        // Arm the .stall watchdog, then immediately enter background with video surface suspended.
+        player.play()
+        XCTAssertFalse(player.pauseForAppBackground())
+        engine.isVideoSurfaceSuspendedForBackgroundPlayback = true
+        engine.isCurrentVideoSurfaceHealthyForDisplay = false
+        engine.snapshotTime = 18
+        try await Task.sleep(nanoseconds: 280_000_000)
+        XCTAssertEqual(engine.recoverSurfaceCallCount, 0)
+        XCTAssertEqual(engine.prepareCallCount, 0)
+        XCTAssertNil(player.errorMessage)
+        XCTAssertNotEqual(player.playbackPhase, .recovering)
+    }
+    @MainActor func testStallWatchdogRecoversRealStallAndForegroundUnhealthySurfaceWhileExcludingNonLocalDisplayModes()
+        async throws
+    {
+        XCTAssertTrue(
+            PlayerStateViewModel.expectsForegroundLocalVideoDisplay(
+                playbackContentMode: .video, isAppInBackgroundForNowPlaying: false,
+                isVideoSurfaceSuspendedForBackgroundPlayback: false, applicationState: .active,
+                isPictureInPictureActive: false, isExternalPlaybackActive: false,
+                hasPendingSeamlessPlaybackHandoff: false, isSwappedToAVPlayerForMPVBackgroundPiP: false,
+                isStandbyPrewarm: false))
+        XCTAssertFalse(
+            PlayerStateViewModel.expectsForegroundLocalVideoDisplay(
+                playbackContentMode: .audioOnly, isAppInBackgroundForNowPlaying: false,
+                isVideoSurfaceSuspendedForBackgroundPlayback: false, applicationState: .active,
+                isPictureInPictureActive: false, isExternalPlaybackActive: false,
+                hasPendingSeamlessPlaybackHandoff: false, isSwappedToAVPlayerForMPVBackgroundPiP: false,
+                isStandbyPrewarm: false))
+        XCTAssertFalse(
+            PlayerStateViewModel.expectsForegroundLocalVideoDisplay(
+                playbackContentMode: .video, isAppInBackgroundForNowPlaying: true,
+                isVideoSurfaceSuspendedForBackgroundPlayback: false, applicationState: .active,
+                isPictureInPictureActive: false, isExternalPlaybackActive: false,
+                hasPendingSeamlessPlaybackHandoff: false, isSwappedToAVPlayerForMPVBackgroundPiP: false,
+                isStandbyPrewarm: false))
+        XCTAssertFalse(
+            PlayerStateViewModel.expectsForegroundLocalVideoDisplay(
+                playbackContentMode: .video, isAppInBackgroundForNowPlaying: false,
+                isVideoSurfaceSuspendedForBackgroundPlayback: true, applicationState: .active,
+                isPictureInPictureActive: false, isExternalPlaybackActive: false,
+                hasPendingSeamlessPlaybackHandoff: false, isSwappedToAVPlayerForMPVBackgroundPiP: false,
+                isStandbyPrewarm: false))
+        XCTAssertFalse(
+            PlayerStateViewModel.expectsForegroundLocalVideoDisplay(
+                playbackContentMode: .video, isAppInBackgroundForNowPlaying: false,
+                isVideoSurfaceSuspendedForBackgroundPlayback: false, applicationState: .background,
+                isPictureInPictureActive: false, isExternalPlaybackActive: false,
+                hasPendingSeamlessPlaybackHandoff: false, isSwappedToAVPlayerForMPVBackgroundPiP: false,
+                isStandbyPrewarm: false))
+        XCTAssertFalse(
+            PlayerStateViewModel.expectsForegroundLocalVideoDisplay(
+                playbackContentMode: .video, isAppInBackgroundForNowPlaying: false,
+                isVideoSurfaceSuspendedForBackgroundPlayback: false, applicationState: .active,
+                isPictureInPictureActive: true, isExternalPlaybackActive: false,
+                hasPendingSeamlessPlaybackHandoff: false, isSwappedToAVPlayerForMPVBackgroundPiP: false,
+                isStandbyPrewarm: false))
+        XCTAssertFalse(
+            PlayerStateViewModel.expectsForegroundLocalVideoDisplay(
+                playbackContentMode: .video, isAppInBackgroundForNowPlaying: false,
+                isVideoSurfaceSuspendedForBackgroundPlayback: false, applicationState: .active,
+                isPictureInPictureActive: false, isExternalPlaybackActive: true,
+                hasPendingSeamlessPlaybackHandoff: false, isSwappedToAVPlayerForMPVBackgroundPiP: false,
+                isStandbyPrewarm: false))
+        XCTAssertFalse(
+            PlayerStateViewModel.expectsForegroundLocalVideoDisplay(
+                playbackContentMode: .video, isAppInBackgroundForNowPlaying: false,
+                isVideoSurfaceSuspendedForBackgroundPlayback: false, applicationState: .active,
+                isPictureInPictureActive: false, isExternalPlaybackActive: false,
+                hasPendingSeamlessPlaybackHandoff: true, isSwappedToAVPlayerForMPVBackgroundPiP: false,
+                isStandbyPrewarm: false))
+        XCTAssertFalse(
+            PlayerStateViewModel.expectsForegroundLocalVideoDisplay(
+                playbackContentMode: .video, isAppInBackgroundForNowPlaying: false,
+                isVideoSurfaceSuspendedForBackgroundPlayback: false, applicationState: .active,
+                isPictureInPictureActive: false, isExternalPlaybackActive: false,
+                hasPendingSeamlessPlaybackHandoff: false, isSwappedToAVPlayerForMPVBackgroundPiP: true,
+                isStandbyPrewarm: false))
+        XCTAssertFalse(
+            PlayerStateViewModel.expectsForegroundLocalVideoDisplay(
+                playbackContentMode: .video, isAppInBackgroundForNowPlaying: false,
+                isVideoSurfaceSuspendedForBackgroundPlayback: false, applicationState: .active,
+                isPictureInPictureActive: false, isExternalPlaybackActive: false,
+                hasPendingSeamlessPlaybackHandoff: false, isSwappedToAVPlayerForMPVBackgroundPiP: false,
+                isStandbyPrewarm: true))
+
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        defer { coordinator.stopActivePlayback() }
+
+        // Positive 1: real stall (buffering with stalled playback time) still triggers recovery.
+        let stallEngine = PlayerLifecycleEngineSpy(isPlaying: true)
+        stallEngine.snapshotTime = 12
+        stallEngine.isCurrentVideoSurfaceHealthyForDisplay = true
+        let stallPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/real-stall.m4s"), audioURL: nil,
+            title: "真实卡顿恢复测试", referer: "https://www.bilibili.com", engine: stallEngine)
+        stallPlayer.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let stallSurface = VideoSurfaceContainerView()
+        stallPlayer.attachSurface(stallSurface, prefersNativePlaybackControls: false)
+        coordinator.activate(stallPlayer)
+        stallPlayer.setPlaybackIntent(true)
+        stallEngine.onFirstFrame?(12)
+        defer { stallPlayer.stop() }
+        stallPlayer.isBuffering = true
+        stallEngine.onPlaybackStateChange?(.buffering)
+        try await Task.sleep(nanoseconds: 280_000_000)
+        XCTAssertGreaterThanOrEqual(stallEngine.recoverSurfaceCallCount, 1)
+        stallPlayer.stop()
+
+        // Positive 2: foreground video with advancing audio + unhealthy surface still triggers recovery.
+        let blackSurfaceEngine = PlayerLifecycleEngineSpy(isPlaying: true)
+        blackSurfaceEngine.snapshotTime = 12
+        blackSurfaceEngine.isCurrentVideoSurfaceHealthyForDisplay = false
+        let blackSurfacePlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/black-surface.m4s"), audioURL: nil,
+            title: "前台黑屏恢复测试", referer: "https://www.bilibili.com", engine: blackSurfaceEngine)
+        blackSurfacePlayer.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let blackSurface = VideoSurfaceContainerView()
+        blackSurfacePlayer.attachSurface(blackSurface, prefersNativePlaybackControls: false)
+        coordinator.activate(blackSurfacePlayer)
+        blackSurfacePlayer.setPlaybackIntent(true)
+        blackSurfaceEngine.onFirstFrame?(12)
+        defer { blackSurfacePlayer.stop() }
+        blackSurfacePlayer.play()
+        blackSurfaceEngine.snapshotTime = 20
+        try await Task.sleep(nanoseconds: 280_000_000)
+        XCTAssertGreaterThanOrEqual(blackSurfaceEngine.recoverSurfaceCallCount, 1)
+        blackSurfacePlayer.stop()
+
+        // Negative: audio-only resume with unhealthy video surface must not enter surface recovery.
+        let audioOnlyEngine = PlayerLifecycleEngineSpy(isPlaying: true)
+        audioOnlyEngine.isCurrentVideoSurfaceHealthyForDisplay = false
+        let audioOnlyPlayer = PlayerStateViewModel(
+            videoURL: nil, audioURL: URL(string: "https://example.com/audio.m4s"),
+            title: "听视频恢复守卫测试", referer: "https://www.bilibili.com", playbackContentMode: .audioOnly,
+            engine: audioOnlyEngine)
+        let audioSurface = VideoSurfaceContainerView()
+        audioOnlyPlayer.attachSurface(audioSurface, prefersNativePlaybackControls: false)
+        coordinator.activate(audioOnlyPlayer)
+        audioOnlyPlayer.setPlaybackIntent(true)
+        audioOnlyEngine.onFirstFrame?(12)
+        defer { audioOnlyPlayer.stop() }
+        audioOnlyPlayer.recoverPlaybackAfterAppResume()
+        XCTAssertFalse(audioOnlyPlayer.isAwaitingAppBackgroundSurfaceRecovery)
+        XCTAssertEqual(audioOnlyEngine.recoverSurfaceCallCount, 0)
+    }
+    @MainActor func testStandbyPrewarmAsyncFailureAndStalePrepareCompletionNeverLeakOrPromote() async throws {
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        defer { coordinator.stopActivePlayback() }
+
+        // 1. Async .failed AFTER engine.prepare returns revokes readiness, suppresses callbacks, and blocks promotion.
+        let engine = PlayerLifecycleEngineSpy(isPlaying: false)
+        engine.hasMedia = false
+        let player = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/standby-async-fail.m4s"), audioURL: nil,
+            title: "Standby 异步失败测试", referer: "https://www.bilibili.com", engine: engine)
+        defer { player.stop() }
+        var failureCallbackCount = 0
+        var failureWithReasonCallbackCount = 0
+        player.onPlaybackFailure = { _ in failureCallbackCount += 1 }
+        player.onPlaybackFailureWithReason = { _, _ in failureWithReasonCallbackCount += 1 }
+
+        player.prepareForStandbyPrewarm()
+        for _ in 0..<100 where !player.isStandbyReady { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(player.isStandbyPrewarm)
+        XCTAssertTrue(player.isStandbyReady)
+        XCTAssertFalse(player.didFailStandbyPrewarm)
+
+        engine.onPlaybackStateChange?(.failed("HTTP 403"))
+        XCTAssertTrue(player.didFailStandbyPrewarm)
+        XCTAssertTrue(player.isStandbyPrewarmFailed)
+        XCTAssertFalse(player.isStandbyReady)
+        XCTAssertEqual(failureCallbackCount, 0)
+        XCTAssertEqual(failureWithReasonCallbackCount, 0)
+
+        // Late engine .ready must not clear failure or restore readiness.
+        engine.onPlaybackStateChange?(.ready)
+        XCTAssertTrue(player.didFailStandbyPrewarm)
+        XCTAssertFalse(player.isStandbyReady)
+        XCTAssertNotNil(player.errorMessage)
+
+        // Failed standby player must refuse promotion.
+        player.promoteFromStandbyPrewarm(shouldAutoplay: true, playbackRate: .x10)
+        XCTAssertEqual(engine.playCallCount, 0)
+        XCTAssertFalse(player.isStandbyReady)
+
+        // 2. Late prepare completion arriving AFTER async .failed must not overwrite failure.
+        let slowEngine = PlayerLifecycleEngineSpy(isPlaying: false)
+        slowEngine.hasMedia = false
+        slowEngine.holdsPrepare = true
+        let slowPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/standby-stale-complete.m4s"), audioURL: nil,
+            title: "Standby 晚到完成防覆盖测试", referer: "https://www.bilibili.com", engine: slowEngine)
+        defer {
+            slowEngine.holdsPrepare = false
+            slowPlayer.stop()
+        }
+        slowPlayer.prepareForStandbyPrewarm()
+        for _ in 0..<100 where slowEngine.prepareCallCount == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(slowEngine.prepareCallCount, 1)
+        slowEngine.onPlaybackStateChange?(.failed("timeout"))
+        XCTAssertTrue(slowPlayer.didFailStandbyPrewarm)
+        XCTAssertFalse(slowPlayer.isStandbyReady)
+        slowEngine.holdsPrepare = false
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertTrue(slowPlayer.didFailStandbyPrewarm)
+        XCTAssertFalse(slowPlayer.isStandbyReady)
+    }
+    @MainActor func testStandbyPromotionWithAttachedSurfaceUnmutesCleanlyAndDoesNotLeakUnlockedSpeedBoost()
+        async throws
+    {
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        defer { coordinator.stopActivePlayback() }
+
+        let engine = PlayerLifecycleEngineSpy(isPlaying: false)
+        engine.hasMedia = false
+        let player = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/standby-unmute.m4s"), audioURL: nil,
+            title: "Standby 接管解静音测试", referer: "https://www.bilibili.com", engine: engine)
+        let surface = VideoSurfaceContainerView()
+        defer { player.stop() }
+        player.prepareForStandbyPrewarm()
+        for _ in 0..<100 where !player.isStandbyReady { try await Task.sleep(for: .milliseconds(5)) }
+        player.attachSurface(surface, prefersNativePlaybackControls: false)
+        // Early first frame during standby must stay audio-suppressed until promotion.
+        engine.onFirstFrame?(0)
+        XCTAssertEqual(engine.temporaryAudioSuppressionValues, [true])
+        XCTAssertFalse(player.hasPresentedPlayback)
+
+        player.promoteFromStandbyPrewarm(shouldAutoplay: true, playbackRate: .x15)
+        XCTAssertEqual(engine.temporaryAudioSuppressionValues.last, false)
+        XCTAssertTrue(player.hasPresentedPlayback)
+        XCTAssertGreaterThanOrEqual(engine.playCallCount, 1)
+        XCTAssertEqual(player.playbackRate, .x15)
+
+        // Unlocked temporary speed boost must not leak into cross-video carry-over rate.
+        XCTAssertTrue(player.speedBoostModel.beginIfNeeded(playerViewModel: player, isSurfacePlaying: true) {})
+        XCTAssertEqual(player.speedBoostModel.phase, .boosting)
+        XCTAssertEqual(player.playbackRate, .x20)
+        XCTAssertEqual(player.playbackRateForCrossVideoCarryOver, .x15)
+    }
+    @MainActor func testBackgroundRealStallAndDeadBridgeRecoverTransportWithoutTouchingLocalVideoSurface()
+        async throws
+    {
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        defer { coordinator.stopActivePlayback() }
+
+        // 1. Real stall in background with suspended video surface must recover transport without touching local surface.
+        let engine = PlayerLifecycleEngineSpy(isPlaying: true)
+        engine.snapshotTime = 12
+        engine.isCurrentVideoSurfaceHealthyForDisplay = false
+        let player = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/bg-real-stall.m4s"), audioURL: nil,
+            title: "后台真实卡顿仅恢复传输测试", referer: "https://www.bilibili.com", engine: engine)
+        player.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let surface = VideoSurfaceContainerView()
+        player.attachSurface(surface, prefersNativePlaybackControls: false)
+        player.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(player)
+        player.setBackgroundPlaybackEnabled(true)
+        player.setAutomaticPictureInPictureFromInlineAllowed(false)
+        player.setPlaybackRate(.x15)
+        player.setPlaybackIntent(true)
+        engine.onFirstFrame?(12)
+        defer { player.stop() }
+
+        XCTAssertFalse(player.pauseForAppBackground())
+        XCTAssertTrue(engine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        XCTAssertFalse(player.expectsForegroundLocalVideoDisplay)
+
+        let playBefore = engine.playCallCount
+        let refreshBefore = engine.refreshSurfaceLayoutCallCount
+        let ratesBefore = engine.appliedPlaybackRates.count
+        player.isBuffering = true
+        engine.onPlaybackStateChange?(.buffering)
+        try await waitForSeekDeadlineCondition { engine.playCallCount > playBefore }
+        XCTAssertGreaterThan(engine.playCallCount, playBefore)
+        XCTAssertGreaterThan(engine.appliedPlaybackRates.count, ratesBefore)
+        XCTAssertEqual(engine.appliedPlaybackRates.last, 1.5)
+        XCTAssertEqual(engine.recoverSurfaceCallCount, 0)
+        XCTAssertEqual(engine.refreshSurfaceLayoutCallCount, refreshBefore)
+        XCTAssertTrue(engine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        XCTAssertNil(player.errorMessage)
+        player.stop()
+
+        // 2. Dead bridge in background (needsMediaRecovery = true) must rebuild media while keeping video surface suspended.
+        let deadEngine = PlayerLifecycleEngineSpy(isPlaying: true)
+        deadEngine.snapshotTime = 24
+        deadEngine.isCurrentVideoSurfaceHealthyForDisplay = false
+        let deadPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/bg-dead-bridge.m4s"), audioURL: nil,
+            title: "后台死桥重建保暂停表面测试", referer: "https://www.bilibili.com", engine: deadEngine)
+        deadPlayer.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let deadSurface = VideoSurfaceContainerView()
+        deadPlayer.attachSurface(deadSurface, prefersNativePlaybackControls: false)
+        deadPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(deadPlayer)
+        deadPlayer.setBackgroundPlaybackEnabled(true)
+        deadPlayer.setAutomaticPictureInPictureFromInlineAllowed(false)
+        deadPlayer.setPlaybackIntent(true)
+        deadEngine.onFirstFrame?(24)
+        defer { deadPlayer.stop() }
+
+        XCTAssertFalse(deadPlayer.pauseForAppBackground())
+        XCTAssertTrue(deadEngine.isVideoSurfaceSuspendedForBackgroundPlayback)
+
+        let deadPlayBefore = deadEngine.playCallCount
+        let deadRefreshBefore = deadEngine.refreshSurfaceLayoutCallCount
+        let deadSuspendBefore = deadEngine.suspendVideoSurfaceCallCount
+        deadEngine.needsMediaRecovery = true
+        deadPlayer.isBuffering = true
+        deadEngine.onPlaybackStateChange?(.buffering)
+        try await waitForSeekDeadlineCondition {
+            deadEngine.prepareCallCount >= 1 && deadEngine.playCallCount > deadPlayBefore
+        }
+        XCTAssertGreaterThanOrEqual(deadEngine.prepareCallCount, 1)
+        XCTAssertGreaterThan(deadEngine.playCallCount, deadPlayBefore)
+        XCTAssertTrue(deadEngine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        XCTAssertGreaterThan(deadEngine.suspendVideoSurfaceCallCount, deadSuspendBefore)
+        XCTAssertEqual(deadEngine.recoverSurfaceCallCount, 0)
+        XCTAssertEqual(deadEngine.refreshSurfaceLayoutCallCount, deadRefreshBefore)
+        XCTAssertNil(deadPlayer.errorMessage)
+    }
+    @MainActor func testForegroundLocalVideoRecoveryStillRebindsSurfaceForStallAndUnhealthySurface()
+        async throws
+    {
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        defer { coordinator.stopActivePlayback() }
+
+        // 1. Foreground real stall recovers both local video surface and transport.
+        let stallEngine = PlayerLifecycleEngineSpy(isPlaying: true)
+        stallEngine.snapshotTime = 12
+        stallEngine.isCurrentVideoSurfaceHealthyForDisplay = true
+        let stallPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/fg-real-stall.m4s"), audioURL: nil,
+            title: "前台卡顿恢复表面测试", referer: "https://www.bilibili.com", engine: stallEngine)
+        stallPlayer.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let stallSurface = VideoSurfaceContainerView()
+        stallPlayer.attachSurface(stallSurface, prefersNativePlaybackControls: false)
+        stallPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(stallPlayer)
+        stallPlayer.setPlaybackIntent(true)
+        stallEngine.onFirstFrame?(12)
+        defer { stallPlayer.stop() }
+
+        let stallPlayBefore = stallEngine.playCallCount
+        let stallRefreshBefore = stallEngine.refreshSurfaceLayoutCallCount
+        stallPlayer.isBuffering = true
+        stallEngine.onPlaybackStateChange?(.buffering)
+        try await waitForSeekDeadlineCondition { stallEngine.recoverSurfaceCallCount >= 1 }
+        XCTAssertGreaterThanOrEqual(stallEngine.recoverSurfaceCallCount, 1)
+        XCTAssertGreaterThan(stallEngine.refreshSurfaceLayoutCallCount, stallRefreshBefore)
+        XCTAssertGreaterThan(stallEngine.playCallCount, stallPlayBefore)
+        stallPlayer.stop()
+
+        // 2. Foreground unhealthy surface (advancing audio + black screen) still triggers local surface recovery.
+        let blackEngine = PlayerLifecycleEngineSpy(isPlaying: true)
+        blackEngine.snapshotTime = 12
+        blackEngine.isCurrentVideoSurfaceHealthyForDisplay = false
+        let blackPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/fg-unhealthy-surface.m4s"), audioURL: nil,
+            title: "前台黑屏表面恢复测试", referer: "https://www.bilibili.com", engine: blackEngine)
+        blackPlayer.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let blackSurface = VideoSurfaceContainerView()
+        blackPlayer.attachSurface(blackSurface, prefersNativePlaybackControls: false)
+        blackPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(blackPlayer)
+        blackPlayer.setPlaybackIntent(true)
+        blackEngine.onFirstFrame?(12)
+        defer { blackPlayer.stop() }
+
+        let blackRefreshBefore = blackEngine.refreshSurfaceLayoutCallCount
+        blackPlayer.play()
+        blackEngine.snapshotTime = 22
+        try await waitForSeekDeadlineCondition { blackEngine.recoverSurfaceCallCount >= 1 }
+        XCTAssertGreaterThanOrEqual(blackEngine.recoverSurfaceCallCount, 1)
+        XCTAssertGreaterThan(blackEngine.refreshSurfaceLayoutCallCount, blackRefreshBefore)
+    }
+    @MainActor func testHealthyNonLocalStartupAudioAdvancingDoesNotRestartOrTouchLocalSurface()
+        async throws
+    {
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        defer { coordinator.stopActivePlayback() }
+
+        // 1. Healthy advancing audio-only startup must not restart or recover local video surface.
+        let audioEngine = PlayerLifecycleEngineSpy(isPlaying: false)
+        audioEngine.snapshotTime = 0
+        let audioPlayer = PlayerStateViewModel(
+            videoURL: nil, audioURL: URL(string: "https://example.com/audio-healthy-startup.m4s"),
+            title: "听视频健康起播不重启测试", referer: "https://www.bilibili.com", playbackContentMode: .audioOnly,
+            engine: audioEngine)
+        audioPlayer.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let audioSurface = VideoSurfaceContainerView()
+        audioPlayer.attachSurface(audioSurface, prefersNativePlaybackControls: false)
+        audioPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(audioPlayer)
+        audioPlayer.setPlaybackIntent(true)
+        defer { audioPlayer.stop() }
+
+        audioPlayer.play()
+        let audioPlayAfterStart = audioEngine.playCallCount
+        let audioRefreshAfterStart = audioEngine.refreshSurfaceLayoutCallCount
+        audioEngine.snapshotTime = 5
+        try await Task.sleep(nanoseconds: 320_000_000)
+        XCTAssertEqual(audioEngine.playCallCount, audioPlayAfterStart)
+        XCTAssertEqual(audioEngine.recoverSurfaceCallCount, 0)
+        XCTAssertEqual(audioEngine.refreshSurfaceLayoutCallCount, audioRefreshAfterStart)
+        XCTAssertEqual(audioEngine.prepareCallCount, 0)
+        XCTAssertNil(audioPlayer.errorMessage)
+        audioPlayer.stop()
+
+        // 2. Healthy advancing background video startup (surface suspended before first frame) must not restart.
+        let bgEngine = PlayerLifecycleEngineSpy(isPlaying: false)
+        bgEngine.snapshotTime = 0
+        let bgPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/bg-healthy-startup.m4s"), audioURL: nil,
+            title: "后台健康音频推进不重启测试", referer: "https://www.bilibili.com", engine: bgEngine)
+        bgPlayer.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let bgSurface = VideoSurfaceContainerView()
+        bgPlayer.attachSurface(bgSurface, prefersNativePlaybackControls: false)
+        bgPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(bgPlayer)
+        bgPlayer.setBackgroundPlaybackEnabled(true)
+        bgPlayer.setAutomaticPictureInPictureFromInlineAllowed(false)
+        bgPlayer.setPlaybackIntent(true)
+        defer { bgPlayer.stop() }
+
+        bgPlayer.play()
+        XCTAssertFalse(bgPlayer.pauseForAppBackground())
+        let bgPlayAfterStart = bgEngine.playCallCount
+        let bgRefreshAfterStart = bgEngine.refreshSurfaceLayoutCallCount
+        bgEngine.snapshotTime = 5
+        try await Task.sleep(nanoseconds: 320_000_000)
+        XCTAssertEqual(bgEngine.playCallCount, bgPlayAfterStart)
+        XCTAssertEqual(bgEngine.recoverSurfaceCallCount, 0)
+        XCTAssertEqual(bgEngine.refreshSurfaceLayoutCallCount, bgRefreshAfterStart)
+        XCTAssertEqual(bgEngine.prepareCallCount, 0)
+        XCTAssertTrue(bgEngine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        XCTAssertNil(bgPlayer.errorMessage)
+    }
+    @MainActor func testStuckNonLocalStartupAndDeadBridgeRecoverTransportWhilePreservingForegroundFirstFrameRecovery()
+        async throws
+    {
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        defer { coordinator.stopActivePlayback() }
+
+        // 1. Stuck audio-only startup (!hasPresentedPlayback, snapshotTime stuck at 0) triggers transport-only recovery.
+        let audioEngine = PlayerLifecycleEngineSpy(isPlaying: false)
+        audioEngine.snapshotTime = 0
+        let audioPlayer = PlayerStateViewModel(
+            videoURL: nil, audioURL: URL(string: "https://example.com/audio-stuck-startup.m4s"),
+            title: "听视频不起播传输恢复测试", referer: "https://www.bilibili.com", playbackContentMode: .audioOnly,
+            engine: audioEngine)
+        audioPlayer.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let audioSurface = VideoSurfaceContainerView()
+        audioPlayer.attachSurface(audioSurface, prefersNativePlaybackControls: false)
+        audioPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(audioPlayer)
+        audioPlayer.setPlaybackIntent(true)
+        defer { audioPlayer.stop() }
+
+        audioPlayer.play()
+        let audioPlayAfterStart = audioEngine.playCallCount
+        let audioRefreshAfterStart = audioEngine.refreshSurfaceLayoutCallCount
+        try await waitForSeekDeadlineCondition { audioEngine.playCallCount > audioPlayAfterStart }
+        XCTAssertGreaterThan(audioEngine.playCallCount, audioPlayAfterStart)
+        XCTAssertEqual(audioEngine.recoverSurfaceCallCount, 0)
+        XCTAssertEqual(audioEngine.refreshSurfaceLayoutCallCount, audioRefreshAfterStart)
+        XCTAssertEqual(audioEngine.prepareCallCount, 0)
+        XCTAssertNil(audioPlayer.errorMessage)
+        audioPlayer.stop()
+
+        // 2. Stuck background video startup (surface suspended before first frame) triggers transport-only recovery.
+        let bgEngine = PlayerLifecycleEngineSpy(isPlaying: false)
+        bgEngine.snapshotTime = 0
+        let bgPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/bg-stuck-startup.m4s"), audioURL: nil,
+            title: "后台不起播传输恢复测试", referer: "https://www.bilibili.com", engine: bgEngine)
+        bgPlayer.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let bgSurface = VideoSurfaceContainerView()
+        bgPlayer.attachSurface(bgSurface, prefersNativePlaybackControls: false)
+        bgPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(bgPlayer)
+        bgPlayer.setBackgroundPlaybackEnabled(true)
+        bgPlayer.setAutomaticPictureInPictureFromInlineAllowed(false)
+        bgPlayer.setPlaybackIntent(true)
+        defer { bgPlayer.stop() }
+
+        bgPlayer.play()
+        XCTAssertFalse(bgPlayer.pauseForAppBackground())
+        let bgPlayAfterStart = bgEngine.playCallCount
+        let bgRefreshAfterStart = bgEngine.refreshSurfaceLayoutCallCount
+        try await waitForSeekDeadlineCondition { bgEngine.playCallCount > bgPlayAfterStart }
+        XCTAssertGreaterThan(bgEngine.playCallCount, bgPlayAfterStart)
+        XCTAssertEqual(bgEngine.recoverSurfaceCallCount, 0)
+        XCTAssertEqual(bgEngine.refreshSurfaceLayoutCallCount, bgRefreshAfterStart)
+        XCTAssertEqual(bgEngine.prepareCallCount, 0)
+        XCTAssertTrue(bgEngine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        XCTAssertNil(bgPlayer.errorMessage)
+        bgPlayer.stop()
+
+        // 3. Dead bridge before first frame in background rebuilds media while preserving suspended video surface.
+        let deadBgEngine = PlayerLifecycleEngineSpy(isPlaying: false)
+        deadBgEngine.snapshotTime = 0
+        let deadBgPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/bg-dead-startup.m4s"), audioURL: nil,
+            title: "后台起播死桥重建测试", referer: "https://www.bilibili.com", engine: deadBgEngine)
+        deadBgPlayer.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let deadBgSurface = VideoSurfaceContainerView()
+        deadBgPlayer.attachSurface(deadBgSurface, prefersNativePlaybackControls: false)
+        deadBgPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(deadBgPlayer)
+        deadBgPlayer.setBackgroundPlaybackEnabled(true)
+        deadBgPlayer.setAutomaticPictureInPictureFromInlineAllowed(false)
+        deadBgPlayer.setPlaybackIntent(true)
+        defer { deadBgPlayer.stop() }
+
+        deadBgPlayer.play()
+        XCTAssertFalse(deadBgPlayer.pauseForAppBackground())
+        deadBgEngine.needsMediaRecovery = true
+        let deadBgPlayAfterStart = deadBgEngine.playCallCount
+        let deadBgRefreshAfterStart = deadBgEngine.refreshSurfaceLayoutCallCount
+        try await waitForSeekDeadlineCondition {
+            deadBgEngine.prepareCallCount >= 1 && deadBgEngine.playCallCount > deadBgPlayAfterStart
+        }
+        XCTAssertGreaterThanOrEqual(deadBgEngine.prepareCallCount, 1)
+        XCTAssertGreaterThan(deadBgEngine.playCallCount, deadBgPlayAfterStart)
+        XCTAssertEqual(deadBgEngine.recoverSurfaceCallCount, 0)
+        XCTAssertEqual(deadBgEngine.refreshSurfaceLayoutCallCount, deadBgRefreshAfterStart)
+        XCTAssertTrue(deadBgEngine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        XCTAssertNil(deadBgPlayer.errorMessage)
+        deadBgPlayer.stop()
+
+        // 4. Active foreground local video first-frame recovery still triggers even if audio time advances.
+        let fgEngine = PlayerLifecycleEngineSpy(isPlaying: false)
+        fgEngine.snapshotTime = 0
+        let fgPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/fg-first-frame-recovery.m4s"), audioURL: nil,
+            title: "前台首帧恢复测试", referer: "https://www.bilibili.com", engine: fgEngine)
+        fgPlayer.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let fgSurface = VideoSurfaceContainerView()
+        fgPlayer.attachSurface(fgSurface, prefersNativePlaybackControls: false)
+        fgPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(fgPlayer)
+        fgPlayer.setPlaybackIntent(true)
+        defer { fgPlayer.stop() }
+
+        fgPlayer.play()
+        let fgRefreshAfterStart = fgEngine.refreshSurfaceLayoutCallCount
+        fgEngine.snapshotTime = 5
+        try await waitForSeekDeadlineCondition { fgEngine.recoverSurfaceCallCount >= 1 }
+        XCTAssertGreaterThanOrEqual(fgEngine.recoverSurfaceCallCount, 1)
+        XCTAssertGreaterThan(fgEngine.refreshSurfaceLayoutCallCount, fgRefreshAfterStart)
+    }
+    @MainActor func testBackgroundActivationAllowsConfirmedExternalPlaybackAndRealPiPWhileRejectingOrdinaryBackgroundVideo()
+        async throws
+    {
+        XCTAssertTrue(
+            PlayerStateViewModel.allowsPlaybackInApplicationState(
+                .active, playbackContentMode: .video, isPictureInPictureActive: false,
+                isExternalPlaybackActive: false, continuesPlaybackInBackground: false))
+        XCTAssertTrue(
+            PlayerStateViewModel.allowsPlaybackInApplicationState(
+                .background, playbackContentMode: .audioOnly, isPictureInPictureActive: false,
+                isExternalPlaybackActive: false, continuesPlaybackInBackground: false))
+        XCTAssertTrue(
+            PlayerStateViewModel.allowsPlaybackInApplicationState(
+                .background, playbackContentMode: .video, isPictureInPictureActive: false,
+                isExternalPlaybackActive: false, continuesPlaybackInBackground: true))
+        XCTAssertTrue(
+            PlayerStateViewModel.allowsPlaybackInApplicationState(
+                .background, playbackContentMode: .video, isPictureInPictureActive: false,
+                isExternalPlaybackActive: true, continuesPlaybackInBackground: false))
+        XCTAssertTrue(
+            PlayerStateViewModel.allowsPlaybackInApplicationState(
+                .background, playbackContentMode: .video, isPictureInPictureActive: true,
+                isExternalPlaybackActive: false, continuesPlaybackInBackground: false))
+        XCTAssertFalse(
+            PlayerStateViewModel.allowsPlaybackInApplicationState(
+                .background, playbackContentMode: .video, isPictureInPictureActive: false,
+                isExternalPlaybackActive: false, continuesPlaybackInBackground: false))
+
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        defer { coordinator.stopActivePlayback() }
+
+        // 1. Confirmed external playback in .background with normal background playback OFF recovers transport.
+        let airPlayEngine = PlayerLifecycleEngineSpy(isPlaying: true)
+        airPlayEngine.snapshotTime = 12
+        airPlayEngine.isExternalPlaybackActive = true
+        let airPlayPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/bg-airplay-recovery.m4s"), audioURL: nil,
+            title: "后台外播激活许可恢复测试", referer: "https://www.bilibili.com", engine: airPlayEngine)
+        airPlayPlayer.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let airPlaySurface = VideoSurfaceContainerView()
+        airPlayPlayer.attachSurface(airPlaySurface, prefersNativePlaybackControls: false)
+        airPlayPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(airPlayPlayer)
+        airPlayPlayer.setBackgroundPlaybackEnabled(false)
+        airPlayPlayer.setPlaybackIntent(true)
+        airPlayEngine.onFirstFrame?(12)
+        defer { airPlayPlayer.stop() }
+
+        airPlayPlayer.debugApplicationStateOverride = .background
+        XCTAssertFalse(airPlayPlayer.pauseForAppBackground())
+        XCTAssertFalse(airPlayPlayer.expectsForegroundLocalVideoDisplay)
+        let airPlayBefore = airPlayEngine.playCallCount
+        let airPlayRefreshBefore = airPlayEngine.refreshSurfaceLayoutCallCount
+        airPlayPlayer.isBuffering = true
+        airPlayEngine.onPlaybackStateChange?(.buffering)
+        try await waitForSeekDeadlineCondition { airPlayEngine.playCallCount > airPlayBefore }
+        XCTAssertGreaterThan(airPlayEngine.playCallCount, airPlayBefore)
+        XCTAssertEqual(airPlayEngine.recoverSurfaceCallCount, 0)
+        XCTAssertEqual(airPlayEngine.refreshSurfaceLayoutCallCount, airPlayRefreshBefore)
+        XCTAssertNil(airPlayPlayer.errorMessage)
+        airPlayPlayer.stop()
+
+        // 2. Confirmed real engine PiP in .background with normal background playback OFF recovers transport.
+        let pipEngine = PlayerLifecycleEngineSpy(isPlaying: true)
+        pipEngine.snapshotTime = 12
+        pipEngine.supportsPictureInPicture = true
+        pipEngine.isPictureInPictureActive = true
+        let pipPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/bg-pip-recovery.m4s"), audioURL: nil,
+            title: "后台真实 PiP 激活许可恢复测试", referer: "https://www.bilibili.com", engine: pipEngine)
+        pipPlayer.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let pipSurface = VideoSurfaceContainerView()
+        pipPlayer.attachSurface(pipSurface, prefersNativePlaybackControls: false)
+        pipPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(pipPlayer)
+        pipPlayer.setBackgroundPlaybackEnabled(false)
+        pipPlayer.setPlaybackIntent(true)
+        pipEngine.onFirstFrame?(12)
+        defer { pipPlayer.stop() }
+
+        pipPlayer.debugApplicationStateOverride = .background
+        XCTAssertFalse(pipPlayer.expectsForegroundLocalVideoDisplay)
+        let pipPlayBefore = pipEngine.playCallCount
+        let pipRefreshBefore = pipEngine.refreshSurfaceLayoutCallCount
+        let pipInvalidateBefore = pipEngine.invalidatePictureInPicturePlaybackStateCallCount
+        pipPlayer.isBuffering = true
+        pipEngine.onPlaybackStateChange?(.buffering)
+        try await waitForSeekDeadlineCondition { pipEngine.playCallCount > pipPlayBefore }
+        XCTAssertGreaterThan(pipEngine.playCallCount, pipPlayBefore)
+        XCTAssertGreaterThan(pipEngine.invalidatePictureInPicturePlaybackStateCallCount, pipInvalidateBefore)
+        XCTAssertEqual(pipEngine.recoverSurfaceCallCount, 0)
+        XCTAssertEqual(pipEngine.refreshSurfaceLayoutCallCount, pipRefreshBefore)
+        XCTAssertNil(pipPlayer.errorMessage)
+        pipPlayer.stop()
+
+        // 3. Ordinary background video (normal background playback OFF, no PiP/external) must reject activation.
+        let ordinaryEngine = PlayerLifecycleEngineSpy(isPlaying: true)
+        ordinaryEngine.snapshotTime = 12
+        let ordinaryPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/bg-ordinary-reject.m4s"), audioURL: nil,
+            title: "普通后台视频拒绝激活测试", referer: "https://www.bilibili.com", engine: ordinaryEngine)
+        ordinaryPlayer.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let ordinarySurface = VideoSurfaceContainerView()
+        ordinaryPlayer.attachSurface(ordinarySurface, prefersNativePlaybackControls: false)
+        ordinaryPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(ordinaryPlayer)
+        ordinaryPlayer.setBackgroundPlaybackEnabled(false)
+        ordinaryPlayer.setPlaybackIntent(true)
+        ordinaryEngine.onFirstFrame?(12)
+        defer { ordinaryPlayer.stop() }
+
+        ordinaryPlayer.debugApplicationStateOverride = .background
+        XCTAssertFalse(ordinaryPlayer.expectsForegroundLocalVideoDisplay)
+        let ordinaryPlayBefore = ordinaryEngine.playCallCount
+        let ordinaryRefreshBefore = ordinaryEngine.refreshSurfaceLayoutCallCount
+        ordinaryPlayer.isBuffering = true
+        ordinaryEngine.onPlaybackStateChange?(.buffering)
+        try await Task.sleep(nanoseconds: 260_000_000)
+        XCTAssertEqual(ordinaryEngine.playCallCount, ordinaryPlayBefore)
+        XCTAssertEqual(ordinaryEngine.recoverSurfaceCallCount, 0)
+        XCTAssertEqual(ordinaryEngine.refreshSurfaceLayoutCallCount, ordinaryRefreshBefore)
+        XCTAssertEqual(ordinaryEngine.prepareCallCount, 0)
+    }
+    @MainActor func testAVPlayerBridgeEnginePreservesBackgroundSuspensionAcrossPrepareAndClearsOnStop() async throws {
+        let engine = AVPlayerHLSBridgeEngine()
+        let surface = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+        defer { engine.stop() }
+
+        engine.attachSurface(surface)
+        let layer = try XCTUnwrap(surface.layer.sublayers?.compactMap { $0 as? AVPlayerLayer }.first)
+        XCTAssertNotNil(layer.player)
+        XCTAssertFalse(engine.isVideoSurfaceSuspendedForBackgroundPlayback)
+
+        engine.suspendVideoSurfaceForBackgroundPlayback()
+        XCTAssertTrue(engine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        XCTAssertNil(layer.player)
+
+        var observedPreparingWhileSuspended = false
+        engine.onPlaybackStateChange = { [weak engine, weak layer] state in
+            guard state == .preparing, let engine, let layer else { return }
+            observedPreparingWhileSuspended = true
+            XCTAssertTrue(engine.isVideoSurfaceSuspendedForBackgroundPlayback)
+            XCTAssertNil(layer.player)
+        }
+
+        let failingSource = PlayerStreamSource(
+            metricsID: "r2a-suspended-failing", videoURL: nil, audioURL: nil, videoStream: nil, audioStream: nil,
+            alternateVideoRenditions: [], referer: "https://www.bilibili.com", httpHeaders: [:],
+            title: "Suspended Prepare Failure", durationHint: 120, isLiveStream: false, isLiveHLS: false,
+            liveHLSFormat: nil, resumeTime: 0, dynamicRange: .hdr10, cdnPreference: .automatic,
+            playbackContentMode: .video)
+        do {
+            try await engine.prepare(source: failingSource)
+            XCTFail("Expected prepare(source:) with nil videoURL to throw")
+        } catch {
+            // Expected failure path.
+        }
+        engine.onPlaybackStateChange = nil
+        XCTAssertTrue(observedPreparingWhileSuspended)
+        XCTAssertTrue(engine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        XCTAssertNil(layer.player)
+        XCTAssertFalse(engine.debugHasAttachedVideoOutput)
+        XCTAssertFalse(engine.debugHasFirstFrameWatchdogTask)
+
+        let directHDRSource = PlayerStreamSource(
+            metricsID: "r2a-suspended-hdr", videoURL: URL(fileURLWithPath: "/dev/null"), audioURL: nil,
+            videoStream: nil, audioStream: nil, alternateVideoRenditions: [], referer: "https://www.bilibili.com",
+            httpHeaders: [:], title: "Suspended Prepare HDR", durationHint: 120, isLiveStream: false,
+            isLiveHLS: false, liveHLSFormat: nil, resumeTime: 0, dynamicRange: .hdr10, cdnPreference: .automatic,
+            playbackContentMode: .video)
+        try await engine.prepare(source: directHDRSource)
+        XCTAssertTrue(engine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        XCTAssertNil(layer.player)
+        XCTAssertFalse(engine.debugHasAttachedVideoOutput)
+        engine.play()
+        XCTAssertFalse(engine.debugHasFirstFrameWatchdogTask)
+
+        // Foreground restore cleanly rebinds local layer, attaches videoOutput, and re-arms HDR watchdog.
+        engine.restoreVideoSurfaceAfterBackgroundPlayback()
+        XCTAssertFalse(engine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        XCTAssertEqual(layer.player.map { ObjectIdentifier($0) }, engine.debugPlayerIdentity)
+        XCTAssertTrue(engine.debugHasAttachedVideoOutput)
+        XCTAssertTrue(engine.debugHasFirstFrameWatchdogTask)
+
+        // Suspending again detaches layer & cancels HDR watchdog; stop() clears suspension for a new lifecycle.
+        engine.suspendVideoSurfaceForBackgroundPlayback()
+        XCTAssertTrue(engine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        XCTAssertNil(layer.player)
+        XCTAssertFalse(engine.debugHasFirstFrameWatchdogTask)
+        engine.stop()
+        XCTAssertFalse(engine.isVideoSurfaceSuspendedForBackgroundPlayback)
+
+        // New lifecycle after stop() starts unsuspended and preserves suspension on AVPlayerViewController too.
+        let controller = AVPlayerViewController()
+        engine.attachNativePlaybackController(controller)
+        defer { engine.detachNativePlaybackController(controller) }
+        XCTAssertFalse(engine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        XCTAssertEqual(controller.player.map { ObjectIdentifier($0) }, engine.debugPlayerIdentity)
+
+        engine.suspendVideoSurfaceForBackgroundPlayback()
+        XCTAssertTrue(engine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        XCTAssertNil(controller.player)
+
+        engine.attachNativePlaybackController(controller)
+        XCTAssertTrue(engine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        XCTAssertNil(controller.player)
+
+        try await engine.prepare(source: directHDRSource)
+        XCTAssertTrue(engine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        XCTAssertNil(controller.player)
+        XCTAssertFalse(engine.debugHasAttachedVideoOutput)
+
+        engine.restoreVideoSurfaceAfterBackgroundPlayback()
+        XCTAssertFalse(engine.isVideoSurfaceSuspendedForBackgroundPlayback)
+        XCTAssertEqual(controller.player.map { ObjectIdentifier($0) }, engine.debugPlayerIdentity)
+        XCTAssertTrue(engine.debugHasAttachedVideoOutput)
+    }
+    @MainActor func testAVPlayerBridgeEnginePreservesCurrentItemDuringActiveSessionRecovery() async throws {
+        let engine = AVPlayerHLSBridgeEngine()
+        defer { engine.stop() }
+
+        let initialSource = PlayerStreamSource(
+            metricsID: "r3-2-initial", videoURL: URL(fileURLWithPath: "/dev/null"), audioURL: nil,
+            videoStream: nil, audioStream: nil, alternateVideoRenditions: [],
+            referer: "https://www.bilibili.com", httpHeaders: [:], title: "Active Session Initial",
+            durationHint: 120, isLiveStream: false, isLiveHLS: false, liveHLSFormat: nil, resumeTime: 0,
+            dynamicRange: .sdr, cdnPreference: .automatic, playbackContentMode: .video)
+        try await engine.prepare(source: initialSource)
+
+        let avPlayer = try XCTUnwrap(engine.danmakuSyncPlayer)
+        let initialPlayerIdentity = try XCTUnwrap(engine.debugPlayerIdentity)
+        let initialItemIdentity = try XCTUnwrap(engine.debugPlayerItemIdentity)
+        XCTAssertTrue(engine.hasMedia)
+
+        engine.debugIsExternalPlaybackActiveOverride = true
+        XCTAssertTrue(engine.isExternalPlaybackActive)
+
+        final class CurrentItemTransitionRecorder: @unchecked Sendable {
+            private(set) var identities: [ObjectIdentifier?] = []
+            func record(_ item: AVPlayerItem?) {
+                identities.append(item.map { ObjectIdentifier($0) })
+            }
+        }
+        let recorder = CurrentItemTransitionRecorder()
+        let currentItemObserver = avPlayer.observe(\.currentItem, options: [.new]) { player, _ in
+            recorder.record(player.currentItem)
+        }
+        defer { currentItemObserver.invalidate() }
+
+        let failingSource = PlayerStreamSource(
+            metricsID: "r3-2-failing", videoURL: nil, audioURL: nil, videoStream: nil, audioStream: nil,
+            alternateVideoRenditions: [], referer: "https://www.bilibili.com", httpHeaders: [:],
+            title: "Active Session Failing Recovery", durationHint: 120, isLiveStream: false, isLiveHLS: false,
+            liveHLSFormat: nil, resumeTime: 0, dynamicRange: .sdr, cdnPreference: .automatic,
+            playbackContentMode: .video)
+        do {
+            try await engine.preparePreservingCurrentItemUntilReplacement(source: failingSource)
+            XCTFail("Expected preparePreservingCurrentItemUntilReplacement with nil videoURL to throw")
+        } catch {
+            // Expected failure path.
+        }
+        XCTAssertEqual(engine.debugPlayerIdentity, initialPlayerIdentity)
+        XCTAssertEqual(engine.debugPlayerItemIdentity, initialItemIdentity)
+        XCTAssertTrue(engine.hasMedia)
+        XCTAssertTrue(recorder.identities.isEmpty)
+
+        let replacementSource = PlayerStreamSource(
+            metricsID: "r3-2-replacement", videoURL: URL(fileURLWithPath: "/dev/null"), audioURL: nil,
+            videoStream: nil, audioStream: nil, alternateVideoRenditions: [],
+            referer: "https://www.bilibili.com", httpHeaders: [:], title: "Active Session Replacement",
+            durationHint: 120, isLiveStream: false, isLiveHLS: false, liveHLSFormat: nil, resumeTime: 0,
+            dynamicRange: .sdr, cdnPreference: .automatic, playbackContentMode: .video)
+        try await engine.preparePreservingCurrentItemUntilReplacement(source: replacementSource)
+
+        let replacementItemIdentity = try XCTUnwrap(engine.debugPlayerItemIdentity)
+        XCTAssertEqual(engine.debugPlayerIdentity, initialPlayerIdentity)
+        XCTAssertNotEqual(replacementItemIdentity, initialItemIdentity)
+        XCTAssertTrue(engine.hasMedia)
+        XCTAssertEqual(recorder.identities, [replacementItemIdentity])
+        XCTAssertFalse(recorder.identities.contains(nil))
+    }
+    @MainActor func testImmediateLiveStartupReleasesSuppressionWhenAirPlayTakesOverBeforeSurfaceAttach() throws {
+        try XCTSkipIf(DLNACastSessionManager.shared.isAirPlayRouteActive, "Start with a local playback route")
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        let engine = PlayerLifecycleEngineSpy(isPlaying: false)
+        engine.hasMedia = false
+        let player = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/live.m3u8"), audioURL: nil,
+            title: "Live startup", referer: "https://live.bilibili.com", isLiveStream: true,
+            isLiveHLS: true, engine: engine)
+        defer { player.stop() }
+        player.debugApplicationStateOverride = .active
+        player.setMuted(true)
+
+        player.prepareForImmediateLiveStartup()
+        XCTAssertEqual(engine.temporaryAudioSuppressionValues.last, true)
+        XCTAssertFalse(player.hasPresentedPlayback)
+        engine.isExternalPlaybackActive = true
+        engine.onExternalPlaybackActiveChange?(true)
+        XCTAssertEqual(engine.temporaryAudioSuppressionValues.last, false)
+        XCTAssertTrue(engine.isMuted)
+    }
+    @MainActor func testStartupFirstFrameAudioSuppressionSkipsAndReleasesForValidNonLocalPlaybackWhilePreservingMuteAndStandby()
+        async throws
+    {
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        defer { coordinator.stopActivePlayback() }
+
+        // (a) Audio-only startup must not suppress audio while playback time advances without a local video first frame.
+        let audioOnlyEngine = PlayerLifecycleEngineSpy(isPlaying: false)
+        audioOnlyEngine.snapshotTime = 0
+        let audioOnlyPlayer = PlayerStateViewModel(
+            videoURL: nil, audioURL: URL(string: "https://example.com/startup-audio-only.m4s"),
+            title: "纯音频首帧不静音测试", referer: "https://www.bilibili.com",
+            playbackContentMode: .audioOnly, engine: audioOnlyEngine)
+        audioOnlyPlayer.debugApplicationStateOverride = .active
+        let audioOnlySurface = VideoSurfaceContainerView()
+        audioOnlyPlayer.attachSurface(audioOnlySurface, prefersNativePlaybackControls: false)
+        audioOnlyPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(audioOnlyPlayer)
+        defer { audioOnlyPlayer.stop() }
+
+        audioOnlyPlayer.play()
+        XCTAssertGreaterThanOrEqual(audioOnlyEngine.playCallCount, 1)
+        XCTAssertFalse(audioOnlyPlayer.hasPresentedPlayback)
+        XCTAssertNotEqual(audioOnlyEngine.temporaryAudioSuppressionValues.last, true)
+        XCTAssertFalse(audioOnlyEngine.temporaryAudioSuppressionValues.contains(true))
+        audioOnlyEngine.snapshotTime = 5
+        audioOnlyEngine.onPlaybackStateChange?(.playing)
+        XCTAssertNotEqual(audioOnlyEngine.temporaryAudioSuppressionValues.last, true)
+        audioOnlyPlayer.stop()
+
+        // (b) Foreground start arms startup suppression; locking screen with background playback enabled BEFORE first frame releases it.
+        let bgLockEngine = PlayerLifecycleEngineSpy(isPlaying: false)
+        bgLockEngine.snapshotTime = 0
+        let bgLockPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/startup-bg-lock.m4s"), audioURL: nil,
+            title: "前台起播锁屏解除首帧静音测试", referer: "https://www.bilibili.com", engine: bgLockEngine)
+        bgLockPlayer.debugApplicationStateOverride = .active
+        let bgLockSurface = VideoSurfaceContainerView()
+        bgLockPlayer.attachSurface(bgLockSurface, prefersNativePlaybackControls: false)
+        bgLockPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(bgLockPlayer)
+        bgLockPlayer.setBackgroundPlaybackEnabled(true)
+        bgLockPlayer.setAutomaticPictureInPictureFromInlineAllowed(false)
+        defer { bgLockPlayer.stop() }
+
+        bgLockPlayer.play()
+        XCTAssertTrue(bgLockPlayer.expectsForegroundLocalVideoDisplay)
+        XCTAssertFalse(bgLockPlayer.hasPresentedPlayback)
+        XCTAssertEqual(bgLockEngine.temporaryAudioSuppressionValues.last, true)
+
+        bgLockPlayer.debugApplicationStateOverride = .background
+        XCTAssertFalse(bgLockPlayer.pauseForAppBackground())
+        XCTAssertEqual(bgLockEngine.temporaryAudioSuppressionValues.last, false)
+        bgLockEngine.snapshotTime = 6
+        bgLockEngine.onPlaybackStateChange?(.playing)
+        XCTAssertFalse(bgLockPlayer.hasPresentedPlayback)
+        XCTAssertEqual(bgLockEngine.temporaryAudioSuppressionValues.last, false)
+        bgLockPlayer.stop()
+
+        // (c) Explicit user mute remains muted even when startup suppression is released by valid non-local playback.
+        let mutedEngine = PlayerLifecycleEngineSpy(isPlaying: false)
+        mutedEngine.snapshotTime = 0
+        let mutedPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/startup-muted-release.m4s"), audioURL: nil,
+            title: "用户静音保留测试", referer: "https://www.bilibili.com", engine: mutedEngine)
+        mutedPlayer.debugApplicationStateOverride = .active
+        let mutedSurface = VideoSurfaceContainerView()
+        mutedPlayer.attachSurface(mutedSurface, prefersNativePlaybackControls: false)
+        mutedPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(mutedPlayer)
+        mutedPlayer.setMuted(true)
+        defer { mutedPlayer.stop() }
+
+        mutedPlayer.play()
+        XCTAssertEqual(mutedEngine.temporaryAudioSuppressionValues.last, true)
+        XCTAssertTrue(mutedPlayer.isMuted)
+        XCTAssertTrue(mutedEngine.isMuted)
+
+        mutedEngine.isExternalPlaybackActive = true
+        mutedEngine.onExternalPlaybackActiveChange?(true)
+        XCTAssertEqual(mutedEngine.temporaryAudioSuppressionValues.last, false)
+        XCTAssertTrue(mutedPlayer.isMuted)
+        XCTAssertTrue(mutedEngine.isMuted)
+        mutedPlayer.stop()
+
+        // (d) Standby prewarm stays audio-suppressed and is not unmuted by non-local playback checks.
+        let standbyEngine = PlayerLifecycleEngineSpy(isPlaying: false)
+        standbyEngine.hasMedia = false
+        let standbyPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/startup-standby-muted.m4s"), audioURL: nil,
+            title: "Standby 保静音测试", referer: "https://www.bilibili.com", engine: standbyEngine)
+        defer { standbyPlayer.stop() }
+
+        standbyPlayer.prepareForStandbyPrewarm()
+        for _ in 0..<100 where !standbyPlayer.isStandbyReady { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(standbyPlayer.isStandbyPrewarm)
+        XCTAssertTrue(standbyPlayer.isStandbyReady)
+        standbyEngine.isExternalPlaybackActive = true
+        standbyEngine.onExternalPlaybackActiveChange?(true)
+        standbyEngine.isPictureInPictureActive = true
+        standbyEngine.onPlaybackStateChange?(.playing)
+        XCTAssertEqual(standbyEngine.temporaryAudioSuppressionValues, [true])
+        standbyPlayer.stop()
+
+        // (e) Ordinary background video (background playback OFF, no PiP/AirPlay) is still paused and not opened up.
+        let ordinaryBgEngine = PlayerLifecycleEngineSpy(isPlaying: false)
+        ordinaryBgEngine.snapshotTime = 0
+        let ordinaryBgPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/startup-ordinary-bg.m4s"), audioURL: nil,
+            title: "普通后台视频不放开测试", referer: "https://www.bilibili.com", engine: ordinaryBgEngine)
+        ordinaryBgPlayer.debugApplicationStateOverride = .active
+        let ordinaryBgSurface = VideoSurfaceContainerView()
+        ordinaryBgPlayer.attachSurface(ordinaryBgSurface, prefersNativePlaybackControls: false)
+        ordinaryBgPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(ordinaryBgPlayer)
+        ordinaryBgPlayer.setBackgroundPlaybackEnabled(false)
+        defer { ordinaryBgPlayer.stop() }
+
+        ordinaryBgPlayer.play()
+        XCTAssertEqual(ordinaryBgEngine.temporaryAudioSuppressionValues.last, true)
+        ordinaryBgPlayer.debugApplicationStateOverride = .background
+        XCTAssertTrue(ordinaryBgPlayer.pauseForAppBackground())
+        XCTAssertGreaterThanOrEqual(ordinaryBgEngine.backgroundPauseCallCount, 1)
+        XCTAssertFalse(ordinaryBgPlayer.wantsAutoplay)
+        XCTAssertFalse(ordinaryBgPlayer.isPlaying)
+        XCTAssertEqual(ordinaryBgEngine.temporaryAudioSuppressionValues.last, true)
+    }
+    @MainActor func testActivePiPAndExternalPlaybackDeadMediaRecoveryPreservesItemAndRevalidatesLiveIntent()
+        async throws
+    {
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        defer { coordinator.stopActivePlayback() }
+
+        // 1. Active PiP dead bridge in .background (normal background playback OFF) uses item-preserving prepare and resumes.
+        let pipEngine = PlayerLifecycleEngineSpy(isPlaying: true)
+        pipEngine.snapshotTime = 18
+        pipEngine.supportsPictureInPicture = true
+        pipEngine.isPictureInPictureActive = true
+        let pipPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/bg-pip-dead-bridge.m4s"), audioURL: nil,
+            title: "后台 PiP 死桥保项恢复测试", referer: "https://www.bilibili.com", engine: pipEngine)
+        pipPlayer.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let pipSurface = VideoSurfaceContainerView()
+        pipPlayer.attachSurface(pipSurface, prefersNativePlaybackControls: false)
+        pipPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(pipPlayer)
+        pipPlayer.setBackgroundPlaybackEnabled(false)
+        pipPlayer.setPlaybackIntent(true)
+        pipEngine.onFirstFrame?(18)
+        defer { pipPlayer.stop() }
+
+        pipPlayer.debugApplicationStateOverride = .background
+        XCTAssertFalse(pipPlayer.pauseForAppBackground())
+        let pipPlayBefore = pipEngine.playCallCount
+        pipEngine.needsMediaRecovery = true
+        pipPlayer.isBuffering = true
+        pipEngine.onPlaybackStateChange?(.buffering)
+        try await waitForSeekDeadlineCondition {
+            pipEngine.preparePreservingCurrentItemCallCount == 1 && pipEngine.playCallCount > pipPlayBefore
+        }
+        XCTAssertEqual(pipEngine.preparePreservingCurrentItemCallCount, 1)
+        XCTAssertGreaterThan(pipEngine.playCallCount, pipPlayBefore)
+        XCTAssertNil(pipPlayer.errorMessage)
+        pipPlayer.stop()
+
+        // 2. Active AirPlay dead bridge in .background (normal background playback OFF) uses item-preserving prepare and resumes when still valid.
+        let airPlayEngine = PlayerLifecycleEngineSpy(isPlaying: true)
+        airPlayEngine.snapshotTime = 24
+        airPlayEngine.isExternalPlaybackActive = true
+        let airPlayPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/bg-airplay-dead-bridge.m4s"), audioURL: nil,
+            title: "后台 AirPlay 死桥保项恢复测试", referer: "https://www.bilibili.com", engine: airPlayEngine)
+        airPlayPlayer.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let airPlaySurface = VideoSurfaceContainerView()
+        airPlayPlayer.attachSurface(airPlaySurface, prefersNativePlaybackControls: false)
+        airPlayPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(airPlayPlayer)
+        airPlayPlayer.setBackgroundPlaybackEnabled(false)
+        airPlayPlayer.setPlaybackIntent(true)
+        airPlayEngine.onFirstFrame?(24)
+        defer { airPlayPlayer.stop() }
+
+        airPlayPlayer.debugApplicationStateOverride = .background
+        XCTAssertFalse(airPlayPlayer.pauseForAppBackground())
+        let airPlayBefore = airPlayEngine.playCallCount
+        airPlayEngine.needsMediaRecovery = true
+        airPlayPlayer.isBuffering = true
+        airPlayEngine.onPlaybackStateChange?(.buffering)
+        try await waitForSeekDeadlineCondition {
+            airPlayEngine.preparePreservingCurrentItemCallCount == 1 && airPlayEngine.playCallCount > airPlayBefore
+        }
+        XCTAssertEqual(airPlayEngine.preparePreservingCurrentItemCallCount, 1)
+        XCTAssertGreaterThan(airPlayEngine.playCallCount, airPlayBefore)
+        XCTAssertNil(airPlayPlayer.errorMessage)
+        airPlayPlayer.stop()
+
+        // 3. Manual pause during held preparePreservingCurrentItemUntilReplacement must stay paused when prepare finishes.
+        let pausedEngine = PlayerLifecycleEngineSpy(isPlaying: true)
+        pausedEngine.snapshotTime = 30
+        pausedEngine.isExternalPlaybackActive = true
+        pausedEngine.holdsPrepare = true
+        let pausedPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/bg-airplay-manual-pause.m4s"), audioURL: nil,
+            title: "保项恢复期间手动暂停测试", referer: "https://www.bilibili.com", engine: pausedEngine)
+        pausedPlayer.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let pausedSurface = VideoSurfaceContainerView()
+        pausedPlayer.attachSurface(pausedSurface, prefersNativePlaybackControls: false)
+        pausedPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(pausedPlayer)
+        pausedPlayer.setBackgroundPlaybackEnabled(false)
+        pausedPlayer.setPlaybackIntent(true)
+        pausedEngine.onFirstFrame?(30)
+        defer {
+            pausedEngine.holdsPrepare = false
+            pausedPlayer.stop()
+        }
+
+        pausedPlayer.debugApplicationStateOverride = .background
+        XCTAssertFalse(pausedPlayer.pauseForAppBackground())
+        pausedEngine.needsMediaRecovery = true
+        pausedPlayer.isBuffering = true
+        pausedEngine.onPlaybackStateChange?(.buffering)
+        try await waitForSeekDeadlineCondition { pausedEngine.preparePreservingCurrentItemCallCount == 1 }
+
+        pausedPlayer.pause()
+        let pausedPlayCountAfterManualPause = pausedEngine.playCallCount
+        pausedEngine.holdsPrepare = false
+        try await waitForSeekDeadlineCondition { pausedEngine.pausedPlaybackWarmCallCount >= 1 }
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(pausedEngine.playCallCount, pausedPlayCountAfterManualPause)
+        XCTAssertFalse(pausedPlayer.wantsAutoplay)
+        pausedPlayer.stop()
+
+        // 4. Losing external playback during held preparePreservingCurrentItemUntilReplacement in .background must not resume via stale flag.
+        let droppedEngine = PlayerLifecycleEngineSpy(isPlaying: true)
+        droppedEngine.snapshotTime = 36
+        droppedEngine.isExternalPlaybackActive = true
+        droppedEngine.holdsPrepare = true
+        let droppedPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/bg-airplay-dropped.m4s"), audioURL: nil,
+            title: "保项恢复期间外播断开拒绝恢复测试", referer: "https://www.bilibili.com", engine: droppedEngine)
+        droppedPlayer.debugPlaybackRecoveryWatchdogDelayOverride = 120_000_000
+        let droppedSurface = VideoSurfaceContainerView()
+        droppedPlayer.attachSurface(droppedSurface, prefersNativePlaybackControls: false)
+        droppedPlayer.debugCancelSurfaceLayoutStabilization()
+        coordinator.activate(droppedPlayer)
+        droppedPlayer.setBackgroundPlaybackEnabled(false)
+        droppedPlayer.setPlaybackIntent(true)
+        droppedEngine.onFirstFrame?(36)
+        defer {
+            droppedEngine.holdsPrepare = false
+            droppedPlayer.stop()
+        }
+
+        droppedPlayer.debugApplicationStateOverride = .background
+        XCTAssertFalse(droppedPlayer.pauseForAppBackground())
+        droppedEngine.needsMediaRecovery = true
+        droppedPlayer.isBuffering = true
+        droppedEngine.onPlaybackStateChange?(.buffering)
+        try await waitForSeekDeadlineCondition { droppedEngine.preparePreservingCurrentItemCallCount == 1 }
+
+        droppedEngine.isExternalPlaybackActive = false
+        droppedEngine.onExternalPlaybackActiveChange?(false)
+        let droppedPlayBeforeRelease = droppedEngine.playCallCount
+        droppedEngine.holdsPrepare = false
+        try await waitForSeekDeadlineCondition { !droppedEngine.needsMediaRecovery && !droppedPlayer.isBuffering }
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(droppedEngine.playCallCount, droppedPlayBeforeRelease)
+    }
     private func makeUserDefaults() -> UserDefaults {
         let suiteName = "cc.bili.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -2047,15 +3356,21 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
     var interactiveSeekHandler: (@MainActor (Double, TimeInterval?) async -> TimeInterval?)?
     private(set) var backgroundPauseCallCount = 0
     private(set) var playCallCount = 0
+    private(set) var refreshSurfaceLayoutCallCount = 0
     private(set) var recoverSurfaceCallCount = 0
     private(set) var recoverSurfaceForSeekResumeCallCount = 0
+    private(set) var suspendVideoSurfaceCallCount = 0
+    private(set) var restoreVideoSurfaceCallCount = 0
+    private(set) var appliedPlaybackRates: [Double] = []
     private(set) var liveScrubPreviewProgresses: [Double] = []
     var bufferedTimeCheckHandler: ((TimeInterval) -> Bool)?
     private(set) var videoOutputRefreshCallCount = 0
     private(set) var pausedPlaybackWarmCallCount = 0
     private(set) var playerItemRecoveryCallCount = 0
     private(set) var lastPlayerItemRecoveryTime: TimeInterval?
+    var holdsPrepare = false
     private(set) var prepareCallCount = 0
+    private(set) var preparePreservingCurrentItemCallCount = 0
     private(set) var seekCallCount = 0
     private(set) var lastSeekTime: TimeInterval?
     private(set) var temporaryAudioSuppressionValues: [Bool] = []
@@ -2071,8 +3386,11 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
     init(isPlaying: Bool) { self.isPlaying = isPlaying }
     func attachSurface(_: UIView) {}
     func detachSurface(_: UIView) {}
-    func refreshSurfaceLayout() {}
-    func recoverSurface() { recoverSurfaceCallCount += 1 }
+    func refreshSurfaceLayout() { refreshSurfaceLayoutCallCount += 1 }
+    func recoverSurface() {
+        recoverSurfaceCallCount += 1
+        isVideoSurfaceSuspendedForBackgroundPlayback = false
+    }
     func recoverSurfaceForSeekResume() { recoverSurfaceForSeekResumeCallCount += 1 }
     func scrubLivePreview(toProgress progress: Double, duration _: TimeInterval?) {
         liveScrubPreviewProgresses.append(progress)
@@ -2116,7 +3434,14 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
     func detachNativePlaybackController(_: AVPlayerViewController) {}
     func prepare(source _: PlayerStreamSource) async throws {
         prepareCallCount += 1
+        isVideoSurfaceSuspendedForBackgroundPlayback = false
+        while holdsPrepare { try? await Task.sleep(for: .milliseconds(5)) }
         hasMedia = true
+        needsMediaRecovery = false
+    }
+    func preparePreservingCurrentItemUntilReplacement(source: PlayerStreamSource) async throws {
+        preparePreservingCurrentItemCallCount += 1
+        try await prepare(source: source)
     }
     func play() {
         playCallCount += 1
@@ -2147,7 +3472,7 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
         hasMedia = false
         isPlaying = false
     }
-    func setPlaybackRate(_: Double) {}
+    func setPlaybackRate(_ rate: Double) { appliedPlaybackRates.append(rate) }
     func syncPlaybackRateMetadata(_ rate: Double) { syncPlaybackRateMetadataRates.append(rate) }
     func setPreferredPeakBitRate(_: Double?) {}
     func setVolume(_ volume: Float) { self.volume = volume }
@@ -2155,6 +3480,14 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
     func setTemporaryAudioSuppressed(_ isSuppressed: Bool) { temporaryAudioSuppressionValues.append(isSuppressed) }
     func setPictureInPictureEnabled(_ isEnabled: Bool) { pictureInPictureEnabledValues.append(isEnabled) }
     func setBackgroundPlaybackEnabled(_ isEnabled: Bool) { backgroundPlaybackEnabledValues.append(isEnabled) }
+    func suspendVideoSurfaceForBackgroundPlayback() {
+        suspendVideoSurfaceCallCount += 1
+        isVideoSurfaceSuspendedForBackgroundPlayback = true
+    }
+    func restoreVideoSurfaceAfterBackgroundPlayback() {
+        restoreVideoSurfaceCallCount += 1
+        isVideoSurfaceSuspendedForBackgroundPlayback = false
+    }
     func seek(toTime time: TimeInterval) -> TimeInterval? {
         seekCallCount += 1
         lastSeekTime = time

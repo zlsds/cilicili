@@ -19,7 +19,32 @@ nonisolated enum HomeVideoPlaybackMode: String, CaseIterable, Identifiable, Send
         }
     }
     static let settingsInfo =
-        "仅对 iPhone 竖持时从首页推荐点开的视频生效。经典：进入视频详情页。自动：竖版视频直接竖屏全屏播放，横版视频进入详情页。竖屏：都以竖屏全屏播放，可上下滑动切换视频。"
+        "仅对 iPhone 竖持时从首页推荐点开的视频生效。经典：进入视频详情页。自动：竖版视频以竖屏单条播放，横版视频进入详情页。竖屏：均以竖屏单条播放（不支持上下滑切换；连续上下滑请从首页顶部菜单进入「视频流」）。"
+}
+
+/// Preferred recommendation source for the 「视频流」 swipe feed when signed in.
+/// Logged-out and guest-mode sessions always default to the regular recommendation feed.
+nonisolated enum PortraitFeedStreamSourcePreference: String, CaseIterable, Identifiable, Sendable {
+    case story
+    case recommend
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .story: "Story 流"
+        case .recommend: "普通推荐"
+        }
+    }
+
+    static func usesStoryStream(
+        preference: PortraitFeedStreamSourcePreference,
+        isLoggedIn: Bool,
+        guestModeEnabled: Bool
+    ) -> Bool {
+        guard isLoggedIn, !guestModeEnabled else { return false }
+        return preference == .story
+    }
 }
 
 /// Pure decisions for opening a home recommendation in the portrait player.
@@ -61,20 +86,44 @@ nonisolated enum HomePortraitPlaybackPolicy {
         case .automatic: aspectRatio.map { $0 < portraitAspectRatioThreshold } ?? false
         }
     }
-    /// The first version only targets an iPhone held upright: iPad, split layouts, iPhone Duo and a phone
-    /// lying sideways keep the classic flow.
+    /// Upright phones — plus iPhone Duo unfolded inner displays in either portrait or landscape — support the
+    /// portrait player and 「视频流」; iPad and standard-phone / Duo-cover landscape orientations keep the classic flow.
     static func isEligibleEnvironment(
         userInterfaceIdiom: UIUserInterfaceIdiom, windowSize: CGSize, isDeviceLandscape: Bool,
         allowsUnrestrictedRootOrientation: Bool
     ) -> Bool {
-        guard userInterfaceIdiom == .phone, !allowsUnrestrictedRootOrientation, !isDeviceLandscape,
-            windowSize.width > 0, windowSize.height > windowSize.width
-        else { return false }
-        return !AdaptiveLayoutPolicy.isDuoDisplay(containerSize: windowSize, userInterfaceIdiom: userInterfaceIdiom)
+        guard userInterfaceIdiom == .phone, windowSize.width > 0, windowSize.height > 0 else { return false }
+        if AdaptiveLayoutPolicy.isDuoUnfoldedInnerDisplay(containerSize: windowSize, userInterfaceIdiom: userInterfaceIdiom) {
+            return true
+        }
+        guard !isDeviceLandscape, windowSize.height > windowSize.width else { return false }
+        if allowsUnrestrictedRootOrientation {
+            return AdaptiveLayoutPolicy.isDuoDisplay(containerSize: windowSize, userInterfaceIdiom: userInterfaceIdiom)
+        }
+        return true
     }
     @MainActor static func isEligibleEnvironment(window: UIWindow?) -> Bool {
         guard let window else { return false }
         return isEligibleEnvironment(
+            userInterfaceIdiom: window.traitCollection.userInterfaceIdiom, windowSize: window.bounds.size,
+            isDeviceLandscape: UIDevice.current.orientation.isLandscape,
+            allowsUnrestrictedRootOrientation: AdaptiveLayoutPolicy.allowsUnrestrictedRootOrientation(for: window))
+    }
+    /// Dedicated 「视频流」 (`openPortraitSwipeFeed`) supports iPad in all orientations and window sizes
+    /// (portrait, landscape, Split View, Stage Manager) in addition to upright iPhones and iPhone Duo inner displays.
+    static func isPortraitSwipeFeedEligibleEnvironment(
+        userInterfaceIdiom: UIUserInterfaceIdiom, windowSize: CGSize, isDeviceLandscape: Bool,
+        allowsUnrestrictedRootOrientation: Bool
+    ) -> Bool {
+        guard windowSize.width > 0, windowSize.height > 0 else { return false }
+        if userInterfaceIdiom == .pad { return true }
+        return isEligibleEnvironment(
+            userInterfaceIdiom: userInterfaceIdiom, windowSize: windowSize, isDeviceLandscape: isDeviceLandscape,
+            allowsUnrestrictedRootOrientation: allowsUnrestrictedRootOrientation)
+    }
+    @MainActor static func isPortraitSwipeFeedEligibleEnvironment(window: UIWindow?) -> Bool {
+        guard let window else { return UIDevice.current.userInterfaceIdiom == .pad }
+        return isPortraitSwipeFeedEligibleEnvironment(
             userInterfaceIdiom: window.traitCollection.userInterfaceIdiom, windowSize: window.bounds.size,
             isDeviceLandscape: UIDevice.current.orientation.isLandscape,
             allowsUnrestrictedRootOrientation: AdaptiveLayoutPolicy.allowsUnrestrictedRootOrientation(for: window))

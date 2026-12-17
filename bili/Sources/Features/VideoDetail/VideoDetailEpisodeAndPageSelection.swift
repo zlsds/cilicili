@@ -881,6 +881,9 @@ extension VideoDetailViewModel {
         guard !isPlaybackTerminatedForNavigation, video.bvid != detail.bvid else { return }
         switchEpisodeContent(
             to: video, startsFromBeginning: startsFromBeginning, reloadsInlineContent: startsFromBeginning)
+        if !startsFromBeginning {
+            scheduleRelatedLoadIfNeeded()
+        }
         let switchedBVID = video.bvid
         Task(priority: .userInitiated) { [weak self] in
             guard let self, self.detail.bvid == switchedBVID else { return }
@@ -894,6 +897,13 @@ extension VideoDetailViewModel {
         saveCurrentPlaybackProgressBeforeContentSwitch()
         isPlaybackInvalidatedForNavigation = false
         cancelBackgroundTasks()
+        detailLoadingTask?.cancel()
+        detailLoadingTask = nil
+        detailLoadingToken = nil
+        cancelUploaderInteractionTask()
+        uploaderInteractionLoadIdentity = nil
+        cancelCommentsLoadingTask()
+        cancelSponsorBlockTask()
         detail = video
         selectedCID = targetCID
         hasResolvedDetailMetadata = true
@@ -906,8 +916,10 @@ extension VideoDetailViewModel {
         resetPlaybackStateForSelectedPage()
         resetInlineStateForContentSwitch()
         if setsLoadedState { state = .loaded }
-        syncCommentsRenderStore()
-        syncRelatedRenderStore()
+        if reloadsInlineContent || !isPortraitFeedPresentationActive {
+            syncCommentsRenderStore()
+            syncRelatedRenderStore()
+        }
         if reloadsInlineContent {
             scheduleRelatedLoadIfNeeded()
             scheduleUploaderAndInteractionLoadIfNeeded()
@@ -937,6 +949,10 @@ extension VideoDetailViewModel {
         commentLoadMoreState = .idle
         didCompleteInitialCommentLoad = false
         resetCommentThreadStateForNewComments()
+        cancelRelatedLoadingTask()
+        cancelRelatedRefreshTask()
+        cancelRelatedArtworkPrefetchTask()
+        relatedPaginationEngine.reset()
         related = []
         relatedState = .idle
         lastRelatedLoadTimedOut = false

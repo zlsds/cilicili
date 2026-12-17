@@ -131,19 +131,21 @@ struct BiliPlayerControlsOverlayLayer: View {
     let state: BiliPlayerSurfaceChromeState
     let playbackControls: AnyView
     let usesFullscreenSafeArea, usesEdgeToEdgeBottomProgress, allowsProgressOnlyOverlay: Bool
+    let fullscreenSafeAreaOverride: EdgeInsets?
     private static let idleScrubState = PlayerScrubChromeState()
     init(state: BiliPlayerSurfaceChromeState, playbackControls: AnyView, usesFullscreenSafeArea: Bool = false,
         usesEdgeToEdgeBottomProgress: Bool = false, scrubState: PlayerScrubChromeState? = nil,
-        allowsProgressOnlyOverlay: Bool = true) {
+        allowsProgressOnlyOverlay: Bool = true, fullscreenSafeAreaOverride: EdgeInsets? = nil) {
         self.state = state
         self.playbackControls = playbackControls
         self.usesFullscreenSafeArea = usesFullscreenSafeArea
         self.usesEdgeToEdgeBottomProgress = usesEdgeToEdgeBottomProgress
         self._scrubState = ObservedObject(wrappedValue: scrubState ?? Self.idleScrubState)
         self.allowsProgressOnlyOverlay = allowsProgressOnlyOverlay
+        self.fullscreenSafeAreaOverride = fullscreenSafeAreaOverride
     }
     var body: some View {
-        let safeInsets = currentFullscreenSafeAreaInsets(
+        let safeInsets = fullscreenSafeAreaOverride ?? currentFullscreenSafeAreaInsets(
             isFullscreenActive: state.isFullscreenActive || usesFullscreenSafeArea)
         let topInset = max(safeInsets.top, state.contentInsets.top)
         let leadingInset = max(safeInsets.leading, state.contentInsets.leading)
@@ -265,6 +267,7 @@ struct BiliPlayerSurfaceOverlayLayer: View {
     let speedBoostModel: PlayerSpeedBoostModel
     let seekPreviewModel: PlayerSeekPreviewModel
     var onUnlockSpeedBoost: (() -> Void)? = nil
+    var chapterSnapshotFrame: CGRect? = nil
     var body: some View {
         let topAccessoryPadding = max(0, state.contentInsets.top) + (state.presentation == .embedded ? 10 : 16)
         let overlayTransition: AnyTransition =
@@ -288,13 +291,13 @@ struct BiliPlayerSurfaceOverlayLayer: View {
                     }.padding(state.presentation == .embedded ? 12 : 16).zIndex(2)
                 }
                 if state.showsSeekSnapshot {
-                    PlayerRotationTransitionSnapshotView(snapshot: state.seekSnapshot, constrainsToVideoAspect: false
-                    ).background(Color.black).opacity(state.seekSnapshotDisplayOpacity).zIndex(5)
+                    transitionSnapshot(state.seekSnapshot, constrainsToVideoAspect: false)
+                        .opacity(state.seekSnapshotDisplayOpacity).zIndex(5)
                 }
                 if state.showsAppBackgroundRecoverySnapshot {
-                    PlayerRotationTransitionSnapshotView(snapshot: state.appBackgroundRecoverySnapshot,
+                    transitionSnapshot(state.appBackgroundRecoverySnapshot,
                         constrainsToVideoAspect: state.constrainsRotationSnapshotToVideoAspect
-                    ).background(Color.black).opacity(state.appBackgroundRecoverySnapshotOpacity).zIndex(6)
+                    ).opacity(state.appBackgroundRecoverySnapshotOpacity).zIndex(6)
                 }
                 if state.showsRotationSnapshot {
                     PlayerRotationTransitionSnapshotView(snapshot: state.rotationSnapshot,
@@ -346,6 +349,18 @@ struct BiliPlayerSurfaceOverlayLayer: View {
             .onReceive(NotificationCenter.default.publisher(for: .biliPlaybackConnectivityDidChange)) { _ in
                 networkUnavailable = currentPlayerNetworkUnavailable()
             }.transaction { transaction in if reduceMotion { transaction.animation = nil } }
+    }
+
+    @ViewBuilder private func transitionSnapshot(
+        _ snapshot: PlaybackTransitionSnapshot?, constrainsToVideoAspect: Bool
+    ) -> some View {
+        let view = PlayerRotationTransitionSnapshotView(
+            snapshot: snapshot, constrainsToVideoAspect: constrainsToVideoAspect).background(Color.black)
+        if let frame = chapterSnapshotFrame {
+            view.frame(width: frame.width, height: frame.height).position(x: frame.midX, y: frame.midY)
+        } else {
+            view
+        }
     }
 }
 

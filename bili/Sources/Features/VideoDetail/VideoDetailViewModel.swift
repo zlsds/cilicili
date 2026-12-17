@@ -130,18 +130,35 @@ extension UIApplication {
         seedVideo: VideoItem, api: BiliAPIClient, libraryStore: LibraryStore, sessionStore: SessionStore,
         sponsorBlockService: SponsorBlockService,
         playbackOptions: VideoDetailPlaybackOptions = VideoDetailPlaybackOptions(),
-        portraitFeed: PortraitFeedSession? = nil
+        portraitFeed: PortraitFeedSession? = nil,
+        returnsToPortraitSwipeFeedOnPop: Bool = false,
+        initialPortraitDetailResumeTime: TimeInterval? = nil
     ) {
         guard viewModel == nil else { return }
         let vm = VideoDetailViewModel(
             seedVideo: seedVideo, api: api, libraryStore: libraryStore, sessionStore: sessionStore,
             sponsorBlockService: sponsorBlockService, playbackOptions: playbackOptions)
+        vm.returnsToPortraitSwipeFeedOnPop = returnsToPortraitSwipeFeedOnPop
+        if let initialPortraitDetailResumeTime, initialPortraitDetailResumeTime > 0.25 {
+            vm.pendingPlaybackHistoryResumeTime = initialPortraitDetailResumeTime
+            vm.pendingPlaybackHistoryResumeCID = seedVideo.cid
+        }
         if let retainedSession = SystemMiniPlayerCoordinator.shared.claimSessionIfMatching(for: seedVideo) {
             vm.adoptRetainedMiniPlayerSession(retainedSession)
         }
         if let portraitFeed {
             vm.portraitFeed = portraitFeed
             portraitFeed.activate(owner: vm)
+            let unifiedLayout = PortraitFeedChromePolicy.usesUnifiedPortraitToolbarLayout(
+                isPortraitFeedActive: true, allowsVerticalPaging: portraitFeed.allowsVerticalPaging)
+            vm.portraitFeedTopToolbarModel.update(
+                isPortraitFeedActive: true,
+                isSwipeFeedMode: unifiedLayout,
+                showsHomePageSwitcher: PortraitFeedChromePolicy.showsHomePageSwitcher(
+                    isPortraitFeedActive: true, allowsVerticalPaging: portraitFeed.allowsVerticalPaging),
+                isVisible: true,
+                interactionCounts: PortraitFeedInteractionCounts(
+                    enabled: libraryStore.showsVideoDetailActionCounts, stat: seedVideo.stat))
         }
         viewModel = vm
         VideoDetailPlaybackLocator.currentViewModel = vm
@@ -162,8 +179,8 @@ extension UIApplication {
 
 @MainActor final class VideoDetailViewModel: ObservableObject {
     static let danmakuSegmentDuration: TimeInterval = 6 * 60
-    static let relatedRecommendationsLimit = 6
-    static let minimumExpandedRelatedCount = relatedRecommendationsLimit
+    nonisolated static let relatedRecommendationsLimit = 6
+    nonisolated static let minimumExpandedRelatedCount = relatedRecommendationsLimit
     static let qualitySwitchWarmupTimeout: TimeInterval = 1.15
     static let hlsRenditionPrebuildDelayNanoseconds: UInt64 = 850_000_000
     static let hlsRenditionPrebuildStepNanoseconds: UInt64 = 360_000_000
@@ -176,6 +193,8 @@ extension UIApplication {
     @Published var detail: VideoItem {
         didSet {
             if oldValue.bvid != detail.bvid {
+                subtitleRenderStore.invalidateTrackLoad()
+                chapterStore.reset()
                 portraitFeed?.synchronizeCurrentVideo(detail)
             }
             if let subject = portraitComments.subject,
@@ -184,7 +203,11 @@ extension UIApplication {
                 portraitComments.subject = nil
             }
             refreshDetailDisplayMetrics()
-            scheduleRenderStoreSync([.description, .playback, .networkDiagnostics, .danmaku])
+            if isPortraitFeedPresentationActive {
+                scheduleRenderStoreSync([.description, .playback, .danmaku])
+            } else {
+                scheduleRenderStoreSync([.description, .playback, .networkDiagnostics, .danmaku])
+            }
         }
     }
     @Published var playVariants: [PlayVariant] = [] { didSet { scheduleRenderStoreSync(.playback) } }
@@ -200,6 +223,7 @@ extension UIApplication {
     let danmakuSettingsRenderStore = VideoDetailDanmakuSettingsRenderStore()
     let danmakuRenderStore = VideoDetailDanmakuRenderStore()
     let subtitleRenderStore = VideoDetailSubtitleStore()
+    let chapterStore = VideoChapterStore()
     let networkDiagnosticsRenderStore = VideoDetailNetworkDiagnosticsRenderStore()
     let descriptionRenderStore = VideoDetailDescriptionRenderStore()
     let playerIdentityRenderStore = VideoDetailPlayerIdentityRenderStore()
@@ -211,11 +235,16 @@ extension UIApplication {
     var related: [VideoItem] = [] {
         didSet {
             relatedRenderStore.updateRelated(related)
-            portraitFeed?.appendRelatedVideosIfNeeded(related, for: detail.bvid)
+            portraitFeed?.appendRelatedVideosIfNeeded(playbackRelatedRecommendations, for: detail.bvid)
         }
+    }
+    var playbackRelatedRecommendations: [VideoItem] { Self.playbackQueueRelated(from: related) }
+    nonisolated static func playbackQueueRelated(from displayed: [VideoItem]) -> [VideoItem] {
+        Array(displayed.prefix(relatedRecommendationsLimit))
     }
     var relatedState: LoadingState = .idle { didSet { relatedRenderStore.updateState(relatedState) } }
     var lastRelatedLoadTimedOut = false { didSet { relatedRenderStore.updateTimedOut(lastRelatedLoadTimedOut) } }
+    var relatedPaginationEngine = VideoDetailRelatedPaginationEngine()
     var relatedLoadingTask, relatedRefreshTask, relatedPreloadTask, relatedArtworkPrefetchTask: Task<Void, Never>?
     var relatedLoadingGeneration = 0
     var relatedRefreshGeneration = 0
@@ -239,7 +268,15 @@ extension UIApplication {
     var dialogThreadLoadTokens: [String: UUID] = [:]
     var deepLinkCommentThreadAnchor: VideoDetailCommentThreadAnchor?
     let commentActionCoordinator = CommentActionCoordinator()
-    @Published var selectedCID: Int? { didSet { scheduleRenderStoreSync(.playback) } }
+    @Published var selectedCID: Int? {
+        didSet {
+            if oldValue != selectedCID {
+                subtitleRenderStore.invalidateTrackLoad()
+                chapterStore.reset()
+            }
+            scheduleRenderStoreSync(.playback)
+        }
+    }
     @Published var state: LoadingState = .idle { didSet { scheduleRenderStoreSync(.playback) } }
     @Published var playURLState: LoadingState = .idle {
         didSet {
@@ -422,9 +459,15 @@ extension UIApplication {
     /// Set when the page was opened in the portrait player from the home feed, or entered it from its 竖屏
     /// button (Issue #78).
     var portraitFeed: PortraitFeedSession?
+    /// True when this standard video detail page was pushed on top of 「刷视频」 (`PortraitFeedDetailRoute`), so
+    /// popping via official swipe-back or bottom-left button returns directly to 「刷视频」.
+    var returnsToPortraitSwipeFeedOnPop = false
     var portraitFeedDetailActions: PortraitFeedDetailActions?
+    let portraitFeedTopToolbarModel = PortraitFeedTopToolbarModel()
     /// Comments and related videos are not reloaded while swiping; collapsing to the detail page loads them.
     var portraitFeedNeedsInlineContentReload = false
+    var portraitFeedStandbyEntry: PortraitFeedStandbyEntry?
+    var portraitFeedStandbyTask: Task<Void, Never>?
     var manuallySelectedPageCID: Int?
     var uploaderInteractionTask: Task<Void, Never>?
     var uploaderInteractionLoadIdentity: String?
@@ -470,6 +513,10 @@ extension UIApplication {
         playbackCompletionTask?.cancel()
         cleanupStablePlaybackBeforeDeinit?()
         playbackTransitionReleaseTask?.cancel()
+        portraitFeedStandbyTask?.cancel()
+        if let standbyEntry = portraitFeedStandbyEntry {
+            Task { @MainActor [player = standbyEntry.playerViewModel] in player.stop(reason: .deallocated) }
+        }
         if let transitionPlayer = playbackTransitionPlayerViewModel {
             Task { @MainActor [transitionPlayer] in transitionPlayer.stop(reason: .deallocated) }
         }
@@ -679,13 +726,9 @@ extension UIApplication {
                 }
             }
             if waitsForFirstFrame {
-                guard let release = await self.waitForPlaybackStartupRelease(acceptsFailure: true), !Task.isCancelled,
+                guard await self.waitForPlaybackStartupRelease(acceptsFailure: true) != nil, !Task.isCancelled,
                     !self.isPlaybackInvalidatedForNavigation
                 else { return }
-                if case .firstFrame = release {
-                    try? await Task.sleep(nanoseconds: 60_000_000)
-                    guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation else { return }
-                }
             }
             await self.loadFullDetailAndMetadata(priority: priority)
         }

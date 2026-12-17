@@ -95,6 +95,35 @@ extension BiliAPIClient {
         await state.setUploaderProfileTask(task, for: mid)
     }
     nonisolated func clearUploaderProfileTask(for mid: Int) async { await state.clearUploaderProfileTask(for: mid) }
+    /// Lightweight uploader summary tailored for VideoDetail (which only displays follower count and follow status).
+    /// Uses cached `/x/web-interface/card` (+ `/x/relation` only when logged in; falls back to `/x/relation/stat`
+    /// only if card lacks follower count) instead of the 6-request Space profile fan-out.
+    func fetchVideoDetailUploaderSummary(mid: Int) async throws -> UploaderProfile {
+        guard mid > 0 else { throw BiliAPIError.api(code: -1, message: "UP 主 UID 无效") }
+        let snapshot = await uploaderProfileRequestContext()
+        let shouldQueryViewerRelation = snapshot.isLoggedIn || snapshot.appAccessKey?.isEmpty == false
+        async let cardProfile = uploaderProfileResult("detailCard") { try await fetchUploaderCardProfile(mid: mid) }
+        async let viewerRelation = fetchOptionalDetailViewerRelation(mid: mid, enabled: shouldQueryViewerRelation)
+        let (card, viewer) = await (cardProfile, viewerRelation)
+        var fallbackRelation: UploaderRelationStat?
+        if card?.follower == nil {
+            fallbackRelation = await uploaderProfileResult("detailRelationStatFallback") {
+                try await fetchUploaderRelationStat(mid: mid)
+            }
+        }
+        guard card != nil || fallbackRelation != nil || viewer != nil else {
+            throw BiliAPIError.missingPayload
+        }
+        return (card ?? UploaderProfile(card: nil, follower: nil, following: nil, likeNum: nil, archiveCount: nil))
+            .merged(with: fallbackRelation?.profilePatch)
+            .merged(with: viewer?.profilePatch)
+    }
+
+    private func fetchOptionalDetailViewerRelation(mid: Int, enabled: Bool) async -> UploaderViewerRelation? {
+        guard enabled else { return nil }
+        return await uploaderProfileResult("detailViewerRelation") { try await fetchUploaderViewerRelation(mid: mid) }
+    }
+
     func fetchUploaderProfile(mid: Int) async throws -> UploaderProfile {
         guard mid > 0 else { throw BiliAPIError.api(code: -1, message: "UP 主 UID 无效") }
         if let task = await uploaderProfileTask(for: mid) { return try await task.value }

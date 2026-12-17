@@ -846,4 +846,10 @@ extension VideoDetailViewModel {
             }
         }
     }
+    func waitForWatchLaterLoadRelease() async -> Bool {
+        guard !isPlaybackInvalidatedForNavigation else { return false }
+        guard libraryStore.videoDetailAutoplayEnabled else { return true }
+        guard await waitForPlaybackStartupRelease(acceptsFailure: true) != nil else { return false }
+        return !Task.isCancelled && !isPlaybackInvalidatedForNavigation
+    }
 }

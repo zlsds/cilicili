@@ -19,11 +19,14 @@ struct DanmakuOverlayConfiguration {
     var videoAspectRatio: CGFloat? = nil
     var itemsAreSortedUnique = false
     var danmakuMaskInfo: VideoPlayerDanmakuMaskInfo? = nil
-    /// Draws every lane inside this rect of the renderer instead of over the picture, e.g. the band above a
-    /// landscape picture in the portrait player. The display-area setting does not shrink it further.
+    /// Draws lanes inside this visible rect of the renderer (e.g. the full visible portrait-feed canvas between
+    /// top controls and bottom uploader/progress controls), honoring `settings.danmakuKit.displayArea`.
     var contentFrameOverride: CGRect? = nil
     /// When true (fullscreen), allows danmaku lanes to span the full viewport including black bars around the video.
     var usesFullViewportCanvas = false
+    /// Explicit video picture rect in renderer coordinates (e.g. a lifted landscape video in the portrait player)
+    /// so smart person-mask layers align accurately with the shifted picture.
+    var pictureFrameOverride: CGRect? = nil
 }
 
 struct DanmakuOverlayView: UIViewRepresentable {
@@ -108,7 +111,9 @@ struct DanmakuOverlayView: UIViewRepresentable {
         view.setPlaybackPlayer(syncPlayer)
         view.setLayoutTransitioning(isLayoutTransitioning)
         let resolvedCurrentTime = playbackClock?.currentTime ?? currentTime
-        view.apply(configuration: makeConfiguration(resolvedCurrentTime: resolvedCurrentTime))
+        view.apply(
+            configuration: makeConfiguration(resolvedCurrentTime: resolvedCurrentTime),
+            samplesStandaloneTime: playbackClock == nil)
         context.coordinator.markApplied(
             configurationSignature(), standaloneTime: playbackClock == nil ? resolvedCurrentTime : nil)
         context.coordinator.bind(
@@ -124,7 +129,9 @@ struct DanmakuOverlayView: UIViewRepresentable {
         let resolvedCurrentTime = playbackClock?.currentTime ?? currentTime
         let signature = configurationSignature()
         if context.coordinator.shouldApply(signature) {
-            uiView.apply(configuration: makeConfiguration(resolvedCurrentTime: resolvedCurrentTime))
+            uiView.apply(
+                configuration: makeConfiguration(resolvedCurrentTime: resolvedCurrentTime),
+                samplesStandaloneTime: playbackClock == nil)
             context.coordinator.markApplied(
                 signature, standaloneTime: playbackClock == nil ? resolvedCurrentTime : nil)
         } else if playbackClock == nil, context.coordinator.shouldSyncStandaloneTime(resolvedCurrentTime) {
@@ -157,6 +164,7 @@ struct DanmakuOverlayView: UIViewRepresentable {
     @MainActor final class Coordinator {
         private weak var boundClock: PlayerPlaybackClock?
         private var clockCancellable: AnyCancellable?
+        private var explicitSeekCancellable: AnyCancellable?
         private var onPlaybackTime: ((TimeInterval, Bool) -> Void)?
         private var lastReportedPlaybackSecond: Int?
         private var isLoadShedding = false
@@ -184,23 +192,29 @@ struct DanmakuOverlayView: UIViewRepresentable {
             guard isEnabled else {
                 clockCancellable?.cancel()
                 clockCancellable = nil
+                explicitSeekCancellable?.cancel()
+                explicitSeekCancellable = nil
                 isClockBoundEnabled = false
                 lastSyncedClockTime = nil
                 return }
-            guard boundClock !== clock || clockCancellable == nil || !isClockBoundEnabled else { return }
+            guard boundClock !== clock || clockCancellable == nil || explicitSeekCancellable == nil
+                || !isClockBoundEnabled else { return }
             clockCancellable?.cancel()
+            explicitSeekCancellable?.cancel()
             boundClock = clock
             isClockBoundEnabled = true
             guard let clock else {
+                explicitSeekCancellable = nil
                 lastSyncedClockTime = nil
                 return }
             lastSyncedClockTime = clock.currentTime
             uiView.synchronizePlaybackTime(clock.currentTime, force: true)
             reportPlaybackTime(clock.currentTime, force: true)
             clockCancellable = clock.$currentTime.removeDuplicates { abs($0 - $1) < 0.05 }.sink {
-                [weak self, weak uiView] time in
+                [weak self, weak uiView, weak clock] time in
                 guard let self else { return }
                 if self.clockMode == .standalone {
+                    if clock?.isDeliveringExplicitSeekUpdate == true { return }
                     self.lastSyncedClockTime = time
                     uiView?.synchronizePlaybackTime(time)
                 } else {
@@ -216,10 +230,20 @@ struct DanmakuOverlayView: UIViewRepresentable {
                 }
                 self.reportPlaybackTime(time)
             }
+            explicitSeekCancellable = clock.explicitSeekPublisher.sink { [weak self, weak uiView] time in
+                guard let self else { return }
+                if self.clockMode == .standalone {
+                    self.lastSyncedClockTime = time
+                    uiView?.synchronizePlaybackTime(time, force: true)
+                }
+                self.reportPlaybackTime(time, force: true)
+            }
         }
         func unbind() {
             clockCancellable?.cancel()
             clockCancellable = nil
+            explicitSeekCancellable?.cancel()
+            explicitSeekCancellable = nil
             boundClock = nil
             isClockBoundEnabled = false
             lastSyncedClockTime = nil
@@ -307,10 +331,10 @@ final class DanmakuRendererHostView: UIView {
             CATransaction.commit()
         }
     }
-    func apply(configuration: DanmakuOverlayConfiguration) {
+    func apply(configuration: DanmakuOverlayConfiguration, samplesStandaloneTime: Bool = true) {
         ensureRendererInstalled()
         layoutRenderer()
-        renderer?.apply(configuration: configuration)
+        renderer?.apply(configuration: configuration, samplesStandaloneTime: samplesStandaloneTime)
     }
     func synchronizePlaybackTime(_ time: TimeInterval, force: Bool = false) {
         renderer?.synchronizePlaybackTime(time, force: force)
@@ -324,6 +348,10 @@ final class DanmakuRendererHostView: UIView {
         renderer?.removeFromSuperview()
         renderer = nil
         usesSynchronizedLayer = false
+    }
+    func resetForContentSwitch() {
+        playbackPlayer = nil
+        renderer?.resetForContentSwitch()
     }
 }
 

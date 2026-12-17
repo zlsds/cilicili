@@ -8,6 +8,25 @@ import XCTest
 @testable import bili
 
 @MainActor final class VideoFullscreenPresentationTests: XCTestCase {
+    func testInlineExitPrefersUpdatedSlotAndRejectsStaleFullscreenGeometry() {
+        let phone = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let saved = CGRect(x: 0, y: 62, width: 402, height: 226)
+        let restored = CGRect(x: 0, y: 62, width: 402, height: 301.5)
+        let noSafeArea = CGRect(x: 0, y: 0, width: 402, height: 226)
+        for invalid in [CGRect.zero, phone, noSafeArea, CGRect(x: 0, y: 0, width: 874, height: 402)] {
+            XCTAssertEqual(VideoFullscreenTransitionGeometry.inlineExitFrame(
+                live: invalid, fallback: saved, target: phone, requiresFullWidth: true), saved)
+        }
+        XCTAssertEqual(VideoFullscreenTransitionGeometry.inlineExitFrame(
+            live: restored, fallback: saved, target: phone, requiresFullWidth: true), restored)
+
+        let pad = CGRect(x: 0, y: 0, width: 1194, height: 834)
+        let oldColumn = CGRect(x: 0, y: 24, width: 500, height: 281)
+        let newColumn = CGRect(x: 0, y: 24, width: 716, height: 402)
+        XCTAssertEqual(VideoFullscreenTransitionGeometry.inlineExitFrame(
+            live: newColumn, fallback: oldColumn, target: pad, requiresFullWidth: false), newColumn)
+    }
+
     func testScaleFactorMatchesDisplayedVideoAspectRatio() {
         let inline16x9 = CGRect(x: 0, y: 0, width: 402, height: 226)
         let fullscreen16x9 = CGRect(x: 0, y: 0, width: 874, height: 402)
@@ -1620,7 +1639,9 @@ import XCTest
 
         let exitCoordinator = StatusBarMockTransitionCoordinator()
         stage.handleViewWillTransition(to: CGSize(width: 402, height: 874), with: exitCoordinator)
+        host.frame = CGRect(x: 0, y: 62, width: 402, height: 301.5)
         exitCoordinator.completeTransition(cancelled: false)
+        XCTAssertEqual(stageClipView.frame, host.convert(host.bounds, to: bridgeVC.view))
 
         XCTAssertEqual(
             loanedStateWhenStageInactiveFired, true,

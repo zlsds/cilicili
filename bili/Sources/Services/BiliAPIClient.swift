@@ -750,9 +750,27 @@ nonisolated extension BiliAPIClient {
         let s = requestSnapshot()
         return (s.cookieHeader, s.currentUserMID)
     }
+    nonisolated struct DynamicFeedAuthSnapshot: Equatable, Sendable {
+        let identityKey: String
+        let cookieHeader: String
+        let anonymousCookieHeader: String
+        let isLoggedIn: Bool
+        let currentUserMID: Int?
+    }
+    nonisolated func dynamicFeedAuthSnapshot() -> DynamicFeedAuthSnapshot {
+        let s = requestSnapshot(purpose: .dynamicFeed)
+        let identityKey =
+            "\(BiliAccountPurpose.dynamicFeed.rawValue)|mid-\(s.currentUserMID ?? 0)|credential-\(s.playbackCredentialVersion)|enabled-\(s.isAccountPurposeEnabled)"
+        return DynamicFeedAuthSnapshot(
+            identityKey: identityKey,
+            cookieHeader: s.cookieHeader,
+            anonymousCookieHeader: s.anonymousCookieHeader,
+            isLoggedIn: s.isLoggedIn,
+            currentUserMID: s.currentUserMID)
+    }
     func dynamicFeedRequestContext() async -> (cookieHeader: String, anonymousCookieHeader: String, isLoggedIn: Bool,
         currentUserMID: Int?) {
-        let s = requestSnapshot(purpose: .dynamicFeed)
+        let s = dynamicFeedAuthSnapshot()
         return (s.cookieHeader, s.anonymousCookieHeader, s.isLoggedIn, s.currentUserMID)
     }
     func anonymousCookieHeader(purpose: BiliAccountPurpose = .main) async -> String {
@@ -794,7 +812,10 @@ nonisolated extension BiliAPIClient {
         var request = try await makeRequest(
             base: base, path: path, query: query, referer: referer, userAgent: userAgent, cookieHeader: cookieHeader,
             additionalHeaders: additionalHeaders, cachePolicy: cachePolicy)
-        request.networkServiceType = priority >= URLSessionTask.highPriority ? .responsiveData : .default
+        request.networkServiceType =
+            priority >= URLSessionTask.highPriority
+            ? .responsiveData
+            : (priority <= URLSessionTask.lowPriority ? .background : .default)
         if let timeoutInterval { request.timeoutInterval = timeoutInterval }
         let bypassesLocalCache = cachePolicy == .reloadIgnoringLocalCacheData
         let responseCacheKey = responseCachePolicy.flatMap { _ in Self.responseCacheKey(for: request) }

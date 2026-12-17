@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 nonisolated enum DynamicFeedLayoutGeometry {
     nonisolated struct Metrics: Equatable, Sendable {
@@ -35,11 +36,13 @@ struct DynamicInitialFeedContent: View {
 }
 
 struct DynamicFeedScreenContent: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let api: BiliAPIClient
     let viewModel: DynamicViewModel
-    let topUploaderStripViewModel: DynamicViewModel
+    let followingListStore: DynamicFollowingListStore?
     let isLoggedIn: Bool
+    var isAllFeedSelected = true
     var layoutMode: DynamicFeedLayoutMode = LibraryStore.defaultDynamicFeedLayoutMode
     var selectedUP: VideoOwner?
     var onChooseUP: (() -> Void)?
@@ -50,15 +53,68 @@ struct DynamicFeedScreenContent: View {
         GeometryReader { proxy in
             let safeSize = AdaptiveLayoutPolicy.safeContentSize(for: proxy)
             let trailingChromeClearance = AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: proxy)
+            let usesSidebar =
+                isLoggedIn && followingListStore != nil
+                && DynamicFollowingRailLayoutPolicy.usesSidebar(
+                    containerWidth: safeSize.width,
+                    horizontalSizeClass: horizontalSizeClass,
+                    userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
+            let sidebarWidth = DynamicFollowingRailLayoutPolicy.sidebarWidth(
+                isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
+            let feedSize = DynamicFollowingRailLayoutPolicy.feedContainerSize(
+                totalSize: safeSize, usesSidebar: usesSidebar, sidebarWidth: sidebarWidth)
             let metrics = DynamicFeedLayoutGeometry.resolve(
-                containerSize: safeSize, horizontalSizeClass: horizontalSizeClass, layoutMode: layoutMode)
-            DynamicFeedScrollContent(
-                api: api, viewModel: viewModel, topUploaderStripViewModel: topUploaderStripViewModel,
-                isLoggedIn: isLoggedIn, contentWidth: metrics.contentWidth, horizontalInset: metrics.horizontalInset,
-                trailingChromeClearance: trailingChromeClearance, layoutMode: layoutMode,
-                waterfallColumnCount: metrics.columnCount, selectedUP: selectedUP, onChooseUP: onChooseUP,
-                onFilterByUP: onFilterByUP, onClearSelectedUP: onClearSelectedUP,
-                titleState: titleState)
+                containerSize: feedSize, horizontalSizeClass: horizontalSizeClass, layoutMode: layoutMode)
+            let hasSelectedUPHeader = selectedUP != nil && onChooseUP != nil
+            let pinsSelectedUPHeader = DynamicSelectedUPHeaderPolicy.pinsHeaderAboveScrollContent(
+                userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
+                hasSelectedUP: hasSelectedUPHeader)
+            let feedBackgroundColor =
+                layoutMode == .list ? Color(.systemBackground) : Color(.systemGroupedBackground)
+            HStack(spacing: 0) {
+                if usesSidebar, let followingListStore {
+                    DynamicFollowingSidebar(
+                        store: followingListStore,
+                        selectedUPMID: selectedUP?.mid,
+                        isAllSelected: isAllFeedSelected,
+                        layoutMode: layoutMode,
+                        onSelectAll: { onClearSelectedUP?() },
+                        onSelectUP: { onFilterByUP?($0) },
+                        onSearchUP: onChooseUP
+                    )
+                    .frame(width: sidebarWidth)
+                    Divider()
+                }
+                DynamicFeedScrollContent(
+                    api: api, viewModel: viewModel, followingListStore: followingListStore,
+                    showsInlineFollowingBar: !usesSidebar, isLoggedIn: isLoggedIn,
+                    isAllFeedSelected: isAllFeedSelected, contentWidth: metrics.contentWidth,
+                    horizontalInset: metrics.horizontalInset,
+                    trailingChromeClearance: trailingChromeClearance, layoutMode: layoutMode,
+                    waterfallColumnCount: metrics.columnCount, selectedUP: selectedUP, onChooseUP: onChooseUP,
+                    onFilterByUP: onFilterByUP, onClearSelectedUP: onClearSelectedUP,
+                    showsInlineSelectedUPHeader: !pinsSelectedUPHeader,
+                    titleState: titleState
+                )
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if pinsSelectedUPHeader, let selectedUP, let onChooseUP {
+                        DynamicSelectedUPHeaderBar(
+                            owner: selectedUP,
+                            onChooseUP: onChooseUP,
+                            onClearSelectedUP: onClearSelectedUP
+                        )
+                        .adaptiveCenteredFeedContainer(
+                            maxWidth: nil, fixedWidth: metrics.contentWidth, horizontalInset: metrics.horizontalInset,
+                            trailingChromeClearance: trailingChromeClearance
+                        )
+                        .padding(.top, 4)
+                        .padding(.bottom, 8)
+                        .frame(maxWidth: .infinity)
+                        .background(feedBackgroundColor)
+                        .overlay(alignment: .bottom) { Divider() }
+                    }
+                }
+            }
         }.duoCoverFullWidthContainer().background(
             layoutMode.usesMultiColumnFeed ? Color(.systemGroupedBackground) : Color(.systemBackground))
     }
@@ -70,8 +126,10 @@ struct DynamicFeedScrollContent: View {
     @State private var refreshRequestID = 0
     let api: BiliAPIClient
     @ObservedObject var viewModel: DynamicViewModel
-    var topUploaderStripViewModel: DynamicViewModel?
+    var followingListStore: DynamicFollowingListStore? = nil
+    var showsInlineFollowingBar = true
     let isLoggedIn: Bool
+    var isAllFeedSelected = true
     let contentWidth, horizontalInset: CGFloat
     var trailingChromeClearance: CGFloat = 0
     var layoutMode: DynamicFeedLayoutMode = LibraryStore.defaultDynamicFeedLayoutMode
@@ -80,15 +138,18 @@ struct DynamicFeedScrollContent: View {
     var onChooseUP: (() -> Void)?
     var onFilterByUP: ((VideoOwner) -> Void)? = nil
     var onClearSelectedUP: (() -> Void)? = nil
+    var showsInlineSelectedUPHeader = true
     var titleState: FeedChromeTitleState?
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
                 DynamicFeedBodyContent(
-                    api: api, viewModel: viewModel, topUploaderStripViewModel: topUploaderStripViewModel ?? viewModel,
-                    isLoggedIn: isLoggedIn, contentWidth: contentWidth, layoutMode: layoutMode,
+                    api: api, viewModel: viewModel, followingListStore: followingListStore,
+                    showsInlineFollowingBar: showsInlineFollowingBar, isLoggedIn: isLoggedIn,
+                    isAllFeedSelected: isAllFeedSelected, contentWidth: contentWidth, layoutMode: layoutMode,
                     waterfallColumnCount: waterfallColumnCount, selectedUP: selectedUP, onChooseUP: onChooseUP,
-                    onFilterByUP: onFilterByUP, onClearSelectedUP: onClearSelectedUP
+                    onFilterByUP: onFilterByUP, onClearSelectedUP: onClearSelectedUP,
+                    showsInlineSelectedUPHeader: showsInlineSelectedUPHeader
                 ).adaptiveCenteredFeedContainer(
                     maxWidth: nil, fixedWidth: contentWidth, horizontalInset: horizontalInset,
                     trailingChromeClearance: trailingChromeClearance
@@ -96,21 +157,43 @@ struct DynamicFeedScrollContent: View {
             }.background {
                 NativeFeedRefreshControlTrigger(requestID: refreshRequestID, action: refreshFromNativePull).frame(
                     width: 0, height: 0)
+            }.background {
+                if let authorSwipeConfiguration = DynamicFollowingHorizontalSwipeConfiguration.makeIfSupported(
+                    viewModel: viewModel,
+                    followingListStore: followingListStore,
+                    isLoggedIn: isLoggedIn,
+                    isAllFeedSelected: isAllFeedSelected,
+                    selectedUP: selectedUP,
+                    onFilterByUP: onFilterByUP,
+                    onClearSelectedUP: onClearSelectedUP)
+                {
+                    DynamicFollowingHorizontalSwipeBridge(configuration: authorSwipeConfiguration)
+                        .frame(width: 0, height: 0)
+                }
             }
         }.modifier(DynamicAdaptiveBottomPadding(isRegularWidth: horizontalSizeClass == .regular)).environment(
             \.dynamicArticleFeedContext, viewModel.feedKind == .article
         ).modifier(
             DynamicFeedScrollRestoration(
                 viewModel: viewModel, canRefresh: isLoggedIn && !viewModel.isRefreshing,
-                isRefreshing: viewModel.isRefreshing, titleState: titleState, refresh: { refreshRequestID &+= 1 })
+                isRefreshing: viewModel.isRefreshing, titleState: titleState,
+                hasSelectedUP: selectedUP != nil, refresh: { refreshRequestID &+= 1 })
         ).contentMargins(.top, 0, for: .scrollContent).scrollBounceBehavior(.always, axes: .vertical)
             .duoCoverFullWidthContainer().defersRemoteImageLoadsDuringFastScroll().background(
                 layoutMode == .list ? Color(.systemBackground) : Color(.systemGroupedBackground)
             ).nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false).task(
                 id: DynamicFeedLoadIdentity(model: ObjectIdentifier(viewModel), isLoggedIn: isLoggedIn)
             ) {
-                if viewModel.feedKind != .all { topUploaderStripViewModel?.loadTopUploaderStripIfNeeded() }
+                if isLoggedIn { followingListStore?.triggerLoadInitialIfNeeded() }
                 await viewModel.loadInitial()
+                if isLoggedIn {
+                    followingListStore?.observeDynamicItems(
+                        viewModel.items, forHostMID: viewModel.query.hostMID, reordersIfUnreadChanged: false)
+                }
+            }.onChange(of: viewModel.itemsRevision) { _, _ in
+                guard isLoggedIn, !viewModel.isRefreshing else { return }
+                followingListStore?.observeDynamicItems(
+                    viewModel.items, forHostMID: viewModel.query.hostMID, reordersIfUnreadChanged: false)
             }.refreshable(action: refreshFromNativePull).overlay {
                 DynamicFeedErrorOverlay(viewModel: viewModel, isLoggedIn: isLoggedIn)
             }.transaction { transaction in
@@ -122,91 +205,63 @@ struct DynamicFeedScrollContent: View {
     }
     private func refreshFromNativePull() async {
         guard isLoggedIn, !viewModel.isRefreshing else { return }
-        if viewModel.feedKind != .all { topUploaderStripViewModel?.refreshTopUploaderStrip() }
-        await viewModel.refresh()
+        await Self.performPullRefresh(viewModel: viewModel, followingListStore: followingListStore)
+    }
+
+    static func performPullRefresh(
+        viewModel: DynamicViewModel, followingListStore: DynamicFollowingListStore?
+    ) async {
+        if let followingListStore {
+            await followingListStore.performCoordinatedPullRefresh(
+                feedRefresh: { await viewModel.refresh() },
+                readItems: { viewModel.items },
+                hostMID: viewModel.query.hostMID)
+        } else {
+            await viewModel.refresh()
+        }
     }
 }
 
-private struct DynamicFeedBodyContent: View {
+private struct DynamicSelectedUPHeaderBar: View {
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.appThemeSoftBadgeTextColor) private var softBadgeTextColor
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    let api: BiliAPIClient
-    @ObservedObject var viewModel: DynamicViewModel
-    let topUploaderStripViewModel: DynamicViewModel
-    let isLoggedIn: Bool
-    let contentWidth: CGFloat
-    let layoutMode: DynamicFeedLayoutMode
-    let waterfallColumnCount: Int
-    var selectedUP: VideoOwner?
-    var onChooseUP: (() -> Void)?
-    var onFilterByUP: ((VideoOwner) -> Void)? = nil
+    let owner: VideoOwner
+    let onChooseUP: () -> Void
     var onClearSelectedUP: (() -> Void)? = nil
     var body: some View {
-        LazyVStack(spacing: 0) {
-            DynamicFollowedLiveStripSection(
-                viewModel: topUploaderStripViewModel, isLoggedIn: isLoggedIn, onFilterByUP: onFilterByUP)
-            if let selectedUP, let onChooseUP {
-                let isAX = dynamicTypeSize.isAccessibilitySize
-                let cardShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-                Group {
-                    if isAX {
-                        VStack(alignment: .leading, spacing: 8) {
-                            selectedUPLabel(selectedUP)
-                            selectedUPActionControls(onChooseUP: onChooseUP)
-                        }
-                    } else {
-                        HStack(spacing: 8) {
-                            selectedUPLabel(selectedUP)
-                            Spacer(minLength: 8)
-                            selectedUPActionControls(onChooseUP: onChooseUP)
-                        }
-                    }
-                }.padding(.horizontal, 12).padding(.vertical, isAX ? 10 : 4).frame(minHeight: 44).background(
-                    Color(.secondarySystemFill), in: cardShape
-                ).overlay {
-                    cardShape.strokeBorder(
-                        Color(.separator).opacity(colorSchemeContrast == .increased ? 0.5 : 0.20),
-                        lineWidth: colorSchemeContrast == .increased ? 1 : 0.5)
-                }.padding(.bottom, 10)
-            }
-            if !isLoggedIn {
-                DynamicLoginEmptyState().frame(maxWidth: .infinity).padding(.top, 110)
-            } else if viewModel.items.isEmpty && viewModel.state != .loaded {
-                DynamicFeedSkeletonContent(
-                    layoutMode: layoutMode, contentWidth: contentWidth, columnCount: waterfallColumnCount)
-            } else if viewModel.items.isEmpty {
-                DynamicFeedEmptyState(isVideoFeed: viewModel.feedKind == .video, feedKind: viewModel.feedKind).frame(
-                    maxWidth: .infinity
-                ).padding(.top, 110)
-                if viewModel.hasMoreItems { DynamicFeedFooter(viewModel: viewModel) }
-            } else {
-                switch layoutMode {
-                case .waterfall:
-                    DynamicWaterfallFeedView(
-                        api: api, viewModel: viewModel, cells: viewModel.cells, contentWidth: contentWidth,
-                        columnCount: waterfallColumnCount)
-                case .uniformGrid:
-                    DynamicUniformGridFeedView(
-                        api: api, viewModel: viewModel, cells: viewModel.cells, contentWidth: contentWidth,
-                        columnCount: waterfallColumnCount)
-                case .list:
-                    DynamicFeedItemsList(
-                        api: api, viewModel: viewModel, cells: viewModel.cells, contentWidth: contentWidth)
+        let isAX = dynamicTypeSize.isAccessibilitySize
+        let cardShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        Group {
+            if isAX {
+                VStack(alignment: .leading, spacing: 8) {
+                    selectedUPLabel
+                    selectedUPActionControls
                 }
-                DynamicFeedFooter(viewModel: viewModel).padding(.top, 6)
+            } else {
+                HStack(spacing: 8) {
+                    selectedUPLabel
+                    Spacer(minLength: 8)
+                    selectedUPActionControls
+                }
             }
+        }.padding(.horizontal, 12).padding(.vertical, isAX ? 10 : 4).frame(minHeight: 44).background(
+            Color(.secondarySystemFill), in: cardShape
+        ).overlay {
+            cardShape.strokeBorder(
+                Color(.separator).opacity(colorSchemeContrast == .increased ? 0.5 : 0.20),
+                lineWidth: colorSchemeContrast == .increased ? 1 : 0.5)
         }
     }
-    private func selectedUPLabel(_ owner: VideoOwner) -> some View {
+    private var selectedUPLabel: some View {
         HStack(spacing: 5) {
             Text("正在查看：").foregroundStyle(.secondary)
             Text(owner.name).fontWeight(.semibold).foregroundStyle(softBadgeTextColor)
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
         }.font(.subheadline)
     }
-    private func selectedUPActionControls(onChooseUP: @escaping () -> Void) -> some View {
+    private var selectedUPActionControls: some View {
         HStack(spacing: 6) {
             Button {
                 Haptics.light()
@@ -238,15 +293,66 @@ private struct DynamicFeedBodyContent: View {
     }
 }
 
-private struct DynamicFollowedLiveStripSection: View {
+private struct DynamicFeedBodyContent: View {
+    let api: BiliAPIClient
     @ObservedObject var viewModel: DynamicViewModel
+    let followingListStore: DynamicFollowingListStore?
+    let showsInlineFollowingBar: Bool
     let isLoggedIn: Bool
+    let isAllFeedSelected: Bool
+    let contentWidth: CGFloat
+    let layoutMode: DynamicFeedLayoutMode
+    let waterfallColumnCount: Int
+    var selectedUP: VideoOwner?
+    var onChooseUP: (() -> Void)?
     var onFilterByUP: ((VideoOwner) -> Void)? = nil
+    var onClearSelectedUP: (() -> Void)? = nil
+    var showsInlineSelectedUPHeader = true
     var body: some View {
-        FollowedLiveStrip(
-            items: viewModel.topUploaderStripItems,
-            isLoading: isLoggedIn && viewModel.isTopUploaderStripLoading,
-            onFilterByUP: onFilterByUP)
+        LazyVStack(spacing: 0) {
+            if showsInlineFollowingBar, isLoggedIn, let followingListStore {
+                DynamicFollowingHorizontalBar(
+                    store: followingListStore,
+                    selectedUPMID: selectedUP?.mid,
+                    isAllSelected: isAllFeedSelected,
+                    layoutMode: layoutMode,
+                    onSelectAll: { onClearSelectedUP?() },
+                    onSelectUP: { onFilterByUP?($0) })
+            }
+            if showsInlineSelectedUPHeader, let selectedUP, let onChooseUP {
+                DynamicSelectedUPHeaderBar(
+                    owner: selectedUP,
+                    onChooseUP: onChooseUP,
+                    onClearSelectedUP: onClearSelectedUP
+                ).padding(.bottom, 10)
+            }
+            if !isLoggedIn {
+                DynamicLoginEmptyState().frame(maxWidth: .infinity).padding(.top, 110)
+            } else if viewModel.items.isEmpty && viewModel.state != .loaded {
+                DynamicFeedSkeletonContent(
+                    layoutMode: layoutMode, contentWidth: contentWidth, columnCount: waterfallColumnCount)
+            } else if viewModel.items.isEmpty {
+                DynamicFeedEmptyState(isVideoFeed: viewModel.feedKind == .video, feedKind: viewModel.feedKind).frame(
+                    maxWidth: .infinity
+                ).padding(.top, 110)
+                if viewModel.hasMoreItems { DynamicFeedFooter(viewModel: viewModel) }
+            } else {
+                switch layoutMode {
+                case .waterfall:
+                    DynamicWaterfallFeedView(
+                        api: api, viewModel: viewModel, cells: viewModel.cells, contentWidth: contentWidth,
+                        columnCount: waterfallColumnCount)
+                case .uniformGrid:
+                    DynamicUniformGridFeedView(
+                        api: api, viewModel: viewModel, cells: viewModel.cells, contentWidth: contentWidth,
+                        columnCount: waterfallColumnCount)
+                case .list:
+                    DynamicFeedItemsList(
+                        api: api, viewModel: viewModel, cells: viewModel.cells, contentWidth: contentWidth)
+                }
+                DynamicFeedFooter(viewModel: viewModel).padding(.top, 6)
+            }
+        }
     }
 }
 
@@ -269,6 +375,7 @@ struct DynamicFeedScrollRestoration: ViewModifier {
     let canRefresh: Bool
     var isRefreshing = false
     var titleState: FeedChromeTitleState?
+    var hasSelectedUP = false
     let refresh: () -> Void
     @Environment(\.rootTabScrollRequest) private var rootTabScrollRequest
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -280,7 +387,9 @@ struct DynamicFeedScrollRestoration: ViewModifier {
             return DynamicTitleScrollSample.quantized(sum: rawSum, insetsTop: geometry.contentInsets.top)
         } action: { _, sample in
             samples.update(max(0, sample.sum), for: viewModel)
-            titleState?.update(scrollSum: sample.sum, insetsTop: sample.insetsTop, isRefreshing: isRefreshing)
+            DynamicTitleScrollPolicy.applyScrollSample(
+                to: titleState, scrollSum: sample.sum, insetsTop: sample.insetsTop, isRefreshing: isRefreshing,
+                userInterfaceIdiom: UIDevice.current.userInterfaceIdiom, hasSelectedUP: hasSelectedUP)
         }.onChange(of: ObjectIdentifier(viewModel)) { _, _ in restorePosition() }.onAppear { restorePosition() }
             .onDisappear { samples.save() }.onChange(of: rootTabScrollRequest) { _, request in
                 guard request != nil else { return }
@@ -423,8 +532,9 @@ struct DynamicFeedSkeletonScrollContent: View {
 }
 
 struct DynamicFeedSkeletonContent: View {
-    private static let aspectPatterns: [[CGFloat]] = [
-        [0.85, 1.35, 1.05], [1.30, 0.90, 1.20], [1.05, 1.40, 0.88], [1.20, 0.95, 1.30],
+    @Environment(\.videoCoverAspectRatio) private var videoCoverAspectRatio
+    private static let aspectPatterns: [[CGFloat?]] = [
+        [0.85, nil, 1.05], [nil, 0.90, 1.20], [1.05, nil, 0.88], [1.20, 0.95, nil],
     ]
     let layoutMode: DynamicFeedLayoutMode
     let contentWidth: CGFloat
@@ -446,7 +556,8 @@ struct DynamicFeedSkeletonContent: View {
                     ForEach(0..<(safeColumns * 3), id: \.self) { _ in
                         DynamicGridSkeletonCard(
                             cardWidth: cardWidth,
-                            mediaHeight: DynamicGridCardMetrics.mediaHeight(forCardWidth: cardWidth))
+                            mediaHeight: DynamicGridCardMetrics.mediaHeight(
+                                forCardWidth: cardWidth, videoAspectRatio: videoCoverAspectRatio.ratio))
                     }
                 }.padding(.top, 8)
             }.allowsHitTesting(false).accessibilityIdentifier("dynamic.skeleton.uniformGrid")
@@ -457,8 +568,9 @@ struct DynamicFeedSkeletonContent: View {
                         let ratios = Self.aspectPatterns[columnIndex % Self.aspectPatterns.count]
                         LazyVStack(spacing: DynamicGridCardMetrics.rowSpacing) {
                             ForEach(0..<ratios.count, id: \.self) { rowIndex in
+                                let resolvedRatio = ratios[rowIndex] ?? videoCoverAspectRatio.ratio
                                 DynamicGridSkeletonCard(
-                                    cardWidth: cardWidth, mediaHeight: (cardWidth / ratios[rowIndex]).rounded())
+                                    cardWidth: cardWidth, mediaHeight: (cardWidth / resolvedRatio).rounded())
                             }
                         }.frame(width: cardWidth)
                     }

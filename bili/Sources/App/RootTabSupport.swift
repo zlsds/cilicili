@@ -26,18 +26,38 @@ enum AppTab: String, CaseIterable, Codable, Identifiable, Hashable {
         default: title
         }
     }
-    var systemImage: String {
+    var unselectedSystemImage: String {
+        switch self {
+        case .home: "house"
+        case .dynamic: "safari"
+        case .favorites: "star"
+        case .messages: "bell"
+        case .watchLater: "clock.badge.checkmark"
+        case .history: "clock"
+        case .live: "play.tv"
+        case .mine: "person"
+        case .search: "magnifyingglass"
+        }
+    }
+    var selectedSystemImage: String {
         switch self {
         case .home: "house.fill"
-        case .dynamic: "sparkles"
+        case .dynamic: "safari.fill"
         case .favorites: "star.fill"
         case .messages: "bell.fill"
         case .watchLater: "clock.badge.checkmark.fill"
-        case .history: "clock.arrow.circlepath"
+        case .history: "clock.fill"
         case .live: "play.tv.fill"
-        case .mine: "person.crop.circle.fill"
+        case .mine: "person.fill"
         case .search: "magnifyingglass"
         }
+    }
+    var systemImage: String { unselectedSystemImage }
+    func tabBarSystemImage(isSelected: Bool) -> String {
+        isSelected ? selectedSystemImage : unselectedSystemImage
+    }
+    @MainActor func tabBarIconImage(isSelected: Bool) -> UIImage {
+        AppTabBarIconRenderer.image(for: self, isSelected: isSelected)
     }
     static let maxVisibleTabCount = 5
     var canHideFromRootTabBar: Bool { self != .home && participatesInRootTabVisibilitySettings }
@@ -72,12 +92,61 @@ enum AppTab: String, CaseIterable, Codable, Identifiable, Hashable {
     }
 }
 
+/// Renders SF Symbols into cached 3x template bitmaps (`isSymbolImage == false`)
+/// so iOS 26/27 `UITabBar` cannot auto-mutate unselected outline icons into `.fill`
+/// while preserving native Liquid Glass tinting and matched optical bounds.
+@MainActor enum AppTabBarIconRenderer {
+    private struct CacheKey: Hashable {
+        let tab: AppTab
+        let isSelected: Bool
+    }
+    private static var cache: [CacheKey: UIImage] = [:]
+    static let canvasSize = CGSize(width: 27, height: 24)
+    static let symbolPointSize: CGFloat = 22
+    private static let symbolConfiguration = UIImage.SymbolConfiguration(
+        pointSize: symbolPointSize, weight: .semibold, scale: .medium)
+    private static let bottomBaselineInset: CGFloat = 0.5
+
+    static func image(for tab: AppTab, isSelected: Bool) -> UIImage {
+        let key = CacheKey(tab: tab, isSelected: isSelected)
+        if let cached = cache[key] { return cached }
+        let symbolName = tab.tabBarSystemImage(isSelected: isSelected)
+        let rendered = renderTemplateSymbol(named: symbolName)
+        cache[key] = rendered
+        return rendered
+    }
+
+    static func renderTemplateSymbol(named symbolName: String) -> UIImage {
+        guard let source = UIImage(systemName: symbolName, withConfiguration: symbolConfiguration) else {
+            return UIImage()
+        }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 3
+        format.opaque = false
+        let tintedSource = source.withTintColor(.black, renderingMode: .alwaysOriginal)
+        let rendered = UIGraphicsImageRenderer(size: canvasSize, format: format).image { _ in
+            let maxW = canvasSize.width
+            let maxH = canvasSize.height - bottomBaselineInset
+            let scaleRatio = min(1, min(maxW / max(tintedSource.size.width, 1), maxH / max(tintedSource.size.height, 1)))
+            let drawSize = CGSize(
+                width: tintedSource.size.width * scaleRatio,
+                height: tintedSource.size.height * scaleRatio)
+            let origin = CGPoint(
+                x: ((canvasSize.width - drawSize.width) * 0.5 * format.scale).rounded() / format.scale,
+                y: ((canvasSize.height - bottomBaselineInset - drawSize.height) * format.scale).rounded() / format.scale)
+            tintedSource.draw(in: CGRect(origin: origin, size: drawSize))
+        }
+        return rendered.withRenderingMode(.alwaysTemplate)
+    }
+}
+
 struct RootTabScrollRequest: Equatable { private let id = UUID() }
 
 extension EnvironmentValues {
     @Entry var rootTabScrollRequest: RootTabScrollRequest? = nil
     @Entry var showsHiddenRootPageSwitcher = false
     @Entry var rootHiddenPageSwitcher: RootHiddenPageSwitcher? = nil
+    @Entry var hiddenRootMenuPages: [AppTab]? = nil
 }
 
 extension View {
@@ -147,7 +216,9 @@ private struct RootFormScrollToTopSource: UIViewRepresentable {
 struct RootHiddenPageSwitcher {
     let currentPage: AppTab
     let pages: [AppTab]
+    var homeOptions: [HomePageOption] = []
     let onSelect: (AppTab) -> Void
+    var onSelectHomeOption: ((HomePageOption) -> Void)? = nil
 }
 
 struct BottomBarBackButton: View {
@@ -286,6 +357,12 @@ extension View {
             VideoDetailView(seedVideo: route.startVideo, portraitFeed: route.session)
                 .id(ObjectIdentifier(route.session)).environment(
                     \.videoDetailUsesTransparentNavigationBar, usesTransparentNavigationBar)
+        }.navigationDestination(for: PortraitFeedDetailRoute.self) { route in
+            VideoDetailView(
+                seedVideo: route.video, returnsToPortraitSwipeFeedOnPop: true,
+                initialPortraitDetailResumeTime: route.initialResumeTime
+            ).id(route.id).environment(
+                \.videoDetailUsesTransparentNavigationBar, usesTransparentNavigationBar)
         }.navigationDestination(for: VideoCommentRoute.self) { route in
             VideoDetailView(seedVideo: route.video, initialCommentAnchor: route.anchor).id(route).environment(
                 \.videoDetailUsesTransparentNavigationBar, usesTransparentNavigationBar)
@@ -402,10 +479,27 @@ extension RootTabView {
         selectedTab = tab
     }
     var isShowingHiddenRootPage: Bool { openedHiddenRootPage && !displayedRootTabs.contains(selectedTab) }
-    var hiddenRootPages: [AppTab] {
-        AppTab.hiddenDefaultRootPages(visibleTabs: visibleRootTabs)
+    var hidesRootTabBarForDefaultPortraitStream: Bool {
+        let snapshot = runtimeSettings.currentSnapshot(fallback: dependencies.libraryStore)
+        return RootDefaultPortraitStreamTabPolicy.hidesRootTabBar(
+            defaultHomePage: snapshot.defaultHomePageOption,
+            visibleHomeOptions: snapshot.visibleHomePageOptions,
+            isPhoneIdiom: UIDevice.current.userInterfaceIdiom == .phone)
     }
-    var visibleRootTabs: [AppTab] { runtimeSettings.visibleRootTabs }
+    var hiddenRootPages: [AppTab] {
+        let snapshot = runtimeSettings.currentSnapshot(fallback: dependencies.libraryStore)
+        return RootDefaultPortraitStreamTabPolicy.menuRootPages(
+            storedVisibleTabs: snapshot.visibleRootTabs,
+            effectiveVisibleTabs: visibleRootTabs)
+    }
+    var visibleRootTabs: [AppTab] {
+        let snapshot = runtimeSettings.currentSnapshot(fallback: dependencies.libraryStore)
+        return RootDefaultPortraitStreamTabPolicy.effectiveVisibleRootTabs(
+            storedVisibleTabs: snapshot.visibleRootTabs,
+            defaultHomePage: snapshot.defaultHomePageOption,
+            visibleHomeOptions: snapshot.visibleHomePageOptions,
+            isPhoneIdiom: UIDevice.current.userInterfaceIdiom == .phone)
+    }
     var displayedRootTabs: [AppTab] {
         if let hostedRootTabs { return hostedRootTabs }
         guard !openedHiddenRootPage, !visibleRootTabs.contains(selectedTab), !activeRootNavigationPathIsEmpty else {
@@ -416,6 +510,10 @@ extension RootTabView {
     func repairSelectedTabIfNeeded(visibleTabs: [AppTab]) {
         if visibleTabs.contains(selectedTab) {
             openedHiddenRootPage = false
+            return
+        }
+        if hidesRootTabBarForDefaultPortraitStream, selectedTab.canHideFromRootTabBar {
+            openedHiddenRootPage = true
             return
         }
         guard !openedHiddenRootPage, activeRootNavigationPathIsEmpty else { return }

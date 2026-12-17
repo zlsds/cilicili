@@ -889,7 +889,8 @@ extension VideoDetailViewModel {
         let source = VideoListenQueueSource.related(anchorBVID: anchor.bvid)
         let generation = existingGeneration ?? videoListenQueueSession.beginInitialLoad(source: source, anchor: anchor)
         do {
-            let videos = related.isEmpty ? try await api.fetchVideoRelated(bvid: anchor.bvid) : related
+            let seededRelated = playbackRelatedRecommendations
+            let videos = seededRelated.isEmpty ? try await api.fetchVideoRelated(bvid: anchor.bvid) : seededRelated
             guard !cancelInitialQueueIfInvalid(anchor: anchor, generation: generation) else { return }
             finalizeInitialListenQueue(videos: videos, anchor: anchor, source: source, generation: generation)
         } catch {

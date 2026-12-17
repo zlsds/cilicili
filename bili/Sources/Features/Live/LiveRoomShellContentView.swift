@@ -100,6 +100,9 @@ struct LiveRoomShellContentView: View {
     @MainActor final class State: ObservableObject {
         struct Layout: Equatable {
             var width, height, topSafeAreaInset, bottomSafeAreaInset, trailingChromeClearance, playerHeight: CGFloat
+            var adaptiveMode: VideoDetailAdaptiveMode
+            var playerColumnWidth: CGFloat
+            var contentColumnWidth: CGFloat
         }
         @Published private(set) var layout: Layout
         @Published private(set) var videoSheetContext: AppVideoSheetContext = .defaultCompact
@@ -110,11 +113,15 @@ struct LiveRoomShellContentView: View {
         var bottomSafeAreaInset: CGFloat { layout.bottomSafeAreaInset }
         var trailingChromeClearance: CGFloat { layout.trailingChromeClearance }
         var playerHeight: CGFloat { layout.playerHeight }
+        var adaptiveMode: VideoDetailAdaptiveMode { layout.adaptiveMode }
+        var playerColumnWidth: CGFloat { layout.playerColumnWidth }
+        var contentColumnWidth: CGFloat { layout.contentColumnWidth }
         init(layoutWidth: CGFloat = 393, layoutHeight: CGFloat = 852, chatStore: LiveDanmakuRenderStore,
             rotationState: LiveRotationSurfaceAlignmentState) {
             self.layout = Layout(
                 width: layoutWidth, height: layoutHeight, topSafeAreaInset: 0, bottomSafeAreaInset: 0,
-                trailingChromeClearance: 0, playerHeight: 0)
+                trailingChromeClearance: 0, playerHeight: 0, adaptiveMode: .compactStacked,
+                playerColumnWidth: 0, contentColumnWidth: 0)
             self.chatTimelineState = LiveRoomChatTimelineState(store: chatStore, rotationState: rotationState)
         }
         func setChatUpdatesDeferred(_ deferred: Bool) { chatTimelineState.setUpdatesDeferred(deferred) }
@@ -125,13 +132,18 @@ struct LiveRoomShellContentView: View {
         }
         func update(
             layoutWidth: CGFloat, layoutHeight: CGFloat, topSafeAreaInset: CGFloat, bottomSafeAreaInset: CGFloat,
-            trailingChromeClearance: CGFloat = 0, playerHeight: CGFloat) {
+            trailingChromeClearance: CGFloat = 0, playerHeight: CGFloat,
+            adaptiveMode: VideoDetailAdaptiveMode = .compactStacked,
+            playerColumnWidth: CGFloat = 0, contentColumnWidth: CGFloat = 0) {
             let nextLayout = Layout(
                 width: resolved(layout.width, layoutWidth), height: resolved(layout.height, layoutHeight),
                 topSafeAreaInset: resolved(layout.topSafeAreaInset, topSafeAreaInset),
                 bottomSafeAreaInset: resolved(layout.bottomSafeAreaInset, bottomSafeAreaInset),
                 trailingChromeClearance: resolved(layout.trailingChromeClearance, trailingChromeClearance),
-                playerHeight: resolved(layout.playerHeight, playerHeight))
+                playerHeight: abs(layout.playerHeight - playerHeight) > 0.1 ? playerHeight : layout.playerHeight,
+                adaptiveMode: adaptiveMode,
+                playerColumnWidth: resolved(layout.playerColumnWidth, playerColumnWidth),
+                contentColumnWidth: resolved(layout.contentColumnWidth, contentColumnWidth))
             if nextLayout != layout { layout = nextLayout }
         }
         private func resolved(_ current: CGFloat, _ candidate: CGFloat) -> CGFloat {
@@ -142,8 +154,13 @@ struct LiveRoomShellContentView: View {
     @ObservedObject var state: State
     let onOpenAnchorProfile: (VideoOwner) -> Void
     var body: some View {
-        LiveRoomPortraitLayoutView(viewModel: viewModel, state: state, onOpenAnchorProfile: onOpenAnchorProfile)
-            .frame(width: state.layoutWidth, height: state.layoutHeight, alignment: .top).clipped().ignoresSafeArea()
+        Group {
+            if state.adaptiveMode == .twoColumnSplit, state.playerColumnWidth > 1, state.contentColumnWidth > 1 {
+                LiveRoomSplitLayoutView(viewModel: viewModel, state: state, onOpenAnchorProfile: onOpenAnchorProfile)
+            } else {
+                LiveRoomPortraitLayoutView(viewModel: viewModel, state: state, onOpenAnchorProfile: onOpenAnchorProfile)
+            }
+        }.frame(width: state.layoutWidth, height: state.layoutHeight, alignment: .top).clipped().ignoresSafeArea()
     }
 }
 
@@ -153,19 +170,57 @@ struct LiveRoomVisualBackdrop: View {
 
 struct LiveRoomChatFollowState {
     private(set) var followsLatest = true
+    private(set) var unreadCount = 0
     private var isUserScrolling = false
+    private var lastObservedItemID: String?
     var shouldScrollToLatest: Bool { followsLatest && !isUserScrolling }
-    mutating func update(phase: ScrollPhase, distanceToBottom: CGFloat) {
+    var jumpToLatestTitle: String {
+        guard unreadCount > 0 else { return "最新弹幕" }
+        return unreadCount > 99 ? "99+ 条新弹幕" : "\(unreadCount) 条新弹幕"
+    }
+    mutating func update(phase: ScrollPhase, distanceFromLatest: CGFloat) {
         switch phase {
         case .interacting, .decelerating: isUserScrolling = true
-        case .idle where isUserScrolling: isUserScrolling = false
-            followsLatest = distanceToBottom <= 32
+        case .idle where isUserScrolling:
+            isUserScrolling = false
+            followsLatest = distanceFromLatest <= 32
+            if followsLatest { unreadCount = 0 }
         default: break
+        }
+    }
+    mutating func recordVisibleItems(_ items: ArraySlice<DanmakuItem>) {
+        guard let latestID = items.last?.id else {
+            if followsLatest {
+                lastObservedItemID = nil
+                unreadCount = 0
+            }
+            return
+        }
+        if followsLatest {
+            lastObservedItemID = latestID
+            unreadCount = 0
+            return
+        }
+        defer { lastObservedItemID = latestID }
+        guard let previousID = lastObservedItemID else { return }
+        guard previousID != latestID else { return }
+        if let idx = items.lastIndex(where: { $0.id == previousID }) {
+            let delta = items.distance(from: items.index(after: idx), to: items.endIndex)
+            if delta > 0 { unreadCount = min(unreadCount + delta, 999) }
+        } else {
+            unreadCount = min(unreadCount + items.count, 999)
         }
     }
     mutating func jumpToLatest() {
         followsLatest = true
         isUserScrolling = false
+        unreadCount = 0
+    }
+}
+
+nonisolated enum LiveRoomChatDisplayOrder {
+    static func newestFirst(_ chronologicalItems: ArraySlice<DanmakuItem>) -> [DanmakuItem] {
+        Array(chronologicalItems.reversed())
     }
 }
 
@@ -180,8 +235,9 @@ private struct LiveRoomPlainDanmakuTimeline: View {
     let onEnableDanmaku: () -> Void
     var onReconnect: (() -> Void)? = nil
     @State private var followState = LiveRoomChatFollowState()
-    private let bottomAnchorID = "live-room-plain-danmaku-bottom"
+    private let topAnchorID = "live-room-plain-danmaku-top"
     private var visibleItems: ArraySlice<DanmakuItem> { renderState.snapshot.items.suffix(120) }
+    private var displayedItems: [DanmakuItem] { LiveRoomChatDisplayOrder.newestFirst(visibleItems) }
     private var bottomContentInset: CGFloat {
         max(bottomSafeAreaInset, 0) + max(additionalBottomInset, 0) + LiveRoomChatLayoutMetrics.bottomContentClearance
     }
@@ -242,34 +298,44 @@ private struct LiveRoomPlainDanmakuTimeline: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
-                    ForEach(visibleItems) { item in
+                    Color.clear.frame(height: 1).accessibilityHidden(true).id(topAnchorID)
+                    ForEach(displayedItems) { item in
                         LiveRoomPlainDanmakuRow(item: item, usesDarkForeground: usesDarkForeground).id(item.id)
                     }
-                    Color.clear.frame(height: 1).accessibilityHidden(true).id(bottomAnchorID)
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 8)
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.top, 6)
                     .padding(.bottom, bottomContentInset)
-            }.scrollIndicators(.hidden).defaultScrollAnchor(.bottom, for: .initialOffset).onScrollPhaseChange {
-                _, phase, context in
-                let wasFollowing = followState.shouldScrollToLatest
-                let distanceToBottom = context.geometry.contentSize.height - context.geometry.visibleRect.maxY
-                followState.update(phase: phase, distanceToBottom: distanceToBottom)
-                if !wasFollowing, followState.shouldScrollToLatest { scrollToLatest(using: proxy) }
-            }.onAppear { scrollToLatest(using: proxy) }
-                .onChange(of: renderState.snapshot.itemsRevision) { _, _ in scrollToLatest(using: proxy) }
-                .overlay(alignment: .bottomTrailing) {
+            }.scrollIndicators(.hidden)
+                .nativeBottomScrollEdgeBlur(isEnabled: true)
+                .defaultScrollAnchor(.top, for: .initialOffset)
+                .onScrollPhaseChange { _, phase, context in
+                    let wasFollowing = followState.shouldScrollToLatest
+                    let distanceFromTop = max(0, context.geometry.contentOffset.y + context.geometry.contentInsets.top)
+                    followState.update(phase: phase, distanceFromLatest: distanceFromTop)
+                    if !wasFollowing, followState.shouldScrollToLatest { scrollToLatest(using: proxy) }
+                }.onAppear {
+                    followState.recordVisibleItems(visibleItems)
+                    scrollToLatest(using: proxy)
+                }.onChange(of: renderState.snapshot.itemsRevision) { _, _ in
+                    followState.recordVisibleItems(visibleItems)
+                    scrollToLatest(using: proxy)
+                }.overlay(alignment: .top) {
                     if !followState.followsLatest {
                         Button {
                             Haptics.light()
                             followState.jumpToLatest()
                             scrollToLatest(using: proxy)
                         } label: {
-                            Label("最新弹幕", systemImage: "arrow.down.to.line").font(.footnote.weight(.semibold))
+                            Label(followState.jumpToLatestTitle, systemImage: "arrow.up.to.line")
+                                .font(.footnote.weight(.semibold))
+                                .monospacedDigit()
                                 .padding(.horizontal, 14).frame(minHeight: 44).contentShape(Capsule())
                         }.buttonStyle(.plain).foregroundStyle(usesDarkForeground ? Color.white : Color.primary)
                             .biliRegularGlassEffect(interactive: true, in: Capsule())
-                            .padding(.trailing, 12 + trailingChromeClearance)
-                            .padding(.bottom, bottomContentInset + LiveRoomChatLayoutMetrics.chatOverlaySpacing)
-                            .accessibilityLabel("回到最新弹幕")
+                            .padding(.top, 10)
+                            .padding(.trailing, trailingChromeClearance)
+                            .accessibilityLabel(
+                                followState.unreadCount > 0
+                                    ? "回到顶部最新弹幕，有 \(followState.unreadCount) 条新弹幕" : "回到顶部最新弹幕")
                     }
                 }
         }
@@ -278,13 +344,14 @@ private struct LiveRoomPlainDanmakuTimeline: View {
         guard followState.shouldScrollToLatest else { return }
         DispatchQueue.main.async {
             guard followState.shouldScrollToLatest else { return }
-            proxy.scrollTo(bottomAnchorID, anchor: .bottom)
+            proxy.scrollTo(topAnchorID, anchor: .top)
         }
     }
 }
 
 private struct LiveRoomPlainDanmakuRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .body) private var scaledEmoteSize: CGFloat = 24
     let item: DanmakuItem
     let usesDarkForeground: Bool
     private var sender: (name: String, usesFallback: Bool) {
@@ -303,17 +370,18 @@ private struct LiveRoomPlainDanmakuRow: View {
             : (usesDarkForeground ? Color(uiColor: AppThemeTintColor.staticUIColor(hex: "#40C8E0")) : AppThemeTintColor.liveSenderTeal)
         let messageColor: Color = usesDarkForeground ? .white : .primary
         let category = dynamicTypeSize.uiContentSizeCategory
+        let messageFont = Font(AppTypography.Role.liveChatBody.uiFont(contentSizeCategory: category))
         if item.inlineEmotes.isEmpty {
             let senderFont = Font(AppTypography.Role.liveChatName.uiFont(contentSizeCategory: category))
-            let messageFont = Font(AppTypography.Role.liveChatBody.uiFont(contentSizeCategory: category))
             Text(
                 "\(Text("\(sender.name)：").font(senderFont).foregroundColor(senderColor))\(Text(item.text).font(messageFont).foregroundColor(messageColor))"
             ).fixedSize(horizontal: false, vertical: true)
         } else {
-            BiliEmoteText(content: nil, plainText: item.text, inlineEmotes: item.inlineEmotes, font: .system(size: 15),
-                textColor: messageColor, emoteSize: 24, leadingName: sender.name, leadingNameColor: senderColor,
-                showsLinkButtons: false, fillsAvailableWidth: true, typographyRole: .liveChatBody,
-                leadingNameTypographyRole: .liveChatName).fixedSize(horizontal: false, vertical: true)
+            BiliEmoteText(content: nil, plainText: item.text, inlineEmotes: item.inlineEmotes, font: messageFont,
+                textColor: messageColor, emoteSize: min(max(scaledEmoteSize, 20), 38), leadingName: sender.name,
+                leadingNameColor: senderColor, showsLinkButtons: false, fillsAvailableWidth: true,
+                typographyRole: .liveChatBody, leadingNameTypographyRole: .liveChatName)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -333,27 +401,263 @@ private struct LiveRoomPortraitLayoutView: View {
             )
             LiveRoomPlainDanmakuTimeline(
                 renderState: state.chatTimelineState, isDanmakuEnabled: viewModel.isDanmakuEnabled,
-                bottomSafeAreaInset: 0, trailingChromeClearance: state.trailingChromeClearance,
+                bottomSafeAreaInset: state.bottomSafeAreaInset, trailingChromeClearance: state.trailingChromeClearance,
                 usesDarkForeground: false,
                 onEnableDanmaku: { viewModel.setDanmakuEnabled(true) },
                 onReconnect: { viewModel.refreshLiveToLatest() }
-            ).padding(.bottom, state.bottomSafeAreaInset)
+            )
         }.background(liveRoomGroupedBackground).ignoresSafeArea()
             .environment(\.appVideoSheetContext, state.videoSheetContext)
-            .appAdaptiveVideoSheet(
+            .appFullWidthVideoSheet(
                 isPresented: $showsRoomInfo,
                 context: state.videoSheetContext,
                 kind: .mediumOrLarge,
-                handlesInspector: false
+                anchorsToSplitCommentsColumn: true
             ) {
                 LiveRoomInfoSheet(viewModel: viewModel).softTopScrollEdgeContainer()
             }
     }
 }
 
+private struct LiveRoomAnchorAvatarMenu: View {
+    @Environment(\.appThemeTintColor) private var appTintColor
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var viewModel: LiveRoomViewModel
+    let side: CGFloat
+    let badgeBackdropColor: Color
+    let onOpenAnchorProfile: (VideoOwner) -> Void
+
+    private var canFollow: Bool { viewModel.anchorUIDForFollow != nil }
+    private var isFollowing: Bool { viewModel.isFollowingAnchor }
+
+    var body: some View {
+        Menu {
+            Button {
+                onOpenAnchorProfile(viewModel.anchorOwner)
+            } label: {
+                Label("个人空间", systemImage: "person.crop.rectangle")
+            }
+            .accessibilityIdentifier("ui.live.ownerMenu.space")
+
+            if canFollow {
+                Button {
+                    Task { await viewModel.toggleFollowAnchor() }
+                } label: {
+                    Label(
+                        isFollowing ? "已关注" : "关注",
+                        systemImage: isFollowing ? "checkmark" : "person.badge.plus"
+                    )
+                }
+                .disabled(viewModel.isMutatingAnchorFollow)
+                .accessibilityHint(isFollowing ? "取消关注这位主播" : "关注这位主播")
+                .accessibilityIdentifier("ui.live.ownerMenu.follow")
+            }
+        } label: {
+            PlaybackDetailOwnerAvatarImage(
+                urlString: viewModel.anchorFace,
+                side: side,
+                pixelSize: 120,
+                showsShadow: false,
+                showsBorder: false
+            )
+            .overlay(alignment: .bottomTrailing) {
+                if canFollow {
+                    ZStack {
+                        Circle().fill(badgeBackdropColor)
+                        Circle().fill(isFollowing ? Color.primary.opacity(0.16) : appTintColor)
+                        Image(systemName: isFollowing ? "checkmark" : "plus")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(isFollowing ? Color.primary.opacity(0.82) : Color.white)
+                            .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                    }
+                    .frame(width: 16, height: 16)
+                    .overlay { Circle().stroke(badgeBackdropColor, lineWidth: 2) }
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isFollowing)
+                    .accessibilityHidden(true)
+                    .offset(x: 2, y: 2)
+                }
+            }
+            .frame(minWidth: LiveRoomLayoutPolicy.minimumInteractiveControlHeight,
+                   minHeight: LiveRoomLayoutPolicy.minimumInteractiveControlHeight)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .sensoryFeedback(.selection, trigger: isFollowing)
+        .accessibilityLabel("\(viewModel.anchorName)，主播菜单")
+        .accessibilityValue(canFollow ? (isFollowing ? "已关注" : "未关注") : "")
+        .accessibilityHint("查看个人空间或更改关注状态")
+        .accessibilityIdentifier("ui.live.ownerMenu")
+    }
+}
+
+private struct LiveRoomSplitLayoutView: View {
+    @ObservedObject var viewModel: LiveRoomViewModel
+    @ObservedObject var state: LiveRoomShellContentView.State
+    let onOpenAnchorProfile: (VideoOwner) -> Void
+    @State private var showsRoomInfo = false
+
+    private var onlineCount: String? {
+        viewModel.isLive && viewModel.onlineActionText != "-" ? viewModel.onlineText : nil
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                Color.black.frame(height: state.topSafeAreaInset).accessibilityHidden(true)
+                Color.clear.frame(height: state.playerHeight).accessibilityHidden(true)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(alignment: .top, spacing: 10) {
+                            LiveRoomAnchorAvatarMenu(
+                                viewModel: viewModel,
+                                side: 40,
+                                badgeBackdropColor: Color(.secondarySystemGroupedBackground),
+                                onOpenAnchorProfile: onOpenAnchorProfile
+                            )
+                            Button {
+                                onOpenAnchorProfile(viewModel.anchorOwner)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Text(viewModel.anchorName)
+                                            .appTypography(.commentAuthor, fallback: .subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        if !viewModel.isLive {
+                                            LiveRoomStatusBadge(isLive: false, style: .standard)
+                                        }
+                                        if let onlineCount {
+                                            Text(onlineCount)
+                                                .font(.caption)
+                                                .monospacedDigit()
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
+                                        }
+                                    }
+                                    if !viewModel.title.isEmpty {
+                                        Text(viewModel.title)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                    }
+                                }
+                                .frame(minHeight: LiveRoomLayoutPolicy.minimumInteractiveControlHeight, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(
+                                "主播 \(viewModel.anchorName)\(viewModel.isLive ? "" : "，未开播")\(viewModel.title.isEmpty ? "" : "，\(viewModel.title)")")
+                            .accessibilityHint("打开主播主页")
+
+                            Spacer(minLength: 8)
+
+                            Button {
+                                showsRoomInfo = true
+                            } label: {
+                                Label("简介", systemImage: "info.circle")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 10).frame(minHeight: 38)
+                                    .background(Color(.tertiarySystemFill), in: Capsule())
+                                    .padding(.vertical, 3).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .frame(minHeight: LiveRoomLayoutPolicy.minimumInteractiveControlHeight)
+                            .accessibilityIdentifier("ui.live.roomInfo")
+                        }
+
+                        if viewModel.areaText != nil || viewModel.roomID > 0 || viewModel.liveTimeText != nil {
+                            Divider()
+                            PlaybackSettingsWrappingFlowLayout(spacing: 8, rowSpacing: 8) {
+                                if let area = viewModel.areaText {
+                                    metadataChip(area, systemImage: "tag")
+                                }
+                                if viewModel.roomID > 0 {
+                                    metadataChip("房间号 \(viewModel.roomID)", systemImage: "number")
+                                }
+                                if viewModel.isLive, let liveTime = viewModel.liveTimeText,
+                                    liveTime != "0000-00-00 00:00:00"
+                                {
+                                    metadataChip("开播 \(liveTime)", systemImage: "clock")
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, max(state.bottomSafeAreaInset, 16) + 12)
+                }
+                .scrollIndicators(.hidden)
+                .nativeBottomScrollEdgeBlur(isEnabled: true)
+                .background(Color(.secondarySystemGroupedBackground))
+            }
+            .frame(width: state.playerColumnWidth, height: state.layoutHeight, alignment: .top)
+
+            Divider()
+
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Text("实时弹幕")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    if let onlineCount {
+                        Text(onlineCount)
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.top, max(state.topSafeAreaInset, 10))
+                .padding(.bottom, 10)
+                .padding(.leading, 14)
+                .padding(.trailing, LiveRoomLayoutPolicy.anchorStripTrailingPadding(
+                    trailingChromeClearance: state.trailingChromeClearance))
+                .background(Color(.secondarySystemGroupedBackground))
+                .overlay(alignment: .bottom) { Divider() }
+
+                LiveRoomPlainDanmakuTimeline(
+                    renderState: state.chatTimelineState, isDanmakuEnabled: viewModel.isDanmakuEnabled,
+                    bottomSafeAreaInset: state.bottomSafeAreaInset,
+                    trailingChromeClearance: state.trailingChromeClearance,
+                    usesDarkForeground: false,
+                    onEnableDanmaku: { viewModel.setDanmakuEnabled(true) },
+                    onReconnect: { viewModel.refreshLiveToLatest() }
+                )
+            }
+            .frame(width: max(state.contentColumnWidth - 1, 1), height: state.layoutHeight, alignment: .top)
+            .background(liveRoomGroupedBackground)
+        }
+        .background(liveRoomGroupedBackground)
+        .ignoresSafeArea()
+        .environment(\.appVideoSheetContext, state.videoSheetContext)
+        .appFullWidthVideoSheet(
+            isPresented: $showsRoomInfo,
+            context: state.videoSheetContext,
+            kind: .mediumOrLarge,
+            anchorsToSplitCommentsColumn: true
+        ) {
+            LiveRoomInfoSheet(viewModel: viewModel).softTopScrollEdgeContainer()
+        }
+    }
+
+    private func metadataChip(_ text: String, systemImage: String) -> some View {
+        Label(text, systemImage: systemImage)
+            .font(.caption)
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color(.tertiarySystemFill), in: Capsule())
+    }
+}
+
 nonisolated enum LiveRoomLayoutPolicy {
     static let minimumInteractiveControlHeight: CGFloat = 44
-    static func quickActionColumns(isAccessibilitySize: Bool) -> Int { isAccessibilitySize ? 2 : 4 }
+    static func quickActionColumns(isAccessibilitySize: Bool) -> Int { isAccessibilitySize ? 2 : 3 }
     static func anchorStripTrailingPadding(trailingChromeClearance: CGFloat) -> CGFloat {
         16 + max(0, trailingChromeClearance)
     }
@@ -367,7 +671,6 @@ nonisolated enum LiveRoomLayoutPolicy {
 
 private struct LiveRoomBelowPlayerAnchorStrip: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Environment(\.appThemeTintFillColor) private var appTintFillColor
     @ObservedObject var viewModel: LiveRoomViewModel
     var trailingChromeClearance: CGFloat = 0
     let onOpenAnchorProfile: (VideoOwner) -> Void
@@ -378,62 +681,49 @@ private struct LiveRoomBelowPlayerAnchorStrip: View {
     var body: some View {
         let stacksOnlineBelow = LiveRoomLayoutPolicy.showsOnlineCountBelowAnchorName(
             isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
+            LiveRoomAnchorAvatarMenu(
+                viewModel: viewModel,
+                side: 36,
+                badgeBackdropColor: Color(.secondarySystemGroupedBackground),
+                onOpenAnchorProfile: onOpenAnchorProfile
+            )
             Button {
                 onOpenAnchorProfile(viewModel.anchorOwner)
             } label: {
-                HStack(spacing: 9) {
-                    PlaybackDetailOwnerAvatarImage(
-                        urlString: viewModel.anchorFace, side: 34, pixelSize: 96, showsShadow: false, showsBorder: false
-                    ).accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(viewModel.anchorName)
-                                .appTypography(.commentAuthor, fallback: .subheadline.weight(.semibold))
-                                .foregroundStyle(.primary).lineLimit(1)
-                            if let onlineCount, !stacksOnlineBelow {
-                                Text(onlineCount).font(.caption2).monospacedDigit().foregroundStyle(.secondary)
-                                    .lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                            }
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(viewModel.anchorName)
+                            .appTypography(.commentAuthor, fallback: .subheadline.weight(.semibold))
+                            .foregroundStyle(.primary).lineLimit(1)
+                        if !viewModel.isLive {
+                            LiveRoomStatusBadge(isLive: false, style: .standard)
                         }
-                        if let onlineCount, stacksOnlineBelow {
-                            Text(onlineCount).font(.caption).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        if !viewModel.title.isEmpty {
-                            Text(viewModel.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        if let onlineCount, !stacksOnlineBelow {
+                            Text(onlineCount).font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                                .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                         }
                     }
-                }.frame(minHeight: LiveRoomLayoutPolicy.minimumInteractiveControlHeight).contentShape(Rectangle())
+                    if let onlineCount, stacksOnlineBelow {
+                        Text(onlineCount).font(.caption).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    if !viewModel.title.isEmpty {
+                        Text(viewModel.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }.frame(minHeight: LiveRoomLayoutPolicy.minimumInteractiveControlHeight, alignment: .leading)
+                    .contentShape(Rectangle())
             }.buttonStyle(.plain)
+                .accessibilityLabel(
+                    "主播 \(viewModel.anchorName)\(viewModel.isLive ? "" : "，未开播")\(viewModel.title.isEmpty ? "" : "，\(viewModel.title)")")
+                .accessibilityHint("打开主播主页")
             Spacer(minLength: 8)
-            if viewModel.anchorUIDForFollow != nil {
-                Button {
-                    Task { await viewModel.toggleFollowAnchor() }
-                } label: {
-                    HStack(spacing: 5) {
-                        if viewModel.isMutatingAnchorFollow {
-                            ProgressView().controlSize(.mini)
-                                .tint(viewModel.isFollowingAnchor ? .secondary : .white)
-                        }
-                        Text(viewModel.isFollowingAnchor ? "已关注" : "+ 关注").font(.caption.weight(.semibold))
-                    }
-                    .foregroundStyle(viewModel.isFollowingAnchor ? Color.secondary : Color.white)
-                    .padding(.horizontal, 12).frame(minHeight: 38).background(
-                        viewModel.isFollowingAnchor ? Color(.tertiarySystemFill) : appTintFillColor, in: Capsule())
-                    .padding(.vertical, 3).contentShape(Rectangle())
-                }.buttonStyle(.plain).frame(minHeight: LiveRoomLayoutPolicy.minimumInteractiveControlHeight)
-                    .disabled(viewModel.isMutatingAnchorFollow)
-                    .sensoryFeedback(.selection, trigger: viewModel.isFollowingAnchor)
-                    .accessibilityLabel(viewModel.isFollowingAnchor ? "已关注主播" : "关注主播")
-                    .accessibilityIdentifier("ui.live.follow")
-            }
             Button(action: onOpenRoomInfo) {
                 Label("简介", systemImage: "info.circle").font(.caption.weight(.medium)).foregroundStyle(.secondary)
                     .padding(.horizontal, 10).frame(minHeight: 38).background(Color(.tertiarySystemFill), in: Capsule())
                     .padding(.vertical, 3).contentShape(Rectangle())
             }.buttonStyle(.plain).frame(minHeight: LiveRoomLayoutPolicy.minimumInteractiveControlHeight)
                 .accessibilityIdentifier("ui.live.roomInfo")
-        }.padding(.leading, 16)
+        }.padding(.leading, 12)
             .padding(
                 .trailing, LiveRoomLayoutPolicy.anchorStripTrailingPadding(trailingChromeClearance: trailingChromeClearance)
             ).padding(.vertical, 6).background(Color(.secondarySystemGroupedBackground))
@@ -663,7 +953,6 @@ private struct LiveRoomQuickActionsGrid: View {
                     onShowToast(result.toastMessage)
                 }
             }
-            quickTile(title: "刷新最新", systemImage: "arrow.clockwise", isActive: false, action: viewModel.refreshLiveToLatest)
             quickTile(title: "立即小窗", systemImage: "pip.enter", isActive: false,
                 isDisabled: viewModel.playerViewModel == nil || viewModel.isLiveListenModeEnabled) {
                 guard !viewModel.isLiveListenModeEnabled else { return }
@@ -781,29 +1070,19 @@ struct LiveRoomLandscapeSettingsDrawerOverlay: View {
     @ObservedObject var viewModel: LiveRoomViewModel
     let drawerWidth: CGFloat
     let close: () -> Void
-    @State private var showsDanmakuStyle = false
-    @State private var showsDiagnostics = false
+    @State private var navigationPath: [LiveRoomPortraitMoreDestination] = []
     @State private var toastMessage: String?
+    @State private var dragTranslationX: CGFloat = 0
     var body: some View {
         let panelShape = RoundedRectangle(cornerRadius: 24, style: .continuous)
         let usesOpaqueSurface = reduceTransparency || colorSchemeContrast == .increased
         ZStack(alignment: .trailing) {
             Color.black.opacity(0.32).ignoresSafeArea().onTapGesture(perform: close)
-            VStack(spacing: 0) {
-                HStack {
-                    Text("直播设置").font(.headline).foregroundStyle(.white)
-                    Spacer()
-                    Button(action: close) {
-                        Image(systemName: "xmark").font(.footnote.weight(.bold))
-                            .foregroundStyle(.white.opacity(0.92)).frame(width: 30, height: 30)
-                            .background(Color.white.opacity(0.16), in: Circle())
-                            .frame(width: 44, height: 44).contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityLabel("关闭")
-                }.padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 8)
+            NavigationStack(path: $navigationPath) {
                 ScrollView {
                     LiveRoomPlaybackSettingsPanel(style: .landscapeGlass, viewModel: viewModel, onDismiss: close,
-                        onOpenDanmakuStyle: { showsDanmakuStyle = true },
-                        onOpenDiagnostics: { showsDiagnostics = true },
+                        onOpenDanmakuStyle: { navigationPath.append(.danmaku) },
+                        onOpenDiagnostics: { navigationPath.append(.diagnostics) },
                         onShowToast: { message in
                             if reduceMotion {
                                 toastMessage = message
@@ -811,27 +1090,69 @@ struct LiveRoomLandscapeSettingsDrawerOverlay: View {
                                 withAnimation(.easeInOut(duration: 0.2)) { toastMessage = message }
                             }
                         }
-                    ).padding(.horizontal, 14).padding(.bottom, 16)
+                    ).padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 16)
                 }
-            }.modifier(LiveSettingsToastHostModifier(toastMessage: $toastMessage, topPadding: 52))
-                .frame(width: drawerWidth).frame(maxHeight: .infinity).background {
-                    if usesOpaqueSurface {
-                        panelShape.fill(Color(uiColor: .secondarySystemBackground))
-                    } else {
-                        panelShape.fill(.ultraThinMaterial)
+                .scrollContentBackground(.hidden)
+                .background(Color.clear)
+                .appNativeSheetRootChrome(title: "播放设置") {
+                    close()
+                }
+                .navigationDestination(for: LiveRoomPortraitMoreDestination.self) { destination in
+                    switch destination {
+                    case .danmaku:
+                        LiveRoomPortraitDanmakuSubpage(viewModel: viewModel, style: .landscapeGlass)
+                            .scrollContentBackground(.hidden)
+                            .background(Color.clear)
+                    case .diagnostics:
+                        LivePlaybackDiagnosticsSheet(viewModel: viewModel, embedsNavigationStack: false)
+                            .scrollContentBackground(.hidden)
+                            .background(Color.clear)
                     }
                 }
-                .overlay {
-                    panelShape.strokeBorder(
-                        Color.white.opacity(usesOpaqueSurface ? 0.28 : 0.16), lineWidth: usesOpaqueSurface ? 1 : 0.5)
+            }
+            .modifier(LiveSettingsToastHostModifier(toastMessage: $toastMessage, topPadding: 52))
+            .frame(width: drawerWidth)
+            .frame(maxHeight: .infinity)
+            .background {
+                if usesOpaqueSurface {
+                    panelShape.fill(Color(uiColor: .secondarySystemBackground))
+                } else {
+                    panelShape.fill(.ultraThinMaterial)
                 }
-                .padding(.vertical, 12).padding(.trailing, 12).environment(\.colorScheme, .dark)
-        }.sheet(isPresented: $showsDanmakuStyle) {
-            LiveDanmakuSettingsSheet(viewModel: viewModel).softTopScrollEdgeContainer()
-                .appNativeNonVideoSheetSizing(kind: .mediumOrLarge, wideSizing: .form)
-        }.sheet(isPresented: $showsDiagnostics) {
-            LivePlaybackDiagnosticsSheet(viewModel: viewModel).softTopScrollEdgeContainer()
-                .appNativeNonVideoSheetSizing(kind: .mediumOrLarge, wideSizing: .form)
+            }
+            .clipShape(panelShape)
+            .overlay {
+                panelShape.strokeBorder(
+                    Color.white.opacity(usesOpaqueSurface ? 0.28 : 0.16), lineWidth: usesOpaqueSurface ? 1 : 0.5)
+            }
+            .offset(x: max(0, dragTranslationX))
+            .gesture(
+                DragGesture(minimumDistance: 20, coordinateSpace: .local)
+                    .onChanged { value in
+                        guard navigationPath.isEmpty, value.translation.width > 0,
+                            abs(value.translation.width) > abs(value.translation.height)
+                        else { return }
+                        dragTranslationX = value.translation.width
+                    }
+                    .onEnded { value in
+                        guard navigationPath.isEmpty else {
+                            dragTranslationX = 0
+                            return
+                        }
+                        let shouldDismiss =
+                            value.translation.width > min(drawerWidth * 0.28, 72)
+                            || value.predictedEndTranslation.width > drawerWidth * 0.45
+                        if shouldDismiss {
+                            dragTranslationX = 0
+                            close()
+                        } else if reduceMotion {
+                            dragTranslationX = 0
+                        } else {
+                            withAnimation(.snappy(duration: 0.22)) { dragTranslationX = 0 }
+                        }
+                    }
+            )
+            .padding(.vertical, 12).padding(.trailing, 12).environment(\.colorScheme, .dark)
         }
     }
 }
@@ -839,6 +1160,7 @@ struct LiveRoomLandscapeSettingsDrawerOverlay: View {
 private struct LiveRoomPortraitDanmakuSubpage: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var viewModel: LiveRoomViewModel
+    var style: PlaybackSettingsSurfaceStyle = .sheet
 
     var body: some View {
         ScrollView {
@@ -849,7 +1171,7 @@ private struct LiveRoomPortraitDanmakuSubpage: View {
                     get: { viewModel.danmakuSettings.hidesInPortrait },
                     set: viewModel.setDanmakuHidesInPortrait
                 ),
-                style: .sheet,
+                style: style,
                 toggleDanmaku: viewModel.toggleDanmaku,
                 updateSettings: viewModel.updateDanmakuSettings
             ).padding(.horizontal, 16).padding(.vertical, 12)
@@ -910,19 +1232,8 @@ struct LiveRoomPlaybackSettingsPanel: View {
                     }.font(.subheadline)
                 }.tint(appTintColor).padding(.horizontal, 14).padding(.vertical, 10)
                 Divider().overlay(style.dividerColor)
-                Toggle(isOn: Binding(
-                        get: { viewModel.danmakuSettings.hidesInPortrait }, set: viewModel.setDanmakuHidesInPortrait)
-                ) {
-                    Label {
-                        Text("竖屏隐藏画面弹幕").foregroundStyle(.primary)
-                    } icon: {
-                        Image(systemName: "eye.slash").foregroundStyle(.secondary)
-                    }.font(.subheadline)
-                }.tint(appTintColor)
-                    .disabled(!viewModel.isDanmakuEnabled).padding(.horizontal, 14).padding(.vertical, 10)
-                Divider().overlay(style.dividerColor)
-                actionRow(title: "弹幕显示设置", systemImage: "slider.horizontal.3",
-                    value: viewModel.isDanmakuEnabled ? viewModel.danmakuSettings.danmakuKit.displayArea.title : "已关闭",
+                actionRow(title: "弹幕设置", systemImage: "text.bubble",
+                    value: viewModel.isDanmakuEnabled ? "\(viewModel.danmakuSettings.danmakuKit.displayArea.title) 区域" : "已关闭",
                     action: onOpenDanmakuStyle)
                 Divider().overlay(style.dividerColor)
                 actionRow(

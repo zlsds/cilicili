@@ -48,6 +48,9 @@ struct PlayerSurfaceSnapshot: Equatable {
     var isCurrentPlaybackSurfaceReady = false
     var isPictureInPictureSupported = false
     var isPictureInPictureActive = false
+    var isExternalPlaybackActive = false
+    var isPlaybackEnded = false
+    var clockDuration: TimeInterval?
     var usesNativePlaybackControls = false
     var showsExplicitPlaybackStartControl = false
     var recentSponsorBlockSkipNotice: SponsorBlockSkipNotice? = nil
@@ -65,6 +68,9 @@ struct PlayerSurfaceSnapshot: Equatable {
         isCurrentPlaybackSurfaceReady = viewModel.isCurrentPlaybackSurfaceReadyForDisplay
         isPictureInPictureSupported = viewModel.isPictureInPictureSupported
         isPictureInPictureActive = viewModel.isPictureInPictureActive
+        isExternalPlaybackActive = viewModel.isExternalPlaybackActive
+        isPlaybackEnded = viewModel.playbackPhase == .ended
+        clockDuration = viewModel.playbackClock.duration
         usesNativePlaybackControls = viewModel.usesNativePlaybackControls
         showsExplicitPlaybackStartControl = viewModel.showsExplicitPlaybackStartControl
         recentSponsorBlockSkipNotice = viewModel.recentSponsorBlockSkipNotice
@@ -119,6 +125,10 @@ struct PlayerSurfaceSnapshot: Equatable {
         observe(viewModel.$isCurrentPlaybackSurfaceReadyForDisplay)
         observe(viewModel.$isPictureInPictureActive)
         observe(viewModel.$isPictureInPictureEnabled)
+        observe(viewModel.$isExternalPlaybackActivePublished)
+        observe(viewModel.playbackClock.$duration)
+        viewModel.$playbackPhase.map { $0 == .ended }.removeDuplicates()
+            .sink { [weak self] _ in self?.scheduleSnapshotRefresh() }.store(in: &cancellables)
         observe(viewModel.$recentSponsorBlockSkipNotice)
         viewModel.$loadingProgress.removeDuplicates { abs($0 - $1) < 0.01 }
             .sink { [weak self] _ in self?.scheduleSnapshotRefresh() }.store(in: &cancellables)
@@ -151,6 +161,8 @@ struct PlayerSurfaceSnapshot: Equatable {
     @Published private(set) var opacity = 1.0
     @Published private(set) var acceptsHitTesting = true
     private var isAutoHideSuspended = false
+    /// Tracks an explicit user tap-to-hide while in `.pinned` mode so passive callbacks don't immediately re-reveal.
+    private var isUserHiddenInPinnedMode = false
     /// The portrait player's expanded title: the controls stay while it is being read.
     private var isReadingHoldActive = false
     private var autoHideTask, hideCompletionTask: Task<Void, Never>?
@@ -159,6 +171,7 @@ struct PlayerSurfaceSnapshot: Equatable {
     func setMode(_ next: Mode) {
         guard mode != next else { return }
         mode = next
+        isUserHiddenInPinnedMode = false
         if next == .pinned {
             cancelAutoHide()
             show(scheduleAutoHide: false, animated: false, showsPlaybackControls: true)
@@ -198,16 +211,19 @@ struct PlayerSurfaceSnapshot: Equatable {
     }
     func hideForRotation() { hide(animated: false) }
     func toggle(showsPlaybackControls: Bool, isLayoutTransitioning: Bool) {
-        guard showsPlaybackControls, mode != .pinned else { return }
+        guard showsPlaybackControls else { return }
         if isVisible, opacity > 0.5 {
-            hide(animated: true)
+            if mode == .pinned { isUserHiddenInPinnedMode = true }
+            hide(animated: true, force: true)
         } else {
-            show(scheduleAutoHide: true, animated: !isLayoutTransitioning, showsPlaybackControls: showsPlaybackControls,
-                isLayoutTransitioning: isLayoutTransitioning, fromTap: true)
+            isUserHiddenInPinnedMode = false
+            show(scheduleAutoHide: mode != .pinned, animated: !isLayoutTransitioning,
+                showsPlaybackControls: showsPlaybackControls, isLayoutTransitioning: isLayoutTransitioning,
+                fromTap: true)
         }
     }
-    func hide(animated: Bool) {
-        guard mode != .pinned else { return }
+    func hide(animated: Bool, force: Bool = false) {
+        guard force || mode != .pinned else { return }
         cancelAutoHide()
         hideCompletionTask?.cancel()
         hideCompletionTask = nil
@@ -251,7 +267,10 @@ struct PlayerSurfaceSnapshot: Equatable {
         fromTap: Bool = false
     ) {
         // Other gestures and sheet callbacks may prolong a visible row, but must not reveal hidden controls.
-        guard showsPlaybackControls, mode != .tapToReveal || fromTap || acceptsHitTesting else { return }
+        guard showsPlaybackControls, mode != .tapToReveal || fromTap || acceptsHitTesting,
+            !(mode == .pinned && isUserHiddenInPinnedMode && !fromTap)
+        else { return }
+        if fromTap { isUserHiddenInPinnedMode = false }
         hideCompletionTask?.cancel()
         hideCompletionTask = nil
         if animated && !UIAccessibility.isReduceMotionEnabled {

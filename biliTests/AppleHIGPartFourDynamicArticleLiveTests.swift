@@ -59,10 +59,200 @@ final class AppleHIGPartFourDynamicArticleLiveTests: XCTestCase {
     }
 
     func testLiveRoomLayoutPolicyAdaptsQuickGridAndDuoAnchorStripClearance() {
-        XCTAssertEqual(LiveRoomLayoutPolicy.quickActionColumns(isAccessibilitySize: false), 4)
+        XCTAssertEqual(LiveRoomLayoutPolicy.quickActionColumns(isAccessibilitySize: false), 3)
         XCTAssertEqual(LiveRoomLayoutPolicy.quickActionColumns(isAccessibilitySize: true), 2)
         XCTAssertEqual(LiveRoomLayoutPolicy.anchorStripTrailingPadding(trailingChromeClearance: 0), 16)
         XCTAssertEqual(LiveRoomLayoutPolicy.anchorStripTrailingPadding(trailingChromeClearance: 68), 84)
         XCTAssertEqual(LiveRoomLayoutPolicy.anchorStripTrailingPadding(trailingChromeClearance: -10), 16)
+    }
+
+    func testLiveRoomAdaptiveModeUsesTwoColumnSplitOnDuoAndIPadLandscapeUntilFullscreenRequested() {
+        let duoLandscape = CGSize(width: 951, height: 669)
+        XCTAssertEqual(
+            LiveRoomVideoDetailLayoutPolicy.adaptiveMode(
+                containerSize: duoLandscape,
+                horizontalSizeClass: .regular,
+                isUserLandscapeFullscreen: false,
+                isPortraitFullscreen: false,
+                videoAspectRatio: 16.0 / 9.0
+            ),
+            .twoColumnSplit
+        )
+        XCTAssertEqual(
+            LiveRoomVideoDetailLayoutPolicy.adaptiveMode(
+                containerSize: duoLandscape,
+                horizontalSizeClass: .regular,
+                isUserLandscapeFullscreen: true,
+                isPortraitFullscreen: false,
+                videoAspectRatio: 16.0 / 9.0
+            ),
+            .fullscreen
+        )
+
+        let ipadLandscape = CGSize(width: 1194, height: 834)
+        XCTAssertTrue(
+            LiveRoomVideoDetailLayoutPolicy.usesTwoColumnSplit(
+                containerSize: ipadLandscape,
+                horizontalSizeClass: .regular,
+                isUserLandscapeFullscreen: false,
+                isPortraitFullscreen: false,
+                videoAspectRatio: 16.0 / 9.0
+            )
+        )
+
+        let compactPhoneLandscape = CGSize(width: 852, height: 393)
+        XCTAssertEqual(
+            LiveRoomVideoDetailLayoutPolicy.adaptiveMode(
+                containerSize: compactPhoneLandscape,
+                horizontalSizeClass: .compact,
+                isUserLandscapeFullscreen: false,
+                isPortraitFullscreen: false,
+                videoAspectRatio: 16.0 / 9.0
+            ),
+            .fullscreen
+        )
+
+        let compactPhonePortrait = CGSize(width: 393, height: 852)
+        XCTAssertEqual(
+            LiveRoomVideoDetailLayoutPolicy.adaptiveMode(
+                containerSize: compactPhonePortrait,
+                horizontalSizeClass: .compact,
+                isUserLandscapeFullscreen: false,
+                isPortraitFullscreen: false,
+                videoAspectRatio: 16.0 / 9.0
+            ),
+            .compactStacked
+        )
+        XCTAssertEqual(
+            LiveRoomVideoDetailLayoutPolicy.adaptiveMode(
+                containerSize: compactPhonePortrait,
+                horizontalSizeClass: .compact,
+                isUserLandscapeFullscreen: false,
+                isPortraitFullscreen: true,
+                videoAspectRatio: 9.0 / 16.0
+            ),
+            .fullscreen
+        )
+
+        let split = AdaptiveLayoutPolicy.videoDetailSplitColumnWidths(totalWidth: duoLandscape.width)
+        let playerHeight = LiveRoomVideoDetailLayoutPolicy.splitPlayerHeight(
+            playerColumnWidth: split.playerColumnWidth,
+            containerHeight: duoLandscape.height,
+            safeAreaTop: 0
+        )
+        XCTAssertGreaterThanOrEqual(playerHeight, 220)
+        XCTAssertLessThanOrEqual(playerHeight, duoLandscape.height - 170)
+    }
+
+    @MainActor func testLivePortraitDefaultStandardAspectToggleAndExclusivePanResizePolicy() {
+        let defaultsName = "LivePortraitDefaultStandardAspectTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: defaultsName)!
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+
+        let store = LibraryStore(userDefaults: defaults)
+        XCTAssertTrue(store.liveRoomPortraitDefaultStandardAspectEnabled)
+        store.setLiveRoomPortraitDefaultStandardAspectEnabled(false)
+        XCTAssertFalse(LibraryStore(userDefaults: defaults).liveRoomPortraitDefaultStandardAspectEnabled)
+        XCTAssertTrue(
+            MineSearchCatalog.search("竖屏直播默认 16:9 窗口").contains(where: { $0.route == .detailAndCommentSettings })
+        )
+
+        XCTAssertEqual(
+            LiveRoomPortraitCollapsePolicy.initialCollapseDelta(
+                adaptiveMode: .compactStacked, videoAspectRatio: 9.0 / 16.0, maxCollapse: 310,
+                defaultStandardAspectEnabled: true),
+            310)
+        XCTAssertEqual(
+            LiveRoomPortraitCollapsePolicy.initialCollapseDelta(
+                adaptiveMode: .compactStacked, videoAspectRatio: 9.0 / 16.0, maxCollapse: 310,
+                defaultStandardAspectEnabled: false),
+            0)
+        XCTAssertEqual(
+            LiveRoomPortraitCollapsePolicy.initialCollapseDelta(
+                adaptiveMode: .twoColumnSplit, videoAspectRatio: 9.0 / 16.0, maxCollapse: 310,
+                defaultStandardAspectEnabled: true),
+            0)
+        XCTAssertEqual(
+            LiveRoomPortraitCollapsePolicy.initialCollapseDelta(
+                adaptiveMode: .compactStacked, videoAspectRatio: 16.0 / 9.0, maxCollapse: 0,
+                defaultStandardAspectEnabled: true),
+            0)
+
+        // Touch inside video player area must never resize the portrait live window (neither expand nor shrink).
+        XCTAssertFalse(
+            LiveRoomPortraitCollapsePolicy.shouldCaptureVerticalPan(
+                adaptiveMode: .compactStacked, maxCollapse: 310, currentCollapseDelta: 310,
+                velocity: CGPoint(x: 0, y: 180), isTouchInsidePlayerArea: true, isTouchInsideScrollView: false,
+                isScrollViewAtTop: true))
+        XCTAssertFalse(
+            LiveRoomPortraitCollapsePolicy.shouldCaptureVerticalPan(
+                adaptiveMode: .compactStacked, maxCollapse: 310, currentCollapseDelta: 0,
+                velocity: CGPoint(x: 0, y: -220), isTouchInsidePlayerArea: true, isTouchInsideScrollView: false,
+                isScrollViewAtTop: true))
+
+        // Touch outside player area on anchor strip (non-scroll area): drag down expands from 16:9; drag up shrinks from expanded.
+        XCTAssertTrue(
+            LiveRoomPortraitCollapsePolicy.shouldCaptureVerticalPan(
+                adaptiveMode: .compactStacked, maxCollapse: 310, currentCollapseDelta: 310,
+                velocity: CGPoint(x: 0, y: 180), isTouchInsidePlayerArea: false, isTouchInsideScrollView: false,
+                isScrollViewAtTop: true))
+        XCTAssertFalse(
+            LiveRoomPortraitCollapsePolicy.shouldCaptureVerticalPan(
+                adaptiveMode: .compactStacked, maxCollapse: 310, currentCollapseDelta: 310,
+                velocity: CGPoint(x: 0, y: -180), isTouchInsidePlayerArea: false, isTouchInsideScrollView: false,
+                isScrollViewAtTop: true))
+        XCTAssertTrue(
+            LiveRoomPortraitCollapsePolicy.shouldCaptureVerticalPan(
+                adaptiveMode: .compactStacked, maxCollapse: 310, currentCollapseDelta: 0,
+                velocity: CGPoint(x: 0, y: -220), isTouchInsidePlayerArea: false, isTouchInsideScrollView: false,
+                isScrollViewAtTop: true))
+        XCTAssertFalse(
+            LiveRoomPortraitCollapsePolicy.shouldCaptureVerticalPan(
+                adaptiveMode: .compactStacked, maxCollapse: 310, currentCollapseDelta: 0,
+                velocity: CGPoint(x: 0, y: 220), isTouchInsidePlayerArea: false, isTouchInsideScrollView: false,
+                isScrollViewAtTop: true))
+
+        // Collapsed at 16:9 + chat at top: drag down expands player exclusively; drag up scrolls older danmaku.
+        XCTAssertTrue(
+            LiveRoomPortraitCollapsePolicy.shouldCaptureVerticalPan(
+                adaptiveMode: .compactStacked, maxCollapse: 310, currentCollapseDelta: 310,
+                velocity: CGPoint(x: 0, y: 180), isTouchInsidePlayerArea: false, isTouchInsideScrollView: true,
+                isScrollViewAtTop: true))
+        XCTAssertFalse(
+            LiveRoomPortraitCollapsePolicy.shouldCaptureVerticalPan(
+                adaptiveMode: .compactStacked, maxCollapse: 310, currentCollapseDelta: 310,
+                velocity: CGPoint(x: 0, y: -180), isTouchInsidePlayerArea: false, isTouchInsideScrollView: true,
+                isScrollViewAtTop: true))
+
+        // Chat scrolled down in history: drag down should scroll chat back up first, not expand player.
+        XCTAssertFalse(
+            LiveRoomPortraitCollapsePolicy.shouldCaptureVerticalPan(
+                adaptiveMode: .compactStacked, maxCollapse: 310, currentCollapseDelta: 310,
+                velocity: CGPoint(x: 0, y: 180), isTouchInsidePlayerArea: false, isTouchInsideScrollView: true,
+                isScrollViewAtTop: false))
+
+        // Expanded portrait player: drag up on chat shrinks player back to 16:9 exclusively; drag down does not capture.
+        XCTAssertTrue(
+            LiveRoomPortraitCollapsePolicy.shouldCaptureVerticalPan(
+                adaptiveMode: .compactStacked, maxCollapse: 310, currentCollapseDelta: 0,
+                velocity: CGPoint(x: 0, y: -220), isTouchInsidePlayerArea: false, isTouchInsideScrollView: true,
+                isScrollViewAtTop: true))
+        XCTAssertFalse(
+            LiveRoomPortraitCollapsePolicy.shouldCaptureVerticalPan(
+                adaptiveMode: .compactStacked, maxCollapse: 310, currentCollapseDelta: 0,
+                velocity: CGPoint(x: 0, y: 220), isTouchInsidePlayerArea: false, isTouchInsideScrollView: true,
+                isScrollViewAtTop: true))
+
+        // Horizontal swipe yields to interactive pop; split layout never captures collapse pan.
+        XCTAssertFalse(
+            LiveRoomPortraitCollapsePolicy.shouldCaptureVerticalPan(
+                adaptiveMode: .compactStacked, maxCollapse: 310, currentCollapseDelta: 310,
+                velocity: CGPoint(x: 260, y: 40), isTouchInsidePlayerArea: false, isTouchInsideScrollView: true,
+                isScrollViewAtTop: true))
+        XCTAssertFalse(
+            LiveRoomPortraitCollapsePolicy.shouldCaptureVerticalPan(
+                adaptiveMode: .twoColumnSplit, maxCollapse: 310, currentCollapseDelta: 0,
+                velocity: CGPoint(x: 0, y: -220), isTouchInsidePlayerArea: false, isTouchInsideScrollView: false,
+                isScrollViewAtTop: true))
     }
 }

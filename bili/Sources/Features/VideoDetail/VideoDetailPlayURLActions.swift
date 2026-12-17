@@ -323,14 +323,16 @@ extension VideoDetailViewModel {
                     "q": String(adaptiveStartupPreferredQuality ?? 0),
                 ])
         #endif
-        await applyPlayURLData(data, cid: cid, page: page, source: "network")
+        await applyPlayURLData(data, cid: cid, page: page, source: "network", skipsHistoryResumeCheck: true)
         return "bvid=\(bvid) network"
     }
-    func applyPlayURLData(_ data: PlayURLData, cid: Int?, page: Int?, source: String = "unknown") async {
+    func applyPlayURLData(
+        _ data: PlayURLData, cid: Int?, page: Int?, source: String = "unknown", skipsHistoryResumeCheck: Bool = false
+    ) async {
         let bvid = detail.bvid
         guard isCurrentPlaybackContext(bvid: bvid, cid: cid, page: page) else { return }
         let applyStageStart = CACurrentMediaTime()
-        if let cid, await prepareHistoryResumeBeforeApplyingPlayURL(data, cid: cid) {
+        if !skipsHistoryResumeCheck, let cid, await prepareHistoryResumeBeforeApplyingPlayURL(data, cid: cid) {
             await loadPlayURL()
             return
         }

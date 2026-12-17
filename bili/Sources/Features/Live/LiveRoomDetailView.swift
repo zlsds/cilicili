@@ -6,20 +6,18 @@ struct LiveRoomDetailView: View {
     @EnvironmentObject private var dependencies: AppDependencies
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.disablesDuoVerticalBar) private var disablesDuoVerticalBar
-    @Environment(\.usesDuoVerticalBar) private var envUsesDuoVerticalBar
     let seedRoom: LiveRoom
     var usesTransparentNavigationBar = false
     @StateObject private var holder = LiveRoomViewModelHolder()
     @State private var hidesSystemChrome = false
     @State private var isShowingPortraitPlaybackSettings = false
     @State private var isShowingPortraitCast = false
-    @State private var usesVerticalRightRail = false
+    @State private var danmakuComposerTarget: VideoDetailDanmakuComposerTarget?
     @State private var videoSheetContext: AppVideoSheetContext = .defaultCompact
-    @State private var castExitNoticeMessage: String?
-    @State private var castExitNoticeTask: Task<Void, Never>?
+    @State private var activeFeedbackNotice: LiveRoomFeedbackNotice?
+    @State private var feedbackNoticeTask: Task<Void, Never>?
+    @State private var localNoticeSequence = -1
     var body: some View {
-        let isVerticalRightRail = !disablesDuoVerticalBar && (envUsesDuoVerticalBar || usesVerticalRightRail)
         PlaybackDetailPageHost(
             hidesSystemChrome: $hidesSystemChrome, background: .black, hidesBackButton: true,
             statusBarStyle: .lightContent, performanceContext: .live(seedRoom), lifecycleActions: pageLifecycleActions
@@ -36,17 +34,6 @@ struct LiveRoomDetailView: View {
                     .ignoresSafeArea(.container, edges: .trailing)
                     .playbackUnderTransparentNavigationBar(usesTransparentNavigationBar)
             }
-        }.onGeometryChange(for: Bool.self) { proxy in
-            AdaptiveLayoutPolicy.usesVerticalTrailingChromeRail(
-                containerSize: proxy.size, safeAreaInsets: proxy.safeAreaInsets)
-                || AdaptiveLayoutPolicy.usesVerticalTrailingChromeRail(
-                    for: UIApplication.shared.playbackDetailForegroundKeyWindow)
-        } action: { nextValue in
-            if usesVerticalRightRail != nextValue { usesVerticalRightRail = nextValue }
-        }.onChange(of: envUsesDuoVerticalBar) { _, nextValue in
-            usesVerticalRightRail = nextValue
-        }.onChange(of: disablesDuoVerticalBar) { _, isDisabled in
-            if isDisabled { usesVerticalRightRail = false }
         }.toolbar {
             ToolbarItem(placement: .bottomBar) {
                 Button {
@@ -59,12 +46,12 @@ struct LiveRoomDetailView: View {
             ToolbarSpacer(.flexible, placement: .bottomBar)
             if let viewModel = holder.viewModel {
                 LiveRoomToolbarQuickActions(viewModel: viewModel)
-                if isVerticalRightRail {
-                    ToolbarSpacer(.fixed, placement: .bottomBar)
-                } else {
-                    ToolbarSpacer(.flexible, placement: .bottomBar)
-                }
-                ToolbarItem(placement: .bottomBar) { LiveRoomMoreMenu(viewModel: viewModel) }
+                ToolbarSpacer(.flexible, placement: .bottomBar)
+                ToolbarItem(placement: .bottomBar) {
+                    LiveRoomToolbarSendDanmakuAction {
+                        openDanmakuComposer(for: viewModel)
+                    }
+                }.sharedBackgroundVisibility(.automatic)
             }
         }.environment(\.appVideoSheetContext, videoSheetContext)
             .toolbarBackground(.automatic, for: .bottomBar)
@@ -115,44 +102,113 @@ struct LiveRoomDetailView: View {
                         onClose: { isShowingPortraitCast = false }
                     )
                 }
+            }.onChange(of: holder.viewModel?.feedbackNotice) { _, nextNotice in
+                guard let nextNotice else { return }
+                presentFeedbackNotice(nextNotice, minimumDurationSeconds: nil)
             }.overlay(alignment: .top) {
-                if let castExitNoticeMessage {
-                    Text(castExitNoticeMessage)
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .multilineTextAlignment(.center)
-                        .lineLimit(3)
+                if let activeFeedbackNotice {
+                    Button {
+                        dismissFeedbackNotice()
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: activeFeedbackNotice.systemImage)
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .accessibilityHidden(true)
+                            Text(activeFeedbackNotice.message)
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(3)
+                        }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 9)
+                        .frame(minHeight: 40)
                         .biliGlassEffect(interactive: false, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        .padding(.horizontal, 20)
-                        .padding(.top, 58)
-                        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
-                        .allowsHitTesting(false)
-                        .accessibilityIdentifier("live.room.cast.exitNotice")
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 10)
+                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                    .accessibilityLabel(activeFeedbackNotice.message)
+                    .accessibilityHint("轻点关闭提示")
+                    .accessibilityIdentifier("live.room.feedbackNotice")
                 }
-            }.animation(reduceMotion ? nil : .snappy(duration: 0.22), value: castExitNoticeMessage).background {
-                LiveRoomNavigationExitObserver(onConfirmedNavigationExit: {
-                    castExitNoticeTask?.cancel()
-                    castExitNoticeTask = nil
-                    _ = performMiniPlayerHandoffIfNeeded(force: false)
-                }).frame(width: 0, height: 0).allowsHitTesting(false)
+            }.animation(reduceMotion ? nil : .snappy(duration: 0.22), value: activeFeedbackNotice).background {
+                ZStack {
+                    LiveRoomNavigationExitObserver(onConfirmedNavigationExit: {
+                        feedbackNoticeTask?.cancel()
+                        feedbackNoticeTask = nil
+                        danmakuComposerTarget = nil
+                        _ = performMiniPlayerHandoffIfNeeded(force: false)
+                    }).frame(width: 0, height: 0).allowsHitTesting(false)
+                    if let viewModel = holder.viewModel {
+                        VideoDetailDanmakuComposerPresenter(
+                            target: $danmakuComposerTarget,
+                            style: Binding(
+                                get: { dependencies.libraryStore.danmakuSendStyle },
+                                set: { dependencies.libraryStore.setDanmakuSendStyle($0) }
+                            ),
+                            initialDraft: viewModel.liveDanmakuDraft,
+                            isVIPAccount: dependencies.sessionStore.isInteractionAccountVIP,
+                            isLoggedIn: dependencies.sessionStore.isLoggedIn,
+                            horizontalPadding: dependencies.libraryStore.standardPageHorizontalInset,
+                            onDraftChange: { viewModel.liveDanmakuDraft = $0 },
+                            onSubmit: { message, style in
+                                try await viewModel.sendLiveDanmaku(message: message, style: style)
+                            },
+                            onDismiss: { _, _ in }
+                        )
+                        .frame(width: 0, height: 0)
+                        .allowsHitTesting(false)
+                    }
+                }
             }
     }
+    private func openDanmakuComposer(for viewModel: LiveRoomViewModel) {
+        let resolvedRoomID = max(viewModel.roomID, seedRoom.roomID)
+        danmakuComposerTarget = VideoDetailDanmakuComposerTarget(
+            cid: resolvedRoomID,
+            bvid: "LIVE-\(resolvedRoomID)",
+            progressMilliseconds: Int(Date().timeIntervalSince1970) % 10_000,
+            wasPlayingBeforeOpen: false
+        )
+    }
     private func showCastExitNotice(_ message: String) {
-        castExitNoticeTask?.cancel()
-        castExitNoticeMessage = message
-        AccessibilityNotification.Announcement(message).post()
-        castExitNoticeTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(4_000))
+        localNoticeSequence -= 1
+        let notice = LiveRoomFeedbackNotice(
+            id: localNoticeSequence,
+            message: message,
+            systemImage: "airplayvideo"
+        )
+        presentFeedbackNotice(notice, minimumDurationSeconds: 4.0)
+    }
+    private func presentFeedbackNotice(_ notice: LiveRoomFeedbackNotice, minimumDurationSeconds: Double?) {
+        feedbackNoticeTask?.cancel()
+        activeFeedbackNotice = notice
+        AccessibilityNotification.Announcement(notice.message).post()
+        let baseDuration = PlaybackSettingsLayoutPolicy.toastDurationSeconds(
+            isVoiceOverRunning: UIAccessibility.isVoiceOverRunning,
+            isSwitchControlRunning: UIAccessibility.isSwitchControlRunning)
+        let duration = max(baseDuration, minimumDurationSeconds ?? 0)
+        feedbackNoticeTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(duration))
             guard !Task.isCancelled else { return }
-            castExitNoticeMessage = nil
-            castExitNoticeTask = nil
+            dismissFeedbackNotice()
+        }
+    }
+    private func dismissFeedbackNotice() {
+        feedbackNoticeTask?.cancel()
+        feedbackNoticeTask = nil
+        if reduceMotion {
+            activeFeedbackNotice = nil
+        } else {
+            withAnimation(.snappy(duration: 0.2)) { activeFeedbackNotice = nil }
         }
     }
     private var pageLifecycleActions: PlaybackDetailPageLifecycleActions {
         PlaybackDetailPageLifecycleActions(
-            onAppear: { holder.viewModel?.resumePlaybackAfterCoveredNavigationIfNeeded() },
+            onAppear: { configureAndStartPlaybackIfNeeded() },
             onScenePhaseChanged: { phase in
                 guard let viewModel = holder.viewModel else { return }
                 switch phase {
@@ -221,15 +277,19 @@ struct LiveRoomShellRepresentable: UIViewControllerRepresentable {
 struct LiveRoomInitialPlaceholder: View {
     let room: LiveRoom
     var body: some View {
-        LivePlayerLoadingPlaceholder(
-            title: room.title.nilIfEmpty ?? "正在进入直播间", subtitle: room.uname.nilIfEmpty ?? "准备直播信息"
-        ).frame(maxWidth: .infinity).aspectRatio(16 / 9, contentMode: .fit)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).background(VideoDetailTheme.background)
-            .overlay(alignment: .top) {
-                VideoDetailStatusBarBackdrop(
-                    isHidden: AdaptiveLayoutPolicy.isDuoFoldedCoverDisplay(
-                        for: UIApplication.shared.playbackDetailForegroundKeyWindow))
-            }
+        GeometryReader { proxy in
+            let hidesStatusBarBackdrop = AdaptiveLayoutPolicy.hidesPlaybackStatusBarOnDuoFoldedCover(
+                containerSize: proxy.size,
+                safeAreaInsets: proxy.safeAreaInsets
+            )
+            LivePlayerLoadingPlaceholder(
+                title: room.title.nilIfEmpty ?? "正在进入直播间", subtitle: room.uname.nilIfEmpty ?? "准备直播信息"
+            ).frame(maxWidth: .infinity).aspectRatio(16 / 9, contentMode: .fit)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).background(VideoDetailTheme.background)
+                .overlay(alignment: .top) {
+                    VideoDetailStatusBarBackdrop(isHidden: hidesStatusBarBackdrop)
+                }
+        }
     }
 }
 
@@ -250,6 +310,102 @@ struct LivePlayerLoadingPlaceholder: View {
                 }
             }
         }
+    }
+}
+
+struct LivePlayerOfflinePlaceholder: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.appThemeTintFillColor) private var appTintFillColor
+    let title: String
+    let anchorName: String
+    let coverURL: URL?
+    let liveTimeText: String?
+    let onRefresh: () -> Void
+    let onOpenAnchorProfile: (() -> Void)?
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack {
+                LinearGradient(
+                    colors: [Color(red: 0.08, green: 0.09, blue: 0.13), Color(red: 0.04, green: 0.05, blue: 0.08)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                if !reduceTransparency, let coverURL {
+                    CachedRemoteImage(url: coverURL, targetPixelSize: 320, animatesAppearance: false) { image in
+                        image.resizable().scaledToFill()
+                    } placeholder: {
+                        Color.clear
+                    }
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+                    .clipped()
+                    .blur(radius: 24)
+                    .opacity(0.36)
+                }
+                Color.black.opacity(reduceTransparency ? 0.65 : 0.45)
+
+                VStack(spacing: 10) {
+                    LiveRoomStatusBadge(isLive: false, style: .onMedia)
+                    Text(anchorName.isEmpty ? "主播暂未开播" : "\(anchorName) 暂未开播")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.95))
+                        .lineLimit(1)
+                        .padding(.horizontal, 24)
+                    if let subtitle = offlineSubtitle {
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.76))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .padding(.horizontal, 28)
+                    }
+                    HStack(spacing: 10) {
+                        Button {
+                            Haptics.light()
+                            onRefresh()
+                        } label: {
+                            Label("刷新状态", systemImage: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 34)
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .tint(.white)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+
+                        if let onOpenAnchorProfile {
+                            Button {
+                                Haptics.light()
+                                onOpenAnchorProfile()
+                            } label: {
+                                Label("访问主页", systemImage: "person.crop.circle")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 34)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .buttonBorderShape(.capsule)
+                            .tint(appTintFillColor)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                    }
+                }
+                .padding(.vertical, 12)
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .clipped()
+        }
+        .onAppear { AccessibilityNotification.Announcement("主播当前未开播").post() }
+    }
+
+    private var offlineSubtitle: String? {
+        if let liveTimeText, !liveTimeText.isEmpty, liveTimeText != "0000-00-00 00:00:00" {
+            return "上次开播：\(liveTimeText)"
+        }
+        return title.nilIfEmpty
     }
 }
 
@@ -356,6 +512,8 @@ private struct LiveRoomToolbarSnapshot: Equatable {
     let isLive, isFollowingAnchor, isMutatingAnchorFollow: Bool
     let anchorUIDForFollow: Int?
     let isShowingPortraitPlaybackSettings: Bool
+    let isShowingPortraitCast: Bool
+    let feedbackNoticeID: Int?
     init(_ viewModel: LiveRoomViewModel) {
         roomID = viewModel.roomID
         title = viewModel.title
@@ -366,6 +524,8 @@ private struct LiveRoomToolbarSnapshot: Equatable {
         isMutatingAnchorFollow = viewModel.isMutatingAnchorFollow
         anchorUIDForFollow = viewModel.anchorUIDForFollow
         isShowingPortraitPlaybackSettings = viewModel.isShowingPortraitPlaybackSettings
+        isShowingPortraitCast = viewModel.isShowingPortraitCast
+        feedbackNoticeID = viewModel.feedbackNotice?.id
     }
 }
 

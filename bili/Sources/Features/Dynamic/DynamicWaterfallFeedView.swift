@@ -3,7 +3,11 @@ import SwiftUI
 import UIKit
 
 nonisolated enum DynamicWaterfallCardPresentationPolicy {
+    /// Minimum horizontal tap width for footer action controls (expanded hit area without inflating card height).
     static let footerControlMinimumSize: CGFloat = 44
+    /// Invisible vertical hit-area expansion around compact footer controls so tapping remains effortless
+    /// while keeping visual spacing identical to Home's bordered adaptive card (`5pt` gap + `10pt` bottom inset).
+    static let footerTapVerticalExpansion: CGFloat = 10
     static let usesMicroCapsuleCoverBadges = true
     static let usesDotAndTextLiveBadge = true
 
@@ -38,28 +42,34 @@ private struct DynamicWaterfallCardPressStyle: ButtonStyle {
     private var lastCardWidth: CGFloat = 0
     private var lastFirstItemID: String?
     private var lastDynamicTypeSize: DynamicTypeSize = .large
+    private var lastVideoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
     private var cachedCellBuckets: [[DynamicFeedCellModel]] = []
     private var cachedCellCount = -1
     private var cachedLastItemID: String?
     private var cachedRowSpacing: CGFloat = -1
     func columns(
         for items: [DynamicFeedItem], columnCount: Int, cardWidth: CGFloat, rowSpacing: CGFloat = 10,
-        dynamicTypeSize: DynamicTypeSize = .large
+        dynamicTypeSize: DynamicTypeSize = .large, videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
     ) -> [[DynamicFeedItem]] {
         buildColumns(
             entries: items, columnCount: columnCount, cardWidth: cardWidth, rowSpacing: rowSpacing,
-            dynamicTypeSize: dynamicTypeSize, id: \.id,
-            height: { Self.estimatedCardHeight(for: $0, cardWidth: cardWidth, dynamicTypeSize: dynamicTypeSize) })
+            dynamicTypeSize: dynamicTypeSize, videoCoverAspectRatio: videoCoverAspectRatio, id: \.id,
+            height: {
+                Self.estimatedCardHeight(
+                    for: $0, cardWidth: cardWidth, dynamicTypeSize: dynamicTypeSize,
+                    videoCoverAspectRatio: videoCoverAspectRatio)
+            })
     }
     func columns(
         for cells: [DynamicFeedCellModel], columnCount: Int, cardWidth: CGFloat, rowSpacing: CGFloat = 10,
-        dynamicTypeSize: DynamicTypeSize = .large
+        dynamicTypeSize: DynamicTypeSize = .large, videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
     ) -> [[DynamicFeedCellModel]] {
         let count = max(1, columnCount)
         let firstID = cells.first?.id
         let lastID = cells.last?.id
         if !cells.isEmpty, cells.count == cachedCellCount, lastColumnCount == count,
-            lastDynamicTypeSize == dynamicTypeSize, abs(lastCardWidth - cardWidth) <= 0.5,
+            lastDynamicTypeSize == dynamicTypeSize, lastVideoCoverAspectRatio == videoCoverAspectRatio,
+            abs(lastCardWidth - cardWidth) <= 0.5,
             cachedRowSpacing == rowSpacing, lastFirstItemID == firstID, cachedLastItemID == lastID,
             cachedCellBuckets.count == count
         {
@@ -67,10 +77,11 @@ private struct DynamicWaterfallCardPressStyle: ButtonStyle {
         }
         let buckets = buildColumns(
             entries: cells, columnCount: count, cardWidth: cardWidth, rowSpacing: rowSpacing,
-            dynamicTypeSize: dynamicTypeSize, id: \.id,
+            dynamicTypeSize: dynamicTypeSize, videoCoverAspectRatio: videoCoverAspectRatio, id: \.id,
             height: {
                 Self.estimatedCardHeight(
-                    for: $0.item, display: $0.display, cardWidth: cardWidth, dynamicTypeSize: dynamicTypeSize)
+                    for: $0.item, display: $0.display, cardWidth: cardWidth, dynamicTypeSize: dynamicTypeSize,
+                    videoCoverAspectRatio: videoCoverAspectRatio)
             })
         if !cells.isEmpty {
             cachedCellBuckets = buckets
@@ -82,18 +93,24 @@ private struct DynamicWaterfallCardPressStyle: ButtonStyle {
     }
     private func buildColumns<Entry>(
         entries: [Entry], columnCount: Int, cardWidth: CGFloat, rowSpacing: CGFloat,
-        dynamicTypeSize: DynamicTypeSize, id: (Entry) -> String, height: (Entry) -> CGFloat
+        dynamicTypeSize: DynamicTypeSize, videoCoverAspectRatio: VideoCoverAspectRatio,
+        id: (Entry) -> String, height: (Entry) -> CGFloat
     ) -> [[Entry]] {
         let count = max(1, columnCount)
         guard !entries.isEmpty else {
-            reset(columnCount: count, cardWidth: cardWidth, firstItemID: nil, dynamicTypeSize: dynamicTypeSize)
+            reset(
+                columnCount: count, cardWidth: cardWidth, firstItemID: nil, dynamicTypeSize: dynamicTypeSize,
+                videoCoverAspectRatio: videoCoverAspectRatio)
             return Array(repeating: [], count: count)
         }
         let firstID = entries.first.map(id)
-        if lastColumnCount != count || lastDynamicTypeSize != dynamicTypeSize || abs(lastCardWidth - cardWidth) > 2
+        if lastColumnCount != count || lastDynamicTypeSize != dynamicTypeSize
+            || lastVideoCoverAspectRatio != videoCoverAspectRatio || abs(lastCardWidth - cardWidth) > 2
             || (lastFirstItemID != nil && lastFirstItemID != firstID) || entries.count < assignedColumnByID.count
         {
-            reset(columnCount: count, cardWidth: cardWidth, firstItemID: firstID, dynamicTypeSize: dynamicTypeSize)
+            reset(
+                columnCount: count, cardWidth: cardWidth, firstItemID: firstID, dynamicTypeSize: dynamicTypeSize,
+                videoCoverAspectRatio: videoCoverAspectRatio)
         } else if lastFirstItemID == nil {
             lastFirstItemID = firstID
         }
@@ -119,12 +136,14 @@ private struct DynamicWaterfallCardPressStyle: ButtonStyle {
         return buckets
     }
     private func reset(
-        columnCount: Int, cardWidth: CGFloat, firstItemID: String?, dynamicTypeSize: DynamicTypeSize = .large
+        columnCount: Int, cardWidth: CGFloat, firstItemID: String?, dynamicTypeSize: DynamicTypeSize = .large,
+        videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
     ) {
         assignedColumnByID.removeAll(keepingCapacity: true)
         columnHeights = Array(repeating: 0, count: columnCount)
         lastColumnCount = columnCount
         lastDynamicTypeSize = dynamicTypeSize
+        lastVideoCoverAspectRatio = videoCoverAspectRatio
         lastCardWidth = cardWidth
         lastFirstItemID = firstItemID
         cachedCellBuckets = []
@@ -132,20 +151,28 @@ private struct DynamicWaterfallCardPressStyle: ButtonStyle {
         cachedLastItemID = nil
         cachedRowSpacing = -1
     }
-    static func visualAspectRatio(for item: DynamicFeedItem, display: DynamicFeedCardDisplayModel) -> CGFloat? {
+    static func visualAspectRatio(
+        for item: DynamicFeedItem, display: DynamicFeedCardDisplayModel,
+        videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
+    ) -> CGFloat? {
         if let firstImage = primaryImageItem(for: item, display: display) {
             if let size = firstImage.originalPixelSize, size.height > 0 {
                 return min(max(size.width / size.height, 0.72), 1.42)
             }
             return 0.85
         }
-        if display.video != nil || display.pgc != nil || display.live != nil || display.paidVideo != nil { return 1.55 }
+        if display.video != nil || display.pgc != nil || display.paidVideo != nil {
+            return videoCoverAspectRatio.ratio
+        }
+        if display.live != nil {
+            return DynamicGridCardMetrics.videoAspectRatio
+        }
         if item.article?.cover != nil || item.opusArticle?.cover != nil { return 1.33 }
-        if let original = item.original,
-            original.archive?.cover != nil || original.live?.cover != nil
-                || original.modules?.moduleDynamic?.major?.article?.cover != nil
-        {
-            return 1.55
+        if let original = item.original {
+            if original.archive?.cover != nil { return videoCoverAspectRatio.ratio }
+            if original.live?.cover != nil || original.modules?.moduleDynamic?.major?.article?.cover != nil {
+                return DynamicGridCardMetrics.videoAspectRatio
+            }
         }
         return nil
     }
@@ -153,15 +180,16 @@ private struct DynamicWaterfallCardPressStyle: ButtonStyle {
         display.imageItems.first ?? item.original?.imageItems.first(where: { $0.normalizedURL != nil })
     }
     static func estimatedCardHeight(
-        for item: DynamicFeedItem, cardWidth: CGFloat, dynamicTypeSize: DynamicTypeSize = .large
+        for item: DynamicFeedItem, cardWidth: CGFloat, dynamicTypeSize: DynamicTypeSize = .large,
+        videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
     ) -> CGFloat {
         estimatedCardHeight(
             for: item, display: DynamicFeedCardDisplayModel(item: item), cardWidth: cardWidth,
-            dynamicTypeSize: dynamicTypeSize)
+            dynamicTypeSize: dynamicTypeSize, videoCoverAspectRatio: videoCoverAspectRatio)
     }
     static func estimatedCardHeight(
         for item: DynamicFeedItem, display: DynamicFeedCardDisplayModel, cardWidth: CGFloat,
-        dynamicTypeSize: DynamicTypeSize = .large
+        dynamicTypeSize: DynamicTypeSize = .large, videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
     ) -> CGFloat {
         let safeWidth = max(cardWidth, 140)
         let headline = headlineText(for: item, display: display)
@@ -169,7 +197,7 @@ private struct DynamicWaterfallCardPressStyle: ButtonStyle {
         let footerHeight =
             DynamicGridCardMetrics.titleToMetadataSpacing + DynamicGridCardMetrics.metadataRowHeight(for: dynamicTypeSize)
             + DynamicGridCardMetrics.contentInset
-        if let ratio = visualAspectRatio(for: item, display: display), ratio > 0 {
+        if let ratio = visualAspectRatio(for: item, display: display, videoCoverAspectRatio: videoCoverAspectRatio), ratio > 0 {
             let headlineBlock = headline.isEmpty ? 0 : DynamicGridCardMetrics.coverToTitleSpacing + titleHeight
             return (safeWidth / ratio).rounded() + headlineBlock + footerHeight
         }
@@ -205,6 +233,7 @@ private struct DynamicWaterfallCardPressStyle: ButtonStyle {
 }
 
 enum DynamicGridCardMetrics {
+    /// Matches Home's bordered adaptive double-column card (`16:9`) so video thumbnails render with zero side cropping.
     static let videoAspectRatio: CGFloat = 16.0 / 9.0
     static let columnSpacing: CGFloat = 12
     static let rowSpacing: CGFloat = 18
@@ -225,18 +254,22 @@ enum DynamicGridCardMetrics {
         let category = dynamicTypeSize.uiContentSizeCategory
         let authorHeight = AppTypography.Role.homeCardAuthor.uiFont(contentSizeCategory: category).lineHeight
         let countHeight = AppTypography.Role.homeCardMeta.uiFont(contentSizeCategory: category).lineHeight
-        return ceil(max(authorHeight, countHeight) + 8)
+        return ceil(max(authorHeight, countHeight, authorBadgeSize))
     }
-    static func mediaHeight(forCardWidth cardWidth: CGFloat) -> CGFloat {
-        (max(cardWidth, 1) / videoAspectRatio).rounded()
+    static func mediaHeight(forCardWidth cardWidth: CGFloat, videoAspectRatio: CGFloat = videoAspectRatio) -> CGFloat {
+        (max(cardWidth, 1) / max(videoAspectRatio, 0.1)).rounded()
     }
-    static func textOnlyBodyHeight(forCardWidth cardWidth: CGFloat, dynamicTypeSize: DynamicTypeSize) -> CGFloat {
-        mediaHeight(forCardWidth: cardWidth) + coverToTitleSpacing + headlineLineAreaHeight(for: dynamicTypeSize)
+    static func textOnlyBodyHeight(
+        forCardWidth cardWidth: CGFloat, dynamicTypeSize: DynamicTypeSize, videoAspectRatio: CGFloat = videoAspectRatio
+    ) -> CGFloat {
+        mediaHeight(forCardWidth: cardWidth, videoAspectRatio: videoAspectRatio) + coverToTitleSpacing
+            + headlineLineAreaHeight(for: dynamicTypeSize)
     }
 }
 
 struct DynamicWaterfallFeedView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.videoCoverAspectRatio) private var videoCoverAspectRatio
     let api: BiliAPIClient
     let viewModel: DynamicViewModel
     let cells: [DynamicFeedCellModel]
@@ -250,12 +283,16 @@ struct DynamicWaterfallFeedView: View {
         let triggerID = DynamicFeedPaginationSentinel.triggerID(in: cells)
         let columns = planner.columns(
             for: cells, columnCount: effectiveColumns, cardWidth: cardWidth,
-            rowSpacing: DynamicGridCardMetrics.rowSpacing, dynamicTypeSize: dynamicTypeSize)
+            rowSpacing: DynamicGridCardMetrics.rowSpacing, dynamicTypeSize: dynamicTypeSize,
+            videoCoverAspectRatio: videoCoverAspectRatio)
         HStack(alignment: .top, spacing: DynamicGridCardMetrics.columnSpacing) {
             ForEach(0..<columns.count, id: \.self) { columnIndex in
                 LazyVStack(spacing: DynamicGridCardMetrics.rowSpacing) {
                     ForEach(columns[columnIndex]) { cell in
-                        DynamicWaterfallCard(item: cell.item, display: cell.display, api: api, cardWidth: cardWidth)
+                        DynamicWaterfallCard(
+                            item: cell.item, display: cell.display, api: api, cardWidth: cardWidth,
+                            videoCoverAspectRatio: videoCoverAspectRatio
+                        )
                             .dynamicLoadMoreTask(if: cell.id == triggerID || cell.id == lastID, id: cell.id) {
                                 await viewModel.loadMoreIfNeeded(current: cell.item)
                             }
@@ -269,6 +306,7 @@ struct DynamicWaterfallFeedView: View {
 
 struct DynamicUniformGridFeedView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.videoCoverAspectRatio) private var videoCoverAspectRatio
     let api: BiliAPIClient
     let viewModel: DynamicViewModel
     let cells: [DynamicFeedCellModel]
@@ -285,7 +323,8 @@ struct DynamicUniformGridFeedView: View {
         LazyVGrid(columns: gridColumns, alignment: .center, spacing: DynamicGridCardMetrics.rowSpacing) {
             ForEach(cells) { cell in
                 DynamicWaterfallCard(
-                    item: cell.item, display: cell.display, api: api, cardWidth: cardWidth, uniformVideoCardHeight: true
+                    item: cell.item, display: cell.display, api: api, cardWidth: cardWidth, uniformVideoCardHeight: true,
+                    videoCoverAspectRatio: videoCoverAspectRatio
                 ).dynamicLoadMoreTask(if: cell.id == triggerID || cell.id == lastID, id: cell.id) {
                     await viewModel.loadMoreIfNeeded(current: cell.item)
                 }
@@ -313,8 +352,9 @@ nonisolated enum DynamicWaterfallCoverThumbnailSizing {
         guard !normalized.isEmpty, let fallbackURL = URL(string: normalized) else { return nil }
         let bucket = quantizedTargetPixelSize(cardWidth: cardWidth, mediaHeight: mediaHeight)
         let thumbnailString =
-            if !isDrawPhoto && abs(aspectRatio - (16.0 / 9.0)) < 0.12 {
-                normalized.biliCoverThumbnailURL(width: bucket, height: Int((Double(bucket) * 9.0 / 16.0).rounded()))
+            if !isDrawPhoto && aspectRatio > 1.05 {
+                normalized.biliCoverThumbnailURL(
+                    width: bucket, height: Int((Double(bucket) / Double(aspectRatio)).rounded()))
             } else { normalized.biliImageThumbnailURL(maxSide: bucket) }
         let resolvedURL = URL(string: thumbnailString) ?? fallbackURL
         return DynamicWaterfallCoverRequest(
@@ -339,6 +379,7 @@ private struct DynamicWaterfallCard: View {
     let api: BiliAPIClient
     let cardWidth: CGFloat
     let uniformVideoCardHeight: Bool
+    let videoCoverAspectRatio: VideoCoverAspectRatio
     private let display: DynamicFeedCardDisplayModel
     private let headline: String
     private let resolvedMediaAspectRatio: CGFloat?
@@ -350,20 +391,22 @@ private struct DynamicWaterfallCard: View {
     @State private var cardNoticeTask: Task<Void, Never>?
     init(
         item: DynamicFeedItem, display: DynamicFeedCardDisplayModel? = nil, api: BiliAPIClient, cardWidth: CGFloat,
-        uniformVideoCardHeight: Bool = false
+        uniformVideoCardHeight: Bool = false, videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
     ) {
         self.item = item
         self.api = api
         self.cardWidth = cardWidth
         self.uniformVideoCardHeight = uniformVideoCardHeight
+        self.videoCoverAspectRatio = videoCoverAspectRatio
         let resolvedDisplay = display ?? DynamicFeedCardDisplayModel(item: item)
         self.display = resolvedDisplay
         self.headline = DynamicWaterfallLayoutPlanner.headlineText(for: item, display: resolvedDisplay)
         let coverSource = Self.resolveCoverSource(for: item, display: resolvedDisplay)
         let aspectRatio =
             uniformVideoCardHeight
-            ? (coverSource != nil ? DynamicGridCardMetrics.videoAspectRatio : nil)
-            : DynamicWaterfallLayoutPlanner.visualAspectRatio(for: item, display: resolvedDisplay)
+            ? (coverSource != nil ? videoCoverAspectRatio.ratio : nil)
+            : DynamicWaterfallLayoutPlanner.visualAspectRatio(
+                for: item, display: resolvedDisplay, videoCoverAspectRatio: videoCoverAspectRatio)
         self.resolvedMediaAspectRatio = aspectRatio
         if let coverSource, let ratio = aspectRatio, ratio > 0 {
             self.coverRequest = DynamicWaterfallCoverThumbnailSizing.resolveCoverRequest(
@@ -423,7 +466,7 @@ private struct DynamicWaterfallCard: View {
                         durationText: bottomRightDurationText))
             footerRow.padding(.horizontal, DynamicGridCardMetrics.contentInset).padding(
                 .top, DynamicGridCardMetrics.titleToMetadataSpacing
-            ).padding(.bottom, max(DynamicGridCardMetrics.contentInset - 6, 4))
+            ).padding(.bottom, DynamicGridCardMetrics.contentInset)
         }.frame(width: cardWidth, alignment: .leading).videoCardBorderedSurface(
             cornerRadius: cardCornerRadius, showsShadow: false, usesGroupedSurface: true
         ).overlay(alignment: .bottom) {
@@ -608,14 +651,15 @@ private struct DynamicWaterfallCard: View {
         }.padding(DynamicGridCardMetrics.contentInset).frame(
             width: cardWidth,
             height: uniformVideoCardHeight
-                ? DynamicGridCardMetrics.textOnlyBodyHeight(forCardWidth: cardWidth, dynamicTypeSize: dynamicTypeSize)
+                ? DynamicGridCardMetrics.textOnlyBodyHeight(
+                    forCardWidth: cardWidth, dynamicTypeSize: dynamicTypeSize,
+                    videoAspectRatio: videoCoverAspectRatio.ratio)
                 : nil, alignment: .topLeading
         ).clipped().background(Color(.tertiarySystemFill).opacity(0.4))
     }
     private var footerRow: some View {
-        let targetHeight = max(
-            DynamicGridCardMetrics.metadataRowHeight(for: dynamicTypeSize),
-            DynamicWaterfallCardPresentationPolicy.footerControlMinimumSize)
+        let rowHeight = DynamicGridCardMetrics.metadataRowHeight(for: dynamicTypeSize)
+        let tapExpansion = DynamicWaterfallCardPresentationPolicy.footerTapVerticalExpansion
         return HStack(spacing: 8) {
             Button {
                 Haptics.light()
@@ -625,7 +669,11 @@ private struct DynamicWaterfallCard: View {
                     BilibiliUPBadge(size: DynamicGridCardMetrics.authorBadgeSize, color: CommentPalette.secondaryMeta)
                     Text(display.authorName).appTypography(.homeCardAuthor, fallback: .caption.weight(.medium))
                         .foregroundStyle(CommentPalette.authorName).lineLimit(1)
-                }.frame(minHeight: targetHeight, alignment: .leading).contentShape(Rectangle())
+                }
+                .frame(minHeight: rowHeight, alignment: .leading)
+                .padding(.vertical, tapExpansion)
+                .contentShape(Rectangle())
+                .padding(.vertical, -tapExpansion)
             }.buttonStyle(.plain).disabled(display.authorOwner == nil)
                 .accessibilityLabel("查看 \(display.authorName) 的个人空间")
             Spacer(minLength: 8)
@@ -641,12 +689,15 @@ private struct DynamicWaterfallCard: View {
                             likeState.isLiked ? appTintColor : CommentPalette.secondaryMeta
                         ).lineLimit(1)
                     }
-                }.padding(.horizontal, 4)
-                    .frame(
-                        minWidth: DynamicWaterfallCardPresentationPolicy.footerControlMinimumSize,
-                        minHeight: targetHeight, alignment: .trailing
-                    )
-                    .contentShape(Rectangle())
+                }
+                .padding(.leading, 4)
+                .frame(
+                    minWidth: DynamicWaterfallCardPresentationPolicy.footerControlMinimumSize,
+                    minHeight: rowHeight, alignment: .trailing
+                )
+                .padding(.vertical, tapExpansion)
+                .contentShape(Rectangle())
+                .padding(.vertical, -tapExpansion)
             }.buttonStyle(.plain).disabled(isMutatingLike)
                 .accessibilityLabel(likeState.isLiked ? "取消点赞" : "点赞")
                 .accessibilityValue(likeState.likeCount > 0 ? "\(likeState.likeCount) 赞" : "")

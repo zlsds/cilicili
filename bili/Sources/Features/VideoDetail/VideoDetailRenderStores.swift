@@ -371,7 +371,9 @@ extension VideoDetailViewModel {
     }
     func syncDanmakuRenderStore() { danmakuRenderStore.update(VideoDetailDanmakuRenderSnapshot(viewModel: self)) }
     func syncRelatedRenderStore() {
-        relatedRenderStore.update(related: related, state: relatedState, lastLoadTimedOut: lastRelatedLoadTimedOut)
+        relatedRenderStore.update(
+            sourceBVID: detail.bvid, related: related, state: relatedState, lastLoadTimedOut: lastRelatedLoadTimedOut,
+            hasMore: relatedPaginationEngine.hasMore, isExhausted: relatedPaginationEngine.isExhausted)
     }
     func syncInteractionRenderStore() {
         interactionRenderStore.update(
@@ -407,7 +409,8 @@ extension VideoDetailViewModel {
         renderStoreSyncGeneration += 1
         let syncGeneration = renderStoreSyncGeneration
         renderStoreSyncTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: Self.renderStoreSyncCoalescingDelayNanoseconds)
+            // Coalesce same-turn MainActor mutations without adding an artificial 16ms frame delay.
+            await Task.yield()
             guard let self, !Task.isCancelled, self.renderStoreSyncGeneration == syncGeneration else { return }
             let pending = self.pendingRenderStoreSyncs
             self.pendingRenderStoreSyncs = []

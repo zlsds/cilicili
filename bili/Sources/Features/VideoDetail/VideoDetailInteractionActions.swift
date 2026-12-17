@@ -2,6 +2,110 @@ import Foundation
 import SwiftUI
 import UIKit
 
+nonisolated struct VideoDetailInteractionSessionIdentity: Equatable, Sendable {
+    let accountMID: Int?
+    let interactionCredentialVersion: Int
+    let accountConfigurationVersion: Int
+    let isLoggedIn: Bool
+}
+
+nonisolated struct VideoDetailUploaderSummaryResolution: Equatable, Sendable {
+    let resolvedProfile: UploaderProfile?
+    let resolvedFollowing: Bool?
+}
+
+/// Reconciles uploader fan count (`uploaderProfile`) separately from follow status (`interactionState.isFollowing`).
+/// Guarantees:
+/// - Confirmed `.follow` mutations always win regardless of parallel completion order or stale server responses.
+/// - Unknown (`nil`) follow status or transient network failure never overwrites follow state to `false` while logged in.
+/// - Older fetches (`!revisionMatches`) may still fill missing follower stats but never overwrite newer follow mutations.
+nonisolated enum VideoDetailUploaderSummaryPolicy {
+    static func resolveSuccess(
+        fetchedProfile: UploaderProfile,
+        existingProfile: UploaderProfile?,
+        existingFollowing: Bool,
+        confirmation: VideoDetailInteractionMutationConfirmation?,
+        revisionMatches: Bool,
+        isLoggedIn: Bool
+    ) -> VideoDetailUploaderSummaryResolution {
+        if revisionMatches, let confirmation, confirmation.kind == .follow {
+            let confirmedFollowing = confirmation.state.isFollowing
+            let reconciledProfile = UploaderProfile(
+                card: fetchedProfile.card ?? existingProfile?.card,
+                follower: fetchedProfile.follower ?? existingProfile?.follower,
+                following: confirmedFollowing,
+                likeNum: fetchedProfile.likeNum ?? existingProfile?.likeNum,
+                archiveCount: fetchedProfile.archiveCount ?? existingProfile?.archiveCount)
+            return VideoDetailUploaderSummaryResolution(
+                resolvedProfile: reconciledProfile, resolvedFollowing: confirmedFollowing)
+        }
+
+        if !revisionMatches {
+            let mergedStatsOnly = UploaderProfile(
+                card: fetchedProfile.card ?? existingProfile?.card,
+                follower: fetchedProfile.follower ?? existingProfile?.follower,
+                following: existingProfile?.following,
+                likeNum: fetchedProfile.likeNum ?? existingProfile?.likeNum,
+                archiveCount: fetchedProfile.archiveCount ?? existingProfile?.archiveCount)
+            return VideoDetailUploaderSummaryResolution(
+                resolvedProfile: mergedStatsOnly, resolvedFollowing: nil)
+        }
+
+        let nextFollowing: Bool?
+        let profileFollowing: Bool?
+        if let fetchedFollowing = fetchedProfile.following {
+            nextFollowing = fetchedFollowing
+            profileFollowing = fetchedFollowing
+        } else if !isLoggedIn {
+            nextFollowing = false
+            profileFollowing = false
+        } else {
+            nextFollowing = nil
+            profileFollowing = existingProfile?.following ?? (existingFollowing ? true : nil)
+        }
+
+        let reconciledProfile = UploaderProfile(
+            card: fetchedProfile.card ?? existingProfile?.card,
+            follower: fetchedProfile.follower ?? existingProfile?.follower,
+            following: profileFollowing,
+            likeNum: fetchedProfile.likeNum ?? existingProfile?.likeNum,
+            archiveCount: fetchedProfile.archiveCount ?? existingProfile?.archiveCount)
+        return VideoDetailUploaderSummaryResolution(
+            resolvedProfile: reconciledProfile, resolvedFollowing: nextFollowing)
+    }
+
+    static func resolveFailure(
+        existingProfile: UploaderProfile?,
+        confirmation: VideoDetailInteractionMutationConfirmation?,
+        revisionMatches: Bool,
+        isLoggedIn: Bool
+    ) -> VideoDetailUploaderSummaryResolution {
+        if revisionMatches, let confirmation, confirmation.kind == .follow {
+            let confirmedFollowing = confirmation.state.isFollowing
+            let reconciledProfile = existingProfile.map {
+                UploaderProfile(
+                    card: $0.card, follower: $0.follower, following: confirmedFollowing,
+                    likeNum: $0.likeNum, archiveCount: $0.archiveCount)
+            }
+            return VideoDetailUploaderSummaryResolution(
+                resolvedProfile: reconciledProfile, resolvedFollowing: confirmedFollowing)
+        }
+        if !isLoggedIn, revisionMatches {
+            return VideoDetailUploaderSummaryResolution(resolvedProfile: existingProfile, resolvedFollowing: false)
+        }
+        return VideoDetailUploaderSummaryResolution(resolvedProfile: existingProfile, resolvedFollowing: nil)
+    }
+
+    static func shouldRefreshUploaderDuringMetadataRefresh(
+        confirmation: VideoDetailInteractionMutationConfirmation?,
+        hasLoadedUploaderProfile: Bool
+    ) -> Bool {
+        guard let confirmation else { return true }
+        if confirmation.kind == .follow { return true }
+        return !hasLoadedUploaderProfile
+    }
+}
+
 nonisolated enum VideoDetailNoticePresentationPolicy {
     static let standardDisplaySeconds: Double = 4.0
     static let assistiveDisplaySeconds: Double = 7.0
@@ -364,9 +468,19 @@ extension VideoDetailViewModel {
         }
         return nil
     }
+    var currentInteractionSessionIdentity: VideoDetailInteractionSessionIdentity {
+        let snapshot = api.requestSnapshot(purpose: .interaction)
+        return VideoDetailInteractionSessionIdentity(
+            accountMID: snapshot.currentUserMID,
+            interactionCredentialVersion: sessionStore.interactionAccountCredentialVersion,
+            accountConfigurationVersion: sessionStore.accountConfigurationVersion,
+            isLoggedIn: sessionStore.isLoggedIn)
+    }
     func refreshDetailMetadata(preserving confirmation: VideoDetailInteractionMutationConfirmation? = nil) async {
         let bvid = detail.bvid
         let aid = detail.aid
+        let capturedRevision = interactionMutationRevision
+        let capturedSession = currentInteractionSessionIdentity
         do {
             let updated: VideoItem
             if detail.bvid.hasPrefix("av"), let aid = detail.aid, aid > 0 {
@@ -378,8 +492,11 @@ extension VideoDetailViewModel {
             } else {
                 throw BiliAPIError.missingPayload
             }
-            guard isCurrentVideoContext(aid: aid, bvid: bvid) else { return }
-            if let confirmation {
+            guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
+                currentInteractionSessionIdentity == capturedSession,
+                isCurrentVideoContext(aid: aid, bvid: bvid)
+            else { return }
+            if let confirmation, capturedRevision == interactionMutationRevision {
                 detail = updated.updatingStat(confirmation.reconcilingStat(updated.stat))
             } else {
                 detail = updated
@@ -387,10 +504,31 @@ extension VideoDetailViewModel {
             syncCommentsRenderStore()
             if selectedCID == nil { selectedCID = updated.pages?.first?.cid ?? updated.cid }
         } catch {}
-        guard isCurrentVideoContext(aid: aid, bvid: bvid) else { return }
-        await loadUploaderProfile(bvid: bvid, aid: aid)
-        guard isCurrentVideoContext(aid: aid, bvid: bvid) else { return }
-        await loadInteractionState(aid: aid, bvid: bvid, preserving: confirmation)
+        guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
+            currentInteractionSessionIdentity == capturedSession,
+            isCurrentVideoContext(aid: aid, bvid: bvid)
+        else { return }
+        let activeConfirmation = capturedRevision == interactionMutationRevision ? confirmation : nil
+        let shouldRefreshUploader =
+            !isPortraitFeedPresentationActive
+            && VideoDetailUploaderSummaryPolicy.shouldRefreshUploaderDuringMetadataRefresh(
+                confirmation: activeConfirmation, hasLoadedUploaderProfile: uploaderProfile != nil)
+        if shouldRefreshUploader {
+            async let uploader: Void = loadUploaderProfile(
+                bvid: bvid, aid: aid, preserving: activeConfirmation)
+            async let interaction: Void = loadInteractionState(
+                aid: aid, bvid: bvid, preserving: activeConfirmation)
+            _ = await (uploader, interaction)
+        } else {
+            await loadInteractionState(aid: aid, bvid: bvid, preserving: activeConfirmation)
+        }
+        if let activeConfirmation, !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
+            capturedRevision == interactionMutationRevision,
+            currentInteractionSessionIdentity == capturedSession,
+            isCurrentVideoContext(aid: aid, bvid: bvid)
+        {
+            interactionState = activeConfirmation.reconciling(interactionState)
+        }
     }
     func loadInteractionState(
         aid capturedAID: Int? = nil, bvid capturedBVID: String? = nil,
@@ -399,12 +537,15 @@ extension VideoDetailViewModel {
         let bvid = capturedBVID ?? detail.bvid
         guard let aid = capturedAID ?? detail.aid else { return }
         let capturedRevision = interactionMutationRevision
+        let capturedSession = currentInteractionSessionIdentity
         do {
             var state = try await api.fetchVideoInteractionState(aid: aid, bvid: bvid)
-            guard !Task.isCancelled, capturedRevision == interactionMutationRevision,
+            guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
+                capturedRevision == interactionMutationRevision,
+                currentInteractionSessionIdentity == capturedSession,
                 isCurrentVideoContext(aid: aid, bvid: bvid)
             else { return }
-            if let isFollowing = uploaderProfile?.following { state.isFollowing = isFollowing }
+            state.isFollowing = uploaderProfile?.following ?? interactionState.isFollowing
             if let confirmation { state = confirmation.reconciling(state) }
             interactionState = state
             if state.isFavorited {
@@ -418,38 +559,76 @@ extension VideoDetailViewModel {
             }
             interactionMessage = nil
         } catch BiliAPIError.missingSESSDATA {
-            guard !Task.isCancelled, capturedRevision == interactionMutationRevision,
+            guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
+                capturedRevision == interactionMutationRevision,
+                currentInteractionSessionIdentity == capturedSession,
                 isCurrentVideoContext(aid: aid, bvid: bvid)
             else { return }
-            interactionState.isFollowing = uploaderProfile?.following == true
+            if let confirmation, confirmation.kind == .follow {
+                interactionState.isFollowing = confirmation.state.isFollowing
+            } else if !capturedSession.isLoggedIn {
+                interactionState.isFollowing = false
+            }
         } catch {
-            guard !Task.isCancelled, capturedRevision == interactionMutationRevision,
+            guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
+                capturedRevision == interactionMutationRevision,
+                currentInteractionSessionIdentity == capturedSession,
                 isCurrentVideoContext(aid: aid, bvid: bvid)
             else { return }
             interactionMessage = "互动状态同步失败：\(error.localizedDescription)"
         }
     }
-    func loadUploaderProfile(mid capturedMID: Int? = nil, bvid capturedBVID: String? = nil, aid capturedAID: Int? = nil)
-        async
-    {
+    func loadUploaderProfile(
+        mid capturedMID: Int? = nil, bvid capturedBVID: String? = nil, aid capturedAID: Int? = nil,
+        preserving confirmation: VideoDetailInteractionMutationConfirmation? = nil
+    ) async {
         let mid = capturedMID ?? detail.owner?.mid
         let bvid = capturedBVID ?? detail.bvid
         let aid = capturedAID ?? detail.aid
+        let capturedRevision = interactionMutationRevision
+        let capturedSession = currentInteractionSessionIdentity
         guard let mid, mid > 0 else {
-            guard isCurrentVideoContext(aid: aid, bvid: bvid) else { return }
+            guard !isPlaybackInvalidatedForNavigation,
+                currentInteractionSessionIdentity == capturedSession,
+                isCurrentVideoContext(aid: aid, bvid: bvid)
+            else { return }
             uploaderProfile = nil
-            interactionState.isFollowing = false
+            if capturedRevision == interactionMutationRevision, confirmation?.kind != .follow {
+                interactionState.isFollowing = false
+            }
             return
         }
         do {
-            let profile = try await api.fetchUploaderProfile(mid: mid)
-            guard !Task.isCancelled, isCurrentVideoContext(aid: aid, bvid: bvid, ownerMID: mid) else { return }
-            uploaderProfile = profile
-            interactionState.isFollowing = profile.following == true
+            let profile = try await api.fetchVideoDetailUploaderSummary(mid: mid)
+            guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
+                currentInteractionSessionIdentity == capturedSession,
+                isCurrentVideoContext(aid: aid, bvid: bvid, ownerMID: mid)
+            else { return }
+            let resolution = VideoDetailUploaderSummaryPolicy.resolveSuccess(
+                fetchedProfile: profile,
+                existingProfile: uploaderProfile,
+                existingFollowing: interactionState.isFollowing,
+                confirmation: confirmation,
+                revisionMatches: capturedRevision == interactionMutationRevision,
+                isLoggedIn: capturedSession.isLoggedIn)
+            uploaderProfile = resolution.resolvedProfile
+            if let resolvedFollowing = resolution.resolvedFollowing {
+                interactionState.isFollowing = resolvedFollowing
+            }
         } catch {
-            guard !Task.isCancelled, isCurrentVideoContext(aid: aid, bvid: bvid, ownerMID: mid) else { return }
-            uploaderProfile = nil
-            interactionState.isFollowing = false
+            guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
+                currentInteractionSessionIdentity == capturedSession,
+                isCurrentVideoContext(aid: aid, bvid: bvid, ownerMID: mid)
+            else { return }
+            let resolution = VideoDetailUploaderSummaryPolicy.resolveFailure(
+                existingProfile: uploaderProfile,
+                confirmation: confirmation,
+                revisionMatches: capturedRevision == interactionMutationRevision,
+                isLoggedIn: capturedSession.isLoggedIn)
+            uploaderProfile = resolution.resolvedProfile
+            if let resolvedFollowing = resolution.resolvedFollowing {
+                interactionState.isFollowing = resolvedFollowing
+            }
         }
     }
     var currentUploaderInteractionIdentity: String? {

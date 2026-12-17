@@ -851,9 +851,586 @@ import XCTest
         if view.accessibilityIdentifier == identifier { return view }
         return view.subviews.lazy.compactMap { self.findView(withIdentifier: identifier, in: $0) }.first
     }
+    func testPortraitFeedLiveStandbyHandoffRejectsFailedMPVAndMismatchedPreviewBeforePromotion() async throws {
+        let previousSettingsPreference = PlayerSettings.shared.playbackEnginePreference
+        let previousAirPlayOverride = PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride
+        PlayerSettings.shared.setPlaybackEnginePreference(.avPlayer)
+        PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride = false
+        let suiteName = "VideoDetailSurfaceHostTests.StandbyReject.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        defer {
+            PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride = previousAirPlayOverride
+            PlayerSettings.shared.setPlaybackEnginePreference(previousSettingsPreference)
+            defaults.removePersistentDomain(forName: suiteName)
+            coordinator.stopActivePlayback()
+        }
+
+        let libraryStore = LibraryStore(userDefaults: defaults)
+        let dependencies = AppDependencies()
+        let videoA = makePortraitVideo(bvid: "BV1HANDOFFA", cid: 101)
+        let videoB = makePortraitVideo(bvid: "BV1HANDOFFB", cid: 202)
+        let videoC = makePortraitVideo(bvid: "BV1HANDOFFC", cid: 303)
+        let detail = VideoDetailViewModel(
+            seedVideo: videoA, api: dependencies.api, libraryStore: libraryStore,
+            sessionStore: dependencies.sessionStore, sponsorBlockService: dependencies.sponsorBlockService)
+        let session = PortraitFeedSession(
+            startVideo: videoA, candidates: [videoA, videoB, videoC], source: nil, providers: [],
+            allowsVerticalPaging: true)
+        detail.portraitFeed = session
+        let initialPlayer = makePlayer()
+        let host = makeShellHost(
+            player: initialPlayer, detail: detail, dependencies: dependencies,
+            runtime: VideoDetailRuntimeSettingsStore())
+        host.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        host.attachPortraitFeedPagingIfNeeded()
+        host.layoutIfNeeded()
+        let views = try XCTUnwrap(host.portraitFeedPagingViewsForTesting)
+        defer {
+            detail.clearPortraitFeedStandby()
+            detail.stopAndClearStablePlayer()
+            host.tearDown()
+            initialPlayer.stop()
+        }
+
+        // 1) Standby fails during swipe after preview was already ready.
+        let failedEngine = PortraitStandbyPreviewTestEngine()
+        let failedStandby = try await makeReadyStandbyEntry(for: videoB, cid: 202, engine: failedEngine)
+        detail.portraitFeedStandbyEntry = failedStandby
+        host.portraitFeedUpdateStandbyPreview(for: videoB, player: failedEngine.previewAVPlayer)
+        views.neighborImageView.previewReadyForDisplayOverrideForTesting = true
+        XCTAssertTrue(views.canBeginLiveStandbyHandoff(for: videoB))
+        XCTAssertTrue(detail.canBeginPortraitFeedLiveStandbyHandoff(for: videoB, previewPlayer: views.standbyPreviewPlayer))
+
+        failedEngine.onPlaybackStateChange?(.failed("standby timeout"))
+        XCTAssertTrue(failedStandby.playerViewModel.isStandbyPrewarmFailed)
+        await finishPortraitFeedPaging(host: host, direction: .next, neighbor: videoB) {
+            XCTAssertNil(detail.consumePortraitFeedStandby(for: videoB.bvid, cid: 202))
+        }
+        XCTAssertFalse(views.isLiveStandbyHandoffActive)
+        XCTAssertNil(views.neighborImageView.previewPlayer)
+        XCTAssertTrue(views.neighborImageView.isHidden)
+        XCTAssertTrue(views.neighborImageView.superview === host.pausedHeaderClipContainerForTesting)
+        XCTAssertFalse(views.placeholderImageView.isHidden)
+        XCTAssertFalse(views.hasStandbyPreview)
+
+        // 2) Engine switches to MPV during swipe after preview was already ready.
+        let mpvEngine = PortraitStandbyPreviewTestEngine()
+        let mpvStandby = try await makeReadyStandbyEntry(for: videoB, cid: 202, engine: mpvEngine)
+        detail.portraitFeedStandbyEntry = mpvStandby
+        host.portraitFeedUpdateStandbyPreview(for: videoB, player: mpvEngine.previewAVPlayer)
+        views.neighborImageView.previewReadyForDisplayOverrideForTesting = true
+        libraryStore.setPlaybackEnginePreference(.mpv)
+        XCTAssertFalse(detail.canBeginPortraitFeedLiveStandbyHandoff(for: videoB, previewPlayer: views.standbyPreviewPlayer))
+        await finishPortraitFeedPaging(host: host, direction: .next, neighbor: videoB) {
+            XCTAssertNil(detail.consumePortraitFeedStandby(for: videoB.bvid, cid: 202))
+        }
+        XCTAssertFalse(views.isLiveStandbyHandoffActive)
+        XCTAssertNil(views.neighborImageView.previewPlayer)
+        XCTAssertTrue(views.neighborImageView.isHidden)
+        XCTAssertTrue(views.neighborImageView.superview === host.pausedHeaderClipContainerForTesting)
+        XCTAssertFalse(views.placeholderImageView.isHidden)
+
+        // 3) AirPlay becomes active during swipe after preview was already ready.
+        libraryStore.setPlaybackEnginePreference(.avPlayer)
+        let airPlayEngine = PortraitStandbyPreviewTestEngine()
+        let airPlayStandby = try await makeReadyStandbyEntry(for: videoB, cid: 202, engine: airPlayEngine)
+        detail.portraitFeedStandbyEntry = airPlayStandby
+        host.portraitFeedUpdateStandbyPreview(for: videoB, player: airPlayEngine.previewAVPlayer)
+        views.neighborImageView.previewReadyForDisplayOverrideForTesting = true
+        PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride = true
+        XCTAssertFalse(detail.canBeginPortraitFeedLiveStandbyHandoff(for: videoB, previewPlayer: views.standbyPreviewPlayer))
+        await finishPortraitFeedPaging(host: host, direction: .next, neighbor: videoB) {
+            XCTAssertNil(detail.consumePortraitFeedStandby(for: videoB.bvid, cid: 202))
+        }
+        XCTAssertFalse(views.isLiveStandbyHandoffActive)
+        XCTAssertNil(views.neighborImageView.previewPlayer)
+        XCTAssertTrue(views.neighborImageView.isHidden)
+        XCTAssertTrue(views.neighborImageView.superview === host.pausedHeaderClipContainerForTesting)
+        XCTAssertFalse(views.placeholderImageView.isHidden)
+        PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride = false
+
+        // 4) CID mismatch and AVPlayer object identity mismatch are rejected before promotion.
+        let mismatchEngine = PortraitStandbyPreviewTestEngine()
+        let wrongCIDStandby = try await makeReadyStandbyEntry(for: videoB, cid: 999, engine: mismatchEngine)
+        detail.portraitFeedStandbyEntry = wrongCIDStandby
+        host.portraitFeedUpdateStandbyPreview(for: videoB, player: mismatchEngine.previewAVPlayer)
+        views.neighborImageView.previewReadyForDisplayOverrideForTesting = true
+        XCTAssertFalse(detail.canBeginPortraitFeedLiveStandbyHandoff(for: videoB, previewPlayer: views.standbyPreviewPlayer))
+        await finishPortraitFeedPaging(host: host, direction: .next, neighbor: videoB) {
+            XCTAssertNil(detail.consumePortraitFeedStandby(for: videoB.bvid, cid: 202))
+        }
+        XCTAssertFalse(views.isLiveStandbyHandoffActive)
+        XCTAssertNil(views.neighborImageView.previewPlayer)
+        XCTAssertTrue(views.neighborImageView.isHidden)
+        XCTAssertFalse(views.placeholderImageView.isHidden)
+
+        let identityEngine = PortraitStandbyPreviewTestEngine()
+        let identityStandby = try await makeReadyStandbyEntry(for: videoB, cid: 202, engine: identityEngine)
+        detail.portraitFeedStandbyEntry = identityStandby
+        let stalePlayer = AVPlayer()
+        host.portraitFeedUpdateStandbyPreview(for: videoB, player: stalePlayer)
+        views.neighborImageView.previewReadyForDisplayOverrideForTesting = true
+        XCTAssertFalse(detail.canBeginPortraitFeedLiveStandbyHandoff(for: videoB, previewPlayer: views.standbyPreviewPlayer))
+        await finishPortraitFeedPaging(host: host, direction: .next, neighbor: videoB)
+        XCTAssertFalse(views.isLiveStandbyHandoffActive)
+        XCTAssertNil(views.neighborImageView.previewPlayer)
+        XCTAssertTrue(views.neighborImageView.isHidden)
+        XCTAssertFalse(views.placeholderImageView.isHidden)
+    }
+
+    func testPortraitFeedLiveStandbyHandoffRollsBackImmediatelyWhenRejectedAfterBegin() async throws {
+        let previousSettingsPreference = PlayerSettings.shared.playbackEnginePreference
+        let previousAirPlayOverride = PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride
+        PlayerSettings.shared.setPlaybackEnginePreference(.avPlayer)
+        PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride = false
+        let suiteName = "VideoDetailSurfaceHostTests.StandbyRollback.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        defer {
+            PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride = previousAirPlayOverride
+            PlayerSettings.shared.setPlaybackEnginePreference(previousSettingsPreference)
+            defaults.removePersistentDomain(forName: suiteName)
+            coordinator.stopActivePlayback()
+        }
+
+        let libraryStore = LibraryStore(userDefaults: defaults)
+        let dependencies = AppDependencies()
+        let videoA = makePortraitVideo(bvid: "BV1ROLLBACKA", cid: 111)
+        let videoB = makePortraitVideo(bvid: "BV1ROLLBACKB", cid: 222)
+        let detail = VideoDetailViewModel(
+            seedVideo: videoA, api: dependencies.api, libraryStore: libraryStore,
+            sessionStore: dependencies.sessionStore, sponsorBlockService: dependencies.sponsorBlockService)
+        let session = PortraitFeedSession(
+            startVideo: videoA, candidates: [videoA, videoB], source: nil, providers: [], allowsVerticalPaging: true)
+        detail.portraitFeed = session
+        let initialPlayer = makePlayer()
+        let host = makeShellHost(
+            player: initialPlayer, detail: detail, dependencies: dependencies,
+            runtime: VideoDetailRuntimeSettingsStore())
+        host.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        host.attachPortraitFeedPagingIfNeeded()
+        host.layoutIfNeeded()
+        let views = try XCTUnwrap(host.portraitFeedPagingViewsForTesting)
+        defer {
+            detail.clearPortraitFeedStandby()
+            detail.stopAndClearStablePlayer()
+            host.tearDown()
+            initialPlayer.stop()
+        }
+
+        // Simulate live handoff already begun when VM immediately rejects standby via clearPortraitFeedStandby().
+        let standbyEngine = PortraitStandbyPreviewTestEngine()
+        let standbyEntry = try await makeReadyStandbyEntry(for: videoB, cid: 222, engine: standbyEngine)
+        detail.portraitFeedStandbyEntry = standbyEntry
+        host.portraitFeedUpdateStandbyPreview(for: videoB, player: standbyEngine.previewAVPlayer)
+        views.beginLiveStandbyHandoff(for: videoB)
+        host.pausedHeaderContentContainerForTesting.addSubview(views.neighborImageView)
+        XCTAssertTrue(views.isLiveStandbyHandoffActive)
+        XCTAssertTrue(views.neighborImageView.superview === host.pausedHeaderContentContainerForTesting)
+        XCTAssertTrue(views.neighborImageView.previewPlayer === standbyEngine.previewAVPlayer)
+        XCTAssertTrue(views.placeholderImageView.isHidden)
+
+        detail.clearPortraitFeedStandby()
+        XCTAssertFalse(views.isLiveStandbyHandoffActive)
+        XCTAssertNil(views.neighborImageView.previewPlayer)
+        XCTAssertTrue(views.neighborImageView.isHidden)
+        XCTAssertTrue(views.neighborImageView.superview === host.pausedHeaderClipContainerForTesting)
+        XCTAssertFalse(views.placeholderImageView.isHidden)
+
+        // Also verify portraitFeedPagingDidSettle rolls back an unpromoted live handoff layer.
+        let settleEngine = PortraitStandbyPreviewTestEngine()
+        host.portraitFeedUpdateStandbyPreview(for: videoB, player: settleEngine.previewAVPlayer)
+        views.beginLiveStandbyHandoff(for: videoB)
+        host.pausedHeaderContentContainerForTesting.addSubview(views.neighborImageView)
+        XCTAssertTrue(views.isLiveStandbyHandoffActive)
+
+        host.portraitFeedPagingDidSettle(switchedTo: videoB)
+        XCTAssertFalse(views.isLiveStandbyHandoffActive)
+        XCTAssertNil(views.neighborImageView.previewPlayer)
+        XCTAssertTrue(views.neighborImageView.isHidden)
+        XCTAssertTrue(views.neighborImageView.superview === host.pausedHeaderClipContainerForTesting)
+        XCTAssertFalse(views.placeholderImageView.isHidden)
+    }
+
+    func testPortraitFeedLiveStandbyHandoffSucceedsForValidPreviewAndSurvivesNextStandbyClear() async throws {
+        let previousSettingsPreference = PlayerSettings.shared.playbackEnginePreference
+        let previousAirPlayOverride = PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride
+        PlayerSettings.shared.setPlaybackEnginePreference(.avPlayer)
+        PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride = false
+        let suiteName = "VideoDetailSurfaceHostTests.StandbySuccess.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        defer {
+            PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride = previousAirPlayOverride
+            PlayerSettings.shared.setPlaybackEnginePreference(previousSettingsPreference)
+            defaults.removePersistentDomain(forName: suiteName)
+            coordinator.stopActivePlayback()
+        }
+
+        let libraryStore = LibraryStore(userDefaults: defaults)
+        let dependencies = AppDependencies()
+        let videoA = makePortraitVideo(bvid: "BV1GOODA", cid: 101)
+        let videoB = makePortraitVideo(bvid: "BV1GOODB", cid: 202)
+        let videoC = makePortraitVideo(bvid: "BV1GOODC", cid: 303)
+        let detail = VideoDetailViewModel(
+            seedVideo: videoA, api: dependencies.api, libraryStore: libraryStore,
+            sessionStore: dependencies.sessionStore, sponsorBlockService: dependencies.sponsorBlockService)
+        let session = PortraitFeedSession(
+            startVideo: videoA, candidates: [videoA, videoB, videoC], source: nil, providers: [],
+            allowsVerticalPaging: true)
+        detail.portraitFeed = session
+        let initialPlayer = makePlayer()
+        let host = makeShellHost(
+            player: initialPlayer, detail: detail, dependencies: dependencies,
+            runtime: VideoDetailRuntimeSettingsStore())
+        host.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        host.attachPortraitFeedPagingIfNeeded()
+        host.layoutIfNeeded()
+        let views = try XCTUnwrap(host.portraitFeedPagingViewsForTesting)
+        defer {
+            detail.clearPortraitFeedStandby()
+            detail.stopAndClearStablePlayer()
+            host.tearDown()
+            initialPlayer.stop()
+        }
+
+        let standbyEngineB = PortraitStandbyPreviewTestEngine()
+        let standbyEntryB = try await makeReadyStandbyEntry(for: videoB, cid: 202, engine: standbyEngineB)
+        detail.portraitFeedStandbyEntry = standbyEntryB
+        host.portraitFeedUpdateStandbyPreview(for: videoB, player: standbyEngineB.previewAVPlayer)
+        views.neighborImageView.previewReadyForDisplayOverrideForTesting = true
+        XCTAssertTrue(detail.canBeginPortraitFeedLiveStandbyHandoff(for: videoB, previewPlayer: views.standbyPreviewPlayer))
+
+        await finishPortraitFeedPaging(host: host, direction: .next, neighbor: videoB) {
+            detail.switchToPortraitFeedVideo(videoB)
+            host.portraitFeedPagingDidSettle(switchedTo: videoB)
+        }
+        XCTAssertTrue(views.isLiveStandbyHandoffActive)
+        XCTAssertTrue(views.neighborImageView.superview === host.pausedHeaderContentContainerForTesting)
+        XCTAssertTrue(views.neighborImageView.previewPlayer === standbyEngineB.previewAVPlayer)
+        XCTAssertFalse(views.neighborImageView.isHidden)
+        XCTAssertTrue(views.placeholderImageView.isHidden)
+        XCTAssertTrue(detail.stablePlayerViewModel === standbyEntryB.playerViewModel)
+
+        // Subsequent next-slot standby clear & bind (as triggered 50ms post-commit) must not disturb valid live handoff.
+        detail.clearPortraitFeedStandby()
+        XCTAssertTrue(views.isLiveStandbyHandoffActive)
+        XCTAssertTrue(views.neighborImageView.previewPlayer === standbyEngineB.previewAVPlayer)
+        XCTAssertFalse(views.neighborImageView.isHidden)
+        XCTAssertTrue(views.placeholderImageView.isHidden)
+
+        let playerC = AVPlayer()
+        host.portraitFeedUpdateStandbyPreview(for: videoC, player: playerC)
+        XCTAssertTrue(views.isLiveStandbyHandoffActive)
+        XCTAssertTrue(host.hasLiveStandbyHandoffInvalidationObserversForTesting)
+        XCTAssertTrue(views.neighborImageView.previewPlayer === standbyEngineB.previewAVPlayer)
+        XCTAssertTrue(views.hasStandbyPreview)
+
+        let surface = VideoSurfaceContainerView()
+        standbyEntryB.playerViewModel.attachSurface(surface, prefersNativePlaybackControls: false)
+        defer { standbyEntryB.playerViewModel.detachSurface(surface) }
+        standbyEngineB.onFirstFrame?(0)
+        XCTAssertTrue(standbyEntryB.playerViewModel.isPlaybackSurfaceReady)
+        for _ in 0..<80 where views.isLiveStandbyHandoffActive {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertFalse(views.isLiveStandbyHandoffActive)
+        XCTAssertFalse(host.hasLiveStandbyHandoffInvalidationObserversForTesting)
+        XCTAssertTrue(views.neighborImageView.superview === host.pausedHeaderClipContainerForTesting)
+        XCTAssertTrue(views.neighborImageView.previewPlayer === playerC)
+        XCTAssertFalse(views.neighborImageView.isHidden)
+    }
+
+    func testPortraitFeedLiveStandbyHandoffWithdrawsAutomaticallyOnAsyncFailureBeforeFirstFrame() async throws {
+        let previousSettingsPreference = PlayerSettings.shared.playbackEnginePreference
+        let previousAirPlayOverride = PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride
+        PlayerSettings.shared.setPlaybackEnginePreference(.avPlayer)
+        PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride = false
+        let suiteName = "VideoDetailSurfaceHostTests.StandbyAsyncFailure.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        defer {
+            PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride = previousAirPlayOverride
+            PlayerSettings.shared.setPlaybackEnginePreference(previousSettingsPreference)
+            defaults.removePersistentDomain(forName: suiteName)
+            coordinator.stopActivePlayback()
+        }
+
+        let libraryStore = LibraryStore(userDefaults: defaults)
+        let dependencies = AppDependencies()
+        let videoA = makePortraitVideo(bvid: "BV1ASYNCFAILA", cid: 101)
+        let videoB = makePortraitVideo(bvid: "BV1ASYNCFAILB", cid: 202)
+        let videoC = makePortraitVideo(bvid: "BV1ASYNCFAILC", cid: 303)
+        let detail = VideoDetailViewModel(
+            seedVideo: videoA, api: dependencies.api, libraryStore: libraryStore,
+            sessionStore: dependencies.sessionStore, sponsorBlockService: dependencies.sponsorBlockService)
+        detail.portraitFeed = PortraitFeedSession(
+            startVideo: videoA, candidates: [videoA, videoB, videoC], source: nil, providers: [],
+            allowsVerticalPaging: true)
+        let initialPlayer = makePlayer()
+        let host = makeShellHost(
+            player: initialPlayer, detail: detail, dependencies: dependencies,
+            runtime: VideoDetailRuntimeSettingsStore())
+        host.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        host.attachPortraitFeedPagingIfNeeded()
+        host.layoutIfNeeded()
+        let views = try XCTUnwrap(host.portraitFeedPagingViewsForTesting)
+        defer {
+            detail.clearPortraitFeedStandby()
+            detail.stopAndClearStablePlayer()
+            host.tearDown()
+            initialPlayer.stop()
+        }
+
+        let engineB = PortraitStandbyPreviewTestEngine()
+        let standbyB = try await promotePortraitFeedLiveStandby(
+            host: host, detail: detail, views: views, video: videoB, cid: 202, engine: engineB)
+        let generationB = views.placeholderGeneration
+        XCTAssertTrue(host.hasLiveStandbyHandoffInvalidationObserversForTesting)
+        // Mismatched BVID or generation must never withdraw the active layer.
+        XCTAssertFalse(views.withdrawLiveStandbyHandoff(expectedBVID: videoC.bvid, generation: generationB))
+        XCTAssertFalse(views.withdrawLiveStandbyHandoff(expectedBVID: videoB.bvid, generation: generationB &+ 1))
+        XCTAssertTrue(views.isLiveStandbyHandoffActive)
+
+        // Async terminal failure before first frame withdraws live handoff immediately, keeping error UI visible.
+        engineB.onPlaybackStateChange?(.failed("standby promoted decode failed"))
+        XCTAssertNotNil(standbyB.playerViewModel.errorMessage)
+        XCTAssertFalse(views.isLiveStandbyHandoffActive)
+        XCTAssertFalse(host.hasLiveStandbyHandoffInvalidationObserversForTesting)
+        XCTAssertNil(views.neighborImageView.previewPlayer)
+        XCTAssertTrue(views.neighborImageView.isHidden)
+        XCTAssertTrue(views.neighborImageView.superview === host.pausedHeaderClipContainerForTesting)
+        XCTAssertTrue(views.placeholderImageView.isHidden)
+    }
+
+    func testPortraitFeedLiveStandbyHandoffWithdrawsAutomaticallyOnReplacementEngineChangeOrNoLocalFirstFrame() async throws {
+        let previousSettingsPreference = PlayerSettings.shared.playbackEnginePreference
+        let previousAirPlayOverride = PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride
+        PlayerSettings.shared.setPlaybackEnginePreference(.avPlayer)
+        PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride = false
+        let suiteName = "VideoDetailSurfaceHostTests.StandbyInvalidation.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let coordinator = ActivePlaybackCoordinator.shared
+        coordinator.stopActivePlayback()
+        defer {
+            PortraitFeedStandbyTestHooks.airPlayRouteActiveOverride = previousAirPlayOverride
+            PlayerSettings.shared.setPlaybackEnginePreference(previousSettingsPreference)
+            defaults.removePersistentDomain(forName: suiteName)
+            coordinator.stopActivePlayback()
+        }
+
+        let libraryStore = LibraryStore(userDefaults: defaults)
+        let dependencies = AppDependencies()
+        let videoA = makePortraitVideo(bvid: "BV1INVALA", cid: 101)
+        let videoB = makePortraitVideo(bvid: "BV1INVALB", cid: 202)
+        let videoC = makePortraitVideo(bvid: "BV1INVALC", cid: 303)
+        let videoD = makePortraitVideo(bvid: "BV1INVALD", cid: 404)
+        let videoE = makePortraitVideo(bvid: "BV1INVALE", cid: 505)
+        let detail = VideoDetailViewModel(
+            seedVideo: videoA, api: dependencies.api, libraryStore: libraryStore,
+            sessionStore: dependencies.sessionStore, sponsorBlockService: dependencies.sponsorBlockService)
+        detail.portraitFeed = PortraitFeedSession(
+            startVideo: videoA, candidates: [videoA, videoB, videoC, videoD, videoE], source: nil, providers: [],
+            allowsVerticalPaging: true)
+        let initialPlayer = makePlayer()
+        let host = makeShellHost(
+            player: initialPlayer, detail: detail, dependencies: dependencies,
+            runtime: VideoDetailRuntimeSettingsStore())
+        host.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        host.attachPortraitFeedPagingIfNeeded()
+        host.layoutIfNeeded()
+        let views = try XCTUnwrap(host.portraitFeedPagingViewsForTesting)
+        defer {
+            detail.clearPortraitFeedStandby()
+            detail.stopAndClearStablePlayer()
+            host.tearDown()
+            initialPlayer.stop()
+        }
+
+        // 1) detail.stablePlayerViewModel replaced by another PlayerStateViewModel before first frame.
+        let engineB = PortraitStandbyPreviewTestEngine()
+        _ = try await promotePortraitFeedLiveStandby(
+            host: host, detail: detail, views: views, video: videoB, cid: 202, engine: engineB)
+        let replacementPlayer = makePlayer()
+        defer { replacementPlayer.stop() }
+        detail.stablePlayerViewModel = replacementPlayer
+        XCTAssertFalse(views.isLiveStandbyHandoffActive)
+        XCTAssertFalse(host.hasLiveStandbyHandoffInvalidationObserversForTesting)
+        XCTAssertNil(views.neighborImageView.previewPlayer)
+        XCTAssertTrue(views.neighborImageView.isHidden)
+        XCTAssertTrue(views.neighborImageView.superview === host.pausedHeaderClipContainerForTesting)
+        XCTAssertTrue(views.placeholderImageView.isHidden)
+
+        // 2) Same PlayerStateViewModel instance changes backing preview AVPlayer identity before first frame.
+        let engineC = PortraitStandbyPreviewTestEngine()
+        _ = try await promotePortraitFeedLiveStandby(
+            host: host, detail: detail, views: views, video: videoC, cid: 303, engine: engineC)
+        engineC.danmakuSyncPlayerOverride = AVPlayer()
+        engineC.onPlaybackStateChange?(.buffering)
+        XCTAssertFalse(views.isLiveStandbyHandoffActive)
+        XCTAssertFalse(host.hasLiveStandbyHandoffInvalidationObserversForTesting)
+        XCTAssertNil(views.neighborImageView.previewPlayer)
+        XCTAssertTrue(views.neighborImageView.isHidden)
+        XCTAssertTrue(views.neighborImageView.superview === host.pausedHeaderClipContainerForTesting)
+        XCTAssertTrue(views.placeholderImageView.isHidden)
+
+        // 3) External playback / AirPlay becomes active before first frame (no local video first frame expected).
+        let engineD = PortraitStandbyPreviewTestEngine()
+        _ = try await promotePortraitFeedLiveStandby(
+            host: host, detail: detail, views: views, video: videoD, cid: 404, engine: engineD)
+        engineD.isExternalPlaybackActive = true
+        engineD.onExternalPlaybackActiveChange?(true)
+        XCTAssertFalse(views.isLiveStandbyHandoffActive)
+        XCTAssertFalse(host.hasLiveStandbyHandoffInvalidationObserversForTesting)
+        XCTAssertNil(views.neighborImageView.previewPlayer)
+        XCTAssertTrue(views.neighborImageView.isHidden)
+        XCTAssertTrue(views.neighborImageView.superview === host.pausedHeaderClipContainerForTesting)
+        XCTAssertTrue(views.placeholderImageView.isHidden)
+
+        // 4) Switching to audio-only mode before first frame withdraws live handoff immediately.
+        let engineE = PortraitStandbyPreviewTestEngine()
+        _ = try await promotePortraitFeedLiveStandby(
+            host: host, detail: detail, views: views, video: videoE, cid: 505, engine: engineE)
+        detail.playbackContentMode = .audioOnly
+        XCTAssertFalse(views.isLiveStandbyHandoffActive)
+        XCTAssertFalse(host.hasLiveStandbyHandoffInvalidationObserversForTesting)
+        XCTAssertNil(views.neighborImageView.previewPlayer)
+        XCTAssertTrue(views.neighborImageView.isHidden)
+        XCTAssertTrue(views.neighborImageView.superview === host.pausedHeaderClipContainerForTesting)
+        XCTAssertTrue(views.placeholderImageView.isHidden)
+    }
+
+    private func makePortraitVideo(bvid: String, cid: Int) -> VideoItem {
+        VideoItem(
+            bvid: bvid, aid: cid, title: bvid, pic: nil, desc: nil, duration: 30, pubdate: nil,
+            owner: nil, stat: nil, cid: cid, pages: nil,
+            dimension: VideoDimension(width: 1080, height: 1920, rotate: 0))
+    }
+    private func makeReadyStandbyEntry(
+        for video: VideoItem, cid: Int, engine: PortraitStandbyPreviewTestEngine
+    ) async throws -> PortraitFeedStandbyEntry {
+        let standbyPlayer = PlayerStateViewModel(
+            videoURL: URL(string: "https://example.com/\(video.bvid).m4s"), audioURL: nil,
+            title: video.title, referer: "https://www.bilibili.com/video/\(video.bvid)",
+            metricsID: video.bvid, engine: engine)
+        standbyPlayer.prepareForStandbyPrewarm()
+        for _ in 0..<100 where !standbyPlayer.isStandbyReady { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(standbyPlayer.isStandbyReady)
+        let variant = PlayVariant(
+            quality: 80, title: "1080P", videoURL: URL(string: "https://example.com/\(video.bvid).m4s"),
+            audioURL: nil, videoStream: nil, audioStream: nil, codec: "HEVC", resolution: "1080x1920",
+            frameRate: "60", bandwidth: 4_000_000, isHDR: false, badge: nil)
+        let playURLData = PlayURLData(
+            code: 0, message: nil, durl: [], dash: nil, quality: 80, acceptQuality: [80], acceptDescription: nil,
+            supportFormats: [], lastPlayTime: nil, lastPlayCID: nil)
+        return PortraitFeedStandbyEntry(
+            bvid: video.bvid, cid: cid, playURLData: playURLData, playVariants: [variant],
+            selectedVariant: variant, playerViewModel: standbyPlayer)
+    }
+    @discardableResult
+    private func promotePortraitFeedLiveStandby(
+        host: VideoDetailShellSurfaceHost, detail: VideoDetailViewModel, views: PortraitFeedSurfacePagingViews,
+        video: VideoItem, cid: Int, engine: PortraitStandbyPreviewTestEngine
+    ) async throws -> PortraitFeedStandbyEntry {
+        let standbyEntry = try await makeReadyStandbyEntry(for: video, cid: cid, engine: engine)
+        detail.portraitFeedStandbyEntry = standbyEntry
+        host.portraitFeedUpdateStandbyPreview(for: video, player: engine.previewAVPlayer)
+        views.neighborImageView.previewReadyForDisplayOverrideForTesting = true
+        await finishPortraitFeedPaging(host: host, direction: .next, neighbor: video) {
+            detail.switchToPortraitFeedVideo(video)
+            host.portraitFeedPagingDidSettle(switchedTo: video)
+        }
+        XCTAssertTrue(views.isLiveStandbyHandoffActive)
+        XCTAssertTrue(views.neighborImageView.superview === host.pausedHeaderContentContainerForTesting)
+        XCTAssertTrue(views.neighborImageView.previewPlayer === engine.previewAVPlayer)
+        XCTAssertFalse(views.neighborImageView.isHidden)
+        XCTAssertTrue(views.placeholderImageView.isHidden)
+        XCTAssertTrue(detail.stablePlayerViewModel === standbyEntry.playerViewModel)
+        return standbyEntry
+    }
+    private func finishPortraitFeedPaging(
+        host: VideoDetailShellSurfaceHost, direction: PortraitFeedDirection?, neighbor: VideoItem?,
+        onCommit: @escaping @MainActor () -> Void = {}
+    ) async {
+        await withCheckedContinuation { continuation in
+            var resumed = false
+            host.portraitFeedPagingFinish(direction: direction, neighbor: neighbor, velocity: 0) {
+                onCommit()
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume()
+            }
+        }
+    }
     private func layerMatchesSurface(_ surface: VideoSurfaceContainerView, size: CGSize) -> Bool {
         let layer = surface.drawableView.layer.sublayers?.compactMap { $0 as? AVPlayerLayer }.first
         return surface.bounds.size == size && surface.drawableView.bounds.size == size && layer?.frame.size == size
             && layer?.videoGravity == .resizeAspect
     }
+}
+
+@MainActor private final class PortraitStandbyPreviewTestEngine: PlayerRenderingEngine {
+    var hasMedia = false
+    var needsMediaRecovery = false
+    var playbackErrorMessage: String?
+    var lastFailureReason: HLSBridgeFailureReason?
+    var supportsPictureInPicture = false
+    var isPictureInPictureActive = false
+    var usesNativePlaybackControls = false
+    var diagnostics = PlayerEngineDiagnostics.empty
+    let previewAVPlayer = AVPlayer()
+    var danmakuSyncPlayerOverride: AVPlayer?
+    var danmakuSyncPlayer: AVPlayer? { danmakuSyncPlayerOverride ?? previewAVPlayer }
+    var isExternalPlaybackActive = false
+    var volume: Float = 1
+    var isMuted = false
+    var onPlaybackStateChange: (@MainActor (PlayerEnginePlaybackState) -> Void)?
+    var onPlaybackIntentChange: (@MainActor (Bool) -> Void)?
+    var onLoadingProgressChange: (@MainActor (Double) -> Void)?
+    var onFirstFrame: (@MainActor (TimeInterval) -> Void)?
+    var onExternalPlaybackActiveChange: (@MainActor (Bool) -> Void)?
+    func attachSurface(_: UIView) {}
+    func detachSurface(_: UIView) {}
+    func refreshSurfaceLayout() {}
+    func recoverSurface() {}
+    func setViewModel(_: PlayerStateViewModel?) {}
+    func setVideoGravity(_: AVLayerVideoGravity) {}
+    func attachNativePlaybackController(_: AVPlayerViewController) {}
+    func detachNativePlaybackController(_: AVPlayerViewController) {}
+    func prepare(source _: PlayerStreamSource) async throws { hasMedia = true }
+    func play() {
+        onPlaybackIntentChange?(true)
+        onPlaybackStateChange?(.playing)
+    }
+    func pause() {
+        onPlaybackIntentChange?(false)
+        onPlaybackStateChange?(.paused)
+    }
+    func pauseForNavigation() { pause() }
+    func stop() { hasMedia = false }
+    func setPlaybackRate(_: Double) {}
+    func setPreferredPeakBitRate(_: Double?) {}
+    func setVolume(_ volume: Float) { self.volume = volume }
+    func setMuted(_ isMuted: Bool) { self.isMuted = isMuted }
+    func seek(toTime time: TimeInterval) -> TimeInterval? { time }
+    func seekToLiveEdge() -> TimeInterval? { nil }
+    func seek(toProgress progress: Double, duration: TimeInterval?) -> TimeInterval? { duration.map { $0 * progress } }
+    func seek(by interval: TimeInterval, from currentTime: TimeInterval, duration _: TimeInterval?) -> TimeInterval? {
+        max(currentTime + interval, 0)
+    }
+    func seekAfterUserScrub(toProgress progress: Double, duration: TimeInterval?) async -> TimeInterval? {
+        seek(toProgress: progress, duration: duration)
+    }
+    func snapshot(durationHint: TimeInterval?) -> PlayerPlaybackSnapshot {
+        PlayerPlaybackSnapshot(
+            currentTime: 0, duration: durationHint ?? 60, isPlaying: false, isSeekable: true, bufferedRanges: [])
+    }
+    func pictureInPictureContentSource() -> AVPictureInPictureController.ContentSource? { nil }
+    func togglePictureInPicture() {}
+    func invalidatePictureInPicturePlaybackState() {}
 }

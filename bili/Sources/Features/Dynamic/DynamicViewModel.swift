@@ -381,13 +381,27 @@ actor DynamicFeedDiskSnapshotStore {
         offset = ""
         hasMore = false
     }
+    func cancelInFlightRequests() {
+        requestGeneration &+= 1
+        topUploaderStripTask?.cancel()
+        topUploaderStripTask = nil
+    }
     func loadInitialPage() async throws -> [DynamicFeedItem] {
         resetPagination()
         let generation = requestGeneration
-        let page =
-            if feedKind == .all {
-                try await DynamicFeedWarmCache.shared.page(api: api, identityKey: cacheIdentityKey)
-            } else { try await api.fetchDynamicFeed(kind: feedKind, hostMID: hostMID) }
+        let page: DynamicFeedData
+        if feedKind == .all {
+            page = try await DynamicFeedWarmCache.shared.page(api: api, identityKey: cacheIdentityKey)
+        } else if feedKind == .up, let hostMID, hostMID > 0 {
+            let authSnapshot = api.dynamicFeedAuthSnapshot()
+            guard authSnapshot.isLoggedIn, authSnapshot.identityKey == accountIdentity else {
+                throw CancellationError()
+            }
+            page = try await DynamicAuthorFirstPagePrefetchCache.shared.page(
+                api: api, identityKey: authSnapshot.identityKey, hostMID: hostMID)
+        } else {
+            page = try await api.fetchDynamicFeed(kind: feedKind, hostMID: hostMID)
+        }
         try validate(generation)
         return try await applyBatch(first: page, appending: false, generation: generation)
     }
@@ -411,10 +425,29 @@ actor DynamicFeedDiskSnapshotStore {
     func refreshPage() async throws -> [DynamicFeedItem] {
         requestGeneration &+= 1
         let generation = requestGeneration
-        let identityKey = cacheIdentityKey
-        let page = try await api.fetchDynamicFeed(kind: feedKind, hostMID: hostMID, bypassCache: true)
+        let authSnapshot = api.dynamicFeedAuthSnapshot()
+        let identityKey = authSnapshot.identityKey
+        guard authSnapshot.isLoggedIn, identityKey == accountIdentity else { throw CancellationError() }
+        let refreshGeneration: UInt64? =
+            if feedKind == .up, let hostMID, hostMID > 0 {
+                await DynamicAuthorFirstPagePrefetchCache.shared.beginForcedRefresh(
+                    identityKey: identityKey, hostMID: hostMID)
+            } else { nil }
+        let page = try await api.fetchDynamicFeed(
+            kind: feedKind, hostMID: hostMID, bypassCache: true,
+            expectedAccountIdentityKey: feedKind == .up ? identityKey : nil)
         try validate(generation)
-        if feedKind == .all { await DynamicFeedWarmCache.shared.store(page, identityKey: identityKey) }
+        if feedKind == .all {
+            await DynamicFeedWarmCache.shared.store(page, identityKey: identityKey)
+        } else if feedKind == .up, let hostMID, hostMID > 0, let refreshGeneration {
+            let apiClient = api
+            await DynamicAuthorFirstPagePrefetchCache.shared.completeForcedRefresh(
+                page, identityKey: identityKey, hostMID: hostMID, generation: refreshGeneration
+            ) {
+                let post = apiClient.dynamicFeedAuthSnapshot()
+                return post.isLoggedIn && post.identityKey == identityKey
+            }
+        }
         return try await applyBatch(first: page, appending: false, generation: generation)
     }
     func loadMorePage() async throws -> [DynamicFeedItem] {
@@ -561,13 +594,11 @@ actor DynamicFeedDiskSnapshotStore {
             guard !Task.isCancelled, requestRevision == loadRequestRevision else { return }
             items = cachedItems
             state = .loaded
-            refreshTopUploaderStrip()
             refreshCachedInitialPage(requestRevision: requestRevision)
             return
         }
         guard !Task.isCancelled, requestRevision == loadRequestRevision else { return }
         state = .loading
-        refreshTopUploaderStrip()
         do {
             let loadedItems = try await lifecycleCoordinator.loadInitialPage()
             guard requestRevision == loadRequestRevision else { return }
@@ -592,7 +623,6 @@ actor DynamicFeedDiskSnapshotStore {
         cachedInitialRefreshTask = nil
         isRefreshing = true
         state = .loading
-        refreshTopUploaderStrip()
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
@@ -636,7 +666,19 @@ actor DynamicFeedDiskSnapshotStore {
             guard requestRevision == loadRequestRevision else { return }
             items = loadedItems
             state = .loaded
+        } catch is CancellationError {
+            if requestRevision == loadRequestRevision { state = items.isEmpty ? .idle : .loaded }
         } catch { if requestRevision == loadRequestRevision { state = .failed(error.localizedDescription) } }
+    }
+    func cancelInFlightRequests() {
+        loadRequestRevision &+= 1
+        cachedInitialRefreshTask?.cancel()
+        cachedInitialRefreshTask = nil
+        activeRefreshTask?.cancel()
+        activeRefreshTask = nil
+        isRefreshing = false
+        lifecycleCoordinator.cancelInFlightRequests()
+        if state.isLoading { state = items.isEmpty ? .idle : .loaded }
     }
     private func prepareLoggedOutState() {
         loadRequestRevision &+= 1
@@ -682,23 +724,52 @@ actor DynamicFeedDiskSnapshotStore {
 
 @MainActor final class DynamicViewModelHolder: ObservableObject {
     @Published var viewModel: DynamicViewModel?
+    private(set) var followingListStore: DynamicFollowingListStore?
+    private(set) var selectionState = DynamicFeedSelectionCoordinatorState()
     private var cancellable: AnyCancellable?
     private var snapshotRefreshTask: Task<Void, Never>?
     private var lastSnapshot: DynamicRenderSnapshot?
     private var viewModels: [DynamicFeedQuery: DynamicViewModel] = [:]
     private var recentUPQueries: [DynamicFeedQuery] = []
+    private let authorPrefetchController = DynamicAuthorFirstPagePrefetchController()
+    private var activeAPI: BiliAPIClient?
+    private var activeLibraryStore: LibraryStore?
+    private var activeSessionStore: SessionStore?
     var topUploaderStripViewModel: DynamicViewModel? { viewModels[DynamicFeedQuery(kind: .all)] }
     init(api: BiliAPIClient? = nil, libraryStore: LibraryStore? = nil, sessionStore: SessionStore? = nil) {
         if let api, let libraryStore, let sessionStore {
+            activeAPI = api
+            activeLibraryStore = libraryStore
+            activeSessionStore = sessionStore
+            followingListStore = DynamicFollowingListStore(
+                api: api, libraryStore: libraryStore, sessionStore: sessionStore)
+            _ = selectionState.resetForAccount(
+                accountIdentityKey: sessionStore.accountCacheIdentityKey(
+                    for: .dynamicFeed, multiAccountEnabled: libraryStore.multiAccountEnabled))
             observe(DynamicViewModel(api: api, libraryStore: libraryStore, sessionStore: sessionStore))
         }
     }
     func configure(api: BiliAPIClient, libraryStore: LibraryStore, sessionStore: SessionStore) {
+        activeAPI = api
+        activeLibraryStore = libraryStore
+        activeSessionStore = sessionStore
+        if followingListStore == nil {
+            followingListStore = DynamicFollowingListStore(
+                api: api, libraryStore: libraryStore, sessionStore: sessionStore)
+        }
         if viewModel == nil {
+            _ = selectionState.resetForAccount(
+                accountIdentityKey: sessionStore.accountCacheIdentityKey(
+                    for: .dynamicFeed, multiAccountEnabled: libraryStore.multiAccountEnabled))
             observe(DynamicViewModel(api: api, libraryStore: libraryStore, sessionStore: sessionStore))
         }
     }
     func reconfigure(api: BiliAPIClient, libraryStore: LibraryStore, sessionStore: SessionStore) {
+        let previousAccountKey = selectionState.accountIdentityKey
+        authorPrefetchController.resetForAccountChange(previousAccountIdentityKey: previousAccountKey)
+        activeAPI = api
+        activeLibraryStore = libraryStore
+        activeSessionStore = sessionStore
         snapshotRefreshTask?.cancel()
         snapshotRefreshTask = nil
         cancellable = nil
@@ -707,6 +778,15 @@ actor DynamicFeedDiskSnapshotStore {
         viewModels.values.forEach { $0.invalidateAccount() }
         viewModels.removeAll()
         recentUPQueries = []
+        if let followingListStore {
+            followingListStore.reconfigure(api: api, libraryStore: libraryStore, sessionStore: sessionStore)
+        } else {
+            followingListStore = DynamicFollowingListStore(
+                api: api, libraryStore: libraryStore, sessionStore: sessionStore)
+        }
+        _ = selectionState.resetForAccount(
+            accountIdentityKey: sessionStore.accountCacheIdentityKey(
+                for: .dynamicFeed, multiAccountEnabled: libraryStore.multiAccountEnabled))
         observe(DynamicViewModel(api: api, libraryStore: libraryStore, sessionStore: sessionStore))
     }
     func selectFeed(
@@ -714,7 +794,23 @@ actor DynamicFeedDiskSnapshotStore {
         sessionStore: SessionStore
     ) {
         let query = DynamicFeedQuery(kind: kind, hostMID: hostMID)
+        if kind == .up, let hostMID, hostMID > 0 {
+            followingListStore?.markUploaderReadOnTap(mid: hostMID)
+        }
         guard kind != .up || (hostMID ?? 0) > 0, viewModel?.query != query else { return }
+        let target: DynamicFeedSelectionTarget =
+            switch kind {
+            case .all: .all
+            case .up: .uploader(mid: hostMID ?? 0)
+            case .video, .pgc, .article: .category(kind.rawValue)
+            }
+        guard selectionState.select(target) != nil else { return }
+        activeAPI = api
+        activeLibraryStore = libraryStore
+        activeSessionStore = sessionStore
+        authorPrefetchController.noteSelection(
+            kind: kind, hostMID: hostMID, entries: followingListStore?.entries ?? [])
+        viewModel?.cancelInFlightRequests()
         snapshotRefreshTask?.cancel()
         snapshotRefreshTask = nil
         cancellable = nil
@@ -729,7 +825,44 @@ actor DynamicFeedDiskSnapshotStore {
             if recentUPQueries.count > 3 {
                 viewModels.removeValue(forKey: recentUPQueries.removeFirst())?.invalidateAccount()
             }
+            scheduleAdjacentAuthorPrefetchIfEligible(for: model)
         }
+    }
+    func cancelAdjacentAuthorPrefetch() {
+        authorPrefetchController.cancel(keepingHostMID: nil)
+    }
+    private func scheduleAdjacentAuthorPrefetchIfEligible(for model: DynamicViewModel) {
+        guard model === viewModel,
+            let api = activeAPI,
+            let libraryStore = activeLibraryStore,
+            let sessionStore = activeSessionStore
+        else { return }
+        if model.isRefreshing {
+            authorPrefetchController.cancel(keepingHostMID: model.query.hostMID)
+            return
+        }
+        let authSnapshot = api.dynamicFeedAuthSnapshot()
+        guard authSnapshot.isLoggedIn else {
+            authorPrefetchController.cancel(keepingHostMID: nil)
+            return
+        }
+        let accountKey = authSnapshot.identityKey
+        let loadedUPMIDs = Set(
+            viewModels.compactMap { query, vm -> Int? in
+                guard query.kind == .up, let mid = query.hostMID, mid > 0, vm.state == .loaded, !vm.items.isEmpty
+                else { return nil }
+                return mid
+            })
+        authorPrefetchController.scheduleIfEligible(
+            isLoggedIn: authSnapshot.isLoggedIn,
+            accountIdentityKey: accountKey,
+            feedKind: model.feedKind,
+            hostMID: model.query.hostMID,
+            isCurrentFirstPageLoaded: model.state == .loaded,
+            isRefreshing: model.isRefreshing,
+            entries: followingListStore?.entries ?? [],
+            excludingMIDs: loadedUPMIDs,
+            api: api)
     }
     private func observe(_ viewModel: DynamicViewModel) {
         viewModels[viewModel.query] = viewModel
@@ -747,6 +880,7 @@ actor DynamicFeedDiskSnapshotStore {
             guard snapshot != self.lastSnapshot else { return }
             self.lastSnapshot = snapshot
             self.objectWillChange.send()
+            self.scheduleAdjacentAuthorPrefetchIfEligible(for: viewModel)
         }
     }
     deinit { snapshotRefreshTask?.cancel() }

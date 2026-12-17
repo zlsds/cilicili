@@ -25,8 +25,9 @@ struct VideoDetailActionStripLayout {
 }
 
 nonisolated enum VideoDetailActionCountFormatter {
-    static func badgeText(for count: Int?) -> String? {
-        guard let count, count > 0 else { return nil }
+    static func badgeText(for count: Int?, includesZero: Bool = false) -> String? {
+        guard let count, count >= 0 else { return nil }
+        if count == 0 { return includesZero ? "0" : nil }
         if count < 1_000 { return "\(count)" }
         if count < 10_000 {
             let tenths = count / 100
@@ -267,6 +268,39 @@ private func actionStripIconLabel(systemImage: String, foregroundStyle: AnyShape
     }
 }
 
+@MainActor enum VideoDetailMoreMenuAutoLoadGate {
+    static func run(
+        taskIdentity: String,
+        taskRevision: Int,
+        isLoggedIn: Bool,
+        aid: Int?,
+        loadedIdentity: @MainActor () -> String?,
+        loadedRevision: @MainActor () -> Int?,
+        hasLoadedValue: @MainActor () -> Bool,
+        currentIdentity: @MainActor () -> String,
+        currentRevision: @MainActor () -> Int,
+        waitForInitialLoad: (@MainActor () async -> Bool)?,
+        waitWhileBusyOrLoading: @MainActor () async -> Bool,
+        performLoad: @MainActor () async -> Void
+    ) async {
+        guard isLoggedIn, aid != nil else { return }
+        if let waitForInitialLoad, loadedIdentity() != taskIdentity {
+            guard await waitForInitialLoad(), !Task.isCancelled,
+                currentIdentity() == taskIdentity,
+                currentRevision() == taskRevision
+            else { return }
+        }
+        guard await waitWhileBusyOrLoading(), !Task.isCancelled,
+            currentIdentity() == taskIdentity,
+            currentRevision() == taskRevision
+        else { return }
+        if loadedIdentity() == taskIdentity, loadedRevision() == taskRevision, hasLoadedValue() {
+            return
+        }
+        await performLoad()
+    }
+}
+
 struct VideoDetailMoreMenu: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @Environment(\.colorScheme) private var colorScheme
@@ -281,12 +315,14 @@ struct VideoDetailMoreMenu: View {
     var capsuleCircleSide: CGFloat = VideoDetailActionStrip.Metrics.capsuleVisualHeight
     var onTripleAction: (() -> Void)? = nil
     var onErrorNotice: ((String) -> Void)? = nil
+    var waitForInitialWatchLaterLoad: (@MainActor () async -> Bool)? = nil
     @StateObject private var watchLaterRevisionObserver = WatchLaterRevisionObserver()
     @State private var isAdded: Bool?
     @State private var isBusy = false
     @State private var isLoading = false
     @State private var context: LibraryManagementContext?
     @State private var loadedIdentity: String?
+    @State private var loadedRevision: Int?
     @State private var completedMessage: String?
     private var copyableBVID: String? {
         VideoDetailOverviewMetadataPolicy.copyableBVIDText(from: bvid ?? "")
@@ -364,9 +400,33 @@ struct VideoDetailMoreMenu: View {
             }.task(
                 id: "\(identity)-\(watchLaterRevisionObserver.currentRevision(in: api.libraryStore))"
             ) {
-                while isBusy || isLoading { do { try await Task.sleep(for: .milliseconds(100)) } catch { return } }
-                guard !Task.isCancelled else { return }
-                await load(reportError: false)
+                let taskIdentity = identity
+                let taskRevision = watchLaterRevisionObserver.currentRevision(in: api.libraryStore)
+                if loadedIdentity != taskIdentity {
+                    context = nil
+                    isAdded = nil
+                    loadedIdentity = nil
+                    loadedRevision = nil
+                }
+                await VideoDetailMoreMenuAutoLoadGate.run(
+                    taskIdentity: taskIdentity,
+                    taskRevision: taskRevision,
+                    isLoggedIn: sessionStore.isLoggedIn,
+                    aid: aid,
+                    loadedIdentity: { loadedIdentity },
+                    loadedRevision: { loadedRevision },
+                    hasLoadedValue: { isAdded != nil && context != nil },
+                    currentIdentity: { identity },
+                    currentRevision: { watchLaterRevisionObserver.currentRevision(in: api.libraryStore) },
+                    waitForInitialLoad: waitForInitialWatchLaterLoad,
+                    waitWhileBusyOrLoading: {
+                        while isBusy || isLoading {
+                            do { try await Task.sleep(for: .milliseconds(100)) } catch { return false }
+                        }
+                        return true
+                    },
+                    performLoad: { await load(reportError: false) }
+                )
             }.task(id: completedMessage) {
                 guard let completedMessage else { return }
                 AccessibilityNotification.Announcement(completedMessage).post()
@@ -413,10 +473,12 @@ struct VideoDetailMoreMenu: View {
     }
     private func load(reportError: Bool) async {
         let readIdentity = identity
+        let readRevision = watchLaterRevisionObserver.currentRevision(in: api.libraryStore)
         if loadedIdentity != readIdentity {
             context = nil
             isAdded = nil
             loadedIdentity = nil
+            loadedRevision = nil
         }
         guard sessionStore.isLoggedIn, aid != nil, !isLoading else { return }
         isLoading = true
@@ -428,6 +490,7 @@ struct VideoDetailMoreMenu: View {
             context = ctx
             isAdded = entries.contains { $0.aid == aid }
             loadedIdentity = readIdentity
+            loadedRevision = readRevision
         } catch {
             if reportError, readIdentity == identity { reportWatchLaterError(error.localizedDescription) }
         }
@@ -466,6 +529,7 @@ struct VideoDetailActionStrip: View, Equatable {
     let onFavorite: () -> Void
     var onTripleAction: (() -> Void)? = nil
     var onNoticeMessage: ((String) -> Void)? = nil
+    var waitForInitialWatchLaterLoad: (@MainActor () async -> Bool)? = nil
     @State private var suppressNextLikeTap = false
     @EnvironmentObject private var dependencies: AppDependencies
     @Environment(\.colorScheme) private var colorScheme
@@ -569,7 +633,8 @@ struct VideoDetailActionStrip: View, Equatable {
             VideoDetailMoreMenu(
                 api: dependencies.api, aid: model.aid, bvid: model.bvid, shareURL: model.shareURL,
                 shareSubject: model.shareSubject, shareMessage: model.shareMessage, usesPlainStyle: usesPlain,
-                onTripleAction: onTripleAction, onErrorNotice: onNoticeMessage
+                onTripleAction: onTripleAction, onErrorNotice: onNoticeMessage,
+                waitForInitialWatchLaterLoad: waitForInitialWatchLaterLoad
             ).frame(width: layout.columnWidth, height: layout.rowHeight)
         }.frame(width: layout.contentGroupWidth, height: layout.rowHeight, alignment: .leading)
     }
@@ -815,6 +880,7 @@ struct VideoDetailActionStripContainer: View {
     let onFavorite: () -> Void
     var onTripleAction: (() -> Void)? = nil
     var onNoticeMessage: ((String) -> Void)? = nil
+    var waitForInitialWatchLaterLoad: (@MainActor () async -> Bool)? = nil
     var body: some View {
         let interaction = store.interactionState
         let owner = descriptionStore.owner.flatMap { $0.mid > 0 ? $0 : nil }
@@ -831,7 +897,8 @@ struct VideoDetailActionStripContainer: View {
         )
         VideoDetailActionStrip(
             model: model, onFollow: onFollow, onLike: onLike, onCoin: onCoin, onFavorite: onFavorite,
-            onTripleAction: onTripleAction, onNoticeMessage: onNoticeMessage
+            onTripleAction: onTripleAction, onNoticeMessage: onNoticeMessage,
+            waitForInitialWatchLaterLoad: waitForInitialWatchLaterLoad
         )
             .equatable()
     }
@@ -1150,15 +1217,21 @@ struct VideoDetailHistoryBackMenu: View {
     @Environment(\.navigationHistoryBackAction) private var envOnBack
     private let explicitBackAction: (() -> Void)?
     private let circularControlSize: CGFloat?
+    private let systemImage: String
+    private let accessibilityLabelText: String
     private let accessibilityID: String
     init(
         history: NavigationHistoryContext, onBack: (() -> Void)? = nil, circularControlSize: CGFloat? = nil,
+        systemImage: String = "chevron.backward",
+        accessibilityLabel: String = "返回",
         accessibilityIdentifier: String = "video.detail.history-back"
     ) {
         self.history = history
         controller = history.controller
         explicitBackAction = onBack
         self.circularControlSize = circularControlSize
+        self.systemImage = systemImage
+        accessibilityLabelText = accessibilityLabel
         accessibilityID = accessibilityIdentifier
     }
     private func performBack() {
@@ -1172,7 +1245,7 @@ struct VideoDetailHistoryBackMenu: View {
     }
     private var iconLabel: some View {
         let side = circularControlSize ?? 38
-        let image = Image(systemName: "chevron.backward")
+        let image = Image(systemName: systemImage)
         return Group { if circularControlSize != nil { image.font(.system(size: 17, weight: .medium)) } else { image } }
             .frame(width: side, height: side).contentShape(Circle())
     }
@@ -1195,9 +1268,8 @@ struct VideoDetailHistoryBackMenu: View {
     var body: some View {
         Group { if circularControlSize != nil { menuOrButton.buttonStyle(.plain) } else { menuOrButton } }.tint(
             .primary
-        ).foregroundStyle(.primary).accessibilityLabel("返回").accessibilityHint("长按查看导航历史").accessibilityIdentifier(
-            accessibilityID
-        ).onAppear { history.refresh() }
+        ).foregroundStyle(.primary).accessibilityLabel(accessibilityLabelText).accessibilityHint("长按查看导航历史")
+            .accessibilityIdentifier(accessibilityID).onAppear { history.refresh() }
     }
 }
 

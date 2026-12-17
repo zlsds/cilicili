@@ -9,6 +9,12 @@ struct LiveStreamMenuItem: Identifiable, Hashable {
     let isSelected: Bool
 }
 
+struct LiveRoomFeedbackNotice: Equatable, Identifiable, Sendable {
+    let id: Int
+    let message: String
+    let systemImage: String
+}
+
 struct LiveStreamQualityMenuItem: Identifiable, Hashable {
     var id: Int { qn }
     let qn: Int
@@ -25,7 +31,12 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
     }
     let playbackSession = PlaybackSession()
     @Published var state: LoadingState = .idle
-    @Published var streamFallbackMessage: String?
+    @Published var streamFallbackMessage: String? {
+        didSet {
+            guard let text = streamFallbackMessage?.nilIfEmpty else { return }
+            publishFeedbackNotice(text, systemImage: Self.streamFeedbackSymbol(for: text))
+        }
+    }
     @Published var streamMenuItems: [LiveStreamMenuItem] = []
     @Published var qualityMenuItems: [LiveStreamQualityMenuItem] = []
     @Published var currentQualityTitle: String?
@@ -41,7 +52,14 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
     @Published var slowStartupRouteSwitchStatus = "未运行"
     @Published private(set) var isFollowingAnchor = false
     @Published private(set) var isMutatingAnchorFollow = false
-    @Published private(set) var interactionMessage: String?
+    @Published private(set) var interactionMessage: String? {
+        didSet {
+            guard let text = interactionMessage?.nilIfEmpty else { return }
+            publishFeedbackNotice(text, systemImage: Self.interactionFeedbackSymbol(for: text))
+        }
+    }
+    @Published private(set) var feedbackNotice: LiveRoomFeedbackNotice?
+    private var feedbackNoticeSequence = 0
     let seedRoom: LiveRoom
     let liveDanmakuRenderStore: LiveDanmakuRenderStore
     let liveRotationSurfaceAlignmentState = LiveRotationSurfaceAlignmentState()
@@ -62,10 +80,16 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
     var didTransferToSystemMiniPlayer = false
     var pendingInAppMiniPlayerAfterSettingsDismiss = false
     var liveDanmakuService: LiveDanmakuService?
-    var liveDanmakuClockTask, liveDanmakuHistoryTask: Task<Void, Never>?
+    var liveDanmakuClockTask, liveDanmakuHistoryTask, liveDanmakuFallbackTask: Task<Void, Never>?
     var liveDanmakuStartDate: Date?
     var liveDanmakuDiagnosticsDraft = LiveDanmakuDiagnosticSnapshot(roomID: 0)
     var liveDanmakuHistoryLoadedRoomID: Int?
+    var liveDanmakuDraft = ""
+    private var lastLiveDanmakuSentAt: Date?
+    private var triedSlowStartupHosts = Set<String>()
+    private var remainingSlowStartupRouteSwitches = LivePlaybackPolicy.maxSlowStartupRouteSwitches
+    private var ignoresPreloadCacheOnNextLoad = false
+    static let liveDanmakuSendCooldownSeconds: TimeInterval = 2
     private var cancellables = Set<AnyCancellable>()
     private var loadGeneration = 0
     var onRequestInAppMiniPlayer: (() -> Void)?
@@ -76,6 +100,7 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
         self.seedRoom = seedRoom
         self.api = api
         self.libraryStore = libraryStore
+        self.selectedQualityQN = libraryStore.effectivePreferredLiveQuality
         self.isDanmakuEnabled = libraryStore.danmakuEnabled
         self.danmakuSettings = libraryStore.danmakuSettings
         let initialDiagnostics = LiveDanmakuDiagnosticSnapshot(roomID: seedRoom.roomID)
@@ -108,6 +133,7 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
         playbackStallWatchdogTask?.cancel()
         liveDanmakuClockTask?.cancel()
         liveDanmakuHistoryTask?.cancel()
+        liveDanmakuFallbackTask?.cancel()
         liveDanmakuService?.stop()
     }
     var roomID: Int { roomInfo?.roomID ?? roomSummary?.roomID ?? seedRoom.roomID }
@@ -145,6 +171,37 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
         if let roomInfo { return roomInfo.isLive }
         if let liveStatus = roomSummary?.liveStatus { return liveStatus == 1 }
         return seedRoom.isLive
+    }
+    var isConfirmedOffline: Bool {
+        guard !isLive else { return false }
+        if roomInfo != nil || roomSummary?.liveStatus != nil { return true }
+        if case .failed = state { return true }
+        return false
+    }
+    func publishFeedbackNotice(_ message: String, systemImage: String = "info.circle") {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        feedbackNoticeSequence &+= 1
+        feedbackNotice = LiveRoomFeedbackNotice(
+            id: feedbackNoticeSequence,
+            message: trimmed,
+            systemImage: systemImage
+        )
+    }
+    private static func interactionFeedbackSymbol(for message: String) -> String {
+        if message.contains("请先登录") { return "person.crop.circle.badge.exclamationmark" }
+        if message.contains("已关注") { return "checkmark.circle.fill" }
+        if message.contains("取消关注") { return "person.badge.minus" }
+        if message.contains("失败") || message.contains("无法") { return "exclamationmark.triangle.fill" }
+        return "info.circle"
+    }
+    private static func streamFeedbackSymbol(for message: String) -> String {
+        if message.contains("失败") || message.contains("不可用") || message.contains("无法") {
+            return "exclamationmark.triangle.fill"
+        }
+        if message.contains("刷新") { return "arrow.clockwise" }
+        if message.contains("备用") || message.contains("线路") { return "bolt.horizontal.circle" }
+        return "sparkles"
     }
     var hasMultipleStreamCandidates: Bool { streamMenuItems.count > 1 }
     var hasMultipleQualities: Bool { qualityMenuItems.count > 1 }
@@ -259,6 +316,8 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
         stopCurrentLoadAndPlayback()
         resetStreamSelectionState()
         anchorFollowLoadedUID = nil
+        ignoresPreloadCacheOnNextLoad = true
+        if roomID > 0 { LiveRoomPreloadCenter.shared.invalidate(roomID: roomID) }
         state = .idle
         startLoading()
     }
@@ -273,7 +332,7 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
         availableQualities = []
         streamHTTPHeaders = [:]
         currentCandidateIndex = 0
-        selectedQualityQN = LiveStreamQuality.defaultPreferredQN
+        selectedQualityQN = libraryStore.effectivePreferredLiveQuality
         updateStreamMenuItems()
         updateQualityMenuItems()
         streamFallbackMessage = nil
@@ -355,6 +414,8 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
         slowStartupRouteSwitchTask = nil
         playbackStallWatchdogTask?.cancel()
         playbackStallWatchdogTask = nil
+        liveDanmakuFallbackTask?.cancel()
+        liveDanmakuFallbackTask = nil
         isRefreshingLiveEdge = false
     }
     private func stopCurrentLoadAndPlayback() {
@@ -397,35 +458,36 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
         } else {
             state = .failed("这条直播动态缺少直播间信息")
             return }
-        if let uid = anchorUIDForFollow {
-            scheduleAnchorFollowStatusLoad(uid: uid, generation: generation)
-        }
         let metricsID = "live-\(resolvedRoomID)"
         PlayerMetricsLog.record(.routeOpen, metricsID: metricsID, title: title, message: "source=live")
         PlayerMetricsLog.record(.playURLStart, metricsID: metricsID, title: title, message: "source=liveV2")
+        let ignorePreloadCache = ignoresPreloadCacheOnNextLoad
+        ignoresPreloadCacheOnNextLoad = false
         do {
-            async let streamResultTask = api.fetchLiveStreamInfo(roomID: resolvedRoomID, quality: selectedQualityQN)
-            async let streamHTTPHeadersTask = api.livePlaybackHTTPHeaders(roomID: resolvedRoomID)
-            let (streamResult, streamHTTPHeaders) = try await (streamResultTask, streamHTTPHeadersTask)
+            let preloaded = try await LiveRoomPreloadCenter.shared.claimOrFetch(
+                roomID: resolvedRoomID, quality: selectedQualityQN, api: api, ignoreCache: ignorePreloadCache)
             guard !Task.isCancelled, isCurrentLoad(generation) else { return }
-            let candidates = LiveStreamStartupHealthMemory.shared.orderedStartupCandidates(streamResult.candidates)
+            let candidates = preloaded.candidates
             guard let firstCandidate = candidates.first else {
+                startRoomMetadataLoad(roomID: resolvedRoomID, generation: generation)
                 state = .failed("没有获取到可播放的直播流")
                 return }
-            self.streamHTTPHeaders = streamHTTPHeaders
+            self.streamHTTPHeaders = preloaded.headers
             streamCandidates = candidates
-            availableQualities = streamResult.playableQualities
+            availableQualities = preloaded.playableQualities
             currentCandidateIndex = Self.preferredCandidateIndex(
                 in: candidates, preferredQuality: selectedQualityQN, preferredSource: nil)
             selectedQualityQN = candidates[currentCandidateIndex].currentQN ?? selectedQualityQN
             PlayerMetricsLog.record(.startupScheduler, metricsID: metricsID, title: title,
-                message: "liveCDN=adaptive candidateHost=\(candidates[currentCandidateIndex].url.host ?? "-")")
+                message: "liveCDN=adaptive candidateHost=\(candidates[currentCandidateIndex].url.host ?? "-") probed=\(preloaded.probedCount) probeWinner=\(preloaded.probedWinnerHost ?? "-") probeMs=\(preloaded.probeElapsedMilliseconds)")
             updateStreamMenuItems()
             updateQualityMenuItems()
             let selectedCandidate = streamCandidates.indices.contains(currentCandidateIndex)
                 ? streamCandidates[currentCandidateIndex] : firstCandidate
             PlayerMetricsLog.record(.playURLLoaded, metricsID: metricsID, title: title,
                 message: "source=liveV2 candidates=\(candidates.count) q=\(selectedCandidate.currentQN ?? 0)")
+            triedSlowStartupHosts.removeAll()
+            remainingSlowStartupRouteSwitches = LivePlaybackPolicy.maxSlowStartupRouteSwitches
             installPlayer(for: selectedCandidate, generation: generation)
             if let playerViewModel {
                 scheduleRoomMetadataLoad(
@@ -438,6 +500,7 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
             state = .loaded
         } catch {
             guard !Task.isCancelled, isCurrentLoad(generation) else { return }
+            startRoomMetadataLoad(roomID: resolvedRoomID, generation: generation)
             if roomInfo?.isLive == false || seedRoom.isLive == false {
                 state = .failed("这个直播间当前未开播")
             } else { state = .failed("没有获取到可播放的直播流：\(error.localizedDescription)") }
@@ -459,8 +522,17 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
         let metricsID = "live-\(roomID)"
         if defersForTS {
             PlayerMetricsLog.record(
-                .startupScheduler, metricsID: metricsID, title: title, message: "liveAuxiliary=deferredTSUntilFirstFrame")
-            if playerViewModel.hasPresentedPlayback { startRoomMetadataLoad(roomID: roomID, generation: generation) }
+                .startupScheduler, metricsID: metricsID, title: title, message: "liveAuxiliary=deferredUntilFirstFrame")
+            if playerViewModel.hasPresentedPlayback {
+                startRoomMetadataLoad(roomID: roomID, generation: generation)
+                return
+            }
+            metadataFallbackTask = Task { [weak self, weak playerViewModel] in
+                try? await Task.sleep(nanoseconds: LivePlaybackPolicy.auxiliaryFallbackDelayNanoseconds)
+                guard !Task.isCancelled, let self, let playerViewModel, self.isCurrentLoad(generation),
+                    self.playerViewModel === playerViewModel else { return }
+                self.startRoomMetadataLoad(roomID: roomID, generation: generation)
+            }
             return }
         PlayerMetricsLog.record(
             .startupScheduler, metricsID: metricsID, title: title, message: "liveAuxiliary=parallel metadataDelay=180ms")
@@ -605,17 +677,16 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
         let previousCandidate =
             streamCandidates.indices.contains(currentCandidateIndex) ? streamCandidates[currentCandidateIndex] : nil
         do {
-            async let streamResultTask = api.fetchLiveStreamInfo(roomID: roomID, quality: selectedQualityQN)
-            async let streamHTTPHeadersTask = api.livePlaybackHTTPHeaders(roomID: roomID)
-            let (streamResult, streamHTTPHeaders) = try await (streamResultTask, streamHTTPHeadersTask)
+            let preloaded = try await LiveRoomPreloadCenter.shared.claimOrFetch(
+                roomID: roomID, quality: selectedQualityQN, api: api, ignoreCache: true)
             guard !Task.isCancelled, isCurrentLoad(generation) else { return }
-            let candidates = LiveStreamStartupHealthMemory.shared.orderedStartupCandidates(streamResult.candidates)
+            let candidates = preloaded.candidates
             guard !candidates.isEmpty else {
                 streamFallbackMessage = "暂时无法刷新直播进度"
                 return }
-            self.streamHTTPHeaders = streamHTTPHeaders
+            self.streamHTTPHeaders = preloaded.headers
             streamCandidates = candidates
-            availableQualities = streamResult.playableQualities
+            availableQualities = preloaded.playableQualities
             currentCandidateIndex = Self.preferredCandidateIndex(
                 in: candidates, preferredQuality: selectedQualityQN, preferredSource: previousCandidate)
             let candidate = streamCandidates[currentCandidateIndex]
@@ -623,6 +694,8 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
             updateStreamMenuItems()
             updateQualityMenuItems()
             streamFallbackMessage = "正在刷新到直播最新进度"
+            triedSlowStartupHosts.removeAll()
+            remainingSlowStartupRouteSwitches = LivePlaybackPolicy.maxSlowStartupRouteSwitches
             installPlayer(for: candidate, generation: generation)
             state = .loaded
             playerViewModel?.play()
@@ -665,6 +738,12 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
         }
         playerViewModel = viewModel
         viewModel.setBackgroundPlaybackEnabled(libraryStore.backgroundPlaybackEnabled)
+        if playbackContentMode == .video {
+            viewModel.prepareForImmediateLiveStartup()
+        }
+        if let host = candidate.normalizedStartupHost {
+            triedSlowStartupHosts.insert(host)
+        }
         if candidate.isLikelyHLS {
             let usesImmediatePlayback = LiveHLSFastStartPolicy.usesImmediatePlayback(
                 isDirectLiveHLS: true, isLiveStream: true, isStartupFastStartActive: true)
@@ -677,7 +756,7 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
         updateStreamMenuItems()
         updateQualityMenuItems()
         scheduleStartupWatchdog(for: viewModel, candidate: candidate, generation: generation)
-        if allowSlowStartupRouteSwitch {
+        if allowSlowStartupRouteSwitch && remainingSlowStartupRouteSwitches > 0 {
             scheduleSlowStartupRouteSwitch(for: viewModel, candidate: candidate, generation: generation)
         } else { slowStartupRouteSwitchStatus = "已切换备用线路，等待首帧" }
         schedulePlaybackStallWatchdog(for: viewModel, generation: generation)
@@ -727,15 +806,17 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
         streamFallbackMessage = "正在切换到 \(LiveStreamQuality.defaultTitle(for: qn))"
         state = .loading
         do {
-            let streamResult = try await api.fetchLiveStreamInfo(roomID: roomID, quality: qn)
+            let preloaded = try await LiveRoomPreloadCenter.shared.claimOrFetch(
+                roomID: roomID, quality: qn, api: api, ignoreCache: true)
             guard !Task.isCancelled, isCurrentLoad(generation) else { return }
-            guard !streamResult.candidates.isEmpty else {
+            guard !preloaded.candidates.isEmpty else {
                 streamFallbackMessage = "这个画质暂时不可用"
                 state = .loaded
                 return }
-            let candidates = LiveStreamStartupHealthMemory.shared.orderedStartupCandidates(streamResult.candidates)
+            let candidates = preloaded.candidates
+            streamHTTPHeaders = preloaded.headers
             streamCandidates = candidates
-            availableQualities = streamResult.playableQualities
+            availableQualities = preloaded.playableQualities
             currentCandidateIndex = Self.preferredCandidateIndex(
                 in: candidates, preferredQuality: qn, preferredSource: previousCandidate)
             let selectedCandidate = streamCandidates[currentCandidateIndex]
@@ -744,6 +825,8 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
             updateQualityMenuItems()
             streamFallbackMessage =
                 selectedCandidate.currentQN != qn ? "该画质暂不可用，已切到 \(currentQualityTitle ?? "可用画质")" : nil
+            triedSlowStartupHosts.removeAll()
+            remainingSlowStartupRouteSwitches = LivePlaybackPolicy.maxSlowStartupRouteSwitches
             installPlayer(for: selectedCandidate, generation: generation)
             state = .loaded
             playerViewModel?.play()
@@ -757,7 +840,9 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
     func scheduleStartupWatchdog(for viewModel: PlayerStateViewModel, candidate: LiveStreamURLCandidate, generation: Int
     ) {
         let hasRecentFailure = LiveStreamStartupHealthMemory.shared.hasRecentFailure(for: candidate)
-        let delaySeconds = hasRecentFailure ? LivePlaybackPolicy.knownUnhealthyHostWatchdogSeconds : 10
+        let delaySeconds =
+            hasRecentFailure ? LivePlaybackPolicy.knownUnhealthyHostWatchdogSeconds
+            : LivePlaybackPolicy.defaultStartupWatchdogSeconds
         if hasRecentFailure {
             PlayerMetricsLog.record(.startupScheduler, metricsID: "live-\(roomID)", title: title, message:
                     "liveCDN=shortWatchdog host=\(candidate.url.host ?? "-") timeout=\(String(format: "%.1f", delaySeconds))s"
@@ -794,14 +879,15 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
     private func scheduleSlowStartupRouteSwitch(
         for viewModel: PlayerStateViewModel, candidate: LiveStreamURLCandidate, generation: Int) {
         guard let plan = LiveSlowStartupRouteSwitchPlan.make(
-                candidates: streamCandidates, primaryIndex: currentCandidateIndex),
+                candidates: streamCandidates, primaryIndex: currentCandidateIndex,
+                excludedHosts: triedSlowStartupHosts),
             plan.primaryIndex == currentCandidateIndex else {
             slowStartupRouteSwitchStatus = "未触发：没有同规格的备用 HLS 线路"
             return }
         let fallbackCandidate = streamCandidates[plan.fallbackIndex]
         let delayMilliseconds = plan.delayMilliseconds
         let delayText = String(format: "%.1f", Double(delayMilliseconds) / 1_000)
-        let condition = plan.requiresNoMediaProgress ? "无媒体进展" : "未出画面"
+        let condition = plan.requiresNoMediaProgress ? "无媒体缓冲" : "未出画面"
         slowStartupRouteSwitchStatus = "观察线路 \(plan.primaryIndex + 1)，\(delayText) 秒后\(condition)则换线"
         PlayerMetricsLog.record(.startupScheduler, metricsID: "live-\(roomID)", title: title, message:
                 "liveSlowStartSwitch=armed primary=\(plan.primaryIndex + 1) fallback=\(plan.fallbackIndex + 1) host=\(candidate.url.host ?? "-") fallbackHost=\(fallbackCandidate.url.host ?? "-") timeout=\(delayText)s"
@@ -815,15 +901,20 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
                     self.streamCandidates.indices.contains(plan.fallbackIndex) else { return }
                 if plan.requiresNoMediaProgress {
                     guard viewModel.wantsAutoplay, let item = viewModel.danmakuSyncPlayer?.currentItem else { return }
+                    let hasBufferedMedia = item.loadedTimeRanges.contains { value in
+                        let duration = value.timeRangeValue.duration.seconds
+                        return duration.isFinite && duration > 0.1
+                    }
                     guard plan.canSwitch(
-                            hasReadyItem: item.status == .readyToPlay, hasBufferedMedia: !item.loadedTimeRanges.isEmpty,
+                            hasReadyItem: item.status == .readyToPlay, hasBufferedMedia: hasBufferedMedia,
                             hasReceivedBytes: item.accessLog()?.events.contains { $0.numberOfBytesTransferred > 0 }
                                 == true) else {
-                        self.slowStartupRouteSwitchStatus = "线路已有媒体进展，继续等待首帧"
+                        self.slowStartupRouteSwitchStatus = "线路已有媒体缓冲，继续等待首帧"
                         return }
                 }
                 LiveStreamStartupHealthMemory.shared.recordStartupResult(
                     for: candidate, firstFrameMilliseconds: delayMilliseconds)
+                self.remainingSlowStartupRouteSwitches = max(0, self.remainingSlowStartupRouteSwitches - 1)
                 self.currentCandidateIndex = plan.fallbackIndex
                 self.updateStreamMenuItems()
                 self.updateQualityMenuItems()
@@ -834,7 +925,7 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
                         "liveSlowStartSwitch=triggered primary=\(plan.primaryIndex + 1) fallback=\(plan.fallbackIndex + 1) host=\(candidate.url.host ?? "-") fallbackHost=\(fallbackCandidate.url.host ?? "-") elapsed=\(delayMilliseconds)ms"
                 )
                 self.installPlayer(for: self.streamCandidates[plan.fallbackIndex], generation: generation,
-                    allowSlowStartupRouteSwitch: false)
+                    allowSlowStartupRouteSwitch: self.remainingSlowStartupRouteSwitches > 0)
                 self.state = .loaded
                 self.playerViewModel?.play()
             }
@@ -921,6 +1012,8 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
         if isEnabled { resumeLiveDanmakuIfNeeded() } else { stopLiveDanmaku(clearItems: true) }
     }
     func startLiveDanmakuIfNeeded(roomID: Int) {
+        liveDanmakuFallbackTask?.cancel()
+        liveDanmakuFallbackTask = nil
         guard isDanmakuEnabled, liveDanmakuService == nil else { return }
         liveDanmakuRenderStore.updateConnectionState(phase: .fetchingConfig, error: nil)
         prefetchLiveDanmakuHistoryIfNeeded(roomID: roomID)
@@ -935,6 +1028,8 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
     }
     func scheduleLiveDanmakuStart(
         roomID: Int, playerViewModel: PlayerStateViewModel, candidate: LiveStreamURLCandidate, generation: Int) {
+        liveDanmakuFallbackTask?.cancel()
+        liveDanmakuFallbackTask = nil
         guard isDanmakuEnabled else { return }
         if LiveStartupAuxiliaryPolicy.defersUntilFirstFrame(streamFormat: candidate.formatName) {
             let existingFirstFrameHandler = playerViewModel.onFirstFramePresented
@@ -945,8 +1040,17 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
                 self.startLiveDanmakuIfNeeded(roomID: roomID)
             }
             PlayerMetricsLog.record(.network, metricsID: "live-\(roomID)", title: title,
-                message: "liveDanmakuStartup=deferredTSUntilFirstFrame")
-            if playerViewModel.hasPresentedPlayback { startLiveDanmakuIfNeeded(roomID: roomID) }
+                message: "liveDanmakuStartup=deferredUntilFirstFrame")
+            if playerViewModel.hasPresentedPlayback {
+                startLiveDanmakuIfNeeded(roomID: roomID)
+                return
+            }
+            liveDanmakuFallbackTask = Task { [weak self, weak playerViewModel] in
+                try? await Task.sleep(nanoseconds: LivePlaybackPolicy.auxiliaryFallbackDelayNanoseconds)
+                guard !Task.isCancelled, let self, let playerViewModel, self.isCurrentLoad(generation),
+                    self.playerViewModel === playerViewModel else { return }
+                self.startLiveDanmakuIfNeeded(roomID: roomID)
+            }
             return }
         PlayerMetricsLog.record(
             .network, metricsID: "live-\(roomID)", title: title, message: "liveDanmakuStartup=parallelBeforeFirstFrame")
@@ -993,6 +1097,56 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
         liveDanmakuRenderStore.appendItems(items, retainingLimit: 240)
         if let liveDanmakuStartDate {
             liveDanmakuRenderStore.updatePlaybackTime(max(0, Date().timeIntervalSince(liveDanmakuStartDate)))
+        }
+    }
+    func remainingLiveDanmakuCooldownSeconds(now: Date = Date()) -> Int {
+        guard let lastSentAt = lastLiveDanmakuSentAt else { return 0 }
+        let elapsed = now.timeIntervalSince(lastSentAt)
+        guard elapsed >= 0, elapsed < Self.liveDanmakuSendCooldownSeconds else { return 0 }
+        return Int(ceil(Self.liveDanmakuSendCooldownSeconds - elapsed))
+    }
+    func sendLiveDanmaku(message: String, style: DanmakuSendStylePreference) async throws {
+        guard roomID > 0 else { throw BiliAPIError.missingPayload }
+        let remainingCooldown = remainingLiveDanmakuCooldownSeconds()
+        if remainingCooldown > 0 {
+            throw BiliAPIError.api(code: 10_031, message: "发送弹幕过于频繁，请 \(remainingCooldown) 秒后再试")
+        }
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw BiliAPIError.api(code: -400, message: "请输入弹幕内容") }
+        let normalizedStyle = style.normalized
+        libraryStore.setDanmakuSendStyle(normalizedStyle)
+        let request = LiveDanmakuPostRequest(
+            roomID: roomID,
+            message: trimmed,
+            mode: normalizedStyle.mode,
+            fontSize: normalizedStyle.fontSize,
+            colorRGB: normalizedStyle.colorRGB
+        )
+        try await api.sendLiveDanmaku(request)
+        lastLiveDanmakuSentAt = Date()
+        liveDanmakuDraft = ""
+        if !isDanmakuEnabled { setDanmakuEnabled(true) }
+        publishFeedbackNotice("弹幕已发送", systemImage: "checkmark.circle.fill")
+        switch liveDanmakuRenderStore.connectionPhase {
+        case .idle, .failed, .stopped:
+            let targetMID = api.sessionStore.interactionAccountMID ?? api.sessionStore.mainAccountMID
+            let senderName = api.sessionStore.accounts.first(where: { $0.mid == targetMID })?.name?.nilIfEmpty
+                ?? api.sessionStore.user?.uname?.nilIfEmpty
+                ?? "我"
+            let localTime = liveDanmakuStartDate.map { max(0, Date().timeIntervalSince($0)) } ?? 0
+            let echoItem = DanmakuItem(
+                id: "live-self-\(roomID)-\(UUID().uuidString)",
+                time: localTime,
+                mode: normalizedStyle.mode.rawValue,
+                fontSize: Double(normalizedStyle.fontSize.rawValue),
+                color: normalizedStyle.colorRGB,
+                text: trimmed,
+                senderName: senderName,
+                isSelfSent: true
+            )
+            appendLiveDanmakuItems([echoItem])
+        default:
+            break
         }
     }
     func prefetchLiveDanmakuHistoryIfNeeded(roomID: Int) {
@@ -1078,7 +1232,7 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
         resumeLiveDanmakuIfNeeded()
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let qualityRequest = selectedQualityQN == LiveStreamQuality.defaultPreferredQN ? nil : selectedQualityQN
+            let qualityRequest = selectedQualityQN
             guard let fetched = try? await api.fetchLiveStreamInfo(roomID: roomID, quality: qualityRequest),
                 !Task.isCancelled, isCurrentLoad(generation) else { return }
             let headers = await api.livePlaybackHTTPHeaders(roomID: roomID)
@@ -1103,7 +1257,7 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
         }
         let currentFallbackCandidate = resolvedFallbackLiveCandidate(preferringHLS: true)
         var targetCandidate: LiveStreamURLCandidate?
-        let qualityRequest = selectedQualityQN == LiveStreamQuality.defaultPreferredQN ? nil : selectedQualityQN
+        let qualityRequest = selectedQualityQN
         if let audioResult = try? await api.fetchLiveStreamInfo(
             roomID: roomID, quality: qualityRequest, onlyAudio: true), !Task.isCancelled, isCurrentLoad(generation) {
             targetCandidate = audioResult.candidates.first(where: \.isLikelyHLS)
@@ -1128,7 +1282,7 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
     private func switchToLiveVideoStream(generation: Int) async {
         let roomID = roomID
         let wantsVideoPlayback = playerViewModel?.wantsAutoplay != false
-        let qualityRequest = selectedQualityQN == LiveStreamQuality.defaultPreferredQN ? nil : selectedQualityQN
+        let qualityRequest = selectedQualityQN
         var videoCandidates = cachedVideoStreamCandidates
         var qualities = availableQualities
         if let fetched = try? await api.fetchLiveStreamInfo(roomID: roomID, quality: qualityRequest, onlyAudio: false),

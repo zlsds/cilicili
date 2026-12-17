@@ -57,7 +57,9 @@ enum VideoSubtitlePreference: String, CaseIterable, Identifiable, Sendable {
     @Published private(set) var selectableTracksCID: Int?
     @Published private(set) var selectedLan: String?
     @Published private(set) var isLoadingTracks = false
-    private(set) var loadingTracksCID: Int?
+    private var loadingTracksCID: Int?
+    private var trackLoadToken: UUID?
+    private(set) var trackContentGeneration = 0
     @Published private(set) var loadErrorMessage: String?
     let cueState = CueState()
     var currentCue: VideoSubtitleCue? { cueState.currentCue }
@@ -72,9 +74,26 @@ enum VideoSubtitlePreference: String, CaseIterable, Identifiable, Sendable {
         if selectableTracksCID != nextSelectableCID { selectableTracksCID = nextSelectableCID }
         if sortedTracks.isEmpty { setSelectedLan(nil) }
     }
-    func setIsLoadingTracks(_ loading: Bool, forCID cid: Int? = nil) {
-        loadingTracksCID = loading ? cid : nil
-        if isLoadingTracks != loading { isLoadingTracks = loading }
+    func beginTrackLoad(forCID cid: Int) -> UUID? {
+        guard loadingTracksCID != cid else { return nil }
+        let token = UUID()
+        trackLoadToken = token
+        loadingTracksCID = cid
+        if !isLoadingTracks { isLoadingTracks = true }
+        return token
+    }
+    func ownsTrackLoad(_ token: UUID) -> Bool { trackLoadToken == token }
+    func finishTrackLoad(_ token: UUID) {
+        if ownsTrackLoad(token) { clearTrackLoad() }
+    }
+    func invalidateTrackLoad() {
+        trackContentGeneration &+= 1
+        clearTrackLoad()
+    }
+    private func clearTrackLoad() {
+        trackLoadToken = nil
+        loadingTracksCID = nil
+        if isLoadingTracks { isLoadingTracks = false }
     }
     func setLoadErrorMessage(_ message: String?) { if loadErrorMessage != message { loadErrorMessage = message } }
     func cues(for lan: String) -> [VideoSubtitleCue]? { cuesByLan[lan] }
@@ -175,20 +194,16 @@ extension VideoDetailViewModel {
     }
     func loadSubtitleTracks(aid: Int?, cid: Int, bvid: String?) async {
         let store = subtitleRenderStore
-        guard !(store.isLoadingTracks && store.loadingTracksCID == cid) else { return }
-        store.setIsLoadingTracks(true, forCID: cid)
+        guard !Task.isCancelled, selectedCID == cid, let token = store.beginTrackLoad(forCID: cid) else { return }
         store.setLoadErrorMessage(nil)
-        defer {
-            if store.loadingTracksCID == cid {
-                store.setIsLoadingTracks(false, forCID: nil)
-            }
-        }
+        defer { store.finishTrackLoad(token) }
         do {
             let supplemental = try await api.fetchVideoPlayerSupplementalInfo(aid: aid, cid: cid, bvid: bvid)
-            guard !Task.isCancelled, selectedCID == cid else { return }
+            guard !Task.isCancelled, selectedCID == cid, store.ownsTrackLoad(token) else { return }
             let tracks = supplemental.subtitles
             store.setTracks(tracks, forCID: cid)
             updateDanmakuMaskInfo(supplemental.dmMask, forCID: cid)
+            chapterStore.replace(with: supplemental.viewPoints, forCID: cid)
             updateSponsorBlockViewPoints(supplemental.viewPoints, forCID: cid)
             if libraryStore.sponsorBlockEnabled && libraryStore.sponsorBlockDataSourceMode != .remoteOnly
                 && libraryStore.sponsorBlockLocalSubtitlesEnabled && sponsorBlockRemoteSegments.isEmpty
@@ -200,6 +215,7 @@ extension VideoDetailViewModel {
             )
             await applySubtitlePreference()
         } catch is CancellationError { return } catch {
+            guard !Task.isCancelled, selectedCID == cid, store.ownsTrackLoad(token) else { return }
             markDanmakuMaskUnavailable(forCID: cid)
             store.setLoadErrorMessage("字幕轨加载失败")
             subtitleLogger.error("track fetch failed: \(String(describing: error), privacy: .public)")
@@ -217,6 +233,8 @@ extension VideoDetailViewModel {
             store.setSelectedLan(nil)
             return
         }
+        let selectionCID = selectedCID
+        let selectionGeneration = store.trackContentGeneration
         store.setSelectedLan(lan)
         store.setLoadErrorMessage(nil)
         if store.cues(for: lan) == nil {
@@ -235,6 +253,9 @@ extension VideoDetailViewModel {
             for rawURL in candidates {
                 do {
                     let cues = try await api.fetchVideoSubtitleCues(subtitleURL: rawURL)
+                    guard !Task.isCancelled, selectedCID == selectionCID,
+                        store.trackContentGeneration == selectionGeneration, store.selectedLan == lan
+                    else { return }
                     subtitleLogger.info(
                         "cues loaded: lan=\(lan, privacy: .public) count=\(cues.count) host=\(URL(string: BiliAPIClient.normalizedSubtitleURL(rawURL))?.host ?? "?", privacy: .public)"
                     )
@@ -243,6 +264,9 @@ extension VideoDetailViewModel {
                         break
                     }
                 } catch is CancellationError { return } catch {
+                    guard !Task.isCancelled, selectedCID == selectionCID,
+                        store.trackContentGeneration == selectionGeneration, store.selectedLan == lan
+                    else { return }
                     lastError = error
                     subtitleLogger.error(
                         "cue fetch failed lan=\(lan, privacy: .public) host=\(URL(string: BiliAPIClient.normalizedSubtitleURL(rawURL))?.host ?? "?", privacy: .public): \(String(describing: error), privacy: .public)"
@@ -303,10 +327,13 @@ struct VideoDetailPlayerSurfaceSubtitleLayer: View {
     let cid: Int?
     let isFullscreen: Bool
     var contentInsets: EdgeInsets = EdgeInsets()
+    let extraControlsClearance: CGFloat
+    let controlsOverlayVideo: Bool
     let loadTracks: () async -> Void
     init(
         store: VideoDetailSubtitleStore, controlsVisibility: PlayerPlaybackControlsVisibilityModel,
         clock: PlayerPlaybackClock, cid: Int?, isFullscreen: Bool, contentInsets: EdgeInsets = EdgeInsets(),
+        extraControlsClearance: CGFloat = 0, controlsOverlayVideo: Bool = true,
         loadTracks: @escaping () async -> Void
     ) {
         self.store = store
@@ -315,6 +342,8 @@ struct VideoDetailPlayerSurfaceSubtitleLayer: View {
         self.cid = cid
         self.isFullscreen = isFullscreen
         self.contentInsets = contentInsets
+        self.extraControlsClearance = extraControlsClearance
+        self.controlsOverlayVideo = controlsOverlayVideo
         self.loadTracks = loadTracks
     }
     fileprivate enum Layout {
@@ -329,11 +358,13 @@ struct VideoDetailPlayerSurfaceSubtitleLayer: View {
     nonisolated static func shouldObservePlaybackClock(selectedLan: String?) -> Bool {
         selectedLan?.isEmpty == false
     }
-    static func resolvedBottomPadding(controlsVisible: Bool, isFullscreen: Bool, contentBottomInset: CGFloat) -> CGFloat
-    {
+    static func resolvedBottomPadding(
+        controlsVisible: Bool, isFullscreen: Bool, contentBottomInset: CGFloat, extraControlsClearance: CGFloat = 0
+    ) -> CGFloat {
         let controlsClearance =
             isFullscreen ? Layout.fullscreenBottomPaddingWithControls : Layout.portraitBottomPaddingWithControls
-        let base = controlsVisible ? max(Layout.bottomPadding, controlsClearance) : Layout.bottomPadding
+        let base = controlsVisible
+            ? max(Layout.bottomPadding, controlsClearance + max(0, extraControlsClearance)) : Layout.bottomPadding
         return base + max(0, contentBottomInset)
     }
     static func resolvedCaptionScale(for relativeCharacterSize: CGFloat) -> CGFloat {
@@ -349,11 +380,13 @@ struct VideoDetailPlayerSurfaceSubtitleLayer: View {
             if Self.shouldObservePlaybackClock(selectedLan: store.selectedLan) {
                 VideoDetailActiveSubtitleCueOverlay(
                     store: store, cueState: store.cueState, controlsVisibility: controlsVisibility, clock: clock,
-                    isFullscreen: isFullscreen, contentInsets: contentInsets)
+                    isFullscreen: isFullscreen, contentInsets: contentInsets,
+                    extraControlsClearance: extraControlsClearance, controlsOverlayVideo: controlsOverlayVideo)
             } else if let message = store.loadErrorMessage {
                 VideoDetailSubtitleLoadErrorOverlay(
                     message: message, controlsVisibility: controlsVisibility, isFullscreen: isFullscreen,
-                    contentInsets: contentInsets)
+                    contentInsets: contentInsets, extraControlsClearance: extraControlsClearance,
+                    controlsOverlayVideo: controlsOverlayVideo)
             } else {
                 Color.clear
             }
@@ -369,15 +402,19 @@ private struct VideoDetailActiveSubtitleCueOverlay: View {
     let clock: PlayerPlaybackClock
     let isFullscreen: Bool
     let contentInsets: EdgeInsets
+    let extraControlsClearance: CGFloat
+    let controlsOverlayVideo: Bool
     private var fontSize: CGFloat {
         VideoDetailPlayerSurfaceSubtitleLayer.resolvedFontSize(
             isFullscreen: isFullscreen, relativeCharacterSize: MACaptionAppearanceGetRelativeCharacterSize(.user, nil))
     }
-    private var controlsVisibilityAreVisible: Bool { controlsVisibility.isVisible && controlsVisibility.opacity > 0.5 }
+    private var controlsVisibilityAreVisible: Bool {
+        controlsOverlayVideo && controlsVisibility.isVisible && controlsVisibility.opacity > 0.5
+    }
     private var bottomPadding: CGFloat {
         VideoDetailPlayerSurfaceSubtitleLayer.resolvedBottomPadding(
             controlsVisible: controlsVisibilityAreVisible, isFullscreen: isFullscreen,
-            contentBottomInset: contentInsets.bottom)
+            contentBottomInset: contentInsets.bottom, extraControlsClearance: extraControlsClearance)
     }
     private var horizontalPadding: CGFloat {
         VideoDetailPlayerSurfaceSubtitleLayer.Layout.horizontalPadding
@@ -404,11 +441,15 @@ private struct VideoDetailSubtitleLoadErrorOverlay: View {
     @ObservedObject var controlsVisibility: PlayerPlaybackControlsVisibilityModel
     let isFullscreen: Bool
     let contentInsets: EdgeInsets
-    private var controlsVisibilityAreVisible: Bool { controlsVisibility.isVisible && controlsVisibility.opacity > 0.5 }
+    let extraControlsClearance: CGFloat
+    let controlsOverlayVideo: Bool
+    private var controlsVisibilityAreVisible: Bool {
+        controlsOverlayVideo && controlsVisibility.isVisible && controlsVisibility.opacity > 0.5
+    }
     private var bottomPadding: CGFloat {
         VideoDetailPlayerSurfaceSubtitleLayer.resolvedBottomPadding(
             controlsVisible: controlsVisibilityAreVisible, isFullscreen: isFullscreen,
-            contentBottomInset: contentInsets.bottom)
+            contentBottomInset: contentInsets.bottom, extraControlsClearance: extraControlsClearance)
     }
     private var horizontalPadding: CGFloat {
         VideoDetailPlayerSurfaceSubtitleLayer.Layout.horizontalPadding

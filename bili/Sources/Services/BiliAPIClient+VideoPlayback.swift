@@ -74,23 +74,31 @@ nonisolated struct VideoPlayerDanmakuMaskInfo: Decodable, Sendable, Equatable {
 nonisolated struct VideoViewPoint: Decodable, Sendable, Equatable {
     let from, to: Double
     let content: String
-    enum CodingKeys: String, CodingKey { case from, to, content }
-    init(from: Double, to: Double, content: String) {
+    let type: Int?
+    enum CodingKeys: String, CodingKey { case from, to, content, type }
+    init(from: Double, to: Double, content: String, type: Int? = nil) {
         self.from = from
         self.to = to
         self.content = content
+        self.type = type
     }
     init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        func decodeSeconds(_ key: CodingKeys) -> Double {
-            if let v = try? c.decodeIfPresent(Double.self, forKey: key) { return v }
-            if let v = try? c.decodeIfPresent(Int.self, forKey: key) { return Double(v) }
-            if let s = try? c.decodeIfPresent(String.self, forKey: key), let v = Double(s) { return v }
-            return 0
+        // A broken view point must not discard the rest of the subtitle/mask payload.
+        guard let c = try? decoder.container(keyedBy: CodingKeys.self) else {
+            self.init(from: 0, to: 0, content: "")
+            return
         }
-        from = decodeSeconds(.from)
-        to = decodeSeconds(.to)
-        content = (try? c.decodeIfPresent(String.self, forKey: .content)) ?? ""
+        func seconds(_ key: CodingKeys) -> Double? {
+            let value = (try? c.decode(Double.self, forKey: key))
+                ?? (try? c.decode(String.self, forKey: key)).flatMap(Double.init)
+            guard let value, value.isFinite, abs(value) < Double(Int.max) else { return nil }
+            return value
+        }
+        let type = (try? c.decode(Int.self, forKey: .type))
+            ?? (try? c.decode(String.self, forKey: .type)).flatMap(Int.init)
+        let start = seconds(.from)
+        self.init(from: start ?? 0, to: start == nil ? 0 : (seconds(.to) ?? 0),
+            content: (try? c.decode(String.self, forKey: .content)) ?? "", type: type)
     }
 }
 nonisolated struct VideoPlayerSupplementalInfo: Sendable, Equatable {
@@ -359,13 +367,14 @@ extension BiliAPIClient {
             priority: priority <= URLSessionTask.lowPriority ? .utility : .userInitiated, query: ["aid": String(aid)],
             cookieHeader: context.cookieHeader, urlPriority: priority)
     }
-    func fetchVideoRelated(bvid: String) async throws -> [VideoItem] {
+    func fetchVideoRelated(bvid: String, forceRefresh: Bool = false) async throws -> [VideoItem] {
         let context = await videoContentRequestContext()
         let idParam = BiliVideoID.webViewIdentifierQueryItem(for: bvid)
         let response: BiliResponse<[VideoItem]> = try await get(
             base: baseURL, path: "/x/web-interface/archive/related",
             query: [idParam.key: idParam.value, "pn": "1", "ps": "40"], userAgent: Self.webUserAgent,
-            cookieHeader: context.guestModeCookieHeader, cachePolicy: .reloadIgnoringLocalCacheData,
+            cookieHeader: context.guestModeCookieHeader,
+            cachePolicy: forceRefresh ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy,
             responseCachePolicy: .short)
         try response.checkCode()
         return response.payload ?? []

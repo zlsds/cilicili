@@ -299,6 +299,7 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
     var onRequestFullscreen: (() -> Void)? = nil
     var onExitFullscreen: (() -> Void)? = nil
     var portraitFeedGestures: PlayerSurfacePortraitFeedGestures? = nil
+    var onSurfaceSingleTap: (() -> Void)? = nil
     @StateObject private var systemControlsController = PlayerSystemControlsController()
     @State private var verticalAdjustmentTarget: PlayerSurfaceVerticalAdjustmentTarget?
     @State private var verticalAdjustmentValue: Float?
@@ -316,9 +317,8 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                 .allowsHitTesting(false).accessibilityHidden(true)
             BiliPlayerUIKitSurfaceGestureOverlay(
                 clock: viewModel.playbackClock, durationHint: viewModel.displayDuration, canSeek: viewModel.canSeek,
-                allowsDoubleTapPlaybackToggle: allowsDoubleTapPlaybackToggle, onSingleTap: {
-                    if !viewModel.isTerminated { visibilityActions.toggle() }
-                }, onDoubleTap: {
+                allowsDoubleTapPlaybackToggle: allowsDoubleTapPlaybackToggle, onSingleTap: handleSurfaceSingleTap,
+                onDoubleTap: {
                     guard !viewModel.isTerminated else { return }
                     viewModel.togglePlayback()
                     visibilityActions.showAndSchedule()
@@ -406,8 +406,8 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
             .accessibilityAddTraits(.isButton).accessibilityAction {
                 if isScreenLocked {
                     onLockedSingleTap?()
-                } else if !viewModel.isTerminated {
-                    visibilityActions.toggle()
+                } else {
+                    handleSurfaceSingleTap()
                 }
             }.accessibilityActions {
                 if let portraitFeedGestures, !isScreenLocked {
@@ -416,6 +416,15 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                 }
             }.id(ObjectIdentifier(viewModel))
     }
+    static func routeSurfaceSingleTap(overrideAction: (() -> Void)?, toggleControls: () -> Void) {
+        if let overrideAction { overrideAction() } else { toggleControls() }
+    }
+
+    private func handleSurfaceSingleTap() {
+        guard !viewModel.isTerminated else { return }
+        Self.routeSurfaceSingleTap(overrideAction: onSurfaceSingleTap, toggleControls: visibilityActions.toggle)
+    }
+
     private func handleOutputVolumeChange(previousValue: Float, currentValue: Float) {
         if isVerticalAdjusting { return }
         if let lastGestureRequestedVolume, abs(lastGestureRequestedVolume - currentValue) <= 0.0001 {

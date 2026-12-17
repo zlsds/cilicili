@@ -41,7 +41,9 @@ import UIKit
         self.api = api
         self.accountMessageService = AccountMessageService(sessionStore: sessionStore, api: api)
         self.sponsorBlockService = SponsorBlockService.shared
-        self.appUpdateStore = AppUpdateStore()
+        self.appUpdateStore = AppUpdateStore(
+            upstreamChecksEnabled: AppUpdatePolicy.allowsUpstreamChecks(
+                disableSetting: Bundle.main.object(forInfoDictionaryKey: "CiliciliDisableUpstreamUpdates") as? String))
         sessionStore.$playbackCredentialVersion.dropFirst().sink { [weak self] _ in
             HomeFeedSnapshotStorage.shared.clear()
             Task {

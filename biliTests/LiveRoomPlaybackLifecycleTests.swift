@@ -298,6 +298,200 @@ import XCTest
         }
         return result
     }
+    func testFeedbackNoticePublishesOnStreamFallbackAndOfflineStateIsConfirmedOnlyWhenNotLive() async {
+        let defaultsName = "LiveRoomFeedbackNoticeTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: defaultsName)!
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        let viewModel = makeViewModel(defaults: defaults, keychainService: defaultsName)
+
+        XCTAssertNil(viewModel.feedbackNotice)
+        XCTAssertFalse(viewModel.isConfirmedOffline)
+
+        viewModel.streamFallbackMessage = "首帧较慢，正在切换到备用直播线路"
+        let firstNotice = viewModel.feedbackNotice
+        XCTAssertEqual(firstNotice?.message, "首帧较慢，正在切换到备用直播线路")
+        XCTAssertEqual(firstNotice?.systemImage, "bolt.horizontal.circle")
+
+        await viewModel.toggleFollowAnchor()
+        let secondNotice = viewModel.feedbackNotice
+        XCTAssertEqual(secondNotice?.message, "请先登录后再关注主播")
+        XCTAssertNotEqual(firstNotice?.id, secondNotice?.id)
+
+        let offlineLibraryStore = LibraryStore(userDefaults: defaults)
+        let offlineSessionStore = SessionStore(keychain: KeychainStore.inMemory(service: defaultsName + ".off"))
+        let offlineAPI = BiliAPIClient(
+            session: URLSession(configuration: .ephemeral), sessionStore: offlineSessionStore,
+            libraryStore: offlineLibraryStore, homeRecommendDiagnosticsStore: .shared)
+        let offlineViewModel = LiveRoomViewModel(
+            seedRoom: LiveRoom(
+                roomID: 2, title: "离线房间", uname: "离线主播", uid: 2, face: nil, cover: nil, keyframe: nil, online: nil,
+                areaName: nil, parentAreaName: nil, liveStatus: 0), api: offlineAPI, libraryStore: offlineLibraryStore)
+        XCTAssertFalse(offlineViewModel.isConfirmedOffline, "Initial loading seed state should not preemptively show offline screen")
+        offlineViewModel.state = .failed("这个直播间当前未开播")
+        XCTAssertTrue(offlineViewModel.isConfirmedOffline)
+    }
+    func testSendLiveDanmakuPostsFormEnforcesCooldownHandlesSoftRejectAndEchoesOffline() async throws {
+        let request = LiveDanmakuPostRequest(
+            roomID: 7_734_200, message: "测试直播弹幕", mode: .top, fontSize: .small, colorRGB: 0xFF7204)
+        let fields = request.formFields(csrf: "csrf_token_xyz", rndSeconds: 1_765_000_000)
+        XCTAssertEqual(fields["roomid"], "7734200")
+        XCTAssertEqual(fields["msg"], "测试直播弹幕")
+        XCTAssertEqual(fields["rnd"], "1765000000")
+        XCTAssertEqual(fields["fontsize"], "18")
+        XCTAssertEqual(fields["color"], String(0xFF7204))
+        XCTAssertEqual(fields["mode"], "5")
+        XCTAssertEqual(fields["bubble"], "0")
+        XCTAssertEqual(fields["csrf"], "csrf_token_xyz")
+        XCTAssertEqual(fields["csrf_token"], "csrf_token_xyz")
+
+        XCTAssertEqual(BiliAPIClient.liveDanmakuSoftRejectMessage(for: "f"), "弹幕触发风控，暂无法发送")
+        XCTAssertEqual(BiliAPIClient.liveDanmakuSoftRejectMessage(for: "k"), "弹幕包含房间屏蔽词，无法发送")
+        XCTAssertEqual(BiliAPIClient.liveDanmakuSoftRejectMessage(for: "msg in 1s"), "发送过于频繁，请稍后再试")
+        XCTAssertEqual(BiliAPIClient.liveDanmakuPostErrorMessage(code: 10_031, fallback: ""), "发送弹幕过于频繁，请稍后再试")
+        XCTAssertEqual(BiliAPIClient.liveDanmakuPostErrorMessage(code: 1_003_212, fallback: ""), "弹幕字数超出当前直播间限制")
+
+        let defaultsName = "LiveRoomSendDanmakuTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: defaultsName)!
+        defer {
+            LiveRoomListenModeStubURLProtocol.requestHandler = nil
+            defaults.removePersistentDomain(forName: defaultsName)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [LiveRoomListenModeStubURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let libraryStore = LibraryStore(userDefaults: defaults)
+        let sessionStore = SessionStore(keychain: KeychainStore.inMemory(service: defaultsName))
+        try sessionStore.saveLoginCookies([
+            "SESSDATA": "test-sessdata",
+            "bili_jct": "test-csrf-123",
+            "DedeUserID": "42",
+        ])
+        let api = BiliAPIClient(
+            session: session, sessionStore: sessionStore, libraryStore: libraryStore,
+            homeRecommendDiagnosticsStore: .shared)
+        let viewModel = LiveRoomViewModel(
+            seedRoom: LiveRoom(
+                roomID: 777, title: "测试直播间", uname: "测试主播", uid: 99, face: nil, cover: nil, keyframe: nil,
+                online: 100, areaName: nil, parentAreaName: nil, liveStatus: 1),
+            api: api, libraryStore: libraryStore)
+
+        let lock = NSLock()
+        var capturedPath: String?
+        var capturedBody = [String: String]()
+        LiveRoomListenModeStubURLProtocol.requestHandler = { req in
+            let rawBody = Self.requestBodyString(from: req)
+            let parsed = Self.parseFormFields(rawBody)
+            lock.withLock {
+                capturedPath = req.url?.path
+                capturedBody = parsed
+            }
+            let response = HTTPURLResponse(
+                url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (response, Data(#"{"code":0,"message":"","msg":"","data":{}}"#.utf8))
+        }
+
+        viewModel.liveDanmakuDraft = "第一条直播弹幕"
+        try await viewModel.sendLiveDanmaku(message: "第一条直播弹幕", style: .default)
+        let recordedPath = lock.withLock { capturedPath }
+        let recordedBody = lock.withLock { capturedBody }
+        XCTAssertEqual(recordedPath, "/msg/send")
+        XCTAssertEqual(recordedBody["roomid"], "777")
+        XCTAssertEqual(recordedBody["msg"]?.removingPercentEncoding, "第一条直播弹幕")
+        XCTAssertEqual(recordedBody["csrf"], "test-csrf-123")
+        XCTAssertEqual(recordedBody["csrf_token"], "test-csrf-123")
+        XCTAssertEqual(viewModel.liveDanmakuDraft, "")
+        XCTAssertEqual(viewModel.feedbackNotice?.message, "弹幕已发送")
+        viewModel.liveDanmakuRenderStore.flushPendingLiveItems()
+        XCTAssertEqual(viewModel.liveDanmakuRenderStore.chatItems.last?.text, "第一条直播弹幕")
+        XCTAssertEqual(viewModel.liveDanmakuRenderStore.chatItems.last?.senderName, "我")
+
+        do {
+            try await viewModel.sendLiveDanmaku(message: "连点第二条", style: .default)
+            XCTFail("Expected cooldown rejection")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("频繁"))
+        }
+
+        LiveRoomListenModeStubURLProtocol.requestHandler = { req in
+            let response = HTTPURLResponse(
+                url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (response, Data(#"{"code":0,"message":"f","msg":"f","data":{}}"#.utf8))
+        }
+        do {
+            try await api.sendLiveDanmaku(LiveDanmakuPostRequest(roomID: 777, message: "敏感测试"))
+            XCTFail("Expected soft reject error")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("风控"))
+        }
+    }
+    func testLiveDefaultQualityPreferencesSeparateWifiAndCellularPersistAndDriveViewModel() {
+        let defaultsName = "LiveDefaultQualityPreferenceTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: defaultsName)!
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+
+        let store = LibraryStore(userDefaults: defaults)
+        XCTAssertEqual(store.preferredLiveQuality, LiveStreamQuality.defaultPreferredQN)
+        XCTAssertEqual(store.cellularPreferredLiveQuality, LiveStreamQuality.defaultCellularPreferredQN)
+        XCTAssertEqual(store.effectivePreferredLiveQuality(for: .wifi), 400)
+        XCTAssertEqual(store.effectivePreferredLiveQuality(for: .unknown), 400)
+        XCTAssertEqual(store.effectivePreferredLiveQuality(for: .cellular), 250)
+        XCTAssertEqual(store.effectivePreferredLiveQuality(for: .constrained), 250)
+        XCTAssertEqual(LibraryStore.liveQualityTitle(nil), "自动（最高画质）")
+        XCTAssertEqual(LibraryStore.liveQualityTitle(10000), "原画")
+        XCTAssertEqual(LibraryStore.liveQualityTitle(150), "高清")
+
+        store.setPreferredLiveQuality(10000)
+        store.setCellularPreferredLiveQuality(150)
+        XCTAssertEqual(store.effectivePreferredLiveQuality(for: .wifi), 10000)
+        XCTAssertEqual(store.effectivePreferredLiveQuality(for: .cellular), 150)
+
+        let reloaded = LibraryStore(userDefaults: defaults)
+        XCTAssertEqual(reloaded.preferredLiveQuality, 10000)
+        XCTAssertEqual(reloaded.cellularPreferredLiveQuality, 150)
+
+        let sessionStore = SessionStore(keychain: KeychainStore.inMemory(service: defaultsName))
+        let api = BiliAPIClient(
+            session: URLSession(configuration: .ephemeral), sessionStore: sessionStore, libraryStore: reloaded,
+            homeRecommendDiagnosticsStore: .shared)
+        let viewModel = LiveRoomViewModel(
+            seedRoom: LiveRoom(
+                roomID: 101, title: "画质测试", uname: "主播", uid: 10, face: nil, cover: nil, keyframe: nil, online: 10,
+                areaName: nil, parentAreaName: nil, liveStatus: 1),
+            api: api, libraryStore: reloaded)
+        XCTAssertEqual(viewModel.selectedQualityQN, reloaded.effectivePreferredLiveQuality)
+
+        reloaded.setPreferredLiveQuality(nil)
+        reloaded.setCellularPreferredLiveQuality(nil)
+        let reloadedAuto = LibraryStore(userDefaults: defaults)
+        XCTAssertNil(reloadedAuto.preferredLiveQuality)
+        XCTAssertNil(reloadedAuto.cellularPreferredLiveQuality)
+        XCTAssertNil(reloadedAuto.effectivePreferredLiveQuality(for: .wifi))
+        XCTAssertNil(reloadedAuto.effectivePreferredLiveQuality(for: .cellular))
+
+        reloadedAuto.setPreferredLiveQuality(999_999)
+        XCTAssertNil(reloadedAuto.preferredLiveQuality)
+
+        XCTAssertTrue(
+            MineSearchCatalog.search("视频默认画质").contains(where: { $0.route == .playbackSettings }),
+            "Mine search should surface playback settings for video default quality queries")
+        XCTAssertTrue(
+            MineSearchCatalog.search("直播默认画质").contains(where: { $0.route == .playbackSettings }),
+            "Mine search should surface playback settings for live default quality queries")
+        XCTAssertEqual(MinePlaybackQualityNetworkKind.wifi.symbolName, "wifi")
+        XCTAssertEqual(MinePlaybackQualityNetworkKind.cellular.symbolName, "cellularbars")
+        XCTAssertEqual(
+            MinePlaybackQualityNetworkKind.wifi.accessibilityLabel(for: "视频默认画质"),
+            "视频默认画质（Wi-Fi）")
+        XCTAssertEqual(
+            MinePlaybackQualityNetworkKind.cellular.accessibilityLabel(for: "视频默认画质"),
+            "视频默认画质（蜂窝网络）")
+        XCTAssertEqual(
+            MinePlaybackQualityNetworkKind.wifi.accessibilityLabel(for: "直播默认画质"),
+            "直播默认画质（Wi-Fi）")
+        XCTAssertEqual(
+            MinePlaybackQualityNetworkKind.cellular.accessibilityLabel(for: "直播默认画质"),
+            "直播默认画质（蜂窝网络）")
+    }
     private func makeViewModel(defaults: UserDefaults, keychainService: String) -> LiveRoomViewModel {
         let libraryStore = LibraryStore(userDefaults: defaults)
         let sessionStore = SessionStore(keychain: KeychainStore.inMemory(service: keychainService))

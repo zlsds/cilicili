@@ -646,6 +646,15 @@ import XCTest
             items: items, itemsRevision: 1, currentTime: 0, isPlaying: true, playbackRate: 1, isEnabled: true,
             hasPresentedPlayback: true, isLoadShedding: false, settings: settings, topInset: 0, bottomInset: 0)
     }
+    private static func clockConfiguration(
+        items: [DanmakuItem], time: TimeInterval, rate: Double = 1,
+        settings: DanmakuSettings = DanmakuSettings(hidesInPortrait: false)
+    ) -> DanmakuOverlayConfiguration {
+        DanmakuOverlayConfiguration(
+            items: items, itemsRevision: 1, currentTime: time, isPlaying: true, playbackRate: rate, isEnabled: true,
+            hasPresentedPlayback: true, isLoadShedding: false, settings: settings, topInset: 0, bottomInset: 0,
+            itemsAreSortedUnique: true)
+    }
     func testMergedByIdLinearMergeDeduplicatesAndPreservesOrder() {
         let current = [
             DanmakuItem(id: "1", time: 1.0, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "A"),
@@ -1440,6 +1449,546 @@ import XCTest
         view.synchronizePlaybackTime(snapshot.mediaTime, force: false)
         XCTAssertEqual(view.debugResyncCount, resyncBaseline + 1)
     }
+    func testPlayerClockRateChangesStayContinuousAtExactTargetRate() throws {
+        let (view, window) = try makeAttachedView(width: 844, height: 390)
+        defer {
+            view.stop()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        var hostTime = CACurrentMediaTime()
+        view.debugHostTimeProvider = { hostTime }
+        var snapshot = (mediaTime: 10.0, isAdvancing: true, rate: 1.0)
+        view.debugPlayerClockSnapshotProvider = { snapshot }
+        let items = [
+            DanmakuItem(id: "av-rate-a", time: 10.1, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "变速连续一"),
+            DanmakuItem(id: "av-rate-b", time: 10.5, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "变速连续二"),
+        ]
+        view.apply(configuration: Self.clockConfiguration(items: items, time: 10.0))
+        let clockLayer = try XCTUnwrap(view.debugPlayerClockLayer)
+        let initialIDs = view.debugActiveItemIDs
+        let initialResyncCount = view.debugResyncCount
+        XCTAssertEqual(initialIDs, Set(["av-rate-a", "av-rate-b"]))
+
+        hostTime += 0.5
+        snapshot.mediaTime = 10.75
+        snapshot.rate = 2.0
+        let logicalBeforeUpshift = view.debugResolvedPlaybackTime
+        XCTAssertEqual(logicalBeforeUpshift, 10.5, accuracy: 0.001)
+        view.apply(configuration: Self.clockConfiguration(items: items, time: 10.0, rate: 2.0))
+        XCTAssertEqual(clockLayer.speed, 2.0, accuracy: 0.001)
+        XCTAssertEqual(view.debugResolvedPlaybackTime, logicalBeforeUpshift, accuracy: 0.001)
+        XCTAssertEqual(view.debugActiveItemIDs, initialIDs)
+        XCTAssertEqual(view.debugResyncCount, initialResyncCount)
+
+        hostTime += 0.25
+        snapshot.mediaTime = 11.25
+        snapshot.rate = 1.0
+        let logicalBeforeDownshift = view.debugResolvedPlaybackTime
+        XCTAssertEqual(logicalBeforeDownshift, 11.0, accuracy: 0.001)
+        view.apply(configuration: Self.clockConfiguration(items: items, time: 10.0, rate: 1.0))
+        XCTAssertEqual(clockLayer.speed, 1.0, accuracy: 0.001)
+        XCTAssertEqual(view.debugResolvedPlaybackTime, logicalBeforeDownshift, accuracy: 0.001)
+        XCTAssertEqual(view.debugActiveItemIDs, initialIDs)
+        XCTAssertEqual(view.debugResyncCount, initialResyncCount)
+    }
+    func testStandaloneClockRateChangesWithoutTimeSampleStayContinuousAndKeepActiveEntries() throws {
+        let (view, window) = try makeAttachedView(width: 844, height: 390)
+        defer {
+            view.stop()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        view.setClockMode(.standalone)
+        var hostTime = CACurrentMediaTime()
+        view.debugHostTimeProvider = { hostTime }
+        let items = [
+            DanmakuItem(id: "standalone-rate-a", time: 2.1, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "独立时钟一"),
+            DanmakuItem(id: "standalone-rate-b", time: 2.5, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "独立时钟二"),
+        ]
+        view.apply(
+            configuration: Self.clockConfiguration(items: items, time: 2.0),
+            samplesStandaloneTime: false)
+        let clockLayer = try XCTUnwrap(view.debugStandaloneClockLayer)
+        let initialIDs = view.debugActiveItemIDs
+        let initialResyncCount = view.debugResyncCount
+        XCTAssertEqual(initialIDs, Set(["standalone-rate-a", "standalone-rate-b"]))
+        XCTAssertEqual(view.debugResolvedPlaybackTime, 2.0, accuracy: 0.001)
+
+        hostTime += 0.5
+        view.apply(
+            configuration: Self.clockConfiguration(items: items, time: 2.0, rate: 2.0),
+            samplesStandaloneTime: false)
+        XCTAssertEqual(clockLayer.speed, 2.0, accuracy: 0.001)
+        XCTAssertEqual(view.debugResolvedPlaybackTime, 2.5, accuracy: 0.001)
+        XCTAssertEqual(view.debugActiveItemIDs, initialIDs)
+        XCTAssertEqual(view.debugResyncCount, initialResyncCount)
+
+        hostTime += 0.4
+        view.apply(
+            configuration: Self.clockConfiguration(items: items, time: 2.0, rate: 1.0),
+            samplesStandaloneTime: false)
+        XCTAssertEqual(clockLayer.speed, 1.0, accuracy: 0.001)
+        XCTAssertEqual(view.debugResolvedPlaybackTime, 3.3, accuracy: 0.001)
+        XCTAssertEqual(view.debugActiveItemIDs, initialIDs)
+        XCTAssertEqual(view.debugResyncCount, initialResyncCount)
+    }
+    func testStandaloneClockIgnoresLateSamplesAcrossDoubleSpeedAndDownshiftWithoutResync() throws {
+        let (view, window) = try makeAttachedView(width: 844, height: 390)
+        defer {
+            view.stop()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        view.setClockMode(.standalone)
+        var hostTime = CACurrentMediaTime()
+        view.debugHostTimeProvider = { hostTime }
+        let items = [
+            DanmakuItem(id: "stale-sample-a", time: 2.1, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "旧采样一"),
+            DanmakuItem(id: "stale-sample-b", time: 2.5, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "旧采样二"),
+        ]
+        view.apply(
+            configuration: Self.clockConfiguration(items: items, time: 2.0, rate: 2.0),
+            samplesStandaloneTime: false)
+        let clockLayer = try XCTUnwrap(view.debugStandaloneClockLayer)
+        let initialIDs = view.debugActiveItemIDs
+        let initialResyncCount = view.debugResyncCount
+
+        hostTime += 0.2
+        view.synchronizePlaybackTime(2.1, force: false)
+        XCTAssertEqual(view.debugResolvedPlaybackTime, 2.4, accuracy: 0.001)
+        XCTAssertLessThan(view.debugStandaloneClockEffectiveRate, 2.0)
+        XCTAssertGreaterThanOrEqual(view.debugStandaloneClockEffectiveRate, 1.9)
+        XCTAssertEqual(
+            clockLayer.speed, Float(view.debugStandaloneClockEffectiveRate), accuracy: 0.001)
+        XCTAssertEqual(view.debugActiveItemIDs, initialIDs)
+        XCTAssertEqual(view.debugResyncCount, initialResyncCount)
+
+        hostTime += 0.2
+        let logicalBeforeDownshift = view.debugResolvedPlaybackTime
+        view.apply(
+            configuration: Self.clockConfiguration(items: items, time: 2.1, rate: 1.0),
+            samplesStandaloneTime: false)
+        XCTAssertEqual(view.debugResolvedPlaybackTime, logicalBeforeDownshift, accuracy: 0.001)
+        XCTAssertEqual(clockLayer.speed, 1.0, accuracy: 0.001)
+        XCTAssertEqual(view.debugResyncCount, initialResyncCount)
+
+        hostTime += 0.05
+        let logicalBeforeLateSample = view.debugResolvedPlaybackTime
+        view.synchronizePlaybackTime(2.4, force: false)
+        XCTAssertEqual(view.debugResolvedPlaybackTime, logicalBeforeLateSample, accuracy: 0.001)
+        XCTAssertLessThan(view.debugStandaloneClockEffectiveRate, 1.0)
+        XCTAssertGreaterThanOrEqual(view.debugStandaloneClockEffectiveRate, 0.96)
+        XCTAssertEqual(
+            clockLayer.speed, Float(view.debugStandaloneClockEffectiveRate), accuracy: 0.001)
+        XCTAssertEqual(view.debugActiveItemIDs, initialIDs)
+        XCTAssertEqual(view.debugResyncCount, initialResyncCount)
+
+        hostTime += 0.25
+        let logicalBeforeCatchUp = view.debugResolvedPlaybackTime
+        view.synchronizePlaybackTime(logicalBeforeCatchUp + 0.01, force: false)
+        XCTAssertEqual(view.debugResolvedPlaybackTime, logicalBeforeCatchUp, accuracy: 0.001)
+        XCTAssertEqual(view.debugStandaloneClockEffectiveRate, 1.0, accuracy: 0.001)
+        XCTAssertEqual(clockLayer.speed, 1.0, accuracy: 0.001)
+        XCTAssertEqual(view.debugActiveItemIDs, initialIDs)
+        XCTAssertEqual(view.debugResyncCount, initialResyncCount)
+    }
+    func testStandaloneClockBoundsNegativeDriftAndRestoresDoubleSpeedAfterFreshSample() throws {
+        let (view, window) = try makeAttachedView(width: 844, height: 390)
+        defer {
+            view.stop()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        view.setClockMode(.standalone)
+        var hostTime = CACurrentMediaTime()
+        view.debugHostTimeProvider = { hostTime }
+        let items = [
+            DanmakuItem(id: "slew-2x-a", time: 100.1, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "双速追齐一"),
+            DanmakuItem(id: "slew-2x-b", time: 100.5, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "双速追齐二"),
+        ]
+        view.apply(
+            configuration: Self.clockConfiguration(items: items, time: 100.0, rate: 2.0),
+            samplesStandaloneTime: false)
+        let clockLayer = try XCTUnwrap(view.debugStandaloneClockLayer)
+        let initialIDs = view.debugActiveItemIDs
+        let initialResyncCount = view.debugResyncCount
+
+        hostTime += 0.225
+        view.synchronizePlaybackTime(100.0, force: false)
+        XCTAssertEqual(view.debugResolvedPlaybackTime, 100.45, accuracy: 0.001)
+        XCTAssertLessThan(view.debugStandaloneClockEffectiveRate, 2.0)
+        XCTAssertGreaterThanOrEqual(view.debugStandaloneClockEffectiveRate, 1.9)
+        XCTAssertEqual(
+            clockLayer.speed, Float(view.debugStandaloneClockEffectiveRate), accuracy: 0.001)
+        XCTAssertEqual(view.debugActiveItemIDs, initialIDs)
+        XCTAssertEqual(view.debugResyncCount, initialResyncCount)
+
+        hostTime += 0.25
+        let logicalBeforeCatchUp = view.debugResolvedPlaybackTime
+        view.synchronizePlaybackTime(logicalBeforeCatchUp + 0.01, force: false)
+        XCTAssertEqual(view.debugResolvedPlaybackTime, logicalBeforeCatchUp, accuracy: 0.001)
+        XCTAssertEqual(view.debugStandaloneClockEffectiveRate, 2.0, accuracy: 0.001)
+        XCTAssertEqual(clockLayer.speed, 2.0, accuracy: 0.001)
+        XCTAssertEqual(view.debugActiveItemIDs, initialIDs)
+        XCTAssertEqual(view.debugResyncCount, initialResyncCount)
+    }
+    func testStandaloneClockResynchronizesWhenBackwardSeekExceedsBoundedAsyncLag() throws {
+        let (view, window) = try makeAttachedView(width: 844, height: 390)
+        defer {
+            view.stop()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        view.setClockMode(.standalone)
+        var hostTime = CACurrentMediaTime()
+        view.debugHostTimeProvider = { hostTime }
+        let items = [
+            DanmakuItem(id: "lag-before", time: 100.1, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "回跳前弹幕"),
+            DanmakuItem(id: "lag-after", time: 102.5, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "回跳后弹幕"),
+        ]
+        view.apply(
+            configuration: Self.clockConfiguration(items: items, time: 100.0, rate: 2.0),
+            samplesStandaloneTime: false)
+        let initialResyncCount = view.debugResyncCount
+        let initialBeginTime = try XCTUnwrap(view.debugFirstScrollAnimationBeginTime)
+
+        hostTime += 0.8
+        view.synchronizePlaybackTime(100.5, force: false)
+        XCTAssertEqual(view.debugResyncCount, initialResyncCount + 1)
+        XCTAssertEqual(view.debugResolvedPlaybackTime, 100.5, accuracy: 0.001)
+        XCTAssertEqual(view.debugStandaloneClockEffectiveRate, 2.0, accuracy: 0.001)
+        XCTAssertTrue(view.debugActiveItemIDs.contains("lag-after"))
+        XCTAssertNotEqual(view.debugFirstScrollAnimationBeginTime, initialBeginTime)
+    }
+    func testDelayedDoubleSpeedPeriodicAndSchedulerTicksDoNotTriggerFalseResync() throws {
+        let (playerView, playerWindow) = try makeAttachedView(width: 844, height: 390)
+        defer {
+            playerView.stop()
+            playerWindow.isHidden = true
+            playerWindow.rootViewController = nil
+        }
+        var playerHostTime = CACurrentMediaTime()
+        playerView.debugHostTimeProvider = { playerHostTime }
+        var playerSnapshot = (mediaTime: 0.0, isAdvancing: true, rate: 2.0)
+        playerView.debugPlayerClockSnapshotProvider = { playerSnapshot }
+        let playerItems = [
+            DanmakuItem(id: "delayed-av-a", time: 0.1, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "延迟调度一"),
+            DanmakuItem(id: "delayed-av-b", time: 0.5, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "延迟调度二"),
+        ]
+        playerView.apply(
+            configuration: Self.clockConfiguration(items: playerItems, time: 0.0, rate: 2.0))
+        let playerIDs = playerView.debugActiveItemIDs
+        let playerResyncCount = playerView.debugResyncCount
+
+        playerHostTime += 0.7
+        playerSnapshot.mediaTime = 1.4
+        playerView.debugSimulatePlayerPeriodicTickForTesting()
+        XCTAssertEqual(playerView.debugResolvedPlaybackTime, 1.4, accuracy: 0.001)
+        XCTAssertEqual(playerView.debugActiveItemIDs, playerIDs)
+        XCTAssertEqual(playerView.debugResyncCount, playerResyncCount)
+        playerView.debugTickSchedulerForTesting(at: 1.4)
+        XCTAssertEqual(playerView.debugActiveItemIDs, playerIDs)
+        XCTAssertEqual(playerView.debugResyncCount, playerResyncCount)
+
+        let (standaloneView, standaloneWindow) = try makeAttachedView(width: 844, height: 390)
+        defer {
+            standaloneView.stop()
+            standaloneWindow.isHidden = true
+            standaloneWindow.rootViewController = nil
+        }
+        standaloneView.setClockMode(.standalone)
+        var standaloneHostTime = CACurrentMediaTime()
+        standaloneView.debugHostTimeProvider = { standaloneHostTime }
+        let standaloneItems = [
+            DanmakuItem(id: "delayed-standalone-a", time: 0.1, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "延迟独立一"),
+            DanmakuItem(id: "delayed-standalone-b", time: 0.5, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "延迟独立二"),
+        ]
+        standaloneView.apply(
+            configuration: Self.clockConfiguration(items: standaloneItems, time: 0.0, rate: 2.0),
+            samplesStandaloneTime: false)
+        let standaloneIDs = standaloneView.debugActiveItemIDs
+        let standaloneResyncCount = standaloneView.debugResyncCount
+
+        standaloneHostTime += 0.7
+        standaloneView.synchronizePlaybackTime(1.4, force: false)
+        XCTAssertEqual(standaloneView.debugResolvedPlaybackTime, 1.4, accuracy: 0.001)
+        standaloneView.debugTickSchedulerForTesting(at: 1.4)
+        XCTAssertEqual(standaloneView.debugActiveItemIDs, standaloneIDs)
+        XCTAssertEqual(standaloneView.debugResyncCount, standaloneResyncCount)
+    }
+    func testTimeJumpNotificationAfterDoubleSpeedGapUsesCurrentLogicalReference() throws {
+        let (view, window) = try makeAttachedView(width: 844, height: 390)
+        defer {
+            view.stop()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        var hostTime = CACurrentMediaTime()
+        view.debugHostTimeProvider = { hostTime }
+        var snapshot = (mediaTime: 0.0, isAdvancing: true, rate: 2.0)
+        view.debugPlayerClockSnapshotProvider = { snapshot }
+        let items = [
+            DanmakuItem(id: "notify-a", time: 0.1, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "通知连续一"),
+            DanmakuItem(id: "notify-b", time: 0.5, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "通知连续二"),
+            DanmakuItem(id: "notify-seek", time: 14.1, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "通知跳转"),
+        ]
+        view.apply(configuration: Self.clockConfiguration(items: items, time: 0.0, rate: 2.0))
+        let initialIDs = view.debugActiveItemIDs
+        let initialResyncCount = view.debugResyncCount
+        XCTAssertEqual(initialIDs, Set(["notify-a", "notify-b"]))
+
+        hostTime += 0.7
+        snapshot.mediaTime = 1.4
+        view.debugHandleTimeJumpNotificationForTesting()
+        XCTAssertEqual(view.debugResolvedPlaybackTime, 1.4, accuracy: 0.001)
+        XCTAssertEqual(view.debugActiveItemIDs, initialIDs)
+        XCTAssertEqual(view.debugResyncCount, initialResyncCount)
+
+        hostTime += 0.7
+        snapshot.mediaTime = 14.0
+        view.debugHandleTimeJumpNotificationForTesting()
+        XCTAssertEqual(view.debugResyncCount, initialResyncCount + 1)
+        XCTAssertEqual(view.debugResolvedPlaybackTime, 14.0, accuracy: 0.001)
+        XCTAssertEqual(view.debugActiveItemIDs, Set(["notify-seek"]))
+    }
+    func testPlayerClockIgnoresStaleCoarseTimeAndResynchronizesOnRealSeeks() throws {
+        let (view, window) = try makeAttachedView(width: 844, height: 390)
+        defer {
+            view.stop()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        var hostTime = CACurrentMediaTime()
+        view.debugHostTimeProvider = { hostTime }
+        var snapshot = (mediaTime: 10.0, isAdvancing: true, rate: 2.0)
+        view.debugPlayerClockSnapshotProvider = { snapshot }
+        let items = [
+            DanmakuItem(id: "seek-zero", time: 0.1, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "归零弹幕"),
+            DanmakuItem(id: "seek-backward", time: 5.9, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "后跳弹幕"),
+            DanmakuItem(id: "seek-old", time: 9.8, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "原位弹幕"),
+            DanmakuItem(id: "seek-forward", time: 14.1, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "前跳弹幕"),
+        ]
+        view.apply(configuration: Self.clockConfiguration(items: items, time: 10.0, rate: 2.0))
+        var resyncCount = view.debugResyncCount
+        XCTAssertEqual(view.debugActiveItemIDs, Set(["seek-old"]))
+
+        hostTime += 0.9
+        snapshot.mediaTime = 11.8
+        view.synchronizePlaybackTime(10.9, force: false)
+        XCTAssertEqual(view.debugResolvedPlaybackTime, 11.8, accuracy: 0.001)
+        XCTAssertEqual(view.debugActiveItemIDs, Set(["seek-old"]))
+        XCTAssertEqual(view.debugResyncCount, resyncCount)
+
+        snapshot.mediaTime = 14.0
+        view.synchronizePlaybackTime(11.8, force: false)
+        resyncCount += 1
+        XCTAssertEqual(view.debugResyncCount, resyncCount)
+        XCTAssertEqual(view.debugActiveItemIDs, Set(["seek-forward"]))
+        XCTAssertNotNil(view.debugActiveBulletFrame(for: "seek-forward"))
+
+        snapshot.mediaTime = 5.5
+        view.synchronizePlaybackTime(13.9, force: false)
+        resyncCount += 1
+        XCTAssertEqual(view.debugResyncCount, resyncCount)
+        XCTAssertEqual(view.debugActiveItemIDs, Set(["seek-backward"]))
+        XCTAssertNotNil(view.debugActiveBulletFrame(for: "seek-backward"))
+
+        snapshot.mediaTime = 14.0
+        view.synchronizePlaybackTime(5.5, force: true)
+        resyncCount += 1
+        XCTAssertEqual(view.debugResyncCount, resyncCount)
+        XCTAssertEqual(view.debugActiveItemIDs, Set(["seek-forward"]))
+
+        snapshot.mediaTime = 0.0
+        view.synchronizePlaybackTime(14.0, force: false)
+        resyncCount += 1
+        XCTAssertEqual(view.debugResyncCount, resyncCount)
+        XCTAssertEqual(view.debugActiveItemIDs, Set(["seek-zero"]))
+
+        // 初始零样本（<= 0.35s）不得因全局 (previous > 0 && current == 0) 误触发 AV 重同步
+        hostTime += 0.1
+        XCTAssertEqual(view.debugResolvedPlaybackTime, 0.2, accuracy: 0.001)
+        snapshot.mediaTime = 0.0
+        view.synchronizePlaybackTime(0.0, force: false)
+        XCTAssertEqual(view.debugResyncCount, resyncCount)
+        XCTAssertEqual(view.debugActiveItemIDs, Set(["seek-zero"]))
+    }
+    func testStandaloneClockResynchronizesOnRealForwardBackwardAndZeroSeeks() throws {
+        let (view, window) = try makeAttachedView(width: 844, height: 390)
+        defer {
+            view.stop()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        view.setClockMode(.standalone)
+        var hostTime = CACurrentMediaTime()
+        view.debugHostTimeProvider = { hostTime }
+        let items = [
+            DanmakuItem(id: "standalone-zero", time: 0.1, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "归零独立弹幕"),
+            DanmakuItem(
+                id: "standalone-backward", time: 5.9, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "后跳独立弹幕"),
+            DanmakuItem(id: "standalone-old", time: 9.8, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "原位独立弹幕"),
+            DanmakuItem(
+                id: "standalone-forward", time: 14.1, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "前跳独立弹幕"),
+        ]
+        view.apply(
+            configuration: Self.clockConfiguration(items: items, time: 10.0),
+            samplesStandaloneTime: false)
+        var resyncCount = view.debugResyncCount
+        XCTAssertEqual(view.debugActiveItemIDs, Set(["standalone-old"]))
+
+        hostTime += 0.1
+        view.synchronizePlaybackTime(10.05, force: false)
+        XCTAssertEqual(view.debugResyncCount, resyncCount)
+        XCTAssertEqual(view.debugActiveItemIDs, Set(["standalone-old"]))
+
+        hostTime += 0.1
+        view.synchronizePlaybackTime(14.0, force: false)
+        resyncCount += 1
+        XCTAssertEqual(view.debugResyncCount, resyncCount)
+        XCTAssertEqual(view.debugActiveItemIDs, Set(["standalone-forward"]))
+        XCTAssertNotNil(view.debugActiveBulletFrame(for: "standalone-forward"))
+
+        hostTime += 0.1
+        view.synchronizePlaybackTime(5.5, force: false)
+        resyncCount += 1
+        XCTAssertEqual(view.debugResyncCount, resyncCount)
+        XCTAssertEqual(view.debugActiveItemIDs, Set(["standalone-backward"]))
+        XCTAssertNotNil(view.debugActiveBulletFrame(for: "standalone-backward"))
+
+        hostTime += 0.1
+        view.synchronizePlaybackTime(0.0, force: false)
+        resyncCount += 1
+        XCTAssertEqual(view.debugResyncCount, resyncCount)
+        XCTAssertEqual(view.debugActiveItemIDs, Set(["standalone-zero"]))
+        XCTAssertNotNil(view.debugActiveBulletFrame(for: "standalone-zero"))
+
+        // 初始小时间（0.2s）收到非显式零样本不得误清屏；显式 force: true 归零必须立即重排
+        hostTime += 0.2
+        XCTAssertEqual(view.debugResolvedPlaybackTime, 0.2, accuracy: 0.001)
+        view.synchronizePlaybackTime(0.0, force: false)
+        XCTAssertEqual(view.debugResyncCount, resyncCount)
+        XCTAssertEqual(view.debugActiveItemIDs, Set(["standalone-zero"]))
+
+        view.synchronizePlaybackTime(0.0, force: true)
+        resyncCount += 1
+        XCTAssertEqual(view.debugResyncCount, resyncCount)
+        XCTAssertEqual(view.debugResolvedPlaybackTime, 0.0, accuracy: 0.001)
+    }
+    func testStandaloneExplicitSeekPublisherBypassesRemoveDuplicatesAndTriggersSingleForceResync() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.isHidden = false
+        let rootVC = UIViewController()
+        window.rootViewController = rootVC
+
+        // 1. VideoDetailNativeDanmakuController + PlayerStateViewModel standalone 路径
+        let store = VideoDetailDanmakuRenderStore()
+        var renderSnapshot = VideoDetailDanmakuRenderSnapshot()
+        renderSnapshot.items = [
+            DanmakuItem(id: "explicit-zero", time: 0.1, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "显式归零"),
+            DanmakuItem(id: "explicit-10", time: 10.1, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "十秒锚点"),
+            DanmakuItem(id: "explicit-50", time: 50.1, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "五十秒目标"),
+        ]
+        renderSnapshot.itemsRevision = 1
+        renderSnapshot.isDanmakuEnabled = true
+        renderSnapshot.effectiveSettings = DanmakuSettings(hidesInPortrait: false)
+        store.update(renderSnapshot)
+
+        let spyEngine = PlayerLifecycleEngineSpy(isPlaying: true)
+        spyEngine.snapshotTime = 10.0
+        let player = PlayerStateViewModel(
+            videoURL: nil, audioURL: nil, title: "explicit seek standalone",
+            referer: "https://www.bilibili.com", engine: spyEngine)
+        let surfaceView = UIView(frame: CGRect(x: 0, y: 0, width: 844, height: 390))
+        player.attachSurface(surfaceView)
+        player.playbackClock.update(time: 10.0, duration: 120, force: true)
+        player.duration = 120
+        player.isPlaying = true
+        spyEngine.onFirstFrame?(10.0)
+
+        let controller = VideoDetailNativeDanmakuController()
+        controller.containerView.frame = CGRect(x: 0, y: 0, width: 844, height: 390)
+        rootVC.view.addSubview(controller.containerView)
+        controller.containerView.layoutIfNeeded()
+        controller.bind(store: store, playerViewModel: player) { _, _ in }
+        controller.updateLayoutContext(
+            usesLandscapePlaybackChrome: true, isPortraitFullscreen: false, isFullscreenActive: true,
+            logicalCanvasSize: nil, videoAspectRatio: 16.0 / 9.0, isLayoutTransitioning: false,
+            isAudioOnlyPlayback: false)
+
+        let nativeRenderer = try XCTUnwrap(
+            controller.containerView.rendererHostView.debugActiveRenderer as? DanmakuSynchronizedLayerView)
+        var nativeHostTime = CACurrentMediaTime()
+        nativeRenderer.debugHostTimeProvider = { nativeHostTime }
+        nativeRenderer.synchronizePlaybackTime(10.0, force: true)
+        var nativeResyncs = nativeRenderer.debugResyncCount
+
+        // 逻辑时间推进到 10.35s，此时显式 seek 回与 playbackClock.currentTime 相同的 10.0s：
+        // $currentTime.removeDuplicates 会吞掉相同值，但 explicitSeekPublisher 仍必须触发单次 force resync
+        nativeHostTime += 0.35
+        XCTAssertEqual(nativeRenderer.debugResolvedPlaybackTime, 10.35, accuracy: 0.01)
+        player.playbackClock.update(time: 10.0, duration: 120, force: true, isExplicitSeek: true)
+        nativeResyncs += 1
+        XCTAssertEqual(nativeRenderer.debugResyncCount, nativeResyncs)
+        XCTAssertEqual(nativeRenderer.debugResolvedPlaybackTime, 10.0, accuracy: 0.01)
+
+        // 显式 seek 到不同时间（50.0s）：仅触发一次 force resync，不得双触发
+        player.playbackClock.update(time: 50.0, duration: 120, force: true, isExplicitSeek: true)
+        nativeResyncs += 1
+        XCTAssertEqual(nativeRenderer.debugResyncCount, nativeResyncs)
+        XCTAssertEqual(nativeRenderer.debugResolvedPlaybackTime, 50.0, accuracy: 0.01)
+
+        // 通过 PlayerStateViewModel.seek(to:) 真入口显式 seek 回 0.0s（经由 0.2s 初始小时间场景）
+        player.playbackClock.update(time: 0.2, duration: 120, force: true, isExplicitSeek: true)
+        nativeResyncs += 1
+        XCTAssertEqual(nativeRenderer.debugResyncCount, nativeResyncs)
+        player.seek(to: 0.0)
+        nativeResyncs += 1
+        XCTAssertEqual(nativeRenderer.debugResyncCount, nativeResyncs)
+        XCTAssertEqual(nativeRenderer.debugResolvedPlaybackTime, 0.0, accuracy: 0.01)
+
+        controller.stop()
+        player.stop(reason: .userClosed)
+
+        // 2. DanmakuOverlayView.Coordinator standalone 路径
+        let hostView = DanmakuRendererHostView(frame: CGRect(x: 0, y: 0, width: 844, height: 390))
+        rootVC.view.addSubview(hostView)
+        hostView.setClockMode(.standalone)
+        hostView.layoutIfNeeded()
+        let coordinator = DanmakuOverlayView.Coordinator()
+        let clock = PlayerPlaybackClock()
+        clock.update(time: 10.0, duration: 120, force: true)
+        hostView.apply(
+            configuration: Self.clockConfiguration(items: renderSnapshot.items, time: 10.0),
+            samplesStandaloneTime: false)
+        coordinator.bind(clock: clock, clockMode: .standalone, uiView: hostView, isEnabled: true, onPlaybackTime: nil)
+
+        let coordRenderer = try XCTUnwrap(hostView.debugActiveRenderer as? DanmakuSynchronizedLayerView)
+        var coordHostTime = CACurrentMediaTime()
+        coordRenderer.debugHostTimeProvider = { coordHostTime }
+        coordRenderer.synchronizePlaybackTime(10.0, force: true)
+        var coordResyncs = coordRenderer.debugResyncCount
+
+        // 相同目标时间（10.0s）不被 removeDuplicates 吞掉，且单次触发
+        coordHostTime += 0.35
+        clock.update(time: 10.0, duration: 120, force: true, isExplicitSeek: true)
+        coordResyncs += 1
+        XCTAssertEqual(coordRenderer.debugResyncCount, coordResyncs)
+        XCTAssertEqual(coordRenderer.debugResolvedPlaybackTime, 10.0, accuracy: 0.01)
+
+        // 不同目标时间（50.0s）仅触发单次 force resync
+        clock.update(time: 50.0, duration: 120, force: true, isExplicitSeek: true)
+        coordResyncs += 1
+        XCTAssertEqual(coordRenderer.debugResyncCount, coordResyncs)
+        XCTAssertEqual(coordRenderer.debugResolvedPlaybackTime, 50.0, accuracy: 0.01)
+
+        coordinator.unbind()
+        hostView.stop()
+        window.isHidden = true
+        window.rootViewController = nil
+    }
     func testScrollingAnimationAppliesStrict120HzInLandscapeAndRemapsWithoutKeepaliveSublayer() throws {
         let (view, window) = try makeAttachedView(width: 844, height: 390)
         defer {
@@ -1626,6 +2175,65 @@ import XCTest
             controller.debugAppliedItemsRevision, controller.debugOverlaySnapshot.itemsRevision,
             "nativeController 必须在跨过 16s 桶的同一次发射立即应用新窗口")
     }
+    func testNativeDanmakuControllerResetForContentSwitchClearsActiveItemsAndRebindsCleanly() {
+        let store = VideoDetailDanmakuRenderStore()
+        var snapshotA = VideoDetailDanmakuRenderSnapshot()
+        snapshotA.items = [
+            DanmakuItem(id: "videoA-1", time: 1.0, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "旧视频弹幕"),
+        ]
+        snapshotA.itemsRevision = 1
+        snapshotA.isDanmakuEnabled = true
+        snapshotA.effectiveSettings = DanmakuSettings(hidesInPortrait: false)
+        store.update(snapshotA)
+
+        let playerA = PlayerStateViewModel(
+            videoURL: nil, audioURL: nil, title: "Video A", referer: "https://www.bilibili.com/video/BV1A",
+            metricsID: "BV1A", engine: AVPlayerHLSBridgeEngine())
+        let controller = VideoDetailNativeDanmakuController()
+        defer { controller.stop() }
+
+        controller.bind(store: store, playerViewModel: playerA) { _, _ in }
+        controller.updateLayoutContext(
+            usesLandscapePlaybackChrome: true, isPortraitFullscreen: false, isFullscreenActive: true,
+            logicalCanvasSize: CGSize(width: 430, height: 932), videoAspectRatio: 16.0 / 9.0,
+            isLayoutTransitioning: false, isAudioOnlyPlayback: false)
+        XCTAssertEqual(controller.debugOverlaySnapshot.items.map(\.id), ["videoA-1"])
+        XCTAssertNotNil(controller.debugAppliedItemsRevision)
+
+        // Switching videos in place must immediately wipe Video A's items and reset applied state.
+        controller.resetForContentSwitch()
+        XCTAssertTrue(controller.debugOverlaySnapshot.items.isEmpty)
+        XCTAssertFalse(controller.debugOverlaySnapshot.hasPresentedPlayback)
+        XCTAssertNil(controller.debugAppliedItemsRevision)
+
+        // Binding Video B must cleanly reactivate the same controller with only Video B's danmaku.
+        var snapshotB = VideoDetailDanmakuRenderSnapshot()
+        snapshotB.items = [
+            DanmakuItem(id: "videoB-1", time: 0.5, mode: 1, fontSize: 25, color: 0xFFFFFF, text: "新视频弹幕"),
+        ]
+        snapshotB.itemsRevision = 2
+        snapshotB.isDanmakuEnabled = true
+        snapshotB.effectiveSettings = DanmakuSettings(hidesInPortrait: false)
+        store.update(snapshotB)
+
+        let playerB = PlayerStateViewModel(
+            videoURL: nil, audioURL: nil, title: "Video B", referer: "https://www.bilibili.com/video/BV1B",
+            metricsID: "BV1B", engine: AVPlayerHLSBridgeEngine())
+        controller.bind(store: store, playerViewModel: playerB) { _, _ in }
+        XCTAssertEqual(controller.debugOverlaySnapshot.items.map(\.id), ["videoB-1"])
+        XCTAssertEqual(controller.debugAppliedItemsRevision, controller.debugOverlaySnapshot.itemsRevision)
+
+        // Terminating the bound player must unbind rather than freezing stale danmaku on screen.
+        playerB.stop(reason: .replacedByAnotherPlayer)
+        var emptySnapshot = VideoDetailDanmakuRenderSnapshot()
+        emptySnapshot.items = []
+        emptySnapshot.itemsRevision = 3
+        emptySnapshot.isDanmakuEnabled = true
+        emptySnapshot.effectiveSettings = DanmakuSettings(hidesInPortrait: false)
+        store.update(emptySnapshot)
+        XCTAssertTrue(controller.debugOverlaySnapshot.items.isEmpty)
+        XCTAssertFalse(controller.debugOverlaySnapshot.hasPresentedPlayback)
+    }
     func testDenseBurstPrewarmPreservesImminentCacheHitsAndCapsUrgentSyncRasterizationPerTick() async throws {
         DanmakuSharedTextGlyphCache.removeAll()
         defer { DanmakuSharedTextGlyphCache.removeAll() }
@@ -1771,6 +2379,133 @@ import XCTest
         XCTAssertEqual(
             view.debugDispatchedPrewarmBatchCount, dispatchedBatchesBeforeSlide,
             "16 秒滑窗仅追加远端尾段时不应重置预热游标导致重复派发预热")
+    }
+    func testDuoInPlaceAndFullscreenStageLoanClearLogicalCanvasSizeAndResizeRendererToFullscreenBounds() throws {
+        let splitSize = CGSize(width: 570, height: 320)
+        let duoFullscreenSize = CGSize(width: 951, height: 669)
+
+        let inlineResolved = VideoDetailNativeDanmakuLayoutPolicy.resolve(
+            VideoDetailNativeDanmakuLayoutContextInput(
+                prewarmLandscape: nil, isLandscape: false, layoutLandscape: false, isPortraitFullscreen: false,
+                isInPlaceFullscreen: false, isFullscreenStageLoaned: false, isNativeFullScreenPresented: false,
+                storedLogicalCanvasSize: splitSize))
+        XCTAssertFalse(inlineResolved.isFullscreenActive)
+        XCTAssertFalse(inlineResolved.usesLandscapePlaybackChrome)
+        XCTAssertEqual(inlineResolved.logicalCanvasSize, splitSize)
+
+        let inPlaceStageResolved = VideoDetailNativeDanmakuLayoutPolicy.resolve(
+            VideoDetailNativeDanmakuLayoutContextInput(
+                prewarmLandscape: nil, isLandscape: false, layoutLandscape: false, isPortraitFullscreen: false,
+                isInPlaceFullscreen: true, isFullscreenStageLoaned: true, isNativeFullScreenPresented: false,
+                storedLogicalCanvasSize: splitSize))
+        XCTAssertTrue(inPlaceStageResolved.isFullscreenActive)
+        XCTAssertTrue(inPlaceStageResolved.usesLandscapePlaybackChrome)
+        XCTAssertNil(
+            inPlaceStageResolved.logicalCanvasSize,
+            "Duo in-place fullscreen must clear inline logicalCanvasSize so danmaku expands to fullscreen bounds")
+
+        let stageLoanOnlyResolved = VideoDetailNativeDanmakuLayoutPolicy.resolve(
+            VideoDetailNativeDanmakuLayoutContextInput(
+                prewarmLandscape: nil, isLandscape: false, layoutLandscape: false, isPortraitFullscreen: false,
+                isInPlaceFullscreen: false, isFullscreenStageLoaned: true, isNativeFullScreenPresented: false,
+                storedLogicalCanvasSize: splitSize))
+        XCTAssertTrue(stageLoanOnlyResolved.isFullscreenActive)
+        XCTAssertTrue(stageLoanOnlyResolved.usesLandscapePlaybackChrome)
+        XCTAssertNil(stageLoanOnlyResolved.logicalCanvasSize)
+
+        // End-to-end check on VideoDetailNativeDanmakuController + DanmakuRendererHostView frame resizing.
+        let controller = VideoDetailNativeDanmakuController()
+        let hostContainer = controller.containerView
+        hostContainer.frame = CGRect(origin: .zero, size: splitSize)
+        hostContainer.layoutIfNeeded()
+        controller.updateLayoutContext(
+            usesLandscapePlaybackChrome: inlineResolved.usesLandscapePlaybackChrome,
+            isPortraitFullscreen: false,
+            isFullscreenActive: inlineResolved.isFullscreenActive,
+            logicalCanvasSize: inlineResolved.logicalCanvasSize,
+            videoAspectRatio: 16.0 / 9.0,
+            isLayoutTransitioning: false,
+            isAudioOnlyPlayback: false)
+        let rendererView = try XCTUnwrap(hostContainer.rendererHostView.subviews.first)
+        XCTAssertEqual(rendererView.frame, CGRect(origin: .zero, size: splitSize))
+
+        // Enter Duo 951x669 fullscreen stage while inline storedLogicalCanvasSize is still 570x320.
+        controller.updateLayoutContext(
+            usesLandscapePlaybackChrome: inPlaceStageResolved.usesLandscapePlaybackChrome,
+            isPortraitFullscreen: false,
+            isFullscreenActive: inPlaceStageResolved.isFullscreenActive,
+            logicalCanvasSize: inPlaceStageResolved.logicalCanvasSize,
+            videoAspectRatio: 16.0 / 9.0,
+            isLayoutTransitioning: false,
+            isAudioOnlyPlayback: false)
+        hostContainer.frame = CGRect(origin: .zero, size: duoFullscreenSize)
+        hostContainer.layoutIfNeeded()
+        XCTAssertEqual(
+            rendererView.frame, CGRect(origin: .zero, size: duoFullscreenSize),
+            "Danmaku renderer must expand to full 951x669 fullscreen canvas instead of staying at 570x320")
+
+        // Exit fullscreen back to split 570x320.
+        hostContainer.frame = CGRect(origin: .zero, size: splitSize)
+        hostContainer.layoutIfNeeded()
+        controller.updateLayoutContext(
+            usesLandscapePlaybackChrome: inlineResolved.usesLandscapePlaybackChrome,
+            isPortraitFullscreen: false,
+            isFullscreenActive: inlineResolved.isFullscreenActive,
+            logicalCanvasSize: inlineResolved.logicalCanvasSize,
+            videoAspectRatio: 16.0 / 9.0,
+            isLayoutTransitioning: false,
+            isAudioOnlyPlayback: false)
+        XCTAssertEqual(rendererView.frame, CGRect(origin: .zero, size: splitSize))
+    }
+
+    func testPortraitFeedLandscapeDanmakuHonorsDisplayAreaPresetsAcrossFullVisibleCanvas() throws {
+        let viewport = CGSize(width: 440, height: 956)
+        let band = try XCTUnwrap(
+            PortraitFeedChromePolicy.danmakuBand(
+                containerSize: viewport, aspectRatio: 16.0 / 9.0, topSafeInset: 59, bottomSafeInset: 34))
+        let pictureFrame = PortraitFeedChromePolicy.coverFrame(in: viewport, aspectRatio: 16.0 / 9.0)
+        let items = (0..<24).map { idx in
+            DanmakuItem(
+                id: "pf-area-\(idx)", time: 0.05 + Double(idx) * 0.01, mode: 1, fontSize: 25, color: 0xFFFFFF,
+                text: "测试弹幕行\(idx)这是一条较长的弹幕内容")
+        }
+
+        func maxBulletMetrics(for area: DanmakuDisplayArea) throws -> (maxY: CGFloat, laneCount: Int) {
+            let (view, window) = try makeAttachedView(width: viewport.width, height: viewport.height)
+            defer {
+                view.stop()
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            let settings = DanmakuSettings(
+                danmakuKit: DanmakuKitRenderSettings(displayArea: area, allowsDanmakuOverlap: false))
+            view.apply(configuration: DanmakuOverlayConfiguration(
+                items: items, itemsRevision: 1, currentTime: 0, isPlaying: false, playbackRate: 1, isEnabled: true,
+                hasPresentedPlayback: true, isLoadShedding: false, settings: settings, topInset: 0, bottomInset: 0,
+                videoAspectRatio: 16.0 / 9.0, itemsAreSortedUnique: true,
+                contentFrameOverride: band, pictureFrameOverride: pictureFrame))
+            view.debugScheduleForTesting(at: 0.5)
+            let frames = items.compactMap { view.debugActiveBulletFrame(for: $0.id) }
+            XCTAssertFalse(frames.isEmpty, "Expected scheduled danmaku bullets for area \(area.title)")
+            return (maxY: frames.map(\.maxY).max() ?? 0, laneCount: view.debugScrollLaneCount)
+        }
+
+        let quarter = try maxBulletMetrics(for: .topQuarter)
+        let half = try maxBulletMetrics(for: .topHalf)
+        let full = try maxBulletMetrics(for: .full)
+
+        XCTAssertLessThan(quarter.laneCount, half.laneCount)
+        XCTAssertLessThan(half.laneCount, full.laneCount)
+        XCTAssertLessThanOrEqual(
+            quarter.maxY, pictureFrame.minY + 24,
+            "1/4 area should remain concentrated near the top letterbox band above the 16:9 video")
+        XCTAssertGreaterThan(half.maxY, quarter.maxY + 80, "1/2 area must expand well past 1/4")
+        XCTAssertGreaterThan(
+            full.maxY, pictureFrame.maxY + 40,
+            "Full area must span across and below the 16:9 video instead of being trapped in top 4 lanes")
+        XCTAssertLessThanOrEqual(
+            full.maxY, band.maxY + 2,
+            "Full area must stop cleanly above the bottom uploader/progress/toolbar controls")
     }
     private static func rgbaBytes(for image: CGImage) throws -> [UInt8] {
         let width = image.width

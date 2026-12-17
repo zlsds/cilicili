@@ -835,12 +835,14 @@ private struct MineAboutSectionContent: View {
     var body: some View {
         Section {
             versionRow
-            checkUpdateRow
-            Toggle(isOn: $updateStore.autoCheckEnabled) {
-                rowLeading(.autoCheckUpdate)
+            if updateStore.upstreamChecksEnabled {
+                checkUpdateRow
+                Toggle(isOn: $updateStore.autoCheckEnabled) {
+                    rowLeading(.autoCheckUpdate)
+                }
+                .tint(appTintColor)
+                .accessibilityIdentifier("mine.about.autoCheckUpdate")
             }
-            .tint(appTintColor)
-            .accessibilityIdentifier("mine.about.autoCheckUpdate")
             HStack(spacing: 6) {
                 rowLeading(.projectAddress)
                 Spacer(minLength: 12)
@@ -1078,10 +1080,11 @@ enum MineSearchCatalog {
                 "折叠屏", "iPhone Duo", "横向底栏", "右侧竖栏",
             ]),
         MineSearchItem(
-            id: "home-search-settings", title: "首页、动态与搜索", subtitle: "首页布局、推荐来源、动态样式和搜索选项", systemImage: "newspaper",
+            id: "home-search-settings", title: "首页、动态与搜索", subtitle: "首页自定义、布局、推荐来源、动态样式和搜索选项", systemImage: "newspaper",
             section: .settings, route: .homeAndSearchSettings,
             keywords: [
-                "首页布局", "首页推荐内容来源", "推荐来源", "首页视频播放模式", "竖屏播放", "竖屏模式", "显示视频封面时长", "封面时长", "封面显示播放量", "封面播放量", "封面统计", "原生下拉刷新", "下拉刷新距离",
+                "首页自定义", "首页页面选项", "首页顶部选项", "默认打开页面", "默认首页", "视频流", "刷视频",
+                "首页布局", "首页推荐内容来源", "推荐来源", "视频流推荐来源", "视频流来源", "Story流", "Story推荐流", "普通推荐", "首页视频播放模式", "竖屏播放", "竖屏模式", "视频封面比例", "封面比例", "16:9", "16:10", "4:3", "显示视频封面时长", "封面时长", "封面显示播放量", "封面播放量", "封面统计", "原生下拉刷新", "下拉刷新距离",
                 "动态页默认样式", "动态默认样式", "打开时默认样式", "信息流布局", "经典列表", "动态页顶部选项", "动态顶部分段", "动态选项显示", "动态大标题", "瀑布流", "等高网格",
                 "显示热门搜索", "热门搜索", "热搜", "搜索",
             ]),
@@ -1089,9 +1092,10 @@ enum MineSearchCatalog {
             id: "detail-comment-settings", title: "详情与评论", subtitle: "视频简介展开、滑动切换和评论区设置",
             systemImage: "bubble.left.and.bubble.right", section: .settings, route: .detailAndCommentSettings,
             keywords: [
-                "操作按钮样式", "详情页操作按钮样式", "普通按钮", "默认展开视频页简介", "始终展开视频页简介", "展开视频页简介", "展开视频简介", "视频页简介", "视频简介",
+                "操作按钮样式", "详情页操作按钮样式", "普通按钮", "显示互动数量", "互动数量", "显示操作按钮数量", "操作按钮数量",
+                "默认展开视频页简介", "始终展开视频页简介", "展开视频页简介", "展开视频简介", "视频页简介", "视频简介",
                 "视频页简介不折叠", "不折叠", "左右滑切换简介和评论", "左右滑切换", "滑动切换评论", "全局右滑返回", "简介和评论",
-                "竖屏视频默认 16:9 窗口", "竖屏视频默认16:9", "竖屏视频", "下拉放大视频", "顶部16:9",
+                "竖屏视频默认 16:9 窗口", "竖屏视频默认16:9", "竖屏视频", "竖屏直播默认 16:9 窗口", "竖屏直播默认16:9", "竖屏直播", "直播16:9", "下拉放大视频", "下拉放大直播", "顶部16:9",
                 "长按评论显示操作", "评论默认排序", "楼中楼默认排序", "评论正文折叠行数", "评论折叠行数", "评论默认展示回复数", "默认展示前几条回复", "默认展示回复数", "少量回复直接展示",
                 "评论回复直接展示", "回复直接展开", "评论弹窗默认查看方式", "评论默认查看方式", "树状视图", "线性视图", "树状评论",
             ]),
@@ -1100,7 +1104,7 @@ enum MineSearchCatalog {
             section: .settings, route: .playbackSettings,
             keywords: [
                 "播放偏好", "进入详情自动播放", "播放顺序", "播完暂停", "顺序播放", "单个循环", "列表循环", "自动连播", "竖屏转横屏自动全屏", "横屏自动全屏", "自动全屏", "画中画播放",
-                "观看记录同步门槛", "默认画质", "蜂窝网络画质", "视频编码", "硬解优先", "视频三分手势", "双指缩放全屏", "双指放大", "双指缩小", "缩放全屏", "默认倍速",
+                "观看记录同步门槛", "默认画质", "视频默认画质", "视频默认画质（Wi-Fi）", "视频默认画质（蜂窝网络）", "Wi-Fi视频画质", "蜂窝视频画质", "蜂窝网络画质", "直播默认画质", "直播画质", "直播默认画质（Wi-Fi）", "直播默认画质（蜂窝网络）", "Wi-Fi直播画质", "蜂窝直播画质", "视频编码", "硬解优先", "视频三分手势", "双指缩放全屏", "双指放大", "双指缩小", "缩放全屏", "默认倍速",
                 "空降助手", "视频窗口底部进度条", "听视频列表排序", "播放", "画质", "解码", "自动播放", "画中画", "弹幕",
             ]),
         MineSearchItem(

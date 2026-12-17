@@ -85,6 +85,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     nonisolated struct ThreadSafeRequestSettings: Sendable {
         var preferredVideoQuality: Int? = LibraryStore.defaultPreferredVideoQuality
         var cellularPreferredVideoQuality: Int? = LibraryStore.defaultCellularPreferredVideoQuality
+        var preferredLiveQuality: Int? = LibraryStore.defaultPreferredLiveQuality
+        var cellularPreferredLiveQuality: Int? = LibraryStore.defaultCellularPreferredLiveQuality
         var playbackStreamSourcePreference: PlaybackStreamSourcePreference =
             LibraryStore.defaultPlaybackStreamSourcePreference
         var homeRecommendFeedSourcePreference: HomeRecommendFeedSourcePreference =
@@ -101,6 +103,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         let next = ThreadSafeRequestSettings(
             preferredVideoQuality: preferredVideoQuality,
             cellularPreferredVideoQuality: cellularPreferredVideoQuality,
+            preferredLiveQuality: preferredLiveQuality,
+            cellularPreferredLiveQuality: cellularPreferredLiveQuality,
             playbackStreamSourcePreference: playbackStreamSourcePreference,
             homeRecommendFeedSourcePreference: homeRecommendFeedSourcePreference,
             guestModeEnabled: guestModeEnabled, multiAccountEnabled: multiAccountEnabled,
@@ -111,6 +115,12 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         didSet { syncThreadSafeRequestSettings() }
     }
     @Published private(set) var cellularPreferredVideoQuality: Int? = defaultCellularPreferredVideoQuality {
+        didSet { syncThreadSafeRequestSettings() }
+    }
+    @Published private(set) var preferredLiveQuality: Int? = defaultPreferredLiveQuality {
+        didSet { syncThreadSafeRequestSettings() }
+    }
+    @Published private(set) var cellularPreferredLiveQuality: Int? = defaultCellularPreferredLiveQuality {
         didSet { syncThreadSafeRequestSettings() }
     }
     @Published private(set) var playbackStreamSourcePreference: PlaybackStreamSourcePreference =
@@ -180,8 +190,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var showsVideoDetailNetworkDiagnosticsButton = false
     @Published private(set) var showsVideoDetailPinnedProgressBar = false
     @Published private(set) var portraitFeedControlsPinned = defaultPortraitFeedControlsPinned
-    @Published private(set) var showsPortraitInteractionCounts = defaultShowsPortraitInteractionCounts
     @Published private(set) var portraitFeedAutoAdvanceEnabled = defaultPortraitFeedAutoAdvanceEnabled
+    @Published private(set) var portraitFeedVerticalOnlyEnabled = defaultPortraitFeedVerticalOnlyEnabled
     @Published private(set) var videoDetailAutoplayEnabled = true
     @Published private(set) var videoDetailLandscapeRotationAutoFullscreenEnabled =
         defaultVideoDetailLandscapeRotationAutoFullscreenEnabled
@@ -190,6 +200,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var videoDetailSwipeTabSwitchEnabled = defaultVideoDetailSwipeTabSwitchEnabled
     @Published private(set) var videoDetailPortraitDefaultStandardAspectEnabled =
         defaultVideoDetailPortraitDefaultStandardAspectEnabled
+    @Published private(set) var liveRoomPortraitDefaultStandardAspectEnabled =
+        defaultLiveRoomPortraitDefaultStandardAspectEnabled
     @Published private(set) var videoDetailDefaultContentTab: VideoDetailContentTab =
         defaultVideoDetailDefaultContentTab
     @Published private(set) var videoPlaybackOrder: VideoPlaybackOrder = .pause
@@ -220,9 +232,12 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var videoCoverBottomScrimEnabled = VideoCoverBottomScrimSettings.defaultIsEnabled
     @Published private(set) var showsVideoCoverDurationBadges = VideoCoverDurationBadgeSettings.defaultIsEnabled
     @Published private(set) var showsVideoCoverStats = false
+    @Published private(set) var videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
     @Published private(set) var remoteImageDiagnosticsEnabled = RemoteImageDiagnosticsSettings.defaultIsEnabled
     @Published private(set) var force120HzScrollingEnabled = false
     @Published private(set) var visibleRootTabs: [AppTab] = AppTab.defaultVisibleTabs
+    @Published private(set) var visibleHomePageOptions: [HomePageOption] = HomePageOption.defaultOrder
+    @Published private(set) var defaultHomePageOption: HomePageOption = HomePageOption.defaultDefaultPage
     @Published private(set) var visibleDynamicFeedKinds: [DynamicFeedKind] = DynamicFeedKind.defaultOrder
     @Published private(set) var visibleDynamicFeedLayoutModes: [DynamicFeedLayoutMode] =
         DynamicFeedLayoutMode.defaultOrder
@@ -235,6 +250,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     {
         didSet { syncThreadSafeRequestSettings() }
     }
+    @Published private(set) var portraitFeedStreamSourcePreference: PortraitFeedStreamSourcePreference =
+        defaultPortraitFeedStreamSourcePreference
     @Published private(set) var showsHotSearches = true
     private struct WatchLaterMembershipCache {
         let accountMID: Int?
@@ -260,6 +277,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let playbackHistorySyncThresholdSecondsKey = "cc.bili.playback.historySyncThresholdSeconds.v1"
     private static let preferredVideoQualityKey = "cc.bili.playback.preferredVideoQuality.v1"
     private static let cellularPreferredVideoQualityKey = "cc.bili.playback.cellularPreferredVideoQuality.v1"
+    private static let preferredLiveQualityKey = "cc.bili.playback.preferredLiveQuality.v1"
+    private static let cellularPreferredLiveQualityKey = "cc.bili.playback.cellularPreferredLiveQuality.v1"
     private static let playbackStreamSourcePreferenceKey = "cc.bili.playback.streamSourcePreference.v1"
     private static let videoCodecPreferenceKey = VideoCodecPreference.storageKey
     private static let forceHardwareDecodeKey = PlaybackHardwareDecodePolicy.storageKey
@@ -320,14 +339,17 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let showsVideoDetailNetworkDiagnosticsButtonKey = "cc.bili.videoDetail.showsNetworkDiagnosticsButton.v1"
     private static let showsVideoDetailPinnedProgressBarKey = "cc.bili.videoDetail.showsPinnedProgressBar.v1"
     private static let portraitFeedControlsPinnedKey = "cc.bili.videoDetail.portraitFeedControlsPinned.v1"
-    private static let showsPortraitInteractionCountsKey = "cc.bili.videoDetail.showsPortraitInteractionCounts.v1"
+    private static let legacyShowsPortraitInteractionCountsKey = "cc.bili.videoDetail.showsPortraitInteractionCounts.v1"
     private static let portraitFeedAutoAdvanceEnabledKey = "cc.bili.videoDetail.portraitFeedAutoAdvanceEnabled.v1"
+    private static let portraitFeedVerticalOnlyEnabledKey = "cc.bili.videoDetail.portraitFeedVerticalOnlyEnabled.v1"
     private static let videoDetailAutoplayEnabledKey = "cc.bili.videoDetail.autoplayEnabled.v1"
     private static let videoDetailLandscapeRotationAutoFullscreenEnabledKey = "cc.bili.videoDetail.landscapeRotationAutoFullscreenEnabled.v1"
     private static let videoDetailDefaultExpandDescriptionEnabledKey = "cc.bili.videoDetail.defaultExpandDescriptionEnabled.v1"
     private static let videoDetailSwipeTabSwitchEnabledKey = "cc.bili.videoDetail.swipeTabSwitchEnabled.v1"
     private static let videoDetailPortraitDefaultStandardAspectEnabledKey =
         "cc.bili.videoDetail.portraitDefaultStandardAspectEnabled.v1"
+    private static let liveRoomPortraitDefaultStandardAspectEnabledKey =
+        "cc.bili.live.portraitDefaultStandardAspectEnabled.v1"
     private static let videoDetailDefaultContentTabKey = "cc.bili.videoDetail.defaultContentTab.v1"
     private static let videoPlaybackOrderKey = "cc.bili.playback.videoPlaybackOrder.v1"
     private static let videoListenPlaybackOrderKey = "cc.bili.playback.videoListenPlaybackOrder.v1"
@@ -354,12 +376,15 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let remoteImageDiagnosticsEnabledKey = RemoteImageDiagnosticsSettings.storageKey
     private static let force120HzScrollingEnabledKey = RefreshRateManager.isEnabledKey
     private static let visibleRootTabsKey = "cc.bili.display.visibleRootTabs.v1"
+    private static let visibleHomePageOptionsKey = "cc.bili.home.visiblePageOptions.v1"
+    private static let defaultHomePageOptionKey = "cc.bili.home.defaultPageOption.v1"
     private static let visibleDynamicFeedKindsKey = "cc.bili.display.visibleDynamicFeedKinds.v1"
     private static let visibleDynamicFeedLayoutModesKey = "cc.bili.display.visibleDynamicFeedLayoutModes.v1"
     private static let dynamicFeedDefaultLayoutModeKey = "cc.bili.dynamic.feedLayoutMode.v1"
     private static let homeFeedLayoutKey = "cc.bili.home.feedLayout.v1"
     private static let homeVideoPlaybackModeKey = "cc.bili.home.videoPlaybackMode.v1"
     private static let homeRecommendFeedSourcePreferenceKey = "cc.bili.home.recommendFeedSourcePreference.v1"
+    private static let portraitFeedStreamSourcePreferenceKey = "cc.bili.home.portraitFeedStreamSourcePreference.v1"
     private static let showsHotSearchesKey = "cc.bili.search.showsHotSearches.v1"
     private static let retiredExperimentKeys = [
         "cc.bili.experimental.dynamicFeedCategories.v1", "cc.bili.dynamic.videoFilterExperimentEnabled.v1",
@@ -444,20 +469,24 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let supportedPlaybackRates = [0.75, 1.0, 1.25, 1.5, 2.0]
     nonisolated static let defaultPreferredVideoQuality = 112
     nonisolated static let defaultCellularPreferredVideoQuality = 64
+    nonisolated static let defaultPreferredLiveQuality = LiveStreamQuality.defaultPreferredQN
+    nonisolated static let defaultCellularPreferredLiveQuality = LiveStreamQuality.defaultCellularPreferredQN
     nonisolated static let defaultAppTintColorHex = AppThemeTintColor.defaultHex
     nonisolated static let defaultPlaybackStreamSourcePreference: PlaybackStreamSourcePreference = .app
     nonisolated static let defaultHomeRecommendFeedSourcePreference: HomeRecommendFeedSourcePreference = .app
+    nonisolated static let defaultPortraitFeedStreamSourcePreference: PortraitFeedStreamSourcePreference = .story
     nonisolated static let defaultDynamicFeedLayoutMode: DynamicFeedLayoutMode = .uniformGrid
     nonisolated static let defaultHomeFeedLayout: HomeFeedLayout = .doubleColumn
     nonisolated static let defaultHomeVideoPlaybackMode: HomeVideoPlaybackMode = .classic
     nonisolated static let defaultPortraitFeedControlsPinned = true
-    nonisolated static let defaultShowsPortraitInteractionCounts = false
     nonisolated static let defaultPortraitFeedAutoAdvanceEnabled = false
+    nonisolated static let defaultPortraitFeedVerticalOnlyEnabled = false
     nonisolated static let defaultSponsorBlockEnabled = true
     nonisolated static let defaultVideoDetailLandscapeRotationAutoFullscreenEnabled = true
     nonisolated static let defaultVideoDetailDefaultExpandDescriptionEnabled = false
     nonisolated static let defaultVideoDetailSwipeTabSwitchEnabled = true
     nonisolated static let defaultVideoDetailPortraitDefaultStandardAspectEnabled = true
+    nonisolated static let defaultLiveRoomPortraitDefaultStandardAspectEnabled = true
     nonisolated static let defaultVideoDetailDefaultContentTab: VideoDetailContentTab = .detail
     nonisolated static func storedVideoDetailDefaultContentTab(in userDefaults: UserDefaults = .standard)
         -> VideoDetailContentTab {
@@ -467,6 +496,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     nonisolated static let defaultPlaybackHistorySyncThresholdSeconds = 5
     nonisolated static let supportedPlaybackHistorySyncThresholdSeconds = [5, 10, 30]
     nonisolated static let supportedVideoQualities = BiliVideoQuality.supportedQualities
+    nonisolated static let supportedLiveQualities = LiveStreamQuality.supportedQualities
     nonisolated static let playbackCDNProbeRefreshIntervalRange: ClosedRange<Int> = 15...1440
     nonisolated static let defaultPlaybackCDNProbeRefreshIntervalMinutes = 1440
     nonisolated static let supportedRecommendMinimumDurations = [0, 30, 60, 90, 120]
@@ -484,6 +514,9 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     }
     var effectivePreferredVideoQuality: Int? {
         effectivePreferredVideoQuality(for: PlaybackEnvironment.current.networkClass)
+    }
+    var effectivePreferredLiveQuality: Int? {
+        effectivePreferredLiveQuality(for: PlaybackEnvironment.current.networkClass)
     }
     var automaticPlaybackCDNRecommendation: PlaybackCDNPreference? { playbackCDNRecommendation(allowExpired: true) }
     var activePlaybackCDNAvoidanceDescription: String? {
@@ -602,6 +635,10 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         guard let stored = userDefaults.object(forKey: key) as? Int else { return fallback }
         return stored == 0 ? nil : Self.normalizedVideoQuality(stored)
     }
+    private func readLiveQuality(_ key: String, default fallback: Int?) -> Int? {
+        guard let stored = userDefaults.object(forKey: key) as? Int else { return fallback }
+        return stored == 0 ? nil : Self.normalizedLiveQuality(stored)
+    }
     private func readMIDSet(_ key: String) -> Set<Int64> {
         Set((userDefaults.stringArray(forKey: key) ?? []).compactMap(Int64.init).filter { $0 > 0 })
     }
@@ -627,6 +664,10 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             default: Self.defaultPreferredVideoQuality)
         cellularPreferredVideoQuality = readVideoQuality(
             Self.cellularPreferredVideoQualityKey, default: Self.defaultCellularPreferredVideoQuality)
+        preferredLiveQuality = readLiveQuality(Self.preferredLiveQualityKey,
+            default: Self.defaultPreferredLiveQuality)
+        cellularPreferredLiveQuality = readLiveQuality(
+            Self.cellularPreferredLiveQualityKey, default: Self.defaultCellularPreferredLiveQuality)
         playbackStreamSourcePreference = readRaw(
             Self.playbackStreamSourcePreferenceKey, default: Self.defaultPlaybackStreamSourcePreference)
         if !skipCodecPreferenceRead {
@@ -725,10 +766,10 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         showsVideoDetailPinnedProgressBar = readBool(Self.showsVideoDetailPinnedProgressBarKey, default: false)
         portraitFeedControlsPinned = readBool(
             Self.portraitFeedControlsPinnedKey, default: Self.defaultPortraitFeedControlsPinned)
-        showsPortraitInteractionCounts = readBool(
-            Self.showsPortraitInteractionCountsKey, default: Self.defaultShowsPortraitInteractionCounts)
         portraitFeedAutoAdvanceEnabled = readBool(
             Self.portraitFeedAutoAdvanceEnabledKey, default: Self.defaultPortraitFeedAutoAdvanceEnabled)
+        portraitFeedVerticalOnlyEnabled = readBool(
+            Self.portraitFeedVerticalOnlyEnabledKey, default: Self.defaultPortraitFeedVerticalOnlyEnabled)
         videoDetailAutoplayEnabled = Self.boolValue(forKey: Self.videoDetailAutoplayEnabledKey,
             in: userDefaults) ?? true
         videoDetailLandscapeRotationAutoFullscreenEnabled = Self.boolValue(
@@ -743,6 +784,9 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         videoDetailPortraitDefaultStandardAspectEnabled = Self.boolValue(
             forKey: Self.videoDetailPortraitDefaultStandardAspectEnabledKey, in: userDefaults)
             ?? Self.defaultVideoDetailPortraitDefaultStandardAspectEnabled
+        liveRoomPortraitDefaultStandardAspectEnabled = Self.boolValue(
+            forKey: Self.liveRoomPortraitDefaultStandardAspectEnabledKey, in: userDefaults)
+            ?? Self.defaultLiveRoomPortraitDefaultStandardAspectEnabled
         videoDetailDefaultContentTab = Self.storedVideoDetailDefaultContentTab(in: userDefaults)
         videoPlaybackOrder = readRaw(Self.videoPlaybackOrderKey, default: .pause)
         videoListenPlaybackOrder = readRaw(Self.videoListenPlaybackOrderKey, default: .sequential)
@@ -756,8 +800,13 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             userDefaults.dictionary(forKey: Self.blockedHomeRecommendationUPNamesKey) as? [String: String] ?? [:]
         blockedHomeRecommendationUPMIDs = readMIDSet(Self.blockedHomeRecommendationUPMIDsKey)
         videoDetailActionButtonStyle = readRaw(Self.videoDetailActionButtonStyleKey, default: .plain)
-        showsVideoDetailActionCounts = readBool(
-            Self.showsVideoDetailActionCountsKey, default: Self.defaultShowsVideoDetailActionCounts)
+        if userDefaults.object(forKey: Self.showsVideoDetailActionCountsKey) != nil {
+            showsVideoDetailActionCounts = readBool(
+                Self.showsVideoDetailActionCountsKey, default: Self.defaultShowsVideoDetailActionCounts)
+        } else {
+            showsVideoDetailActionCounts = readBool(
+                Self.legacyShowsPortraitInteractionCountsKey, default: Self.defaultShowsVideoDetailActionCounts)
+        }
         minimizesTabBarOnScroll = readBool(Self.minimizesTabBarOnScrollKey, default: true)
         if let storedAxisRaw = userDefaults.string(forKey: Self.duoBarAxisKey),
            let unifiedAxis = DuoBarAxisPreference(rawValue: storedAxisRaw)
@@ -785,10 +834,17 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         showsVideoCoverDurationBadges = readBool(
             Self.videoCoverDurationBadgesEnabledKey, default: VideoCoverDurationBadgeSettings.defaultIsEnabled)
         showsVideoCoverStats = userDefaults.bool(forKey: VideoCoverStatsSettings.storageKey)
+        videoCoverAspectRatio = VideoCoverAspectRatio.normalized(
+            userDefaults.string(forKey: VideoCoverAspectRatio.storageKey))
         remoteImageDiagnosticsEnabled = readBool(
             Self.remoteImageDiagnosticsEnabledKey, default: RemoteImageDiagnosticsSettings.defaultIsEnabled)
         force120HzScrollingEnabled = readBool(Self.force120HzScrollingEnabledKey, default: false)
         visibleRootTabs = Self.normalizedVisibleRootTabs(userDefaults.stringArray(forKey: Self.visibleRootTabsKey))
+        let loadedHomeOptions = HomePageOption.normalizedVisibleOptions(
+            userDefaults.stringArray(forKey: Self.visibleHomePageOptionsKey))
+        visibleHomePageOptions = loadedHomeOptions
+        defaultHomePageOption = HomePageOption.normalizedDefaultPage(
+            userDefaults.string(forKey: Self.defaultHomePageOptionKey), visibleOptions: loadedHomeOptions)
         visibleDynamicFeedKinds = DynamicFeedKind.normalizedVisibleKinds(
             userDefaults.stringArray(forKey: Self.visibleDynamicFeedKindsKey))
         let loadedVisibleLayoutModes = DynamicFeedLayoutMode.normalizedVisibleModes(
@@ -806,6 +862,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         homeVideoPlaybackMode = readRaw(Self.homeVideoPlaybackModeKey, default: Self.defaultHomeVideoPlaybackMode)
         homeRecommendFeedSourcePreference = readRaw(
             Self.homeRecommendFeedSourcePreferenceKey, default: Self.defaultHomeRecommendFeedSourcePreference)
+        portraitFeedStreamSourcePreference = readRaw(
+            Self.portraitFeedStreamSourcePreferenceKey, default: Self.defaultPortraitFeedStreamSourcePreference)
         showsHotSearches = readBool(Self.showsHotSearchesKey, default: true)
     }
     private func store<T>(_ keyPath: ReferenceWritableKeyPath<LibraryStore, T>, _ value: T, key: String) {
@@ -887,6 +945,16 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         cellularPreferredVideoQuality = normalized
         userDefaults.set(normalized ?? 0, forKey: Self.cellularPreferredVideoQualityKey)
     }
+    func setPreferredLiveQuality(_ quality: Int?) {
+        let normalized = Self.normalizedLiveQuality(quality)
+        preferredLiveQuality = normalized
+        userDefaults.set(normalized ?? 0, forKey: Self.preferredLiveQualityKey)
+    }
+    func setCellularPreferredLiveQuality(_ quality: Int?) {
+        let normalized = Self.normalizedLiveQuality(quality)
+        cellularPreferredLiveQuality = normalized
+        userDefaults.set(normalized ?? 0, forKey: Self.cellularPreferredLiveQualityKey)
+    }
     func setPlaybackStreamSourcePreference(_ preference: PlaybackStreamSourcePreference) {
         storeRaw(\.playbackStreamSourcePreference, preference, key: Self.playbackStreamSourcePreferenceKey)
     }
@@ -952,6 +1020,17 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         preferred: Int?, cellular: Int?, networkClass: PlaybackEnvironment.NetworkClass) -> Int? {
         switch networkClass {
         case .cellular, .constrained: cellular ?? preferred
+        case .wifi, .unknown: preferred
+        }
+    }
+    func effectivePreferredLiveQuality(for networkClass: PlaybackEnvironment.NetworkClass) -> Int? {
+        Self.effectivePreferredLiveQuality(
+            preferred: preferredLiveQuality, cellular: cellularPreferredLiveQuality, networkClass: networkClass)
+    }
+    nonisolated static func effectivePreferredLiveQuality(
+        preferred: Int?, cellular: Int?, networkClass: PlaybackEnvironment.NetworkClass) -> Int? {
+        switch networkClass {
+        case .cellular, .constrained: cellular
         case .wifi, .unknown: preferred
         }
     }
@@ -1257,14 +1336,21 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     func setShowsVideoDetailPinnedProgressBar(_ isEnabled: Bool) {
         store(\.showsVideoDetailPinnedProgressBar, isEnabled, key: Self.showsVideoDetailPinnedProgressBarKey)
     }
+    static func storedPortraitFeedControlsPinned(userDefaults: UserDefaults = .standard) -> Bool {
+        guard userDefaults.object(forKey: Self.portraitFeedControlsPinnedKey) != nil else {
+            return Self.defaultPortraitFeedControlsPinned
+        }
+        return userDefaults.bool(forKey: Self.portraitFeedControlsPinnedKey)
+    }
+
     func setPortraitFeedControlsPinned(_ isPinned: Bool) {
         store(\.portraitFeedControlsPinned, isPinned, key: Self.portraitFeedControlsPinnedKey)
     }
-    func setShowsPortraitInteractionCounts(_ isEnabled: Bool) {
-        store(\.showsPortraitInteractionCounts, isEnabled, key: Self.showsPortraitInteractionCountsKey)
-    }
     func setPortraitFeedAutoAdvanceEnabled(_ isEnabled: Bool) {
         store(\.portraitFeedAutoAdvanceEnabled, isEnabled, key: Self.portraitFeedAutoAdvanceEnabledKey)
+    }
+    func setPortraitFeedVerticalOnlyEnabled(_ isEnabled: Bool) {
+        store(\.portraitFeedVerticalOnlyEnabled, isEnabled, key: Self.portraitFeedVerticalOnlyEnabledKey)
     }
     func setVideoDetailAutoplayEnabled(_ isEnabled: Bool) {
         store(\.videoDetailAutoplayEnabled, isEnabled, key: Self.videoDetailAutoplayEnabledKey)
@@ -1283,6 +1369,10 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     func setVideoDetailPortraitDefaultStandardAspectEnabled(_ isEnabled: Bool) {
         store(\.videoDetailPortraitDefaultStandardAspectEnabled, isEnabled,
             key: Self.videoDetailPortraitDefaultStandardAspectEnabledKey)
+    }
+    func setLiveRoomPortraitDefaultStandardAspectEnabled(_ isEnabled: Bool) {
+        store(\.liveRoomPortraitDefaultStandardAspectEnabled, isEnabled,
+            key: Self.liveRoomPortraitDefaultStandardAspectEnabledKey)
     }
     func setVideoDetailDefaultContentTab(_ tab: VideoDetailContentTab) {
         storeRaw(\.videoDetailDefaultContentTab, tab, key: Self.videoDetailDefaultContentTabKey)
@@ -1423,6 +1513,9 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     func setShowsVideoCoverStats(_ isEnabled: Bool) {
         store(\.showsVideoCoverStats, isEnabled, key: VideoCoverStatsSettings.storageKey)
     }
+    func setVideoCoverAspectRatio(_ aspectRatio: VideoCoverAspectRatio) {
+        storeRaw(\.videoCoverAspectRatio, aspectRatio, key: VideoCoverAspectRatio.storageKey)
+    }
     func setRemoteImageDiagnosticsEnabled(_ isEnabled: Bool) {
         remoteImageDiagnosticsEnabled = isEnabled
         RemoteImageDiagnosticsSettings.setEnabled(isEnabled, in: userDefaults)
@@ -1475,6 +1568,58 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         guard normalized != visibleRootTabs else { return }
         visibleRootTabs = normalized
         userDefaults.set(normalized.map(\.rawValue), forKey: Self.visibleRootTabsKey)
+    }
+    static func storedVisibleHomePageOptions(userDefaults: UserDefaults = .standard) -> [HomePageOption] {
+        HomePageOption.normalizedVisibleOptions(userDefaults.stringArray(forKey: Self.visibleHomePageOptionsKey))
+    }
+    static func storedDefaultHomePageOption(userDefaults: UserDefaults = .standard) -> HomePageOption {
+        let visible = storedVisibleHomePageOptions(userDefaults: userDefaults)
+        return HomePageOption.normalizedDefaultPage(
+            userDefaults.string(forKey: Self.defaultHomePageOptionKey), visibleOptions: visible)
+    }
+    func setHomePageOption(_ option: HomePageOption, isVisible: Bool) {
+        var options = visibleHomePageOptions
+        if isVisible {
+            guard !options.contains(option) else { return }
+            let defaultIndex = HomePageOption.defaultOrder.firstIndex(of: option) ?? options.count
+            let insertionIndex = options.firstIndex {
+                (HomePageOption.defaultOrder.firstIndex(of: $0) ?? .max) > defaultIndex
+            } ?? options.count
+            options.insert(option, at: insertionIndex)
+        } else {
+            guard options.contains(option) else { return }
+            if option.isBaseFeedPage, options.filter(\.isBaseFeedPage).count <= 1 { return }
+            options.removeAll { $0 == option }
+        }
+        setVisibleHomePageOptions(options)
+    }
+    func moveVisibleHomePageOptions(fromOffsets: IndexSet, toOffset: Int) {
+        var options = visibleHomePageOptions
+        options.move(fromOffsets: fromOffsets, toOffset: toOffset)
+        setVisibleHomePageOptions(options)
+    }
+    func setDefaultHomePageOption(_ option: HomePageOption) {
+        let normalized = HomePageOption.normalizedDefaultPage(option.rawValue, visibleOptions: visibleHomePageOptions)
+        guard normalized != defaultHomePageOption else { return }
+        defaultHomePageOption = normalized
+        userDefaults.set(normalized.rawValue, forKey: Self.defaultHomePageOptionKey)
+    }
+    func resetHomePageCustomization() {
+        setVisibleHomePageOptions(HomePageOption.defaultOrder)
+        setDefaultHomePageOption(HomePageOption.defaultDefaultPage)
+    }
+    private func setVisibleHomePageOptions(_ options: [HomePageOption]) {
+        let normalized = HomePageOption.normalizedVisibleOptions(options.map(\.rawValue))
+        if normalized != visibleHomePageOptions {
+            visibleHomePageOptions = normalized
+            userDefaults.set(normalized.map(\.rawValue), forKey: Self.visibleHomePageOptionsKey)
+        }
+        let normalizedDefault = HomePageOption.normalizedDefaultPage(
+            defaultHomePageOption.rawValue, visibleOptions: normalized)
+        if normalizedDefault != defaultHomePageOption {
+            defaultHomePageOption = normalizedDefault
+            userDefaults.set(normalizedDefault.rawValue, forKey: Self.defaultHomePageOptionKey)
+        }
     }
     func setDynamicFeedTab(_ kind: DynamicFeedKind, isVisible: Bool) {
         var kinds = visibleDynamicFeedKinds
@@ -1561,6 +1706,9 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     func setHomeVideoPlaybackMode(_ mode: HomeVideoPlaybackMode) {
         storeRaw(\.homeVideoPlaybackMode, mode, key: Self.homeVideoPlaybackModeKey)
     }
+    func setPortraitFeedStreamSourcePreference(_ preference: PortraitFeedStreamSourcePreference) {
+        storeRaw(\.portraitFeedStreamSourcePreference, preference, key: Self.portraitFeedStreamSourcePreferenceKey)
+    }
     func setShowsHotSearches(_ isEnabled: Bool) { store(\.showsHotSearches, isEnabled, key: Self.showsHotSearchesKey) }
     private static func normalizedPlaybackRate(_ rate: Double) -> Double {
         supportedPlaybackRates.contains(rate) ? rate : 1.0
@@ -1573,6 +1721,10 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         guard let quality, supportedVideoQualities.contains(quality) else { return nil }
         return quality
     }
+    private static func normalizedLiveQuality(_ quality: Int?) -> Int? {
+        guard let quality, supportedLiveQualities.contains(quality) else { return nil }
+        return quality
+    }
     private static func normalizedPlaybackCDNProbeRefreshIntervalMinutes(_ minutes: Int) -> Int {
         min(max(minutes, playbackCDNProbeRefreshIntervalRange.lowerBound),
             playbackCDNProbeRefreshIntervalRange.upperBound)
@@ -1582,6 +1734,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         return AppTab.normalizedVisibleTabs(rawValues.compactMap(AppTab.init(rawValue:)))
     }
     static func videoQualityTitle(_ quality: Int?) -> String { BiliVideoQuality.title(for: quality) }
+    static func liveQualityTitle(_ quality: Int?) -> String { LiveStreamQuality.preferenceTitle(for: quality) }
     private static func persistStringArray(_ values: [String], forKey key: String, in userDefaults: UserDefaults) {
         if values.isEmpty { userDefaults.removeObject(forKey: key) } else { userDefaults.set(values, forKey: key) }
     }

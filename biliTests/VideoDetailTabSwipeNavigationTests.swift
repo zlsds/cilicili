@@ -147,13 +147,143 @@ final class VideoDetailTabSwipeNavigationTests: XCTestCase {
         XCTAssertFalse(
             VideoDetailTabSwipeNavigationPolicy.shouldBeginSystemBackGesture(
                 swipeTabSwitchEnabled: true, selectedTab: .detail, velocity: .zero, translation: CGPoint(x: 2, y: 14)))
-        // On `.comments`, neither direction may trigger system back.
+        // On `.comments`, full-width content back stays blocked, while narrow left-edge back is enabled
+        // only when `allowsCommentsEdgeBackGesture` is true (standard non-fullscreen iPhone).
         XCTAssertFalse(
             VideoDetailTabSwipeNavigationPolicy.shouldBeginSystemBackGesture(
                 swipeTabSwitchEnabled: true, selectedTab: .comments, velocity: CGPoint(x: 500, y: 0)))
         XCTAssertFalse(
             VideoDetailTabSwipeNavigationPolicy.shouldBeginSystemBackGesture(
                 swipeTabSwitchEnabled: true, selectedTab: .comments, velocity: CGPoint(x: -500, y: 0)))
+        XCTAssertFalse(
+            VideoDetailTabSwipeNavigationPolicy.shouldBeginSystemBackGesture(
+                swipeTabSwitchEnabled: true, selectedTab: .comments, velocity: CGPoint(x: 500, y: 0),
+                isEdgeBackGesture: false, allowsCommentsEdgeBackGesture: true),
+            "Full-width content pop must remain disabled on comments tab")
+        XCTAssertTrue(
+            VideoDetailTabSwipeNavigationPolicy.shouldBeginSystemBackGesture(
+                swipeTabSwitchEnabled: true, selectedTab: .comments, velocity: CGPoint(x: 320, y: 20),
+                isEdgeBackGesture: true, allowsCommentsEdgeBackGesture: true),
+            "Left-edge rightward swipe on iPhone comments tab must begin system edge pop")
+        XCTAssertTrue(
+            VideoDetailTabSwipeNavigationPolicy.shouldBeginSystemBackGesture(
+                swipeTabSwitchEnabled: true, selectedTab: .comments, velocity: .zero, translation: .zero,
+                isEdgeBackGesture: true, allowsCommentsEdgeBackGesture: true))
+        XCTAssertFalse(
+            VideoDetailTabSwipeNavigationPolicy.shouldBeginSystemBackGesture(
+                swipeTabSwitchEnabled: true, selectedTab: .comments, velocity: CGPoint(x: 20, y: 360),
+                isEdgeBackGesture: true, allowsCommentsEdgeBackGesture: true),
+            "Vertical scroll near left edge on comments tab must reject edge pop")
+        XCTAssertFalse(
+            VideoDetailTabSwipeNavigationPolicy.shouldBeginSystemBackGesture(
+                swipeTabSwitchEnabled: true, selectedTab: .comments, velocity: CGPoint(x: -300, y: 10),
+                isEdgeBackGesture: true, allowsCommentsEdgeBackGesture: true))
+        XCTAssertFalse(
+            VideoDetailTabSwipeNavigationPolicy.shouldBeginSystemBackGesture(
+                swipeTabSwitchEnabled: true, selectedTab: .comments, velocity: CGPoint(x: 320, y: 20),
+                isEdgeBackGesture: true, allowsCommentsEdgeBackGesture: false),
+            "Non-standard-phone environments keep comments edge back disabled")
+    }
+    func testCommentsLeftEdgeSystemBackPolicyScopesToStandardPhoneOnly() {
+        // Environment scope: standard non-fullscreen iPhone only.
+        XCTAssertTrue(
+            VideoDetailTabSwipeNavigationPolicy.allowsCommentsLeftEdgeSystemBack(
+                userInterfaceIdiom: .phone, isDuoDisplay: false, isTwoColumnSplitActive: false,
+                isAnyFullscreen: false, isPortraitFeedPresentationActive: false))
+        XCTAssertFalse(
+            VideoDetailTabSwipeNavigationPolicy.allowsCommentsLeftEdgeSystemBack(
+                userInterfaceIdiom: .pad, isDuoDisplay: false, isTwoColumnSplitActive: false,
+                isAnyFullscreen: false, isPortraitFeedPresentationActive: false))
+        XCTAssertFalse(
+            VideoDetailTabSwipeNavigationPolicy.allowsCommentsLeftEdgeSystemBack(
+                userInterfaceIdiom: .phone, isDuoDisplay: true, isTwoColumnSplitActive: false,
+                isAnyFullscreen: false, isPortraitFeedPresentationActive: false))
+        XCTAssertFalse(
+            VideoDetailTabSwipeNavigationPolicy.allowsCommentsLeftEdgeSystemBack(
+                userInterfaceIdiom: .phone, isDuoDisplay: false, isTwoColumnSplitActive: true,
+                isAnyFullscreen: false, isPortraitFeedPresentationActive: false))
+        XCTAssertFalse(
+            VideoDetailTabSwipeNavigationPolicy.allowsCommentsLeftEdgeSystemBack(
+                userInterfaceIdiom: .phone, isDuoDisplay: false, isTwoColumnSplitActive: false,
+                isAnyFullscreen: true, isPortraitFeedPresentationActive: false))
+        XCTAssertFalse(
+            VideoDetailTabSwipeNavigationPolicy.allowsCommentsLeftEdgeSystemBack(
+                userInterfaceIdiom: .phone, isDuoDisplay: false, isTwoColumnSplitActive: false,
+                isAnyFullscreen: false, isPortraitFeedPresentationActive: true))
+
+        // Tab swipe touch exclusion only shields the narrow leading edge on iPhone comments tab
+        // when a poppable navigation stack exists; in-page right swipes still switch back to `.detail`.
+        XCTAssertFalse(
+            VideoDetailTabSwipeNavigationPolicy.shouldReceiveTabSwipeTouch(
+                selectedTab: .comments, leadingEdgeDistanceX: 0, containerWidth: 393,
+                allowsCommentsEdgeBackGesture: true, canPopNavigationStack: true))
+        XCTAssertFalse(
+            VideoDetailTabSwipeNavigationPolicy.shouldReceiveTabSwipeTouch(
+                selectedTab: .comments, leadingEdgeDistanceX: 19.5, containerWidth: 393,
+                allowsCommentsEdgeBackGesture: true, canPopNavigationStack: true))
+        XCTAssertTrue(
+            VideoDetailTabSwipeNavigationPolicy.shouldReceiveTabSwipeTouch(
+                selectedTab: .comments, leadingEdgeDistanceX: 20, containerWidth: 393,
+                allowsCommentsEdgeBackGesture: true, canPopNavigationStack: true))
+        XCTAssertTrue(
+            VideoDetailTabSwipeNavigationPolicy.shouldReceiveTabSwipeTouch(
+                selectedTab: .comments, leadingEdgeDistanceX: 120, containerWidth: 393,
+                allowsCommentsEdgeBackGesture: true, canPopNavigationStack: true))
+        // Non-poppable root stack, `.detail` tab, or iPad/Duo never exclude tab swipe touches.
+        XCTAssertTrue(
+            VideoDetailTabSwipeNavigationPolicy.shouldReceiveTabSwipeTouch(
+                selectedTab: .comments, leadingEdgeDistanceX: 6, containerWidth: 393,
+                allowsCommentsEdgeBackGesture: true, canPopNavigationStack: false))
+        XCTAssertTrue(
+            VideoDetailTabSwipeNavigationPolicy.shouldReceiveTabSwipeTouch(
+                selectedTab: .detail, leadingEdgeDistanceX: 6, containerWidth: 393,
+                allowsCommentsEdgeBackGesture: true, canPopNavigationStack: true))
+        XCTAssertTrue(
+            VideoDetailTabSwipeNavigationPolicy.shouldReceiveTabSwipeTouch(
+                selectedTab: .comments, leadingEdgeDistanceX: 6, containerWidth: 480,
+                allowsCommentsEdgeBackGesture: false, canPopNavigationStack: true))
+
+        // Failure requirement: tab swipe yields to edge pop on `.detail` always, and on `.comments`
+        // only when comments edge back is active.
+        XCTAssertTrue(
+            VideoDetailTabSwipeNavigationPolicy.shouldTabSwipeRequireFailureOfEdgeBackGesture(
+                swipeTabSwitchEnabled: true, selectedTab: .comments, allowsCommentsEdgeBackGesture: true))
+        XCTAssertFalse(
+            VideoDetailTabSwipeNavigationPolicy.shouldTabSwipeRequireFailureOfEdgeBackGesture(
+                swipeTabSwitchEnabled: true, selectedTab: .comments, allowsCommentsEdgeBackGesture: false))
+        XCTAssertTrue(
+            VideoDetailTabSwipeNavigationPolicy.shouldTabSwipeRequireFailureOfEdgeBackGesture(
+                swipeTabSwitchEnabled: true, selectedTab: .detail, allowsCommentsEdgeBackGesture: false))
+
+        // Excluded player frame: only standard iPhone comments-tab edge pop uses `visiblePlayerFrame`;
+        // detail tab, full-width content pop, iPad, and Duo keep original `playerFrame`.
+        let fullPlayerFrame = CGRect(x: 0, y: 59, width: 393, height: 221)
+        let collapsedVisiblePlayerFrame = CGRect(x: 0, y: 59, width: 393, height: 54)
+        XCTAssertEqual(
+            VideoDetailTabSwipeNavigationPolicy.excludedPlayerFrameForSystemBack(
+                playerFrame: fullPlayerFrame, visiblePlayerFrame: collapsedVisiblePlayerFrame,
+                selectedTab: .comments, isEdgeBackGesture: true, allowsCommentsEdgeBackGesture: true),
+            collapsedVisiblePlayerFrame)
+        XCTAssertEqual(
+            VideoDetailTabSwipeNavigationPolicy.excludedPlayerFrameForSystemBack(
+                playerFrame: fullPlayerFrame, visiblePlayerFrame: collapsedVisiblePlayerFrame,
+                selectedTab: .comments, isEdgeBackGesture: false, allowsCommentsEdgeBackGesture: true),
+            fullPlayerFrame)
+        XCTAssertEqual(
+            VideoDetailTabSwipeNavigationPolicy.excludedPlayerFrameForSystemBack(
+                playerFrame: fullPlayerFrame, visiblePlayerFrame: collapsedVisiblePlayerFrame,
+                selectedTab: .comments, isEdgeBackGesture: true, allowsCommentsEdgeBackGesture: false),
+            fullPlayerFrame)
+        XCTAssertEqual(
+            VideoDetailTabSwipeNavigationPolicy.excludedPlayerFrameForSystemBack(
+                playerFrame: fullPlayerFrame, visiblePlayerFrame: collapsedVisiblePlayerFrame,
+                selectedTab: .detail, isEdgeBackGesture: true, allowsCommentsEdgeBackGesture: true),
+            fullPlayerFrame)
+        XCTAssertEqual(
+            VideoDetailTabSwipeNavigationPolicy.excludedPlayerFrameForSystemBack(
+                playerFrame: fullPlayerFrame, visiblePlayerFrame: collapsedVisiblePlayerFrame,
+                selectedTab: .detail, isEdgeBackGesture: false, allowsCommentsEdgeBackGesture: true),
+            fullPlayerFrame)
     }
     func testHorizontalTabSwipeDirectionAxisBiasCommitAndZeroJumpHandoff() {
         // Direction & axis bias
@@ -356,13 +486,20 @@ final class VideoDetailTabSwipeNavigationTests: XCTestCase {
         bridge.loadViewIfNeeded()
         let contentPopGesture = try XCTUnwrap(navigationController.interactiveContentPopGestureRecognizer)
         let edgePopGesture = try XCTUnwrap(navigationController.interactivePopGestureRecognizer)
-        // When switched to `.comments`, system back gestures must not begin.
+        let contentController = try XCTUnwrap(
+            bridge.children.compactMap { $0 as? VideoDetailSwiftUIContainerViewController }.first)
+        let tabSwipePan = try XCTUnwrap(contentController.horizontalTabSwipePanGestureRecognizer)
+        let expectsPhoneCommentsEdgeBack = contentController.allowsCommentsLeftEdgeSystemBack
+        // When switched to `.comments`, full-width content pop must never begin; left-edge pop
+        // is restored narrowly on standard non-fullscreen iPhone only.
         selectedTab = .comments
         bridge.updateSelectedContentTab(tabBinding)
         XCTAssertFalse(bridge.gestureRecognizerShouldBegin(contentPopGesture))
-        XCTAssertFalse(bridge.gestureRecognizerShouldBegin(edgePopGesture))
+        XCTAssertEqual(bridge.gestureRecognizerShouldBegin(edgePopGesture), expectsPhoneCommentsEdgeBack)
         // Horizontal swipe controller yields to horizontally scrollable inner scroll views
-        // (such as PGC episode strips) while claiming priority over vertical-only scroll views.
+        // (such as PGC episode strips) while claiming priority over vertical-only scroll views,
+        // and yields ONLY to the enclosing navigation controller's `interactivePopGestureRecognizer`
+        // when stack depth > 1 (never arbitrary screen-edge recognizers or full-width content pop).
         let hostView = UIView(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
         let verticalScroll = UIScrollView(frame: CGRect(x: 0, y: 240, width: 400, height: 560))
         verticalScroll.contentSize = CGSize(width: 400, height: 1800)
@@ -371,12 +508,89 @@ final class VideoDetailTabSwipeNavigationTests: XCTestCase {
         horizontalScroll.contentSize = CGSize(width: 1200, height: 80)
         hostView.addSubview(horizontalScroll)
         let driver = VideoDetailTabSwipeDriver()
+        var allowsCommentsEdgeBack = true
         let controller = VideoDetailHorizontalTabSwipeController(
             driver: driver, isEnabled: { true }, currentTab: { selectedTab },
             playerFrame: { CGRect(x: 0, y: 0, width: 400, height: 225) },
-            contentFrame: { CGRect(x: 0, y: 0, width: 400, height: 800) }, onPrepareTargetScrollOffset: { _ in nil },
+            contentFrame: { CGRect(x: 0, y: 0, width: 400, height: 800) },
+            allowsCommentsEdgeBackGesture: { allowsCommentsEdgeBack },
+            onPrepareTargetScrollOffset: { _ in nil },
             onCommitTab: { selectedTab = $0 })
         controller.attach(to: hostView)
+        let arbitraryLeftEdgePan = UIScreenEdgePanGestureRecognizer()
+        arbitraryLeftEdgePan.edges = .left
+        let arbitraryUnspecifiedEdgePan = UIScreenEdgePanGestureRecognizer()
+        let arbitraryRightEdgePan = UIScreenEdgePanGestureRecognizer()
+        arbitraryRightEdgePan.edges = .right
+        // Detached host view (no enclosing UINavigationController) must never wait on any edge gesture.
+        XCTAssertFalse(
+            controller.gestureRecognizer(controller.panGestureRecognizer, shouldRequireFailureOf: edgePopGesture))
+        XCTAssertFalse(
+            controller.gestureRecognizer(controller.panGestureRecognizer, shouldRequireFailureOf: arbitraryLeftEdgePan))
+        XCTAssertFalse(
+            controller.gestureRecognizer(
+                controller.panGestureRecognizer, shouldRequireFailureOf: arbitraryUnspecifiedEdgePan))
+        // Attached inside a pushed view controller (stack depth > 1): waits ONLY on its navigation controller's
+        // `interactivePopGestureRecognizer`, never on arbitrary screen-edge pans or full-width content pop.
+        let hostRootVC = UIViewController()
+        let hostDetailVC = UIViewController()
+        hostDetailVC.view.frame = CGRect(x: 0, y: 0, width: 400, height: 800)
+        hostDetailVC.view.addSubview(hostView)
+        let hostNav = UINavigationController(rootViewController: hostRootVC)
+        let rootOnlyEdgePop = try XCTUnwrap(hostNav.interactivePopGestureRecognizer)
+        let rootOnlyController = VideoDetailHorizontalTabSwipeController(
+            driver: driver, isEnabled: { true }, currentTab: { selectedTab },
+            playerFrame: { CGRect(x: 0, y: 0, width: 400, height: 225) },
+            contentFrame: { CGRect(x: 0, y: 0, width: 400, height: 800) },
+            allowsCommentsEdgeBackGesture: { allowsCommentsEdgeBack },
+            onPrepareTargetScrollOffset: { _ in nil },
+            onCommitTab: { selectedTab = $0 })
+        rootOnlyController.attach(to: hostRootVC.view)
+        XCTAssertFalse(
+            rootOnlyController.gestureRecognizer(
+                rootOnlyController.panGestureRecognizer, shouldRequireFailureOf: rootOnlyEdgePop),
+            "Root view controller (stack depth <= 1) must not wait on edge pop")
+        hostNav.pushViewController(hostDetailVC, animated: false)
+        let hostEdgePop = try XCTUnwrap(hostNav.interactivePopGestureRecognizer)
+        let hostContentPop = try XCTUnwrap(hostNav.interactiveContentPopGestureRecognizer)
+        XCTAssertTrue(
+            controller.gestureRecognizer(controller.panGestureRecognizer, shouldRequireFailureOf: hostEdgePop),
+            "Comments tab on iPhone must yield horizontal tab swipe to enclosing interactivePopGestureRecognizer")
+        XCTAssertFalse(
+            controller.gestureRecognizer(controller.panGestureRecognizer, shouldRequireFailureOf: arbitraryLeftEdgePan),
+            "Horizontal tab swipe must not wait on unrelated left UIScreenEdgePanGestureRecognizer")
+        XCTAssertFalse(
+            controller.gestureRecognizer(
+                controller.panGestureRecognizer, shouldRequireFailureOf: arbitraryUnspecifiedEdgePan),
+            "Horizontal tab swipe must not wait on unrelated unspecified UIScreenEdgePanGestureRecognizer")
+        XCTAssertFalse(
+            controller.gestureRecognizer(controller.panGestureRecognizer, shouldRequireFailureOf: arbitraryRightEdgePan))
+        XCTAssertFalse(
+            controller.gestureRecognizer(controller.panGestureRecognizer, shouldRequireFailureOf: edgePopGesture),
+            "Horizontal tab swipe must not wait on a different navigation controller's edge pop")
+        XCTAssertFalse(
+            controller.gestureRecognizer(controller.panGestureRecognizer, shouldRequireFailureOf: hostContentPop),
+            "Horizontal tab swipe must never wait on full-width content pop")
+        allowsCommentsEdgeBack = false
+        XCTAssertFalse(
+            controller.gestureRecognizer(controller.panGestureRecognizer, shouldRequireFailureOf: hostEdgePop),
+            "When comments edge back is disabled (iPad/Duo), comments tab keeps existing behavior")
+        // Gesture cancellation path resets active interactive transition without committing a tab switch.
+        let cancelDetailSlide = UIView(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        let cancelDetailScroll = UIScrollView(frame: cancelDetailSlide.bounds)
+        let cancelCommentsSlide = UIView(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        let cancelCommentsTable = UIScrollView(frame: cancelCommentsSlide.bounds)
+        driver.registerDetailViews(
+            slideView: cancelDetailSlide, scrollView: cancelDetailScroll, hostingView: nil, isActive: false)
+        driver.registerCommentsViews(
+            slideView: cancelCommentsSlide, tableView: cancelCommentsTable, isActive: true)
+        driver.beginInteractiveDrag(from: .comments, to: .detail, containerWidth: 400, targetScrollOffset: nil)
+        XCTAssertTrue(driver.isTransitionActive)
+        controller.cancelActiveTransition()
+        XCTAssertFalse(driver.isTransitionActive)
+        XCTAssertEqual(selectedTab, .comments)
+        XCTAssertFalse(cancelCommentsSlide.isHidden)
+        XCTAssertTrue(cancelDetailSlide.isHidden)
         XCTAssertTrue(
             controller.gestureRecognizer(
                 controller.panGestureRecognizer, shouldBeRequiredToFailBy: verticalScroll.panGestureRecognizer))
@@ -384,28 +598,38 @@ final class VideoDetailTabSwipeNavigationTests: XCTestCase {
             controller.gestureRecognizer(
                 controller.panGestureRecognizer, shouldBeRequiredToFailBy: horizontalScroll.panGestureRecognizer))
         // Only the left-edge `edgePopGesture` (`interactivePopGestureRecognizer`) requires vertical
-        // scroll views to fail first on `.detail` (it fails in <1 frame for non-edge touches).
-        // Full-screen `contentPopGesture` must NOT impose `shouldBeRequiredToFailBy` on vertical
-        // scroll views, or slow vertical drags stall 175–400ms waiting on iOS's parallax pan.
+        // scroll views and horizontal tab swipe to fail first when edge pop is active (it fails in <1 frame
+        // for non-edge touches). Full-screen `contentPopGesture` must NOT impose `shouldBeRequiredToFailBy`
+        // on vertical scroll views, or slow vertical drags stall 175–400ms waiting on iOS's parallax pan.
         let detailVerticalScroll = UIScrollView(frame: CGRect(x: 0, y: 240, width: 400, height: 560))
         detailVerticalScroll.contentSize = CGSize(width: 400, height: 1800)
         bridge.view.addSubview(detailVerticalScroll)
         let detailHorizontalScroll = UIScrollView(frame: CGRect(x: 0, y: 240, width: 400, height: 80))
         detailHorizontalScroll.contentSize = CGSize(width: 1200, height: 80)
         bridge.view.addSubview(detailHorizontalScroll)
-        XCTAssertFalse(
+        XCTAssertEqual(
             bridge.gestureRecognizer(
                 edgePopGesture, shouldBeRequiredToFailBy: detailVerticalScroll.panGestureRecognizer),
-            "Comments tab disables system back, so comments vertical scroll must not wait on it")
+            expectsPhoneCommentsEdgeBack)
+        XCTAssertEqual(
+            bridge.gestureRecognizer(edgePopGesture, shouldBeRequiredToFailBy: tabSwipePan),
+            expectsPhoneCommentsEdgeBack)
+        XCTAssertFalse(
+            bridge.gestureRecognizer(
+                edgePopGesture, shouldBeRequiredToFailBy: detailHorizontalScroll.panGestureRecognizer))
         XCTAssertFalse(
             bridge.gestureRecognizer(
                 contentPopGesture, shouldBeRequiredToFailBy: detailVerticalScroll.panGestureRecognizer),
-            "Comments tab disables system back, so comments vertical scroll must not wait on it")
+            "Full-screen content pop must stay disabled on comments tab")
+        XCTAssertFalse(
+            bridge.gestureRecognizer(contentPopGesture, shouldBeRequiredToFailBy: tabSwipePan))
         selectedTab = .detail
         bridge.updateSelectedContentTab(tabBinding)
         XCTAssertTrue(
             bridge.gestureRecognizer(
                 edgePopGesture, shouldBeRequiredToFailBy: detailVerticalScroll.panGestureRecognizer))
+        XCTAssertTrue(
+            bridge.gestureRecognizer(edgePopGesture, shouldBeRequiredToFailBy: tabSwipePan))
         XCTAssertFalse(
             bridge.gestureRecognizer(
                 edgePopGesture, shouldBeRequiredToFailBy: detailHorizontalScroll.panGestureRecognizer))
@@ -546,5 +770,66 @@ final class VideoDetailTabSwipeNavigationTests: XCTestCase {
             VideoDetailContentSheetPolicy.shouldBeginVerticalPan(
                 velocity: CGPoint(x: 320, y: 20), translation: CGPoint(x: 24, y: 2)),
             "横向右滑手势应由纵向滚动容器让渡给系统全局右滑返回")
+    }
+    @MainActor func testDuoFoldedCoverDisplayKeepsCommentsEdgeBackDisabledWhileStandardPhoneEnablesIt() throws {
+        let defaults = makeUserDefaults()
+        let libraryStore = LibraryStore(userDefaults: defaults)
+        libraryStore.setVideoDetailSwipeTabSwitchEnabled(true)
+        let runtime = VideoDetailRuntimeSettingsStore()
+        runtime.bind(libraryStore)
+        let dependencies = AppDependencies()
+        let video = try JSONDecoder.bili.decode(
+            VideoItem.self,
+            from: Data(#"{"bvid":"BVCommentsEdgeBack1","title":"评论左边缘返回范围测试","dimension":{"width":1920,"height":1080}}"#.utf8))
+        let viewModel = VideoDetailViewModel(
+            seedVideo: video, api: dependencies.api, libraryStore: libraryStore,
+            sessionStore: dependencies.sessionStore, sponsorBlockService: dependencies.sponsorBlockService)
+        var selectedTab: VideoDetailContentTab = .comments
+        let tabBinding = Binding<VideoDetailContentTab>(get: { selectedTab }, set: { selectedTab = $0 })
+        let bridge = VideoDetailRotationBridgeViewController(
+            initialVideo: video, viewModel: viewModel, runtimeSettings: runtime, dependencies: dependencies,
+            openVideoOwnerRoute: nil, selectedContentTab: tabBinding, onShowNetworkDiagnostics: {},
+            onShowFavoriteFolders: {}, onShowCoinPicker: {}, onOpenCommentComposer: { _ in }, onShowDanmakuSettings: {},
+            onPresentPlayerMoreControls: { _, _ in }, onDismissPlayerMoreControls: {}, onReply: { _ in },
+            onSystemChromeVisibilityChange: { _ in }, onNavigateBack: {})
+        defer {
+            bridge.prepareForDismantle()
+            viewModel.stopPlaybackForNavigation()
+        }
+        let root = UIViewController()
+        let navigationController = UINavigationController(rootViewController: root)
+        navigationController.pushViewController(bridge, animated: false)
+        bridge.loadViewIfNeeded()
+        let contentController = try XCTUnwrap(
+            bridge.children.compactMap { $0 as? VideoDetailSwiftUIContainerViewController }.first)
+        let contentPopGesture = try XCTUnwrap(navigationController.interactiveContentPopGestureRecognizer)
+        let edgePopGesture = try XCTUnwrap(navigationController.interactivePopGestureRecognizer)
+
+        // Duo folded cover display (480x720) keeps existing comments tab back behavior unchanged.
+        let duoFoldedLayout = contentController.contentModel.layout(
+            in: CGSize(width: 480, height: 720), safeAreaTop: 0, safeAreaBottom: 0, safeAreaLeading: 0,
+            safeAreaTrailing: 0, horizontalSizeClass: .compact, rotationCoordinator: contentController.rotationCoordinator)
+        contentController.contentModel.synchronize(layout: duoFoldedLayout)
+        XCTAssertEqual(duoFoldedLayout.adaptiveMode, .compactStacked)
+        XCTAssertFalse(contentController.allowsCommentsLeftEdgeSystemBack)
+        XCTAssertFalse(bridge.gestureRecognizerShouldBegin(edgePopGesture))
+        XCTAssertFalse(bridge.gestureRecognizerShouldBegin(contentPopGesture))
+
+        // Standard iPhone compact layout (393x852) enables narrow edge pop on comments when running on phone idiom,
+        // while keeping full-width content pop disabled and fullscreen disabled.
+        let phoneLayout = contentController.contentModel.layout(
+            in: CGSize(width: 393, height: 852), safeAreaTop: 59, safeAreaBottom: 34, safeAreaLeading: 0,
+            safeAreaTrailing: 0, horizontalSizeClass: .compact, rotationCoordinator: contentController.rotationCoordinator)
+        contentController.contentModel.synchronize(layout: phoneLayout)
+        let isPhoneRuntime = UIDevice.current.userInterfaceIdiom == .phone
+        XCTAssertEqual(contentController.allowsCommentsLeftEdgeSystemBack, isPhoneRuntime)
+        XCTAssertEqual(bridge.gestureRecognizerShouldBegin(edgePopGesture), isPhoneRuntime)
+        XCTAssertFalse(bridge.gestureRecognizerShouldBegin(contentPopGesture))
+
+        // Entering portrait fullscreen immediately disables comments edge back.
+        contentController.rotationCoordinator.setPortraitFullscreen(true)
+        XCTAssertFalse(contentController.allowsCommentsLeftEdgeSystemBack)
+        XCTAssertFalse(bridge.gestureRecognizerShouldBegin(edgePopGesture))
+        XCTAssertFalse(bridge.gestureRecognizerShouldBegin(contentPopGesture))
     }
 }

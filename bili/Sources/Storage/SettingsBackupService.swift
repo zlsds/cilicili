@@ -156,12 +156,15 @@ struct RootRuntimeSettingsSnapshot: Equatable {
     var duoOuterBarAxis: DuoBarAxisPreference { duoBarAxis }
     var duoInnerBarAxis: DuoBarAxisPreference { duoBarAxis }
     var visibleRootTabs: [AppTab] = AppTab.defaultVisibleTabs
+    var visibleHomePageOptions: [HomePageOption] = HomePageOption.defaultOrder
+    var defaultHomePageOption: HomePageOption = HomePageOption.defaultDefaultPage
     var appTintColorHex: String = LibraryStore.defaultAppTintColorHex
     var appIconStyle: AppIconStyle = .defaultStyle
     var videoDetailActionButtonStyle: VideoDetailActionButtonStyle = .plain
     var showsVideoDetailActionCounts: Bool = LibraryStore.defaultShowsVideoDetailActionCounts
     var showsVideoCoverDurationBadges: Bool = VideoCoverDurationBadgeSettings.defaultIsEnabled
     var showsVideoCoverStats = false
+    var videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
     var visibleDynamicFeedKinds: [DynamicFeedKind] = DynamicFeedKind.defaultOrder
     var visibleDynamicFeedLayoutModes: [DynamicFeedLayoutMode] = DynamicFeedLayoutMode.defaultOrder
     var commentBodyCollapseLineLimit: Int = LibraryStore.defaultCommentBodyCollapseLineLimit
@@ -176,12 +179,16 @@ extension RootRuntimeSettingsSnapshot {
         self.init(
             appearanceMode: libraryStore.appearanceMode, minimizesTabBarOnScroll: libraryStore.minimizesTabBarOnScroll,
             duoBarAxis: libraryStore.duoBarAxis,
-            visibleRootTabs: libraryStore.visibleRootTabs, appTintColorHex: libraryStore.appTintColorHex,
+            visibleRootTabs: libraryStore.visibleRootTabs,
+            visibleHomePageOptions: libraryStore.visibleHomePageOptions,
+            defaultHomePageOption: libraryStore.defaultHomePageOption,
+            appTintColorHex: libraryStore.appTintColorHex,
             appIconStyle: libraryStore.appIconStyle,
             videoDetailActionButtonStyle: libraryStore.videoDetailActionButtonStyle,
             showsVideoDetailActionCounts: libraryStore.showsVideoDetailActionCounts,
             showsVideoCoverDurationBadges: libraryStore.showsVideoCoverDurationBadges,
             showsVideoCoverStats: libraryStore.showsVideoCoverStats,
+            videoCoverAspectRatio: libraryStore.videoCoverAspectRatio,
             visibleDynamicFeedKinds: libraryStore.visibleDynamicFeedKinds,
             visibleDynamicFeedLayoutModes: libraryStore.visibleDynamicFeedLayoutModes,
             commentBodyCollapseLineLimit: libraryStore.commentBodyCollapseLineLimit,
@@ -222,11 +229,25 @@ extension DynamicRuntimeSettingsSnapshot {
 private struct VisibleRootTabsEnvironmentKey: EnvironmentKey {
     static let defaultValue: [AppTab] = AppTab.defaultVisibleTabs
 }
+private struct VisibleHomePageOptionsEnvironmentKey: EnvironmentKey {
+    static let defaultValue: [HomePageOption] = HomePageOption.defaultOrder
+}
+private struct DefaultHomePageOptionEnvironmentKey: EnvironmentKey {
+    static let defaultValue: HomePageOption = HomePageOption.defaultDefaultPage
+}
 
 extension EnvironmentValues {
     var visibleRootTabs: [AppTab] {
         get { self[VisibleRootTabsEnvironmentKey.self] }
         set { self[VisibleRootTabsEnvironmentKey.self] = newValue }
+    }
+    var visibleHomePageOptions: [HomePageOption] {
+        get { self[VisibleHomePageOptionsEnvironmentKey.self] }
+        set { self[VisibleHomePageOptionsEnvironmentKey.self] = newValue }
+    }
+    var defaultHomePageOption: HomePageOption {
+        get { self[DefaultHomePageOptionEnvironmentKey.self] }
+        set { self[DefaultHomePageOptionEnvironmentKey.self] = newValue }
     }
 }
 
@@ -252,7 +273,6 @@ struct VideoDetailRuntimeSettingsSnapshot: Equatable {
     var showsNetworkDiagnosticsButton = false
     var showsPinnedProgressBar = false
     var portraitFeedControlsPinned = LibraryStore.defaultPortraitFeedControlsPinned
-    var showsPortraitInteractionCounts = LibraryStore.defaultShowsPortraitInteractionCounts
     var preferredVideoQuality: Int? = LibraryStore.defaultPreferredVideoQuality
     var effectivePlaybackCDNPreference: PlaybackCDNPreference = .automatic
     var minimizesTabBarOnScroll = true
@@ -284,7 +304,6 @@ struct VideoDetailRuntimeSettingsSnapshot: Equatable {
                 showsNetworkDiagnosticsButton: store.showsVideoDetailNetworkDiagnosticsButton,
                 showsPinnedProgressBar: store.showsVideoDetailPinnedProgressBar,
                 portraitFeedControlsPinned: store.portraitFeedControlsPinned,
-                showsPortraitInteractionCounts: store.showsPortraitInteractionCounts,
                 preferredVideoQuality: store.effectivePreferredVideoQuality,
                 effectivePlaybackCDNPreference: store.effectivePlaybackCDNPreference,
                 minimizesTabBarOnScroll: store.minimizesTabBarOnScroll,

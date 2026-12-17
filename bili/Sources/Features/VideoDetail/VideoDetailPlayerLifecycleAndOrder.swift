@@ -544,7 +544,7 @@ extension VideoDetailViewModel {
             cancelPlaybackTransitionReleaseTask()
         }
         let snapshot = player.makePlaybackTransitionSnapshot()
-        let fallbackCoverURL = playbackTransitionCoverURL()
+        let fallbackCoverURL = isPortraitFeedPresentationActive ? nil : playbackTransitionCoverURL()
         if !keepsPlaybackActive { player.prepareForVisualPlaybackTransition() }
         playbackTransitionPlayerViewModel = player
         playbackTransitionSnapshot = snapshot
@@ -925,7 +925,8 @@ extension VideoDetailViewModel {
             (detail.isPGCEpisode && videoListenPgcSeasonID == detail.pgcSeasonID) ? videoListenPgcSeasonInfo : nil
         let needsPgcSeasonLoad = detail.isPGCEpisode && cachedSeason == nil
         let currentAction = VideoPlaybackCompletionResolver.resolve(
-            order: order, detail: detail, selectedCID: selectedCID, pgcSeasonInfo: cachedSeason, relatedVideos: related,
+            order: order, detail: detail, selectedCID: selectedCID, pgcSeasonInfo: cachedSeason,
+            relatedVideos: playbackRelatedRecommendations,
             visitedRelatedKeys: autoPlayRelatedVisitedKeys)
         let needsRelatedLoad =
             order == .autoPlayRelated && !detail.isPGCEpisode && currentAction == .pause && related.isEmpty
@@ -954,7 +955,7 @@ extension VideoDetailViewModel {
             self.performStandardPlaybackCompletionAction(
                 VideoPlaybackCompletionResolver.resolve(
                     order: self.libraryStore.videoPlaybackOrder, detail: self.detail, selectedCID: self.selectedCID,
-                    pgcSeasonInfo: pgcSeason, relatedVideos: self.related,
+                    pgcSeasonInfo: pgcSeason, relatedVideos: self.playbackRelatedRecommendations,
                     visitedRelatedKeys: self.autoPlayRelatedVisitedKeys))
         }
     }
