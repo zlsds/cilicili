@@ -2,6 +2,15 @@
 
 更新于 2026-12-19（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-19 MPV 3× 倍速追帧（待 1053 真机验证）
+
+- 分支 `fix/4k60-3x-framedrop-1053` 基于 `21941b08`，提交 `fix(player): allow MPV decoder drops above 2x`。保留 2.2.1 (1052)，由发布流程升版。
+- 1052 播放 `BV1qRycz8ETt` 时，iPhone 17 Pro Max 在 2× 稳定上屏 120 fps，3× 降到约 9–10 fps，音频领先增至 1.37 秒。iPad 在 3× 仍接近 120 fps。iPhone 的帧间隔符合 mpv 连续丢帧约 100 ms 后强制绘制的行为。耗时集中在哪个阶段尚未测量。
+- 倍速命令成功后，超过 2× 设 `framedrop=decoder+vo`，其余设 `vo`。mpv 只在落后时请求跳过非参考帧。保留原有硬解、精确定位和逐秒诊断。切回 `vo` 或暂停不会直接清空已有请求，正常 seek 会重置。
+- 已验证 11 项独立 XCTest 通过。引擎和测试通过 iOS 真机与模拟器 SDK 类型检查，引擎警告与基线相同。Mac 上用 FFmpeg 9.1 和 VideoToolbox 对比 120 帧合成片，启用 NONREF 后 HEVC 解出 61 帧，AV1 仍为 120 帧。macOS mpv 0.42.0 已验证加载、切速、seek 和重载。未打包或装机。
+- 待验收：关闭弹幕，同片连续 3× 至少 10 秒。跳过首个过渡窗口，观察 `hwdecCurrent=videotoolbox`、上屏约 60 fps 以上、p95 不超过 25 ms、音画差绝对值低于 50 ms 且不累积。切回 2× / 1× 后应在 1 秒内恢复约 120 / 60 fps，稳态 `decDropD=0`。复测长按、锁定、暂停、定位、切清晰度和 iPad。
+- 备选方案（未实施）：若仍持续落后且 `decDropD=0`，先在隔离版 mpv 的 `check_framedrop`、`send_packet` 统计请求数、实际 skip_frame 和可跳过帧数。仅当 HEVC 确有非参考帧且未跳过时，才在送解码前跳过已确认仅含非参考图像的完整访问单元。保留参数集、参考帧和不确定数据。AV1 需按帧头判断引用刷新和重复显示。若切回低倍速仍丢解码帧，关闭解码丢帧时显式清零请求。暂不改 VO 的 100 ms 保护。
+
 ## 2026-12-19 隔离分支的 MPV 帧率诊断
 
 - 分支 `diag/mpv-pacing-collector-1052` 从 `release/installed` 的 `7fd00eb0` 创建。提交 `feat(player): collect opt-in MPV presentation and decode diagnostics` 保留 2.2.1 (1051)，未改播放策略。

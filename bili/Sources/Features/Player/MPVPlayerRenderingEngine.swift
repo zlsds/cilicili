@@ -48,6 +48,14 @@ nonisolated struct MPVSpeedGenerationState: Sendable {
     }
 }
 
+nonisolated enum MPVFrameDropPolicy {
+    static func mode(for rate: Double, speedStatus: Int32) -> String? {
+        guard speedStatus >= 0 else { return nil }
+        // Let mpv skip non-reference frames only when high-speed playback falls behind.
+        return rate > 2 ? "decoder+vo" : "vo"
+    }
+}
+
 nonisolated enum MPVAudioRouteChangePolicy {
     static func isRouteChangingReason(_ reason: AVAudioSession.RouteChangeReason) -> Bool {
         switch reason {
@@ -671,7 +679,13 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private func applySpeedLocked(_ handle: OpaquePointer, rate: Double) -> Int32 {
             let generation = self.speedGeneration.next()
             var used: Int32 = 0
-            return ciliSpeedCmd(handle, rate, generation, &used)
+            let status = ciliSpeedCmd(handle, rate, generation, &used)
+            // Keep this on the speed queue, including the paused setup before loadfile.
+            // Changing vd-lavc-* at runtime would rebuild the video chain and seek.
+            if let mode = MPVFrameDropPolicy.mode(for: rate, speedStatus: status) {
+                Self.setPropertyString(handle, "framedrop", mode)
+            }
+            return status
         }
 
         func setAudioState(volumePercent: Double, isMuted: Bool) {
