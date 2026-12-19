@@ -473,6 +473,56 @@ private struct PlaybackSettingsWatchLaterTile: View {
     }
 }
 
+enum PlaybackRate3x1080p60MitigationPolicy {
+    static let targetQuality = 116
+    static let minHighFrameRate: Double = 50
+
+    static func candidate(
+        playbackRate: BiliPlaybackRate,
+        speedBoostPhase: PlayerSpeedBoostPhase,
+        isVideoMode: Bool,
+        isSwitchingPlayQuality: Bool,
+        activeVariant: PlayVariant?,
+        availableVariants: [PlayVariant]
+    ) -> PlayVariant? {
+        guard playbackRate == .x30,
+            speedBoostPhase == .idle || speedBoostPhase == .locked,
+            isVideoMode,
+            !isSwitchingPlayQuality,
+            let activeVariant,
+            isHighLoadAbove1080p60(activeVariant)
+        else { return nil }
+
+        return availableVariants.first { candidate in
+            guard candidate.id != activeVariant.id,
+                candidate.quality == targetQuality,
+                candidate.isPlayable,
+                !candidate.isAvailabilityPending,
+                candidate.isHardwareDecodingCompatible,
+                candidate.dynamicRange == activeVariant.dynamicRange,
+                let video = candidate.videoStream,
+                let width = video.width, let height = video.height,
+                let fps = DASHStream.numericFrameRate(from: video.frameRate)
+            else { return false }
+            let shortSide = min(width, height)
+            let longSide = max(width, height)
+            return shortSide > 0 && shortSide <= 1080 && longSide <= 1920 && fps >= minHighFrameRate
+        }
+    }
+
+    static func isHighLoadAbove1080p60(_ variant: PlayVariant) -> Bool {
+        guard let video = variant.videoStream,
+            let width = video.width, let height = video.height,
+            let fps = DASHStream.numericFrameRate(from: video.frameRate)
+        else { return false }
+        return min(width, height) > 1080 && fps >= minHighFrameRate
+    }
+
+    static func canApplyTap(displayedCandidateID: String, freshCandidate: PlayVariant?) -> Bool {
+        freshCandidate?.id == displayedCandidateID
+    }
+}
+
 struct PlaybackSettingsInlineSelectorsCard: View {
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -522,7 +572,44 @@ struct PlaybackSettingsInlineSelectorsCard: View {
                     }
                 }
             }.sensoryFeedback(.selection, trigger: viewModel.playbackRate)
+            if let candidate = current1080p60MitigationCandidate {
+                Button {
+                    let fresh = current1080p60MitigationCandidate
+                    guard PlaybackRate3x1080p60MitigationPolicy.canApplyTap(
+                        displayedCandidateID: candidate.id, freshCandidate: fresh),
+                        let fresh
+                    else { return }
+                    detailViewModel.selectPlayVariant(fresh, usesCurrentIntentOnly: true)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "gauge.with.dots.needle.33percent")
+                            .font(.footnote.weight(.medium))
+                        Text("3× 时改用 1080P 高帧率")
+                            .font(.footnote.weight(.medium))
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(appTintColor)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, minHeight: PlaybackSettingsLayoutPolicy.selectorPillMinHeight)
+                    .background(style.activeTileBackground(tint: appTintColor), in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(style.activeTileBorder(tint: appTintColor), lineWidth: 0.7)
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("ui.player.speed.1080p60")
+            }
         }
+    }
+    private var current1080p60MitigationCandidate: PlayVariant? {
+        PlaybackRate3x1080p60MitigationPolicy.candidate(
+            playbackRate: viewModel.playbackRate,
+            speedBoostPhase: viewModel.speedBoostModel.phase,
+            isVideoMode: detailViewModel.playbackContentMode == .video && !detailViewModel.isVideoListenModeEnabled,
+            isSwitchingPlayQuality: detailViewModel.isSwitchingPlayQuality,
+            activeVariant: detailViewModel.selectedPlayVariant,
+            availableVariants: detailViewModel.playVariants)
     }
     private func speedPillButton(rate: BiliPlaybackRate, expandsHorizontally: Bool) -> some View {
         let isSelected = viewModel.playbackRate == rate

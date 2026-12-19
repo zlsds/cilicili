@@ -481,7 +481,14 @@ extension VideoDetailViewModel {
         pendingPlayVariantID = nil
         isSwitchingPlayQuality = false
     }
-    func selectPlayVariant(_ variant: PlayVariant) {
+    nonisolated static func resolveManualSwitchShouldResumePlayback(
+        initialIntent: Bool,
+        currentIntent: Bool,
+        usesCurrentIntentOnly: Bool
+    ) -> Bool {
+        usesCurrentIntentOnly ? currentIntent : (initialIntent || currentIntent)
+    }
+    func selectPlayVariant(_ variant: PlayVariant, usesCurrentIntentOnly: Bool = false) {
         guard !isPlaybackInvalidatedForNavigation else { return }
         guard variant.isPlayable else {
             if variant.isAvailabilityPending { resolveAdvertisedPlayVariant(variant) }
@@ -524,7 +531,10 @@ extension VideoDetailViewModel {
                 self.pendingPlayVariantID == variantID
             else { return }
             let resumeTime = max(initialResumeTime, self.currentPlaybackResumeTime())
-            let shouldResumePlayback = initialShouldResumePlayback || self.currentPlaybackIntent()
+            let shouldResumePlayback = Self.resolveManualSwitchShouldResumePlayback(
+                initialIntent: initialShouldResumePlayback,
+                currentIntent: self.currentPlaybackIntent(),
+                usesCurrentIntentOnly: usesCurrentIntentOnly)
             let playbackRate = self.stablePlayerViewModel?.playbackRate ?? initialPlaybackRate
             self.selectedPlayVariant = variant
             self.playbackFallbackMessage = nil
