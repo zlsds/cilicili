@@ -3315,7 +3315,13 @@ struct LocalHLSBridge: Sendable {
             for: audioTrack, durationHint: durationHint, headers: headers, metricsID: metricsID)
         let videoRenditions = try await makeVideoRenditions(
             for: videoTracks, durationHint: durationHint, headers: headers, metricsID: metricsID)
-        let audioRendition = try await audioRenditionTask
+        let audioRendition: HLSRendition
+        do { audioRendition = try await audioRenditionTask }
+        catch {
+            try Task.checkCancellation()
+            if error is CancellationError { throw error }
+            throw HLSAudioBootstrapFailure(cause: error)
+        }
         let renditionMilliseconds = PlayerMetricsLog.elapsedMilliseconds(since: start)
         PlayerMetricsLog.logger.info(
             "hlsBridgeRenditionsReady elapsedMs=\(renditionMilliseconds, format: .fixed(precision: 1), privacy: .public) videoVariants=\(videoRenditions.count, privacy: .public) videoRefs=\(videoRenditions.first?.references.count ?? 0, privacy: .public) audioRefs=\(audioRendition.references.count, privacy: .public)"

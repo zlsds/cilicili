@@ -200,7 +200,7 @@ extension VideoDetailViewModel {
             #endif
             let standbyPlayer = PlayerStateViewModel(
                 videoURL: variant.videoURL, audioURL: variant.audioURL,
-                videoStream: variant.videoStream, audioStream: variant.audioStream,
+                videoStream: variant.videoStream, audioStream: variant.audioStream, advertisedAudio: data.dash?.audio ?? [],
                 alternateVideoRenditions: [], title: nextVideo.title,
                 authorName: nextVideo.owner?.name, referer: "https://www.bilibili.com/video/\(targetBVID)",
                 durationHint: nextVideo.duration.map(TimeInterval.init), resumeTime: 0,

@@ -23,6 +23,15 @@ enum BiliHLSManifestBuilderError: LocalizedError {
     }
 }
 
+nonisolated struct HLSAudioBootstrapFailure: LocalizedError {
+    let cause: Error
+    var errorDescription: String? { cause.localizedDescription }
+}
+
+nonisolated struct HLSAudioRoutesExhausted: LocalizedError {
+    var errorDescription: String? { DASHAudioRecovery.exhausted }
+}
+
 enum BiliHLSManifestBuilder {
     static func make(source: PlayerStreamSource, shouldValidateHardwareDecoding: Bool = true,
         includesAlternateVideoRenditions: Bool = true, onRemoteFailure: HLSRemoteFailureHandler? = nil
@@ -50,17 +59,43 @@ enum BiliHLSManifestBuilder {
                         fallbackURLs: rendition.videoStream.backupPlayURLs(cdnPreference: source.cdnPreference),
                         stream: rendition.videoStream, mediaType: .video, dynamicRange: rendition.dynamicRange)
                 } : []
-            bridge = try await LocalHLSBridge.make(videoTracks: [primaryVideoTrack] + alternateVideoTracks,
-                audioTrack: HLSBridgeTrack(url: audioURL, fallbackURLs: source.audioStream?.fallbackPlayURLs(
-                        cdnPreference: source.cdnPreference, selectedURL: audioURL) ?? [],
-                    stream: source.audioStream, mediaType: .audio), durationHint: source.durationHint, headers: headers,
-                metricsID: source.metricsID, onRemoteFailure: onRemoteFailure)
+            let audioChoices = source.audioRecoveryTracks
+            let primaryTrack = HLSBridgeTrack(url: audioURL,
+                fallbackURLs: audioChoices.first.map { Array($0.urls.dropFirst()) } ??
+                    source.audioStream?.fallbackPlayURLs(cdnPreference: source.cdnPreference, selectedURL: audioURL) ?? [],
+                stream: source.audioStream, mediaType: .audio)
+            let tracks = [primaryTrack] + audioChoices.dropFirst().compactMap { choice -> HLSBridgeTrack? in
+                guard let url = choice.urls.first, choice.stream.segmentBase?.indexByteRange != nil else { return nil }
+                return HLSBridgeTrack(url: url, fallbackURLs: Array(choice.urls.dropFirst()),
+                    stream: choice.stream, mediaType: .audio)
+            }
+            bridge = try await resolveAudioBridge(count: tracks.count, eligible: !audioChoices.isEmpty) { i in
+                try await LocalHLSBridge.make(videoTracks: [primaryVideoTrack] + alternateVideoTracks,
+                    audioTrack: tracks[i], durationHint: source.durationHint,
+                    headers: i == 0 ? headers : DASHAudioRecovery.mediaHeaders(headers),
+                    metricsID: source.metricsID, onRemoteFailure: onRemoteFailure)
+            }
+        } catch let exhausted as HLSAudioRoutesExhausted {
+            throw exhausted
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             PlayerMetricsLog.logger.error("hlsManifestFailed error=\(error.localizedDescription, privacy: .public)")
             throw BiliHLSManifestBuilderError.manifestGenerationFailed(error.localizedDescription)
         }
         return BiliHLSPlaybackManifest(masterPlaylistURL: bridge.masterPlaylistURL, bridge: bridge, headers: headers,
             mediaTimeOffset: bridge.mediaTimeOffset)
+    }
+    static func resolveAudioBridge<Value>(count: Int, eligible: Bool, build: (Int) async throws -> Value) async throws -> Value {
+        for i in 0..<count {
+            try Task.checkCancellation()
+            do { return try await build(i) }
+            catch let failure as HLSAudioBootstrapFailure {
+                try Task.checkCancellation()
+                guard eligible else { throw failure.cause }
+            }
+        }
+        throw HLSAudioRoutesExhausted()
     }
     private static func makeAudioOnlyManifest(
         source: PlayerStreamSource, shouldValidateHardwareDecoding: Bool, onRemoteFailure: HLSRemoteFailureHandler?

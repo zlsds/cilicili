@@ -234,8 +234,13 @@ nonisolated struct MPVTemporaryRateEdgeTrace: Sendable {
     }
 }
 
+nonisolated private enum MPVAudioRecoveryEvent: String, Sendable {
+    case primaryReady, trying, attached, exhausted
+}
+
 nonisolated private enum MPVRuntimeEvent: Sendable {
     case fileLoaded
+    case audioRecovery(MPVAudioRecoveryEvent)
     case videoReconfig
     case playbackRestart
     case endFileEOF
@@ -256,6 +261,8 @@ nonisolated private enum MPVRuntimeEvent: Sendable {
 nonisolated private struct MPVLoadRequest: Sendable {
     let primaryURL: String
     let audioFiles: [String]
+    let fallbackAudio: [String]?
+    let recoveryHeaders: MPVHTTPHeaderConfiguration
     let headers: MPVHTTPHeaderConfiguration
     let resumeTime: TimeInterval
     let isVideoEnabled: Bool
@@ -348,6 +355,16 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var wakeupToken: UnsafeMutableRawPointer?
         private var retainedLayerBox: RetainedMPVLayerBox?
         private var currentGeneration: Int = 0
+        private var audioRecoveryURL: String?
+        private var expectedAudioURL: String?
+        private var audioRecoveryEpoch: UInt64 = 0
+        private var audioRecoveryDeadline: DispatchTime?
+        private var audioVerificationDeadline: DispatchTime?
+        private var exhaustedAudioRecovery = false
+        private var remainingAudio: [String] = []
+        private var recoveryHeaders: MPVHTTPHeaderConfiguration?
+        private var pendingAudioCommand: UInt64?
+        private var nextAudioCommand: UInt64 = 1024
         private var speedGeneration = MPVSpeedGenerationState()
         private var isShutDown = false
 
@@ -457,6 +474,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     if event.pointee.event_id == MPV_EVENT_SHUTDOWN { return }
                 }
 
+                self.cancelAudioRecovery(handle)
+                self.audioRecoveryURL = request.fallbackAudio == nil ? nil : request.primaryURL
+                self.expectedAudioURL = request.fallbackAudio == nil ? nil : request.audioFiles.first
+                self.exhaustedAudioRecovery = false
+                self.remainingAudio = request.fallbackAudio ?? []
+                self.recoveryHeaders = request.recoveryHeaders
                 self.currentGeneration = request.generation
 
                 Self.setFlagProperty(handle, "pause", true)
@@ -492,6 +515,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         func setPaused(_ paused: Bool) {
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
+                guard paused || (self.audioRecoveryURL == nil && !self.exhaustedAudioRecovery) else { return }
                 Self.setFlagProperty(handle, "pause", paused)
             }
         }
@@ -614,6 +638,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 }
                 self.isShutDown = true
                 if let handle = self.mpv {
+                    self.cancelAudioRecovery(handle)
                     mpv_set_wakeup_callback(handle, nil, nil)
                     self.mpv = nil
                     mpv_terminate_destroy(handle)
@@ -635,6 +660,93 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     additionalCleanup?()
                 }
                 _ = layerBox
+            }
+        }
+
+        private func cancelAudioRecovery(_ handle: OpaquePointer) {
+            if let pendingAudioCommand { mpv_abort_async_command(handle, pendingAudioCommand) }
+            self.pendingAudioCommand = nil
+            audioRecoveryEpoch &+= 1
+            audioRecoveryDeadline = nil
+            audioVerificationDeadline = nil
+            audioRecoveryURL = nil
+            expectedAudioURL = nil
+            remainingAudio.removeAll(keepingCapacity: false)
+            recoveryHeaders = nil
+        }
+
+        private static func stringProperty(_ handle: OpaquePointer, _ key: String) -> String? {
+            guard let ptr = mpv_get_property_string(handle, key) else { return nil }
+            defer { mpv_free(ptr) }
+            return String(cString: ptr)
+        }
+
+        // mpv publishes FILE_LOADED after opening the external demuxer, not after
+        // decoding audio. A selected track plus its decoded input format is the
+        // signal; neither a track entry nor audible output is required by itself.
+        private static func externalAudioIsReady(_ handle: OpaquePointer, expected: String) -> Bool {
+            Self.stringProperty(handle, "current-tracks/audio/external-filename") == expected &&
+            Self.stringProperty(handle, "current-tracks/audio/selected") == "yes" &&
+            (Self.stringProperty(handle, "audio-params/samplerate").flatMap(Int.init) ?? 0) > 0
+        }
+
+        private func finishAudioRecovery(_ handle: OpaquePointer, status: MPVAudioRecoveryEvent,
+                                          into batch: inout [MPVRuntimeEvent]) {
+            if status == .exhausted {
+                exhaustedAudioRecovery = true
+                Self.setFlagProperty(handle, "pause", true)
+            }
+            cancelAudioRecovery(handle)
+            batch.append(.audioRecovery(status))
+        }
+
+        private func checkAudioRecovery(_ handle: OpaquePointer, into batch: inout [MPVRuntimeEvent]) {
+            guard let media = audioRecoveryURL, let deadline = audioRecoveryDeadline else { return }
+            let now = DispatchTime.now()
+            guard now < deadline else {
+                finishAudioRecovery(handle, status: .exhausted, into: &batch)
+                return
+            }
+            guard pendingAudioCommand == nil, Self.stringProperty(handle, "path") == media else { return }
+            if let expectedAudioURL, Self.externalAudioIsReady(handle, expected: expectedAudioURL) {
+                let status: MPVAudioRecoveryEvent = recoveryHeaders != nil ? .primaryReady : .attached
+                finishAudioRecovery(handle, status: status, into: &batch)
+                return
+            }
+            if let audioVerificationDeadline, now < audioVerificationDeadline { return }
+            if let headers = recoveryHeaders {
+                guard Self.setPropertyString(handle, "referrer", headers.referrer ?? "") >= 0,
+                      Self.setStringArray(handle, name: "http-header-fields", values: headers.headerFields) >= 0 else {
+                    finishAudioRecovery(handle, status: .exhausted, into: &batch)
+                    return
+                }
+                recoveryHeaders = nil
+            }
+            while !remainingAudio.isEmpty {
+                let candidate = remainingAudio.removeFirst()
+                nextAudioCommand &+= 1
+                let id = nextAudioCommand
+                guard Self.runCommand(handle, ["audio-add", candidate, "select"], asyncID: id) >= 0 else { continue }
+                expectedAudioURL = candidate
+                pendingAudioCommand = id
+                audioVerificationDeadline = nil
+                batch.append(.audioRecovery(.trying))
+                queue.asyncAfter(deadline: .now() + 1.7) { [weak self] in
+                    guard let self, self.pendingAudioCommand == id, !self.isShutDown, let handle = self.mpv else { return }
+                    mpv_abort_async_command(handle, id)
+                }
+                return
+            }
+            finishAudioRecovery(handle, status: .exhausted, into: &batch)
+        }
+
+        private func pollAudioRecovery(epoch: UInt64) {
+            queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                guard let self, self.audioRecoveryEpoch == epoch, !self.isShutDown, let handle = self.mpv else { return }
+                var batch: [MPVRuntimeEvent] = []
+                self.checkAudioRecovery(handle, into: &batch)
+                if !batch.isEmpty { self.eventHandler(self.currentGeneration, batch) }
+                if self.audioRecoveryEpoch == epoch { self.pollAudioRecovery(epoch: epoch) }
             }
         }
 
@@ -672,6 +784,23 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     return
                 case MPV_EVENT_FILE_LOADED:
                     batch.append(.fileLoaded)
+                    if audioRecoveryURL != nil, audioRecoveryDeadline == nil {
+                        let now = DispatchTime.now()
+                        audioRecoveryDeadline = now + 6.5
+                        // No selected track is a definitive failure after opening
+                        // the demuxer. An open track gets a short decode grace.
+                        if Self.stringProperty(handle, "current-tracks/audio/selected") == "yes" {
+                            audioVerificationDeadline = now + 0.65
+                        }
+                        checkAudioRecovery(handle, into: &batch)
+                        if audioRecoveryURL != nil { pollAudioRecovery(epoch: audioRecoveryEpoch) }
+                    }
+                case MPV_EVENT_COMMAND_REPLY:
+                    if let pendingAudioCommand, event.reply_userdata == pendingAudioCommand {
+                        self.pendingAudioCommand = nil
+                        audioVerificationDeadline = event.error < 0 ? nil : .now() + 0.45
+                        checkAudioRecovery(handle, into: &batch)
+                    }
                 case MPV_EVENT_VIDEO_RECONFIG:
                     batch.append(.videoReconfig)
                 case MPV_EVENT_PLAYBACK_RESTART:
@@ -800,7 +929,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         }
 
         @discardableResult
-        private static func runCommand(_ mpv: OpaquePointer, _ args: [String]) -> Int32 {
+        private static func runCommand(_ mpv: OpaquePointer, _ args: [String], asyncID: UInt64? = nil) -> Int32 {
             var cStrings: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
             defer {
                 for pointer in cStrings {
@@ -810,7 +939,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
             var constArgs: [UnsafePointer<CChar>?] = cStrings.map { $0.map { UnsafePointer($0) } }
             constArgs.append(nil)
             return constArgs.withUnsafeMutableBufferPointer { buffer in
-                mpv_command(mpv, buffer.baseAddress)
+                if let asyncID { return mpv_command_async(mpv, asyncID, buffer.baseAddress) }
+                return mpv_command(mpv, buffer.baseAddress)
             }
         }
 
@@ -885,6 +1015,7 @@ nonisolated struct MPVStartupMilestones {
     private var isStopped = true
     private var hasLoadedOrLoadingMedia = false
     private var hasFileLoaded = false
+    private var isWaitingForExternalAudio = false
     private var hasObservedPlaybackRestart = false
     private var didReportFirstFrame = false
     private var hasFailedCurrentMedia = false
@@ -1304,6 +1435,7 @@ nonisolated struct MPVStartupMilestones {
             audioFiles = source.audioURL.map { [$0.absoluteString] } ?? []
         }
 
+        let recoveryTracks = source.audioRecoveryTracks
         playbackGeneration &+= 1
         let generation = playbackGeneration
         registerAppLifecycleObserversIfNeeded()
@@ -1312,6 +1444,7 @@ nonisolated struct MPVStartupMilestones {
         hostView.isHidden = false
         hasLoadedOrLoadingMedia = true
         hasFileLoaded = false
+        isWaitingForExternalAudio = !recoveryTracks.isEmpty
         hasObservedPlaybackRestart = false
         didReportFirstFrame = false
         startupMilestones = nil
@@ -1382,6 +1515,10 @@ nonisolated struct MPVStartupMilestones {
             let request = MPVLoadRequest(
                 primaryURL: primaryURL.absoluteString,
                 audioFiles: audioFiles,
+                fallbackAudio: recoveryTracks.isEmpty ? nil :
+                    Array(recoveryTracks.flatMap(\.urls).dropFirst().map(\.absoluteString)),
+                recoveryHeaders: Self.buildHTTPHeaderConfiguration(referer: "https://www.bilibili.com/",
+                    httpHeaders: DASHAudioRecovery.mediaHeaders(source.httpHeaders)),
                 headers: headers,
                 resumeTime: source.resumeTime,
                 isVideoEnabled: !isAudioOnly && !isVideoSurfaceSuspendedForBackgroundPlayback,
@@ -1430,7 +1567,7 @@ nonisolated struct MPVStartupMilestones {
     // MARK: - Transport & Audio Controls
 
     func play() {
-        guard hasMedia else { return }
+        guard hasMedia, lastErrorMessage != DASHAudioRecovery.exhausted else { return }
         wantsPlayback = true
         onPlaybackIntentChange?(true)
         configureAudioSession()
@@ -1798,6 +1935,29 @@ nonisolated struct MPVStartupMilestones {
         var shouldRefreshHostFrame = false
         for event in events {
             switch event {
+            case let .audioRecovery(status):
+                if let source {
+                    PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID, title: source.title,
+                        message: "mpvAudioRecovery=" + status.rawValue)
+                }
+                switch status {
+                case .trying: break
+                case .primaryReady, .attached:
+                    guard !hasFailedCurrentMedia else { continue }
+                    isWaitingForExternalAudio = false
+                    if wantsPlayback { startMPVPlaybackNow() }
+                    else { publishPlaybackState(.ready) }
+                case .exhausted:
+                    isWaitingForExternalAudio = false
+                    hasFailedCurrentMedia = true
+                    isMPVPaused = true
+                    wantsPlayback = false
+                    invalidateAudioSessionActivation()
+                    deactivateAudioSessionIfPossible()
+                    onPlaybackIntentChange?(false)
+                    lastErrorMessage = DASHAudioRecovery.exhausted
+                    publishPlaybackState(.failed(DASHAudioRecovery.exhausted))
+                }
             case .fileLoaded:
                 startupMilestones?.record(.fileLoaded, at: CACurrentMediaTime())
                 hasFileLoaded = true
@@ -1815,10 +1975,9 @@ nonisolated struct MPVStartupMilestones {
                 if source?.playbackContentMode == .audioOnly {
                     reportFirstFrameIfNeeded(at: cachedCurrentTime ?? 0)
                 }
-                if wantsPlayback {
-                    startMPVPlaybackNow()
-                } else {
-                    publishPlaybackState(.ready)
+                if !isWaitingForExternalAudio {
+                    if wantsPlayback { startMPVPlaybackNow() }
+                    else { publishPlaybackState(.ready) }
                 }
                 shouldSyncState = true
                 shouldFlushSurfaceResizeReconfig = true
@@ -2135,7 +2294,11 @@ nonisolated struct MPVStartupMilestones {
     }
 
     private func startMPVPlaybackNow() {
-        guard hasMedia, wantsPlayback, !isAwaitingAudioSessionActivation else { return }
+        guard hasMedia, wantsPlayback, !hasFailedCurrentMedia, !isAwaitingAudioSessionActivation else { return }
+        guard !isWaitingForExternalAudio else {
+            publishPlaybackState(.buffering)
+            return
+        }
         applyAudioStateToMPV()
         #if canImport(Libmpv)
             runtime?.setSpeed(currentRate)

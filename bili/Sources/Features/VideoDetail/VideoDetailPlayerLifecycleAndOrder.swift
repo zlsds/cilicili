@@ -302,6 +302,7 @@ extension VideoDetailViewModel {
             videoURL: isAudioOnly ? nil : variant.videoURL, audioURL: listenAudioVariant?.url ?? variant.audioURL,
             videoStream: isAudioOnly ? nil : variant.videoStream,
             audioStream: listenAudioVariant?.stream ?? variant.audioStream,
+            advertisedAudio: isAudioOnly ? [] : currentPlayURLData?.dash?.audio ?? [],
             alternateVideoRenditions: isAudioOnly ? [] : alternateVideoRenditions, title: playbackTitle,
             authorName: detail.owner?.name, referer: "https://www.bilibili.com/video/\(detail.bvid)",
             durationHint: resumeDurationHint(for: selectedCID), resumeTime: resumeTime,

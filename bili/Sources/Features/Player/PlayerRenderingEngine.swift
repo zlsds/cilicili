@@ -34,12 +34,18 @@ struct PlayerStreamSource: Equatable, Sendable {
     let dynamicRange: BiliVideoDynamicRange
     let cdnPreference: PlaybackCDNPreference
     var playbackContentMode: PlayerPlaybackContentMode = .video
+    var advertisedAudio: [DASHStream] = []
+    var audioRecoveryTracks: [DASHAudioRecovery.Track] {
+        guard playbackContentMode == .video, !isLiveStream else { return [] }
+        return DASHAudioRecovery.tracks(selected: audioStream, selectedURL: audioURL, advertised: advertisedAudio)
+    }
     func withResumeTime(_ resumeTime: TimeInterval) -> PlayerStreamSource {
         PlayerStreamSource(metricsID: metricsID, videoURL: videoURL, audioURL: audioURL, videoStream: videoStream,
             audioStream: audioStream, alternateVideoRenditions: alternateVideoRenditions, referer: referer,
             httpHeaders: httpHeaders, title: title, durationHint: durationHint, isLiveStream: isLiveStream,
             isLiveHLS: isLiveHLS, liveHLSFormat: liveHLSFormat, resumeTime: max(resumeTime, 0),
-            dynamicRange: dynamicRange, cdnPreference: cdnPreference, playbackContentMode: playbackContentMode)
+            dynamicRange: dynamicRange, cdnPreference: cdnPreference, playbackContentMode: playbackContentMode,
+            advertisedAudio: advertisedAudio)
     }
     func withDirectExternalStream(url: URL, isLive: Bool) -> PlayerStreamSource {
         let lowercasedPath = url.pathExtension.lowercased()

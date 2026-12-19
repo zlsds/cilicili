@@ -254,6 +254,13 @@ extension VideoDetailViewModel {
         source: VideoDetailPlaybackRecoveryFailureSource = .playerCallback,
         preservedPlaybackIntent: Bool? = nil
     ) {
+        // Both the callback and error observer can report this. They must not
+        // step through six video qualities for an exhausted, shared audio track.
+        if message == DASHAudioRecovery.exhausted || reason?.underlyingDescription == DASHAudioRecovery.exhausted {
+            guard !isPlaybackInvalidatedForNavigation, selectedPlayVariant?.id == failedVariant.id else { return }
+            playbackFallbackMessage = DASHAudioRecovery.exhausted
+            return
+        }
         let fallbackVariant = playbackFallbackVariant(excluding: failedVariant)
         let decision = playbackRecoveryCoordinator.receiveFailure(
             VideoDetailPlaybackRecoveryInput(

@@ -612,7 +612,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private static let surfaceMigrationHoldNanoseconds: UInt64 = 700_000_000
     private static let currentSurfaceRevealSettleDelayNanoseconds: UInt64 = 380_000_000
     init(videoURL: URL?, audioURL: URL?, videoStream: DASHStream? = nil, audioStream: DASHStream? = nil,
-        alternateVideoRenditions: [PlayerVideoRenditionSource] = [], title: String, authorName: String? = nil,
+        advertisedAudio: [DASHStream] = [], alternateVideoRenditions: [PlayerVideoRenditionSource] = [], title: String, authorName: String? = nil,
         referer: String, durationHint: TimeInterval? = nil, isLiveStream: Bool = false, isLiveHLS: Bool = false,
         liveHLSFormat: String? = nil, resumeTime: TimeInterval = 0,
         startupResumePolicy: PlayerStartupResumePolicy = .deferred, dynamicRange: BiliVideoDynamicRange = .sdr,
@@ -630,7 +630,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             httpHeaders: httpHeaders ?? BiliHLSManifestBuilder.httpHeaders(referer: referer), title: title,
             durationHint: durationHint, isLiveStream: isLiveStream, isLiveHLS: isLiveHLS, liveHLSFormat: liveHLSFormat,
             resumeTime: resumeTime, dynamicRange: dynamicRange, cdnPreference: cdnPreference,
-            playbackContentMode: playbackContentMode)
+            playbackContentMode: playbackContentMode, advertisedAudio: advertisedAudio)
         self.durationHint = durationHint
         self.duration = durationHint
         self.playbackClock.update(time: 0, duration: durationHint, force: true)
