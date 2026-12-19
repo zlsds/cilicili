@@ -4,6 +4,7 @@ import Foundation
 import OSLog
 import QuartzCore
 import SwiftUI
+import Synchronization
 import UIKit
 import os
 
@@ -11,16 +12,16 @@ import os
     import Libmpv
 
     @_silgen_name("cili_speed_cmd")
-    private func ciliSpeedCmd(
+    nonisolated private func ciliSpeedCmd(
         _ ctx: OpaquePointer?, _ rate: Double, _ generation: UInt64,
         _ used: UnsafeMutablePointer<Int32>?
     ) -> Int32
 
     @_silgen_name("cili_speed_gate")
-    private func ciliSpeedGate(_ ctx: OpaquePointer?, _ generation: UInt64)
+    nonisolated private func ciliSpeedGate(_ ctx: OpaquePointer?, _ generation: UInt64)
 
     @_silgen_name("cili_route_revalidate")
-    private func ciliRouteRevalidate(_ ctx: OpaquePointer?, _ generation: UInt64)
+    nonisolated private func ciliRouteRevalidate(_ ctx: OpaquePointer?, _ generation: UInt64)
 #endif
 
 // MARK: - Pure Configuration Helpers
@@ -81,6 +82,31 @@ nonisolated private final class WeakMPVMetalLayerBox: @unchecked Sendable {
 /// 2. Marshal `wantsExtendedDynamicRangeContent` mutations onto the main thread so
 ///    `target-colorspace-hint` EDR toggles from libmpv's render thread succeed reliably.
 nonisolated final class MPVMetalLayer: CAMetalLayer {
+    private typealias Presentation = @Sendable (Double) -> Void
+    private let hasPresentationHandler = Atomic<Bool>(false)
+    private let presentation = OSAllocatedUnfairLock<(owner: ObjectIdentifier, handler: Presentation)?>(initialState: nil)
+
+    fileprivate func setPresentationHandler(owner: ObjectIdentifier, handler: (@Sendable (Double) -> Void)?) {
+        presentation.withLockUnchecked { current in
+            // An older runtime can finish shutdown after this layer has been reused.
+            guard handler != nil || current?.owner == owner else { return }
+            current = handler.map { (owner, $0) }
+            hasPresentationHandler.store(handler != nil, ordering: .releasing)
+        }
+    }
+
+    // The simulator SDK omits both addPresentedHandler and presentedTime.
+    #if !targetEnvironment(simulator)
+        override func nextDrawable() -> CAMetalDrawable? {
+            let drawable = super.nextDrawable()
+            if hasPresentationHandler.load(ordering: .acquiring),
+               let handler = presentation.withLock({ $0?.handler }) {
+                drawable?.addPresentedHandler { handler($0.presentedTime) }
+            }
+            return drawable
+        }
+    #endif
+
     // A drawable rendered for the previous bounds can survive the fullscreen handoff.
     // MoltenVK may request .resize again on swapchain creation. Never stretch that
     // old canvas; mpv still applies the selected video aspect inside each new drawable.
@@ -367,6 +393,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var nextAudioCommand: UInt64 = 1024
         private var speedGeneration = MPVSpeedGenerationState()
         private var isShutDown = false
+        private var pacing: MPVPacingDiagnostics?
+        private var pacingTimer: DispatchSourceTimer?
+        private var pacingPreferenceObserver: NSObjectProtocol?
+        private static let pacingSpeedID: UInt64 = 12
 
         init(eventHandler: @escaping EventBatchHandler) {
             self.eventHandler = eventHandler
@@ -466,14 +496,93 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
         }
 
+        private static var pacingEnabled: Bool {
+            #if targetEnvironment(simulator)
+                // Without presentation timestamps a simulator would report a permanent stall.
+                false
+            #else
+                UserDefaults.standard.bool(forKey: LibraryStore.playerPerformanceOverlayEnabledKey)
+            #endif
+        }
+
+        private func startPacingIfEnabled(_ handle: OpaquePointer, rate: Double) {
+            guard Self.pacingEnabled else {
+                if pacing != nil { disablePacing(handle) }
+                return
+            }
+            if pacing == nil {
+                pacing = MPVPacingDiagnostics(enabled: true)
+                let timer = DispatchSource.makeTimerSource(queue: queue)
+                timer.setEventHandler { [weak self] in
+                    guard let self, let handle = self.mpv, let layer = self.retainedLayerBox?.layer else { return }
+                    guard Self.pacingEnabled else { return self.disablePacing(handle) }
+                    if let line = self.pacing?.sample(at: CACurrentMediaTime(), drawable: layer.drawableSize,
+                                                     property: { Self.stringProperty(handle, $0) }) {
+                        PlayerMetricsLog.diagnostic(line)
+                    }
+                }
+                pacingTimer = timer
+                timer.activate()
+                pacingPreferenceObserver = NotificationCenter.default.addObserver(
+                    forName: UserDefaults.didChangeNotification, object: UserDefaults.standard, queue: nil
+                ) { [weak self] _ in
+                    guard !Self.pacingEnabled else { return }
+                    self?.queue.async { [weak self] in
+                        guard let self, let handle = self.mpv, self.pacing != nil else { return }
+                        self.disablePacing(handle)
+                    }
+                }
+                // Only applied speed changes should split a segment, regardless of who requested them.
+                mpv_observe_property(handle, Self.pacingSpeedID, "speed", MPV_FORMAT_DOUBLE)
+            }
+            pacingBoundary(.load(rate: rate), handle)
+        }
+
+        private func disablePacing(_ handle: OpaquePointer) {
+            pacingTimer?.cancel()
+            pacingTimer = nil
+            if let pacingPreferenceObserver {
+                NotificationCenter.default.removeObserver(pacingPreferenceObserver)
+                self.pacingPreferenceObserver = nil
+            }
+            mpv_unobserve_property(handle, Self.pacingSpeedID)
+            retainedLayerBox?.layer.setPresentationHandler(owner: ObjectIdentifier(self), handler: nil)
+            pacing = nil
+        }
+
+        private func pacingBoundary(_ boundary: MPVPacingDiagnostics.Boundary, _ handle: OpaquePointer) {
+            guard let previous = pacing?.segment, let layer = retainedLayerBox?.layer else { return }
+            guard Self.pacingEnabled else { return disablePacing(handle) }
+            if let closing = pacing?.transition(boundary, at: CACurrentMediaTime(), drawable: layer.drawableSize,
+                                                property: { Self.stringProperty(handle, $0) }) {
+                PlayerMetricsLog.diagnostic(closing)
+            }
+            guard let segment = pacing?.segment, segment != previous else { return }
+            if case .stop = boundary {
+                PlayerMetricsLog.diagnostic("event=mpvDiagV2Segment seg=\(segment) reason=stop")
+                disablePacing(handle)
+                return
+            }
+            layer.setPresentationHandler(owner: ObjectIdentifier(self)) { [weak self] time in
+                self?.queue.async { [weak self] in
+                    self?.pacing?.record(presentedTime: time, segment: segment)
+                }
+            }
+            pacingTimer?.schedule(deadline: .now() + 1, repeating: .seconds(1))
+        }
+
         func loadMedia(_ request: MPVLoadRequest) {
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
                 // Discard stale events from any prior load before advancing generation.
                 while let event = mpv_wait_event(handle, 0), event.pointee.event_id != MPV_EVENT_NONE {
-                    if event.pointee.event_id == MPV_EVENT_SHUTDOWN { return }
+                    if event.pointee.event_id == MPV_EVENT_SHUTDOWN {
+                        if self.pacing != nil { self.pacingBoundary(.stop, handle) }
+                        return
+                    }
                 }
 
+                self.startPacingIfEnabled(handle, rate: request.playbackRate)
                 self.cancelAudioRecovery(handle)
                 self.audioRecoveryURL = request.fallbackAudio == nil ? nil : request.primaryURL
                 self.expectedAudioURL = request.fallbackAudio == nil ? nil : request.audioFiles.first
@@ -509,6 +618,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 Self.setPropertyString(handle, "video-crop", "")
 
                 _ = Self.runCommand(handle, ["loadfile", request.primaryURL, "replace"])
+                if let pacing = self.pacing, Self.pacingEnabled, let layer = self.retainedLayerBox?.layer {
+                    PlayerMetricsLog.diagnostic(pacing.header(drawable: layer.drawableSize,
+                        property: { Self.stringProperty(handle, $0) }))
+                }
             }
         }
 
@@ -589,6 +702,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
                 Self.setPropertyString(handle, "video-crop", cropOption)
                 if refreshPausedFrame {
+                    if self.pacing != nil { self.pacingBoundary(.seek, handle) }
                     _ = Self.runCommand(handle, ["seek", "0", "relative+exact"])
                 }
             }
@@ -621,6 +735,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             queue.async { [weak self] in
                 defer { completion?() }
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
+                if self.pacing != nil { self.pacingBoundary(.seek, handle) }
                 self.gateSpeedLocked(handle)
                 _ = Self.runCommand(handle, ["seek", targetString, mode])
             }
@@ -638,6 +753,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 }
                 self.isShutDown = true
                 if let handle = self.mpv {
+                    if self.pacing != nil { self.pacingBoundary(.stop, handle) }
                     self.cancelAudioRecovery(handle)
                     mpv_set_wakeup_callback(handle, nil, nil)
                     self.mpv = nil
@@ -778,6 +894,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     }
                     return
                 case MPV_EVENT_SHUTDOWN:
+                    if pacing != nil { pacingBoundary(.stop, handle) }
                     if !batch.isEmpty {
                         eventHandler(currentGeneration, batch)
                     }
@@ -818,7 +935,22 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         }
                     }
                 case MPV_EVENT_PROPERTY_CHANGE:
-                    if let mapped = Self.decodePropertyEvent(event) {
+                    if event.reply_userdata == Self.pacingSpeedID,
+                       let property = event.data?.assumingMemoryBound(to: mpv_event_property.self).pointee,
+                       property.format == MPV_FORMAT_DOUBLE, let data = property.data {
+                        pacingBoundary(.rate(data.load(as: Double.self)), handle)
+                    } else if let mapped = Self.decodePropertyEvent(event) {
+                        if pacing != nil {
+                            switch mapped {
+                            case .pause(let paused):
+                                pacingBoundary(paused ? .pause : .resume, handle)
+                            case .hwdecCurrent(let raw):
+                                if Self.pacingEnabled, let pacing {
+                                    PlayerMetricsLog.diagnostic(pacing.hardwareChange(raw))
+                                }
+                            default: break
+                            }
+                        }
                         batch.append(mapped)
                     }
                 default:

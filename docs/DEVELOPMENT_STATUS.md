@@ -1,6 +1,13 @@
 # 开发接续状态
 
-更新于 2026-12-18（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+更新于 2026-12-19（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+
+## 2026-12-19 隔离分支的 MPV 帧率诊断
+
+- 分支 `diag/mpv-pacing-collector-1052` 从 `release/installed` 的 `7fd00eb0` 创建。提交 `feat(player): collect opt-in MPV presentation and decode diagnostics` 保留 2.2.1 (1051)，未改播放策略。
+- 在真机打开性能浮层后加载视频，查看 `mpvDiagV2Header`、`mpvDiagV2Hwdec` 和每秒的 `mpvDiagV2`。关闭浮层会停止采集。模拟器缺少 Metal 上屏回调，已停用该采集器。
+- 独立 Swift 编译并运行 XCTest，9 项通过。采集器和测试通过模拟器 SDK 类型检查。单独提取的桥接层与 Metal 图层通过两套 iOS SDK 类型检查和真机目标对象编译。未构建整包，未装机。
+- 待发布流程升至 1052 后，在 iPhone 17 Pro Max 关闭弹幕，以 3× 播放 `BV1qRycz8ETt` 并核对日志。实际帧率和丢帧原因尚未测量。
 
 ## 当前基线与环境
 
