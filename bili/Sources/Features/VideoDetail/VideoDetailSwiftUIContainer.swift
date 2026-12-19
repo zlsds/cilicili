@@ -1581,6 +1581,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
     let onToggleDanmaku: () -> Void
     let onShowDanmakuSettings: () -> Void
     var onOpenDanmakuComposer: () -> Void = {}
+    var onNavigateBack: (() -> Void)? = nil
+    var onReturnToOrigin: (() -> Void)? = nil
     var body: some View {
         let layout = model.layout(
             in: size, safeAreaTop: safeAreaTop, safeAreaBottom: safeAreaBottom, safeAreaLeading: safeAreaLeading,
@@ -1625,7 +1627,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
                     onShowMoreControls: onShowMoreControls,
                     onDismissMoreControls: onDismissMoreControls, onRequestFullscreen: onRequestFullscreen,
                     onExitFullscreen: onExitFullscreen, onToggleDanmaku: onToggleDanmaku,
-                    onShowDanmakuSettings: onShowDanmakuSettings, onOpenDanmakuComposer: onOpenDanmakuComposer
+                    onShowDanmakuSettings: onShowDanmakuSettings, onOpenDanmakuComposer: onOpenDanmakuComposer,
+                    onNavigateBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin
                 ).environment(\.colorScheme, .dark).frame(
                     width: layout.playerFrame.width, height: layout.playerFrame.height
                 ).position(x: layout.playerFrame.midX, y: layout.playerFrame.midY).disablingRotationTransaction(
@@ -1846,7 +1849,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
                     onShowMoreControls: onShowMoreControls, onDismissMoreControls: onDismissMoreControls,
                     onRequestFullscreen: onRequestFullscreen, onExitFullscreen: onExitFullscreen,
                     onToggleDanmaku: onToggleDanmaku, onShowDanmakuSettings: onShowDanmakuSettings,
-                    onOpenDanmakuComposer: onOpenDanmakuComposer
+                    onOpenDanmakuComposer: onOpenDanmakuComposer,
+                    onNavigateBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin
                 ).zIndex(2)
                 VideoChapterInlinePanelHost(
                     source: splitColumnOverlay, frame: chapterPanelFrame,

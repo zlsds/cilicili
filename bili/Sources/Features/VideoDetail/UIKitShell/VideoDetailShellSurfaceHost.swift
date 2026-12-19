@@ -444,6 +444,8 @@ struct VideoDetailFullscreenBatteryStatus: View {
     let onToggleDanmaku: () -> Void
     let onShowDanmakuSettings: () -> Void
     var onOpenDanmakuComposer: () -> Void = {}
+    var onNavigateBack: (() -> Void)? = nil
+    var onReturnToOrigin: (() -> Void)? = nil
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIView(context: Context) -> VideoDetailShellSurfaceHost {
         let host = VideoDetailShellSurfaceHost(
@@ -452,7 +454,8 @@ struct VideoDetailFullscreenBatteryStatus: View {
             onShowMoreControls: onShowMoreControls, onDismissMoreControls: onDismissMoreControls,
             onRequestFullscreen: onRequestFullscreen, onExitFullscreen: onExitFullscreen,
             onToggleDanmaku: onToggleDanmaku, onShowDanmakuSettings: onShowDanmakuSettings,
-            onOpenDanmakuComposer: onOpenDanmakuComposer)
+            onOpenDanmakuComposer: onOpenDanmakuComposer,
+            onNavigateBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin)
         host.setPageColorScheme(pageColorScheme)
         host.bindChapterInlineHost(chapterInlineHost, isAllowed: allowsInlineChapters)
         guard !detailViewModel.didTransferToSystemMiniPlayer else { return host }
@@ -770,7 +773,8 @@ struct VideoDetailFullscreenBatteryStatus: View {
         onShowMoreControls: @escaping (@escaping () -> Void) -> Void, onDismissMoreControls: @escaping () -> Void,
         onRequestFullscreen: @escaping () -> Void, onExitFullscreen: @escaping () -> Void,
         onToggleDanmaku: @escaping () -> Void, onShowDanmakuSettings: @escaping () -> Void,
-        onOpenDanmakuComposer: @escaping () -> Void = {}
+        onOpenDanmakuComposer: @escaping () -> Void = {},
+        onNavigateBack: (() -> Void)? = nil, onReturnToOrigin: (() -> Void)? = nil
     ) {
         #if DEBUG
             PlayerMetricsLog.signpostEvent("VideoDetailDirectSurfaceHost")
@@ -816,7 +820,8 @@ struct VideoDetailFullscreenBatteryStatus: View {
             dependencies: dependencies, onShowMoreControls: onShowMoreControls,
             onDismissMoreControls: onDismissMoreControls, onToggleDanmaku: onToggleDanmaku,
             onShowDanmakuSettings: onShowDanmakuSettings, onOpenDanmakuComposer: onOpenDanmakuComposer,
-            onRequestFullscreen: onRequestFullscreen, onExitFullscreen: onExitFullscreen
+            onRequestFullscreen: onRequestFullscreen, onExitFullscreen: onExitFullscreen,
+            onNavigateBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin
         ).ignoresSafeArea()
         self.overlayHostingController = UIHostingController(rootView: AnyView(overlayRoot))
         super.init(frame: .zero)
@@ -2493,6 +2498,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
     let onOpenDanmakuComposer: () -> Void
     let onRequestFullscreen: () -> Void
     let onExitFullscreen: () -> Void
+    let onNavigateBack: (() -> Void)?
+    let onReturnToOrigin: (() -> Void)?
     @StateObject private var surfaceState: PlayerSurfaceStateModel
     @StateObject private var rotationTransitionSnapshotModel = PlayerRotationTransitionSnapshotModel()
     @StateObject private var seekTransitionSnapshotModel = PlayerRotationTransitionSnapshotModel()
@@ -2763,7 +2770,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         dependencies: AppDependencies, onShowMoreControls: @escaping (@escaping () -> Void) -> Void,
         onDismissMoreControls: @escaping () -> Void, onToggleDanmaku: @escaping () -> Void,
         onShowDanmakuSettings: @escaping () -> Void, onOpenDanmakuComposer: @escaping () -> Void = {},
-        onRequestFullscreen: @escaping () -> Void, onExitFullscreen: @escaping () -> Void
+        onRequestFullscreen: @escaping () -> Void, onExitFullscreen: @escaping () -> Void,
+        onNavigateBack: (() -> Void)? = nil, onReturnToOrigin: (() -> Void)? = nil
     ) {
         self.detailViewModel = detailViewModel
         self.state = state
@@ -2781,6 +2789,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         self.onOpenDanmakuComposer = onOpenDanmakuComposer
         self.onRequestFullscreen = onRequestFullscreen
         self.onExitFullscreen = onExitFullscreen
+        self.onNavigateBack = onNavigateBack
+        self.onReturnToOrigin = onReturnToOrigin
         _chapterStore = ObservedObject(wrappedValue: detailViewModel.chapterStore)
         _surfaceState = StateObject(wrappedValue: PlayerSurfaceStateModel(viewModel: state.playerViewModel))
         _portraitFeedDuoBarAxis = State(initialValue: dependencies.libraryStore.duoBarAxis)
@@ -3862,13 +3872,28 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             showsActivePlaybackControls: renderState.showsActivePlaybackControls,
             playbackControlsOpacity: playbackControlsVisibility.opacity,
             playbackControlsAllowsHitTesting: playbackControlsVisibility.acceptsHitTesting,
-            topLeadingControlsAccessory: isPortraitFeedChromeActive
-                ? nil : context.configuration.topLeadingControlsAccessory,
+            topLeadingControlsAccessory: VideoDetailIPadPlayerBackButtonPolicy.showsEmbeddedTopLeadingBackButton(
+                userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
+                isPortraitFeedChromeActive: isPortraitFeedChromeActive,
+                showsFullscreenStatusControls: showsFullscreenStatusControls,
+                hasBackAction: onNavigateBack != nil
+            )
+                ? AnyView(
+                    VideoDetailIPadPlayerBackButton(
+                        isFullscreenActive: context.configuration.isFullscreenActive,
+                        onBack: onNavigateBack ?? {},
+                        onExitFullscreen: onExitFullscreen,
+                        onReturnToOrigin: onReturnToOrigin
+                    ))
+                : (isPortraitFeedChromeActive ? nil : context.configuration.topLeadingControlsAccessory),
             topCenterControlsAccessory: showsFullscreenStatusControls
                 ? AnyView(
                     VideoDetailFullscreenStatusBarView(
                         title: overlaySnapshot.historyVideo.title,
-                        onOpenCast: presentCast
+                        onOpenCast: presentCast,
+                        onNavigateBack: onNavigateBack,
+                        onExitFullscreen: onExitFullscreen,
+                        onReturnToOrigin: onReturnToOrigin
                     ))
                 : nil,
             topTrailingControlsAccessory: (!isPortraitFeedChromeActive && !showsFullscreenStatusControls
@@ -4221,13 +4246,116 @@ private struct VideoDetailTrailingDanmakuAndMoreControlsGroup: View {
     }
 }
 
+nonisolated enum VideoDetailIPadPlayerBackButtonPolicy {
+    enum ShortTapActionKind: Equatable, Sendable {
+        case navigateBack
+        case exitFullscreen
+    }
+
+    static func showsEmbeddedTopLeadingBackButton(
+        userInterfaceIdiom: UIUserInterfaceIdiom,
+        isPortraitFeedChromeActive: Bool,
+        showsFullscreenStatusControls: Bool,
+        hasBackAction: Bool
+    ) -> Bool {
+        userInterfaceIdiom == .pad && !isPortraitFeedChromeActive && !showsFullscreenStatusControls && hasBackAction
+    }
+
+    static func showsFullscreenStatusBarBackButton(
+        userInterfaceIdiom: UIUserInterfaceIdiom,
+        hasBackAction: Bool
+    ) -> Bool {
+        userInterfaceIdiom == .pad && hasBackAction
+    }
+
+    static func shortTapActionKind(isFullscreenActive: Bool) -> ShortTapActionKind {
+        isFullscreenActive ? .exitFullscreen : .navigateBack
+    }
+}
+
+struct VideoDetailIPadPlayerBackButton: View {
+    @Environment(\.playerNativeControlMetrics) private var metrics
+    var diameter: CGFloat? = nil
+    let isFullscreenActive: Bool
+    let onBack: () -> Void
+    let onExitFullscreen: () -> Void
+    var onReturnToOrigin: (() -> Void)? = nil
+
+    private var resolvedDiameter: CGFloat {
+        diameter ?? metrics.controlHeight
+    }
+
+    private var iconSize: CGFloat {
+        min(max((resolvedDiameter * 0.42).rounded(.toNearestOrEven), 13), max(metrics.iconSize, 14))
+    }
+
+    private func performShortTap() {
+        Haptics.light()
+        switch VideoDetailIPadPlayerBackButtonPolicy.shortTapActionKind(isFullscreenActive: isFullscreenActive) {
+        case .exitFullscreen:
+            onExitFullscreen()
+        case .navigateBack:
+            onBack()
+        }
+    }
+
+    private func performLongPressReturnToOrigin() {
+        Haptics.light()
+        if let onReturnToOrigin {
+            onReturnToOrigin()
+        } else {
+            onBack()
+        }
+    }
+
+    var body: some View {
+        let hitInset = max((44 - resolvedDiameter) / 2, 0)
+        Image(systemName: "chevron.backward")
+            .font(.system(size: iconSize, weight: .semibold))
+            .foregroundStyle(Color.white)
+            .offset(x: -0.5)
+            .frame(width: resolvedDiameter, height: resolvedDiameter)
+            .fixedSize()
+            .contentShape(Circle())
+            .biliPlayerClearGlass(interactive: true, in: Circle())
+            .biliPlayerExpandedHitTarget(horizontal: hitInset, vertical: hitInset)
+            .gesture(
+                LongPressGesture(minimumDuration: 0.45)
+                    .onEnded { _ in performLongPressReturnToOrigin() }
+                    .exclusively(before: TapGesture().onEnded { performShortTap() })
+            )
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(isFullscreenActive ? "退出全屏" : "返回")
+            .accessibilityHint(isFullscreenActive ? "轻点退出全屏，长按返回首页" : "轻点返回上一页，长按返回首页")
+            .accessibilityAction { performShortTap() }
+            .accessibilityAction(named: Text("返回首页")) { performLongPressReturnToOrigin() }
+            .accessibilityIdentifier("video.detail.ipad.player-back")
+    }
+}
+
 private struct VideoDetailFullscreenStatusBarView: View {
     @Environment(\.playerNativeControlMetrics) private var metrics
     let title: String
     let onOpenCast: () -> Void
+    var onNavigateBack: (() -> Void)? = nil
+    var onExitFullscreen: (() -> Void)? = nil
+    var onReturnToOrigin: (() -> Void)? = nil
     var body: some View {
         let capsuleHeight = max(metrics.controlHeight - 6, 30)
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
+            if VideoDetailIPadPlayerBackButtonPolicy.showsFullscreenStatusBarBackButton(
+                userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
+                hasBackAction: onNavigateBack != nil
+            ) {
+                VideoDetailIPadPlayerBackButton(
+                    diameter: capsuleHeight,
+                    isFullscreenActive: true,
+                    onBack: onNavigateBack ?? {},
+                    onExitFullscreen: onExitFullscreen ?? onNavigateBack ?? {},
+                    onReturnToOrigin: onReturnToOrigin
+                )
+            }
             if !title.isEmpty {
                 Text(title).font(.system(size: metrics.controlHeight >= 40 ? 14 : 13, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.98)).lineLimit(1).truncationMode(.tail).shadow(
