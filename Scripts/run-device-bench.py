@@ -110,17 +110,18 @@ def main() -> int:
             if "mpvLoad" in l or "event=mpvDiagV2Header" in l or "event=autoBench" in l:
                 print("  " + l)
 
-        print("\n| seg | rate | winMs | fps | p50 | p95 | max | ge40/ge60 | voD | decD | estVf | avsync | fd | draw | therm |")
-        print("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|")
+        print("\n| seg | rate | winMs | fps | p50 | p95 | max | ge40/ge60 | voD | decD | estVf | avsync | fd | latch | draw | therm |")
+        print("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|---|")
         for l in window_lines:
             if "event=mpvDiagV2 " not in l:
                 continue
             kv = parse_kv(l)
+            latch = f"{kv.get('nonrefLatch','-')}/{kv.get('nonrefScore','-')}"
             print(
                 f"| {kv.get('seg','?')} | {kv.get('segRate','?')} | {kv.get('winMs','?')} | "
                 f"**{kv.get('presFps','?')}** | {kv.get('p50Ms','?')} | {kv.get('p95Ms','?')} | {kv.get('maxMs','?')} | "
                 f"{kv.get('ge40','?')}/{kv.get('ge60','?')} | {kv.get('voDropD','?')} | {kv.get('decDropD','?')} | "
-                f"{kv.get('estVfFps','?')} | {kv.get('avsyncMs','?')} | {kv.get('framedrop','?')} | "
+                f"{kv.get('estVfFps','?')} | {kv.get('avsyncMs','?')} | {kv.get('framedrop','?')} | {latch} | "
                 f"{kv.get('drawableW','?')}x{kv.get('drawableH','?')} | {kv.get('thermal','?')} |"
             )
     return 0 if finished else 3

@@ -11,6 +11,8 @@ import os
 #if canImport(Libmpv)
     import Libmpv
 
+    @_silgen_name("cili_nonref_debug_state") nonisolated private func ciliNonrefState(_ handle: OpaquePointer, _ score: UnsafeMutablePointer<Int32>) -> Int32
+
     @_silgen_name("cili_speed_cmd")
     nonisolated private func ciliSpeedCmd(
         _ ctx: OpaquePointer?, _ rate: Double, _ generation: UInt64,
@@ -560,7 +562,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     guard Self.pacingEnabled else { return self.disablePacing(handle) }
                     if let line = self.pacing?.sample(at: CACurrentMediaTime(), drawable: layer.drawableSize,
                                                      property: { Self.stringProperty(handle, $0) }) {
-                        PlayerMetricsLog.diagnostic(line)
+                        var score: Int32 = 0
+                        PlayerMetricsLog.diagnostic(line + " nonrefLatch=\(ciliNonrefState(handle, &score)) nonrefScore=\(score)")
                     }
                 }
                 pacingTimer = timer
@@ -597,7 +600,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
             guard Self.pacingEnabled else { return disablePacing(handle) }
             if let closing = pacing?.transition(boundary, at: CACurrentMediaTime(), drawable: layer.drawableSize,
                                                 property: { Self.stringProperty(handle, $0) }) {
-                PlayerMetricsLog.diagnostic(closing)
+                var score: Int32 = 0
+                PlayerMetricsLog.diagnostic(closing + " nonrefLatch=\(ciliNonrefState(handle, &score)) nonrefScore=\(score)")
             }
             guard let segment = pacing?.segment, segment != previous else { return }
             if case .stop = boundary {
