@@ -383,33 +383,45 @@ extension VideoDetailViewModel {
         }
         let postStageStart = CACurrentMediaTime()
         let resumeTime = consumePendingPlaybackHistoryResumeTime(for: cid)
-        await scheduleSelectedStartupPackageWarmupBeforeFirstFrame(
-            selectedVariant, targetVariant: selectedVariant, cid: cid, page: page)
+        let prefersLocalHLSWarmup = currentPrefersLocalHLSWarmup
+        if prefersLocalHLSWarmup {
+            await scheduleSelectedStartupPackageWarmupBeforeFirstFrame(
+                selectedVariant, targetVariant: selectedVariant, cid: cid, page: page)
+        }
         let afterEarlyWarmup = CACurrentMediaTime()
-        scheduleSelectedStartupPackageWarmupAfterFirstFrame(selectedVariant, cid: cid, page: page)
-        await waitForStartupPackageWarmupBeforePlayerCreationIfNeeded(
-            selectedVariant, targetVariant: selectedVariant, cid: cid, page: page)
+        if prefersLocalHLSWarmup {
+            scheduleSelectedStartupPackageWarmupAfterFirstFrame(selectedVariant, cid: cid, page: page)
+            await waitForStartupPackageWarmupBeforePlayerCreationIfNeeded(
+                selectedVariant, targetVariant: selectedVariant, cid: cid, page: page)
+        }
         let afterPrebuildWait = CACurrentMediaTime()
-        scheduleHistoryResumeWarmupInBackgroundIfNeeded(selectedVariant, cid: cid, page: page, resumeTime: resumeTime)
+        if prefersLocalHLSWarmup {
+            scheduleHistoryResumeWarmupInBackgroundIfNeeded(
+                selectedVariant, cid: cid, page: page, resumeTime: resumeTime)
+        }
         updateStablePlayerViewModelIfNeeded(resumeTimeOverride: resumeTime)
         let afterPlayerCreate = CACurrentMediaTime()
         PlayerMetricsLog.record(
             .manifestStage, metricsID: detail.bvid,
             message:
-                "urlPlayerCreate earlyWarm=\(Int((afterEarlyWarmup - postStageStart) * 1000))ms prebuild=\(Int((afterPrebuildWait - afterEarlyWarmup) * 1000))ms create=\(Int((afterPlayerCreate - afterPrebuildWait) * 1000))ms wall=\(Int((afterPlayerCreate - postStageStart) * 1000))ms"
+                "urlPlayerCreate earlyWarm=\(Int((afterEarlyWarmup - postStageStart) * 1000))ms prebuild=\(Int((afterPrebuildWait - afterEarlyWarmup) * 1000))ms create=\(Int((afterPlayerCreate - afterPrebuildWait) * 1000))ms wall=\(Int((afterPlayerCreate - postStageStart) * 1000))ms hlsWarm=\(prefersLocalHLSWarmup ? "on" : "skip")"
         )
         playURLState = .loaded
-        warmSelectedVariantAfterFirstFrameIfNeeded(selectedVariant, cid: cid, page: page)
+        if prefersLocalHLSWarmup {
+            warmSelectedVariantAfterFirstFrameIfNeeded(selectedVariant, cid: cid, page: page)
+        }
         scheduleAutomaticCDNRecommendationAfterFirstFrameIfNeeded(variant: selectedVariant, cid: cid, page: page)
         rankPlaybackCDNCandidatesAfterFirstFrameIfNeeded(selectedVariant, cid: cid)
-        scheduleHLSRenditionPrebuildAfterFirstFrameIfNeeded(
-            startupVariant: selectedVariant, targetVariant: selectedVariant, cid: cid, page: page)
+        if prefersLocalHLSWarmup {
+            scheduleHLSRenditionPrebuildAfterFirstFrameIfNeeded(
+                startupVariant: selectedVariant, targetVariant: selectedVariant, cid: cid, page: page)
+        }
     }
     private func scheduleSelectedStartupPackageWarmupBeforeFirstFrame(
         _ variant: PlayVariant?, targetVariant: PlayVariant?, cid: Int?, page: Int?
     ) async {
-        guard !isPlaybackInvalidatedForNavigation, let cid, let variant, variant.isPlayable,
-            !variant.isProgressiveFastStart
+        guard currentPrefersLocalHLSWarmup, !isPlaybackInvalidatedForNavigation, let cid, let variant,
+            variant.isPlayable, !variant.isProgressiveFastStart
         else { return }
         let bvid = detail.bvid
         let variantID = variant.id
@@ -432,8 +444,8 @@ extension VideoDetailViewModel {
             message: "startupWarmEarly=\(result.rawValue) q\(variant.quality)")
     }
     private func scheduleSelectedStartupPackageWarmupAfterFirstFrame(_ variant: PlayVariant?, cid: Int?, page: Int?) {
-        guard !isPlaybackInvalidatedForNavigation, let cid, let variant, variant.isPlayable,
-            !variant.isProgressiveFastStart
+        guard currentPrefersLocalHLSWarmup, !isPlaybackInvalidatedForNavigation, let cid, let variant,
+            variant.isPlayable, !variant.isProgressiveFastStart
         else { return }
         let bvid = detail.bvid
         let variantID = variant.id
@@ -449,8 +461,9 @@ extension VideoDetailViewModel {
     private func scheduleHistoryResumeWarmupInBackgroundIfNeeded(
         _ selectedVariant: PlayVariant?, cid: Int?, page: Int?, resumeTime: TimeInterval?
     ) {
-        guard stablePlayerViewModel == nil, !isPlaybackInvalidatedForNavigation, let cid, let selectedVariant,
-            selectedVariant.isPlayable, !selectedVariant.isProgressiveFastStart, let resumeTime, resumeTime > 0.25
+        guard currentPrefersLocalHLSWarmup, stablePlayerViewModel == nil, !isPlaybackInvalidatedForNavigation,
+            let cid, let selectedVariant, selectedVariant.isPlayable, !selectedVariant.isProgressiveFastStart,
+            let resumeTime, resumeTime > 0.25
         else { return }
         let bvid = detail.bvid
         let selectedVariantID = selectedVariant.id
@@ -478,8 +491,8 @@ extension VideoDetailViewModel {
     private func waitForStartupPackageWarmupBeforePlayerCreationIfNeeded(
         _ selectedVariant: PlayVariant?, targetVariant: PlayVariant?, cid: Int?, page: Int?
     ) async {
-        guard stablePlayerViewModel == nil, !isPlaybackInvalidatedForNavigation, let cid, let selectedVariant,
-            selectedVariant.isPlayable
+        guard currentPrefersLocalHLSWarmup, stablePlayerViewModel == nil, !isPlaybackInvalidatedForNavigation,
+            let cid, let selectedVariant, selectedVariant.isPlayable
         else { return }
         let bvid = detail.bvid
         let selectedVariantID = selectedVariant.id

@@ -114,27 +114,41 @@ import Foundation
         let loadedPages = max(favoriteFolderPages[folder.id] ?? 1, 1)
         favoriteFolderPages[folder.id] = 1
         favoriteFolderHasMore[folder.id] = false
+        let folderID = folder.id
+        let pageSize = accountLibraryPageSize
+        let api = api
         do {
+            async let foldersTask = api.fetchFavoriteFolders()
+            let pagesByNumber: [Int: AccountVideoEntryPage] = try await withThrowingTaskGroup(
+                of: (Int, AccountVideoEntryPage).self
+            ) { group in
+                for number in 1...loadedPages {
+                    group.addTask {
+                        let page = try await api.fetchFavoriteFolderVideoPage(
+                            folderID: folderID, page: number, pageSize: pageSize)
+                        return (number, page)
+                    }
+                }
+                var results: [Int: AccountVideoEntryPage] = [:]
+                results.reserveCapacity(loadedPages)
+                for try await (number, page) in group {
+                    results[number] = page
+                }
+                return results
+            }
+            let folders = try await foldersTask
+            guard await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) else {
+                return
+            }
             var entries: [AccountVideoEntry] = []
             var more = false
             var finalPage = 1
             for number in 1...loadedPages {
-                let page = try await api.fetchFavoriteFolderVideoPage(
-                    folderID: folder.id, page: number, pageSize: accountLibraryPageSize)
-                guard await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) else {
-                    return
-                }
+                guard let page = pagesByNumber[number] else { break }
                 entries = Self.appendingUnique(page.entries, to: entries)
                 more = page.hasMore
                 finalPage = number
                 if !more { break }
-            }
-            guard await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) else {
-                return
-            }
-            let folders = try await api.fetchFavoriteFolders()
-            guard await libraryReadMayApply(identity: identity, revision: revision, purpose: .interaction) else {
-                return
             }
             favoriteFolders = folders
             libraryManagement.setDisplayedContext(identity, purpose: .interaction)

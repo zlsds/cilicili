@@ -225,6 +225,86 @@ struct StartupPlayURLRaceResult: Sendable {
     let isVerifiedUnavailablePreferredFallback: Bool
 }
 
+nonisolated final class NonBlockingAsyncRaceQueue<Element: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tasks: [Task<Void, Never>] = []
+    private var buffered: [Element] = []
+    private var waiter: CheckedContinuation<Element?, Never>?
+    private var activeCount = 0
+    private var isClosed = false
+    func spawn(priority: TaskPriority = .userInitiated, _ operation: @escaping @Sendable () async -> Element) {
+        lock.lock()
+        guard !isClosed else {
+            lock.unlock()
+            return
+        }
+        activeCount += 1
+        lock.unlock()
+        let task = Task(priority: priority) { [weak self] in
+            let value = await operation()
+            self?.finishTask(producing: value)
+        }
+        lock.lock()
+        if isClosed {
+            lock.unlock()
+            task.cancel()
+            return
+        }
+        tasks.append(task)
+        lock.unlock()
+    }
+    func next() async -> Element? {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if !buffered.isEmpty {
+                let first = buffered.removeFirst()
+                lock.unlock()
+                continuation.resume(returning: first)
+                return
+            }
+            if isClosed || activeCount == 0 {
+                lock.unlock()
+                continuation.resume(returning: nil)
+                return
+            }
+            waiter = continuation
+            lock.unlock()
+        }
+    }
+    func finishAndCancelRemaining() {
+        let tasksToCancel: [Task<Void, Never>]
+        let pendingWaiter: CheckedContinuation<Element?, Never>?
+        lock.lock()
+        isClosed = true
+        tasksToCancel = tasks
+        tasks.removeAll()
+        buffered.removeAll()
+        pendingWaiter = waiter
+        waiter = nil
+        lock.unlock()
+        pendingWaiter?.resume(returning: nil)
+        for task in tasksToCancel { task.cancel() }
+    }
+    private func finishTask(producing value: Element) {
+        let pendingWaiter: CheckedContinuation<Element?, Never>?
+        lock.lock()
+        activeCount = max(activeCount - 1, 0)
+        if isClosed {
+            lock.unlock()
+            return
+        }
+        if let waiter {
+            self.waiter = nil
+            pendingWaiter = waiter
+        } else {
+            buffered.append(value)
+            pendingWaiter = nil
+        }
+        lock.unlock()
+        pendingWaiter?.resume(returning: value)
+    }
+}
+
 actor PiliPlusWebpageHedgeDelayGate {
     private var triggered = false
     private var cancelled = false
@@ -1748,15 +1828,17 @@ extension BiliAPIClient {
         let webpageHedge = routingPlan.startsWebpageHedge ? makePiliPlusWebpageHedge(bvid: bvid, page: page,
                 delayNanoseconds: PiliPlusStylePlayURLSelectionExperiment.webpageHedgeDelayNanoseconds) : nil
         defer { webpageHedge?.task.cancel() }
-        return await withTaskGroup(of: StartupPlayURLAttempt.self, returning: StartupPlayURLRaceResult?.self) { group in
+        let raceQueue = NonBlockingAsyncRaceQueue<StartupPlayURLAttempt>()
+        defer { raceQueue.finishAndCancelRemaining() }
+        return await withTaskCancellationHandler {
             if routingPlan.usesStaggeredFallback, let primaryRoute = schedulingDecision.primaryRoute,
                 let fallbackRoute = schedulingDecision.fallbackRoute {
-                group.addTask(priority: .userInitiated) {
+                raceQueue.spawn(priority: .userInitiated) {
                     await self.startupPlayURLAttempt(
                         route: primaryRoute, bvid: bvid, cid: cid, page: page, requestedQuality: requestedQuality)
                 }
                 if !routingPlan.defersWebpageFallbackUntilWBIFailure {
-                    group.addTask(priority: .utility) {
+                    raceQueue.spawn(priority: .utility) {
                         do {
                             try await Task.sleep(
                                 nanoseconds: PlaybackStartupRequestSchedulingPolicy.staggeredFallbackDelayNanoseconds)
@@ -1777,26 +1859,26 @@ extension BiliAPIClient {
                 }
             } else {
                 if startupGrace > 0 {
-                    group.addTask(priority: .userInitiated) {
+                    raceQueue.spawn(priority: .userInitiated) {
                         try? await Task.sleep(nanoseconds: startupGrace)
                         return StartupPlayURLAttempt(stage: "startupRaceTimeout", route: nil, elapsedMilliseconds: nil,
                             data: nil, error: nil, isAuthoritativePlayURLSource: false)
                     }
                 }
-                group.addTask(priority: .userInitiated) {
+                raceQueue.spawn(priority: .userInitiated) {
                     await self.startupPlayURLAttempt(
                         route: .webpage, bvid: bvid, cid: cid, page: page, requestedQuality: requestedQuality)
                 }
                 if routingPlan.shouldRaceWBI {
-                    group.addTask(priority: .userInitiated) {
+                    raceQueue.spawn(priority: .userInitiated) {
                         await self.startupPlayURLAttempt(
                             route: .wbi, bvid: bvid, cid: cid, page: page, requestedQuality: requestedQuality)
                     }
                 }
             }
-            while let attempt = await group.next() {
+            while let attempt = await raceQueue.next() {
                 guard !Task.isCancelled else {
-                    group.cancelAll()
+                    raceQueue.finishAndCancelRemaining()
                     return nil
                 }
                 if attempt.stage == "startupRaceTimeout" {
@@ -1825,8 +1907,7 @@ extension BiliAPIClient {
                             await fallbackTracker?.markNotNeeded()
                             webpageHedge?.task.cancel()
                         }
-                        group.cancelAll()
-                        await group.waitForAll()
+                        raceQueue.finishAndCancelRemaining()
                         if recordsFeedback {
                             let fallbackStatus = await startupFallbackStatus(
                                 tracker: fallbackTracker, route: schedulingDecision.fallbackRoute)
@@ -1869,12 +1950,13 @@ extension BiliAPIClient {
                 if shouldStartDeferredWebpageFallback,
                     let fallbackRoute = routingPlan.deferredFallbackRoute(forUnacceptableResultFrom: attempt.route) {
                     await fallbackTracker?.markStartedAfterWBIFailure()
-                    group.addTask(priority: .userInitiated) {
+                    raceQueue.spawn(priority: .userInitiated) {
                         await self.startupPlayURLAttempt(route: fallbackRoute, bvid: bvid, cid: cid, page: page,
                             requestedQuality: requestedQuality, webpageHedge: webpageHedge)
                     }
                 }
             }
+            guard !Task.isCancelled else { return nil }
             if let bestStartupResult {
                 logPlayURLStage(
                     "startupRaceBestFallback", bvid: bvid, cid: cid, start: raceStart, data: bestStartupResult.data)
@@ -1888,6 +1970,8 @@ extension BiliAPIClient {
                 bestStartupResult = rescueResult
             }
             return bestStartupResult
+        } onCancel: {
+            raceQueue.finishAndCancelRemaining()
         }
     }
     private func startupPlayURLAttempt(route: StartupPlayURLRoute, bvid: String, cid: Int, page: Int?,

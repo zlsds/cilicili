@@ -23,9 +23,11 @@ nonisolated enum BiliAPIError: LocalizedError, Sendable {
 }
 
 nonisolated protocol BiliCacheableAPIResponse { var shouldCacheResponseData: Bool { get } }
+nonisolated protocol BiliUnwrappableAPIResponse { var hasUnwrappablePayload: Bool { get } }
 
-nonisolated extension BiliResponse: BiliCacheableAPIResponse {
+nonisolated extension BiliResponse: BiliCacheableAPIResponse, BiliUnwrappableAPIResponse {
     var shouldCacheResponseData: Bool { code == 0 }
+    var hasUnwrappablePayload: Bool { code == 0 && payload != nil }
     func checkCode() throws {
         guard code == 0 else { throw BiliAPIError.api(code: code, message: displayMessage) }
     }
@@ -787,12 +789,14 @@ nonisolated extension BiliAPIClient {
         referer: String = "https://www.bilibili.com", userAgent: String? = nil, cookieHeader: String? = nil,
         additionalHeaders: [String: String] = [:], cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
         responseCachePolicy: BiliAPIResponseCachePolicy? = nil, priority: Float = URLSessionTask.defaultPriority,
-        timeoutInterval: TimeInterval? = nil, responseDataObserver: (@Sendable (Data) -> Void)? = nil
+        timeoutInterval: TimeInterval? = nil, responseDataObserver: (@Sendable (Data) -> Void)? = nil,
+        onUnwrappedData: (@Sendable (Data) -> Void)? = nil
     ) async throws -> T {
         let response: BiliResponse<T> = try await get(base: base ?? baseURL, path: path, query: query,
             referer: referer, userAgent: userAgent, cookieHeader: cookieHeader, additionalHeaders: additionalHeaders,
             cachePolicy: cachePolicy, responseCachePolicy: responseCachePolicy, priority: priority,
-            timeoutInterval: timeoutInterval, responseDataObserver: responseDataObserver)
+            timeoutInterval: timeoutInterval, responseDataObserver: responseDataObserver,
+            onUnwrappedData: onUnwrappedData)
         return try response.unwrap()
     }
     func postFormOK(base: URL? = nil, path: String, body: [String: String],
@@ -807,7 +811,8 @@ nonisolated extension BiliAPIClient {
         referer: String = "https://www.bilibili.com", userAgent: String? = nil, cookieHeader: String? = nil,
         additionalHeaders: [String: String] = [:], cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
         responseCachePolicy: BiliAPIResponseCachePolicy? = nil, priority: Float = URLSessionTask.defaultPriority,
-        timeoutInterval: TimeInterval? = nil, responseDataObserver: (@Sendable (Data) -> Void)? = nil
+        timeoutInterval: TimeInterval? = nil, responseDataObserver: (@Sendable (Data) -> Void)? = nil,
+        onUnwrappedData: (@Sendable (Data) -> Void)? = nil
     ) async throws -> T {
         var request = try await makeRequest(
             base: base, path: path, query: query, referer: referer, userAgent: userAgent, cookieHeader: cookieHeader,
@@ -821,12 +826,28 @@ nonisolated extension BiliAPIClient {
         let responseCacheKey = responseCachePolicy.flatMap { _ in Self.responseCacheKey(for: request) }
         if let responseCachePolicy, !bypassesLocalCache, let responseCacheKey {
             if let freshObject = BiliAPIDecodedObjectCache.shared.freshValue(for: responseCacheKey, as: T.self) {
+                if let onUnwrappedData,
+                    (freshObject as? any BiliUnwrappableAPIResponse)?.hasUnwrappablePayload == true
+                {
+                    if let cachedData = await BiliAPIResponseMemoryCache.shared.freshData(for: responseCacheKey),
+                        !cachedData.isEmpty
+                    {
+                        onUnwrappedData(cachedData)
+                    } else if usesPersistentDiskCache,
+                        BiliAPIResponseDiskCache.shouldPersist(policy: responseCachePolicy),
+                        let diskEntry = BiliAPIResponseDiskCache.shared.load(for: responseCacheKey, allowingStale: false),
+                        !diskEntry.data.isEmpty
+                    {
+                        onUnwrappedData(diskEntry.data)
+                    }
+                }
                 return freshObject
             }
             if let cachedData = await BiliAPIResponseMemoryCache.shared.freshData(for: responseCacheKey) {
                 guard !cachedData.isEmpty else { throw BiliAPIError.emptyData }
                 let decoded: T = try await Self.decode(cachedData, priority: priority)
                 BiliAPIDecodedObjectCache.shared.store(decoded, for: responseCacheKey, policy: responseCachePolicy)
+                Self.notifyUnwrappedDataIfEligible(decoded: decoded, data: cachedData, onUnwrappedData: onUnwrappedData)
                 return decoded
             }
         }
@@ -834,13 +855,15 @@ nonisolated extension BiliAPIClient {
             !bypassesLocalCache, let responseCacheKey {
             if let staleObject = BiliAPIDecodedObjectCache.shared.staleValue(for: responseCacheKey, as: T.self) {
                 refreshResponseCacheInBackground(request, responseType: T.self, cacheKey: responseCacheKey,
-                    policy: responseCachePolicy, priority: priority, responseDataObserver: responseDataObserver)
+                    policy: responseCachePolicy, priority: priority, responseDataObserver: responseDataObserver,
+                    onUnwrappedData: onUnwrappedData)
                 return staleObject
             }
             if let staleData = await BiliAPIResponseMemoryCache.shared.staleData(for: responseCacheKey),
                 let decoded: T = try? await Self.decode(staleData, priority: priority) {
                 refreshResponseCacheInBackground(request, responseType: T.self, cacheKey: responseCacheKey,
-                    policy: responseCachePolicy, priority: priority, responseDataObserver: responseDataObserver)
+                    policy: responseCachePolicy, priority: priority, responseDataObserver: responseDataObserver,
+                    onUnwrappedData: onUnwrappedData)
                 return decoded
             }
             if usesPersistentDiskCache, BiliAPIResponseDiskCache.shouldPersist(policy: responseCachePolicy),
@@ -850,9 +873,12 @@ nonisolated extension BiliAPIClient {
                     await BiliAPIResponseMemoryCache.shared.store(
                         diskEntry.data, for: responseCacheKey, policy: responseCachePolicy)
                     BiliAPIDecodedObjectCache.shared.store(decoded, for: responseCacheKey, policy: responseCachePolicy)
+                    Self.notifyUnwrappedDataIfEligible(
+                        decoded: decoded, data: diskEntry.data, onUnwrappedData: onUnwrappedData)
                 } else {
                     refreshResponseCacheInBackground(request, responseType: T.self, cacheKey: responseCacheKey,
-                        policy: responseCachePolicy, priority: priority, responseDataObserver: responseDataObserver)
+                        policy: responseCachePolicy, priority: priority, responseDataObserver: responseDataObserver,
+                        onUnwrappedData: onUnwrappedData)
                 }
                 return decoded
             }
@@ -870,6 +896,7 @@ nonisolated extension BiliAPIClient {
                 }
             }
             responseDataObserver?(data)
+            Self.notifyUnwrappedDataIfEligible(decoded: decoded, data: data, onUnwrappedData: onUnwrappedData)
             return decoded
         } catch {
             if let responseCachePolicy, responseCachePolicy.staleTTL > responseCachePolicy.freshTTL,
@@ -888,6 +915,17 @@ nonisolated extension BiliAPIClient {
             throw error
         }
     }
+    private nonisolated static func notifyUnwrappedDataIfEligible<T>(
+        decoded: T,
+        data: Data,
+        onUnwrappedData: (@Sendable (Data) -> Void)?
+    ) {
+        guard let onUnwrappedData,
+            (decoded as? any BiliUnwrappableAPIResponse)?.hasUnwrappablePayload == true
+        else { return }
+        onUnwrappedData(data)
+    }
+
     func postForm<T: Decodable & Sendable>(base: URL, path: String, body: [String: String],
         referer: String = "https://www.bilibili.com", userAgent: String? = nil, cookieHeader: String? = nil,
         retryPolicy: BiliNetworkRetryPolicy = .api) async throws -> T {
@@ -1125,7 +1163,8 @@ nonisolated extension BiliAPIClient {
     }
     private func refreshResponseCacheInBackground<T: Decodable & Sendable>(
         _ request: URLRequest, responseType _: T.Type, cacheKey: String, policy: BiliAPIResponseCachePolicy,
-        priority: Float, responseDataObserver: (@Sendable (Data) -> Void)?) {
+        priority: Float, responseDataObserver: (@Sendable (Data) -> Void)?,
+        onUnwrappedData: (@Sendable (Data) -> Void)?) {
         Task(priority: priority >= URLSessionTask.highPriority ? .userInitiated : .utility) { [self] in
             guard let data = try? await readData(for: request, priority: priority), !data.isEmpty,
                 let decoded: T = try? await Self.decode(data, priority: priority),
@@ -1137,6 +1176,11 @@ nonisolated extension BiliAPIClient {
                 BiliAPIResponseDiskCache.shared.store(data, for: cacheKey, policy: policy)
             }
             responseDataObserver?(data)
+            if let onUnwrappedData,
+                (decoded as? any BiliUnwrappableAPIResponse)?.hasUnwrappablePayload == true
+            {
+                onUnwrappedData(data)
+            }
         }
     }
     private func readData(for request: URLRequest, priority: Float) async throws -> Data {

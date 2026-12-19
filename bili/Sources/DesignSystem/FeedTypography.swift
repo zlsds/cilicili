@@ -1,3 +1,4 @@
+import os
 import SwiftUI
 import UIKit
 
@@ -114,20 +115,61 @@ enum AppTypography {
             return .system(nativeTextStyle, design: design.swiftUIDesign)
         }
         func uiFont(contentSizeCategory: UIContentSizeCategory) -> UIFont {
-            let traits = UITraitCollection(preferredContentSizeCategory: contentSizeCategory)
-            if usesScaledCustomBase {
-                let baseFont = UIFont.systemFont(ofSize: pointSize, weight: (nativeWeight ?? .regular).uiKitWeight)
-                return UIFontMetrics(forTextStyle: nativeUITextStyle).scaledFont(for: baseFont, compatibleWith: traits)
+            AppTypography.uiFontCache.font(for: self, contentSizeCategory: contentSizeCategory) {
+                let traits = UITraitCollection(preferredContentSizeCategory: contentSizeCategory)
+                if usesScaledCustomBase {
+                    let baseFont = UIFont.systemFont(ofSize: pointSize, weight: (nativeWeight ?? .regular).uiKitWeight)
+                    return UIFontMetrics(forTextStyle: nativeUITextStyle).scaledFont(for: baseFont, compatibleWith: traits)
+                }
+                let preferred = UIFont.preferredFont(forTextStyle: nativeUITextStyle, compatibleWith: traits)
+                let weighted =
+                    nativeWeight.map { UIFont.systemFont(ofSize: preferred.pointSize, weight: $0.uiKitWeight) } ?? preferred
+                guard let design = design.uiKitDesign, let descriptor = weighted.fontDescriptor.withDesign(design) else {
+                    return weighted
+                }
+                return UIFont(descriptor: descriptor, size: preferred.pointSize)
             }
-            let preferred = UIFont.preferredFont(forTextStyle: nativeUITextStyle, compatibleWith: traits)
-            let weighted =
-                nativeWeight.map { UIFont.systemFont(ofSize: preferred.pointSize, weight: $0.uiKitWeight) } ?? preferred
-            guard let design = design.uiKitDesign, let descriptor = weighted.fontDescriptor.withDesign(design) else {
-                return weighted
-            }
-            return UIFont(descriptor: descriptor, size: preferred.pointSize)
         }
     }
+    nonisolated private final class UIFontCache: @unchecked Sendable {
+        private struct CacheKey: Hashable, Sendable {
+            let roleRawValue: String
+            let categoryRawValue: String
+        }
+        private let lock = OSAllocatedUnfairLock<[CacheKey: UIFont]>(initialState: [:])
+        private var observers: [NSObjectProtocol] = []
+        init() {
+            let center = NotificationCenter.default
+            observers = [
+                center.addObserver(forName: UIContentSizeCategory.didChangeNotification, object: nil, queue: nil) {
+                    [weak self] _ in
+                    self?.clear()
+                },
+                center.addObserver(forName: UIAccessibility.boldTextStatusDidChangeNotification, object: nil, queue: nil) {
+                    [weak self] _ in
+                    self?.clear()
+                },
+            ]
+        }
+        deinit {
+            let center = NotificationCenter.default
+            for observer in observers { center.removeObserver(observer) }
+        }
+        func font(for role: Role, contentSizeCategory: UIContentSizeCategory, build: () -> UIFont) -> UIFont {
+            let key = CacheKey(roleRawValue: role.rawValue, categoryRawValue: contentSizeCategory.rawValue)
+            if let cached = lock.withLock({ $0[key] }) { return cached }
+            let computed = build()
+            lock.withLock { storage in
+                if storage.count >= 512 { storage.removeAll(keepingCapacity: true) }
+                storage[key] = computed
+            }
+            return computed
+        }
+        func clear() {
+            lock.withLock { $0.removeAll(keepingCapacity: true) }
+        }
+    }
+    nonisolated private static let uiFontCache = UIFontCache()
     enum Weight: Equatable {
         case regular, medium, semibold, bold
         var swiftUIWeight: Font.Weight {

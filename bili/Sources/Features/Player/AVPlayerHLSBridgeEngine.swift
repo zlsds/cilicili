@@ -4673,7 +4673,7 @@ nonisolated private struct HLSTimedCache<Value: Sendable>: Sendable {
     }
 }
 
-private actor HLSRenditionCache {
+actor HLSRenditionCache {
     static let shared = HLSRenditionCache()
     enum State: String, Sendable { case hit, disk, pending, miss }
     private struct PersistedEntry: Codable, Sendable {
@@ -4691,11 +4691,19 @@ private actor HLSRenditionCache {
     private var memory = HLSTimedCache<HLSRendition>(ttl: 30 * 60, maxCount: 96)
     private let pendingJoinTimeoutNanoseconds: UInt64 = 420_000_000
     private var pendingBuilds: [String: PendingBuild] = [:]
+    private var fileNamesBySourceToken: [String: Set<String>] = [:]
+    private var sourceTokensByFileName: [String: Set<String>] = [:]
+    private var hasIndexedDiskDirectory = false
+    private(set) var diskScanDecodeCount = 0
     private var storeCountSinceDiskTrim = 0
     private var diskTrimTask: Task<Void, Never>?
-    init() {
-        rootURL = fileManager.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent(
-            "HLSRenditionCache-v2", isDirectory: true)
+    private var diskClearGeneration: UInt64 = 0
+    private var fileWriteGenerations: [String: UInt64] = [:]
+    private var pendingDiskWrites: [String: Task<Void, Never>] = [:]
+    init(rootURL: URL? = nil) {
+        self.rootURL = rootURL ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("HLSRenditionCache-v2", isDirectory: true)
+        self.hasIndexedDiskDirectory = !FileManager.default.fileExists(atPath: self.rootURL.path)
     }
     func cachedOrBuild(for key: String, builder: @escaping @Sendable () async throws -> HLSRendition) async throws -> (
         rendition: HLSRendition, state: State) {
@@ -4740,9 +4748,18 @@ private actor HLSRenditionCache {
         }
     }
     func removeAll() {
+        diskClearGeneration &+= 1
+        diskTrimTask?.cancel()
+        diskTrimTask = nil
+        pendingDiskWrites.values.forEach { $0.cancel() }
+        pendingDiskWrites.removeAll()
+        fileWriteGenerations.removeAll()
         pendingBuilds.values.forEach { $0.task.cancel() }
         pendingBuilds.removeAll()
         memory.removeAll()
+        fileNamesBySourceToken.removeAll()
+        sourceTokensByFileName.removeAll()
+        hasIndexedDiskDirectory = true
         try? fileManager.removeItem(at: rootURL)
     }
     func removeAll(containingAny mediaURLs: Set<String>) {
@@ -4757,45 +4774,148 @@ private actor HLSRenditionCache {
         for key in keys {
             pendingBuilds.removeValue(forKey: key)?.task.cancel()
             _ = memory.removeValue(forKey: key)
-            try? fileManager.removeItem(at: cacheFileURL(for: key))
+            let fileURL = cacheFileURL(for: key)
+            invalidatePendingDiskWrite(forFileNamed: fileURL.lastPathComponent)
+            removeIndex(forFileNamed: fileURL.lastPathComponent)
+            try? fileManager.removeItem(at: fileURL)
         }
+        ensureDiskDirectoryIndexedIfNeeded()
+        var matchingFileNames = Set<String>()
+        for token in matchTokens {
+            if let fileNames = fileNamesBySourceToken[token] { matchingFileNames.formUnion(fileNames) }
+        }
+        for fileName in matchingFileNames {
+            invalidatePendingDiskWrite(forFileNamed: fileName)
+            removeIndex(forFileNamed: fileName)
+            try? fileManager.removeItem(at: rootURL.appendingPathComponent(fileName))
+        }
+        let memoryKeysToEvict = memory.entries.compactMap { key, entry -> String? in
+            Self.sourceTokens(for: entry.value).isDisjoint(with: matchTokens) ? nil : key
+        }
+        for key in memoryKeysToEvict {
+            _ = memory.removeValue(forKey: key)
+        }
+    }
+    func indexedEntryCount() -> Int { sourceTokensByFileName.count }
+    func waitForPendingDiskWrites() async {
+        while !pendingDiskWrites.isEmpty {
+            let tasks = Array(pendingDiskWrites.values)
+            for task in tasks {
+                await task.value
+            }
+        }
+    }
+    private func invalidatePendingDiskWrite(forFileNamed fileName: String) {
+        pendingDiskWrites.removeValue(forKey: fileName)?.cancel()
+        fileWriteGenerations[fileName] = (fileWriteGenerations[fileName] ?? 0) &+ 1
+    }
+    private func ensureDiskDirectoryIndexedIfNeeded() {
+        guard !hasIndexedDiskDirectory else { return }
+        hasIndexedDiskDirectory = true
         guard let files = try? fileManager.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: nil) else {
-            return }
-        for fileURL in files {
-            guard let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe),
-                let entry = try? JSONDecoder.bili.decode(PersistedEntry.self, from: data) else { continue }
-            var sourceTokens = Set(([entry.rendition.sourceURL] + entry.rendition.fallbackSourceURLs)
-                .map(\.absoluteString))
-            sourceTokens.insert(VideoRangeCache.canonicalMediaIdentity(for: entry.rendition.sourceURL))
-            if !sourceTokens.isDisjoint(with: matchTokens) { try? fileManager.removeItem(at: fileURL) }
+            return
         }
+        for fileURL in files {
+            let fileName = fileURL.lastPathComponent
+            guard sourceTokensByFileName[fileName] == nil else { continue }
+            guard let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe),
+                let entry = try? JSONDecoder.bili.decode(PersistedEntry.self, from: data)
+            else { continue }
+            diskScanDecodeCount += 1
+            indexFile(named: fileName, sourceTokens: Self.sourceTokens(for: entry.rendition))
+        }
+    }
+    private func indexFile(named fileName: String, sourceTokens: Set<String>) {
+        removeIndex(forFileNamed: fileName)
+        sourceTokensByFileName[fileName] = sourceTokens
+        for token in sourceTokens {
+            fileNamesBySourceToken[token, default: []].insert(fileName)
+        }
+    }
+    private func removeIndex(forFileNamed fileName: String) {
+        guard let previousTokens = sourceTokensByFileName.removeValue(forKey: fileName) else { return }
+        for token in previousTokens {
+            guard var fileNames = fileNamesBySourceToken[token] else { continue }
+            fileNames.remove(fileName)
+            if fileNames.isEmpty {
+                fileNamesBySourceToken.removeValue(forKey: token)
+            } else {
+                fileNamesBySourceToken[token] = fileNames
+            }
+        }
+    }
+    private nonisolated static func sourceTokens(for rendition: HLSRendition) -> Set<String> {
+        var tokens = Set(([rendition.sourceURL] + rendition.fallbackSourceURLs).map(\.absoluteString))
+        tokens.insert(VideoRangeCache.canonicalMediaIdentity(for: rendition.sourceURL))
+        for fallback in rendition.fallbackSourceURLs {
+            tokens.insert(VideoRangeCache.canonicalMediaIdentity(for: fallback))
+        }
+        return tokens
     }
     private func loadPersistedEntry(for key: String) -> PersistedEntry? {
         let fileURL = cacheFileURL(for: key)
         guard let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe),
             let persisted = try? JSONDecoder.bili.decode(PersistedEntry.self, from: data) else { return nil }
         guard persisted.date >= Date().addingTimeInterval(-ttl) else {
+            invalidatePendingDiskWrite(forFileNamed: fileURL.lastPathComponent)
+            removeIndex(forFileNamed: fileURL.lastPathComponent)
             try? fileManager.removeItem(at: fileURL)
             return nil
         }
+        indexFile(named: fileURL.lastPathComponent, sourceTokens: Self.sourceTokens(for: persisted.rendition))
         return persisted
     }
     private func storePersistedEntry(_ persisted: PersistedEntry, for key: String) {
         let fileURL = cacheFileURL(for: key)
-        Task.detached(priority: .utility) {
-            do {
-                try FileManager.default.createDirectory(
-                    at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try JSONEncoder.bili.encode(persisted).write(to: fileURL, options: .atomic)
-            } catch {}
+        let fileName = fileURL.lastPathComponent
+        pendingDiskWrites.removeValue(forKey: fileName)?.cancel()
+        let clearGeneration = diskClearGeneration
+        let fileGeneration = (fileWriteGenerations[fileName] ?? 0) &+ 1
+        fileWriteGenerations[fileName] = fileGeneration
+        indexFile(named: fileName, sourceTokens: Self.sourceTokens(for: persisted.rendition))
+        let actor = self
+        pendingDiskWrites[fileName] = Task.detached(priority: .utility) {
+            guard !Task.isCancelled else {
+                await actor.clearPendingDiskWrite(fileName: fileName, clearGeneration: clearGeneration, fileGeneration: fileGeneration)
+                return
+            }
+            let encodedData = try? JSONEncoder.bili.encode(persisted)
+            await actor.commitEncodedEntryIfCurrent(
+                encodedData,
+                to: fileURL,
+                fileName: fileName,
+                clearGeneration: clearGeneration,
+                fileGeneration: fileGeneration
+            )
         }
         storeCountSinceDiskTrim += 1
         guard diskTrimTask == nil, storeCountSinceDiskTrim >= 16 else { return }
-        let actor = self
         diskTrimTask = Task.detached(priority: .utility) {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             await actor.trimDiskAndResetCounter()
         }
+    }
+    private func clearPendingDiskWrite(fileName: String, clearGeneration: UInt64, fileGeneration: UInt64) {
+        guard clearGeneration == diskClearGeneration, fileWriteGenerations[fileName] == fileGeneration else { return }
+        pendingDiskWrites.removeValue(forKey: fileName)
+    }
+    private func commitEncodedEntryIfCurrent(
+        _ encodedData: Data?,
+        to fileURL: URL,
+        fileName: String,
+        clearGeneration: UInt64,
+        fileGeneration: UInt64
+    ) {
+        guard !Task.isCancelled,
+            clearGeneration == diskClearGeneration,
+            fileWriteGenerations[fileName] == fileGeneration
+        else { return }
+        pendingDiskWrites.removeValue(forKey: fileName)
+        guard let encodedData else { return }
+        do {
+            try fileManager.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try encodedData.write(to: fileURL, options: .atomic)
+        } catch {}
     }
     private func trimDiskAndResetCounter() {
         defer {
@@ -4809,10 +4929,16 @@ private actor HLSRenditionCache {
             guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey]) else { return nil }
             return (url, values.contentModificationDate ?? .distantPast)
         }
-        for entry in entries where entry.date < expiry { try? fileManager.removeItem(at: entry.url) }
+        for entry in entries where entry.date < expiry {
+            invalidatePendingDiskWrite(forFileNamed: entry.url.lastPathComponent)
+            removeIndex(forFileNamed: entry.url.lastPathComponent)
+            try? fileManager.removeItem(at: entry.url)
+        }
         let retained = entries.filter { $0.date >= expiry }
         guard retained.count > maxDiskCount else { return }
         for entry in retained.sorted(by: { $0.date < $1.date }).prefix(retained.count - maxDiskCount) {
+            invalidatePendingDiskWrite(forFileNamed: entry.url.lastPathComponent)
+            removeIndex(forFileNamed: entry.url.lastPathComponent)
             try? fileManager.removeItem(at: entry.url)
         }
     }

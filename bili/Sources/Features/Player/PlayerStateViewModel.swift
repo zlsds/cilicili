@@ -847,6 +847,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
                     && (pictureInPictureController != nil || engine.pictureInPictureContentSource() != nil)))
     }
     var usesNativePlaybackControls: Bool { engine.usesNativePlaybackControls }
+    var prefersLocalHLSWarmup: Bool { engine.prefersLocalHLSWarmup }
     var usesNativePlaybackSurfaceController: Bool { nativePlaybackController != nil }
     var displayDuration: TimeInterval? { duration ?? durationHint }
     var isLiveStream: Bool { streamSource.isLiveStream }
@@ -5911,7 +5912,13 @@ enum PlayerScrubInteractionSource: String, Sendable {
         oldEngine.onFirstFrame = nil
         oldEngine.onExternalPlaybackActiveChange = nil
         oldEngine.setViewModel(nil)
-        oldEngine.stop()
+        if let mpvEngine = oldEngine as? MPVPlayerRenderingEngine {
+            // Background PiP handoff must synchronously stop MoltenVK submits before
+            // swapping to AVPlayer so iOS cannot terminate the app for background GPU work.
+            mpvEngine.stop(synchronousVideoSuspend: true)
+        } else {
+            oldEngine.stop()
+        }
 
         let avEngine = AVPlayerHLSBridgeEngine(
             adoptedPlayer: handoff.player,

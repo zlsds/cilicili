@@ -907,19 +907,15 @@ extension BiliAPIClient {
     private func fetchDynamicFeedFromNetwork(query: [String: String], cookieHeader: String,
         diskSnapshotIdentity: String?, bypassCache: Bool, priority: Float = URLSessionTask.highPriority
     ) async throws -> DynamicFeedData {
-        let observer: (@Sendable (Data) -> Void)? = diskSnapshotIdentity.map { identity in
+        let onUnwrappedData: (@Sendable (Data) -> Void)? = diskSnapshotIdentity.map { identity in
             { data in
-                guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                    let code = object["code"] as? NSNumber, code.intValue == 0, let payload = object["data"],
-                    !(payload is NSNull)
-                else { return }
                 Task(priority: .utility) { await DynamicFeedDiskSnapshotStore.shared.store(data, for: identity) }
             }
         }
         return try await getPayload(
             path: "/x/polymer/web-dynamic/v1/feed/all", query: query, cookieHeader: cookieHeader,
             cachePolicy: bypassCache ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy,
-            responseCachePolicy: bypassCache ? nil : .brief, priority: priority, responseDataObserver: observer)
+            responseCachePolicy: bypassCache ? nil : .brief, priority: priority, onUnwrappedData: onUnwrappedData)
     }
     func fetchDynamicPortal(bypassCache: Bool = false) async throws -> DynamicPortalData {
         let context = await dynamicFeedRequestContext()

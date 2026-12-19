@@ -58,6 +58,69 @@ nonisolated enum MPVFrameDropPolicy {
     }
 }
 
+nonisolated enum MPVDisplaySyncPolicy {
+    /// Keep the audio clock as master — validated across `Libmpv-v4` / `cili_speed_cmd`
+    /// and immune to Low Power Mode / Limit Frame Rate / thermal refresh drops.
+    static let videoSync = "audio"
+
+    /// Leave `display-fps-override` at `"0"` (mpv automatic) instead of freezing it
+    /// to `UIScreen.maximumFramesPerSecond` (which reports 120 Hz even when capped at 60 Hz).
+    static func displayFPSOverride(maximumFramesPerSecond _: Int) -> String {
+        "0"
+    }
+}
+
+/// Process-wide registry of MPV runtimes currently draining asynchronously via `shutdownAsync`.
+/// Ensures `UIApplication.didEnterBackgroundNotification` synchronously drains any in-flight
+/// Metal/MoltenVK teardown even if the owning `MPVPlayerRenderingEngine` was already deallocated.
+@MainActor
+final class MPVDrainingRuntimeRegistry {
+    static let shared = MPVDrainingRuntimeRegistry()
+
+    private var entries: [UUID: @MainActor () -> Void] = [:]
+    private nonisolated(unsafe) let notificationCenter: NotificationCenter
+    private nonisolated(unsafe) var backgroundObserver: NSObjectProtocol?
+
+    init(notificationCenter: NotificationCenter = .default) {
+        self.notificationCenter = notificationCenter
+        self.backgroundObserver = notificationCenter.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.suspendAllSynchronously()
+            }
+        }
+    }
+
+    deinit {
+        if let backgroundObserver {
+            notificationCenter.removeObserver(backgroundObserver)
+        }
+    }
+
+    var count: Int { entries.count }
+
+    @discardableResult
+    func register(suspendSynchronously: @escaping @MainActor () -> Void) -> UUID {
+        let token = UUID()
+        entries[token] = suspendSynchronously
+        return token
+    }
+
+    func unregister(_ token: UUID) {
+        entries.removeValue(forKey: token)
+    }
+
+    func suspendAllSynchronously() {
+        let suspendActions = Array(entries.values)
+        for suspend in suspendActions {
+            suspend()
+        }
+    }
+}
+
 nonisolated struct MPVAutoRateBenchConfig: Sendable {
     struct Step: Sendable {
         let rate: Double
@@ -258,6 +321,10 @@ nonisolated final class MPVMetalLayer: CAMetalLayer {
         metalLayer.contentsScale = scale
         metalLayer.contentsGravity = .resizeAspect
         metalLayer.framebufferOnly = true
+        // Keep the drawable queue bounded and let CoreAnimation present on the
+        // display clock without transaction-induced batching.
+        metalLayer.maximumDrawableCount = 3
+        metalLayer.presentsWithTransaction = false
         metalLayer.backgroundColor = UIColor.black.cgColor
         syncMetalLayerGeometry()
     }
@@ -432,6 +499,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var pendingAudioCommand: UInt64?
         private var nextAudioCommand: UInt64 = 1024
         private var speedGeneration = MPVSpeedGenerationState()
+        private var lastRequestedSpeed: Double = 1.0
+        private var lastSpeedStatus: Int32 = 0
         private var isShutDown = false
         private var pacing: MPVPacingDiagnostics?
         private var pacingTimer: DispatchSourceTimer?
@@ -450,6 +519,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             layerBox: RetainedMPVLayerBox,
             widValue: Int64,
             forceHardwareDecode: Bool,
+            displayFPSOverride: String,
             generation: Int
         ) async throws {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -479,6 +549,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     Self.setOptionString(handle, "vo", "gpu-next")
                     Self.setOptionString(handle, "gpu-api", "vulkan")
                     Self.setOptionString(handle, "gpu-context", "moltenvk")
+                    Self.setOptionString(handle, "video-sync", MPVDisplaySyncPolicy.videoSync)
+                    Self.setOptionString(handle, "display-fps-override", displayFPSOverride)
                     Self.setOptionString(handle, "hwdec", forceHardwareDecode ? "videotoolbox" : "auto")
                     Self.setOptionString(handle, "video-rotate", "no")
                     Self.setOptionString(handle, "keep-open", "yes")
@@ -716,6 +788,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
                 guard paused || (self.audioRecoveryURL == nil && !self.exhaustedAudioRecovery) else { return }
+                if !paused, self.lastSpeedStatus < 0 {
+                    _ = self.applySpeedLocked(handle, rate: self.lastRequestedSpeed)
+                }
                 Self.setFlagProperty(handle, "pause", paused)
             }
         }
@@ -759,6 +834,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
             let generation = self.speedGeneration.next()
             var used: Int32 = 0
             let status = ciliSpeedCmd(handle, rate, generation, &used)
+            self.lastRequestedSpeed = rate
+            self.lastSpeedStatus = status
             // Keep this on the speed queue, including the paused setup before loadfile.
             // Changing vd-lavc-* at runtime would rebuild the video chain and seek.
             if let mode = MPVFrameDropPolicy.mode(for: rate, speedStatus: status) {
@@ -849,6 +926,11 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 if let handle = self.mpv {
                     if self.pacing != nil { self.pacingBoundary(.stop, handle) }
                     self.cancelAudioRecovery(handle)
+                    // Foreground stop is intentionally asynchronous. The
+                    // runtime queue performs the GPU detach operations before
+                    // destroying mpv, while the main actor stays responsive.
+                    Self.setFlagProperty(handle, "pause", true)
+                    Self.setPropertyString(handle, "vid", "no")
                     mpv_set_wakeup_callback(handle, nil, nil)
                     self.mpv = nil
                     mpv_terminate_destroy(handle)
@@ -1223,7 +1305,7 @@ nonisolated struct MPVStartupMilestones {
     nonisolated static let initialTargetColorspaceHintOption = "yes"
 
     private let audioSession: PlaybackAudioSession
-    let hostView: MPVMetalHostView
+    private(set) var hostView: MPVMetalHostView
     private weak var surfaceView: UIView?
     private weak var viewModel: PlayerStateViewModel?
     private nonisolated(unsafe) var lifecycleObservers: [NSObjectProtocol] = []
@@ -1713,10 +1795,13 @@ nonisolated struct MPVStartupMilestones {
             let widValue = Int64(Int(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque()))
 
             do {
+                let screen = hostView.window?.windowScene?.screen ?? UIScreen.main
                 try await bridge.initializeIfNeeded(
                     layerBox: layerBox,
                     widValue: widValue,
                     forceHardwareDecode: forceHardwareDecode,
+                    displayFPSOverride: MPVDisplaySyncPolicy.displayFPSOverride(
+                        maximumFramesPerSecond: screen.maximumFramesPerSecond),
                     generation: generation)
             } catch {
                 guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
@@ -1837,6 +1922,10 @@ nonisolated struct MPVStartupMilestones {
     }
 
     func stop() {
+        stop(synchronousVideoSuspend: false)
+    }
+
+    func stop(synchronousVideoSuspend: Bool) {
         removeAppLifecycleObservers()
         playbackGeneration &+= 1
         let stopGeneration = playbackGeneration
@@ -1870,24 +1959,51 @@ nonisolated struct MPVStartupMilestones {
         cachedVideoHeight = 0
         cachedHwdecCurrent = nil
 
-        hostView.isHidden = true
+        let previousHostView = hostView
+        previousHostView.isHidden = true
+        previousHostView.onDrawableSizeChanged = nil
+        previousHostView.removeFromSuperview()
         surfaceView = nil
-        deactivateAudioSessionIfPossible()
 
         #if canImport(Libmpv)
             if let activeRuntime = runtime {
                 runtime = nil
-                activeRuntime.suspendVideoOutputSynchronously(pausePlayback: true)
-                let metalHostView = hostView
-                activeRuntime.shutdownAsync { [weak self, weak metalHostView] in
-                    guard self == nil || self?.playbackGeneration == stopGeneration else { return }
-                    metalHostView?.removeFromSuperview()
+                // Swap to a fresh CAMetalLayer host so any subsequent `stop() -> prepare()`
+                // reuse can never collide on `vkCreateMetalSurfaceEXT` with the draining runtime.
+                let replacementHostView = MPVMetalHostView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+                replacementHostView.isHidden = true
+                replacementHostView.onDrawableSizeChanged = { [weak self] size in
+                    self?.handleMetalDrawableSizeChanged(size)
+                }
+                self.hostView = replacementHostView
+
+                let shouldSuspendSynchronously = synchronousVideoSuspend || UIApplication.shared.applicationState != .active
+                if shouldSuspendSynchronously {
+                    activeRuntime.suspendVideoOutputSynchronously(pausePlayback: true)
+                }
+
+                let drainToken = MPVDrainingRuntimeRegistry.shared.register {
+                    activeRuntime.suspendVideoOutputSynchronously(pausePlayback: true)
+                }
+                let shouldDeactivateAudioAfterTeardown = (viewModel != nil)
+                activeRuntime.shutdownAsync { [weak self] in
+                    MPVDrainingRuntimeRegistry.shared.unregister(drainToken)
+                    guard let self, self.playbackGeneration == stopGeneration, self.isStopped else { return }
+                    if shouldDeactivateAudioAfterTeardown {
+                        self.deactivateAudioSessionIfPossible()
+                    }
                 }
             } else {
-                hostView.removeFromSuperview()
+                deactivateAudioSessionIfPossible()
             }
         #else
-            hostView.removeFromSuperview()
+            let replacementHostView = MPVMetalHostView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+            replacementHostView.isHidden = true
+            replacementHostView.onDrawableSizeChanged = { [weak self] size in
+                self?.handleMetalDrawableSizeChanged(size)
+            }
+            self.hostView = replacementHostView
+            deactivateAudioSessionIfPossible()
         #endif
 
         publishPlaybackState(.idle)
@@ -1922,6 +2038,7 @@ nonisolated struct MPVStartupMilestones {
 
     func syncPlaybackRateMetadata(_ rate: Double) {
         let clamped = max(rate, 0.1)
+        guard abs(currentRate - clamped) > 0.001 else { return }
         currentRate = clamped
         #if canImport(Libmpv)
             runtime?.setSpeed(clamped)
@@ -2528,7 +2645,6 @@ nonisolated struct MPVStartupMilestones {
         }
         applyAudioStateToMPV()
         #if canImport(Libmpv)
-            runtime?.setSpeed(currentRate)
             startupMilestones?.record(.unpauseRequested, at: CACurrentMediaTime())
             runtime?.setPaused(false)
         #endif

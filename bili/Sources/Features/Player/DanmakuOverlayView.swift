@@ -443,6 +443,7 @@ nonisolated struct DanmakuEmoteBitmap: Sendable {
 }
 
 nonisolated enum DanmakuEmoteAttributedTextRenderer {
+    private static let placeholderCache = OSAllocatedUnfairLock<[Int: UIImage]>(initialState: [:])
     static func render(
         _ text: String, emotes: [String: BiliInlineEmote], font: UIFont, color: UIColor, shadow: NSShadow,
         cachedImageForURL: (URL) -> UIImage?, placeholderImageForSize: ((CGFloat) -> UIImage)? = nil
@@ -451,10 +452,14 @@ nonisolated enum DanmakuEmoteAttributedTextRenderer {
         guard !text.isEmpty, !emotes.isEmpty else {
             return (NSAttributedString(string: text, attributes: baseAttributes), [])
         }
+        let tokens = emotes.keys.filter { !$0.isEmpty && text.contains($0) }
+        let hasBracket = text.contains("[")
+        guard !tokens.isEmpty || hasBracket else {
+            return (NSAttributedString(string: text, attributes: baseAttributes), [])
+        }
         let result = NSMutableAttributedString(string: "")
         var missingImageURLs = [URL]()
         var cursor = text.startIndex
-        let tokens = emotes.keys.filter { !$0.isEmpty }
         let resolvePlaceholder = placeholderImageForSize ?? { Self.placeholderImage(size: $0) }
         while cursor < text.endIndex, let match = nextEmote(in: text, from: cursor, tokens: tokens, emotes: emotes) {
             if cursor < match.range.lowerBound {
@@ -474,42 +479,55 @@ nonisolated enum DanmakuEmoteAttributedTextRenderer {
         return (result, Array(Set(missingImageURLs)))
     }
     static func placeholderImage(size: CGFloat) -> UIImage {
-        let clampedSize = max(size, 4)
-        return UIGraphicsImageRenderer(size: CGSize(width: clampedSize, height: clampedSize)).image { _ in
+        let bucket = Int(max(size, 4).rounded())
+        if let cached = placeholderCache.withLock({ $0[bucket] }) { return cached }
+        let clampedSize = CGFloat(bucket)
+        let image = UIGraphicsImageRenderer(size: CGSize(width: clampedSize, height: clampedSize)).image { _ in
             let oval = UIBezierPath(ovalIn: CGRect(x: 1, y: 1, width: clampedSize - 2, height: clampedSize - 2))
             UIColor.systemPink.withAlphaComponent(0.12).setFill()
             oval.fill()
             UIColor.systemPink.withAlphaComponent(0.35).setStroke()
             oval.stroke()
         }
+        placeholderCache.withLock { cache in
+            if cache.count >= 16 { cache.removeAll(keepingCapacity: true) }
+            cache[bucket] = image
+        }
+        return image
     }
     private static func nextEmote(
         in text: String, from start: String.Index, tokens: [String], emotes: [String: BiliInlineEmote]
     ) -> (range: Range<String.Index>, emote: BiliInlineEmote)? {
-        let tokenMatch = tokens.compactMap { token -> (Range<String.Index>, BiliInlineEmote)? in
+        var best: (range: Range<String.Index>, emote: BiliInlineEmote)?
+        for token in tokens {
             guard let range = text.range(of: token, options: .literal, range: start..<text.endIndex),
-                let emote = emotes[token] else { return nil }
-            return (range, emote)
-        }.min { lhs, rhs in
-            if lhs.0.lowerBound != rhs.0.lowerBound { return lhs.0.lowerBound < rhs.0.lowerBound }
-            return text.distance(from: lhs.0.lowerBound, to: lhs.0.upperBound)
-                > text.distance(from: rhs.0.lowerBound, to: rhs.0.upperBound)
+                let emote = emotes[token]
+            else { continue }
+            if let current = best {
+                if range.lowerBound < current.range.lowerBound
+                    || (range.lowerBound == current.range.lowerBound && range.upperBound > current.range.upperBound)
+                {
+                    best = (range, emote)
+                }
+            } else {
+                best = (range, emote)
+            }
         }
-        var bracketMatch: (Range<String.Index>, BiliInlineEmote)?
         if let open = text[start...].firstIndex(of: "["), let close = text[open...].firstIndex(of: "]") {
             let range = open..<text.index(after: close)
-            if let emote = emotes[String(text[range])] { bracketMatch = (range, emote) }
-        }
-        switch (tokenMatch, bracketMatch) {
-        case (let token?, let bracket?): if token.0.lowerBound == bracket.0.lowerBound {
-                return text.distance(from: token.0.lowerBound, to: token.0.upperBound)
-                    >= text.distance(from: bracket.0.lowerBound, to: bracket.0.upperBound) ? token : bracket
+            if let emote = emotes[String(text[range])] {
+                if let current = best {
+                    if range.lowerBound < current.range.lowerBound
+                        || (range.lowerBound == current.range.lowerBound && range.upperBound > current.range.upperBound)
+                    {
+                        best = (range, emote)
+                    }
+                } else {
+                    best = (range, emote)
+                }
             }
-            return token.0.lowerBound < bracket.0.lowerBound ? token : bracket
-        case (let token?, nil): return token
-        case (nil, let bracket?): return bracket
-        case (nil, nil): return nil
         }
+        return best
     }
     private static func attachment(
         for emote: BiliInlineEmote, token: String, font: UIFont, color: UIColor, shadow: NSShadow,

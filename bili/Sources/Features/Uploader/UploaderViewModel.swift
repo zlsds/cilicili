@@ -115,13 +115,15 @@ enum UploaderSpaceLibraryKind: String, Hashable {
             if canApplyResponse { spaceOverviewState = .failed(overviewError) }
         }
         guard canApplyResponse else { return }
-        if spaceOverviewState == .loaded && spaceOverview?.profile.following == nil {
-            await loadViewerRelation(force: force)
-        }
-        guard canApplyResponse else { return }
-        await loadOwnSpaceFavorites(force: force)
-        guard canApplyResponse else { return }
-        await loadOwnSpaceBangumi(force: force)
+        let shouldLoadRelation = spaceOverviewState == .loaded && spaceOverview?.profile.following == nil
+        async let relationLoad: Void = loadViewerRelationIfNeeded(shouldLoad: shouldLoadRelation, force: force)
+        async let favoritesLoad: Void = loadOwnSpaceFavorites(force: force)
+        async let bangumiLoad: Void = loadOwnSpaceBangumi(force: force)
+        _ = await (relationLoad, favoritesLoad, bangumiLoad)
+    }
+    private func loadViewerRelationIfNeeded(shouldLoad: Bool, force: Bool) async {
+        guard shouldLoad else { return }
+        await loadViewerRelation(force: force)
     }
     func loadOwnSpaceFavorites(force: Bool = false, requiresCompleteList: Bool = false) async {
         guard isOwnSpace, canApplyResponse, !ownSpaceFavoritesState.isLoading,
@@ -151,30 +153,81 @@ enum UploaderSpaceLibraryKind: String, Hashable {
         } catch { if canApplyResponse { viewerRelationState = .failed(error.localizedDescription) } }
     }
     func loadFavoriteFolderPreviews(folderIDs: [Int], force: Bool = false) async {
+        guard canApplyResponse else { return }
         var seen = Set<Int>()
+        var targetFolderIDs: [Int] = []
+        targetFolderIDs.reserveCapacity(folderIDs.count)
         for folderID in folderIDs where folderID > 0 && seen.insert(folderID).inserted {
-            guard canApplyResponse else { return }
             let current = favoriteFolderPreviewStates[folderID] ?? .idle
             guard !current.isLoading, force || current == .idle else { continue }
             favoriteFolderPreviewStates[folderID] = .loading
-            do {
-                let result = try await api.fetchFavoriteFolderVideoPage(
-                    folderID: folderID, pageSize: 3, viewerSnapshot: viewerSnapshot)
-                guard canApplyResponse else {
-                    if Task.isCancelled { favoriteFolderPreviewStates[folderID] = .idle }
-                    return
+            targetFolderIDs.append(folderID)
+        }
+        guard !targetFolderIDs.isEmpty else { return }
+        let maxConcurrency = 3
+        let api = api
+        let viewerSnapshot = viewerSnapshot
+        enum PreviewOutcome: Sendable {
+            case loaded(folderID: Int, entries: [AccountVideoEntry])
+            case failed(folderID: Int, message: String)
+        }
+        let outcomes = await withTaskGroup(of: PreviewOutcome.self, returning: [PreviewOutcome].self) { group in
+            var iterator = targetFolderIDs.makeIterator()
+            var inFlight = 0
+            while inFlight < maxConcurrency, let folderID = iterator.next() {
+                inFlight += 1
+                group.addTask {
+                    do {
+                        let result = try await api.fetchFavoriteFolderVideoPage(
+                            folderID: folderID, pageSize: 3, viewerSnapshot: viewerSnapshot)
+                        var entryIDs = Set<String>()
+                        let preview = Array(result.entries.filter { entryIDs.insert($0.id).inserted }.prefix(3))
+                        return .loaded(folderID: folderID, entries: preview)
+                    } catch {
+                        return .failed(folderID: folderID, message: error.localizedDescription)
+                    }
                 }
-                var entryIDs = Set<String>()
-                favoriteFolderPreviews[folderID] = Array(
-                    result.entries.filter { entryIDs.insert($0.id).inserted }.prefix(3))
-                favoriteFolderPreviewStates[folderID] = .loaded
-            } catch {
-                guard canApplyResponse else {
-                    if Task.isCancelled { favoriteFolderPreviewStates[folderID] = .idle }
-                    return
-                }
-                favoriteFolderPreviewStates[folderID] = .failed(error.localizedDescription)
             }
+            var collected: [PreviewOutcome] = []
+            collected.reserveCapacity(targetFolderIDs.count)
+            while let outcome = await group.next() {
+                collected.append(outcome)
+                if !Task.isCancelled, isCurrentViewerContext, let nextFolderID = iterator.next() {
+                    group.addTask {
+                        do {
+                            let result = try await api.fetchFavoriteFolderVideoPage(
+                                folderID: nextFolderID, pageSize: 3, viewerSnapshot: viewerSnapshot)
+                            var entryIDs = Set<String>()
+                            let preview = Array(result.entries.filter { entryIDs.insert($0.id).inserted }.prefix(3))
+                            return .loaded(folderID: nextFolderID, entries: preview)
+                        } catch {
+                            return .failed(folderID: nextFolderID, message: error.localizedDescription)
+                        }
+                    }
+                }
+            }
+            return collected
+        }
+        guard canApplyResponse else {
+            if Task.isCancelled {
+                for folderID in targetFolderIDs { favoriteFolderPreviewStates[folderID] = .idle }
+            }
+            return
+        }
+        var handledIDs = Set<Int>()
+        for outcome in outcomes {
+            switch outcome {
+            case .loaded(let folderID, let entries):
+                handledIDs.insert(folderID)
+                favoriteFolderPreviews[folderID] = entries
+                favoriteFolderPreviewStates[folderID] = .loaded
+            case .failed(let folderID, let message):
+                handledIDs.insert(folderID)
+                favoriteFolderPreviewStates[folderID] = .failed(message)
+            }
+        }
+        for folderID in targetFolderIDs where !handledIDs.contains(folderID) {
+            favoriteFolderPreviewStates[folderID] = .idle
         }
     }
     func loadOwnSpaceBangumi(force: Bool = false) async {

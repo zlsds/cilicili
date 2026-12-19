@@ -165,8 +165,8 @@ extension VideoDetailViewModel {
         hlsRenditionPrebuildGeneration += 1
         let prebuildGeneration = hlsRenditionPrebuildGeneration
         let limit = hlsRenditionPrebuildLimit
-        guard playbackContentMode == .video, !isPlaybackInvalidatedForNavigation, let cid, let startupVariant,
-            let startupAudioURL = startupVariant.audioURL, limit > 0
+        guard currentPrefersLocalHLSWarmup, playbackContentMode == .video, !isPlaybackInvalidatedForNavigation,
+            let cid, let startupVariant, let startupAudioURL = startupVariant.audioURL, limit > 0
         else { return }
         let pool = sortedPlayVariants(playVariants).filter {
             $0.isPlayable && $0.id != startupVariant.id && $0.audioURL == startupAudioURL
@@ -304,7 +304,9 @@ extension VideoDetailViewModel {
             })
     }
     func warmSelectedVariantAfterFirstFrameIfNeeded(_ variant: PlayVariant?, cid: Int?, page: Int?) {
-        guard !isPlaybackInvalidatedForNavigation, let cid, let variant, !variant.isProgressiveFastStart else { return }
+        guard currentPrefersLocalHLSWarmup, !isPlaybackInvalidatedForNavigation, let cid, let variant,
+            !variant.isProgressiveFastStart
+        else { return }
         let (bvid, variantID) = (detail.bvid, variant.id)
         trackBackgroundTask(
             Task(priority: .utility) { [weak self, variant] in
@@ -481,6 +483,15 @@ extension VideoDetailViewModel {
         pendingPlayVariantID = nil
         isSwitchingPlayQuality = false
     }
+    var currentPrefersLocalHLSWarmup: Bool {
+        stablePlayerViewModel?.prefersLocalHLSWarmup ?? (libraryStore.playbackEnginePreference != .mpv)
+    }
+    nonisolated static func shouldWarmVariantBeforeManualSwitch(
+        isAudioOnly: Bool,
+        prefersLocalHLSWarmup: Bool
+    ) -> Bool {
+        !isAudioOnly && prefersLocalHLSWarmup
+    }
     nonisolated static func resolveManualSwitchShouldResumePlayback(
         initialIntent: Bool,
         currentIntent: Bool,
@@ -508,11 +519,15 @@ extension VideoDetailViewModel {
         isSwitchingPlayQuality = true
         pendingPlayVariantID = variant.id
         let (bvid, page, variantID) = (detail.bvid, selectedPageNumber, variant.id)
+        let prefersLocalHLSWarmup = currentPrefersLocalHLSWarmup
         playVariantSwitchTask = Task(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             defer { self.clearPlayVariantSwitchIfCurrent(token) }
             let didWarmVariant: Bool
-            if self.playbackContentMode == .audioOnly {
+            if !Self.shouldWarmVariantBeforeManualSwitch(
+                isAudioOnly: self.playbackContentMode == .audioOnly,
+                prefersLocalHLSWarmup: prefersLocalHLSWarmup)
+            {
                 didWarmVariant = true
             } else if let cid {
                 didWarmVariant = await VideoPreloadCenter.shared.warmVariantAndWaitCached(

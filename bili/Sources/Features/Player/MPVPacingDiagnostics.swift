@@ -136,8 +136,10 @@ nonisolated struct MPVPacingDiagnostics {
 
     func header(drawable: CGSize, property: Property) -> String {
         func option(_ key: String) -> String { Self.field(property("options/" + key)) }
+        func numeric(_ key: String) -> String { Self.number(property(key).flatMap(Double.init)) }
         return "event=mpvDiagV2Header seg=\(segment) vo=\(option("vo")) gpuApi=\(option("gpu-api")) gpuContext=\(option("gpu-context"))"
             + " hwdecReq=\(option("hwdec")) framedrop=\(option("framedrop")) videoSync=\(option("video-sync"))"
+            + " displayFpsOverride=\(option("display-fps-override")) estimatedDisplayFps=\(numeric("estimated-display-fps"))"
             + " audioBuffer=\(option("audio-buffer")) af=\(option("af")) drawable=\(Int(drawable.width))x\(Int(drawable.height))"
             + " \(Self.power)"
     }

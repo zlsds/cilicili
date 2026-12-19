@@ -2,6 +2,25 @@
 
 更新于 2026-12-20（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-20 深度加载加速、iPad 播放器返回键与 MPV 2×/3× 优化（Build 1059，分支 `release/installed`）
+
+- **改动范围**（基于 `57698335` iPad 播放器返回键，6 处目标同步升至 `2.2.1 (1059)`，经 GPT-6.3-Astra 与 Gemini Helium 双向交叉审查并修复全部 1 P0 + 4 P1）：
+  1. **iPad 播放器返回键（已提交 `57698335`）**（`VideoDetailShellSurfaceHost.swift`、`VideoDetailSwiftUIContainer.swift`）：在 iPad 嵌入式播放器左上角与全屏状态栏前导位置新增 Liquid Glass 返回按钮，短按单级返回 / 退出全屏，长按 0.45s 直达首页/原入口。
+  2. **Wave 1–3 播放 / HLS / 直播起播加速**（`VideoDetailPlaybackVariantAndHLS.swift`、`VideoDetailPlayURLActions.swift`、`HLSRemoteRangeStreaming.swift`、`AVPlayerHLSBridgeEngine.swift`、`LivePlaybackDiagnosticsSheet.swift`、`BiliAPIClient+VideoPlayback.swift`）：
+     - MPV 场景下跳过本地 HLS warmup；手动切画质门控仅对 AVPlayer 路径预热。
+     - `fetchRacedStartupPlayURL` 与直播节点测速改用 `NonBlockingAsyncRaceQueue` 立即脱离慢败者；直播测速改为 `Range: bytes=0-255` 并发探测，并用 `OSAllocatedUnfairLock` 替代热点 actor 锁记忆节点健康。
+     - `HLSRemoteRangeStreaming` 合并首包响应头与首块数据减少一次连接写；`HLSRenditionCache` 维护内存反向索引实现 O(1) 定向失效、延迟磁盘清理，并加 `diskClearGeneration` / `fileWriteGenerations` / `pendingDiskWrites` actor 门控杜绝删后异步落盘复活。
+  3. **Wave 1–3 Feed / API / 缓存 / 字体 / 弹幕表情加速**（`BiliAPIClient.swift`、`BiliAPIClient+FeedSearch.swift`、`ResourceLoadingServices.swift`、`PerformanceServices.swift`、`BiliModels.swift`、`UploaderViewModel.swift`、`MineViewModel.swift`、`FeedTypography.swift`、`DanmakuOverlayView.swift`）：
+     - 动态流刷新在 `getPayload` 解包成功（含新鲜 decoded / memory / disk 缓存命中）后复用原始字节写快照，免去二次编码；图片 `URLCache` 取消重复磁盘层统一由 `RemoteImageFastDiskCache` 持久化；`DynamicMajor` / `DynamicJSONValue` / `anyTruthy` 消除回退路径二次编解码与多余探测；UP 主空间收藏夹预览与我的收藏夹刷新改为有界并发拉取并保序合并；`AppTypography.Role.uiFont` 增加按角色+字号档位缓存；弹幕表情渲染器缓存占位图并优化 token 匹配。
+  4. **MPV 2×/3× Swift 侧掉帧与启停优化**（`MPVPlayerRenderingEngine.swift`、`MPVPacingDiagnostics.swift`、`PlayerStateViewModel.swift`）：
+     - 前台 `stop()` 改异步 teardown 释放主线程，同时通过进程级 `MPVDrainingRuntimeRegistry` 在进入后台时同步 drain 未结束的 MoltenVK 队列；PiP 交接强制 `stop(synchronousVideoSuspend: true)`；音频会话卸载延至 AO 销毁后；`stop()` 后替换新 `MPVMetalHostView` 杜绝 `stop() -> prepare()` 复用 `CAMetalLayer` 冲突。
+     - 保持经 `Libmpv-v4` 验证的 `video-sync=audio`、`display-fps-override=0` 与 `MPVFrameDropPolicy`（被拒降速不误关 `decoder+vo`），并在 `MPVPlayerRenderingEngine.syncPlaybackRateMetadata` 单点去重重复倍速命令、移除 `startMPVPlaybackNow` 冗余 `setSpeed`（失败时在 `setPaused(false)` 自动补偿重试）；`MPVPacingDiagnostics` 诊断头追加 `videoSync`/`displayFpsOverride`/`estimatedDisplayFps`。
+     - **说明（C 层现状）**：冻结 `Libmpv-v4`（FFmpeg 9.1）上 HEVC 3× 已稳约 90 fps；AV1 3× 仍因 FFmpeg 9.1 AV1 解码器忽略 `AVDISCARD_NONREF` 存在掉帧，需后续重编 `Libmpv` 解决，本轮严守 4 个 `@_silgen_name` ABI 不变。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3）**：
+  - 13 组测试套件共 **104/104 PASSED，0 失败**（含新增 `AstraWavePlaybackOptimizationTests` 12/12、`AstraWaveFeedCacheOptimizationTests` 10/10、`MPV2x3xFrameDropOptimizationTests` 5/5、`VideoDetailIPadPlayerBackButtonTests` 2/2，以及 `NavigationHistoryTests` 19/19、`HotPathOptimizationTests` 11/11、`AstraTrackTwoOptimizationTests` 6/6、`MPVPacingDiagnosticsTests` 9/9、`MPVFrameDropPolicyTests` 2/2、`PlaybackRate3x1080p60MitigationTests` 4/4、`LiveDanmakuServiceTests` 10/10、`LiveRoomPlaybackLifecycleTests` 11/11、`BiliAPIClientRequestContractTests` 3/3）。
+  - 实测关键耗时：PlayURL 竞速脱离 600ms 慢败者 `36 ms`；直播节点竞速 `14 ms`；100 项 `HLSRenditionCache` 索引失效 `51 ms`（0 次磁盘 JSON 解码）；10,000 次 `uiFont` 查询 `3 ms`；2,000 次弹幕表情渲染 `20 ms`；500 次混合 `DynamicMajor` 解码 `53 ms`；UP 主 6 收藏夹并发预览（串行 480ms）`192 ms`。
+- **待真机验收**：经 `sideload-resign.py --app cilicili --build --allow-dirty` 打包并双机安装 `2.2.1 (1059)` 后，在真机验证 iPad 播放器返回键（短按+长按回首页）、点播/直播起播与切画质速度、动态与收藏夹刷新流畅度，以及 iPhone 2×/3× 倍速退出与 PiP 切换稳定性。
+
 ## 2026-12-20 热路径 100x 优化（Build 1058，分支 `release/installed`）
 
 - **改动范围**（基于 `0b030efe` Build `1057`，6 处目标同步升至 `2.2.1 (1058)`）：

@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SwiftUI
 import UIKit
 import XCTest
@@ -528,7 +529,10 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         XCTAssertEqual(model.favoriteFolders.first?.mediaCount, 40)
         XCTAssertEqual(model.favoriteFolderHasMore[9], false)
         let pageReads = recorder.requests.filter { $0.url?.path == "/x/v3/fav/resource/list" }
-        XCTAssertEqual(pageReads.map { Self.queryValue(named: "pn", in: $0) }, ["1", "2", "1", "2"])
+        let readPages = pageReads.compactMap { Self.queryValue(named: "pn", in: $0) }
+        XCTAssertEqual(readPages.count, 4)
+        XCTAssertEqual(Array(readPages.prefix(2)), ["1", "2"])
+        XCTAssertEqual(Set(readPages.suffix(2)), ["1", "2"])
     }
     @MainActor func testLibraryManagementLateReadDoesNotRepopulateOldAccount() async throws {
         let started = expectation(description: "old request started")
@@ -4735,13 +4739,18 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         let model = UploaderViewModel(seedOwner: VideoOwner(mid: 1001, name: "自己", face: nil), api: api)
         await model.loadInitial()
         await model.loadInitial()
+        XCTAssertEqual(recorder.requests.count, 3)
+        XCTAssertEqual(recorder.requests[0].url?.path, "/x/v2/space")
+        let supplementRequests = Array(recorder.requests.suffix(2))
         XCTAssertEqual(
-            recorder.requests.map { $0.url!.path },
-            ["/x/v2/space", "/x/v3/fav/folder/created/list-all", "/x/space/bangumi/follow/list"])
-        XCTAssertEqual(Self.queryValues(for: recorder.requests[1])["up_mid"], "1001")
-        XCTAssertEqual(Self.queryValues(for: recorder.requests[2])["vmid"], "1001")
-        XCTAssertEqual(Self.queryValues(for: recorder.requests[2])["ps"], "3")
-        for request in recorder.requests.suffix(2) {
+            Set(supplementRequests.compactMap { $0.url?.path }),
+            ["/x/v3/fav/folder/created/list-all", "/x/space/bangumi/follow/list"])
+        let favRequest = try XCTUnwrap(supplementRequests.first { $0.url?.path == "/x/v3/fav/folder/created/list-all" })
+        let bangumiRequest = try XCTUnwrap(supplementRequests.first { $0.url?.path == "/x/space/bangumi/follow/list" })
+        XCTAssertEqual(Self.queryValues(for: favRequest)["up_mid"], "1001")
+        XCTAssertEqual(Self.queryValues(for: bangumiRequest)["vmid"], "1001")
+        XCTAssertEqual(Self.queryValues(for: bangumiRequest)["ps"], "3")
+        for request in supplementRequests {
             XCTAssertTrue(request.value(forHTTPHeaderField: "Cookie")?.contains("SESSDATA=main") == true)
         }
         XCTAssertEqual(model.favoritePreview?.items.first?.folder.id, 9)
@@ -5249,16 +5258,23 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
     @MainActor func testSpaceFavoriteCardSingleFlightAndAccountSwitchDiscardsResponse() async throws {
         let recorder = RequestContractRecorder()
         let entered = expectation(description: "Preview request started")
+        let didFulfill = OSAllocatedUnfairLock(initialState: false)
         let release = DispatchSemaphore(value: 0)
         RequestContractURLProtocol.install { request in
             recorder.record(request)
-            entered.fulfill()
+            let shouldFulfill = didFulfill.withLock { flag -> Bool in
+                guard !flag else { return false }
+                flag = true
+                return true
+            }
+            if shouldFulfill { entered.fulfill() }
             _ = release.wait(timeout: .now() + 5)
             return Self.response(
                 for: request,
                 body: #"{"code":0,"data":{"medias":[{"id":3,"bvid":"BVSpaceFavorite3","type":2,"title":"旧账号"}]}}"#)
         }
         defer {
+            release.signal()
             release.signal()
             RequestContractURLProtocol.reset()
         }
@@ -5269,9 +5285,13 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         await model.loadFavoriteFolderPreviews(folderIDs: [9])
         try api.sessionStore.saveLoginCookies(["SESSDATA": "other", "DedeUserID": "2002"], credentialKind: .web)
         release.signal()
+        release.signal()
         await load.value
         XCTAssertTrue(model.favoriteFolderPreviews.isEmpty)
-        XCTAssertEqual(recorder.requests.count, 1)
+        let mediaIDs = recorder.requests.compactMap { Self.queryValue(named: "media_id", in: $0) }
+        // Bounded concurrency may launch [9, 10] together, while the duplicate [9] call must single-flight.
+        XCTAssertEqual(mediaIDs.filter { $0 == "9" }.count, 1)
+        XCTAssertLessThanOrEqual(recorder.requests.count, 2)
     }
     @MainActor func testPublicSpaceLibrariesUseAnonymousGuestContextAndRequestedOwner() async throws {
         let recorder = RequestContractRecorder()

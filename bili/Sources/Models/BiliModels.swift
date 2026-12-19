@@ -3471,50 +3471,6 @@ nonisolated enum DynamicJSONValue: Codable, Hashable, Sendable {
     private static let textLookupKeys = ["text", "orig_text", "raw_text", "content", "summary", "desc", "title"]
     private static let majorFallbackKeys = ["common", "article", "pgc", "courses", "music", "medialist", "ugc_season"]
     init(from decoder: Decoder) throws {
-        if let single = try? decoder.singleValueContainer() {
-            if single.decodeNil() {
-                self = .null
-                return
-            }
-            if let value = try? single.decode(String.self) {
-                self = .string(value)
-                return
-            }
-            if let object = try? decoder.container(keyedBy: DynamicCodingKey.self) {
-                let keys = object.allKeys
-                var values = [String: DynamicJSONValue](minimumCapacity: keys.count)
-                for key in keys {
-                    values[key.stringValue] = try? object.decode(DynamicJSONValue.self, forKey: key)
-                }
-                self = .object(values)
-                return
-            }
-            if let value = try? single.decode(Int.self) {
-                self = .number(String(value))
-                return
-            }
-            if var array = try? decoder.unkeyedContainer() {
-                var values = [DynamicJSONValue]()
-                if let count = array.count { values.reserveCapacity(count) }
-                while !array.isAtEnd {
-                    if let value = try? array.decode(DynamicJSONValue.self) {
-                        values.append(value)
-                    } else { _ = try? array.decode(DynamicDiscardedValue.self) }
-                }
-                self = .array(values)
-                return
-            }
-            if let value = try? single.decode(Bool.self) {
-                self = .bool(value)
-                return
-            }
-            if let value = try? single.decode(Double.self) {
-                self = .number(BiliFormatters.fixedDecimal(value, fractionDigits: 3))
-                return
-            }
-            self = .null
-            return
-        }
         if let object = try? decoder.container(keyedBy: DynamicCodingKey.self) {
             let keys = object.allKeys
             var values = [String: DynamicJSONValue](minimumCapacity: keys.count)
@@ -3535,7 +3491,23 @@ nonisolated enum DynamicJSONValue: Codable, Hashable, Sendable {
             self = .array(values)
             return
         }
-        self = .null
+        guard let single = try? decoder.singleValueContainer() else {
+            self = .null
+            return
+        }
+        if single.decodeNil() {
+            self = .null
+        } else if let value = try? single.decode(String.self) {
+            self = .string(value)
+        } else if let value = try? single.decode(Bool.self) {
+            self = .bool(value)
+        } else if let value = try? single.decode(Int.self) {
+            self = .number(String(value))
+        } else if let value = try? single.decode(Double.self) {
+            self = .number(BiliFormatters.fixedDecimal(value, fractionDigits: 3))
+        } else {
+            self = .null
+        }
     }
     func encode(to encoder: Encoder) throws {
         switch self {
@@ -3666,9 +3638,10 @@ nonisolated enum DynamicJSONValue: Codable, Hashable, Sendable {
         switch self {
         case .object(let object):
             for key in ["live", "live_rcmd", "common", "additional"] {
-                if let value = object[key], let data = try? JSONEncoder.bili.encode(value),
-                    let live = try? JSONDecoder.bili.decode(DynamicLive.self, from: data), live.hasLiveIdentity
-                { return live }
+                if let value = object[key] {
+                    let live = DynamicLive(raw: value)
+                    if live.hasLiveIdentity { return live }
+                }
             }
             return nil
         case .array(let values): return values.lazy.compactMap(\.dynamicMajorFallbackLive).first
@@ -3816,6 +3789,38 @@ nonisolated enum DynamicJSONValue: Codable, Hashable, Sendable {
     private var objectValue: [String: DynamicJSONValue]? {
         if case .object(let object) = self { return object }
         return nil
+    }
+    fileprivate var exactStringValue: String? {
+        if case .string(let value) = self { return value }
+        return nil
+    }
+    fileprivate var exactLossyIntValue: Int? {
+        switch self {
+        case .number(let s): return Int(s) ?? Double(s).map(Int.init)
+        case .string(let s): return Int(s)
+        case .bool, .array, .object, .null: return nil
+        }
+    }
+    fileprivate var exactLossyDoubleValue: Double? {
+        switch self {
+        case .number(let s), .string(let s): return Double(s)
+        case .bool, .array, .object, .null: return nil
+        }
+    }
+    fileprivate var exactLossyBoolValue: Bool? {
+        switch self {
+        case .bool(let flag): return flag
+        case .number(let s):
+            guard let value = Int(s) else { return nil }
+            return value != 0
+        case .string(let s):
+            switch s.lowercased() {
+            case "true", "1", "yes": return true
+            case "false", "0", "no": return false
+            default: return nil
+            }
+        case .array, .object, .null: return nil
+        }
     }
     private var isEmptyMetadataValue: Bool {
         switch self {
@@ -4391,13 +4396,15 @@ nonisolated struct DynamicText: Decodable, Hashable {
     let containsGoodsPromotion: Bool
     let containsLotteryMetadata: Bool
     var displayText: String? { firstNonBlankDynamicText([DynamicTextSegment.displayText(from: segments), text]) }
-    init(from decoder: Decoder) throws {
-        let raw = try DynamicJSONValue(from: decoder)
+    init(raw: DynamicJSONValue) {
         text = raw.dynamicDisplayText
         segments = raw.dynamicTextSegments
         imageItems = raw.dynamicImageItems
         containsGoodsPromotion = raw.containsGoodsMetadata
         containsLotteryMetadata = raw.containsLotteryMetadata
+    }
+    init(from decoder: Decoder) throws {
+        self.init(raw: try DynamicJSONValue(from: decoder))
     }
     var containsDynamicAdPromotion: Bool { BiliContentFilter.isDynamicAdText(displayText) }
 }
@@ -4408,7 +4415,7 @@ nonisolated struct DynamicAdditional: Decodable, Hashable {
     enum CodingKeys: String, CodingKey { case type }
     init(from decoder: Decoder) throws {
         raw = try DynamicJSONValue(from: decoder)
-        type = try decoder.container(keyedBy: CodingKeys.self).lossyStr(.type)
+        type = raw.objectValueForDynamicParsing?["type"]?.textValueForDynamicParsing
     }
     var containsGoodsPromotion: Bool {
         BiliContentFilter.isGoodsDynamicAdditionalType(type) || raw.containsGoodsMetadata
@@ -4453,19 +4460,34 @@ nonisolated struct DynamicMajor: Decodable, Hashable {
     enum CodingKeys: String, CodingKey { case archive, opus, draw, live, pgc, common, liveRcmd = "live_rcmd" }
     init(from decoder: Decoder) throws {
         let raw = try DynamicJSONValue(from: decoder)
-        article = DynamicArticle(raw: raw.objectValueForDynamicParsing?["article"])
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        pgc = c.soft(.pgc)
-        archive = c.soft(.archive)
-        opus = c.soft(.opus)
-        draw = c.soft(.draw)
-        live = c.soft(.live, .liveRcmd, .common) ?? raw.dynamicMajorFallbackLive
+        let rawObject = raw.objectValueForDynamicParsing
+        article = DynamicArticle(raw: rawObject?["article"])
+        archive = rawObject?["archive"]?.objectValueForDynamicParsing.map(DynamicArchive.init(exactObject:))
+        opus = rawObject?["opus"]?.objectValueForDynamicParsing.map(DynamicOpus.init(exactObject:))
+        draw = rawObject?["draw"]?.objectValueForDynamicParsing.map(DynamicDraw.init(exactObject:))
+        var decodedLive: DynamicLive?
+        if let rawObject {
+            for key in ["live", "live_rcmd", "common"] {
+                if let value = rawObject[key], value != .null {
+                    decodedLive = DynamicLive(raw: value)
+                    break
+                }
+            }
+        }
+        live = decodedLive ?? raw.dynamicMajorFallbackLive
+        if let pgcValue = rawObject?["pgc"], pgcValue != .null,
+            let c = try? decoder.container(keyedBy: CodingKeys.self)
+        {
+            pgc = c.soft(.pgc)
+        } else {
+            pgc = nil
+        }
         paidContent = DynamicPaidContent(raw: raw, sourceKey: nil, preferredKind: nil)
         fallbackArchive = raw.dynamicMajorFallbackArchive
         fallbackDisplayText = raw.dynamicMajorFallbackDisplayText
         fallbackSegments = raw.dynamicMajorFallbackTextSegments
         fallbackImageItems = raw.dynamicMajorFallbackImageItems
-        diagnosticKeys = raw.objectValueForDynamicParsing?.keys.sorted() ?? []
+        diagnosticKeys = rawObject?.keys.sorted() ?? []
         containsLotteryMetadata = raw.containsLotteryMetadata
     }
 }
@@ -4704,14 +4726,14 @@ nonisolated struct DynamicLive: Decodable, Hashable {
     let areaName, watchedText: String?
     let liveStatus: Int?
     let badgeText: String?
-    init(from decoder: Decoder) throws {
-        if let value = try? decoder.singleValueContainer().decode(String.self),
-            Self.looksLikeJSONContainer(value), let data = value.data(using: .utf8),
-            let decoded = try? JSONDecoder.bili.decode(DynamicLive.self, from: data) {
+    init(raw: DynamicJSONValue) {
+        if case .string(let value) = raw, Self.looksLikeJSONContainer(value), let data = value.data(using: .utf8),
+            let decoded = try? JSONDecoder.bili.decode(DynamicLive.self, from: data)
+        {
             self = decoded
             return
         }
-        let rawObject = try DynamicJSONValue(from: decoder).objectValueForDynamicParsing ?? [:]
+        let rawObject = raw.objectValueForDynamicParsing ?? [:]
         let embeddedObject = Self.embeddedContentObject(from: rawObject) ?? [:]
         let object = rawObject.merging(embeddedObject) { current, _ in current }
         let source = embeddedObject["live_play_info"]?.objectValueForDynamicParsing
@@ -4736,6 +4758,9 @@ nonisolated struct DynamicLive: Decodable, Hashable {
             source["badge_text"]?.textValue, object["badge_text"]?.textValue,
             pendants?.values.compactMap(\.objectValueForDynamicParsing).compactMap { $0.firstText("text", "content", "name") }.first,
         ])
+    }
+    init(from decoder: Decoder) throws {
+        self.init(raw: try DynamicJSONValue(from: decoder))
     }
     private static func roomID(from link: String?) -> Int? {
         guard let link, !link.isEmpty else { return nil }
@@ -4841,6 +4866,15 @@ nonisolated struct DynamicOpus: Decodable, Hashable {
             summary?.segments ?? [], content?.segments ?? [], desc?.segments ?? [], dynamicPlainTextSegments(title),
         ])
     }
+    init(exactObject object: [String: DynamicJSONValue]) {
+        opusID = object.exactLossyStr("opus_id")
+        jumpURL = object.exactLossyStr("jump_url")
+        title = object.exactLossyStr("title")
+        summary = object["summary"].flatMap { $0 == .null ? nil : DynamicText(raw: $0) }
+        content = object["content"].flatMap { $0 == .null ? nil : DynamicText(raw: $0) }
+        desc = object["desc"].flatMap { $0 == .null ? nil : DynamicText(raw: $0) }
+        pics = object.exactImageItems("pics", "images", "items")
+    }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         opusID = c.lossyStr(.opusID)
@@ -4870,6 +4904,12 @@ nonisolated struct DynamicDraw: Decodable, Hashable {
         firstNonEmptyDynamicSegments([summary?.segments ?? [], desc?.segments ?? [], dynamicPlainTextSegments(title)])
     }
     enum CodingKeys: String, CodingKey { case items, title, summary, desc, pics, images }
+    init(exactObject object: [String: DynamicJSONValue]) {
+        items = object.exactImageItems("items", "pics", "images")
+        title = object.exactLossyStr("title")
+        summary = object["summary"].flatMap { $0 == .null ? nil : DynamicText(raw: $0) }
+        desc = object["desc"].flatMap { $0 == .null ? nil : DynamicText(raw: $0) }
+    }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         items = c.soft(.items, .pics, .images)
@@ -4920,6 +4960,32 @@ nonisolated struct DynamicImageItem: Decodable, Hashable, Sendable {
         self.liveVideoURL = liveVideoURL
         self.isAnimatedGIFFlag = isAnimatedGIF
         self.animatedImageURL = animatedImageURL
+    }
+    init(exactObject object: [String: DynamicJSONValue]) {
+        url = object.exactLossyStr("src", "url", "img_src", "raw_url", "image_url") ?? ""
+        width = object.exactLossyInt("width", "img_width", "image_width", "orig_width", "w")
+        height = object.exactLossyInt("height", "img_height", "image_height", "orig_height", "h")
+        size = object.exactLossyDouble("size", "img_size")
+        let decodedMediaType = [
+            "media_type", "mime_type", "image_type", "img_type", "picture_type", "type", "format",
+        ].compactMap { object[$0]?.textValueForDynamicParsing?.trimmedNil }.first
+        let livePhotoValue = object["live_photo"].flatMap { $0 == .null ? nil : $0 }
+            ?? object["livePhoto"].flatMap { $0 == .null ? nil : $0 }
+        let isLivePhoto = object.exactLossyBool("is_live_photo") == true
+            || object.exactLossyBool("isLivePhoto") == true
+        let isGIF = object.exactLossyBool("is_gif") == true || object.exactLossyBool("isGif") == true
+        animatedImageURL = object.exactLossyStr("gif_url", "gifUrl", "animated_url", "animatedUrl")
+        let liveObject = livePhotoValue?.objectValueForDynamicParsing
+        let hasLivePhotoObject = liveObject?.isEmpty == false
+        liveVideoURL = object.exactLossyStr(
+            "live_video_url", "liveVideoUrl", "video_url", "videoUrl", "video_src", "videoSrc")
+            ?? liveObject?.firstText("video_url", "video_src", "live_video_url", "liveVideoUrl", "videoUrl", "url", "src")
+        let liveFlag = object.exactLossyStr("live_photo", "livePhoto")
+        let liveFlagValue = object.exactLossyBool("live_photo", "livePhoto") == true
+        mediaType = decodedMediaType ?? liveFlag
+            ?? ((isLivePhoto || liveFlagValue || hasLivePhotoObject) ? "live-photo" : nil)
+        isLivePhotoFlag = isLivePhoto || liveFlagValue || hasLivePhotoObject || liveVideoURL != nil
+        isAnimatedGIFFlag = isGIF || animatedImageURL != nil
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -5028,6 +5094,34 @@ nonisolated struct DynamicArchive: Decodable, Hashable {
         case durationSecond = "duration_second", durationSeconds = "duration_seconds", durationTime = "duration_time"
         case durationMS = "duration_ms", durationMillis = "duration_millis", coverRightTextSnake = "cover_right_text"
     }
+    init(exactObject object: [String: DynamicJSONValue]) {
+        aid = object.exactLossyInt("aid")
+        bvid = object["bvid"]?.exactStringValue
+        title = object["title"]?.exactStringValue
+        cover = object["cover"]?.exactStringValue
+        desc = object["desc"]?.exactStringValue
+        durationText = firstNonBlankDynamicText([
+            "duration_text", "durationText", "duration_str", "duration_string",
+            "length", "cover_right_text", "coverRightText", "duration",
+        ].map { object[$0]?.textValueForDynamicParsing })
+        duration = Self.durationSeconds(text: durationText,
+            seconds: object.exactLossyInt("duration", "duration_second", "duration_seconds", "duration_time"),
+            milliseconds: object.exactLossyInt("duration_ms", "duration_millis"))
+        stat = object["stat"]?.objectValueForDynamicParsing.map(DynamicArchiveStat.init(exactObject:))
+        let badgeStr: String? = {
+            if let badge = object["badge"], badge != .null {
+                if let str = badge.exactStringValue { return str }
+                if let obj = badge.objectValueForDynamicParsing {
+                    return obj.exactLossyStr("content", "text", "reason")
+                }
+            }
+            return object.exactLossyStr("badge", "badge_text")
+        }()
+        isChargingExclusive = object.exactAnyTruthy(
+            "is_upower_exclusive", "is_upower_play", "is_charge_video", "charging_pay")
+            || (object.exactLossyInt("elec_arc_type") ?? 0) > 0
+            || object.exactLossyInt("type") == 2 || VideoItem.isChargingBadgeText(badgeStr)
+    }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         aid = c.lossyInt(.aid)
@@ -5114,6 +5208,14 @@ nonisolated struct DynamicArchive: Decodable, Hashable {
 nonisolated struct DynamicArchiveStat: Decodable, Hashable {
     let play, danmaku, reply, like, coin, favorite: Int?
     enum CodingKeys: String, CodingKey { case play, danmaku, reply, like, coin, favorite }
+    init(exactObject object: [String: DynamicJSONValue]) {
+        play = VideoStat.parseCoverCount(object["play"]?.textValueForDynamicParsing)
+        danmaku = VideoStat.parseCoverCount(object["danmaku"]?.textValueForDynamicParsing)
+        reply = object.exactLossyInt("reply")
+        like = object.exactLossyInt("like")
+        coin = object.exactLossyInt("coin")
+        favorite = object.exactLossyInt("favorite")
+    }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         play = VideoStat.parseCoverCount(c.lossyStr(.play))
@@ -5551,11 +5653,20 @@ extension KeyedDecodingContainer {
         return nil
     }
     nonisolated func anyTruthy(_ keys: Key...) -> Bool {
-        keys.contains { key in
-            if (try? decodeIfPresent(Bool.self, forKey: key)) == true { return true }
+        for key in keys {
+            guard contains(key) else { continue }
+            if let flag = try? decodeIfPresent(Bool.self, forKey: key) {
+                if flag { return true }
+                continue
+            }
             if (decodeLossyIntIfPresent(forKey: key) ?? 0) > 0 { return true }
-            return ["true", "1", "yes"].contains((try? decodeIfPresent(String.self, forKey: key))?.trimmedNil?.lowercased() ?? "")
+            if ["true", "1", "yes"].contains(
+                (try? decodeIfPresent(String.self, forKey: key))?.trimmedNil?.lowercased() ?? ""
+            ) {
+                return true
+            }
         }
+        return false
     }
     nonisolated func decodeLossyIntIfPresent(forKey key: Key) -> Int? {
         if let v = try? decodeIfPresent(Int.self, forKey: key) { return v }
@@ -5575,6 +5686,69 @@ nonisolated extension Dictionary where Key == String, Value == DynamicJSONValue 
     }
     func firstObject(_ keys: String...) -> [String: DynamicJSONValue]? {
         for key in keys { if let value = self[key]?.objectValueForDynamicParsing { return value } }
+        return nil
+    }
+    fileprivate func exactLossyStr(_ keys: String...) -> String? {
+        for key in keys {
+            if let value = self[key]?.textValueForDynamicParsing { return value }
+        }
+        return nil
+    }
+    fileprivate func exactLossyInt(_ keys: String...) -> Int? {
+        for key in keys {
+            if let value = self[key]?.exactLossyIntValue { return value }
+        }
+        return nil
+    }
+    fileprivate func exactLossyDouble(_ keys: String...) -> Double? {
+        for key in keys {
+            if let value = self[key]?.exactLossyDoubleValue { return value }
+        }
+        return nil
+    }
+    fileprivate func exactLossyBool(_ keys: String...) -> Bool? {
+        for key in keys {
+            if let value = self[key]?.exactLossyBoolValue { return value }
+        }
+        return nil
+    }
+    fileprivate func exactAnyTruthy(_ keys: String...) -> Bool {
+        for key in keys {
+            guard let value = self[key] else { continue }
+            switch value {
+            case .bool(let flag):
+                if flag { return true }
+                continue
+            case .number(let s):
+                if let i = Int(s) {
+                    if i > 0 { return true }
+                } else if let d = Double(s), Int(d) > 0 {
+                    return true
+                }
+            case .string(let s):
+                if let i = Int(s), i > 0 { return true }
+                if ["true", "1", "yes"].contains(s.trimmedNil?.lowercased() ?? "") { return true }
+            case .array, .object, .null:
+                continue
+            }
+        }
+        return false
+    }
+    fileprivate func exactImageItems(_ keys: String...) -> [DynamicImageItem]? {
+        for key in keys {
+            guard case .array(let array) = self[key] else { continue }
+            var items: [DynamicImageItem] = []
+            items.reserveCapacity(array.count)
+            var valid = true
+            for element in array {
+                guard let object = element.objectValueForDynamicParsing else {
+                    valid = false
+                    break
+                }
+                items.append(DynamicImageItem(exactObject: object))
+            }
+            if valid { return items }
+        }
         return nil
     }
 }

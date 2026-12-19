@@ -700,6 +700,20 @@ enum HLSRemoteRangeStreamer {
         request.setValue("bytes=\(range.start)-\(range.endInclusive)", forHTTPHeaderField: "Range")
         return request
     }
+    nonisolated static let minimumStartupChunkSize = 8 * 1024
+    nonisolated static let maximumStartupChunkSize = 96 * 1024
+    nonisolated static func clampedStartupChunkSize(_ requestedSize: Int) -> Int {
+        min(max(requestedSize, minimumStartupChunkSize), maximumStartupChunkSize)
+    }
+    nonisolated static func coalescedFirstPacket(responseHeader: Data, firstChunk: Data) -> Data {
+        guard !responseHeader.isEmpty else { return firstChunk }
+        guard !firstChunk.isEmpty else { return responseHeader }
+        var combined = Data()
+        combined.reserveCapacity(responseHeader.count + firstChunk.count)
+        combined.append(responseHeader)
+        combined.append(firstChunk)
+        return combined
+    }
     nonisolated static func stream(
         range: HTTPByteRange, from url: URL, headers: [String: String], responseHeader: Data, connection: NWConnection,
         cacheLimit: Int64, startupChunkSize: Int = 32 * 1024, transform: HLSMediaSegmentTransform? = nil,
@@ -722,7 +736,7 @@ enum HLSRemoteRangeStreamer {
         var didNotifyFirstByte = false
         var receivedBytes = 0
         do {
-            let chunkSize = min(max(startupChunkSize, 24 * 1024), 96 * 1024)
+            let chunkSize = clampedStartupChunkSize(startupChunkSize)
             var chunk = Data()
             var didNotifyFirstChunk = false
             var didApplyTransform = false
@@ -746,10 +760,13 @@ enum HLSRemoteRangeStreamer {
                 if chunk.count >= chunkSize, let outboundChunk = resolveOutboundChunk(
                         chunk, transform: transform, didApplyTransform: &didApplyTransform, allowIncomplete: false) {
                     if !didStartResponse {
-                        try await send(responseHeader, to: connection)
+                        try await send(
+                            coalescedFirstPacket(responseHeader: responseHeader, firstChunk: outboundChunk),
+                            to: connection)
                         didStartResponse = true
+                    } else {
+                        try await send(outboundChunk, to: connection)
                     }
-                    try await send(outboundChunk, to: connection)
                     totalBodyBytesSent += Int64(outboundChunk.count)
                     if !didNotifyFirstChunk {
                         didNotifyFirstChunk = true
@@ -761,10 +778,13 @@ enum HLSRemoteRangeStreamer {
             if !chunk.isEmpty, let outboundChunk = resolveOutboundChunk(
                     chunk, transform: transform, didApplyTransform: &didApplyTransform, allowIncomplete: true) {
                 if !didStartResponse {
-                    try await send(responseHeader, to: connection)
+                    try await send(
+                        coalescedFirstPacket(responseHeader: responseHeader, firstChunk: outboundChunk),
+                        to: connection)
                     didStartResponse = true
+                } else {
+                    try await send(outboundChunk, to: connection)
                 }
-                try await send(outboundChunk, to: connection)
                 totalBodyBytesSent += Int64(outboundChunk.count)
                 if !didNotifyFirstChunk {
                     didNotifyFirstChunk = true
@@ -966,9 +986,10 @@ enum HLSRemoteRangeStreamer {
         var didStartResponse = false
         var totalBodyBytesSent: Int64 = 0
         do {
-            try await send(responseHeader, to: connection)
+            try await send(
+                coalescedFirstPacket(responseHeader: responseHeader, firstChunk: candidate.firstOutboundChunk),
+                to: connection)
             didStartResponse = true
-            try await send(candidate.firstOutboundChunk, to: connection)
             totalBodyBytesSent += Int64(candidate.firstOutboundChunk.count)
             await onFirstChunkSent?(candidate.firstOutboundChunk.count)
             var chunk = Data()
@@ -1052,13 +1073,13 @@ nonisolated private final class HLSRemoteRangePreparedCandidate: @unchecked Send
         self.handler = handler
         self.cacheCollector = cacheCollector
         self.range = range
-        self.startupChunkSize = min(max(startupChunkSize, 24 * 1024), 96 * 1024)
+        self.startupChunkSize = HLSRemoteRangeStreamer.clampedStartupChunkSize(startupChunkSize)
         self.transform = transform
         self.iterator = handler.chunks.makeAsyncIterator()
     }
     func prepareFirstChunk(startupChunkSize: Int, transform: HLSMediaSegmentTransform?, startedAt: CFTimeInterval)
         async throws {
-        self.startupChunkSize = min(max(startupChunkSize, 24 * 1024), 96 * 1024)
+        self.startupChunkSize = HLSRemoteRangeStreamer.clampedStartupChunkSize(startupChunkSize)
         self.transform = transform
         var chunk = Data()
         chunk.reserveCapacity(self.startupChunkSize)

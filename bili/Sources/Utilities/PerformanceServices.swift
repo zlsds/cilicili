@@ -3129,6 +3129,7 @@ nonisolated final class RemoteImageFastDiskCache: @unchecked Sendable {
         ioQueue.async { [weak self] in self?.buildInitialIndex() }
     }
     var currentDiskUsage: Int { state.withLock(\.totalBytes) }
+    var currentCapacityBytes: Int { state.withLock(\.capacityBytes) }
     func updateCapacity(_ capacityBytes: Int) {
         let clamped = max(capacityBytes, 16 * 1024 * 1024)
         let needsTrim = state.withLock { s -> Bool in
@@ -3739,7 +3740,13 @@ actor RemoteImageCache {
             countLimit: initialBudget.memoryEntryLimit, costLimit: initialBudget.memoryCostLimit)
         fastDiskCache?.updateCapacity(initialBudget.diskCapacity)
         BiliURLSessionFactory.imageURLCache.memoryCapacity = initialBudget.urlCacheMemoryCapacity
-        BiliURLSessionFactory.imageURLCache.diskCapacity = initialBudget.diskCapacity
+        BiliURLSessionFactory.imageURLCache.diskCapacity = 0
+        let legacyURL = BiliURLSessionFactory.legacyImageURLCacheDirectoryURL
+        if FileManager.default.fileExists(atPath: legacyURL.path) {
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: legacyURL)
+            }
+        }
     }
     #if DEBUG
         init(
@@ -3814,6 +3821,12 @@ actor RemoteImageCache {
         diskRequests.removeAll()
         avifUnsupportedBaseIdentities.removeAll()
         await fastDiskCache?.clear()
+        let legacyURL = BiliURLSessionFactory.legacyImageURLCacheDirectoryURL
+        if FileManager.default.fileExists(atPath: legacyURL.path) {
+            await Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: legacyURL)
+            }.value
+        }
     }
     func clearFailure(for url: URL, scale: CGFloat = 1, targetPixelSize: Int? = nil,
         decodePolicy: RemoteImageDecodePolicy = .standard) {
@@ -3823,12 +3836,14 @@ actor RemoteImageCache {
     }
     func statistics() -> RemoteImageCacheStatistics {
         applyAdaptiveBudgetIfNeeded()
-        trimDiskCacheIfNeeded(budget: appliedBudget ?? RemoteImageAdaptiveBudget.current)
+        let budget = appliedBudget ?? RemoteImageAdaptiveBudget.current
+        trimDiskCacheIfNeeded(budget: budget)
         let fastDiskUsage = fastDiskCache?.currentDiskUsage ?? 0
+        let reportedDiskCapacity = fastDiskCache?.currentCapacityBytes ?? budget.diskCapacity
         return RemoteImageCacheStatistics(memoryEntryCount: decodedMemoryStore.trackedEntryCount,
             inFlightCount: inFlight.count, memoryCostLimit: decodedMemoryStore.totalCostLimit,
             diskUsage: fastDiskUsage + BiliURLSessionFactory.imageURLCache.currentDiskUsage,
-            diskCapacity: BiliURLSessionFactory.imageURLCache.diskCapacity, hits: hits, misses: misses, stores: stores,
+            diskCapacity: reportedDiskCapacity, hits: hits, misses: misses, stores: stores,
             evictions: evictions, inFlightReuseCount: inFlightReuseCount, loadTaskCount: loadTaskCount)
     }
     func resetDiagnostics() {
@@ -4183,7 +4198,7 @@ actor RemoteImageCache {
         decodedMemoryStore.applyLimits(countLimit: budget.memoryEntryLimit, costLimit: budget.memoryCostLimit)
         fastDiskCache?.updateCapacity(budget.diskCapacity)
         BiliURLSessionFactory.imageURLCache.memoryCapacity = budget.urlCacheMemoryCapacity
-        BiliURLSessionFactory.imageURLCache.diskCapacity = budget.diskCapacity
+        BiliURLSessionFactory.imageURLCache.diskCapacity = 0
         if budget.trimsMemoryImmediately { clearMemoryCache(cancelInFlight: false) }
         trimDiskCacheIfNeeded(budget: budget)
     }
@@ -4208,6 +4223,7 @@ actor RemoteImageCache {
             fastDiskCache.trim(to: max(0, budget.diskCapacity - budget.diskTrimSlackBytes / 2))
         }
         guard budget.trimsDiskWhenOverBudget,
+            BiliURLSessionFactory.imageURLCache.diskCapacity > 0,
             BiliURLSessionFactory.imageURLCache.currentDiskUsage > budget.diskCapacity + budget.diskTrimSlackBytes
         else { return }
         let targetUsage = max(0, budget.diskCapacity - budget.diskTrimSlackBytes / 2)
@@ -4224,6 +4240,7 @@ actor RemoteImageCache {
         diskRequests.removeAll()
     }
     private func recordDiskRequest(key: ImageCacheKey, request: URLRequest) {
+        guard BiliURLSessionFactory.imageURLCache.diskCapacity > 0 else { return }
         diskRequests.setValue(request, forKey: key)
         if diskRequests.count > 2_400 {
             diskRequests.evictOldest(untilCountAtMost: 1_800)

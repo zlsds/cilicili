@@ -284,8 +284,9 @@ nonisolated enum BiliURLSessionFactory {
     static let sharedMediaDownloadSession: URLSession = makeImageSession()
     private static let apiURLCache = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 96 * 1024 * 1024,
         directory: URL.cachesDirectory.appending(path: "BiliAPICache", directoryHint: .isDirectory))
-    static let imageURLCache = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 512 * 1024 * 1024,
-        directory: URL.cachesDirectory.appending(path: "BiliRemoteImageCache", directoryHint: .isDirectory))
+    static let legacyImageURLCacheDirectoryURL = URL.cachesDirectory.appending(
+        path: "BiliRemoteImageCache", directoryHint: .isDirectory)
+    static let imageURLCache = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 0, directory: nil)
     static func makeAPISession(delegate: URLSessionDelegate? = nil) -> URLSession {
         URLSession(configuration: makeAPIConfiguration(), delegate: delegate, delegateQueue: nil)
     }
