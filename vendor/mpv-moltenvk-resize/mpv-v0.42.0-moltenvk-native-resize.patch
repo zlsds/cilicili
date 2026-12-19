@@ -1,0 +1,96 @@
+diff --git a/video/out/vulkan/context_moltenvk.m b/video/out/vulkan/context_moltenvk.m
+--- a/video/out/vulkan/context_moltenvk.m
++++ b/video/out/vulkan/context_moltenvk.m
+@@ -18,6 +18,7 @@
+ #include <CoreGraphics/CoreGraphics.h>
+ #include <QuartzCore/CAMetalLayer.h>
+ #include <MoltenVK/mvk_vulkan.h>
++#include <math.h>
+ 
+ #include "common.h"
+ #include "context.h"
+@@ -26,6 +27,9 @@
+ struct priv {
+     struct mpvk_ctx vk;
+     CAMetalLayer *layer;
++    int drawable_width, drawable_height;
++    int surface_width, surface_height;
++    bool resize_pending;
+ };
+ 
+ static void moltenvk_uninit(struct ra_ctx *ctx)
+@@ -73,17 +77,69 @@
+     return false;
+ }
+ 
++// Embedded Metal surfaces have no window-system geometry notification.
++// Sample the host drawable before the VO draws and invalidate its destination
++// rect in the same VO iteration. Do not reconfigure the decoded video.
++static bool moltenvk_update_size(struct ra_ctx *ctx, bool *changed)
++{
++    struct priv *p = ctx->priv;
++    const CGSize s = p->layer.drawableSize;
++    *changed = false;
++    const bool have_surface = p->surface_width >= 2 && p->surface_height >= 2;
++    const int old_w = have_surface ? p->surface_width : ctx->vo->dwidth;
++    const int old_h = have_surface ? p->surface_height : ctx->vo->dheight;
++    if (!isfinite(s.width) || !isfinite(s.height) || s.width < 2 || s.height < 2 ||
++        s.width > INT_MAX || s.height > INT_MAX) {
++        p->resize_pending = true;
++        ctx->vo->dwidth = old_w;
++        ctx->vo->dheight = old_h;
++        return true;
++    }
++    const int w = (int)s.width, h = (int)s.height;
++    if (p->resize_pending || p->drawable_width != w || p->drawable_height != h) {
++        const bool resized = ra_vk_ctx_resize(ctx, w, h);
++        if (!resized || ctx->vo->dwidth < 2 || ctx->vo->dheight < 2) {
++            // A transient unavailable surface can return true with extent 0x0.
++            // Do not overwrite the last drawable/surface pair or signal resize.
++            // Once a valid surface exists, keep playback on the old dimensions
++            // and try this request again on the next VO pass, including reconfig.
++            p->resize_pending = true;
++            ctx->vo->dwidth = old_w;
++            ctx->vo->dheight = old_h;
++            return resized || have_surface;
++        }
++        p->resize_pending = false;
++        p->surface_width = ctx->vo->dwidth;
++        p->surface_height = ctx->vo->dheight;
++        p->drawable_width = w;
++        p->drawable_height = h;
++        *changed = true;
++    }
++    // Core vo_reconfig can overwrite those dims without changing the swapchain.
++    if (ctx->vo->dwidth != p->surface_width || ctx->vo->dheight != p->surface_height) {
++        ctx->vo->dwidth = p->surface_width;
++        ctx->vo->dheight = p->surface_height;
++        *changed = true;
++    }
++    return true;
++}
++
+ static bool moltenvk_reconfig(struct ra_ctx *ctx)
+ {
+-    struct priv *p = ctx->priv;
+-    CGSize s = p->layer.drawableSize;
+-    ra_vk_ctx_resize(ctx, s.width, s.height);
+-    return true;
++    bool changed;
++    return moltenvk_update_size(ctx, &changed);
+ }
+ 
+ static int moltenvk_control(struct ra_ctx *ctx, int *events, int request, void *arg)
+ {
+-    return VO_NOTIMPL;
++    if (request != VOCTRL_CHECK_EVENTS)
++        return VO_NOTIMPL;
++    bool changed;
++    if (!moltenvk_update_size(ctx, &changed))
++        return VO_ERROR;
++    if (changed)
++        *events |= VO_EVENT_RESIZE | VO_EVENT_EXPOSE;
++    return VO_TRUE;
+ }
+ 
+ const struct ra_ctx_fns ra_ctx_vulkan_moltenvk = {
