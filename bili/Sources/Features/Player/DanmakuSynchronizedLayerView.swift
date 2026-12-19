@@ -137,8 +137,202 @@ private nonisolated final class DanmakuSyncCachedText: @unchecked Sendable {
     }
 }
 
+nonisolated struct DanmakuGlyphCacheKey: Hashable, Sendable {
+    struct EmoteEntry: Hashable, Sendable {
+        let token: String
+        let url: String
+    }
+    enum EmoteStorage: Hashable, Sendable {
+        case none
+        case single(EmoteEntry)
+        case multiple([EmoteEntry])
+    }
+
+    let text: String
+    let color: UInt32
+    let fontSize: Int
+    let mode: Int
+    let isWideViewport: Bool
+    let fontWeight: DanmakuFontWeightOption
+    let fontScaleBits: UInt64
+    let scaleBucket: Int
+    let colorful: Int
+    let isSelfSent: Bool
+    let mergedCount: Int
+    let emotes: EmoteStorage
+
+    init(item: DanmakuItem, viewportWidth: CGFloat, settings: DanmakuSettings, scale: CGFloat = 3) {
+        self.text = item.text
+        self.color = item.color
+        self.fontSize = Int(item.fontSize)
+        self.mode = item.mode
+        self.isWideViewport = viewportWidth > 640
+        self.fontWeight = settings.danmakuKit.fontWeight
+        let normalizedScale = Double(settings.danmakuKit.fontScale)
+        self.fontScaleBits = (normalizedScale == 0 ? 0.0 : normalizedScale).bitPattern
+        self.scaleBucket = Int((max(scale, 1) * 100).rounded())
+        self.colorful = item.colorful
+        self.isSelfSent = item.isSelfSent
+        self.mergedCount = item.mergedCount > 1 ? item.mergedCount : 1
+        let inlineEmotes = item.inlineEmotes
+        if inlineEmotes.isEmpty {
+            self.emotes = .none
+        } else if inlineEmotes.count == 1, let only = inlineEmotes.first {
+            self.emotes = .single(EmoteEntry(token: only.key, url: only.value.url))
+        } else {
+            var entries: [EmoteEntry] = []
+            entries.reserveCapacity(inlineEmotes.count)
+            for (token, emote) in inlineEmotes {
+                entries.append(EmoteEntry(token: token, url: emote.url))
+            }
+            entries.sort { $0.token < $1.token }
+            self.emotes = .multiple(entries)
+        }
+    }
+
+    var stringRepresentation: String {
+        let widthBucket = isWideViewport ? 1 : 0
+        let fontScale = Double(bitPattern: fontScaleBits)
+        var base = String()
+        base.reserveCapacity(text.utf8.count + (emotes == .none ? 48 : 96))
+        base.append(text)
+        base.append("|")
+        base.append(String(color))
+        base.append("|")
+        base.append(String(fontSize))
+        base.append("|")
+        base.append(String(mode))
+        base.append("|")
+        base.append(String(widthBucket))
+        base.append("|")
+        base.append(String(describing: fontWeight))
+        base.append("|")
+        base.append(String(fontScale))
+        base.append("|s")
+        base.append(String(scaleBucket))
+        if colorful != 0 {
+            base.append("|c")
+            base.append(String(colorful))
+        }
+        if isSelfSent { base.append("|self") }
+        if mergedCount > 1 {
+            base.append("|x")
+            base.append(String(mergedCount))
+        }
+        switch emotes {
+        case .none:
+            break
+        case .single(let entry):
+            base.append("|")
+            base.append(entry.token)
+            base.append("=")
+            base.append(entry.url)
+        case .multiple(let entries):
+            base.append("|")
+            for (index, entry) in entries.enumerated() {
+                if index > 0 { base.append(",") }
+                base.append(entry.token)
+                base.append("=")
+                base.append(entry.url)
+            }
+        }
+        return base
+    }
+}
+
+nonisolated struct DanmakuRollingStartSchedule: Sendable {
+    private var base: [Double] = []
+    private var added: [Double] = []
+    private static let mergeThreshold = 32
+
+    mutating func reserveCapacity(_ capacity: Int) {
+        base.reserveCapacity(capacity)
+        added.reserveCapacity(Self.mergeThreshold)
+    }
+
+    mutating func reset<S: Sequence>(with starts: S) where S.Element == Double {
+        base.removeAll(keepingCapacity: true)
+        added.removeAll(keepingCapacity: true)
+        var isSorted = true
+        var previous = -Double.infinity
+        for start in starts {
+            if start < previous { isSorted = false }
+            previous = start
+            base.append(start)
+        }
+        if !isSorted {
+            base.sort()
+        }
+    }
+
+    mutating func insert(_ start: Double) {
+        if added.isEmpty {
+            if let last = base.last, start < last {
+                added.append(start)
+            } else {
+                base.append(start)
+            }
+            return
+        }
+        if start >= (base.last ?? -Double.infinity), start >= (added.last ?? -Double.infinity) {
+            base.append(start)
+            return
+        }
+        if let lastAdded = added.last, start >= lastAdded {
+            added.append(start)
+        } else {
+            var low = 0
+            var high = added.count
+            while low < high {
+                let mid = (low + high) / 2
+                if added[mid] <= start { low = mid + 1 } else { high = mid }
+            }
+            added.insert(start, at: low)
+        }
+        if added.count >= Self.mergeThreshold {
+            base.append(contentsOf: added)
+            added.removeAll(keepingCapacity: true)
+            base.sort()
+        }
+    }
+
+    func firstAvailableStart(
+        requestedStart: Double, minimumInterval: Double, horizon: Double, latestAllowedStart: Double
+    ) -> Double? {
+        var candidate = requestedStart
+        let spacingTolerance = 0.000_001
+        let threshold = requestedStart - minimumInterval + spacingTolerance
+        var i = Self.firstIndexGreaterThan(threshold, in: base)
+        var j = Self.firstIndexGreaterThan(threshold, in: added)
+        while i < base.count || j < added.count {
+            let existingStart: Double
+            if j >= added.count || (i < base.count && base[i] <= added[j]) {
+                existingStart = base[i]
+                i += 1
+            } else {
+                existingStart = added[j]
+                j += 1
+            }
+            if candidate >= existingStart + minimumInterval - spacingTolerance { continue }
+            if candidate <= existingStart - minimumInterval + spacingTolerance { break }
+            candidate = existingStart + minimumInterval
+        }
+        return candidate <= horizon && candidate <= latestAllowedStart ? candidate : nil
+    }
+
+    private static func firstIndexGreaterThan(_ value: Double, in sorted: [Double]) -> Int {
+        var low = 0
+        var high = sorted.count
+        while low < high {
+            let mid = (low + high) / 2
+            if sorted[mid] <= value { low = mid + 1 } else { high = mid }
+        }
+        return low
+    }
+}
+
 private nonisolated struct DanmakuPrewarmRawJob: Sendable {
-    let key: String
+    let key: DanmakuGlyphCacheKey
     let item: DanmakuItem
     let viewportWidth: CGFloat
     let fontWeight: DanmakuFontWeightOption
@@ -149,19 +343,19 @@ private nonisolated struct DanmakuPrewarmRawJob: Sendable {
 
 private nonisolated final class DanmakuBoundedGlyphCache: @unchecked Sendable {
     private final class Node {
-        let key: String
+        let key: DanmakuGlyphCacheKey
         var value: DanmakuSyncCachedText
         var cost: Int
         var prev: Node?
         var next: Node?
-        init(key: String, value: DanmakuSyncCachedText, cost: Int) {
+        init(key: DanmakuGlyphCacheKey, value: DanmakuSyncCachedText, cost: Int) {
             self.key = key
             self.value = value
             self.cost = cost
         }
     }
     private struct State {
-        var nodesByKey: [String: Node] = [:]
+        var nodesByKey: [DanmakuGlyphCacheKey: Node] = [:]
         var head: Node?
         var tail: Node?
         var totalCost = 0
@@ -175,7 +369,7 @@ private nonisolated final class DanmakuBoundedGlyphCache: @unchecked Sendable {
         self.countLimit = max(1, countLimit)
     }
 
-    func object(forKey key: String) -> DanmakuSyncCachedText? {
+    func object(forKey key: DanmakuGlyphCacheKey) -> DanmakuSyncCachedText? {
         state.withLock { s in
             guard let node = s.nodesByKey[key] else { return nil }
             Self.moveToHead(node, state: &s)
@@ -183,7 +377,17 @@ private nonisolated final class DanmakuBoundedGlyphCache: @unchecked Sendable {
         }
     }
 
-    func setObject(_ value: DanmakuSyncCachedText, forKey key: String, cost: Int) {
+    func object(forStringRepresentation key: String) -> DanmakuSyncCachedText? {
+        state.withLock { s in
+            for (entryKey, node) in s.nodesByKey where entryKey.stringRepresentation == key {
+                Self.moveToHead(node, state: &s)
+                return node.value
+            }
+            return nil
+        }
+    }
+
+    func setObject(_ value: DanmakuSyncCachedText, forKey key: DanmakuGlyphCacheKey, cost: Int) {
         let clampedCost = max(1, cost)
         state.withLock { s in
             if let existing = s.nodesByKey[key] {
@@ -205,7 +409,7 @@ private nonisolated final class DanmakuBoundedGlyphCache: @unchecked Sendable {
         }
     }
 
-    func removeObject(forKey key: String) {
+    func removeObject(forKey key: DanmakuGlyphCacheKey) {
         state.withLock { s in
             guard let node = s.nodesByKey[key] else { return }
             Self.remove(node, state: &s)
@@ -254,12 +458,7 @@ private nonisolated final class DanmakuBoundedGlyphCache: @unchecked Sendable {
 }
 
 enum DanmakuSharedTextGlyphCache {
-    private nonisolated static let cache: NSCache<NSString, DanmakuSyncCachedText> = {
-        let cache = NSCache<NSString, DanmakuSyncCachedText>()
-        cache.totalCostLimit = 36 * 1024 * 1024
-        cache.countLimit = 640
-        return cache
-    }()
+    private nonisolated static let cache = DanmakuBoundedGlyphCache(totalCostLimit: 36 * 1024 * 1024, countLimit: 640)
     private nonisolated static let lifecycleRegistration: Void = {
         NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil
@@ -269,10 +468,10 @@ enum DanmakuSharedTextGlyphCache {
         ) { _ in removeAll() }
     }()
     private nonisolated static let generationLock = OSAllocatedUnfairLock(initialState: UInt64(0))
-    nonisolated fileprivate static func object(forKey key: NSString) -> DanmakuSyncCachedText? {
+    nonisolated fileprivate static func object(forKey key: DanmakuGlyphCacheKey) -> DanmakuSyncCachedText? {
         cache.object(forKey: key)
     }
-    nonisolated fileprivate static func setObject(_ value: DanmakuSyncCachedText, forKey key: NSString, cost: Int) {
+    nonisolated fileprivate static func setObject(_ value: DanmakuSyncCachedText, forKey key: DanmakuGlyphCacheKey, cost: Int) {
         _ = lifecycleRegistration
         cache.setObject(value, forKey: key, cost: cost)
     }
@@ -281,7 +480,11 @@ enum DanmakuSharedTextGlyphCache {
         cache.removeAllObjects()
     }
     nonisolated static func cachedGlyphDimensionsForTesting(forKey key: String) -> (pixelWidth: Int, pixelHeight: Int, size: CGSize)? {
-        guard let entry = cache.object(forKey: key as NSString) else { return nil }
+        guard let entry = cache.object(forStringRepresentation: key) else { return nil }
+        return (entry.image.width, entry.image.height, entry.size)
+    }
+    nonisolated static func cachedGlyphDimensions(forKey key: DanmakuGlyphCacheKey) -> (pixelWidth: Int, pixelHeight: Int, size: CGSize)? {
+        guard let entry = cache.object(forKey: key) else { return nil }
         return (entry.image.width, entry.image.height, entry.size)
     }
     @MainActor static func prewarmPlainLiveItems(_ items: [DanmakuItem], settings: DanmakuSettings) {
@@ -292,13 +495,13 @@ enum DanmakuSharedTextGlyphCache {
         let normalized = settings.normalized
         var jobs: [DanmakuPrewarmRawJob] = []
         jobs.reserveCapacity(min(items.count, 32))
-        var seenKeys = Set<String>()
+        var seenKeys = Set<DanmakuGlyphCacheKey>()
         for item in items {
             if jobs.count >= 32 { break }
             guard item.inlineEmotes.isEmpty, DanmakuRenderPolicy.supports(item, settings: normalized) else { continue }
-            let key = DanmakuSynchronizedLayerView.cacheKey(
-                for: item, viewportWidth: viewportWidth, settings: normalized, scale: scale)
-            guard seenKeys.insert(key).inserted, cache.object(forKey: key as NSString) == nil else { continue }
+            let key = DanmakuGlyphCacheKey(
+                item: item, viewportWidth: viewportWidth, settings: normalized, scale: scale)
+            guard seenKeys.insert(key).inserted, cache.object(forKey: key) == nil else { continue }
             jobs.append(DanmakuPrewarmRawJob(
                 key: key, item: item, viewportWidth: viewportWidth,
                 fontWeight: normalized.danmakuKit.fontWeight, fontScale: normalized.danmakuKit.fontScale,
@@ -310,14 +513,13 @@ enum DanmakuSharedTextGlyphCache {
         Task.detached(priority: .userInitiated) {
             for job in jobs {
                 guard generationLock.withLock({ $0 == capturedGeneration }) else { return }
-                let nsKey = job.key as NSString
-                if cache.object(forKey: nsKey) != nil { continue }
+                if cache.object(forKey: job.key) != nil { continue }
                 let built = DanmakuSynchronizedLayerView.buildTextGlyph(
                     item: job.item, viewportWidth: job.viewportWidth, fontWeight: job.fontWeight,
                     fontScale: job.fontScale, scale: job.scale, cachedEmotes: [:])
                 guard generationLock.withLock({ $0 == capturedGeneration }) else { return }
                 setObject(
-                    built.cached, forKey: nsKey,
+                    built.cached, forKey: job.key,
                     cost: built.cached.image.bytesPerRow * built.cached.image.height)
             }
         }
@@ -403,10 +605,10 @@ enum DanmakuSharedTextGlyphCache {
     private var backgroundObserver: NSObjectProtocol?
     private var foregroundObserver: NSObjectProtocol?
     private var activePrewarmTasks: [UUID: Task<Void, Never>] = [:]
-    private var inFlightPrewarmKeys: Set<String> = []
+    private var inFlightPrewarmKeys: Set<DanmakuGlyphCacheKey> = []
     private let backgroundPrewarmCountLock = OSAllocatedUnfairLock(initialState: 0)
     private var activeEmoteLoadTasks: [URL: Task<Void, Never>] = [:]
-    private var incompleteCacheKeysByURL: [URL: Set<String>] = [:]
+    private var incompleteCacheKeysByURL: [URL: Set<DanmakuGlyphCacheKey>] = [:]
     private var failedEmoteCooldownByURL: [URL: ContinuousClock.Instant] = [:]
     private var playerClockLayer: CALayer?
     private var playerAnchorLogicalTime: Double = 0
@@ -447,7 +649,7 @@ enum DanmakuSharedTextGlyphCache {
     private var activeEntries: [SyncActiveEntry] = []
     private var layerPool: [DanmakuSyncBulletLayer] = []
     private var materializedAheadIds: Set<String> = []
-    private var scratchRollingStarts: [Double] = []
+    private var scratchRollingStarts = DanmakuRollingStartSchedule()
     private var lastObservedPlaybackTime: Double?
     private var lastRemappedParameters: SyncLayoutParameters?
     private var lastLayoutSize: CGSize = .zero
@@ -520,13 +722,13 @@ enum DanmakuSharedTextGlyphCache {
     var debugContentFrame: CGRect? { layoutParameters?.contentFrame }
     func debugIsTextCached(for item: DanmakuItem, settings: DanmakuSettings) -> Bool {
         textCache.object(
-            forKey: Self.cacheKey(
-                for: item, viewportWidth: max(viewportWidth, 1), settings: settings.normalized,
+            forKey: DanmakuGlyphCacheKey(
+                item: item, viewportWidth: max(viewportWidth, 1), settings: settings.normalized,
                 scale: resolvedDisplayScale)) != nil
     }
     func debugCachedTextHasMissingEmotes(for item: DanmakuItem, settings: DanmakuSettings) -> Bool? {
-        let key = Self.cacheKey(
-            for: item, viewportWidth: max(viewportWidth, 1), settings: settings.normalized,
+        let key = DanmakuGlyphCacheKey(
+            item: item, viewportWidth: max(viewportWidth, 1), settings: settings.normalized,
             scale: resolvedDisplayScale)
         return textCache.object(forKey: key).map { !$0.missingEmoteURLs.isEmpty }
     }
@@ -1659,10 +1861,7 @@ enum DanmakuSharedTextGlyphCache {
             width: viewportWidth, settings: configuration.settings, rate: configuration.playbackRate,
             loadShedding: configuration.isLoadShedding)
         let frameRateRanges = resolvedFrameRateRanges(for: configuration)
-        scratchRollingStarts.removeAll(keepingCapacity: true)
-        for entry in activeEntries where entry.mode == .scroll {
-            Self.insertSortedStart(entry.startTime, into: &scratchRollingStarts)
-        }
+        scratchRollingStarts.reset(with: activeEntries.lazy.filter { $0.mode == .scroll }.map(\.startTime))
         let passStart = CACurrentMediaTime()
         let normalizedSettings = configuration.settings.normalized
         var firstBusyIndex: Int?
@@ -1742,7 +1941,7 @@ enum DanmakuSharedTextGlyphCache {
         _ item: DanmakuItem, parameters: SyncLayoutParameters, configuration: DanmakuOverlayConfiguration,
         frameRateRanges: (scrolling: CAFrameRateRange, staticAnchored: CAFrameRateRange),
         currentTime: Double, horizon: Double, maximumActiveCount: Int,
-        sortedActiveRollingStarts: inout [Double],
+        sortedActiveRollingStarts: inout DanmakuRollingStartSchedule,
         didBeginTransaction: inout Bool
     ) -> ItemSchedulingOutcome {
         guard !materializedAheadIds.contains(item.id) else { return .skipped }
@@ -1771,8 +1970,8 @@ enum DanmakuSharedTextGlyphCache {
             cached = cachedText(for: item, configuration: configuration)
         } else {
             mode = .scroll
-            if let spacedStart = rollingStartTime(
-                afterSpacingFromSortedStarts: sortedActiveRollingStarts, requestedStart: requestedStart,
+            if let spacedStart = sortedActiveRollingStarts.firstAvailableStart(
+                requestedStart: requestedStart, minimumInterval: Self.minimumRollingStartInterval,
                 horizon: horizon, latestAllowedStart: plannedStart + Self.lateEntryGrace) {
                 effectiveStart = spacedStart
             } else if item.isSelfSent {
@@ -1789,7 +1988,7 @@ enum DanmakuSharedTextGlyphCache {
                 at: effectiveStart, reusableAt: reusableAt, allowsOverlap: allowsOverlap)
         }
         guard let lane else { return .busy }
-        if mode == .scroll { Self.insertSortedStart(effectiveStart, into: &sortedActiveRollingStarts) }
+        if mode == .scroll { sortedActiveRollingStarts.insert(effectiveStart) }
         if !didBeginTransaction {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -1816,31 +2015,6 @@ enum DanmakuSharedTextGlyphCache {
         activeEntries.append(SyncActiveEntry(
                 layer: bulletLayer, mode: mode, lane: lane, size: cached.size, startTime: effectiveStart,
                 endTime: effectiveStart + duration, item: item, missingEmoteURLs: cached.missingEmoteURLs))
-    }
-    private func rollingStartTime(
-        afterSpacingFromSortedStarts existingStarts: [Double], requestedStart: Double, horizon: Double,
-        latestAllowedStart: Double) -> Double? {
-        var candidate = requestedStart
-        let spacingTolerance = 0.000_001
-        for existingStart in existingStarts {
-            if candidate >= existingStart + Self.minimumRollingStartInterval - spacingTolerance { continue }
-            if candidate <= existingStart - Self.minimumRollingStartInterval + spacingTolerance { break }
-            candidate = existingStart + Self.minimumRollingStartInterval
-        }
-        return candidate <= horizon && candidate <= latestAllowedStart ? candidate : nil
-    }
-    private static func insertSortedStart(_ start: Double, into sortedStarts: inout [Double]) {
-        if let last = sortedStarts.last, start >= last {
-            sortedStarts.append(start)
-            return
-        }
-        var low = 0
-        var high = sortedStarts.count
-        while low < high {
-            let mid = (low + high) / 2
-            if sortedStarts[mid] <= start { low = mid + 1 } else { high = mid }
-        }
-        sortedStarts.insert(start, at: low)
     }
     private func laneGeometry(bulletSize: CGSize, mode: DanmakuSyncMode, lane: Int, parameters: SyncLayoutParameters
     ) -> (startX: CGFloat, endX: CGFloat, y: CGFloat) {
@@ -2218,6 +2392,7 @@ enum DanmakuSharedTextGlyphCache {
             newShape.actions = nullActions
             newShape.fillColor = UIColor.black.cgColor
             newShape.fillRule = .evenOdd
+            newShape.anchorPoint = .zero
             newHost.addSublayer(newShape)
 
             let newBitmap = CALayer()
@@ -2260,12 +2435,15 @@ enum DanmakuSharedTextGlyphCache {
         case .vector(let path, let viewBox, _):
             if !bitmap.isHidden { bitmap.isHidden = true }
             if shape.isHidden { shape.isHidden = false }
-            let scaleX = pictureRect.width / max(viewBox.width, 1)
-            let scaleY = pictureRect.height / max(viewBox.height, 1)
-            var scaleTransform = CGAffineTransform(scaleX: scaleX, y: scaleY)
-            shape.transform = CATransform3DIdentity
-            shape.frame = pictureRect
-            shape.path = path.copy(using: &scaleTransform) ?? path
+            let resolvedViewBox = CGSize(width: max(viewBox.width, 1), height: max(viewBox.height, 1))
+            let scaleX = pictureRect.width / resolvedViewBox.width
+            let scaleY = pictureRect.height / resolvedViewBox.height
+            shape.bounds = CGRect(origin: .zero, size: resolvedViewBox)
+            shape.position = pictureRect.origin
+            shape.transform = CATransform3DMakeScale(scaleX, scaleY, 1)
+            if shape.path !== path {
+                shape.path = path
+            }
         case .bitmap(let image, _, _):
             if !shape.isHidden { shape.isHidden = true }
             if bitmap.isHidden { bitmap.isHidden = false }
@@ -2362,45 +2540,8 @@ enum DanmakuSharedTextGlyphCache {
     nonisolated static func cacheKey(
         for item: DanmakuItem, viewportWidth: CGFloat, settings: DanmakuSettings, scale: CGFloat = 3
     ) -> String {
-        let widthBucket = viewportWidth > 640 ? 1 : 0
-        let scaleBucket = Int((max(scale, 1) * 100).rounded())
-        var base = String()
-        base.reserveCapacity(item.text.utf8.count + (item.inlineEmotes.isEmpty ? 48 : 96))
-        base.append(item.text)
-        base.append("|")
-        base.append(String(item.color))
-        base.append("|")
-        base.append(String(Int(item.fontSize)))
-        base.append("|")
-        base.append(String(item.mode))
-        base.append("|")
-        base.append(String(widthBucket))
-        base.append("|")
-        base.append(String(describing: settings.danmakuKit.fontWeight))
-        base.append("|")
-        base.append(String(Double(settings.danmakuKit.fontScale)))
-        base.append("|s")
-        base.append(String(scaleBucket))
-        if item.colorful != 0 {
-            base.append("|c")
-            base.append(String(item.colorful))
-        }
-        if item.isSelfSent { base.append("|self") }
-        if item.mergedCount > 1 {
-            base.append("|x")
-            base.append(String(item.mergedCount))
-        }
-        if !item.inlineEmotes.isEmpty {
-            base.append("|")
-            let sorted = item.inlineEmotes.sorted { $0.key < $1.key }
-            for (index, entry) in sorted.enumerated() {
-                if index > 0 { base.append(",") }
-                base.append(entry.key)
-                base.append("=")
-                base.append(entry.value.url)
-            }
-        }
-        return base
+        DanmakuGlyphCacheKey(item: item, viewportWidth: viewportWidth, settings: settings, scale: scale)
+            .stringRepresentation
     }
     private func referencedEmoteURLs(for item: DanmakuItem) -> [URL] {
         guard !item.inlineEmotes.isEmpty else { return [] }
@@ -2425,8 +2566,8 @@ enum DanmakuSharedTextGlyphCache {
     {
         let settings = configuration.settings.normalized
         let width = max(viewportWidth, 1)
-        let key = Self.cacheKey(
-            for: item, viewportWidth: width, settings: settings, scale: resolvedDisplayScale)
+        let key = DanmakuGlyphCacheKey(
+            item: item, viewportWidth: width, settings: settings, scale: resolvedDisplayScale)
         if let cached = textCache.object(forKey: key) {
             if cached.missingEmoteURLs.isEmpty { return cached }
             if !cached.missingEmoteURLs.contains(where: { cachedEmoteImageProvider($0) != nil }) {
@@ -2435,9 +2576,9 @@ enum DanmakuSharedTextGlyphCache {
             }
             textCache.removeObject(forKey: key)
         }
-        let nsKey: NSString? = item.inlineEmotes.isEmpty ? (key as NSString) : nil
-        if let nsKey,
-            let shared = DanmakuSharedTextGlyphCache.object(forKey: nsKey)
+        let shareAcrossRenderers = item.inlineEmotes.isEmpty
+        if shareAcrossRenderers,
+            let shared = DanmakuSharedTextGlyphCache.object(forKey: key)
         {
             textCache.setObject(shared, forKey: key, cost: shared.image.bytesPerRow * shared.image.height)
             return shared
@@ -2450,8 +2591,8 @@ enum DanmakuSharedTextGlyphCache {
         let result = built.cached
         let cost = result.image.bytesPerRow * result.image.height
         textCache.setObject(result, forKey: key, cost: cost)
-        if let nsKey {
-            DanmakuSharedTextGlyphCache.setObject(result, forKey: nsKey, cost: cost)
+        if shareAcrossRenderers {
+            DanmakuSharedTextGlyphCache.setObject(result, forKey: key, cost: cost)
         }
         if !built.missingImageURLs.isEmpty {
             for url in built.missingImageURLs { incompleteCacheKeysByURL[url, default: []].insert(key) }
@@ -2459,15 +2600,15 @@ enum DanmakuSharedTextGlyphCache {
         }
         return result
     }
-    private func finishPrewarmTask(id: UUID, keys: [String]) {
+    private func finishPrewarmTask(id: UUID, keys: [DanmakuGlyphCacheKey]) {
         activePrewarmTasks.removeValue(forKey: id)
         for key in keys { inFlightPrewarmKeys.remove(key) }
     }
     private func isTextCached(for item: DanmakuItem, settings: DanmakuSettings) -> Bool {
-        let key = Self.cacheKey(
-            for: item, viewportWidth: max(viewportWidth, 1), settings: settings, scale: resolvedDisplayScale)
+        let key = DanmakuGlyphCacheKey(
+            item: item, viewportWidth: max(viewportWidth, 1), settings: settings, scale: resolvedDisplayScale)
         if textCache.object(forKey: key) != nil { return true }
-        return item.inlineEmotes.isEmpty && DanmakuSharedTextGlyphCache.object(forKey: key as NSString) != nil
+        return item.inlineEmotes.isEmpty && DanmakuSharedTextGlyphCache.object(forKey: key) != nil
     }
     private func prewarmUrgentImminentItems(
         startingAt startIndex: Int, currentTime: Double, through horizon: Double,
@@ -2483,7 +2624,7 @@ enum DanmakuSharedTextGlyphCache {
         var jobs: [DanmakuPrewarmRawJob] = []
         var emoteURLsToPrefetch: [URL] = []
         var seenPrefetchURLs = Set<URL>()
-        var seenKeys = Set<String>()
+        var seenKeys = Set<DanmakuGlyphCacheKey>()
         while index < sortedItems.count, sortedItems[index].time <= horizon,
             jobs.count < Self.maximumUrgentBackfillPrewarmCount
         {
@@ -2492,11 +2633,11 @@ enum DanmakuSharedTextGlyphCache {
             guard !materializedAheadIds.contains(item.id),
                 DanmakuRenderPolicy.supports(item, settings: settings)
             else { continue }
-            let key = Self.cacheKey(for: item, viewportWidth: width, settings: settings, scale: scale)
+            let key = DanmakuGlyphCacheKey(item: item, viewportWidth: width, settings: settings, scale: scale)
             guard !inFlightPrewarmKeys.contains(key), seenKeys.insert(key).inserted else { continue }
             if textCache.object(forKey: key) != nil { continue }
             if item.inlineEmotes.isEmpty,
-                let shared = DanmakuSharedTextGlyphCache.object(forKey: key as NSString)
+                let shared = DanmakuSharedTextGlyphCache.object(forKey: key)
             {
                 textCache.setObject(shared, forKey: key, cost: shared.image.bytesPerRow * shared.image.height)
                 continue
@@ -2533,7 +2674,7 @@ enum DanmakuSharedTextGlyphCache {
                 countLock.withLock { $0 += 1 }
                 cache.setObject(built.cached, forKey: job.key, cost: cost)
                 if job.item.inlineEmotes.isEmpty {
-                    DanmakuSharedTextGlyphCache.setObject(built.cached, forKey: job.key as NSString, cost: cost)
+                    DanmakuSharedTextGlyphCache.setObject(built.cached, forKey: job.key, cost: cost)
                 }
             }
             await MainActor.run { [weak self] in
@@ -2583,7 +2724,7 @@ enum DanmakuSharedTextGlyphCache {
         var jobs: [DanmakuPrewarmRawJob] = []
         var emoteURLsToPrefetch: [URL] = []
         var seenPrefetchURLs = Set<URL>()
-        var seenKeys = Set<String>()
+        var seenKeys = Set<DanmakuGlyphCacheKey>()
         var lastVisitedTime = effectiveStart
         var earliestDeferredTime: Double?
         var reachedWindowBudget = false
@@ -2599,7 +2740,7 @@ enum DanmakuSharedTextGlyphCache {
             index += 1
             guard DanmakuRenderPolicy.supports(item, settings: settings) else { continue }
             upcomingAccountedCount += 1
-            let key = Self.cacheKey(for: item, viewportWidth: width, settings: settings, scale: scale)
+            let key = DanmakuGlyphCacheKey(item: item, viewportWidth: width, settings: settings, scale: scale)
             if inFlightPrewarmKeys.contains(key) {
                 if textCache.object(forKey: key) == nil {
                     earliestDeferredTime = min(earliestDeferredTime ?? item.time, item.time)
@@ -2609,7 +2750,7 @@ enum DanmakuSharedTextGlyphCache {
             guard seenKeys.insert(key).inserted else { continue }
             if textCache.object(forKey: key) != nil { continue }
             if item.inlineEmotes.isEmpty,
-                let shared = DanmakuSharedTextGlyphCache.object(forKey: key as NSString)
+                let shared = DanmakuSharedTextGlyphCache.object(forKey: key)
             {
                 textCache.setObject(shared, forKey: key, cost: shared.image.bytesPerRow * shared.image.height)
                 continue
@@ -2660,7 +2801,7 @@ enum DanmakuSharedTextGlyphCache {
                 countLock.withLock { $0 += 1 }
                 cache.setObject(built.cached, forKey: job.key, cost: cost)
                 if job.item.inlineEmotes.isEmpty {
-                    DanmakuSharedTextGlyphCache.setObject(built.cached, forKey: job.key as NSString, cost: cost)
+                    DanmakuSharedTextGlyphCache.setObject(built.cached, forKey: job.key, cost: cost)
                 }
             }
             await MainActor.run { [weak self] in

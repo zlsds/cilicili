@@ -45,15 +45,19 @@ struct DynamicFeedContentFilter {
         }
     }
     func filtered(_ items: [DynamicFeedItem]) -> [DynamicFeedItem] {
-        var filteredItems = items
-        if libraryStore.blocksAdDynamics { filteredItems = filteredItems.filter { !$0.containsDynamicAdPromotion } }
-        if libraryStore.blocksGoodsDynamics { filteredItems = filteredItems.filter { !$0.containsGoodsPromotion } }
-        if libraryStore.blocksChargingVideos { filteredItems = filteredItems.filter { !$0.isChargingVideo } }
-        let blockedKeywords = libraryStore.blockedDynamicKeywords
-        if !blockedKeywords.isEmpty {
-            filteredItems = filteredItems.filter { !$0.matchesBlockedDynamicKeywords(blockedKeywords) }
+        let blocksAds = libraryStore.blocksAdDynamics
+        let blocksGoods = libraryStore.blocksGoodsDynamics
+        let blocksCharging = libraryStore.blocksChargingVideos
+        let keywordMatcher = DynamicKeywordMatcher(keywords: libraryStore.blockedDynamicKeywords)
+        let checksKeywords = !keywordMatcher.isEmpty
+        guard blocksAds || blocksGoods || blocksCharging || checksKeywords else { return items }
+        return items.filter { item in
+            if blocksAds && item.containsDynamicAdPromotion { return false }
+            if blocksGoods && item.containsGoodsPromotion { return false }
+            if blocksCharging && item.isChargingVideo { return false }
+            if checksKeywords && item.matchesBlockedDynamicKeywords(using: keywordMatcher) { return false }
+            return true
         }
-        return filteredItems
     }
     func uniqueAppendItems(_ more: [DynamicFeedItem], to items: [DynamicFeedItem]) -> [DynamicFeedItem] {
         var existing = Set(items.map(\.id))

@@ -477,6 +477,9 @@ enum InlineTextExpansion {
         return cache
     }()
     static func clearCache() { previewCache.removeAllObjects() }
+    static func cachedPreviewStatus(forKey cacheKey: String) -> Bool? {
+        previewCache.object(forKey: cacheKey as NSString).map { $0.preview != nil }
+    }
     static func preview(
         _ text: NSAttributedString, width: CGFloat, lineLimit: Int, tint: UIColor, cacheKey: String? = nil
     ) -> NSAttributedString? {

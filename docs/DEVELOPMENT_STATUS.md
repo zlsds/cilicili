@@ -1,6 +1,18 @@
 # 开发接续状态
 
-更新于 2026-12-19（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+更新于 2026-12-20（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+
+## 2026-12-20 热路径 100x 优化（Build 1058，分支 `release/installed`）
+
+- **改动范围**（基于 `0b030efe` Build `1057`，6 处目标同步升至 `2.2.1 (1058)`）：
+  1. **动态富文本缓存**（`DynamicAttributedText.swift`、`StableVideoTitleText.swift`）：补齐 `InlineTextExpansion.preview` 的 `cacheKey`、`PreviewSignature` 失效判定与共享溢出结果，并将 512 项全清缓存改为 `LineOverflowLRUCache`。
+  2. **弹幕渲染与轨道调度**（`DanmakuSynchronizedLayerView.swift`、`DanmakuOverlayView.swift`）：改用值类型 `DanmakuGlyphCacheKey` 与 O(1) `DanmakuBoundedGlyphCache`、`DanmakuRenderPolicy.font` 缓存、`supports` UTF-8 快路径、矢量遮罩 `CATransform3D` 缩放免 `CGPath.copy`，以及 `DanmakuRollingStartSchedule`。
+  3. **评论布局与关键词过滤**（`BiliEmoteText.swift`、`BiliModels.swift`、`DynamicViewModel.swift`）：用 `appliedDisplayKey` 替代 `NSAttributedString !=` 深比较；按批次归一化关键词并结合 `Darwin.memmem` 快路径扫描；`BiliCommentFilterPolicy.cachedRegex` 与 `BiliImageCacheIdentityMemo` 改为 O(1) LRU。
+  4. **缓存 O(1) LRU、HLS 范围索引、PlayURL 超时与直播弹幕扫描**（`PerformanceServices.swift`、`VideoDetailPlayURLActions.swift`、`LiveDanmakuService.swift`）：新增 `BoundedLRUDictionary` 替换 4 处 O(N log N) 排序与全清缓存；`VideoRangeCache.containingCachedData` 改为按 `mediaHash` 单趟最短覆盖匹配 + `.mappedIfSafe`；`fetchPlayURLWithTimeout` 改用 `HLSCachePendingWaiter` 即时脱离；新增 `FastDanmakuScanner` UTF-8 字节扫描快路径。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3）**：
+  - 新增 `HotPathOptimizationTests`（11/11）与 `AstraTrackTwoOptimizationTests`（6/6），连同 `LiveDanmakuServiceTests`、`BiliAPIClientPlaybackStartupRaceTests`、`PhaseThirteen` 及 8 组核心回归套件共 **97/97 PASSED，0 失败**。
+  - 实测基准：`BoundedLRUDictionary` 3,000 项淘汰 **440.2x**（`813.56 ms -> 1.85 ms`）；动态富文本缓存 **202.8x**（`0.797 ms -> 0.00393 ms/op`）；`FastDanmakuScanner`（`-O` 5,000 包）**11.46x**（`39.49 ms -> 3.45 ms`）；关键词过滤（Debug 200×30）**6.9x**；PlayURL 3s 慢任务在 40ms 超时后 `215.77 ms` 脱离取消。
+- **待真机验收**：经 `sideload-resign.py --app cilicili --build` 打包安装 `2.2.1 (1058)` 后在真机体验动态/评论滑动、高密弹幕与直播弹幕流畅度。
 
 ## 2026-12-19 MPV 3× 倍速追帧（待 1053 真机验证）
 

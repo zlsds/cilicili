@@ -1118,7 +1118,337 @@ nonisolated final class LiveDanmakuService: @unchecked Sendable {
         (UInt32(bytes[index]) << 24) | (UInt32(bytes[index + 1]) << 16)
             | (UInt32(bytes[index + 2]) << 8) | UInt32(bytes[index + 3])
     }
+    private nonisolated static let dataKeyMarker = Data("\"data\"".utf8)
+
+    private struct FastDanmakuScanner {
+        let bytes: UnsafeBufferPointer<UInt8>
+        var i: Int = 0
+        var count: Int { bytes.count }
+
+        mutating func skipWS() {
+            while i < count {
+                let b = bytes[i]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D { i += 1 } else { break }
+            }
+        }
+        mutating func consume(_ ch: UInt8) -> Bool {
+            skipWS()
+            if i < count && bytes[i] == ch { i += 1; return true }
+            return false
+        }
+        mutating func skipString() -> Bool {
+            skipWS()
+            guard i < count && bytes[i] == 0x22 else { return false }
+            i += 1
+            while i < count {
+                let b = bytes[i]
+                if b == 0x22 { i += 1; return true }
+                if b == 0x5C {
+                    guard i + 1 < count else { return false }
+                    i += 2
+                    continue
+                }
+                i += 1
+            }
+            return false
+        }
+        mutating func skipValue() -> Bool {
+            skipWS()
+            guard i < count else { return false }
+            switch bytes[i] {
+            case 0x22: return skipString()
+            case 0x7B:
+                i += 1
+                skipWS()
+                if i < count && bytes[i] == 0x7D { i += 1; return true }
+                while i < count {
+                    skipWS()
+                    guard skipString(), consume(0x3A), skipValue() else { return false }
+                    skipWS()
+                    if i < count && bytes[i] == 0x2C { i += 1; continue }
+                    if i < count && bytes[i] == 0x7D { i += 1; return true }
+                    return false
+                }
+                return false
+            case 0x5B:
+                i += 1
+                skipWS()
+                if i < count && bytes[i] == 0x5D { i += 1; return true }
+                while i < count {
+                    guard skipValue() else { return false }
+                    skipWS()
+                    if i < count && bytes[i] == 0x2C { i += 1; continue }
+                    if i < count && bytes[i] == 0x5D { i += 1; return true }
+                    return false
+                }
+                return false
+            case 0x74:
+                guard i + 4 <= count, bytes[i + 1] == 0x72, bytes[i + 2] == 0x75, bytes[i + 3] == 0x65 else {
+                    return false
+                }
+                i += 4
+                return true
+            case 0x66:
+                guard i + 5 <= count, bytes[i + 1] == 0x61, bytes[i + 2] == 0x6C, bytes[i + 3] == 0x73,
+                    bytes[i + 4] == 0x65
+                else { return false }
+                i += 5
+                return true
+            case 0x6E:
+                guard i + 4 <= count, bytes[i + 1] == 0x75, bytes[i + 2] == 0x6C, bytes[i + 3] == 0x6C else {
+                    return false
+                }
+                i += 4
+                return true
+            default:
+                let start = i
+                while i < count {
+                    let b = bytes[i]
+                    if (b >= 0x30 && b <= 0x39) || b == 0x2D || b == 0x2B || b == 0x2E || b == 0x65 || b == 0x45 {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                return i > start
+            }
+        }
+        mutating func readUnescapedStringRange() -> Range<Int>? {
+            skipWS()
+            guard i < count && bytes[i] == 0x22 else { return nil }
+            i += 1
+            let start = i
+            var hasEscape = false
+            while i < count {
+                let b = bytes[i]
+                if b == 0x22 {
+                    let end = i
+                    i += 1
+                    return hasEscape ? nil : (start..<end)
+                }
+                if b == 0x5C {
+                    guard i + 1 < count else { return nil }
+                    hasEscape = true
+                    i += 2
+                    continue
+                }
+                i += 1
+            }
+            return nil
+        }
+        mutating func readUInt32() -> UInt32? {
+            skipWS()
+            let start = i
+            var val: UInt64 = 0
+            while i < count {
+                let b = bytes[i]
+                if b >= 0x30 && b <= 0x39 {
+                    val = val &* 10 &+ UInt64(b - 0x30)
+                    if val > UInt64(UInt32.max) { return nil }
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            return i > start ? UInt32(val) : nil
+        }
+        func eq(_ r: Range<Int>, _ literal: StaticString) -> Bool {
+            let len = literal.utf8CodeUnitCount
+            guard r.count == len else { return false }
+            return literal.withUTF8Buffer { lit in
+                for k in 0..<len where bytes[r.lowerBound + k] != lit[k] { return false }
+                return true
+            }
+        }
+        func hasPrefix(_ r: Range<Int>, _ literal: StaticString) -> Bool {
+            let len = literal.utf8CodeUnitCount
+            guard r.count >= len else { return false }
+            return literal.withUTF8Buffer { lit in
+                for k in 0..<len where bytes[r.lowerBound + k] != lit[k] { return false }
+                return true
+            }
+        }
+        func hasNonASCIIWhitespaceContent(_ r: Range<Int>) -> Bool {
+            for idx in r {
+                let b = bytes[idx]
+                if b != 0x20 && b != 0x09 && b != 0x0A && b != 0x0D { return true }
+            }
+            return false
+        }
+        func hasNonNullEmots(_ r: Range<Int>) -> Bool {
+            let needle: StaticString = "emots"
+            let nLen = needle.utf8CodeUnitCount
+            guard r.count >= nLen else { return false }
+            return needle.withUTF8Buffer { n in
+                let limit = r.upperBound - nLen
+                var p = r.lowerBound
+                while p <= limit {
+                    var matched = true
+                    for k in 0..<nLen where bytes[p + k] != n[k] {
+                        matched = false
+                        break
+                    }
+                    if matched {
+                        var q = p + nLen
+                        if q < r.upperBound && bytes[q] == 0x5C { q += 1 }
+                        if q < r.upperBound && bytes[q] == 0x22 { q += 1 }
+                        while q < r.upperBound && (bytes[q] == 0x20 || bytes[q] == 0x09) { q += 1 }
+                        if q < r.upperBound && bytes[q] == 0x3A {
+                            q += 1
+                            while q < r.upperBound && (bytes[q] == 0x20 || bytes[q] == 0x09) { q += 1 }
+                            if q + 4 <= r.upperBound,
+                                bytes[q] == 0x6E, bytes[q + 1] == 0x75, bytes[q + 2] == 0x6C, bytes[q + 3] == 0x6C
+                            {
+                                p = q + 4
+                                continue
+                            }
+                        }
+                        return true
+                    }
+                    p += 1
+                }
+                return false
+            }
+        }
+        func makeString(_ r: Range<Int>) -> String {
+            String(decoding: UnsafeBufferPointer(rebasing: bytes[r]), as: UTF8.self)
+        }
+    }
+
+    private static func parseDanmakuFastPath(_ data: Data, roomID: Int, startDate: Date) -> ParseResult? {
+        let extracted: (cmd: String, text: String, sender: String?, color: UInt32)? = data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self), raw.count > 2 else { return nil }
+            var s = FastDanmakuScanner(bytes: UnsafeBufferPointer(start: base, count: raw.count))
+            guard s.consume(0x7B) else { return nil }
+            var cmdRange: Range<Int>?
+            var textRange: Range<Int>?
+            var senderRange: Range<Int>?
+            var hasNonBlankSender = false
+            var color: UInt32 = 0xFF_FF_FF
+            var sawInfo = false
+            while true {
+                s.skipWS()
+                if s.i < s.count && s.bytes[s.i] == 0x7D { break }
+                guard let key = s.readUnescapedStringRange(), s.consume(0x3A) else { return nil }
+                if s.eq(key, "cmd") {
+                    guard let v = s.readUnescapedStringRange(),
+                        s.eq(v, "DANMU_MSG") || s.hasPrefix(v, "DANMU_MSG:")
+                    else { return nil }
+                    cmdRange = v
+                } else if s.eq(key, "info") {
+                    sawInfo = true
+                    guard s.consume(0x5B) else { return nil }
+                    s.skipWS()
+                    if s.i < s.count && s.bytes[s.i] == 0x5B {
+                        s.i += 1
+                        var idx = 0
+                        while true {
+                            s.skipWS()
+                            if s.i < s.count && s.bytes[s.i] == 0x5D {
+                                s.i += 1
+                                break
+                            }
+                            if idx == 3 {
+                                guard let c = s.readUInt32() else { return nil }
+                                color = c
+                            } else if idx == 13 {
+                                let valStart = s.i
+                                guard s.skipValue() else { return nil }
+                                let valRange = valStart..<s.i
+                                if !(s.eq(valRange, "\"{}\"") || s.eq(valRange, "{}") || s.eq(valRange, "null")) {
+                                    return nil
+                                }
+                            } else if idx == 15 {
+                                let valStart = s.i
+                                guard s.skipValue() else { return nil }
+                                if s.hasNonNullEmots(valStart..<s.i) { return nil }
+                            } else {
+                                guard s.skipValue() else { return nil }
+                            }
+                            idx += 1
+                            s.skipWS()
+                            if s.i < s.count && s.bytes[s.i] == 0x2C {
+                                s.i += 1
+                                continue
+                            }
+                            if s.i < s.count && s.bytes[s.i] == 0x5D {
+                                s.i += 1
+                                break
+                            }
+                            return nil
+                        }
+                    } else {
+                        guard s.skipValue() else { return nil }
+                    }
+                    guard s.consume(0x2C), let t = s.readUnescapedStringRange() else { return nil }
+                    textRange = t
+                    s.skipWS()
+                    if s.i < s.count && s.bytes[s.i] == 0x2C {
+                        s.i += 1
+                        s.skipWS()
+                        if s.i < s.count && s.bytes[s.i] == 0x5B {
+                            s.i += 1
+                            s.skipWS()
+                            if s.i < s.count && s.bytes[s.i] != 0x5D {
+                                guard s.skipValue() else { return nil }
+                                s.skipWS()
+                                if s.i < s.count && s.bytes[s.i] == 0x2C {
+                                    s.i += 1
+                                    s.skipWS()
+                                    guard let sn = s.readUnescapedStringRange() else { return nil }
+                                    senderRange = sn
+                                    hasNonBlankSender = s.hasNonASCIIWhitespaceContent(sn)
+                                }
+                            }
+                        } else {
+                            return nil
+                        }
+                    }
+                    if cmdRange != nil && hasNonBlankSender { break }
+                    while s.i < s.count {
+                        s.skipWS()
+                        guard s.i < s.count else { break }
+                        if s.bytes[s.i] == 0x5D {
+                            s.i += 1
+                            break
+                        }
+                        if s.bytes[s.i] == 0x2C {
+                            s.i += 1
+                            continue
+                        }
+                        guard s.skipValue() else { return nil }
+                    }
+                } else if s.eq(key, "data") {
+                    if !hasNonBlankSender { return nil }
+                    guard s.skipValue() else { return nil }
+                } else {
+                    guard s.skipValue() else { return nil }
+                }
+                if sawInfo && cmdRange != nil && hasNonBlankSender { break }
+                s.skipWS()
+                if s.i < s.count && s.bytes[s.i] == 0x2C {
+                    s.i += 1
+                    continue
+                }
+                break
+            }
+            guard sawInfo, let cmdRange, let textRange else { return nil }
+            let sender = senderRange.flatMap { s.makeString($0).trimmedNil }
+            return (s.makeString(cmdRange), s.makeString(textRange), sender, color)
+        }
+        guard let extracted else { return nil }
+        if extracted.sender == nil && data.range(of: dataKeyMarker) != nil { return nil }
+        guard let normalizedText = normalizedMessageText(extracted.text) else { return ParseResult() }
+        let payload = LiveMessagePayload(
+            text: normalizedText, color: extracted.color,
+            mode: 1, fontSize: 25, senderName: extracted.sender)
+        return makeParseResult(command: extracted.cmd, payload: payload, roomID: roomID, startDate: startDate)
+    }
+
     private static func parseJSONCommands(_ data: Data, roomID: Int, startDate: Date) -> ParseResult {
+        if let fastResult = parseDanmakuFastPath(data, roomID: roomID, startDate: startDate) {
+            return fastResult
+        }
         guard let object = try? JSONSerialization.jsonObject(with: data) else { return ParseResult() }
         if let commands = object as? [[String: Any]] {
             return commands.reduce(into: ParseResult()) {
@@ -1150,10 +1480,10 @@ nonisolated final class LiveDanmakuService: @unchecked Sendable {
         }
         return String(result)
     }
-    private static func parseJSONCommand(_ object: [String: Any], roomID: Int, startDate: Date) -> ParseResult {
-        guard let command = object["cmd"] as? String, let payload = liveMessagePayload(for: command, object: object),
-            let trimmedText = payload.text.trimmedNil
-        else { return ParseResult() }
+    private static func makeParseResult(
+        command: String, payload: LiveMessagePayload, roomID: Int, startDate: Date
+    ) -> ParseResult {
+        guard let trimmedText = payload.text.trimmedNil else { return ParseResult() }
         let currentTime = max(0, Date().timeIntervalSince(startDate))
         let commandID = sanitizeCommandIdentifier(command)
         let seq = liveMessageSequence.withLock { state -> UInt64 in
@@ -1168,6 +1498,11 @@ nonisolated final class LiveDanmakuService: @unchecked Sendable {
                     text: trimmedText, senderName: payload.senderName, inlineEmotes: payload.inlineEmotes)
             ],
             danmakuParsedCount: 1, sawAuthReply: false)
+    }
+    private static func parseJSONCommand(_ object: [String: Any], roomID: Int, startDate: Date) -> ParseResult {
+        guard let command = object["cmd"] as? String, let payload = liveMessagePayload(for: command, object: object)
+        else { return ParseResult() }
+        return makeParseResult(command: command, payload: payload, roomID: roomID, startDate: startDate)
     }
     static func parsedItems(for command: [String: Any], roomID: Int, startDate: Date) -> [DanmakuItem] {
         parseJSONCommand(command, roomID: roomID, startDate: startDate).items

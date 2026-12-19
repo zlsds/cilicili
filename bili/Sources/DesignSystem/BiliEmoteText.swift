@@ -370,8 +370,16 @@ private struct BiliAttributedEmoteLabel: UIViewRepresentable {
             label.attributedText = renderResult.attributedString
             label.invalidateIntrinsicContentSize()
             context.coordinator.appliedRenderKey = renderResult.key
+            context.coordinator.appliedDisplayKey = renderResult.key
         }
-        if onExpand == nil { label.accessibilityCustomActions = nil }
+        if onExpand == nil {
+            label.accessibilityCustomActions = nil
+            if context.coordinator.appliedDisplayKey != renderResult.key {
+                label.attributedText = renderResult.attributedString
+                label.invalidateIntrinsicContentSize()
+                context.coordinator.appliedDisplayKey = renderResult.key
+            }
+        }
         context.coordinator.currentInput = input
         if !context.environment.isOffscreenCommentHeightMeasurement {
             context.coordinator.loadMissingImages(renderResult.missingImageURLs, into: label)
@@ -393,8 +401,11 @@ private struct BiliAttributedEmoteLabel: UIViewRepresentable {
             let source = context.coordinator.render(input)
             let preview = context.coordinator.inlinePreview(
                 source, width: width, limit: limit, tint: input.expandTintColor)
-            let displayText = preview ?? source.attributedString
-            if uiView.attributedText != displayText { uiView.attributedText = displayText }
+            let displayKey = preview == nil ? source.key : context.coordinator.appliedPreviewDisplayKey(source: source, width: width, limit: limit, tint: input.expandTintColor)
+            if context.coordinator.appliedDisplayKey != displayKey {
+                uiView.attributedText = preview ?? source.attributedString
+                context.coordinator.appliedDisplayKey = displayKey
+            }
             uiView.accessibilityCustomActions =
                 preview == nil
                 ? nil
@@ -411,12 +422,17 @@ private struct BiliAttributedEmoteLabel: UIViewRepresentable {
     final class Coordinator {
         var currentInput: BiliEmoteRenderInput?
         var appliedRenderKey: String?
+        var appliedDisplayKey: String?
         var lastMeasuredWidth: CGFloat?
         private var cachedInputKey: String?
         private var cachedRenderResult: BiliEmoteRenderResult?
         private var imageTasks: [URL: Task<Void, Never>] = [:]
         private var previewKey: String?
         private var preview: NSAttributedString?
+        func appliedPreviewDisplayKey(source: BiliEmoteRenderResult, width: CGFloat, limit: Int, tint: UIColor) -> String {
+            if let previewKey { return "p|" + previewKey }
+            return "p|" + source.key + "|\(width)|\(limit)|\(tint.rgbaCacheKey)"
+        }
         func inlinePreview(_ source: BiliEmoteRenderResult, width: CGFloat, limit: Int, tint: UIColor)
             -> NSAttributedString?
         {
@@ -469,6 +485,7 @@ private struct BiliAttributedEmoteLabel: UIViewRepresentable {
                             BiliAttributedEmoteLabel.sharedRenderCache.set(renderResult, for: currentInput.cacheKey)
                         }
                         self.appliedRenderKey = renderResult.key
+                        self.appliedDisplayKey = renderResult.key
                         label.attributedText = renderResult.attributedString
                         label.invalidateIntrinsicContentSize()
                     }
@@ -930,42 +947,77 @@ struct BiliEmoteRenderInput {
         result.append(trimmedMessage)
         result.append(sep)
         if let rawEmotes = content?.emotes, !rawEmotes.isEmpty {
-            let sorted = rawEmotes.map {
-                "\($0.key)=\($0.value.displayURL ?? ""):\($0.value.effectiveSizeScale)"
-            }.sorted()
-            for (index, entry) in sorted.enumerated() {
-                if index > 0 { result.append("|") }
-                result.append(entry)
+            if rawEmotes.count == 1, let only = rawEmotes.first {
+                result.append(only.key)
+                result.append("=")
+                if let url = only.value.displayURL { result.append(url) }
+                result.append(":")
+                result.append(String(only.value.effectiveSizeScale))
+            } else {
+                let sorted = rawEmotes.map {
+                    "\($0.key)=\($0.value.displayURL ?? ""):\($0.value.effectiveSizeScale)"
+                }.sorted()
+                for (index, entry) in sorted.enumerated() {
+                    if index > 0 { result.append("|") }
+                    result.append(entry)
+                }
             }
         }
         result.append(sep)
         if !inlineEmotes.isEmpty {
-            let sorted = inlineEmotes.map {
-                "\($0.key)=\($0.value.displayURL ?? ""):\($0.value.width ?? 0)x\($0.value.height ?? 0):\($0.value.effectiveSizeScale)"
-            }.sorted()
-            for (index, entry) in sorted.enumerated() {
-                if index > 0 { result.append("|") }
-                result.append(entry)
+            if inlineEmotes.count == 1, let only = inlineEmotes.first {
+                result.append(only.key)
+                result.append("=")
+                if let url = only.value.displayURL { result.append(url) }
+                result.append(":")
+                result.append(String(only.value.width ?? 0))
+                result.append("x")
+                result.append(String(only.value.height ?? 0))
+                result.append(":")
+                result.append(String(only.value.effectiveSizeScale))
+            } else {
+                let sorted = inlineEmotes.map {
+                    "\($0.key)=\($0.value.displayURL ?? ""):\($0.value.width ?? 0)x\($0.value.height ?? 0):\($0.value.effectiveSizeScale)"
+                }.sorted()
+                for (index, entry) in sorted.enumerated() {
+                    if index > 0 { result.append("|") }
+                    result.append(entry)
+                }
             }
         }
         result.append(sep)
         let currentMentions = mentions
         if !currentMentions.isEmpty {
-            let sorted = currentMentions.map {
-                "\($0.text)=\($0.mid.map(String.init) ?? ""):\($0.url ?? "")"
-            }.sorted()
-            for (index, entry) in sorted.enumerated() {
-                if index > 0 { result.append("|") }
-                result.append(entry)
+            if currentMentions.count == 1 {
+                let only = currentMentions[0]
+                result.append(only.text)
+                result.append("=")
+                if let mid = only.mid { result.append(String(mid)) }
+                result.append(":")
+                if let url = only.url { result.append(url) }
+            } else {
+                let sorted = currentMentions.map {
+                    "\($0.text)=\($0.mid.map(String.init) ?? ""):\($0.url ?? "")"
+                }.sorted()
+                for (index, entry) in sorted.enumerated() {
+                    if index > 0 { result.append("|") }
+                    result.append(entry)
+                }
             }
         }
         result.append(sep)
         let currentTopics = topics
         if !currentTopics.isEmpty {
-            let sorted = currentTopics.map { "\($0.key)=\($0.value.link ?? "")" }.sorted()
-            for (index, entry) in sorted.enumerated() {
-                if index > 0 { result.append("|") }
-                result.append(entry)
+            if currentTopics.count == 1, let only = currentTopics.first {
+                result.append(only.key)
+                result.append("=")
+                if let link = only.value.link { result.append(link) }
+            } else {
+                let sorted = currentTopics.map { "\($0.key)=\($0.value.link ?? "")" }.sorted()
+                for (index, entry) in sorted.enumerated() {
+                    if index > 0 { result.append("|") }
+                    result.append(entry)
+                }
             }
         }
         result.append(sep)

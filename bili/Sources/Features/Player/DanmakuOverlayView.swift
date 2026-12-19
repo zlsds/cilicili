@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import CoreGraphics
+import os
 import OSLog
 import SwiftUI
 import UIKit
@@ -356,8 +357,25 @@ final class DanmakuRendererHostView: UIView {
 }
 
 enum DanmakuRenderPolicy {
+    private nonisolated struct FontCacheKey: Hashable, Sendable {
+        let pointSizeBits: UInt64
+        let weight: DanmakuFontWeightOption
+    }
+    private nonisolated static let fontCache = OSAllocatedUnfairLock(initialState: [FontCacheKey: UIFont]())
+    static func hasVisibleContent(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        for byte in text.utf8 {
+            if byte >= 0x80 {
+                return text.contains { !$0.isWhitespace && !$0.isNewline }
+            }
+            if byte != 0x20 && !(byte >= 0x09 && byte <= 0x0D) {
+                return true
+            }
+        }
+        return false
+    }
     static func supports(_ item: DanmakuItem, settings: DanmakuSettings) -> Bool {
-        guard item.isSupported, item.text.contains(where: { !$0.isWhitespace && !$0.isNewline }) else { return false }
+        guard item.isSupported, hasVisibleContent(item.text) else { return false }
         if settings.danmakuKit.blocksColorful && item.isColorful { return false }
         if item.isScrolling { return settings.danmakuKit.enablesFloating }
         return item.isTopAnchored ? settings.danmakuKit.enablesTop : settings.danmakuKit.enablesBottom
@@ -375,6 +393,9 @@ enum DanmakuRenderPolicy {
         let maximum: CGFloat = isWide ? 24 : 18
         let minimum: CGFloat = isWide ? 15 : 13
         let pointSize = min(max(CGFloat(item.fontSize) * compact * CGFloat(scale), minimum * 0.9), maximum * 1.35)
+        let normalizedPointSize = Double(pointSize) == 0 ? 0.0 : Double(pointSize)
+        let key = FontCacheKey(pointSizeBits: normalizedPointSize.bitPattern, weight: weight)
+        if let cached = fontCache.withLock({ $0[key] }) { return cached }
         let uiWeight: UIFont.Weight = switch weight {
             case .light: .light
             case .regular: .regular
@@ -385,7 +406,13 @@ enum DanmakuRenderPolicy {
             case .black: .black
             }
         let baseFont = UIFont.systemFont(ofSize: pointSize, weight: uiWeight)
-        return baseFont.fontDescriptor.withDesign(.rounded).map { UIFont(descriptor: $0, size: pointSize) } ?? baseFont
+        let resolved = baseFont.fontDescriptor.withDesign(.rounded).map { UIFont(descriptor: $0, size: pointSize) } ?? baseFont
+        return fontCache.withLock { cache in
+            if let existing = cache[key] { return existing }
+            if cache.count >= 64 { cache.removeAll(keepingCapacity: true) }
+            cache[key] = resolved
+            return resolved
+        }
     }
     static func maximumActiveCount(width: CGFloat, settings: DanmakuSettings, rate: Double, loadShedding: Bool) -> Int {
         let kit = settings.danmakuKit

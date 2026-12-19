@@ -3309,16 +3309,97 @@ nonisolated struct BiliCommentFilterPolicy: Equatable, Sendable {
             return comment.withReplies(filteredNested)
         }
     }
-    private static let regexCacheLock = NSLock()
-    private nonisolated(unsafe) static var compiledRegexCache: [String: NSRegularExpression?] = [:]
-    private static func cachedRegex(forPattern pattern: String) -> NSRegularExpression? {
-        regexCacheLock.withLock {
-            if let cached = compiledRegexCache[pattern] { return cached }
-            let compiled = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
-            if compiledRegexCache.count >= 128 { compiledRegexCache.removeAll(keepingCapacity: true) }
-            compiledRegexCache[pattern] = compiled
+    private final class RegexLRUCache {
+        private final class Node {
+            let key: String
+            let value: NSRegularExpression?
+            var prev: Node?
+            var next: Node?
+            init(key: String, value: NSRegularExpression?) {
+                self.key = key
+                self.value = value
+            }
+        }
+        private struct State {
+            var nodesByKey: [String: Node] = [:]
+            var head: Node?
+            var tail: Node?
+        }
+        private let countLimit: Int
+        private let state = OSAllocatedUnfairLock(initialState: State())
+        init(countLimit: Int) { self.countLimit = max(1, countLimit) }
+        func lookupOrBuild(_ pattern: String, build: (String) -> NSRegularExpression?) -> NSRegularExpression? {
+            if let existing = state.withLock({ s -> NSRegularExpression?? in
+                guard let node = s.nodesByKey[pattern] else { return nil }
+                Self.moveToHead(node, state: &s)
+                return .some(node.value)
+            }) {
+                return existing
+            }
+            let compiled = build(pattern)
+            state.withLock { s in
+                if let existing = s.nodesByKey[pattern] {
+                    Self.moveToHead(existing, state: &s)
+                    return
+                }
+                let node = Node(key: pattern, value: compiled)
+                s.nodesByKey[pattern] = node
+                Self.insertAtHead(node, state: &s)
+                while s.nodesByKey.count > countLimit, let oldest = s.tail, oldest !== s.head {
+                    Self.remove(oldest, state: &s)
+                }
+            }
             return compiled
         }
+        func contains(_ pattern: String) -> Bool {
+            state.withLock { $0.nodesByKey[pattern] != nil }
+        }
+        func removeAll() {
+            state.withLock { s in
+                s.nodesByKey.removeAll(keepingCapacity: false)
+                s.head = nil
+                s.tail = nil
+            }
+        }
+        private static func insertAtHead(_ node: Node, state: inout State) {
+            node.prev = nil
+            node.next = state.head
+            state.head?.prev = node
+            state.head = node
+            if state.tail == nil { state.tail = node }
+        }
+        private static func moveToHead(_ node: Node, state: inout State) {
+            guard state.head !== node else { return }
+            if node === state.tail { state.tail = node.prev }
+            node.prev?.next = node.next
+            node.next?.prev = node.prev
+            node.prev = nil
+            node.next = state.head
+            state.head?.prev = node
+            state.head = node
+            if state.tail == nil { state.tail = node }
+        }
+        private static func remove(_ node: Node, state: inout State) {
+            state.nodesByKey.removeValue(forKey: node.key)
+            if node === state.head { state.head = node.next }
+            if node === state.tail { state.tail = node.prev }
+            node.prev?.next = node.next
+            node.next?.prev = node.prev
+            node.prev = nil
+            node.next = nil
+        }
+    }
+    private static let regexLRUCache = RegexLRUCache(countLimit: 128)
+    private static func cachedRegex(forPattern pattern: String) -> NSRegularExpression? {
+        regexLRUCache.lookupOrBuild(pattern) {
+            try? NSRegularExpression(pattern: $0, options: [.caseInsensitive])
+        }
+    }
+    static func isRegexCachedForTesting(pattern: String) -> Bool {
+        regexLRUCache.contains(pattern)
+    }
+    static func clearRegexCacheForTesting() {
+        regexLRUCache.removeAll()
     }
     static func matchesBlockedKeywords(_ keywords: [String], in message: String) -> Bool {
         var cachedSearchRange: NSRange?
@@ -3916,6 +3997,21 @@ nonisolated extension DynamicModularCard {
             live?.displayTitle, paidContent?.title, paidContent?.subtitle,
         ].compactMap { $0?.trimmedNil }
     }
+    fileprivate func containsBlockedDynamicKeywordMatch(using matcher: DynamicKeywordMatcher) -> Bool {
+        let primaryText = displayText?.trimmedNil
+        if let primaryText, matcher.matches(in: primaryText) { return true }
+        if let segText = DynamicTextSegment.displayText(from: textSegments)?.trimmedNil,
+            segText != primaryText, matcher.matches(in: segText)
+        {
+            return true
+        }
+        if let value = archive?.title?.trimmedNil, matcher.matches(in: value) { return true }
+        if let value = archive?.desc?.trimmedNil, matcher.matches(in: value) { return true }
+        if let value = live?.displayTitle.trimmedNil, matcher.matches(in: value) { return true }
+        if let value = paidContent?.title.trimmedNil, matcher.matches(in: value) { return true }
+        if let value = paidContent?.subtitle?.trimmedNil, matcher.matches(in: value) { return true }
+        return false
+    }
 }
 
 nonisolated struct DynamicFeedItem: Identifiable, Decodable, Hashable, DynamicModularCard {
@@ -3977,12 +4073,211 @@ nonisolated struct DynamicFeedItem: Identifiable, Decodable, Hashable, DynamicMo
         original = c.soft(.original)
     }
     func matchesBlockedDynamicKeywords(_ keywords: [String]) -> Bool {
-        let normalizedKeywords = keywords.compactMap(\.trimmedNil)
-        guard !normalizedKeywords.isEmpty else { return false }
-        let searchText = (keywordFilterTextSources + (original?.keywordFilterTextSources ?? [])).joined(separator: "\n")
-        guard !searchText.isEmpty else { return false }
-        return normalizedKeywords.contains {
-            searchText.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) != nil
+        let matcher = DynamicKeywordMatcher(keywords: keywords)
+        guard !matcher.isEmpty else { return false }
+        return matchesBlockedDynamicKeywords(using: matcher)
+    }
+    func matchesBlockedDynamicKeywords(using matcher: DynamicKeywordMatcher) -> Bool {
+        guard !matcher.isEmpty else { return false }
+        if containsBlockedDynamicKeywordMatch(using: matcher) { return true }
+        if let original, original.containsBlockedDynamicKeywordMatch(using: matcher) { return true }
+        return false
+    }
+}
+
+nonisolated struct DynamicKeywordMatcher: Sendable {
+    private enum Kind: Sendable {
+        case pureCJK
+        case pureASCIIAlnum
+        case cjkAndASCIIAlnum
+        case unicode
+    }
+    private struct Entry: Sendable {
+        let raw: String
+        let bytes: [UInt8]
+        let kind: Kind
+    }
+    private let entries: [Entry]
+    var isEmpty: Bool { entries.isEmpty }
+    init(keywords: [String]) {
+        var prepared: [Entry] = []
+        prepared.reserveCapacity(keywords.count)
+        for keyword in keywords {
+            guard let trimmed = keyword.trimmedNil else { continue }
+            var hasCJK = false
+            var hasASCII = false
+            var hasOther = false
+            var loweredBytes: [UInt8] = []
+            loweredBytes.reserveCapacity(trimmed.utf8.count)
+            for scalar in trimmed.unicodeScalars {
+                let v = scalar.value
+                if v >= 0x30 && v <= 0x39 || v >= 0x61 && v <= 0x7A {
+                    hasASCII = true
+                    loweredBytes.append(UInt8(v))
+                } else if v >= 0x41 && v <= 0x5A {
+                    hasASCII = true
+                    loweredBytes.append(UInt8(v | 0x20))
+                } else if v >= 0x4E00 && v <= 0x9FFF {
+                    hasCJK = true
+                    for b in String(scalar).utf8 { loweredBytes.append(b) }
+                } else {
+                    hasOther = true
+                    break
+                }
+            }
+            if !hasOther && !loweredBytes.isEmpty {
+                let kind: Kind = hasCJK && hasASCII ? .cjkAndASCIIAlnum : (hasCJK ? .pureCJK : .pureASCIIAlnum)
+                prepared.append(Entry(raw: trimmed, bytes: loweredBytes, kind: kind))
+            } else {
+                prepared.append(Entry(raw: trimmed, bytes: [], kind: .unicode))
+            }
+        }
+        self.entries = prepared
+    }
+    func matches(in text: String) -> Bool {
+        guard !entries.isEmpty, !text.isEmpty else { return false }
+        var fallbackStartIndex: Int?
+        var trackedHasCombiningOrCompat = false
+        var trackedHasASCIILookalike = false
+        if let contiguousResult = text.utf8.withContiguousStorageIfAvailable({ buf -> Bool in
+            let count = buf.count
+            guard let base = buf.baseAddress else { return false }
+            var hasCombiningOrCompat = false
+            var hasASCIILookalike = false
+            var hasASCIIUpper = false
+            var i = 0
+            while i < count {
+                let b = base[i]
+                if b < 0x80 {
+                    if b >= 0x41 && b <= 0x5A { hasASCIIUpper = true }
+                    i += 1
+                    continue
+                }
+                if b >= 0xC2 && b <= 0xDF {
+                    hasASCIILookalike = true
+                    if b == 0xCC || b == 0xCD { hasCombiningOrCompat = true }
+                    i += 2
+                } else if b >= 0xE0 && b <= 0xE2 {
+                    hasASCIILookalike = true
+                    if b == 0xE1 || b == 0xE2 { hasCombiningOrCompat = true }
+                    i += 3
+                } else if b == 0xE3 {
+                    if i + 2 < count, base[i + 1] == 0x82, (base[i + 2] == 0x99 || base[i + 2] == 0x9A) {
+                        hasCombiningOrCompat = true
+                        hasASCIILookalike = true
+                    }
+                    i += 3
+                } else if b >= 0xE4 && b <= 0xE9 {
+                    i += 3
+                } else if b == 0xEF {
+                    if i + 2 < count {
+                        let b1 = base[i + 1]
+                        let b2 = base[i + 2]
+                        if b1 == 0xBC && (b2 == 0x81 || b2 == 0x88 || b2 == 0x89 || b2 == 0x8C || b2 == 0x9A || b2 == 0x9F) {
+                            // Common fullwidth CJK punctuation cannot match CJK ideographs or ASCII alphanumerics.
+                        } else {
+                            hasASCIILookalike = true
+                            if (b1 >= 0xA4 && b1 <= 0xAB) || (b1 == 0xB8 && b2 >= 0xA0 && b2 <= 0xAF) {
+                                hasCombiningOrCompat = true
+                            }
+                        }
+                    } else {
+                        hasASCIILookalike = true
+                        hasCombiningOrCompat = true
+                    }
+                    i += 3
+                } else if b >= 0xF0 {
+                    if b == 0xF0, i + 3 < count, base[i + 1] == 0x9F, base[i + 2] >= 0x8C {
+                        // Standard emoji pictographs (U+1F300...U+1FAFF range).
+                    } else {
+                        hasASCIILookalike = true
+                        hasCombiningOrCompat = true
+                    }
+                    i += 4
+                } else {
+                    hasASCIILookalike = true
+                    i += 3
+                }
+            }
+            trackedHasCombiningOrCompat = hasCombiningOrCompat
+            trackedHasASCIILookalike = hasASCIILookalike
+            var loweredStorage: [UInt8]?
+            if hasASCIIUpper {
+                loweredStorage = [UInt8](unsafeUninitializedCapacity: count) { out, initialized in
+                    for idx in 0..<count {
+                        let b = base[idx]
+                        out[idx] = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                    }
+                    initialized = count
+                }
+            }
+            for index in entries.indices {
+                let entry = entries[index]
+                switch entry.kind {
+                case .pureCJK:
+                    if Self.containsMemmem(entry.bytes, in: base, count: count) { return true }
+                    if hasCombiningOrCompat, fallbackStartIndex == nil { fallbackStartIndex = index }
+                case .pureASCIIAlnum:
+                    if let loweredStorage {
+                        let matched = loweredStorage.withUnsafeBufferPointer { lb in
+                            guard let lbase = lb.baseAddress else { return false }
+                            return Self.containsMemmem(entry.bytes, in: lbase, count: count)
+                        }
+                        if matched { return true }
+                    } else if Self.containsMemmem(entry.bytes, in: base, count: count) {
+                        return true
+                    }
+                    if hasASCIILookalike, fallbackStartIndex == nil { fallbackStartIndex = index }
+                case .cjkAndASCIIAlnum:
+                    if let loweredStorage {
+                        let matched = loweredStorage.withUnsafeBufferPointer { lb in
+                            guard let lbase = lb.baseAddress else { return false }
+                            return Self.containsMemmem(entry.bytes, in: lbase, count: count)
+                        }
+                        if matched { return true }
+                    } else if Self.containsMemmem(entry.bytes, in: base, count: count) {
+                        return true
+                    }
+                    if (hasCombiningOrCompat || hasASCIILookalike), fallbackStartIndex == nil {
+                        fallbackStartIndex = index
+                    }
+                case .unicode:
+                    if fallbackStartIndex == nil { fallbackStartIndex = index }
+                }
+            }
+            return false
+        }) {
+            if contiguousResult { return true }
+            guard let start = fallbackStartIndex else { return false }
+            for index in start..<entries.count {
+                let entry = entries[index]
+                switch entry.kind {
+                case .pureCJK where !trackedHasCombiningOrCompat:
+                    continue
+                case .pureASCIIAlnum where !trackedHasASCIILookalike:
+                    continue
+                case .cjkAndASCIIAlnum where !(trackedHasCombiningOrCompat || trackedHasASCIILookalike):
+                    continue
+                default:
+                    if text.range(of: entry.raw, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) != nil {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+        return entries.contains {
+            text.range(of: $0.raw, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) != nil
+        }
+    }
+    @inline(__always) private static func containsMemmem(
+        _ needle: [UInt8], in haystack: UnsafePointer<UInt8>, count: Int
+    ) -> Bool {
+        let needleCount = needle.count
+        guard needleCount > 0, count >= needleCount else { return false }
+        return needle.withUnsafeBufferPointer { nb in
+            guard let nbase = nb.baseAddress else { return false }
+            return memmem(haystack, count, nbase, needleCount) != nil
         }
     }
 }
@@ -4836,13 +5131,14 @@ nonisolated struct DynamicArchiveStat: Decodable, Hashable {
 
 nonisolated private enum BiliImageCacheIdentityMemo {
     private static let limit = 4_096
-    private static let cacheLock = OSAllocatedUnfairLock(initialState: [String: String]())
+    private static let cacheLock = OSAllocatedUnfairLock(
+        initialState: BoundedLRUDictionary<String, String>(maxCount: limit)
+    )
     static func value(for key: String, compute: () -> String) -> String {
-        if let cached = cacheLock.withLock({ $0[key] }) { return cached }
+        if let cached = cacheLock.withLock({ $0.value(forKey: key) }) { return cached }
         let computed = compute()
         cacheLock.withLock { storage in
-            if storage.count >= limit { storage.removeAll(keepingCapacity: true) }
-            storage[key] = computed
+            storage.setValue(computed, forKey: key)
         }
         return computed
     }

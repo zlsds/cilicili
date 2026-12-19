@@ -727,15 +727,22 @@ extension VideoDetailViewModel {
     func fetchPlayURLWithTimeout(
         timeout: UInt64, operation: @escaping @MainActor @Sendable () async throws -> PlayURLData
     ) async throws -> PlayURLData {
-        try await withThrowingTaskGroup(of: PlayURLData.self) { group -> PlayURLData in
-            group.addTask(priority: .userInitiated) { try await operation() }
-            group.addTask(priority: .utility) {
-                try await Task.sleep(nanoseconds: timeout)
+        try Task.checkCancellation()
+        let operationTask = Task(priority: .userInitiated) {
+            try await operation()
+        }
+        return try await withTaskCancellationHandler {
+            do {
+                return try await HLSCachePendingWaiter.value(of: operationTask, timeout: timeout)
+            } catch HLSCachePendingWaiter.Timeout.timedOut {
+                operationTask.cancel()
                 throw VideoDetailLoadTimeoutError.playURL
+            } catch {
+                operationTask.cancel()
+                throw error
             }
-            guard let result = try await group.next() else { throw VideoDetailLoadTimeoutError.playURL }
-            group.cancelAll()
-            return result
+        } onCancel: {
+            operationTask.cancel()
         }
     }
     func cancelStartupPlayURLTask() {

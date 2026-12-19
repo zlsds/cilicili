@@ -1957,6 +1957,159 @@ nonisolated struct VideoRangeCacheStatistics: Sendable {
     let entryCount, estimatedBytes, byteCapacity: Int
 }
 
+nonisolated struct BoundedLRUDictionary<Key: Hashable & Sendable, Value: Sendable>: Sendable {
+    private struct Node: Sendable {
+        var key: Key
+        var value: Value
+        var prev: Int?
+        var next: Int?
+    }
+
+    private var nodes: [Node?] = []
+    private var freeIndices: [Int] = []
+    private var indexByKey: [Key: Int] = [:]
+    private var head: Int?
+    private var tail: Int?
+    private(set) var count: Int = 0
+    var maxCount: Int?
+
+    init(maxCount: Int? = nil, minimumCapacity: Int = 0) {
+        self.maxCount = maxCount
+        if minimumCapacity > 0 {
+            nodes.reserveCapacity(minimumCapacity)
+            indexByKey.reserveCapacity(minimumCapacity)
+        }
+    }
+
+    var isEmpty: Bool { count == 0 }
+    var oldestKey: Key? { head.flatMap { nodes[$0]?.key } }
+    var oldest: (key: Key, value: Value)? {
+        guard let head, let node = nodes[head] else { return nil }
+        return (node.key, node.value)
+    }
+
+    func peek(_ key: Key) -> Value? {
+        guard let idx = indexByKey[key] else { return nil }
+        return nodes[idx]?.value
+    }
+
+    func contains(_ key: Key) -> Bool {
+        indexByKey[key] != nil
+    }
+
+    @discardableResult
+    mutating func value(forKey key: Key) -> Value? {
+        guard let idx = indexByKey[key], let value = nodes[idx]?.value else { return nil }
+        moveToTail(idx)
+        return value
+    }
+
+    mutating func touch(_ key: Key) {
+        guard let idx = indexByKey[key] else { return }
+        moveToTail(idx)
+    }
+
+    @discardableResult
+    mutating func setValue(_ value: Value, forKey key: Key) -> [(key: Key, value: Value)] {
+        if let idx = indexByKey[key] {
+            nodes[idx]?.value = value
+            moveToTail(idx)
+            return []
+        }
+        let newIndex: Int
+        if let recycled = freeIndices.popLast() {
+            newIndex = recycled
+            nodes[newIndex] = Node(key: key, value: value, prev: tail, next: nil)
+        } else {
+            newIndex = nodes.count
+            nodes.append(Node(key: key, value: value, prev: tail, next: nil))
+        }
+        if let oldTail = tail {
+            nodes[oldTail]?.next = newIndex
+        } else {
+            head = newIndex
+        }
+        tail = newIndex
+        indexByKey[key] = newIndex
+        count += 1
+        guard let maxCount else { return [] }
+        let clampedMax = max(0, maxCount)
+        if count <= clampedMax { return [] }
+        return evictOldest(untilCountAtMost: clampedMax)
+    }
+
+    @discardableResult
+    mutating func removeValue(forKey key: Key) -> Value? {
+        guard let idx = indexByKey.removeValue(forKey: key), let node = nodes[idx] else { return nil }
+        unlink(idx)
+        nodes[idx] = nil
+        freeIndices.append(idx)
+        count -= 1
+        return node.value
+    }
+
+    @discardableResult
+    mutating func removeOldest() -> (key: Key, value: Value)? {
+        guard let idx = head, let node = nodes[idx] else { return nil }
+        indexByKey.removeValue(forKey: node.key)
+        unlink(idx)
+        nodes[idx] = nil
+        freeIndices.append(idx)
+        count -= 1
+        return (node.key, node.value)
+    }
+
+    @discardableResult
+    mutating func evictOldest(untilCountAtMost targetCount: Int) -> [(key: Key, value: Value)] {
+        let clamped = max(0, targetCount)
+        guard count > clamped else { return [] }
+        var evicted: [(key: Key, value: Value)] = []
+        evicted.reserveCapacity(count - clamped)
+        while count > clamped, let entry = removeOldest() {
+            evicted.append(entry)
+        }
+        return evicted
+    }
+
+    mutating func removeAll(keepingCapacity: Bool = false) {
+        nodes.removeAll(keepingCapacity: keepingCapacity)
+        freeIndices.removeAll(keepingCapacity: keepingCapacity)
+        indexByKey.removeAll(keepingCapacity: keepingCapacity)
+        head = nil
+        tail = nil
+        count = 0
+    }
+
+    private mutating func unlink(_ idx: Int) {
+        guard let node = nodes[idx] else { return }
+        if let prev = node.prev {
+            nodes[prev]?.next = node.next
+        } else {
+            head = node.next
+        }
+        if let next = node.next {
+            nodes[next]?.prev = node.prev
+        } else {
+            tail = node.prev
+        }
+        nodes[idx]?.prev = nil
+        nodes[idx]?.next = nil
+    }
+
+    private mutating func moveToTail(_ idx: Int) {
+        guard idx != tail else { return }
+        unlink(idx)
+        nodes[idx]?.prev = tail
+        nodes[idx]?.next = nil
+        if let oldTail = tail {
+            nodes[oldTail]?.next = idx
+        } else {
+            head = idx
+        }
+        tail = idx
+    }
+}
+
 actor VideoRangeCache {
     static let shared = VideoRangeCache()
     private struct CachedRangeEntry: Sendable {
@@ -1967,7 +2120,6 @@ actor VideoRangeCache {
         let range: HTTPByteRange
         let mediaHash: String
         let data: Data
-        var lastAccess: TimeInterval
     }
     private struct DiskFileMeta: Sendable {
         let url: URL
@@ -1986,7 +2138,7 @@ actor VideoRangeCache {
     private let rootURL: URL
     private let diskIOQueue = DispatchQueue(label: "cc.bili.video-range-disk-io", qos: .utility)
     private let diskIndexLock = OSAllocatedUnfairLock(initialState: (isIndexed: false, files: [String: DiskFileMeta](), totalBytes: Int64(0)))
-    private var hotMemoryEntries: [String: HotMemoryEntry] = [:]
+    private var hotMemoryEntries = BoundedLRUDictionary<String, HotMemoryEntry>()
     private var hotMemoryKeysByMediaHash: [String: Set<String>] = [:]
     private var hotMemoryBytes = 0
     private var hotMemoryHits = 0
@@ -2022,9 +2174,7 @@ actor VideoRangeCache {
     func data(url: URL, range: HTTPByteRange) -> Data? {
         let storageKey = mediaCacheKey(url: url, range: range)
         let now = CFAbsoluteTimeGetCurrent()
-        if var hot = hotMemoryEntries[storageKey] {
-            hot.lastAccess = now
-            hotMemoryEntries[storageKey] = hot
+        if let hot = hotMemoryEntries.value(forKey: storageKey) {
             hotMemoryHits += 1
             return hot.data
         }
@@ -2304,23 +2454,21 @@ actor VideoRangeCache {
         let budgetBytes = constrained ? 16 * 1024 * 1024 : maxHotMemoryBytes
         let budgetEntries = constrained ? 96 : maxHotMemoryEntries
         guard data.count <= maxSingleHotMemoryEntryBytes, data.count <= budgetBytes else { return }
-        if let existing = hotMemoryEntries[storageKey] {
+        if let existing = hotMemoryEntries.removeValue(forKey: storageKey) {
             hotMemoryBytes = max(0, hotMemoryBytes - existing.data.count)
         }
-        hotMemoryEntries[storageKey] = HotMemoryEntry(range: range, mediaHash: mediaHash, data: data, lastAccess: now)
+        hotMemoryEntries.setValue(
+            HotMemoryEntry(range: range, mediaHash: mediaHash, data: data), forKey: storageKey)
         hotMemoryKeysByMediaHash[mediaHash, default: []].insert(storageKey)
         hotMemoryBytes += data.count
-        if hotMemoryEntries.count > budgetEntries || hotMemoryBytes > budgetBytes {
-            for (victimKey, _) in hotMemoryEntries.sorted(by: { $0.value.lastAccess < $1.value.lastAccess }) {
-                guard hotMemoryEntries.count > budgetEntries || hotMemoryBytes > budgetBytes else { break }
-                guard victimKey != storageKey, let removed = hotMemoryEntries.removeValue(forKey: victimKey) else {
-                    continue
-                }
-                hotMemoryBytes = max(0, hotMemoryBytes - removed.data.count)
-                hotMemoryKeysByMediaHash[removed.mediaHash]?.remove(victimKey)
-                if hotMemoryKeysByMediaHash[removed.mediaHash]?.isEmpty == true {
-                    hotMemoryKeysByMediaHash[removed.mediaHash] = nil
-                }
+        while (hotMemoryEntries.count > budgetEntries || hotMemoryBytes > budgetBytes),
+            let oldestKey = hotMemoryEntries.oldestKey, oldestKey != storageKey,
+            let removed = hotMemoryEntries.removeOldest()?.value
+        {
+            hotMemoryBytes = max(0, hotMemoryBytes - removed.data.count)
+            hotMemoryKeysByMediaHash[removed.mediaHash]?.remove(oldestKey)
+            if hotMemoryKeysByMediaHash[removed.mediaHash]?.isEmpty == true {
+                hotMemoryKeysByMediaHash[removed.mediaHash] = nil
             }
         }
     }
@@ -2328,42 +2476,62 @@ actor VideoRangeCache {
         guard range.length > 0, let keys = hotMemoryKeysByMediaHash[mediaHash(for: url)], !keys.isEmpty else {
             return nil
         }
-        let candidateKey = keys.compactMap { key -> (String, HotMemoryEntry)? in
-            guard let entry = hotMemoryEntries[key],
-                entry.range.start <= range.start && entry.range.endInclusive >= range.endInclusive
-            else { return nil }
-            return (key, entry)
-        }.min(by: { $0.1.range.length < $1.1.range.length })?.0
-        guard let candidateKey, var entry = hotMemoryEntries[candidateKey],
+        var candidateKey: String?
+        var candidateLength: Int64 = .max
+        for key in keys {
+            guard let entry = hotMemoryEntries.peek(key),
+                entry.range.start <= range.start && entry.range.endInclusive >= range.endInclusive,
+                entry.range.length < candidateLength
+            else { continue }
+            candidateLength = entry.range.length
+            candidateKey = key
+        }
+        guard let candidateKey, let entry = hotMemoryEntries.peek(candidateKey),
             let lowerBound = Int(exactly: range.start - entry.range.start),
             let length = Int(exactly: range.length), length > 0,
             lowerBound >= 0, lowerBound + length <= entry.data.count
         else { return nil }
-        entry.lastAccess = now
-        hotMemoryEntries[candidateKey] = entry
+        hotMemoryEntries.touch(candidateKey)
         return entry.data.subdata(in: lowerBound..<(lowerBound + length))
     }
     private func containingCachedData(url: URL, range: HTTPByteRange, now: TimeInterval) -> Data? {
         guard range.length > 0,
+            let length = Int(exactly: range.length),
             let entries = cachedRangesByURLHash[mediaHash(for: url)], !entries.isEmpty
         else { return nil }
-        let candidates = entries.filter { $0.range.start <= range.start && $0.range.endInclusive >= range.endInclusive }
-            .sorted { $0.range.length < $1.range.length }
-        for candidate in candidates {
-            guard fileManager.fileExists(atPath: candidate.fileURL.path),
-                let lowerBound = Int(exactly: range.start - candidate.range.start),
-                let length = Int(exactly: range.length), length > 0,
+        var skippedIndices: Set<Int>?
+        while true {
+            var bestIndex: Int?
+            var bestLength: Int64 = .max
+            for idx in entries.indices {
+                if let skippedIndices, skippedIndices.contains(idx) { continue }
+                let candidateRange = entries[idx].range
+                if candidateRange.start <= range.start && candidateRange.endInclusive >= range.endInclusive,
+                    candidateRange.length < bestLength
+                {
+                    bestLength = candidateRange.length
+                    bestIndex = idx
+                }
+            }
+            guard let candidateIndex = bestIndex else { return nil }
+            let candidate = entries[candidateIndex]
+            guard let lowerBound = Int(exactly: range.start - candidate.range.start),
+                lowerBound >= 0,
                 let cachedData = try? Data(contentsOf: candidate.fileURL, options: .mappedIfSafe),
-                lowerBound >= 0, lowerBound + length <= cachedData.count
-            else { continue }
+                lowerBound + length <= cachedData.count
+            else {
+                if skippedIndices == nil { skippedIndices = [candidateIndex] }
+                else { skippedIndices?.insert(candidateIndex) }
+                continue
+            }
             let fileName = candidate.fileURL.lastPathComponent
             diskIndexLock.withLock { $0.files[fileName]?.lastAccess = now }
             PlayerMetricsLog.logger.info(
                 "videoRangeCacheSubrangeHit bytes=\(length, privacy: .public) sourceBytes=\(cachedData.count, privacy: .public)"
             )
-            return cachedData.subdata(in: lowerBound..<(lowerBound + length))
+            let sliceStart = cachedData.startIndex + lowerBound
+            return cachedData.subdata(in: sliceStart..<(sliceStart + length))
         }
-        return nil
     }
     private func containingPendingFetch(url: URL, range: HTTPByteRange) -> VideoRangeFetchLease? {
         guard range.length > 0,
@@ -2716,7 +2884,7 @@ nonisolated final class RemoteImageDecodedMemoryStore: @unchecked Sendable {
     private struct MetadataState {
         var keys = Set<String>()
         var bucketsByIdentity: [String: [BucketEntry]] = [:]
-        var sourcePixelSizes: [String: CGSize] = [:]
+        var sourcePixelSizes = BoundedLRUDictionary<String, CGSize>(maxCount: 2_048)
     }
     private let cache = NSCache<NSString, UIImage>()
     private let metadataLock = OSAllocatedUnfairLock<MetadataState>(initialState: MetadataState())
@@ -2773,17 +2941,14 @@ nonisolated final class RemoteImageDecodedMemoryStore: @unchecked Sendable {
         return bestEntry?.image
     }
     func sourcePixelSize(forIdentity identity: String) -> CGSize? {
-        metadataLock.withLock { $0.sourcePixelSizes[identity] }
+        metadataLock.withLock { $0.sourcePixelSizes.value(forKey: identity) }
     }
     func store(_ image: UIImage, forCacheKey key: String, identity: String, sourcePixelSize: CGSize?) {
         let parsedPixelSize = Self.parsedPixelSize(fromCacheKey: key)
         cache.setObject(image, forKey: key as NSString, cost: image.memoryCost)
         metadataLock.withLock { state in
             if let sourcePixelSize {
-                if state.sourcePixelSizes.count >= 2_048, state.sourcePixelSizes[identity] == nil {
-                    state.sourcePixelSizes.removeAll(keepingCapacity: true)
-                }
-                state.sourcePixelSizes[identity] = sourcePixelSize
+                state.sourcePixelSizes.setValue(sourcePixelSize, forKey: identity)
             }
             state.keys.insert(key)
             if let parsedPixelSize {
@@ -3040,13 +3205,13 @@ nonisolated final class RemoteImageFastDiskCache: @unchecked Sendable {
     func waitForPendingWrites() async {
         await withCheckedContinuation { continuation in ioQueue.async { continuation.resume() } }
     }
-    private static let fileKeyMemo = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
+    private static let fileKeyMemo = OSAllocatedUnfairLock<BoundedLRUDictionary<String, String>>(
+        initialState: BoundedLRUDictionary(maxCount: 2_048))
     static func fileKey(for identity: String) -> String {
-        if let cached = fileKeyMemo.withLock({ $0[identity] }) { return cached }
+        if let cached = fileKeyMemo.withLock({ $0.value(forKey: identity) }) { return cached }
         let computed = BiliFastHexEncoder.sha256LowercaseHex(identity, prefixBytes: 16)
         fileKeyMemo.withLock { cache in
-            if cache.count >= 2_048 { cache.removeAll(keepingCapacity: true) }
-            cache[identity] = computed
+            cache.setValue(computed, forKey: identity)
         }
         return computed
     }
@@ -3552,7 +3717,7 @@ actor RemoteImageCache {
         var waiters: [UUID: ImageLoadWaiter]
     }
     private var inFlight: [ImageCacheKey: InFlightImageLoad] = [:]
-    private var diskRequests: [ImageCacheKey: DiskRequestEntry] = [:]
+    private var diskRequests = BoundedLRUDictionary<ImageCacheKey, URLRequest>()
     private var hits = 0, misses = 0, stores = 0, evictions = 0, inFlightReuseCount = 0, loadTaskCount = 0
     private var failedLoads: [ImageCacheKey: Date] = [:]
     private var avifUnsupportedBaseIdentities = Set<String>()
@@ -3847,7 +4012,7 @@ actor RemoteImageCache {
                     ResourceLoadingDiagnostics.shared.record(.visibleImagePromoted)
                 }
                 inFlight[key] = load
-                diskRequests[key]?.lastAccessedAt = Date()
+                diskRequests.touch(key)
                 return
             }
             inFlight[key] = makeLoadTask(key: key, url: url, originalURL: originalURL, scale: scale,
@@ -3861,7 +4026,7 @@ actor RemoteImageCache {
         guard var load = inFlight[key], let waiter = load.waiters.removeValue(forKey: waiterID) else { return }
         if load.waiters.isEmpty {
             inFlight[key] = nil
-            diskRequests[key] = nil
+            diskRequests.removeValue(forKey: key)
             load.task.cancel()
         } else {
             let remainingPriority: RemoteImageLoadPriority =
@@ -3886,10 +4051,10 @@ actor RemoteImageCache {
             scheduleDiskTrimIfNeeded()
             ResourceCacheAutoTrim.schedule()
         case .cancelled:
-            diskRequests[key] = nil
+            diskRequests.removeValue(forKey: key)
             failedLoads[key] = nil
         case .failed(let formatUnsupported):
-            diskRequests[key] = nil
+            diskRequests.removeValue(forKey: key)
             if !formatUnsupported { failedLoads[key] = Date() }
         }
         for waiter in load.waiters.values { waiter.continuation.resume(returning: result) }
@@ -4046,10 +4211,10 @@ actor RemoteImageCache {
             BiliURLSessionFactory.imageURLCache.currentDiskUsage > budget.diskCapacity + budget.diskTrimSlackBytes
         else { return }
         let targetUsage = max(0, budget.diskCapacity - budget.diskTrimSlackBytes / 2)
-        for key in diskRequests.sorted(by: { $0.value.lastAccessedAt < $1.value.lastAccessedAt }).map(\.key) {
-            guard BiliURLSessionFactory.imageURLCache.currentDiskUsage > targetUsage else { return }
-            guard let entry = diskRequests.removeValue(forKey: key) else { continue }
-            BiliURLSessionFactory.imageURLCache.removeCachedResponse(for: entry.request)
+        while BiliURLSessionFactory.imageURLCache.currentDiskUsage > targetUsage,
+            let (_, request) = diskRequests.removeOldest()
+        {
+            BiliURLSessionFactory.imageURLCache.removeCachedResponse(for: request)
             if RemoteImageDiagnosticsSettings.isRecordingEnabled { evictions += 1 }
         }
         guard BiliURLSessionFactory.imageURLCache.currentDiskUsage > budget.diskCapacity + budget.diskTrimSlackBytes
@@ -4059,10 +4224,9 @@ actor RemoteImageCache {
         diskRequests.removeAll()
     }
     private func recordDiskRequest(key: ImageCacheKey, request: URLRequest) {
-        diskRequests[key] = DiskRequestEntry(request: request, lastAccessedAt: Date())
+        diskRequests.setValue(request, forKey: key)
         if diskRequests.count > 2_400 {
-            for oldKey in diskRequests.sorted(by: { $0.value.lastAccessedAt < $1.value.lastAccessedAt })
-                .prefix(diskRequests.count - 1_800).map(\.key) { diskRequests.removeValue(forKey: oldKey) }
+            diskRequests.evictOldest(untilCountAtMost: 1_800)
         }
     }
     private func effectiveTargetPixelSize(_ targetPixelSize: Int?, scale: CGFloat,
@@ -4113,11 +4277,6 @@ nonisolated private struct ImageCacheKey: Hashable, Sendable {
         let cacheString = stringKey
         return NSURL(string: cacheString) ?? NSURL(fileURLWithPath: cacheString)
     }
-}
-
-private struct DiskRequestEntry {
-    let request: URLRequest
-    var lastAccessedAt: Date
 }
 
 extension UIImage {

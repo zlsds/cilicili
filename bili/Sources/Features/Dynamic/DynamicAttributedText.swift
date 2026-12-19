@@ -152,9 +152,99 @@ struct DynamicAttributedTextInput: Equatable {
     func nativeAttributedPlainText(_ text: String) -> AttributedString {
         DynamicTextLineBreakStyle.attributedString(for: text, lineLimit: maxLines, lineSpacing: lineSpacing)
     }
-    private static let lineOverflowStorage = OSAllocatedUnfairLock(initialState: [String: Bool]())
+    private final class LineOverflowLRUCache {
+        private final class Node {
+            let key: String
+            var value: Bool
+            var prev: Node?
+            var next: Node?
+            init(key: String, value: Bool) {
+                self.key = key
+                self.value = value
+            }
+        }
+        private struct State {
+            var nodesByKey: [String: Node] = [:]
+            var head: Node?
+            var tail: Node?
+        }
+        private let countLimit: Int
+        private let state = OSAllocatedUnfairLock(initialState: State())
+        init(countLimit: Int) { self.countLimit = max(1, countLimit) }
+        func value(forKey key: String) -> Bool? {
+            state.withLock { s in
+                guard let node = s.nodesByKey[key] else { return nil }
+                Self.moveToHead(node, state: &s)
+                return node.value
+            }
+        }
+        func setValue(_ value: Bool, forKey key: String) {
+            state.withLock { s in
+                if let existing = s.nodesByKey[key] {
+                    existing.value = value
+                    Self.moveToHead(existing, state: &s)
+                    return
+                }
+                let node = Node(key: key, value: value)
+                s.nodesByKey[key] = node
+                Self.insertAtHead(node, state: &s)
+                while s.nodesByKey.count > countLimit, let oldest = s.tail, oldest !== s.head {
+                    Self.remove(oldest, state: &s)
+                }
+            }
+        }
+        func removeAll() {
+            state.withLock { s in
+                s.nodesByKey.removeAll(keepingCapacity: false)
+                s.head = nil
+                s.tail = nil
+            }
+        }
+        private static func insertAtHead(_ node: Node, state: inout State) {
+            node.prev = nil
+            node.next = state.head
+            state.head?.prev = node
+            state.head = node
+            if state.tail == nil { state.tail = node }
+        }
+        private static func moveToHead(_ node: Node, state: inout State) {
+            guard state.head !== node else { return }
+            if node === state.tail { state.tail = node.prev }
+            node.prev?.next = node.next
+            node.next?.prev = node.prev
+            node.prev = nil
+            node.next = state.head
+            state.head?.prev = node
+            state.head = node
+            if state.tail == nil { state.tail = node }
+        }
+        private static func remove(_ node: Node, state: inout State) {
+            state.nodesByKey.removeValue(forKey: node.key)
+            if node === state.head { state.head = node.next }
+            if node === state.tail { state.tail = node.prev }
+            node.prev?.next = node.next
+            node.next?.prev = node.prev
+            node.prev = nil
+            node.next = nil
+        }
+    }
+    private static let lineOverflowCache = LineOverflowLRUCache(countLimit: 512)
     static func clearLineOverflowCache() {
-        lineOverflowStorage.withLock { $0.removeAll(keepingCapacity: false) }
+        lineOverflowCache.removeAll()
+    }
+    static func lineOverflowCacheKey(inputKey: String, width: CGFloat, maxLines: Int) -> String {
+        "\(inputKey)|w=\(Int(width.rounded()))|m=\(maxLines)"
+    }
+    static func inlinePreviewCacheKey(inputKey: String, width: CGFloat, maxLines: Int, tintKey: String) -> String {
+        "dyn-exp|\(inputKey)|w=\(Int(width.rounded()))|m=\(maxLines)|t=\(tintKey)"
+    }
+    static func cachedLineOverflow(forInputKey inputKey: String, width: CGFloat, maxLines: Int) -> Bool? {
+        guard maxLines > 0, width.isFinite, width > 1 else { return nil }
+        return lineOverflowCache.value(forKey: lineOverflowCacheKey(inputKey: inputKey, width: width, maxLines: maxLines))
+    }
+    static func recordLineOverflow(_ exceeds: Bool, forInputKey inputKey: String, width: CGFloat, maxLines: Int) {
+        guard maxLines > 0, width.isFinite, width > 1 else { return }
+        lineOverflowCache.setValue(exceeds, forKey: lineOverflowCacheKey(inputKey: inputKey, width: width, maxLines: maxLines))
     }
     private static func canSkipTextKitForSingleLine(_ attributed: NSAttributedString, fittingWidth width: CGFloat) -> Bool {
         let rawString = attributed.string
@@ -169,8 +259,8 @@ struct DynamicAttributedTextInput: Equatable {
     func exceedsMaximumLineCount(fittingWidth width: CGFloat) -> Bool {
         guard let maxLines, maxLines > 0, width.isFinite, width > 1 else { return false }
         let inputKey = cacheKey
-        let overflowKey = "\(inputKey)|w=\(Int(width.rounded()))|m=\(maxLines)"
-        if let cached = Self.lineOverflowStorage.withLock({ $0[overflowKey] }) { return cached }
+        let overflowKey = Self.lineOverflowCacheKey(inputKey: inputKey, width: width, maxLines: maxLines)
+        if let cached = Self.lineOverflowCache.value(forKey: overflowKey) { return cached }
         let attributed: NSAttributedString
         let canCacheResult: Bool
         if let cachedRender = DynamicAttributedTextLabel.cachedRenderResult(for: inputKey) {
@@ -183,16 +273,14 @@ struct DynamicAttributedTextInput: Equatable {
             if canCacheResult {
                 DynamicAttributedTextLabel.storeCachedRenderResult(
                     DynamicAttributedTextRenderResult(
-                        key: inputKey + "|", attributedString: rendered.attributedString, missingImageURLs: []),
+                        key: inputKey + "|", attributedString: rendered.attributedString, missingImageURLs: [],
+                        overflowCacheKey: inputKey),
                     for: inputKey)
             }
         }
         if Self.canSkipTextKitForSingleLine(attributed, fittingWidth: width) {
             if canCacheResult {
-                Self.lineOverflowStorage.withLock { storage in
-                    if storage.count >= 512 { storage.removeAll(keepingCapacity: true) }
-                    storage[overflowKey] = false
-                }
+                Self.lineOverflowCache.setValue(false, forKey: overflowKey)
             }
             return false
         }
@@ -222,10 +310,7 @@ struct DynamicAttributedTextInput: Equatable {
             glyphIndex = NSMaxRange(lineRange)
         }
         if canCacheResult {
-            Self.lineOverflowStorage.withLock { storage in
-                if storage.count >= 512 { storage.removeAll(keepingCapacity: true) }
-                storage[overflowKey] = exceeds
-            }
+            Self.lineOverflowCache.setValue(exceeds, forKey: overflowKey)
         }
         return exceeds
     }
@@ -321,6 +406,7 @@ struct DynamicAttributedTextLabel: UIViewRepresentable {
     static func clearRenderCache() {
         sharedRenderCache.clear()
         DynamicAttributedTextInput.clearLineOverflowCache()
+        InlineTextExpansion.clearCache()
     }
     init(
         input: DynamicAttributedTextInput, preferredWidth: CGFloat?, onURLTap: @escaping (URL) -> Void,
@@ -351,8 +437,11 @@ struct DynamicAttributedTextLabel: UIViewRepresentable {
         let renderResult = context.coordinator.render(input)
         if context.coordinator.appliedRenderKey != renderResult.key {
             label.attributedText = renderResult.attributedString
+            label.overflowInputKey = renderResult.overflowCacheKey
             label.invalidateIntrinsicContentSize()
             context.coordinator.appliedRenderKey = renderResult.key
+        } else if label.overflowInputKey != renderResult.overflowCacheKey {
+            label.overflowInputKey = renderResult.overflowCacheKey
         }
         context.coordinator.currentInput = input
         context.coordinator.loadMissingImages(renderResult.missingImageURLs, into: label)
@@ -399,7 +488,8 @@ struct DynamicAttributedTextLabel: UIViewRepresentable {
                 ? "" : result.missingImageURLs.map(\.absoluteString).sorted().joined(separator: ",")
             let renderResult = DynamicAttributedTextRenderResult(
                 key: inputKey + "|" + missingSuffix,
-                attributedString: result.attributedString, missingImageURLs: result.missingImageURLs)
+                attributedString: result.attributedString, missingImageURLs: result.missingImageURLs,
+                overflowCacheKey: result.missingImageURLs.isEmpty ? inputKey : nil)
             if result.missingImageURLs.isEmpty {
                 DynamicAttributedTextLabel.sharedRenderCache.set(renderResult, for: inputKey)
             }
@@ -422,6 +512,7 @@ struct DynamicAttributedTextLabel: UIViewRepresentable {
                         }
                         self.appliedRenderKey = renderResult.key
                         label.attributedText = renderResult.attributedString
+                        label.overflowInputKey = renderResult.overflowCacheKey
                         label.invalidateIntrinsicContentSize()
                         label.onContentLayoutChange?()
                     }
@@ -435,18 +526,25 @@ struct DynamicAttributedTextLabel: UIViewRepresentable {
 final class DynamicTextKitAttributedLabel: UIView {
     var attributedText: NSAttributedString? {
         didSet {
+            overflowInputKey = nil
+            sourceRevision &+= 1
+            appliedPreviewSignature = nil
+            didApplyPreviewText = false
             textStorage.setAttributedString(attributedText ?? NSAttributedString())
-            previewWidth = nil
             accessibilityLabel = attributedText?.string
             invalidateIntrinsicContentSize()
             setNeedsLayout()
             setNeedsDisplay()
         }
     }
+    var overflowInputKey: String?
+    private(set) var debugPreviewComputeCount = 0
     var numberOfLines = 0 {
         didSet {
             guard oldValue != numberOfLines else { return }
+            appliedPreviewSignature = nil
             invalidateIntrinsicContentSize()
+            setNeedsLayout()
             setNeedsDisplay()
         }
     }
@@ -462,24 +560,47 @@ final class DynamicTextKitAttributedLabel: UIView {
     var onContentLayoutChange: (() -> Void)?
     var onExpand: (() -> Void)? {
         didSet {
-            if oldValue != nil, onExpand == nil {
-                expandButton?.isHidden = true
-                isAccessibilityElement = true
-                accessibilityElements = nil
-                previewWidth = nil
-            }
-        }
-    }
-    var expansionTint: UIColor = .systemBlue {
-        didSet {
-            if oldValue != expansionTint {
-                previewWidth = nil
+            let wasEnabled = oldValue != nil
+            let isEnabled = onExpand != nil
+            if wasEnabled != isEnabled {
+                appliedPreviewSignature = nil
+                if !isEnabled {
+                    expandButton?.isHidden = true
+                    isAccessibilityElement = true
+                    accessibilityElements = nil
+                    if didApplyPreviewText {
+                        didApplyPreviewText = false
+                        textStorage.setAttributedString(attributedText ?? NSAttributedString())
+                        accessibilityLabel = attributedText?.string
+                    }
+                }
+                invalidateIntrinsicContentSize()
                 setNeedsLayout()
                 setNeedsDisplay()
             }
         }
     }
-    private var previewWidth: CGFloat?
+    var expansionTint: UIColor = .systemBlue {
+        didSet {
+            let newKey = expansionTint.rgbaCacheKey
+            if expansionTintKey != newKey {
+                expansionTintKey = newKey
+                appliedPreviewSignature = nil
+                setNeedsLayout()
+                setNeedsDisplay()
+            }
+        }
+    }
+    private struct PreviewSignature: Equatable {
+        let sourceRevision: UInt64
+        let width: CGFloat
+        let lineLimit: Int
+        let tintKey: String
+    }
+    private var sourceRevision: UInt64 = 0
+    private var expansionTintKey: String = UIColor.systemBlue.rgbaCacheKey
+    private var appliedPreviewSignature: PreviewSignature?
+    private var didApplyPreviewText = false
     private lazy var accessibleBody = UIAccessibilityElement(accessibilityContainer: self)
     private var expandButton: UIButton?
     private let textStorage = NSTextStorage()
@@ -529,7 +650,7 @@ final class DynamicTextKitAttributedLabel: UIView {
     }
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard onExpand != nil || previewWidth != nil else { return }
+        guard onExpand != nil || didApplyPreviewText || appliedPreviewSignature != nil else { return }
         configureTextContainer(size: bounds.size)
         var buttonFrame: CGRect?
         textStorage.enumerateAttribute(.biliMentionURL, in: NSRange(location: 0, length: textStorage.length)) {
@@ -563,12 +684,32 @@ final class DynamicTextKitAttributedLabel: UIView {
         return CGSize(width: ceil(width), height: ceil(measuredHeight(usedRect: usedRect)))
     }
     private func configureTextContainer(size: CGSize) {
-        if let attributedText, onExpand != nil, previewWidth != size.width {
-            previewWidth = size.width
-            let preview = InlineTextExpansion.preview(
-                attributedText, width: size.width, lineLimit: numberOfLines, tint: expansionTint)
-            textStorage.setAttributedString(preview ?? attributedText)
-            accessibilityLabel = textStorage.string
+        if let attributedText, onExpand != nil, numberOfLines > 0, size.width.isFinite, size.width > 1 {
+            let signature = PreviewSignature(
+                sourceRevision: sourceRevision, width: size.width, lineLimit: numberOfLines, tintKey: expansionTintKey)
+            if appliedPreviewSignature != signature {
+                appliedPreviewSignature = signature
+                let cacheKey = overflowInputKey.map {
+                    DynamicAttributedTextInput.inlinePreviewCacheKey(
+                        inputKey: $0, width: size.width, maxLines: numberOfLines, tintKey: expansionTintKey)
+                }
+                let preview = InlineTextExpansion.preview(
+                    attributedText, width: size.width, lineLimit: numberOfLines, tint: expansionTint,
+                    cacheKey: cacheKey)
+                if let overflowInputKey {
+                    DynamicAttributedTextInput.recordLineOverflow(
+                        preview != nil, forInputKey: overflowInputKey, width: size.width, maxLines: numberOfLines)
+                }
+                didApplyPreviewText = preview != nil
+                textStorage.setAttributedString(preview ?? attributedText)
+                accessibilityLabel = textStorage.string
+                debugPreviewComputeCount &+= 1
+            }
+        } else if didApplyPreviewText {
+            didApplyPreviewText = false
+            appliedPreviewSignature = nil
+            textStorage.setAttributedString(attributedText ?? NSAttributedString())
+            accessibilityLabel = attributedText?.string
         }
         textContainer.size = CGSize(width: max(size.width, 0), height: max(size.height, 0))
         textContainer.maximumNumberOfLines = numberOfLines
@@ -645,6 +786,7 @@ struct DynamicAttributedTextRenderResult {
     let key: String
     let attributedString: NSAttributedString
     let missingImageURLs: [URL]
+    var overflowCacheKey: String? = nil
 }
 
 // MARK: - SwiftUI Rich Text & Collapsible Feed Text
