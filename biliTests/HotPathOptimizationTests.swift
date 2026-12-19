@@ -471,6 +471,11 @@ final class HotPathOptimizationTests: XCTestCase {
         XCTAssertTrue(matcher.matches(in: "注意！抽奖，快来"))
         XCTAssertTrue(matcher.matches(in: "最新 iphone评测 来了"))
         XCTAssertTrue(matcher.matches(in: "６１８大促开始了"))
+        XCTAssertTrue(matcher.matches(in: "广\u{FE0F}告"))
+        XCTAssertTrue(matcher.matches(in: "广\u{302A}告"))
+        XCTAssertFalse(matcher.matches(in: "广\u{FEFF}告"))
+        XCTAssertTrue(matcher.matches(in: "a\u{302A}bc"))
+        XCTAssertTrue(matcher.matches(in: "a\u{FE0F}bc"))
         XCTAssertFalse(matcher.matches(in: "今天天气真好，出去散步吧"))
         XCTAssertFalse(matcher.matches(in: "纯普通中文动态内容没有任何匹配词"))
 

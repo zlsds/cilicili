@@ -4162,9 +4162,13 @@ nonisolated struct DynamicKeywordMatcher: Sendable {
                     if b == 0xE1 || b == 0xE2 { hasCombiningOrCompat = true }
                     i += 3
                 } else if b == 0xE3 {
-                    if i + 2 < count, base[i + 1] == 0x82, (base[i + 2] == 0x99 || base[i + 2] == 0x9A) {
-                        hasCombiningOrCompat = true
-                        hasASCIILookalike = true
+                    if i + 2 < count {
+                        let b1 = base[i + 1]
+                        let b2 = base[i + 2]
+                        if (b1 == 0x80 && b2 >= 0xAA && b2 <= 0xAF) || (b1 == 0x82 && (b2 == 0x99 || b2 == 0x9A)) {
+                            hasCombiningOrCompat = true
+                            hasASCIILookalike = true
+                        }
                     }
                     i += 3
                 } else if b >= 0xE4 && b <= 0xE9 {
@@ -4177,7 +4181,9 @@ nonisolated struct DynamicKeywordMatcher: Sendable {
                             // Common fullwidth CJK punctuation cannot match CJK ideographs or ASCII alphanumerics.
                         } else {
                             hasASCIILookalike = true
-                            if (b1 >= 0xA4 && b1 <= 0xAB) || (b1 == 0xB8 && b2 >= 0xA0 && b2 <= 0xAF) {
+                            if (b1 >= 0xA4 && b1 <= 0xAB)
+                                || (b1 == 0xB8 && ((b2 >= 0x80 && b2 <= 0x8F) || (b2 >= 0xA0 && b2 <= 0xAF)))
+                                || (b1 == 0xBB && b2 == 0xBF) {
                                 hasCombiningOrCompat = true
                             }
                         }
