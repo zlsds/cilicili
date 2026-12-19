@@ -56,6 +56,36 @@ nonisolated enum MPVFrameDropPolicy {
     }
 }
 
+nonisolated struct MPVAutoRateBenchConfig: Sendable {
+    struct Step: Sendable {
+        let rate: Double
+        let seconds: Double
+    }
+
+    let steps: [Step]
+    let startSeconds: Double?
+    let tag: String
+
+    static func fromArguments(_ args: [String] = ProcessInfo.processInfo.arguments) -> MPVAutoRateBenchConfig? {
+        func value(after flag: String) -> String? {
+            guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
+            return args[idx + 1]
+        }
+        guard let rawSteps = value(after: "--diag-auto-rates") else { return nil }
+        let steps: [Step] = rawSteps.split(separator: ",").compactMap { entry in
+            let parts = entry.split(separator: ":")
+            guard parts.count == 2,
+                  let rate = Double(parts[0]), rate.isFinite, rate > 0, rate <= 4,
+                  let seconds = Double(parts[1]), seconds.isFinite, seconds >= 1, seconds <= 60 else { return nil }
+            return Step(rate: rate, seconds: seconds)
+        }
+        guard !steps.isEmpty else { return nil }
+        let startSeconds = value(after: "--diag-auto-seek").flatMap(Double.init).flatMap { $0 >= 0 && $0.isFinite ? $0 : nil }
+        let tag = value(after: "--diag-auto-tag") ?? "bench"
+        return MPVAutoRateBenchConfig(steps: steps, startSeconds: startSeconds, tag: tag)
+    }
+}
+
 nonisolated enum MPVAudioRouteChangePolicy {
     static func isRouteChangingReason(_ reason: AVAudioSession.RouteChangeReason) -> Bool {
         switch reason {
@@ -405,6 +435,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var pacingTimer: DispatchSourceTimer?
         private var pacingPreferenceObserver: NSObjectProtocol?
         private static let pacingSpeedID: UInt64 = 12
+        private let autoBenchConfig = MPVAutoRateBenchConfig.fromArguments()
+        private var autoBenchStarted = false
+        private var autoBenchWorkItem: DispatchWorkItem?
 
         init(eventHandler: @escaping EventBatchHandler) {
             self.eventHandler = eventHandler
@@ -509,7 +542,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 // Without presentation timestamps a simulator would report a permanent stall.
                 false
             #else
-                UserDefaults.standard.bool(forKey: LibraryStore.playerPerformanceOverlayEnabledKey)
+                MPVAutoRateBenchConfig.fromArguments() != nil
+                    || UserDefaults.standard.bool(forKey: LibraryStore.playerPerformanceOverlayEnabledKey)
             #endif
         }
 
@@ -610,10 +644,16 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 Self.setStringArray(handle, name: "http-header-fields", values: request.headers.headerFields)
                 Self.setStringArray(handle, name: "audio-files", values: request.audioFiles)
 
-                let startValue = request.resumeTime > 0.1
-                    ? String(format: "%.3f", request.resumeTime)
-                    : "none"
+                let startValue: String
+                if let benchStart = self.autoBenchConfig?.startSeconds {
+                    startValue = String(format: "%.3f", benchStart)
+                } else if request.resumeTime > 0.1 {
+                    startValue = String(format: "%.3f", request.resumeTime)
+                } else {
+                    startValue = "none"
+                }
                 Self.setPropertyString(handle, "start", startValue)
+                self.cancelAutoBench()
 
                 // A new load gates any older speed command without touching
                 // the audio route; the generation lives on this mpv handle.
@@ -631,6 +671,41 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         property: { Self.stringProperty(handle, $0) }))
                 }
             }
+        }
+
+        private func cancelAutoBench() {
+            autoBenchWorkItem?.cancel()
+            autoBenchWorkItem = nil
+            autoBenchStarted = false
+        }
+
+        private func startAutoBenchIfNeeded(_ handle: OpaquePointer) {
+            guard let config = autoBenchConfig, !autoBenchStarted else { return }
+            guard Self.stringProperty(handle, "pause") == "no" else { return }
+            autoBenchStarted = true
+            let spec = config.steps.map { "\($0.rate):\($0.seconds)" }.joined(separator: ",")
+            PlayerMetricsLog.diagnostic("event=autoBench tag=\(config.tag) phase=start steps=\(spec)")
+            scheduleAutoBenchStep(index: 0, config: config)
+        }
+
+        private func scheduleAutoBenchStep(index: Int, config: MPVAutoRateBenchConfig) {
+            guard !isShutDown, autoBenchStarted else { return }
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.isShutDown, self.autoBenchStarted, let handle = self.mpv else { return }
+                if index >= config.steps.count {
+                    _ = self.applySpeedLocked(handle, rate: 1.0)
+                    PlayerMetricsLog.diagnostic("event=autoBench tag=\(config.tag) phase=done")
+                    self.autoBenchWorkItem = nil
+                    return
+                }
+                let step = config.steps[index]
+                let status = self.applySpeedLocked(handle, rate: step.rate)
+                PlayerMetricsLog.diagnostic("event=autoBench tag=\(config.tag) phase=step index=\(index) rate=\(step.rate) durationS=\(step.seconds) status=\(status)")
+                self.scheduleAutoBenchStep(index: index + 1, config: config)
+            }
+            autoBenchWorkItem = work
+            let delay: TimeInterval = index == 0 ? 1.0 : config.steps[index - 1].seconds
+            queue.asyncAfter(deadline: .now() + delay, execute: work)
         }
 
         func setPaused(_ paused: Bool) {
@@ -766,6 +841,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     return
                 }
                 self.isShutDown = true
+                self.cancelAutoBench()
                 if let handle = self.mpv {
                     if self.pacing != nil { self.pacingBoundary(.stop, handle) }
                     self.cancelAudioRecovery(handle)
@@ -935,6 +1011,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 case MPV_EVENT_VIDEO_RECONFIG:
                     batch.append(.videoReconfig)
                 case MPV_EVENT_PLAYBACK_RESTART:
+                    self.startAutoBenchIfNeeded(handle)
                     batch.append(.playbackRestart)
                 case MPV_EVENT_END_FILE:
                     if let data = event.data {
