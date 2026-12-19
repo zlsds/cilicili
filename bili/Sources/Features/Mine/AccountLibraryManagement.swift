@@ -6,6 +6,10 @@ import UIKit
 enum AccountLibraryKind: Hashable, Identifiable {
     case history, favorites, watchLater
     var id: Self { self }
+    func shouldAutoRefreshOnEntry(state: LoadingState, isLoggedIn: Bool, itemsEmpty: Bool) -> Bool {
+        guard isLoggedIn, !state.isLoading else { return false }
+        return self == .history || (state == .idle && itemsEmpty)
+    }
     private var meta:
         (title: String, icon: String, timestamp: String, empty: String, loggedOut: String, moreName: String)
     {
@@ -1081,13 +1085,9 @@ struct AccountLibraryListPage: View {
                     }
                 }
             }.onAppear {
-                libraryRevision.bind(
-                    store: viewModel.libraryManagement.api.libraryStore,
-                    purpose: kind == .watchLater ? .historyRead : .interaction)
+                bindLibraryRevision()
             }.task(id: managedTaskID) {
-                libraryRevision.bind(
-                    store: viewModel.libraryManagement.api.libraryStore,
-                    purpose: kind == .watchLater ? .historyRead : .interaction)
+                bindLibraryRevision()
                 if !selectedIDs.isEmpty { selectedIDs = [] }
                 if editMode != .inactive { editMode = .inactive }
                 if !searchText.isEmpty { searchText = "" }
@@ -1095,7 +1095,7 @@ struct AccountLibraryListPage: View {
                 if viewingFilter != .all { viewingFilter = .all }
                 guard !viewModel.libraryManagement.isBusy else { return }
                 await viewModel.synchronizeManagedLibrary(kind: kind)
-                if kind == .history || state == .idle, sessionStore.isLoggedIn, items.isEmpty, !state.isLoading {
+                if kind.shouldAutoRefreshOnEntry(state: state, isLoggedIn: sessionStore.isLoggedIn, itemsEmpty: items.isEmpty) {
                     await reload()
                 }
             }.refreshable { await reload() }
@@ -1155,6 +1155,13 @@ struct AccountLibraryListPage: View {
         }
     }
     private var managementEnabled: Bool { sessionStore.isLoggedIn && kind == .watchLater }
+    private func bindLibraryRevision() {
+        // Only favorites and watch later publish managed revisions. Neither should restart a history refresh.
+        guard kind != .history else { return }
+        libraryRevision.bind(
+            store: viewModel.libraryManagement.api.libraryStore,
+            purpose: kind == .watchLater ? .historyRead : .interaction)
+    }
     private var managedTaskID: String {
         "\(sessionStore.accountConfigurationVersion)-\(sessionStore.interactionAccountCredentialVersion)-\(sessionStore.historyAccountCredentialVersion)-\(sessionStore.playbackCredentialVersion)-\(libraryRevision.revision)"
     }

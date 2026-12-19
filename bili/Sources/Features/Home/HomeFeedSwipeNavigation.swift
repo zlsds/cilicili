@@ -3,7 +3,7 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// Lightweight directional and eligibility gating for iPhone Home feed horizontal swipe switching
+/// Lightweight directional and eligibility gating for Home feed horizontal swipe switching
 /// between 「推荐」 and 「热门」.
 nonisolated enum HomeFeedSwipeSwitchPolicy {
     /// Leading/trailing margin reserved for system and navigation edge gestures.
@@ -22,12 +22,12 @@ nonisolated enum HomeFeedSwipeSwitchPolicy {
     static let maxAllowedVerticalScrollDrift: CGFloat = 20
 
     static func isEnabled(
-        isPhoneIdiom: Bool,
+        idiom: UIUserInterfaceIdiom,
         visibleOptions: [HomePageOption],
         isShowingLiveFeed: Bool = false,
         isDetailPathEmpty: Bool = true
     ) -> Bool {
-        isPhoneIdiom && !isShowingLiveFeed && isDetailPathEmpty
+        (idiom == .phone || idiom == .pad) && !isShowingLiveFeed && isDetailPathEmpty
             && visibleOptions.contains(.recommend) && visibleOptions.contains(.popular)
     }
 
@@ -56,7 +56,7 @@ nonisolated enum HomeFeedSwipeSwitchPolicy {
     static func beginTargetMode(
         from selection: HomePageSelection,
         visibleOptions: [HomePageOption],
-        isPhoneIdiom: Bool,
+        idiom: UIUserInterfaceIdiom,
         isDetailPathEmpty: Bool = true,
         translation: CGPoint,
         topOverscroll: CGFloat = 0,
@@ -64,7 +64,7 @@ nonisolated enum HomeFeedSwipeSwitchPolicy {
     ) -> HomeFeedMode? {
         guard case .feed = selection,
             isEnabled(
-                isPhoneIdiom: isPhoneIdiom,
+                idiom: idiom,
                 visibleOptions: visibleOptions,
                 isShowingLiveFeed: false,
                 isDetailPathEmpty: isDetailPathEmpty),
@@ -81,7 +81,7 @@ nonisolated enum HomeFeedSwipeSwitchPolicy {
     static func commitTargetMode(
         from selection: HomePageSelection,
         visibleOptions: [HomePageOption],
-        isPhoneIdiom: Bool,
+        idiom: UIUserInterfaceIdiom,
         isDetailPathEmpty: Bool = true,
         translation: CGPoint,
         velocity: CGPoint,
@@ -91,7 +91,7 @@ nonisolated enum HomeFeedSwipeSwitchPolicy {
     ) -> HomeFeedMode? {
         guard case .feed = selection,
             isEnabled(
-                isPhoneIdiom: isPhoneIdiom,
+                idiom: idiom,
                 visibleOptions: visibleOptions,
                 isShowingLiveFeed: false,
                 isDetailPathEmpty: isDetailPathEmpty),
@@ -121,15 +121,19 @@ nonisolated enum HomeFeedSwipeSwitchPolicy {
 }
 
 struct HomeFeedHorizontalSwipeConfiguration {
-    let isEnabled: Bool
     let currentMode: HomeFeedMode
     let visibleOptions: [HomePageOption]
-    let isPhoneIdiom: Bool
+    let idiom: UIUserInterfaceIdiom
     let isDetailPathEmpty: Bool
     var isBusy: () -> Bool = { false }
     var liveMode: (() -> HomeFeedMode)? = nil
     var isAtHomeRoot: () -> Bool = { true }
     let onCommitMode: (HomeFeedMode) -> Void
+
+    var isEnabled: Bool {
+        HomeFeedSwipeSwitchPolicy.isEnabled(
+            idiom: idiom, visibleOptions: visibleOptions, isDetailPathEmpty: isDetailPathEmpty)
+    }
 }
 
 @MainActor final class HomeFeedHorizontalSwipeCoordinator: NSObject, UIGestureRecognizerDelegate {
@@ -200,9 +204,9 @@ struct HomeFeedHorizontalSwipeConfiguration {
         guard gestureRecognizer === panGestureRecognizer, configuration.isEnabled, let scrollView = attachedScrollView,
             !scrollView.isDecelerating, resolvedIsAtHomeRoot(), !isLiveBusy(for: scrollView)
         else { return false }
-        let host = Self.coordinateView(for: scrollView)
-        let localX = touch.location(in: host).x - host.bounds.minX
-        guard HomeFeedSwipeSwitchPolicy.allowsTouchStart(atX: localX, containerWidth: host.bounds.width) else {
+        // The feed can occupy only part of the window on iPad.
+        let localX = touch.location(in: scrollView).x - scrollView.bounds.minX
+        guard HomeFeedSwipeSwitchPolicy.allowsTouchStart(atX: localX, containerWidth: scrollView.bounds.width) else {
             return false
         }
         return !Self.shouldIgnoreTouch(on: touch.view, within: scrollView)
@@ -223,7 +227,7 @@ struct HomeFeedHorizontalSwipeConfiguration {
             HomeFeedSwipeSwitchPolicy.beginTargetMode(
                 from: .feed(liveMode),
                 visibleOptions: configuration.visibleOptions,
-                isPhoneIdiom: configuration.isPhoneIdiom,
+                idiom: configuration.idiom,
                 isDetailPathEmpty: liveAtRoot,
                 translation: translation,
                 topOverscroll: overscroll,
@@ -296,7 +300,7 @@ struct HomeFeedHorizontalSwipeConfiguration {
                 let targetMode = HomeFeedSwipeSwitchPolicy.commitTargetMode(
                     from: .feed(liveMode),
                     visibleOptions: configuration.visibleOptions,
-                    isPhoneIdiom: configuration.isPhoneIdiom,
+                    idiom: configuration.idiom,
                     isDetailPathEmpty: liveAtRoot,
                     translation: translation,
                     velocity: velocity,

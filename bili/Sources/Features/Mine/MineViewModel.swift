@@ -49,7 +49,7 @@ import Foundation
         } catch { sessionStore.updateUser(nil) }
     }
     func refreshHistory() async {
-        guard sessionStore.isLoggedIn else { return }
+        guard sessionStore.isLoggedIn, !historyState.isLoading, !historyLoadMoreState.isLoading else { return }
         historyState = .loading
         historyLoadMoreState = .idle
         historyCursor = nil

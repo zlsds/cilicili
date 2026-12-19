@@ -13,28 +13,28 @@ final class HomeFeedSwipeNavigationTests: XCTestCase {
         // must never begin horizontal recognition (begin gate uses real translation only, no velocity override).
         XCTAssertNil(
             HomeFeedSwipeSwitchPolicy.beginTargetMode(
-                from: .feed(.recommend), visibleOptions: all, isPhoneIdiom: true,
+                from: .feed(.recommend), visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: -7, y: 13)))
         XCTAssertNil(
             HomeFeedSwipeSwitchPolicy.beginTargetMode(
-                from: .feed(.recommend), visibleOptions: all, isPhoneIdiom: true,
+                from: .feed(.recommend), visibleOptions: all, idiom: .phone,
                 translation: .zero))
 
         // P1 #2: Horizontal displacement with strong vertical lift-off velocity (dx=-70, dy=15, vx=0, vy=550)
         // must cancel instead of committing a page switch.
         XCTAssertNil(
             HomeFeedSwipeSwitchPolicy.commitTargetMode(
-                from: .feed(.recommend), visibleOptions: all, isPhoneIdiom: true,
+                from: .feed(.recommend), visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: -70, y: 15), velocity: CGPoint(x: 0, y: 550)))
         XCTAssertNil(
             HomeFeedSwipeSwitchPolicy.commitTargetMode(
-                from: .feed(.popular), visibleOptions: all, isPhoneIdiom: true,
+                from: .feed(.popular), visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: 70, y: 15), velocity: CGPoint(x: 120, y: 240)))
 
         // Fast horizontal swipe whose horizontal speed still dominates moderate vertical noise commits cleanly.
         XCTAssertEqual(
             HomeFeedSwipeSwitchPolicy.commitTargetMode(
-                from: .feed(.recommend), visibleOptions: all, isPhoneIdiom: true,
+                from: .feed(.recommend), visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: -70, y: 15), velocity: CGPoint(x: -420, y: 190)),
             .popular)
     }
@@ -45,69 +45,97 @@ final class HomeFeedSwipeNavigationTests: XCTestCase {
         // Recommend <-> Popular semantic directions; no wrap-around; Live excluded.
         XCTAssertEqual(
             HomeFeedSwipeSwitchPolicy.beginTargetMode(
-                from: .feed(.recommend), visibleOptions: all, isPhoneIdiom: true,
+                from: .feed(.recommend), visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: -16, y: 4)),
             .popular)
         XCTAssertNil(
             HomeFeedSwipeSwitchPolicy.beginTargetMode(
-                from: .feed(.recommend), visibleOptions: all, isPhoneIdiom: true,
+                from: .feed(.recommend), visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: 16, y: 4)))
         XCTAssertEqual(
             HomeFeedSwipeSwitchPolicy.beginTargetMode(
-                from: .feed(.popular), visibleOptions: all, isPhoneIdiom: true,
+                from: .feed(.popular), visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: 16, y: -4)),
             .recommend)
         XCTAssertNil(
             HomeFeedSwipeSwitchPolicy.beginTargetMode(
-                from: .feed(.popular), visibleOptions: all, isPhoneIdiom: true,
+                from: .feed(.popular), visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: -16, y: 4)))
         XCTAssertNil(
             HomeFeedSwipeSwitchPolicy.beginTargetMode(
-                from: .live, visibleOptions: all, isPhoneIdiom: true,
+                from: .live, visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: -80, y: 0)))
         XCTAssertNil(
             HomeFeedSwipeSwitchPolicy.commitTargetMode(
-                from: .live, visibleOptions: all, isPhoneIdiom: true,
+                from: .live, visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: 80, y: 0), velocity: .zero))
 
         // Fixed 60pt distance threshold + 1.5 axis ratio; no short fast-flick shortcut.
         XCTAssertNil(
             HomeFeedSwipeSwitchPolicy.commitTargetMode(
-                from: .feed(.recommend), visibleOptions: all, isPhoneIdiom: true,
+                from: .feed(.recommend), visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: -59, y: 0), velocity: CGPoint(x: -600, y: 0)))
         XCTAssertEqual(
             HomeFeedSwipeSwitchPolicy.commitTargetMode(
-                from: .feed(.recommend), visibleOptions: all, isPhoneIdiom: true,
+                from: .feed(.recommend), visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: -60, y: 10), velocity: CGPoint(x: -20, y: 0)),
             .popular)
         XCTAssertEqual(
             HomeFeedSwipeSwitchPolicy.commitTargetMode(
-                from: .feed(.popular), visibleOptions: [.popular, .recommend], isPhoneIdiom: true,
+                from: .feed(.popular), visibleOptions: [.popular, .recommend], idiom: .phone,
                 translation: CGPoint(x: 64, y: -12), velocity: .zero),
             .recommend)
         XCTAssertNil(
             HomeFeedSwipeSwitchPolicy.commitTargetMode(
-                from: .feed(.recommend), visibleOptions: all, isPhoneIdiom: true,
+                from: .feed(.recommend), visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: -75, y: 50), velocity: .zero))
         XCTAssertNil(
             HomeFeedSwipeSwitchPolicy.commitTargetMode(
-                from: .feed(.recommend), visibleOptions: all, isPhoneIdiom: true,
+                from: .feed(.recommend), visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: -80, y: 4), velocity: CGPoint(x: 200, y: 0)))
-
-        // Both options enabled + iPhone + root + non-live gates.
-        XCTAssertFalse(HomeFeedSwipeSwitchPolicy.isEnabled(isPhoneIdiom: false, visibleOptions: all))
-        XCTAssertFalse(HomeFeedSwipeSwitchPolicy.isEnabled(isPhoneIdiom: true, visibleOptions: [.recommend, .live]))
-        XCTAssertFalse(HomeFeedSwipeSwitchPolicy.isEnabled(isPhoneIdiom: true, visibleOptions: [.popular, .live]))
-        XCTAssertFalse(
-            HomeFeedSwipeSwitchPolicy.isEnabled(isPhoneIdiom: true, visibleOptions: all, isShowingLiveFeed: true))
-        XCTAssertFalse(
-            HomeFeedSwipeSwitchPolicy.isEnabled(isPhoneIdiom: true, visibleOptions: all, isDetailPathEmpty: false))
 
         // 24pt leading/trailing system edge exclusion.
         XCTAssertFalse(HomeFeedSwipeSwitchPolicy.allowsTouchStart(atX: 23.9, containerWidth: 393))
         XCTAssertTrue(HomeFeedSwipeSwitchPolicy.allowsTouchStart(atX: 24, containerWidth: 393))
         XCTAssertTrue(HomeFeedSwipeSwitchPolicy.allowsTouchStart(atX: 369, containerWidth: 393))
         XCTAssertFalse(HomeFeedSwipeSwitchPolicy.allowsTouchStart(atX: 369.1, containerWidth: 393))
+    }
+
+    func testPhoneAndPadRequireBothFeedsAtHomeRoot() {
+        let all = HomePageOption.defaultOrder
+        for idiom in [UIUserInterfaceIdiom.phone, .pad] {
+            XCTAssertTrue(HomeFeedSwipeSwitchPolicy.isEnabled(idiom: idiom, visibleOptions: all))
+            XCTAssertFalse(HomeFeedSwipeSwitchPolicy.isEnabled(idiom: idiom, visibleOptions: [.recommend, .live]))
+            XCTAssertFalse(HomeFeedSwipeSwitchPolicy.isEnabled(idiom: idiom, visibleOptions: [.popular, .live]))
+            XCTAssertFalse(
+                HomeFeedSwipeSwitchPolicy.isEnabled(idiom: idiom, visibleOptions: all, isShowingLiveFeed: true))
+            XCTAssertFalse(
+                HomeFeedSwipeSwitchPolicy.isEnabled(idiom: idiom, visibleOptions: all, isDetailPathEmpty: false))
+        }
+        XCTAssertFalse(HomeFeedSwipeSwitchPolicy.isEnabled(idiom: .unspecified, visibleOptions: all))
+    }
+
+    func testPadSwipesBothWaysWithTheSameThresholdInANarrowFeed() {
+        let options: [HomePageOption] = [.recommend, .popular]
+        for mode in HomeFeedMode.allCases {
+            let target: HomeFeedMode = mode == .recommend ? .popular : .recommend
+            let direction: CGFloat = mode == .recommend ? -1 : 1
+            XCTAssertEqual(
+                HomeFeedSwipeSwitchPolicy.beginTargetMode(
+                    from: .feed(mode), visibleOptions: options, idiom: .pad,
+                    translation: CGPoint(x: direction * 16, y: 2)), target)
+            XCTAssertNil(
+                HomeFeedSwipeSwitchPolicy.commitTargetMode(
+                    from: .feed(mode), visibleOptions: options, idiom: .pad,
+                    translation: CGPoint(x: direction * 59, y: 2), velocity: .zero))
+            XCTAssertEqual(
+                HomeFeedSwipeSwitchPolicy.commitTargetMode(
+                    from: .feed(mode), visibleOptions: options, idiom: .pad,
+                    translation: CGPoint(x: direction * 60, y: 2), velocity: .zero), target)
+        }
+        XCTAssertFalse(HomeFeedSwipeSwitchPolicy.allowsTouchStart(atX: 23, containerWidth: 320))
+        XCTAssertTrue(HomeFeedSwipeSwitchPolicy.allowsTouchStart(atX: 296, containerWidth: 320))
+        XCTAssertFalse(HomeFeedSwipeSwitchPolicy.allowsTouchStart(atX: 297, containerWidth: 320))
     }
 
     func testVerticalScrollDriftTopRubberbandAndRefreshStateRejectSwitch() {
@@ -121,7 +149,7 @@ final class HomeFeedSwipeNavigationTests: XCTestCase {
         // Small thumb arc at top (overscroll <= 8pt, vertical drift <= 20pt) still commits.
         XCTAssertEqual(
             HomeFeedSwipeSwitchPolicy.commitTargetMode(
-                from: .feed(.recommend), visibleOptions: all, isPhoneIdiom: true,
+                from: .feed(.recommend), visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: -72, y: 10), velocity: CGPoint(x: -180, y: 20),
                 maxVerticalScrollDrift: 8, maxTopOverscroll: 5, isRefreshActive: false),
             .popular)
@@ -129,29 +157,29 @@ final class HomeFeedSwipeNavigationTests: XCTestCase {
         // Top rubberband pull-to-refresh (> 8pt) rejects both begin and commit.
         XCTAssertNil(
             HomeFeedSwipeSwitchPolicy.beginTargetMode(
-                from: .feed(.recommend), visibleOptions: all, isPhoneIdiom: true,
+                from: .feed(.recommend), visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: -18, y: 4), topOverscroll: 9, isRefreshActive: false))
         XCTAssertNil(
             HomeFeedSwipeSwitchPolicy.commitTargetMode(
-                from: .feed(.recommend), visibleOptions: all, isPhoneIdiom: true,
+                from: .feed(.recommend), visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: -72, y: 10), velocity: .zero,
                 maxVerticalScrollDrift: 9, maxTopOverscroll: 9, isRefreshActive: false))
 
         // Real vertical scroll drift (> 20pt) rejects commit even if net horizontal distance >= 60pt.
         XCTAssertNil(
             HomeFeedSwipeSwitchPolicy.commitTargetMode(
-                from: .feed(.recommend), visibleOptions: all, isPhoneIdiom: true,
+                from: .feed(.recommend), visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: -72, y: 10), velocity: .zero,
                 maxVerticalScrollDrift: 24, maxTopOverscroll: 0, isRefreshActive: false))
 
         // Active pull-to-refresh rejects both begin and commit.
         XCTAssertNil(
             HomeFeedSwipeSwitchPolicy.beginTargetMode(
-                from: .feed(.recommend), visibleOptions: all, isPhoneIdiom: true,
+                from: .feed(.recommend), visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: -18, y: 0), topOverscroll: 0, isRefreshActive: true))
         XCTAssertNil(
             HomeFeedSwipeSwitchPolicy.commitTargetMode(
-                from: .feed(.recommend), visibleOptions: all, isPhoneIdiom: true,
+                from: .feed(.recommend), visibleOptions: all, idiom: .phone,
                 translation: CGPoint(x: -72, y: 0), velocity: .zero,
                 maxVerticalScrollDrift: 0, maxTopOverscroll: 0, isRefreshActive: true))
     }
@@ -167,8 +195,8 @@ final class HomeFeedSwipeNavigationTests: XCTestCase {
 
         let coordinator = HomeFeedHorizontalSwipeCoordinator(
             configuration: HomeFeedHorizontalSwipeConfiguration(
-                isEnabled: true, currentMode: .recommend, visibleOptions: HomePageOption.defaultOrder,
-                isPhoneIdiom: true, isDetailPathEmpty: true, onCommitMode: { _ in }))
+                currentMode: .recommend, visibleOptions: HomePageOption.defaultOrder,
+                idiom: .phone, isDetailPathEmpty: true, onCommitMode: { _ in }))
         coordinator.attach(to: scrollView)
 
         let pan = coordinator.panGestureRecognizer
@@ -210,6 +238,12 @@ final class HomeFeedSwipeNavigationTests: XCTestCase {
         let slider = UISlider()
         scrollView.addSubview(slider)
         XCTAssertTrue(HomeFeedHorizontalSwipeCoordinator.shouldIgnoreTouch(on: slider, within: scrollView))
+
+        let carousel = UIScrollView(frame: CGRect(x: 0, y: 0, width: 160, height: 100))
+        carousel.contentSize = CGSize(width: 400, height: 100)
+        scrollView.addSubview(carousel)
+        carousel.addSubview(cardButton)
+        XCTAssertTrue(HomeFeedHorizontalSwipeCoordinator.shouldIgnoreTouch(on: cardButton, within: scrollView))
 
         coordinator.detach()
         XCTAssertNil(coordinator.attachedScrollView)
@@ -276,14 +310,12 @@ final class HomeFeedSwipeNavigationTests: XCTestCase {
         var committedModes: [HomeFeedMode] = []
 
         func makeConfig(
-            visibleOptions: [HomePageOption] = HomePageOption.defaultOrder,
-            isEnabled: Bool = true
+            visibleOptions: [HomePageOption] = HomePageOption.defaultOrder
         ) -> HomeFeedHorizontalSwipeConfiguration {
             HomeFeedHorizontalSwipeConfiguration(
-                isEnabled: isEnabled,
                 currentMode: liveMode,
                 visibleOptions: visibleOptions,
-                isPhoneIdiom: true,
+                idiom: .pad,
                 isDetailPathEmpty: true,
                 isBusy: { isSwitchInFlight || isSwiftUIRefreshing },
                 liveMode: { liveMode },
@@ -341,7 +373,7 @@ final class HomeFeedSwipeNavigationTests: XCTestCase {
         stubPan.stubTranslation = CGPoint(x: 20, y: 0)
         XCTAssertTrue(coordinator.gestureRecognizerShouldBegin(stubPan))
         coordinator.update(
-            configuration: makeConfig(visibleOptions: [.popular, .live], isEnabled: false), probeView: probe)
+            configuration: makeConfig(visibleOptions: [.popular, .live]), probeView: probe)
         stubPan.stubTranslation = CGPoint(x: 80, y: 0)
         stubPan.fire(state: .ended)
         XCTAssertEqual(committedModes, [.popular], "Settings disabling target mid-gesture must not commit")

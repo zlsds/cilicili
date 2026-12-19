@@ -448,14 +448,9 @@ struct HomeFeedScreenContent: View {
             ? nil : viewModel.lastSeenMarkerIndex
         let swipeConfiguration: HomeFeedHorizontalSwipeConfiguration? = onSelectPage.map { onSelectPage in
             HomeFeedHorizontalSwipeConfiguration(
-                isEnabled: HomeFeedSwipeSwitchPolicy.isEnabled(
-                    isPhoneIdiom: idiom == .phone,
-                    visibleOptions: visibleHomePageOptions,
-                    isShowingLiveFeed: false,
-                    isDetailPathEmpty: detailPath.isEmpty),
                 currentMode: viewModel.mode,
                 visibleOptions: visibleHomePageOptions,
-                isPhoneIdiom: idiom == .phone,
+                idiom: idiom,
                 isDetailPathEmpty: detailPath.isEmpty,
                 isBusy: {
                     actionStore.mode.isSwitchInFlight || viewModel.isUserRefreshing || viewModel.isRefreshing
