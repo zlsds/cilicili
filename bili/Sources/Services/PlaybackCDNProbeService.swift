@@ -188,6 +188,15 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
             "PlaybackCDNRefresh", message: "trigger=adaptive preference=\(libraryStore.playbackCDNPreference.rawValue)")
         startRefresh(libraryStore: libraryStore)
     }
+    func refreshAfterNetworkTransition(libraryStore: LibraryStore) {
+        if refreshTask != nil {
+            refreshTask?.cancel()
+            refreshTask = nil
+            refreshToken = nil
+            refreshUsesPlaybackURLs = false
+        }
+        refreshIfNeeded(libraryStore: libraryStore)
+    }
     func refreshOnAppActivationIfNeeded(libraryStore: LibraryStore) {
         guard libraryStore.playbackCDNProbeRefreshPolicy == .appLaunch else {
             refreshIfNeeded(libraryStore: libraryStore)
@@ -240,6 +249,8 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
         refreshToken = token
         refreshUsesPlaybackURLs = !playbackURLs.isEmpty
         let mode = playbackURLs.isEmpty ? "host" : "realURL"
+        let probeContext = libraryStore.beginPlaybackCDNProbe()
+        let addressFamilyPreference = libraryStore.playbackNetworkAddressFamilyPreference
         refreshTask = Task(priority: .utility) { [weak self, weak libraryStore] in
             guard let libraryStore else { return nil }
             let signpostState = PlayerMetricsLog.beginSignpostedInterval(
@@ -249,12 +260,14 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
             defer {
                 PlayerMetricsLog.endSignpostedInterval("PlaybackCDNRefresh", signpostState, message: signpostMessage)
             }
-            let addressFamilyPreference = await MainActor.run { libraryStore.playbackNetworkAddressFamilyPreference }
             let snapshot = await PlaybackCDNProbeService.recommendedSnapshot(
                 addressFamilyPreference: addressFamilyPreference, playbackURLs: playbackURLs)
             await MainActor.run {
-                guard let self, self.refreshToken == token, !Task.isCancelled else { return }
-                libraryStore.setPlaybackCDNProbeSnapshot(snapshot)
+                guard let self else { return }
+                guard self.refreshToken == token else { return }
+                if !Task.isCancelled, libraryStore.isPlaybackCDNProbeContextCurrent(probeContext) {
+                    libraryStore.setPlaybackCDNProbeSnapshot(snapshot, context: probeContext)
+                }
                 self.refreshTask = nil
                 self.refreshToken = nil
                 self.refreshUsesPlaybackURLs = false

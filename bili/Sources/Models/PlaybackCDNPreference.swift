@@ -220,12 +220,21 @@ enum PlaybackCDNPreference: String, CaseIterable, Identifiable, Codable, Sendabl
     }
     nonisolated private static func automaticCleanOrderedURLs(candidates: [URL]) -> [URL] {
         let store = PlaybackURLPreferenceStore.shared
+        let healthStore = PlaybackCDNRouteHealthStore.shared
+        let scope = PlaybackCDNRouteHealthScope.current()
         let clean = candidates.filter { !$0.isPCDNOrMCDNURL }
         if !clean.isEmpty {
-            return (store.orderedURLs(clean) + store.orderedURLs(candidates.filter(
+            let fallback = store.orderedURLs(clean)
+            let baseline = healthStore.hasTrustedEvidence(clean, scope: scope) ? clean : fallback
+            let healthOrdered = healthStore.orderedURLs(
+                clean, fallbackOrder: baseline, scope: scope)
+            return (healthOrdered + store.orderedURLs(candidates.filter(
                 \.isPCDNOrMCDNURL))).removingDuplicates()
         }
-        let orderedPCDN = store.orderedURLs(candidates)
+        let fallback = store.orderedURLs(candidates)
+        let baseline = healthStore.hasTrustedEvidence(candidates, scope: scope) ? candidates : fallback
+        let orderedPCDN = healthStore.orderedURLs(
+            candidates, fallbackOrder: baseline, scope: scope)
         if let fallbackHost = Self.ali.host, let rescued = pcdnRescueURL(from: orderedPCDN,
             fallbackHost: fallbackHost) {
             return ([rescued] + orderedPCDN).removingDuplicates()

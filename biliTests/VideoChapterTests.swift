@@ -195,20 +195,77 @@ final class VideoChapterTests: XCTestCase {
         XCTAssertEqual(toggles, 1)
     }
 
-    func testChapterPanelMotionSupportsNaturalOpenCloseCancelAndReduceMotion() {
-        XCTAssertGreaterThanOrEqual(VideoChapterPanelMotion.openDuration, 0.25)
-        XCTAssertLessThanOrEqual(VideoChapterPanelMotion.openDuration, 0.30)
-        XCTAssertGreaterThanOrEqual(VideoChapterPanelMotion.closeDuration, 0.25)
-        XCTAssertLessThanOrEqual(VideoChapterPanelMotion.closeDuration, 0.30)
+    @MainActor func testChapterTransitionAnimatesOnlyPictureLayersAndRemovesItsOwnAnimation() throws {
+        let size = CGSize(width: 852, height: 393)
+        let split = try XCTUnwrap(VideoChapterSplitLayout.resolve(size: size, safeArea: .zero))
+        let video = CALayer()
+        let snapshot = CALayer()
+        let danmaku = CALayer()
+        let bounds = CGRect(origin: .zero, size: size)
+        let position = CGPoint(x: size.width / 2, y: size.height / 2)
+        for layer in [video, snapshot, danmaku] {
+            layer.bounds = bounds
+            layer.position = position
+        }
+        let unrelated = CABasicAnimation(keyPath: "opacity")
+        unrelated.duration = 5
+        snapshot.add(unrelated, forKey: "unrelated")
 
-        XCTAssertEqual(VideoChapterPanelMotion.visualProgress(phase: .visible, isRevealed: false, reduceMotion: false), 0)
-        XCTAssertEqual(VideoChapterPanelMotion.offsetX(phase: .visible, isRevealed: false, reduceMotion: false),
-            VideoChapterPanelMotion.travelDistance)
-        XCTAssertEqual(VideoChapterPanelMotion.visualProgress(phase: .visible, isRevealed: true, reduceMotion: false), 1)
-        XCTAssertEqual(VideoChapterPanelMotion.offsetX(phase: .visible, isRevealed: true, reduceMotion: false), 0)
-        XCTAssertEqual(VideoChapterPanelMotion.visualProgress(phase: .visible, isRevealed: false, reduceMotion: true), 1)
-        XCTAssertEqual(VideoChapterPanelMotion.offsetX(phase: .visible, isRevealed: false, reduceMotion: true), 0)
-        XCTAssertEqual(VideoChapterPanelMotion.visualProgress(phase: .dismissing, isRevealed: true, reduceMotion: true), 0)
+        VideoChapterSplitLayout.applyPresentation(split, to: [video, snapshot], timing: .open)
+        let key = VideoChapterPanelMotion.Timing.layerKey
+        for layer in [video, snapshot] {
+            let animation = try XCTUnwrap(layer.animation(forKey: key) as? CABasicAnimation)
+            XCTAssertEqual(animation.keyPath, "transform")
+            XCTAssertEqual(animation.duration, VideoChapterPanelMotion.Timing.open.duration)
+            let start = try XCTUnwrap(animation.fromValue as? NSValue)
+            let end = try XCTUnwrap(animation.toValue as? NSValue)
+            XCTAssertTrue(CATransform3DEqualToTransform(start.caTransform3DValue, CATransform3DIdentity))
+            XCTAssertTrue(CATransform3DEqualToTransform(
+                end.caTransform3DValue, CATransform3DMakeAffineTransform(split.presentationTransform)))
+            XCTAssertEqual(layer.affineTransform(), split.presentationTransform)
+            XCTAssertEqual(layer.bounds, bounds)
+            XCTAssertEqual(layer.position, position)
+        }
+        XCTAssertNil(danmaku.animation(forKey: key))
+        XCTAssertEqual(danmaku.affineTransform(), .identity)
+
+        VideoChapterSplitLayout.applyPresentation(nil, to: [video, snapshot])
+        for layer in [video, snapshot] {
+            XCTAssertNil(layer.animation(forKey: key))
+            XCTAssertEqual(layer.affineTransform(), .identity)
+        }
+        XCTAssertNotNil(snapshot.animation(forKey: "unrelated"))
+    }
+
+    @MainActor func testChapterClipRevealsTheExpandingPictureWhileControlsKeepTheirSplitWidth() throws {
+        let canvas = CGRect(x: 0, y: 0, width: 852, height: 393)
+        let split = try XCTUnwrap(VideoChapterSplitLayout.resolve(size: canvas.size, safeArea: .zero))
+        let controlsWidth = split.playerWidth
+        var clip = VideoChapterPictureClip(width: controlsWidth)
+        XCTAssertEqual(clip.path(in: canvas).boundingRect.width, controlsWidth)
+        clip.animatableData = (controlsWidth + canvas.width) / 2
+        XCTAssertGreaterThan(clip.path(in: canvas).boundingRect.width, controlsWidth)
+        clip.animatableData = canvas.width
+        XCTAssertEqual(clip.path(in: canvas).boundingRect, canvas)
+        XCTAssertEqual(split.playerWidth, controlsWidth)
+    }
+
+    func testChapterSidebarTravelDoesNotOvertakeTheInterpolatingPicture() throws {
+        // With a shared easing curve, these linear values represent every possible eased fraction.
+        for size in [CGSize(width: 852, height: 393), CGSize(width: 1210, height: 834)] {
+            let split = try XCTUnwrap(VideoChapterSplitLayout.resolve(size: size, safeArea: .zero))
+            for step in 0...20 {
+                let progress = CGFloat(step) / 20
+                let pictureRight = size.width + (split.videoFrame.maxX - size.width) * progress
+                let panelLeft = size.width - split.panelWidth * progress
+                XCTAssertLessThanOrEqual(pictureRight, panelLeft + 0.001)
+            }
+        }
+    }
+
+    func testChapterPanelMotionSupportsNaturalOpenCloseCancelAndReduceMotion() {
+        XCTAssertEqual(VideoChapterPanelMotion.Timing.open.duration, 0.32)
+        XCTAssertEqual(VideoChapterPanelMotion.Timing.close.duration, 0.30)
 
         var motion = VideoChapterPanelMotion()
         _ = motion.beginOpen()

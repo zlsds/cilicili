@@ -642,6 +642,78 @@ nonisolated enum VideoFullscreenTransitionGeometry {
     }
 }
 
+/// Short, opt-in geometry trace. Model geometry and presentation geometry are not GPU frame receipts.
+@MainActor final class VideoFullscreenGeometryTrace: NSObject {
+    private let traceID = String(UUID().uuidString.prefix(8))
+    private let startedAt = CACurrentMediaTime()
+    private let geometry: () -> String?
+    private var displayLink: CADisplayLink?
+    private var samples: [String] = []
+    private var sequence = 0
+    private var finishAtSequence: Int?
+
+    init(geometry: @escaping () -> String?) {
+        self.geometry = geometry
+        super.init()
+        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        displayLink = link
+        link.add(to: .main, forMode: .common)
+        // Drop the link even if backgrounding prevents further display callbacks.
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            self?.flush()
+        }
+    }
+
+    func mark(_ event: String) {
+        guard displayLink != nil else { return }
+        append(event, at: CACurrentMediaTime(), geometry: geometry() ?? "detached")
+    }
+
+    func finishAfterTail() { finishAtSequence = sequence + 8 }
+
+    func flush() {
+        displayLink?.invalidate()
+        displayLink = nil
+        if !samples.isEmpty {
+            PlayerMetricsLog.diagnostic("fullscreenGeometry trace=\(traceID) \(samples.joined(separator: " | "))")
+            samples.removeAll(keepingCapacity: false)
+        }
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        guard let fields = geometry(), link.timestamp - startedAt < 2, sequence < 144 else {
+            flush()
+            return
+        }
+        append("displayTick", at: link.timestamp, geometry: fields)
+        if let finishAtSequence, sequence >= finishAtSequence { flush() }
+    }
+
+    private func append(_ event: String, at time: CFTimeInterval, geometry: String) {
+        sequence += 1
+        let ms = String(format: "%.1f", (time - startedAt) * 1_000)
+        samples.append("#\(sequence) t=\(ms) \(event) \(geometry)")
+        // Keep each line comfortably short; sequence disambiguates asynchronous writer ordering.
+        if samples.count >= 4 {
+            PlayerMetricsLog.diagnostic("fullscreenGeometry trace=\(traceID) \(samples.joined(separator: " | "))")
+            samples.removeAll(keepingCapacity: true)
+        }
+    }
+
+    static func describe(_ layer: CALayer) -> String {
+        let live = layer.presentation() ?? layer
+        let frame = live.convert(live.bounds, to: nil)
+        let transform = live.affineTransform()
+        return String(format: "%.1f,%.1f,%.1fx%.1f@%.2f,%.2f",
+            frame.minX, frame.minY, frame.width, frame.height, transform.a, transform.d)
+    }
+
+    static func rect(_ rect: CGRect) -> String {
+        String(format: "%.1f,%.1f,%.1fx%.1f", rect.minX, rect.minY, rect.width, rect.height)
+    }
+}
+
 @MainActor final class VideoFullscreenStageController: NSObject, UIGestureRecognizerDelegate {
     private enum StageMode: Equatable {
         case inactive
@@ -665,6 +737,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         didSet {
             let wasActive = oldValue != .inactive
             let nowActive = mode != .inactive
+            geometryTrace?.mark("phase:\(mode)")
             if wasActive != nowActive {
                 onStageActiveChanged(nowActive)
             }
@@ -689,6 +762,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
     private var entryWatchdogTask: Task<Void, Never>?
     private var exitWatchdogTask: Task<Void, Never>?
     private var activePropertyAnimator: UIViewPropertyAnimator?
+    private var geometryTrace: VideoFullscreenGeometryTrace?
     private var isInteractiveDragging = false
     private var interactiveStartLocation: CGPoint = .zero
     private var interactiveDragIsLandscape = false
@@ -914,6 +988,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
             isInteractiveDragging = false
             entryWatchdogTask?.cancel()
             entryWatchdogTask = nil
+            beginExitGeometryTrace()
             mode = .exitingLandscape
             surfaceHost?.requestPlaybackControlsHideForRotation()
             surfaceHost?.setTransitionChromeHidden(true, animated: true, duration: 0.10)
@@ -942,12 +1017,14 @@ nonisolated enum VideoFullscreenTransitionGeometry {
             }
         case .activeInPlace(let isPortraitVideo):
             isInteractiveDragging = false
+            beginExitGeometryTrace()
             mode = .exitingInPlace
             animateInPlaceExitToInline(wasPortraitVideo: isPortraitVideo)
         case .enteringInPlace(let isPortraitVideo):
             isInteractiveDragging = false
             activePropertyAnimator?.stopAnimation(true)
             activePropertyAnimator = nil
+            beginExitGeometryTrace()
             mode = .exitingInPlace
             animateInPlaceExitToInline(wasPortraitVideo: isPortraitVideo)
         case .exitingLandscape, .exitingInPlace, .inactive:
@@ -1036,6 +1113,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
                     VideoFullscreenOrientationLease.shared.enforceActiveOrientationIfNeeded(in: scene)
                 }
             } else {
+                beginExitGeometryTrace()
                 mode = .exitingLandscape
                 surfaceHost?.setTransitionChromeHidden(true, animated: true, duration: 0.10)
                 animateRotationTransition(to: size, isEntering: false, with: coordinator)
@@ -1096,6 +1174,8 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         isInteractiveDragging = false
         VideoFullscreenOrientationLease.shared.setOrientationLocked(false, in: mountedHostView?.window?.windowScene)
         VideoFullscreenOrientationLease.shared.release(ownerID: leaseOwnerID)
+        geometryTrace?.mark("abort")
+        geometryTrace?.flush()
 
         let reclaimedSurfaceHost = surfaceHost
         mountedHostView = nil
@@ -1134,6 +1214,7 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         self.mountedHostView = hostView
         savedInlineFrameInHostView = surfaceHost.convert(surfaceHost.bounds, to: hostView)
         savedInlineSize = surfaceHost.bounds.size
+        beginGeometryTrace("loan", surfaceHost: surfaceHost, hostView: hostView)
 
         let keepsPortraitFeedBackdrop = keepsPortraitFullscreenAfterExit()
         let initialCenter = VideoFullscreenTransitionGeometry.portraitInlineVideoCenter(
@@ -1187,6 +1268,29 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         return reloaned
     }
 
+    private func beginExitGeometryTrace() {
+        guard let surfaceHost, let hostView = mountedHostView else { return }
+        beginGeometryTrace("exit", surfaceHost: surfaceHost, hostView: hostView)
+    }
+
+    private func beginGeometryTrace(
+        _ event: String, surfaceHost: VideoDetailShellSurfaceHost, hostView: UIView
+    ) {
+        guard libraryStore.playerPerformanceOverlayEnabled else { return }
+        geometryTrace?.flush()
+        let trace = VideoFullscreenGeometryTrace { [weak self, weak surfaceHost, weak hostView] in
+            guard let self, let surfaceHost, let hostView, let window = hostView.window else { return nil }
+            let describe = VideoFullscreenGeometryTrace.describe
+            let inline = VideoFullscreenGeometryTrace.rect(surfaceHost.convert(surfaceHost.bounds, to: hostView))
+            let stage = self.stageRootView.superview == nil
+                ? "stage=none" : "clip=\(describe(self.stageClipView.layer)) stage=\(describe(self.stageView.layer))"
+            return "ori=\(window.windowScene?.effectiveGeometry.interfaceOrientation.rawValue ?? 0)"
+                + " inline=\(inline) \(stage) \(surfaceHost.fullscreenGeometryTraceFields)"
+        }
+        geometryTrace = trace
+        trace.mark(event)
+    }
+
     private func disableStageContainerAutoresizingForTransition() {
         stageClipView.autoresizingMask = []
         stageView.autoresizingMask = []
@@ -1216,6 +1320,8 @@ nonisolated enum VideoFullscreenTransitionGeometry {
             stageView.layoutIfNeeded()
         }
         surfaceHost?.refreshLayoutImmediately()
+        geometryTrace?.mark("settled")
+        geometryTrace?.finishAfterTail()
     }
 
     private func layoutLoanedContent(in bounds: CGRect) {
@@ -1520,8 +1626,10 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         surfaceHost = nil
         mode = .inactive
         onImmersiveChanged(false)
+        geometryTrace?.mark("beforeReclaim")
         // Flush the pending inline layout before reclaim reads the host bounds.
         UIView.performWithoutAnimation { bridgeController?.viewIfLoaded?.layoutIfNeeded() }
+        geometryTrace?.mark("afterInlineLayout")
         reclaimedSurfaceHost?.reclaimContentContainerFromFullscreenStage()
         reclaimedSurfaceHost?.setTransitionChromeHidden(false, animated: true, duration: 0.16)
         reclaimedSurfaceHost?.refreshLayoutImmediately()
@@ -1530,6 +1638,8 @@ nonisolated enum VideoFullscreenTransitionGeometry {
         stageClipView.layer.cornerRadius = 0
         stageView.transform = .identity
         stageRootView.removeFromSuperview()
+        geometryTrace?.mark("reclaimed")
+        geometryTrace?.finishAfterTail()
     }
 
     private func handleExitOrientationRejected() {

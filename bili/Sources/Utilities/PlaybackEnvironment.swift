@@ -161,6 +161,7 @@ final class NetworkPathSnapshot: @unchecked Sendable {
     nonisolated(unsafe) private var cachedUsesCellular = false
     nonisolated(unsafe) private var cachedNetworkUnavailable: Bool?
     nonisolated(unsafe) private var cachedPathStatus: String = "unknown"
+    nonisolated(unsafe) private var cachedNetworkGeneration: UInt64 = 0
     nonisolated(unsafe) private var primaryUnavailable: Bool?
     nonisolated(unsafe) private var primaryHasPhysicalInterface = false
     nonisolated(unsafe) private var physicalUnavailable: [String: Bool] = [:]
@@ -181,6 +182,7 @@ final class NetworkPathSnapshot: @unchecked Sendable {
     nonisolated var usesCellular: Bool { lock.withLock { cachedUsesCellular } }
     nonisolated var networkUnavailable: Bool? { lock.withLock { cachedNetworkUnavailable } }
     nonisolated var diagnosticPathStatus: String { lock.withLock { cachedPathStatus } }
+    nonisolated var networkGeneration: UInt64 { lock.withLock { cachedNetworkGeneration } }
     nonisolated var diagnosticConnectivityEvidence: String {
         lock.withLock {
             "primaryHasPhysicalInterface=\(primaryHasPhysicalInterface) "
@@ -244,6 +246,7 @@ final class NetworkPathSnapshot: @unchecked Sendable {
             let didChange = cachedClass != value || cachedUsesCellular != usesCellular
             cachedClass = value
             cachedUsesCellular = usesCellular
+            if didChange { cachedNetworkGeneration &+= 1 }
             return (didChange, connectivityChanged)
         }
         if connectivityChanged {

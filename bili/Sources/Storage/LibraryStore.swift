@@ -92,9 +92,12 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         var homeRecommendFeedSourcePreference: HomeRecommendFeedSourcePreference =
             LibraryStore.defaultHomeRecommendFeedSourcePreference
         var guestModeEnabled = false
+        var incognitoModeEnabled = false
+        var cloudHistoryPrivacyGeneration = 0
         var multiAccountEnabled = true
         var playbackPlayableFallbackDeadlineExperimentEnabled = PlayableFallbackDeadlineExperiment.defaultIsEnabled
     }
+    private var cloudHistoryPrivacyGeneration = 0
     private let threadSafeRequestSettingsLock = OSAllocatedUnfairLock(initialState: ThreadSafeRequestSettings())
     nonisolated func threadSafeRequestSettings() -> ThreadSafeRequestSettings {
         threadSafeRequestSettingsLock.withLock { $0 }
@@ -107,7 +110,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             cellularPreferredLiveQuality: cellularPreferredLiveQuality,
             playbackStreamSourcePreference: playbackStreamSourcePreference,
             homeRecommendFeedSourcePreference: homeRecommendFeedSourcePreference,
-            guestModeEnabled: guestModeEnabled, multiAccountEnabled: multiAccountEnabled,
+            guestModeEnabled: guestModeEnabled, incognitoModeEnabled: incognitoModeEnabled,
+            cloudHistoryPrivacyGeneration: cloudHistoryPrivacyGeneration, multiAccountEnabled: multiAccountEnabled,
             playbackPlayableFallbackDeadlineExperimentEnabled: playbackPlayableFallbackDeadlineExperimentEnabled)
         threadSafeRequestSettingsLock.withLock { $0 = next }
     }
@@ -208,7 +212,14 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var videoListenPlaybackOrder: VideoListenPlaybackOrder = .sequential
     @Published private(set) var videoListenPlaylistSortOrder: VideoListenPlaylistSortOrder = .normal
     @Published private(set) var videoSubtitlePreference: VideoSubtitlePreference = .off
-    @Published private(set) var incognitoModeEnabled = false
+    @Published private(set) var incognitoModeEnabled = false {
+        didSet {
+            if oldValue != incognitoModeEnabled {
+                cloudHistoryPrivacyGeneration &+= 1
+                syncThreadSafeRequestSettings()
+            }
+        }
+    }
     @Published private(set) var guestModeEnabled = false { didSet { syncThreadSafeRequestSettings() } }
     @Published private(set) var multiAccountEnabled = true { didSet { syncThreadSafeRequestSettings() } }
     @available(*, deprecated, message: "Use multiAccountEnabled") var multiAccountExperimentEnabled: Bool { multiAccountEnabled }
@@ -504,7 +515,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     nonisolated static let supportedRecommendMinimumLikeRatios = [0, 1, 2, 3, 4]
     private static let maxStoredPlaybackProgressCount = 240
     private var playbackCDNProbeSnapshotsByContext: [String: PlaybackCDNProbeSnapshot] = [:]
-    private var temporarilyAvoidedPlaybackCDNPreferences: [PlaybackCDNPreference: Date] = [:]
+    private var playbackCDNProbeEpochGate = PlaybackCDNProbeEpochGate()
     private var playbackProgressByBVID: [String: StoredPlaybackProgress] = [:]
     private var sessionWatchedBVIDs = Set<String>()
     private var hasLoadedPlaybackProgress = false
@@ -519,14 +530,6 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         effectivePreferredLiveQuality(for: PlaybackEnvironment.current.networkClass)
     }
     var automaticPlaybackCDNRecommendation: PlaybackCDNPreference? { playbackCDNRecommendation(allowExpired: true) }
-    var activePlaybackCDNAvoidanceDescription: String? {
-        let now = Date()
-        let active = temporarilyAvoidedPlaybackCDNPreferences.filter { $0.value > now }.sorted {
-            $0.value != $1.value ? $0.value < $1.value : $0.key.title < $1.key.title
-        }
-        guard !active.isEmpty else { return nil }
-        return active.map { "\($0.key.title) 至 \($0.value.formatted(date: .omitted, time: .shortened))" }.joined(separator: "、")
-    }
     var playbackCDNProbeSnapshotForCurrentContext: PlaybackCDNProbeSnapshot? {
         playbackCDNProbeSnapshotsByContext[currentPlaybackCDNProbeContextKey]
     }
@@ -983,14 +986,12 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     }
     func setPlaybackCDNPreference(_ preference: PlaybackCDNPreference) {
         playbackCDNPreference = preference
-        clearTemporaryPlaybackCDNAvoidance()
         userDefaults.set(preference.rawValue, forKey: Self.playbackCDNPreferenceKey)
     }
     func setPlaybackCustomCDNHost(_ host: String?) {
         let normalizedHost = PlaybackCDNPreference.normalizedCustomHost(host)
         guard playbackCustomCDNHost != normalizedHost else { return }
         playbackCustomCDNHost = normalizedHost
-        clearTemporaryPlaybackCDNAvoidance()
         clearPlaybackCDNProbeSnapshots()
         if let normalizedHost {
             userDefaults.set(normalizedHost, forKey: Self.playbackCustomCDNHostKey)
@@ -1006,7 +1007,6 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     func setPlaybackNetworkAddressFamilyPreference(_ preference: PlaybackNetworkAddressFamilyPreference) {
         storeRaw(\.playbackNetworkAddressFamilyPreference, preference,
             key: Self.playbackNetworkAddressFamilyPreferenceKey)
-        clearTemporaryPlaybackCDNAvoidance()
         clearPlaybackCDNProbeSnapshots()
     }
     func setPrefersBackupAudioURL(_ isEnabled: Bool) {
@@ -1035,25 +1035,30 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         }
     }
     func effectivePlaybackCDNPreference(for preference: PlaybackCDNPreference) -> PlaybackCDNPreference {
-        preference == .automatic ? (playbackCDNRecommendation(allowExpired: true) ?? .automatic) : preference
+        PlaybackCDNEffectiveSelection.resolve(
+            setting: preference,
+            recommendation: playbackCDNRecommendation(allowExpired: true),
+            scope: .current())
     }
-    @discardableResult func temporarilyAvoidAutomaticPlaybackCDN(
-        _ preference: PlaybackCDNPreference, duration: TimeInterval = 10 * 60) -> Bool {
-        guard playbackCDNPreference == .automatic, preference.isManualHost else { return false }
-        temporarilyAvoidedPlaybackCDNPreferences[preference] = Date().addingTimeInterval(max(30, duration))
-        objectWillChange.send()
-        return true
+    func beginPlaybackCDNProbe() -> PlaybackCDNProbeContext {
+        playbackCDNProbeEpochGate.makeContext(
+            contextKey: currentPlaybackCDNProbeContextKey,
+            networkGeneration: NetworkPathSnapshot.shared.networkGeneration)
     }
-    func setPlaybackCDNProbeSnapshot(_ snapshot: PlaybackCDNProbeSnapshot?) {
-        let contextKey = currentPlaybackCDNProbeContextKey
+    func isPlaybackCDNProbeContextCurrent(_ context: PlaybackCDNProbeContext) -> Bool {
+        playbackCDNProbeEpochGate.accepts(
+            context, currentContextKey: currentPlaybackCDNProbeContextKey,
+            currentNetworkGeneration: NetworkPathSnapshot.shared.networkGeneration)
+    }
+    @discardableResult
+    func setPlaybackCDNProbeSnapshot(
+        _ snapshot: PlaybackCDNProbeSnapshot?, context: PlaybackCDNProbeContext? = nil
+    ) -> Bool {
+        if let context, !isPlaybackCDNProbeContextCurrent(context) { return false }
+        let contextKey = context?.contextKey ?? currentPlaybackCDNProbeContextKey
         let previousSnapshot = playbackCDNProbeSnapshotsByContext[contextKey]
-        let currentPreference = previousSnapshot?.recommendedPreference
-            ?? previousSnapshot?.actionableResults.first?.preference
-        let keepsCurrentRecommendation = playbackCDNPreference == .automatic
-            && currentPreference.map { !isPlaybackCDNTemporarilyAvoided($0) } != false
         let stabilized = playbackCDNPreference == .automatic
-            ? snapshot?.stabilizedRecommendation(previous: previousSnapshot,
-                keepsCurrentRecommendation: keepsCurrentRecommendation)
+            ? snapshot?.stabilizedRecommendation(previous: previousSnapshot)
             : snapshot
         playbackCDNProbeSnapshot = stabilized
         playbackCDNProbeSnapshotsByContext[contextKey] = stabilized
@@ -1064,6 +1069,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             let data = try? JSONEncoder.bili.encode(playbackCDNProbeSnapshotsByContext) {
             userDefaults.set(data, forKey: Self.playbackCDNProbeSnapshotsByContextKey)
         } else { userDefaults.removeObject(forKey: Self.playbackCDNProbeSnapshotsByContextKey) }
+        return true
     }
     func syncPlaybackCDNProbeSnapshotForCurrentContext() {
         let currentSnapshot = playbackCDNProbeSnapshotsByContext[currentPlaybackCDNProbeContextKey]
@@ -1073,24 +1079,14 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         guard let snapshot = playbackCDNProbeSnapshotForCurrentContext,
             allowExpired || !snapshot.isExpired(freshnessInterval: playbackCDNProbeRefreshInterval)
         else { return nil }
-        var seen = Set<PlaybackCDNPreference>()
         let all = ([snapshot.recommendedPreference] + snapshot.actionableResults.map(\.preference)).compactMap { $0 }
-        return all.filter {
-            snapshot.result(for: $0)?.isActionableForPlaybackRecommendation == true && seen.insert($0).inserted
-        }.first { !isPlaybackCDNTemporarilyAvoided($0) }
-    }
-    private func isPlaybackCDNTemporarilyAvoided(_ preference: PlaybackCDNPreference, now: Date = Date()) -> Bool {
-        (temporarilyAvoidedPlaybackCDNPreferences[preference] ?? .distantPast) > now
-    }
-    private func clearTemporaryPlaybackCDNAvoidance() {
-        guard !temporarilyAvoidedPlaybackCDNPreferences.isEmpty else { return }
-        temporarilyAvoidedPlaybackCDNPreferences.removeAll()
-        objectWillChange.send()
+        return all.first { snapshot.result(for: $0)?.isActionableForPlaybackRecommendation == true }
     }
     var currentPlaybackCDNProbeContextKey: String {
         "\(PlaybackEnvironment.current.networkClass.rawValue)|\(playbackNetworkAddressFamilyPreference.rawValue)"
     }
     private func clearPlaybackCDNProbeSnapshots() {
+        playbackCDNProbeEpochGate.noteNetworkContextChange()
         playbackCDNProbeSnapshot = nil
         playbackCDNProbeSnapshotsByContext.removeAll()
         userDefaults.removeObject(forKey: Self.playbackCDNProbeSnapshotKey)

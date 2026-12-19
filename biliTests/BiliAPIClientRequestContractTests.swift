@@ -2936,6 +2936,100 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         XCTAssertEqual(data.quality, 80)
         XCTAssertEqual(data.dash?.video?.first?.id, 80)
     }
+    @MainActor func testMissingCIDPreloadDoesNotFetchHTMLBeforeDetailThenPlaysThroughWBI() async throws {
+        try await assertMissingCIDPreload(startupRoute: .wbi)
+    }
+    @MainActor func testMissingCIDPreloadStillFallsBackToWebpageAfterWBIFailure() async throws {
+        try await assertMissingCIDPreload(startupRoute: .wbiFailure)
+    }
+    @MainActor func testMissingCIDPreloadStillUsesWebpageForScopedSuppressedWBI() async throws {
+        try await assertMissingCIDPreload(startupRoute: .webpageOnly)
+    }
+    private enum MissingCIDStartupRoute {
+        case wbi, wbiFailure, webpageOnly
+    }
+    @MainActor private func assertMissingCIDPreload(startupRoute: MissingCIDStartupRoute) async throws {
+        await BiliAPIResponseMemoryCache.shared.clear()
+        let bvid = "BV1detailFirst\(UUID().uuidString.prefix(8))"
+        let cid = 26_123
+        let viewStarted = expectation(description: "view request traps CID behind the fixture gate")
+        let earlyHTML = expectation(description: "no HTML bootstrap while CID is unknown")
+        earlyHTML.isInverted = true
+        let detailGate = DispatchSemaphore(value: 0)
+        let detailReleased = RequestContractCounter()
+        let recorder = RequestContractRecorder()
+        let wbiJSON = Self.playableDASHResponse(quality: 80)
+        let webpageJSON = wbiJSON.replacingOccurrences(of: "video.example.com", with: "fallback.example.com")
+        let wbiWorks = startupRoute == .wbi
+        RequestContractURLProtocol.install { request in
+            recorder.record(request)
+            switch request.url?.path {
+            case "/x/web-interface/view":
+                viewStarted.fulfill()
+                _ = detailGate.wait(timeout: .now() + 5)
+                return Self.response(
+                    for: request, body: #"{"code":0,"data":{"bvid":"\#(bvid)","aid":98765,"cid":\#(cid),"title":"metadata first"}}"#)
+            case "/x/web-interface/nav":
+                return Self.response(
+                    for: request, body: #"{"code":0,"data":{"wbi_img":{"img_url":"https://i.example.com/abc.png","sub_url":"https://i.example.com/def.png"}}}"#)
+            case "/x/player/wbi/playurl":
+                return Self.response(
+                    for: request, body: wbiWorks ? wbiJSON : #"{"code":-352,"message":"risk control","data":null}"#)
+            default:
+                return Self.response(for: request, body: #"{"code":-404,"message":"unexpected"}"#)
+            }
+        }
+        defer {
+            detailGate.signal()
+            RequestContractURLProtocol.reset()
+        }
+        let api = try makeAPI(
+            cookieHeader: "SESSDATA=session-value; DedeUserID=1001", playURLCache: PlayURLCache(),
+            webPagePlayInfoStreamFetch: { request, _ in
+                recorder.record(request)
+                if detailReleased.currentValue == 0 { earlyHTML.fulfill() }
+                return BiliWebPagePlayInfoStreamResult(
+                    json: webpageJSON, fullPageData: nil, receivedByteCount: webpageJSON.utf8.count,
+                    expectedByteCount: Int64(webpageJSON.utf8.count), elapsedMilliseconds: 1)
+            })
+        if startupRoute == .webpageOnly {
+            let snapshot = api.requestSnapshot(purpose: .playback)
+            let key = BiliAPIClient.startupWBIRouteHintKey(
+                bvid: bvid, cid: cid, requestedQuality: 80, accountMID: snapshot.currentUserMID,
+                credentialVersion: snapshot.playbackCredentialVersion)
+            await api.state.storeStartupWBIRouteHint(.webpageOnly, for: key)
+        }
+
+        let seed = try JSONDecoder.bili.decode(
+            VideoItem.self, from: Data(#"{"bvid":"\#(bvid)","title":"no CID yet"}"#.utf8))
+        XCTAssertNil(seed.cid)
+        let preloadCenter = VideoPreloadCenter()
+        await preloadCenter.preloadPlayInfo(
+            seed, api: api, preferredQuality: 80, priority: .userInitiated, preloadSource: "dynamic")
+        await fulfillment(of: [viewStarted, earlyHTML], timeout: 0.5)
+        XCTAssertEqual(recorder.requests.compactMap(\.url?.path), ["/x/web-interface/view"])
+
+        _ = detailReleased.increment()
+        detailGate.signal()
+        let detail = try await preloadCenter.detail(for: bvid, api: api)
+        XCTAssertEqual(detail.cid, cid)
+        let cached = await preloadCenter.cachedOrPendingPlayURL(
+            for: bvid, cid: cid, page: nil, waitsForPending: true, preferredQuality: 80,
+            maximumPendingWait: 3_000_000_000)
+        let expectedHost = startupRoute == .wbi ? "video.example.com" : "fallback.example.com"
+        XCTAssertEqual(cached?.dash?.video?.first?.baseURL, "https://\(expectedHost)/video.m4s")
+
+        let wbi = recorder.requests.filter { $0.url?.path == "/x/player/wbi/playurl" }
+        if startupRoute == .webpageOnly {
+            XCTAssertTrue(wbi.isEmpty)
+        } else {
+            XCTAssertFalse(wbi.isEmpty)
+            XCTAssertTrue(wbi.allSatisfy { Self.queryValue(named: "cid", in: $0) == String(cid) })
+        }
+        if startupRoute != .wbi {
+            XCTAssertTrue(recorder.requests.contains { $0.url?.host == "www.bilibili.com" })
+        }
+    }
     @MainActor func testStartupRaceWaitsForWBIFailureBeforeReturningWebpageFallback() async throws {
         await BiliAPIResponseMemoryCache.shared.clear()
         let wbiStarted = expectation(description: "WBI request started")

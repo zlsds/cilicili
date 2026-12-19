@@ -328,7 +328,7 @@ nonisolated struct DanmakuStabilityReport: Codable, Equatable, Sendable {
     private var bannerClearTask: Task<Void, Never>?
     private var warmupDelaySeconds: TimeInterval = 0
     private var warmupOriginTimestamp: CFTimeInterval?
-    private var originalIdleTimerDisabled: Bool?
+    private var diagnosticWakeLease: PlaybackDisplayWakeCoordinator.DiagnosticLease?
 
     private var currentVideoID = "-"
     private var currentQuality = "-"
@@ -490,9 +490,8 @@ nonisolated struct DanmakuStabilityReport: Codable, Equatable, Sendable {
         liveCacheHitPercent = 100
         liveSevereHitches = 0
 
-        if originalIdleTimerDisabled == nil {
-            originalIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
-            UIApplication.shared.isIdleTimerDisabled = true
+        if diagnosticWakeLease == nil {
+            diagnosticWakeLease = PlaybackDisplayWakeCoordinator.shared.acquireDiagnosticWake()
         }
         if backgroundObserver == nil {
             backgroundObserver = NotificationCenter.default.addObserver(
@@ -521,8 +520,7 @@ nonisolated struct DanmakuStabilityReport: Codable, Equatable, Sendable {
         displayLink = nil
         if let backgroundObserver { NotificationCenter.default.removeObserver(backgroundObserver) }
         backgroundObserver = nil
-        if let originalIdleTimerDisabled { UIApplication.shared.isIdleTimerDisabled = originalIdleTimerDisabled }
-        originalIdleTimerDisabled = nil
+        diagnosticWakeLease = nil
         DanmakuStabilityStressStore.shared.clear()
 
         let finalTimestamp = lastFrameTimestamp ?? windowStartTimestamp

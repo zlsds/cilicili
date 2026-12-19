@@ -248,7 +248,9 @@ struct HomeFeedScrollView<FeedContent: View>: View {
                 }
             }.scrollBounceBehavior(.always, axes: .vertical).duoCoverFullWidthContainer().defersRemoteImageLoadsDuringFastScroll().background(
                 layout.homeFeedBackground
-            ).nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false).animation(
+            ).nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false).environment(
+                \.prefersSoftTopScrollEdgeEffect, true
+            ).animation(
                 reduceMotion ? nil : .smooth(duration: 0.24), value: layout
             ).overlay {
                 if case .failed(let message) = emptyStatePresentation {

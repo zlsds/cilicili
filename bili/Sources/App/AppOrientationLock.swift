@@ -292,14 +292,49 @@ struct NavigationHistoryEntry: Identifiable, Equatable {
     let title: String
 }
 
+nonisolated enum NavigationHistoryDestinationRole: Equatable, Sendable {
+    case page
+    case video
+}
+
+@MainActor final class NavigationHistoryCallerReference: ObservableObject {
+    weak var hostingController: UIViewController?
+    weak var navigationController: UINavigationController?
+    init(
+        hostingController: UIViewController? = nil, navigationController: UINavigationController? = nil
+    ) {
+        self.hostingController = hostingController
+        self.navigationController = navigationController
+    }
+    func update(hostingController: UIViewController, navigationController: UINavigationController) {
+        self.hostingController = hostingController
+        self.navigationController = navigationController
+    }
+}
+
 @MainActor final class NavigationHistoryController: ObservableObject {
+    struct VideoOriginReturnPlan: Equatable {
+        let pathDepth: Int
+        let removalCount: Int
+        let activeControllerID: ObjectIdentifier
+        let targetControllerID: ObjectIdentifier
+    }
+
     @Published private(set) var entries: [NavigationHistoryEntry] = []
     weak var navigationController: UINavigationController?
     private var titles: [ObjectIdentifier: String] = [:]
+    private var roles: [ObjectIdentifier: NavigationHistoryDestinationRole] = [:]
     func register(title: String, controller: UIViewController, in navigation: UINavigationController) {
         guard navigationController == nil || navigationController === navigation else { return }
         navigationController = navigation
-        titles[ObjectIdentifier(controller)] = title
+        let id = ObjectIdentifier(controller)
+        titles[id] = title
+        if roles[id] == nil { roles[id] = .page }
+    }
+    func register(role: NavigationHistoryDestinationRole, controller: UIViewController, in navigation: UINavigationController) {
+        guard navigationController == nil || navigationController === navigation else { return }
+        navigationController = navigation
+        roles[ObjectIdentifier(controller)] = role
     }
     func refresh(pathDepth: Int, rootTitle: String) {
         guard let controllers = navigationController?.viewControllers, controllers.count == pathDepth + 1 else {
@@ -308,6 +343,7 @@ struct NavigationHistoryEntry: Identifiable, Equatable {
         }
         let liveIDs = Set(controllers.map(ObjectIdentifier.init))
         titles = titles.filter { liveIDs.contains($0.key) }
+        roles = roles.filter { liveIDs.contains($0.key) }
         let history = controllers.dropLast().enumerated().reversed().map { depth, controller in
             NavigationHistoryEntry(
                 id: ObjectIdentifier(controller), depth: depth,
@@ -334,6 +370,63 @@ struct NavigationHistoryEntry: Identifiable, Equatable {
         else { return nil }
         return pathDepth - entry.depth
     }
+    private func activeCallerController(for caller: NavigationHistoryCallerReference?) -> UIViewController? {
+        guard let navigationController, let callerNavigation = caller?.navigationController,
+            callerNavigation === navigationController, let callerController = caller?.hostingController
+        else { return nil }
+        let controllers = navigationController.viewControllers
+        var cursor: UIViewController? = callerController
+        while let controller = cursor {
+            if controllers.contains(where: { $0 === controller }) {
+                return controller === controllers.last ? controller : nil
+            }
+            if controller is UINavigationController || controller is UITabBarController { break }
+            cursor = controller.parent
+        }
+        return nil
+    }
+    func callerMatchesOwningStack(_ caller: NavigationHistoryCallerReference?) -> Bool {
+        activeCallerController(for: caller) != nil
+    }
+    func videoOriginReturnPlan(pathDepth: Int, caller: NavigationHistoryCallerReference?) -> VideoOriginReturnPlan? {
+        guard let navigationController, navigationController.transitionCoordinator == nil,
+            let active = activeCallerController(for: caller)
+        else { return nil }
+        let controllers = navigationController.viewControllers
+        guard pathDepth > 0, controllers.count == pathDepth + 1, controllers.last === active,
+            roles[ObjectIdentifier(active)] == .video
+        else { return nil }
+        var headIndex = controllers.count - 1
+        while headIndex > 0, roles[ObjectIdentifier(controllers[headIndex - 1])] == .video {
+            headIndex -= 1
+        }
+        let targetIndex = headIndex - 1
+        guard targetIndex >= 0 else { return nil }
+        let target = controllers[targetIndex]
+        guard roles[ObjectIdentifier(target)] == .page else { return nil }
+        let removalCount = pathDepth - targetIndex
+        guard removalCount > 0, removalCount <= pathDepth else { return nil }
+        return VideoOriginReturnPlan(
+            pathDepth: pathDepth, removalCount: removalCount,
+            activeControllerID: ObjectIdentifier(active), targetControllerID: ObjectIdentifier(target))
+    }
+    func validateVideoOriginReturnPlan(
+        _ plan: VideoOriginReturnPlan, pathDepth: Int, caller: NavigationHistoryCallerReference?
+    ) -> Bool {
+        guard let navigationController, navigationController.transitionCoordinator == nil,
+            plan.pathDepth == pathDepth, plan.removalCount > 0, pathDepth >= plan.removalCount,
+            navigationController.viewControllers.count == pathDepth + 1,
+            let active = activeCallerController(for: caller),
+            ObjectIdentifier(active) == plan.activeControllerID
+        else { return false }
+        let controllers = navigationController.viewControllers
+        let targetIndex = pathDepth - plan.removalCount
+        guard targetIndex >= 0, targetIndex < controllers.count,
+            ObjectIdentifier(controllers[targetIndex]) == plan.targetControllerID,
+            roles[plan.activeControllerID] == .video, roles[plan.targetControllerID] == .page
+        else { return false }
+        return true
+    }
 }
 
 struct NavigationHistoryContext {
@@ -346,10 +439,35 @@ struct NavigationHistoryContext {
         path.wrappedValue.removeLast(count)
     }
     func popOne() { if !path.wrappedValue.isEmpty { path.wrappedValue.removeLast() } }
+    func ownsCaller(_ caller: NavigationHistoryCallerReference?) -> Bool {
+        controller.callerMatchesOwningStack(caller)
+    }
+    func prepareReturnToOrigin(caller: NavigationHistoryCallerReference?)
+        -> NavigationHistoryController.VideoOriginReturnPlan?
+    {
+        controller.videoOriginReturnPlan(pathDepth: path.wrappedValue.count, caller: caller)
+    }
+    @discardableResult
+    func commitReturnToOrigin(
+        _ plan: NavigationHistoryController.VideoOriginReturnPlan,
+        caller: NavigationHistoryCallerReference?, beforePop: (() -> Void)? = nil
+    ) -> Bool {
+        let pathDepth = path.wrappedValue.count
+        guard controller.validateVideoOriginReturnPlan(plan, pathDepth: pathDepth, caller: caller) else { return false }
+        beforePop?()
+        path.wrappedValue.removeLast(plan.removalCount)
+        return true
+    }
+    @discardableResult
+    func returnToOrigin(caller: NavigationHistoryCallerReference?, beforePop: (() -> Void)? = nil) -> Bool {
+        guard let plan = prepareReturnToOrigin(caller: caller) else { return false }
+        return commitReturnToOrigin(plan, caller: caller, beforePop: beforePop)
+    }
 }
 
 extension EnvironmentValues {
     @Entry var navigationHistoryBackAction: (() -> Void)? = nil
+    @Entry var navigationHistoryReturnToOriginAction: (() -> Void)? = nil
     @Entry var navigationHistoryContext: NavigationHistoryContext? = nil
 }
 
@@ -357,7 +475,15 @@ extension View {
     func navigationHistoryStack(path: Binding<NavigationPath>, rootTitle: String) -> some View {
         modifier(NavigationHistoryStackModifier(path: path, rootTitle: rootTitle))
     }
-    func navigationHistoryTitle(_ title: String) -> some View { modifier(NavigationHistoryTitleModifier(title: title)) }
+    func navigationHistoryTitle(_ title: String) -> some View {
+        modifier(NavigationHistoryTitleModifier(title: title, role: nil, caller: nil))
+    }
+    func navigationHistoryRole(_ role: NavigationHistoryDestinationRole) -> some View {
+        modifier(NavigationHistoryTitleModifier(title: nil, role: role, caller: nil))
+    }
+    func navigationHistoryCaller(_ caller: NavigationHistoryCallerReference) -> some View {
+        modifier(NavigationHistoryTitleModifier(title: nil, role: nil, caller: caller))
+    }
 }
 
 private struct NavigationHistoryStackModifier: ViewModifier {
@@ -375,27 +501,45 @@ private struct NavigationHistoryStackModifier: ViewModifier {
 }
 
 private struct NavigationHistoryTitleModifier: ViewModifier {
-    let title: String
+    let title: String?
+    let role: NavigationHistoryDestinationRole?
+    let caller: NavigationHistoryCallerReference?
     @Environment(\.navigationHistoryContext) private var history
     func body(content: Content) -> some View {
-        content.background { NavigationHistoryTitleProbe(title: title, history: history).allowsHitTesting(false) }
+        content.background {
+            NavigationHistoryTitleProbe(title: title, role: role, caller: caller, history: history)
+                .allowsHitTesting(false)
+        }
     }
 }
 
 private struct NavigationHistoryTitleProbe: UIViewControllerRepresentable {
-    let title: String
+    let title: String?
+    let role: NavigationHistoryDestinationRole?
+    let caller: NavigationHistoryCallerReference?
     let history: NavigationHistoryContext?
-    func makeUIViewController(context: Context) -> Controller { Controller(title: title, history: history) }
+    func makeUIViewController(context: Context) -> Controller {
+        Controller(title: title, role: role, caller: caller, history: history)
+    }
     func updateUIViewController(_ controller: Controller, context: Context) {
         controller.historyTitle = title
+        controller.role = role
+        controller.caller = caller
         controller.history = history
         controller.scheduleRefresh()
     }
     final class Controller: UIViewController {
-        var historyTitle: String
+        var historyTitle: String?
+        var role: NavigationHistoryDestinationRole?
+        var caller: NavigationHistoryCallerReference?
         var history: NavigationHistoryContext?
-        init(title: String, history: NavigationHistoryContext?) {
+        init(
+            title: String?, role: NavigationHistoryDestinationRole?, caller: NavigationHistoryCallerReference?,
+            history: NavigationHistoryContext?
+        ) {
             historyTitle = title
+            self.role = role
+            self.caller = caller
             self.history = history
             super.init(nibName: nil, bundle: nil)
         }
@@ -410,16 +554,24 @@ private struct NavigationHistoryTitleProbe: UIViewControllerRepresentable {
             refresh()
         }
         func scheduleRefresh() {
-            guard history != nil else { return }
+            guard history != nil || caller != nil else { return }
             DispatchQueue.main.async { [weak self] in self?.refresh() }
         }
         private func refresh() {
-            guard let history, let navigation = navigationController else { return }
+            guard let navigation = navigationController else { return }
             var ancestor = parent
             while let controller = ancestor {
                 if navigation.viewControllers.contains(where: { $0 === controller }) {
-                    history.controller.register(title: historyTitle, controller: controller, in: navigation)
-                    history.refresh()
+                    caller?.update(hostingController: controller, navigationController: navigation)
+                    if let history {
+                        if let historyTitle {
+                            history.controller.register(title: historyTitle, controller: controller, in: navigation)
+                        }
+                        if let role {
+                            history.controller.register(role: role, controller: controller, in: navigation)
+                        }
+                        history.refresh()
+                    }
                     return
                 }
                 ancestor = controller.parent

@@ -348,11 +348,13 @@ extension VideoDetailViewModel {
             guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel,
                 let variant = self.selectedPlayVariant
             else { return }
+            let preservedIntent = playerViewModel.consumeFailurePlaybackIntent()
             self.finishPlaybackStartupWaiters(with: .failed)
             if self.restoreCompatibleVideoListenAudioAfterFailure(message) { return }
             if self.restoreVideoAfterVideoListenFailure(message) { return }
             self.handlePlaybackError(
-                message ?? PlayerEngineError.unsupportedMedia.localizedDescription, reason: reason, for: variant)
+                message ?? PlayerEngineError.unsupportedMedia.localizedDescription, reason: reason, for: variant,
+                preservedPlaybackIntent: preservedIntent)
         }
         playerViewModel.onBufferingPressure = { [weak self, weak playerViewModel] count in
             guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel else { return }

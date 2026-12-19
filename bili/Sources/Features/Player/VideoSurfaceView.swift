@@ -439,7 +439,7 @@ final class VideoSurfaceContainerView: UIView {
         let target = CGRect(origin: .zero, size: drawableView.bounds.size)
         let targetPosition = CGPoint(x: target.midX, y: target.midY)
         let nativeView = nativePlayerViewController.viewIfLoaded
-        for subview in drawableView.subviews where subview !== nativeView {
+        for subview in drawableView.subviews where subview !== nativeView && !(subview is MPVMetalHostView) {
             let hasAnimations = !(subview.layer.animationKeys()?.isEmpty ?? true)
             if subview.frame != target || hasAnimations {
                 UIView.performWithoutAnimation {
@@ -511,6 +511,7 @@ final class VideoSurfaceContainerView: UIView {
     }
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        playerViewModel?.updateDisplayWakeIfActive()
         if window == nil {
             removeNativePlayerViewController()
         } else if isNativePlaybackControllerEnabled { installNativePlayerViewControllerIfPossible() }

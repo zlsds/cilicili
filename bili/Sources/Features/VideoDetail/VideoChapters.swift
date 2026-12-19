@@ -134,12 +134,41 @@ nonisolated struct VideoChapterSplitLayout: Equatable {
         point.x >= playerWidth && point.x <= canvasSize.width && point.y >= 0 && point.y <= canvasSize.height
     }
 
-    @MainActor static func applyPresentation(_ layout: Self?, to layers: [CALayer]) {
-        let transform = layout?.presentationTransform ?? .identity
+    @MainActor static func applyPresentation(
+        _ layout: Self?, to layers: [CALayer], timing: VideoChapterPanelMotion.Timing? = nil
+    ) {
+        let target = CATransform3DMakeAffineTransform(layout?.presentationTransform ?? .identity)
+        // The live picture is first. Start the snapshot from that same transform even when it was hidden.
+        let source = layers.first
+        let from = source?.presentation()?.transform ?? source?.transform ?? CATransform3DIdentity
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layers.forEach { $0.setAffineTransform(transform) }
+        for layer in layers {
+            layer.removeAnimation(forKey: VideoChapterPanelMotion.Timing.layerKey)
+            layer.transform = target
+            if let timing, !CATransform3DEqualToTransform(from, target) {
+                let animation = CABasicAnimation(keyPath: "transform")
+                animation.fromValue = NSValue(caTransform3D: from)
+                animation.toValue = NSValue(caTransform3D: target)
+                animation.duration = timing.duration
+                animation.timingFunction = timing.mediaTimingFunction
+                layer.add(animation, forKey: VideoChapterPanelMotion.Timing.layerKey)
+            }
+        }
         CATransaction.commit()
+    }
+}
+
+/// Visual clip for the moving picture; the actual player and controls still use their fixed layout sizes.
+struct VideoChapterPictureClip: Shape {
+    var width: CGFloat
+    var animatableData: CGFloat {
+        get { width }
+        set { width = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        Path(CGRect(x: rect.minX, y: rect.minY, width: max(0, min(width, rect.width)), height: rect.height))
     }
 }
 
@@ -172,12 +201,31 @@ struct VideoChapterButton: View {
     }
 }
 
-/// Pure motion policy for the landscape chapter panel's content-only open/close transition.
-/// The opaque column and compositor layer transform remain un-animated to avoid dragging video or danmaku.
+/// The sidebar and the picture compositor share a curve. Neither changes the renderer or danmaku bounds.
 nonisolated struct VideoChapterPanelMotion: Equatable, Sendable {
-    static let openDuration: TimeInterval = 0.28
-    static let closeDuration: TimeInterval = 0.26
-    static let travelDistance: CGFloat = 14
+    enum Timing: Equatable, Sendable {
+        case open
+        case close
+
+        static let layerKey = "videoChapterSplit.transform"
+
+        var duration: TimeInterval { self == .open ? 0.32 : 0.30 }
+
+        private var curve: (Double, Double, Double, Double) {
+            // Accelerate briefly, then settle; no overshoot across the moving sidebar edge.
+            self == .open ? (0.20, 0.72, 0.32, 1) : (0.32, 0, 0.24, 1)
+        }
+
+        var swiftUIAnimation: Animation {
+            let (x1, y1, x2, y2) = curve
+            return .timingCurve(x1, y1, x2, y2, duration: duration)
+        }
+
+        var mediaTimingFunction: CAMediaTimingFunction {
+            let (x1, y1, x2, y2) = curve
+            return CAMediaTimingFunction(controlPoints: Float(x1), Float(y1), Float(x2), Float(y2))
+        }
+    }
 
     enum Phase: Equatable, Sendable {
         case hidden
@@ -189,15 +237,6 @@ nonisolated struct VideoChapterPanelMotion: Equatable, Sendable {
     private(set) var generation: UInt64 = 0
 
     var isDismissing: Bool { phase == .dismissing }
-
-    static func visualProgress(phase: Phase, isRevealed: Bool, reduceMotion: Bool) -> Double {
-        if reduceMotion { return phase == .visible ? 1 : 0 }
-        return isRevealed ? 1 : 0
-    }
-
-    static func offsetX(phase: Phase, isRevealed: Bool, reduceMotion: Bool) -> CGFloat {
-        travelDistance * CGFloat(1 - visualProgress(phase: phase, isRevealed: isRevealed, reduceMotion: reduceMotion))
-    }
 
     mutating func beginOpen() -> UInt64 {
         generation &+= 1
@@ -232,62 +271,27 @@ nonisolated struct VideoChapterPanelMotion: Equatable, Sendable {
     }
 }
 
-/// The opaque column and its compositor layout stay un-animated; only the list content slides and fades.
-struct VideoChapterPanelTransition: ViewModifier {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let phase: VideoChapterPanelMotion.Phase
-    @State private var isRevealed = false
-
-    func body(content: Content) -> some View {
-        let progress = VideoChapterPanelMotion.visualProgress(
-            phase: phase, isRevealed: isRevealed, reduceMotion: reduceMotion)
-        let offsetX = VideoChapterPanelMotion.offsetX(
-            phase: phase, isRevealed: isRevealed, reduceMotion: reduceMotion)
-        content.offset(x: offsetX).opacity(progress)
-            .allowsHitTesting(phase == .visible)
-            .task {
-                guard phase == .visible else { return }
-                if reduceMotion {
-                    isRevealed = true
-                    return
-                }
-                await Task.yield()
-                guard !Task.isCancelled, phase == .visible else { return }
-                withAnimation(.easeOut(duration: VideoChapterPanelMotion.openDuration)) {
-                    isRevealed = true
-                }
-            }
-            .onChange(of: phase) { _, next in
-                if reduceMotion {
-                    isRevealed = next == .visible
-                    return
-                }
-                switch next {
-                case .visible:
-                    withAnimation(.easeOut(duration: VideoChapterPanelMotion.openDuration)) {
-                        isRevealed = true
-                    }
-                case .dismissing:
-                    withAnimation(.easeInOut(duration: VideoChapterPanelMotion.closeDuration)) {
-                        isRevealed = false
-                    }
-                case .hidden:
-                    isRevealed = false
-                }
-            }
-    }
-}
-
 struct VideoChapterList: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AccessibilityFocusState(for: .voiceOver) private var isHeadingFocused: Bool
-    @ObservedObject var clock: PlayerPlaybackClock
+    @State private var currentID: TimeInterval?
+    let clock: PlayerPlaybackClock
     let timeline: VideoChapterTimeline
     let select: (VideoChapterTimeline.Chapter) -> Void
     let close: () -> Void
 
+    init(
+        clock: PlayerPlaybackClock, timeline: VideoChapterTimeline,
+        select: @escaping (VideoChapterTimeline.Chapter) -> Void, close: @escaping () -> Void
+    ) {
+        self.clock = clock
+        self.timeline = timeline
+        self.select = select
+        self.close = close
+        _currentID = State(initialValue: timeline.current(at: clock.currentTime)?.id)
+    }
+
     var body: some View {
-        let currentID = timeline.current(at: clock.currentTime)?.id
         let rowLayout = dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 12))
@@ -325,6 +329,9 @@ struct VideoChapterList: View {
                     if let currentID { reader.scrollTo(currentID, anchor: .center) }
                 }
             }
+        }.onReceive(clock.$currentTime.map { timeline.current(at: $0)?.id }.removeDuplicates()) { id in
+            // Highlight changes only at chapter boundaries, not at every playback clock tick.
+            if currentID != id { currentID = id }
         }.accessibilityIdentifier("ui.player.chapters.list").task {
             await Task.yield()
             if !Task.isCancelled { isHeadingFocused = true }

@@ -251,7 +251,8 @@ extension VideoDetailViewModel {
     }
     func handlePlaybackError(
         _ message: String, reason: HLSBridgeFailureReason?, for failedVariant: PlayVariant,
-        source: VideoDetailPlaybackRecoveryFailureSource = .playerCallback
+        source: VideoDetailPlaybackRecoveryFailureSource = .playerCallback,
+        preservedPlaybackIntent: Bool? = nil
     ) {
         let fallbackVariant = playbackFallbackVariant(excluding: failedVariant)
         let decision = playbackRecoveryCoordinator.receiveFailure(
@@ -268,25 +269,25 @@ extension VideoDetailViewModel {
         guard decision.shouldHandleFailure else { return }
         if decision.shouldMarkFailedVariant { failedPlayVariantIDs.insert(failedVariant.id) }
         if decision.shouldRefreshCDN {
-            let avoidanceReason =
-                reason.map {
-                    "playbackError reason=\($0.category.rawValue)\($0.statusCode.map { " status=\($0)" } ?? "")"
-                } ?? "playbackError"
-            temporarilyAvoidCurrentAutomaticPlaybackCDN(reason: avoidanceReason)
+            // Recover this playback, but keep the app-wide recommendation measurement-driven.
             PlaybackCDNProbeCoordinator.shared.refreshForPlaybackPressure(libraryStore: libraryStore)
         }
         switch decision.action {
         case .ignore: return
         case .reloadPlayURL:
-            schedulePlaybackRecoveryReload(after: message, failedVariant: failedVariant, reason: reason)
+            schedulePlaybackRecoveryReload(
+                after: message, failedVariant: failedVariant, reason: reason,
+                preservedPlaybackIntent: preservedPlaybackIntent)
         case .exhausted: playbackFallbackMessage = "当前线路多次恢复失败，请稍后重试或手动切换清晰度"
         case .switchVariant:
             guard let fallbackVariant else {
-                schedulePlaybackRecoveryReload(after: message, failedVariant: failedVariant, reason: reason)
+                schedulePlaybackRecoveryReload(
+                    after: message, failedVariant: failedVariant, reason: reason,
+                    preservedPlaybackIntent: preservedPlaybackIntent)
                 return
             }
             let resumeTime = currentPlaybackResumeTime()
-            let shouldResumePlayback = currentPlaybackIntent()
+            let shouldResumePlayback = preservedPlaybackIntent ?? currentPlaybackIntent()
             let playbackRate = stablePlayerViewModel?.playbackRate ?? .x10
             let fallbackContext = VideoDetailPlaybackFallbackContext(
                 failedVariant: failedVariant, fallbackVariant: fallbackVariant)
@@ -364,7 +365,8 @@ extension VideoDetailViewModel {
         return parts
     }
     @discardableResult func schedulePlaybackRecoveryReload(
-        after message: String, failedVariant: PlayVariant, reason: HLSBridgeFailureReason? = nil
+        after message: String, failedVariant: PlayVariant, reason: HLSBridgeFailureReason? = nil,
+        preservedPlaybackIntent: Bool? = nil
     ) -> Bool {
         guard playbackRecoveryAttemptCount < Self.playbackRecoveryReloadAttemptLimit, !playURLState.isLoading,
             !isPlaybackInvalidatedForNavigation
@@ -372,7 +374,9 @@ extension VideoDetailViewModel {
         playbackRecoveryAttemptCount += 1
         let attempt = playbackRecoveryAttemptCount
         let resumeTime = currentPlaybackResumeTime()
-        let shouldResumePlayback = currentPlaybackIntent()
+        let shouldResumePlayback = preservedPlaybackIntent ?? currentPlaybackIntent()
+        let initialPlayer = stablePlayerViewModel
+        let initialPauseGeneration = initialPlayer?.explicitPauseGeneration
         let playbackRate = stablePlayerViewModel?.playbackRate ?? .x10
         let (aid, bvid, cid, failedVariantID) = (detail.aid, detail.bvid, selectedCID, failedVariant.id)
         cancelPlaybackRecoveryReloadTask(advancesGeneration: false)
@@ -435,8 +439,12 @@ extension VideoDetailViewModel {
             self.recordPlaybackRecoveryStage(
                 "playerRecreated", status: "started", attempt: attempt, failedVariant: failedVariant, reason: reason,
                 extraParts: ["selectedQ=\(self.selectedPlayVariant?.quality ?? 0)"])
+            let didPauseDuringReload =
+                initialPlayer != nil && self.stablePlayerViewModel === initialPlayer
+                && self.stablePlayerViewModel?.explicitPauseGeneration != initialPauseGeneration
+            let resolvedShouldResumePlayback = didPauseDuringReload ? false : shouldResumePlayback
             self.updateStablePlayerViewModelIfNeeded(
-                resumeTimeOverride: resumeTime, shouldResumePlayback: shouldResumePlayback,
+                resumeTimeOverride: resumeTime, shouldResumePlayback: resolvedShouldResumePlayback,
                 playbackRateOverride: playbackRate)
         }
         return true
@@ -448,6 +456,7 @@ extension VideoDetailViewModel {
     }
     func prepareHistoryResumeBeforeApplyingPlayURL(_ data: PlayURLData, cid: Int) async -> Bool {
         guard stablePlayerViewModel == nil, playbackOptions.resumesPlaybackHistory else { return false }
+        discardPendingCloudHistoryIfStale()
         if VideoDetailPlaybackHistorySelectionPolicy.preservesManualPage(
             manuallySelectedCID: manuallySelectedPageCID, currentCID: cid)
         {
@@ -490,6 +499,7 @@ extension VideoDetailViewModel {
         return selectedCID != cid
     }
     func consumePendingPlaybackHistoryResumeTime(for cid: Int?) -> TimeInterval? {
+        discardPendingCloudHistoryIfStale()
         guard stablePlayerViewModel == nil, let resumeTime = pendingPlaybackHistoryResumeTime, resumeTime > 0.25 else {
             return nil
         }
@@ -499,32 +509,28 @@ extension VideoDetailViewModel {
         return resumeTime
     }
     private func prepareCloudHistoryResumeIfNeeded(currentCID: Int) async {
-        guard
-            !VideoDetailPlaybackHistorySelectionPolicy.preservesManualPage(
-                manuallySelectedCID: manuallySelectedPageCID, currentCID: currentCID), !didResolveCloudHistoryResume,
-            !libraryStore.incognitoModeEnabled, let aid = detail.aid
+        guard manuallySelectedPageCID == nil, !didResolveCloudHistoryResume, let aid = detail.aid,
+            let request = api.cloudHistoryReadRequest()
         else { return }
         let bvid = detail.bvid
         beginCloudHistoryResumeFetchIfNeeded()
         didResolveCloudHistoryResume = true
-        guard let task = cloudHistoryResumeTask, cloudHistoryResumeTaskAid == aid else { return }
+        guard let fetch = cloudHistoryResumeFetch, fetch.aid == aid, fetch.identity == request.identity else { return }
+        let task = fetch.task
         let grace = PlaybackEnvironment.current.preferredCloudHistoryStartupGrace
         let finishedInTime = await PendingTaskDeadline.finishes(task, within: grace)
-        if cloudHistoryResumeTaskAid == aid {
-            cloudHistoryResumeTask = nil
-            cloudHistoryResumeTaskAid = nil
-        }
+        if cloudHistoryResumeFetch?.id == fetch.id { cloudHistoryResumeFetch = nil }
         if finishedInTime {
             let history = await task.value
-            guard let history, !Task.isCancelled, !isPlaybackInvalidatedForNavigation, detail.bvid == bvid,
-                selectedCID == currentCID
+            guard let history, !Task.isCancelled,
+                canApplyCloudHistoryResume(identity: fetch.identity, currentCID: currentCID, bvid: bvid)
             else { return }
             let targetCID = matchingHistoryCID(history.lastPlayCid) ?? currentCID
             if let resumeTime = history.resumeTime(
                 duration: detail.duration.map(TimeInterval.init),
                 minimumProgress: TimeInterval(libraryStore.playbackHistorySyncThresholdSeconds))
             {
-                setPendingPlaybackHistoryResumeTime(resumeTime, cid: targetCID)
+                setPendingPlaybackHistoryResumeTime(resumeTime, cid: targetCID, cloudIdentity: fetch.identity)
             }
             if targetCID != currentCID { selectedCID = targetCID }
         } else {
@@ -532,12 +538,18 @@ extension VideoDetailViewModel {
                 "cloudHistoryResumeDeferred graceMs=\(grace / 1_000_000) aid=\(aid, privacy: .public)")
             Task { @MainActor [weak self] in
                 let history = await task.value
-                self?.applyLateCloudHistory(history, currentCID: currentCID, bvid: bvid)
+                self?.applyLateCloudHistory(history, identity: request.identity, currentCID: currentCID, bvid: bvid)
             }
         }
     }
-    private func applyLateCloudHistory(_ history: VideoHistoryProgress?, currentCID: Int, bvid: String) {
-        guard let history, !isPlaybackInvalidatedForNavigation, detail.bvid == bvid, selectedCID == currentCID else {
+    private func canApplyCloudHistoryResume(identity: CloudHistoryReadIdentity, currentCID: Int, bvid: String) -> Bool {
+        !isPlaybackInvalidatedForNavigation && detail.bvid == bvid && selectedCID == currentCID
+            && manuallySelectedPageCID == nil && api.cloudHistoryReadRequest()?.identity == identity
+    }
+    func applyLateCloudHistory(_ history: VideoHistoryProgress?, identity: CloudHistoryReadIdentity,
+        currentCID: Int, bvid: String
+    ) {
+        guard let history, canApplyCloudHistoryResume(identity: identity, currentCID: currentCID, bvid: bvid) else {
             return
         }
         let targetCID = matchingHistoryCID(history.lastPlayCid) ?? currentCID
@@ -545,10 +557,17 @@ extension VideoDetailViewModel {
         let resumeTime = history.resumeTime(
             duration: durationHint, minimumProgress: TimeInterval(libraryStore.playbackHistorySyncThresholdSeconds))
         guard let player = stablePlayerViewModel, !player.isTerminated else {
-            if let resumeTime { setPendingPlaybackHistoryResumeTime(resumeTime, cid: targetCID) }
+            if let resumeTime {
+                setPendingPlaybackHistoryResumeTime(resumeTime, cid: targetCID, cloudIdentity: identity)
+            }
             if targetCID != currentCID {
                 selectedCID = targetCID
-                Task { @MainActor [weak self] in await self?.loadPlayURL() }
+                Task { @MainActor [weak self] in
+                    guard let self,
+                        self.canApplyCloudHistoryResume(identity: identity, currentCID: targetCID, bvid: bvid)
+                    else { return }
+                    await self.loadPlayURL()
+                }
             }
             return
         }
@@ -564,9 +583,9 @@ extension VideoDetailViewModel {
             while let player, !player.isTerminated, !player.hasPresentedPlayback, ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(50))
             }
-            guard let self, let player, !player.isTerminated, !self.isPlaybackInvalidatedForNavigation,
-                self.detail.bvid == bvid, self.selectedCID == currentCID, player.lastUserSeekAt == nil,
-                player.currentTime < resumeTime
+            guard let self, let player, !player.isTerminated, self.stablePlayerViewModel === player,
+                self.canApplyCloudHistoryResume(identity: identity, currentCID: currentCID, bvid: bvid),
+                player.lastUserSeekAt == nil, player.currentTime < resumeTime
             else { return }
             let duration = player.duration ?? self.detail.duration.map(TimeInterval.init) ?? 0
             guard duration > 0 else { return }
@@ -577,16 +596,18 @@ extension VideoDetailViewModel {
         }
     }
     func beginCloudHistoryResumeFetchIfNeeded() {
+        discardPendingCloudHistoryIfStale()
         guard playbackOptions.resumesPlaybackHistory, manuallySelectedPageCID == nil, !didResolveCloudHistoryResume,
-            pendingPlaybackHistoryResumeTime == nil, !libraryStore.incognitoModeEnabled, let aid = detail.aid, aid > 0,
-            cloudHistoryResumeTask == nil || cloudHistoryResumeTaskAid != aid
+            pendingPlaybackHistoryResumeTime == nil, let aid = detail.aid, aid > 0,
+            let request = api.cloudHistoryReadRequest()
         else { return }
-        cloudHistoryResumeTask?.cancel()
-        cloudHistoryResumeTaskAid = aid
+        if cloudHistoryResumeFetch?.aid == aid, cloudHistoryResumeFetch?.identity == request.identity { return }
+        cloudHistoryResumeFetch?.task.cancel()
         let api = api
-        cloudHistoryResumeTask = Task(priority: .userInitiated) {
-            await VideoPreloadCenter.shared.cloudHistoryProgress(for: aid, api: api)
+        let task = Task(priority: .userInitiated) {
+            await VideoPreloadCenter.shared.cloudHistoryProgress(for: aid, request: request, api: api)
         }
+        cloudHistoryResumeFetch = CloudHistoryResumeFetch(aid: aid, identity: request.identity, task: task)
     }
     private func redirectToHistoryCIDIfNeeded(_ rawCID: Int?, currentCID: Int) -> Bool {
         guard let targetCID = matchingHistoryCID(rawCID), targetCID != currentCID else { return false }
@@ -598,9 +619,19 @@ extension VideoDetailViewModel {
         guard let pages = detail.pages, !pages.isEmpty else { return rawCID }
         return pages.contains { $0.cid == rawCID } ? rawCID : nil
     }
-    private func setPendingPlaybackHistoryResumeTime(_ resumeTime: TimeInterval, cid: Int?) {
+    private func setPendingPlaybackHistoryResumeTime(_ resumeTime: TimeInterval, cid: Int?,
+        cloudIdentity: CloudHistoryReadIdentity? = nil
+    ) {
         pendingPlaybackHistoryResumeTime = resumeTime
         pendingPlaybackHistoryResumeCID = cid
+        pendingCloudHistoryIdentity = cloudIdentity
+    }
+    private func discardPendingCloudHistoryIfStale() {
+        guard let identity = pendingCloudHistoryIdentity, api.cloudHistoryReadRequest()?.identity != identity else {
+            return
+        }
+        pendingPlaybackHistoryResumeTime = nil
+        pendingPlaybackHistoryResumeCID = nil
     }
     @discardableResult func applyResumeTimeToCurrentPlayerIfPossible(
         _ resumeTime: TimeInterval, reason: String, shouldResumePlayback: Bool?, playbackRateOverride: BiliPlaybackRate?
@@ -739,30 +770,24 @@ extension VideoDetailViewModel {
             playURLElapsed ?? 0, prepareElapsed ?? 0, playerViewModel.bufferingCount
         )
         let hasStartupBuffering = bufferingCount > 0
-        let (status, reason, shouldAvoidCDN, penalty): (String, String, Bool, Int) =
+        let (status, reason, shouldRefreshCDN): (String, String, Bool) =
             if prepare >= 2_400 {
-                ("poor", "slowPrepare", true, 1)
+                ("poor", "slowPrepare", true)
             } else if playbackElapsed >= 3_400, hasStartupBuffering || prepare >= 1_800 {
-                ("poor", "slowFirstFrame", true, 1)
+                ("poor", "slowFirstFrame", true)
             } else if playURL >= 1_500 {
-                ("slow", "slowPlayURL", false, 0)
+                ("slow", "slowPlayURL", false)
             } else if playbackElapsed >= 2_600 || prepare >= 1_800 || hasStartupBuffering {
-                ("slow", hasStartupBuffering ? "startupBuffering" : "startupLatency", false, 0)
-            } else { ("healthy", "startupOK", false, 0) }
-        if let videoURL = variant.videoURL {
-            let transferMs = max(prepareElapsed ?? 0, min(playbackElapsed, 8_000))
-            let kbps = max((variant.bandwidth ?? variant.videoStream?.bandwidth ?? 0) / 1_000, 0)
-            if transferMs > 0, kbps > 0 || penalty > 0 {
-                PlaybackURLPreferenceStore.shared.recordPlaybackFeedback(
-                    url: videoURL, observedKilobitsPerSecond: kbps, transferMilliseconds: transferMs, bytes: 0,
-                    stallCount: penalty)
-            }
-        }
+                ("slow", hasStartupBuffering ? "startupBuffering" : "startupLatency", false)
+            } else { ("healthy", "startupOK", false) }
+        // Prepare/first-frame time and encoded bitrate are not measurements of a
+        // remote host's transfer latency/throughput. Keep them diagnostic only.
         PlayerMetricsLog.record(
             .network, metricsID: detail.bvid, title: detail.title,
             message: [
                 "qualityFeedback", "status=\(status)", "reason=\(reason)",
-                "action=\(shouldAvoidCDN ? "avoidCDN" : "observe")", "q=\(variant.quality)",
+                "action=\(shouldRefreshCDN && libraryStore.playbackCDNPreference == .automatic ? "refreshCDN" : "observe")",
+                "q=\(variant.quality)",
                 "cdn=\(diagnosticToken(cdnPreference.rawValue))",
                 "videoHost=\(diagnosticToken(variant.videoURL?.host ?? "-"))",
                 "audioHost=\(diagnosticToken(variant.audioURL?.host ?? "-"))",
@@ -770,8 +795,7 @@ extension VideoDetailViewModel {
                 "prepare=\(prepareElapsed.map { "\($0)ms" } ?? "-")", "firstFrame=\(playbackElapsed)ms",
                 "buffering=\(bufferingCount)",
             ].joined(separator: " "))
-        guard shouldAvoidCDN, libraryStore.playbackCDNPreference == .automatic else { return }
-        temporarilyAvoidCurrentAutomaticPlaybackCDN(reason: "startupQuality \(reason)", duration: 15 * 60)
+        guard shouldRefreshCDN, libraryStore.playbackCDNPreference == .automatic else { return }
         PlaybackCDNProbeCoordinator.shared.refreshForPlaybackPressure(libraryStore: libraryStore)
     }
     func prioritizeCurrentPlaybackForStartup() async {

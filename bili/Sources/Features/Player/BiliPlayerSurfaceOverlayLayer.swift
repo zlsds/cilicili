@@ -268,6 +268,8 @@ struct BiliPlayerSurfaceOverlayLayer: View {
     let seekPreviewModel: PlayerSeekPreviewModel
     var onUnlockSpeedBoost: (() -> Void)? = nil
     var chapterSnapshotFrame: CGRect? = nil
+    var chapterSnapshotCanvasSize: CGSize? = nil
+    var chapterSnapshotAnimation: Animation? = nil
     var body: some View {
         let topAccessoryPadding = max(0, state.contentInsets.top) + (state.presentation == .embedded ? 10 : 16)
         let overlayTransition: AnyTransition =
@@ -290,15 +292,7 @@ struct BiliPlayerSurfaceOverlayLayer: View {
                             .biliPlayerLegibleClearGlass(interactive: false, in: Capsule())
                     }.padding(state.presentation == .embedded ? 12 : 16).zIndex(2)
                 }
-                if state.showsSeekSnapshot {
-                    transitionSnapshot(state.seekSnapshot, constrainsToVideoAspect: false)
-                        .opacity(state.seekSnapshotDisplayOpacity).zIndex(5)
-                }
-                if state.showsAppBackgroundRecoverySnapshot {
-                    transitionSnapshot(state.appBackgroundRecoverySnapshot,
-                        constrainsToVideoAspect: state.constrainsRotationSnapshotToVideoAspect
-                    ).opacity(state.appBackgroundRecoverySnapshotOpacity).zIndex(6)
-                }
+                pictureSnapshots
                 if state.showsRotationSnapshot {
                     PlayerRotationTransitionSnapshotView(snapshot: state.rotationSnapshot,
                         constrainsToVideoAspect: state.constrainsRotationSnapshotToVideoAspect
@@ -351,15 +345,33 @@ struct BiliPlayerSurfaceOverlayLayer: View {
             }.transaction { transaction in if reduceMotion { transaction.animation = nil } }
     }
 
-    @ViewBuilder private func transitionSnapshot(
-        _ snapshot: PlaybackTransitionSnapshot?, constrainsToVideoAspect: Bool
-    ) -> some View {
-        let view = PlayerRotationTransitionSnapshotView(
-            snapshot: snapshot, constrainsToVideoAspect: constrainsToVideoAspect).background(Color.black)
-        if let frame = chapterSnapshotFrame {
-            view.frame(width: frame.width, height: frame.height).position(x: frame.midX, y: frame.midY)
+    @ViewBuilder private var pictureSnapshots: some View {
+        if let frame = chapterSnapshotFrame, let canvas = chapterSnapshotCanvasSize {
+            // Keep a full-canvas transform node mounted before any seek image arrives. An image inserted
+            // mid-slide inherits the current transform instead of appearing at the final target.
+            ZStack {
+                Color.clear.accessibilityHidden(true)
+                playbackSnapshotImages
+            }.frame(width: canvas.width, height: canvas.height)
+                .animation(chapterSnapshotAnimation) { content in
+                    content.scaleEffect(frame.width / canvas.width)
+                        .position(x: frame.midX, y: frame.midY)
+                }
+                .zIndex(5.5)
         } else {
-            view
+            playbackSnapshotImages
+        }
+    }
+
+    @ViewBuilder private var playbackSnapshotImages: some View {
+        if state.showsSeekSnapshot {
+            PlayerRotationTransitionSnapshotView(snapshot: state.seekSnapshot, constrainsToVideoAspect: false)
+                .background(Color.black).opacity(state.seekSnapshotDisplayOpacity).zIndex(5)
+        }
+        if state.showsAppBackgroundRecoverySnapshot {
+            PlayerRotationTransitionSnapshotView(snapshot: state.appBackgroundRecoverySnapshot,
+                constrainsToVideoAspect: state.constrainsRotationSnapshotToVideoAspect
+            ).background(Color.black).opacity(state.appBackgroundRecoverySnapshotOpacity).zIndex(6)
         }
     }
 }

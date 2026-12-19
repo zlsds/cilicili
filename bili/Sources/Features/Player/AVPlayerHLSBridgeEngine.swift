@@ -242,7 +242,8 @@ import UIKit
         }
         self.player.allowsExternalPlayback = false
         self.player.usesExternalPlaybackWhileExternalScreenIsActive = false
-        self.player.preventsDisplaySleepDuringVideoPlayback = true
+        // Preserve an adopted item's policy until its replacement is committed.
+        if adoptedPlayer == nil { self.player.preventsDisplaySleepDuringVideoPlayback = false }
         observePlayerState()
     }
     deinit {
@@ -737,6 +738,8 @@ import UIKit
             onWillReplaceAdoptedItem = nil
             callback?()
         }
+        // A live Listen stream can still carry muxed video; use the requested presentation mode, not its tracks.
+        player.preventsDisplaySleepDuringVideoPlayback = source.playbackContentMode == .video
         player.replaceCurrentItem(with: item)
         if preservesCurrentItemUntilReplacement {
             if !preservesAdoptedItem, oldItem !== item {
@@ -917,6 +920,7 @@ import UIKit
         }
         tearDownCurrentItemForReplacement()
         source = nil
+        player.preventsDisplaySleepDuringVideoPlayback = false
         removePlayerLayer()
         releaseNativePlaybackController()
         contentOverlay = nil
@@ -3808,20 +3812,22 @@ struct LocalHLSBridge: Sendable {
         let canonicalSourceURLs = urls.removingDuplicates()
         guard let primaryURL = canonicalSourceURLs.first else { throw PlayerEngineError.unsupportedMedia }
         let networkClass = PlaybackEnvironment.current.networkClass
+        let healthScope = PlaybackCDNRouteHealthScope.current(networkClass: networkClass)
         let sourceURLs = await HLSSourcePreferenceCache.shared.preferredURLs(
             for: canonicalSourceURLs, networkClass: networkClass)
         guard policy.fetchStrategy.isFastFallback, sourceURLs.count > 1 else {
             return try await fetchByteRangeSequential(range, from: sourceURLs, primaryURL: primaryURL, headers: headers,
-                remoteRequestPolicy: policy.remoteRequestPolicy, networkClass: networkClass, onFirstByte: onFirstByte,
-                onComplete: onComplete)
+                remoteRequestPolicy: policy.remoteRequestPolicy, networkClass: networkClass,
+                healthScope: healthScope, onFirstByte: onFirstByte, onComplete: onComplete)
         }
         return try await fetchByteRangeFastFallback(range, from: sourceURLs, primaryURL: primaryURL, headers: headers,
-            remoteRequestPolicy: policy.remoteRequestPolicy, networkClass: networkClass, onFirstByte: onFirstByte,
-            onComplete: onComplete)
+            remoteRequestPolicy: policy.remoteRequestPolicy, networkClass: networkClass, healthScope: healthScope,
+            onFirstByte: onFirstByte, onComplete: onComplete)
     }
     private nonisolated static func fetchByteRangeSequential(
         _ range: HTTPByteRange, from sourceURLs: [URL], primaryURL: URL, headers: [String: String],
         remoteRequestPolicy: HLSRemoteByteRangeRequestPolicy, networkClass: PlaybackEnvironment.NetworkClass,
+        healthScope: PlaybackCDNRouteHealthScope,
         onFirstByte: (@Sendable (URL, Int, Double, CFTimeInterval) async -> Void)?,
         onComplete: (@Sendable (VideoRangeCacheFetchSource, URL, Int, Double) async -> Void)?) async throws -> Data {
         guard !sourceURLs.isEmpty else { throw PlayerEngineError.unsupportedMedia }
@@ -3856,7 +3862,7 @@ struct LocalHLSBridge: Sendable {
             } catch {
                 await HLSSourcePreferenceCache.shared.recordFailure(url: url, for: sourceURLs,
                     elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: fetchStart), error: error,
-                    networkClass: networkClass)
+                    networkClass: networkClass, scope: healthScope)
                 lastError = error
                 guard index < sourceURLs.count - 1, !Task.isCancelled else { break }
                 PlayerMetricsLog.logger.info(
@@ -3869,6 +3875,7 @@ struct LocalHLSBridge: Sendable {
     private nonisolated static func fetchByteRangeFastFallback(
         _ range: HTTPByteRange, from sourceURLs: [URL], primaryURL: URL, headers: [String: String],
         remoteRequestPolicy: HLSRemoteByteRangeRequestPolicy, networkClass: PlaybackEnvironment.NetworkClass,
+        healthScope: PlaybackCDNRouteHealthScope,
         onFirstByte: (@Sendable (URL, Int, Double, CFTimeInterval) async -> Void)?,
         onComplete: (@Sendable (VideoRangeCacheFetchSource, URL, Int, Double) async -> Void)?) async throws -> Data {
         let fallbackStart = CACurrentMediaTime()
@@ -3910,7 +3917,7 @@ struct LocalHLSBridge: Sendable {
                         #endif
                         await HLSSourcePreferenceCache.shared.recordFailure(url: url, for: sourceURLs,
                             elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: fetchStart), error: error,
-                            networkClass: networkClass)
+                            networkClass: networkClass, scope: healthScope)
                         return .failure(error)
                     }
                 }
@@ -3989,6 +3996,7 @@ struct LocalHLSBridge: Sendable {
         request.setValue("bytes=\(range.start)-\(range.endInclusive)", forHTTPHeaderField: "Range")
         let data: Data
         let response: URLResponse
+        var responderURL: URL?
         do {
             let lease = BiliPlaybackNetworkSessionPool.shared.playbackDataSessionLease()
             defer { withExtendedLifetime(lease) {} }
@@ -4000,6 +4008,7 @@ struct LocalHLSBridge: Sendable {
                 let requestStart = CACurrentMediaTime()
                 let (bytes, receivedResponse) = try await session.bytes(for: request)
                 response = receivedResponse
+                responderURL = receivedResponse.url
                 var collected = Data()
                 collected.reserveCapacity(Int(range.length))
                 var didReportFirstByte = false
@@ -4012,8 +4021,13 @@ struct LocalHLSBridge: Sendable {
                     collected.append(byte)
                 }
                 data = collected
-            } else { (data, response) = try await session.data(for: request) }
-        } catch let error as URLError { throw HLSBridgeRemoteFailure.urlSession(error, url: url, range: range) } catch {
+            } else {
+                (data, response) = try await session.data(for: request)
+                responderURL = response.url
+            }
+        } catch let error as URLError {
+            throw HLSBridgeRemoteFailure.urlSession(error, url: responderURL ?? url, range: range)
+        } catch {
             throw error
         }
         do { try HLSRemoteRangeResponseValidator.validate(response, requestedRange: range, url: url) } catch {
@@ -5087,6 +5101,11 @@ actor HLSSourcePreferenceCache {
         loadStoreIfNeeded()
         trimExpired()
         guard urls.count > 1 else { return urls }
+        let healthScope = PlaybackCDNRouteHealthScope.forNetworkClass(networkClass)
+        if PlaybackCDNRouteHealthStore.shared.hasTrustedEvidence(urls, scope: healthScope) {
+            return applyingCellularBiliTrafficCompatibility(
+                to: demoteSessionAvoidedHosts(urls, networkClass: networkClass), networkClass: networkClass)
+        }
         let scoredURLs = urls.enumerated().map { index, url -> (index: Int, url: URL, score: Double?) in
             guard let host = url.host, let hostScore = hostScores[hostScoreKey(host, networkClass: networkClass)] else {
                 return (index, url, nil)
@@ -5169,12 +5188,21 @@ actor HLSSourcePreferenceCache {
         schedulePersist()
     }
     func recordFailure(url: URL, for urls: [URL], elapsedMilliseconds: Double, error: Error, metricsID: String? = nil,
-        title: String? = nil, networkClass: PlaybackEnvironment.NetworkClass = PlaybackEnvironment.current.networkClass
+        title: String? = nil,
+        networkClass: PlaybackEnvironment.NetworkClass = PlaybackEnvironment.current.networkClass,
+        scope: PlaybackCDNRouteHealthScope? = nil
     ) {
-        guard HLSBridgeRemoteFailure.shouldRecordSourceFailure(error) else { return }
+        let failure = HLSBridgeRemoteFailure.reason(for: error)
+        let healthScope = scope ?? PlaybackCDNRouteHealthScope.forNetworkClass(networkClass)
+        if failure.shouldRecordSourceFailure, healthScope.isCurrent() {
+            let failureHost = failure.urlHost ?? url.host
+            PlaybackCDNRouteHealthStore.shared.record(
+                host: failureHost, scope: healthScope, succeeded: false)
+        }
+        guard HLSBridgeRemoteFailure.shouldRecordSourceFailure(failure, forRequestedURL: url) else { return }
         recordResult(url: url, for: urls, elapsedMilliseconds: elapsedMilliseconds, bytes: 0, succeeded: false,
-            failureReason: HLSBridgeRemoteFailure.sourceAvoidanceReason(for: error),
-            failurePenaltyMultiplier: HLSBridgeRemoteFailure.sourceAvoidancePenaltyMultiplier(for: error),
+            failureReason: failure.sourceAvoidanceReason,
+            failurePenaltyMultiplier: failure.sourceAvoidancePenaltyMultiplier,
             metricsID: metricsID, title: title, networkClass: networkClass)
     }
     func recordSessionAvoidance(host: String?, reason: String, metricsID: String?, title: String? = nil,
@@ -5887,11 +5915,25 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         guard sourceURLCount > 1, isStartupCriticalMediaPath(path), !environment.shouldPreferConservativePlayback else {
             return false
         }
+        return isSlowStartupRange(path: path, elapsedMilliseconds: elapsedMilliseconds, bytes: bytes)
+    }
+    nonisolated private static func isSlowStartupRange(
+        path: String, elapsedMilliseconds: Double, bytes: Int
+    ) -> Bool {
+        guard isStartupCriticalMediaPath(path) else { return false }
         if path.hasSuffix("/init.mp4") { return elapsedMilliseconds >= 850 }
         let kilobytesPerSecond = bytes > 0 && elapsedMilliseconds > 0
             ? (Double(bytes) / 1024.0) / max(elapsedMilliseconds / 1000.0, 0.001) : 0
         let threshold: Double = path.contains("/segment-0.m4s") ? 2_200 : 2_800
         return elapsedMilliseconds >= threshold && kilobytesPerSecond < 768
+    }
+    nonisolated private static func isSlowMediaRange(
+        path: String, elapsedMilliseconds: Double, bytes: Int
+    ) -> Bool {
+        guard isMediaSegmentPath(path) else { return false }
+        let kilobytesPerSecond = bytes > 0 && elapsedMilliseconds > 0
+            ? (Double(bytes) / 1024.0) / max(elapsedMilliseconds / 1000.0, 0.001) : 0
+        return elapsedMilliseconds >= 2_000 && kilobytesPerSecond < 512
     }
     nonisolated private static var startupHedgeDelayNanoseconds: UInt64 {
         switch PlaybackEnvironment.current.networkClass {
@@ -5965,7 +6007,8 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         _ range: HTTPByteRange, canonicalURLs: [URL], sourceURLs: [URL], environment: PlaybackEnvironment,
         primaryURL: URL, contentType: String, transform: HLSMediaSegmentTransform?, request: HLSProxyRequest,
         headers: [String: String], totalLength: Int64, servedRange: HTTPByteRange?, connectionID: ObjectIdentifier,
-        to connection: NWConnection, trailingData: Data = Data(), recoveryRequestID: String? = nil) async throws {
+        to connection: NWConnection, trailingData: Data = Data(), recoveryRequestID: String? = nil,
+        healthScope: PlaybackCDNRouteHealthScope) async throws {
         #if DEBUG
             let recoveryTicket = recoveryScope.ticket(for: recoveryRequestID)
         #endif
@@ -5988,7 +6031,44 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
             cacheLimit: Self.maxStreamingCacheBytes,
             startupChunkSize: startupChunkSize(for: request.path, transform: transform), transform: transform,
             closesConnection: closesConnection, hedgeDelayNanoseconds: Self.startupHedgeDelayNanoseconds,
-            onFirstByteReceived: onFirstByteReceived) { bytes in
+            onFirstByteReceived: onFirstByteReceived,
+            onCandidateOutcome: { outcome in
+                guard healthScope.isCurrent() else { return }
+                let startupRange = Self.isStartupCriticalMediaPath(request.path)
+                let healthHost = PlaybackCDNStartupEvidencePolicy.attributionHost(
+                    requestedURL: outcome.requestedURL, responderHost: outcome.responderHost)
+                if outcome.completed, outcome.succeeded {
+                    let slowStartup = Self.isSlowStartupRange(
+                        path: request.path, elapsedMilliseconds: outcome.elapsedMilliseconds,
+                        bytes: outcome.bytesReceived)
+                    let buffered =
+                        slowStartup
+                        || Self.isSlowMediaRange(
+                            path: request.path, elapsedMilliseconds: outcome.elapsedMilliseconds,
+                            bytes: outcome.bytesReceived)
+                    PlaybackCDNRouteHealthStore.shared.record(
+                        host: healthHost, scope: healthScope, succeeded: true, isStartup: startupRange,
+                        slowStartup: slowStartup, buffered: buffered,
+                        startupMilliseconds: startupRange ? Int(outcome.elapsedMilliseconds.rounded()) : nil)
+                } else if outcome.cancelled {
+                    if PlaybackCDNStartupEvidencePolicy.shouldRecordHedgeCancellation(
+                        started: outcome.started, cancelled: outcome.cancelled,
+                        cancelledByHedge: outcome.cancelledByHedge,
+                        isStartupCritical: startupRange,
+                        elapsedMilliseconds: outcome.elapsedMilliseconds,
+                        hedgeDelayMilliseconds: outcome.hedgeDelayMilliseconds)
+                    {
+                        PlaybackCDNRouteHealthStore.shared.record(
+                            host: healthHost, scope: healthScope, succeeded: true, isStartup: true,
+                            slowStartup: true, buffered: true,
+                            startupMilliseconds: Int(outcome.elapsedMilliseconds.rounded()))
+                    }
+                } else if let failureHost = outcome.failureHost {
+                    PlaybackCDNRouteHealthStore.shared.record(
+                        host: failureHost, scope: healthScope, succeeded: false)
+                }
+            }
+        ) { bytes in
             await HLSProxyStartupMetrics.shared.record(metricsID: startupMetricsID, path: request.path, bytes: bytes,
                 elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: streamStart), source: "startupHedge")
         }
@@ -6039,6 +6119,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         let canonicalURLs = urls.removingDuplicates()
         let environment = PlaybackEnvironment.current
         let networkClass = environment.networkClass
+        let healthScope = PlaybackCDNRouteHealthScope.current(networkClass: networkClass)
         let sourceURLs = await HLSSourcePreferenceCache.shared.preferredURLs(
             for: canonicalURLs, networkClass: networkClass)
         if Self.shouldHedgeStartupRange(
@@ -6052,7 +6133,8 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                 range, canonicalURLs: canonicalURLs, sourceURLs: sourceURLs, environment: environment,
                 primaryURL: primaryURL, contentType: contentType, transform: transform, request: request,
                 headers: headers, totalLength: totalLength, servedRange: servedRange, connectionID: connectionID,
-                to: connection, trailingData: trailingData, recoveryRequestID: recoveryRequestID)
+                to: connection, trailingData: trailingData, recoveryRequestID: recoveryRequestID,
+                healthScope: healthScope)
             return }
         var lastError: Error?
         for (index, url) in sourceURLs.enumerated() {
@@ -6145,6 +6227,20 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                 let shouldAvoidSlowStartupHost = Self.shouldSessionAvoidSlowStartupHost(
                     path: request.path, elapsedMilliseconds: streamElapsed, bytes: streamedBytes,
                     sourceURLCount: canonicalURLs.count, environment: environment)
+                let startupRange = Self.isStartupCriticalMediaPath(request.path)
+                let slowStartup = Self.isSlowStartupRange(
+                    path: request.path, elapsedMilliseconds: streamElapsed, bytes: streamedBytes)
+                let buffered = slowStartup
+                    || Self.isSlowMediaRange(
+                        path: request.path, elapsedMilliseconds: streamElapsed, bytes: streamedBytes)
+                if healthScope.isCurrent() {
+                    let healthHost = PlaybackCDNStartupEvidencePolicy.attributionHost(
+                        requestedURL: url, responderHost: streamResult.responderURL?.host)
+                    PlaybackCDNRouteHealthStore.shared.record(
+                        host: healthHost, scope: healthScope, succeeded: true, isStartup: startupRange,
+                        slowStartup: slowStartup, buffered: buffered,
+                        startupMilliseconds: startupRange ? Int(streamElapsed.rounded()) : nil)
+                }
                 await HLSSourcePreferenceCache.shared.recordResult(
                     url: url, for: canonicalURLs, elapsedMilliseconds: streamElapsed, bytes: Int64(streamedBytes),
                     succeeded: true, metricsID: metricsID, networkClass: networkClass)
@@ -6192,7 +6288,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                 }
                 await HLSSourcePreferenceCache.shared.recordFailure(
                     url: url, for: canonicalURLs, elapsedMilliseconds: 0, error: error, metricsID: metricsID,
-                    networkClass: networkClass)
+                    networkClass: networkClass, scope: healthScope)
                 lastError = error
                 if let streamError = error as? HLSRangeStreamError, !streamError.isRetryable { break }
                 guard index < sourceURLs.count - 1, !Task.isCancelled else { break }

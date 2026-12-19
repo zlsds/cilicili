@@ -1,0 +1,489 @@
+import Foundation
+
+nonisolated struct PlaybackCDNRouteHealthSample: Codable, Equatable, Sendable {
+    let host: String
+    let networkClass: String
+    let recordedAt: Date
+    let succeeded: Bool
+    let isStartup: Bool
+    let slowStartup: Bool
+    let buffered: Bool
+    let startupMilliseconds: Int?
+}
+
+nonisolated struct PlaybackCDNRouteHealthScope: Equatable, Sendable {
+    let networkClass: String
+    let protocolFamily: String
+    let networkGeneration: UInt64
+
+    init(networkClass: String, protocolFamily: String = "automatic", networkGeneration: UInt64 = 0) {
+        self.networkClass = networkClass
+        self.protocolFamily = protocolFamily
+        self.networkGeneration = networkGeneration
+    }
+
+    static func current() -> PlaybackCDNRouteHealthScope {
+        current(networkClass: PlaybackEnvironment.current.networkClass)
+    }
+
+    static func current(networkClass: PlaybackEnvironment.NetworkClass) -> PlaybackCDNRouteHealthScope {
+        let family =
+            UserDefaults.standard.string(forKey: "cc.bili.playback.networkAddressFamilyPreference.v1")
+            .flatMap(PlaybackNetworkAddressFamilyPreference.init(rawValue:)) ?? .automatic
+        return PlaybackCDNRouteHealthScope(
+            networkClass: networkClass.rawValue,
+            protocolFamily: family.rawValue,
+            networkGeneration: NetworkPathSnapshot.shared.networkGeneration)
+    }
+
+    static func forNetworkClass(_ networkClass: PlaybackEnvironment.NetworkClass) -> PlaybackCDNRouteHealthScope {
+        current(networkClass: networkClass)
+    }
+
+    var key: String { "\(networkClass)|\(protocolFamily)|\(networkGeneration)" }
+    var isUnknown: Bool { networkClass == "unknown" }
+    func isCurrent() -> Bool { self == Self.current() }
+}
+
+nonisolated struct PlaybackCDNRouteHealthSummary: Equatable, Sendable {
+    let host: String
+    let trustedSamples: Int
+    let recentFailures: Int
+    let goodStartups: Int
+    let slowStartups: Int
+    let bufferingEvents: Int
+    let recentBufferingEvents: Int
+    let averageStartupMilliseconds: Int?
+    let score: Double
+    let isDegraded: Bool
+    let isTrustedCandidate: Bool
+
+    static func empty(host: String) -> PlaybackCDNRouteHealthSummary {
+        PlaybackCDNRouteHealthSummary(
+            host: host, trustedSamples: 0, recentFailures: 0, goodStartups: 0, slowStartups: 0, bufferingEvents: 0,
+            recentBufferingEvents: 0, averageStartupMilliseconds: nil, score: .infinity, isDegraded: false,
+            isTrustedCandidate: false)
+    }
+}
+
+nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
+    static let sampleTTL: TimeInterval = 24 * 60 * 60
+    static let recentWindow: TimeInterval = 30 * 60
+    static let candidateWindow: TimeInterval = 2 * 60 * 60
+    static let minimumTrustedSamples = 4
+    static let minimumCandidateSamples = 3
+    static let demotionMargin = 260.0
+    static let maxSamplesPerHost = 40
+    static let maxHosts = 256
+    private(set) var samplesByKey: [String: [PlaybackCDNRouteHealthSample]] = [:]
+    private(set) var stickyPrimaryByScope: [String: String] = [:]
+
+    enum CodingKeys: String, CodingKey { case samplesByKey, stickyPrimaryByScope }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        samplesByKey =
+            try container.decodeIfPresent([String: [PlaybackCDNRouteHealthSample]].self, forKey: .samplesByKey)
+            ?? [:]
+        stickyPrimaryByScope =
+            try container.decodeIfPresent([String: String].self, forKey: .stickyPrimaryByScope) ?? [:]
+    }
+
+    mutating func record(_ sample: PlaybackCDNRouteHealthSample, now: Date = Date()) {
+        record(
+            sample, scope: PlaybackCDNRouteHealthScope(networkClass: sample.networkClass), now: now)
+    }
+
+    mutating func record(
+        _ sample: PlaybackCDNRouteHealthSample, scope: PlaybackCDNRouteHealthScope, now: Date = Date()
+    ) {
+        guard let host = PlaybackCDNRouteEndpoint.hostOnly(sample.host), !scope.isUnknown else { return }
+        let normalized = PlaybackCDNRouteHealthSample(
+            host: host, networkClass: scope.networkClass, recordedAt: sample.recordedAt, succeeded: sample.succeeded,
+            isStartup: sample.isStartup, slowStartup: sample.isStartup && sample.slowStartup,
+            buffered: sample.succeeded && sample.buffered,
+            startupMilliseconds: sample.isStartup ? sample.startupMilliseconds : nil)
+        let key = Self.key(host: host, scope: scope)
+        let reference = max(now, samplesByKey[key]?.map(\.recordedAt).max() ?? sample.recordedAt, sample.recordedAt)
+        var list = (samplesByKey[key] ?? []).filter {
+            reference.timeIntervalSince($0.recordedAt) <= Self.sampleTTL
+                && $0.recordedAt <= reference.addingTimeInterval(120)
+        }
+        list.append(normalized)
+        if list.count > Self.maxSamplesPerHost { list.removeFirst(list.count - Self.maxSamplesPerHost) }
+        samplesByKey[key] = list
+        if samplesByKey.count > Self.maxHosts {
+            let excess = samplesByKey.count - Self.maxHosts
+            let oldestKeys = samplesByKey.sorted {
+                ($0.value.last?.recordedAt ?? .distantPast) < ($1.value.last?.recordedAt ?? .distantPast)
+            }.prefix(excess).map(\.key)
+            for key in oldestKeys { samplesByKey.removeValue(forKey: key) }
+        }
+    }
+
+    func summary(host rawHost: String?, networkClass: String, now: Date = Date()) -> PlaybackCDNRouteHealthSummary {
+        summary(host: rawHost, scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), now: now)
+    }
+
+    func summary(host rawHost: String?, scope: PlaybackCDNRouteHealthScope, now: Date = Date())
+        -> PlaybackCDNRouteHealthSummary
+    {
+        guard let host = PlaybackCDNRouteEndpoint.hostOnly(rawHost), !scope.isUnknown else {
+            return .empty(host: rawHost ?? "")
+        }
+        let samples = (samplesByKey[Self.key(host: host, scope: scope)] ?? []).filter {
+            now.timeIntervalSince($0.recordedAt) <= Self.sampleTTL && $0.recordedAt <= now.addingTimeInterval(120)
+        }
+        guard !samples.isEmpty else { return .empty(host: host) }
+        let recent = samples.filter { now.timeIntervalSince($0.recordedAt) <= Self.recentWindow }
+        let recentCandidates = samples.filter { now.timeIntervalSince($0.recordedAt) <= Self.candidateWindow }
+        let failures = samples.filter { !$0.succeeded }.count
+        let recentFailures = recent.filter { !$0.succeeded }.count
+        let startups = samples.filter { $0.succeeded && $0.isStartup }
+        let goodStartups = startups.filter { !$0.slowStartup }.count
+        let slowStartups = startups.filter { $0.slowStartup }.count
+        let bufferingEvents = samples.filter { $0.succeeded && $0.buffered }.count
+        let recentBuffering = recent.filter { $0.succeeded && $0.buffered }.count
+        let durations = startups.compactMap(\.startupMilliseconds)
+        let averageStartup =
+            durations.isEmpty ? nil : Int((Double(durations.reduce(0, +)) / Double(durations.count)).rounded())
+        let count = Double(samples.count)
+        let failureRate = (Double(failures) + 0.35) / (count + 2.0)
+        let bufferingRate = (Double(bufferingEvents) + 0.35) / (count + 2.0)
+        let slowStartupRate = startups.isEmpty ? 0.25 : (Double(slowStartups) + 0.35) / (Double(startups.count) + 2.0)
+        let latencyTerm = min(Double(averageStartup ?? 1_600), 2_500) * 0.06
+        let recentPenalty = Double(min(recentFailures, 4)) * 120 + Double(min(recentBuffering, 4)) * 70
+        let confidenceBonus = min(count, 12) * 14
+        let score =
+            failureRate * 1_400 + bufferingRate * 900 + slowStartupRate * 500 + latencyTerm + recentPenalty
+            - confidenceBonus
+        let recovered = Self.hasRecovered(samples: samples, now: now)
+        let isDegraded =
+            samples.count >= Self.minimumCandidateSamples && !recovered
+            && (failures >= 2 || slowStartups >= 2 || bufferingEvents >= 2)
+        return PlaybackCDNRouteHealthSummary(
+            host: host, trustedSamples: samples.count, recentFailures: recentFailures, goodStartups: goodStartups,
+            slowStartups: slowStartups, bufferingEvents: bufferingEvents, recentBufferingEvents: recentBuffering,
+            averageStartupMilliseconds: averageStartup, score: score, isDegraded: isDegraded,
+            isTrustedCandidate: recentCandidates.count >= Self.minimumCandidateSamples)
+    }
+
+    mutating func orderedURLs(
+        _ candidates: [URL], fallbackOrder: [URL]? = nil, networkClass: String, now: Date = Date()
+    ) -> [URL] {
+        orderedURLs(
+            candidates, fallbackOrder: fallbackOrder,
+            scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), now: now)
+    }
+
+    mutating func orderedURLs(
+        _ candidates: [URL], fallbackOrder: [URL]? = nil, scope: PlaybackCDNRouteHealthScope, now: Date = Date()
+    ) -> [URL] {
+        guard !scope.isUnknown else { return fallbackOrder ?? candidates }
+        let base = fallbackOrder ?? candidates
+        guard base.count > 1, let primary = base.first, let primaryHost = primary.host else { return base }
+        let stickyURL = stickyPrimaryByScope[scope.key].flatMap { host in
+            candidates.first { PlaybackCDNRouteEndpoint.hostOnly($0.host) == host }
+        }
+        let stickySummary = stickyURL.map { summary(host: $0.host, scope: scope, now: now) }
+        let stickyIsDegraded = stickySummary?.isDegraded == true
+        let stickyHasRecentTrust = (stickySummary?.isTrustedCandidate ?? false) && !stickyIsDegraded
+        let primarySummary = summary(host: primaryHost, scope: scope, now: now)
+        let primaryRecovered = hasRecovered(host: primaryHost, scope: scope, now: now)
+        let primaryDegraded = primarySummary.trustedSamples >= Self.minimumTrustedSamples && primarySummary.isDegraded
+        if stickyURL == nil { stickyPrimaryByScope.removeValue(forKey: scope.key) }
+        if !primaryDegraded {
+            if stickyIsDegraded {
+                stickyPrimaryByScope.removeValue(forKey: scope.key)
+                return base
+            }
+            if let stickyURL, stickyURL != base.first, stickyHasRecentTrust, !primaryRecovered {
+                return [stickyURL] + base.filter { $0 != stickyURL }
+            }
+            if stickyURL == nil || !stickyHasRecentTrust || primaryRecovered {
+                stickyPrimaryByScope.removeValue(forKey: scope.key)
+            }
+            return base
+        }
+        let challengers = base.dropFirst().compactMap { url -> (url: URL, summary: PlaybackCDNRouteHealthSummary)? in
+            let candidate = summary(host: url.host, scope: scope, now: now)
+            guard candidate.isTrustedCandidate, !candidate.isDegraded else { return nil }
+            return (url, candidate)
+        }
+        if let best = challengers.min(by: { lhs, rhs in
+            abs(lhs.summary.score - rhs.summary.score) > 0.01
+                ? lhs.summary.score < rhs.summary.score : lhs.url.absoluteString < rhs.url.absoluteString
+        }) {
+            let challenger = best.summary
+            let clearlyMoreStable =
+                challenger.recentFailures < primarySummary.recentFailures
+                || (challenger.recentFailures <= primarySummary.recentFailures
+                    && challenger.recentBufferingEvents <= primarySummary.recentBufferingEvents
+                    && challenger.goodStartups > primarySummary.goodStartups)
+            if clearlyMoreStable, primarySummary.score - challenger.score >= Self.demotionMargin {
+                stickyPrimaryByScope[scope.key] = challenger.host
+                return [best.url] + base.filter { $0 != best.url }
+            }
+        }
+        if let stickyURL, stickyURL != base.first, stickyHasRecentTrust, !stickyIsDegraded {
+            return [stickyURL] + base.filter { $0 != stickyURL }
+        }
+        if stickyURL != nil, stickyIsDegraded || !stickyHasRecentTrust {
+            stickyPrimaryByScope.removeValue(forKey: scope.key)
+        }
+        return base
+    }
+
+    func hasTrustedEvidence(_ candidates: [URL], networkClass: String, now: Date = Date()) -> Bool {
+        hasTrustedEvidence(candidates, scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), now: now)
+    }
+
+    func hasTrustedEvidence(_ candidates: [URL], scope: PlaybackCDNRouteHealthScope, now: Date = Date()) -> Bool {
+        guard !scope.isUnknown else { return false }
+        return candidates.contains {
+            summary(host: $0.host, scope: scope, now: now).isTrustedCandidate
+        }
+    }
+
+    func hasAnyTrustedEvidence(scope: PlaybackCDNRouteHealthScope, now: Date = Date()) -> Bool {
+        guard !scope.isUnknown else { return false }
+        let prefix = scope.key + "|"
+        return samplesByKey.contains { key, samples in
+            guard key.hasPrefix(prefix) else { return false }
+            return samples.filter {
+                now.timeIntervalSince($0.recordedAt) <= Self.candidateWindow
+                    && $0.recordedAt <= now.addingTimeInterval(120)
+            }.count >= Self.minimumCandidateSamples
+        }
+    }
+
+    func hasDegradedServingEvidence(
+        host rawHost: String?, scope: PlaybackCDNRouteHealthScope, now: Date = Date()
+    ) -> Bool {
+        guard let host = PlaybackCDNRouteEndpoint.hostOnly(rawHost), !scope.isUnknown else { return false }
+        let summary = summary(host: host, scope: scope, now: now)
+        return summary.trustedSamples >= Self.minimumTrustedSamples && summary.isDegraded
+    }
+
+    func hasRecovered(host rawHost: String?, networkClass: String, now: Date = Date()) -> Bool {
+        hasRecovered(host: rawHost, scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), now: now)
+    }
+
+    func hasRecovered(host rawHost: String?, scope: PlaybackCDNRouteHealthScope, now: Date = Date()) -> Bool {
+        guard let host = PlaybackCDNRouteEndpoint.hostOnly(rawHost), !scope.isUnknown else { return false }
+        let samples = (samplesByKey[Self.key(host: host, scope: scope)] ?? []).filter {
+            now.timeIntervalSince($0.recordedAt) <= Self.sampleTTL && $0.recordedAt <= now.addingTimeInterval(120)
+        }
+        return Self.hasRecovered(samples: samples, now: now)
+    }
+
+    private static func hasRecovered(samples: [PlaybackCDNRouteHealthSample], now: Date) -> Bool {
+        let sorted = samples.sorted { $0.recordedAt < $1.recordedAt }
+        let lastBadAt = sorted.last {
+            !$0.succeeded || ($0.isStartup && $0.slowStartup) || ($0.succeeded && $0.buffered)
+        }?.recordedAt ?? .distantPast
+        let consecutiveGood = sorted.filter {
+            $0.recordedAt > lastBadAt && $0.succeeded && $0.isStartup && !$0.slowStartup
+        }.filter {
+            now.timeIntervalSince($0.recordedAt) <= Self.candidateWindow && $0.recordedAt <= now.addingTimeInterval(120)
+        }.count
+        return consecutiveGood >= 2
+    }
+
+    private static func key(host: String, scope: PlaybackCDNRouteHealthScope) -> String {
+        "\(scope.key)|\(host.lowercased())"
+    }
+}
+
+nonisolated enum PlaybackCDNEffectiveSelection {
+    static func resolve(
+        setting: PlaybackCDNPreference, recommendation: PlaybackCDNPreference?,
+        scope: PlaybackCDNRouteHealthScope = .current()
+    ) -> PlaybackCDNPreference {
+        guard setting == .automatic else { return setting }
+        guard let recommendation, recommendation != .automatic else { return .automatic }
+        guard let host = recommendation.host,
+            PlaybackCDNRouteHealthStore.shared.hasDegradedServingEvidence(host: host, scope: scope)
+        else { return recommendation }
+        return .automatic
+    }
+}
+
+nonisolated enum PlaybackCDNStartupEvidencePolicy {
+    static func shouldRecordHedgeCancellation(
+        started: Bool, cancelled: Bool, cancelledByHedge: Bool, isStartupCritical: Bool,
+        elapsedMilliseconds: Double,
+        hedgeDelayMilliseconds: Double
+    ) -> Bool {
+        started && cancelled && cancelledByHedge && isStartupCritical
+            && elapsedMilliseconds >= max(hedgeDelayMilliseconds, 0)
+    }
+
+    static func attributionHost(requestedURL: URL, responderHost: String?) -> String? {
+        PlaybackCDNRouteEndpoint.hostOnly(responderHost ?? requestedURL.host)
+    }
+}
+
+nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
+    static let shared = PlaybackCDNRouteHealthStore()
+    private let lock = NSLock()
+    private let storeURL: URL
+    private var model = PlaybackCDNRouteHealthModel()
+    private var hasLoadedStore = false
+    private var persistTask: Task<Void, Never>?
+    private var persistDirty = false
+
+    init(directory: URL? = nil) {
+        let defaultDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        storeURL = (directory ?? defaultDirectory).appendingPathComponent("PlaybackCDNRouteHealth-v3.json")
+    }
+
+    func preload() {
+        loadStoreIfNeeded()
+    }
+
+    func record(
+        url: URL?, networkClass: String, succeeded: Bool, isStartup: Bool = false, slowStartup: Bool = false,
+        buffered: Bool = false, startupMilliseconds: Int? = nil, now: Date = Date()
+    ) {
+        record(
+            url: url, scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), succeeded: succeeded,
+            isStartup: isStartup, slowStartup: slowStartup, buffered: buffered,
+            startupMilliseconds: startupMilliseconds, now: now)
+    }
+
+    func record(
+        url: URL?, scope: PlaybackCDNRouteHealthScope, succeeded: Bool, isStartup: Bool = false,
+        slowStartup: Bool = false, buffered: Bool = false, startupMilliseconds: Int? = nil, now: Date = Date()
+    ) {
+        guard let host = url?.host else { return }
+        record(
+            host: host, scope: scope, succeeded: succeeded, isStartup: isStartup, slowStartup: slowStartup,
+            buffered: buffered, startupMilliseconds: startupMilliseconds, now: now)
+    }
+
+    func record(
+        host: String?, networkClass: String, succeeded: Bool, isStartup: Bool = false, slowStartup: Bool = false,
+        buffered: Bool = false, startupMilliseconds: Int? = nil, now: Date = Date()
+    ) {
+        record(
+            host: host, scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), succeeded: succeeded,
+            isStartup: isStartup, slowStartup: slowStartup, buffered: buffered,
+            startupMilliseconds: startupMilliseconds, now: now)
+    }
+
+    func record(
+        host: String?, scope: PlaybackCDNRouteHealthScope, succeeded: Bool, isStartup: Bool = false,
+        slowStartup: Bool = false, buffered: Bool = false, startupMilliseconds: Int? = nil, now: Date = Date()
+    ) {
+        guard let host else { return }
+        loadStoreIfNeeded()
+        lock.withLock {
+            model.record(
+                PlaybackCDNRouteHealthSample(
+                    host: host, networkClass: scope.networkClass, recordedAt: now, succeeded: succeeded,
+                    isStartup: isStartup, slowStartup: slowStartup, buffered: buffered,
+                    startupMilliseconds: startupMilliseconds),
+                scope: scope, now: now)
+            persistDirty = true
+        }
+        schedulePersist()
+    }
+
+    func summary(host: String?, networkClass: String, now: Date = Date()) -> PlaybackCDNRouteHealthSummary {
+        summary(host: host, scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), now: now)
+    }
+
+    func summary(host: String?, scope: PlaybackCDNRouteHealthScope, now: Date = Date())
+        -> PlaybackCDNRouteHealthSummary
+    {
+        loadStoreIfNeeded()
+        return lock.withLock { model.summary(host: host, scope: scope, now: now) }
+    }
+
+    func orderedURLs(
+        _ candidates: [URL], fallbackOrder: [URL]? = nil, networkClass: String, now: Date = Date()
+    ) -> [URL] {
+        orderedURLs(
+            candidates, fallbackOrder: fallbackOrder,
+            scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), now: now)
+    }
+
+    func orderedURLs(
+        _ candidates: [URL], fallbackOrder: [URL]? = nil, scope: PlaybackCDNRouteHealthScope, now: Date = Date()
+    ) -> [URL] {
+        loadStoreIfNeeded()
+        return lock.withLock {
+            model.orderedURLs(candidates, fallbackOrder: fallbackOrder, scope: scope, now: now)
+        }
+    }
+
+    func hasTrustedEvidence(_ candidates: [URL], networkClass: String, now: Date = Date()) -> Bool {
+        hasTrustedEvidence(candidates, scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), now: now)
+    }
+
+    func hasTrustedEvidence(_ candidates: [URL], scope: PlaybackCDNRouteHealthScope, now: Date = Date()) -> Bool {
+        loadStoreIfNeeded()
+        return lock.withLock { model.hasTrustedEvidence(candidates, scope: scope, now: now) }
+    }
+
+    func hasAnyTrustedEvidence(scope: PlaybackCDNRouteHealthScope, now: Date = Date()) -> Bool {
+        loadStoreIfNeeded()
+        return lock.withLock { model.hasAnyTrustedEvidence(scope: scope, now: now) }
+    }
+
+    func hasDegradedServingEvidence(
+        host rawHost: String?, scope: PlaybackCDNRouteHealthScope, now: Date = Date()
+    ) -> Bool {
+        loadStoreIfNeeded()
+        return lock.withLock { model.hasDegradedServingEvidence(host: rawHost, scope: scope, now: now) }
+    }
+
+    func resetForTesting() {
+        persistTask?.cancel()
+        persistTask = nil
+        lock.withLock {
+            model = PlaybackCDNRouteHealthModel()
+            persistDirty = false
+        }
+    }
+
+    private func loadStoreIfNeeded() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !hasLoadedStore else { return }
+        if let data = try? Data(contentsOf: storeURL),
+            let loaded = try? JSONDecoder().decode(PlaybackCDNRouteHealthModel.self, from: data)
+        {
+            model = loaded
+        }
+        hasLoadedStore = true
+    }
+
+    private func schedulePersist() {
+        guard lock.withLock({ persistTask == nil }) else { return }
+        let store = self
+        let storeURL = storeURL
+        let task = Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            let snapshot = store.lock.withLock { () -> PlaybackCDNRouteHealthModel? in
+                guard store.persistDirty else { return nil }
+                store.persistDirty = false
+                return store.model
+            }
+            if let snapshot {
+                try? FileManager.default.createDirectory(
+                    at: storeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? JSONEncoder().encode(snapshot).write(to: storeURL, options: .atomic)
+            }
+            let reschedule = store.lock.withLock { () -> Bool in
+                store.persistTask = nil
+                return store.persistDirty
+            }
+            if reschedule { store.schedulePersist() }
+        }
+        lock.withLock { persistTask = task }
+    }
+}

@@ -29,6 +29,33 @@ final class DeterministicAVPlayerTransportTests: XCTestCase {
         let player = try XCTUnwrap(engine.danmakuSyncPlayer)
         XCTAssertTrue(player.automaticallyWaitsToMinimizeStalling)
     }
+    @MainActor func testNativeDisplayWakeFollowsPresentationModeForTheSameLiveHLSStream() async throws {
+        let (server, videoSource) = try await DeterministicDASHPlaybackFixture.makeDirectHLS()
+        defer { server.stop() }
+        let session = PlaybackAudioSession(deactivate: { true }, activate: { true })
+        let engine = AVPlayerHLSBridgeEngine(audioSession: session)
+        defer { engine.stop() }
+        let player = try XCTUnwrap(engine.danmakuSyncPlayer)
+        XCTAssertFalse(player.preventsDisplaySleepDuringVideoPlayback)
+
+        try await engine.prepare(source: videoSource)
+        XCTAssertTrue(player.preventsDisplaySleepDuringVideoPlayback)
+
+        // Feed the same video-bearing HLS stream to the production audio-only path.
+        let listenSource = PlayerStreamSource(
+            metricsID: videoSource.metricsID, videoURL: nil, audioURL: videoSource.videoURL,
+            videoStream: nil, audioStream: nil, alternateVideoRenditions: [],
+            referer: videoSource.referer, httpHeaders: [:], title: videoSource.title, durationHint: nil,
+            isLiveStream: true, isLiveHLS: true, liveHLSFormat: videoSource.liveHLSFormat, resumeTime: 0,
+            dynamicRange: .sdr, cdnPreference: .automatic, playbackContentMode: .audioOnly)
+        try await engine.prepare(source: listenSource)
+        XCTAssertFalse(player.preventsDisplaySleepDuringVideoPlayback)
+
+        try await engine.prepare(source: videoSource)
+        XCTAssertTrue(player.preventsDisplaySleepDuringVideoPlayback)
+        engine.stop()
+        XCTAssertFalse(player.preventsDisplaySleepDuringVideoPlayback)
+    }
     @MainActor func testQueuedPlayingObservationsCannotOverrideSynchronousPause() async throws {
         let fixture = try await DeterministicDASHPlaybackFixture.make()
         defer { fixture.server.stop() }

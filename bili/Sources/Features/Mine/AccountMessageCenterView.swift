@@ -596,12 +596,14 @@ private struct AccountMessageCommentThreadSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var state: LoadingState = .idle
     @State private var thread: AccountMessageCommentThread?
+    @State private var path = NavigationPath()
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             content.environment(\.openVideoOwnerRouteAction, nil).environment(\.openVideoAction, nil).environment(
                 \.openLiveRoomAction, nil
             ).environment(\.openPgcSeasonRouteAction, nil).videoDestinations()
                 .navigationTitle(AccountMessagePresentationPolicy.commentThreadSheetTitle)
+                .navigationHistoryTitle(AccountMessagePresentationPolicy.commentThreadSheetTitle)
                 .navigationBarTitleDisplayMode(.inline)
                 .softTopScrollEdgeContainer()
                 .nativeBottomScrollEdgeBlur(isEnabled: false)
@@ -621,7 +623,9 @@ private struct AccountMessageCommentThreadSheet: View {
                     }
                 }
                 .toolbarVisibility(.hidden, for: .bottomBar)
-        }.commentSheetPresentation().task(id: target.id) { await load() }
+        }.navigationHistoryStack(
+            path: $path, rootTitle: AccountMessagePresentationPolicy.commentThreadSheetTitle
+        ).commentSheetPresentation().task(id: target.id) { await load() }
     }
     @ViewBuilder private var content: some View {
         if let thread {

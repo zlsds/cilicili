@@ -247,9 +247,10 @@ extension VideoDetailViewModel {
         lastBufferingCDNRefreshCount = count
         let (bvid, cid, page, title) = (detail.bvid, selectedCID, selectedPageNumber, detail.title)
         let previousPreference = libraryStore.effectivePlaybackCDNPreference
-        temporarilyAvoidCurrentAutomaticPlaybackCDN(reason: "bufferingPressure count=\(count)")
+        guard libraryStore.playbackCDNPreference == .automatic else { return }
         PlayerMetricsLog.record(
-            .network, metricsID: bvid, title: title, message: "bufferingPressure count=\(count) cdnRefresh=queued")
+            .network, metricsID: bvid, title: title,
+            message: "bufferingPressure count=\(count) cdnRefresh=requested cdnAvoid=unattributed")
         PlaybackCDNProbeCoordinator.shared.refreshForPlaybackPressure(libraryStore: libraryStore)
         cancelBufferingCDNRefreshTask(advancesGeneration: false)
         bufferingCDNRefreshGeneration += 1
@@ -275,18 +276,6 @@ extension VideoDetailViewModel {
         bufferingCDNRefreshTask?.cancel()
         bufferingCDNRefreshTask = nil
         if advancesGeneration { bufferingCDNRefreshGeneration += 1 }
-    }
-    func temporarilyAvoidCurrentAutomaticPlaybackCDN(reason: String, duration: TimeInterval = 10 * 60) {
-        guard libraryStore.playbackCDNPreference == .automatic else { return }
-        let currentPreference = libraryStore.effectivePlaybackCDNPreference
-        guard currentPreference != .automatic,
-            libraryStore.temporarilyAvoidAutomaticPlaybackCDN(currentPreference, duration: duration)
-        else { return }
-        PlayerMetricsLog.record(
-            .network, metricsID: detail.bvid, title: detail.title,
-            message:
-                "automaticCDNAvoided cdn=\(currentPreference.rawValue) duration=\(Int(duration.rounded()))s reason=\(diagnosticToken(reason))"
-        )
     }
     func rankPlaybackCDNCandidatesAfterFirstFrameIfNeeded(_ variant: PlayVariant?, cid: Int?) {
         guard !isPlaybackInvalidatedForNavigation, libraryStore.playbackCDNPreference == .automatic,

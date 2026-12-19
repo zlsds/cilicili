@@ -2619,6 +2619,31 @@ private struct VideoDetailBelowPlayerSheetDetentsModifier: ViewModifier {
     }
 }
 
+private struct CommentOwnerProfileSheetContent: View {
+    let item: CommentOwnerProfileRoute
+    let onClose: () -> Void
+    @State private var path = NavigationPath()
+    var body: some View {
+        NavigationStack(path: $path) {
+            UploaderView(owner: item.owner, horizontalInset: 20, isPresentedInSheet: true)
+                .environment(\.openVideoOwnerRouteAction, nil)
+                .environment(\.openVideoAction, nil).environment(\.openLiveRoomAction, nil).environment(
+                    \.openPgcSeasonRouteAction, nil
+                )
+                .navigationHistoryTitle(item.owner.name)
+                .videoDestinations()
+                .appNativeSheetRootChrome(
+                    title: item.owner.name,
+                    closeAccessibilityIdentifier: "comment.profile.close"
+                ) { onClose() }
+        }
+        .navigationHistoryStack(path: $path, rootTitle: item.owner.name)
+        .softTopScrollEdgeContainer()
+        .appNativeNonVideoSheetSizing(kind: .detailContent, wideSizing: .page)
+        .accessibilityIdentifier("comment.profile.sheet")
+    }
+}
+
 extension View {
     fileprivate func commentChildRouteEnvironment(
         openProfile: @escaping (VideoOwner) -> Void, fallbackOpenURL: ((URL) -> Void)?
@@ -2630,19 +2655,7 @@ extension View {
     }
     fileprivate func commentOwnerProfileSheet(route: Binding<CommentOwnerProfileRoute?>) -> some View {
         sheet(item: route) { item in
-            NavigationStack {
-                UploaderView(owner: item.owner, horizontalInset: 20, isPresentedInSheet: true).environment(\.openVideoOwnerRouteAction, nil)
-                    .environment(\.openVideoAction, nil).environment(\.openLiveRoomAction, nil).environment(
-                        \.openPgcSeasonRouteAction, nil
-                    ).videoDestinations().appNativeSheetRootChrome(
-                        title: item.owner.name,
-                        closeAccessibilityIdentifier: "comment.profile.close"
-                    ) {
-                        route.wrappedValue = nil
-                    }
-            }.softTopScrollEdgeContainer().appNativeNonVideoSheetSizing(
-                kind: .detailContent, wideSizing: .page
-            ).accessibilityIdentifier("comment.profile.sheet")
+            CommentOwnerProfileSheetContent(item: item) { route.wrappedValue = nil }
         }
     }
     @ViewBuilder func commentCopyContextMenu(text: String?, title: String) -> some View {

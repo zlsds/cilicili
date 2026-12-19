@@ -992,6 +992,7 @@ private struct VideoDetailViewContentResolver: View {
     let commentComposerRequestID: Int
     let danmakuComposerRequestID: Int
     let onNavigateBack: () -> Void
+    let onReturnToOrigin: () -> Void
     @State private var commentComposerTarget: DynamicCommentComposerTarget?
     @State private var danmakuComposerTarget: VideoDetailDanmakuComposerTarget?
     @State private var danmakuBlockedAlertMessage: String?
@@ -1014,7 +1015,7 @@ private struct VideoDetailViewContentResolver: View {
             submitReply: {
                 try await viewModel.submitCommentDraft(target: $0, message: $1, pictures: $2, metadata: .empty)
             }, onOpenCommentComposer: openCommentComposer(for:), onOpenDanmakuComposer: openDanmakuComposer,
-            onNavigateBack: onNavigateBack
+            onNavigateBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin
         ).ignoresSafeArea().onChange(of: commentComposerRequestID) { _, _ in openCommentComposer(for: nil) }.onChange(
             of: danmakuComposerRequestID
         ) { _, _ in openDanmakuComposer() }.onReceive(
@@ -1296,6 +1297,7 @@ struct VideoDetailView: View {
     private let initialPortraitDetailResumeTime: TimeInterval?
     @StateObject private var holder = VideoDetailViewModelHolder()
     @StateObject private var runtimeSettings = VideoDetailRuntimeSettingsStore()
+    @StateObject private var historyCaller = NavigationHistoryCallerReference()
     @State private var presentationState: VideoDetailViewPresentationState
     @State private var hasAppliedInitialDefaultTab = false
     @State private var pendingCommentAnchor: VideoCommentAnchor?
@@ -1380,7 +1382,8 @@ struct VideoDetailView: View {
                     isShowingCoinPicker: $presentationState.isShowingCoinPicker,
                     isShowingNetworkDiagnostics: $presentationState.isShowingNetworkDiagnostics,
                     collapsedHeaderBridge: collapsedHeaderBridge, commentComposerRequestID: commentComposerRequestID,
-                    danmakuComposerRequestID: danmakuComposerRequestID, onNavigateBack: popOneVideoLevel)
+                    danmakuComposerRequestID: danmakuComposerRequestID, onNavigateBack: popOneVideoLevel,
+                    onReturnToOrigin: returnToVideoOrigin)
                     .modifier(
                         PortraitFeedTopToolbarModifier(
                             model: viewModel.portraitFeedTopToolbarModel,
@@ -1438,8 +1441,9 @@ struct VideoDetailView: View {
                     onResumeFromCollapsedToolbar: { collapsedHeaderBridge.onResumePlayback?() },
                     onExpandFromCollapsedToolbar: { collapsedHeaderBridge.onExpandPausedPlayer?() },
                     returnToPortraitSwipeFeedAction: portraitReturnAction)
-            ).environment(\.navigationHistoryBackAction, popOneVideoLevel).environment(\.markRelatedVideoNavigation) {
-                video in
+            ).environment(\.navigationHistoryBackAction, popOneVideoLevel).environment(
+                \.navigationHistoryReturnToOriginAction, returnToVideoOrigin
+            ).environment(\.markRelatedVideoNavigation) { video in
                 #if DEBUG
                     if let cid = video.cid { PlayerMetricsLog.markRelatedCandidateClicked(bvid: video.bvid, cid: cid) }
                 #endif
@@ -1461,8 +1465,9 @@ struct VideoDetailView: View {
         ).preference(
             key: PortraitFeedDarkNavigationChromePreferenceKey.self,
             value: isPortraitFeedDarkChromeActive
-        ).navigationHistoryTitle(historyTitle)
-            .environment(\.navigationHistoryBackAction, popOneVideoLevel)
+        ).navigationHistoryTitle(historyTitle).navigationHistoryCaller(historyCaller)
+            .environment(\.navigationHistoryBackAction, popOneVideoLevel).environment(
+                \.navigationHistoryReturnToOriginAction, returnToVideoOrigin)
     }
     private func configureInitial() {
         runtimeSettings.bind(dependencies.libraryStore)
@@ -1491,24 +1496,36 @@ struct VideoDetailView: View {
             await MainActor.run { if taskID != .invalid { app.endBackgroundTask(taskID) } }
         }
     }
-    private func popOneVideoLevel() {
-        guard !presentationState.isClosingDetail else { return }
+    private func beginVideoDetailExit(event: String) {
         presentationState.isClosingDetail = true
-        PlayerMetricsLog.diagnostic("detailClose performExit id=\(holder.viewModel?.detail.bvid ?? "-")")
+        PlayerMetricsLog.diagnostic("\(event) id=\(holder.viewModel?.detail.bvid ?? "-")")
         holder.viewModel?.markExitingVideoDetailRoute()
         holder.viewModel?.stopPlaybackForNavigation()
-        if let onPopOne {
-            onPopOne()
-        } else if let navigationHistory {
-            if !navigationHistory.path.wrappedValue.isEmpty { navigationHistory.popOne() } else { dismiss() }
-        } else if let onRequestClose {
-            onRequestClose()
-        } else {
-            dismiss()
-        }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 800_000_000)
             presentationState.isClosingDetail = false
+        }
+    }
+    private func popOneVideoLevel() {
+        guard !presentationState.isClosingDetail else { return }
+        if let onPopOne {
+            beginVideoDetailExit(event: "detailClose performExit")
+            onPopOne()
+        } else if let navigationHistory, navigationHistory.ownsCaller(historyCaller) {
+            beginVideoDetailExit(event: "detailClose performExit")
+            if !navigationHistory.path.wrappedValue.isEmpty { navigationHistory.popOne() } else { dismiss() }
+        } else if let onRequestClose {
+            beginVideoDetailExit(event: "detailClose performExit")
+            onRequestClose()
+        } else {
+            beginVideoDetailExit(event: "detailClose performExit")
+            dismiss()
+        }
+    }
+    private func returnToVideoOrigin() {
+        guard !presentationState.isClosingDetail, let navigationHistory else { return }
+        _ = navigationHistory.returnToOrigin(caller: historyCaller) { [self] in
+            beginVideoDetailExit(event: "detailClose performExitToOrigin")
         }
     }
 }

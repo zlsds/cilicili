@@ -216,7 +216,7 @@ import UIKit
             await RemoteImageCache.shared.refreshNetworkSessionForPathChange()
             BiliPlaybackNetworkSessionPool.shared.refreshForNetworkPathChange()
             PlaybackRangeStreamingSessionCoordinator.refreshForNetworkPathChange()
-            PlaybackCDNProbeCoordinator.shared.refreshIfNeeded(libraryStore: libraryStore)
+            PlaybackCDNProbeCoordinator.shared.refreshAfterNetworkTransition(libraryStore: libraryStore)
             guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
             await BiliNetworkPreconnectCoordinator.shared.reset()
             async let imageWarm: Void = RemoteImageCache.shared.preconnectImageHost(force: true)

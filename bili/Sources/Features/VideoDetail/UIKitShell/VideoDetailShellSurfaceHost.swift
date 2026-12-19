@@ -13,6 +13,14 @@ extension UIView {
             bottomAnchor.constraint(equalTo: parent.bottomAnchor),
         ])
     }
+    fileprivate func applyReclaimedPlayerBounds(_ parentBounds: CGRect) {
+        // Clearing existing animations is separate from suppressing new implicit actions.
+        // These picture wrappers retain their model transform (e.g. portrait feed lift).
+        layer.removeAllAnimations()
+        bounds = CGRect(origin: .zero, size: parentBounds.size)
+        center = CGPoint(x: parentBounds.midX, y: parentBounds.midY)
+        setNeedsLayout()
+    }
     fileprivate func removeLayerAnimationsRecursively() {
         layer.removeAllAnimations()
         subviews.forEach { $0.removeLayerAnimationsRecursively() }
@@ -101,6 +109,11 @@ extension UIView {
     func setVideoGravity(_ gravity: AVLayerVideoGravity) {
         guard !isTornDown else { return }
         viewModel.setVideoGravity(gravity)
+    }
+    func applyReclaimedPictureGeometry(in contentBounds: CGRect) {
+        guard !isTornDown else { return }
+        applyReclaimedPlayerBounds(contentBounds)
+        surfaceView.applyReclaimedPlayerBounds(bounds)
     }
     func refreshLayoutImmediately() {
         guard !isTornDown else { return }
@@ -657,7 +670,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
         @Published var pageColorScheme: ColorScheme?
         weak var chapterInlineHost: VideoDetailSplitColumnOverlayController?
         @Published var allowsInlineChapters = false
-        var applyChapterVideoPresentation: ((VideoChapterSplitLayout?) -> Bool)?
+        var applyChapterVideoPresentation: ((VideoChapterSplitLayout?, VideoChapterPanelMotion.Timing?) -> Bool)?
         init(playerViewModel: PlayerStateViewModel) { self.playerViewModel = playerViewModel }
         func setBareSurfaceTransitionActive(_ active: Bool, retainsChromeTree: Bool) {
             if active {
@@ -699,6 +712,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
     private let surfaceHostView: DirectUIKitPlayerSurfaceHostView
     private let playbackTransitionImageView = UIImageView()
     private var chapterVideoPresentation: VideoChapterSplitLayout?
+    private var isClosingChapterVideoPresentation = false
     private var nativeOptionsButton, nativeSendDanmakuButton, nativeQualityButton: UIButton?
     private var nativeOptionsContainerView: UIView?
     private var nativeControlsGlassGroup: NativeControlsGlassGroup?
@@ -836,7 +850,9 @@ struct VideoDetailFullscreenBatteryStatus: View {
         playerContentContainerView.addSubview(overlayHostingController.view)
         surfaceHostView.pinEdges(to: playerContentContainerView)
         playbackTransitionImageView.pinEdges(to: playerContentContainerView)
-        state.applyChapterVideoPresentation = { [weak self] in self?.setChapterVideoPresentation($0) ?? false }
+        state.applyChapterVideoPresentation = { [weak self] split, timing in
+            self?.setChapterVideoPresentation(split, timing: timing) ?? false
+        }
         nativeDanmakuController.containerView.pinEdges(to: playerContentContainerView)
         overlayHostingController.view.pinEdges(to: playerContentContainerView)
         nativeDanmakuController.bind(store: detailViewModel.danmakuRenderStore, playerViewModel: playerViewModel) {
@@ -1797,7 +1813,9 @@ struct VideoDetailFullscreenBatteryStatus: View {
             state.chapterInlineHost?.chapterInlinePanel = nil
         }
     }
-    @discardableResult private func setChapterVideoPresentation(_ split: VideoChapterSplitLayout?) -> Bool {
+    @discardableResult private func setChapterVideoPresentation(
+        _ split: VideoChapterSplitLayout?, timing: VideoChapterPanelMotion.Timing? = nil
+    ) -> Bool {
         guard !isTornDown else { return false }
         if let split {
             guard split.matchesCanvas(surfaceHostView.bounds.size),
@@ -1806,9 +1824,18 @@ struct VideoDetailFullscreenBatteryStatus: View {
                 !rotationCoordinator.isTransitioning, !state.playerViewModel.isNativeFullScreenPresented
             else { return false }
         }
-        guard chapterVideoPresentation != split else { return true }
+        let pictureLayers = [surfaceHostView.layer, playbackTransitionImageView.layer]
+        if timing == .close {
+            guard chapterVideoPresentation != nil, !isClosingChapterVideoPresentation else { return true }
+            // Keep gesture exclusion in the sidebar until SwiftUI's slide-out actually ends.
+            isClosingChapterVideoPresentation = true
+            VideoChapterSplitLayout.applyPresentation(nil, to: pictureLayers, timing: timing)
+            return true
+        }
+        guard chapterVideoPresentation != split || isClosingChapterVideoPresentation else { return true }
+        isClosingChapterVideoPresentation = false
         chapterVideoPresentation = split
-        VideoChapterSplitLayout.applyPresentation(split, to: [surfaceHostView.layer, playbackTransitionImageView.layer])
+        VideoChapterSplitLayout.applyPresentation(split, to: pictureLayers, timing: timing)
         return true
     }
     func isTouchInChapterPanel(_ touch: UITouch) -> Bool {
@@ -1902,6 +1929,24 @@ struct VideoDetailFullscreenBatteryStatus: View {
             applyPortraitFeedVideoLift()
         }
     }
+    var fullscreenGeometryTraceFields: String {
+        func renderLayer(in layer: CALayer, depth: Int = 0) -> CALayer? {
+            guard depth < 12, !layer.isHidden else { return nil }
+            if layer is CAMetalLayer || layer is AVPlayerLayer { return layer }
+            return layer.sublayers?.lazy.compactMap { renderLayer(in: $0, depth: depth + 1) }.first
+        }
+        let describe = VideoFullscreenGeometryTrace.describe
+        let rendered = renderLayer(in: surfaceHostView.layer)
+        let metal = rendered as? CAMetalLayer
+        let snapshot = !playbackTransitionImageView.isHidden && playbackTransitionImageView.alpha > 0
+        let pipeline = state.playerViewModel.engineDiagnostics.playbackPipeline.rawValue
+        return "pipe=\(pipeline) loan=\(isContentLoanedToFullscreenStage ? 1 : 0) still=\(snapshot ? 1 : 0)"
+            + " inlineClip=\(describe(playerClipContainerView.layer)) content=\(describe(playerContentContainerView.layer))"
+            + " video=\(describe(surfaceHostView.layer))"
+            + " render=\(rendered.map(describe) ?? "-")"
+            + " requestPx=\(metal.map { "\($0.drawableSize.width)x\($0.drawableSize.height)" } ?? "-")"
+            + " gravity=\(rendered?.contentsGravity.rawValue ?? "-")"
+    }
     func loanContentContainerForFullscreenStage() -> UIView? {
         guard !isTornDown, !isTransferredToSystemMiniPlayer else { return nil }
         isContentLoanedToFullscreenStage = true
@@ -1924,28 +1969,32 @@ struct VideoDetailFullscreenBatteryStatus: View {
     }
     func reclaimContentContainerFromFullscreenStage() {
         guard isContentLoanedToFullscreenStage else { return }
-        isContentLoanedToFullscreenStage = false
-        if state.isFullscreenStageLoaned { state.isFullscreenStageLoaned = false }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         UIView.performWithoutAnimation {
-            playerContentContainerView.layer.removeAllAnimations()
+            isContentLoanedToFullscreenStage = false
+            if state.isFullscreenStageLoaned { state.isFullscreenStageLoaned = false }
+            playerClipContainerView.applyReclaimedPlayerBounds(bounds)
+            playerClipContainerView.isHidden = false
             playerContentContainerView.autoresizingMask = []
             playerContentContainerView.transform = .identity
             playerContentContainerView.isHidden = false
             playerContentContainerView.alpha = 1
-            playerClipContainerView.isHidden = false
             if playerContentContainerView.superview !== playerClipContainerView {
                 playerClipContainerView.insertSubview(playerContentContainerView, belowSubview: playerFadeCoverView)
             }
-            playerContentContainerView.bounds = bounds
-            playerContentContainerView.center = CGPoint(x: bounds.midX, y: bounds.midY)
-            playerContentContainerView.setNeedsLayout()
+            playerContentContainerView.applyReclaimedPlayerBounds(playerClipContainerView.bounds)
+            if canMutateBoundPlayer {
+                // The window may commit the reparent before a second Auto Layout pass. Move the actual
+                // picture, not just its clipping container, to the inline geometry in this transaction.
+                surfaceHostView.applyReclaimedPictureGeometry(in: playerContentContainerView.bounds)
+            }
             playerContentContainerView.layoutIfNeeded()
-        }
-        syncNativeDanmakuLayoutContext()
-        setNeedsLayout()
-        layoutIfNeeded()
-        if canMutateBoundPlayer {
-            surfaceHostView.refreshLayoutImmediately()
+            syncNativeDanmakuLayoutContext()
+            setNeedsLayout()
+            layoutIfNeeded()
+            if canMutateBoundPlayer { surfaceHostView.refreshLayoutImmediately() }
         }
     }
     private func applyEffectiveOverlayAlpha() {
@@ -2466,7 +2515,6 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
     @ObservedObject private var chapterStore: VideoChapterStore
     @State private var presentedChapterPicker: VideoChapterPresentationIdentity?
     @State private var landscapeChapterMotion = VideoChapterPanelMotion()
-    @State private var landscapeChapterDismissTask: Task<Void, Never>?
     @State private var hasChapterBlockingCastRoute = false
     @State private var isSubtitleSelectionPresented = false
     @StateObject private var screenLockModel = PlayerFullscreenScreenLockModel()
@@ -2763,7 +2811,9 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         let fullscreenInsets: UIEdgeInsets
         let offeredSplit, split: VideoChapterSplitLayout?
         let videoInsets: EdgeInsets
-        let captionFrame: CGRect
+        let pictureFrame: CGRect
+        let pictureClipWidth: CGFloat
+        let chapterTiming: VideoChapterPanelMotion.Timing?
     }
 
     private func playbackCanvas(
@@ -2799,28 +2849,41 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         let split = showsChapterPicker ? splitLayout : nil
         let playerSize = CGSize(width: split?.playerWidth ?? size.width, height: size.height)
         let videoInsets = split == nil ? visibleVideoInsets(in: playerSize) : EdgeInsets()
-        let captionFrame = split?.videoFrame ?? CGRect(origin: .zero, size: playerSize)
+        let pictureSplit = landscapeChapterMotion.isDismissing ? nil : split
+        let pictureFrame = pictureSplit?.videoFrame ?? CGRect(origin: .zero, size: size)
+        let chapterTiming: VideoChapterPanelMotion.Timing? = split == nil || reduceMotion
+            ? nil : (landscapeChapterMotion.isDismissing ? .close : .open)
         return PlaybackCanvasLayout(
             containerSize: size, playerSize: playerSize, fullscreenInsets: fullscreenInsets,
-            offeredSplit: splitLayout, split: split, videoInsets: videoInsets, captionFrame: captionFrame)
+            offeredSplit: splitLayout, split: split, videoInsets: videoInsets, pictureFrame: pictureFrame,
+            pictureClipWidth: pictureSplit?.playerWidth ?? size.width, chapterTiming: chapterTiming)
     }
 
     private func playbackCanvasContents(in size: CGSize, render: PlaybackCanvasRender) -> some View {
         let layout = playbackCanvasLayout(in: size, picker: render.picker)
-        return HStack(spacing: 0) {
-            playbackColumn(render: render, layout: layout)
-            if let split = layout.split, let timeline = render.timeline {
-                landscapeChapterPanel(
-                    timeline: timeline, split: split, layout: layout, commit: render.nativeActions.onScrubEnded
-                )
-            }
-        }.frame(width: size.width, height: size.height, alignment: .leading)
+        // Keep the panel's anchor fixed at the screen edge; never animate the player's layout proposal.
+        return playbackColumn(render: render, layout: layout)
             .animation(nil, value: layout.split)
-            .onChange(of: layout.split, initial: true) { _, split in
-                if state.applyChapterVideoPresentation?(split) != true, split != nil { closeChapterPicker() }
+            .frame(width: size.width, height: size.height, alignment: .leading)
+            .animation(layout.chapterTiming?.swiftUIAnimation) { content in
+                // Reveal the moving picture and caption/snapshot together; controls' layout and hit frame stay split.
+                content.clipShape(VideoChapterPictureClip(width: layout.pictureClipWidth))
             }
-            .onChange(of: layout.offeredSplit != nil) { _, canSplit in
-                if !canSplit, presentedChapterPicker?.isLandscape == true { closeChapterPicker() }
+            .overlay(alignment: .trailing) {
+                if let split = layout.split, let timeline = render.timeline {
+                    landscapeChapterPanel(
+                        timeline: timeline, split: split, layout: layout, commit: render.nativeActions.onScrubEnded)
+                }
+            }
+            .onChange(of: layout.split, initial: true) { _, split in
+                if landscapeChapterMotion.isDismissing, split != nil { return }
+                if state.applyChapterVideoPresentation?(split, nil) != true, split != nil { closeChapterPicker() }
+            }
+            .onChange(of: layout.offeredSplit) { _, _ in
+                if presentedChapterPicker?.isLandscape == true { closeChapterPicker() }
+            }
+            .onChange(of: reduceMotion) { _, enabled in
+                if enabled, presentedChapterPicker?.isLandscape == true { closeChapterPicker() }
             }
     }
 
@@ -2880,8 +2943,9 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                     extraControlsClearance: chapterAccessoryPicker == nil ? 0 : VideoChapterButton.subtitleClearance,
                     controlsOverlayVideo: layout.split == nil,
                     loadTracks: { await detailViewModel.loadSubtitleTracksForCurrentVideo() }
-                ).frame(width: layout.captionFrame.width, height: layout.captionFrame.height)
-                    .position(x: layout.captionFrame.midX, y: layout.captionFrame.midY)
+                ).frame(width: layout.pictureFrame.width, height: layout.pictureFrame.height)
+                    .position(x: layout.pictureFrame.midX, y: layout.pictureFrame.midY)
+                    .animation(layout.chapterTiming?.swiftUIAnimation, value: layout.pictureFrame)
                     .allowsHitTesting(false).zIndex(2.55)
             }
         }.playerOfflineNotice(
@@ -2890,7 +2954,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             bottomInset: chromeState.contentInsets.bottom)
             .environment(\.playerChapterStops, render.timeline?.stops ?? [])
             .frame(width: layout.playerSize.width, height: layout.playerSize.height)
-            .clipped().contentShape(Rectangle())
+            .contentShape(Rectangle())
     }
 
     private func playbackChrome(
@@ -2917,7 +2981,9 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                     chromeState, context: renderContext, renderState: renderState),
                 speedBoostModel: renderContext.speedBoostModel,
                 seekPreviewModel: renderContext.seekPreviewModel, onUnlockSpeedBoost: speedActions.unlock,
-                chapterSnapshotFrame: layout.split?.videoFrame
+                chapterSnapshotFrame: layout.offeredSplit == nil ? nil : layout.pictureFrame,
+                chapterSnapshotCanvasSize: layout.offeredSplit?.canvasSize,
+                chapterSnapshotAnimation: layout.chapterTiming?.swiftUIAnimation
             ).zIndex(2)
             if isPortraitFeedChromeActive, !isScreenLocked {
                 let safeInsets = fullscreenSafeAreaInsets()
@@ -3046,14 +3112,16 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         commit: @escaping (Double) -> Void
     ) -> some View {
         chapterList(timeline, commit: commit)
-            .modifier(VideoChapterPanelTransition(phase: landscapeChapterMotion.phase))
             .padding(.horizontal, 8).padding(.trailing, layout.fullscreenInsets.right)
             .padding(.top, layout.fullscreenInsets.top).padding(.bottom, layout.fullscreenInsets.bottom)
             .frame(width: split.panelWidth, height: layout.playerSize.height)
             .background(Color(white: 0.075))
             .contentShape(Rectangle()).clipped()
             .environment(\.colorScheme, .dark)
-            .transition(.identity)
+            .offset(x: landscapeChapterMotion.isDismissing ? split.panelWidth : 0)
+            .allowsHitTesting(!landscapeChapterMotion.isDismissing)
+            .accessibilityHidden(landscapeChapterMotion.isDismissing)
+            .transition(reduceMotion ? .identity : .offset(x: split.panelWidth))
     }
 
     private func surfaceGestureLayer(
@@ -3099,7 +3167,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             if !isAudioOnlyPlayback { detailViewModel.scheduleDanmakuLoadIfNeeded() }
             syncPortraitFeedTopToolbar(portraitFeedTopToolbarSyncState)
         }.onDisappear {
-            _ = state.applyChapterVideoPresentation?(nil)
+            _ = state.applyChapterVideoPresentation?(nil, nil)
             closeChapterPicker()
             setQualitySelectionPresented(false)
             setCastSelectionPresented(false)
@@ -3346,11 +3414,13 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 showsPlaybackControls: configuration.showsPlaybackControls,
                 isLayoutTransitioning: configuration.isLayoutTransitioning)
             if picker.isLandscape {
-                guard let splitLayout, state.applyChapterVideoPresentation?(splitLayout) == true else { return }
-                landscapeChapterDismissTask?.cancel()
-                landscapeChapterDismissTask = nil
-                _ = landscapeChapterMotion.beginOpen()
-                presentedChapterPicker = picker
+                let timing: VideoChapterPanelMotion.Timing? = reduceMotion ? nil : .open
+                guard let splitLayout, state.applyChapterVideoPresentation?(splitLayout, timing) == true
+                else { return }
+                withAnimation(timing?.swiftUIAnimation) {
+                    _ = landscapeChapterMotion.beginOpen()
+                    presentedChapterPicker = picker
+                }
             } else if state.allowsInlineChapters, let host = state.chapterInlineHost {
                 presentedChapterPicker = picker
                 host.chapterInlinePanel = VideoChapterInlinePanel(
@@ -3366,46 +3436,37 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
     }
     private func closeChapterPicker(animated: Bool = false) {
         guard let picker = presentedChapterPicker else {
-            if !animated {
-                if let task = landscapeChapterDismissTask {
-                    task.cancel()
-                    landscapeChapterDismissTask = nil
-                }
-                if landscapeChapterMotion.phase != .hidden {
-                    landscapeChapterMotion.resetImmediate()
-                }
-            }
+            if !animated { landscapeChapterMotion.resetImmediate() }
             return
         }
         if picker.isLandscape {
-            if let token = landscapeChapterMotion.beginClose(animated: animated, reduceMotion: reduceMotion) {
-                landscapeChapterDismissTask?.cancel()
-                landscapeChapterDismissTask = Task { @MainActor in
-                    let nanoseconds = UInt64((VideoChapterPanelMotion.closeDuration * 1_000_000_000).rounded())
-                    try? await Task.sleep(nanoseconds: nanoseconds)
-                    guard !Task.isCancelled, landscapeChapterMotion.finishClose(generation: token) else { return }
-                    finishClosingLandscapeChapterPicker(expected: picker)
+            var closingMotion = landscapeChapterMotion
+            if let token = closingMotion.beginClose(animated: animated, reduceMotion: reduceMotion) {
+                _ = state.applyChapterVideoPresentation?(nil, .close)
+                withAnimation(VideoChapterPanelMotion.Timing.close.swiftUIAnimation, completionCriteria: .removed) {
+                    landscapeChapterMotion = closingMotion
+                } completion: {
+                    guard presentedChapterPicker == picker, landscapeChapterMotion.finishClose(generation: token)
+                    else { return }
+                    _ = state.applyChapterVideoPresentation?(nil, nil)
+                    presentedChapterPicker = nil
                 }
                 return
             }
-            if animated, landscapeChapterMotion.isDismissing { return }
-            landscapeChapterDismissTask?.cancel()
-            landscapeChapterDismissTask = nil
-            landscapeChapterMotion.resetImmediate()
-            _ = state.applyChapterVideoPresentation?(nil)
+            if animated, closingMotion.isDismissing { return }
+            withAnimation(nil) {
+                landscapeChapterMotion = closingMotion
+                _ = state.applyChapterVideoPresentation?(nil, nil)
+                presentedChapterPicker = nil
+            }
+        } else {
+            presentedChapterPicker = nil
         }
-        presentedChapterPicker = nil
         if let panel = state.chapterInlineHost?.chapterInlinePanel,
             panel.id == picker, panel.ownerID == ObjectIdentifier(state)
         {
             state.chapterInlineHost?.chapterInlinePanel = nil
         }
-    }
-    private func finishClosingLandscapeChapterPicker(expected picker: VideoChapterPresentationIdentity) {
-        landscapeChapterDismissTask = nil
-        guard presentedChapterPicker == picker else { return }
-        _ = state.applyChapterVideoPresentation?(nil)
-        presentedChapterPicker = nil
     }
     private func selectChapter(
         from shown: VideoChapterTimeline, _ chapter: VideoChapterTimeline.Chapter, commit: (Double) -> Void

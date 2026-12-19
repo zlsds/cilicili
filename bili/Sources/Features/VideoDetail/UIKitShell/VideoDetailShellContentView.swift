@@ -1458,6 +1458,7 @@ struct VideoDetailShellRepresentable: UIViewControllerRepresentable {
     let onOpenCommentComposer: (Comment?) -> Void
     let onOpenDanmakuComposer: () -> Void
     let onNavigateBack: () -> Void
+    let onReturnToOrigin: () -> Void
     func makeUIViewController(context: Context) -> VideoDetailRotationBridgeViewController {
         let libraryStore = dependencies.libraryStore
         let settingsStore = runtimeSettings
@@ -1512,7 +1513,7 @@ struct VideoDetailShellRepresentable: UIViewControllerRepresentable {
             onPausedCollapsedToolbarVisibilityChange: { syncAsync(pausedCollapsedToolbarVisible, $0) },
             onPortraitFeedDarkChromeActiveChange: { syncAsync(portraitFeedDarkChromeActive, $0) },
             collapsedHeaderBridge: collapsedHeaderBridge, usesTransparentNavigationBar: usesTransparentNavigationBar,
-            onNavigateBack: onNavigateBack)
+            onNavigateBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin)
         controller.updatePageColorScheme(explicitPageColorScheme ?? appContentColorScheme ?? inheritedColorScheme)
         controller.scheduleNavigationHistoryUpdate(navigationHistory)
         return controller
@@ -1520,6 +1521,7 @@ struct VideoDetailShellRepresentable: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: VideoDetailRotationBridgeViewController, context _: Context) {
         controller.updatePageColorScheme(explicitPageColorScheme ?? appContentColorScheme ?? inheritedColorScheme)
         controller.updateNavigateBackAction(onNavigateBack)
+        controller.updateReturnToOriginAction(onReturnToOrigin)
         controller.updateSelectedContentTab($selectedContentTab)
         controller.updateSheetRoute($sheetRoute)
         controller.scheduleNavigationHistoryUpdate(navigationHistory)
@@ -1817,6 +1819,7 @@ struct VideoDetailSplitColumnBottomToolbar: View {
     let onNavigateBack: () -> Void
     let onOpenCommentComposer: (() -> Void)?
     let onOpenDanmakuComposer: (() -> Void)?
+    var onReturnToOrigin: (() -> Void)? = nil
     private var composerPlaceholder: String {
         CommentComposerAccessPolicy.resolvedComposerPlaceholder(
             replyCountText: commentsStore.replyCountText,
@@ -1828,7 +1831,8 @@ struct VideoDetailSplitColumnBottomToolbar: View {
             HStack(spacing: 10) {
                 if let navigationHistory {
                     VideoDetailHistoryBackMenu(
-                        history: navigationHistory, onBack: onNavigateBack, circularControlSize: 44
+                        history: navigationHistory, onBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin,
+                        circularControlSize: 44
                     ).biliGlassEffect(interactive: true, in: Circle())
                 } else {
                     Button(action: onNavigateBack) {

@@ -1969,26 +1969,38 @@ private struct UITestPlayerFixtureView: View {
 
 struct UITestHistoryBackFixtureView: View {
     @State private var path = NavigationPath()
+    @State private var filterSelection = "全部"
     private var mixed: Bool { FixtureSupport.hasArg("--history-mixed") }
     private var duplicate: Bool { FixtureSupport.hasArg("--history-duplicate") }
+    private var dynamicRoot: Bool { FixtureSupport.hasArg("--history-dynamic") }
+    private var nonVideoBackEnabled: Bool { FixtureSupport.hasArg("--history-non-video-back") }
+    private var rootTitle: String { mixed ? "搜索" : (dynamicRoot ? "动态" : "首页") }
     var body: some View {
         NavigationStack(path: $path) {
-            Button("打开") { if mixed { path.append(Route.searchResults) } else { openVideo(0) } }
-                .accessibilityIdentifier("history.fixture.open").navigationTitle(mixed ? "搜索" : "首页")
-                .navigationHistoryTitle(mixed ? "搜索" : "首页").navigationDestination(for: Route.self) { route in
+            VStack(spacing: 12) {
+                Button("筛选：\(filterSelection)") {
+                    filterSelection = filterSelection == "全部" ? "仅视频" : "全部"
+                }.accessibilityIdentifier("history.fixture.filter")
+                Button("打开") { if mixed { path.append(Route.searchResults) } else { openVideo(0) } }
+                    .accessibilityIdentifier("history.fixture.open")
+            }.navigationTitle(rootTitle).navigationHistoryTitle(rootTitle).navigationDestination(for: Route.self) {
+                route in
                     switch route {
                     case .searchResults:
                         Button("打开 UP 主空间") { path.append(Route.owner) }.accessibilityIdentifier(
                             "history.fixture.owner"
-                        ).navigationTitle("搜索结果").navigationHistoryTitle("搜索结果")
+                        ).navigationTitle("搜索结果").navigationHistoryTitle("搜索结果").bottomBarBackButton(
+                            isEnabled: nonVideoBackEnabled)
                     case .owner:
                         Button("打开视频") { openVideo(0) }.accessibilityIdentifier("history.fixture.video")
-                            .navigationTitle("某 UP 主空间").navigationHistoryTitle("某 UP 主空间")
+                            .navigationTitle("某 UP 主空间").navigationHistoryTitle("某 UP 主空间").bottomBarBackButton(
+                                isEnabled: nonVideoBackEnabled)
                     case .video(let index, let title):
-                        VideoPage(index: index, title: title) { openVideo(index + 1) }.navigationHistoryTitle(title)
+                        VideoPage(index: index, title: title, onNext: { openVideo(index + 1) })
+                            .navigationHistoryTitle(title).navigationHistoryRole(.video)
                     }
                 }
-        }.navigationHistoryStack(path: $path, rootTitle: mixed ? "搜索" : "首页")
+        }.navigationHistoryStack(path: $path, rootTitle: rootTitle)
     }
     private func openVideo(_ index: Int) {
         let title =
@@ -2002,20 +2014,60 @@ struct UITestHistoryBackFixtureView: View {
         case video(Int, String)
     }
     private struct VideoPage: View {
+        @Environment(\.navigationHistoryContext) private var history
+        @Environment(\.dismiss) private var dismiss
         let index: Int
         let title: String
         let onNext: () -> Void
+        var onCloseSheet: (() -> Void)? = nil
         @State private var instanceID = UUID()
         @State private var selection = VideoDetailContentTab.detail
+        @State private var showsProfileSheet = false
+        @StateObject private var historyCaller = NavigationHistoryCallerReference()
         var body: some View {
             VStack {
                 Text(title).accessibilityIdentifier("history.fixture.title")
                 Text(instanceID.uuidString).accessibilityIdentifier("history.fixture.instance")
                 Text(selection.rawValue).accessibilityIdentifier("history.fixture.selection")
                 Button("下一个视频", action: onNext).accessibilityIdentifier("history.fixture.next")
+                if let onCloseSheet {
+                    Button("关闭资料") { onCloseSheet() }.accessibilityIdentifier("history.fixture.profile.close")
+                }
+                if index == 0, FixtureSupport.hasArg("--history-profile-sheet") {
+                    Button("打开评论 UP 资料") { showsProfileSheet = true }.accessibilityIdentifier(
+                        "history.fixture.profile.open")
+                }
                 VideoDetailNativeContentTabView(
                     selection: $selection, layoutWidth: 390, topInset: 0, mountsSecondaryContent: true,
                     onScrollOffsetChange: nil, content: { tab, _ in Text(tab.title) })
+            }
+            .navigationHistoryCaller(historyCaller)
+            .environment(\.navigationHistoryBackAction, {
+                if let history, history.ownsCaller(historyCaller) {
+                    history.popOne()
+                } else {
+                    dismiss()
+                }
+            })
+            .environment(\.navigationHistoryReturnToOriginAction, {
+                guard let history else { return }
+                _ = history.returnToOrigin(caller: historyCaller)
+            })
+            .sheet(isPresented: $showsProfileSheet) {
+                NavigationStack {
+                    VStack(spacing: 12) {
+                        Text("评论 UP 资料").accessibilityIdentifier("history.fixture.profile")
+                        NavigationLink("打开资料内视频", value: "profile-video-b").accessibilityIdentifier(
+                            "history.fixture.profile.video").buttonStyle(.borderedProminent)
+                    }.navigationTitle("评论 UP 资料").navigationDestination(for: String.self) { value in
+                        if value == "profile-video-b" {
+                            VideoPage(
+                                index: 10, title: "Video Profile B", onNext: {},
+                                onCloseSheet: { showsProfileSheet = false })
+                                .navigationHistoryTitle("Video Profile B").navigationHistoryRole(.video)
+                        }
+                    }
+                }
             }
         }
     }

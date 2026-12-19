@@ -349,6 +349,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
     let artworkURL: URL?
     var onPlaybackFailure: ((String?) -> Void)?
     var onPlaybackFailureWithReason: ((String?, HLSBridgeFailureReason?) -> Void)?
+    private var failurePlaybackIntentSnapshot: (intent: Bool, engineCallbackGeneration: Int)?
+    private(set) var explicitPauseGeneration = 0
     var onBufferingPressure: ((Int) -> Void)?
     var onFirstFramePresented: (@MainActor () -> Void)?
     var onExplicitPlaybackStartRequested: (@MainActor () -> Void)?
@@ -382,12 +384,16 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @Published var isPreparing = true
     @Published var isBuffering = false
     @Published var errorMessage: String?
-    @Published var isPictureInPictureActive = false
+    @Published var isPictureInPictureActive = false {
+        didSet { if isPictureInPictureActive != oldValue { updateDisplayWakeIfActive() } }
+    }
     @Published private(set) var isPictureInPictureEnabled = false
     @Published var volume: Float = 1
     @Published var isMuted = false
     @Published private(set) var loadingProgress = 0.08
-    @Published private(set) var hasPresentedPlayback = false
+    @Published private(set) var hasPresentedPlayback = false {
+        didSet { if hasPresentedPlayback != oldValue { updateDisplayWakeIfActive() } }
+    }
     @Published private(set) var isPlaybackSurfaceReady = false
     @Published private(set) var isCurrentPlaybackSurfaceReadyForDisplay = false
     @Published private(set) var isAwaitingAppBackgroundSurfaceRecovery = false
@@ -397,7 +403,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @Published private(set) var firstFrameElapsedMilliseconds: Int?
     @Published private(set) var bufferingCount = 0
     @Published private(set) var lastBufferingElapsedMilliseconds: Int?
-    @Published private(set) var playbackPhase: PlayerPlaybackPhase = .idle
+    @Published private(set) var playbackPhase: PlayerPlaybackPhase = .idle {
+        didSet { if playbackPhase != oldValue { updateDisplayWakeIfActive() } }
+    }
     private(set) var isBackgroundPlaybackEnabled = false
     private(set) var canRequestNextTrack = false
     private(set) var canRequestPreviousTrack = false
@@ -417,7 +425,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @Published private(set) var airPlayDirectStreamQuality: Int?
     @Published private(set) var airPlayDirectStreamQualityTitle: String?
     @Published private(set) var airPlayAvailableQualities: [CastQualityOption] = []
-    @Published private(set) var isExternalPlaybackActivePublished = false
+    @Published private(set) var isExternalPlaybackActivePublished = false {
+        didSet { if isExternalPlaybackActivePublished != oldValue { updateDisplayWakeIfActive() } }
+    }
     @Published private(set) var suppressesAutomaticAirPlayExternalPlayback = false
     private(set) var surfaceLayoutGeneration = 0
     var isCurrentPlaybackSurfaceReady: Bool { isCurrentPlaybackSurfaceReadyForDisplay }
@@ -430,7 +440,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
     let playbackClock = PlayerPlaybackClock()
     let speedBoostModel = PlayerSpeedBoostModel()
     private var hasAppliedInitialDefaultPlaybackRate = false
-    private(set) var wantsAutoplay = true
+    private(set) var wantsAutoplay = true {
+        didSet { if wantsAutoplay != oldValue { updateDisplayWakeIfActive() } }
+    }
     #if DEBUG
         private var debugManualPauseStartedAt: Double?
     #endif
@@ -643,6 +655,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
     isolated deinit {
         isTerminated = true
+        ActivePlaybackCoordinator.shared.refreshDisplayWake()
         let nowPlayingPlayerID = ObjectIdentifier(self)
         Task { @MainActor in PlayerRemoteControlSession.shared.clearIfCurrentPlayerID(nowPlayingPlayerID) }
         engineCallbackGeneration &+= 1
@@ -842,6 +855,18 @@ enum PlayerScrubInteractionSource: String, Sendable {
     var liveHLSStreamFormat: String? { streamSource.liveHLSFormat }
     var playbackContentMode: PlayerPlaybackContentMode { streamSource.playbackContentMode }
     var isAudioOnlyPlayback: Bool { playbackContentMode == .audioOnly }
+    func shouldKeepDisplayAwake(isForegroundSurface: Bool) -> Bool {
+        guard !isTerminated, !isStandbyPrewarm else { return false }
+        return PlaybackDisplayWakePolicy.shouldKeepAwake(
+            phase: playbackPhase, wantsPlayback: wantsAutoplay, hasPresentedVideo: hasPresentedPlayback,
+            isLocalVideo: playbackContentMode == .video && !isExternalPlaybackActivePublished,
+            isInPictureInPicture: isPictureInPictureActive, isForegroundSurface: isForegroundSurface)
+    }
+    func updateDisplayWakeIfActive() {
+        let coordinator = ActivePlaybackCoordinator.shared
+        if coordinator.isActive(self) { coordinator.refreshDisplayWake() }
+    }
+
     fileprivate var isNowPlayingLiveStream: Bool { isLiveStream }
     var nowPlayingArtist: String {
         let trimmedName = authorName?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1032,6 +1057,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 shouldPreservePlaybackReadinessDuringSurfaceHandoff(preservesReadinessDuringSurfaceHandoff)
         }
         surfaceView = view
+        updateDisplayWakeIfActive()
         view.setVideoGravity(currentVideoGravity)
         view.setMirrorTransform(videoMirrorTransform)
         view.setAutomaticPictureInPictureFromInlineAllowed(allowsAutomaticPictureInPictureFromInline)
@@ -1356,6 +1382,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             isNativePictureInPictureActive = false
         }
         surfaceView = nil
+        updateDisplayWakeIfActive()
         syncStandbyPictureInPictureAnchorIfNeeded()
     }
     func beginSurfaceMigrationHold() {
@@ -2957,6 +2984,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
         preservesAppBackgroundSurfaceRecovery: Bool = false) {
         guard !isTerminated else { return }
         if !retainingAppBackgroundResumeIntent {
+            explicitPauseGeneration &+= 1
+            failurePlaybackIntentSnapshot = nil
             shouldResumePlaybackAfterAppBackground = false
             if !preservesAppBackgroundSurfaceRecovery {
                 appBackgroundPlaybackRestoreTime = nil
@@ -2986,6 +3015,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
             engine.debugRecoveryEvent("sessionEnded", fields: ["reason": "systemTransition"])
         #endif
         guard !isTerminated else { return }
+        explicitPauseGeneration &+= 1
+        failurePlaybackIntentSnapshot = nil
         hasPublishedNowPlayingInCurrentBackgroundSession = false
         isPlaybackStoppedForAppBackground = false
         didPrepareStoppedAppBackgroundPlayback = false
@@ -4490,6 +4521,14 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private func isCurrentEngineCallbackGeneration(_ generation: Int) -> Bool {
         !isTerminated && engineCallbackGeneration == generation
     }
+    func consumeFailurePlaybackIntent() -> Bool? {
+        guard !isTerminated,
+            let snapshot = failurePlaybackIntentSnapshot,
+            snapshot.engineCallbackGeneration == engineCallbackGeneration
+        else { return nil }
+        failurePlaybackIntentSnapshot = nil
+        return snapshot.intent
+    }
     private func startTimeObserver() {
         timeObserver?.invalidate()
         let timer = Timer(timeInterval: playbackStateRefreshInterval, repeats: true) { [weak self] _ in
@@ -5044,6 +5083,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
             wantsAutoplay = false
             playbackPhase = .ended
         case .failed(let message): cancelDeferredBufferingIndicator()
+            let intentBeforeFailure = wantsAutoplay || isPlaying
+            failurePlaybackIntentSnapshot = (
+                intent: intentBeforeFailure, engineCallbackGeneration: engineCallbackGeneration)
+            defer { failurePlaybackIntentSnapshot = nil }
             isPreparing = false
             isBuffering = false
             isPlaying = false

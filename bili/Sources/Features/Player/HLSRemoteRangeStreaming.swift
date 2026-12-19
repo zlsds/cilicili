@@ -100,11 +100,13 @@ nonisolated struct HLSBridgeRemoteFailure: LocalizedError, Sendable {
     static func proxyHTTPStatus(for error: Error) -> (statusCode: Int, reason: String) {
         reason(for: error).proxyHTTPStatus
     }
-    static func sourceAvoidanceReason(for error: Error) -> String { reason(for: error).sourceAvoidanceReason }
-    static func sourceAvoidancePenaltyMultiplier(for error: Error) -> Int {
-        reason(for: error).sourceAvoidancePenaltyMultiplier
+    static func shouldRecordSourceFailure(_ reason: HLSBridgeFailureReason, forRequestedURL url: URL) -> Bool {
+        guard reason.shouldRecordSourceFailure, let requestedHost = normalizedHost(url) else { return false }
+        // Fallback still sees the failed attempt. But a redirect's HTTP error is
+        // not evidence that the original request host deserves a health penalty.
+        if let failureHost = reason.urlHost { return failureHost.lowercased() == requestedHost }
+        return reason.statusCode == nil
     }
-    static func shouldRecordSourceFailure(_ error: Error) -> Bool { reason(for: error).shouldRecordSourceFailure }
     static func reason(for error: Error) -> HLSBridgeFailureReason {
         if let failure = error as? HLSBridgeRemoteFailure { return failure.reason }
         if let reason = reasonForAVFoundationError(error) { return reason }
@@ -112,6 +114,7 @@ nonisolated struct HLSBridgeRemoteFailure: LocalizedError, Sendable {
             switch streamError {
             case .responseAlreadyStarted(let underlying):
                 let underlyingReason = reason(for: underlying)
+                if underlyingReason.layer == .local { return underlyingReason }
                 return HLSBridgeFailureReason(
                     layer: .stream, category: underlyingReason.category, statusCode: underlyingReason.statusCode,
                     urlHost: underlyingReason.urlHost, rangeDescription: underlyingReason.rangeDescription,
@@ -629,15 +632,16 @@ enum HLSLoopbackEndpointPolicy {
 }
 
 enum HLSRemoteRangeResponseValidator {
-    nonisolated static func validate(_ response: URLResponse, requestedRange: HTTPByteRange, url: URL? = nil) throws {
+    nonisolated static func validate(_ response: URLResponse, requestedRange: HTTPByteRange, url _: URL? = nil) throws {
         guard let httpResponse = response as? HTTPURLResponse else { return }
         guard (200...299).contains(httpResponse.statusCode) else {
-            throw HLSBridgeRemoteFailure.httpStatus(httpResponse.statusCode, url: url, range: requestedRange)
+            // Attribute HTTP status to the responder, not the pre-redirect request URL.
+            throw HLSBridgeRemoteFailure.httpStatus(httpResponse.statusCode, url: httpResponse.url, range: requestedRange)
         }
         if (httpResponse.statusCode == 200 && requestedRange.start > 0)
             || (httpResponse.statusCode == 206 && contentRange(from: httpResponse) != requestedRange) {
             throw HLSBridgeRemoteFailure.invalidRangeResponse(
-                statusCode: httpResponse.statusCode, url: url, range: requestedRange)
+                statusCode: httpResponse.statusCode, url: httpResponse.url, range: requestedRange)
         }
     }
     private nonisolated static func contentRange(from response: HTTPURLResponse) -> HTTPByteRange? {
@@ -653,14 +657,39 @@ enum HLSRemoteRangeStreamer {
         let cachePayload: VideoRangeStreamCachePayload?
         let keptConnectionAlive: Bool
         let bytesReceived: Int
+        let responderURL: URL?
     }
     struct HedgedStreamResult: Sendable {
         let sourceURL: URL
+        let responderURL: URL?
         let sourceIndex: Int
         let cachePayload: VideoRangeStreamCachePayload?
         let keptConnectionAlive: Bool
         let bytesReceived: Int
         let firstChunkElapsedMilliseconds: Double
+    }
+    struct HedgedCandidateOutcome: Sendable {
+        let requestedURL: URL
+        let responderHost: String?
+        let completed: Bool
+        let succeeded: Bool
+        let bytesReceived: Int
+        let elapsedMilliseconds: Double
+        let cancelled: Bool
+        let cancelledByHedge: Bool
+        let started: Bool
+        let failureHost: String?
+        let hedgeDelayMilliseconds: Double
+    }
+    private struct ResponderFailure: Error {
+        let underlying: Error
+        let responderHost: String?
+    }
+    private final class LockedBool: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        func set() { lock.withLock { value = true } }
+        var isSet: Bool { lock.withLock { value } }
     }
     private nonisolated static func makeRangeRequest(url: URL, range: HTTPByteRange, headers: [String: String]
     ) -> URLRequest {
@@ -685,6 +714,7 @@ enum HLSRemoteRangeStreamer {
         do { response = try await stream.handler.response() } catch let error as URLError {
             throw HLSBridgeRemoteFailure.urlSession(error, url: url, range: range)
         }
+        let responderURL = response.url
         try HLSRemoteRangeResponseValidator.validate(response, requestedRange: range, url: url)
         let cacheCollector = VideoRangeStreamCacheCollector(range: range, cacheLimit: cacheLimit)
         var didStartResponse = false
@@ -706,7 +736,8 @@ enum HLSRemoteRangeStreamer {
                             didNotifyFirstByte = true
                             let firstByteAt = CACurrentMediaTime()
                             onFirstByteReceived?(
-                                url, data.count, max((firstByteAt - requestStart) * 1_000, 0), firstByteAt)
+                                responderURL ?? url, data.count, max((firstByteAt - requestStart) * 1_000, 0),
+                                firstByteAt)
                         }
                     #endif
                 }
@@ -740,28 +771,40 @@ enum HLSRemoteRangeStreamer {
                     await onFirstChunkSent?(outboundChunk.count)
                 }
             }
-            guard didNotifyFirstChunk else { throw HLSBridgeRemoteFailure.emptyResponse(url: url, range: range) }
+            guard didNotifyFirstChunk else {
+                throw HLSBridgeRemoteFailure.emptyResponse(url: responderURL ?? url, range: range)
+            }
         } catch {
             stream.task.cancel()
             cacheCollector?.cancel()
-            guard didStartResponse else { throw error }
+            let attributedError: Error
+            if let urlError = error as? URLError {
+                attributedError = HLSBridgeRemoteFailure.urlSession(
+                    urlError, url: responderURL ?? url, range: range)
+            } else {
+                attributedError = error
+            }
+            guard didStartResponse else { throw attributedError }
             connection.cancel()
-            throw HLSRangeStreamError.responseAlreadyStarted(error)
+            throw HLSRangeStreamError.responseAlreadyStarted(attributedError)
         }
         _ = (requestStart, didNotifyFirstByte)
         let keptConnectionAlive = !closesConnection && totalBodyBytesSent == range.length
         if !keptConnectionAlive { connection.cancel() }
         return StreamResult(cachePayload: try cacheCollector?.finish(), keptConnectionAlive: keptConnectionAlive,
-            bytesReceived: receivedBytes)
+            bytesReceived: receivedBytes, responderURL: responderURL)
     }
     nonisolated static func streamHedged(
         range: HTTPByteRange, from urls: [URL], headers: [String: String], responseHeader: Data,
         connection: NWConnection, cacheLimit: Int64, startupChunkSize: Int = 32 * 1024,
         transform: HLSMediaSegmentTransform? = nil, closesConnection: Bool = true, hedgeDelayNanoseconds: UInt64,
         onFirstByteReceived: (@Sendable (URL, Int, Double, CFTimeInterval) -> Void)? = nil,
-        onFirstChunkSent: (@Sendable (Int) async -> Void)? = nil) async throws -> HedgedStreamResult {
+        onCandidateOutcome: (@Sendable (HedgedCandidateOutcome) async -> Void)? = nil,
+        onFirstChunkSent: (@Sendable (Int) async -> Void)? = nil
+    ) async throws -> HedgedStreamResult {
         let sourceURLs = urls.removingDuplicates()
         guard let firstURL = sourceURLs.first else { throw PlayerEngineError.unsupportedMedia }
+        let hedgeDelayMilliseconds = Double(hedgeDelayNanoseconds) / 1_000_000
         guard sourceURLs.count > 1 else {
             let start = CACurrentMediaTime()
             let result = try await stream(
@@ -769,32 +812,63 @@ enum HLSRemoteRangeStreamer {
                 cacheLimit: cacheLimit, startupChunkSize: startupChunkSize, transform: transform,
                 closesConnection: closesConnection, onFirstByteReceived: onFirstByteReceived,
                 onFirstChunkSent: onFirstChunkSent)
-            return HedgedStreamResult(sourceURL: firstURL, sourceIndex: 0, cachePayload: result.cachePayload,
+            return HedgedStreamResult(sourceURL: firstURL, responderURL: result.responderURL, sourceIndex: 0,
+                cachePayload: result.cachePayload,
                 keptConnectionAlive: result.keptConnectionAlive, bytesReceived: result.bytesReceived,
                 firstChunkElapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: start))
         }
         let candidate = try await withThrowingTaskGroup(of: Result<HLSRemoteRangePreparedCandidate, Error>.self
         ) { group -> HLSRemoteRangePreparedCandidate in
+            let hedgeWinnerSelected = LockedBool()
             for (index, url) in sourceURLs.enumerated() {
                 group.addTask(priority: .userInitiated) {
-                    do {
-                        if index > 0 {
+                    if index > 0 {
+                        do {
                             try await Task.sleep(nanoseconds: hedgeDelayNanoseconds + UInt64(index - 1) * 40_000_000)
+                        } catch {
+                            return .failure(error)
                         }
-                        return .success(try await prepareCandidate(
+                    }
+                    let candidateStart = CACurrentMediaTime()
+                    do {
+                        let candidate = try await prepareCandidate(
                                 range: range, url: url, sourceIndex: index, headers: headers, cacheLimit: cacheLimit,
-                                startupChunkSize: startupChunkSize, transform: transform))
-                    } catch { return .failure(error) }
+                                startupChunkSize: startupChunkSize, transform: transform)
+                        return .success(candidate)
+                    } catch {
+                        let wrapped = error as? ResponderFailure
+                        let underlying = wrapped?.underlying ?? error
+                        let cancelled =
+                            Task.isCancelled || underlying is CancellationError
+                            || (underlying as? URLError)?.code == .cancelled
+                        let failure = HLSBridgeRemoteFailure.reason(for: underlying)
+                        let responderHost = wrapped?.responderHost ?? failure.urlHost
+                        let failureHost: String? = (!cancelled && failure.shouldRecordSourceFailure)
+                            ? PlaybackCDNStartupEvidencePolicy.attributionHost(
+                                requestedURL: url, responderHost: responderHost) : nil
+                        let cancelledByHedge = cancelled && hedgeWinnerSelected.isSet
+                        await onCandidateOutcome?(
+                            HedgedCandidateOutcome(
+                                requestedURL: url, responderHost: responderHost, completed: false, succeeded: false,
+                                bytesReceived: 0,
+                                elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: candidateStart),
+                                cancelled: cancelled, cancelledByHedge: cancelledByHedge, started: true,
+                                failureHost: failureHost,
+                                hedgeDelayMilliseconds: hedgeDelayMilliseconds))
+                        return .failure(underlying)
+                    }
                 }
             }
             var lastError: Error?
             while let candidateResult = try await group.next() {
                 switch candidateResult {
-                case .success(let candidate): group.cancelAll()
+                case .success(let candidate):
+                    hedgeWinnerSelected.set()
+                    group.cancelAll()
                     #if DEBUG
                         onFirstByteReceived?(
-                            candidate.sourceURL, candidate.firstByteCount, candidate.firstByteElapsedMilliseconds,
-                            candidate.firstByteAt)
+                            candidate.responderURL ?? candidate.sourceURL, candidate.firstByteCount,
+                            candidate.firstByteElapsedMilliseconds, candidate.firstByteAt)
                     #endif
                     do {
                         let payload = try await finishCandidate(
@@ -803,14 +877,43 @@ enum HLSRemoteRangeStreamer {
                         candidate.finishedPayload = payload.cachePayload
                         candidate.keptConnectionAlive = payload.keptConnectionAlive
                         candidate.finishedByteCount = payload.bytesReceived
+                        await onCandidateOutcome?(
+                            HedgedCandidateOutcome(
+                                requestedURL: candidate.sourceURL, responderHost: candidate.responderHost,
+                                completed: true, succeeded: true, bytesReceived: payload.bytesReceived,
+                                elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: candidate.startedAt),
+                                cancelled: false, cancelledByHedge: false, started: true, failureHost: nil,
+                                hedgeDelayMilliseconds: hedgeDelayMilliseconds))
                         return candidate
-                    } catch { lastError = error }
+                    } catch {
+                        let wrapped = error as? ResponderFailure
+                        let underlying = wrapped?.underlying ?? error
+                        let reason = HLSBridgeRemoteFailure.reason(for: underlying)
+                        let cancelled =
+                            Task.isCancelled || underlying is CancellationError
+                            || (underlying as? URLError)?.code == .cancelled
+                        let failureHost: String? = (!cancelled && reason.shouldRecordSourceFailure)
+                            ? PlaybackCDNStartupEvidencePolicy.attributionHost(
+                                requestedURL: candidate.sourceURL,
+                                responderHost: wrapped?.responderHost ?? candidate.responderHost ?? reason.urlHost)
+                            : nil
+                        await onCandidateOutcome?(
+                            HedgedCandidateOutcome(
+                                requestedURL: candidate.sourceURL, responderHost: candidate.responderHost,
+                                completed: false, succeeded: false, bytesReceived: candidate.receivedByteCount,
+                                elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: candidate.startedAt),
+                                cancelled: cancelled, cancelledByHedge: false, started: true,
+                                failureHost: failureHost,
+                                hedgeDelayMilliseconds: hedgeDelayMilliseconds))
+                        lastError = underlying
+                    }
                 case .failure(let error): lastError = error
                 }
             }
             throw lastError ?? PlayerEngineError.unsupportedMedia
         }
-        return HedgedStreamResult(sourceURL: candidate.sourceURL, sourceIndex: candidate.sourceIndex,
+        return HedgedStreamResult(sourceURL: candidate.sourceURL, responderURL: candidate.responderURL,
+            sourceIndex: candidate.sourceIndex,
             cachePayload: candidate.finishedPayload, keptConnectionAlive: candidate.keptConnectionAlive,
             bytesReceived: candidate.finishedByteCount,
             firstChunkElapsedMilliseconds: candidate.firstChunkElapsedMilliseconds)
@@ -830,6 +933,7 @@ enum HLSRemoteRangeStreamer {
         let request = makeRangeRequest(url: url, range: range, headers: headers)
         let requestStart = CACurrentMediaTime()
         let stream = HLSRemoteRangeStreamingSession.shared.start(request: request)
+        var responderHost: String?
         do {
             let response: URLResponse
             do {
@@ -837,16 +941,22 @@ enum HLSRemoteRangeStreamer {
                     try await stream.handler.response()
                 } onCancel: { stream.task.cancel() }
             } catch let error as URLError { throw HLSBridgeRemoteFailure.urlSession(error, url: url, range: range) }
+            responderHost = response.url?.host
             try HLSRemoteRangeResponseValidator.validate(response, requestedRange: range, url: url)
             let candidate = HLSRemoteRangePreparedCandidate(
-                sourceURL: url, sourceIndex: sourceIndex, task: stream.task, handler: stream.handler,
-                cacheCollector: VideoRangeStreamCacheCollector(range: range, cacheLimit: cacheLimit), range: range)
+                sourceURL: url, responderURL: response.url, sourceIndex: sourceIndex, task: stream.task,
+                handler: stream.handler,
+                cacheCollector: VideoRangeStreamCacheCollector(range: range, cacheLimit: cacheLimit), range: range,
+                startedAt: requestStart)
             try await candidate.prepareFirstChunk(
                 startupChunkSize: startupChunkSize, transform: transform, startedAt: requestStart)
             return candidate
         } catch {
             stream.task.cancel()
             HLSRemoteRangeStreamingSession.shared.finish(task: stream.task)
+            if let responderHost, !(error is ResponderFailure) {
+                throw ResponderFailure(underlying: error, responderHost: responderHost)
+            }
             throw error
         }
     }
@@ -886,7 +996,7 @@ enum HLSRemoteRangeStreamer {
             if !keptConnectionAlive { connection.cancel() }
             return StreamResult(
                 cachePayload: try candidate.cacheCollector?.finish(), keptConnectionAlive: keptConnectionAlive,
-                bytesReceived: candidate.receivedByteCount)
+                bytesReceived: candidate.receivedByteCount, responderURL: candidate.responderURL)
         } catch {
             candidate.task.cancel()
             candidate.cacheCollector?.cancel()
@@ -909,7 +1019,9 @@ enum HLSRemoteRangeStreamer {
 
 nonisolated private final class HLSRemoteRangePreparedCandidate: @unchecked Sendable {
     let sourceURL: URL
+    let responderURL: URL?
     let sourceIndex: Int
+    let startedAt: CFTimeInterval
     let task: URLSessionDataTask
     let handler: HLSRemoteRangeStreamHandler
     let cacheCollector: VideoRangeStreamCacheCollector?
@@ -927,11 +1039,15 @@ nonisolated private final class HLSRemoteRangePreparedCandidate: @unchecked Send
     var didApplyTransform = false
     var finishedPayload: VideoRangeStreamCachePayload?
     var keptConnectionAlive = false
-    init(sourceURL: URL, sourceIndex: Int, task: URLSessionDataTask, handler: HLSRemoteRangeStreamHandler,
+    var responderHost: String? { responderURL?.host ?? sourceURL.host }
+    init(sourceURL: URL, responderURL: URL?, sourceIndex: Int, task: URLSessionDataTask,
+        handler: HLSRemoteRangeStreamHandler,
         cacheCollector: VideoRangeStreamCacheCollector?, range: HTTPByteRange, startupChunkSize: Int = 32 * 1024,
-        transform: HLSMediaSegmentTransform? = nil) {
+        transform: HLSMediaSegmentTransform? = nil, startedAt: CFTimeInterval) {
         self.sourceURL = sourceURL
+        self.responderURL = responderURL
         self.sourceIndex = sourceIndex
+        self.startedAt = startedAt
         self.task = task
         self.handler = handler
         self.cacheCollector = cacheCollector

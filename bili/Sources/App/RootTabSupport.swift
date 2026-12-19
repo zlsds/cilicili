@@ -352,23 +352,27 @@ extension View {
     {
         navigationDestination(for: VideoItem.self) { video in
             VideoDetailView(seedVideo: video).id(video.id).environment(
-                \.videoDetailUsesTransparentNavigationBar, usesTransparentNavigationBar)
+                \.videoDetailUsesTransparentNavigationBar, usesTransparentNavigationBar
+            ).navigationHistoryRole(.video)
         }.navigationDestination(for: PortraitFeedRoute.self) { route in
             VideoDetailView(seedVideo: route.startVideo, portraitFeed: route.session)
                 .id(ObjectIdentifier(route.session)).environment(
-                    \.videoDetailUsesTransparentNavigationBar, usesTransparentNavigationBar)
+                    \.videoDetailUsesTransparentNavigationBar, usesTransparentNavigationBar
+                ).navigationHistoryRole(.video)
         }.navigationDestination(for: PortraitFeedDetailRoute.self) { route in
             VideoDetailView(
                 seedVideo: route.video, returnsToPortraitSwipeFeedOnPop: true,
                 initialPortraitDetailResumeTime: route.initialResumeTime
             ).id(route.id).environment(
-                \.videoDetailUsesTransparentNavigationBar, usesTransparentNavigationBar)
+                \.videoDetailUsesTransparentNavigationBar, usesTransparentNavigationBar
+            ).navigationHistoryRole(.video)
         }.navigationDestination(for: VideoCommentRoute.self) { route in
             VideoDetailView(seedVideo: route.video, initialCommentAnchor: route.anchor).id(route).environment(
-                \.videoDetailUsesTransparentNavigationBar, usesTransparentNavigationBar)
+                \.videoDetailUsesTransparentNavigationBar, usesTransparentNavigationBar
+            ).navigationHistoryRole(.video)
         }.navigationDestination(for: PgcSeasonRoute.self) { route in
             DuoInnerFullscreenDestinationWrapper {
-                PgcSeasonPlaybackRouteView(route: route).navigationHistoryTitle(route.title)
+                PgcSeasonPlaybackRouteView(route: route).navigationHistoryTitle(route.title).navigationHistoryRole(.video)
             }
         }.navigationDestination(for: VideoOwner.self) { owner in
             DuoInnerFullscreenDestinationWrapper {

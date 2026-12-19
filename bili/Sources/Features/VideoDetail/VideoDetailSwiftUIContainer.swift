@@ -1716,6 +1716,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     let onShowDanmakuSettings: () -> Void
     var onOpenDanmakuComposer: () -> Void = {}
     let onNavigateBack: () -> Void
+    var onReturnToOrigin: (() -> Void)? = nil
     var body: some View {
         let effectivePageColorScheme = model.pageColorScheme ?? appContentColorScheme ?? inheritedColorScheme
         GeometryReader { proxy in
@@ -1885,7 +1886,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
                         commentsStore: viewModel.commentsRenderStore,
                         navigationHistory: model.navigationHistory, onNavigateBack: onNavigateBack,
                         onOpenCommentComposer: { onOpenCommentComposer(nil) },
-                        onOpenDanmakuComposer: onOpenDanmakuComposer
+                        onOpenDanmakuComposer: onOpenDanmakuComposer, onReturnToOrigin: onReturnToOrigin
                     ).frame(width: layout.contentFrame.width).frame(
                         width: layout.contentFrame.width, height: layout.contentFrame.height, alignment: .bottom
                     ).position(x: layout.contentFrame.midX, y: layout.contentFrame.midY).zIndex(4)
@@ -1906,11 +1907,15 @@ struct VideoRotationFrameReportFloatingWindow: View {
             \.appVideoSheetContext, splitColumnOverlay.videoSheetContext
         ).environment(
             \.navigationHistoryContext, model.navigationHistory
-        ).environment(\.navigationHistoryBackAction, model.navigationHistory != nil ? onNavigateBack : nil).environment(
-            \.videoDetailActionButtonStyle, dependencies.libraryStore.videoDetailActionButtonStyle
-        ).environment(\.showsVideoDetailActionCounts, runtimeSettings.showsActionCounts).environment(
-            \.commentBodyCollapseLineLimit, runtimeSettings.commentBodyCollapseLineLimit
-        ).environment(\.commentInlineReplyExpandThreshold, runtimeSettings.commentInlineReplyExpandThreshold)
+        ).environment(\.navigationHistoryBackAction, model.navigationHistory != nil ? onNavigateBack : nil)
+            .environment(
+                \.navigationHistoryReturnToOriginAction,
+                model.navigationHistory != nil ? onReturnToOrigin : nil
+            ).environment(
+                \.videoDetailActionButtonStyle, dependencies.libraryStore.videoDetailActionButtonStyle
+            ).environment(\.showsVideoDetailActionCounts, runtimeSettings.showsActionCounts).environment(
+                \.commentBodyCollapseLineLimit, runtimeSettings.commentBodyCollapseLineLimit
+            ).environment(\.commentInlineReplyExpandThreshold, runtimeSettings.commentInlineReplyExpandThreshold)
     }
 }
 
@@ -1953,6 +1958,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     private let onDismissPlayerMoreControls: () -> Void
     private let onToggleDanmaku: () -> Void
     private var onNavigateBack: () -> Void
+    private var onReturnToOrigin: () -> Void
     private let usesTransparentNavigationBar: Bool
     private let playbackDiagnostics = VideoDetailPlaybackDiagnostics()
     private var cancellables = Set<AnyCancellable>()
@@ -2007,7 +2013,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
         onInlineOverlayBottomToolbarHiddenChange: @escaping (Bool) -> Void = { _ in },
         onStatusBarCoveredBySheetChange: @escaping (Bool) -> Void = { _ in },
         onPausedCollapsedToolbarVisibilityChange: @escaping (Bool) -> Void = { _ in },
-        usesTransparentNavigationBar: Bool, onNavigateBack: @escaping () -> Void
+        usesTransparentNavigationBar: Bool, onNavigateBack: @escaping () -> Void,
+        onReturnToOrigin: @escaping () -> Void = {}
     ) {
         self.viewModel = viewModel
         self.runtimeSettings = runtimeSettings
@@ -2031,6 +2038,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         self.onReplyInThread = onReplyInThread
         self.onToggleDanmaku = onToggleDanmaku
         self.onNavigateBack = onNavigateBack
+        self.onReturnToOrigin = onReturnToOrigin
         self.usesTransparentNavigationBar = usesTransparentNavigationBar
         self.rotationCoordinator = rotationCoordinator
         contentModel = VideoDetailSwiftUIContainerModel(
@@ -2264,6 +2272,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         onPresentPlayerMoreControls(player, onDismiss)
     }
     func updateNavigateBackAction(_ action: @escaping () -> Void) { onNavigateBack = action }
+    func updateReturnToOriginAction(_ action: @escaping () -> Void) { onReturnToOrigin = action }
     func updatePageColorScheme(_ colorScheme: ColorScheme) {
         let effectiveStyle: UIUserInterfaceStyle =
             viewModel.isPortraitFeedPresentationActive ? .dark : (colorScheme == .dark ? .dark : .light)
@@ -2284,6 +2293,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         splitSheetContainer.hasVisibleOverlay || splitColumnOverlay.hasActiveOverlay
     }
     func navigateBack() { onNavigateBack() }
+    func performReturnToOrigin() { onReturnToOrigin() }
     func markSystemBackGestureShouldBegin() {
         contentModel.contentState.contentTapGuard.markSystemBackGestureShouldBegin()
     }
@@ -2359,7 +2369,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
             onExitFullscreen: { [weak self] in self?.rotationDelegate?.requestVideoDetailExitFullscreen() },
             onToggleDanmaku: onToggleDanmaku, onShowDanmakuSettings: onShowDanmakuSettings,
             onOpenDanmakuComposer: onOpenDanmakuComposer,
-            onNavigateBack: { [weak self] in self?.rotationDelegate?.navigateBackFromVideoDetail() })
+            onNavigateBack: { [weak self] in self?.rotationDelegate?.navigateBackFromVideoDetail() },
+            onReturnToOrigin: { [weak self] in self?.performReturnToOrigin() })
     }
     override var keyCommands: [UIKeyCommand]? {
         let specs: [(input: String, title: String, action: Selector)] = [
@@ -2559,7 +2570,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         onPausedCollapsedToolbarVisibilityChange: @escaping (Bool) -> Void = { _ in },
         onPortraitFeedDarkChromeActiveChange: @escaping (Bool) -> Void = { _ in },
         collapsedHeaderBridge: VideoDetailCollapsedHeaderBridge? = nil, usesTransparentNavigationBar: Bool = false,
-        onNavigateBack: @escaping () -> Void
+        onNavigateBack: @escaping () -> Void, onReturnToOrigin: @escaping () -> Void = {}
     ) {
         let rotationCoordinator = PlaybackRotationCoordinator()
         self.rotationCoordinator = rotationCoordinator
@@ -2582,7 +2593,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
             onDismissPlayerMoreControls: onDismissPlayerMoreControls, onReply: onReply,
             onReplyInThread: onReplyInThread, onToggleDanmaku: viewModel.toggleDanmaku,
             onInlineOverlayBottomToolbarHiddenChange: onInlineOverlayBottomToolbarHiddenChange,
-            usesTransparentNavigationBar: usesTransparentNavigationBar, onNavigateBack: onNavigateBack)
+            usesTransparentNavigationBar: usesTransparentNavigationBar, onNavigateBack: onNavigateBack,
+            onReturnToOrigin: onReturnToOrigin)
         super.init(nibName: nil, bundle: nil)
         contentController.rotationDelegate = self
         if viewModel.isPortraitFeedPresentationActive {
@@ -2691,6 +2703,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
     func updateSheetRoute(_ binding: Binding<VideoDetailSheetRoute?>) { contentController.updateSheetRoute(binding) }
     func updateNavigateBackAction(_ action: @escaping () -> Void) { contentController.updateNavigateBackAction(action) }
+    func updateReturnToOriginAction(_ action: @escaping () -> Void) {
+        contentController.updateReturnToOriginAction(action)
+    }
     func updatePageColorScheme(_ colorScheme: ColorScheme) { contentController.updatePageColorScheme(colorScheme) }
     func updateNavigationHistory(_ history: NavigationHistoryContext?) {
         contentController.contentModel.updateNavigationHistory(history)

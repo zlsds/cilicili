@@ -1101,7 +1101,7 @@ private struct PlaybackRecoveryTestReportSection: View {
     private let metricsID: String
     private var cancellables = Set<AnyCancellable>()
     private var interruptionCancellables = Set<AnyCancellable>()
-    private var originalIdleTimerDisabled: Bool?
+    private var diagnosticWakeLease: PlaybackDisplayWakeCoordinator.DiagnosticLease?
     var onMetric: (@MainActor (String, String) -> Void)?
     var onInterrupt: (@MainActor (String) -> Void)?
     init(player: PlayerStateViewModel, metricsID: String) {
@@ -1156,9 +1156,8 @@ private struct PlaybackRecoveryTestReportSection: View {
     }
     func setTestingActive(_ active: Bool) {
         if active {
-            guard originalIdleTimerDisabled == nil else { return }
-            originalIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
-            UIApplication.shared.isIdleTimerDisabled = true
+            guard diagnosticWakeLease == nil else { return }
+            diagnosticWakeLease = PlaybackDisplayWakeCoordinator.shared.acquireDiagnosticWake()
             NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)
                 .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.onInterrupt?("App离开前台") }
                 .store(in: &interruptionCancellables)
@@ -1167,8 +1166,7 @@ private struct PlaybackRecoveryTestReportSection: View {
                 .store(in: &interruptionCancellables)
         } else {
             interruptionCancellables.removeAll()
-            if let originalIdleTimerDisabled { UIApplication.shared.isIdleTimerDisabled = originalIdleTimerDisabled }
-            originalIdleTimerDisabled = nil
+            diagnosticWakeLease = nil
         }
     }
     func pause() { player?.pause() }

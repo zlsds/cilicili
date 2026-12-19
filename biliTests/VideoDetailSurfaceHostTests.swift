@@ -759,6 +759,68 @@ import XCTest
         host.layoutIfNeeded()
         XCTAssertEqual(renderer.frame.size, CGSize(width: 720, height: 405))
     }
+    func testReclaimFullscreenCancelsStalePictureGeometryBeforeAnyOtherLayoutPass() throws {
+        let dependencies = AppDependencies()
+        let detail = try makeDetail(dependencies: dependencies)
+        let player = makePlayer()
+        let host = makeShellHost(
+            player: player, detail: detail, dependencies: dependencies, runtime: VideoDetailRuntimeSettingsStore())
+        defer {
+            host.tearDown()
+            player.stop()
+        }
+        let parent = UIView(frame: CGRect(x: 0, y: 0, width: 1210, height: 956))
+        parent.addSubview(host)
+        for (inline, fullscreen) in [
+            (CGSize(width: 440, height: 248), CGSize(width: 956, height: 440)),
+            (CGSize(width: 440, height: 248), CGSize(width: 440, height: 956)),
+            (CGSize(width: 730, height: 410), CGSize(width: 1210, height: 834)),
+        ] {
+            host.frame = CGRect(origin: CGPoint(x: 12, y: 62), size: inline)
+            host.setNeedsLayout()
+            host.layoutIfNeeded()
+            let clip = host.pausedHeaderClipContainerForTesting
+            let stage = UIView(frame: CGRect(origin: .zero, size: fullscreen))
+            parent.addSubview(stage)
+            let content = try XCTUnwrap(host.loanContentContainerForFullscreenStage())
+            stage.addSubview(content)
+            content.frame = stage.bounds
+            content.setNeedsLayout()
+            content.layoutIfNeeded()
+            let surface = try XCTUnwrap(findSurface(in: content))
+            let wrapper = try XCTUnwrap(surface.superview)
+            XCTAssertEqual(wrapper.bounds.size, fullscreen)
+            XCTAssertEqual(surface.bounds.size, fullscreen)
+            XCTAssertTrue(surface.isBound(to: player))
+            for view in [clip, wrapper, surface] {
+                let oldBounds = CABasicAnimation(keyPath: "bounds")
+                oldBounds.fromValue = NSValue(cgRect: stage.bounds)
+                oldBounds.duration = 10
+                view.layer.add(oldBounds, forKey: "stagedBounds")
+            }
+
+            host.reclaimContentContainerFromFullscreenStage()
+            // No transaction flush, run-loop delay, or caller layout pass.
+            XCTAssertTrue(content.superview === clip)
+            XCTAssertEqual(clip.bounds.size, inline)
+            XCTAssertEqual(content.bounds.size, inline)
+            XCTAssertEqual(wrapper.bounds.size, inline)
+            XCTAssertEqual(surface.bounds.size, inline)
+            XCTAssertEqual(surface.drawableView.bounds.size, inline)
+            XCTAssertEqual(wrapper.convert(wrapper.bounds, to: parent), host.frame)
+            XCTAssertTrue(surface.isBound(to: player))
+            XCTAssertTrue(stage.subviews.isEmpty)
+            for view in [clip, wrapper, surface] {
+                XCTAssertNil(view.layer.animation(forKey: "stagedBounds"))
+            }
+            // Steady Auto Layout leaves the assigned geometry intact.
+            parent.setNeedsLayout()
+            parent.layoutIfNeeded()
+            XCTAssertEqual(wrapper.convert(wrapper.bounds, to: parent), host.frame)
+            XCTAssertEqual(surface.drawableView.bounds.size, inline)
+            stage.removeFromSuperview()
+        }
+    }
     private func makeDetail(dependencies: AppDependencies) throws -> VideoDetailViewModel {
         let video = try JSONDecoder.bili.decode(
             VideoItem.self,

@@ -296,6 +296,11 @@ struct PlaybackNetworkDiagnosticsSheet: View {
             wrappedValue: PlayerPerformanceSessionObserver(metricsID: diagnosticsStore.metricsID))
     }
     private var variant: PlayVariant? { diagnosticsStore.selectedPlayVariant }
+    private var routeAttribution: PlaybackCDNRouteAttribution {
+        PlaybackCDNRouteAttribution(
+            engineName: diagnosticsStore.playerViewModel?.engineDiagnostics.engineName,
+            selectedVideoURL: variant?.videoURL, selectedAudioURL: variant?.audioURL)
+    }
     private var currentHostSnapshot: PlaybackURLPreferenceSnapshot? {
         guard let host = variant?.videoURL?.host?.lowercased() else { return nil }
         return playbackURLPreferenceSnapshots.first { $0.host == host }
@@ -376,12 +381,11 @@ struct PlaybackNetworkDiagnosticsSheet: View {
             diagnosticRow("网络协议", libraryStore.playbackNetworkAddressFamilyPreference.title)
             if libraryStore.playbackCDNPreference == .automatic {
                 diagnosticRow("测速参考", libraryStore.automaticPlaybackCDNRecommendation?.title ?? "暂无可用推荐")
-                if let avoidance = libraryStore.activePlaybackCDNAvoidanceDescription {
-                    diagnosticRow("临时避让", avoidance)
-                }
             }
-            diagnosticRow("视频 Host", variant?.videoURL?.host ?? "未获取")
-            if let audioURL = variant?.audioURL { diagnosticRow("音频 Host", audioURL.host ?? "未知") }
+            diagnosticRow("已选视频 Host", routeAttribution.selectedVideoText)
+            if variant?.audioURL != nil { diagnosticRow("已选音频 Host", routeAttribution.selectedAudioText) }
+            diagnosticRow("实际视频 CDN", routeAttribution.servingVideoText)
+            if variant?.audioURL != nil { diagnosticRow("实际音频 CDN", routeAttribution.servingAudioText) }
             if let currentHostSnapshot {
                 diagnosticMultilineRow(
                     "当前 Host 历史", PlaybackNetworkDiagnosticFormat.playbackURLPreferenceSummary(currentHostSnapshot))
@@ -645,7 +649,10 @@ struct PlaybackNetworkDiagnosticsSheet: View {
             "当前 CDN：\(libraryStore.effectivePlaybackCDNPreference.title)",
             "CDN 设置：\(libraryStore.playbackCDNPreference.title)",
             "网络协议：\(libraryStore.playbackNetworkAddressFamilyPreference.title)",
-            "视频 Host：\(variant?.videoURL?.host ?? "未获取")", "音频 Host：\(variant?.audioURL?.host ?? "未获取")",
+            "已选视频 Host：\(routeAttribution.selectedVideoText)",
+            "已选音频 Host：\(variant?.audioURL == nil ? "未获取" : routeAttribution.selectedAudioText)",
+            "实际视频 CDN：\(routeAttribution.servingVideoText)",
+            "实际音频 CDN：\(variant?.audioURL == nil ? "无音频流" : routeAttribution.servingAudioText)",
             "蜂窝网络线路策略：\(compat.userFacingStatus)；不代表运营商套餐免流承诺",
             "媒体域名归类：\(CellularBiliTrafficCompatibility.sourceHostSummary(videoHost: srcDiag?.sourceVideoHost, audioHost: srcDiag?.sourceAudioHost))",
         ]
@@ -804,6 +811,7 @@ struct PlaybackNetworkDiagnosticsSheet: View {
         let token = UUID()
         let metricsID = diagnosticsStore.metricsID
         let family = libraryStore.playbackNetworkAddressFamilyPreference
+        let probeContext = libraryStore.beginPlaybackCDNProbe()
         var probeURLs: [URL] = []
         var seen = Set<String>()
         for url in [variant?.videoURL, variant?.audioURL].compactMap({ $0 })
@@ -821,17 +829,24 @@ struct PlaybackNetworkDiagnosticsSheet: View {
                 } else if let pref = snapshot.recommendedPreference, let res = snapshot.result(for: pref) {
                     (pref, "已推荐 \(pref.title)，\(res.formattedMetricsSummary)")
                 } else { (nil, "未找到可用 CDN，已保留当前设置") }
-            guard !Task.isCancelled, playbackCDNProbeToken == token, diagnosticsStore.metricsID == metricsID else {
+            defer {
+                if playbackCDNProbeToken == token {
+                    isProbingPlaybackCDN = false
+                    playbackCDNProbeTask = nil
+                    playbackCDNProbeToken = nil
+                }
+            }
+            guard !Task.isCancelled, playbackCDNProbeToken == token, diagnosticsStore.metricsID == metricsID
+            else { return }
+            guard libraryStore.isPlaybackCDNProbeContextCurrent(probeContext) else {
+                probeMessage = "网络或协议设置已改变，请重新测速。"
                 return
             }
-            libraryStore.setPlaybackCDNProbeSnapshot(snapshot)
+            libraryStore.setPlaybackCDNProbeSnapshot(snapshot, context: probeContext)
             if let recommended { libraryStore.setPlaybackCDNPreference(recommended) }
             probeMessage = message
             AccessibilityNotification.Announcement(message).post()
             playbackURLPreferenceSnapshots = PlaybackURLPreferenceStore.shared.rankedSnapshots(limit: 8)
-            isProbingPlaybackCDN = false
-            playbackCDNProbeTask = nil
-            playbackCDNProbeToken = nil
         }
     }
     private func cancelPlaybackCDNProbe() {

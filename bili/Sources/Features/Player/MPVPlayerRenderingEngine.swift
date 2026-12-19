@@ -9,6 +9,20 @@ import os
 
 #if canImport(Libmpv)
     import Libmpv
+
+#if CILICILI_PATCHED_MPV
+    @_silgen_name("cili_speed_cmd")
+    private func ciliSpeedCmd(
+        _ ctx: OpaquePointer?, _ rate: Double, _ generation: UInt64,
+        _ used: UnsafeMutablePointer<Int32>?
+    ) -> Int32
+
+    @_silgen_name("cili_speed_gate")
+    private func ciliSpeedGate(_ ctx: OpaquePointer?, _ generation: UInt64)
+
+    @_silgen_name("cili_route_revalidate")
+    private func ciliRouteRevalidate(_ ctx: OpaquePointer?, _ generation: UInt64)
+#endif
 #endif
 
 // MARK: - Pure Configuration Helpers
@@ -24,6 +38,39 @@ nonisolated struct MPVVideoAspectConfiguration: Equatable, Sendable {
     let panscan: Double
 }
 
+/// Per-mpv_handle speed-command generation. Never reset by media load/seek.
+nonisolated struct MPVSpeedGenerationState: Sendable {
+    private(set) var value: UInt64 = 0
+
+    mutating func next() -> UInt64 {
+        value &+= 1
+        if value == 0 { value = 1 }
+        return value
+    }
+}
+
+nonisolated enum MPVAudioRouteChangePolicy {
+    static func isRouteChangingReason(_ reason: AVAudioSession.RouteChangeReason) -> Bool {
+        switch reason {
+        case .newDeviceAvailable, .oldDeviceUnavailable, .override,
+             .routeConfigurationChange, .noSuitableRouteForCategory, .wakeFromSleep:
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func shouldRevalidate(
+        reason: AVAudioSession.RouteChangeReason,
+        previousSignature: String?,
+        currentSignature: String
+    ) -> Bool {
+        guard isRouteChangingReason(reason) else { return false }
+        guard let previousSignature else { return true }
+        return previousSignature != currentSignature
+    }
+}
+
 // MARK: - Metal Surface & MoltenVK Workarounds
 
 nonisolated private final class WeakMPVMetalLayerBox: @unchecked Sendable {
@@ -31,11 +78,19 @@ nonisolated private final class WeakMPVMetalLayerBox: @unchecked Sendable {
     init(_ layer: MPVMetalLayer) { self.layer = layer }
 }
 
-/// CAMetalLayer subclass carrying two MoltenVK/libmpv iOS workarounds:
+/// CAMetalLayer subclass carrying MoltenVK/libmpv iOS workarounds:
 /// 1. Reject `<= 1` drawable dimensions to avoid MoltenVK 1x1 swapchain flicker (`mpv#13651`).
 /// 2. Marshal `wantsExtendedDynamicRangeContent` mutations onto the main thread so
 ///    `target-colorspace-hint` EDR toggles from libmpv's render thread succeed reliably.
 nonisolated final class MPVMetalLayer: CAMetalLayer {
+    // A drawable rendered for the previous bounds can survive the fullscreen handoff.
+    // MoltenVK may request .resize again on swapchain creation. Never stretch that
+    // old canvas; mpv still applies the selected video aspect inside each new drawable.
+    override var contentsGravity: CALayerContentsGravity {
+        get { super.contentsGravity }
+        set { super.contentsGravity = newValue == .resize ? .resizeAspect : newValue }
+    }
+
     override var drawableSize: CGSize {
         get { super.drawableSize }
         set {
@@ -137,7 +192,7 @@ nonisolated final class MPVMetalLayer: CAMetalLayer {
         let scale = resolvedDisplayScale
         contentScaleFactor = scale
         metalLayer.contentsScale = scale
-        metalLayer.contentsGravity = .resize
+        metalLayer.contentsGravity = .resizeAspect
         metalLayer.framebufferOnly = true
         metalLayer.backgroundColor = UIColor.black.cgColor
         syncMetalLayerGeometry()
@@ -159,6 +214,27 @@ nonisolated final class MPVMetalLayer: CAMetalLayer {
 }
 
 // MARK: - libmpv Runtime Event & Bridge
+
+// The MPV property return is not the audio transition or a presented video frame.
+nonisolated struct MPVTemporaryRateEdgeTrace: Sendable {
+    let fromRate, toRate: Double
+    let enqueueTime: CFTimeInterval
+    let cachePausedAtEnqueue: Bool
+
+    func message(setBeganAt: CFTimeInterval, setReturnedAt: CFTimeInterval, status: Int32) -> String {
+        func monotonicMilliseconds(_ time: CFTimeInterval) -> String {
+            String(format: "%.3f", time * 1_000)
+        }
+        return [
+            "event=mpvTemporaryRateEdge",
+            "fromRate=\(fromRate)", "toRate=\(toRate)",
+            "enqueueMonoMs=\(monotonicMilliseconds(enqueueTime))",
+            "setBeginMonoMs=\(monotonicMilliseconds(setBeganAt))",
+            "setReturnMonoMs=\(monotonicMilliseconds(setReturnedAt))",
+            "setStatus=\(status)", "cachePausedAtEnqueue=\(cachePausedAtEnqueue)",
+        ].joined(separator: " ")
+    }
+}
 
 nonisolated private enum MPVRuntimeEvent: Sendable {
     case fileLoaded
@@ -274,6 +350,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var wakeupToken: UnsafeMutableRawPointer?
         private var retainedLayerBox: RetainedMPVLayerBox?
         private var currentGeneration: Int = 0
+        private var speedGeneration = MPVSpeedGenerationState()
         private var isShutDown = false
 
         init(eventHandler: @escaping EventBatchHandler) {
@@ -400,7 +477,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     : "none"
                 Self.setPropertyString(handle, "start", startValue)
 
-                Self.setDoubleProperty(handle, "speed", request.playbackRate)
+                // A new load gates any older speed command without touching
+                // the audio route; the generation lives on this mpv handle.
+                self.gateSpeedLocked(handle)
+                _ = self.applySpeedLocked(handle, rate: request.playbackRate)
                 Self.setDoubleProperty(handle, "volume", request.volumePercent)
                 Self.setFlagProperty(handle, "mute", request.isMuted)
                 Self.setFlagProperty(handle, "keepaspect", request.aspect.keepAspect)
@@ -418,11 +498,58 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
         }
 
-        func setSpeed(_ speed: Double) {
+        func setSpeed(_ speed: Double, temporaryRateTrace: MPVTemporaryRateEdgeTrace? = nil) {
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
-                Self.setDoubleProperty(handle, "speed", speed)
+                guard let temporaryRateTrace else {
+                    _ = self.applySpeedLocked(handle, rate: speed)
+                    return
+                }
+                let setBeganAt = CACurrentMediaTime()
+                let status = self.applySpeedLocked(handle, rate: speed)
+                let setReturnedAt = CACurrentMediaTime()
+                Task.detached(priority: .utility) {
+                    PlayerMetricsLog.diagnostic(temporaryRateTrace.message(
+                        setBeganAt: setBeganAt, setReturnedAt: setReturnedAt, status: status))
+                }
             }
+        }
+
+        /// Only for an actual AVAudioSession route change: advance the
+        /// generation and ask MPV/core to rebuild the AO and revalidate route
+        /// latency/capabilities. Never called from seek or loadMedia.
+        func revalidateAudioRoute() {
+            queue.async { [weak self] in
+                guard let self, !self.isShutDown, let handle = self.mpv else { return }
+#if CILICILI_PATCHED_MPV
+                let generation = self.speedGeneration.next()
+                ciliRouteRevalidate(handle, generation)
+#else
+                _ = handle
+#endif
+            }
+        }
+
+        /// Generation-only gate for load/seek; does not mark a route invalid.
+        private func gateSpeedLocked(_ handle: OpaquePointer) {
+#if CILICILI_PATCHED_MPV
+            let generation = self.speedGeneration.next()
+            ciliSpeedGate(handle, generation)
+#else
+            _ = handle
+#endif
+        }
+
+        @discardableResult
+        private func applySpeedLocked(_ handle: OpaquePointer, rate: Double) -> Int32 {
+#if CILICILI_PATCHED_MPV
+            let generation = self.speedGeneration.next()
+            var used: Int32 = 0
+            return ciliSpeedCmd(handle, rate, generation, &used)
+#else
+            Self.setDoubleProperty(handle, "speed", rate)
+            return 0
+#endif
         }
 
         func setAudioState(volumePercent: Double, isMuted: Bool) {
@@ -485,6 +612,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             queue.async { [weak self] in
                 defer { completion?() }
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
+                self.gateSpeedLocked(handle)
                 _ = Self.runCommand(handle, ["seek", targetString, mode])
             }
         }
@@ -709,6 +837,44 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
 // MARK: - MPVPlayerRenderingEngine
 
+// Timings use main-actor event delivery; fileLoaded includes demuxer work, not just network.
+nonisolated struct MPVStartupMilestones {
+    enum Milestone: String {
+        case fileLoaded = "loadToFileLoadedMs"
+        case videoReconfigured = "loadToVideoReconfiguredMs"
+        case unpauseRequested = "loadToUnpauseRequestedMs"
+    }
+
+    let loadSubmittedAt: CFTimeInterval
+    private var milestones: [Milestone: CFTimeInterval] = [:]
+
+    init(loadSubmittedAt: CFTimeInterval) { self.loadSubmittedAt = loadSubmittedAt }
+
+    static func shouldCapture(diagnosticsEnabled: Bool, isAudioOnly: Bool, isLiveStream: Bool) -> Bool {
+        diagnosticsEnabled && !isAudioOnly && !isLiveStream
+    }
+
+    mutating func record(_ milestone: Milestone, at time: CFTimeInterval) {
+        guard time >= loadSubmittedAt, time.isFinite, milestones[milestone] == nil else { return }
+        milestones[milestone] = time
+    }
+
+    func fields(frameAt: CFTimeInterval, sawPlaybackRestart: Bool) -> [String: String] {
+        var fields = [
+            "loadToFrameSignalMs": milliseconds(frameAt),
+            "frameSignal": sawPlaybackRestart ? "playbackRestart" : "timePos",
+        ]
+        for (milestone, time) in milestones where time <= frameAt {
+            fields[milestone.rawValue] = milliseconds(time)
+        }
+        return fields
+    }
+
+    private func milliseconds(_ time: CFTimeInterval) -> String {
+        String(format: "%.1f", max(0, (time - loadSubmittedAt) * 1_000))
+    }
+}
+
 @MainActor final class MPVPlayerRenderingEngine: PlayerRenderingEngine {
     private static let logger = Logger(subsystem: "cc.bili", category: "MPVPlayerRenderingEngine")
     nonisolated static let audioFilterOption = "scaletempo2=max-speed=4.0"
@@ -719,6 +885,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
     private weak var surfaceView: UIView?
     private weak var viewModel: PlayerStateViewModel?
     private nonisolated(unsafe) var lifecycleObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var audioRouteObserver: NSObjectProtocol?
 
     #if canImport(Libmpv)
         private nonisolated(unsafe) var runtime: MPVRuntimeBridge?
@@ -726,6 +893,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
     private var source: PlayerStreamSource?
     private var playbackGeneration = 0
+    private var startupMilestones: MPVStartupMilestones?
     private var audioSessionActivationGeneration = 0
     private var isAwaitingAudioSessionActivation = false
 
@@ -752,6 +920,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
     private var cachedVideoWidth = 0
     private var cachedVideoHeight = 0
     private var cachedHwdecCurrent: String?
+    private var lastAudioRouteSignature: String?
 
     private var currentRate: Double = 1.0
     private var targetVolume: Float = 1.0
@@ -840,6 +1009,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
     deinit {
         removeAppLifecycleObservers()
+        if let audioRouteObserver {
+            NotificationCenter.default.removeObserver(audioRouteObserver)
+        }
         #if canImport(Libmpv)
             if let activeRuntime = runtime {
                 runtime = nil
@@ -909,6 +1081,37 @@ nonisolated private struct MPVLoadRequest: Sendable {
         default:
             MPVVideoAspectConfiguration(keepAspect: true, panscan: 0.0)
         }
+    }
+
+    nonisolated static func hostFrame(
+        fitting bounds: CGRect, videoWidth: Int, videoHeight: Int, gravity: AVLayerVideoGravity
+    ) -> CGRect {
+        guard gravity == .resizeAspect, bounds.width > 1, bounds.height > 1,
+              videoWidth > 2, videoHeight > 2
+        else { return bounds }
+        let aspectRatio = CGFloat(videoWidth) / CGFloat(videoHeight)
+        guard aspectRatio.isFinite, aspectRatio > 0.1 else { return bounds }
+        let fitted = AVMakeRect(
+            aspectRatio: CGSize(width: aspectRatio, height: 1),
+            insideRect: CGRect(origin: .zero, size: bounds.size))
+        guard fitted.width > 1, fitted.height > 1 else { return bounds }
+        return fitted
+    }
+
+    nonisolated static func surfaceResizeNeedsLegacyCrop(
+        nativeResizeEvents: Bool, canRenderOnPlaybackFrame: Bool
+    ) -> Bool {
+        !nativeResizeEvents || !canRenderOnPlaybackFrame
+    }
+
+    // Only enable in builds separately linked to the patched MoltenVK backend.
+    // Default and paused/idle/buffering paths retain the proven legacy fallback.
+    nonisolated private static var hasMoltenVKNativeResizeEvents: Bool {
+        #if CILICILI_MOLTENVK_NATIVE_RESIZE
+            true
+        #else
+            false
+        #endif
     }
 
     nonisolated static func surfaceResizeCropOption(
@@ -992,10 +1195,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
             hostView.removeFromSuperview()
             if surface.bounds.width > 1, surface.bounds.height > 1 {
                 UIView.performWithoutAnimation {
-                    hostView.frame = surface.bounds
+                    hostView.frame = Self.hostFrame(
+                        fitting: surface.bounds, videoWidth: cachedVideoWidth,
+                        videoHeight: cachedVideoHeight, gravity: videoGravity)
                 }
             }
-            hostView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            hostView.autoresizingMask = []
             surface.addSubview(hostView)
         }
         surface.bringSubviewToFront(hostView)
@@ -1021,8 +1226,11 @@ nonisolated private struct MPVLoadRequest: Sendable {
                superview.bounds.width > 1, superview.bounds.height > 1
             {
                 hasValidSuperviewBounds = true
-                if hostView.frame != superview.bounds {
-                    hostView.frame = superview.bounds
+                let targetFrame = Self.hostFrame(
+                    fitting: superview.bounds, videoWidth: cachedVideoWidth,
+                    videoHeight: cachedVideoHeight, gravity: videoGravity)
+                if hostView.frame != targetFrame {
+                    hostView.frame = targetFrame
                 }
             }
             hostView.layer.removeAllAnimations()
@@ -1081,6 +1289,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         #else
             _ = aspect
         #endif
+        refreshSurfaceLayout()
     }
 
     func setContentOverlay(_: AnyView?) {}
@@ -1120,6 +1329,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         hasFileLoaded = false
         hasObservedPlaybackRestart = false
         didReportFirstFrame = false
+        startupMilestones = nil
         hasFailedCurrentMedia = false
         lastErrorMessage = nil
         lastPlaybackFailureReason = nil
@@ -1205,6 +1415,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 pendingSurfaceResizeReconfig = false
             }
 
+            if MPVStartupMilestones.shouldCapture(
+                diagnosticsEnabled: UserDefaults.standard.bool(forKey: LibraryStore.playerPerformanceOverlayEnabledKey),
+                isAudioOnly: isAudioOnly, isLiveStream: source.isLiveStream)
+            {
+                startupMilestones = MPVStartupMilestones(loadSubmittedAt: CACurrentMediaTime())
+            }
             bridge.loadMedia(request)
             onLoadingProgressChange?(0.55)
 
@@ -1280,6 +1496,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         hasFileLoaded = false
         hasObservedPlaybackRestart = false
         didReportFirstFrame = false
+        startupMilestones = nil
         hasFailedCurrentMedia = false
         lastErrorMessage = nil
         lastPlaybackFailureReason = nil
@@ -1328,16 +1545,30 @@ nonisolated private struct MPVLoadRequest: Sendable {
     }
 
     func setPlaybackRate(_ rate: Double) {
-        let clamped = max(rate, 0.1)
-        guard abs(currentRate - clamped) > 0.001 else { return }
-        currentRate = clamped
-        #if canImport(Libmpv)
-            runtime?.setSpeed(clamped)
-        #endif
+        applyPlaybackRate(rate, isTemporary: false)
     }
 
     func setTemporaryPlaybackRate(_ rate: Double) {
-        setPlaybackRate(rate)
+        applyPlaybackRate(rate, isTemporary: true)
+    }
+
+    private func applyPlaybackRate(_ rate: Double, isTemporary: Bool) {
+        let clamped = max(rate, 0.1)
+        let previousRate = currentRate
+        guard abs(previousRate - clamped) > 0.001 else { return }
+        currentRate = clamped
+        #if canImport(Libmpv)
+            guard let runtime else { return }
+            guard isTemporary,
+                UserDefaults.standard.bool(forKey: LibraryStore.playerPerformanceOverlayEnabledKey)
+            else {
+                runtime.setSpeed(clamped)
+                return
+            }
+            runtime.setSpeed(clamped, temporaryRateTrace: MPVTemporaryRateEdgeTrace(
+                fromRate: previousRate, toRate: clamped, enqueueTime: CACurrentMediaTime(),
+                cachePausedAtEnqueue: isPausedForCache))
+        #endif
     }
 
     func syncPlaybackRateMetadata(_ rate: Double) {
@@ -1533,7 +1764,44 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 }
             }
             runtime = bridge
+            installAudioRouteObserverIfNeeded()
             return bridge
+        }
+    #endif
+
+    #if canImport(Libmpv)
+        private func installAudioRouteObserverIfNeeded() {
+            guard audioRouteObserver == nil else { return }
+            lastAudioRouteSignature = Self.audioRouteSignature()
+            audioRouteObserver = NotificationCenter.default.addObserver(
+                forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
+            ) { [weak self] notification in
+                Task { @MainActor [weak self] in
+                    self?.handleAudioRouteChangeNotification(notification)
+                }
+            }
+        }
+
+        nonisolated static func audioRouteSignature() -> String {
+            let session = AVAudioSession.sharedInstance()
+            let outputs = session.currentRoute.outputs
+                .map { "\($0.portType.rawValue):\($0.uid)" }
+                .sorted()
+                .joined(separator: ",")
+            return "\(outputs)|\(session.sampleRate)|\(session.ioBufferDuration)|\(session.outputNumberOfChannels)|\(session.maximumOutputNumberOfChannels)"
+        }
+
+        private func handleAudioRouteChangeNotification(_ notification: Notification) {
+            guard !isStopped, runtime != nil else { return }
+            guard let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
+            let signature = Self.audioRouteSignature()
+            let shouldRevalidate = MPVAudioRouteChangePolicy.shouldRevalidate(
+                reason: reason, previousSignature: lastAudioRouteSignature,
+                currentSignature: signature)
+            lastAudioRouteSignature = signature
+            guard shouldRevalidate else { return }
+            runtime?.revalidateAudioRoute()
         }
     #endif
 
@@ -1542,9 +1810,11 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
         var shouldSyncState = false
         var shouldFlushSurfaceResizeReconfig = false
+        var shouldRefreshHostFrame = false
         for event in events {
             switch event {
             case .fileLoaded:
+                startupMilestones?.record(.fileLoaded, at: CACurrentMediaTime())
                 hasFileLoaded = true
                 hasFailedCurrentMedia = false
                 usesAlternateResizeCrop = false
@@ -1569,6 +1839,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 shouldFlushSurfaceResizeReconfig = true
 
             case .videoReconfig:
+                startupMilestones?.record(.videoReconfigured, at: CACurrentMediaTime())
                 if hasFileLoaded, !isVideoSurfaceSuspendedForBackgroundPlayback {
                     cachedRenderedVideoTime = cachedCurrentTime ?? cachedRenderedVideoTime
                 }
@@ -1647,12 +1918,14 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 if width > 0 {
                     cachedVideoWidth = width
                     shouldFlushSurfaceResizeReconfig = true
+                    shouldRefreshHostFrame = true
                 }
 
             case let .videoHeight(height):
                 if height > 0 {
                     cachedVideoHeight = height
                     shouldFlushSurfaceResizeReconfig = true
+                    shouldRefreshHostFrame = true
                 }
 
             case let .hwdecCurrent(value):
@@ -1667,6 +1940,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
         }
 
+        if shouldRefreshHostFrame {
+            refreshSurfaceLayout()
+        }
         if shouldFlushSurfaceResizeReconfig {
             flushPendingSurfaceResizeReconfigIfNeeded()
         }
@@ -1697,6 +1973,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
         lastReconfiguredDrawableSize = size
         pendingSurfaceResizeReconfig = false
+        guard Self.surfaceResizeNeedsLegacyCrop(
+            nativeResizeEvents: Self.hasMoltenVKNativeResizeEvents,
+            canRenderOnPlaybackFrame: wantsPlayback && !isMPVPaused && !isPausedForCache && !isCoreIdle
+        ) else { return }
         usesAlternateResizeCrop.toggle()
         let crop = Self.surfaceResizeCropOption(
             videoWidth: cachedVideoWidth,
@@ -1849,10 +2129,24 @@ nonisolated private struct MPVLoadRequest: Sendable {
     private func reportFirstFrameIfNeeded(at time: TimeInterval) {
         guard !didReportFirstFrame, !isStopped else { return }
         didReportFirstFrame = true
+        let startupTrace = startupMilestones.flatMap { milestones in
+            source.map { (metricsID: $0.metricsID, milestones: milestones,
+                frameAt: CACurrentMediaTime(), sawPlaybackRestart: hasObservedPlaybackRestart) }
+        }
+        startupMilestones = nil
         let safeTime = time.isFinite && time >= 0 ? time : 0
         cachedRenderedVideoTime = safeTime
         onLoadingProgressChange?(1.0)
         onFirstFrame?(safeTime)
+        if let startupTrace,
+           UserDefaults.standard.bool(forKey: LibraryStore.playerPerformanceOverlayEnabledKey)
+        {
+            let fields = startupTrace.milestones.fields(
+                frameAt: startupTrace.frameAt, sawPlaybackRestart: startupTrace.sawPlaybackRestart)
+            let summary = fields.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+            PlayerMetricsLog.record(.manifestStage, metricsID: startupTrace.metricsID,
+                message: "mpvStartupMilestones \(summary)")
+        }
     }
 
     private func startMPVPlaybackNow() {
@@ -1860,6 +2154,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         applyAudioStateToMPV()
         #if canImport(Libmpv)
             runtime?.setSpeed(currentRate)
+            startupMilestones?.record(.unpauseRequested, at: CACurrentMediaTime())
             runtime?.setPaused(false)
         #endif
         if hasFileLoaded, !isPausedForCache, !isCoreIdle {

@@ -1660,6 +1660,7 @@ struct VideoDetailBottomToolbarModifier: ViewModifier {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.navigationHistoryContext) private var navigationHistory
     @Environment(\.navigationHistoryBackAction) private var navigationHistoryBackAction
+    @Environment(\.navigationHistoryReturnToOriginAction) private var navigationHistoryReturnToOriginAction
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.disablesDuoVerticalBar) private var disablesDuoVerticalBar
     @Environment(\.usesDuoVerticalBar) private var envUsesDuoVerticalBar
@@ -1779,6 +1780,7 @@ struct VideoDetailBottomToolbarModifier: ViewModifier {
                             VideoDetailHistoryBackMenu(
                                 history: navigationHistory,
                                 onBack: returnToPortraitSwipeFeedAction,
+                                onReturnToOrigin: navigationHistoryReturnToOriginAction,
                                 systemImage: backSymbol,
                                 accessibilityLabel: backLabel)
                         }

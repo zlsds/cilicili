@@ -6,6 +6,17 @@ import XCTest
 @testable import bili
 
 final class MPVPlayerRenderingEngineTests: XCTestCase {
+    func testSurfaceResizeCropFallbackRemainsForUnpatchedOrIdleRenderer() {
+        for native in [false, true] {
+            for frames in [false, true] {
+                XCTAssertEqual(
+                    MPVPlayerRenderingEngine.surfaceResizeNeedsLegacyCrop(
+                        nativeResizeEvents: native, canRenderOnPlaybackFrame: frames),
+                    !(native && frames))
+            }
+        }
+    }
+
     func testHTTPHeaderBuilderPreservesCookiesWithCommasAndDeduplicatesRefererAndUserAgent() {
         let headers = [
             "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)",
@@ -207,6 +218,22 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
         engine.stop()
     }
 
+    @MainActor func testFullscreenResizePreservesLastDrawableAspectInBothDirections() {
+        let host = MPVMetalHostView(frame: CGRect(x: 0, y: 0, width: 700, height: 394))
+        let layer: CAMetalLayer = host.metalLayer
+        XCTAssertEqual(layer.contentsGravity, .resizeAspect)
+        // Simulate swapchain recreation and quick reversal, not just initial configuration.
+        for size in [CGSize(width: 1194, height: 834), CGSize(width: 700, height: 394)] {
+            host.bounds.size = size
+            host.syncMetalLayerGeometry()
+            layer.contentsGravity = .resize
+            XCTAssertEqual(layer.contentsGravity, .resizeAspect)
+            XCTAssertGreaterThan(layer.drawableSize.width, 1)
+        }
+        layer.contentsGravity = .center
+        XCTAssertEqual(layer.contentsGravity, .center)
+    }
+
     func testMPVMetalLayerRejectsOneByOneAndInvalidDrawableSizes() {
         let metalLayer = MPVMetalLayer()
         let initialValidSize = CGSize(width: 1920, height: 1080)
@@ -260,7 +287,7 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
     @MainActor func testSyncMetalLayerGeometryUpdatesDrawableSizeAndAspectGravity() {
         let hostView = MPVMetalHostView(frame: CGRect(x: 0, y: 0, width: 390, height: 220))
         XCTAssertTrue(hostView.clipsToBounds)
-        XCTAssertEqual(hostView.metalLayer.contentsGravity, .resize)
+        XCTAssertEqual(hostView.metalLayer.contentsGravity, .resizeAspect)
         XCTAssertEqual(hostView.contentScaleFactor, hostView.metalLayer.contentsScale)
 
         let scale = hostView.metalLayer.contentsScale
@@ -288,6 +315,55 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
         // Calling sync again without another size change must remain deduplicated.
         hostView.syncMetalLayerGeometry()
         XCTAssertEqual(observedSizes, [updatedExpectedSize])
+    }
+
+    func testMPVMetalHostFrameMatchesVideoAspectForAspectFit() {
+        let fullscreen = CGRect(x: 0, y: 0, width: 1210, height: 834)
+        let fullHD = MPVPlayerRenderingEngine.hostFrame(
+            fitting: fullscreen, videoWidth: 1280, videoHeight: 720, gravity: .resizeAspect)
+        XCTAssertEqual(fullHD.minX, 0, accuracy: 0.01)
+        XCTAssertEqual(fullHD.minY, (834 - 1210 * 9.0 / 16.0) / 2, accuracy: 0.01)
+        XCTAssertEqual(fullHD.width, 1210, accuracy: 0.01)
+        XCTAssertEqual(fullHD.height, 1210 * 9.0 / 16.0, accuracy: 0.01)
+        let inline = CGRect(x: 0, y: 0, width: 799, height: 449)
+        let inlineHD = MPVPlayerRenderingEngine.hostFrame(
+            fitting: inline, videoWidth: 1280, videoHeight: 720, gravity: .resizeAspect)
+        XCTAssertEqual(inlineHD.minX, (799 - 449 * 16.0 / 9.0) / 2, accuracy: 0.01)
+        XCTAssertEqual(inlineHD.minY, 0, accuracy: 0.01)
+        XCTAssertEqual(inlineHD.width, 449 * 16.0 / 9.0, accuracy: 0.01)
+        XCTAssertEqual(inlineHD.height, 449, accuracy: 0.01)
+        let fourThree = MPVPlayerRenderingEngine.hostFrame(
+            fitting: fullscreen, videoWidth: 1024, videoHeight: 768, gravity: .resizeAspect)
+        XCTAssertEqual(fourThree.minX, (1210 - 834 * 4.0 / 3.0) / 2, accuracy: 0.01)
+        XCTAssertEqual(fourThree.minY, 0, accuracy: 0.01)
+        XCTAssertEqual(fourThree.width, 834 * 4.0 / 3.0, accuracy: 0.01)
+        XCTAssertEqual(fourThree.height, 834, accuracy: 0.01)
+        XCTAssertEqual(
+            MPVPlayerRenderingEngine.hostFrame(
+                fitting: fullscreen, videoWidth: 1280, videoHeight: 720, gravity: .resizeAspectFill),
+            fullscreen)
+        XCTAssertEqual(
+            MPVPlayerRenderingEngine.hostFrame(
+                fitting: fullscreen, videoWidth: 0, videoHeight: 0, gravity: .resizeAspect),
+            fullscreen)
+    }
+
+    @MainActor func testVideoSurfaceLayoutLeavesMPVMetalHostFrameToTheEngine() {
+        let surface = VideoSurfaceContainerView(frame: CGRect(x: 0, y: 0, width: 1210, height: 834))
+        surface.disablesImplicitLayoutAnimations = true
+        let mpvHost = MPVMetalHostView(frame: CGRect(x: 0, y: 76.6875, width: 1210, height: 680.625))
+        mpvHost.autoresizingMask = []
+        let ordinarySubview = UIView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        surface.drawableView.addSubview(ordinarySubview)
+        surface.drawableView.addSubview(mpvHost)
+        surface.layoutIfNeeded()
+        XCTAssertEqual(mpvHost.frame, CGRect(x: 0, y: 76.6875, width: 1210, height: 680.625))
+        XCTAssertEqual(ordinarySubview.frame, surface.drawableView.bounds)
+
+        surface.frame = CGRect(x: 0, y: 0, width: 799, height: 449)
+        surface.layoutIfNeeded()
+        XCTAssertEqual(mpvHost.frame, CGRect(x: 0, y: 76.6875, width: 1210, height: 680.625))
+        XCTAssertEqual(ordinarySubview.frame, surface.drawableView.bounds)
     }
 
     func testSurfaceResizeCropOptionAlternatesOnePixelAndClearsCleanly() {

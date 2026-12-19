@@ -409,8 +409,13 @@ extension UIApplication {
     var startupPlayURLTaskKey: String?
     var startupPlayURLRequestLease: StartupPlayURLRequestLease?
     var startupPlayURLGeneration = 0
-    var cloudHistoryResumeTask: Task<VideoHistoryProgress?, Never>?
-    var cloudHistoryResumeTaskAid: Int?
+    nonisolated struct CloudHistoryResumeFetch: Sendable {
+        let id = UUID()
+        let aid: Int
+        let identity: CloudHistoryReadIdentity
+        let task: Task<VideoHistoryProgress?, Never>
+    }
+    var cloudHistoryResumeFetch: CloudHistoryResumeFetch?
     var hlsRenditionPrebuildTask: Task<Void, Never>?
     var hlsRenditionPrebuildGeneration = 0
     var filterCancellable, sponsorBlockCancellable: AnyCancellable?
@@ -451,7 +456,10 @@ extension UIApplication {
     var hasPendingNavigationInterruption = false
     var isExitingVideoDetailRoute = false
     var didTransferToSystemMiniPlayer = false
-    var pendingPlaybackHistoryResumeTime: TimeInterval?
+    var pendingPlaybackHistoryResumeTime: TimeInterval? {
+        didSet { pendingCloudHistoryIdentity = nil }
+    }
+    var pendingCloudHistoryIdentity: CloudHistoryReadIdentity?
     var pendingPlaybackHistoryResumeCID: Int?
     var didResolveCloudHistoryResume = false
     var isAwaitingInitialManualPlayback = false
@@ -528,7 +536,7 @@ extension UIApplication {
         commentsLoadingTask?.cancel()
         startupPlayURLRequestLease?.invalidate()
         startupPlayURLTask?.cancel()
-        cloudHistoryResumeTask?.cancel()
+        cloudHistoryResumeFetch?.task.cancel()
         hlsRenditionPrebuildTask?.cancel()
         playbackRecoveryReloadTask?.cancel()
         bufferingCDNRefreshTask?.cancel()
@@ -854,9 +862,8 @@ extension UIApplication {
         danmakuPrefetchTask = nil
         commentMediaPrefetchTask?.cancel()
         commentMediaPrefetchTask = nil
-        cloudHistoryResumeTask?.cancel()
-        cloudHistoryResumeTask = nil
-        cloudHistoryResumeTaskAid = nil
+        cloudHistoryResumeFetch?.task.cancel()
+        cloudHistoryResumeFetch = nil
     }
     func elapsedMilliseconds(since startTime: CFTimeInterval?) -> Int? {
         startTime.map { Int(((CACurrentMediaTime() - $0) * 1000).rounded()) }

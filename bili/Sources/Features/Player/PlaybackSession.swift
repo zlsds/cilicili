@@ -47,7 +47,40 @@ import UIKit
     private weak var activePlayer: PlayerStateViewModel?
     private var registeredPlayers: [ObjectIdentifier: WeakPlayerReference] = [:]
     private var activeGeneration = UUID()
-    private init() {}
+    private var displayWakeLifecycleCancellables = Set<AnyCancellable>()
+    private var isApplicationActiveForDisplayWake = UIApplication.shared.applicationState == .active
+    private let deactivatingWakeScenes = NSHashTable<UIWindowScene>.weakObjects()
+
+    private init() {
+        let notifications = NotificationCenter.default
+        notifications.publisher(for: UIApplication.willResignActiveNotification).sink { [weak self] _ in
+            self?.isApplicationActiveForDisplayWake = false
+            self?.refreshDisplayWake()
+        }.store(in: &displayWakeLifecycleCancellables)
+        notifications.publisher(for: UIApplication.didBecomeActiveNotification).sink { [weak self] _ in
+            self?.isApplicationActiveForDisplayWake = true
+            self?.refreshDisplayWake()
+        }.store(in: &displayWakeLifecycleCancellables)
+        notifications.publisher(for: UIScene.willDeactivateNotification).sink { [weak self] notification in
+            guard let self, let scene = notification.object as? UIWindowScene else { return }
+            self.deactivatingWakeScenes.add(scene)
+            self.refreshDisplayWake()
+        }.store(in: &displayWakeLifecycleCancellables)
+        notifications.publisher(for: UIScene.didActivateNotification).sink { [weak self] notification in
+            guard let self, let scene = notification.object as? UIWindowScene else { return }
+            self.deactivatingWakeScenes.remove(scene)
+            self.refreshDisplayWake()
+        }.store(in: &displayWakeLifecycleCancellables)
+    }
+
+    func refreshDisplayWake() {
+        let isForegroundSurface = activePlayerWindowScene.map {
+            isApplicationActiveForDisplayWake && $0.activationState == .foregroundActive
+                && !deactivatingWakeScenes.contains($0)
+        } ?? false
+        PlaybackDisplayWakeCoordinator.shared.updatePlayback(
+            keepsAwake: activePlayer?.shouldKeepDisplayAwake(isForegroundSurface: isForegroundSurface) ?? false)
+    }
     func register(_ player: PlayerStateViewModel) {
         cleanupRegisteredPlayers()
         registeredPlayers[ObjectIdentifier(player)] = WeakPlayerReference(player)
@@ -57,6 +90,7 @@ import UIKit
         if activePlayer === player {
             activePlayer = nil
             activeGeneration = UUID()
+            refreshDisplayWake()
         }
         cleanupRegisteredPlayers()
     }
@@ -65,17 +99,20 @@ import UIKit
         if let activePlayer, activePlayer !== player { activePlayer.pauseForNavigation() }
         activePlayer = player
         activeGeneration = UUID()
+        refreshDisplayWake()
         return activeGeneration
     }
     func deactivate(_ player: PlayerStateViewModel) {
         guard activePlayer === player else { return }
         activePlayer = nil
         activeGeneration = UUID()
+        refreshDisplayWake()
     }
     func stopActivePlayback() {
         let players = registeredPlayersIncludingActive()
         activePlayer = nil
         activeGeneration = UUID()
+        refreshDisplayWake()
         players.forEach { $0.stop(reason: .navigation) }
         cleanupRegisteredPlayers()
     }

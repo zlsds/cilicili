@@ -1216,12 +1216,14 @@ struct VideoDetailHistoryBackMenu: View {
     @ObservedObject private var controller: NavigationHistoryController
     @Environment(\.navigationHistoryBackAction) private var envOnBack
     private let explicitBackAction: (() -> Void)?
+    private let returnToOriginAction: (() -> Void)?
     private let circularControlSize: CGFloat?
     private let systemImage: String
     private let accessibilityLabelText: String
     private let accessibilityID: String
     init(
-        history: NavigationHistoryContext, onBack: (() -> Void)? = nil, circularControlSize: CGFloat? = nil,
+        history: NavigationHistoryContext, onBack: (() -> Void)? = nil,
+        onReturnToOrigin: (() -> Void)? = nil, circularControlSize: CGFloat? = nil,
         systemImage: String = "chevron.backward",
         accessibilityLabel: String = "返回",
         accessibilityIdentifier: String = "video.detail.history-back"
@@ -1229,6 +1231,7 @@ struct VideoDetailHistoryBackMenu: View {
         self.history = history
         controller = history.controller
         explicitBackAction = onBack
+        returnToOriginAction = onReturnToOrigin
         self.circularControlSize = circularControlSize
         self.systemImage = systemImage
         accessibilityLabelText = accessibilityLabel
@@ -1243,13 +1246,33 @@ struct VideoDetailHistoryBackMenu: View {
             history.popOne()
         }
     }
+    private func performReturnToOrigin() {
+        guard let returnToOriginAction else { return }
+        returnToOriginAction()
+    }
     private var iconLabel: some View {
         let side = circularControlSize ?? 38
         let image = Image(systemName: systemImage)
         return Group { if circularControlSize != nil { image.font(.system(size: 17, weight: .medium)) } else { image } }
             .frame(width: side, height: side).contentShape(Circle())
     }
-    @ViewBuilder private var menuOrButton: some View {
+    private var videoBackButton: some View {
+        iconLabel
+            .contentShape(Circle())
+            .gesture(
+                LongPressGesture(minimumDuration: 0.45).onEnded { _ in
+                    performReturnToOrigin()
+                }.exclusively(before: TapGesture().onEnded { performBack() })
+            )
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(accessibilityLabelText)
+            .accessibilityHint("轻点返回上一页，长按返回原入口")
+            .accessibilityAction { performBack() }
+            .accessibilityAction(named: Text("返回原入口")) { performReturnToOrigin() }
+            .accessibilityIdentifier(accessibilityID)
+    }
+    @ViewBuilder private var historyMenuOrButton: some View {
         if controller.entries.isEmpty {
             Button(action: performBack) { iconLabel }
         } else {
@@ -1265,11 +1288,19 @@ struct VideoDetailHistoryBackMenu: View {
             }
         }
     }
+    @ViewBuilder private var menuOrButton: some View {
+        if returnToOriginAction != nil {
+            videoBackButton
+        } else {
+            historyMenuOrButton
+                .accessibilityLabel(accessibilityLabelText)
+                .accessibilityHint("长按查看导航历史")
+                .accessibilityIdentifier(accessibilityID)
+        }
+    }
     var body: some View {
-        Group { if circularControlSize != nil { menuOrButton.buttonStyle(.plain) } else { menuOrButton } }.tint(
-            .primary
-        ).foregroundStyle(.primary).accessibilityLabel(accessibilityLabelText).accessibilityHint("长按查看导航历史")
-            .accessibilityIdentifier(accessibilityID).onAppear { history.refresh() }
+        Group { if circularControlSize != nil { menuOrButton.buttonStyle(.plain) } else { menuOrButton } }
+            .tint(.primary).foregroundStyle(.primary).onAppear { history.refresh() }
     }
 }
 

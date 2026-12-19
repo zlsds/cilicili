@@ -64,6 +64,53 @@ final class PlaybackCDNStickyRecommendationTests: XCTestCase {
             ])
         XCTAssertEqual(refreshed.stabilizedRecommendation(previous: previous).recommendedPreference, .hw)
     }
+    func testRedirectedRemoteRangeHTTPErrorDoesNotPenalizeOriginalHost() throws {
+        let requestedURL = try XCTUnwrap(URL(string: "https://upos-sz-mirrorali.bilivideo.com/test"))
+        let responseURL = try XCTUnwrap(URL(string: "https://upos-sz-mirror08h.bilivideo.com/test"))
+        let response = try XCTUnwrap(HTTPURLResponse(
+            url: responseURL, statusCode: 503, httpVersion: "HTTP/1.1", headerFields: nil))
+        XCTAssertThrowsError(try HLSRemoteRangeResponseValidator.validate(
+            response, requestedRange: HTTPByteRange(start: 0, endInclusive: 127), url: requestedURL)) { error in
+            let failure = HLSBridgeRemoteFailure.reason(for: error)
+            XCTAssertEqual(failure.urlHost, PlaybackCDNPreference.hw08h.host)
+            XCTAssertFalse(HLSBridgeRemoteFailure.shouldRecordSourceFailure(failure, forRequestedURL: requestedURL))
+            XCTAssertTrue(HLSBridgeRemoteFailure.shouldRecordSourceFailure(failure, forRequestedURL: responseURL))
+            XCTAssertTrue(failure.allowsSameSourceRecovery)
+        }
+    }
+
+    func testRedirectedInvalidRemoteRangeResponsesDoNotPenalizeOriginalHost() throws {
+        let requestedURL = try XCTUnwrap(URL(string: "https://upos-sz-mirrorali.bilivideo.com/test"))
+        let responseURL = try XCTUnwrap(URL(string: "https://upos-sz-mirror08h.bilivideo.com/test"))
+        let range = HTTPByteRange(start: 128, endInclusive: 255)
+        for (status, contentRange) in [(200, nil), (206, "bytes 0-127/1024")] as [(Int, String?)] {
+            let response = try XCTUnwrap(HTTPURLResponse(
+                url: responseURL, statusCode: status, httpVersion: "HTTP/1.1",
+                headerFields: contentRange.map { ["Content-Range": $0] }))
+            XCTAssertThrowsError(try HLSRemoteRangeResponseValidator.validate(
+                response, requestedRange: range, url: requestedURL)) { error in
+                let failure = HLSBridgeRemoteFailure.reason(for: error)
+                XCTAssertEqual(failure.urlHost, responseURL.host)
+                XCTAssertFalse(HLSBridgeRemoteFailure.shouldRecordSourceFailure(failure, forRequestedURL: requestedURL))
+                XCTAssertTrue(HLSBridgeRemoteFailure.shouldRecordSourceFailure(failure, forRequestedURL: responseURL))
+            }
+        }
+        let valid = try XCTUnwrap(HTTPURLResponse(
+            url: responseURL, statusCode: 206, httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Range": "bytes 128-255/1024"]))
+        XCTAssertNoThrow(try HLSRemoteRangeResponseValidator.validate(valid, requestedRange: range, url: requestedURL))
+    }
+
+    func testHTTPFailureWithoutResponderAndLocalFailureDoNotChangeHLSHostHealth() throws {
+        let url = try XCTUnwrap(URL(string: "https://upos-sz-mirrorali.bilivideo.com/test"))
+        let noResponder = try XCTUnwrap(HLSBridgeRemoteFailure.reason(forHTTPStatus: 503))
+        XCTAssertFalse(HLSBridgeRemoteFailure.shouldRecordSourceFailure(noResponder, forRequestedURL: url))
+        let transport = HLSBridgeRemoteFailure.urlSession(URLError(.timedOut), url: url, range: nil).reason
+        XCTAssertTrue(HLSBridgeRemoteFailure.shouldRecordSourceFailure(transport, forRequestedURL: url))
+        let cancelled = HLSBridgeRemoteFailure.reason(for: CancellationError())
+        XCTAssertFalse(HLSBridgeRemoteFailure.shouldRecordSourceFailure(cancelled, forRequestedURL: url))
+    }
+
     @MainActor private func snapshot(recommended: PlaybackCDNPreference?, results: [PlaybackCDNProbeResult])
         -> PlaybackCDNProbeSnapshot
     {

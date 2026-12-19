@@ -8,10 +8,12 @@ import XCTest
     func testSlowCloudHistoryDoesNotBlockStartupGate() async throws {
         let aid = Int.random(in: 1_000_000...9_000_000)
         let cid = Int.random(in: 100_000...999_999)
-        let dependencies = AppDependencies()
-        let vm = try makeDetailVM(dependencies: dependencies, aid: aid, cid: cid)
+        let api = try makeAPI()
+        let identity = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
+        let vm = try makeDetailVM(api: api, aid: aid, cid: cid)
         let history = try makeHistory(progress: 500, cid: cid)
-        await VideoPreloadCenter.shared.prefetchCloudHistoryProgress(aid: aid) {
+        await VideoPreloadCenter.shared.prefetchCloudHistoryProgress(aid: aid, identity: identity,
+            isCurrent: { api.cloudHistoryReadRequest()?.identity == identity }) {
             try? await Task.sleep(nanoseconds: 800_000_000)
             return history
         }
@@ -34,10 +36,12 @@ import XCTest
     func testFastCloudHistoryResumesWithinGate() async throws {
         let aid = Int.random(in: 1_000_000...9_000_000)
         let cid = Int.random(in: 100_000...999_999)
-        let dependencies = AppDependencies()
-        let vm = try makeDetailVM(dependencies: dependencies, aid: aid, cid: cid)
+        let api = try makeAPI()
+        let identity = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
+        let vm = try makeDetailVM(api: api, aid: aid, cid: cid)
         let history = try makeHistory(progress: 300, cid: cid)
-        await VideoPreloadCenter.shared.prefetchCloudHistoryProgress(aid: aid) {
+        await VideoPreloadCenter.shared.prefetchCloudHistoryProgress(aid: aid, identity: identity,
+            isCurrent: { api.cloudHistoryReadRequest()?.identity == identity }) {
             try? await Task.sleep(nanoseconds: 10_000_000)
             return history
         }
@@ -59,24 +63,30 @@ import XCTest
         let aid = Int.random(in: 1_000_000...9_000_000)
         let cid = Int.random(in: 100_000...999_999)
         let history = try makeHistory(progress: 120, cid: cid)
+        let api = try makeAPI()
+        let identity = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
         let counter = FetchCounter()
-        await VideoPreloadCenter.shared.prefetchCloudHistoryProgress(aid: aid) {
+        await VideoPreloadCenter.shared.prefetchCloudHistoryProgress(aid: aid, identity: identity,
+            isCurrent: { api.cloudHistoryReadRequest()?.identity == identity }) {
             await counter.bump()
             try? await Task.sleep(nanoseconds: 50_000_000)
             return history
         }
         // 第二次预取必须加入同一任务，而不是再发一次请求。
-        await VideoPreloadCenter.shared.prefetchCloudHistoryProgress(aid: aid) {
+        await VideoPreloadCenter.shared.prefetchCloudHistoryProgress(aid: aid, identity: identity,
+            isCurrent: { api.cloudHistoryReadRequest()?.identity == identity }) {
             await counter.bump()
             return nil
         }
-        let first = await VideoPreloadCenter.shared.cloudHistoryProgress(for: aid) {
+        let first = await VideoPreloadCenter.shared.cloudHistoryProgress(for: aid, identity: identity,
+            isCurrent: { api.cloudHistoryReadRequest()?.identity == identity }) {
             await counter.bump()
             return nil
         }
         XCTAssertEqual(first?.progress, 120)
         // 命中短 TTL 缓存：即使注入失败闭包也不得再请求。
-        let second = await VideoPreloadCenter.shared.cloudHistoryProgress(for: aid) {
+        let second = await VideoPreloadCenter.shared.cloudHistoryProgress(for: aid, identity: identity,
+            isCurrent: { api.cloudHistoryReadRequest()?.identity == identity }) {
             await counter.bump()
             return nil
         }
@@ -84,14 +94,145 @@ import XCTest
         let count = await counter.value
         XCTAssertEqual(count, 1)
     }
-    private func makeDetailVM(dependencies: AppDependencies, aid: Int, cid: Int) throws -> VideoDetailViewModel {
+    func testSameVideoUsesEffectiveHistoryAccountAndGeneration() async throws {
+        let api = try makeAPI()
+        let center = VideoPreloadCenter()
+        let aid = 503
+        let historyA = try makeHistory(progress: 300, cid: 88)
+        let historyB = try makeHistory(progress: 620, cid: 99)
+        let identityA = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
+        _ = await center.cloudHistoryProgress(for: aid, identity: identityA,
+            isCurrent: { api.cloudHistoryReadRequest()?.identity == identityA }, fetch: { historyA })
+
+        try api.sessionStore.saveLoginCookies(loginCookies(mid: 222))
+        let identityB = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
+        XCTAssertEqual(identityB.accountMID, 222)
+        let foundB = await center.cloudHistoryProgress(for: aid, identity: identityB,
+            isCurrent: { api.cloudHistoryReadRequest()?.identity == identityB }, fetch: { historyB })
+        XCTAssertEqual(foundB?.progress, 620)
+        XCTAssertEqual(foundB?.lastPlayCid, 99)
+
+        try api.sessionStore.selectMainAccount(mid: identityA.accountMID)
+        let againA = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
+        XCTAssertNotEqual(againA, identityA)
+        let stale = await center.cloudHistoryProgress(for: aid, identity: againA,
+            isCurrent: { api.cloudHistoryReadRequest()?.identity == againA }, fetch: { nil })
+        XCTAssertNil(stale)
+    }
+    func testOldInflightCompletionCannotJoinOrClearOtherAccountsSameAID() async throws {
+        let api = try makeAPI()
+        let center = VideoPreloadCenter()
+        let aid = 504
+        let gateA = HistoryResponseGate()
+        let gateB = HistoryResponseGate()
+        let identityA = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
+        let taskA = await center.prefetchCloudHistoryProgress(aid: aid, identity: identityA,
+            isCurrent: { api.cloudHistoryReadRequest()?.identity == identityA }, fetch: { await gateA.result() })
+        let runningA = try XCTUnwrap(taskA)
+        await gateA.waitUntilStarted()
+        try api.sessionStore.saveLoginCookies(loginCookies(mid: 222))
+        let identityB = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
+        let taskB = await center.prefetchCloudHistoryProgress(aid: aid, identity: identityB,
+            isCurrent: { api.cloudHistoryReadRequest()?.identity == identityB }, fetch: { await gateB.result() })
+        let runningB = try XCTUnwrap(taskB)
+        await gateB.waitUntilStarted()
+
+        await gateA.complete(try makeHistory(progress: 300, cid: 88))
+        let old = await runningA.value
+        XCTAssertNil(old)
+        let unexpectedRequest = FetchCounter()
+        let secondB = await center.prefetchCloudHistoryProgress(aid: aid, identity: identityB,
+            isCurrent: { api.cloudHistoryReadRequest()?.identity == identityB }, fetch: {
+                await unexpectedRequest.bump()
+                return nil
+            })
+        let joinedB = try XCTUnwrap(secondB)
+        await gateB.complete(try makeHistory(progress: 620, cid: 99))
+        let resultB = await runningB.value
+        let joined = await joinedB.value
+        let count = await unexpectedRequest.value
+        XCTAssertEqual(resultB?.progress, 620)
+        XCTAssertEqual(joined?.lastPlayCid, 99)
+        XCTAssertEqual(count, 0)
+    }
+    func testLogoutRejectsLateCallbackAndDoesNotWaitForHistory() async throws {
+        let api = try makeAPI()
+        let identity = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
+        let vm = try makeDetailVM(api: api, aid: 505, cid: 88)
+        let old = try makeHistory(progress: 300, cid: 99)
+        try api.sessionStore.logout()
+        XCTAssertNil(api.cloudHistoryReadRequest())
+        vm.beginCloudHistoryResumeFetchIfNeeded()
+        XCTAssertNil(vm.cloudHistoryResumeFetch)
+        vm.applyLateCloudHistory(old, identity: identity, currentCID: 88, bvid: vm.detail.bvid)
+        let redirected = await vm.prepareHistoryResumeBeforeApplyingPlayURL(emptyPlayURLData(), cid: 88)
+        XCTAssertFalse(redirected)
+        XCTAssertNil(vm.pendingPlaybackHistoryResumeTime)
+        XCTAssertEqual(vm.selectedCID, 88)
+    }
+    func testGuestRecommendationsAndNoHistoryWritesPreserveHistoryReadButIncognitoInvalidatesIt() throws {
+        let api = try makeAPI()
+        let identity = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
+        api.libraryStore.setGuestModeEnabled(true)
+        XCTAssertEqual(api.cloudHistoryReadRequest()?.identity, identity)
+        try api.sessionStore.setHistoryAccountPolicy(.disabled)
+        let withoutWrites = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
+        XCTAssertEqual(withoutWrites.accountMID, identity.accountMID)
+        api.libraryStore.setIncognitoModeEnabled(true)
+        XCTAssertNil(api.cloudHistoryReadRequest())
+        api.libraryStore.setIncognitoModeEnabled(false)
+        XCTAssertNotEqual(api.cloudHistoryReadRequest()?.identity, withoutWrites)
+    }
+    func testMultipageCloudResumeAndManualPartStayIsolated() async throws {
+        let api = try makeAPI()
+        let aid = Int.random(in: 1_000_000...9_000_000)
+        let oldIdentity = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
+        let resume = try makeHistory(progress: 300, cid: 99)
+        let vm = try makeDetailVM(api: api, aid: aid, cid: 88, secondCID: 99)
+        // Use a completed cached value so the test doesn't depend on the network or grace duration.
+        _ = await VideoPreloadCenter.shared.cloudHistoryProgress(for: aid, identity: oldIdentity,
+            isCurrent: { api.cloudHistoryReadRequest()?.identity == oldIdentity }, fetch: { resume })
+        vm.beginCloudHistoryResumeFetchIfNeeded()
+        let ready = await vm.cloudHistoryResumeFetch?.task.value
+        XCTAssertEqual(ready?.lastPlayCid, 99)
+        let redirected = await vm.prepareHistoryResumeBeforeApplyingPlayURL(emptyPlayURLData(), cid: 88)
+        XCTAssertTrue(redirected)
+        XCTAssertEqual(vm.selectedCID, 99)
+        XCTAssertEqual(vm.pendingPlaybackHistoryResumeCID, 99)
+
+        try api.sessionStore.saveLoginCookies(loginCookies(mid: 222))
+        XCTAssertNil(vm.consumePendingPlaybackHistoryResumeTime(for: 99))
+
+        let manual = try makeDetailVM(api: api, aid: aid, cid: 88, secondCID: 99)
+        manual.manuallySelectedPageCID = 88
+        let newIdentity = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
+        manual.applyLateCloudHistory(resume, identity: newIdentity, currentCID: 88, bvid: manual.detail.bvid)
+        XCTAssertEqual(manual.selectedCID, 88)
+        XCTAssertNil(manual.pendingPlaybackHistoryResumeTime)
+    }
+    private func loginCookies(mid: Int) -> [String: String] {
+        ["DedeUserID": String(mid), "SESSDATA": "history-test-session-\(mid)",
+            "bili_jct": "history-test-csrf-\(mid)", "buvid3": "history-test-buvid"]
+    }
+    private func makeAPI() throws -> BiliAPIClient {
+        let name = "cc.bili.tests.cloud-history.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        let library = LibraryStore(userDefaults: defaults)
+        let session = SessionStore(keychain: .inMemory(service: name))
+        try session.saveLoginCookies(loginCookies(mid: 111))
+        return BiliAPIClient(session: URLSession(configuration: .ephemeral), sessionStore: session, libraryStore: library,
+            homeRecommendDiagnosticsStore: .shared)
+    }
+    private func makeDetailVM(api: BiliAPIClient, aid: Int, cid: Int, secondCID: Int? = nil) throws -> VideoDetailViewModel {
+        let pages = secondCID.map {
+            #","pages":[{"cid":\#(cid),"page":1,"part":"One","duration":700},{"cid":\#($0),"page":2,"part":"Two","duration":700}]"#
+        } ?? ""
         let json = """
-            {"bvid":"BV1Gate\(aid)","title":"Cloud history gate probe","cid":\(cid),"aid":\(aid)}
+            {"bvid":"BV1Gate\(aid)","title":"Cloud history gate probe","cid":\(cid),"aid":\(aid)\(pages)}
             """
         let video = try JSONDecoder.bili.decode(VideoItem.self, from: Data(json.utf8))
-        return VideoDetailViewModel(
-            seedVideo: video, api: dependencies.api, libraryStore: dependencies.libraryStore,
-            sessionStore: dependencies.sessionStore, sponsorBlockService: dependencies.sponsorBlockService)
+        return VideoDetailViewModel(seedVideo: video, api: api, libraryStore: api.libraryStore,
+            sessionStore: api.sessionStore, sponsorBlockService: .shared)
     }
     private func makeHistory(progress: Double, cid: Int) throws -> VideoHistoryProgress {
         let json = #"{"progress":\#(progress),"last_play_cid":\#(cid)}"#
@@ -107,4 +248,24 @@ import XCTest
 private actor FetchCounter {
     private(set) var value = 0
     func bump() { value += 1 }
+}
+
+private actor HistoryResponseGate {
+    private var response: CheckedContinuation<VideoHistoryProgress?, Never>?
+    private var started: CheckedContinuation<Void, Never>?
+    func result() async -> VideoHistoryProgress? {
+        await withCheckedContinuation {
+            response = $0
+            started?.resume()
+            started = nil
+        }
+    }
+    func waitUntilStarted() async {
+        if response != nil { return }
+        await withCheckedContinuation { started = $0 }
+    }
+    func complete(_ value: VideoHistoryProgress) {
+        response?.resume(returning: value)
+        response = nil
+    }
 }
