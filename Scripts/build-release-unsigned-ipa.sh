@@ -14,8 +14,44 @@ LOG_DIR="$ROOT_DIR/build/logs"
 LOG_PATH="$LOG_DIR/release-unsigned-ipa.log"
 IPA_PATH="$EXPORT_DIR/bili-release-unsigned.ipa"
 BUNDLE_IDENTIFIER="${UNSIGNED_IPA_BUNDLE_IDENTIFIER:-com.rayc.cilicili}"
+PATCHED_LIBMPV="${CILICILI_PATCHED_LIBMPV_IOS_ARM64:-}"
+EXPECTED_PATCHED_LIBMPV_SHA="${CILICILI_PATCHED_LIBMPV_SHA256:-}"
 
 mkdir -p "$EXPORT_DIR" "$LOG_DIR"
+
+EXTRA_XCODEBUILD_ARGS=()
+if [[ -n "$PATCHED_LIBMPV" ]]; then
+  if [[ ! -f "$PATCHED_LIBMPV" ]]; then
+    echo "Patched Libmpv not found: $PATCHED_LIBMPV" >&2
+    exit 1
+  fi
+  ACTUAL_LIBMPV_SHA="$(shasum -a 256 "$PATCHED_LIBMPV" | awk '{print $1}')"
+  if [[ -n "$EXPECTED_PATCHED_LIBMPV_SHA" && "$ACTUAL_LIBMPV_SHA" != "$EXPECTED_PATCHED_LIBMPV_SHA" ]]; then
+    echo "Patched Libmpv SHA-256 mismatch: $ACTUAL_LIBMPV_SHA (expected $EXPECTED_PATCHED_LIBMPV_SHA)" >&2
+    exit 1
+  fi
+  DD_LIBMPV="$DERIVED_DATA_PATH/SourcePackages/artifacts/mpvkit/Libmpv/Libmpv.xcframework/ios-arm64/Libmpv.framework/Libmpv"
+  if [[ ! -f "$DD_LIBMPV" ]]; then
+    echo "Resolving Swift packages before injecting patched Libmpv ..."
+    if ! xcodebuild -resolvePackageDependencies \
+        -project "$ROOT_DIR/bili.xcodeproj" \
+        -scheme bili \
+        -derivedDataPath "$DERIVED_DATA_PATH" > "$LOG_PATH" 2>&1; then
+      echo "Swift package resolution failed. Log: $LOG_PATH" >&2
+      tail -120 "$LOG_PATH" >&2
+      exit 1
+    fi
+  fi
+  if [[ ! -f "$DD_LIBMPV" ]]; then
+    echo "Resolved Libmpv not found: $DD_LIBMPV" >&2
+    exit 1
+  fi
+  cp -f "$PATCHED_LIBMPV" "$DD_LIBMPV"
+  EXTRA_XCODEBUILD_ARGS+=(SWIFT_ACTIVE_COMPILATION_CONDITIONS="CILICILI_MOLTENVK_NATIVE_RESIZE CILICILI_PATCHED_MPV")
+  echo "Using patched Libmpv (${ACTUAL_LIBMPV_SHA:0:12}); playback-rate repair and native resize enabled"
+else
+  echo "Using stock MPVKit Libmpv; set CILICILI_PATCHED_LIBMPV_IOS_ARM64 to enable playback-rate repair and native resize"
+fi
 
 echo "Building Release (unsigned, device, bundle ID: $BUNDLE_IDENTIFIER) ..."
 if ! xcodebuild build \
@@ -30,7 +66,8 @@ if ! xcodebuild build \
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGNING_ALLOWED=NO \
     AD_HOC_CODE_SIGNING_ALLOWED=YES \
-    ENABLE_DEBUG_DYLIB=NO > "$LOG_PATH" 2>&1; then
+    ENABLE_DEBUG_DYLIB=NO \
+    "${EXTRA_XCODEBUILD_ARGS[@]}" > "$LOG_PATH" 2>&1; then
   echo "Build failed. Log: $LOG_PATH" >&2
   tail -120 "$LOG_PATH" >&2
   exit 1

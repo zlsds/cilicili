@@ -1,0 +1,455 @@
+diff --git a/player/audio.c b/player/audio.c
+index 553873b..34f814f 100644
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -218,6 +218,10 @@ static bool has_video_track(struct MPContext *mpctx)
+ 
+ static void ao_chain_reset_state(struct ao_chain *ao_c)
+ {
++    // NOFLUSH resets media PTS but leaves the AO running. Count only new
++    // PCM. The old wall time is still included once by ao_get_delay().
++    ao_c->timeline.count = 0;
++    ao_c->ao_underrun = false;
+     ao_c->last_out_pts = MP_NOPTS_VALUE;
+     ao_c->out_eof = false;
+     ao_c->start_pts_known = false;
+@@ -244,6 +248,7 @@ void uninit_audio_out(struct MPContext *mpctx)
+ {
+     struct ao_chain *ao_c = mpctx->ao_chain;
+     if (ao_c) {
++        ao_c->timeline = (struct mp_audio_timeline){0};
+         ao_c->ao_queue = NULL;
+         TA_FREEP(&ao_c->queue_filter);
+         ao_c->ao = NULL;
+@@ -658,11 +663,27 @@ double written_audio_pts(struct MPContext *mpctx)
+ // Return pts value corresponding to currently playing audio adjusted for AO delay
+ // and playback speed.
+ double playing_audio_pts(struct MPContext *mpctx)
++{
++    return playing_audio_pts_ahead(mpctx, 0);
++}
++
++// Project from the AO head to the planned video presentation, including
++// a rate boundary inside the lookahead interval.
++double playing_audio_pts_ahead(struct MPContext *mpctx, double seconds)
+ {
+     double pts = written_audio_pts(mpctx);
+     if (pts == MP_NOPTS_VALUE || !mpctx->ao)
+         return pts;
+-    return pts - mpctx->audio_speed * ao_get_delay(mpctx->ao);
++    double delay = ao_get_delay(mpctx->ao) - seconds;
++    struct ao_chain *c = mpctx->ao_chain;
++    if (!c->timeline.active)
++        return pts - delay * mpctx->audio_speed;
++    // Do not report a PTS on the new media axis for retained old audio,
++    // post-underrun padding or an unobserved part of the device tail.
++    if (c->timeline.route_invalid || c->ao_underrun ||
++        !mp_audio_covers(&c->timeline, delay))
++        return MP_NOPTS_VALUE;
++    return pts - mp_audio_convert(&c->timeline, delay, mpctx->audio_speed, true);
+ }
+ 
+ // This garbage is needed for untimed AOs. These consume audio infinitely fast,
+@@ -753,7 +774,24 @@ static void ao_process(struct mp_filter *f)
+         }
+ 
+         mpctx->shown_aframes += samples;
+-        double real_samplerate = mp_aframe_get_rate(af) / mpctx->audio_speed;
++        // A speed command does not retime samples already in the AO.
++        // Record the speed stamped by the filter, not the latest request.
++        double speed = mpctx->audio_speed;
++        if (mpctx->opts->vo->video_sync == VS_DEFAULT &&
++            mpctx->opts->pitch_correction && mpctx->opts->playback_pitch == 1 &&
++            mpctx->vo_chain && !ao_untimed(ao_c->ao) &&
++            af_fmt_is_pcm(mp_aframe_get_format(af))) {
++            double rate = mp_aframe_get_speed(af);
++            if (fabs(rate - speed) < 1e-6)
++                rate = speed; // scaletempo2 stores speed as float
++            mp_audio_append(&ao_c->timeline,
++                            samples / (double)mp_aframe_get_rate(af), rate);
++            if (ao_c->timeline.active)
++                speed = rate;
++        } else {
++            mp_audio_forget(&ao_c->timeline);
++        }
++        double real_samplerate = mp_aframe_get_rate(af) / speed;
+         if (mpctx->video_status != STATUS_EOF)
+             mpctx->delay += samples / real_samplerate;
+         ao_c->last_out_pts = mp_aframe_end_pts(af);
+@@ -901,6 +939,15 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+     if (!ao_c)
+         return;
+ 
++    // A route event prevents *new* admissions. Finish a mixed-rate tail
++    // before returning to stock timing. The host must revalidate the route
++    // and AO latency before any further opt-in.
++    struct mp_audio_timeline *q = &ao_c->timeline;
++    if (q->route_invalid && q->active && ao_c->ao && q->count &&
++        q->run[0].rate == mpctx->audio_speed &&
++        q->run[0].seconds >= ao_get_delay(ao_c->ao))
++        mp_audio_forget(q);
++
+     if (ao_c->filter->failed_output_conversion) {
+         error_on_track(mpctx, ao_c->track);
+         return;
+@@ -928,7 +975,7 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+         // video, and gapless has no advantages anyway. So block doing anything
+         // until the old audio is fully played.
+         // (Buggy if AO underruns.)
+-        if (mpctx->ao && ao_is_playing(mpctx->ao) &&
++        if (!ao_c->timeline.active && mpctx->ao && ao_is_playing(mpctx->ao) &&
+             mpctx->video_status != STATUS_EOF) {
+             MP_VERBOSE(mpctx, "blocked, waiting for old audio to play\n");
+             ok = false;
+@@ -940,7 +987,10 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+             mp_filter_wakeup(ao_c->ao_filter);
+         }
+ 
+-        if (ao_c->ao && mp_async_queue_is_full(ao_c->ao_queue)) {
++        // A full queue after NOFLUSH may contain *only* pre-seek PCM.
++        // Keep STATUS_SYNCING until we clip the first new frame to the target.
++        if (ao_c->ao && mp_async_queue_is_full(ao_c->ao_queue) &&
++            (!ao_c->timeline.active || ao_c->timeline.count)) {
+             mpctx->audio_status = STATUS_READY;
+             mp_wakeup_core(mpctx);
+             MP_VERBOSE(mpctx, "audio ready\n");
+@@ -964,10 +1014,18 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+             mpctx->audio_status = STATUS_EOF;
+             mp_wakeup_core(mpctx);
+             // stops untimed AOs, stops pull AOs from streaming silence
++            mp_audio_forget(&ao_c->timeline);
+             ao_reset(ao_c->ao);
+         } else {
+             if (!ao_c->ao_underrun) {
+                 MP_WARN(mpctx, "Audio device underrun detected.\n");
++                // The stopped pull callback exhausted its pending frame.
++                // Preserve frames queued since then, never count prior audio.
++                int rate, format;
++                struct mp_chmap channels;
++                ao_get_format(ao_c->ao, &rate, &format, &channels);
++                mp_audio_keep(&ao_c->timeline,
++                    mp_async_queue_get_samples(ao_c->ao_queue) / (double)rate);
+                 ao_c->ao_underrun = true;
+                 mp_wakeup_core(mpctx);
+                 ao_c->underrun = true;
+@@ -1008,6 +1066,8 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+ // Drop data queued for output, or which the AO is currently outputting.
+ void clear_audio_output_buffers(struct MPContext *mpctx)
+ {
++    if (mpctx->ao_chain)
++        mp_audio_forget(&mpctx->ao_chain->timeline);
+     if (mpctx->ao)
+         ao_reset(mpctx->ao);
+ }
+diff --git a/player/audio_timeline.h b/player/audio_timeline.h
+new file mode 100644
+index 0000000..2e10d97
+--- /dev/null
++++ b/player/audio_timeline.h
+@@ -0,0 +1,96 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++#ifndef MP_AUDIO_TIMELINE_H
++#define MP_AUDIO_TIMELINE_H
++#include <stdbool.h>
++#include <math.h>
++#include <string.h>
++
++// Player thread. PCM seconds newest first. No callback allocation or locks.
++// Fixed and temporary speed commands share this timeline: a command changes
++// only future filter output, never the stamped rate of PCM already appended
++// to the AO queue. The hardware tail and queued PCM both keep their rates.
++struct mp_audio_timeline {
++    struct { double rate, seconds; } run[256];
++    int count;
++    bool active, route_invalid;
++};
++
++static inline void mp_audio_forget(struct mp_audio_timeline *q)
++{
++    q->count = 0;
++    q->active = false;
++}
++
++static inline void mp_audio_route_changed(struct mp_audio_timeline *q)
++{
++    // Keep the existing integral for VO. Dropping it on notification
++    // would relabel all queued samples and immediately jump the clock.
++    q->route_invalid = true; // a seek is not a device restart
++}
++
++static inline void mp_audio_append(struct mp_audio_timeline *q,
++                                   double seconds, double rate)
++{
++    if (!(seconds > 0 && rate > 0 && isfinite(seconds) && isfinite(rate))) {
++        mp_audio_forget(q);
++        return;
++    }
++    if (!q->count || q->run[0].rate != rate) {
++        if (q->count < (int)(sizeof(q->run) / sizeof(q->run[0])))
++            q->count++;
++        memmove(q->run + 1, q->run, (q->count - 1) * sizeof(q->run[0]));
++        q->run[0].seconds = 0;
++        q->run[0].rate = rate;
++    }
++    q->run[0].seconds += seconds;
++}
++
++// Retain only the known newest PCM after starvation. The producer may already
++// have refilled before the player noticed that the pull callback stopped.
++static inline void mp_audio_keep(struct mp_audio_timeline *q, double seconds)
++{
++    int n = 0;
++    while (n < q->count && seconds > 0) {
++        if (q->run[n].seconds > seconds)
++            q->run[n].seconds = seconds;
++        seconds -= q->run[n++].seconds;
++    }
++    q->count = n;
++}
++
++static inline bool mp_audio_covers(const struct mp_audio_timeline *q, double wall)
++{
++    for (int i = 0; i < q->count && wall > 0; i++)
++        wall -= q->run[i].seconds;
++    return wall <= 1e-8;
++}
++
++// Reach the variable-rate clock only from a known single-rate head whose
++// head covers the whole AO delay, or continue when an already active mixed
++// timeline covers the delay. Never relabel retained old or pre-seek PCM.
++static inline bool mp_audio_admit(const struct mp_audio_timeline *q,
++                                  double wall, double current)
++{
++    return !q->route_invalid && q->count && wall > 0 && isfinite(wall) &&
++           (q->active ? mp_audio_covers(q, wall)
++                      : q->run[0].seconds >= wall && q->run[0].rate == current);
++}
++
++// Unknown older time is extrapolated only for scheduling. Keep the integral
++// already calculated. Never use a later command to relabel the oldest tail.
++static inline double mp_audio_convert(const struct mp_audio_timeline *q,
++                                     double value, double speed, bool to_media)
++{
++    double left = value, total = 0;
++    for (int i = 0; left > 0 && i < q->count; i++) {
++        double r = q->run[i].rate, s = q->run[i].seconds;
++        double span = to_media ? s : s * r;
++        if (left <= span)
++            return total + (to_media ? left * r : left / r);
++        total += to_media ? s * r : s;
++        left -= span;
++        speed = r;
++    }
++    return total + (to_media ? left * speed : left / speed);
++}
++#endif
+diff --git a/player/client.c b/player/client.c
+index de977a9..e08a421 100644
+--- a/player/client.c
++++ b/player/client.c
+@@ -44,6 +44,7 @@
+ #include "stream/stream.h"
+ 
+ #include "command.h"
++#include "audio/out/ao.h"
+ #include "core.h"
+ #include "client.h"
+ 
+@@ -158,6 +159,9 @@ struct mpv_handle {
+     bool is_weak;           // can not keep core alive on its own
+     struct mp_log_buffer *messages;
+     int messages_level;
++    // Newest host rate-command generation accepted by cili_speed_cmd().
++    // Protected by the playback core dispatch lock.
++    uint64_t rate_generation;
+ };
+ 
+ static bool gen_log_message_event(struct mpv_handle *ctx);
+@@ -1282,6 +1286,11 @@ static int translate_property_error(int errc)
+ }
+ 
+ struct setproperty_request {
++    struct mpv_handle *client;
++    int *rate_used;
++    uint64_t generation;
++    bool explicit_rate;
++    bool auto_generation;
+     struct MPContext *mpctx;
+     const char *name;
+     int format;
+@@ -1306,9 +1315,45 @@ static void setproperty_fn(void *arg)
+         node = &tmp;
+     }
+ 
+-    int err = mp_property_do(req->name, M_PROPERTY_SET_NODE, node, req->mpctx);
+-
+-    req->status = translate_property_error(err);
++    struct MPContext *m = req->mpctx;
++    bool is_speed = strcmp(req->name, "speed") == 0;
++    uint64_t last_generation = req->client ? req->client->rate_generation : 0;
++    if (is_speed && req->explicit_rate && !req->auto_generation &&
++        req->generation <= last_generation)
++    {
++        // A late command from an older intent must not reopen or retime
++        // queued PCM. Reject before touching the speed property.
++        if (req->rate_used)
++            *req->rate_used = -1;
++        req->status = MPV_ERROR_COMMAND;
++    } else {
++        if (is_speed && req->explicit_rate && req->auto_generation)
++            req->generation = last_generation + 1;
++        struct ao_chain *c = m->ao_chain;
++        bool admit = is_speed && c && c->ao && m->ao == c->ao &&
++            !c->ao_underrun && !c->underrun && !c->out_eof &&
++            m->audio_status == STATUS_PLAYING &&
++            m->video_status == STATUS_PLAYING &&
++            !m->display_sync_active && !get_internal_paused(m) &&
++            ao_is_playing(c->ao) &&
++            mp_audio_admit(&c->timeline, ao_get_delay(c->ao), m->audio_speed);
++        int err = mp_property_do(req->name, M_PROPERTY_SET_NODE, node, m);
++        if (err == M_PROPERTY_OK && is_speed) {
++            if (req->explicit_rate && req->client)
++                req->client->rate_generation = req->generation;
++            if (m->ao_chain) {
++                // Fixed and temporary changes share one continuous timeline.
++                // Only future PCM gets the new speed; queued samples keep
++                // their stamped rates. If admission fails, use stock timing.
++                m->ao_chain->timeline.active = admit && m->ao_chain == c;
++                if (req->rate_used)
++                    *req->rate_used = m->ao_chain->timeline.active;
++            } else if (req->rate_used) {
++                *req->rate_used = 0;
++            }
++        }
++        req->status = translate_property_error(err);
++    }
+ 
+     if (req->reply_ctx) {
+         struct mpv_event reply = {
+@@ -1348,6 +1393,56 @@ int mpv_set_property(mpv_handle *ctx, const char *name, mpv_format format,
+     return req.status;
+ }
+ 
++int cili_speed_cmd(mpv_handle *ctx, double rate, uint64_t generation, int *used)
++{
++    if (!ctx || !used || !isfinite(rate) || rate <= 0 || generation == 0) {
++        if (used)
++            *used = 0;
++        return MPV_ERROR_INVALID_PARAMETER;
++    }
++    *used = 0;
++    if (!ctx->mpctx->initialized)
++        return MPV_ERROR_UNINITIALIZED;
++    struct setproperty_request req = {
++        .mpctx = ctx->mpctx, .name = "speed", .format = MPV_FORMAT_DOUBLE,
++        .data = &rate, .rate_used = used, .generation = generation,
++        .explicit_rate = true, .client = ctx,
++    };
++    run_locked(ctx, setproperty_fn, &req);
++    return req.status;
++}
++
++int cili_fixed_speed(mpv_handle *ctx, double rate, int *used)
++{
++    if (!ctx || !used || !isfinite(rate) || rate <= 0) {
++        if (used)
++            *used = 0;
++        return MPV_ERROR_INVALID_PARAMETER;
++    }
++    *used = 0;
++    if (!ctx->mpctx->initialized)
++        return MPV_ERROR_UNINITIALIZED;
++    struct setproperty_request req = {
++        .mpctx = ctx->mpctx, .name = "speed", .format = MPV_FORMAT_DOUBLE,
++        .data = &rate, .rate_used = used, .explicit_rate = true,
++        .auto_generation = true, .client = ctx,
++    };
++    run_locked(ctx, setproperty_fn, &req);
++    return req.status;
++}
++
++void cili_route_invalid(mpv_handle *ctx, uint64_t generation)
++{
++    if (!ctx || !ctx->mpctx->initialized)
++        return;
++    lock_core(ctx);
++    if (generation > ctx->rate_generation)
++        ctx->rate_generation = generation;
++    if (ctx->mpctx->ao_chain)
++        mp_audio_route_changed(&ctx->mpctx->ao_chain->timeline);
++    unlock_core(ctx);
++}
++
+ int mpv_del_property(mpv_handle *ctx, const char *name)
+ {
+     const char* args[] = { "del", name, NULL };
+diff --git a/player/core.h b/player/core.h
+index f0124c7..623a421 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -22,6 +22,7 @@
+ #include <stdbool.h>
+ 
+ #include "audio/aframe.h"
++#include "audio_timeline.h"
+ #include "clipboard/clipboard.h"
+ #include "common/common.h"
+ #include "filters/f_output_chain.h"
+@@ -217,6 +218,7 @@ struct ao_chain {
+ 
+     bool ao_underrun;   // last known AO state
+     bool underrun;      // for cache pause logic
++    struct mp_audio_timeline timeline;
+ };
+ 
+ /* Note that playback can be paused, stopped, etc. at any time. While paused,
+@@ -516,6 +518,7 @@ void uninit_audio_decoder(struct MPContext *mpctx);
+ void reinit_audio_decoder(struct MPContext *mpctx);
+ int reinit_audio_filters(struct MPContext *mpctx);
+ double playing_audio_pts(struct MPContext *mpctx);
++double playing_audio_pts_ahead(struct MPContext *mpctx, double seconds);
+ void fill_audio_out_buffers(struct MPContext *mpctx);
+ double written_audio_pts(struct MPContext *mpctx);
+ void clear_audio_output_buffers(struct MPContext *mpctx);
+diff --git a/player/video.c b/player/video.c
+index a4fb7e6..7f21467 100644
+--- a/player/video.c
++++ b/player/video.c
+@@ -657,8 +657,11 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
+     } else if (mpctx->audio_status == STATUS_PLAYING && !ao_untimed(mpctx->ao)) {
+         double buffered_audio = ao_get_delay(mpctx->ao);
+ 
+-        double predicted = mpctx->delay / mpctx->video_speed +
+-                           mpctx->time_frame;
++        double delay = mpctx->ao_chain && mpctx->ao_chain->timeline.active
++            ? mp_audio_convert(&mpctx->ao_chain->timeline, mpctx->delay,
++                               mpctx->video_speed, false)
++            : mpctx->delay / mpctx->video_speed;
++        double predicted = delay + mpctx->time_frame;
+         double difference = buffered_audio - predicted;
+         MP_STATS(mpctx, "value %f audio-diff", difference);
+ 
+@@ -673,7 +676,7 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
+             buffered_audio = predicted + difference / opts->autosync;
+         }
+ 
+-        mpctx->time_frame = buffered_audio - mpctx->delay / mpctx->video_speed;
++        mpctx->time_frame = buffered_audio - delay;
+     } else {
+         /* If we're more than 200 ms behind the right playback
+          * position, don't try to speed up display of following
+@@ -702,7 +705,13 @@ static void update_av_diff(struct MPContext *mpctx, double offset)
+     if (mpctx->vo_chain && mpctx->vo_chain->is_sparse)
+         return;
+ 
+-    double a_pos = playing_audio_pts(mpctx);
++    double ahead = 0;
++    if (offset > 0 && mpctx->ao_chain && mpctx->ao_chain->timeline.active &&
++        !mpctx->display_sync_active && opts->vo->video_sync == VS_DEFAULT) {
++        ahead = offset / mpctx->video_speed;
++        offset = 0;
++    }
++    double a_pos = playing_audio_pts_ahead(mpctx, ahead);
+     if (a_pos != MP_NOPTS_VALUE && mpctx->video_pts != MP_NOPTS_VALUE) {
+         mpctx->last_av_difference = a_pos - mpctx->video_pts
+                                   + opts->audio_delay + offset;

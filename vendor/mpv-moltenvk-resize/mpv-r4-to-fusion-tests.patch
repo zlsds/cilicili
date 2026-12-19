@@ -1,0 +1,947 @@
+diff --git a/test/cili_tempo/edge_cases.c b/test/cili_tempo/edge_cases.c
+new file mode 100644
+index 0000000..242ea2d
+--- /dev/null
++++ b/test/cili_tempo/edge_cases.c
+@@ -0,0 +1,254 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Deterministic bounds for gap recycling, EOF partial tail and chunked 4096
++// callbacks. No audio device or wall-clock assumptions.
++#include "cili_tempo_exchange.h"
++#include <assert.h>
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++enum { MAXN = 60000, HIST = CT_HISTORY, CHUNK = 1024, MAXCB = 4096 };
++static float raw[2][MAXN];
++
++static void fill_raw(int n)
++{
++    for (int c = 0; c < 2; ++c)
++        for (int i = 0; i < n; ++i) {
++            double t = i / (double)CT_HZ;
++            raw[c][i] = (float)(sin(2 * M_PI * (c ? 733.0 : 431.0) * t) *
++                                (0.35 + 0.2 * sin(2 * M_PI * 2.25 * t)));
++        }
++}
++
++static ct_feed_result feed_span(ct_exchange *x, ct_intent id, int64_t first,
++                                int n, bool final)
++{
++    assert(first >= 0 && n >= 0 && first + n <= MAXN);
++    ct_source s = {{raw[0] + first, raw[1] + first}, first, n};
++    return final ? ct_feed_final(x, id, &s) : ct_feed(x, id, &s);
++}
++
++static void pull_to(ct_exchange *x, int64_t target_q, uint32_t rate_q)
++{
++    float l[1024], r[1024], *out[] = {l, r};
++    while (ct_cursor(x) < target_q) {
++        int64_t left = (target_q - ct_cursor(x)) / rate_q;
++        int n = left > CHUNK ? CHUNK : (int)left;
++        if (n <= 0)
++            break;
++        ct_span sp;
++        int got = ct_pull(x, out, n, &sp);
++        assert(got == n);
++        assert(sp.source_q + (int64_t)got * sp.rate_q <= target_q);
++    }
++    assert(ct_cursor(x) == target_q);
++}
++
++static void test_pending_gap_reanchor(void)
++{
++    fill_raw(MAXN);
++    ct_exchange *x = ct_create(1024);
++    assert(x);
++    ct_intent one = ct_request(x, 1.0f);
++    assert(feed_span(x, one, 0, 40000, false) == CT_FEED_OK);
++    float l[1024], r[1024], *out[] = {l, r};
++    int64_t head = 0;
++    pull_to(x, 10000 * CT_Q, CT_Q);
++    head = ct_cursor(x);
++    // A pending 4x candidate starts at cursor 10000 with full history, but
++    // receives only a short source window (preroll not yet complete).
++    ct_intent four = ct_request(x, 4.0f);
++    int64_t start = head / CT_Q - HIST; // 6160
++    assert(start == 6160);
++    ct_feed_result first = feed_span(x, four, (int)start, 100, false);
++    assert(first == CT_FEED_WAIT || first == CT_FEED_OK);
++    // Old active 1x keeps playing to cursor 12000. The private pending bank
++    // now lags the source window start and would return GAP forever.
++    pull_to(x, 12000 * CT_Q, CT_Q);
++    head = ct_cursor(x);
++    int64_t new_start = head / CT_Q - HIST; // 8160
++    assert(new_start == 8160);
++    ct_feed_result res = feed_span(x, four, (int)new_start,
++                                   MAXN - (int)new_start, false);
++    assert(res == CT_FEED_OK);
++    // The recycled bank is re-anchored at 12000 and can become READY; the
++    // consumer must switch to it at the current cursor without a fake hop.
++    ct_span sp;
++    int got = ct_pull(x, out, CHUNK, &sp);
++    assert(got == CHUNK);
++    assert(sp.source_q == head && sp.rate_q == (uint32_t)llround(4.0f * CT_Q));
++    assert(ct_cursor(x) == head + (int64_t)CHUNK * sp.rate_q);
++    ct_destroy(x);
++    puts("PASS pending GAP recycles and re-anchors at the live cursor");
++}
++
++static void test_active_gap_strict(void)
++{
++    fill_raw(MAXN);
++    ct_exchange *x = ct_create(1024);
++    assert(x);
++    ct_intent id = ct_request(x, 2.0f);
++    assert(feed_span(x, id, 0, 40000, false) == CT_FEED_OK);
++    float l[1024], r[1024], *out[] = {l, r};
++    for (;;) {
++        ct_span sp;
++        int got = ct_pull(x, out, CHUNK, &sp);
++        if (got <= 0)
++            break;
++    }
++    int64_t before = ct_cursor(x);
++    // A source window starting beyond the active bank's next raw frame must
++    // be an explicit error rather than a silent skip or replacement.
++    ct_feed_result res = feed_span(x, id, 39000, 1000, false);
++    assert(res == CT_FEED_GAP);
++    assert(ct_cursor(x) == before);
++    ct_destroy(x);
++    puts("PASS active GAP reports CT_FEED_GAP without skipping samples");
++}
++
++static void run_eof(float rate, int total, int callback, bool split4096)
++{
++    assert(total > 0 && total <= MAXN);
++    ct_exchange *x = ct_create(2048);
++    assert(x);
++    ct_intent id = ct_request(x, rate);
++    uint32_t rate_q = (uint32_t)llround(rate * CT_Q);
++    int64_t expected_out = ((int64_t)total * CT_Q) / rate_q;
++    int64_t out_total = 0;
++    int64_t expected_cursor = 0;
++    bool have_span = false;
++    int64_t last_end_q = 0;
++    float l[MAXCB], r[MAXCB], *out[] = {l, r};
++    int stalls = 0;
++    for (int guard = 0; guard < 100000; ++guard) {
++        int64_t cursor_q = ct_cursor(x);
++        int64_t start = cursor_q / CT_Q - HIST;
++        if (start < 0)
++            start = 0;
++        if (start < total) {
++            ct_feed_result fr = feed_span(x, id, (int)start, total - (int)start,
++                                          true);
++            assert(fr == CT_FEED_OK || fr == CT_FEED_WAIT);
++        }
++        int pos = 0;
++        while (pos < callback) {
++            int req = split4096 ? CHUNK : callback - pos;
++            if (req > callback - pos)
++                req = callback - pos;
++            ct_span sp;
++            int64_t before = ct_cursor(x);
++            int got = ct_pull(x, out, req, &sp);
++            if (got <= 0)
++                break;
++            assert(got <= req);
++            assert(sp.source_q == before);
++            assert(sp.rate_q == rate_q);
++            assert(sp.n == (size_t)got);
++            if (have_span)
++                assert(sp.source_q == last_end_q);
++            last_end_q = sp.source_q + (int64_t)got * sp.rate_q;
++            expected_cursor = before + (int64_t)got * sp.rate_q;
++            assert(ct_cursor(x) == expected_cursor);
++            have_span = true;
++            out_total += got;
++            pos += got;
++            if (got < req)
++                break;
++            if (ct_final_done(x))
++                break;
++        }
++        if (ct_final_done(x)) {
++            ct_span sp;
++            assert(ct_pull(x, out, CHUNK, &sp) == 0);
++            assert(ct_cursor(x) == expected_cursor);
++            break;
++        }
++        if (pos == 0) {
++            assert(++stalls < 200);
++        } else {
++            stalls = 0;
++        }
++    }
++    if (!ct_final_done(x) || out_total != expected_out) {
++        fprintf(stderr, "EOF mismatch rate=%.2f total=%d cb=%d split=%d "
++                "out=%lld expected=%lld done=%d cursor=%lld\n",
++                rate, total, callback, (int)split4096,
++                (long long)out_total, (long long)expected_out,
++                (int)ct_final_done(x), (long long)ct_cursor(x));
++        abort();
++    }
++    assert(ct_cursor(x) == expected_out * rate_q);
++    if (rate == 1.0f) {
++        // Direct 1x path must not drop or duplicate the last partial frames.
++        assert(expected_out == total);
++    }
++    ct_destroy(x);
++}
++
++static void test_eof_bounds(void)
++{
++    static const int lengths[] = {1, 47, 257, 1023, 3839, 9600, 24001};
++    static const float rates[] = {0.5f, 0.75f, 1.0f, 1.25f, 2.0f, 4.0f};
++    for (size_t ri = 0; ri < sizeof(rates) / sizeof(*rates); ++ri)
++        for (size_t li = 0; li < sizeof(lengths) / sizeof(*lengths); ++li)
++            run_eof(rates[ri], lengths[li], CHUNK, false);
++    run_eof(0.5f, 9600, 2048, false);
++    run_eof(1.25f, 24001, 2048, false);
++    run_eof(2.0f, 3839, 2048, false);
++    // 4096-frame AO callbacks are split into four <=1024 pulls by the host.
++    run_eof(1.5f, 24001, MAXCB, true);
++    run_eof(2.0f, 3839, MAXCB, true);
++    run_eof(0.75f, 9600, MAXCB, true);
++    puts("PASS EOF partial tail drains exactly across 1..24001 stereo frames and 1..6 rates (1024, direct 2048, split 4096 callbacks)");
++}
++
++static void test_4096_rate_switch_chunks(void)
++{
++    fill_raw(MAXN);
++    ct_exchange *x = ct_create(2048);
++    assert(x);
++    ct_intent one = ct_request(x, 1.0f);
++    assert(feed_span(x, one, 0, 40000, false) == CT_FEED_OK);
++    float l[MAXCB], r[MAXCB], *out[] = {l, r};
++    int64_t head = 0;
++    while (head < 6000 * CT_Q) {
++        ct_span sp;
++        assert(ct_pull(x, out, CHUNK, &sp) == CHUNK);
++        head += CHUNK * CT_Q;
++    }
++    ct_intent two = ct_request(x, 2.0f);
++    (void)feed_span(x, two, (int)(head / CT_Q) - HIST, MAXN -
++                    (int)(head / CT_Q) + HIST, false);
++    // Feed again with the full current window until the 2x bank is ready.
++    for (int i = 0; i < 4; ++i) {
++        int64_t start = ct_cursor(x) / CT_Q - HIST;
++        if (start < 0)
++            start = 0;
++        (void)feed_span(x, two, (int)start, MAXN - (int)start, false);
++    }
++    // One 4096-frame device callback: four independent 1024-frame pulls.
++    int64_t span_cursor = ct_cursor(x);
++    for (int c = 0; c < 4; ++c) {
++        ct_span sp;
++        int got = ct_pull(x, out, CHUNK, &sp);
++        assert(got == CHUNK);
++        assert(sp.source_q == span_cursor);
++        span_cursor += (int64_t)got * sp.rate_q;
++        assert(ct_cursor(x) == span_cursor);
++    }
++    // No duplicate source advancement and cursor stays a valid Q16 cursor.
++    assert(ct_cursor(x) == span_cursor);
++    assert(!ct_create(4096));
++    ct_destroy(x);
++    puts("PASS 4096-frame callback splits into 1024-frame module quanta; >2048 configuration rejected");
++}
++
++int main(void)
++{
++    test_pending_gap_reanchor();
++    test_active_gap_strict();
++    test_eof_bounds();
++    test_4096_rate_switch_chunks();
++    return 0;
++}
+diff --git a/test/cili_tempo/handoff.c b/test/cili_tempo/handoff.c
+new file mode 100644
+index 0000000..e4de0a0
+--- /dev/null
++++ b/test/cili_tempo/handoff.c
+@@ -0,0 +1,176 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Schedule critical interleavings deterministically with native pthreads.
++// The sink calls the real module with its full configured quantum.
++#include "cili_tempo_exchange.h"
++#include <assert.h>
++#include <math.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <string.h>
++enum { N = CT_HZ * 8, SITE = 3 * CT_HZ };
++static float raw[2][N], replacement[2][N - SITE];
++static const ct_source full = {{raw[0], raw[1]}, 0, N};
++static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
++static uint64_t block;
++static bool prepared, proceed;
++void ct_test_before_offer(ct_intent id)
++{
++    pthread_mutex_lock(&mu);
++    if (id.ticket == block) {
++        prepared = true;
++        pthread_cond_broadcast(&cv);
++        while (!proceed)
++            pthread_cond_wait(&cv, &mu);
++    }
++    pthread_mutex_unlock(&mu);
++}
++struct job { ct_exchange *x; ct_intent id; ct_feed_result result; };
++static void *work(void *p)
++{
++    struct job *j = p;
++    j->result = ct_feed(j->x, j->id, &full);
++    return NULL;
++}
++static pthread_t pause_offer(struct job *j)
++{
++    pthread_mutex_lock(&mu);
++    block = j->id.ticket;
++    prepared = proceed = false;
++    pthread_mutex_unlock(&mu);
++    pthread_t t;
++    assert(!pthread_create(&t, NULL, work, j));
++    pthread_mutex_lock(&mu);
++    while (!prepared)
++        pthread_cond_wait(&cv, &mu);
++    pthread_mutex_unlock(&mu);
++    return t;
++}
++static void finish(pthread_t t)
++{
++    pthread_mutex_lock(&mu);
++    proceed = true;
++    block = 0;
++    pthread_cond_broadcast(&cv);
++    pthread_mutex_unlock(&mu);
++    pthread_join(t, NULL);
++}
++static void sizes(int n, float old, float next)
++{
++    ct_exchange *x = ct_create(n);
++    assert(x);
++    ct_intent id = ct_request(x, old);
++    assert(ct_feed(x, id, &full) == CT_FEED_OK);
++    float l[CT_MAX_IO], r[CT_MAX_IO], *p[] = {l, r};
++    const uint32_t oq = llround(old * CT_Q), nq = llround(next * CT_Q);
++    ct_span span;
++    assert(ct_pull(x, p, n, &span) == n && span.rate_q == oq);
++    int64_t at = ct_cursor(x);
++    struct job j = {.x=x, .id=ct_request(x, next)};
++    pthread_t t = pause_offer(&j);
++    // Renderer already made replacement samples, but has not published
++    // them. Old speed now submits two complete hardware-sized blocks.
++    for (int i = 0; i < CT_CATCHUP_SLICES; ++i) {
++        assert(ct_pull(x, p, n, &span) == n && span.rate_q == oq);
++        assert(span.source_q == at + (int64_t)i * n * oq);
++    }
++    finish(t);
++    assert(j.result == CT_FEED_OK);
++    int64_t now = ct_cursor(x);
++    assert(ct_pull(x, p, n, &span) == n && span.rate_q == nq);
++    assert(span.source_q == now);
++    assert(ct_cursor(x) == now + (int64_t)n * nq);
++    if (nq == CT_Q) {
++        int i = (int)(now / CT_Q) + 240;
++        assert(!memcmp(l + 240, raw[0] + i, (n - 240) * sizeof(float)));
++        assert(!memcmp(r + 240, raw[1] + i, (n - 240) * sizeof(float)));
++    }
++    printf("%d-frame callback %.2fx -> %.2fx: %lld obsolete target frames discarded across %d full slices; immediate next callback accepted with reserve\n",
++        n, old, next, (long long)((now - at) / nq), CT_CATCHUP_SLICES);
++    ct_destroy(x);
++}
++static void epochs(bool reset_races_worker)
++{
++    ct_exchange *x = ct_create(512);
++    assert(x);
++    ct_intent old = ct_current(x);
++    assert(ct_feed(x, old, &full) == CT_FEED_OK);
++    float l[512], r[512], *p[] = {l, r};
++    assert(ct_pull(x, p, 512, NULL) == 512);
++    const int64_t before = ct_cursor(x), target = (int64_t)SITE * CT_Q;
++    struct job j = {.x=x, .id=ct_request(x, 2)};
++    pthread_t t = pause_offer(&j);
++    ct_intent mid = ct_invalidate(x, .5);
++    ct_intent last = ct_invalidate(x, 1);
++    const ct_source pcm = {{replacement[0], replacement[1]}, SITE, N - SITE};
++    assert(!ct_reset_output(x, mid, target - 1000 * CT_Q));
++    assert(!ct_pull(x, p, 512, NULL) && ct_cursor(x) == before);
++    if (reset_races_worker) {
++        assert(ct_reset_output(x, last, target));
++        assert(!ct_pull(x, p, 512, NULL) && ct_cursor(x) == target);
++        assert(ct_feed(x, last, &pcm) == CT_FEED_BUSY);
++    }
++    finish(t);
++    assert(j.result == CT_FEED_STALE);
++    assert(ct_feed(x, mid, &full) == CT_FEED_STALE);
++    if (!reset_races_worker) {
++        assert(ct_feed(x, last, &pcm) == CT_FEED_STALE);
++        assert(ct_cursor(x) == before && ct_reset_output(x, last, target));
++    }
++    assert(!ct_reset_output(x, mid, target - 123 * CT_Q));
++    assert(!ct_reset_output(x, last, 0));
++    ct_span span;
++    assert(ct_feed(x, last, &pcm) == CT_FEED_OK);
++    assert(ct_pull(x, p, 512, &span) == 512 && span.source_q == target);
++    // A distinct source payload is used for the new epoch so checking a
++    // plausible-looking cursor cannot disguise output from the old track.
++    assert(!memcmp(l, replacement[0], sizeof(l)) && !memcmp(r, replacement[1], sizeof(r)));
++    int64_t current = ct_cursor(x);
++    memset(l, 0xa5, sizeof(l));
++    float cmp[512];
++    memcpy(cmp, l, sizeof(l));
++    assert(!ct_pull(x, p, 513, NULL) && ct_cursor(x) == current && !memcmp(cmp, l, sizeof(l)));
++    assert(ct_pull(x, p, 512, NULL) == 512 &&
++           !memcmp(l, replacement[0] + 512, sizeof(l)));
++    ct_destroy(x);
++    printf("double invalidate, out-of-order reset, exact new PCM, oversized unchanged: %s\n",
++           reset_races_worker ? "reset WHILE old worker in-flight" : "reset AFTER obsolete work discarded");
++}
++static void cancel_queue(void)
++{
++    ct_exchange *x = ct_create(2048);
++    assert(x);
++    // No callbacks. Superseded READY slots must be reclaimed by the worker;
++    // never depend on a sink poll before obeying the next real edge.
++    for (int i = 0; i < 65; ++i) {
++        ct_intent req = ct_request(x, i & 1 ? 1.5f : 2.f);
++        assert(ct_feed(x, req, &full) == CT_FEED_OK);
++    }
++    ct_intent final = ct_request(x, .75);
++    assert(ct_feed(x, final, &full) == CT_FEED_OK);
++    float l[2048], r[2048], *p[] = {l, r};
++    ct_span span;
++    assert(ct_pull(x, p, 2048, &span) == 2048);
++    assert(span.rate_q == .75 * CT_Q && span.source_q == 0);
++    ct_destroy(x);
++    puts("65 obsolete READY banks with suspended sink did not suppress the latest edge");
++}
++int main(void)
++{
++    assert(!ct_create(0) && !ct_create(CT_MAX_IO + 1));
++    for (int c = 0; c < 2; ++c) {
++        for (int i = 0; i < N; ++i)
++            raw[c][i] = .66 * sin(2 * M_PI * (c ? 701 : 431) * i / CT_HZ);
++        for (int i = 0; i < N - SITE; ++i)
++            replacement[c][i] = .24 * sin(2 * M_PI * (c ? 629 : 313) * i / CT_HZ);
++    }
++    sizes(1024, 4, 1);
++    sizes(2048, 4, 1);
++    sizes(1024, 2, .5);
++    sizes(2048, 2, .5);
++    sizes(2048, 4, .25);
++    epochs(false);
++    epochs(true);
++    cancel_queue();
++    puts("PASS meaningful handoff interleavings and large I/O");
++}
+diff --git a/test/cili_tempo/run.sh b/test/cili_tempo/run.sh
+new file mode 100644
+index 0000000..77ef6d0
+--- /dev/null
++++ b/test/cili_tempo/run.sh
+@@ -0,0 +1,18 @@
++#!/bin/sh
++# From the patched MPV v0.42.0 root; compile against original macOS DSP
++# and allocator objects from the same MPVKit slice and its config header.
++set -eu
++: "${PREBUILT:?need original scaletempo2 and three talloc objects}"
++: "${CONFIG_H_DIR:?need directory with generated mpv config.h}"
++: "${OUT:?set an isolated output directory}"
++mkdir -p "$OUT"
++for t in steady schedule handoff edge_cases; do
++    extra=
++    if [ "$t" = schedule ] || [ "$t" = handoff ]; then extra=-DCT_TESTING; fi
++    cc -std=c11 -D_DARWIN_C_SOURCE -O2 -Wall -Wextra -Werror $extra ${SANITIZE:-} \
++       -I. -Iaudio/out -I"$CONFIG_H_DIR" audio/out/cili_tempo_exchange.c \
++       test/cili_tempo/"$t".c "$PREBUILT"/audio_filter_af_scaletempo2_internals.c.o \
++       "$PREBUILT"/ta_ta.c.o "$PREBUILT"/ta_ta_talloc.c.o "$PREBUILT"/ta_ta_utils.c.o \
++       -o "$OUT/$t"
++    "$OUT/$t"
++done
+diff --git a/test/cili_tempo/schedule.c b/test/cili_tempo/schedule.c
+new file mode 100644
+index 0000000..f0cf14f
+--- /dev/null
++++ b/test/cili_tempo/schedule.c
+@@ -0,0 +1,215 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// The sink never waits on the worker. Monotonic wall clock / Mac Pthread;
++// no hardware or speaker output. Hook is not compiled into production.
++#include "cili_tempo_exchange.h"
++#include <assert.h>
++#include <math.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <time.h>
++
++enum { N = CT_HZ * 5, IO = 240 };
++static float raw[2][N];
++static _Atomic uint64_t block_ticket;
++static _Atomic bool entered;
++static int wait_ms;
++
++static double ms(void)
++{
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return t.tv_sec * 1000. + t.tv_nsec / 1.e6;
++}
++static void sleep_to(double due)
++{
++    double d;
++    while ((d = due - ms()) > 0) {
++        struct timespec ts = {(int)(d / 1000), (int)(fmod(d, 1000) * 1.e6)};
++        nanosleep(&ts, NULL);
++    }
++}
++void ct_test_before_offer(ct_intent id)
++{
++    if (id.ticket == atomic_load_explicit(&block_ticket, memory_order_acquire)) {
++        atomic_store(&entered, true);
++        sleep_to(ms() + wait_ms);
++    }
++}
++struct worker {
++    pthread_mutex_t mu;
++    pthread_cond_t cv;
++    ct_exchange *x;
++    ct_intent id;
++    ct_source pcm;
++    bool work, stop, ready;
++    int feeds, stale;
++    double max_ms;
++};
++static void *generate(void *p)
++{
++    struct worker *w = p;
++    pthread_mutex_lock(&w->mu);
++    for (;;) {
++        while (!w->work && !w->stop)
++            pthread_cond_wait(&w->cv, &w->mu);
++        if (w->stop)
++            break;
++        ct_intent id = w->id;
++        ct_source data = w->pcm;
++        w->work = false;
++        pthread_mutex_unlock(&w->mu);
++        double before = ms();
++        ct_feed_result r = ct_feed(w->x, id, &data);
++        double elapsed = ms() - before;
++        assert(r == CT_FEED_OK || r == CT_FEED_WAIT || r == CT_FEED_STALE);
++        pthread_mutex_lock(&w->mu);
++        w->feeds++;
++        if (r == CT_FEED_STALE)
++            w->stale++;
++        if (elapsed > w->max_ms)
++            w->max_ms = elapsed;
++        if (r == CT_FEED_OK && !w->ready) {
++            w->ready = true;
++            pthread_cond_broadcast(&w->cv);
++        }
++    }
++    pthread_mutex_unlock(&w->mu);
++    return NULL;
++}
++static void submit(struct worker *w, ct_intent id, int end)
++{
++    assert(end <= N);
++    pthread_mutex_lock(&w->mu);
++    w->id = id;
++    w->pcm = (ct_source){{raw[0], raw[1]}, 0, end};
++    w->work = true;
++    pthread_cond_broadcast(&w->cv);
++    pthread_mutex_unlock(&w->mu);
++}
++static void test(const char *name, int hold, int rate, int late_worker, int stall_at)
++{
++    atomic_store(&entered, false);
++    atomic_store(&block_ticket, 0);
++    wait_ms = late_worker;
++    struct worker w = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER,
++                       .x = ct_create(IO)};
++    assert(w.x);
++    pthread_t worker;
++    assert(!pthread_create(&worker, NULL, generate, &w));
++    ct_intent id = ct_current(w.x);
++    submit(&w, id, 60000);
++    pthread_mutex_lock(&w.mu);
++    while (!w.ready)
++        pthread_cond_wait(&w.cv, &w.mu);
++    pthread_mutex_unlock(&w.mu);
++
++    int64_t head = 0;
++    const int edge_at = 200, release_at = edge_at + hold;
++    int end = 60000, miss = 0, raised = 0, contention = 0;
++    double t0 = ms() + 12, press = -1, release = -1, first = -1, restore = -1;
++    double max_rt = 0, max_late = 0;
++    int next_io = 0, next_feed = 37;
++    // A real 161 ms interval, not rounded to a 5 ms I/O quantum.
++    while (next_io < 925) {
++        int due = next_io;
++        if (press < 0 && edge_at < due)
++            due = edge_at;
++        if (release < 0 && release_at < due)
++            due = release_at;
++        sleep_to(t0 + due);
++        double at = ms();
++        max_late = fmax(max_late, at - (t0 + due));
++        if (due == edge_at && press < 0) {
++            id = ct_request(w.x, rate);
++            press = ms();
++            if (late_worker)
++                atomic_store(&block_ticket, id.ticket);
++            submit(&w, id, end);
++        }
++        if (due == release_at && release < 0) {
++            if (late_worker) {
++                assert(atomic_load(&entered));
++                const ct_source fallback = {{raw[0], raw[1]}, 0, end};
++                // A second producer must not mutate any in-flight DSP or
++                // partially written bank. It is refused, never awaited.
++                assert(ct_feed(w.x, id, &fallback) == CT_FEED_BUSY);
++                ++contention;
++            }
++            id = ct_request(w.x, 1);
++            release = ms();
++            submit(&w, id, end);
++        }
++        if (due != next_io)
++            continue;
++        if (stall_at < 0 || due < stall_at || due >= stall_at + 120)
++            end = (int)(head / CT_Q) + 60000;
++        if (due >= next_feed) {
++            submit(&w, id, end);
++            next_feed = due + 37;
++        }
++        next_io += 5;
++        float l[IO], r[IO], *p[] = {l, r};
++        ct_span span;
++        double before = ms();
++        int got = ct_pull(w.x, p, IO, &span);
++        max_rt = fmax(max_rt, ms() - before);
++        if (got != IO) {
++            ++miss;
++            continue;
++        }
++        assert(span.source_q == head);
++        if (late_worker) {
++            // Stronger than checking tags: no candidate audio, fade, or
++            // missing/duplicate frames anywhere in the 1x stream.
++            for (int i = 0; i < IO; ++i) {
++                int src = (int)(head / CT_Q) + i;
++                assert(l[i] == raw[0][src] && r[i] == raw[1][src]);
++            }
++        }
++        head += IO * (int64_t)span.rate_q;
++        assert(head == ct_cursor(w.x));
++        if (span.rate_q != CT_Q) {
++            ++raised;
++            if (first < 0)
++                first = before;
++        } else if (first >= 0 && release >= 0 && restore < 0) {
++            restore = before;
++        }
++    }
++    pthread_mutex_lock(&w.mu);
++    w.stop = true;
++    pthread_cond_broadcast(&w.cv);
++    pthread_mutex_unlock(&w.mu);
++    pthread_join(worker, NULL);
++    assert(miss == 0);
++    if (late_worker)
++        assert(raised == 0 && w.stale >= 1 && contention == 1);
++    else {
++        assert(first >= press && first < release && restore >= release);
++        assert(first - press < 40 && restore - release < 40);
++    }
++    printf("%s: actual hold %.2fms, first/restore %+.2f/%+.2fms, raw source stall 120ms@%d, "
++           "missing=%d, late work rejected=%d, conflicting producer refused=%d, "
++           "worker max %.2fms (%d jobs), sink max %.3fms, scheduler max late %.2fms\n",
++           name, release - press, first < 0 ? -1. : first - press,
++           restore < 0 ? -1. : restore - release, stall_at, miss, w.stale, contention,
++           w.max_ms, w.feeds, max_rt, max_late);
++    ct_destroy(w.x);
++    pthread_cond_destroy(&w.cv);
++    pthread_mutex_destroy(&w.mu);
++}
++int main(void)
++{
++    for (int c = 0; c < 2; ++c)
++        for (int i = 0; i < N; ++i) {
++            double t = i / (double)CT_HZ;
++            raw[c][i] = (.58 + .24 * sin(2 * M_PI * 3.75 * t)) *
++                        sin(2 * M_PI * (c ? 701 : 431) * t);
++        }
++    test("60ms temporary 2x", 60, 2, 0, 210);
++    test("161ms temporary 2x", 161, 2, 0, 215);
++    test("161ms temporary 4x", 161, 4, 0, 215);
++    test("161ms temporary 2x, worker held 190ms before offer", 161, 2, 190, 210);
++    puts("PASS real asynchronous software sink, no hardware-tail inference");
++}
+diff --git a/test/cili_tempo/steady.c b/test/cili_tempo/steady.c
+new file mode 100644
+index 0000000..9e3c072
+--- /dev/null
++++ b/test/cili_tempo/steady.c
+@@ -0,0 +1,254 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Bitwise compare the candidate against the unmodified, continuous stock
++// DSP. Caller chunks intentionally differ. No audio output device.
++#include "cili_tempo_exchange.h"
++#include "audio/filter/af_scaletempo2_internals.h"
++#include <assert.h>
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++enum { N = 12 * CT_HZ, M = 6 * CT_HZ, HOP = 288 };
++static float raw[2][N], speech[N], ref[2][M];
++static bool speech_file;
++static uint32_t rnd;
++static float random_pcm(void)
++{
++    rnd = 1664525u * rnd + 1013904223u;
++    return (rnd >> 8) * (2.f / 16777216) - 1.f;
++}
++static void source(int mode, int prior_sources)
++{
++    int next = 3331, k = 0, len = 1, nmark = 0;
++    rnd = 193;
++    for (int i = 0; i < prior_sources * N; ++i)
++        (void)random_pcm();
++    for (int i = 0; i < N; ++i) {
++        // Same time-coded transient locations, stereo skew and envelope
++        // as the first failing exchange comparison.
++        if (i == next) {
++            ++nmark;
++            k = 0;
++            len = CT_HZ * (7 + (nmark * 7) % 21) / 1000;
++            next = i + CT_HZ * (142 + (nmark * 73) % 81) / 1000;
++        }
++        double e = nmark && k < len ? exp(-4.0 * k / len) : 0;
++        double thud = .86 * e * (.7 * sin(2 * M_PI * (250 + (nmark % 7) * 95) * k / CT_HZ)
++                                  + .3 * random_pcm());
++        if (nmark && k < len)
++            ++k;
++        double t = i / (double)CT_HZ;
++        double synth = .3 * pow(fmax(0., sin(t * 2.0 * M_PI * 3.2)), .8) *
++           (.7*sin(2*M_PI*168*t) + .2*sin(2*M_PI*504*t) + .1*sin(2*M_PI*840*t));
++        double voice = speech_file ? speech[i] : synth;
++        raw[0][i] = mode == 0 ? thud : mode == 1 ? voice : .62 * voice + .60 * thud;
++        raw[1][i] = i >= 7 ? raw[0][i - 7] : 0;
++    }
++}
++static void render_ref(double rate, int rawpos, int skip, int n)
++{
++    struct mp_scaletempo2_opts o = {.25, 4, 12, 40};
++    struct mp_scaletempo2 *d = talloc_zero(NULL, struct mp_scaletempo2);
++    assert(d);
++    d->opts = &o;
++    mp_scaletempo2_init(d, 2, CT_HZ);
++    int rendered = 0;
++    while (rendered < n) {
++        if (!mp_scaletempo2_frames_available(d, rate)) {
++            assert(rawpos < N);
++            uint8_t *in[] = {(uint8_t *)(raw[0] + rawpos), (uint8_t *)(raw[1] + rawpos)};
++            rawpos += mp_scaletempo2_fill_input_buffer(d, in, N - rawpos, rate);
++            assert(mp_scaletempo2_frames_available(d, rate));
++        }
++        float l[HOP], r[HOP], *out[] = {l, r};
++        int want = n - rendered + skip;
++        if (want > HOP)
++            want = HOP;
++        int got = mp_scaletempo2_fill_buffer(d, out, want, rate);
++        assert(got > 0);
++        int discard = skip < got ? skip : got;
++        skip -= discard;
++        memcpy(ref[0] + rendered, l + discard, (got - discard) * sizeof(float));
++        memcpy(ref[1] + rendered, r + discard, (got - discard) * sizeof(float));
++        rendered += got - discard;
++    }
++    talloc_free(d);
++}
++static ct_feed_result feed(ct_exchange *x, ct_intent id, int first, int end)
++{
++    if (first < 0)
++        first = 0;
++    if (end > N)
++        end = N;
++    const ct_source src = {{raw[0] + first, raw[1] + first}, first, end - first};
++    return ct_feed(x, id, &src);
++}
++static void part(ct_exchange *x, int64_t head, int n, float rate, int index, int skip)
++{
++    ct_span s;
++    float l[CT_MAX_IO], r[CT_MAX_IO], *out[] = {l, r};
++    assert(ct_pull(x, out, n, &s) == n);
++    assert(s.source_q == head && s.rate_q == (uint32_t)llround(rate * CT_Q));
++    assert(ct_cursor(x) == head + (int64_t)n * s.rate_q);
++    int compare = n - skip;
++    if (compare > 0 && (memcmp(l + skip, ref[0] + index + skip, compare * sizeof(float)) ||
++                        memcmp(r + skip, ref[1] + index + skip, compare * sizeof(float)))) {
++        for (int c = 0; c < 2; ++c)
++            for (int j = skip; j < n; ++j)
++                if (memcmp(&out[c][j], &ref[c][index+j], sizeof(float))) {
++                    fprintf(stderr, "%.2fx DSP mismatch at stream sample %d channel %d: %.9g vs %.9g\n",
++                            rate, index+j, c, out[c][j], ref[c][index+j]);
++                    abort();
++                }
++    }
++}
++static void fixed(int mode, float rate, int prior_sources, const char *archive)
++{
++    source(mode, prior_sources);
++    ct_exchange *x = ct_create(1024);
++    assert(x);
++    ct_intent id = ct_request(x, rate);
++    int total = rate > 1 ? M / rate : M;
++    render_ref(rate, 0, 0, total);
++    if (archive && *archive) {
++        FILE *f = fopen(archive, "rb");
++        assert(f);
++        int different = 0;
++        for (int i = 0; i < total; ++i) {
++            float v[4]; // old candidate L/R, stock L/R
++            assert(fread(v, sizeof(float), 4, f) == 4);
++            assert(!memcmp(v + 2, &ref[0][i], sizeof(float)));
++            assert(!memcmp(v + 3, &ref[1][i], sizeof(float)));
++            if (memcmp(v, v + 2, sizeof(float)) || memcmp(v + 1, v + 3, sizeof(float)))
++                different++;
++        }
++        assert(fgetc(f) == EOF && !ferror(f));
++        fclose(f);
++        assert(different > 0);
++        printf("original 0.75x archive: reconstructed stock bit-equal; old candidate differed at %d/%d stereo frame indexes\n",
++               different, total);
++    }
++    int64_t head = 0;
++    int next = 0, turn = 0, refills = 0, end = 60000;
++    const int q[] = {240, 512, 173, 1, 288, 1024, 769};
++    for (int i = 0; i < total;) {
++        int n = q[turn++ % (sizeof(q) / sizeof(*q))];
++        if (n > total - i)
++            n = total - i;
++        if (i < 16000 || i >= 16000 + 5760)
++            end = (int)(head / CT_Q) + 60000;
++        if (i >= next) {
++            assert(ct_request(x, rate).ticket == id.ticket);
++            ct_feed_result got = feed(x, id, (int)(head / CT_Q) - CT_HISTORY, end);
++            assert(got == CT_FEED_OK || got == CT_FEED_WAIT);
++            next = i + 1831;
++            ++refills;
++        }
++        part(x, head, n, rate, i, 0);
++        i += n;
++        head += (int64_t)n * llround(rate * CT_Q);
++    }
++    printf("%s %.2fx: %d stereo frames BIT-EXACT, %d worker refills, %d capacity traversals, mixed callback quanta\n",
++           mode == 0 ? "transients" : mode == 1 ? "speech" : "speech+transients",
++           rate, total, refills, total / (CT_RESERVE + CT_CATCHUP_SLICES * 1024 * 16));
++    ct_destroy(x);
++}
++static void edges(void)
++{
++    source(2, 0);
++    ct_exchange *x = ct_create(1024);
++    assert(x);
++    ct_intent base = ct_request(x, .75f);
++    assert(feed(x, base, 0, 60000) == CT_FEED_OK);
++    render_ref(.75, 0, 0, 6000);
++    part(x, 0, 512, .75, 0, 0);
++    ct_intent discarded = ct_request(x, 2);
++    assert(feed(x, discarded, 0, 60000) == CT_FEED_OK);
++    // Replacement was READY. Release before the sink has read any boost:
++    // current .75x DSP and PCM must remain bitwise continuous.
++    base = ct_request(x, .75f);
++    assert(feed(x, discarded, 0, 60000) == CT_FEED_STALE);
++    for (int i = 512; i < 5120; i += 512) {
++        assert(feed(x, base, 0, 60000) == CT_FEED_OK || i == 512);
++        part(x, ct_cursor(x), 512, .75, i, 0);
++    }
++    // A genuine speed change may splice once, then follows one stock DSP
++    // from the same pre-roll boundary, including many refills.
++    ct_intent boost = ct_request(x, 2);
++    int64_t head = ct_cursor(x);
++    int start = (int)(head / CT_Q) - CT_HISTORY;
++    if (start < 0)
++        start = 0;
++    render_ref(2, start, (int)llround((head - start * CT_Q) / (2.0 * CT_Q)), 81920);
++    for (int i = 0; i < 81920; i += 512) {
++        assert(feed(x, boost, (int)(head / CT_Q) - CT_HISTORY,
++                    (int)(head / CT_Q) + 60000) == CT_FEED_OK);
++        part(x, head, 512, 2, i, i == 0 ? 240 : 0);
++        head += 512 * 2 * CT_Q;
++    }
++    // New epoch gets a separately initialized DSP; no tail of the old
++    // epoch is eligible. Before reset, a producer cannot guess new origin.
++    ct_intent seek = ct_invalidate(x, 2);
++    assert(feed(x, seek, 0, N) == CT_FEED_STALE);
++    float l[512], r[512], *out[] = {l, r};
++    assert(ct_pull(x, out, 512, NULL) == 0);
++    int first = 3 * CT_HZ;
++    assert(ct_reset_output(x, seek, (int64_t)first * CT_Q));
++    assert(!ct_reset_output(x, seek, 0));
++    assert(feed(x, boost, first, N) == CT_FEED_STALE);
++    assert(feed(x, seek, first, first + 60000) == CT_FEED_OK);
++    render_ref(2, first, 0, 1024);
++    part(x, (int64_t)first * CT_Q, 1024, 2, 0, 0);
++    // Deliberately omit raw samples needed by this renderer. Valid queued
++    // audio survives; feed may not silently make a new WSOLA history.
++    render_ref(2, first, 0, 2048);
++    assert(feed(x, seek, first + 100000, N) == CT_FEED_GAP);
++    part(x, ct_cursor(x), 1024, 2, 1024, 0);
++    ct_destroy(x);
++    puts("PASS READY cancellation preserves .75x PCM; single rate splice; epoch and missing-source gates");
++}
++static void lagged_candidate(void)
++{
++    source(2, 0);
++    ct_exchange *x = ct_create(1024);
++    assert(x);
++    ct_intent base = ct_current(x);
++    assert(feed(x, base, 0, 60000) == CT_FEED_OK);
++    render_ref(1, 0, 0, 6768);
++    part(x, 0, 1008, 1, 0, 0);
++    int64_t anchor = ct_cursor(x);
++    ct_intent next = ct_request(x, 2);
++    assert(feed(x, next, 0, 3500) == CT_FEED_OK);
++    // Below the minimum reserve, with early candidate samples now behind
++    // the old cursor. Keep old source uninterrupted while waiting.
++    for (int i = 1008; i < 6768; i += 240)
++        part(x, (int64_t)i * CT_Q, 240, 1, i, 0);
++    int64_t head = ct_cursor(x);
++    // Refill the same candidate; skip the prefix only at consume.
++    assert(feed(x, next, 0, 60000) == CT_FEED_OK);
++    int advance = (int)llround((head - anchor) / (2.0 * CT_Q));
++    render_ref(2, 0, (int)(anchor / (2 * CT_Q)), advance + 4096);
++    part(x, head, 512, 2, advance, 240);
++    ct_destroy(x);
++    printf("PASS old PCM untouched during under-reserve replacement; reuse DSP and skip outdated %d frames\n", advance);
++}
++int main(void)
++{
++    const char *pcm = getenv("CT_VOICE_PCM");
++    if (pcm && *pcm) {
++        FILE *f = fopen(pcm, "rb");
++        assert(f && fread(speech, sizeof(float), N, f) >= 6 * CT_HZ);
++        fclose(f);
++        speech_file = true;
++    }
++    printf("voice fixture: %s\n", speech_file ? "same original offline spoken PCM" : "deterministic voiced waveform");
++    float rates[] = {.5, .75, 1, 1.25, 2, 4};
++    for (int m = 0; m < 3; ++m)
++        for (size_t j = 0; j < sizeof(rates) / sizeof(*rates); ++j)
++            fixed(m, rates[j], 0, NULL);
++    fixed(0, .75f, 4, getenv("CT_OLD_075_PCM"));
++    edges();
++    lagged_candidate();
++    puts("PASS steady/edge exact waveform against original scaletempo2");
++}

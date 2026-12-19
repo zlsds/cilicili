@@ -1,0 +1,12 @@
+diff --git a/video/out/vulkan/context_moltenvk.m b/video/out/vulkan/context_moltenvk.m
+--- a/video/out/vulkan/context_moltenvk.m
++++ b/video/out/vulkan/context_moltenvk.m
+@@ -18,6 +18,7 @@
+ #include <CoreGraphics/CoreGraphics.h>
+ #include <QuartzCore/CAMetalLayer.h>
+-#include <MoltenVK/mvk_vulkan.h>
++#define VK_USE_PLATFORM_METAL_EXT
++#include <vulkan/vulkan.h>
+ #include <math.h>
+ 
+ #include "common.h"

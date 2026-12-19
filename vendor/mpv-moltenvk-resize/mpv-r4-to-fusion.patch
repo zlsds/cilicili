@@ -1,0 +1,2312 @@
+diff --git a/audio/out/ao.h b/audio/out/ao.h
+index ce044fd..8cbc0af 100644
+--- a/audio/out/ao.h
++++ b/audio/out/ao.h
+@@ -103,6 +103,16 @@ void ao_drain(struct ao *ao);
+ bool ao_is_playing(struct ao *ao);
+ struct mp_async_queue;
+ struct mp_async_queue *ao_get_queue(struct ao *ao);
++
++// Cili cancellable tempo exchange bridge (used by the player core). The host
++// object is owned by the player core and attached before ao_start(); it must
++// stay alive until after ao_uninit() has stopped the device callback.
++struct cili_exchange_host;
++bool ao_cili_exchange_supported(struct ao *ao);
++void ao_cili_set_host(struct ao *ao, struct cili_exchange_host *host);
++struct cili_exchange_host *ao_cili_get_host(struct ao *ao);
++void ao_cili_prime(struct ao *ao);
++
+ int ao_query_and_reset_events(struct ao *ao, int events);
+ void ao_request_reload(struct ao *ao);
+ void ao_hotplug_event(struct ao *ao);
+diff --git a/audio/out/buffer.c b/audio/out/buffer.c
+index 3e80b2b..0a231ed 100644
+--- a/audio/out/buffer.c
++++ b/audio/out/buffer.c
+@@ -34,6 +34,7 @@
+ 
+ #include "osdep/timer.h"
+ #include "osdep/threads.h"
++#include "audio/out/cili_exchange_host.h"
+ 
+ struct buffer_state {
+     // Buffer and AO
+@@ -78,6 +79,12 @@ struct buffer_state {
+     // --- protected by pt_lock
+     bool need_wakeup;
+     bool terminate;             // exit thread
++
++    // --- optional cancellable tempo exchange mode (protected by lock)
++    struct cili_exchange_host *host;
++    bool ex_epoch_active;       // output epoch has raw source to pull
++    bool ex_eof_seen;           // MP_FRAME_EOF observed in the raw queue
++    double ex_expected_pts;     // expected PTS of next raw frame in epoch
+ };
+ 
+ static MP_THREAD_VOID ao_thread(void *arg);
+@@ -115,6 +122,197 @@ struct mp_async_queue *ao_get_queue(struct ao *ao)
+     return p->queue;
+ }
+ 
++bool ao_cili_exchange_supported(struct ao *ao)
++{
++    if (!ao || !ao->buffer_state || ao->driver->write || ao->untimed ||
++        ao->stream_silence || !af_fmt_is_pcm(ao->format) ||
++        ao->format != AF_FORMAT_FLOATP || ao->samplerate != CT_HZ ||
++        ao->num_planes != CT_CHANNELS || ao->channels.num != CT_CHANNELS ||
++        !mp_chmap_equals(&ao->channels,
++                         &(struct mp_chmap)MP_CHMAP_INIT_STEREO))
++        return false;
++    return true;
++}
++
++void ao_cili_set_host(struct ao *ao, struct cili_exchange_host *host)
++{
++    struct buffer_state *p = ao->buffer_state;
++    if (!p)
++        return;
++    mp_mutex_lock(&p->lock);
++    p->host = host;
++    p->ex_epoch_active = false;
++    p->ex_eof_seen = false;
++    p->ex_expected_pts = MP_NOPTS_VALUE;
++    mp_mutex_unlock(&p->lock);
++}
++
++struct cili_exchange_host *ao_cili_get_host(struct ao *ao)
++{
++    return ao && ao->buffer_state ? ao->buffer_state->host : NULL;
++}
++
++// Move raw (chain speed forced to 1.0) PCM from the queue into the exchange
++// source ring. Called with p->lock held (output callback or prime/ao_start).
++// A PTS discontinuity starts a fresh source epoch: old uncommitted raw and
++// banks are dropped; already hardware-committed output is untouched.
++static void exchange_pump_locked(struct buffer_state *p)
++{
++    struct cili_exchange_host *h = p->host;
++
++    for (;;) {
++        int64_t cursor_q = cili_host_cursor_q(h);
++        int64_t committed = cursor_q / CT_Q;
++        int64_t written = cili_host_raw_write(h);
++        int64_t lead = written - committed;
++        int64_t want = CILI_EX_MAX_LEAD - lead;
++        if (want <= 0)
++            break;
++
++        if (!p->pending || !mp_aframe_get_size(p->pending)) {
++            TA_FREEP(&p->pending);
++            struct mp_frame frame = mp_pin_out_read(p->input->pins[0]);
++            if (!frame.type)
++                break;
++            if (frame.type != MP_FRAME_AUDIO) {
++                if (frame.type == MP_FRAME_EOF) {
++                    p->ex_eof_seen = true;
++                    if (h)
++                        cili_host_note_eof(h);
++                }
++                mp_frame_unref(&frame);
++                continue;
++            }
++            p->pending = frame.data;
++        }
++
++        int size = mp_aframe_get_size(p->pending);
++        if (size <= 0) {
++            TA_FREEP(&p->pending);
++            continue;
++        }
++
++        double pts = mp_aframe_get_pts(p->pending);
++        bool have_pts = pts != MP_NOPTS_VALUE && isfinite(pts);
++        bool restart = !p->ex_epoch_active || p->ex_eof_seen;
++        if (!restart && have_pts) {
++            if (p->ex_expected_pts == MP_NOPTS_VALUE ||
++                !isfinite(p->ex_expected_pts))
++                restart = true;
++            else if (fabs(pts - p->ex_expected_pts) > 0.020)
++                restart = true;
++        }
++        if (restart) {
++            if (!cili_host_restart_epoch(h, pts))
++                return;
++            p->ex_epoch_active = true;
++            p->ex_eof_seen = false;
++            p->ex_expected_pts = have_pts ? pts : MP_NOPTS_VALUE;
++            written = 0;
++            committed = 0;
++            lead = 0;
++            want = CILI_EX_MAX_LEAD;
++        }
++
++        int take = size < want ? size : (int)want;
++        uint8_t **fdata = mp_aframe_get_data_ro(p->pending);
++        if (!fdata || !fdata[0] || !fdata[1]) {
++            TA_FREEP(&p->pending);
++            break;
++        }
++        cili_host_raw_append(h, (const float *)fdata[0],
++                             (const float *)fdata[1], take);
++        mp_aframe_skip_samples(p->pending, take);
++        if (have_pts && p->ex_expected_pts != MP_NOPTS_VALUE &&
++            isfinite(p->ex_expected_pts))
++            p->ex_expected_pts += take / (double)CT_HZ;
++    }
++}
++
++void ao_cili_prime(struct ao *ao)
++{
++    struct buffer_state *p = ao && ao->buffer_state ? ao->buffer_state : NULL;
++    if (!p)
++        return;
++    mp_mutex_lock(&p->lock);
++    if (p->host && cili_host_is_enabled(p->host))
++        exchange_pump_locked(p);
++    mp_mutex_unlock(&p->lock);
++}
++
++// Output callback path for exchange mode. Mirrors read_buffer() semantics:
++// returns the number of real PCM frames written, pads the rest with silence
++// when pad_silence is set, and leaves end_time/underrun handling to
++// ao_read_data_locked().
++static int exchange_read_locked(struct ao *ao, struct buffer_state *p,
++                                void **data, int samples, int64_t out_time_ns,
++                                bool *eof, bool pad_silence)
++{
++    struct cili_exchange_host *h = p->host;
++    *eof = false;
++
++    if (!p->playing || p->paused) {
++        if (pad_silence) {
++            for (int n = 0; n < ao->num_planes; n++)
++                af_fill_silence(data[n], samples * ao->sstride, ao->format);
++        }
++        return 0;
++    }
++
++    exchange_pump_locked(p);
++
++    int pos = 0;
++    if (!p->ex_epoch_active) {
++        // After ao_reset(), no raw frames of the new epoch have arrived yet.
++        if (pad_silence) {
++            for (int n = 0; n < ao->num_planes; n++)
++                af_fill_silence(data[n], samples * ao->sstride, ao->format);
++        }
++        cili_host_clock_gap(h, samples, out_time_ns);
++        *eof = p->ex_eof_seen;
++        return 0;
++    }
++
++    uint8_t **planes = (uint8_t **)data;
++    while (pos < samples) {
++        int chunk = samples - pos;
++        if (chunk > 1024)
++            chunk = 1024;
++        int64_t chunk_end_ns = out_time_ns -
++            (int64_t)((double)(samples - (pos + chunk)) *
++                      (1e9 / (double)CT_HZ));
++        ct_span sp;
++        int got = cili_host_pull(h,
++                                 (float *)planes[0] + pos,
++                                 (float *)planes[1] + pos,
++                                 chunk, &sp, chunk_end_ns);
++        if (got == chunk) {
++            pos += got;
++            continue;
++        }
++        if (got > 0) {
++            pos += got;
++            continue;
++        }
++        int missing = samples - pos;
++        if (missing > 0) {
++            if (pad_silence) {
++                for (int n = 0; n < ao->num_planes; n++)
++                    af_fill_silence((char *)data[n] + pos * ao->sstride,
++                                    missing * ao->sstride, ao->format);
++            }
++            cili_host_clock_gap(h, missing, out_time_ns);
++        }
++        break;
++    }
++
++    if (pos == 0 && p->ex_eof_seen && cili_host_exhausted(h))
++        *eof = true;
++    if (pos > 0)
++        ao_post_process_data(ao, data, pos);
++    return pos;
++}
++
+ // Special behavior with data==NULL: caller uses p->pending.
+ static int read_buffer(struct ao *ao, void **data, int samples, bool *eof,
+                        bool pad_silence)
+@@ -181,7 +379,13 @@ static int ao_read_data_locked(struct ao *ao, void **data, int samples,
+     struct buffer_state *p = ao->buffer_state;
+     mp_assert(!ao->driver->write);
+ 
+-    int pos = read_buffer(ao, data, samples, eof, pad_silence);
++    int pos;
++    if (p->host && cili_host_is_enabled(p->host)) {
++        pos = exchange_read_locked(ao, p, data, samples, out_time_ns, eof,
++                                   pad_silence);
++    } else {
++        pos = read_buffer(ao, data, samples, eof, pad_silence);
++    }
+ 
+     if (pos > 0)
+         p->end_time_ns = out_time_ns;
+@@ -298,6 +502,16 @@ double ao_get_delay(struct ao *ao)
+ 
+     mp_mutex_lock(&p->lock);
+ 
++    if (p->host && cili_host_is_enabled(p->host)) {
++        // Output is committed directly by the callback; the raw queue is
++        // input reservoir, not pending output.
++        int64_t end = p->end_time_ns;
++        int64_t now = mp_time_ns();
++        double d = MPMAX(0, MP_TIME_NS_TO_S(end - now));
++        mp_mutex_unlock(&p->lock);
++        return d;
++    }
++
+     double driver_delay;
+     if (ao->driver->write) {
+         struct mp_pcm_state state;
+@@ -330,6 +544,12 @@ void ao_reset(struct ao *ao)
+     mp_async_queue_reset(p->queue);
+     mp_filter_reset(p->filter_root);
+     mp_async_queue_resume_reading(p->queue);
++    if (p->host && cili_host_is_enabled(p->host)) {
++        p->ex_epoch_active = false;
++        p->ex_eof_seen = false;
++        p->ex_expected_pts = MP_NOPTS_VALUE;
++        cili_host_clear_exhausted(p->host);
++    }
+ 
+     if (!ao->stream_silence && ao->driver->reset) {
+         if (ao->driver->write) {
+@@ -368,6 +588,8 @@ void ao_start(struct ao *ao)
+     mp_mutex_lock(&p->lock);
+ 
+     p->playing = true;
++    if (p->host && cili_host_is_enabled(p->host))
++        exchange_pump_locked(p);
+ 
+     if (!ao->driver->write && !p->paused && !p->streaming) {
+         p->streaming = true;
+diff --git a/audio/out/cili_exchange_host.c b/audio/out/cili_exchange_host.c
+new file mode 100644
+index 0000000..9e7c9f4
+--- /dev/null
++++ b/audio/out/cili_exchange_host.c
+@@ -0,0 +1,576 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++//
++// Host glue for the cancellable tempo exchange (MPV 0.42 / cili 1030).
++//
++// Thread model:
++//   - Control (MPV core thread): cili_host_set_rate(), cili_host_prepare_sync()
++//     and teardown after the AO has stopped.
++//   - Output callback (AO device thread/IOProc, under the buffer lock):
++//     restart_epoch / raw_append / pull / clock_gap / raw_read.
++//   - Worker: feeds immutable pre-tempo source windows into the continuous
++//     WSOLA producer (ct_feed). It never holds a lock shared with the callback.
++//
++// The AO callback is the only writer of the source ring and the committed
++// clock ring. The worker copies source windows into its own scratch before
++// feeding the module. Rate commands and epoch invalidation share one tiny
++// controller serialization point (never held across DSP or syscalls).
++
++#include <assert.h>
++#include <math.h>
++#include <stdatomic.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "osdep/threads.h"
++#include "osdep/timer.h"
++
++#include "audio/out/cili_exchange_host.h"
++
++#define CILI_MP_NOPTS (-0x1p+63)
++#define CILI_INVALID_PTS(p) (!isfinite(p) || (p) < -1e15)
++
++struct cili_exchange_host {
++    ct_exchange *x;
++
++    _Atomic int64_t raw_write;
++    _Atomic uint64_t epoch_pts0_bits;
++    _Atomic uint32_t epoch_serial;
++    _Atomic bool exhausted;
++    _Atomic int32_t desired_rate_q;
++    _Atomic bool enabled;
++    _Atomic int64_t last_end_ns;
++    _Atomic bool input_eof;
++
++    // Lock-free source ring. 32-bit atomic bit payloads avoid a C data race
++    // between the AO callback/core prime path and the worker snapshot copy.
++    _Atomic uint32_t raw[2][CILI_EX_RAW_CAP];
++    _Atomic uint32_t controller_busy;
++
++    // Worker-only preparation scratch, guarded by prep_lock. The output
++    // callback never touches prep_lock.
++    float scratch[2][CILI_EX_SCRATCH];
++    mp_mutex prep_lock;
++    bool prep_seen_valid;
++    uint64_t prep_ticket;
++    int64_t prep_raw_seen;
++    int64_t prep_cursor_seen;
++    _Atomic uint64_t feed_gap;
++    _Atomic uint64_t feed_busy;
++    _Atomic uint64_t feed_invalid;
++
++    mp_mutex wake_lock;
++    mp_cond wake_cond;
++    bool stop;
++    mp_thread thread;
++    bool thread_valid;
++
++    // Output-callback-only epoch state (short by the AO buffer lock).
++    double cb_epoch_pts0;
++    uint32_t cb_epoch_serial;
++    int64_t cb_last_src_q;
++
++    struct cili_commit_span spans[CILI_EX_CLOCK_SPANS];
++    _Atomic uint64_t spans_head;
++};
++
++static double bits_to_double(uint64_t b)
++{
++    double d;
++    memcpy(&d, &b, sizeof(d));
++    return d;
++}
++
++static uint64_t double_to_bits(double d)
++{
++    uint64_t b;
++    memcpy(&b, &d, sizeof(b));
++    return b;
++}
++
++static float desired_rate(const struct cili_exchange_host *h)
++{
++    return atomic_load_explicit(&h->desired_rate_q, memory_order_relaxed)
++           / (float)CT_Q;
++}
++
++static inline uint32_t float_bits(float v)
++{
++    uint32_t u;
++    memcpy(&u, &v, sizeof(u));
++    return u;
++}
++
++static inline float bits_float(uint32_t u)
++{
++    float v;
++    memcpy(&v, &u, sizeof(v));
++    return v;
++}
++
++static inline void raw_store(struct cili_exchange_host *h, int c, int64_t slot,
++                             float v)
++{
++    atomic_store_explicit(&h->raw[c][slot], float_bits(v),
++                          memory_order_relaxed);
++}
++
++static inline float raw_load(const struct cili_exchange_host *h, int c,
++                             int64_t slot)
++{
++    return bits_float(atomic_load_explicit(&h->raw[c][slot],
++                                           memory_order_relaxed));
++}
++
++static void controller_lock(struct cili_exchange_host *h)
++{
++    for (;;) {
++        if (!atomic_exchange_explicit(&h->controller_busy, 1,
++                                      memory_order_acquire))
++            return;
++    }
++}
++
++static void controller_unlock(struct cili_exchange_host *h)
++{
++    atomic_store_explicit(&h->controller_busy, 0, memory_order_release);
++}
++
++static void publish_span(struct cili_exchange_host *h, uint32_t rate_q, int n,
++                         uint32_t kind, int64_t src_start_q, int64_t src_end_q,
++                         int64_t end_ns, double epoch_pts0, double end_pts)
++{
++    uint64_t head = atomic_load_explicit(&h->spans_head, memory_order_relaxed);
++    struct cili_commit_span *s = &h->spans[head % CILI_EX_CLOCK_SPANS];
++    s->span_seq = head;
++    s->rate_q = rate_q;
++    s->n = (uint32_t)n;
++    s->kind = kind;
++    s->epoch_serial = h->cb_epoch_serial;
++    s->src_start_q = src_start_q;
++    s->src_end_q = src_end_q;
++    s->end_ns = end_ns;
++    s->epoch_pts0 = epoch_pts0;
++    s->end_pts = end_pts;
++    atomic_store_explicit(&s->seq, head + 1, memory_order_release);
++    atomic_store_explicit(&h->spans_head, head + 1, memory_order_release);
++}
++
++uint32_t cili_host_restart_epoch(struct cili_exchange_host *h, double pts0)
++{
++    if (!h)
++        return 0;
++    controller_lock(h);
++    float rate = desired_rate(h);
++    ct_intent id = ct_invalidate(h->x, rate);
++    if (!id.epoch || !ct_reset_output(h->x, id, 0)) {
++        controller_unlock(h);
++        return 0;
++    }
++
++    h->cb_epoch_pts0 = pts0;
++    h->cb_epoch_serial++;
++    if (!h->cb_epoch_serial) {
++        h->cb_epoch_serial = 1;
++    }
++    atomic_store_explicit(&h->epoch_serial, h->cb_epoch_serial,
++                          memory_order_release);
++    atomic_store_explicit(&h->raw_write, 0, memory_order_release);
++    atomic_store_explicit(&h->epoch_pts0_bits, double_to_bits(pts0),
++                          memory_order_release);
++    atomic_store_explicit(&h->exhausted, false, memory_order_release);
++    atomic_store_explicit(&h->last_end_ns, 0, memory_order_release);
++    atomic_store_explicit(&h->input_eof, false, memory_order_release);
++    h->cb_last_src_q = 0;
++    controller_unlock(h);
++    return h->cb_epoch_serial;
++}
++
++int64_t cili_host_raw_append(struct cili_exchange_host *h, const float *l,
++                             const float *r, int n)
++{
++    if (!h || n <= 0)
++        return -1;
++    int64_t w = atomic_load_explicit(&h->raw_write, memory_order_relaxed);
++    // Only the output callback writes this; primed core calls are serialized
++    // by the AO buffer lock with the callback.
++    for (int i = 0; i < n; i++) {
++        int64_t slot = (w + i) & CILI_EX_RAW_MASK;
++        raw_store(h, 0, slot, l[i]);
++        raw_store(h, 1, slot, r[i]);
++    }
++    atomic_store_explicit(&h->raw_write, w + n, memory_order_release);
++    atomic_store_explicit(&h->exhausted, false, memory_order_release);
++    return w + n;
++}
++
++int cili_host_pull(struct cili_exchange_host *h, float *out0, float *out1,
++                   int n, ct_span *span, int64_t chunk_end_ns)
++{
++    if (!h || !out0 || !out1 || !span || n < 1 || n > CILI_EX_MAX_IO)
++        return 0;
++    ct_exchange *x = h->x;
++    int64_t raw = atomic_load_explicit(&h->raw_write, memory_order_acquire);
++    float *out[2] = { out0, out1 };
++    int got = ct_pull(x, out, n, span);
++
++    if (got > 0) {
++        int64_t src_end_q = span->source_q + (int64_t)span->n * span->rate_q;
++        double pts0 = h->cb_epoch_pts0;
++        double end_pts = CILI_INVALID_PTS(pts0)
++            ? CILI_MP_NOPTS
++            : pts0 + src_end_q / ((double)CT_Q * CT_HZ);
++        int64_t end_ns = chunk_end_ns -
++            (int64_t)((double)(n - got) * (1e9 / (double)CT_HZ));
++        publish_span(h, span->rate_q, got, 0, span->source_q, src_end_q,
++                     end_ns, pts0, end_pts);
++        atomic_store_explicit(&h->last_end_ns, end_ns, memory_order_release);
++        h->cb_last_src_q = src_end_q;
++    }
++
++    int64_t after = ct_cursor(x);
++    int64_t src = after / CT_Q;
++    bool input_eof = atomic_load_explicit(&h->input_eof, memory_order_acquire);
++    bool final_done = input_eof && ct_final_done(x);
++    bool empty = final_done || (got > 0 ? (raw <= after / CT_Q)
++                                        : (raw <= src));
++    atomic_store_explicit(&h->exhausted, empty, memory_order_release);
++    return got;
++}
++
++void cili_host_clock_gap(struct cili_exchange_host *h, int missing,
++                         int64_t end_ns)
++{
++    if (!h || missing <= 0)
++        return;
++    int64_t cursor = ct_cursor(h->x);
++    double pts0 = h->cb_epoch_pts0;
++    double end_pts = CILI_INVALID_PTS(pts0)
++        ? CILI_MP_NOPTS
++        : pts0 + cursor / ((double)CT_Q * CT_HZ);
++    publish_span(h, 0, missing, 1, cursor, cursor, end_ns, pts0, end_pts);
++    atomic_store_explicit(&h->last_end_ns, end_ns, memory_order_release);
++    h->cb_last_src_q = cursor;
++}
++
++int cili_host_clock_read(struct cili_exchange_host *h, uint64_t *seq_inout,
++                         struct cili_commit_span *out, int cap, int *skipped)
++{
++    if (!h || !seq_inout || !out || cap < 1 || !skipped)
++        return 0;
++    *skipped = 0;
++    uint64_t head = atomic_load_explicit(&h->spans_head, memory_order_acquire);
++    uint64_t seq = *seq_inout;
++    if (seq > head)
++        seq = 0;
++    if (head > seq && head - seq > (uint64_t)cap) {
++        *skipped += (int)(head - seq - cap);
++        seq = head - cap;
++    }
++    int n = 0;
++    while (seq < head && n < cap) {
++        struct cili_commit_span *s = &h->spans[seq % CILI_EX_CLOCK_SPANS];
++        if (atomic_load_explicit(&s->seq, memory_order_acquire) != seq + 1) {
++            *skipped += (int)(head - seq);
++            seq = head;
++            break;
++        }
++        struct cili_commit_span *dst = &out[n++];
++        atomic_init(&dst->seq, 0);
++        dst->span_seq = s->span_seq;
++        dst->rate_q = s->rate_q;
++        dst->n = s->n;
++        dst->kind = s->kind;
++        dst->epoch_serial = s->epoch_serial;
++        dst->src_start_q = s->src_start_q;
++        dst->src_end_q = s->src_end_q;
++        dst->end_ns = s->end_ns;
++        dst->epoch_pts0 = s->epoch_pts0;
++        dst->end_pts = s->end_pts;
++        seq++;
++    }
++    *seq_inout = seq;
++    return n;
++}
++
++int64_t cili_host_clock_end_ns(struct cili_exchange_host *h)
++{
++    if (!h)
++        return 0;
++    return atomic_load_explicit(&h->last_end_ns, memory_order_acquire);
++}
++
++uint64_t cili_host_clock_head(struct cili_exchange_host *h)
++{
++    if (!h)
++        return 0;
++    return atomic_load_explicit(&h->spans_head, memory_order_acquire);
++}
++
++static void prepare_once(struct cili_exchange_host *h)
++{
++    ct_exchange *x = h->x;
++    ct_intent id = ct_current(x);
++    if (!id.epoch)
++        return;
++    int64_t cursor_q = ct_cursor(x);
++    int64_t raw = atomic_load_explicit(&h->raw_write, memory_order_acquire);
++    bool final = atomic_load_explicit(&h->input_eof, memory_order_acquire);
++    if (!final && h->prep_seen_valid && h->prep_ticket == id.ticket &&
++        h->prep_raw_seen == raw && h->prep_cursor_seen == cursor_q)
++        return;
++    int64_t start = cursor_q / CT_Q - CT_HISTORY;
++    if (start < 0)
++        start = 0;
++    if (raw <= start)
++        return;
++    int64_t avail = raw - start;
++    if (avail > CILI_EX_SCRATCH)
++        avail = CILI_EX_SCRATCH;
++    for (int i = 0; i < avail; i++) {
++        int64_t slot = (start + i) & CILI_EX_RAW_MASK;
++        h->scratch[0][i] = raw_load(h, 0, slot);
++        h->scratch[1][i] = raw_load(h, 1, slot);
++    }
++    ct_source src = {{ h->scratch[0], h->scratch[1] }, start, (int)avail};
++    ct_feed_result r = final ? ct_feed_final(x, id, &src)
++                             : ct_feed(x, id, &src);
++    if (r == CT_FEED_GAP) {
++        atomic_fetch_add_explicit(&h->feed_gap, 1, memory_order_relaxed);
++        return;
++    }
++    if (r == CT_FEED_BUSY) {
++        atomic_fetch_add_explicit(&h->feed_busy, 1, memory_order_relaxed);
++        return;
++    }
++    if (r == CT_FEED_INVALID) {
++        atomic_fetch_add_explicit(&h->feed_invalid, 1, memory_order_relaxed);
++        return;
++    }
++    h->prep_seen_valid = true;
++    h->prep_ticket = id.ticket;
++    h->prep_raw_seen = raw;
++    h->prep_cursor_seen = cursor_q;
++}
++
++static void prepare_locked(struct cili_exchange_host *h)
++{
++    mp_mutex_lock(&h->prep_lock);
++    prepare_once(h);
++    mp_mutex_unlock(&h->prep_lock);
++}
++
++static MP_THREAD_VOID host_worker(void *arg)
++{
++    struct cili_exchange_host *h = arg;
++    mp_thread_set_name("cili-tempo");
++    for (;;) {
++        mp_mutex_lock(&h->wake_lock);
++        if (!h->stop)
++            mp_cond_timedwait(&h->wake_cond, &h->wake_lock,
++                              MP_TIME_MS_TO_NS(3));
++        bool stop = h->stop;
++        mp_mutex_unlock(&h->wake_lock);
++        if (stop)
++            break;
++        if (atomic_load_explicit(&h->enabled, memory_order_acquire))
++            prepare_locked(h);
++    }
++    MP_THREAD_RETURN();
++}
++
++void cili_host_prepare_sync(struct cili_exchange_host *h)
++{
++    if (!h)
++        return;
++    if (atomic_load_explicit(&h->enabled, memory_order_acquire))
++        prepare_locked(h);
++}
++
++struct cili_exchange_host *cili_host_create(float initial_rate)
++{
++    struct cili_exchange_host *h = calloc(1, sizeof(*h));
++    if (!h)
++        return NULL;
++    if (!atomic_is_lock_free(&h->raw[0][0]) ||
++        !atomic_is_lock_free(&h->raw[1][0])) {
++        free(h);
++        return NULL;
++    }
++    h->x = ct_create(CILI_EX_MAX_IO);
++    if (!h->x)
++        goto fail;
++    if (!(isfinite(initial_rate) && initial_rate >= 0.25f &&
++          initial_rate <= 4.0f))
++        initial_rate = 1.0f;
++    atomic_init(&h->raw_write, 0);
++    atomic_init(&h->epoch_pts0_bits, double_to_bits(CILI_MP_NOPTS));
++    atomic_init(&h->epoch_serial, 0);
++    atomic_init(&h->exhausted, false);
++    atomic_init(&h->desired_rate_q, (int32_t)llround(initial_rate * CT_Q));
++    atomic_init(&h->enabled, true);
++    atomic_init(&h->last_end_ns, 0);
++    atomic_init(&h->input_eof, false);
++    atomic_init(&h->spans_head, 0);
++    atomic_init(&h->controller_busy, 0);
++    atomic_init(&h->feed_gap, 0);
++    atomic_init(&h->feed_busy, 0);
++    atomic_init(&h->feed_invalid, 0);
++    h->prep_seen_valid = false;
++    mp_mutex_init(&h->prep_lock);
++    mp_mutex_init(&h->wake_lock);
++    mp_cond_init(&h->wake_cond);
++    int32_t initial_q = (int32_t)llround((double)initial_rate * CT_Q);
++    if (initial_q != CT_Q)
++        ct_request(h->x, initial_rate);
++
++    h->thread_valid = !mp_thread_create(&h->thread, host_worker, h);
++    if (!h->thread_valid) {
++        mp_cond_destroy(&h->wake_cond);
++        mp_mutex_destroy(&h->wake_lock);
++        mp_mutex_destroy(&h->prep_lock);
++        goto fail;
++    }
++    return h;
++
++fail:
++    if (h->x)
++        ct_destroy(h->x);
++    free(h);
++    return NULL;
++}
++
++void cili_host_destroy(struct cili_exchange_host *h)
++{
++    if (!h)
++        return;
++    if (h->thread_valid) {
++        mp_mutex_lock(&h->wake_lock);
++        h->stop = true;
++        mp_cond_broadcast(&h->wake_cond);
++        mp_mutex_unlock(&h->wake_lock);
++        mp_thread_join(h->thread);
++        h->thread_valid = false;
++    }
++    mp_cond_destroy(&h->wake_cond);
++    mp_mutex_destroy(&h->wake_lock);
++    mp_mutex_destroy(&h->prep_lock);
++    if (h->x)
++        ct_destroy(h->x);
++    free(h);
++}
++
++bool cili_host_is_enabled(const struct cili_exchange_host *h)
++{
++    return h && atomic_load_explicit(&h->enabled, memory_order_acquire);
++}
++
++void cili_host_set_enabled(struct cili_exchange_host *h, bool enabled)
++{
++    if (!h)
++        return;
++    atomic_store_explicit(&h->enabled, enabled, memory_order_release);
++    if (enabled) {
++        mp_mutex_lock(&h->wake_lock);
++        mp_cond_broadcast(&h->wake_cond);
++        mp_mutex_unlock(&h->wake_lock);
++    }
++}
++
++bool cili_host_set_rate(struct cili_exchange_host *h, float rate)
++{
++    if (!h || !isfinite(rate) || rate < 0.25f || rate > 4.0f)
++        return false;
++    int32_t rq = (int32_t)llround((double)rate * CT_Q);
++    controller_lock(h);
++    int32_t old_q = atomic_load_explicit(&h->desired_rate_q,
++                                         memory_order_relaxed);
++    atomic_store_explicit(&h->desired_rate_q, rq, memory_order_release);
++    ct_intent id = ct_request(h->x, rate);
++    if (!id.epoch) {
++        atomic_store_explicit(&h->desired_rate_q, old_q, memory_order_release);
++        controller_unlock(h);
++        return false;
++    }
++    controller_unlock(h);
++    mp_mutex_lock(&h->wake_lock);
++    mp_cond_broadcast(&h->wake_cond);
++    mp_mutex_unlock(&h->wake_lock);
++    return true;
++}
++
++uint64_t cili_host_feed_gap(const struct cili_exchange_host *h)
++{
++    return h ? atomic_load_explicit(&h->feed_gap, memory_order_relaxed) : 0;
++}
++
++uint64_t cili_host_feed_busy(const struct cili_exchange_host *h)
++{
++    return h ? atomic_load_explicit(&h->feed_busy, memory_order_relaxed) : 0;
++}
++
++uint64_t cili_host_feed_invalid(const struct cili_exchange_host *h)
++{
++    return h ? atomic_load_explicit(&h->feed_invalid, memory_order_relaxed) : 0;
++}
++
++float cili_host_desired_rate(const struct cili_exchange_host *h)
++{
++    if (!h)
++        return 1.0f;
++    return desired_rate(h);
++}
++
++uint64_t cili_host_epoch_serial(const struct cili_exchange_host *h)
++{
++    if (!h)
++        return 0;
++    return atomic_load_explicit(&h->epoch_serial, memory_order_acquire);
++}
++
++double cili_host_epoch_pts0(const struct cili_exchange_host *h)
++{
++    if (!h)
++        return CILI_MP_NOPTS;
++    return bits_to_double(atomic_load_explicit(&h->epoch_pts0_bits,
++                                               memory_order_acquire));
++}
++
++int64_t cili_host_raw_write(const struct cili_exchange_host *h)
++{
++    if (!h)
++        return 0;
++    return atomic_load_explicit(&h->raw_write, memory_order_acquire);
++}
++
++void cili_host_note_eof(struct cili_exchange_host *h)
++{
++    if (h)
++        atomic_store_explicit(&h->input_eof, true, memory_order_release);
++}
++
++int64_t cili_host_cursor_q(const struct cili_exchange_host *h)
++{
++    return h ? ct_cursor(h->x) : 0;
++}
++
++bool cili_host_has_pending_raw(const struct cili_exchange_host *h)
++{
++    if (!h)
++        return false;
++    int64_t raw = cili_host_raw_write(h);
++    int64_t head = ct_cursor(h->x);
++    return raw > head / CT_Q;
++}
++
++bool cili_host_exhausted(const struct cili_exchange_host *h)
++{
++    return h && atomic_load_explicit(&h->exhausted, memory_order_acquire);
++}
++
++void cili_host_clear_exhausted(struct cili_exchange_host *h)
++{
++    if (h)
++        atomic_store_explicit(&h->exhausted, false, memory_order_release);
++}
+diff --git a/audio/out/cili_exchange_host.h b/audio/out/cili_exchange_host.h
+new file mode 100644
+index 0000000..e01f06d
+--- /dev/null
++++ b/audio/out/cili_exchange_host.h
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++#ifndef MP_CILI_EXCHANGE_HOST_H
++#define MP_CILI_EXCHANGE_HOST_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "audio/out/cili_tempo_exchange.h"
++
++struct cili_exchange_host;
++
++enum {
++    // Conservative module maximum for this isolated integration. Production
++    // must pass/confirm the actual route maximum frames-per-slice (<=2048)
++    // and fall back to R4 if the route can exceed it.
++    CILI_EX_MAX_IO = 2048,
++    // Source ring and clock depths are fixed so neither the AO callback nor
++    // the worker ever allocates or takes a lock shared with the callback.
++    CILI_EX_RAW_CAP = 131072,       // 2.73 s stereo float at 48 kHz (pow2)
++    CILI_EX_RAW_MASK = CILI_EX_RAW_CAP - 1,
++    CILI_EX_MAX_LEAD = 72000,       // feed up to 1.5 s ahead of the cursor
++    CILI_EX_CLOCK_SPANS = 4096,
++    // Cover MAX_LEAD plus the WSOLA pre-roll history so the final feed can
++    // present the complete still-needed source range in a single window.
++    CILI_EX_SCRATCH = CILI_EX_MAX_LEAD + CT_HISTORY,
++};
++
++// One entry of the committed-output clock ring. Written only by the output
++// callback, read lock-free by the player thread. src_* are source samples in
++// Q16 units relative to the epoch origin. kind 0 is committed PCM, kind 1 is
++// an output gap (silence) with no media advance.
++struct cili_commit_span {
++    _Atomic uint64_t seq;
++    uint64_t span_seq;
++    uint32_t rate_q, n, kind, epoch_serial;
++    int64_t src_start_q, src_end_q;
++    int64_t end_ns;
++    double epoch_pts0;
++    double end_pts;
++};
++
++struct cili_exchange_host *cili_host_create(float initial_rate);
++void cili_host_destroy(struct cili_exchange_host *h);
++
++bool cili_host_is_enabled(const struct cili_exchange_host *h);
++void cili_host_set_enabled(struct cili_exchange_host *h, bool enabled);
++bool cili_host_set_rate(struct cili_exchange_host *h, float rate);
++float cili_host_desired_rate(const struct cili_exchange_host *h);
++
++uint64_t cili_host_epoch_serial(const struct cili_exchange_host *h);
++double cili_host_epoch_pts0(const struct cili_exchange_host *h);
++int64_t cili_host_raw_write(const struct cili_exchange_host *h);
++void cili_host_note_eof(struct cili_exchange_host *h);
++int64_t cili_host_cursor_q(const struct cili_exchange_host *h);
++bool cili_host_has_pending_raw(const struct cili_exchange_host *h);
++bool cili_host_exhausted(const struct cili_exchange_host *h);
++void cili_host_clear_exhausted(struct cili_exchange_host *h);
++void cili_host_prepare_sync(struct cili_exchange_host *h);
++
++int cili_host_clock_read(struct cili_exchange_host *h, uint64_t *seq_inout,
++                         struct cili_commit_span *out, int cap, int *skipped);
++int64_t cili_host_clock_end_ns(struct cili_exchange_host *h);
++uint64_t cili_host_clock_head(struct cili_exchange_host *h);
++uint64_t cili_host_feed_gap(const struct cili_exchange_host *h);
++uint64_t cili_host_feed_busy(const struct cili_exchange_host *h);
++uint64_t cili_host_feed_invalid(const struct cili_exchange_host *h);
++
++// Output callback only (called with the AO buffer lock held). Must stay
++// lock-free, allocation-free and syscall-free.
++uint32_t cili_host_restart_epoch(struct cili_exchange_host *h, double pts0);
++int64_t cili_host_raw_append(struct cili_exchange_host *h, const float *l,
++                             const float *r, int n);
++int cili_host_pull(struct cili_exchange_host *h, float *out0, float *out1,
++                   int n, ct_span *span, int64_t chunk_end_ns);
++void cili_host_clock_gap(struct cili_exchange_host *h, int missing,
++                         int64_t end_ns);
++#endif
+diff --git a/audio/out/cili_tempo_exchange.c b/audio/out/cili_tempo_exchange.c
+new file mode 100644
+index 0000000..e601126
+--- /dev/null
++++ b/audio/out/cili_tempo_exchange.c
+@@ -0,0 +1,758 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++#include "cili_tempo_exchange.h"
++#include "audio/filter/af_scaletempo2_internals.h"
++#include <math.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <string.h>
++
++enum { FREE, PRIVATE, READY, INSPECT, ACTIVE, RETIRED };
++enum { XFADE = 240, HOP = 288, SLOTS = 4 };
++struct bank {
++    _Atomic int state;
++    // Immutable after worker offers READY, until consumer retires it.
++    ct_intent id;
++    int64_t anchor;
++    uint32_t rate;
++    // Producer owns put, consumer owns take. Samples precede release(put);
++    // acknowledged reads precede release(take). READY can skip stale prefix.
++    _Atomic uint64_t put, take;
++    float *pcm[CT_CHANNELS];
++    unsigned capacity;
++    // Only the worker can touch or destroy the DSP.
++    struct mp_scaletempo2_opts opts;
++    struct mp_scaletempo2 *dsp;
++    int64_t raw_next;
++    int preroll_drop;
++    int64_t final_end;          // worker-only final source end, -1 if unknown
++    bool dsp_final;             // worker-only: mp_scaletempo2_set_final done
++    _Atomic int64_t final_limit; // output samples through final_end, -1 until known
++    _Atomic bool final_ready;   // no more output can be produced past final_limit
++};
++struct ct_exchange {
++    _Atomic uint64_t ticket, sink_epoch;
++    _Atomic int64_t cursor;
++    _Atomic uint64_t final_ticket;
++    atomic_flag writing;
++    float *pcm;
++    unsigned max_io;
++    struct bank b[SLOTS];
++    int active, fade_pos, fade_left;
++    float fade[CT_CHANNELS][XFADE];
++};
++
++#define FIELD ((UINT64_C(1) << 20) - 1)
++#define SERIAL ((UINT64_C(1) << 24) - 1)
++static uint32_t rate_of(uint64_t t) { return (uint32_t)(t & FIELD); }
++static uint64_t epoch_of(uint64_t t) { return t >> 44; }
++ct_exchange *ct_create(unsigned max_io)
++{
++    if (!max_io || max_io > CT_MAX_IO)
++        return NULL;
++    ct_exchange *x = calloc(1, sizeof(*x));
++    if (!x)
++        return NULL;
++    atomic_init(&x->ticket, (UINT64_C(1) << 44) | CT_Q);
++    atomic_init(&x->sink_epoch, 1);
++    atomic_init(&x->cursor, 0);
++    atomic_init(&x->final_ticket, 0);
++    x->writing = (atomic_flag)ATOMIC_FLAG_INIT;
++    x->max_io = max_io;
++    // A slow replacement needs ample sampling room if the old fast track
++    // submits a full callback while the worker is still preparing it.
++    // 16 is the worst allowed rate ratio (4.0 / .25).
++    unsigned capacity = CT_RESERVE + CT_CATCHUP_SLICES * max_io * 16;
++    if (capacity < CT_STEADY_AHEAD)
++        capacity = CT_STEADY_AHEAD;
++    x->pcm = calloc(SLOTS * CT_CHANNELS * capacity, sizeof(float));
++    if (!x->pcm) {
++        free(x);
++        return NULL;
++    }
++    for (int i = 0; i < SLOTS; ++i) {
++        atomic_init(&x->b[i].state, FREE);
++        atomic_init(&x->b[i].put, 0);
++        atomic_init(&x->b[i].take, 0);
++        atomic_init(&x->b[i].final_limit, -1);
++        atomic_init(&x->b[i].final_ready, false);
++        x->b[i].capacity = capacity;
++        for (int c = 0; c < CT_CHANNELS; ++c)
++            x->b[i].pcm[c] = x->pcm + (i * CT_CHANNELS + c) * capacity;
++    }
++    if (!atomic_is_lock_free(&x->ticket) || !atomic_is_lock_free(&x->cursor) ||
++        !atomic_is_lock_free(&x->sink_epoch) ||
++        !atomic_is_lock_free(&x->b[0].state) ||
++        !atomic_is_lock_free(&x->b[0].put) || !atomic_is_lock_free(&x->b[0].take)) {
++        free(x->pcm);
++        free(x);
++        return NULL;
++    }
++    x->active = -1;
++    return x;
++}
++void ct_destroy(ct_exchange *x)
++{
++    if (!x)
++        return;
++    for (int i = 0; i < SLOTS; ++i)
++        talloc_free(x->b[i].dsp);
++    free(x->pcm);
++    free(x);
++}
++ct_intent ct_current(ct_exchange *x)
++{
++    uint64_t t = atomic_load_explicit(&x->ticket, memory_order_acquire);
++    return (ct_intent){epoch_of(t), t};
++}
++static ct_intent signal_intent(ct_exchange *x, float rate, bool restart)
++{
++    if (!isfinite(rate) || rate < .25f || rate > 4.f)
++        return (ct_intent){0};
++    uint64_t q = (uint32_t)llround((double)rate * CT_Q);
++    uint64_t old = ct_current(x).ticket;
++    if (!restart && q == rate_of(old))
++        return (ct_intent){epoch_of(old), old};
++    uint64_t epoch = epoch_of(old), gen = ((old >> 20) & SERIAL) + 1;
++    if (restart || gen > SERIAL) {
++        epoch++;
++        gen = 1;
++    }
++    if (!epoch || epoch > FIELD)
++        return (ct_intent){0};
++    uint64_t t = (epoch << 44) | (gen << 20) | q;
++    atomic_store_explicit(&x->ticket, t, memory_order_release);
++    return (ct_intent){epoch, t};
++}
++ct_intent ct_request(ct_exchange *x, float rate) { return signal_intent(x, rate, false); }
++ct_intent ct_invalidate(ct_exchange *x, float rate) { return signal_intent(x, rate, true); }
++int64_t ct_cursor(ct_exchange *x) { return atomic_load_explicit(&x->cursor, memory_order_acquire); }
++
++static void retire(struct bank *b)
++{
++    atomic_store_explicit(&b->state, RETIRED, memory_order_release);
++}
++static bool inspect(struct bank *b)
++{
++    // A callback must own the READY slot before dereferencing it. A worker
++    // may otherwise reclaim an obsolete READY slot even while output pauses.
++    int expected = READY;
++    // Strong CAS: a single spurious weak failure would skip an entire
++    // READY bank for this I/O quantum and surface as a callback hole.
++    return atomic_compare_exchange_strong_explicit(&b->state, &expected, INSPECT,
++                                                     memory_order_acq_rel, memory_order_relaxed);
++}
++static void release_inspection(struct bank *b)
++{
++    atomic_store_explicit(&b->state, READY, memory_order_release);
++}
++bool ct_reset_output(ct_exchange *x, ct_intent id, int64_t source_q)
++{
++    if (!id.epoch || id.epoch != epoch_of(id.ticket) || source_q < 0 ||
++        id.epoch != ct_current(x).epoch ||
++        id.epoch <= atomic_load_explicit(&x->sink_epoch, memory_order_relaxed))
++        return false;
++    if (x->active >= 0)
++        retire(&x->b[x->active]);
++    x->active = -1;
++    x->fade_pos = x->fade_left = 0;
++    for (int i = 0; i < SLOTS; ++i) {
++        struct bank *b = &x->b[i];
++        if (inspect(b)) {
++            if (b->id.epoch != id.epoch)
++                retire(b);
++            else
++                release_inspection(b);
++        }
++    }
++    // A worker must observe this epoch acknowledgement before using cursor.
++    atomic_store_explicit(&x->cursor, source_q, memory_order_release);
++    atomic_store_explicit(&x->sink_epoch, id.epoch, memory_order_release);
++    return true;
++}
++static void reap(struct bank *b)
++{
++    talloc_free(b->dsp);
++    b->dsp = NULL;
++    atomic_store_explicit(&b->state, FREE, memory_order_release);
++}
++static bool open_bank(struct bank *b, ct_intent id, int64_t head, int64_t first)
++{
++    if (head < 0 || head / CT_Q < first)
++        return false;
++    b->id = id;
++    b->anchor = head;
++    b->rate = rate_of(id.ticket);
++    b->final_end = -1;
++    b->dsp_final = false;
++    atomic_store_explicit(&b->final_limit, -1, memory_order_relaxed);
++    atomic_store_explicit(&b->final_ready, false, memory_order_relaxed);
++    atomic_store_explicit(&b->put, 0, memory_order_relaxed);
++    atomic_store_explicit(&b->take, 0, memory_order_relaxed);
++    int64_t center = head / CT_Q;
++    b->raw_next = center;
++    b->preroll_drop = 0;
++    if (b->rate != CT_Q) {
++        int64_t start = center - CT_HISTORY;
++        if (start < first)
++            start = first;
++        b->raw_next = start;
++        // Subtract in bounded Q16 before converting to double (including
++        // fractional frame anchor). Don't lose precision on a long stream.
++        b->preroll_drop = (int)llround((head - start * CT_Q) / (double)b->rate);
++        b->opts = (struct mp_scaletempo2_opts){.25, 4, 12, 40};
++        b->dsp = talloc_zero(NULL, struct mp_scaletempo2);
++        if (!b->dsp)
++            return false;
++        b->dsp->opts = &b->opts;
++        mp_scaletempo2_init(b->dsp, 2, CT_HZ);
++        if (b->dsp->ola_hop_size != HOP) {
++            talloc_free(b->dsp);
++            b->dsp = NULL;
++            return false;
++        }
++    }
++    atomic_store_explicit(&b->state, PRIVATE, memory_order_release);
++    return true;
++}
++static void copy_in(struct bank *b, uint64_t where, const float *l, const float *r, int n)
++{
++    unsigned index = where % b->capacity;
++    unsigned a = b->capacity - index;
++    if (a > (unsigned)n)
++        a = n;
++    const float *p[] = {l, r};
++    for (int c = 0; c < 2; ++c) {
++        memcpy(b->pcm[c] + index, p[c], a * sizeof(float));
++        if (a < (unsigned)n)
++            memcpy(b->pcm[c], p[c] + a, (n - a) * sizeof(float));
++    }
++}
++static void copy_out(const struct bank *b, uint64_t where, float *out[2], int n)
++{
++    unsigned index = where % b->capacity;
++    unsigned a = b->capacity - index;
++    if (a > (unsigned)n)
++        a = n;
++    for (int c = 0; c < 2; ++c) {
++        memcpy(out[c], b->pcm[c] + index, a * sizeof(float));
++        if (a < (unsigned)n)
++            memcpy(out[c] + a, b->pcm[c], (n - a) * sizeof(float));
++    }
++}
++static ct_feed_result append(struct bank *b, const ct_source *s, int ahead)
++{
++    uint64_t put = atomic_load_explicit(&b->put, memory_order_relaxed);
++    uint64_t take = atomic_load_explicit(&b->take, memory_order_acquire);
++    int space = ahead - (int)(put - take);
++    if (space < 0)
++        space = 0;
++    int64_t fl = atomic_load_explicit(&b->final_limit, memory_order_acquire);
++    if (fl >= 0) {
++        uint64_t limit = (uint64_t)fl;
++        if (put >= limit)
++            return CT_FEED_WAIT;
++        if ((uint64_t)space > limit - put)
++            space = (int)(limit - put);
++    }
++    if (space <= 0)
++        return CT_FEED_WAIT;
++
++    int64_t end = s->first + s->n;
++    ct_feed_result result = CT_FEED_WAIT;
++    if (!b->dsp) {
++        if (b->raw_next < s->first)
++            return CT_FEED_GAP;
++        if (b->raw_next >= end)
++            return CT_FEED_WAIT;
++        int avail = (int)(end - b->raw_next);
++        int n = space < avail ? space : avail;
++        int off = (int)(b->raw_next - s->first);
++        copy_in(b, put, s->plane[0] + off, s->plane[1] + off, n);
++        b->raw_next += n;
++        atomic_store_explicit(&b->put, put + n, memory_order_release);
++        return CT_FEED_OK;
++    }
++
++    struct mp_scaletempo2 *d = b->dsp;
++    double rate = b->rate / (double)CT_Q;
++    float scratch[2][HOP], *out[] = {scratch[0], scratch[1]};
++    uint64_t written = put;
++    while (space > 0) {
++        if (!mp_scaletempo2_frames_available(d, rate)) {
++            if (b->raw_next < s->first) {
++                result = CT_FEED_GAP;
++                break;
++            }
++            if (b->raw_next >= end)
++                break;
++            int off = (int)(b->raw_next - s->first);
++            uint8_t *p[] = {(uint8_t *)(s->plane[0] + off),
++                            (uint8_t *)(s->plane[1] + off)};
++            int got = mp_scaletempo2_fill_input_buffer(d, p, s->n - off, rate);
++            b->raw_next += got;
++            if (got <= 0 || !mp_scaletempo2_frames_available(d, rate))
++                break;
++        }
++        // Do not round to hops and throw away the remainder. The stock DSP
++        // retains completed suffix frames, overlap and raw lookahead.
++        int request = space + b->preroll_drop;
++        if (request > HOP)
++            request = HOP;
++        int n = mp_scaletempo2_fill_buffer(d, out, request, rate);
++        if (n <= 0)
++            break;
++        int skip = b->preroll_drop < n ? b->preroll_drop : n;
++        b->preroll_drop -= skip;
++        n -= skip;
++        if (n) {
++            copy_in(b, written, out[0] + skip, out[1] + skip, n);
++            written += n;
++            space -= n;
++        }
++    }
++    if (written != put) {
++        atomic_store_explicit(&b->put, written, memory_order_release);
++        if (result != CT_FEED_GAP)
++            result = CT_FEED_OK;
++    }
++    return result;
++}
++static void declare_final(struct bank *b, int64_t end)
++{
++    if (atomic_load_explicit(&b->final_limit, memory_order_acquire) >= 0)
++        return;
++    int64_t span_q = end * CT_Q - b->anchor;
++    int64_t limit = span_q > 0 ? span_q / (int64_t)b->rate : 0;
++    b->final_end = end;
++    atomic_store_explicit(&b->final_limit, limit, memory_order_release);
++}
++// Drain the WSOLA lookahead at EOF. Stock mp_scaletempo2_frames_available()
++// stops once target_block_index passes the original final marker, which can
++// truncate the tail at slow rates even though its own final-silence padding
++// can still render the remaining output. We drive fill_buffer directly and
++// cap exactly at the source-duration output limit; never emit beyond it.
++static ct_feed_result drain_final(struct bank *b, int ahead)
++{
++    struct mp_scaletempo2 *d = b->dsp;
++    if (!d)
++        return CT_FEED_WAIT;
++    uint64_t put = atomic_load_explicit(&b->put, memory_order_relaxed);
++    uint64_t take = atomic_load_explicit(&b->take, memory_order_acquire);
++    int space = ahead - (int)(put - take);
++    if (space < 0)
++        space = 0;
++    int64_t fl = atomic_load_explicit(&b->final_limit, memory_order_acquire);
++    if (fl < 0)
++        return CT_FEED_WAIT;
++    uint64_t limit = (uint64_t)fl;
++    if (put >= limit)
++        return CT_FEED_WAIT;
++    if ((uint64_t)space > limit - put)
++        space = (int)(limit - put);
++    if (space <= 0)
++        return CT_FEED_WAIT;
++    double rate = b->rate / (double)CT_Q;
++    float scratch[2][HOP], *out[] = {scratch[0], scratch[1]};
++    uint64_t written = put;
++    bool produced = false;
++    while (space > 0) {
++        int request = space + b->preroll_drop;
++        if (request > HOP)
++            request = HOP;
++        int n = mp_scaletempo2_fill_buffer(d, out, request, rate);
++        if (n <= 0)
++            break;
++        int skip = b->preroll_drop < n ? b->preroll_drop : n;
++        b->preroll_drop -= skip;
++        n -= skip;
++        if (n) {
++            copy_in(b, written, out[0] + skip, out[1] + skip, n);
++            written += n;
++            space -= n;
++            produced = true;
++        }
++    }
++    if (written != put)
++        atomic_store_explicit(&b->put, written, memory_order_release);
++    return produced ? CT_FEED_OK : CT_FEED_WAIT;
++}
++static ct_feed_result append_bank(struct bank *b, const ct_source *s,
++                                  int ahead, bool final, int64_t end)
++{
++    if (final)
++        declare_final(b, end);
++    ct_feed_result r = append(b, s, ahead);
++    int64_t fl = atomic_load_explicit(&b->final_limit, memory_order_acquire);
++    if (fl >= 0) {
++        uint64_t limit = (uint64_t)fl;
++        uint64_t put = atomic_load_explicit(&b->put, memory_order_acquire);
++        if (b->dsp && !b->dsp_final && b->raw_next >= end && put < limit) {
++            mp_scaletempo2_set_final(b->dsp);
++            b->dsp_final = true;
++            ct_feed_result r2 = drain_final(b, ahead);
++            if (r2 == CT_FEED_GAP)
++                r = r2;
++            else if (r == CT_FEED_WAIT)
++                r = r2;
++            put = atomic_load_explicit(&b->put, memory_order_acquire);
++        } else if (b->dsp && b->dsp_final && put < limit &&
++                   b->raw_next >= end) {
++            ct_feed_result r2 = drain_final(b, ahead);
++            if (r2 == CT_FEED_GAP)
++                r = r2;
++            else if (r == CT_FEED_WAIT)
++                r = r2;
++            put = atomic_load_explicit(&b->put, memory_order_acquire);
++        } else if (b->dsp && !b->dsp_final && put >= limit) {
++            b->dsp_final = true;
++        }
++        bool done = put >= limit || (!b->dsp && b->raw_next >= end);
++        if (done)
++            atomic_store_explicit(&b->final_ready, true, memory_order_release);
++    }
++    return r;
++}
++#ifdef CT_TESTING
++// Fixture-only rendezvous: release exactly while a replacement is rendered
++// but not yet offered. No test hooks in normal/linkable module builds.
++extern void ct_test_before_offer(ct_intent);
++#endif
++
++static ct_feed_result feed_impl(ct_exchange *x, ct_intent id,
++                                const ct_source *s, bool final)
++{
++    if (!id.epoch || id.epoch != epoch_of(id.ticket) || !s ||
++        !s->plane[0] || !s->plane[1] || s->first < 0 || s->n < 0 ||
++        s->first > INT64_MAX / CT_Q - s->n)
++        return CT_FEED_INVALID;
++    if (atomic_flag_test_and_set_explicit(&x->writing, memory_order_acquire))
++        return CT_FEED_BUSY;
++    ct_feed_result result = CT_FEED_STALE;
++    if (id.ticket != ct_current(x).ticket ||
++        id.epoch != atomic_load_explicit(&x->sink_epoch, memory_order_acquire))
++        goto done;
++
++    struct bank *active = NULL, *pending = NULL, *free_slot = NULL;
++    for (int i = 0; i < SLOTS; ++i) {
++        struct bank *b = &x->b[i];
++        int state = atomic_load_explicit(&b->state, memory_order_acquire);
++        if (state == READY && b->id.ticket != id.ticket) {
++            int expected = READY;
++            if (atomic_compare_exchange_strong_explicit(&b->state, &expected, RETIRED,
++                                                        memory_order_acq_rel, memory_order_acquire))
++                state = RETIRED;
++            else
++                state = expected;
++        }
++        if (state == RETIRED || (state == PRIVATE && b->id.ticket != id.ticket)) {
++            reap(b);
++            state = FREE;
++        }
++        if (state == FREE && !free_slot)
++            free_slot = b;
++        if (state == ACTIVE && b->id.epoch == id.epoch)
++            active = b;
++        if ((state == PRIVATE || state == READY || state == INSPECT) &&
++            b->id.ticket == id.ticket)
++            pending = b;
++    }
++    uint32_t rate = rate_of(id.ticket);
++    int64_t end = s->first + s->n;
++    if (active && active->rate == rate) {
++        // If a boost was cancelled before the first callback used it, the
++        // original DSP is still active. Don't reset it on the newer ticket.
++        result = append_bank(active, s, CT_STEADY_AHEAD, final, end);
++        if (final && atomic_load_explicit(&active->final_limit,
++                                          memory_order_acquire) >= 0)
++            atomic_store_explicit(&x->final_ticket, id.ticket,
++                                  memory_order_release);
++        goto done;
++    }
++
++    result = CT_FEED_WAIT;
++    if (!pending && free_slot) {
++        int64_t head = ct_cursor(x);
++        if (head / CT_Q < s->first) {
++            result = CT_FEED_GAP;
++        } else if (head / CT_Q < s->first + s->n &&
++                   open_bank(free_slot, id, head, s->first)) {
++            pending = free_slot;
++        }
++    }
++    if (pending) {
++        // Allow the current (old rate) circuit to advance by two
++        // configured maximum slices before the replacement is consumed.
++        // In steady playback append never refills above the normal target.
++        int ahead = CT_STEADY_AHEAD;
++        if (active) {
++            unsigned shift = (x->max_io * active->rate + rate - 1) / rate;
++            unsigned catchup = CT_RESERVE + CT_CATCHUP_SLICES * shift;
++            if (catchup > (unsigned)ahead)
++                ahead = catchup;
++        }
++        result = append_bank(pending, s, ahead, final, end);
++        if (final && pending &&
++            atomic_load_explicit(&pending->final_limit,
++                                 memory_order_acquire) >= 0)
++            atomic_store_explicit(&x->final_ticket, id.ticket,
++                                  memory_order_release);
++        if (result == CT_FEED_GAP) {
++            // A not-yet-active candidate may have been prepared against an
++            // older cursor while the consumer moved on, or may have lost the
++            // required raw history across the source window boundary. It is
++            // invisible until READY and cannot be consumed yet, so recycle it
++            // and re-anchor at the current cursor from the supplied history
++            // rather than leaving a permanently gapped PRIVATE bank.
++            struct bank *b = pending;
++            int state = atomic_load_explicit(&b->state, memory_order_acquire);
++            bool reclaimed = false;
++            if (state == PRIVATE) {
++                reap(b);
++                reclaimed = true;
++            } else if (state == READY) {
++                int expected = READY;
++                if (atomic_compare_exchange_strong_explicit(
++                        &b->state, &expected, RETIRED,
++                        memory_order_acq_rel, memory_order_acquire)) {
++                    reap(b);
++                    reclaimed = true;
++                } else if (expected == INSPECT) {
++                    // The consumer owns the transient inspection; retry on
++                    // the next worker pass without touching its storage.
++                    result = CT_FEED_WAIT;
++                }
++            } else if (state == INSPECT) {
++                result = CT_FEED_WAIT;
++            }
++            if (reclaimed) {
++                pending = NULL;
++                int64_t head = ct_cursor(x);
++                if (head / CT_Q < s->first) {
++                    result = CT_FEED_GAP;
++                } else if (head / CT_Q < s->first + s->n &&
++                           open_bank(b, id, head, s->first)) {
++                    pending = b;
++                    result = append_bank(pending, s, ahead, final, end);
++                    if (final && atomic_load_explicit(&pending->final_limit,
++                                                      memory_order_acquire) >= 0)
++                        atomic_store_explicit(&x->final_ticket, id.ticket,
++                                              memory_order_release);
++                } else {
++                    result = CT_FEED_WAIT;
++                }
++            }
++        }
++        if (pending &&
++            atomic_load_explicit(&pending->state, memory_order_relaxed) == PRIVATE &&
++            atomic_load_explicit(&pending->put, memory_order_relaxed) > 0) {
++#ifdef CT_TESTING
++            ct_test_before_offer(id);
++#endif
++            if (id.ticket == ct_current(x).ticket) {
++                atomic_store_explicit(&pending->state, READY, memory_order_release);
++            } else {
++                reap(pending);
++                result = CT_FEED_STALE;
++            }
++        }
++    }
++    // While the new trajectory is not ready, keep the old unsubmitted
++    // stream viable. If the consumer has just retired it, no one can read
++    // these writes and only this worker can recycle its storage.
++    if (active && result != CT_FEED_STALE && id.ticket == ct_current(x).ticket) {
++        ct_feed_result old = append_bank(active, s, CT_STEADY_AHEAD, final, end);
++        // An active bank missing required raw history is an error; never
++        // mask it behind an OK result from a pending/replacement bank.
++        if (old == CT_FEED_GAP)
++            result = CT_FEED_GAP;
++        else if (result == CT_FEED_WAIT)
++            result = old;
++        if (final && atomic_load_explicit(&active->final_limit,
++                                          memory_order_acquire) >= 0)
++            atomic_store_explicit(&x->final_ticket, id.ticket,
++                                  memory_order_release);
++    }
++    if (final && id.ticket == ct_current(x).ticket) {
++        bool have_bank = (active &&
++            atomic_load_explicit(&active->final_limit, memory_order_acquire) >= 0) ||
++            (pending &&
++            atomic_load_explicit(&pending->final_limit, memory_order_acquire) >= 0);
++        if (!have_bank && ct_cursor(x) / CT_Q >= end)
++            atomic_store_explicit(&x->final_ticket, id.ticket,
++                                  memory_order_release);
++    }
++done:
++    atomic_flag_clear_explicit(&x->writing, memory_order_release);
++    return result;
++}
++ct_feed_result ct_feed(ct_exchange *x, ct_intent id, const ct_source *s)
++{
++    return feed_impl(x, id, s, false);
++}
++ct_feed_result ct_feed_final(ct_exchange *x, ct_intent id, const ct_source *s)
++{
++    return feed_impl(x, id, s, true);
++}
++
++int ct_pull(ct_exchange *x, float *out[2], int n, ct_span *span)
++{
++    if (!x || !out || !out[0] || !out[1] || n < 1 || (unsigned)n > x->max_io)
++        return 0;
++    // This load is the decision for the whole I/O quantum. Bytes already
++    // submitted (or currently being committed) cannot be revoked.
++    ct_intent id = ct_current(x);
++    int64_t head = ct_cursor(x);
++    if (id.epoch != atomic_load_explicit(&x->sink_epoch, memory_order_relaxed) ||
++        head < 0 || head > INT64_MAX - (int64_t)n * 4 * CT_Q)
++        return 0;
++    struct bank *a = x->active < 0 ? NULL : &x->b[x->active];
++    int best = -1;
++    for (int i = 0; i < SLOTS; ++i) {
++        struct bank *b = &x->b[i];
++        if (!inspect(b))
++            continue;
++        if (b->id.ticket != id.ticket || (a && a->rate == b->rate)) {
++            retire(b);
++            continue;
++        }
++        if (b->anchor > head) {
++            release_inspection(b);
++            continue;
++        }
++        uint64_t delta = head - b->anchor;
++        uint64_t at = delta / b->rate + (delta % b->rate >= (b->rate + 1) / 2);
++        uint64_t limit = atomic_load_explicit(&b->put, memory_order_acquire);
++        int64_t fl = atomic_load_explicit(&b->final_limit, memory_order_acquire);
++        if (fl >= 0 && limit > (uint64_t)fl)
++            limit = (uint64_t)fl;
++        uint64_t skip = at < limit ? at : limit;
++        // Source head is monotonic inside an epoch. The retired prefix is
++        // never heard and can be replenished by this same renderer.
++        atomic_store_explicit(&b->take, skip, memory_order_release);
++        bool ready = atomic_load_explicit(&b->final_ready, memory_order_acquire);
++        bool eligible = limit - skip >= CT_RESERVE ||
++                        (ready && limit > skip);
++        if (eligible && best < 0) {
++            best = i;
++        } else {
++            release_inspection(b);
++        }
++    }
++    if (best >= 0) {
++        struct bank *b = &x->b[best];
++        int f = 0;
++        if (a) {
++            uint64_t take = atomic_load_explicit(&a->take, memory_order_relaxed);
++            uint64_t avail = atomic_load_explicit(&a->put, memory_order_acquire) - take;
++            f = avail < XFADE ? (int)avail : XFADE;
++            float previous[2][XFADE], *planes[] = {previous[0], previous[1]};
++            copy_out(a, take, planes, f);
++            for (int c = 0; c < 2; ++c)
++                for (int j = 0; j < f; ++j) {
++                    float sample = previous[c][j];
++                    if (j < x->fade_left) {
++                        float w = (x->fade_pos + j + 1.f) / (x->fade_pos + x->fade_left + 1);
++                        sample = x->fade[c][x->fade_pos + j] * (1 - w) + sample * w;
++                    }
++                    x->fade[c][j] = sample;
++                }
++            retire(a);
++        }
++        x->active = best;
++        x->fade_pos = 0;
++        x->fade_left = f;
++        // 'take' was set before this transition. Only this consumer can
++        // retire ACTIVE once its last reads are complete.
++        atomic_store_explicit(&b->state, ACTIVE, memory_order_release);
++        a = b;
++    }
++    if (!a)
++        return 0;
++    uint64_t take = atomic_load_explicit(&a->take, memory_order_relaxed);
++    uint64_t limit = atomic_load_explicit(&a->put, memory_order_acquire);
++    int64_t fl = atomic_load_explicit(&a->final_limit, memory_order_acquire);
++    if (fl >= 0 && limit > (uint64_t)fl)
++        limit = (uint64_t)fl;
++    uint64_t avail = limit > take ? limit - take : 0;
++    int got = n;
++    if (avail < (uint64_t)n) {
++        if (!atomic_load_explicit(&a->final_ready, memory_order_acquire) ||
++            avail == 0)
++            return 0;
++        got = (int)avail;
++    }
++    copy_out(a, take, out, got);
++    int blend = got < x->fade_left ? got : x->fade_left;
++    for (int c = 0; c < 2; ++c)
++        for (int j = 0; j < blend; ++j) {
++            float w = (x->fade_pos + j + 1.f) / (x->fade_pos + x->fade_left + 1);
++            out[c][j] = x->fade[c][x->fade_pos + j] * (1 - w) + out[c][j] * w;
++        }
++    x->fade_left -= blend;
++    x->fade_pos += blend;
++    if (span)
++        *span = (ct_span){head, a->rate, (size_t)got};
++    atomic_store_explicit(&a->take, take + got, memory_order_release);
++    atomic_store_explicit(&x->cursor, head + (int64_t)got * a->rate,
++                          memory_order_release);
++    return got;
++}
++
++bool ct_final_done(ct_exchange *x)
++{
++    if (!x)
++        return false;
++    ct_intent id = ct_current(x);
++    if (!id.epoch ||
++        atomic_load_explicit(&x->sink_epoch, memory_order_acquire) != id.epoch ||
++        atomic_load_explicit(&x->final_ticket, memory_order_acquire) != id.ticket)
++        return false;
++    int ai = x->active;
++    if (ai >= 0) {
++        struct bank *b = &x->b[ai];
++        uint64_t put = atomic_load_explicit(&b->put, memory_order_acquire);
++        uint64_t take = atomic_load_explicit(&b->take, memory_order_acquire);
++        int64_t fl = atomic_load_explicit(&b->final_limit, memory_order_acquire);
++        uint64_t limit = fl >= 0 && put > (uint64_t)fl ? (uint64_t)fl : put;
++        if (limit > take || fl < 0 ||
++            (b->id.ticket == id.ticket &&
++             !atomic_load_explicit(&b->final_ready, memory_order_acquire)))
++            return false;
++    }
++    for (int i = 0; i < SLOTS; ++i) {
++        if (i == ai)
++            continue;
++        struct bank *b = &x->b[i];
++        int state = atomic_load_explicit(&b->state, memory_order_acquire);
++        if (state == FREE || state == RETIRED || state == ACTIVE ||
++            state == INSPECT)
++            continue;
++        if (state == PRIVATE) {
++            if (b->id.ticket == id.ticket) {
++                uint64_t put = atomic_load_explicit(&b->put, memory_order_acquire);
++                uint64_t take = atomic_load_explicit(&b->take, memory_order_acquire);
++                int64_t fl = atomic_load_explicit(&b->final_limit, memory_order_acquire);
++                uint64_t limit = fl >= 0 && put > (uint64_t)fl ? (uint64_t)fl : put;
++                if (!atomic_load_explicit(&b->final_ready, memory_order_acquire) ||
++                    limit > take)
++                    return false;
++            }
++            continue;
++        }
++        if (!inspect(b))
++            return false;
++        bool remain = false;
++        if (b->id.ticket == id.ticket) {
++            uint64_t put = atomic_load_explicit(&b->put, memory_order_acquire);
++            uint64_t take = atomic_load_explicit(&b->take, memory_order_acquire);
++            int64_t fl = atomic_load_explicit(&b->final_limit, memory_order_acquire);
++            uint64_t limit = fl >= 0 && put > (uint64_t)fl ? (uint64_t)fl : put;
++            remain = limit > take ||
++                !atomic_load_explicit(&b->final_ready, memory_order_acquire);
++        }
++        release_inspection(b);
++        if (remain)
++            return false;
++    }
++    return true;
++}
+diff --git a/audio/out/cili_tempo_exchange.h b/audio/out/cili_tempo_exchange.h
+new file mode 100644
+index 0000000..08dce5e
+--- /dev/null
++++ b/audio/out/cili_tempo_exchange.h
+@@ -0,0 +1,55 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++#ifndef CILI_TEMPO_EXCHANGE_H
++#define CILI_TEMPO_EXCHANGE_H
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++typedef struct ct_exchange ct_exchange;
++typedef struct { uint64_t epoch, ticket; } ct_intent;
++typedef struct { int64_t source_q; uint32_t rate_q; size_t n; } ct_span;
++// Immutable ORIGINAL (pre-tempo) PCM. 'first' counts 48 kHz source frames.
++typedef struct { const float *plane[2]; int64_t first; int n; } ct_source;
++typedef enum { CT_FEED_OK, CT_FEED_WAIT, CT_FEED_STALE, CT_FEED_GAP,
++               CT_FEED_BUSY, CT_FEED_INVALID } ct_feed_result;
++enum { CT_HZ = 48000, CT_CHANNELS = 2, CT_Q = 65536, CT_RESERVE = 9600,
++       CT_STEADY_AHEAD = 13440, CT_HISTORY = 3840, CT_MAX_IO = 2048,
++       CT_CATCHUP_SLICES = 2 };
++
++// One serialized controller, one producer operation, one output consumer.
++// Use one worker in production; overlapping feed attempts return BUSY.
++// Never call create/destroy with the worker or consumer still in flight.
++// max_io is the confirmed route/format maximum, not its average quantum.
++// Preflight support; keep stock/R4 as the owner for an unsupported route.
++ct_exchange *ct_create(unsigned max_io);
++void ct_destroy(ct_exchange *);
++ct_intent ct_request(ct_exchange *, float rate); // same Q16 rate is a no-op
++ct_intent ct_invalidate(ct_exchange *, float rate); // new source / seek / route
++ct_intent ct_current(ct_exchange *);
++int64_t ct_cursor(ct_exchange *); // next NOT yet submitted, in source Q16 frames
++
++// Sink owner ONLY (exclusive of pull). Call once after epoch invalidation;
++// no PCM is admitted for the new epoch until this reset acknowledges it.
++bool ct_reset_output(ct_exchange *, ct_intent, int64_t source_q);
++
++// Worker-only; never invoke from the sink. The source span belongs to
++// id.epoch, contains real continuous source frames, and remains immutable
++// until return. Retain needed input across calls; a missing prefix returns
++// CT_FEED_GAP (not a request to silently reset/restart at a different PTS).
++// WAIT means not enough space/input/slots, not an error. Appends for the
++// active rate through the same WSOLA state; may also prepare one new rate.
++ct_feed_result ct_feed(ct_exchange *, ct_intent, const ct_source *);
++
++// Same as ct_feed, and declares s->first + s->n as the final source end of
++// the epoch. Once a bank has received all of its raw source (or produced its
++// complete output span), it may flush WSOLA lookahead and ct_pull may return
++// a shorter final block (never fabricated samples) before exhaustion.
++ct_feed_result ct_feed_final(ct_exchange *, ct_intent, const ct_source *);
++
++// RT-safe. For n <= the configured max_io, returns n and the actual selected source
++// interval. Only after ct_feed_final is known for the epoch may a final call
++// return 0 < got < n; otherwise returns 0 with no fabricated output/cursor
++// advancement.
++int ct_pull(ct_exchange *, float *out[2], int n, ct_span *);
++bool ct_final_done(ct_exchange *);
++#endif
+diff --git a/player/audio.c b/player/audio.c
+index 34f814f..1ab9ea7 100644
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -32,6 +32,7 @@
+ 
+ #include "audio/format.h"
+ #include "audio/out/ao.h"
++#include "audio/out/cili_exchange_host.h"
+ #include "demux/demux.h"
+ #include "filters/f_async_queue.h"
+ #include "filters/f_decoder_wrapper.h"
+@@ -54,6 +55,14 @@ static void update_speed_filters(struct MPContext *mpctx)
+     if (!ao_c)
+         return;
+ 
++    if (ao_c->exchange && cili_host_is_enabled(ao_c->exchange)) {
++        // The exchange host owns the single tempo stage. The filter chain
++        // passes unscaled raw PCM; forcing every speed filter neutral avoids
++        // double tempo or double resampling.
++        mp_output_chain_set_audio_speed(ao_c->filter, 1.0, 1.0, 1.0);
++        return;
++    }
++
+     double pitch = mpctx->opts->playback_pitch;
+     double speed = mpctx->opts->playback_speed;
+     double resample = mpctx->speed_factor_a;
+@@ -200,6 +209,23 @@ void update_playback_speed(struct MPContext *mpctx)
+     mpctx->video_speed = mpctx->opts->playback_speed * mpctx->speed_factor_v;
+ 
+     update_speed_filters(mpctx);
++
++    struct ao_chain *ao_c = mpctx->ao_chain;
++    if (ao_c && ao_c->exchange && cili_host_is_enabled(ao_c->exchange)) {
++        double rate = mpctx->audio_speed;
++        bool ok = mpctx->opts->pitch_correction &&
++                  fabs(mpctx->opts->playback_pitch - 1.0) < 1e-9 &&
++                  fabs(mpctx->speed_factor_a - 1.0) < 1e-9 &&
++                  !mpctx->display_sync_active &&
++                  isfinite(rate) && rate >= 0.25 && rate <= 4.0;
++        if (!ok || !cili_host_set_rate(ao_c->exchange, (float)rate)) {
++            // Unsupported runtime mode: return to the stock R4 audio path.
++            ao_c->exchange_disabled = true;
++            cili_host_set_enabled(ao_c->exchange, false);
++            ao_c->exchange = NULL;
++            reload_audio_output(mpctx);
++        }
++    }
+ }
+ 
+ static bool has_video_track(struct MPContext *mpctx)
+@@ -221,6 +247,14 @@ static void ao_chain_reset_state(struct ao_chain *ao_c)
+     // NOFLUSH resets media PTS but leaves the AO running. Count only new
+     // PCM. The old wall time is still included once by ao_get_delay().
+     ao_c->timeline.count = 0;
++    if (ao_c->exchange && cili_host_is_enabled(ao_c->exchange)) {
++        ao_c->exchange_span_seq = cili_host_clock_head(ao_c->exchange);
++        ao_c->exchange_hold = true;
++        ao_c->exchange_drained_src_q = 0;
++        ao_c->exchange_last_end_ns = 0;
++        ao_c->exchange_driver_delay = 0;
++        ao_c->exchange_frames_after_reset = 0;
++    }
+     ao_c->ao_underrun = false;
+     ao_c->last_out_pts = MP_NOPTS_VALUE;
+     ao_c->out_eof = false;
+@@ -247,13 +281,18 @@ void reset_audio_state(struct MPContext *mpctx)
+ void uninit_audio_out(struct MPContext *mpctx)
+ {
+     struct ao_chain *ao_c = mpctx->ao_chain;
++    struct cili_exchange_host *exchange = NULL;
+     if (ao_c) {
++        exchange = ao_c->exchange;
++        ao_c->exchange = NULL;
+         ao_c->timeline = (struct mp_audio_timeline){0};
+         ao_c->ao_queue = NULL;
+         TA_FREEP(&ao_c->queue_filter);
+         ao_c->ao = NULL;
+     }
+     if (mpctx->ao) {
++        if (!exchange)
++            exchange = ao_cili_get_host(mpctx->ao);
+         // Note: with gapless_audio, stop_play is not correctly set
+         if ((mpctx->opts->gapless_audio || mpctx->stop_play == AT_END_OF_FILE) &&
+             ao_is_playing(mpctx->ao) && !get_internal_paused(mpctx))
+@@ -265,6 +304,8 @@ void uninit_audio_out(struct MPContext *mpctx)
+ 
+         mp_notify(mpctx, MPV_EVENT_AUDIO_RECONFIG, NULL);
+     }
++    if (exchange)
++        cili_host_destroy(exchange);
+     mpctx->ao = NULL;
+     TA_FREEP(&mpctx->ao_filter_fmt);
+ }
+@@ -356,6 +397,10 @@ static void ao_chain_set_ao(struct ao_chain *ao_c, struct ao *ao)
+         audio_update_volume(ao_c->mpctx);
+     }
+ 
++    struct cili_exchange_host *h = ao_cili_get_host(ao_c->ao);
++    ao_c->exchange =
++        (h && cili_host_is_enabled(h) && !ao_c->exchange_disabled) ? h : NULL;
++
+     if (ao_c->filter->ao_needs_update)
+         mp_output_chain_set_ao(ao_c->filter, ao_c->ao);
+ 
+@@ -397,6 +442,10 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
+         (mpctx->ao && opts->gapless_audio > 0))
+     {
+         ao_chain_set_ao(ao_c, mpctx->ao);
++        if (ao_c->exchange) {
++            update_speed_filters(mpctx);
++            cili_host_set_rate(ao_c->exchange, (float)mpctx->audio_speed);
++        }
+         talloc_free(out_fmt);
+         return 0;
+     }
+@@ -504,6 +553,26 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
+     bool eof = mpctx->audio_status == STATUS_EOF;
+     ao_set_paused(mpctx->ao, get_internal_paused(mpctx), eof);
+ 
++    if (!ao_c->exchange_disabled && !mpctx->encode_lavc_ctx &&
++        opts->pitch_correction &&
++        fabs(opts->playback_pitch - 1.0) < 1e-9 &&
++        fabs(mpctx->speed_factor_a - 1.0) < 1e-9 &&
++        !mpctx->display_sync_active && !opts->audio_stream_silence &&
++        mpctx->audio_speed >= 0.25 && mpctx->audio_speed <= 4.0 &&
++        ao_cili_exchange_supported(mpctx->ao))
++    {
++        struct cili_exchange_host *h =
++            cili_host_create((float)mpctx->audio_speed);
++        if (h) {
++            ao_cili_set_host(mpctx->ao, h);
++            ao_c->exchange = h;
++            ao_c->exchange_span_seq = 0;
++            ao_c->exchange_epoch_seen = 0;
++            ao_c->exchange_drained_src_q = 0;
++            update_speed_filters(mpctx);
++        }
++    }
++
+     ao_chain_set_ao(ao_c, mpctx->ao);
+ 
+     audio_update_volume(mpctx);
+@@ -655,9 +724,108 @@ init_error:
+ 
+ // Return pts value corresponding to the start point of audio written to the
+ // ao queue so far.
++// Drain newly committed exchange spans into the R4 timeline and video delay.
++// Runs on the player core thread; the callback only writes lock-free rings.
++void audio_exchange_sync(struct MPContext *mpctx)
++{
++    struct ao_chain *ao_c = mpctx->ao_chain;
++    if (!ao_c || !ao_c->exchange || !cili_host_is_enabled(ao_c->exchange))
++        return;
++    struct cili_exchange_host *h = ao_c->exchange;
++    uint64_t seq = ao_c->exchange_span_seq;
++    struct cili_commit_span spans[64];
++    for (;;) {
++        int skipped = 0;
++        int n = cili_host_clock_read(h, &seq, spans, 64, &skipped);
++        if (skipped > 0) {
++            ao_c->timeline.count = 0;
++            ao_c->timeline.active = false;
++        }
++        for (int i = 0; i < n; i++) {
++            struct cili_commit_span *s = &spans[i];
++            if (ao_c->exchange_hold) {
++                if (s->epoch_serial == ao_c->exchange_epoch_seen)
++                    continue; // still the pre-seek hardware tail
++                ao_c->exchange_hold = false;
++                ao_c->exchange_epoch_seen = s->epoch_serial;
++                ao_c->timeline.count = 0;
++                ao_c->timeline.active = false;
++                ao_c->exchange_drained_src_q = s->src_start_q;
++            }
++            if (s->epoch_serial != ao_c->exchange_epoch_seen) {
++                ao_c->exchange_epoch_seen = s->epoch_serial;
++                ao_c->timeline.count = 0;
++                ao_c->timeline.active = false;
++                ao_c->exchange_drained_src_q = s->src_start_q;
++            }
++            if (s->kind != 0) {
++                ao_c->timeline.count = 0;
++                ao_c->timeline.active = false;
++                ao_c->last_out_pts = s->end_pts;
++                ao_c->exchange_drained_src_q = s->src_end_q;
++                ao_c->exchange_last_end_ns = s->end_ns;
++                continue;
++            }
++            mp_audio_append(&ao_c->timeline,
++                            s->n / (double)CT_HZ,
++                            s->rate_q / (double)CT_Q);
++            if (s->src_end_q > ao_c->exchange_drained_src_q &&
++                s->end_pts != MP_NOPTS_VALUE)
++                mpctx->delay +=
++                    (s->src_end_q - ao_c->exchange_drained_src_q) /
++                    ((double)CT_Q * CT_HZ);
++            ao_c->exchange_drained_src_q = s->src_end_q;
++            ao_c->last_out_pts = s->end_pts;
++            ao_c->exchange_last_end_ns = s->end_ns;
++        }
++        if (n < 64)
++            break;
++    }
++    ao_c->exchange_span_seq = seq;
++
++    uint32_t es = cili_host_epoch_serial(h);
++    if (ao_c->exchange_hold) {
++        if (es && es != ao_c->exchange_epoch_seen) {
++            ao_c->exchange_hold = false;
++            ao_c->exchange_epoch_seen = es;
++            ao_c->timeline.count = 0;
++            ao_c->timeline.active = false;
++            ao_c->exchange_drained_src_q = 0;
++            ao_c->last_out_pts = cili_host_epoch_pts0(h);
++            ao_c->exchange_last_end_ns = 0;
++        } else {
++            ao_c->timeline.count = 0;
++            ao_c->timeline.active = false;
++            ao_c->last_out_pts = MP_NOPTS_VALUE;
++            ao_c->exchange_last_end_ns = 0;
++            ao_c->exchange_driver_delay = 0;
++            return;
++        }
++    }
++    if (es && es != ao_c->exchange_epoch_seen) {
++        // A fresh epoch began but has not committed PCM yet: its first raw
++        // sample is the next media position.
++        ao_c->exchange_epoch_seen = es;
++        ao_c->timeline.count = 0;
++        ao_c->timeline.active = false;
++        ao_c->exchange_drained_src_q = 0;
++        ao_c->last_out_pts = cili_host_epoch_pts0(h);
++        ao_c->exchange_last_end_ns = 0;
++    }
++    int64_t end_ns = ao_c->exchange_last_end_ns;
++    int64_t now = mp_time_ns();
++    ao_c->exchange_driver_delay =
++        end_ns > 0 ? MPMAX(0, MP_TIME_NS_TO_S(end_ns - now)) : 0;
++}
++
+ double written_audio_pts(struct MPContext *mpctx)
+ {
+-    return mpctx->ao_chain ? mpctx->ao_chain->last_out_pts : MP_NOPTS_VALUE;
++    struct ao_chain *ao_c = mpctx->ao_chain;
++    if (ao_c && ao_c->exchange && cili_host_is_enabled(ao_c->exchange)) {
++        audio_exchange_sync(mpctx);
++        return ao_c->last_out_pts;
++    }
++    return ao_c ? ao_c->last_out_pts : MP_NOPTS_VALUE;
+ }
+ 
+ // Return pts value corresponding to currently playing audio adjusted for AO delay
+@@ -674,8 +842,10 @@ double playing_audio_pts_ahead(struct MPContext *mpctx, double seconds)
+     double pts = written_audio_pts(mpctx);
+     if (pts == MP_NOPTS_VALUE || !mpctx->ao)
+         return pts;
+-    double delay = ao_get_delay(mpctx->ao) - seconds;
+     struct ao_chain *c = mpctx->ao_chain;
++    bool ex = c->exchange && cili_host_is_enabled(c->exchange);
++    double delay = (ex ? c->exchange_driver_delay : ao_get_delay(mpctx->ao))
++                   - seconds;
+     if (!c->timeline.active)
+         return pts - delay * mpctx->audio_speed;
+     // Do not report a PTS on the new media axis for retained old audio,
+@@ -776,8 +946,15 @@ static void ao_process(struct mp_filter *f)
+         mpctx->shown_aframes += samples;
+         // A speed command does not retime samples already in the AO.
+         // Record the speed stamped by the filter, not the latest request.
++        bool ex_active = ao_c->exchange && cili_host_is_enabled(ao_c->exchange);
++        if (ex_active)
++            ao_c->exchange_frames_after_reset++;
+         double speed = mpctx->audio_speed;
+-        if (mpctx->opts->vo->video_sync == VS_DEFAULT &&
++        if (ex_active) {
++            // The raw frame is queued for the exchange AO; committed output
++            // spans feed the timeline from the actual output callback.
++            speed = 1.0;
++        } else if (mpctx->opts->vo->video_sync == VS_DEFAULT &&
+             mpctx->opts->pitch_correction && mpctx->opts->playback_pitch == 1 &&
+             mpctx->vo_chain && !ao_untimed(ao_c->ao) &&
+             af_fmt_is_pcm(mp_aframe_get_format(af))) {
+@@ -792,9 +969,10 @@ static void ao_process(struct mp_filter *f)
+             mp_audio_forget(&ao_c->timeline);
+         }
+         double real_samplerate = mp_aframe_get_rate(af) / speed;
+-        if (mpctx->video_status != STATUS_EOF)
++        if (!ex_active && mpctx->video_status != STATUS_EOF)
+             mpctx->delay += samples / real_samplerate;
+-        ao_c->last_out_pts = mp_aframe_end_pts(af);
++        if (!ex_active)
++            ao_c->last_out_pts = mp_aframe_end_pts(af);
+         update_throttle(mpctx);
+ 
+         // Gapless case: the AO is still playing from previous file. It makes
+@@ -897,6 +1075,11 @@ void audio_start_ao(struct MPContext *mpctx)
+     double pts = MP_NOPTS_VALUE;
+     if (!get_sync_pts(mpctx, &pts))
+         return;
++    if (ao_c->exchange && cili_host_is_enabled(ao_c->exchange))
++    {
++        ao_cili_prime(ao_c->ao);
++        cili_host_prepare_sync(ao_c->exchange);
++    }
+     double apts = playing_audio_pts(mpctx);
+     if (pts != MP_NOPTS_VALUE && apts != MP_NOPTS_VALUE && pts < apts &&
+         mpctx->video_status != STATUS_EOF)
+@@ -938,6 +1121,9 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+     struct ao_chain *ao_c = mpctx->ao_chain;
+     if (!ao_c)
+         return;
++    bool ex_active = ao_c->exchange && cili_host_is_enabled(ao_c->exchange);
++    if (ex_active)
++        audio_exchange_sync(mpctx);
+ 
+     // A route event prevents *new* admissions. Finish a mixed-rate tail
+     // before returning to stock timing. The host must revalidate the route
+@@ -975,8 +1161,8 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+         // video, and gapless has no advantages anyway. So block doing anything
+         // until the old audio is fully played.
+         // (Buggy if AO underruns.)
+-        if (!ao_c->timeline.active && mpctx->ao && ao_is_playing(mpctx->ao) &&
+-            mpctx->video_status != STATUS_EOF) {
++        if (!ex_active && !ao_c->timeline.active && mpctx->ao &&
++            ao_is_playing(mpctx->ao) && mpctx->video_status != STATUS_EOF) {
+             MP_VERBOSE(mpctx, "blocked, waiting for old audio to play\n");
+             ok = false;
+         }
+@@ -990,7 +1176,8 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+         // A full queue after NOFLUSH may contain *only* pre-seek PCM.
+         // Keep STATUS_SYNCING until we clip the first new frame to the target.
+         if (ao_c->ao && mp_async_queue_is_full(ao_c->ao_queue) &&
+-            (!ao_c->timeline.active || ao_c->timeline.count)) {
++            (ex_active ? ao_c->exchange_frames_after_reset > 0
++                       : (!ao_c->timeline.active || ao_c->timeline.count))) {
+             mpctx->audio_status = STATUS_READY;
+             mp_wakeup_core(mpctx);
+             MP_VERBOSE(mpctx, "audio ready\n");
+@@ -1008,7 +1195,9 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+     {
+         // Should be playing, but somehow isn't.
+ 
+-        if (ao_c->out_eof && !mp_async_queue_get_frames(ao_c->ao_queue)) {
++        bool ex_empty = ex_active && cili_host_exhausted(ao_c->exchange);
++        if (ao_c->out_eof && !mp_async_queue_get_frames(ao_c->ao_queue) &&
++            (!ex_active || ex_empty)) {
+             MP_VERBOSE(mpctx, "AO signaled EOF (while in state %s)\n",
+                        mp_status_str(mpctx->audio_status));
+             mpctx->audio_status = STATUS_EOF;
+@@ -1021,18 +1210,24 @@ void fill_audio_out_buffers(struct MPContext *mpctx)
+                 MP_WARN(mpctx, "Audio device underrun detected.\n");
+                 // The stopped pull callback exhausted its pending frame.
+                 // Preserve frames queued since then, never count prior audio.
+-                int rate, format;
+-                struct mp_chmap channels;
+-                ao_get_format(ao_c->ao, &rate, &format, &channels);
+-                mp_audio_keep(&ao_c->timeline,
+-                    mp_async_queue_get_samples(ao_c->ao_queue) / (double)rate);
++                if (ex_active) {
++                    mp_audio_forget(&ao_c->timeline);
++                } else {
++                    int rate, format;
++                    struct mp_chmap channels;
++                    ao_get_format(ao_c->ao, &rate, &format, &channels);
++                    mp_audio_keep(&ao_c->timeline,
++                        mp_async_queue_get_samples(ao_c->ao_queue) /
++                            (double)rate);
++                }
+                 ao_c->ao_underrun = true;
+                 mp_wakeup_core(mpctx);
+                 ao_c->underrun = true;
+             }
+ 
+             // Wait until buffers are filled before recovering underrun.
+-            if (ao_c->out_eof || mp_async_queue_is_full(ao_c->ao_queue)) {
++            if (ao_c->out_eof || mp_async_queue_is_full(ao_c->ao_queue) ||
++                (ex_active && cili_host_has_pending_raw(ao_c->exchange))) {
+                 MP_VERBOSE(mpctx, "restarting audio after underrun\n");
+                 ao_start(mpctx->ao_chain->ao);
+                 ao_c->ao_underrun = false;
+diff --git a/player/client.c b/player/client.c
+index e08a421..871b892 100644
+--- a/player/client.c
++++ b/player/client.c
+@@ -1290,7 +1290,6 @@ struct setproperty_request {
+     int *rate_used;
+     uint64_t generation;
+     bool explicit_rate;
+-    bool auto_generation;
+     struct MPContext *mpctx;
+     const char *name;
+     int format;
+@@ -1316,9 +1315,10 @@ static void setproperty_fn(void *arg)
+     }
+ 
+     struct MPContext *m = req->mpctx;
++    audio_exchange_sync(m);
+     bool is_speed = strcmp(req->name, "speed") == 0;
+     uint64_t last_generation = req->client ? req->client->rate_generation : 0;
+-    if (is_speed && req->explicit_rate && !req->auto_generation &&
++    if (is_speed && req->explicit_rate &&
+         req->generation <= last_generation)
+     {
+         // A late command from an older intent must not reopen or retime
+@@ -1327,8 +1327,6 @@ static void setproperty_fn(void *arg)
+             *req->rate_used = -1;
+         req->status = MPV_ERROR_COMMAND;
+     } else {
+-        if (is_speed && req->explicit_rate && req->auto_generation)
+-            req->generation = last_generation + 1;
+         struct ao_chain *c = m->ao_chain;
+         bool admit = is_speed && c && c->ao && m->ao == c->ao &&
+             !c->ao_underrun && !c->underrun && !c->out_eof &&
+@@ -1412,34 +1410,42 @@ int cili_speed_cmd(mpv_handle *ctx, double rate, uint64_t generation, int *used)
+     return req.status;
+ }
+ 
+-int cili_fixed_speed(mpv_handle *ctx, double rate, int *used)
++// Advance only the per-handle speed-command generation. This is for load /
++// seek / ordinary lifecycle gates and must not mark an audio route invalid.
++void cili_speed_gate(mpv_handle *ctx, uint64_t generation)
+ {
+-    if (!ctx || !used || !isfinite(rate) || rate <= 0) {
+-        if (used)
+-            *used = 0;
+-        return MPV_ERROR_INVALID_PARAMETER;
+-    }
+-    *used = 0;
+-    if (!ctx->mpctx->initialized)
+-        return MPV_ERROR_UNINITIALIZED;
+-    struct setproperty_request req = {
+-        .mpctx = ctx->mpctx, .name = "speed", .format = MPV_FORMAT_DOUBLE,
+-        .data = &rate, .rate_used = used, .explicit_rate = true,
+-        .auto_generation = true, .client = ctx,
+-    };
+-    run_locked(ctx, setproperty_fn, &req);
+-    return req.status;
++    if (!ctx || !ctx->mpctx->initialized)
++        return;
++    lock_core(ctx);
++    if (generation > ctx->rate_generation)
++        ctx->rate_generation = generation;
++    unlock_core(ctx);
+ }
+ 
+-void cili_route_invalid(mpv_handle *ctx, uint64_t generation)
++// Only call from a real audio-route change notification. Advances the speed
++// generation and requests an AO rebuild so latency/route support are
++// revalidated on the actual new route; the timeline is cleared by the normal
++// uninit_audio_out() path that owns that state.
++void cili_route_revalidate(mpv_handle *ctx, uint64_t generation)
+ {
+     if (!ctx || !ctx->mpctx->initialized)
+         return;
+     lock_core(ctx);
+     if (generation > ctx->rate_generation)
+         ctx->rate_generation = generation;
+-    if (ctx->mpctx->ao_chain)
+-        mp_audio_route_changed(&ctx->mpctx->ao_chain->timeline);
++    struct MPContext *mpctx = ctx->mpctx;
++    if (mpctx->ao && mpctx->ao_chain) {
++        double target = mpctx->video_pts;
++        if (target == MP_NOPTS_VALUE)
++            target = playing_audio_pts(mpctx);
++        mpctx->ao_chain->timeline.route_invalid = true;
++        mp_audio_forget(&mpctx->ao_chain->timeline);
++        ao_request_reload(mpctx->ao);
++        if (target != MP_NOPTS_VALUE && isfinite(target) && target > 0) {
++            queue_seek(mpctx, MPSEEK_ABSOLUTE, target, MPSEEK_EXACT, 0);
++            mp_wakeup_core(mpctx);
++        }
++    }
+     unlock_core(ctx);
+ }
+ 
+diff --git a/player/core.h b/player/core.h
+index 623a421..55877e9 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -23,6 +23,7 @@
+ 
+ #include "audio/aframe.h"
+ #include "audio_timeline.h"
++#include <stdint.h>
+ #include "clipboard/clipboard.h"
+ #include "common/common.h"
+ #include "filters/f_output_chain.h"
+@@ -219,6 +220,16 @@ struct ao_chain {
+     bool ao_underrun;   // last known AO state
+     bool underrun;      // for cache pause logic
+     struct mp_audio_timeline timeline;
++    // Cancellable tempo exchange AO mode (NULL when using the stock path).
++    struct cili_exchange_host *exchange;
++    uint64_t exchange_span_seq;
++    uint32_t exchange_epoch_seen;
++    int64_t exchange_drained_src_q;
++    int64_t exchange_last_end_ns;
++    double exchange_driver_delay;
++    bool exchange_disabled;
++    bool exchange_hold;     // seek/reset: ignore old epoch until source restart
++    uint32_t exchange_frames_after_reset;
+ };
+ 
+ /* Note that playback can be paused, stopped, etc. at any time. While paused,
+@@ -519,6 +530,7 @@ void reinit_audio_decoder(struct MPContext *mpctx);
+ int reinit_audio_filters(struct MPContext *mpctx);
+ double playing_audio_pts(struct MPContext *mpctx);
+ double playing_audio_pts_ahead(struct MPContext *mpctx, double seconds);
++void audio_exchange_sync(struct MPContext *mpctx);
+ void fill_audio_out_buffers(struct MPContext *mpctx);
+ double written_audio_pts(struct MPContext *mpctx);
+ void clear_audio_output_buffers(struct MPContext *mpctx);
+diff --git a/player/video.c b/player/video.c
+index 7f21467..8c3087d 100644
+--- a/player/video.c
++++ b/player/video.c
+@@ -635,6 +635,7 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
+ {
+     struct MPOpts *opts = mpctx->opts;
+     struct vo *vo = mpctx->video_out;
++    audio_exchange_sync(mpctx);
+ 
+     // First frame after a reset while audio is already playing: the chain was
+     // started mid-playback (track switch, disc stream delivering again), or a
