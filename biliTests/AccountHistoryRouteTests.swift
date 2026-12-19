@@ -103,6 +103,38 @@ final class AccountHistoryRouteTests: XCTestCase {
         XCTAssertTrue(entry.videoItem.isPGCEpisode)
         XCTAssertNil(entry.videoItem.aid)
     }
+    func testArchiveDetailUsesCanonicalEpisodeRedirectWithoutLosingResumePosition() throws {
+        let seed = try JSONDecoder().decode(VideoItem.self, from: Data(
+            #"{"bvid":"BV1Fixture","title":"fixture","historyResumeTime":95,"historyCID":654}"#.utf8))
+        let detail = try JSONDecoder().decode(VideoItem.self, from: Data(
+            #"{"bvid":"BV1Fixture","title":"fixture","redirect_url":"https://www.bilibili.com/bangumi/play/ep123?t=20","season_id":456}"#.utf8))
+        let merged = seed.mergingFilledValues(from: detail)
+        XCTAssertEqual(merged.pgcEpisodeID, 123)
+        XCTAssertEqual(merged.pgcSeasonID, 456)
+        XCTAssertEqual(merged.historyCID, 654)
+        XCTAssertEqual(merged.historyResumeTime, 95)
+    }
+
+    func testArchiveDetailDoesNotInventAnEpisodeFromUnrelatedURLsOrCollections() throws {
+        for (route, collection) in [
+            ("https://example.org/bangumi/play/ep123", false),
+            ("https://www.bilibili.com/video/BV1Fixture?next=/bangumi/play/ep123", false),
+            ("https://www.bilibili.com/bangumi/play/ss456", false),
+            ("https://www.bilibili.com/bangumi/play/ep123x", false),
+            ("https://www.bilibili.com/bangumi/play/ep123", true),
+        ] {
+            var fields: [String: Any] = ["bvid": "BV1Fixture", "title": "fixture", "redirect_url": route, "season_id": 456]
+            if collection { fields["ugc_season"] = ["id": 456, "title": "collection", "sections": []] as [String: Any] }
+            let item = try JSONDecoder().decode(VideoItem.self, from: JSONSerialization.data(withJSONObject: fields))
+            XCTAssertFalse(item.isPGCEpisode, route)
+        }
+    }
+    func testStoredEpisodeWinsWithoutBorrowingConflictingRedirectSeason() throws {
+        let data = Data(#"{"bvid":"BV1Fixture","title":"fixture","pgcEpisodeID":55,"redirect_url":"https://www.bilibili.com/bangumi/play/ep123","season_id":456}"#.utf8)
+        let item = try JSONDecoder().decode(VideoItem.self, from: data)
+        XCTAssertEqual(item.pgcEpisodeID, 55)
+        XCTAssertNil(item.pgcSeasonID)
+    }
     private func decodePayload(_ json: String) throws -> DynamicJSONValue {
         try JSONDecoder().decode(DynamicJSONValue.self, from: Data(json.utf8))
     }

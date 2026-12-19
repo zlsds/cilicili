@@ -115,6 +115,7 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
     let contentNotice: String?
     enum CodingKeys: String, CodingKey {
         case bvid, aid, title, pic, desc, duration, pubdate, owner, stat, cid, pages, dimension, historyResumeTime
+        case redirectURL = "redirect_url", apiSeasonID = "season_id"
         case argueInfo = "argue_info"
         case historyCID, recommendReason, recommendationFeedback, pgcSeasonID, pgcEpisodeID, ugcSeason = "ugc_season"
         case isChargingExclusive, isUpowerExclusive = "is_upower_exclusive", isUpowerPlay = "is_upower_play"
@@ -139,9 +140,17 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
         historyCID = try c.opt(.historyCID)
         recommendReason = try c.opt(.recommendReason)
         recommendationFeedback = try c.opt(.recommendationFeedback)
-        pgcSeasonID = try c.opt(.pgcSeasonID)
-        pgcEpisodeID = try c.opt(.pgcEpisodeID)
         ugcSeason = try c.opt(.ugcSeason)
+        let storedEpisodeID: Int? = try c.opt(.pgcEpisodeID)
+        let storedSeasonID: Int? = try c.opt(.pgcSeasonID)
+        // A collection or season landing page is not evidence for a particular episode.
+        let redirect = (try? c.decode(String.self, forKey: .redirectURL)).flatMap { URL(string: $0) }
+        let episodeID = ugcSeason == nil && ["http", "https"].contains(redirect?.scheme?.lowercased() ?? "")
+            ? PgcSeasonRoute.routeID(in: redirect, prefix: "ep") : nil
+        let resolvedEpisodeID = storedEpisodeID ?? episodeID
+        pgcEpisodeID = resolvedEpisodeID
+        let seasonID = try? c.decode(Int.self, forKey: .apiSeasonID)
+        pgcSeasonID = storedSeasonID ?? (episodeID != nil && resolvedEpisodeID == episodeID && (seasonID ?? 0) > 0 ? seasonID : nil)
         isChargingExclusive = c.anyTruthy(.isChargingExclusive, .isUpowerExclusive, .isUpowerPlay, .isUpowerPreview,
             .isChargeVideo, .isChargingArc, .chargingPay) || (c.lossyInt(.elecArcType) ?? 0) > 0
             || Self.isChargingBadgeText(recommendReason)

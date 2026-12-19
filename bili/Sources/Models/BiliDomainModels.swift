@@ -137,6 +137,17 @@ nonisolated struct PgcSeasonRoute: Hashable, Identifiable {
         guard let seasonID = media.seasonID else { return nil }
         self.init(seasonID: seasonID, title: media.title, cover: media.cover)
     }
+    static func routeID(in url: URL?, prefix: String) -> Int? {
+        guard let url, let host = url.host?.lowercased(), host == "bilibili.com" || host.hasSuffix(".bilibili.com")
+        else { return nil }
+        let parts = url.path.split(separator: "/")
+        guard parts.count == 3, parts[0] == "bangumi", parts[1] == "play", parts[2].hasPrefix(prefix) else { return nil }
+        let digits = parts[2].dropFirst(prefix.count)
+        guard !digits.isEmpty, digits.allSatisfy({ $0.isASCII && $0.isNumber }), let id = Int(digits), id > 0 else {
+            return nil
+        }
+        return id
+    }
     func playbackEpisode(in season: PgcSeasonInfo) -> PgcEpisode? {
         guard let episodeID else { return season.preferredPlaybackEpisode }
         return ([season.episodes] + season.sections.map(\.episodes)).joined().first {
@@ -319,8 +330,8 @@ nonisolated struct DynamicPGC: Decodable, Hashable, Sendable {
         jumpURL = text(object["jump_url"]).flatMap { URL(string: $0.normalizedBiliURL()) }.flatMap { url in
             ["https", "http"].contains(url.scheme?.lowercased() ?? "") && url.host != nil ? url : nil
         }
-        episodeID = positiveID(object["epid"]) ?? Self.routeID(in: jumpURL, prefix: "ep")
-        seasonID = positiveID(object["season_id"]) ?? Self.routeID(in: jumpURL, prefix: "ss")
+        episodeID = positiveID(object["epid"]) ?? PgcSeasonRoute.routeID(in: jumpURL, prefix: "ep")
+        seasonID = positiveID(object["season_id"]) ?? PgcSeasonRoute.routeID(in: jumpURL, prefix: "ss")
         badgeText = text(object["badge"]?.objectValueForDynamicParsing?["text"])
         durationText = text(object["duration_text"])
         let stat = object["stat"]?.objectValueForDynamicParsing
@@ -333,17 +344,6 @@ nonisolated struct DynamicPGC: Decodable, Hashable, Sendable {
     var playbackRoute: PgcSeasonRoute? {
         if let episodeID { return PgcSeasonRoute(episodeID: episodeID, seasonID: seasonID, title: title, cover: cover) }
         return seasonID.map { PgcSeasonRoute(seasonID: $0, title: title, cover: cover) }
-    }
-    private static func routeID(in url: URL?, prefix: String) -> Int? {
-        guard let url, let host = url.host?.lowercased(), host == "bilibili.com" || host.hasSuffix(".bilibili.com")
-        else { return nil }
-        let parts = url.path.split(separator: "/")
-        guard parts.count == 3, parts[0] == "bangumi", parts[1] == "play", parts[2].hasPrefix(prefix) else { return nil }
-        let digits = parts[2].dropFirst(prefix.count)
-        guard !digits.isEmpty, digits.allSatisfy({ $0.isASCII && $0.isNumber }), let id = Int(digits), id > 0 else {
-            return nil
-        }
-        return id
     }
     func bodyImages(from images: [DynamicImageItem]) -> [DynamicImageItem] {
         images.filter { image in
