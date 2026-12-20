@@ -230,7 +230,17 @@ nonisolated enum BiliReplyMainListCodec {
     static let pageSize = 20
     enum CodecError: LocalizedError {
         case invalidResponse
-        var errorDescription: String? { "评论 gRPC 接口返回了无法识别的数据" }
+        case missingAccessKey
+        case httpStatus(Int)
+        case grpcStatus(header: String, code: Int)
+        var errorDescription: String? {
+            switch self {
+            case .invalidResponse: return "评论 gRPC 接口返回了无法识别的数据"
+            case .missingAccessKey: return "评论 gRPC 接口缺少有效登录凭证"
+            case .httpStatus(let code): return "评论 gRPC 接口返回 HTTP \(code)"
+            case .grpcStatus(let header, let code): return "评论 gRPC 接口返回 \(header)=\(code)"
+            }
+        }
     }
     static func encodeRequest(oid: Int, type: Int, sort: CommentSort, offset: String?, rpid: Int? = nil) -> Data {
         var request = BiliProtoWriter()
@@ -1003,9 +1013,9 @@ extension BiliAPIClient {
         let context = await videoListenPlaylistRequestContext()
         let effectiveAccessKey = Self.commentsGrpcAccessKey(from: context)
         if requiresAuthentication {
-            guard !effectiveAccessKey.isEmpty else { throw BiliReplyMainListCodec.CodecError.invalidResponse }
+            guard !effectiveAccessKey.isEmpty else { throw BiliReplyMainListCodec.CodecError.missingAccessKey }
         } else if !context.guestModeEnabled && effectiveAccessKey.isEmpty && Self.hasWebSessionCookie(in: context) {
-            throw BiliReplyMainListCodec.CodecError.invalidResponse
+            throw BiliReplyMainListCodec.CodecError.missingAccessKey
         }
         let isAnonymous = effectiveAccessKey.isEmpty
         let primaryCookies = isAnonymous ? context.anonymousCookieHeader : context.cookieHeader
@@ -1024,12 +1034,15 @@ extension BiliAPIClient {
         request.httpMethod = "POST"
         request.httpBody = BiliListenerPlaylistCodec.frame(message)
         let (data, response) = try await self.data(for: request, priority: priority, retryPolicy: retryPolicy)
-        guard let httpResponse = response as? HTTPURLResponse, (200..<300).contains(httpResponse.statusCode) else {
+        guard let httpResponse = response as? HTTPURLResponse else {
             throw BiliReplyMainListCodec.CodecError.invalidResponse
         }
+        guard (200..<300).contains(httpResponse.statusCode) else {
+            throw BiliReplyMainListCodec.CodecError.httpStatus(httpResponse.statusCode)
+        }
         for header in ["bili-status-code", "grpc-status"] {
-            if let status = httpResponse.value(forHTTPHeaderField: header), Int(status) ?? 1 != 0 {
-                throw BiliReplyMainListCodec.CodecError.invalidResponse
+            if let status = httpResponse.value(forHTTPHeaderField: header), (Int(status) ?? 1) != 0 {
+                throw BiliReplyMainListCodec.CodecError.grpcStatus(header: header, code: Int(status) ?? 1)
             }
         }
         return data
@@ -1148,6 +1161,30 @@ extension BiliAPIClient {
     func fetchComments(aid: Int, cursor: String = "", sort: CommentSort = .hot, cookieHeader: String? = nil)
         async throws -> CommentPage
     { try await fetchComments(oid: String(aid), type: 1, cursor: cursor, sort: sort, cookieHeader: cookieHeader) }
+    nonisolated static func shouldRetryCommentsGrpcError(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if let codecError = error as? BiliReplyMainListCodec.CodecError {
+            if case .httpStatus(let code) = codecError {
+                return (500...599).contains(code)
+            }
+            return false
+        }
+        if let urlError = error as? URLError {
+            return urlError.code != .cancelled
+        }
+        if let apiError = error as? BiliAPIError {
+            switch apiError {
+            case .api(let code, _):
+                return (500...599).contains(code)
+            case .emptyData:
+                return true
+            case .invalidURL, .missingPayload, .missingSESSDATA, .missingCSRF, .emptyPlayURL,
+                .unsupportedHardwarePlayback:
+                return false
+            }
+        }
+        return false
+    }
     func fetchComments(oid: String, type: Int, cursor: String = "", sort: CommentSort = .hot,
         cookieHeader: String? = nil) async throws -> CommentPage {
         let startedAt = CACurrentMediaTime()
@@ -1172,6 +1209,7 @@ extension BiliAPIClient {
                         oid: oid,
                         message: "commentSource=grpcFailed attempt=\(attempt + 1) reason=\(reason) cursor=\(cursor.isEmpty ? "-" : "set")")
                     if attempt == 0 {
+                        guard Self.shouldRetryCommentsGrpcError(error) else { break }
                         try? await Task.sleep(nanoseconds: 300_000_000)
                         if Task.isCancelled { throw CancellationError() }
                     }

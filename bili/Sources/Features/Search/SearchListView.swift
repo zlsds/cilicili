@@ -6,7 +6,15 @@ nonisolated private struct SearchListViewportGeometry: Equatable, Sendable {
     let trailingChromeClearance: CGFloat
 }
 
-private struct SearchTitleScrollSample: Equatable { let sum, insetsTop: CGFloat }
+struct SearchTitleScrollSample: Equatable {
+    let sum, insetsTop: CGFloat
+    static func quantized(sum: CGFloat, insetsTop: CGFloat) -> Self {
+        let clampedInsets = (insetsTop * 2).rounded() / 2
+        let maxSum = FeedChromeTitleState.fadeDistance + 4
+        let clampedSum = sum > maxSum ? maxSum : (sum * 2).rounded() / 2
+        return Self(sum: clampedSum, insetsTop: clampedInsets)
+    }
+}
 
 nonisolated struct SearchActionFeedbackNotice: Equatable {
     let id: UUID
@@ -136,14 +144,11 @@ struct SearchListView: View {
                 trailingChromeClearance = geometry.trailingChromeClearance
             }
         }.accessibilityIdentifier("search.results").scrollPosition($scrollPosition).onScrollGeometryChange(
-            for: CGFloat.self
+            for: SearchTitleScrollSample.self
         ) { geometry in
-            geometry.contentOffset.y + geometry.contentInsets.top
-        } action: { _, offset in
-            scrollOffsets.current = offset
-        }.onScrollGeometryChange(for: SearchTitleScrollSample.self) { geometry in
-            SearchTitleScrollSample(
-                sum: geometry.contentOffset.y + geometry.contentInsets.top, insetsTop: geometry.contentInsets.top)
+            let sum = geometry.contentOffset.y + geometry.contentInsets.top
+            scrollOffsets.current = sum
+            return SearchTitleScrollSample.quantized(sum: sum, insetsTop: geometry.contentInsets.top)
         } action: { _, sample in
             titleState?.update(
                 scrollSum: sample.sum, insetsTop: sample.insetsTop, tracksRefreshInsetInflation: false)

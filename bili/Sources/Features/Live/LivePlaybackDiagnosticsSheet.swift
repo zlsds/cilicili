@@ -17,21 +17,25 @@ import UIKit
             ? viewModel.streamCandidates[viewModel.currentCandidateIndex] : nil
     }
     var body: some View {
-        if embedsNavigationStack {
-            NavigationStack {
-                diagnosticsForm.appNativeSheetRootChrome(title: "直播播放诊断") {
+        Group {
+            if embedsNavigationStack {
+                NavigationStack {
+                    diagnosticsForm.appNativeSheetRootChrome(title: "直播播放诊断") {
+                        dismiss()
+                    } trailing: {
+                        copyButton
+                    }
+                }
+            } else {
+                diagnosticsForm.appNativeSheetSubpageChrome(title: "直播播放诊断") {
                     dismiss()
                 } trailing: {
                     copyButton
                 }
             }
-        } else {
-            diagnosticsForm.appNativeSheetSubpageChrome(title: "直播播放诊断") {
-                dismiss()
-            } trailing: {
-                copyButton
-            }
         }
+        .onAppear { performanceStore.beginDiagnosticsObservation() }
+        .onDisappear { performanceStore.endDiagnosticsObservation() }
     }
     private var copyButton: some View {
         Button {

@@ -1017,7 +1017,11 @@ extension BiliAPIClient {
     }
     // MARK: - Live
     func liveDanmakuTransportData(for request: URLRequest, transportSession: URLSession?) async throws -> Data {
-        try await (transportSession ?? session).data(for: request).0
+        if let transportSession {
+            return try await BiliNetworkRetry.data(
+                session: transportSession, request: request, priority: URLSessionTask.defaultPriority, policy: .api).0
+        }
+        return try await self.data(for: request, priority: URLSessionTask.defaultPriority, retryPolicy: .api).0
     }
     func fetchLiveRooms(page: Int = 1, refreshIndex: Int = 0) async throws -> [LiveRoom] {
         var query = ["platform": "web", "page": String(page), "page_size": "20"]
@@ -1162,17 +1166,14 @@ extension BiliAPIClient {
         let query = ["id": String(roomID), "type": "0", "web_location": "444.8"]
         let signedQuery =
             (try? WBISigner.sign(query, keys: await fetchWBIKeys(priority: URLSessionTask.defaultPriority))) ?? query
-        guard var components = URLComponents(url: liveAPIURL, resolvingAgainstBaseURL: false) else {
-            throw BiliAPIError.invalidURL
-        }
-        components.path = "/xlive/web-room/v1/index/getDanmuInfo"
-        components.queryItems = signedQuery.sorted { $0.key < $1.key }.map {
-            URLQueryItem(name: $0.key, value: $0.value)
-        }
-        guard let url = components.url else { throw BiliAPIError.invalidURL }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        let resolvedCookie = cookieHeader ?? ""
+        var request = try await makeRequest(
+            base: liveAPIURL, path: "/xlive/web-room/v1/index/getDanmuInfo", query: signedQuery,
+            referer: "https://live.bilibili.com/\(roomID)",
+            cookieHeader: resolvedCookie,
+            cachePolicy: .reloadIgnoringLocalCacheData)
+        if resolvedCookie.isEmpty { request.setValue(nil, forHTTPHeaderField: "Cookie") }
         request.timeoutInterval = 15
-        if let cookieHeader, !cookieHeader.isEmpty { request.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
         let data = try await liveDanmakuTransportData(for: request, transportSession: transportSession)
         guard !data.isEmpty else { throw BiliAPIError.emptyData }
         let response: BiliResponse<LiveDanmakuConnectionInfoData> = try await Self.decode(
@@ -1180,17 +1181,16 @@ extension BiliAPIClient {
         return try response.unwrap()
     }
     func fetchLiveDanmakuHistory(roomID: Int) async throws -> [LiveDanmakuHistoryMessage] {
-        guard var components = URLComponents(url: liveAPIURL, resolvingAgainstBaseURL: false) else {
-            throw BiliAPIError.invalidURL
-        }
-        components.path = "/xlive/web-room/v1/dM/gethistory"
-        components.queryItems = [URLQueryItem(name: "roomid", value: String(roomID))]
-        guard let url = components.url else { throw BiliAPIError.invalidURL }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-        request.timeoutInterval = 8
-        request.setValue("bili-universal/103300 (iPhone; iOS 18.2; Scale/3.00)", forHTTPHeaderField: "User-Agent")
         let cookieHeader = await liveAccountRequestIdentity().cookieHeader
-        if !cookieHeader.isEmpty { request.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
+        var request = try await makeRequest(
+            base: liveAPIURL, path: "/xlive/web-room/v1/dM/gethistory",
+            query: ["roomid": String(roomID)],
+            referer: "https://live.bilibili.com/\(roomID)",
+            userAgent: "bili-universal/103300 (iPhone; iOS 18.2; Scale/3.00)",
+            cookieHeader: cookieHeader,
+            cachePolicy: .reloadIgnoringLocalCacheData)
+        if cookieHeader.isEmpty { request.setValue(nil, forHTTPHeaderField: "Cookie") }
+        request.timeoutInterval = 8
         let (data, urlResponse) = try await self.data(
             for: request, priority: URLSessionTask.defaultPriority, retryPolicy: .api)
         guard let response = urlResponse as? HTTPURLResponse else { throw BiliAPIError.emptyData }

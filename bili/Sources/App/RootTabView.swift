@@ -833,7 +833,13 @@ struct RootTabView: View {
                     mode, viewModel: viewModel, scrollActions: homeActionStore.scroll,
                     nativeRefreshActionStore: homeActionStore.nativeRefresh)
             } else {
-                homeViewModelHolder.viewModel = dependencies.resolveHomeViewModel(initialMode: mode)
+                let viewModel = dependencies.resolveHomeViewModel(initialMode: mode)
+                homeViewModelHolder.viewModel = viewModel
+                if viewModel.mode != mode {
+                    homeActionStore.mode.switchMode(
+                        mode, viewModel: viewModel, scrollActions: homeActionStore.scroll,
+                        nativeRefreshActionStore: homeActionStore.nativeRefresh)
+                }
             }
         case .live:
             showsHomeLiveFeed = true
@@ -1037,15 +1043,16 @@ struct RootTabView: View {
                         reason: didFetchStorySuccessfully ? "过滤后无可用视频（已切换普通推荐）" : "Story 接口请求失败（已切换普通推荐）")
                 }
                 var existingCandidates = PortraitFeedPagingPolicy.eligibleItems(homeViewModel?.portraitFeedVideos ?? [])
-                if existingCandidates.isEmpty,
-                    let cachedSnapshot = HomeFeedSnapshotCache.load(
+                if existingCandidates.isEmpty {
+                    let snapshotContext = HomeFeedSnapshotContext(
                         mode: .recommend,
                         guestModeEnabled: libraryStore.guestModeEnabled,
                         recommendSource: libraryStore.homeRecommendFeedSourcePreference,
                         accountIdentityKey: dependencies.sessionStore.recommendCacheIdentityKey(
                             guestModeEnabled: libraryStore.guestModeEnabled))
-                {
-                    existingCandidates = PortraitFeedPagingPolicy.eligibleItems(cachedSnapshot.videos)
+                    if let cachedSnapshot = await HomeFeedSnapshotStorage.shared.load(context: snapshotContext) {
+                        existingCandidates = PortraitFeedPagingPolicy.eligibleItems(cachedSnapshot.videos)
+                    }
                 }
                 pool = existingCandidates
                 if pool.isEmpty {

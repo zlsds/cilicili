@@ -108,7 +108,6 @@ private struct DynamicFollowingAvatarBadge: View {
                     .accessibilityHidden(true)
             }
         }
-        .mediaShadow(.regular)
     }
 }
 
@@ -268,7 +267,6 @@ struct DynamicFollowingHorizontalBar: View {
                         isAllSelected ? appTintFillColor : Color(.separator).opacity(0.32),
                         lineWidth: isAllSelected ? 2 : 0.75)
                 }
-                .mediaShadow(.regular)
 
                 Text("全部动态")
                     .appTypography(.compactAuthor, fallback: .caption2.weight(.semibold))

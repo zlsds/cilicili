@@ -362,6 +362,116 @@ nonisolated enum DynamicWaterfallCoverThumbnailSizing {
     }
 }
 
+nonisolated struct DynamicWaterfallCardVisualModel: Equatable, Sendable {
+    let cellID: String
+    let cardWidth: CGFloat
+    let uniformVideoCardHeight: Bool
+    let cardCornerRadius: CGFloat
+    let headline: String
+    let authorName: String
+    let coverRequest: DynamicWaterfallCoverRequest?
+    let aspectRatio: CGFloat?
+    let badgeText: String?
+    let isLiveBadge: Bool
+    let durationText: String?
+    let isForward: Bool
+    let forcesHighContrastBadge: Bool
+    let titleHeight: CGFloat
+    let textOnlyHeight: CGFloat?
+}
+
+private struct DynamicWaterfallCardVisualBody: View, Equatable {
+    let model: DynamicWaterfallCardVisualModel
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            mediaHeader
+            if model.coverRequest != nil, model.uniformVideoCardHeight || !model.headline.isEmpty {
+                coveredHeadline
+            }
+        }
+    }
+    @ViewBuilder private var mediaHeader: some View {
+        if let coverRequest = model.coverRequest, let ratio = model.aspectRatio, ratio > 0 {
+            let mediaHeight = (model.cardWidth / ratio).rounded()
+            let backingOpacity = VideoCoverLegibilityPolicy.resolvedCapsuleBackingOpacity(
+                forcesHighContrast: model.forcesHighContrastBadge)
+            let strokeOpacity = VideoCoverLegibilityPolicy.resolvedCapsuleStrokeOpacity(
+                forcesHighContrast: model.forcesHighContrastBadge)
+            ZStack {
+                Color(.tertiarySystemFill)
+                CachedRemoteImage(
+                    url: coverRequest.url, fallbackURL: coverRequest.fallbackURL,
+                    targetPixelSize: coverRequest.targetPixelSize, animatesAppearance: false
+                ) {
+                    $0.resizable().scaledToFill()
+                } placeholder: {
+                    Color(.tertiarySystemFill)
+                }
+            }.frame(width: model.cardWidth, height: mediaHeight).clipped().overlay(alignment: .topTrailing) {
+                if let badge = model.badgeText {
+                    HStack(spacing: 4) {
+                        if model.isLiveBadge {
+                            Circle()
+                                .fill(Color(uiColor: AccountMessagePresentationPolicy.unreadBadgeBackgroundUIColor()))
+                                .frame(width: 5.5, height: 5.5).overlay {
+                                    Circle().stroke(.white.opacity(0.75), lineWidth: 0.75)
+                                }.accessibilityHidden(true)
+                        }
+                        Text(badge).monospacedDigit()
+                    }.appTypography(.badge, fallback: .caption2.weight(.semibold)).foregroundStyle(.white)
+                        .padding(.horizontal, 6).padding(.vertical, 3).background(
+                            Capsule().fill(Color.black.opacity(backingOpacity))
+                        ).overlay {
+                            Capsule().strokeBorder(
+                                Color.white.opacity(strokeOpacity),
+                                lineWidth: model.forcesHighContrastBadge ? 0.8 : 0.5)
+                        }.padding(7)
+                }
+            }.overlay(alignment: .bottomTrailing) {
+                if let duration = model.durationText {
+                    Text(duration).appTypography(.badge, fallback: .caption2.weight(.semibold)).monospacedDigit()
+                        .foregroundStyle(.white).padding(.horizontal, 6).padding(.vertical, 2.5).background(
+                            Capsule().fill(Color.black.opacity(backingOpacity))
+                        ).overlay {
+                            Capsule().strokeBorder(
+                                Color.white.opacity(strokeOpacity),
+                                lineWidth: model.forcesHighContrastBadge ? 0.8 : 0.5)
+                        }.padding(7)
+                }
+            }.videoCardBorderedCover(
+                in: UnevenRoundedRectangle(
+                    topLeadingRadius: model.cardCornerRadius, topTrailingRadius: model.cardCornerRadius,
+                    style: .continuous))
+        } else {
+            textOnlyPreview
+        }
+    }
+    private var coveredHeadline: some View {
+        StableVideoTitleText(model.headline.isEmpty ? " " : model.headline, style: .homeCompact).frame(
+            minHeight: model.titleHeight, maxHeight: model.uniformVideoCardHeight ? model.titleHeight : nil,
+            alignment: .topLeading
+        ).padding(.horizontal, DynamicGridCardMetrics.contentInset).padding(
+            .top, DynamicGridCardMetrics.coverToTitleSpacing)
+    }
+    private var textOnlyPreview: some View {
+        VStack(alignment: .leading, spacing: DynamicGridCardMetrics.titleToMetadataSpacing) {
+            if model.isForward {
+                Text("转发动态").appTypography(.badge, fallback: .caption2.weight(.semibold)).foregroundStyle(
+                    CommentPalette.secondaryMeta)
+            }
+            Text(model.headline.isEmpty ? "查看动态详情" : model.headline).appTypography(
+                .homeCardTitle, fallback: .subheadline.weight(.semibold)
+            ).lineSpacing(StableVideoTitleText.Style.homeCompact.defaultLineSpacing).foregroundStyle(
+                CommentPalette.bodyText
+            ).lineLimit(DynamicGridCardMetrics.textPreviewLineLimit).multilineTextAlignment(.leading).frame(
+                maxWidth: .infinity, minHeight: model.uniformVideoCardHeight ? nil : model.titleHeight,
+                alignment: .topLeading)
+        }.padding(DynamicGridCardMetrics.contentInset).frame(
+            width: model.cardWidth, height: model.textOnlyHeight, alignment: .topLeading
+        ).clipped().background(Color(.tertiarySystemFill).opacity(0.4))
+    }
+}
+
 private struct DynamicWaterfallCard: View {
     @EnvironmentObject private var dependencies: AppDependencies
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -452,13 +562,26 @@ private struct DynamicWaterfallCard: View {
     }
     private let cardCornerRadius: CGFloat = 16
     private var forcesHighContrastBadge: Bool { colorSchemeContrast == .increased || reduceTransparency }
+    private var visualModel: DynamicWaterfallCardVisualModel {
+        let titleHeight = DynamicGridCardMetrics.headlineLineAreaHeight(for: dynamicTypeSize)
+        let textOnlyHeight: CGFloat? =
+            uniformVideoCardHeight
+            ? DynamicGridCardMetrics.textOnlyBodyHeight(
+                forCardWidth: cardWidth, dynamicTypeSize: dynamicTypeSize,
+                videoAspectRatio: videoCoverAspectRatio.ratio)
+            : nil
+        return DynamicWaterfallCardVisualModel(
+            cellID: display.dynamicID, cardWidth: cardWidth, uniformVideoCardHeight: uniformVideoCardHeight,
+            cardCornerRadius: cardCornerRadius, headline: headline, authorName: display.authorName,
+            coverRequest: coverRequest, aspectRatio: resolvedMediaAspectRatio, badgeText: topRightBadgeText,
+            isLiveBadge: display.live != nil, durationText: bottomRightDurationText,
+            isForward: item.isForward || item.original != nil, forcesHighContrastBadge: forcesHighContrastBadge,
+            titleHeight: titleHeight, textOnlyHeight: textOnlyHeight)
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button(action: openCardDestination) {
-                VStack(alignment: .leading, spacing: 0) {
-                    mediaHeader
-                    if coverRequest != nil, uniformVideoCardHeight || !headline.isEmpty { coveredHeadline }
-                }.contentShape(Rectangle())
+                DynamicWaterfallCardVisualBody(model: visualModel).equatable().contentShape(Rectangle())
             }.buttonStyle(DynamicWaterfallCardPressStyle())
                 .accessibilityLabel(
                     DynamicWaterfallCardPresentationPolicy.cardAccessibilityLabel(
@@ -574,88 +697,6 @@ private struct DynamicWaterfallCard: View {
                 }
             }
         }
-    }
-    @ViewBuilder private var mediaHeader: some View {
-        if let coverRequest, let ratio = resolvedMediaAspectRatio, ratio > 0 {
-            let mediaHeight = (cardWidth / ratio).rounded()
-            let backingOpacity = VideoCoverLegibilityPolicy.resolvedCapsuleBackingOpacity(
-                forcesHighContrast: forcesHighContrastBadge)
-            let strokeOpacity = VideoCoverLegibilityPolicy.resolvedCapsuleStrokeOpacity(
-                forcesHighContrast: forcesHighContrastBadge)
-            ZStack {
-                Color(.tertiarySystemFill)
-                CachedRemoteImage(
-                    url: coverRequest.url, fallbackURL: coverRequest.fallbackURL,
-                    targetPixelSize: coverRequest.targetPixelSize, animatesAppearance: false
-                ) {
-                    $0.resizable().scaledToFill()
-                } placeholder: {
-                    Color(.tertiarySystemFill)
-                }
-            }.frame(width: cardWidth, height: mediaHeight).clipped().overlay(alignment: .topTrailing) {
-                if let badge = topRightBadgeText {
-                    HStack(spacing: 4) {
-                        if display.live != nil {
-                            Circle()
-                                .fill(Color(uiColor: AccountMessagePresentationPolicy.unreadBadgeBackgroundUIColor()))
-                                .frame(width: 5.5, height: 5.5).overlay {
-                                    Circle().stroke(.white.opacity(0.75), lineWidth: 0.75)
-                                }.accessibilityHidden(true)
-                        }
-                        Text(badge).monospacedDigit()
-                    }.appTypography(.badge, fallback: .caption2.weight(.semibold)).foregroundStyle(.white)
-                        .padding(.horizontal, 6).padding(.vertical, 3).background(
-                            Capsule().fill(Color.black.opacity(backingOpacity))
-                        ).overlay {
-                            Capsule().strokeBorder(
-                                Color.white.opacity(strokeOpacity), lineWidth: forcesHighContrastBadge ? 0.8 : 0.5)
-                        }.padding(7)
-                }
-            }.overlay(alignment: .bottomTrailing) {
-                if let duration = bottomRightDurationText {
-                    Text(duration).appTypography(.badge, fallback: .caption2.weight(.semibold)).monospacedDigit()
-                        .foregroundStyle(.white).padding(.horizontal, 6).padding(.vertical, 2.5).background(
-                            Capsule().fill(Color.black.opacity(backingOpacity))
-                        ).overlay {
-                            Capsule().strokeBorder(
-                                Color.white.opacity(strokeOpacity), lineWidth: forcesHighContrastBadge ? 0.8 : 0.5)
-                        }.padding(7)
-                }
-            }.videoCardBorderedCover(
-                in: UnevenRoundedRectangle(
-                    topLeadingRadius: cardCornerRadius, topTrailingRadius: cardCornerRadius, style: .continuous))
-        } else {
-            textOnlyPreview
-        }
-    }
-    private var coveredHeadline: some View {
-        let titleHeight = DynamicGridCardMetrics.headlineLineAreaHeight(for: dynamicTypeSize)
-        return StableVideoTitleText(headline.isEmpty ? " " : headline, style: .homeCompact).frame(
-            minHeight: titleHeight, maxHeight: uniformVideoCardHeight ? titleHeight : nil, alignment: .topLeading
-        ).padding(.horizontal, DynamicGridCardMetrics.contentInset).padding(
-            .top, DynamicGridCardMetrics.coverToTitleSpacing)
-    }
-    private var textOnlyPreview: some View {
-        let titleHeight = DynamicGridCardMetrics.headlineLineAreaHeight(for: dynamicTypeSize)
-        return VStack(alignment: .leading, spacing: DynamicGridCardMetrics.titleToMetadataSpacing) {
-            if item.isForward || item.original != nil {
-                Text("转发动态").appTypography(.badge, fallback: .caption2.weight(.semibold)).foregroundStyle(
-                    CommentPalette.secondaryMeta)
-            }
-            Text(headline.isEmpty ? "查看动态详情" : headline).appTypography(
-                .homeCardTitle, fallback: .subheadline.weight(.semibold)
-            ).lineSpacing(StableVideoTitleText.Style.homeCompact.defaultLineSpacing).foregroundStyle(
-                CommentPalette.bodyText
-            ).lineLimit(DynamicGridCardMetrics.textPreviewLineLimit).multilineTextAlignment(.leading).frame(
-                maxWidth: .infinity, minHeight: uniformVideoCardHeight ? nil : titleHeight, alignment: .topLeading)
-        }.padding(DynamicGridCardMetrics.contentInset).frame(
-            width: cardWidth,
-            height: uniformVideoCardHeight
-                ? DynamicGridCardMetrics.textOnlyBodyHeight(
-                    forCardWidth: cardWidth, dynamicTypeSize: dynamicTypeSize,
-                    videoAspectRatio: videoCoverAspectRatio.ratio)
-                : nil, alignment: .topLeading
-        ).clipped().background(Color(.tertiarySystemFill).opacity(0.4))
     }
     private var footerRow: some View {
         let rowHeight = DynamicGridCardMetrics.metadataRowHeight(for: dynamicTypeSize)

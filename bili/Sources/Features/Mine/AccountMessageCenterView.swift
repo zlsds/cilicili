@@ -148,7 +148,10 @@ struct AccountMessageCenterView: View {
                 }
             }.task(id: sessionStore.playbackCredentialVersion) {
                 if sessionStore.isLoggedIn { await viewModel.refreshUnread() }
-            }.refreshable { await viewModel.refreshUnread(force: true) }.sheet(isPresented: $showsDiagnostics) {
+            }.refreshable { await viewModel.refreshUnread(force: true) }
+                .lowThresholdPullToRefresh(isEnabled: sessionStore.isLoggedIn) {
+                    await viewModel.refreshUnread(force: true)
+                }.sheet(isPresented: $showsDiagnostics) {
                 AccountMessageDiagnosticsView(store: viewModel.diagnosticsStore).softTopScrollEdgeContainer()
             }.accountMessageActionBanner(viewModel: viewModel, successToast: $confirmationToastMessage)
     }
@@ -262,6 +265,7 @@ private struct AccountMessageInboxView: View {
                 }.tint(.primary).foregroundStyle(.primary).accessibilityLabel("筛选：\(filter.title)")
             }
         }.task { await viewModel.loadAllIfNeeded() }.refreshable { await viewModel.refreshAll() }
+            .lowThresholdPullToRefresh(isEnabled: sessionStore.isLoggedIn) { await viewModel.refreshAll() }
             .accountMessageDeleteDialog(pendingDeletion: $pendingDeletion, viewModel: viewModel)
             .accountMessageActionAlert(viewModel: viewModel)
     }
@@ -326,6 +330,7 @@ struct AccountMessageFeedView: View {
                     .accessibilityLabel("刷新\(category.title)")
             }
         }.task { await viewModel.loadIfNeeded(category) }.refreshable { await viewModel.refresh(category) }
+            .lowThresholdPullToRefresh(isEnabled: sessionStore.isLoggedIn) { await viewModel.refresh(category) }
             .accountMessageDeleteDialog(pendingDeletion: $pendingDeletion, viewModel: viewModel)
             .accountMessageActionAlert(viewModel: viewModel)
     }
@@ -833,7 +838,7 @@ private struct AccountMessageLikeDetailView: View {
             }
         }.accountMessageReadableListChrome(title: "点赞详情").task { if state == .idle { await load(reset: true) } }.refreshable {
             await load(reset: true)
-        }
+        }.lowThresholdPullToRefresh { await load(reset: true) }
     }
     private func load(reset: Bool) async {
         guard !state.isLoading, !loadMoreState.isLoading else { return }
@@ -913,7 +918,7 @@ private struct AccountMessageFollowersView: View {
             }
         }.accountMessageReadableListChrome(title: "新增粉丝").task { if state == .idle { await load(reset: true) } }.refreshable {
             await load(reset: true)
-        }
+        }.lowThresholdPullToRefresh { await load(reset: true) }
     }
     private func load(reset: Bool) async {
         guard !state.isLoading, !loadMoreState.isLoading else { return }

@@ -380,7 +380,6 @@ struct FavoriteFolderRow: View {
             } placeholder: {
                 folderPlaceholder
             }.frame(width: 54, height: 54).clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .mediaShadow(.subtle)
         } else {
             folderPlaceholder
         }
@@ -740,7 +739,15 @@ struct AccountLibraryManagedVideoRow: View {
 
 struct FavoriteFolderRoute: Hashable { let folder: FavoriteFolder }
 
-private struct AccountLibraryTitleScrollSample: Equatable { let sum, insetsTop: CGFloat }
+struct AccountLibraryTitleScrollSample: Equatable {
+    let sum, insetsTop: CGFloat
+    static func quantized(sum: CGFloat, insetsTop: CGFloat) -> Self {
+        let clampedInsets = (insetsTop * 2).rounded() / 2
+        let maxSum = FeedChromeTitleState.fadeDistance + 4
+        let clampedSum = sum > maxSum ? maxSum : (sum * 2).rounded() / 2
+        return Self(sum: clampedSum, insetsTop: clampedInsets)
+    }
+}
 
 private struct AccountLibraryNavigationChromeModifier: ViewModifier {
     let title: String
@@ -1007,7 +1014,7 @@ struct AccountLibraryListPage: View {
             .contentMargins(.top, isRootTabContent ? 0 : nil, for: .scrollContent)
             .formScrollsToTopOnRootTabReselection()
             .onScrollGeometryChange(for: AccountLibraryTitleScrollSample.self) { geometry in
-                AccountLibraryTitleScrollSample(
+                AccountLibraryTitleScrollSample.quantized(
                     sum: geometry.contentOffset.y + geometry.contentInsets.top, insetsTop: geometry.contentInsets.top)
             } action: { _, sample in
                 if isRootTabContent {
@@ -1099,6 +1106,7 @@ struct AccountLibraryListPage: View {
                     await reload()
                 }
             }.refreshable { await reload() }
+                .lowThresholdPullToRefresh(isEnabled: sessionStore.isLoggedIn) { await reload() }
     }
     @ViewBuilder private var content: some View {
         if !sessionStore.isLoggedIn {
@@ -1280,6 +1288,7 @@ struct FavoriteFolderContentPage: View {
                 await viewModel.synchronizeManagedLibrary(kind: .favorites, folder: folder)
                 if state == .idle, sessionStore.isLoggedIn, items.isEmpty, !state.isLoading { await reload() }
             }.refreshable { await reload() }
+                .lowThresholdPullToRefresh(isEnabled: sessionStore.isLoggedIn) { await reload() }
     }
     @ViewBuilder private func content(_ arrangedItems: [AccountVideoEntry]) -> some View {
         if !sessionStore.isLoggedIn {

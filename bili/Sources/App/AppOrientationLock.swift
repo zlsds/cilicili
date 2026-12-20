@@ -265,14 +265,10 @@ extension UIWindow {
         -> UIInterfaceOrientationMask
     { AppOrientationLock.resolvedSupportedOrientations(for: window) }
     func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
-        RemoteImageDisplayMemoryCache.shared.clear()
-        BiliEmoteMemoryCache.clear()
-        Task {
-            await RemoteImageCache.shared.clearMemoryCache(cancelInFlight: true)
-            await VideoRangeCache.shared.clearHotMemoryCache()
-            await PlayURLCache.shared.clearMemoryCache()
-            await DanmakuResourceCache.shared.clear()
-        }
+        MemoryPressureEvictionCoordinator.evict(
+            level: .warning,
+            cancelInFlightImageLoads: true,
+            cleansTemporaryFiles: false)
     }
 }
 

@@ -251,6 +251,12 @@ struct UploaderSpaceContentView: View {
                     }
                     selectedContent
                 }.padding(.trailing, trailingChromeClearance).padding(.bottom, 24).background(.background)
+            }.background {
+                if allowsPullToRefresh {
+                    LowThresholdPullToRefreshBridge(isEnabled: true) {
+                        await refreshSelectedSection()
+                    }.frame(width: 0, height: 0)
+                }
             }
         }.onScrollGeometryChange(for: CGFloat.self) { geometry in
             geometry.contentOffset.y + geometry.contentInsets.top

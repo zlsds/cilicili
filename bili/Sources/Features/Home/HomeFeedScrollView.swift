@@ -204,6 +204,11 @@ struct HomeFeedScrollView<FeedContent: View>: View {
                     NativeFeedRefreshControlTrigger(
                         requestID: scrollActions.programmaticRefreshRequestID, action: viewModel.refreshFromUserPull
                     ).frame(width: 0, height: 0)
+                }.background {
+                    LowThresholdPullToRefreshBridge(
+                        isEnabled: !viewModel.isRefreshing && !viewModel.isUserRefreshing,
+                        action: viewModel.refreshFromUserPull
+                    ).frame(width: 0, height: 0)
                 }.background { HomeNativeRefreshActionReader(store: nativeRefreshActionStore) }.background {
                     HomeScrollsToTopBehavior(isEnabled: true).frame(width: 0, height: 0)
                 }.background {
@@ -384,6 +389,280 @@ struct NativeFeedRefreshControlTrigger: UIViewRepresentable {
                 try? await Task.sleep(for: .milliseconds(40))
             }
             return nil
+        }
+    }
+}
+
+nonisolated enum LowThresholdPullToRefreshPolicy {
+    /// Rubber-banded top overscroll (pt) needed to trigger refresh early (~half of UIKit's ~125pt default).
+    static let triggerOverscrollDistance: CGFloat = 52
+    /// Minimum downward vertical finger translation (pt) required for an intentional pull gesture.
+    static let minimumDragDownTranslation: CGFloat = 42
+    /// Maximum horizontal-to-vertical ratio so diagonal/horizontal tab-switch swipes are never hijacked.
+    static let maximumHorizontalRatio: CGFloat = 0.65
+
+    static func shouldArm(
+        topOverscroll: CGFloat,
+        verticalTranslation: CGFloat,
+        horizontalTranslation: CGFloat,
+        isAlreadyRefreshing: Bool
+    ) -> Bool {
+        guard !isAlreadyRefreshing,
+            topOverscroll.isFinite, verticalTranslation.isFinite, horizontalTranslation.isFinite,
+            topOverscroll >= triggerOverscrollDistance,
+            verticalTranslation >= minimumDragDownTranslation
+        else { return false }
+        return abs(horizontalTranslation) <= verticalTranslation * maximumHorizontalRatio
+    }
+
+    static func shouldTrigger(
+        topOverscroll: CGFloat,
+        verticalTranslation: CGFloat,
+        horizontalTranslation: CGFloat,
+        isAlreadyRefreshing: Bool
+    ) -> Bool {
+        shouldArm(
+            topOverscroll: topOverscroll,
+            verticalTranslation: verticalTranslation,
+            horizontalTranslation: horizontalTranslation,
+            isAlreadyRefreshing: isAlreadyRefreshing)
+    }
+}
+
+extension View {
+    func lowThresholdPullToRefresh(
+        isEnabled: Bool = true,
+        action: @escaping @MainActor () async -> Void
+    ) -> some View {
+        background {
+            LowThresholdPullToRefreshBridge(isEnabled: isEnabled, action: action)
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+struct LowThresholdPullToRefreshBridge: UIViewRepresentable {
+    let isEnabled: Bool
+    let action: @MainActor () async -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(isEnabled: isEnabled, action: action) }
+
+    func makeUIView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        let coordinator = context.coordinator
+        view.onHierarchyChange = { [weak coordinator, weak view] in
+            guard let coordinator, let view else { return }
+            coordinator.attachIfNeeded(from: view)
+        }
+        view.onDetach = { [weak coordinator] in coordinator?.detach() }
+        return view
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        context.coordinator.update(isEnabled: isEnabled, action: action, sourceView: uiView)
+    }
+
+    static func dismantleUIView(_ uiView: ProbeView, coordinator: Coordinator) {
+        uiView.onHierarchyChange = nil
+        uiView.onDetach = nil
+        coordinator.detach()
+    }
+
+    final class ProbeView: UIView {
+        var onHierarchyChange: (() -> Void)?
+        var onDetach: (() -> Void)?
+        init() {
+            super.init(frame: .zero)
+            isUserInteractionEnabled = false
+            backgroundColor = .clear
+        }
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            if superview != nil { onHierarchyChange?() }
+        }
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window == nil { onDetach?() } else { onHierarchyChange?() }
+        }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            onHierarchyChange?()
+        }
+    }
+
+    @MainActor final class Coordinator: NSObject {
+        private var isEnabled: Bool
+        private var action: @MainActor () async -> Void
+        private weak var attachedScrollView: UIScrollView?
+        private weak var activeRefreshControl: UIRefreshControl?
+        private var contentOffsetObservation: NSKeyValueObservation?
+        private var attachRetryTask: Task<Void, Never>?
+        private var refreshTask: Task<Void, Never>?
+        private var didTriggerForCurrentDrag = false
+
+        init(isEnabled: Bool, action: @escaping @MainActor () async -> Void) {
+            self.isEnabled = isEnabled
+            self.action = action
+        }
+
+        func update(isEnabled: Bool, action: @escaping @MainActor () async -> Void, sourceView: UIView) {
+            self.isEnabled = isEnabled
+            self.action = action
+            attachIfNeeded(from: sourceView)
+        }
+
+        func attachIfNeeded(from sourceView: UIView) {
+            if let existing = attachedScrollView, existing.window != nil, existing.refreshControl != nil {
+                return
+            }
+            guard sourceView.window != nil else { return }
+            if let scrollView = findScrollView(from: sourceView) {
+                attach(to: scrollView)
+                if scrollView.refreshControl != nil {
+                    attachRetryTask?.cancel()
+                    attachRetryTask = nil
+                    return
+                }
+            }
+            scheduleAttachRetry(from: sourceView)
+        }
+
+        func detach() {
+            attachRetryTask?.cancel()
+            attachRetryTask = nil
+            refreshTask?.cancel()
+            refreshTask = nil
+            activeRefreshControl?.endRefreshing()
+            activeRefreshControl = nil
+            contentOffsetObservation?.invalidate()
+            contentOffsetObservation = nil
+            attachedScrollView?.panGestureRecognizer.removeTarget(self, action: #selector(handlePan(_:)))
+            attachedScrollView = nil
+            didTriggerForCurrentDrag = false
+        }
+
+        private func scheduleAttachRetry(from sourceView: UIView) {
+            guard attachRetryTask == nil else { return }
+            attachRetryTask = Task { @MainActor [weak self, weak sourceView] in
+                defer { self?.attachRetryTask = nil }
+                for _ in 0..<6 {
+                    try? await Task.sleep(for: .milliseconds(60))
+                    guard !Task.isCancelled, let self, let sourceView, sourceView.window != nil else { return }
+                    if let scrollView = self.findScrollView(from: sourceView) {
+                        self.attach(to: scrollView)
+                        if scrollView.refreshControl != nil { return }
+                    }
+                }
+            }
+        }
+
+        private func attach(to scrollView: UIScrollView) {
+            guard scrollView !== attachedScrollView else { return }
+            contentOffsetObservation?.invalidate()
+            contentOffsetObservation = nil
+            attachedScrollView?.panGestureRecognizer.removeTarget(self, action: #selector(handlePan(_:)))
+            attachedScrollView = scrollView
+            scrollView.panGestureRecognizer.addTarget(self, action: #selector(handlePan(_:)))
+            contentOffsetObservation = scrollView.observe(\.contentOffset, options: [.new]) {
+                [weak self, weak scrollView] _, _ in
+                MainActor.assumeIsolated {
+                    guard let self, let scrollView else { return }
+                    self.evaluatePull(in: scrollView)
+                }
+            }
+        }
+
+        @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+            guard let scrollView = attachedScrollView else { return }
+            switch gesture.state {
+            case .began:
+                didTriggerForCurrentDrag = false
+            case .changed:
+                evaluatePull(in: scrollView)
+            case .ended, .cancelled, .failed:
+                didTriggerForCurrentDrag = false
+            default:
+                break
+            }
+        }
+
+        private func evaluatePull(in scrollView: UIScrollView) {
+            let panState = scrollView.panGestureRecognizer.state
+            guard panState == .began || panState == .changed else {
+                didTriggerForCurrentDrag = false
+                return
+            }
+            guard isEnabled, !didTriggerForCurrentDrag, refreshTask == nil,
+                let refreshControl = scrollView.refreshControl
+            else { return }
+            let topOverscroll = max(0, -(scrollView.contentOffset.y + scrollView.adjustedContentInset.top))
+            let translation = scrollView.panGestureRecognizer.translation(in: scrollView)
+            guard LowThresholdPullToRefreshPolicy.shouldTrigger(
+                topOverscroll: topOverscroll,
+                verticalTranslation: translation.y,
+                horizontalTranslation: translation.x,
+                isAlreadyRefreshing: refreshControl.isRefreshing || refreshTask != nil)
+            else { return }
+
+            didTriggerForCurrentDrag = true
+            Haptics.light()
+            activeRefreshControl = refreshControl
+            refreshControl.beginRefreshing()
+            let refreshAction = action
+            refreshTask = Task { @MainActor [weak self, weak refreshControl] in
+                defer {
+                    refreshControl?.endRefreshing()
+                    if self?.activeRefreshControl === refreshControl { self?.activeRefreshControl = nil }
+                    self?.refreshTask = nil
+                }
+                await refreshAction()
+            }
+        }
+
+        private func findScrollView(from sourceView: UIView) -> UIScrollView? {
+            if let direct = sourceView.enclosingScrollView { return direct }
+            var ancestor = sourceView.superview
+            var steps = 0
+            var fallback: UIScrollView?
+            while let view = ancestor, steps < 12 {
+                if let withRefresh = descendantScrollView(in: view, requiringRefreshControl: true) {
+                    return withRefresh
+                }
+                if fallback == nil {
+                    fallback = descendantScrollView(in: view, requiringRefreshControl: false)
+                }
+                if view.next is UIViewController { break }
+                ancestor = view.superview
+                steps += 1
+            }
+            return fallback
+        }
+
+        private func descendantScrollView(in root: UIView, requiringRefreshControl: Bool) -> UIScrollView? {
+            guard !root.isHidden, root.alpha > 0.01 else { return nil }
+            if let scrollView = root as? UIScrollView {
+                if requiringRefreshControl {
+                    if scrollView.refreshControl != nil { return scrollView }
+                } else if scrollView is UICollectionView || isVerticalScrollCandidate(scrollView) {
+                    return scrollView
+                }
+            }
+            for child in root.subviews {
+                if let found = descendantScrollView(in: child, requiringRefreshControl: requiringRefreshControl) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        private func isVerticalScrollCandidate(_ scrollView: UIScrollView) -> Bool {
+            if scrollView.alwaysBounceVertical || scrollView.refreshControl != nil { return true }
+            if scrollView.alwaysBounceHorizontal && !scrollView.alwaysBounceVertical { return false }
+            return scrollView.contentSize.height > scrollView.bounds.height + 1
+                || scrollView.contentSize.width <= scrollView.bounds.width + 1
         }
     }
 }

@@ -4694,6 +4694,7 @@ actor HLSRenditionCache {
     private var fileNamesBySourceToken: [String: Set<String>] = [:]
     private var sourceTokensByFileName: [String: Set<String>] = [:]
     private var hasIndexedDiskDirectory = false
+    private var hasPreparedDirectory = false
     private(set) var diskScanDecodeCount = 0
     private var storeCountSinceDiskTrim = 0
     private var diskTrimTask: Task<Void, Never>?
@@ -4747,6 +4748,9 @@ actor HLSRenditionCache {
             throw error
         }
     }
+    func clearMemoryCache() {
+        memory.removeAll()
+    }
     func removeAll() {
         diskClearGeneration &+= 1
         diskTrimTask?.cancel()
@@ -4760,6 +4764,7 @@ actor HLSRenditionCache {
         fileNamesBySourceToken.removeAll()
         sourceTokensByFileName.removeAll()
         hasIndexedDiskDirectory = true
+        hasPreparedDirectory = false
         try? fileManager.removeItem(at: rootURL)
     }
     func removeAll(containingAny mediaURLs: Set<String>) {
@@ -4913,9 +4918,14 @@ actor HLSRenditionCache {
         pendingDiskWrites.removeValue(forKey: fileName)
         guard let encodedData else { return }
         do {
-            try fileManager.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if !hasPreparedDirectory {
+                try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
+                hasPreparedDirectory = true
+            }
             try encodedData.write(to: fileURL, options: .atomic)
-        } catch {}
+        } catch {
+            hasPreparedDirectory = false
+        }
     }
     private func trimDiskAndResetCounter() {
         defer {

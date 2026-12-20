@@ -158,6 +158,11 @@ struct DynamicFeedScrollContent: View {
                 NativeFeedRefreshControlTrigger(requestID: refreshRequestID, action: refreshFromNativePull).frame(
                     width: 0, height: 0)
             }.background {
+                LowThresholdPullToRefreshBridge(
+                    isEnabled: isLoggedIn && !viewModel.isRefreshing,
+                    action: refreshFromNativePull
+                ).frame(width: 0, height: 0)
+            }.background {
                 if let authorSwipeConfiguration = DynamicFollowingHorizontalSwipeConfiguration.makeIfSupported(
                     viewModel: viewModel,
                     followingListStore: followingListStore,

@@ -1135,9 +1135,36 @@ nonisolated final class BiliAPIResponseDiskCache: @unchecked Sendable {
             return (s.isIndexed, false)
         }
         if lookup.indexed && !lookup.found { return nil }
+        return loadPayloadFromDisk(fileKey: fileKey, lookupFound: lookup.found, allowingStale: allowingStale, now: now)
+    }
+    func loadAsync(for key: String, allowingStale: Bool, now: Date = Date()) async -> (data: Data, isFresh: Bool)? {
+        let fileKey = Self.fileKey(for: key)
+        let lookup: (indexed: Bool, found: Bool) = state.withLock { s in
+            if s.entries[fileKey] != nil {
+                s.entries[fileKey]?.lastAccess = CACurrentMediaTime()
+                return (s.isIndexed, true)
+            }
+            return (s.isIndexed, false)
+        }
+        if lookup.indexed && !lookup.found { return nil }
+        return await withCheckedContinuation { continuation in
+            ioQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(
+                    returning: self.loadPayloadFromDisk(
+                        fileKey: fileKey, lookupFound: lookup.found, allowingStale: allowingStale, now: now))
+            }
+        }
+    }
+    private func loadPayloadFromDisk(
+        fileKey: String, lookupFound: Bool, allowingStale: Bool, now: Date
+    ) -> (data: Data, isFresh: Bool)? {
         let fileURL = directoryURL.appending(path: fileKey)
         guard let raw = try? Data(contentsOf: fileURL, options: .mappedIfSafe), raw.count > Self.headerSize else {
-            if lookup.found {
+            if lookupFound {
                 state.withLock { s in
                     if let removed = s.entries.removeValue(forKey: fileKey) {
                         s.totalBytes = max(0, s.totalBytes - removed.bytes)
@@ -1297,7 +1324,7 @@ actor BiliAPIResponseMemoryCache {
         trimIfNeeded(now: now)
         ResourceCacheAutoTrim.schedule()
     }
-    func clear() {
+    func clearMemoryOnly() {
         entries.removeAll()
         estimatedBytes = 0
         hits = 0
@@ -1305,6 +1332,9 @@ actor BiliAPIResponseMemoryCache {
         misses = 0
         stores = 0
         evictions = 0
+    }
+    func clear() {
+        clearMemoryOnly()
         if self === Self.shared {
             BiliAPIDecodedObjectCache.shared.clear()
             BiliAPIResponseDiskCache.shared.clearSync()
@@ -1583,9 +1613,14 @@ nonisolated final class BiliCommentFirstPageCache: @unchecked Sendable {
         self.ttl = ttl
         self.maxEntries = maxEntries
     }
-    static func key(oid: String, type: Int, sort: CommentSort) -> String { "\(oid)|\(type)|\(sort.rawValue)" }
-    func page(oid: String, type: Int, sort: CommentSort, now: TimeInterval = CFAbsoluteTimeGetCurrent()) -> CommentPage? {
-        let cacheKey = Self.key(oid: oid, type: type, sort: sort)
+    static func key(oid: String, type: Int, sort: CommentSort, accountIdentity: String = "default") -> String {
+        "\(oid)|\(type)|\(sort.rawValue)|\(accountIdentity)"
+    }
+    func page(
+        oid: String, type: Int, sort: CommentSort, accountIdentity: String = "default",
+        now: TimeInterval = CFAbsoluteTimeGetCurrent()
+    ) -> CommentPage? {
+        let cacheKey = Self.key(oid: oid, type: type, sort: sort, accountIdentity: accountIdentity)
         return lock.withLock { entries in
             guard var entry = entries[cacheKey] else { return nil }
             guard now - entry.storedAt <= ttl else {
@@ -1597,8 +1632,11 @@ nonisolated final class BiliCommentFirstPageCache: @unchecked Sendable {
             return entry.page
         }
     }
-    func store(_ page: CommentPage, oid: String, type: Int, sort: CommentSort, now: TimeInterval = CFAbsoluteTimeGetCurrent()) {
-        let cacheKey = Self.key(oid: oid, type: type, sort: sort)
+    func store(
+        _ page: CommentPage, oid: String, type: Int, sort: CommentSort, accountIdentity: String = "default",
+        now: TimeInterval = CFAbsoluteTimeGetCurrent()
+    ) {
+        let cacheKey = Self.key(oid: oid, type: type, sort: sort, accountIdentity: accountIdentity)
         lock.withLock { entries in
             entries[cacheKey] = Entry(page: page, storedAt: now, lastAccessedAt: now)
             if entries.count > maxEntries {

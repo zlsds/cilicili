@@ -48,6 +48,7 @@ import UIKit
                 disableSetting: Bundle.main.object(forInfoDictionaryKey: "CiliciliDisableUpstreamUpdates") as? String))
         sessionStore.$playbackCredentialVersion.dropFirst().sink { [weak self] _ in
             HomeFeedSnapshotStorage.shared.clear()
+            BiliCommentFirstPageCache.shared.clear()
             Task {
                 await PlayURLCache.shared.invalidateForLoginStateChange()
                 await VideoPreloadCenter.shared.clearPlayURLCache()
@@ -56,6 +57,13 @@ import UIKit
                 self?.homeRecommendDiagnosticsStore.reset()
                 HomeRecommendFeedbackCenter.shared.reset()
             }
+        }.store(in: &sessionCancellables)
+        Publishers.CombineLatest3(
+            sessionStore.$interactionAccountCredentialVersion,
+            libraryStore.$multiAccountEnabled,
+            libraryStore.$guestModeEnabled
+        ).removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 && $0.2 == $1.2 }.dropFirst().sink { _ in
+            BiliCommentFirstPageCache.shared.clear()
         }.store(in: &sessionCancellables)
         Publishers.CombineLatest(sessionStore.$playbackAccountCredentialVersion, libraryStore.$multiAccountEnabled)
             .removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 }.dropFirst().sink { [weak self] _ in

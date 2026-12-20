@@ -886,17 +886,31 @@ private struct HomeRecommendationMenuInteraction: UIViewRepresentable {
                 source.bounds.width > 4, source.bounds.height > 4
             else { return nil }
             let rectInWindow = source.convert(source.bounds, to: window)
+            if let snapshotView = window.resizableSnapshotView(
+                from: rectInWindow, afterScreenUpdates: false, withCapInsets: .zero)
+            {
+                snapshotView.frame = CGRect(origin: .zero, size: source.bounds.size)
+                snapshotView.clipsToBounds = true
+                snapshotView.layer.cornerCurve = .continuous
+                snapshotView.layer.cornerRadius = parent.previewCornerRadius
+                return snapshotView
+            }
+            let localTarget: UIView
+            if let superview = source.superview,
+                superview.bounds.width <= source.bounds.width + 2,
+                superview.bounds.height <= source.bounds.height + 2
+            {
+                localTarget = superview
+            } else {
+                localTarget = source
+            }
             let format = UIGraphicsImageRendererFormat.default()
             format.opaque = true
             let renderer = UIGraphicsImageRenderer(size: source.bounds.size, format: format)
             let image = renderer.image { ctx in
                 UIColor.systemBackground.setFill()
                 ctx.fill(CGRect(origin: .zero, size: source.bounds.size))
-                window.drawHierarchy(
-                    in: CGRect(
-                        x: -rectInWindow.minX, y: -rectInWindow.minY,
-                        width: window.bounds.width, height: window.bounds.height),
-                    afterScreenUpdates: false)
+                localTarget.layer.render(in: ctx.cgContext)
             }
             let imageView = UIImageView(image: image)
             imageView.frame = CGRect(origin: .zero, size: source.bounds.size)

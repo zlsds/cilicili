@@ -659,7 +659,7 @@ nonisolated final class LiveDanmakuService: @unchecked Sendable {
     }
     private let roomID: Int
     private let api: BiliAPIClient
-    private let session: URLSession
+    private let sessionLock = OSAllocatedUnfairLock<URLSession?>(initialState: nil)
     private let onItems: ItemHandler
     private let onDiagnosticBatch: DiagnosticBatchHandler?
     private let logger = Logger(subsystem: "cc.bili", category: "LiveDanmaku")
@@ -686,11 +686,21 @@ nonisolated final class LiveDanmakuService: @unchecked Sendable {
             self.onDiagnosticBatch = nil
         }
         self.onItems = onItems
-        self.session = URLSession(configuration: .default)
+    }
+    private func webSocketSession() -> URLSession {
+        sessionLock.withLock { existing in
+            if let existing { return existing }
+            let created = URLSession(configuration: .default)
+            existing = created
+            return created
+        }
     }
     deinit {
         stop()
-        session.invalidateAndCancel()
+        sessionLock.withLock { existing in
+            existing?.invalidateAndCancel()
+            existing = nil
+        }
     }
     func start() {
         stateQueue.async { [weak self] in
@@ -723,7 +733,7 @@ nonisolated final class LiveDanmakuService: @unchecked Sendable {
                 let context = await api.liveDanmakuClientContext(roomID: roomID)
                 emitDiagnostic(.configRequestStarted)
                 let info = try await api.fetchLiveDanmakuConnectionInfo(
-                    roomID: roomID, cookieHeader: context.cookieHeader, transportSession: session)
+                    roomID: roomID, cookieHeader: context.cookieHeader)
                 let fallback = URL(string: "wss://broadcastlv.chat.bilibili.com:443/sub")
                 var seen = Set<URL>()
                 let endpoints = (info.hostList.compactMap(\.webSocketURL) + [fallback].compactMap { $0 }).filter {
@@ -788,6 +798,7 @@ nonisolated final class LiveDanmakuService: @unchecked Sendable {
     }
     private func makeTransport(endpoint: URL, mode: WebSocketConnectionMode, headers: [String: String])
         -> any LiveDanmakuTransport {
+        let session = webSocketSession()
         switch mode {
         case .direct: return LiveDanmakuURLSessionTransport(session.webSocketTask(with: endpoint))
         case .browserCompatible:

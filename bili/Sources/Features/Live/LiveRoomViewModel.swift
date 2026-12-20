@@ -22,6 +22,56 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
     let isSelected: Bool
 }
 
+nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
+    case stop
+    case wait
+    case switchRoute
+
+    static func shouldStart(
+        hasOwner: Bool,
+        hasViewModel: Bool,
+        isCurrentGeneration: Bool,
+        matchesActivePlayer: Bool,
+        hasPresentedPlayback: Bool,
+        isActive: Bool
+    ) -> Bool {
+        hasOwner && hasViewModel && isCurrentGeneration && matchesActivePlayer && hasPresentedPlayback && isActive
+    }
+
+    static func evaluate(
+        hasOwner: Bool,
+        hasViewModel: Bool,
+        isCurrentGeneration: Bool,
+        matchesActivePlayer: Bool,
+        isActive: Bool,
+        hasError: Bool,
+        wantsAutoplay: Bool,
+        isBuffering: Bool,
+        currentTime: TimeInterval,
+        lastTime: TimeInterval,
+        previousStalledChecks: Int,
+        hasFallbackCandidate: Bool
+    ) -> (decision: LivePlaybackStallWatchdogDecision, stalledChecks: Int, lastTime: TimeInterval) {
+        guard hasOwner, hasViewModel, isCurrentGeneration, matchesActivePlayer else {
+            return (.stop, 0, currentTime)
+        }
+        guard isActive else {
+            return (.wait, 0, currentTime)
+        }
+        if hasError {
+            return (.switchRoute, previousStalledChecks, currentTime)
+        }
+        guard wantsAutoplay else {
+            return (.wait, 0, currentTime)
+        }
+        let nextStalledChecks = (isBuffering || abs(currentTime - lastTime) < 0.1) ? previousStalledChecks + 1 : 0
+        if nextStalledChecks >= 2 && hasFallbackCandidate {
+            return (.switchRoute, nextStalledChecks, currentTime)
+        }
+        return (.wait, nextStalledChecks, currentTime)
+    }
+}
+
 @MainActor final class LiveRoomViewModel: ObservableObject {
     @Published private(set) var roomSummary: LiveRoomSummary?
     @Published private(set) var roomInfo: LiveRoomInfo?
@@ -931,36 +981,63 @@ struct LiveStreamQualityMenuItem: Identifiable, Hashable {
             }
         }
     }
+    private var isRoomActiveForStallWatchdog: Bool {
+        guard let playerViewModel, !playerViewModel.isTerminated else { return false }
+        if UIApplication.shared.applicationState == .background {
+            return isBackgroundPlaybackEnabled || playerViewModel.isAudioOnlyPlayback
+        }
+        return true
+    }
     func schedulePlaybackStallWatchdog(for viewModel: PlayerStateViewModel, generation: Int) {
         playbackStallWatchdogTask = Task { [weak self, weak viewModel] in
             try? await Task.sleep(nanoseconds: 12_000_000_000)
             guard !Task.isCancelled else { return }
-            await MainActor.run {
-                guard let self, let viewModel, self.isCurrentLoad(generation), self.playerViewModel === viewModel,
-                    viewModel.hasPresentedPlayback else { return }
+            let initial = await MainActor.run { () -> (shouldContinue: Bool, time: TimeInterval) in
+                let shouldContinue = LivePlaybackStallWatchdogDecision.shouldStart(
+                    hasOwner: self != nil,
+                    hasViewModel: viewModel != nil,
+                    isCurrentGeneration: self?.isCurrentLoad(generation) ?? false,
+                    matchesActivePlayer: self?.playerViewModel === viewModel,
+                    hasPresentedPlayback: viewModel?.hasPresentedPlayback ?? false,
+                    isActive: self?.isRoomActiveForStallWatchdog ?? false)
+                return (shouldContinue, viewModel?.currentTime ?? 0)
             }
-            var lastTime = await MainActor.run { viewModel?.currentTime ?? 0 }
+            guard initial.shouldContinue else { return }
+            var lastTime = initial.time
             var stalledChecks = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 6_000_000_000)
                 guard !Task.isCancelled else { return }
-                let shouldSwitch = await MainActor.run { () -> Bool in
-                    guard let self, let viewModel, self.isCurrentLoad(generation), self.playerViewModel === viewModel
-                    else { return false }
-                    if viewModel.errorMessage != nil { return true }
-                    guard viewModel.wantsAutoplay else {
-                        stalledChecks = 0
-                        lastTime = viewModel.currentTime
-                        return false
-                    }
-                    let currentTime = viewModel.currentTime
-                    stalledChecks = (viewModel.isBuffering || abs(currentTime - lastTime) < 0.1) ? stalledChecks + 1 : 0
-                    lastTime = currentTime
-                    return stalledChecks >= 2 && self.currentCandidateIndex + 1 < self.streamCandidates.count
+                let evaluation = await MainActor.run { () -> (LivePlaybackStallWatchdogDecision, Int, TimeInterval) in
+                    LivePlaybackStallWatchdogDecision.evaluate(
+                        hasOwner: self != nil,
+                        hasViewModel: viewModel != nil,
+                        isCurrentGeneration: self?.isCurrentLoad(generation) ?? false,
+                        matchesActivePlayer: self?.playerViewModel === viewModel,
+                        isActive: self?.isRoomActiveForStallWatchdog ?? false,
+                        hasError: viewModel?.errorMessage != nil,
+                        wantsAutoplay: viewModel?.wantsAutoplay ?? false,
+                        isBuffering: viewModel?.isBuffering ?? false,
+                        currentTime: viewModel?.currentTime ?? 0,
+                        lastTime: lastTime,
+                        previousStalledChecks: stalledChecks,
+                        hasFallbackCandidate: self.map { $0.currentCandidateIndex + 1 < $0.streamCandidates.count }
+                            ?? false)
                 }
-                guard shouldSwitch else { continue }
-                await MainActor.run { self?.handlePlaybackFailure(message: "直播流长时间无画面", generation: generation) }
-                return }
+                stalledChecks = evaluation.1
+                lastTime = evaluation.2
+                switch evaluation.0 {
+                case .stop:
+                    return
+                case .wait:
+                    continue
+                case .switchRoute:
+                    await MainActor.run {
+                        self?.handlePlaybackFailure(message: "直播流长时间无画面", generation: generation)
+                    }
+                    return
+                }
+            }
         }
     }
     func updateStreamMenuItems() {

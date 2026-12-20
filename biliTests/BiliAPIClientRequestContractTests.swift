@@ -762,8 +762,9 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         RequestContractURLProtocol.install { request in
             recorder.record(request)
             if request.url?.path == BiliReplyMainListCodec.endpointPath {
+                // Transient 503 exercises retry-once before failing/falling back; deterministic grpc-status fails fast.
                 let response = HTTPURLResponse(
-                    url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["grpc-status": "13"])!
+                    url: request.url!, statusCode: 503, httpVersion: "HTTP/1.1", headerFields: nil)!
                 return (response, Data())
             }
             return Self.response(

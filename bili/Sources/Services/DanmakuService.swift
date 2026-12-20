@@ -1895,16 +1895,34 @@ nonisolated final class SponsorBlockSegmentCache: @unchecked Sendable {
 }
 
 nonisolated final class SponsorBlockService: @unchecked Sendable {
+    static let sharedSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = URLCache(memoryCapacity: 1 * 1024 * 1024, diskCapacity: 0, directory: nil)
+        config.httpMaximumConnectionsPerHost = 4
+        config.waitsForConnectivity = false
+        config.networkServiceType = .responsiveData
+        config.timeoutIntervalForRequest = 3.5
+        config.timeoutIntervalForResource = 7
+        config.httpAdditionalHeaders = [
+            "Accept-Encoding": BiliURLSessionFactory.responseCompressionHeader,
+            "Accept": "application/json",
+        ]
+        return URLSession(configuration: config)
+    }()
     static let shared = SponsorBlockService(cache: .shared)
     private let baseURL: URL
     private let backupBaseURLs: [URL]
     private let session: URLSession
     private let retryDelay: Duration
     private let cache: SponsorBlockSegmentCache
+    private static let fastFailoverURLErrorCodes: Set<URLError.Code> = [
+        .dnsLookupFailed, .cannotFindHost, .cannotConnectToHost, .timedOut,
+    ]
     private static let appVersion: String =
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?.trimmedNil ?? "2.0.1"
     init(baseURL: URL = SponsorBlockServerPolicy.defaultBaseURL, backupBaseURLs: [URL]? = nil,
-        session: URLSession = .shared, retryDelay: Duration = .seconds(1),
+        session: URLSession = SponsorBlockService.sharedSession, retryDelay: Duration = .milliseconds(250),
         cache: SponsorBlockSegmentCache = SponsorBlockSegmentCache()) {
         self.baseURL = baseURL
         self.backupBaseURLs = backupBaseURLs
@@ -1960,7 +1978,8 @@ nonisolated final class SponsorBlockService: @unchecked Sendable {
                     let shouldFailover: Bool
                     if let urlError = error as? URLError {
                         let nonCancel = urlError.code != .cancelled
-                        shouldRetrySameServer = nonCancel
+                        let fastFailover = !isLastServer && Self.fastFailoverURLErrorCodes.contains(urlError.code)
+                        shouldRetrySameServer = nonCancel && !fastFailover
                         shouldFailover = nonCancel
                     } else if let apiError = error as? BiliAPIError, case .api(let code, _) = apiError {
                         shouldRetrySameServer = (500...599).contains(code) && !(code == 502 && serverChain.count > 1)
@@ -1995,7 +2014,7 @@ nonisolated final class SponsorBlockService: @unchecked Sendable {
         components.queryItems = queryItems
         guard let url = components.url else { throw BiliAPIError.invalidURL }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 6
+        request.timeoutInterval = 3.5
         applySponsorBlockHeaders(to: &request)
         let (data, response) = try await session.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }

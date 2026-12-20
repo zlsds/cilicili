@@ -23,15 +23,20 @@ nonisolated struct LibraryManagementContext: Sendable {
 extension BiliAPIClient {
     // MARK: - Uploader Content & Profile
     func fetchUploaderVideoPage(mid: Int, page: Int = 1, cursor: UploaderVideoPageCursor? = nil,
-        order: UploaderVideoOrder = .pubdate) async throws -> UploaderVideoPageResult {
-        do { return try await fetchUploaderWebVideoPage(mid: mid, page: page, order: order) } catch {
+        order: UploaderVideoOrder = .pubdate, bypassCache: Bool = false) async throws -> UploaderVideoPageResult {
+        do {
+            return try await fetchUploaderWebVideoPage(
+                mid: mid, page: page, order: order, bypassCache: bypassCache)
+        } catch {
             Self.uploaderLogger.error(
                 "webArchive failed mid=\(mid, privacy: .public) page=\(page, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
             )
             return try await fetchUploaderAppArchivePage(mid: mid, cursor: cursor, order: order)
         }
     }
-    private func fetchUploaderWebVideoPage(mid: Int, page: Int = 1, order: UploaderVideoOrder) async throws
+    private func fetchUploaderWebVideoPage(
+        mid: Int, page: Int = 1, order: UploaderVideoOrder, bypassCache: Bool = false
+    ) async throws
         -> UploaderVideoPageResult {
         let keys = try await fetchWBIKeys()
         let signed = WBISigner.sign(
@@ -44,7 +49,8 @@ extension BiliAPIClient {
         let response: BiliResponse<UploaderVideoData> = try await get(
             base: baseURL, path: "/x/space/wbi/arc/search", query: signed, referer: "https://space.bilibili.com/\(mid)",
             userAgent: Self.webUserAgent, cookieHeader: await uploaderProfileRequestContext().anonymousCookieHeader,
-            additionalHeaders: ["Origin": "https://space.bilibili.com"], cachePolicy: .reloadIgnoringLocalCacheData,
+            additionalHeaders: ["Origin": "https://space.bilibili.com"],
+            cachePolicy: bypassCache ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy,
             responseCachePolicy: .short)
         try response.checkCode()
         let videos =

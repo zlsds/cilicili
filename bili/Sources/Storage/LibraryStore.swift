@@ -910,8 +910,20 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             progress >= TimeInterval(playbackHistorySyncThresholdSeconds)
         else { return }
         ensurePlaybackProgressLoaded()
+        let resolvedCID = cid ?? video.cid
+        if let existing = playbackProgressByBVID[bvid], existing.cid == resolvedCID,
+            abs(progress - existing.playbackTime) < 1.0
+        {
+            let durationChanged: Bool =
+                switch (existing.playbackDuration, duration) {
+                case (nil, nil): false
+                case let (old?, new?): abs(new - old) >= 1.0
+                default: true
+                }
+            guard durationChanged else { return }
+        }
         playbackProgressByBVID[bvid] = StoredPlaybackProgress(
-            bvid: bvid, cid: cid ?? video.cid, playbackTime: progress, playbackDuration: duration, updatedAt: Date())
+            bvid: bvid, cid: resolvedCID, playbackTime: progress, playbackDuration: duration, updatedAt: Date())
         persistPlaybackProgress()
     }
     func localPlaybackResumeTime(for video: VideoItem, cid: Int?, duration: TimeInterval?) -> TimeInterval? {

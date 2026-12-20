@@ -842,6 +842,21 @@ actor VideoPreloadCenter {
         playURLCache.removeAll()
         clearPlayURLTasksAndState()
     }
+    func clearMemoryCache() {
+        playURLCache.removeAll()
+        detailCache.removeAll()
+        relatedCache.removeAll()
+        recentRelatedCandidates.removeAll()
+        cloudHistoryResults.removeAll()
+        mediaWarmupCache.removeAll()
+        mediaWarmupRecords.removeAll()
+        relatedEarlyPlayURLPrefetchTraces.removeAll()
+        relatedStartupPackageWarmupTraces.removeAll()
+        #if DEBUG
+            relatedRowPlayURLPrefetchAttempts.removeAll()
+            relatedRowPlayURLPrefetchAttemptOrder.removeAll()
+        #endif
+    }
     private func clearPlayURLTasksAndState() {
         tasks.values.forEach { $0.cancel() }
         tasks.removeAll()
@@ -2137,6 +2152,7 @@ actor VideoRangeCache {
     private let fileManager = FileManager.default
     private let rootURL: URL
     private let diskIOQueue = DispatchQueue(label: "cc.bili.video-range-disk-io", qos: .utility)
+    private let hasPreparedDirectory = OSAllocatedUnfairLock(initialState: false)
     private let diskIndexLock = OSAllocatedUnfairLock(initialState: (isIndexed: false, files: [String: DiskFileMeta](), totalBytes: Int64(0)))
     private var hotMemoryEntries = BoundedLRUDictionary<String, HotMemoryEntry>()
     private var hotMemoryKeysByMediaHash: [String: Set<String>] = [:]
@@ -2332,18 +2348,25 @@ actor VideoRangeCache {
         indexCachedRange(mediaHash: mHash, range: range, fileURL: fileURL)
         let rootURL = rootURL
         let lock = diskIndexLock
+        let preparedDirectoryLock = hasPreparedDirectory
         let fileName = fileURL.lastPathComponent
         let byteCount = Int64(data.count)
         diskIOQueue.async {
             do {
-                try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+                if !preparedDirectoryLock.withLock({ $0 }) {
+                    try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+                    Self.markExcludedFromBackup(rootURL)
+                    preparedDirectoryLock.withLock { $0 = true }
+                }
                 try data.write(to: fileURL, options: .atomic)
                 lock.withLock { state in
                     if let prev = state.files[fileName] { state.totalBytes = max(0, state.totalBytes - prev.bytes) }
                     state.files[fileName] = DiskFileMeta(url: fileURL, bytes: byteCount, lastAccess: now)
                     state.totalBytes += byteCount
                 }
-            } catch {}
+            } catch {
+                preparedDirectoryLock.withLock { $0 = false }
+            }
         }
         scheduleTrimIfNeeded()
         ResourceCacheAutoTrim.schedule()
@@ -2380,8 +2403,10 @@ actor VideoRangeCache {
         storeCountSinceTrim = 0
         let rootURL = rootURL
         let lock = diskIndexLock
+        let preparedDirectoryLock = hasPreparedDirectory
         diskIOQueue.sync {
             try? FileManager.default.removeItem(at: rootURL)
+            preparedDirectoryLock.withLock { $0 = false }
             lock.withLock { state in
                 state.files.removeAll()
                 state.totalBytes = 0
@@ -2599,6 +2624,12 @@ actor VideoRangeCache {
         let value = string.utf8.reduce(UInt64(14_695_981_039_346_656_037)) { ($0 ^ UInt64($1)) &* 1_099_511_628_211 }
         return String(value, radix: 16)
     }
+    private nonisolated static func markExcludedFromBackup(_ url: URL) {
+        var mutableURL = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutableURL.setResourceValues(values)
+    }
     private nonisolated static func buildInitialDiskIndex(
         at rootURL: URL,
         into lock: OSAllocatedUnfairLock<(isIndexed: Bool, files: [String: DiskFileMeta], totalBytes: Int64)>
@@ -2609,6 +2640,7 @@ actor VideoRangeCache {
             lock.withLock { $0.isIndexed = true }
             return
         }
+        markExcludedFromBackup(rootURL)
         var loaded: [String: DiskFileMeta] = [:]
         loaded.reserveCapacity(urls.count)
         for url in urls {

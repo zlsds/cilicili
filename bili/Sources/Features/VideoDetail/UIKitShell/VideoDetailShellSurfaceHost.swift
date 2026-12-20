@@ -726,6 +726,16 @@ struct VideoDetailFullscreenBatteryStatus: View {
     private weak var suppressedNativeFullscreenButton: UIView?
     private var lastSyncedNativeControlsAlpha: CGFloat = 0
     private var lastSyncedNativeControlsInteractive = false
+    private struct NativeOptionsLayoutCacheKey: Equatable {
+        let bounds: CGSize
+        let safeAreaInsets: UIEdgeInsets
+        let isFullScreenGroup: Bool
+        let controlsVisible: Bool
+    }
+    private weak var cachedNativeBottomProgressBar: UIView?
+    private weak var cachedNativeBottomProgressBarPlayerVC: AVPlayerViewController?
+    private weak var cachedNativeBottomProgressBarWindow: UIWindow?
+    private var lastNativeOptionsLayoutKey: NativeOptionsLayoutCacheKey?
     private var nativeControlsVisibilitySynchronizer: NativeControlsVisibilitySynchronizer?
     private var playbackTransitionIsVideoFrame = true
     private var videoGravity: AVLayerVideoGravity = .resizeAspect
@@ -1195,11 +1205,40 @@ struct VideoDetailFullscreenBatteryStatus: View {
         else { return }
         guard referenceView.bounds.height > 80, referenceView.bounds.width > 120 else { return }
         let isFullScreenGroup = nativeControlsGlassGroup?.isFullScreen ?? false
+        let controlsVisible = !container.isHidden && container.alpha > 0.01
+        let layoutKey = NativeOptionsLayoutCacheKey(
+            bounds: referenceView.bounds.size, safeAreaInsets: referenceView.safeAreaInsets,
+            isFullScreenGroup: isFullScreenGroup, controlsVisible: controlsVisible)
+        let rootView = playerViewController.viewIfLoaded
+        let currentWindow = rootView?.window
+        let hasValidCache =
+            cachedNativeBottomProgressBarPlayerVC === playerViewController
+            && cachedNativeBottomProgressBarWindow === currentWindow
+            && currentWindow != nil
+            && rootView.map { cachedNativeBottomProgressBar?.isDescendant(of: $0) == true } == true
         let platterHeight: CGFloat = isFullScreenGroup ? 44 : 38
         let progressVerticalGap: CGFloat = isFullScreenGroup ? 10 : (referenceView.bounds.height < 230 ? 6 : 8)
         let targetTrailing: CGFloat
         let targetBottom: CGFloat
-        if let progressFrame = Self.nativeBottomProgressBarFrame(in: playerViewController, relativeTo: referenceView) {
+        let resolvedProgress: (frame: CGRect, anchorView: UIView)?
+        if hasValidCache, let cachedAnchor = cachedNativeBottomProgressBar {
+            let liveFrame = cachedAnchor.convert(cachedAnchor.bounds, to: referenceView)
+            if liveFrame.width >= 40, liveFrame.height >= 2, liveFrame.height <= 64,
+                liveFrame.minY >= referenceView.bounds.height * 0.45
+            {
+                resolvedProgress = (liveFrame, cachedAnchor)
+            } else {
+                resolvedProgress = Self.nativeBottomProgressBarFrame(in: playerViewController, relativeTo: referenceView)
+            }
+        } else {
+            resolvedProgress = Self.nativeBottomProgressBarFrame(in: playerViewController, relativeTo: referenceView)
+        }
+        if let found = resolvedProgress {
+            cachedNativeBottomProgressBar = found.anchorView
+            cachedNativeBottomProgressBarPlayerVC = playerViewController
+            cachedNativeBottomProgressBarWindow = currentWindow
+            lastNativeOptionsLayoutKey = layoutKey
+            let progressFrame = found.frame
             let rightInset = max(
                 8, min(referenceView.bounds.width - 120, referenceView.bounds.width - progressFrame.maxX))
             let desiredBottomY = progressFrame.minY - progressVerticalGap
@@ -1209,6 +1248,10 @@ struct VideoDetailFullscreenBatteryStatus: View {
             targetTrailing = -rightInset
             targetBottom = -(referenceView.bounds.height - clampedBottomY)
         } else {
+            cachedNativeBottomProgressBar = nil
+            cachedNativeBottomProgressBarPlayerVC = nil
+            cachedNativeBottomProgressBarWindow = nil
+            lastNativeOptionsLayoutKey = nil
             let rightInset = max(8, referenceView.safeAreaInsets.right + 8)
             let bottomInset = referenceView.safeAreaInsets.bottom + 43 + progressVerticalGap
             targetTrailing = -rightInset
@@ -1222,7 +1265,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
     }
     private static func nativeBottomProgressBarFrame(
         in playerViewController: AVPlayerViewController, relativeTo targetView: UIView
-    ) -> CGRect? {
+    ) -> (frame: CGRect, anchorView: UIView)? {
         guard let rootView = playerViewController.viewIfLoaded, targetView.bounds.height > 80,
             targetView.bounds.width > 120
         else { return nil }
@@ -1249,6 +1292,9 @@ struct VideoDetailFullscreenBatteryStatus: View {
         var timelineFrame: CGRect?
         var auxiliaryFrame: CGRect?
         var sliderFrame: CGRect?
+        var bottomRowAnchor: UIView?
+        var timelineAnchor: UIView?
+        var sliderAnchor: UIView?
         var titlebarTopY: CGFloat?
         var transportQueue: [UIView] = [searchRoot]
         while !transportQueue.isEmpty {
@@ -1260,14 +1306,17 @@ struct VideoDetailFullscreenBatteryStatus: View {
                 if frame.minY > targetView.bounds.height * 0.45 {
                     if className.contains("TimelineView"), frame.width > 60, frame.height >= 20 {
                         timelineFrame = timelineFrame.map { $0.union(frame) } ?? frame
+                        if timelineAnchor == nil { timelineAnchor = view }
                     } else if className.contains("AuxiliaryControlsView"), frame.width >= 20, frame.height >= 20 {
                         auxiliaryFrame = auxiliaryFrame.map { $0.union(frame) } ?? frame
                     } else if view.superview === transportRoot, className.contains("GlassBacked"), frame.width > 80,
                         frame.height >= 24, frame.height <= 64
                     {
                         bottomRowFrame = bottomRowFrame.map { $0.union(frame) } ?? frame
+                        if bottomRowAnchor == nil { bottomRowAnchor = view }
                     } else if className.contains("Slider"), frame.width > 60, frame.height >= 4 {
                         sliderFrame = sliderFrame.map { $0.union(frame) } ?? frame
+                        if sliderAnchor == nil { sliderAnchor = view }
                     } else if className.contains("TitlebarView"), frame.height >= 10 {
                         titlebarTopY = min(titlebarTopY ?? frame.minY, frame.minY)
                     }
@@ -1276,14 +1325,18 @@ struct VideoDetailFullscreenBatteryStatus: View {
             transportQueue.append(contentsOf: view.subviews)
         }
         var combinedFrame: CGRect?
+        var anchorView: UIView?
         if let bottomRowFrame {
             combinedFrame = auxiliaryFrame.map { bottomRowFrame.union($0) } ?? bottomRowFrame
+            anchorView = bottomRowAnchor
         } else if let timelineFrame {
             combinedFrame = auxiliaryFrame.map { timelineFrame.union($0) } ?? timelineFrame
+            anchorView = timelineAnchor
         } else if let sliderFrame {
             combinedFrame = sliderFrame.insetBy(dx: -11, dy: -15)
+            anchorView = sliderAnchor
         }
-        guard var result = combinedFrame else { return nil }
+        guard var result = combinedFrame, let anchorView else { return nil }
         if let transportFrame {
             let clampedMinX = max(result.minX, transportFrame.minX)
             let clampedMaxX = min(result.maxX, transportFrame.maxX)
@@ -1294,7 +1347,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
         if let titlebarTopY, titlebarTopY < result.minY {
             result = result.union(CGRect(x: result.minX, y: titlebarTopY, width: result.width, height: 1))
         }
-        return result
+        return (result, anchorView)
     }
     private static func makeNativeControlsGlassGroup(onOpenDanmakuComposer: @escaping () -> Void)
         -> NativeControlsGlassGroup
@@ -1518,6 +1571,10 @@ struct VideoDetailFullscreenBatteryStatus: View {
         private var displayLink: CADisplayLink?
         private var isInvalidated = false
         private var settleFramesRemaining = 0
+        private var lastLayoutSyncBounds: CGRect = .null
+        private var lastLayoutSyncSafeAreaInsets: UIEdgeInsets = .zero
+        private var lastLayoutSyncInteractive: Bool?
+        private var lastLayoutSyncVisible: Bool?
         init(
             playerViewController: AVPlayerViewController, targetContainer: UIView,
             onLayoutSyncNeeded: @escaping () -> Void, onVisibilitySynced: ((CGFloat, Bool) -> Void)? = nil
@@ -1544,7 +1601,10 @@ struct VideoDetailFullscreenBatteryStatus: View {
             let needsRebind =
                 force || controlsRoot?.view?.superview == nil || animatedControls.isEmpty
                 || animatedControls.contains(where: { $0.view?.superview == nil })
-            if needsRebind { attachObservers() }
+            if needsRebind {
+                lastLayoutSyncBounds = .null
+                attachObservers()
+            }
             let initialSettle = (controlsRoot?.view == nil && animatedControls.isEmpty)
                 ? PlayerControlsVisibilitySyncPolicy.unattachedControlsSettleFrames : 3
             wakeDisplayLink(settleFrames: initialSettle)
@@ -1643,7 +1703,10 @@ struct VideoDetailFullscreenBatteryStatus: View {
             let needsRebind =
                 controlsRoot?.view?.superview == nil || animatedControls.isEmpty
                 || animatedControls.contains(where: { $0.view?.superview == nil })
-            if needsRebind { attachObservers() }
+            if needsRebind {
+                lastLayoutSyncBounds = .null
+                attachObservers()
+            }
             syncNow()
         }
         func syncNow() {
@@ -1696,7 +1759,24 @@ struct VideoDetailFullscreenBatteryStatus: View {
             let interactive = targetVisible && !rootHidden
             if container.isUserInteractionEnabled != interactive { container.isUserInteractionEnabled = interactive }
             onVisibilitySynced?(clampedAlpha, interactive)
-            if interactive || isAnimating || clampedAlpha > 0.01 { onLayoutSyncNeeded() }
+            let isVisible = clampedAlpha > 0.01
+            if interactive || isAnimating || isVisible {
+                let referenceView = container.superview
+                let currentBounds = referenceView?.bounds ?? .null
+                let currentInsets = referenceView?.safeAreaInsets ?? .zero
+                let layoutChanged =
+                    isAnimating || lastLayoutSyncBounds != currentBounds
+                    || lastLayoutSyncSafeAreaInsets != currentInsets
+                    || lastLayoutSyncInteractive != interactive
+                    || lastLayoutSyncVisible != isVisible
+                if layoutChanged {
+                    lastLayoutSyncBounds = currentBounds
+                    lastLayoutSyncSafeAreaInsets = currentInsets
+                    lastLayoutSyncInteractive = interactive
+                    lastLayoutSyncVisible = isVisible
+                    onLayoutSyncNeeded()
+                }
+            }
             let targetOpacity: CGFloat = targetVisible ? 1 : 0
             if PlayerControlsVisibilitySyncPolicy.shouldKeepDisplayLinkRunning(
                 hasControlsHierarchy: true, isAnimating: isAnimating,

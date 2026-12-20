@@ -232,8 +232,12 @@ final class PhaseSixEfficiencyAndPowerTests: XCTestCase {
 
         await MainActor.run {
             let store = PlayerPerformanceStore.shared
+            store.beginDiagnosticsObservation()
             store.clear()
-            defer { store.clear() }
+            defer {
+                store.clear()
+                store.endDiagnosticsObservation()
+            }
             store.record(.routeOpen, metricsID: "BV1P6A000001", title: "A")
             store.record(.routeOpen, metricsID: "BV1P6B000002", title: "B")
             store.record(.playURLLoaded, metricsID: "BV1P6A000001", title: "A")

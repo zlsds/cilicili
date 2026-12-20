@@ -290,9 +290,9 @@ enum UploaderSpaceLibraryKind: String, Hashable {
     }
     func loadVideosIfNeeded() async {
         guard isCurrentViewerContext, state != .loaded, !state.isLoading else { return }
-        await refresh()
+        await refresh(bypassCache: false)
     }
-    func refresh() async {
+    func refresh(bypassCache: Bool = true) async {
         guard isCurrentViewerContext, !state.isLoading else { return }
         state = .loading
         defer { if Task.isCancelled, isCurrentViewerContext { state = .idle } }
@@ -300,7 +300,7 @@ enum UploaderSpaceLibraryKind: String, Hashable {
         videoCursor = nil
         hasMoreVideos = true
         do {
-            let result = try await fetchUploaderVideosWithTimeout(page: page)
+            let result = try await fetchUploaderVideosWithTimeout(page: page, bypassCache: bypassCache)
             guard canApplyResponse else { return }
             applyVideoPage(result, appending: false)
             scheduleVideoCoverPrefetch(for: result.videos)
@@ -407,14 +407,17 @@ enum UploaderSpaceLibraryKind: String, Hashable {
             return false
         }
     }
-    private func fetchUploaderVideosWithTimeout(page: Int) async throws -> UploaderVideoPageResult {
+    private func fetchUploaderVideosWithTimeout(page: Int, bypassCache: Bool = false) async throws
+        -> UploaderVideoPageResult
+    {
         try await withThrowingTaskGroup(of: UploaderVideoPageResult.self) { group in
             let mid = seedOwner.mid
             let timeout = uploaderVideosTimeoutNanoseconds
             let cursor = videoCursor
             let order = videoOrder
             group.addTask(priority: .userInitiated) {
-                try await self.api.fetchUploaderVideoPage(mid: mid, page: page, cursor: cursor, order: order)
+                try await self.api.fetchUploaderVideoPage(
+                    mid: mid, page: page, cursor: cursor, order: order, bypassCache: bypassCache)
             }
             group.addTask(priority: .utility) {
                 try await Task.sleep(nanoseconds: timeout)

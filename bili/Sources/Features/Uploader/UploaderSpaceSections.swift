@@ -325,6 +325,7 @@ private struct UploaderFavoriteFolderList: View {
                     ).tint(.primary).foregroundStyle(.primary).accessibilityLabel("刷新")
                 }
             }.task { if model.state == .idle { await model.refresh() } }.refreshable { await model.refresh() }
+                .lowThresholdPullToRefresh { await model.refresh() }
     }
 }
 
@@ -402,7 +403,7 @@ private struct UploaderSpaceLibraryContent: View {
             }.adaptiveCenteredFeedContainer(
                 maxWidth: AdaptiveLayoutPolicy.multiColumnFeedMaxWidth, horizontalInset: effectiveHorizontalInset,
                 trailingChromeClearance: trailingChromeClearance
-            ).padding(.vertical, 14).task(id: model.folders.map(\.folder.id)) {
+            ).padding(.vertical, 14).lowThresholdPullToRefresh(action: refresh).task(id: model.folders.map(\.folder.id)) {
                 await model.previewModel.loadFavoriteFolderPreviews(folderIDs: model.folders.map(\.folder.id))
             }
         }.onGeometryChange(for: CGSize.self) { proxy in

@@ -165,6 +165,7 @@ struct LiveFeedView: View {
             }.adaptiveCenteredFeedContainer(
                 maxWidth: AdaptiveLayoutPolicy.multiColumnFeedMaxWidth, horizontalInset: metrics.inset,
                 trailingChromeClearance: trailingChromeClearance).padding(.bottom, 22)
+                .lowThresholdPullToRefresh(action: refresh)
         }.onGeometryChange(for: LiveFeedViewportGeometry.self) { geometry in
             LiveFeedViewportGeometry(safeSize: AdaptiveLayoutPolicy.safeContentSize(for: geometry),
                 trailingChromeClearance: AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: geometry))

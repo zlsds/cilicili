@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct HomeFeedRefreshMergeResult {
     let videos: [VideoItem]
@@ -307,32 +308,103 @@ enum HomeGuestRecommendState {
         let id: String
         let exposedAt: Date
     }
+    private struct CacheState {
+        var isLoaded = false
+        var entries: [ExposureEntry] = []
+        var pendingPersistWorkItem: DispatchWorkItem?
+        var encodeCount = 0
+        var writeCount = 0
+    }
+    private static let cacheLock = OSAllocatedUnfairLock(initialState: CacheState())
+    private static let persistQueue = DispatchQueue(label: "cc.bili.home.guest-recommend-exposure", qos: .utility)
+    private static let persistDebounceInterval: TimeInterval = 0.75
+
     static func recentExposureIDs(now: Date = Date()) -> Set<String> { Set(prunedEntries(now: now).map(\.id)) }
     static func recordExposure(_ videos: [VideoItem], now: Date = Date()) {
         let ids = videos.map(\.id).filter { !$0.isEmpty }
         guard !ids.isEmpty else { return }
         let newIDSet = Set(ids)
-        var entries = prunedEntries(now: now).filter { !newIDSet.contains($0.id) }
-        entries.append(contentsOf: ids.map { ExposureEntry(id: $0, exposedAt: now) })
-        save(Array(entries.suffix(maxExposureCount)))
+        cacheLock.withLock { state in
+            loadEntriesIfNeededLocked(&state)
+            var entries = pruneLocked(state.entries, now: now).filter { !newIDSet.contains($0.id) }
+            entries.append(contentsOf: ids.map { ExposureEntry(id: $0, exposedAt: now) })
+            state.entries = Array(entries.suffix(maxExposureCount))
+        }
+        schedulePersist()
     }
     static func nextFreshIndex() -> Int { max(0, UserDefaults.standard.object(forKey: cursorKey) as? Int ?? 0) }
     static func storeNextFreshIndex(after currentIndex: Int) {
         UserDefaults.standard.set(max(nextFreshIndex(), currentIndex + 1), forKey: cursorKey)
     }
     static func prunedEntries(now: Date = Date()) -> [ExposureEntry] {
-        let loaded =
+        var didPrune = false
+        let pruned = cacheLock.withLock { state -> [ExposureEntry] in
+            loadEntriesIfNeededLocked(&state)
+            let filtered = pruneLocked(state.entries, now: now)
+            if filtered.count != state.entries.count {
+                state.entries = filtered
+                didPrune = true
+            }
+            return filtered
+        }
+        if didPrune { schedulePersist() }
+        return pruned
+    }
+    static func flushPendingPersistence() {
+        let snapshot = cacheLock.withLock { state -> [ExposureEntry]? in
+            state.pendingPersistWorkItem?.cancel()
+            state.pendingPersistWorkItem = nil
+            guard state.isLoaded else { return nil }
+            return state.entries
+        }
+        if let snapshot {
+            persistQueue.sync { saveSynchronously(snapshot) }
+        }
+    }
+    static func resetCacheForTesting() {
+        cacheLock.withLock { state in
+            state.pendingPersistWorkItem?.cancel()
+            state.pendingPersistWorkItem = nil
+            state.isLoaded = false
+            state.entries = []
+            state.encodeCount = 0
+            state.writeCount = 0
+        }
+    }
+    static func persistenceMetricsForTesting() -> (encodeCount: Int, writeCount: Int) {
+        cacheLock.withLock { ($0.encodeCount, $0.writeCount) }
+    }
+    private static func loadEntriesIfNeededLocked(_ state: inout CacheState) {
+        guard !state.isLoaded else { return }
+        state.isLoaded = true
+        state.entries =
             UserDefaults.standard.data(forKey: exposureKey).flatMap {
                 try? JSONDecoder.bili.decode(ExposureSnapshot.self, from: $0)
             }?.entries ?? []
-        let pruned = Array(
-            loaded.filter { now.timeIntervalSince($0.exposedAt) < maxExposureAge }.suffix(maxExposureCount))
-        if pruned.count != loaded.count { save(pruned) }
-        return pruned
     }
-    private static func save(_ entries: [ExposureEntry]) {
-        if let data = try? JSONEncoder.bili.encode(ExposureSnapshot(entries: entries)) {
-            UserDefaults.standard.set(data, forKey: exposureKey)
+    private static func pruneLocked(_ loaded: [ExposureEntry], now: Date) -> [ExposureEntry] {
+        Array(loaded.filter { now.timeIntervalSince($0.exposedAt) < maxExposureAge }.suffix(maxExposureCount))
+    }
+    private static func schedulePersist() {
+        let workItem = DispatchWorkItem {
+            let entries = cacheLock.withLock { state -> [ExposureEntry] in
+                state.pendingPersistWorkItem = nil
+                return state.entries
+            }
+            saveSynchronously(entries)
+        }
+        cacheLock.withLock { state in
+            state.pendingPersistWorkItem?.cancel()
+            state.pendingPersistWorkItem = workItem
+        }
+        persistQueue.asyncAfter(deadline: .now() + persistDebounceInterval, execute: workItem)
+    }
+    private static func saveSynchronously(_ entries: [ExposureEntry]) {
+        guard let data = try? JSONEncoder.bili.encode(ExposureSnapshot(entries: entries)) else { return }
+        UserDefaults.standard.set(data, forKey: exposureKey)
+        cacheLock.withLock { state in
+            state.encodeCount += 1
+            state.writeCount += 1
         }
     }
 }

@@ -732,6 +732,26 @@ nonisolated enum PlayerNativeProgressTrackStylePolicy {
     }
 }
 
+private struct PlayerNativeProgressTrackBackdrop: View, Equatable {
+    let width: CGFloat
+    let height: CGFloat
+    let unplayedOpacity: Double
+    let usesClearGlass: Bool
+    let isEditing: Bool
+    let drawsShadow: Bool
+    var body: some View {
+        Capsule()
+            .fill(unplayedOpacity > 0 ? Color.white.opacity(unplayedOpacity) : Color.clear)
+            .frame(width: max(0, width), height: height)
+            .biliPlayerClearGlass(interactive: isEditing, in: Capsule(), isEnabled: usesClearGlass)
+            .environment(\.colorScheme, .dark)
+            .shadow(
+                color: drawsShadow ? Color.black.opacity(isEditing ? 0.22 : 0.12) : .clear,
+                radius: drawsShadow ? (isEditing ? 5 : 2) : 0,
+                y: drawsShadow ? (isEditing ? 1.5 : 0.5) : 0)
+    }
+}
+
 struct PlayerNativeProgressSlider: View {
     static let bottomEdgeIdleTrackHeight: CGFloat = 8.0
     static let bottomEdgeEditingTrackHeight: CGFloat = 13.0
@@ -756,8 +776,12 @@ struct PlayerNativeProgressSlider: View {
     @State private var hasDeliveredScrubStart = false
     private var isVisuallyEditing: Bool { scrubbingState.isEditing || isExternallyScrubbing }
     private var effectiveCanSeek: Bool { canSeek && (clock.duration ?? 0) > 0 }
+    nonisolated static func clampedProgress(_ progress: Double) -> Double {
+        guard progress.isFinite else { return 0 }
+        return min(max(progress, 0), 1)
+    }
     private var displayProgress: Double {
-        min(max(scrubbingState.isEditing ? scrubbingState.editingProgress : clock.displayProgress, 0), 1)
+        Self.clampedProgress(scrubbingState.isEditing ? scrubbingState.editingProgress : clock.displayProgress)
     }
     private var trackHeight: CGFloat {
         if usesCompactTrack, style == .bottomEdgeHairline {
@@ -816,36 +840,25 @@ struct PlayerNativeProgressSlider: View {
             style: style, usesCompactTrack: usesCompactTrack, isEditing: isEditing)
         let playedOpacity = PlayerNativeProgressTrackStylePolicy.playedTrackOpacity(
             isEditing: isEditing, highContrast: highContrast)
-        if style == .bottomEdgeHairline {
-            let height = trackHeight
-            ZStack(alignment: .leading) {
-                Capsule().fill(unplayedOpacity > 0 ? Color.white.opacity(unplayedOpacity) : Color.clear)
-                Capsule().fill(Color.white.opacity(playedOpacity))
-                    .frame(width: max(0, width * CGFloat(displayProgress)), height: height)
-                    .animation(nil, value: displayProgress)
-            }.frame(width: width, height: height, alignment: .leading).clipShape(Capsule())
-                .biliPlayerClearGlass(interactive: isEditing, in: Capsule(), isEnabled: usesClearGlass)
-                .environment(\.colorScheme, .dark)
-                .shadow(
-                    color: Color.black.opacity(isEditing ? 0.22 : 0.12),
-                    radius: isEditing ? 5 : 2, y: isEditing ? 1.5 : 0.5)
-                .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: isEditing).allowsHitTesting(false)
-        } else {
-            ZStack(alignment: .leading) {
-                Capsule().fill(unplayedOpacity > 0 ? Color.white.opacity(unplayedOpacity) : Color.clear)
-                    .frame(width: width, height: trackHeight)
-                if style == .telegram {
-                    Capsule().fill(Color.white.opacity(playedOpacity))
-                        .frame(width: max(0, width * CGFloat(displayProgress)), height: trackHeight)
-                } else {
-                    Capsule().fill(Color.white.opacity(highContrast ? 0.96 : playedOpacity))
-                        .frame(width: max(0, width * CGFloat(displayProgress)), height: trackHeight)
-                }
-            }.frame(width: width, height: trackHeight).clipShape(Capsule())
-                .biliPlayerClearGlass(interactive: isEditing, in: Capsule(), isEnabled: usesClearGlass)
-                .environment(\.colorScheme, .dark)
-                .allowsHitTesting(false)
+        let resolvedPlayedOpacity = (style == .standard && highContrast) ? 0.96 : playedOpacity
+        let height = trackHeight
+        let clamped = Self.clampedProgress(displayProgress)
+        ZStack(alignment: .leading) {
+            PlayerNativeProgressTrackBackdrop(
+                width: width, height: height, unplayedOpacity: unplayedOpacity,
+                usesClearGlass: usesClearGlass, isEditing: isEditing,
+                drawsShadow: style == .bottomEdgeHairline
+            )
+            .equatable()
+            Capsule()
+                .fill(Color.white.opacity(resolvedPlayedOpacity))
+                .frame(width: max(0, width * CGFloat(clamped)), height: height)
+                .opacity(clamped > 0 ? 1 : 0)
+                .animation(nil, value: clamped)
         }
+        .frame(width: max(0, width), height: height, alignment: .leading)
+        .animation(style == .bottomEdgeHairline && !reduceMotion ? .snappy(duration: 0.18) : nil, value: isEditing)
+        .allowsHitTesting(false)
     }
     static func resolvedTrackHeight(for style: PlayerNativeProgressStyle, isEditing: Bool, sliderVisualScale: CGFloat
     ) -> CGFloat {

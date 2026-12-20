@@ -508,12 +508,70 @@ final class AppMemoryPressureMonitor: @unchecked Sendable {
     }
     private func handleMemoryPressure(level: AppMemoryPressureLevel) {
         guard lock.withLock({ cooldownPolicy.shouldHandle(level: level, now: Date()) }) else { return }
+        MemoryPressureEvictionCoordinator.evict(level: level, cancelInFlightImageLoads: false)
+    }
+}
+
+nonisolated enum MemoryPressureEvictionCoordinator {
+    static func evict(
+        level: AppMemoryPressureLevel,
+        cancelInFlightImageLoads: Bool = false,
+        cleansTemporaryFiles: Bool = true
+    ) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { evictMainActorCaches() }
+        } else {
+            Task { @MainActor in evictMainActorCaches() }
+        }
+        evictSynchronousNonisolatedCaches(level: level)
         Task(priority: .utility) {
-            await RemoteImageCache.shared.clearMemoryCache(cancelInFlight: false)
-            await VideoRangeCache.shared.clearHotMemoryCache()
-            await PlayURLCache.shared.clearMemoryCache()
+            await evictAsyncCaches(
+                cancelInFlightImageLoads: cancelInFlightImageLoads,
+                cleansTemporaryFiles: cleansTemporaryFiles)
+        }
+    }
+
+    static func evictNow(
+        level: AppMemoryPressureLevel,
+        cancelInFlightImageLoads: Bool = false,
+        cleansTemporaryFiles: Bool = true
+    ) async {
+        await MainActor.run { evictMainActorCaches() }
+        evictSynchronousNonisolatedCaches(level: level)
+        await evictAsyncCaches(
+            cancelInFlightImageLoads: cancelInFlightImageLoads,
+            cleansTemporaryFiles: cleansTemporaryFiles)
+    }
+
+    @MainActor private static func evictMainActorCaches() {
+        RemoteImageDisplayMemoryCache.shared.clear()
+        BiliEmoteMemoryCache.clear()
+    }
+
+    private static func evictSynchronousNonisolatedCaches(level: AppMemoryPressureLevel) {
+        BiliAPIDecodedObjectCache.shared.clear()
+        BiliCommentFirstPageCache.shared.clear()
+        if level == .critical {
+            BiliURLSessionFactory.imageURLCache.removeAllCachedResponses()
+            BiliURLSessionFactory.clearAPICache()
+            URLCache.shared.removeAllCachedResponses()
+        }
+    }
+
+    private static func evictAsyncCaches(
+        cancelInFlightImageLoads: Bool,
+        cleansTemporaryFiles: Bool
+    ) async {
+        await RemoteImageCache.shared.clearMemoryCache(cancelInFlight: cancelInFlightImageLoads)
+        await VideoRangeCache.shared.clearHotMemoryCache()
+        await BiliAPIResponseMemoryCache.shared.clearMemoryOnly()
+        await ProgressiveMediaSegmentCache.shared.clear()
+        await DanmakuResourceCache.shared.clear()
+        await HLSRenditionCache.shared.clearMemoryCache()
+        await PlayURLCache.shared.clearMemoryCache()
+        await VideoPreloadCenter.shared.clearMemoryCache()
+        if cleansTemporaryFiles {
             _ = ZoomyTemporaryMediaMaintenance.cleanupTemporaryFiles()
-            if level == .critical { URLCache.shared.removeAllCachedResponses() }
         }
     }
 }

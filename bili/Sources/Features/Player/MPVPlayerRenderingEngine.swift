@@ -58,6 +58,27 @@ nonisolated enum MPVFrameDropPolicy {
     }
 }
 
+nonisolated struct MPVDemuxerBufferConfiguration: Equatable, Sendable {
+    let maxBytes: Int
+    let maxBackBytes: Int
+    let cacheSecs: Int
+}
+
+nonisolated enum MPVDemuxerBufferPolicy {
+    static func configuration(prefersConservativePlayback: Bool) -> MPVDemuxerBufferConfiguration {
+        if prefersConservativePlayback {
+            return MPVDemuxerBufferConfiguration(
+                maxBytes: 29_360_128,
+                maxBackBytes: 8_388_608,
+                cacheSecs: 12)
+        }
+        return MPVDemuxerBufferConfiguration(
+            maxBytes: 67_108_864,
+            maxBackBytes: 16_777_216,
+            cacheSecs: 20)
+    }
+}
+
 nonisolated enum MPVDisplaySyncPolicy {
     /// Keep the audio clock as master — validated across `Libmpv-v4` / `cili_speed_cmd`
     /// and immune to Low Power Mode / Limit Frame Rate / thermal refresh drops.
@@ -567,10 +588,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     Self.setOptionString(handle, "af", MPVPlayerRenderingEngine.audioFilterOption)
 
                     // Buffering & responsive high-resolution seeking
+                    let demuxerBuffer = MPVDemuxerBufferPolicy.configuration(
+                        prefersConservativePlayback: PlaybackEnvironment.current.shouldPreferConservativePlayback)
                     Self.setOptionString(handle, "cache", "yes")
-                    Self.setOptionString(handle, "demuxer-max-bytes", "67108864")
-                    Self.setOptionString(handle, "demuxer-max-back-bytes", "16777216")
-                    Self.setOptionString(handle, "cache-secs", "20")
+                    Self.setOptionString(handle, "demuxer-max-bytes", String(demuxerBuffer.maxBytes))
+                    Self.setOptionString(handle, "demuxer-max-back-bytes", String(demuxerBuffer.maxBackBytes))
+                    Self.setOptionString(handle, "cache-secs", String(demuxerBuffer.cacheSecs))
                     Self.setOptionString(handle, "hr-seek", "yes")
                     Self.setOptionString(handle, "hr-seek-framedrop", "yes")
 

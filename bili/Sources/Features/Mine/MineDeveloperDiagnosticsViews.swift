@@ -298,6 +298,8 @@ struct PlayerPerformanceLogView: View {
                 }
             }
         }.tint(libraryStore.appTintColor).listStyle(.insetGrouped).nativeTopScrollEdgeEffect()
+            .onAppear { store.beginDiagnosticsObservation() }
+            .onDisappear { store.endDiagnosticsObservation() }
             .visibleInlineNavigationTitle("播放性能日志").toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {

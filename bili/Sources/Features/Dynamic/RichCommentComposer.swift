@@ -262,9 +262,9 @@ struct DynamicInlineCommentEmotePicker: View {
                 .accessibilityHint("删除光标前的文字或表情")
                 .accessibilityIdentifier("dynamic.comment.emotePicker.delete")
             }
-        }.frame(maxWidth: .infinity, maxHeight: .infinity).clipShape(panelShape).background {
-            Color.clear.biliGlassEffect(interactive: true, in: panelShape)
-        }.accessibilityIdentifier("dynamic.comment.emotePicker")
+        }.frame(maxWidth: .infinity, maxHeight: .infinity).background(
+            .regularMaterial, in: panelShape
+        ).clipShape(panelShape).accessibilityIdentifier("dynamic.comment.emotePicker")
     }
     @ViewBuilder private func emoteCell(_ emote: BiliInlineEmote, in package: CommentEmotePackageModel) -> some View {
         if package.isTextEmotePackage {
@@ -1117,7 +1117,7 @@ final class RichCommentUIKitTextView: UITextView {
         if window != nil {
             NotificationCenter.default.addObserver(
                 self, selector: #selector(keyboardFrameChanged(_:)),
-                name: UIResponder.keyboardDidChangeFrameNotification, object: nil)
+                name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
         }
         setFocused(wantsFocus)
     }

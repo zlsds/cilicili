@@ -1415,21 +1415,41 @@ enum PlayerPerformanceCopyTextFormatter {
     private var persistTask: Task<Void, Never>?
     private var persistGeneration = 0
     private var hasPendingPersistence = false
+    private var hasLoadedPersistedSessions = false
+    private var activeObserverCount = 0
     var hasPendingPersistenceForTesting: Bool { hasPendingPersistence }
     private var performanceCopyLogTasks: [String: Task<Void, Never>] = [:]
     private var lastPerformanceCopyLogSignatures: [String: String] = [:]
-    private init() { loadPersistedSessions() }
+    private var isOverlayEnabled: Bool {
+        UserDefaults.standard.bool(forKey: Self.performanceOverlayEnabledKey)
+    }
+    private var shouldPersistSessions: Bool { isOverlayEnabled || activeObserverCount > 0 }
+    private var shouldPublishObjectWillChange: Bool { isOverlayEnabled || activeObserverCount > 0 }
+    private init() {
+        if isOverlayEnabled { loadPersistedSessionsIfNeeded() }
+    }
+    func beginDiagnosticsObservation() {
+        activeObserverCount += 1
+        loadPersistedSessionsIfNeeded()
+    }
+    func endDiagnosticsObservation() {
+        activeObserverCount = max(0, activeObserverCount - 1)
+    }
     func record(_ kind: PlayerPerformanceEvent.Kind, metricsID: String, title: String? = nil, message: String? = nil) {
-        objectWillChange.send()
+        if shouldPublishObjectWillChange { objectWillChange.send() }
         let event = PlayerPerformanceEvent(kind: kind, metricsID: metricsID, title: title, message: message)
         events.append(event)
         if events.count > maxEventCount { events.removeFirst(events.count - maxEventCount) }
         updateSession(with: event)
         updates.send(PlayerPerformanceStoreUpdate(metricsID: metricsID))
     }
-    func session(for metricsID: String) -> PlayerPerformanceSession? { sessionsByID[metricsID] }
+    func session(for metricsID: String) -> PlayerPerformanceSession? {
+        loadPersistedSessionsIfNeeded()
+        return sessionsByID[metricsID]
+    }
     func mostRecentSession() -> PlayerPerformanceSession? { sessions.first }
     func performanceLogCopyText() -> String {
+        loadPersistedSessionsIfNeeded()
         #if DEBUG
             let funnel: String? = PlayerMetricsLog.relatedPrefetchFunnelSummary()
         #else
@@ -1440,6 +1460,7 @@ enum PlayerPerformanceCopyTextFormatter {
             relatedPrefetchFunnelSummary: funnel)
     }
     func startupSampleGroups(limit: Int = 8) -> [PlayerPerformanceSampleGroup] {
+        loadPersistedSessionsIfNeeded()
         var accumulators: [String: PlayerPerformanceSampleGroupAccumulator] = [:]
         for session in sessions where Self.hasStartupSample(session) {
             let quality = session.startupQuality
@@ -1508,10 +1529,11 @@ enum PlayerPerformanceCopyTextFormatter {
         return (codec.isEmpty ? "unknown" : codec, codec.isEmpty ? "未知编码" : codec.uppercased())
     }
     func clear() {
-        objectWillChange.send()
+        if shouldPublishObjectWillChange { objectWillChange.send() }
         persistTask?.cancel()
         persistTask = nil
         hasPendingPersistence = false
+        hasLoadedPersistedSessions = true
         persistGeneration &+= 1
         for task in performanceCopyLogTasks.values { task.cancel() }
         performanceCopyLogTasks.removeAll()
@@ -1804,12 +1826,18 @@ enum PlayerPerformanceCopyTextFormatter {
         }
         return chunks
     }
-    private func loadPersistedSessions() {
+    private func loadPersistedSessionsIfNeeded() {
+        guard !hasLoadedPersistedSessions else { return }
+        hasLoadedPersistedSessions = true
         guard let data = UserDefaults.standard.data(forKey: Self.persistedSessionsKey),
             let persisted = try? JSONDecoder.bili.decode([PlayerPerformanceSession].self, from: data) else { return }
         let cutoff = Date().addingTimeInterval(-Self.persistedSessionMaxAge)
-        sessions = Array(persisted.filter { $0.lastUpdatedAt >= cutoff }
-                .sorted { $0.lastUpdatedAt > $1.lastUpdatedAt }.prefix(maxSessionCount))
+        var mergedByID = Dictionary(
+            uniqueKeysWithValues: persisted.filter { $0.lastUpdatedAt >= cutoff }.map { ($0.id, $0) })
+        for session in sessions {
+            mergedByID[session.id] = session
+        }
+        sessions = Array(mergedByID.values.sorted { $0.lastUpdatedAt > $1.lastUpdatedAt }.prefix(maxSessionCount))
         sessionsByID = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
     }
     private func sanitizedSessionsForPersistence() -> [PlayerPerformanceSession] {
@@ -1819,6 +1847,8 @@ enum PlayerPerformanceCopyTextFormatter {
             .map { $0.sanitizedForPersistence() }
     }
     private func schedulePersist() {
+        guard shouldPersistSessions else { return }
+        loadPersistedSessionsIfNeeded()
         hasPendingPersistence = true
         persistTask?.cancel()
         persistGeneration &+= 1
@@ -1828,6 +1858,10 @@ enum PlayerPerformanceCopyTextFormatter {
             try? await Task.sleep(nanoseconds: debounce)
             guard !Task.isCancelled, let self, self.persistGeneration == generation else { return }
             self.hasPendingPersistence = false
+            guard self.shouldPersistSessions else {
+                self.persistTask = nil
+                return
+            }
             let persistedSessions = self.sanitizedSessionsForPersistence()
             await PlayerPerformanceSessionPersistenceWriter.shared.persist(
                 persistedSessions, forKey: Self.persistedSessionsKey)
@@ -1840,6 +1874,7 @@ enum PlayerPerformanceCopyTextFormatter {
         persistTask = nil
         hasPendingPersistence = false
         persistGeneration &+= 1
+        guard shouldPersistSessions else { return }
         PlayerPerformanceSessionPersistenceWriter.persistSynchronously(
             sanitizedSessionsForPersistence(), forKey: Self.persistedSessionsKey)
     }

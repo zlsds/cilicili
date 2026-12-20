@@ -535,14 +535,13 @@ extension BiliAPIClient {
         guard let requestURL = URL(string: Self.normalizedSubtitleURL(subtitleURL)) else {
             throw BiliAPIError.missingPayload
         }
-        var request = URLRequest(url: requestURL)
+        var request = URLRequest(url: requestURL, cachePolicy: .returnCacheDataElseLoad)
         let context = await interactionRequestContext()
         for (field, value) in BiliURLSessionFactory.apiHeaders(
             referer: "https://www.bilibili.com/", userAgent: nil, cookieHeader: context.cookieHeader) {
             request.setValue(value, forHTTPHeaderField: field)
         }
-        let (data, _) = try await data(
-            for: request, priority: URLSessionTask.lowPriority, retryPolicy: .idempotentMutation)
+        let data = try await readData(for: request, priority: URLSessionTask.lowPriority)
         guard !data.isEmpty else { throw BiliAPIError.emptyData }
         return try JSONDecoder.bili.decode(VideoSubtitleCueList.self, from: data).body ?? []
     }

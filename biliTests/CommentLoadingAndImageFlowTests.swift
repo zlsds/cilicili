@@ -60,9 +60,6 @@ import XCTest
                 """
                 {"replies":[{"rpid":424242,"like":7,"content":{"message":"frame-0 cached comment"}}],"top_replies":[],"cursor":{"next":"c2","is_end":false}}
                 """.utf8))
-        BiliCommentFirstPageCache.shared.store(cachedPage, oid: String(aid), type: 1, sort: sort)
-        defer { BiliCommentFirstPageCache.shared.invalidate(oid: String(aid), type: 1) }
-
         let dependencies = AppDependencies()
         let video = try JSONDecoder.bili.decode(
             VideoItem.self,
@@ -74,6 +71,10 @@ import XCTest
             seedVideo: video, api: dependencies.api, libraryStore: dependencies.libraryStore,
             sessionStore: dependencies.sessionStore, sponsorBlockService: dependencies.sponsorBlockService)
         viewModel.selectedCommentSort = sort
+        BiliCommentFirstPageCache.shared.store(
+            cachedPage, oid: String(aid), type: 1, sort: sort,
+            accountIdentity: viewModel.commentFirstPageCacheAccountIdentity)
+        defer { BiliCommentFirstPageCache.shared.invalidate(oid: String(aid), type: 1) }
 
         // Even with waitForPlaybackStart: true and no firstFrame release, cache hit applies synchronously on frame 0.
         viewModel.beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: true)

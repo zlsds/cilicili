@@ -1,5 +1,6 @@
 import Foundation
 import OSLog
+import os
 
 nonisolated struct HomeFeedSnapshot: Codable, Sendable {
     let savedAt: Date
@@ -74,8 +75,10 @@ nonisolated struct HomeFeedCachedVideo: Codable, Sendable {
 
 nonisolated enum HomeFeedSnapshotCache {
     static let maxAge: TimeInterval = 8 * 60 * 60
+    static let pruneInterval: TimeInterval = 60 * 60
     static let directoryURL = URL.cachesDirectory.appending(path: "HomeFeedSnapshots", directoryHint: .isDirectory)
     private static let logger = Logger(subsystem: "cc.bili", category: "HomeRecommend")
+    private static let lastPruneDateLock = OSAllocatedUnfairLock<Date?>(initialState: nil)
     static func load(
         mode: HomeFeedMode, guestModeEnabled: Bool, recommendSource: HomeRecommendFeedSourcePreference,
         accountIdentityKey: String
@@ -151,7 +154,7 @@ nonisolated enum HomeFeedSnapshotCache {
             to: snapshotURL(
                 mode: mode, guestModeEnabled: guestModeEnabled, recommendSource: recommendSource,
                 accountIdentityKey: accountIdentityKey), options: [.atomic])
-        pruneExpiredSnapshots()
+        pruneExpiredSnapshotsIfNeeded()
     }
     static func snapshotURL(
         mode: HomeFeedMode, guestModeEnabled: Bool, recommendSource: HomeRecommendFeedSourcePreference,
@@ -165,7 +168,21 @@ nonisolated enum HomeFeedSnapshotCache {
     static func legacyKey(mode: HomeFeedMode, guestModeEnabled: Bool) -> String {
         "cc.bili.home.snapshot.\(mode.rawValue).guest-\(guestModeEnabled ? "1" : "0")"
     }
-    static func clearAll() { try? FileManager.default.removeItem(at: directoryURL) }
+    static func clearAll() {
+        try? FileManager.default.removeItem(at: directoryURL)
+        lastPruneDateLock.withLock { $0 = nil }
+    }
+    static func pruneExpiredSnapshotsIfNeeded(now: Date = Date()) {
+        let shouldPrune = lastPruneDateLock.withLock { lastDate -> Bool in
+            if let lastDate, now.timeIntervalSince(lastDate) < pruneInterval {
+                return false
+            }
+            lastDate = now
+            return true
+        }
+        guard shouldPrune else { return }
+        pruneExpiredSnapshots(now: now)
+    }
     static func pruneExpiredSnapshots(now: Date = Date()) {
         guard
             let urls = try? FileManager.default.contentsOfDirectory(
