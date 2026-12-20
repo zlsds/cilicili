@@ -1073,15 +1073,11 @@ extension BiliAPIClient {
         guard (200..<300).contains(httpResponse.statusCode) else {
             throw BiliReplyMainListCodec.CodecError.httpStatus(httpResponse.statusCode)
         }
-        for header in ["bili-status-code", "grpc-status"] {
-            if let status = httpResponse.value(forHTTPHeaderField: header)?.trimmingCharacters(
-                in: .whitespacesAndNewlines), !status.isEmpty
-            {
-                let code = Int(status) ?? 1
-                if code != 0 {
-                    throw BiliReplyMainListCodec.CodecError.grpcStatus(header: header, code: code)
-                }
-            }
+        if let failure = GrpcWireFramePolicy.nonZeroStatus(lookup: { httpResponse.value(forHTTPHeaderField: $0) }) {
+            throw BiliReplyMainListCodec.CodecError.grpcStatus(header: failure.header, code: failure.code)
+        }
+        guard data.count <= GrpcWireFramePolicy.maxFrameBytes + 5 else {
+            throw BiliReplyMainListCodec.CodecError.invalidResponse
         }
         return data
     }

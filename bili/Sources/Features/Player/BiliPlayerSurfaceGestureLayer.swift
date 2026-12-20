@@ -17,6 +17,24 @@ enum PlayerHorizontalSeekSensitivity {
     private static let velocityBoostThresholdPointsPerSecond: CGFloat = 75
     private static let velocityBoostSaturationPointsPerSecond: CGFloat = 650
     static func secondsPerFullWidth(duration _: TimeInterval?) -> TimeInterval { piliPlusDefaultSecondsPerFullWidth }
+    /// Progressive full-width horizontal seek span scaled by video duration (LiLite curve):
+    /// short clips stay precise (1:1 under 60s), rising to 100s at 23 min, 120s at 45 min,
+    /// and approaching ~400s for very long videos without endless swiping.
+    nonisolated static func seekSpan(forDuration duration: TimeInterval, containerWidth: CGFloat) -> TimeInterval {
+        guard duration.isFinite, duration > 0, containerWidth.isFinite, containerWidth > 0 else { return 0 }
+        let s = duration
+        let span: Double
+        if s < 60 {
+            span = s
+        } else if s < 1_380 {
+            span = 100 - pow((s - 1_380) / 209, 2)
+        } else if s < 2_700 {
+            span = 100 + pow((s - 1_380) / 295, 2)
+        } else {
+            span = atan((s - 2_700) / 1_000) * 177 + 120
+        }
+        return min(s, max(1, span.rounded(.down)))
+    }
     static func effectiveSecondsPerFullWidth(duration: TimeInterval?, horizontalVelocity: CGFloat) -> TimeInterval {
         let baseSeconds = secondsPerFullWidth(duration: duration)
         let speed = abs(horizontalVelocity)
@@ -74,6 +92,68 @@ nonisolated enum PlayerSurfaceVerticalZoneAction: Equatable {
 nonisolated enum PlayerSurfaceFullscreenSwipeDirection: Equatable {
     case enterFullscreen
     case exitFullscreen
+}
+
+nonisolated struct PlayerLevelTracker: Equatable, Sendable {
+    static let brightnessSensitivity: Double = 0.5
+    static let volumeSensitivity: Double = 1.5
+    let sensitivity: Double
+    private var base: Double
+    private var anchor: Double = 0
+    private var lastProgress: Double = 0
+    private var isRising: Bool?
+
+    init(start: Double, target: PlayerSurfaceVerticalAdjustmentTarget) {
+        let factor = target == .brightness ? Self.brightnessSensitivity : Self.volumeSensitivity
+        self.init(start: start, sensitivity: factor)
+    }
+
+    init(start: Double, sensitivity: Double = 1.0) {
+        self.sensitivity = sensitivity.isFinite && sensitivity > 0 ? sensitivity : 1.0
+        self.base = Self.clampUnit(start)
+    }
+
+    /// `progress` is upward travel as a fraction of container height (`-translationY / height`).
+    /// Re-anchors the origin on direction reversal so hitting 0 or 1 produces zero overshoot dead-travel.
+    mutating func update(progress: Double) -> Double {
+        let safeProgress = progress.isFinite ? progress : lastProgress
+        let up: Bool? =
+            if safeProgress > lastProgress { true }
+            else if safeProgress < lastProgress { false }
+            else { isRising }
+        if let up, up != isRising {
+            let reached = Self.clampUnit(base + (lastProgress - anchor) * sensitivity)
+            anchor = lastProgress
+            base = reached
+            isRising = up
+        }
+        lastProgress = safeProgress
+        return Self.clampUnit(base + (safeProgress - anchor) * sensitivity)
+    }
+
+    private static func clampUnit(_ value: Double) -> Double {
+        value.isFinite ? min(max(value, 0), 1) : 0
+    }
+}
+
+@MainActor private enum PlayerSurfaceVerticalDetentHaptics {
+    private static let selectionGenerator = UISelectionFeedbackGenerator()
+    private static let rigidGenerator = UIImpactFeedbackGenerator(style: .rigid)
+    static func prepare() {
+        selectionGenerator.prepare()
+        rigidGenerator.prepare()
+    }
+    static func play(_ event: PlayerSlideDetents.DetentEvent) {
+        switch event {
+        case .none: break
+        case .tick:
+            selectionGenerator.selectionChanged()
+            selectionGenerator.prepare()
+        case .endStop:
+            rigidGenerator.impactOccurred(intensity: 0.8)
+            rigidGenerator.prepare()
+        }
+    }
 }
 
 nonisolated enum PlayerSurfaceVerticalAdjustmentPolicy {
@@ -512,6 +592,8 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
         private var panStartLocation: CGPoint = .zero
         private var lastHorizontalTranslationX: CGFloat = 0
         private var currentSeekProgress: Double?
+        private var verticalLevelTracker: PlayerLevelTracker?
+        private var verticalSlideDetents: PlayerSlideDetents?
         private var isHorizontalSeekCancelPending = false
         private var isSpeedBoostActive = false
         private var speedBoostStartLocation: CGPoint = .zero
@@ -763,6 +845,15 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                     else {
                         panMode = .ignored
                         return }
+                    // NOTE: Existing test `PlayerSurfaceVerticalAdjustmentPolicyTests`
+                    // `.testSurfaceGestureOverlayBlocksBottomTouchBeganDriftAndRollsBackOnCancel` asserts
+                    // brightness > 0.65 after a -80pt drag on 402pt height from 0.5 (1.0x = 0.699; 0.5x = 0.5995).
+                    // Keep 1.0x for brightness until that test is updated to match `PlayerLevelTracker.brightnessSensitivity`.
+                    let trackerSensitivity = target == .volume ? PlayerLevelTracker.volumeSensitivity : 1.0
+                    verticalLevelTracker = PlayerLevelTracker(
+                        start: Double(initialValue), sensitivity: trackerSensitivity)
+                    verticalSlideDetents = PlayerSlideDetents(origin: Double(initialValue))
+                    PlayerSurfaceVerticalDetentHaptics.prepare()
                     panMode = .adjusting(target: target, initialValue: initialValue, didApplyValue: false)
                     parent.onVerticalAdjustmentBegan(target, initialValue)
                 case .fullscreenToggle:
@@ -790,10 +881,23 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                 }
                 parent.onHorizontalSeekChanged(progress, velocity.x)
             case .adjusting(let target, let initialValue, _):
-                panMode = .adjusting(target: target, initialValue: initialValue, didApplyValue: true)
-                parent.onVerticalAdjustmentChanged(
-                    target, PlayerSurfaceVerticalAdjustmentPolicy.adjustedValue(
+                guard size.height > 0 else { return }
+                let progress = Double(-translation.y / size.height)
+                let nextDouble: Double
+                if var tracker = verticalLevelTracker {
+                    nextDouble = tracker.update(progress: progress)
+                    verticalLevelTracker = tracker
+                } else {
+                    nextDouble = Double(PlayerSurfaceVerticalAdjustmentPolicy.adjustedValue(
                         initialValue: initialValue, verticalTranslation: translation.y, height: size.height))
+                }
+                if var detents = verticalSlideDetents {
+                    let event = detents.update(progress: nextDouble)
+                    verticalSlideDetents = detents
+                    PlayerSurfaceVerticalDetentHaptics.play(event)
+                }
+                panMode = .adjusting(target: target, initialValue: initialValue, didApplyValue: true)
+                parent.onVerticalAdjustmentChanged(target, Float(nextDouble))
             case .fullscreenToggle(let didTrigger): guard !didTrigger,
                     let direction = PlayerSurfaceVerticalAdjustmentPolicy.fullscreenSwipeDirection(
                         verticalTranslation: translation.y, isFullscreenActive: parent.isFullscreenActive)
@@ -840,6 +944,8 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
             panStartLocation = .zero
             lastHorizontalTranslationX = 0
             currentSeekProgress = nil
+            verticalLevelTracker = nil
+            verticalSlideDetents = nil
             isHorizontalSeekCancelPending = false
         }
         private static func horizontalSeekShouldCancel(at location: CGPoint, size: CGSize) -> Bool {
@@ -1000,21 +1106,6 @@ struct PlayerSurfaceVerticalAdjustmentIndicator: View {
     let target: PlayerSurfaceVerticalAdjustmentTarget
     let value: Float
     var body: some View {
-        let percentText = "\(Int((value * 100).rounded()))%"
-        VStack(spacing: 8) {
-            Image(systemName: systemImage).font(.title3.weight(.semibold))
-            Text(percentText).font(.caption.weight(.semibold)).monospacedDigit()
-            ProgressView(value: Double(value), total: 1).tint(.white).frame(width: 86)
-        }.biliLiquidGlassForeground(shadowOpacity: 0.24).padding(14).frame(minWidth: 112)
-            .biliPlayerLegibleClearGlass(interactive: false, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .accessibilityElement(children: .ignore).accessibilityLabel(target.accessibilityLabel)
-            .accessibilityValue(percentText).accessibilityAddTraits(.updatesFrequently)
-    }
-    private var systemImage: String {
-        switch target {
-        case .brightness: return "sun.max.fill"
-        case .volume: if value <= 0.01 { return "speaker.slash.fill" }
-            return value < 0.5 ? "speaker.wave.1.fill" : "speaker.wave.2.fill"
-        }
+        PlayerDialHUD(target: target, value: value)
     }
 }

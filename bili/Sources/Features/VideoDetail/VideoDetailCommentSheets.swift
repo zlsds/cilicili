@@ -1,6 +1,114 @@
 import Foundation
 import SwiftUI
 
+nonisolated enum CommentPanelDismissPolicy {
+    static let leadingEdgeThreshold: CGFloat = 32
+    static let pullDownDistanceThreshold: CGFloat = 110
+    static let pullDownProjectedThreshold: CGFloat = 190
+    static let rightSwipeDistanceThreshold: CGFloat = 100
+    static let rightSwipeProjectedThreshold: CGFloat = 180
+
+    static func canBeginPullDown(isScrollAtTop: Bool, translation: CGSize) -> Bool {
+        isScrollAtTop && translation.height > 0 && translation.height > abs(translation.width) * 1.25
+    }
+
+    static func shouldDismissPullDown(translationY: CGFloat, velocityY: CGFloat) -> Bool {
+        let clampedY = max(translationY, 0)
+        return clampedY > pullDownDistanceThreshold
+            || (clampedY + max(velocityY, 0) * 0.16) > pullDownProjectedThreshold
+    }
+
+    static func canBeginRightSwipe(startX: CGFloat, translation: CGSize) -> Bool {
+        startX >= 0 && startX <= leadingEdgeThreshold
+            && translation.width > 0
+            && translation.width > abs(translation.height) * 1.25
+    }
+
+    static func shouldDismissRightSwipe(translationX: CGFloat, velocityX: CGFloat) -> Bool {
+        let clampedX = max(translationX, 0)
+        return clampedX > rightSwipeDistanceThreshold
+            || (clampedX + max(velocityX, 0) * 0.16) > rightSwipeProjectedThreshold
+    }
+}
+
+private struct CommentSubReplyDismissGestureModifier: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let enablesPullDown: Bool
+    let enablesRightSwipe: Bool
+    let isScrollAtTop: Bool
+    let onDismiss: () -> Void
+    @State private var dragOffset: CGSize = .zero
+    @State private var gestureLock: GestureLock = .undecided
+
+    private enum GestureLock {
+        case undecided
+        case pullDown
+        case rightSwipe
+        case ignored
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .offset(x: dragOffset.width, y: dragOffset.height)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 10, coordinateSpace: .local)
+                    .onChanged { value in
+                        if gestureLock == .undecided {
+                            if enablesRightSwipe,
+                                CommentPanelDismissPolicy.canBeginRightSwipe(
+                                    startX: value.startLocation.x, translation: value.translation)
+                            {
+                                gestureLock = .rightSwipe
+                            } else if enablesPullDown,
+                                CommentPanelDismissPolicy.canBeginPullDown(
+                                    isScrollAtTop: isScrollAtTop, translation: value.translation)
+                            {
+                                gestureLock = .pullDown
+                            } else {
+                                // Lock out dismiss for the rest of this gesture so mid-list scrolls
+                                // reaching the top never hijack the scroll into a panel dismiss.
+                                gestureLock = .ignored
+                            }
+                        }
+                        switch gestureLock {
+                        case .rightSwipe:
+                            dragOffset = CGSize(width: max(0, value.translation.width), height: 0)
+                        case .pullDown:
+                            dragOffset = CGSize(width: 0, height: max(0, value.translation.height))
+                        case .undecided, .ignored:
+                            break
+                        }
+                    }
+                    .onEnded { value in
+                        let locked = gestureLock
+                        gestureLock = .undecided
+                        let velocity = value.velocity
+                        let shouldDismiss: Bool
+                        switch locked {
+                        case .rightSwipe:
+                            shouldDismiss = CommentPanelDismissPolicy.shouldDismissRightSwipe(
+                                translationX: value.translation.width, velocityX: velocity.width)
+                        case .pullDown:
+                            shouldDismiss = CommentPanelDismissPolicy.shouldDismissPullDown(
+                                translationY: value.translation.height, velocityY: velocity.height)
+                        case .undecided, .ignored:
+                            shouldDismiss = false
+                        }
+                        if shouldDismiss {
+                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
+                                dragOffset = .zero
+                            }
+                            onDismiss()
+                        } else if dragOffset != .zero {
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88)) {
+                                dragOffset = .zero
+                            }
+                        }
+                    }
+            )
+    }
+}
+
 nonisolated struct VideoDetailCommentDialogDisplayItem: Identifiable, Equatable {
     let id: Int
     let reply: Comment
@@ -173,7 +281,9 @@ struct CommentDialogSheet: View {
         CommentOwnerProfileNavigationContainer(title: "查看对话") {
             CommentDialogPageView(
                 rootComment: rootComment, focusReply: focusReply, store: store, loadDialog: loadDialog,
-                reloadDialog: reloadDialog, loadMoreDialog: loadMoreDialog)
+                reloadDialog: reloadDialog, loadMoreDialog: loadMoreDialog,
+                enablesPullDownDismiss: splitSheetDismiss != nil,
+                onPanelDismiss: { if let splitSheetDismiss { splitSheetDismiss() } else { dismiss() } })
         }.environment(\.videoCommentReplyComposerAction) { composerTarget = .reply(root: rootComment, parent: $0) }
             .environment(\.commentReplyChainProvider) {
                 dialogReplyChain(endingAt: $0, store: store, rootComment: rootComment, focusReply: focusReply)
@@ -205,7 +315,10 @@ private struct CommentDialogPageView: View {
     let loadDialog: (Comment, Comment) async -> Void
     let reloadDialog: (Comment, Comment) async -> Void
     let loadMoreDialog: (Comment, Comment) async -> Void
+    var enablesPullDownDismiss: Bool = false
+    var onPanelDismiss: (() -> Void)? = nil
     @State private var didScrollOnLoad = false
+    @State private var isScrollAtTop = true
     var body: some View {
         let snapshot = store.dialogSnapshot(for: rootComment, reply: focusReply)
         let replyIDs = snapshot.items.map(\.id)
@@ -227,6 +340,17 @@ private struct CommentDialogPageView: View {
                     dialogStateBody(snapshot: snapshot)
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.contentOffset.y <= -geometry.contentInsets.top + 1
+            } action: { _, atTop in
+                if isScrollAtTop != atTop { isScrollAtTop = atTop }
+            }
+            .modifier(
+                CommentSubReplyDismissGestureModifier(
+                    enablesPullDown: enablesPullDownDismiss && onPanelDismiss != nil,
+                    enablesRightSwipe: onPanelDismiss != nil,
+                    isScrollAtTop: isScrollAtTop,
+                    onDismiss: { onPanelDismiss?() }))
             .defersRemoteImageLoadsDuringFastScroll().nativeTopScrollEdgeEffect().task(
                 id: store.contentRevision
             ) { await loadDialog(rootComment, focusReply) }.onAppear {
@@ -361,25 +485,10 @@ struct CommentRepliesSheet: View {
             path: $dialogPath, onDismiss: dismissSheet, onRefreshRoot: { Task { await reloadReplies(rootComment) } },
             onRefreshDestination: { reply in Task { await reloadDialog(rootComment, reply) } },
             rootContent: {
-                CommentRepliesSheetContentHost(
-                    rootComment: rootComment, store: store, highlightedReplyID: initialReplyID,
-                    isActiveScreen: dialogPath.isEmpty,
-                    defaultViewMode: dependencies.libraryStore.defaultCommentReplySheetViewMode,
-                    reloadReplies: reloadReplies, loadMoreReplies: loadMoreReplies,
-                    loadFoldedReplies: loadFoldedReplies, selectReplySort: selectReplySort,
-                    showDialog: { dialogPath.append($0) }, loadReplies: loadReplies
-                ).environment(\.commentReplyChainProvider) { target in
-                    CommentReplyTreeBuilder.replyChain(
-                        endingAt: target, in: store.replies(for: rootComment), rootComment: rootComment)
-                }
+                repliesRootContent
             },
             destinationContent: { reply in
-                CommentDialogPageView(
-                    rootComment: rootComment, focusReply: reply, store: store, loadDialog: loadDialog,
-                    reloadDialog: reloadDialog, loadMoreDialog: loadMoreDialog
-                ).environment(\.commentReplyChainProvider) {
-                    dialogReplyChain(endingAt: $0, store: store, rootComment: rootComment, focusReply: reply)
-                }
+                repliesDestinationContent(for: reply)
             }
         ).environment(\.videoCommentReplyComposerAction) { composerTarget = .reply(root: rootComment, parent: $0) }
             .commentActionModals(coordinator: commentActionCoordinator, libraryStore: dependencies.libraryStore)
@@ -395,6 +504,38 @@ struct CommentRepliesSheet: View {
             ).richCommentReplyComposer(
                 target: $composerTarget, drafts: richCommentDrafts, dependencies: dependencies, extras: composerExtras,
                 submitReply: submitReply, submitReplyWithMetadata: submitReplyWithMetadata, wrapSubmit: submitAndReload)
+    }
+    @ViewBuilder private var repliesRootContent: some View {
+        let onDismissAction: (() -> Void)? = splitSheetDismiss != nil ? { dismissSheet() } : nil
+        CommentRepliesSheetContentHost(
+            rootComment: rootComment, store: store, highlightedReplyID: initialReplyID,
+            isActiveScreen: dialogPath.isEmpty,
+            defaultViewMode: dependencies.libraryStore.defaultCommentReplySheetViewMode,
+            reloadReplies: reloadReplies, loadMoreReplies: loadMoreReplies,
+            loadFoldedReplies: loadFoldedReplies, selectReplySort: selectReplySort,
+            showDialog: { dialogPath.append($0) }, loadReplies: loadReplies,
+            enablesPullDownDismiss: splitSheetDismiss != nil,
+            onPanelDismiss: onDismissAction
+        ).environment(\.commentReplyChainProvider) { target in
+            CommentReplyTreeBuilder.replyChain(
+                endingAt: target, in: store.replies(for: rootComment), rootComment: rootComment)
+        }
+    }
+    @ViewBuilder private func repliesDestinationContent(for reply: Comment) -> some View {
+        CommentDialogPageView(
+            rootComment: rootComment, focusReply: reply, store: store, loadDialog: loadDialog,
+            reloadDialog: reloadDialog, loadMoreDialog: loadMoreDialog,
+            enablesPullDownDismiss: splitSheetDismiss != nil,
+            onPanelDismiss: {
+                if !dialogPath.isEmpty {
+                    _ = dialogPath.popLast()
+                } else {
+                    dismissSheet()
+                }
+            }
+        ).environment(\.commentReplyChainProvider) {
+            dialogReplyChain(endingAt: $0, store: store, rootComment: rootComment, focusReply: reply)
+        }
     }
     private func dismissSheet() { if let splitSheetDismiss { splitSheetDismiss() } else { dismiss() } }
     private func submitAndReload(_ action: () async throws -> Void) async throws {
@@ -426,16 +567,20 @@ private struct CommentRepliesSheetContentHost: View {
     let selectReplySort: (CommentSort, Comment) async -> Void
     let showDialog: (Comment) -> Void
     let loadReplies: (Comment) async -> Void
+    let enablesPullDownDismiss: Bool
+    let onPanelDismiss: (() -> Void)?
     @StateObject private var treeCoordinator: CommentReplyTreeCoordinator
     @State private var didCompleteLoadedAnchorScroll = false
     @State private var anchorHighlightTrigger = 0
+    @State private var isScrollAtTop = true
     init(
         rootComment: Comment, store: VideoDetailCommentThreadRenderStore, highlightedReplyID: Int? = nil,
         isActiveScreen: Bool = true, defaultViewMode: CommentReplySheetViewMode = .linear,
         reloadReplies: @escaping (Comment) async -> Void, loadMoreReplies: @escaping (Comment) async -> Void,
         loadFoldedReplies: @escaping (Comment) async -> Void = { _ in },
         selectReplySort: @escaping (CommentSort, Comment) async -> Void = { _, _ in },
-        showDialog: @escaping (Comment) -> Void, loadReplies: @escaping (Comment) async -> Void
+        showDialog: @escaping (Comment) -> Void, loadReplies: @escaping (Comment) async -> Void,
+        enablesPullDownDismiss: Bool = false, onPanelDismiss: (() -> Void)? = nil
     ) {
         self.rootComment = rootComment
         self.store = store
@@ -448,6 +593,8 @@ private struct CommentRepliesSheetContentHost: View {
         self.selectReplySort = selectReplySort
         self.showDialog = showDialog
         self.loadReplies = loadReplies
+        self.enablesPullDownDismiss = enablesPullDownDismiss
+        self.onPanelDismiss = onPanelDismiss
     }
     private func treeStateSnapshot() -> (Int, Bool, Bool, Bool) {
         let current = store.repliesSnapshot(for: rootComment)
@@ -476,6 +623,17 @@ private struct CommentRepliesSheetContentHost: View {
                     repliesContentBody(snapshot: snapshot, blockedAuthorMIDs: blockedAuthorMIDs, pad: pad)
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.contentOffset.y <= -geometry.contentInsets.top + 1
+            } action: { _, atTop in
+                if isScrollAtTop != atTop { isScrollAtTop = atTop }
+            }
+            .modifier(
+                CommentSubReplyDismissGestureModifier(
+                    enablesPullDown: enablesPullDownDismiss && onPanelDismiss != nil,
+                    enablesRightSwipe: onPanelDismiss != nil,
+                    isScrollAtTop: isScrollAtTop,
+                    onDismiss: { onPanelDismiss?() }))
             .defersRemoteImageLoadsDuringFastScroll().nativeTopScrollEdgeEffect().task(
                 id: "\(store.contentRevision)-\(isActiveScreen)"
             ) {

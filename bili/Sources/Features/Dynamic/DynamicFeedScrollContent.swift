@@ -190,8 +190,8 @@ struct DynamicFeedScrollContent: View {
                 isRefreshing: viewModel.isRefreshing, titleState: titleState,
                 hasSelectedUP: selectedUP != nil, isActive: isPagerPageActive, refresh: { refreshRequestID &+= 1 })
         ).contentMargins(.top, 0, for: .scrollContent).scrollBounceBehavior(.always, axes: .vertical)
-            .duoCoverFullWidthContainer().defersRemoteImageLoadsDuringFastScroll().background(
-                layoutMode == .list ? Color(.systemBackground) : Color(.systemGroupedBackground)
+            .duoCoverFullWidthContainer().defersRemoteImageLoadsDuringFastScroll().oledPureBlackBackground(
+                fallback: layoutMode == .list ? Color(.systemBackground) : Color(.systemGroupedBackground)
             ).nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false).task(
                 id: DynamicFeedLoadIdentity(
                     model: ObjectIdentifier(viewModel), isLoggedIn: isLoggedIn, isPrepared: isPagerPagePrepared)

@@ -300,6 +300,19 @@ struct LibraryVideoRow: View {
                 if AccountLibraryPresentationPolicy.showsCoverDurationMicroCapsule, !coverDurationText.isEmpty {
                     VideoCoverDurationBadge(coverDurationText, maxWidth: 74, style: .lightweight)
                         .padding(4)
+                        .padding(.bottom, (item.playbackProgress.map { $0 > 0 && $0 < 1 } ?? false) ? 3 : 0)
+                }
+            }.overlay(alignment: .bottom) {
+                if let progress = item.playbackProgress, progress > 0, progress < 1 {
+                    GeometryReader { proxy in
+                        ZStack(alignment: .leading) {
+                            Color.black.opacity(0.45)
+                            appTintColor.frame(width: proxy.size.width * min(max(progress, 0), 1))
+                        }
+                    }
+                    .frame(height: 3)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                 }
             }.videoCoverSurface(cornerRadius: 8, shadowLevel: .subtle)
             VStack(alignment: .leading, spacing: 4) {

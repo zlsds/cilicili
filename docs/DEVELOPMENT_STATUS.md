@@ -2,6 +2,23 @@
 
 更新于 2026-12-20（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-20 LiLite 深度交互、动画与核心体验升级（Phase 1 + Phase 2，Build 1063，分支 `feat/lilite-polish-and-core-upgrades`）
+
+- **分支与基线**：从 `release/installed` @ `27b18f55`（Build `1061`）新开独立分支 `feat/lilite-polish-and-core-upgrades`，6 处目标构建号推进至 `2.2.1 (1063)`。未触碰未跟踪文件 `docs/TEST_LEDGER.md`，严守零 `.toolbarVisibility(.hidden, for: .tabBar)`、零评论 IP 展示、4 个 MPV `@_silgen_name` ABI 钩子不变。
+- **Phase 1（已提交 `40a11946`，Build `1062`，5 路 Helium 并行实现 + DSF 交叉审查修复全部 5 个 P1）**：
+  1. **首页/动态连续跟手横滑**：新增 `RetainedPagerDeck`、`PagerIndicatorMotion`、`PagerUnderlineIndicator`、`DynamicKindUnderlineBar`、`HomeChannelCapsuleIndicator` 与 `TabBarContentScrollViewBinder`（`bili/Sources/Shared/Pager/`），支持 350ms 邻页延迟挂载、离屏停交互与切换回页自动补载，保留 52pt 低阈值下拉刷新。
+  2. **非全屏底部细进度条**：新增 `PlayerBottomProgressBarMode`（4 档，默认 `inlineOnly`，完整兼容旧版 `true -> .always` / `false -> .never` 备份迁移）、`PlayerBottomEdgeIdleProgressBar`（2.5pt 贴底细条拖动展开至 6pt + 缓冲区间 + `willResignActive` 防卡死）、`PlayerSlideDetents` 10% 分档与端点震动。
+  3. **评论区故障全面修复**：补齐 `12002` 关闭态与 `-101`/`-412` 报错、Web/gRPC 分页死循环与截断防护、清理虚假 `grpc-encoding: gzip` 头、修正 `Comment.containsGoodsPromotion` 递归误伤、追踪直接加载任务防取消重试、修复折叠回复独立错误重试、切换分 P 重置评论态与点击手势 `.ended` 门控。
+  4. **3× 倍速不卡顿（HEVC 优先 + MPV 轻量渲染）**：默认解码顺序调整为 `[.hevc, .h264, .av1]`（保留手动指定 AV1，避开 FFmpeg 9.1 AV1 解码器忽略 `AVDISCARD_NONREF` 导致的 3× 掉帧）；新增 `MPVGPUNextEfficiencyPolicy` 轻量着色器选项与随倍速动态缩放的 `MPVDemuxerBufferPolicy`；在 `MPV_EVENT_FILE_LOADED` 预填核心属性。
+  5. **片尾下一条与 iPad 多视频推荐浮层**：新增 `PlayerEndedOverlayPolicy` 与 `PlayerEndedRecommendationOverlay`（iPhone 1/3 卡、iPad 分屏 2/4 卡、iPad 全屏 6 卡网格），支持 `.autoPlayRelated` 5 秒可取消倒计时、暂停/睡眠定时静态推荐、单曲/列表循环直跳、以及播放恢复/任意 seek 自动重置倒计时。
+- **Phase 2（Build `1063`，3 路 Helium 并行实现 + DSF 交叉审查修复全部 7 个 P1）**：
+  1. **播放器 HUD、手势与输入体验**：新增 `PlayerLevelTracker` 零死区回拉、`seekSpan` 按时长自适应滑动跨度、`PlayerDialHUD` 刻度尺音量/亮度胶囊、`PlayerFormatChip` 三段式规格胶囊、`0.14s` 全屏控制层淡入淡出、`VideoDetailFullscreenContentFreezePolicy` 全屏冻结底层详情页、以及 `RichCommentComposer` 按实时键盘高度零跳变匹配表情面板。
+  2. **弹幕、看图器、子评论面板与纯文本快路径**：`DanmakuSynchronizedLayerView` 接入 AVPlayer 原生 `AVSynchronizedLayer` 快路径、`DanmakuPlanCarryPolicy` 防白屏、`DanmakuAdmitPolicy` 防闪烁，并将重复弹幕缓存合并为单一 40 MB 有界共享缓存；`ZoomyFullScreenImageViewer` 改为流式单帧 `StreamingAnimatedImageDecoder`（离屏/后台自动暂停）、补齐首帧边缘右滑关闭与含 GIF/Live Photo 的 `"保存全部原图"`；`VideoDetailCommentSheets` 增加起手锁定的顶拉/右滑关闭；`BiliEmoteText` 为纯文本评论走原生 SwiftUI `Text` 快路径。
+  3. **iOS 27 音频、协议安全、图片复用与外观微调**：接入 `#available(iOS 27, *)` 音频停用/恢复建议通知与项级 `PlaybackInterruptionIntent`；`LiveDanmakuDecompressionGuard` 限定嵌套深度 `<= 3`、解压上限 `8 MB` 且修正 `compression_stream` 终结时序；`GrpcWireFramePolicy` 强制 `<= 8 MB` 帧长与非零 `grpc-status` 报错；`RemoteImageCache` 支持大桶内存/在途复用、`24 MB` 下载上限及 `no-store`/`Set-Cookie` 禁入内存与磁盘缓存；封面冷加载启用 `0.16s` 淡入；历史/收藏行新增贴底 3pt 观看进度条；新增“深色模式纯黑背景”（接入首页/动态/设置表单）与“深色模式调暗封面”设置并纳入备份。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3）**：
+  - 18 组测试套件共 **179/179 PASSED，0 失败**（含新增 8 组套件：`RetainedPagerDeckTests` 5/5、`PlayerBottomProgressBarTests` 11/11、`CommentReliabilityFixesTests` 8/8、`MPV3xZeroStutterOptimizationTests` 6/6、`PlayerEndedOverlayPolicyTests` 8/8、`PlayerHUDAndComposerPolishTests` 10/10、`DanmakuAndCommentMediaPolishTests` 11/11、`AudioWireImageAndUIPolishTests` 14/14，以及 `DashStreamDispatcherTests`、`LiveDanmakuServiceTests`、`PlayerSurfaceVerticalAdjustmentPolicyTests`、`PlayerHorizontalSeekSensitivityTests`、`LowThresholdPullToRefreshTests`、`VideoPlaybackOrderPolicyTests`、`MPV2x3xFrameDropOptimizationTests`、`MPVFrameDropPolicyTests`、`CommentLoadingAndImageFlowTests`、`VideoListenModeTests`）。
+- **待真机验收**：经 `sideload-resign.py --app cilicili --build --allow-dirty` 编译安装 `2.2.1 (1063)` 后，在 iPhone 与 iPad 真机实测首页/动态连续横滑、非全屏贴底细进度条、评论区稳定性、3× HEVC 倍速帧率、片尾单卡/六卡推荐、刻度尺 HUD、零跳变表情面板与 OLED 纯黑模式。
+
 ## 2026-12-20 低阈值下拉刷新、网络/交互/内存全链路优化与 Build 1060 复审加固（Build 1061，分支 `release/installed`）
 
 - **改动范围**（基于 `cf1cf940` Build `1060`，6 处目标同步升至 `2.2.1 (1061)`，由 4 路 Gemini Helium 并行实现并经 DeepSeek V4.1 Flash（DSF）复审修完全部 7 个 P1）：

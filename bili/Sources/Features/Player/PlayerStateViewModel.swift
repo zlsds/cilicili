@@ -562,6 +562,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private var airPlayDirectSwitchTask: Task<String?, Never>?
     private var airPlayDirectStreamURL: URL?
     private var audioInterruptionState = VideoListenAudioInterruptionState()
+    private var audioInterruptionIntent = PlaybackInterruptionIntent<String>()
+    private var audioInterruptionItemKey: String {
+        metricsID.isEmpty ? "\(title)|\(mediaPreparationGeneration)" : "\(metricsID)|\(mediaPreparationGeneration)"
+    }
     private var sponsorBlockSkipReportTasks: [UUID: Task<Void, Never>] = [:]
     private var sponsorBlockNoticeDismissTask: Task<Void, Never>?
     private var pictureInPictureController: AVPictureInPictureController?
@@ -796,6 +800,17 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 .store(in: &audioSessionCancellables)
         }
         observe(AVAudioSession.interruptionNotification) { $0.handleAudioSessionInterruption($1) }
+        if #available(iOS 27, *) {
+            observe(AVAudioSession.didBecomeInactiveNotification) { player, notification in
+                let signal = PlaybackAudioSessionEventDecoder.decodeDidBecomeInactive(userInfo: notification.userInfo)
+                player.handleModernAudioSessionSignal(signal)
+            }
+            observe(AVAudioSession.resumptionRecommendationNotification) { player, notification in
+                let signal = PlaybackAudioSessionEventDecoder.decodeResumptionRecommendation(
+                    userInfo: notification.userInfo)
+                player.handleModernAudioSessionSignal(signal)
+            }
+        }
         observe(AVAudioSession.routeChangeNotification) { $0.handleAudioRouteChange($1) }
         observe(AVAudioSession.mediaServicesWereResetNotification) { player, _ in
             player.handleAudioMediaServicesReset()
@@ -825,13 +840,48 @@ enum PlayerScrubInteractionSource: String, Sendable {
             syncRemotePlaybackControls(forceNowPlayingTimeUpdate: isInBackground)
         }
     }
+    private func handleModernAudioSessionSignal(_ signal: PlaybackAudioSessionSignal) {
+        guard playbackContentMode == .audioOnly, !isTerminated else { return }
+        let itemKey = audioInterruptionItemKey
+        switch signal {
+        case .systemInterruption, .appInactive:
+            let hadPlaybackIntent = wantsAutoplay || isPlaying || playbackSnapshot().isPlaying
+            if hadPlaybackIntent {
+                audioInterruptionIntent.play(itemKey, rate: Float(playbackRate.rawValue))
+                audioInterruptionIntent.interrupt(itemKey)
+            }
+            let shouldPause = audioInterruptionState.begin(hadPlaybackIntent: hadPlaybackIntent)
+            recordAudioSessionEvent("ios27.inactive resumeIntent=\(hadPlaybackIntent)")
+            if shouldPause {
+                pause(retainingAppBackgroundResumeIntent: false)
+            }
+        case .recommendation(let shouldResume):
+            let resumedRate = audioInterruptionIntent.finish(itemKey, allowed: shouldResume)
+            let legacyResume = audioInterruptionState.end(systemAllowsResume: shouldResume)
+            let effectiveResume = resumedRate != nil || legacyResume
+            if effectiveResume { reactivateAudioSessionForListenPlayback() }
+            recordAudioSessionEvent(
+                "ios27.recommendation systemAllowsResume=\(shouldResume) resume=\(effectiveResume)")
+            if effectiveResume { play() }
+        case .outputLost:
+            audioInterruptionIntent.cancel()
+            audioInterruptionState.reset()
+            recordAudioSessionEvent("ios27.outputLost action=pause")
+            pause()
+        }
+    }
     private func handleAudioSessionInterruption(_ notification: Notification) {
         guard playbackContentMode == .audioOnly,
             let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
             let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+        let itemKey = audioInterruptionItemKey
         switch type {
         case .began:
             let hadPlaybackIntent = wantsAutoplay || isPlaying || playbackSnapshot().isPlaying
+            if hadPlaybackIntent {
+                audioInterruptionIntent.play(itemKey, rate: Float(playbackRate.rawValue))
+            }
+            _ = audioInterruptionIntent.interrupt(itemKey)
             let shouldPause = audioInterruptionState.begin(hadPlaybackIntent: hadPlaybackIntent)
             recordAudioSessionEvent("interruption=began resumeIntent=\(hadPlaybackIntent)")
             if shouldPause { pause(retainingAppBackgroundResumeIntent: false) }
@@ -839,12 +889,15 @@ enum PlayerScrubInteractionSource: String, Sendable {
             let rawOptions = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
             let systemAllowsResume = options.contains(.shouldResume)
-            let shouldResume = audioInterruptionState.end(systemAllowsResume: systemAllowsResume)
+            let resumedRate = audioInterruptionIntent.finish(itemKey, allowed: systemAllowsResume)
+            let shouldResume = audioInterruptionState.end(systemAllowsResume: systemAllowsResume) || resumedRate != nil
             if shouldResume { reactivateAudioSessionForListenPlayback() }
             recordAudioSessionEvent(
                 "interruption=ended systemAllowsResume=\(systemAllowsResume) resume=\(shouldResume)")
             if shouldResume { play() }
-        @unknown default: audioInterruptionState.reset()
+        @unknown default:
+            audioInterruptionIntent.cancel()
+            audioInterruptionState.reset()
         }
     }
     private func handleAudioRouteChange(_ notification: Notification) {
@@ -854,6 +907,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             let previousRoute = notification.userInfo?[AVAudioSessionRouteChangePreviousRouteKey]
                 as? AVAudioSessionRouteDescription,
             previousRoute.outputs.contains(where: { Self.isPrivateListeningPort($0.portType) }) else { return }
+        audioInterruptionIntent.cancel()
         audioInterruptionState.reset()
         recordAudioSessionEvent("route=oldDeviceUnavailable action=pause")
         pause()
@@ -862,6 +916,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         guard playbackContentMode == .audioOnly, !isTerminated else { return }
         let shouldResume =
             wantsAutoplay || isPlaying || playbackSnapshot().isPlaying || audioInterruptionState.shouldResume
+        audioInterruptionIntent.cancel()
         audioInterruptionState.reset()
         wantsAutoplay = shouldResume
         reactivateAudioSessionForListenPlayback()
@@ -3013,6 +3068,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         #endif
         cancelSeamlessPlaybackHandoffForExplicitPause()
         if audioInterruptionState.isActive {
+            audioInterruptionIntent.cancel()
             audioInterruptionState.cancelAutomaticResume()
             recordAudioSessionEvent("interruption=userPause action=cancelAutoResume")
         }
@@ -3135,6 +3191,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     func setPlaybackIntent(_ shouldAutoplay: Bool) {
         guard !isTerminated else { return }
         if !shouldAutoplay, audioInterruptionState.isActive {
+            audioInterruptionIntent.cancel()
             audioInterruptionState.cancelAutomaticResume()
             recordAudioSessionEvent("interruption=explicitPauseIntent action=cancelAutoResume")
         }
@@ -3230,6 +3287,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         isExternalPlaybackActivePublished = false
         suppressesAutomaticAirPlayExternalPlayback = false
         resolveAirPlayDirectStream = nil
+        audioInterruptionIntent.cancel()
         audioInterruptionState.reset()
         sponsorBlockSkipReportTasks.values.forEach { $0.cancel() }
         sponsorBlockSkipReportTasks.removeAll()

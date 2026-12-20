@@ -202,6 +202,93 @@ struct PlaybackSessionSnapshot: Equatable {
     }
 }
 
+/// Only the media item that was actually playing can consume the system's interruption resume recommendation once.
+nonisolated struct PlaybackInterruptionIntent<Item: Equatable> {
+    private(set) var source: Item?
+    private(set) var rate: Float = 0
+    private(set) var interrupted = false
+
+    mutating func play(_ item: Item, rate: Float) {
+        guard rate.isFinite, rate > 0 else {
+            cancel()
+            return
+        }
+        source = item
+        self.rate = rate
+        interrupted = false
+    }
+
+    mutating func interrupt(_ item: Item) {
+        guard item == source else { return }
+        interrupted = true
+    }
+
+    mutating func finish(_ item: Item, allowed: Bool) -> Float? {
+        let result = (interrupted && item == source && allowed) ? rate : nil
+        cancel()
+        return result
+    }
+
+    mutating func cancel() {
+        self = Self()
+    }
+}
+
+extension PlaybackInterruptionIntent: Sendable where Item: Sendable {}
+
+nonisolated enum PlaybackAudioSessionSignal: Equatable, Sendable {
+    case systemInterruption
+    case recommendation(Bool)
+    case appInactive
+    case outputLost
+}
+
+nonisolated enum PlaybackAudioSessionEventDecoder {
+    static func decodeLegacyInterruption(userInfo: [AnyHashable: Any]?) -> PlaybackAudioSessionSignal? {
+        guard let code = userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber,
+            let kind = AVAudioSession.InterruptionType(rawValue: code.uintValue)
+        else { return nil }
+        switch kind {
+        case .began:
+            if let reason = userInfo?[AVAudioSessionInterruptionReasonKey] as? NSNumber,
+                reason.uintValue != AVAudioSession.InterruptionReason.default.rawValue
+            {
+                return .outputLost
+            }
+            return .systemInterruption
+        case .ended:
+            let flags = (userInfo?[AVAudioSessionInterruptionOptionKey] as? NSNumber)?.uintValue ?? 0
+            return .recommendation(AVAudioSession.InterruptionOptions(rawValue: flags).contains(.shouldResume))
+        @unknown default:
+            return nil
+        }
+    }
+
+    static func decodeRouteChange(userInfo: [AnyHashable: Any]?) -> PlaybackAudioSessionSignal? {
+        guard let rawReason = userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber,
+            rawReason.uintValue == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue
+        else { return nil }
+        return .outputLost
+    }
+
+    @available(iOS 27, *)
+    static func decodeDidBecomeInactive(userInfo: [AnyHashable: Any]?) -> PlaybackAudioSessionSignal {
+        guard let state = userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext,
+            state.source == .system
+        else { return .appInactive }
+        if let reason = state.interruptionContext?.reason, reason != .default {
+            return .outputLost
+        }
+        return .systemInterruption
+    }
+
+    @available(iOS 27, *)
+    static func decodeResumptionRecommendation(userInfo: [AnyHashable: Any]?) -> PlaybackAudioSessionSignal {
+        let advice = userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext
+        return .recommendation(advice?.recommendation == .shouldResume)
+    }
+}
+
 /// AVAudioSession is process-wide: a new player must wait for the old player's
 /// deactivation before activating. Only the blocking system call leaves MainActor.
 @MainActor final class PlaybackAudioSession {
@@ -240,18 +327,69 @@ struct PlaybackSessionSnapshot: Equatable {
             activateOperation = nil
             asyncActivateOperation = asyncActivate
             let center = NotificationCenter.default
-            notificationObservers = [AVAudioSession.interruptionNotification,
-                AVAudioSession.mediaServicesWereResetNotification, ].map { name in
-                center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                    Task { @MainActor [weak self] in self?.invalidateActiveState() }
-                }
+            var observers: [NSObjectProtocol] = []
+            if #available(iOS 27, *) {
+                observers.append(
+                    center.addObserver(forName: AVAudioSession.didBecomeInactiveNotification, object: nil, queue: .main) {
+                        [weak self] notification in
+                        let signal = PlaybackAudioSessionEventDecoder.decodeDidBecomeInactive(
+                            userInfo: notification.userInfo)
+                        Task { @MainActor [weak self] in
+                            self?.handleSessionSignal(signal)
+                        }
+                    })
+                observers.append(
+                    center.addObserver(
+                        forName: AVAudioSession.resumptionRecommendationNotification, object: nil, queue: .main
+                    ) { [weak self] notification in
+                        let signal = PlaybackAudioSessionEventDecoder.decodeResumptionRecommendation(
+                            userInfo: notification.userInfo)
+                        Task { @MainActor [weak self] in
+                            self?.handleSessionSignal(signal)
+                        }
+                    })
+            } else {
+                observers.append(
+                    center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) {
+                        [weak self] notification in
+                        guard let signal = PlaybackAudioSessionEventDecoder.decodeLegacyInterruption(
+                            userInfo: notification.userInfo)
+                        else { return }
+                        Task { @MainActor [weak self] in
+                            self?.handleSessionSignal(signal)
+                        }
+                    })
             }
+            observers.append(
+                center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) {
+                    [weak self] notification in
+                    guard let signal = PlaybackAudioSessionEventDecoder.decodeRouteChange(
+                        userInfo: notification.userInfo)
+                    else { return }
+                    Task { @MainActor [weak self] in
+                        self?.handleSessionSignal(signal)
+                    }
+                })
+            observers.append(
+                center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) {
+                    [weak self] _ in
+                    Task { @MainActor [weak self] in self?.invalidateActiveState() }
+                })
+            notificationObservers = observers
         } else {
             activateOperation = { asyncActivate() }
             asyncActivateOperation = nil
         }
     }
     deinit { for observer in notificationObservers { NotificationCenter.default.removeObserver(observer) } }
+    private func handleSessionSignal(_ signal: PlaybackAudioSessionSignal) {
+        switch signal {
+        case .systemInterruption, .appInactive, .outputLost:
+            invalidateActiveState()
+        case .recommendation:
+            break
+        }
+    }
     func invalidateActiveState() { isSessionActive = false }
     func prewarmIfNeeded() {
         guard asyncActivateOperation != nil, !isSessionActive, !isDeactivating, pendingActivation == nil else { return }

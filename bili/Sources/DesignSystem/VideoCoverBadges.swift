@@ -412,6 +412,8 @@ struct AdaptiveVideoCoverImage: View {
     var usesLightweightDuration = false
     var metadataInset: CGFloat = 8
     var playBadge: VideoCoverPlayBadge?
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.darkModeCoverDimmingEnabled) private var darkModeCoverDimmingEnabled
     @Environment(\.displayScale) private var displayScale
     var body: some View {
         if let fixedSize {
@@ -439,9 +441,15 @@ struct AdaptiveVideoCoverImage: View {
         CachedRemoteImage(
             url: thumbURL, fallbackURL: fallback,
             targetPixelSize: display.coverTargetPixelSize(
-                fitting: size, scale: displayScale, maximumPixelLength: maximumPixelLength), animatesAppearance: false
+                fitting: size, scale: displayScale, maximumPixelLength: maximumPixelLength), animatesAppearance: true
         ) { image in
+            let dimmingOpacity = AppOLEDBackgroundPolicy.coverDimmingOpacity(
+                enabled: darkModeCoverDimmingEnabled, colorScheme: colorScheme)
             image.resizable().scaledToFill().frame(width: size.width, height: size.height).clipped().overlay {
+                if dimmingOpacity > 0 {
+                    Color.black.opacity(dimmingOpacity).allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }.overlay {
                 VideoCoverMetaOverlay(
                     viewText: showsViewCount ? display.viewText : "",
                     durationText: showsDurationBadge && display.durationText != "--:--" ? display.durationText : "",

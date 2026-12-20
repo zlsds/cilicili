@@ -197,6 +197,7 @@ extension View {
                 self
             }
         }.navigationBarTitleDisplayMode(.inline).tint(tint).formStyle(.grouped).standardPageHorizontalContentMargins()
+            .oledPureBlackBackground(fallback: Color(.systemGroupedBackground))
             .nativeTopScrollEdgeEffect()
     }
 }
@@ -261,6 +262,7 @@ nonisolated enum MineSettingsVisibilityPolicy {
 }
 
 struct MineDisplaySettingsSection: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isDuoUnfoldedInnerDisplay) private var isDuoUnfoldedInnerDisplay
     @Environment(\.isDuoFoldedCoverDisplay) private var isDuoFoldedCoverDisplay
     @AppStorage(PlaybackDeveloperMenuPolicy.showsPlayerDebugEntriesKey) private var showsDeveloperDebugEntries = false
@@ -271,6 +273,14 @@ struct MineDisplaySettingsSection: View {
                 "外观", get: { libraryStore.appearanceMode }, set: { libraryStore.setAppearanceMode($0) }
             ) { ForEach(AppAppearanceMode.allCases) { mode in Text(mode.title).tag(mode) } }.tint(
                 libraryStore.appTintColor)
+            MineSettingsToggle(
+                "深色模式纯黑背景", info: "深色模式下使用 OLED 纯黑背景，降低夜间亮度与功耗。",
+                get: { libraryStore.oledPureBlackEnabled },
+                set: { libraryStore.setOledPureBlackEnabled($0) })
+            MineSettingsToggle(
+                "深色模式调暗封面", info: "深色模式下为视频封面叠加轻微暗化遮罩，减少刺眼感。",
+                get: { libraryStore.darkModeCoverDimmingEnabled },
+                set: { libraryStore.setDarkModeCoverDimmingEnabled($0) })
             MineAppIconControl(libraryStore: libraryStore)
             MineThemeColorControl(libraryStore: libraryStore)
         }
@@ -285,6 +295,8 @@ struct MineDisplaySettingsSection: View {
                         Spacer(minLength: 8)
                         Text(libraryStore.manualFontSize.title).font(.caption.monospacedDigit()).foregroundStyle(
                             .secondary)
+                            .contentTransition(reduceMotion ? .identity : .numericText())
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: libraryStore.manualFontSize)
                     }
                     Slider(
                         value: Binding(
@@ -1248,6 +1260,7 @@ struct MinePrivacySettingsView: View {
 }
 
 struct MineSettingsBackupView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var libraryStore: LibraryStore
     @State private var exportableEntryCount = SettingsBackupService.exportableEntryCount()
     @State private var exportDocument: SettingsBackupDocument?
@@ -1262,6 +1275,8 @@ struct MineSettingsBackupView: View {
             Section {
                 LabeledContent("可导出设置项") {
                     Text("\(exportableEntryCount) 项").foregroundStyle(.secondary).monospacedDigit()
+                        .contentTransition(reduceMotion ? .identity : .numericText(value: Double(exportableEntryCount)))
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: exportableEntryCount)
                 }
             } header: {
                 Text("备份范围")

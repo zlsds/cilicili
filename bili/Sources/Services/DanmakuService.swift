@@ -1387,6 +1387,33 @@ nonisolated enum BiliListenerPlaylistError: LocalizedError, Equatable {
     }
 }
 
+nonisolated enum GrpcWireFramePolicy {
+    static let maxFrameBytes = 8 * 1024 * 1024
+    static let statusHeaderNames = ["bili-status-code", "grpc-status"]
+
+    static func nonZeroStatus(
+        lookup: (_ header: String) -> String?
+    ) -> (header: String, code: Int)? {
+        for header in statusHeaderNames {
+            if let raw = lookup(header)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                let code = Int(raw) ?? 1
+                if code != 0 {
+                    return (header: header, code: code)
+                }
+            }
+        }
+        return nil
+    }
+
+    static func nonZeroStatus(in headers: [String: String]) -> (header: String, code: Int)? {
+        let lowercased = Dictionary(
+            headers.map { ($0.key.lowercased(), $0.value) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return nonZeroStatus { lowercased[$0] }
+    }
+}
+
 nonisolated enum BiliListenerPlaylistCodec {
     static let endpointPath = "/bilibili.app.listener.v1.Listener/Playlist"
     static func encodeRequest(aid: Int, cid: Int?, cursor: String?, sortOrder: VideoListenPlaylistSortOrder,
@@ -1471,7 +1498,7 @@ nonisolated enum BiliListenerPlaylistCodec {
                 let length = Int(bytes[index + 1]) << 24 | Int(bytes[index + 2]) << 16 | Int(bytes[index + 3]) << 8
                     | Int(bytes[index + 4])
                 let payloadStart = index + 5
-                guard length >= 0, length <= count - payloadStart else {
+                guard length >= 0, length <= GrpcWireFramePolicy.maxFrameBytes, length <= count - payloadStart else {
                     throw BiliListenerPlaylistError.invalidResponse
                 }
                 let payloadEnd = payloadStart + length
@@ -1625,14 +1652,24 @@ nonisolated enum BiliListenerPlaylistCodec {
             defer { destination.deallocate() }
             var output = Data()
             while true {
+                let prevAvailIn = stream.avail_in
                 stream.next_out = destination
                 stream.avail_out = uInt(chunkSize)
                 let status = inflate(&stream, Z_NO_FLUSH)
                 let produced = chunkSize - Int(stream.avail_out)
-                if produced > 0 { output.append(destination, count: produced) }
+                if produced > 0 {
+                    guard output.count <= GrpcWireFramePolicy.maxFrameBytes - produced else {
+                        throw BiliListenerPlaylistError.decompressionFailed
+                    }
+                    output.append(destination, count: produced)
+                }
                 switch status {
                 case Z_STREAM_END: return output
-                case Z_OK: continue
+                case Z_OK:
+                    guard produced > 0 || stream.avail_in < prevAvailIn else {
+                        throw BiliListenerPlaylistError.decompressionFailed
+                    }
+                    continue
                 default: throw BiliListenerPlaylistError.decompressionFailed
                 }
             }

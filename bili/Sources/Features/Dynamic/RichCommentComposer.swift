@@ -83,6 +83,15 @@ nonisolated struct RichCommentComposerLayoutMetrics: Equatable, Sendable {
 
 nonisolated enum RichCommentComposerLayoutPolicy {
     static let toolbarIconDimension: CGFloat = 34
+    static let minimumEmoteInputHeight: CGFloat = 280
+
+    /// Sizes the emote `UIInputView` to match the live keyboard frame height (which already includes
+    /// the bottom home-indicator safe area) so toggling keyboard ↔ emote picker produces zero vertical jump.
+    static func emoteInputHeight(keyboardHeight: CGFloat, safeAreaBottom: CGFloat) -> CGFloat {
+        let safeKeyboard = keyboardHeight.isFinite ? max(0, keyboardHeight) : 0
+        _ = safeAreaBottom
+        return max(minimumEmoteInputHeight, safeKeyboard)
+    }
 
     static func resolve(
         containerSize: CGSize,
@@ -172,6 +181,33 @@ nonisolated enum RichCommentEmoteGridPolicy {
     }
 }
 
+private struct RichCommentEmotePanelShapeModifier: ViewModifier {
+    let bottomSafeAreaInset: CGFloat
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            let shape = ConcentricRectangle(
+                uniformTopCorners: .fixed(24),
+                uniformBottomCorners: bottomSafeAreaInset > 0 ? .concentric : .fixed(24)
+            )
+            content
+                .background(.regularMaterial, in: shape)
+                .clipShape(shape)
+        } else {
+            let shape = UnevenRoundedRectangle(
+                topLeadingRadius: 24,
+                bottomLeadingRadius: bottomSafeAreaInset > 0 ? 0 : 24,
+                bottomTrailingRadius: bottomSafeAreaInset > 0 ? 0 : 24,
+                topTrailingRadius: 24,
+                style: .continuous
+            )
+            content
+                .background(.regularMaterial, in: shape)
+                .clipShape(shape)
+        }
+    }
+}
+
 struct DynamicInlineCommentEmotePicker: View {
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -217,9 +253,6 @@ struct DynamicInlineCommentEmotePicker: View {
         return Array(repeating: GridItem(.flexible(minimum: 40), spacing: 4), count: count)
     }
     var body: some View {
-        let panelShape = UnevenRoundedRectangle(
-            topLeadingRadius: 24, bottomLeadingRadius: bottomSafeAreaInset > 0 ? 0 : 24,
-            bottomTrailingRadius: bottomSafeAreaInset > 0 ? 0 : 24, topTrailingRadius: 24, style: .continuous)
         ZStack(alignment: .topTrailing) {
             VStack(spacing: 0) {
                 if let activePackage {
@@ -262,9 +295,9 @@ struct DynamicInlineCommentEmotePicker: View {
                 .accessibilityHint("删除光标前的文字或表情")
                 .accessibilityIdentifier("dynamic.comment.emotePicker.delete")
             }
-        }.frame(maxWidth: .infinity, maxHeight: .infinity).background(
-            .regularMaterial, in: panelShape
-        ).clipShape(panelShape).accessibilityIdentifier("dynamic.comment.emotePicker")
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            .modifier(RichCommentEmotePanelShapeModifier(bottomSafeAreaInset: bottomSafeAreaInset))
+            .accessibilityIdentifier("dynamic.comment.emotePicker")
     }
     @ViewBuilder private func emoteCell(_ emote: BiliInlineEmote, in package: CommentEmotePackageModel) -> some View {
         if package.isTextEmotePackage {
@@ -1117,6 +1150,9 @@ final class RichCommentUIKitTextView: UITextView {
         if window != nil {
             NotificationCenter.default.addObserver(
                 self, selector: #selector(keyboardFrameChanged(_:)),
+                name: UIResponder.keyboardWillShowNotification, object: nil)
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(keyboardFrameChanged(_:)),
                 name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
         }
         setFocused(wantsFocus)
@@ -1127,7 +1163,7 @@ final class RichCommentUIKitTextView: UITextView {
         }
         let keyboardFrame = window.coordinateSpace.convert(value.cgRectValue, from: window.screen.coordinateSpace)
         let height = max(0, window.bounds.maxY - keyboardFrame.minY)
-        if height > 0 { measuredKeyboardHeight = max(measuredKeyboardHeight, height) }
+        if height > 120 { measuredKeyboardHeight = height }
     }
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)
@@ -1159,7 +1195,11 @@ final class RichCommentUIKitTextView: UITextView {
         packages: [CommentEmotePackageModel] = [], deleteButtonTrailingInset: CGFloat = 34
     ) {
         availableEmotes = emotes
-        let resolvedHeight = max(height, max(measuredKeyboardHeight, 216))
+        let safeAreaBottom = window?.safeAreaInsets.bottom ?? 0
+        let resolvedHeight = RichCommentComposerLayoutPolicy.emoteInputHeight(
+            keyboardHeight: max(measuredKeyboardHeight, height),
+            safeAreaBottom: safeAreaBottom
+        )
         var shouldReload = inputMode != mode
         if mode == .emotes {
             let inputView =
@@ -1214,7 +1254,7 @@ final class RichCommentUIKitTextView: UITextView {
 
 final class RichCommentEmoteInputView: UIInputView {
     private let hostingController = UIHostingController(rootView: AnyView(EmptyView()))
-    private var panelHeight: CGFloat = 216
+    private var panelHeight: CGFloat = RichCommentComposerLayoutPolicy.minimumEmoteInputHeight
     private var bottomSafeAreaInset: CGFloat = 0
     private var currentPackages = [CommentEmotePackageModel]()
     private var selectedPackageID: Int?
@@ -1396,7 +1436,7 @@ struct RichCommentComposerView: View {
                     draft: $draft,
                     isFocused: $isEditorFocused,
                     inputMode: inputMode,
-                    inputViewHeight: 216,
+                    inputViewHeight: RichCommentComposerLayoutPolicy.minimumEmoteInputHeight,
                     emotes: emotes,
                     emotePackages: emotePackages,
                     dynamicTypeSize: dynamicTypeSize,

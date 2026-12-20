@@ -233,6 +233,40 @@ nonisolated enum BiliCommentTimestampExtractor {
     }
 }
 
+nonisolated enum BiliEmoteTextRenderPathPolicy {
+    /// Uses a lightweight native SwiftUI `Text` fast path when content is pure prose with no
+    /// emotes, links, mentions, topics, votes, timestamps, leading badges, or custom tap handlers.
+    static func canUsePlainSwiftUIText(
+        text: String,
+        hasContentEmotes: Bool,
+        hasContentMentions: Bool,
+        hasContentTopics: Bool,
+        hasContentVote: Bool,
+        hasInlineEmotes: Bool,
+        hasLeadingName: Bool,
+        showsLeadingUPBadge: Bool,
+        hasOnEmoteTap: Bool,
+        hasOnNonLinkTap: Bool,
+        hasOnExpand: Bool,
+        hasTimestampJumpContext: Bool
+    ) -> Bool {
+        guard !hasContentEmotes, !hasContentMentions, !hasContentTopics, !hasContentVote,
+            !hasInlineEmotes, !hasLeadingName, !showsLeadingUPBadge,
+            !hasOnEmoteTap, !hasOnNonLinkTap, !hasOnExpand
+        else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let hints = BiliMentionTextRenderer.InlineTextScanHints.scan(trimmed)
+        if hints.hasAt || hints.hasHash || hints.hasOpenBrace || hints.hasPotentialLink || hints.hasPotentialBiliID {
+            return false
+        }
+        if hasTimestampJumpContext && hints.hasColonWithDigit {
+            return false
+        }
+        return true
+    }
+}
+
 struct BiliEmoteText: View {
     let content: CommentContent?
     var plainText: String? = nil
@@ -264,28 +298,53 @@ struct BiliEmoteText: View {
             typographyRole?.uiFont(contentSizeCategory: dynamicTypeSize.uiContentSizeCategory)
             ?? UIFont.preferredFont(forTextStyle: emoteSize <= 18 ? .caption1 : .subheadline)
         let resolvedEmote = typographyRole.map { emoteSize * resolvedFont.pointSize / $0.pointSize } ?? emoteSize
-        BiliAttributedEmoteLabel(
-            input: BiliEmoteRenderInput(
-                content: content, inlineEmotes: inlineEmotes, plainText: plainText, baseFont: resolvedFont,
-                textColor: UIColor(textColor), accentColor: UIColor(appTintColor),
-                linkColor: linkColor.map(UIColor.init) ?? BiliMentionTextRenderer.mentionColor,
-                expandTintColor: linkColor.map(UIColor.init) ?? UIColor(appTintColor), leadingName: leadingName,
-                leadingNameColor: UIColor(leadingNameColor),
-                leadingNameFont: leadingNameTypographyRole?.uiFont(
-                    contentSizeCategory: dynamicTypeSize.uiContentSizeCategory),
-                showsLeadingUPBadge: showsLeadingUPBadge, emoteSize: resolvedEmote,
-                lineLimit: lineLimit
-                    ?? ((onExpand != nil && commentBodyCollapseLineLimit > 0) ? commentBodyCollapseLineLimit : nil),
-                lineSpacing: lineSpacing, timestampDurationLimitSeconds: timestampJumpContext?.videoDurationSeconds),
-            onURLTap: { url in
-                if let jump = BiliCommentTimestampExtractor.parseLinkURL(url), let timestampJumpContext {
-                    Haptics.light()
-                    timestampJumpContext.onSeek(TimeInterval(jump.seconds), jump.label)
-                } else {
-                    openAppURL?(Self.normalizedActionURL(url))
-                }
-            }, onEmoteTap: onEmoteTap ?? commentEmoteTapHandler, onNonLinkTap: onNonLinkTap, onExpand: onExpand
-        ).frame(maxWidth: fillsAvailableWidth ? .infinity : nil, alignment: .leading)
+        let resolvedLineLimit = lineLimit
+            ?? ((onExpand != nil && commentBodyCollapseLineLimit > 0) ? commentBodyCollapseLineLimit : nil)
+        let rawText = plainText ?? content?.message ?? ""
+        let canUseFastPath = BiliEmoteTextRenderPathPolicy.canUsePlainSwiftUIText(
+            text: rawText,
+            hasContentEmotes: !(content?.emotes.isEmpty ?? true),
+            hasContentMentions: !(content?.mentions.isEmpty ?? true),
+            hasContentTopics: !(content?.topics.isEmpty ?? true),
+            hasContentVote: content?.vote != nil,
+            hasInlineEmotes: !inlineEmotes.isEmpty,
+            hasLeadingName: !(leadingName?.isEmpty ?? true),
+            showsLeadingUPBadge: showsLeadingUPBadge,
+            hasOnEmoteTap: (onEmoteTap ?? commentEmoteTapHandler) != nil,
+            hasOnNonLinkTap: onNonLinkTap != nil,
+            hasOnExpand: onExpand != nil,
+            hasTimestampJumpContext: (timestampJumpContext?.videoDurationSeconds ?? 0) > 0)
+        if canUseFastPath {
+            let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            Text(trimmed.isEmpty ? " " : trimmed)
+                .font(Font(resolvedFont as CTFont))
+                .foregroundStyle(textColor)
+                .lineSpacing(lineSpacing)
+                .lineLimit(resolvedLineLimit)
+                .frame(maxWidth: fillsAvailableWidth ? .infinity : nil, alignment: .leading)
+        } else {
+            BiliAttributedEmoteLabel(
+                input: BiliEmoteRenderInput(
+                    content: content, inlineEmotes: inlineEmotes, plainText: plainText, baseFont: resolvedFont,
+                    textColor: UIColor(textColor), accentColor: UIColor(appTintColor),
+                    linkColor: linkColor.map(UIColor.init) ?? BiliMentionTextRenderer.mentionColor,
+                    expandTintColor: linkColor.map(UIColor.init) ?? UIColor(appTintColor), leadingName: leadingName,
+                    leadingNameColor: UIColor(leadingNameColor),
+                    leadingNameFont: leadingNameTypographyRole?.uiFont(
+                        contentSizeCategory: dynamicTypeSize.uiContentSizeCategory),
+                    showsLeadingUPBadge: showsLeadingUPBadge, emoteSize: resolvedEmote,
+                    lineLimit: resolvedLineLimit,
+                    lineSpacing: lineSpacing, timestampDurationLimitSeconds: timestampJumpContext?.videoDurationSeconds),
+                onURLTap: { url in
+                    if let jump = BiliCommentTimestampExtractor.parseLinkURL(url), let timestampJumpContext {
+                        Haptics.light()
+                        timestampJumpContext.onSeek(TimeInterval(jump.seconds), jump.label)
+                    } else {
+                        openAppURL?(Self.normalizedActionURL(url))
+                    }
+                }, onEmoteTap: onEmoteTap ?? commentEmoteTapHandler, onNonLinkTap: onNonLinkTap, onExpand: onExpand
+            ).frame(maxWidth: fillsAvailableWidth ? .infinity : nil, alignment: .leading)
+        }
     }
     private static func normalizedActionURL(_ url: URL) -> URL {
         if url.path.lowercased().contains("note-app/view"),
@@ -319,22 +378,45 @@ struct BiliLinkedText: View {
         self.lineSpacing = lineSpacing
     }
     var body: some View {
-        BiliAttributedEmoteLabel(
-            input: BiliEmoteRenderInput(
-                content: nil, inlineEmotes: [:], plainText: text, baseFont: font, textColor: UIColor(textColor),
-                accentColor: UIColor(appTintColor), linkColor: UIColor(appTintColor), leadingName: nil,
-                leadingNameColor: .secondaryLabel, leadingNameFont: nil, emoteSize: font.lineHeight,
-                lineLimit: lineLimit, lineSpacing: lineSpacing,
-                timestampDurationLimitSeconds: timestampJumpContext?.videoDurationSeconds),
-            onURLTap: { url in
-                if let jump = BiliCommentTimestampExtractor.parseLinkURL(url), let timestampJumpContext {
-                    Haptics.light()
-                    timestampJumpContext.onSeek(TimeInterval(jump.seconds), jump.label)
-                } else {
-                    openAppURL?(url)
-                }
-            }, onNonLinkTap: nil
-        ).frame(maxWidth: .infinity, alignment: .leading)
+        let canUseFastPath = BiliEmoteTextRenderPathPolicy.canUsePlainSwiftUIText(
+            text: text,
+            hasContentEmotes: false,
+            hasContentMentions: false,
+            hasContentTopics: false,
+            hasContentVote: false,
+            hasInlineEmotes: false,
+            hasLeadingName: false,
+            showsLeadingUPBadge: false,
+            hasOnEmoteTap: false,
+            hasOnNonLinkTap: false,
+            hasOnExpand: false,
+            hasTimestampJumpContext: (timestampJumpContext?.videoDurationSeconds ?? 0) > 0)
+        if canUseFastPath {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            Text(trimmed.isEmpty ? " " : trimmed)
+                .font(Font(font as CTFont))
+                .foregroundStyle(textColor)
+                .lineSpacing(lineSpacing)
+                .lineLimit(lineLimit)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            BiliAttributedEmoteLabel(
+                input: BiliEmoteRenderInput(
+                    content: nil, inlineEmotes: [:], plainText: text, baseFont: font, textColor: UIColor(textColor),
+                    accentColor: UIColor(appTintColor), linkColor: UIColor(appTintColor), leadingName: nil,
+                    leadingNameColor: .secondaryLabel, leadingNameFont: nil, emoteSize: font.lineHeight,
+                    lineLimit: lineLimit, lineSpacing: lineSpacing,
+                    timestampDurationLimitSeconds: timestampJumpContext?.videoDurationSeconds),
+                onURLTap: { url in
+                    if let jump = BiliCommentTimestampExtractor.parseLinkURL(url), let timestampJumpContext {
+                        Haptics.light()
+                        timestampJumpContext.onSeek(TimeInterval(jump.seconds), jump.label)
+                    } else {
+                        openAppURL?(url)
+                    }
+                }, onNonLinkTap: nil
+            ).frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 
@@ -746,7 +828,7 @@ enum BiliMentionTextRenderer {
         if let url { attributes[.biliMentionURL] = url }
         return NSAttributedString(string: text, attributes: attributes)
     }
-    private struct InlineTextScanHints {
+    struct InlineTextScanHints {
         var hasAt = false
         var hasHash = false
         var hasOpenBrace = false

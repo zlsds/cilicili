@@ -154,9 +154,14 @@ struct PlayerSurfaceSnapshot: Equatable {
 @MainActor final class PlayerPlaybackControlsVisibilityModel: ObservableObject {
     enum Mode: Equatable { case automatic, pinned, tapToReveal }
     private var mode: Mode = .automatic
-    nonisolated static let showAnimation: Animation = .smooth(duration: 0.26)
-    nonisolated static let hideAnimation: Animation = .smooth(duration: 0.28)
-    private static let hideRemovalDelayNanoseconds: UInt64 = 320_000_000
+    nonisolated static let showAnimation: Animation = .easeOut(duration: 0.14)
+    nonisolated static let hideAnimation: Animation = .easeOut(duration: 0.14)
+    private static let hideRemovalDelayNanoseconds: UInt64 = 180_000_000
+    /// Defers a state change that removes the tapped control until the current touch finishes,
+    /// avoiding detached gesture recognizers stuck in `.possible`.
+    static func afterTouch(_ change: @escaping @MainActor () -> Void) {
+        DispatchQueue.main.async(execute: change)
+    }
     @Published var isVisible = true
     @Published private(set) var opacity = 1.0
     @Published private(set) var acceptsHitTesting = true
@@ -357,6 +362,9 @@ struct BiliPlayerPlaybackControlsVisibilityActions {
     }
     func cancelAutoHide() { playbackControlsVisibility.cancelAutoHide() }
     func hideForRotation() { playbackControlsVisibility.hideForRotation() }
+    func afterTouch(_ change: @escaping @MainActor () -> Void) {
+        PlayerPlaybackControlsVisibilityModel.afterTouch(change)
+    }
 }
 
 struct BiliPlayerSpeedBoostActions {

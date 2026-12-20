@@ -20,6 +20,8 @@ struct BiliPlayerSurfaceChromeState {
     var recentSponsorBlockSkipNotice: SponsorBlockSkipNotice? = nil
     var onUndoSponsorBlockSkip: (() -> Void)? = nil
     var onRetryPlayback: (() -> Void)? = nil
+    var activeLevelIndicator: PlayerLevelIndicatorState? = nil
+    var formatChipInfo: PlayerFormatChipInfo? = nil
     fileprivate var showsSeekSnapshot: Bool { seekSnapshot != nil && (isUserSeeking || seekSnapshotOpacity > 0) }
     fileprivate var seekSnapshotDisplayOpacity: Double { isUserSeeking ? 1 : seekSnapshotOpacity }
     fileprivate var showsRotationSnapshot: Bool { rotationSnapshotOpacity > 0 && rotationSnapshot != nil }
@@ -229,7 +231,7 @@ struct BiliPlayerControlsOverlayLayer: View {
                         .transition(.opacity)
                 }
             }
-            .animation(reduceMotion ? nil : .smooth(duration: 0.22), value: showsIdleBottomProgressBar)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: showsIdleBottomProgressBar)
             .zIndex(7.5)
         }.frame(maxWidth: .infinity, maxHeight: .infinity).transaction { transaction in
             if reduceMotion { transaction.animation = nil }
@@ -326,6 +328,19 @@ struct BiliPlayerSurfaceOverlayLayer: View {
                 PlayerSeekPreviewOverlayHost(
                     seekPreviewModel: seekPreviewModel, transition: overlayTransition
                 ).zIndex(6)
+                if let formatChipInfo = state.formatChipInfo, !formatChipInfo.isEmpty, state.errorMessage == nil {
+                    PlayerFormatChip(info: formatChipInfo)
+                        .id(formatChipInfo.changeToken)
+                        .padding(.leading, max(14, state.contentInsets.leading + 16))
+                        .padding(.top, topAccessoryPadding + (state.showsActivePlaybackControls ? 48 : 0))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .zIndex(6.5)
+                }
+                if let levelIndicator = state.activeLevelIndicator {
+                    PlayerDialHUD(target: levelIndicator.target, value: levelIndicator.value)
+                        .transition(overlayTransition)
+                        .zIndex(8.1)
+                }
             }.allowsHitTesting(false)
             if let errorMessage = state.errorMessage {
                 PlayerSurfaceErrorOverlayCard(
@@ -452,7 +467,9 @@ private struct PlayerSponsorBlockSkipNoticeOverlay: View {
                 .lineLimit(1)
             if let onUndo {
                 Color.white.opacity(0.28).frame(width: 1, height: 14).accessibilityHidden(true)
-                Button(action: onUndo) {
+                Button {
+                    PlayerPlaybackControlsVisibilityModel.afterTouch(onUndo)
+                } label: {
                     Text(notice.undoActionTitle)
                         .font(.caption.weight(.bold))
                         .padding(.horizontal, 10)

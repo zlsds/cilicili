@@ -1060,11 +1060,12 @@ nonisolated final class LiveDanmakuService: @unchecked Sendable {
         data.append(body)
         return data
     }
-    private static func parseItems(from data: Data, roomID: Int, startDate: Date) -> ParseResult {
+    private static func parseItems(from data: Data, roomID: Int, startDate: Date, depth: Int = 0) -> ParseResult {
+        guard depth <= LiveDanmakuDecompressionGuard.maxNestingDepth else { return ParseResult() }
         var result = ParseResult()
         forEachPacket(in: data) { packet in
             if packet.operation == Operation.command {
-                result.append(parseCommandPacket(packet, roomID: roomID, startDate: startDate))
+                result.append(parseCommandPacket(packet, roomID: roomID, startDate: startDate, depth: depth))
             } else if packet.operation == Operation.authReply { result.sawAuthReply = true }
         }
         return result
@@ -1085,16 +1086,19 @@ nonisolated final class LiveDanmakuService: @unchecked Sendable {
         data.append(body)
         return data
     }
-    private static func parseCommandPacket(_ packet: Packet, roomID: Int, startDate: Date) -> ParseResult {
+    private static func parseCommandPacket(
+        _ packet: Packet, roomID: Int, startDate: Date, depth: Int = 0
+    ) -> ParseResult {
         switch packet.version {
         case 0, 1: return parseJSONCommands(packet.body, roomID: roomID, startDate: startDate)
         case 2, 3:
+            guard depth < LiveDanmakuDecompressionGuard.maxNestingDepth else { return ParseResult() }
             let inflated = packet.version == 3
                 ? (inflate(packet.body, algorithm: COMPRESSION_BROTLI) ?? inflate(packet.body,
                     algorithm: COMPRESSION_ZLIB))
                 : inflate(packet.body, algorithm: COMPRESSION_ZLIB)
             guard let inflated else { return ParseResult() }
-            var nested = parseItems(from: inflated, roomID: roomID, startDate: startDate)
+            var nested = parseItems(from: inflated, roomID: roomID, startDate: startDate, depth: depth + 1)
             if nested.items.isEmpty, Self.looksLikeJSONContainer(inflated) {
                 nested.append(parseJSONCommands(inflated, roomID: roomID, startDate: startDate))
             }
@@ -1746,28 +1750,53 @@ nonisolated final class LiveDanmakuService: @unchecked Sendable {
         return suffix.isEmpty ? trimmedText : suffix
     }
     private static func inflate(_ data: Data, algorithm: compression_algorithm) -> Data? {
-        guard !data.isEmpty else { return nil }
+        LiveDanmakuDecompressionGuard.decompressBounded(data, algorithm: algorithm)
+    }
+}
+
+nonisolated enum LiveDanmakuDecompressionGuard {
+    static let maxNestingDepth = 3
+    static let maxInflatedBytes = 8 * 1024 * 1024
+
+    static func decompressBounded(
+        _ data: Data, algorithm: compression_algorithm, maxBytes: Int = maxInflatedBytes
+    ) -> Data? {
+        guard !data.isEmpty, maxBytes > 0 else { return nil }
         return data.withUnsafeBytes { sourceBuffer -> Data? in
             guard let sourcePointer = sourceBuffer.bindMemory(to: UInt8.self).baseAddress else { return nil }
-            let chunkSize = 64 * 1024
+            let chunkSize = min(64 * 1024, maxBytes)
             let destinationPointer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
             defer { destinationPointer.deallocate() }
-            var stream = compression_stream(dst_ptr: destinationPointer, dst_size: chunkSize, src_ptr: sourcePointer,
+            var stream = compression_stream(
+                dst_ptr: destinationPointer, dst_size: chunkSize, src_ptr: sourcePointer,
                 src_size: data.count, state: nil)
             guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, algorithm) != COMPRESSION_STATUS_ERROR
             else { return nil }
             defer { compression_stream_destroy(&stream) }
+            stream.src_ptr = sourcePointer
+            stream.src_size = data.count
+            stream.dst_ptr = destinationPointer
+            stream.dst_size = chunkSize
             var output = Data()
             while true {
-                switch compression_stream_process(&stream, 0) {
+                let prevSrcSize = stream.src_size
+                let flags: Int32 = stream.src_size == 0 ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
+                let status = compression_stream_process(&stream, flags)
+                let produced = chunkSize - stream.dst_size
+                if produced > 0 {
+                    guard output.count <= maxBytes - produced else { return nil }
+                    output.append(destinationPointer, count: produced)
+                }
+                switch status {
                 case COMPRESSION_STATUS_OK:
-                    output.append(destinationPointer, count: chunkSize - stream.dst_size)
+                    // Guard against zero-progress decode loops on malformed/truncated streams.
+                    guard produced > 0 || stream.src_size < prevSrcSize else { return nil }
                     stream.dst_ptr = destinationPointer
                     stream.dst_size = chunkSize
                 case COMPRESSION_STATUS_END:
-                    output.append(destinationPointer, count: chunkSize - stream.dst_size)
                     return output
-                default: return nil
+                default:
+                    return nil
                 }
             }
         }

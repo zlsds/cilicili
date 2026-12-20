@@ -276,6 +276,40 @@ extension EnvironmentValues {
         get { self[AppThemeSoftBadgeTextColorKey.self] }
         set { self[AppThemeSoftBadgeTextColorKey.self] = newValue }
     }
+    @Entry var oledPureBlackEnabled = false
+    @Entry var darkModeCoverDimmingEnabled = false
+}
+
+nonisolated enum AppOLEDBackgroundPolicy {
+    static let darkModeCoverDimmingOpacity: Double = 0.14
+
+    static func usesPureBlack(enabled: Bool, colorScheme: ColorScheme) -> Bool {
+        enabled && colorScheme == .dark
+    }
+
+    static func coverDimmingOpacity(enabled: Bool, colorScheme: ColorScheme) -> Double {
+        (enabled && colorScheme == .dark) ? darkModeCoverDimmingOpacity : 0
+    }
+}
+
+private struct OLEDPureBlackBackgroundModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.oledPureBlackEnabled) private var oledPureBlackEnabled
+    let fallback: Color
+
+    func body(content: Content) -> some View {
+        let isPureBlack = AppOLEDBackgroundPolicy.usesPureBlack(
+            enabled: oledPureBlackEnabled, colorScheme: colorScheme)
+        content
+            .scrollContentBackground(isPureBlack ? .hidden : .automatic)
+            .background(isPureBlack ? Color.black : fallback)
+    }
+}
+
+extension View {
+    func oledPureBlackBackground(fallback: Color = Color(uiColor: .systemGroupedBackground)) -> some View {
+        modifier(OLEDPureBlackBackgroundModifier(fallback: fallback))
+    }
 }
 
 struct BilibiliUPBadge: View {

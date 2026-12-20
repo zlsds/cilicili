@@ -10,6 +10,16 @@ nonisolated enum VideoDetailSurfaceChromePolicy {
     }
 }
 
+nonisolated enum VideoDetailFullscreenContentFreezePolicy {
+    static func shouldDeferDetailContentUpdates(
+        baseDeferred: Bool,
+        isBackgroundRenderFreezeActive: Bool,
+        isFullscreenContentFreezeActive: Bool
+    ) -> Bool {
+        baseDeferred || isBackgroundRenderFreezeActive || isFullscreenContentFreezeActive
+    }
+}
+
 /// Resolves whether the video detail route keeps system chrome (`hidesSystemChrome` / native `.bottomBar`) hidden,
 /// including when exiting temporary fullscreen-stage overlays back into a two-column split layout (Duo landscape / iPad).
 nonisolated enum VideoDetailImmersiveChromePolicy {
@@ -479,6 +489,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     private var pendingInteractiveTab: VideoDetailContentTab?
     private var pendingInteractiveTabOffset: CGFloat = 0
     private var isBackgroundRenderFreezeActive = false
+    private var isFullscreenContentFreezeActive = false
     private var layoutSynchronizationScheduled = false
     private var pendingLayout: VideoDetailShellLayout?
     private var lastSynchronizedLayout: VideoDetailShellLayout?
@@ -581,6 +592,11 @@ struct VideoRotationFrameReportFloatingWindow: View {
         isBackgroundRenderFreezeActive = active
         setContentUpdatesDeferred(false)
     }
+    func setFullscreenContentFreezeActive(_ active: Bool) {
+        guard isFullscreenContentFreezeActive != active else { return }
+        isFullscreenContentFreezeActive = active
+        setContentUpdatesDeferred(false)
+    }
     private func resetPortraitEmbeddedGeometry() {
         currentPlayerHeight = nil
         pausedPlayerHeight = nil
@@ -654,10 +670,15 @@ struct VideoRotationFrameReportFloatingWindow: View {
         }
     }
     func setContentUpdatesDeferred(_ deferred: Bool) {
-        let shouldDefer = deferred || isBackgroundRenderFreezeActive
-        viewModel.setContentRenderUpdatesDeferred(shouldDefer)
-        viewModel.setPlaybackRenderUpdatesDeferred(shouldDefer)
-        contentUpdateGate.setUpdatesDeferred(shouldDefer)
+        let shouldDeferDetail = VideoDetailFullscreenContentFreezePolicy.shouldDeferDetailContentUpdates(
+            baseDeferred: deferred,
+            isBackgroundRenderFreezeActive: isBackgroundRenderFreezeActive,
+            isFullscreenContentFreezeActive: isFullscreenContentFreezeActive
+        )
+        let shouldDeferPlayback = deferred || isBackgroundRenderFreezeActive
+        viewModel.setContentRenderUpdatesDeferred(shouldDeferDetail)
+        viewModel.setPlaybackRenderUpdatesDeferred(shouldDeferPlayback)
+        contentUpdateGate.setUpdatesDeferred(shouldDeferDetail)
     }
     func layout(
         in size: CGSize, safeAreaTop: CGFloat, safeAreaBottom: CGFloat = 0, safeAreaLeading: CGFloat = 0,
@@ -1692,6 +1713,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
         }.onChange(of: model.isFullscreenStageActive) { _, _ in
             guard layout.contentFrame.height > 0 || layout.playerFrame.height > 0 else { return }
             model.scheduleLayoutSynchronization(layout)
+        }.onChange(of: layout.usesFullscreenLayout, initial: true) { _, isFullscreen in
+            model.setFullscreenContentFreezeActive(isFullscreen)
         }
     }
 }
@@ -1780,6 +1803,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
                         openVideoOwnerRoute: openVideoOwnerRoute
                     ).frame(width: layout.detailContentFrame.width, height: layout.detailContentFrame.height)
                         .position(x: layout.detailContentFrame.midX, y: layout.detailContentFrame.midY)
+                        .accessibilityHidden(layout.usesFullscreenLayout)
                         .disablingRotationTransaction(rotationCoordinator.isTransitioning || layout.usesFullscreenLayout)
                         .zIndex(1)
                     VideoDetailSplitCommentsPane(
@@ -1793,6 +1817,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
                         onReplyInThread: onReplyInThread, openVideoOwnerRoute: openVideoOwnerRoute
                     ).frame(width: layout.contentFrame.width, height: layout.contentFrame.height)
                         .position(x: layout.contentFrame.midX, y: layout.contentFrame.midY)
+                        .accessibilityHidden(layout.usesFullscreenLayout)
                         .disablingRotationTransaction(rotationCoordinator.isTransitioning || layout.usesFullscreenLayout)
                         .zIndex(1)
                     let hairlineWidth = 1 / max(displayScale, 1)
@@ -1848,7 +1873,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
                         x: layout.contentFrame.midX, y: contentHostMidY
                     ).opacity(layout.usesFullscreenLayout ? 0 : 1).allowsHitTesting(
                         !layout.usesFullscreenLayout && !model.contentState.suppressesInteractiveContentActions
-                    ).disablingRotationTransaction(rotationCoordinator.isTransitioning || layout.usesFullscreenLayout)
+                    ).accessibilityHidden(layout.usesFullscreenLayout)
+                        .disablingRotationTransaction(rotationCoordinator.isTransitioning || layout.usesFullscreenLayout)
                         .zIndex(1)
                 }
                 VideoDetailInteractivePlayerLayer(
@@ -3001,6 +3027,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             contentController.contentModel.contentState.sheetDriver.refreshBottomEdgeBindings(force: true)
         }
         syncPortraitFeedDarkBarAppearance()
+        contentController.contentModel.setFullscreenContentFreezeActive(false)
         contentController.setBackgroundRenderFreezeActive(false)
     }
     private func reconcileTransparentNavigationBarSafeAreaIfNeeded() {
@@ -3144,6 +3171,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         if NativePlaybackControlsExperiment.stored(), !isLeavingHierarchy, isCoveredByNativePlayerFullscreenPresentation
         {
             isViewActive = false
+            contentController.contentModel.setFullscreenContentFreezeActive(true)
             releaseSystemBackGestureOwnership()
             return
         }

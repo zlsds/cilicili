@@ -26,12 +26,25 @@ nonisolated enum ZoomyViewerImageQuality {
 }
 
 nonisolated enum ZoomyViewerDismissGesturePolicy {
+    static let leadingEdgeThreshold: CGFloat = 36
+
     static func isDownwardVerticalPull(_ translation: CGSize) -> Bool {
         translation.height > 0 && translation.height > abs(translation.width) * 1.15
+    }
+    static func isLeadingEdgeDismissPull(
+        _ translation: CGSize, startX: CGFloat, edgeThreshold: CGFloat = leadingEdgeThreshold
+    ) -> Bool {
+        startX >= 0 && startX <= edgeThreshold
+            && translation.width > 0
+            && translation.width > abs(translation.height) * 1.25
     }
     static func shouldDismiss(translationY: CGFloat, velocityY: CGFloat) -> Bool {
         let clampedY = max(translationY, 0)
         return clampedY > 120 || (clampedY + max(velocityY, 0) * 0.18) > 220
+    }
+    static func shouldDismissFromLeadingEdge(translationX: CGFloat, velocityX: CGFloat) -> Bool {
+        let clampedX = max(translationX, 0)
+        return clampedX > 110 || (clampedX + max(velocityX, 0) * 0.18) > 210
     }
 }
 
@@ -143,6 +156,7 @@ struct ZoomyFullScreenImageViewer: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.scenePhase) private var scenePhase
     let initialImage: UIImage?
     let url: URL?
     let items: [ZoomyImagePreviewItem]
@@ -162,6 +176,9 @@ struct ZoomyFullScreenImageViewer: View {
     @State private var isLongPressActionSheetPresented = false
     @State private var selectedSnapshot: ZoomyViewerMediaSnapshot?
     @State private var isSavingImage = false
+    @State private var isSavingAllImages = false
+    @State private var batchSaveProgress: (completed: Int, total: Int)?
+    @State private var batchSaveTask: Task<Void, Never>?
     @State private var isPreparingShare = false
     @State private var sharePayload: ZoomySharePayload?
     @State private var toastMessage: String?
@@ -209,12 +226,18 @@ struct ZoomyFullScreenImageViewer: View {
             prewarmNeighborImages()
         }.confirmationDialog("图片操作", isPresented: $isLongPressActionSheetPresented, titleVisibility: .hidden) {
             Button("保存图片") { saveCurrentImage() }
+            if items.count > 1 {
+                Button("保存全部原图") { saveAllImages() }
+            }
             Button("分享图片") { shareCurrentImage() }
             if canRequestOriginalSelectedMedia {
                 Button(selectedOriginalLoadState.buttonTitle) { requestOriginalSelectedMedia() }
             }
         }.sheet(item: $sharePayload) { payload in ZoomyActivityView(activityItems: payload.activityItems) }.onDisappear
-        { toastTask?.cancel() }.statusBarHidden(true).accessibilityLabel("图片预览")
+        {
+            toastTask?.cancel()
+            batchSaveTask?.cancel()
+        }.statusBarHidden(true).accessibilityLabel("图片预览")
     }
     @ViewBuilder private var viewerPages: some View {
         if items.count > 1 {
@@ -228,8 +251,9 @@ struct ZoomyFullScreenImageViewer: View {
         }
     }
     private var backgroundOpacity: Double {
-        ZoomyViewerInteractionPolicy.dismissBackgroundOpacity(
-            translationY: dismissDragOffset.height, viewportHeight: viewportHeight)
+        let effectiveDistance = max(max(dismissDragOffset.height, 0), selectedIndex == 0 ? max(dismissDragOffset.width, 0) : 0)
+        return ZoomyViewerInteractionPolicy.dismissBackgroundOpacity(
+            translationY: effectiveDistance, viewportHeight: viewportHeight)
     }
     private static func currentWindowSafeAreaInsets() -> UIEdgeInsets {
         UIApplication.shared.playbackDetailForegroundKeyWindow?.safeAreaInsets ?? .zero
@@ -249,7 +273,10 @@ struct ZoomyFullScreenImageViewer: View {
                     .keyboardShortcut(.escape, modifiers: [])
                 Spacer(minLength: 8)
                 if items.count > 1 {
-                    Text("\(selectedIndex + 1) / \(items.count)").font(.caption.monospacedDigit().weight(.semibold))
+                    Text("\(selectedIndex + 1) / \(items.count)")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .contentTransition(.numericText())
+                        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: selectedIndex)
                         .foregroundStyle(.primary).padding(.horizontal, 12).frame(minWidth: 52, minHeight: 34)
                         .biliGlassEffect(in: Capsule())
                         .accessibilityLabel(
@@ -286,7 +313,7 @@ struct ZoomyFullScreenImageViewer: View {
                         systemImage: "square.and.arrow.down", accessibilityLabel: "保存图片", isBusy: isSavingImage
                     ) {
                         saveCurrentImage()
-                    }.disabled(!canExportSelectedMedia || isSavingImage || isPreparingShare)
+                    }.disabled(!canExportSelectedMedia || isSavingImage || isSavingAllImages || isPreparingShare)
                         .keyboardShortcut("s", modifiers: .command)
                     if ZoomyViewerInteractionPolicy.showsBottomDotPageIndicator, items.count > 1,
                         !ZoomyViewerInteractionPolicy.usesNumericPageIndicator(pageCount: items.count)
@@ -299,8 +326,38 @@ struct ZoomyFullScreenImageViewer: View {
                         systemImage: "square.and.arrow.up", accessibilityLabel: "分享图片", isBusy: isPreparingShare
                     ) {
                         shareCurrentImage()
-                    }.disabled(!canExportSelectedMedia || isSavingImage || isPreparingShare)
+                    }.disabled(!canExportSelectedMedia || isSavingImage || isSavingAllImages || isPreparingShare)
                 }.padding(.horizontal, 10).padding(.vertical, 2).biliGlassEffect(interactive: true, in: Capsule())
+                if items.count > 1 {
+                    Button(action: saveAllImages) {
+                        HStack(spacing: 6) {
+                            if isSavingAllImages {
+                                ProgressView().controlSize(.small)
+                                if let progress = batchSaveProgress {
+                                    Text("保存中 \(progress.completed)/\(progress.total)")
+                                        .monospacedDigit()
+                                } else {
+                                    Text("保存中")
+                                }
+                            } else {
+                                Image(systemName: "square.and.arrow.down.on.square")
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text("保存全部原图")
+                            }
+                        }
+                        .frame(minHeight: ZoomyViewerInteractionPolicy.minimumControlSide)
+                        .padding(.horizontal, 14)
+                    }
+                    .disabled(isSavingImage || isSavingAllImages || isPreparingShare)
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.primary)
+                    .biliGlassEffect(interactive: true, in: Capsule())
+                    .accessibilityLabel(
+                        isSavingAllImages
+                            ? "正在保存全部原图"
+                            : "保存全部原图，共 \(items.count) 张")
+                }
                 if canRequestOriginalSelectedMedia {
                     Button(action: requestOriginalSelectedMedia) {
                         HStack(spacing: 6) {
@@ -362,6 +419,8 @@ struct ZoomyFullScreenImageViewer: View {
                 loadsOriginalImage: originalRequestedItemIDs.contains(resolved.id),
                 originalRetryRequestID: originalRetryRequests[resolved.id, default: 0],
                 onOriginalLoadStateChanged: { originalLoadStates[resolved.id] = $0 }, isSelected: isItemSelected,
+                isAtFirstPage: items.count > 1 ? resolved.id == items.first?.id : true,
+                isSceneActive: scenePhase == .active,
                 isDismissGestureEnabled: isItemSelected && !isPagingTransitioning, isPresented: $isPresented,
                 onSingleTap: {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { areActionControlsVisible.toggle() }
@@ -412,18 +471,20 @@ struct ZoomyFullScreenImageViewer: View {
         }
     }
     private func applyDismissMetrics(for clamped: CGSize) {
+        let effectiveDistance = max(max(clamped.height, 0), selectedIndex == 0 ? max(clamped.width, 0) : 0)
         let scale =
             !selectedUsesLongImageScrolling
-            ? ZoomyViewerInteractionPolicy.dismissScale(translationY: clamped.height, viewportHeight: viewportHeight)
+            ? ZoomyViewerInteractionPolicy.dismissScale(translationY: effectiveDistance, viewportHeight: viewportHeight)
             : 1
         dismissDragScale = scale
         let bgOpacity = ZoomyViewerInteractionPolicy.dismissBackgroundOpacity(
-            translationY: clamped.height, viewportHeight: viewportHeight)
+            translationY: effectiveDistance, viewportHeight: viewportHeight)
         onDismissDragChanged(clamped, scale, bgOpacity)
     }
     private func updateDismissDrag(itemID: String, translation: CGPoint) {
         guard itemID == selectedItemID, !isPagingTransitioning else { return }
-        let clamped = CGSize(width: translation.x, height: max(translation.y, 0))
+        let clampedX = selectedIndex == 0 ? max(translation.x, 0) : translation.x
+        let clamped = CGSize(width: clampedX, height: max(translation.y, 0))
         dismissDragOffset = clamped
         applyDismissMetrics(for: clamped)
     }
@@ -432,10 +493,14 @@ struct ZoomyFullScreenImageViewer: View {
             resetDismissDrag()
             return
         }
-        let clamped = CGSize(width: translation.x, height: max(translation.y, 0))
-        if !cancelled,
-            ZoomyViewerDismissGesturePolicy.shouldDismiss(translationY: clamped.height, velocityY: velocity.y)
-        {
+        let clampedX = selectedIndex == 0 ? max(translation.x, 0) : translation.x
+        let clamped = CGSize(width: clampedX, height: max(translation.y, 0))
+        let verticalDismiss = ZoomyViewerDismissGesturePolicy.shouldDismiss(
+            translationY: clamped.height, velocityY: velocity.y)
+        let edgeDismiss = selectedIndex == 0
+            && ZoomyViewerDismissGesturePolicy.shouldDismissFromLeadingEdge(
+                translationX: clamped.width, velocityX: velocity.x)
+        if !cancelled, verticalDismiss || edgeDismiss {
             applyDismissMetrics(for: clamped)
             isPresented = false
             return
@@ -498,6 +563,63 @@ struct ZoomyFullScreenImageViewer: View {
             let didSave = await ZoomyPhotoLibrarySaver.save(exportSnapshot)
             if didSave { Haptics.success() }
             showToast(didSave ? "已保存到照片" : "保存失败")
+        }
+    }
+    private func saveAllImages() {
+        guard items.count > 1, !isSavingAllImages, !isSavingImage, !isPreparingShare else { return }
+        let targets = items
+        isSavingAllImages = true
+        batchSaveProgress = (0, targets.count)
+        showToast("正在保存 0/\(targets.count)")
+        batchSaveTask?.cancel()
+        batchSaveTask = Task { @MainActor in
+            let authorized = await ZoomyPhotoLibrarySaver.requestAddAuthorization()
+            guard !Task.isCancelled else {
+                isSavingAllImages = false
+                batchSaveProgress = nil
+                return
+            }
+            guard authorized else {
+                isSavingAllImages = false
+                batchSaveProgress = nil
+                showToast("无照片权限")
+                return
+            }
+            var savedCount = 0
+            for (index, item) in targets.enumerated() {
+                guard !Task.isCancelled else { break }
+                var seedSnapshot: ZoomyViewerMediaSnapshot? =
+                    item.id == selectedItemID ? selectedSnapshot : nil
+                if item.needsOriginalMedia, seedSnapshot?.isFinal != true {
+                    if let liveVideoURL = item.liveVideoURL, let imageURL = item.displayURL {
+                        seedSnapshot = await ZoomyViewerMediaLoader.loadLivePhoto(
+                            imageURL: imageURL, videoURL: liveVideoURL, targetPixelSize: 1_600)
+                    } else if item.isAnimatedGIF, let gifURL = item.displayURL {
+                        seedSnapshot = await ZoomyViewerMediaLoader.loadAnimatedGIF(
+                            url: gifURL, targetPixelSize: 1_600)
+                    }
+                    guard !Task.isCancelled else { break }
+                }
+                if let exportSnapshot = await ZoomyViewerMediaLoader.exportSnapshot(seedSnapshot, for: item) {
+                    guard !Task.isCancelled else { break }
+                    if await ZoomyPhotoLibrarySaver.saveAuthorized(exportSnapshot) {
+                        savedCount += 1
+                    }
+                }
+                batchSaveProgress = (index + 1, targets.count)
+            }
+            isSavingAllImages = false
+            batchSaveProgress = nil
+            guard !Task.isCancelled else { return }
+            if savedCount == targets.count {
+                Haptics.success()
+                showToast("已保存全部 \(savedCount) 张")
+            } else if savedCount > 0 {
+                Haptics.light()
+                showToast("已保存 \(savedCount)/\(targets.count) 张")
+            } else {
+                showToast("保存失败")
+            }
         }
     }
     private func shareCurrentImage() {
@@ -695,7 +817,7 @@ private struct ZoomyViewerImagePage: View {
     let loadsOriginalImage: Bool
     let originalRetryRequestID: Int
     let onOriginalLoadStateChanged: (ZoomyOriginalLoadState) -> Void
-    let isSelected, isDismissGestureEnabled: Bool
+    let isSelected, isAtFirstPage, isSceneActive, isDismissGestureEnabled: Bool
     @Binding var isPresented: Bool
     let onSingleTap: () -> Void
     let onLongPress: () -> Void
@@ -707,7 +829,8 @@ private struct ZoomyViewerImagePage: View {
     init(
         item: ZoomyImagePreviewItem, initialImage: UIImage?, targetPixelSize: Int, loadsOriginalImage: Bool,
         originalRetryRequestID: Int, onOriginalLoadStateChanged: @escaping (ZoomyOriginalLoadState) -> Void,
-        isSelected: Bool, isDismissGestureEnabled: Bool, isPresented: Binding<Bool>, onSingleTap: @escaping () -> Void,
+        isSelected: Bool, isAtFirstPage: Bool = false, isSceneActive: Bool = true, isDismissGestureEnabled: Bool,
+        isPresented: Binding<Bool>, onSingleTap: @escaping () -> Void,
         onLongPress: @escaping () -> Void, onDismissDragChanged: @escaping (String, CGPoint) -> Void,
         onDismissDragEnded: @escaping (String, CGPoint, CGPoint, Bool) -> Void,
         onMediaUpdated: @escaping (String, ZoomyViewerMediaSnapshot) -> Void
@@ -719,6 +842,8 @@ private struct ZoomyViewerImagePage: View {
         self.originalRetryRequestID = originalRetryRequestID
         self.onOriginalLoadStateChanged = onOriginalLoadStateChanged
         self.isSelected = isSelected
+        self.isAtFirstPage = isAtFirstPage
+        self.isSceneActive = isSceneActive
         self.isDismissGestureEnabled = isDismissGestureEnabled
         _isPresented = isPresented
         self.onSingleTap = onSingleTap
@@ -744,8 +869,15 @@ private struct ZoomyViewerImagePage: View {
                     onDismissDragEnded: { onDismissDragEnded(item.id, $0, $1, $2) }
                 ).ignoresSafeArea().onAppear { reportSnapshotIfNeeded() }
             } else if let image = loader.snapshot?.image {
+                let streamingURL = (loader.snapshot?.isAnimatedGIF == true && (loader.snapshot?.animatedFrameCount ?? 0) > 1)
+                    ? loader.snapshot?.imageFileURL : nil
                 ZoomyZoomableImageView(
-                    image: image, isDismissGestureEnabled: isDismissGestureEnabled, onTapExit: onSingleTap,
+                    image: image,
+                    animatedFileURL: streamingURL,
+                    animatedMaxPixelSize: ZoomyAnimatedImageDecodeBudget.current(targetPixelSize: targetPixelSize).maximumPixelSize,
+                    isAnimationActive: isSelected && isPresented && isSceneActive,
+                    isAtFirstPage: isAtFirstPage,
+                    isDismissGestureEnabled: isDismissGestureEnabled, onTapExit: onSingleTap,
                     onLongPress: onLongPress, onDismissDragChanged: { onDismissDragChanged(item.id, $0) },
                     onDismissDragEnded: { onDismissDragEnded(item.id, $0, $1, $2) }
                 ).ignoresSafeArea().onAppear { reportSnapshotIfNeeded() }
@@ -937,11 +1069,12 @@ private struct ZoomyViewerMediaSnapshot {
     var imageFileURL, liveVideoFileURL: URL?
     var livePhoto: PHLivePhoto?
     var isAnimatedGIF, isLivePhoto, isFinal, isOriginalQuality: Bool
+    var animatedFrameCount: Int
     var sourcePixelSize: CGSize?
     init(
         image: UIImage?, imageFileURL: URL? = nil, liveVideoFileURL: URL? = nil, livePhoto: PHLivePhoto? = nil,
         isAnimatedGIF: Bool = false, isLivePhoto: Bool = false, isFinal: Bool = true, isOriginalQuality: Bool = false,
-        sourcePixelSize: CGSize? = nil
+        animatedFrameCount: Int = 0, sourcePixelSize: CGSize? = nil
     ) {
         self.image = image
         self.imageFileURL = imageFileURL
@@ -951,6 +1084,7 @@ private struct ZoomyViewerMediaSnapshot {
         self.isLivePhoto = isLivePhoto || liveVideoFileURL != nil
         self.isFinal = isFinal
         self.isOriginalQuality = isOriginalQuality
+        self.animatedFrameCount = animatedFrameCount
         self.sourcePixelSize = sourcePixelSize
     }
     func replacingImageFileURL(_ url: URL) -> Self {
@@ -1020,6 +1154,9 @@ private enum ZoomyShareItemBuilder {
     }
     fileprivate static func save(_ snapshot: ZoomyViewerMediaSnapshot) async -> Bool {
         guard await requestAddAuthorization() else { return false }
+        return await saveAuthorized(snapshot)
+    }
+    fileprivate static func saveAuthorized(_ snapshot: ZoomyViewerMediaSnapshot) async -> Bool {
         if snapshot.isLivePhoto, let imageFileURL = snapshot.imageFileURL, let videoFileURL = snapshot.liveVideoFileURL,
             await performChanges({
                 let request = PHAssetCreationRequest.forAsset()
@@ -1039,7 +1176,7 @@ private enum ZoomyShareItemBuilder {
         }
         return false
     }
-    private static func requestAddAuthorization() async -> Bool {
+    static func requestAddAuthorization() async -> Bool {
         switch PHPhotoLibrary.authorizationStatus(for: .addOnly) {
         case .authorized, .limited: return true
         case .notDetermined:
@@ -1054,6 +1191,107 @@ private enum ZoomyShareItemBuilder {
         await withCheckedContinuation { continuation in
             PHPhotoLibrary.shared().performChanges(changes) { success, _ in continuation.resume(returning: success) }
         }
+    }
+}
+
+nonisolated enum AnimatedImageFrameTiming {
+    static let defaultDelay: TimeInterval = 0.1
+    static let minimumValidDelay: TimeInterval = 0.011
+    static let maximumDelay: TimeInterval = 60.0
+    static let singleFrameMaxPixelCap = 8_192
+    static let animatedFrameMaxPixelCap = 1_600
+
+    static func normalizedDelay(rawSeconds: Double?) -> TimeInterval {
+        guard let rawSeconds, rawSeconds.isFinite, rawSeconds >= minimumValidDelay else {
+            return defaultDelay
+        }
+        return min(maximumDelay, rawSeconds)
+    }
+
+    static func normalizedDelay(from properties: [CFString: Any]?) -> TimeInterval {
+        guard let properties else { return defaultDelay }
+        let gifDict = properties[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+        let webpDict = properties[kCGImagePropertyWebPDictionary] as? [CFString: Any]
+        let rawDelay =
+            (gifDict?[kCGImagePropertyGIFUnclampedDelayTime] as? NSNumber)?.doubleValue
+            ?? (gifDict?[kCGImagePropertyGIFDelayTime] as? NSNumber)?.doubleValue
+            ?? (webpDict?[kCGImagePropertyWebPUnclampedDelayTime] as? NSNumber)?.doubleValue
+            ?? (webpDict?[kCGImagePropertyWebPDelayTime] as? NSNumber)?.doubleValue
+        return normalizedDelay(rawSeconds: rawDelay)
+    }
+
+    static func targetMaxPixelSize(frameCount: Int, requestedMaxPixelSize: Int) -> Int {
+        let clampedRequested = max(requestedMaxPixelSize, 1)
+        let cap = frameCount > 1 ? animatedFrameMaxPixelCap : singleFrameMaxPixelCap
+        return min(clampedRequested, cap)
+    }
+}
+
+/// Bounded streaming single-frame GIF/WebP decoder inspired by LiLite's GalleryFrames actor.
+/// Serializes ImageIO access per file and keeps only one decoded frame in memory at a time.
+actor StreamingAnimatedImageDecoder {
+    struct DecodedFrame: Sendable {
+        let image: CGImage
+        let count: Int
+        let delay: TimeInterval
+    }
+
+    let fileURL: URL
+    let maxPixelSize: Int
+    private var source: CGImageSource?
+    private var didOpenSource = false
+
+    init(fileURL: URL, maxPixelSize: Int = AnimatedImageFrameTiming.animatedFrameMaxPixelCap) {
+        self.fileURL = fileURL
+        self.maxPixelSize = max(maxPixelSize, 1)
+    }
+
+    private func openSourceIfNeeded() -> CGImageSource? {
+        if didOpenSource { return source }
+        didOpenSource = true
+        let opts: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: false,
+        ]
+        source = CGImageSourceCreateWithURL(fileURL as CFURL, opts as CFDictionary)
+        return source
+    }
+
+    func frameCount() -> Int {
+        guard let source = openSourceIfNeeded() else { return 0 }
+        return CGImageSourceGetCount(source)
+    }
+
+    func decodeFrame(at index: Int) -> DecodedFrame? {
+        guard !Task.isCancelled, let source = openSourceIfNeeded() else { return nil }
+        let count = CGImageSourceGetCount(source)
+        guard index >= 0, index < count else { return nil }
+        let effectiveCap = AnimatedImageFrameTiming.targetMaxPixelSize(
+            frameCount: count, requestedMaxPixelSize: maxPixelSize)
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
+        let delay = count > 1 ? AnimatedImageFrameTiming.normalizedDelay(from: properties) : 0
+        let width = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let height = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        let fitsWithinBudget = width > 0 && height > 0 && max(width, height) <= effectiveCap
+        let cgImage: CGImage?
+        if fitsWithinBudget {
+            let imageOptions: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: false,
+            ]
+            cgImage = CGImageSourceCreateImageAtIndex(source, index, imageOptions as CFDictionary)
+        } else {
+            let thumbnailOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: effectiveCap,
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: false,
+            ]
+            cgImage = CGImageSourceCreateThumbnailAtIndex(source, index, thumbnailOptions as CFDictionary)
+        }
+        guard let cgImage else { return nil }
+        return DecodedFrame(image: cgImage, count: count, delay: delay)
     }
 }
 
@@ -1172,11 +1410,16 @@ private enum ZoomyViewerMediaLoader {
             let downloaded = try await downloadTemporaryFile(from: url, acceptsVideo: false, fallbackExtension: "gif")
             fileURL = downloaded
             try Task.checkCancellation()
-            guard let image = animatedGIFImage(fileURL: downloaded, targetPixelSize: targetPixelSize) else {
+            let budget = ZoomyAnimatedImageDecodeBudget.current(targetPixelSize: targetPixelSize)
+            let decoder = StreamingAnimatedImageDecoder(fileURL: downloaded, maxPixelSize: budget.maximumPixelSize)
+            guard let firstFrame = await decoder.decodeFrame(at: 0) else {
                 throw URLError(.cannotDecodeContentData)
             }
             try Task.checkCancellation()
-            return ZoomyViewerMediaSnapshot(image: image, imageFileURL: downloaded, isAnimatedGIF: true, isFinal: true)
+            let image = UIImage(cgImage: firstFrame.image, scale: 1, orientation: .up)
+            return ZoomyViewerMediaSnapshot(
+                image: image, imageFileURL: downloaded, isAnimatedGIF: firstFrame.count > 1, isFinal: true,
+                animatedFrameCount: firstFrame.count)
         } catch {
             if let fileURL { try? FileManager.default.removeItem(at: fileURL) }
             return nil
@@ -1232,41 +1475,6 @@ private enum ZoomyViewerMediaLoader {
         try FileManager.default.moveItem(at: temporaryURL, to: destination)
         return destination
     }
-    private static func animatedGIFImage(fileURL: URL, targetPixelSize: Int) -> UIImage? {
-        guard let source = makeImageSource(fileURL: fileURL) else { return nil }
-        let frameCount = CGImageSourceGetCount(source)
-        guard frameCount > 1 else { return thumbnailImage(from: source, at: 0, maxPixelSize: targetPixelSize) }
-        let budget = ZoomyAnimatedImageDecodeBudget.current(targetPixelSize: targetPixelSize)
-        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        let srcW = max((props?[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue ?? 1, 1)
-        let srcH = max((props?[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue ?? 1, 1)
-        let maxDim = max(srcW, srcH, 1)
-        let scale = min(1, Double(budget.maximumPixelSize) / maxDim)
-        let pixelsPerFrame = max(Int((srcW * scale * srcH * scale).rounded(.up)), 1)
-        let maxFrames = max(1, min(budget.maximumFrameCount, max(budget.maximumDecodedPixels / pixelsPerFrame, 1)))
-        let selectedFrameIndices = Set(budget.sampledFrameIndices(frameCount: frameCount, maximumFrameCount: maxFrames))
-        let maxPixelSize = max(1, min(budget.maximumPixelSize, Int(maxDim)))
-        var frames: [UIImage] = []
-        var duration: TimeInterval = 0
-        for index in 0..<frameCount {
-            let gifProps =
-                (CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any])?[
-                    kCGImagePropertyGIFDictionary] as? [CFString: Any]
-            let delay =
-                (gifProps?[kCGImagePropertyGIFUnclampedDelayTime] as? TimeInterval)
-                ?? (gifProps?[kCGImagePropertyGIFDelayTime] as? TimeInterval) ?? 0.08
-            duration += max(delay, 0.02)
-            guard selectedFrameIndices.contains(index), !Task.isCancelled else { continue }
-            if let frame = autoreleasepool(invoking: {
-                thumbnailImage(from: source, at: index, maxPixelSize: maxPixelSize)
-            }) {
-                frames.append(frame)
-            }
-        }
-        guard !Task.isCancelled else { return nil }
-        return frames.count > 1
-            ? UIImage.animatedImage(with: frames, duration: max(duration, Double(frames.count) * 0.08)) : frames.first
-    }
     private static func downsampledImage(fileURL: URL, targetPixelSize: Int) -> UIImage? {
         makeImageSource(fileURL: fileURL).flatMap { thumbnailImage(from: $0, at: 0, maxPixelSize: targetPixelSize) }
     }
@@ -1321,8 +1529,10 @@ private struct ZoomyViewerPageControl: UIViewRepresentable {
 
 private final class ZoomyDismissPanGestureController: NSObject, UIGestureRecognizerDelegate {
     var canBegin: () -> Bool = { false }
+    var canBeginLeadingEdge: () -> Bool = { false }
     var onChanged: (CGPoint) -> Void = { _ in }
     var onEnded: (CGPoint, CGPoint, Bool) -> Void = { _, _, _ in }
+    private var activeDragIsLeadingEdge = false
     private lazy var recognizer: UIPanGestureRecognizer = {
         let recognizer = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         recognizer.maximumNumberOfTouches = 1
@@ -1345,9 +1555,22 @@ private final class ZoomyDismissPanGestureController: NSObject, UIGestureRecogni
         }
     }
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        guard gestureRecognizer === recognizer, canBegin() else { return false }
-        let velocity = recognizer.velocity(in: recognizer.view)
-        return ZoomyViewerDismissGesturePolicy.isDownwardVerticalPull(CGSize(width: velocity.x, height: velocity.y))
+        guard gestureRecognizer === recognizer, canBegin(), let view = recognizer.view else { return false }
+        let velocity = recognizer.velocity(in: view)
+        if ZoomyViewerDismissGesturePolicy.isDownwardVerticalPull(CGSize(width: velocity.x, height: velocity.y)) {
+            activeDragIsLeadingEdge = false
+            return true
+        }
+        if canBeginLeadingEdge() {
+            let startX = recognizer.location(in: view).x - recognizer.translation(in: view).x
+            if ZoomyViewerDismissGesturePolicy.isLeadingEdgeDismissPull(
+                CGSize(width: velocity.x, height: velocity.y), startX: startX)
+            {
+                activeDragIsLeadingEdge = true
+                return true
+            }
+        }
+        return false
     }
     func gestureRecognizer(_: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer) -> Bool {
         false
@@ -1357,13 +1580,21 @@ private final class ZoomyDismissPanGestureController: NSObject, UIGestureRecogni
     ) -> Bool { gestureRecognizer === recognizer && otherGestureRecognizer is UIPanGestureRecognizer }
     @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
         let raw = recognizer.translation(in: recognizer.view)
-        let translation = CGPoint(x: raw.x, y: max(raw.y, 0))
+        let translation = activeDragIsLeadingEdge
+            ? CGPoint(x: max(raw.x, 0), y: max(raw.y, 0))
+            : CGPoint(x: raw.x, y: max(raw.y, 0))
         switch recognizer.state {
         case .began, .changed: onChanged(translation)
-        case .ended: onEnded(translation, recognizer.velocity(in: recognizer.view), false)
-        case .cancelled, .failed: onEnded(translation, .zero, true)
+        case .ended:
+            onEnded(translation, recognizer.velocity(in: recognizer.view), false)
+            activeDragIsLeadingEdge = false
+        case .cancelled, .failed:
+            onEnded(translation, .zero, true)
+            activeDragIsLeadingEdge = false
         case .possible: break
-        @unknown default: onEnded(translation, .zero, true)
+        @unknown default:
+            onEnded(translation, .zero, true)
+            activeDragIsLeadingEdge = false
         }
     }
     private func prioritize(over other: UIGestureRecognizer) {
@@ -1614,6 +1845,10 @@ private final class ZoomyLivePhotoHostView: ZoomyScrollableHostBaseView {
 
 private struct ZoomyZoomableImageView: UIViewRepresentable {
     let image: UIImage
+    var animatedFileURL: URL? = nil
+    var animatedMaxPixelSize: Int = AnimatedImageFrameTiming.animatedFrameMaxPixelCap
+    var isAnimationActive: Bool = false
+    var isAtFirstPage: Bool = false
     let isDismissGestureEnabled: Bool
     let onTapExit, onLongPress: () -> Void
     let onDismissDragChanged: (CGPoint) -> Void
@@ -1621,19 +1856,32 @@ private struct ZoomyZoomableImageView: UIViewRepresentable {
     func makeUIView(context _: Context) -> ZoomyZoomableImageHostView { ZoomyZoomableImageHostView() }
     func updateUIView(_ view: ZoomyZoomableImageHostView, context _: Context) {
         view.isDismissGestureEnabled = isDismissGestureEnabled
+        view.isAtFirstPage = isAtFirstPage
         view.onTapExit = onTapExit
         view.onLongPress = onLongPress
         view.onDismissDragChanged = onDismissDragChanged
         view.onDismissDragEnded = onDismissDragEnded
         view.setImage(image)
+        view.configureStreamingAnimation(
+            fileURL: animatedFileURL, maxPixelSize: animatedMaxPixelSize, isActive: isAnimationActive)
+    }
+    static func dismantleUIView(_ view: ZoomyZoomableImageHostView, coordinator _: ()) {
+        view.stopStreamingAnimation()
     }
 }
 
 private final class ZoomyZoomableImageHostView: ZoomyScrollableHostBaseView {
     var onLongPress: (() -> Void)?
+    var isAtFirstPage: Bool = false
     private let imageView = UIImageView()
     private var currentImageIdentifier: ObjectIdentifier?
     private var usesLongImageScrolling = false
+    private var animatedFileURL: URL?
+    private var animatedDecoder: StreamingAnimatedImageDecoder?
+    private var animationTask: Task<Void, Never>?
+    private var animationFrameIndex = 0
+    private var animationFrameDelay: TimeInterval = AnimatedImageFrameTiming.defaultDelay
+    private var isAnimationActive = false
     override var zoomTargetView: UIView { imageView }
     override var canDoubleTapZoom: Bool { imageView.image != nil }
     override var bottomInsetOverride: CGFloat? { usesLongImageScrolling ? 96 : nil }
@@ -1651,6 +1899,11 @@ private final class ZoomyZoomableImageHostView: ZoomyScrollableHostBaseView {
         imageView.contentMode = .scaleAspectFit
         imageView.isUserInteractionEnabled = false
         scrollView.addSubview(imageView)
+        dismissPanController.canBeginLeadingEdge = { [weak self] in
+            guard let self else { return false }
+            return self.isAtFirstPage && self.isDismissGestureEnabled
+                && self.scrollView.zoomScale <= self.scrollView.minimumZoomScale + 0.01
+        }
     }
     required init?(coder: NSCoder) { fatalError() }
     func setImage(_ image: UIImage) {
@@ -1665,6 +1918,48 @@ private final class ZoomyZoomableImageHostView: ZoomyScrollableHostBaseView {
         if let viewport, let previousImage, aspectRatiosAreCompatible(previousImage.size, image.size) {
             restoreViewport(viewport)
         }
+    }
+    func configureStreamingAnimation(fileURL: URL?, maxPixelSize: Int, isActive: Bool) {
+        guard let fileURL else {
+            stopStreamingAnimation()
+            return
+        }
+        if animatedFileURL != fileURL {
+            stopStreamingAnimation()
+            animatedFileURL = fileURL
+            animatedDecoder = StreamingAnimatedImageDecoder(fileURL: fileURL, maxPixelSize: maxPixelSize)
+            animationFrameIndex = 0
+            animationFrameDelay = AnimatedImageFrameTiming.defaultDelay
+        }
+        guard isAnimationActive != isActive || (isActive && animationTask == nil) else { return }
+        isAnimationActive = isActive
+        animationTask?.cancel()
+        animationTask = nil
+        guard isActive, let decoder = animatedDecoder else { return }
+        animationTask = Task { [weak self] in
+            let total = await decoder.frameCount()
+            guard total > 1, !Task.isCancelled else { return }
+            while !Task.isCancelled {
+                guard let self else { return }
+                let delay = self.animationFrameDelay
+                let deadline = ContinuousClock.now + .seconds(delay)
+                let nextIndex = (self.animationFrameIndex + 1) % total
+                guard let decoded = await decoder.decodeFrame(at: nextIndex), !Task.isCancelled else { return }
+                do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+                guard !Task.isCancelled else { return }
+                self.imageView.image = UIImage(cgImage: decoded.image, scale: 1, orientation: .up)
+                self.animationFrameIndex = nextIndex
+                self.animationFrameDelay = decoded.delay
+            }
+        }
+    }
+    func stopStreamingAnimation() {
+        animationTask?.cancel()
+        animationTask = nil
+        isAnimationActive = false
+        animatedDecoder = nil
+        animatedFileURL = nil
+        animationFrameIndex = 0
     }
     override func layoutSubviews() {
         super.layoutSubviews()

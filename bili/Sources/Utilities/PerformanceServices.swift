@@ -2945,29 +2945,26 @@ nonisolated final class RemoteImageDecodedMemoryStore: @unchecked Sendable {
         let buckets = metadataLock.withLock { $0.bucketsByIdentity[identity] }
         guard let buckets, !buckets.isEmpty else { return nil }
         let minimumAcceptable = Int((Double(effectivePixelSize) * 0.90).rounded(.down))
-        let maximumAcceptable = max(effectivePixelSize * 2, 192)
+        let liveBuckets = buckets.compactMap { bucket -> (pixelSize: Int, image: UIImage)? in
+            guard let candidateImage = cache.object(forKey: bucket.cacheKey as NSString) else { return nil }
+            return (bucket.pixelSize, candidateImage)
+        }
+        guard !liveBuckets.isEmpty else { return nil }
+        if let largerPixelSize = RemoteImageBucketCoalescingPolicy.reusableLargerBucket(
+            requestedPixelSize: effectivePixelSize, availablePixelSizes: liveBuckets.map(\.pixelSize)),
+            let matched = liveBuckets.first(where: { $0.pixelSize == largerPixelSize })
+        {
+            return matched.image
+        }
         var bestEntry: (pixelSize: Int, image: UIImage)?
-        for bucket in buckets {
-            guard let candidateImage = cache.object(forKey: bucket.cacheKey as NSString) else { continue }
-            let qualifies: Bool
-            if bucket.pixelSize == 0 {
-                qualifies = effectivePixelSize <= 960
-            } else {
-                qualifies = bucket.pixelSize >= minimumAcceptable && bucket.pixelSize <= maximumAcceptable
-            }
-            guard qualifies else { continue }
+        for bucket in liveBuckets {
+            guard bucket.pixelSize >= minimumAcceptable else { continue }
             if let existing = bestEntry {
-                let candidateIsAtLeastTarget = bucket.pixelSize == 0 || bucket.pixelSize >= effectivePixelSize
-                let existingIsAtLeastTarget = existing.pixelSize == 0 || existing.pixelSize >= effectivePixelSize
-                if candidateIsAtLeastTarget && !existingIsAtLeastTarget {
-                    bestEntry = (bucket.pixelSize, candidateImage)
-                } else if candidateIsAtLeastTarget == existingIsAtLeastTarget {
-                    let candidateDelta = bucket.pixelSize == 0 ? Int.max : abs(bucket.pixelSize - effectivePixelSize)
-                    let existingDelta = existing.pixelSize == 0 ? Int.max : abs(existing.pixelSize - effectivePixelSize)
-                    if candidateDelta < existingDelta { bestEntry = (bucket.pixelSize, candidateImage) }
+                if abs(bucket.pixelSize - effectivePixelSize) < abs(existing.pixelSize - effectivePixelSize) {
+                    bestEntry = bucket
                 }
             } else {
-                bestEntry = (bucket.pixelSize, candidateImage)
+                bestEntry = bucket
             }
         }
         return bestEntry?.image
@@ -3133,6 +3130,78 @@ nonisolated enum RemoteImageDecodePool {
         } onCancel: {
             cancelled.withLock { $0 = true }
         }
+    }
+}
+
+nonisolated enum RemoteImageResponseCachePolicy {
+    static let maximumDownloadedBytes = 24 * 1024 * 1024
+
+    static func acceptsDownloadedByteCount(_ byteCount: Int, maxBytes: Int = maximumDownloadedBytes) -> Bool {
+        byteCount > 0 && byteCount <= maxBytes
+    }
+
+    static func allowsDiskPersistence(
+        statusCode: Int, headers: [String: String], byteCount: Int, maxBytes: Int = maximumDownloadedBytes
+    ) -> Bool {
+        guard (200..<300).contains(statusCode), acceptsDownloadedByteCount(byteCount, maxBytes: maxBytes) else {
+            return false
+        }
+        var cacheControl: String?
+        for (key, value) in headers {
+            let lowerKey = key.lowercased()
+            if lowerKey == "set-cookie" {
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return false }
+            } else if lowerKey == "cache-control" {
+                cacheControl = value
+            }
+        }
+        if let cacheControl {
+            let directives = cacheControl.lowercased().split(separator: ",").map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if directives.contains(where: { $0 == "no-store" }) {
+                return false
+            }
+        }
+        return true
+    }
+
+    static func allowsDiskPersistence(
+        response: HTTPURLResponse, byteCount: Int, maxBytes: Int = maximumDownloadedBytes
+    ) -> Bool {
+        var headers: [String: String] = [:]
+        for (key, value) in response.allHeaderFields {
+            if let k = key as? String, let v = value as? String {
+                headers[k] = v
+            }
+        }
+        return allowsDiskPersistence(
+            statusCode: response.statusCode, headers: headers, byteCount: byteCount, maxBytes: maxBytes)
+    }
+}
+
+nonisolated enum RemoteImageBucketCoalescingPolicy {
+    /// Selects the smallest available pixel-size bucket that satisfies `requestedPixelSize`
+    /// without downscaling below it. Bucket `0` represents the original full-resolution asset.
+    static func reusableLargerBucket(requestedPixelSize: Int, availablePixelSizes: [Int]) -> Int? {
+        guard requestedPixelSize > 0 else {
+            return availablePixelSizes.contains(0) ? 0 : nil
+        }
+        var bestSized: Int?
+        var hasFullSize = false
+        for candidate in availablePixelSizes {
+            if candidate == 0 {
+                hasFullSize = true
+            } else if candidate >= requestedPixelSize {
+                if let current = bestSized {
+                    if candidate < current { bestSized = candidate }
+                } else {
+                    bestSized = candidate
+                }
+            }
+        }
+        return bestSized ?? (hasFullSize ? 0 : nil)
     }
 }
 
@@ -3494,6 +3563,7 @@ private struct CachedRemoteImageAsyncLoaderView<Content: View, Placeholder: View
     let animatesAppearance: Bool
     @ViewBuilder let content: (Image) -> Content
     @ViewBuilder let placeholder: (RemoteImageLoadingPhase, @escaping () -> Void) -> Placeholder
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var loader = CachedRemoteImageLoader()
     @State private var reloadToken = 0
     @State private var automaticRetryTask: Task<Void, Never>?
@@ -3501,11 +3571,12 @@ private struct CachedRemoteImageAsyncLoaderView<Content: View, Placeholder: View
         let image = displayedImage
         let needsLoad = image == nil
         let taskKey = LoadTaskKey(identity: cacheIdentity, reloadToken: reloadToken, needsLoad: needsLoad)
+        let shouldAnimateColdLoad = animatesAppearance && !reduceMotion
         Group {
             if let image {
-                content(Image(uiImage: image)).transition(animatesAppearance ? .opacity : .identity)
+                content(Image(uiImage: image)).transition(shouldAnimateColdLoad ? .opacity : .identity)
             } else { placeholder(loader.phase == .failed && reloadToken == 0 ? .loading : loader.phase, retry) }
-        }.animation(animatesAppearance ? .easeInOut(duration: 0.10) : nil, value: image != nil).onChange(
+        }.animation(shouldAnimateColdLoad ? .easeOut(duration: 0.16) : nil, value: image != nil).onChange(
             of: loader.phase
         ) { _, phase in scheduleAutomaticRetryIfNeeded(for: phase) }.task(id: taskKey) {
             guard needsLoad else {
@@ -3734,7 +3805,7 @@ actor RemoteImageCache {
     private let decodedMemoryStore: RemoteImageDecodedMemoryStore
     private let fastDiskCache: RemoteImageFastDiskCache?
     private enum ImageTaskResult {
-        case image(UIImage, sourcePixelSize: CGSize?)
+        case image(UIImage, sourcePixelSize: CGSize?, allowsCaching: Bool = true)
         case failed(formatUnsupported: Bool)
         case cancelled
     }
@@ -3965,7 +4036,7 @@ actor RemoteImageCache {
             for: primaryURL, scale: scale, targetPixelSize: targetPixelSize, cachePolicy: cachePolicy,
             priority: priority, decodePolicy: decodePolicy, allowsImmediateFormatFallback: secondaryFallbackURL != nil)
         switch primaryOutcome {
-        case .image(let image, _): return image
+        case .image(let image, _, _): return image
         case .cancelled: return nil
         case .failed(let formatUnsupported):
             if formatUnsupported, let baseIdentity { recordAVIFUnsupported(baseIdentity: baseIdentity) }
@@ -3976,7 +4047,7 @@ actor RemoteImageCache {
             let fallbackOutcome = await loadCandidateChain(
                 for: secondaryFallbackURL, scale: scale, targetPixelSize: targetPixelSize, cachePolicy: cachePolicy,
                 priority: priority, decodePolicy: decodePolicy, allowsImmediateFormatFallback: false)
-            if case .image(let image, _) = fallbackOutcome { return image }
+            if case .image(let image, _, _) = fallbackOutcome { return image }
             return nil
         }
     }
@@ -4050,7 +4121,7 @@ actor RemoteImageCache {
                 continuation.resume(returning: .cancelled)
                 return
             }
-            if cachePolicy == .standard, var load = inFlight[key] {
+            if cachePolicy == .standard, let targetKey = reusableInFlightKey(for: key), var load = inFlight[targetKey] {
                 if RemoteImageDiagnosticsSettings.isRecordingEnabled { inFlightReuseCount += 1 }
                 load.waiters[waiterID] = ImageLoadWaiter(priority: priority, continuation: continuation)
                 if priority == .visible, load.priority == .prefetch {
@@ -4058,8 +4129,8 @@ actor RemoteImageCache {
                     load.priorityHandle?.promote(to: priority.networkTaskPriority)
                     ResourceLoadingDiagnostics.shared.record(.visibleImagePromoted)
                 }
-                inFlight[key] = load
-                diskRequests.touch(key)
+                inFlight[targetKey] = load
+                diskRequests.touch(targetKey)
                 return
             }
             inFlight[key] = makeLoadTask(key: key, url: url, originalURL: originalURL, scale: scale,
@@ -4069,11 +4140,33 @@ actor RemoteImageCache {
         assertIsolated()
         return result
     }
+    private func reusableInFlightKey(for key: ImageCacheKey) -> ImageCacheKey? {
+        if inFlight[key] != nil { return key }
+        guard let requestedPixelSize = key.targetPixelSize else { return nil }
+        let matchingSizes = inFlight.keys.compactMap { candidate -> Int? in
+            guard candidate.identity == key.identity else { return nil }
+            return candidate.targetPixelSize ?? 0
+        }
+        guard let bestPixelSize = RemoteImageBucketCoalescingPolicy.reusableLargerBucket(
+            requestedPixelSize: requestedPixelSize, availablePixelSizes: matchingSizes)
+        else { return nil }
+        return inFlight.keys.first {
+            $0.identity == key.identity && ($0.targetPixelSize ?? 0) == bestPixelSize
+        }
+    }
     private func cancelWaiter(_ waiterID: UUID, for key: ImageCacheKey) {
-        guard var load = inFlight[key], let waiter = load.waiters.removeValue(forKey: waiterID) else { return }
+        let resolvedKey: ImageCacheKey
+        if inFlight[key] != nil {
+            resolvedKey = key
+        } else if let coalesced = inFlight.first(where: { $0.value.waiters[waiterID] != nil })?.key {
+            resolvedKey = coalesced
+        } else {
+            return
+        }
+        guard var load = inFlight[resolvedKey], let waiter = load.waiters.removeValue(forKey: waiterID) else { return }
         if load.waiters.isEmpty {
-            inFlight[key] = nil
-            diskRequests.removeValue(forKey: key)
+            inFlight[resolvedKey] = nil
+            diskRequests.removeValue(forKey: resolvedKey)
             load.task.cancel()
         } else {
             let remainingPriority: RemoteImageLoadPriority =
@@ -4082,7 +4175,7 @@ actor RemoteImageCache {
                 load.priority = remainingPriority
                 load.priorityHandle?.setPriority(remainingPriority.networkTaskPriority)
             }
-            inFlight[key] = load
+            inFlight[resolvedKey] = load
         }
         waiter.continuation.resume(returning: .cancelled)
     }
@@ -4090,13 +4183,17 @@ actor RemoteImageCache {
         guard let load = inFlight[key], load.id == loadID else { return }
         inFlight[key] = nil
         switch result {
-        case .image(let image, let sourcePixelSize):
+        case .image(let image, let sourcePixelSize, let allowsCaching):
             failedLoads[key] = nil
-            decodedMemoryStore.store(image, forCacheKey: key.stringKey, identity: key.identity,
-                sourcePixelSize: sourcePixelSize)
-            if RemoteImageDiagnosticsSettings.isRecordingEnabled { stores += 1 }
-            scheduleDiskTrimIfNeeded()
-            ResourceCacheAutoTrim.schedule()
+            if allowsCaching {
+                decodedMemoryStore.store(image, forCacheKey: key.stringKey, identity: key.identity,
+                    sourcePixelSize: sourcePixelSize)
+                if RemoteImageDiagnosticsSettings.isRecordingEnabled { stores += 1 }
+                scheduleDiskTrimIfNeeded()
+                ResourceCacheAutoTrim.schedule()
+            } else {
+                diskRequests.removeValue(forKey: key)
+            }
         case .cancelled:
             diskRequests.removeValue(forKey: key)
             failedLoads[key] = nil
@@ -4173,6 +4270,10 @@ actor RemoteImageCache {
                         } else { RemoteImageCDNHealthMemory.shared.recordHTTPFailure(for: url) }
                         return .failed(formatUnsupported: false)
                     }
+                    guard RemoteImageResponseCachePolicy.acceptsDownloadedByteCount(data.count) else {
+                        RemoteImageCDNHealthMemory.shared.recordDecodeFailure(for: url)
+                        return .failed(formatUnsupported: false)
+                    }
                     RemoteImageCDNHealthMemory.shared.recordSuccess(for: url)
                     guard let decoded = await RemoteImageDecodePool.decode(
                         data: data, scale: scale, targetPixelSize: effectiveTargetPixelSize, priority: priority)
@@ -4185,8 +4286,13 @@ actor RemoteImageCache {
                         RemoteImageCDNHealthMemory.shared.recordDecodeFailure(for: url)
                         return .failed(formatUnsupported: false)
                     }
-                    if cachePolicy == .standard { fastDiskCache?.store(data, forIdentity: identity) }
-                    return .image(decoded.image, sourcePixelSize: decoded.sourcePixelSize)
+                    let allowsCaching = RemoteImageResponseCachePolicy.allowsDiskPersistence(
+                        response: response, byteCount: data.count)
+                    if cachePolicy == .standard, allowsCaching {
+                        fastDiskCache?.store(data, forIdentity: identity)
+                    }
+                    return .image(
+                        decoded.image, sourcePixelSize: decoded.sourcePixelSize, allowsCaching: allowsCaching)
                 } catch {
                     if Task.isCancelled || (error as? URLError)?.code == .cancelled {
                         RemoteImageCDNHealthMemory.shared.recordCancellation(for: url)

@@ -4109,7 +4109,9 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 } else {
                     viewModel.retryPlaybackFromError()
                 }
-            })
+            },
+            formatChipInfo: (!isAudioOnlyPlayback && !isPortraitFeedChromeActive && !isEndedOverlayActive)
+                ? PlayerFormatChipInfo.from(diagnostics: viewModel.engineDiagnostics) : nil)
     }
     private func prepareUserSeekWarmupIfNeeded(_ progress: Double, force: Bool = false) {
         let clampedProgress = min(max(progress, 0), 1)

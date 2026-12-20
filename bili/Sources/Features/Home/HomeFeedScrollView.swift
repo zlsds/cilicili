@@ -254,8 +254,8 @@ struct HomeFeedScrollView<FeedContent: View>: View {
                 } else {
                     scrollActions.requestScrollToTop()
                 }
-            }.scrollBounceBehavior(.always, axes: .vertical).duoCoverFullWidthContainer().defersRemoteImageLoadsDuringFastScroll().background(
-                layout.homeFeedBackground
+            }.scrollBounceBehavior(.always, axes: .vertical).duoCoverFullWidthContainer().defersRemoteImageLoadsDuringFastScroll().oledPureBlackBackground(
+                fallback: layout.homeFeedBackground
             ).nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false).environment(
                 \.prefersSoftTopScrollEdgeEffect, true
             ).animation(

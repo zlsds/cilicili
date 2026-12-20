@@ -245,6 +245,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var showsVideoCoverDurationBadges = VideoCoverDurationBadgeSettings.defaultIsEnabled
     @Published private(set) var showsVideoCoverStats = false
     @Published private(set) var videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
+    @Published private(set) var oledPureBlackEnabled = false
+    @Published private(set) var darkModeCoverDimmingEnabled = false
     @Published private(set) var remoteImageDiagnosticsEnabled = RemoteImageDiagnosticsSettings.defaultIsEnabled
     @Published private(set) var force120HzScrollingEnabled = false
     @Published private(set) var visibleRootTabs: [AppTab] = AppTab.defaultVisibleTabs
@@ -386,6 +388,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let videoCoverBadgeShadowOpacityKey = VideoCoverBadgeShadow.storageKey
     private static let videoCoverBottomScrimEnabledKey = VideoCoverBottomScrimSettings.storageKey
     private static let videoCoverDurationBadgesEnabledKey = VideoCoverDurationBadgeSettings.storageKey
+    static let oledPureBlackEnabledKey = "cc.bili.display.oledPureBlackEnabled.v1"
+    static let darkModeCoverDimmingEnabledKey = "cc.bili.display.darkModeCoverDimmingEnabled.v1"
     private static let remoteImageDiagnosticsEnabledKey = RemoteImageDiagnosticsSettings.storageKey
     private static let force120HzScrollingEnabledKey = RefreshRateManager.isEnabledKey
     private static let visibleRootTabsKey = "cc.bili.display.visibleRootTabs.v1"
@@ -852,6 +856,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         showsVideoCoverStats = userDefaults.bool(forKey: VideoCoverStatsSettings.storageKey)
         videoCoverAspectRatio = VideoCoverAspectRatio.normalized(
             userDefaults.string(forKey: VideoCoverAspectRatio.storageKey))
+        oledPureBlackEnabled = readBool(Self.oledPureBlackEnabledKey, default: false)
+        darkModeCoverDimmingEnabled = readBool(Self.darkModeCoverDimmingEnabledKey, default: false)
         remoteImageDiagnosticsEnabled = readBool(
             Self.remoteImageDiagnosticsEnabledKey, default: RemoteImageDiagnosticsSettings.defaultIsEnabled)
         force120HzScrollingEnabled = readBool(Self.force120HzScrollingEnabledKey, default: false)
@@ -1544,6 +1550,12 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     }
     func setVideoCoverAspectRatio(_ aspectRatio: VideoCoverAspectRatio) {
         storeRaw(\.videoCoverAspectRatio, aspectRatio, key: VideoCoverAspectRatio.storageKey)
+    }
+    func setOledPureBlackEnabled(_ isEnabled: Bool) {
+        store(\.oledPureBlackEnabled, isEnabled, key: Self.oledPureBlackEnabledKey)
+    }
+    func setDarkModeCoverDimmingEnabled(_ isEnabled: Bool) {
+        store(\.darkModeCoverDimmingEnabled, isEnabled, key: Self.darkModeCoverDimmingEnabledKey)
     }
     func setRemoteImageDiagnosticsEnabled(_ isEnabled: Bool) {
         remoteImageDiagnosticsEnabled = isEnabled
