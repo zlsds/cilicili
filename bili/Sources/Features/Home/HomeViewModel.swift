@@ -48,6 +48,7 @@ private enum RecommendationUndoRecord {
     let mediaPreloadCoordinator: HomeFeedMediaPreloadCoordinator
     var cellStore = HomeFeedCellStore()
     var recommendMetadataHydrationTasks: [String: Task<Void, Never>] = [:]
+    private var recommendMetadataLookaheadTask: Task<Void, Never>?
     private var recommendMetadataHydratingIDs = Set<String>()
     private var recommendMetadataHydrationAttemptCounts: [String: Int] = [:]
     private var recommendContextCancellable: AnyCancellable?
@@ -94,7 +95,10 @@ private enum RecommendationUndoRecord {
             }
         }
     }
-    deinit { recommendMetadataHydrationTasks.values.forEach { $0.cancel() } }
+    deinit {
+        recommendMetadataLookaheadTask?.cancel()
+        recommendMetadataHydrationTasks.values.forEach { $0.cancel() }
+    }
     var canSubmitRecommendationFeedback: Bool {
         !libraryStore.guestModeEnabled && sessionStore.accessKey?.isEmpty == false
     }
@@ -116,7 +120,8 @@ private enum RecommendationUndoRecord {
         ).filter { !hiddenRecommendationIDs.contains($0.id) }
     }
     func updateLastSeenMarkerIndex(_ index: Int?) {
-        lastSeenMarkerIndex = (index != nil && index! > 0 && index! < videos.count) ? index : nil
+        let resolved = (index != nil && index! > 0 && index! < videos.count) ? index : nil
+        if lastSeenMarkerIndex != resolved { lastSeenMarkerIndex = resolved }
     }
     private func recordGuestExposureIfNeeded(_ items: [VideoItem]) {
         if pageCoordinator.usesGuestRecommendDiversity(for: mode) {
@@ -199,10 +204,10 @@ private enum RecommendationUndoRecord {
         requestRevision += 1
         cancelRecommendMetadataHydrationTasks()
         clearColdStartPendingState()
-        loadMoreErrorMessage = nil
+        if loadMoreErrorMessage != nil { loadMoreErrorMessage = nil }
         let revision = requestRevision
         isRefreshing = true
-        state = .loading
+        if videos.isEmpty { state = .loading }
         defer { if revision == requestRevision { isRefreshing = false } }
         if shouldResetCursor {
             pageCoordinator.resetCursor(for: mode)
@@ -217,24 +222,26 @@ private enum RecommendationUndoRecord {
             guard !refreshed.isEmpty else {
                 if previousVideos.isEmpty { await restoreCachedVideosIfAvailable() }
                 guard revision == requestRevision, !Task.isCancelled else { return }
-                state = videos.isEmpty ? .failed("暂无内容") : .loaded
+                let nextState: LoadingState = videos.isEmpty ? .failed("暂无内容") : .loaded
+                if state != nextState { state = nextState }
                 return
             }
             replaceVideos(
                 refreshed, previousVideos: previousVideos, preservingExistingRecommendations: preservesExisting)
             snapshotCoordinator.save(videos: videos, mode: mode, lastSeenMarkerIndex: lastSeenMarkerIndex)
-            state = .loaded
+            if state != .loaded { state = .loaded }
         } catch {
             guard revision == requestRevision else { return }
             if preservesExisting, !previousVideos.isEmpty {
                 updateFeed(previousVideos)
                 updateLastSeenMarkerIndex(previousMarker)
-                state = .loaded
+                if state != .loaded { state = .loaded }
                 return
             }
             if videos.isEmpty { await restoreCachedVideosIfAvailable() }
             guard revision == requestRevision, !Task.isCancelled else { return }
-            state = videos.isEmpty ? .failed(error.localizedDescription) : .loaded
+            let nextState: LoadingState = videos.isEmpty ? .failed(error.localizedDescription) : .loaded
+            if state != nextState { state = nextState }
         }
     }
     func refreshFromUserPull() async {
@@ -608,10 +615,20 @@ private enum RecommendationUndoRecord {
         guard mode == .recommend, pageCoordinator.usesNativeAppRecommendSource(for: mode), !videos.isEmpty else {
             return
         }
-        let start = max(0, visibleIndex - Self.metadataHydrationLookaheadBehind)
-        let end = min(videos.count, visibleIndex + Self.metadataHydrationLookaheadAhead)
-        guard start < end else { return }
-        scheduleRecommendMetadataHydration(for: Array(videos[start..<end]), revision: requestRevision, reason: "lookahead")
+        let revision = requestRevision
+        recommendMetadataLookaheadTask?.cancel()
+        recommendMetadataLookaheadTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, let self, self.requestRevision == revision, self.mode == .recommend,
+                self.pageCoordinator.usesNativeAppRecommendSource(for: self.mode), !self.videos.isEmpty
+            else { return }
+            let start = max(0, visibleIndex - Self.metadataHydrationLookaheadBehind)
+            let end = min(self.videos.count, visibleIndex + Self.metadataHydrationLookaheadAhead)
+            self.recommendMetadataLookaheadTask = nil
+            guard start < end else { return }
+            self.scheduleRecommendMetadataHydration(
+                for: Array(self.videos[start..<end]), revision: revision, reason: "lookahead")
+        }
     }
     func recordRecommendClick(_ video: VideoItem) {
         if mode == .recommend {
@@ -620,6 +637,8 @@ private enum RecommendationUndoRecord {
         }
     }
     func cancelRecommendMetadataHydrationTasks() {
+        recommendMetadataLookaheadTask?.cancel()
+        recommendMetadataLookaheadTask = nil
         recommendMetadataHydrationTasks.values.forEach { $0.cancel() }
         recommendMetadataHydrationTasks.removeAll()
         recommendMetadataHydratingIDs.removeAll()

@@ -181,22 +181,26 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         let request = HomeFeedImageLookaheadRequest(
             feedRootBVID: imageLookaheadFeedRootBVID, startIndex: startIndex, profile: profile)
         guard request != imageLookaheadRequest else { return }
-        let plan = HomeFeedImagePrefetchPlan.make(
-            for: videos, profile: profile, startIndex: startIndex,
-            limit: HomeFeedImagePrefetchPolicy.lookaheadLimit(layout: layout, isConservative: isConservative))
-        guard !plan.coverSources.isEmpty else { return }
         imageLookaheadTask?.cancel()
         imageLookaheadRequest = request
-        let sources = plan.coverSources
-        let targetSize = plan.coverTargetPixelSize
         let concurrency = HomeFeedImagePrefetchPolicy.maximumConcurrentLoads(isConservative: isConservative)
+        let lookaheadLimit = HomeFeedImagePrefetchPolicy.lookaheadLimit(layout: layout, isConservative: isConservative)
+        let snapshotVideos = videos
         imageLookaheadTask = Task(priority: .utility) { [weak self] in
             do { try await Task.sleep(nanoseconds: HomeFeedImagePrefetchPolicy.lookaheadDebounceNanoseconds()) } catch {
                 return
             }
             guard !Task.isCancelled else { return }
+            let plan = HomeFeedImagePrefetchPlan.make(
+                for: snapshotVideos, profile: profile, startIndex: startIndex, limit: lookaheadLimit)
+            guard !plan.coverSources.isEmpty, !Task.isCancelled else {
+                if let self, self.imageLookaheadRequest == request {
+                    self.imageLookaheadTask = nil
+                }
+                return
+            }
             await RemoteImageCache.shared.prefetch(
-                sources, targetPixelSize: targetSize, maximumConcurrentLoads: concurrency)
+                plan.coverSources, targetPixelSize: plan.coverTargetPixelSize, maximumConcurrentLoads: concurrency)
             guard !Task.isCancelled, let self, self.imageLookaheadRequest == request else { return }
             self.imageLookaheadTask = nil
         }

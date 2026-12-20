@@ -216,4 +216,10 @@ ade203767f439200dbd3ae7bd423ed2cf1127a39923a5405b00fb21c168a977e  boost-flagoff.
   - 改动范围（基于 `fe3811e7` Build `1072`，6 处构建号升至 `1073`）：`HomePageOption.defaultOrder` 与 `HomePageSelection.menuOrder` 将 `.dailyPicks` 调整至 `.recommend` 之前；`normalizedDefaultPage` 与 `fallbackBaseFeedPage` 优先保底 `.recommend`；`LibraryStore` 增加一次性旧默认顺序迁移（不覆写用户自定义）；`PagerIndicatorMotion(initialIndex:)` 与 `RetainedPagerDeck` 补齐非首项分页初始对齐及防首帧回闪守卫（并修复 Helium 审查检出的 1 条 P1：`needsInitialAlign` 不提前清空守卫）。
   - **独立审查（Gemini Helium High）**：发现并修复 1 条 P1（`RetainedPagerDeck.swift` 初始对齐守卫释放时机），终态 0 P0 / 0 P1。
   - **模拟器验证（`iPhone 18 Pro Max` `CA22434A-C1FF-4A1B-B773-435E08CB64CF`，iOS 27.3，复用 `mpv_sim_stubs.o`）**：`HomeFeedModeSwitchTests`、`RetainedPagerDeckTests`、`AppleHIGPartTwentyCraftTests`、`AppleHIGPartFifteenCraftTests`、`HomeColdStartLoadingOptimizationTests` 5 套套件 **100% PASSED（0 失败）**。
-  - **待真机验收**：提交推送 `fork` 并经 `sideload-resign.py` 打包安装至 `Zeng’s iPhone` 与 `Duhan’s iPad`。
+  - **双机装机回执（2026-12-21 03:32 CST）**：`2.2.3 (1073)`（commit `d56d1ca2`，`ipaSha256: f7ee4b47c4e2`）已推送至 `fork` 并经 `sideload-resign.py` 装入 `Zeng’s iPhone` 与 `Duhan’s iPad`。
+
+- 2026-12-21 04:12 CST · **2.2.3 (1074) 首页流畅度、视频详情 120Hz `CADisplayLink` 弹簧驱动与交互侧滑返回优化（分支 `feat/lilite-polish-and-core-upgrades`）**：
+  - 改动范围（基于 `d56d1ca2` Build `1073`，合入 `patch/cilicili-20261221-050155.patch` 并修复 3 路 Helium 审计全部 P1，6 处构建号升至 `1074`）：`HomeView` 补 `observedPrimaryMode` 订阅与悬浮刷新任务 token/切换取消、`NativeBottomBarVisibility` 改静态字典无损图标同步、`VideoDetailShellContentView` 区分显式偏移同步/反方向初速钳零/清残留减速、`PlaybackDetailShell` 交互侧滑补弱捕获祖先控制器、`VideoDetailSwiftUIContainer` 堆叠详情页防覆盖全局横竖屏锁。
+  - **独立审查（Gemini Helium High）**：3 路初审 + 独立终审 **PASS（0 P0 / 0 P1）**，硬红线全通过。
+  - **模拟器验证（`iPhone 18 Pro Max` `CA22434A-C1FF-4A1B-B773-435E08CB64CF`，iOS 27.3，复用 `mpv_sim_stubs.o`）**：8 套套件（`HomeFeedModeSwitchTests`、`HomeColdStartLoadingOptimizationTests`、`RetainedPagerDeckTests`、`AppleHIGPartTwoNavigationAndGlassTests`、`AppleHIGPartTwentyCraftTests`、`VideoFullscreenPresentationTests`、`PlaybackDetailSharedLayoutTests`、`InAppMiniPlayerTests`）**100% PASSED（0 失败）**。
+  - **待真机验收**：提交推送 `fork` 并经 `sideload-resign.py` 编译安装至 `Zeng’s iPhone` 与 `Duhan’s iPad`。

@@ -1195,21 +1195,37 @@ import XCTest
         interactiveCoordinator.completeTransition(cancelled: false)
         XCTAssertEqual(contrastEvents, [true])
 
-        // Simulate interactive pop from nav stack (detailVC no longer topViewController).
+        // Simulate interactive pop from nav stack (detailVC no longer topViewController):
+        // dark chrome remains active throughout interactive swipe to prevent mid-gesture flashes.
         interactiveCoordinator.isInteractive = true
         interactiveCoordinator.isCancelled = false
         nav.viewControllers = [rootVC]
         controller.beginAppearanceTransition(false, animated: true)
-        XCTAssertEqual(contrastEvents, [true, false])
-        XCTAssertEqual(nav.navigationBar.barStyle, .default)
+        XCTAssertEqual(contrastEvents, [true])
+        XCTAssertEqual(nav.navigationBar.barStyle, .black)
 
-        // Cancel interactive swipe-back -> contrast & black bar must restore immediately.
+        // Cancel interactive swipe-back -> dark chrome stays intact without redundant contrast churn.
         nav.viewControllers = [rootVC, detailVC]
         interactiveCoordinator.finishInteraction(cancelled: true)
         interactiveCoordinator.completeTransition(cancelled: true)
-        XCTAssertEqual(contrastEvents, [true, false, true])
+        controller.beginAppearanceTransition(true, animated: false)
+        controller.endAppearanceTransition()
+        XCTAssertEqual(contrastEvents, [true])
         XCTAssertEqual(nav.navigationBar.barStyle, .black)
         XCTAssertEqual(nav.navigationBar.overrideUserInterfaceStyle, .dark)
+
+        // Complete interactive swipe-back -> contrast drops and bar style restores on completion.
+        interactiveCoordinator.isInteractive = true
+        interactiveCoordinator.isCancelled = false
+        nav.viewControllers = [rootVC]
+        controller.beginAppearanceTransition(false, animated: true)
+        XCTAssertEqual(contrastEvents, [true])
+        XCTAssertEqual(nav.navigationBar.barStyle, .black)
+        interactiveCoordinator.finishInteraction(cancelled: false)
+        interactiveCoordinator.completeTransition(cancelled: false)
+        controller.endAppearanceTransition()
+        XCTAssertEqual(contrastEvents, [true, false])
+        XCTAssertEqual(nav.navigationBar.barStyle, .default)
     }
 
     func testStatusBarBridgePreservesNavigationBarOwnershipAcrossStackedDetailRoutes() {

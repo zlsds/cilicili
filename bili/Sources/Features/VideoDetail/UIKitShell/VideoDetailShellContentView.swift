@@ -22,9 +22,32 @@ import UIKit
     private var headerObservers: [ObjectIdentifier: WeakHeaderObserver] = [:]
     private(set) weak var topEdgeContainerView: UIView?
     private(set) var pageColorScheme: ColorScheme?
-    private var activeAnimator: UIViewPropertyAnimator?
-    private var activeAnimationCompletion: (() -> Void)?
+    @MainActor private final class DisplayLinkProxy: NSObject {
+        weak var owner: VideoDetailContentSheetDriver?
+        init(owner: VideoDetailContentSheetDriver) { self.owner = owner }
+        @objc func handleDisplayLink(_ link: CADisplayLink) {
+            owner?.stepSpringAnimation(link)
+        }
+    }
+    private struct SpringAnimationState {
+        let startOffset: CGFloat
+        let targetOffset: CGFloat
+        let initialVelocity: CGFloat
+        let startTimestamp: CFTimeInterval
+        let duration: TimeInterval
+        let omega: CGFloat
+        let reduceMotion: Bool
+        let onCompletion: (() -> Void)?
+    }
+    private var displayLink: CADisplayLink?
+    private var displayLinkProxy: DisplayLinkProxy?
+    private var activeSpringAnimation: SpringAnimationState?
     private var pendingPostAnimationConfiguration: (config: VideoDetailContentSheetConfiguration, offset: CGFloat)?
+    isolated deinit {
+        displayLink?.invalidate()
+        displayLink = nil
+        displayLinkProxy = nil
+    }
     private var headerDragStartOffset: CGFloat = 0
     var onOuterOffsetChange: ((CGFloat, VideoDetailContentSheetConfiguration) -> Void)?
     var onInteractionSettled: ((CGFloat, VideoDetailContentSheetConfiguration) -> Void)?
@@ -92,7 +115,13 @@ import UIKit
         guard configChanged || offsetChanged else { return }
         configuration = next
         outerOffset = resolvedOffset
-        for chrome in chromes.values { chrome.apply(configuration: next, outerOffset: resolvedOffset) }
+        let preserveIfInteracting = targetOuterOffset == nil
+        for chrome in chromes.values {
+            chrome.apply(
+                configuration: next,
+                outerOffset: resolvedOffset,
+                preserveCurrentOffsetIfInteracting: preserveIfInteracting)
+        }
         notifyHeaderObservers(outerOffset: resolvedOffset, configuration: next, animatedStep: false)
         onOuterOffsetChange?(resolvedOffset, next)
     }
@@ -145,13 +174,22 @@ import UIKit
         pendingPostAnimationConfiguration = (nextConfiguration, targetOuterOffset)
         return true
     }
-    func cancelActiveAnimation() {
-        guard let animator = activeAnimator else { return }
-        let completion = activeAnimationCompletion
-        activeAnimator = nil
-        activeAnimationCompletion = nil
+    func cancelActiveAnimation(applyPendingConfiguration: Bool = true) {
+        guard displayLink != nil || activeSpringAnimation != nil || isAnimating else { return }
+        let completion = activeSpringAnimation?.onCompletion
+        let pendingConfig = pendingPostAnimationConfiguration
+        displayLink?.invalidate()
+        displayLink = nil
+        displayLinkProxy = nil
+        activeSpringAnimation = nil
+        pendingPostAnimationConfiguration = nil
         isAnimating = false
-        animator.stopAnimation(true)
+        isScrollInteracting = false
+        for chrome in chromes.values { chrome.setSheetHeightPinnedToMaxTravel(false) }
+        if applyPendingConfiguration, let pendingConfig {
+            let preservedOffset = min(max(outerOffset, 0), pendingConfig.config.maxTravel)
+            updateConfiguration(pendingConfig.config, targetOuterOffset: preservedOffset)
+        }
         completion?()
     }
     func animate(
@@ -159,7 +197,7 @@ import UIKit
         nextConfigurationOffset: CGFloat? = nil, duration: TimeInterval = 0.26,
         initialVelocity: CGFloat = 0, onCompletion: (() -> Void)? = nil
     ) {
-        cancelActiveAnimation()
+        cancelActiveAnimation(applyPendingConfiguration: nextConfiguration == nil)
         let clampedTarget = min(max(targetOffset, 0), configuration.maxTravel)
         guard !chromes.isEmpty, abs(clampedTarget - outerOffset) > 0.5 else {
             if let nextConfiguration {
@@ -181,74 +219,101 @@ import UIKit
         isAnimating = true
         for chrome in chromes.values { chrome.setSheetHeightPinnedToMaxTravel(true) }
         pendingPostAnimationConfiguration = nextConfiguration.map { ($0, nextConfigurationOffset ?? clampedTarget) }
+        let reduceMotion = UIAccessibility.isReduceMotionEnabled
+        let effectiveDuration = reduceMotion ? min(duration, 0.16) : max(duration, 0.12)
         let remainingDistance = clampedTarget - outerOffset
-        let finish: () -> Void = { [weak self] in
-            guard let self else {
-                onCompletion?()
-                return
-            }
-            let pendingConfig = self.pendingPostAnimationConfiguration
-            self.pendingPostAnimationConfiguration = nil
-            self.isAnimating = false
-            self.isScrollInteracting = false
-            self.outerOffset = clampedTarget
-            if let pendingConfig {
-                self.configuration = pendingConfig.config
-                let finalOffset = min(max(pendingConfig.offset, 0), pendingConfig.config.maxTravel)
-                self.outerOffset = finalOffset
-                for chrome in self.chromes.values {
-                    chrome.setSheetHeightPinnedToMaxTravel(false)
-                    chrome.apply(configuration: pendingConfig.config, outerOffset: finalOffset)
-                }
-                self.notifyHeaderObservers(
-                    outerOffset: finalOffset, configuration: pendingConfig.config, animatedStep: false)
-                self.onOuterOffsetChange?(finalOffset, pendingConfig.config)
-            } else {
-                for chrome in self.chromes.values {
-                    chrome.setSheetHeightPinnedToMaxTravel(false)
-                    chrome.syncExternalOuterOffset(clampedTarget, deferInactiveLayout: true)
-                }
-                self.notifyHeaderObservers(
-                    outerOffset: clampedTarget, configuration: self.configuration, animatedStep: false)
-                self.onOuterOffsetChange?(clampedTarget, self.configuration)
-            }
-            self.onInteractionSettled?(self.outerOffset, self.configuration)
-            onCompletion?()
+        let directedVelocity = (initialVelocity * remainingDistance) < 0 ? 0 : initialVelocity
+        let clampedVelocity = min(max(directedVelocity, -2400), 2400)
+        activeSpringAnimation = SpringAnimationState(
+            startOffset: outerOffset,
+            targetOffset: clampedTarget,
+            initialVelocity: clampedVelocity,
+            startTimestamp: CACurrentMediaTime(),
+            duration: effectiveDuration,
+            omega: 5.5 / CGFloat(effectiveDuration),
+            reduceMotion: reduceMotion,
+            onCompletion: onCompletion
+        )
+        let proxy = DisplayLinkProxy(owner: self)
+        let link = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.handleDisplayLink(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        displayLinkProxy = proxy
+        displayLink = link
+    }
+    private func stepSpringAnimation(_ link: CADisplayLink) {
+        guard let anim = activeSpringAnimation else {
+            cancelActiveAnimation()
+            return
         }
-        activeAnimationCompletion = finish
-        let animator: UIViewPropertyAnimator
-        if UIAccessibility.isReduceMotionEnabled {
-            animator = UIViewPropertyAnimator(duration: min(duration, 0.16), curve: .easeOut) { [weak self] in
-                guard let self else { return }
-                self.outerOffset = clampedTarget
-                for chrome in self.chromes.values { chrome.animateOuterOffsetStep(clampedTarget) }
-                self.notifyHeaderObservers(
-                    outerOffset: clampedTarget, configuration: self.configuration, animatedStep: true)
-            }
+        let elapsed = max(0, link.targetTimestamp - anim.startTimestamp)
+        let nextOffset: CGFloat
+        let isSettled: Bool
+        if anim.reduceMotion {
+            let progress = min(max(elapsed / max(anim.duration, 0.01), 0), 1)
+            let eased = 1 - pow(1 - progress, 3)
+            nextOffset = min(max(anim.startOffset + (anim.targetOffset - anim.startOffset) * CGFloat(eased), 0), configuration.maxTravel)
+            isSettled = progress >= 1
         } else {
-            let unitVelocity = VideoDetailContentSheetPolicy.normalizedSpringInitialVelocity(
-                velocityPointsPerSecond: initialVelocity, remainingDistance: remainingDistance)
-            let timing = UISpringTimingParameters(
-                dampingRatio: 0.94, initialVelocity: CGVector(dx: 0, dy: unitVelocity))
-            animator = UIViewPropertyAnimator(duration: duration, timingParameters: timing)
-            animator.addAnimations { [weak self] in
-                guard let self else { return }
-                self.outerOffset = clampedTarget
-                for chrome in self.chromes.values { chrome.animateOuterOffsetStep(clampedTarget) }
-                self.notifyHeaderObservers(
-                    outerOffset: clampedTarget, configuration: self.configuration, animatedStep: true)
+            let t = CGFloat(elapsed)
+            let x0 = anim.startOffset - anim.targetOffset
+            let v0 = anim.initialVelocity
+            let decay = exp(-anim.omega * t)
+            let c2 = v0 + anim.omega * x0
+            let displacement = (x0 + c2 * t) * decay
+            let velocity = (v0 - anim.omega * c2 * t) * decay
+            let rawOffset = anim.targetOffset + displacement
+            let reachedBoundary =
+                (anim.targetOffset <= 0.5 && rawOffset <= 0)
+                || (anim.targetOffset >= configuration.maxTravel - 0.5 && rawOffset >= configuration.maxTravel)
+            nextOffset = min(max(rawOffset, 0), configuration.maxTravel)
+            isSettled = reachedBoundary
+                || (abs(displacement) < 0.25 && abs(velocity) < 8)
+                || elapsed >= max(anim.duration * 1.6, 0.45)
+        }
+        if isSettled {
+            completeSpringAnimation(anim)
+            return
+        }
+        outerOffset = nextOffset
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for chrome in chromes.values { chrome.animateOuterOffsetStep(nextOffset) }
+        notifyHeaderObservers(outerOffset: nextOffset, configuration: configuration, animatedStep: false)
+        CATransaction.commit()
+        onOuterOffsetChange?(nextOffset, configuration)
+    }
+    private func completeSpringAnimation(_ anim: SpringAnimationState) {
+        displayLink?.invalidate()
+        displayLink = nil
+        displayLinkProxy = nil
+        activeSpringAnimation = nil
+        let pendingConfig = pendingPostAnimationConfiguration
+        pendingPostAnimationConfiguration = nil
+        isAnimating = false
+        isScrollInteracting = false
+        let clampedTarget = min(max(anim.targetOffset, 0), configuration.maxTravel)
+        outerOffset = clampedTarget
+        if let pendingConfig {
+            configuration = pendingConfig.config
+            let finalOffset = min(max(pendingConfig.offset, 0), pendingConfig.config.maxTravel)
+            outerOffset = finalOffset
+            for chrome in chromes.values {
+                chrome.setSheetHeightPinnedToMaxTravel(false)
+                chrome.apply(configuration: pendingConfig.config, outerOffset: finalOffset)
             }
+            notifyHeaderObservers(outerOffset: finalOffset, configuration: pendingConfig.config, animatedStep: false)
+            onOuterOffsetChange?(finalOffset, pendingConfig.config)
+        } else {
+            for chrome in chromes.values {
+                chrome.setSheetHeightPinnedToMaxTravel(false)
+                chrome.syncExternalOuterOffset(clampedTarget, deferInactiveLayout: true)
+            }
+            notifyHeaderObservers(outerOffset: clampedTarget, configuration: configuration, animatedStep: false)
+            onOuterOffsetChange?(clampedTarget, configuration)
         }
-        animator.isInterruptible = true
-        animator.addCompletion { [weak self] position in
-            guard let self else { return }
-            self.activeAnimator = nil
-            self.activeAnimationCompletion = nil
-            guard position == .end else { return }
-            finish()
-        }
-        activeAnimator = animator
-        animator.startAnimation()
+        onInteractionSettled?(outerOffset, configuration)
+        anim.onCompletion?()
     }
     private func notifyHeaderObservers(
         outerOffset: CGFloat, configuration: VideoDetailContentSheetConfiguration, animatedStep: Bool
@@ -982,19 +1047,35 @@ import UIKit
             refreshTopEdgeEffectBinding(force: false)
         }
     }
-    func apply(configuration next: VideoDetailContentSheetConfiguration, outerOffset: CGFloat) {
+    var isUserInteractionActive: Bool {
+        outerScrollView.isTracking || outerScrollView.isDragging || outerScrollView.isDecelerating
+            || driver?.isAnimating == true
+    }
+    func apply(
+        configuration next: VideoDetailContentSheetConfiguration,
+        outerOffset: CGFloat,
+        preserveCurrentOffsetIfInteracting: Bool = false
+    ) {
         let clamped = min(max(outerOffset, 0), next.maxTravel)
         configuration = next
-        currentOuterOffset = clamped
-        if next.maxTravel <= 0.5 { isSheetHeightPinnedToMaxTravel = false }
-        resetGestureTracking()
+        let shouldPreserveCurrentOffset = preserveCurrentOffsetIfInteracting && isUserInteractionActive
+        if next.maxTravel <= 0.5 {
+            isSheetHeightPinnedToMaxTravel = false
+            currentOuterOffset = 0
+            resetGestureTracking()
+        } else if shouldPreserveCurrentOffset {
+            currentOuterOffset = min(max(currentOuterOffset, 0), next.maxTravel)
+        } else {
+            currentOuterOffset = clamped
+            resetGestureTracking()
+        }
         if !isActiveTab, lastBoundsSize != .zero {
             needsDeferredInactiveSync = true
             return
         }
         needsDeferredInactiveSync = false
         syncInnerTopInset(next.pausedTopBarContentInset)
-        applyLayout(outerOffset: clamped, forceContentOffsetSync: true)
+        applyLayout(outerOffset: currentOuterOffset, forceContentOffsetSync: !shouldPreserveCurrentOffset || next.maxTravel <= 0.5)
         refreshTopEdgeEffectBinding(force: false)
     }
     func syncExternalOuterOffset(_ offset: CGFloat, deferInactiveLayout: Bool = false) {
@@ -1064,7 +1145,7 @@ import UIKit
         let outerO = outerScrollView.contentOffset.y
         let innerVirtualY = scrollView.contentOffset.y + scrollView.contentInset.top
         if outerPinnedAtTopForInnerScroll {
-            if innerVirtualY < -0.01, scrollView.isDragging || outerScrollView.isDragging {
+            if innerVirtualY < -1.0, scrollView.isDragging || outerScrollView.isDragging {
                 pinInner(scrollView, toVirtualY: 0)
                 outerPinnedAtTopForInnerScroll = false
                 lockedInnerVirtualOffsetY = 0
@@ -1132,7 +1213,7 @@ import UIKit
         beginScrollTracking(outerOffsetY: scrollView.contentOffset.y, innerScrollView: innerScrollView)
     }
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard !isSyncingOuter else { return }
+        guard !isSyncingOuter, driver?.isAnimating != true else { return }
         let maxTravel = configuration.maxTravel
         guard maxTravel > 0.5 else {
             if abs(scrollView.contentOffset.y) > 0.01 {
@@ -1193,28 +1274,27 @@ import UIKit
         let target = VideoDetailContentSheetPolicy.snapTargetOffset(
             currentOffset: currentO, velocityY: velocity.y, maxTravel: maxTravel,
             isPausedCoverMode: configuration.isPausedCoverMode)
-        if VideoDetailContentSheetPolicy.usesNativeDecelerationForMidTravelFlick(
-            currentOffset: currentO, targetOffset: target, velocityY: velocity.y)
+        if !configuration.isPausedCoverMode,
+            VideoDetailContentSheetPolicy.usesNativeDecelerationForMidTravelFlick(
+                currentOffset: currentO, targetOffset: target, velocityY: velocity.y)
         {
             targetContentOffset.pointee.y = target
         } else {
-            // Take over with a velocity-inherited spring instead of sluggish or impossible UIScrollView deceleration.
             targetContentOffset.pointee.y = currentO
             let velocityPtsPerSec = velocity.y * 1000
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.driver?.isAnimating != true else { return }
-                let latestO = min(max(self.outerScrollView.contentOffset.y, 0), self.configuration.maxTravel)
-                guard abs(latestO - target) > 0.5 else {
-                    self.finishOuterScrollInteraction()
-                    return
-                }
-                self.driver?.animate(to: target, duration: 0.28, initialVelocity: velocityPtsPerSec)
+            if abs(currentO - target) > 0.5 {
+                isSyncingOuter = true
+                scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: currentO), animated: false)
+                isSyncingOuter = false
+                driver?.animate(to: target, duration: 0.28, initialVelocity: velocityPtsPerSec)
+            } else {
+                finishOuterScrollInteraction()
             }
         }
     }
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
         guard !decelerate else { return }
-        if driver?.isAnimating == true { return }
+        guard driver?.isAnimating != true, !outerScrollView.isDragging, !outerScrollView.isTracking else { return }
         let maxTravel = configuration.maxTravel
         let currentO = min(max(scrollView.contentOffset.y, 0), maxTravel)
         if configuration.isPausedCoverMode, maxTravel > 0.5, currentO > 0.5, currentO < maxTravel - 0.5 {
@@ -1226,7 +1306,7 @@ import UIKit
         finishOuterScrollInteraction()
     }
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
-        if driver?.isAnimating == true { return }
+        guard driver?.isAnimating != true, !outerScrollView.isDragging, !outerScrollView.isTracking else { return }
         let maxTravel = configuration.maxTravel
         let currentO = min(max(scrollView.contentOffset.y, 0), maxTravel)
         if configuration.isPausedCoverMode, maxTravel > 0.5, currentO > 0.5, currentO < maxTravel - 0.5 {

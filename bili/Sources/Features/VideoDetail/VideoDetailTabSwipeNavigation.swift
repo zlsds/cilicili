@@ -175,7 +175,7 @@ import UIKit
 }
 
 @MainActor enum VideoDetailContentSheetPolicy {
-    static let snapFlickVelocityThreshold: CGFloat = 0.25
+    static let snapFlickVelocityThreshold: CGFloat = 0.35
     static let nativeFastFlickVelocityThreshold: CGFloat = 0.45
     static let snapProjectionMilliseconds: CGFloat = 140
     static let maxNormalizedSpringVelocity: CGFloat = 18

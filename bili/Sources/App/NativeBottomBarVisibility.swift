@@ -59,6 +59,8 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
         private var hidesRootTabBar, isDetailPresented: Bool
         private var tabBarColorScheme: ColorScheme?
         private var isRevealingForPopTransition = false
+        private static let nonSearchTabsByTitle: [String: AppTab] = Dictionary(
+            uniqueKeysWithValues: AppTab.allCases.filter { $0 != .search }.map { ($0.title, $0) })
         private var reconcileTask: Task<Void, Never>?
         private var settleCheckTask: Task<Void, Never>?
         private var traitChangeRegistration: (any UITraitChangeRegistration)?
@@ -329,7 +331,7 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
                 tabBar.unselectedItemTintColor = Self.highContrastUnselectedTabTintColor
             }
             for uiTab in tabBarController.tabs {
-                guard let appTab = AppTab.allCases.first(where: { $0 != .search && $0.title == uiTab.title }) else {
+                guard let appTab = Self.nonSearchTabsByTitle[uiTab.title] else {
                     continue
                 }
                 let unselected = appTab.tabBarIconImage(isSelected: false)

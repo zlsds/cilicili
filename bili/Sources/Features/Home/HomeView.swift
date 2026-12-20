@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 
@@ -353,7 +354,7 @@ struct HomeView: View {
     @Environment(\.usesDuoVerticalBar) private var usesDuoVerticalBar
     let launchConfiguration: HomeFeedLaunchConfiguration
     let actionStore: HomeFeedScreenActionStore
-    @ObservedObject private var viewModel: HomeViewModel
+    private let viewModel: HomeViewModel
     @Binding var detailPath: NavigationPath
     @Binding var pageSelection: HomePageSelection
     @StateObject private var titleState = FeedChromeTitleState()
@@ -362,6 +363,7 @@ struct HomeView: View {
     @StateObject private var liveFeedHolder = LiveViewModelHolder()
     @StateObject private var dailyPicksHolder = DailyPicksViewModelHolder()
     @State private var secondaryActionStore = HomeFeedScreenActionStore()
+    @State private var observedPrimaryMode: HomeFeedMode
     @State private var channelMotion: PagerIndicatorMotion
     init(
         viewModel: HomeViewModel, detailPath: Binding<NavigationPath>, pageSelection: Binding<HomePageSelection>,
@@ -372,6 +374,7 @@ struct HomeView: View {
         _pageSelection = pageSelection
         self.actionStore = actionStore
         self.launchConfiguration = launchConfiguration
+        _observedPrimaryMode = State(initialValue: viewModel.mode)
         let storedPages = HomePageOption.pagerPages(from: LibraryStore.storedVisibleHomePageOptions())
         let initialPage: HomePagerPage =
             switch pageSelection.wrappedValue {
@@ -398,8 +401,8 @@ struct HomeView: View {
     private var resolvedActivePagerPage: HomePagerPage {
         if case .feed(let mode) = pageSelection, pagerPages.contains(.feed(mode)) { return .feed(mode) }
         if pageSelection == .dailyPicks, pagerPages.contains(.dailyPicks) { return .dailyPicks }
-        if pagerPages.contains(.feed(viewModel.mode)) { return .feed(viewModel.mode) }
-        return pagerPages.first ?? .feed(viewModel.mode)
+        if pagerPages.contains(.feed(observedPrimaryMode)) { return .feed(observedPrimaryMode) }
+        return pagerPages.first ?? .feed(observedPrimaryMode)
     }
     private var activePagerPageBinding: Binding<HomePagerPage> {
         Binding(
@@ -408,17 +411,17 @@ struct HomeView: View {
     }
     private var resolvedActiveMode: HomeFeedMode {
         if case .feed(let mode) = resolvedActivePagerPage { return mode }
-        return viewModel.mode
+        return observedPrimaryMode
     }
     private func feedViewModel(for mode: HomeFeedMode) -> HomeViewModel {
-        if mode == viewModel.mode { return viewModel }
+        if mode == observedPrimaryMode { return viewModel }
         return dependencies.resolveHomeViewModel(for: mode)
     }
     private func screenActionStore(for mode: HomeFeedMode) -> HomeFeedScreenActionStore {
-        mode == viewModel.mode ? actionStore : secondaryActionStore
+        mode == observedPrimaryMode ? actionStore : secondaryActionStore
     }
     private func chromeTitleState(for mode: HomeFeedMode) -> FeedChromeTitleState {
-        mode == viewModel.mode ? titleState : secondaryTitleState
+        mode == observedPrimaryMode ? titleState : secondaryTitleState
     }
     var body: some View {
         let pages = pagerPages
@@ -429,7 +432,7 @@ struct HomeView: View {
             switch pageSelection {
             case .live: .live
             case .dailyPicks: usesPager ? activePagerPage.asPageSelection : .dailyPicks
-            case .feed: usesPager ? activePagerPage.asPageSelection : .feed(viewModel.mode)
+            case .feed: usesPager ? activePagerPage.asPageSelection : .feed(observedPrimaryMode)
             }
         let activeTitleState: FeedChromeTitleState =
             switch activeSelection {
@@ -437,8 +440,8 @@ struct HomeView: View {
             case .dailyPicks: dailyPicksTitleState
             case .live: titleState
             }
-        let activeViewModel = feedViewModel(for: usesPager ? resolvedActiveMode : viewModel.mode)
-        let activeActionStore = screenActionStore(for: usesPager ? resolvedActiveMode : viewModel.mode)
+        let activeViewModel = feedViewModel(for: usesPager ? resolvedActiveMode : observedPrimaryMode)
+        let activeActionStore = screenActionStore(for: usesPager ? resolvedActiveMode : observedPrimaryMode)
         let hiddenTabs = hiddenRootMenuPages ?? AppTab.hiddenDefaultRootPages(visibleTabs: visibleRootTabs)
         let idiom = UIDevice.current.userInterfaceIdiom
         Group {
@@ -503,13 +506,11 @@ struct HomeView: View {
             .overlay(alignment: .bottomTrailing) {
                 if isFeedPage && HomeFloatingRefreshPolicy.showsFloatingRefreshButton(userInterfaceIdiom: idiom) {
                     let isCompactWidth = horizontalSizeClass == .compact
-                    HomeFloatingRefreshButton(
-                        isRefreshing: activeViewModel.isRefreshing || activeViewModel.isUserRefreshing,
-                        accessibilityLabel: activeViewModel.mode == .popular ? "刷新热门" : "刷新推荐"
-                    ) {
-                        activeActionStore.scroll.requestScrollToTop(animated: true)
-                        Task { await activeViewModel.refreshFromUserPull() }
-                    }
+                    HomeFloatingRefreshOverlayButton(
+                        viewModel: activeViewModel,
+                        scrollActions: activeActionStore.scroll
+                    )
+                    .id(ObjectIdentifier(activeViewModel))
                     .padding(.trailing, isCompactWidth ? 16 : 24)
                     .padding(.bottom, isCompactWidth ? 16 : 24)
                 }
@@ -549,6 +550,10 @@ struct HomeView: View {
                 let allowedSelections = nextOptions.compactMap(\.asPageSelection)
                 if !allowedSelections.contains(pageSelection) {
                     selectPage(HomePageOption.fallbackBaseFeedPage(for: nextOptions, defaultPage: defaultHomePageOption))
+                }
+            }.onReceive(viewModel.$mode.removeDuplicates()) { nextMode in
+                if observedPrimaryMode != nextMode {
+                    observedPrimaryMode = nextMode
                 }
             }
     }
@@ -690,13 +695,10 @@ struct HomeFeedScreenContent: View {
                     && HomeFloatingRefreshPolicy.showsFloatingRefreshButton(userInterfaceIdiom: idiom)
                 {
                     let isCompactWidth = horizontalSizeClass == .compact
-                    HomeFloatingRefreshButton(
-                        isRefreshing: viewModel.isRefreshing || viewModel.isUserRefreshing,
-                        accessibilityLabel: viewModel.mode == .popular ? "刷新热门" : "刷新推荐"
-                    ) {
-                        actionStore.scroll.requestScrollToTop(animated: true)
-                        Task { await viewModel.refreshFromUserPull() }
-                    }
+                    HomeFloatingRefreshOverlayButton(
+                        viewModel: viewModel,
+                        scrollActions: actionStore.scroll
+                    )
                     .padding(.trailing, isCompactWidth ? 16 : 24)
                     .padding(.bottom, isCompactWidth ? 16 : 24)
                 }
@@ -868,6 +870,53 @@ struct HomeRecommendationFeedbackNoticeView: View {
                     .accessibilityAction(named: Text("关闭提示")) { onDismiss?() }
             }
         }.padding(.top, 10).padding(.horizontal, 16)
+    }
+}
+
+private struct HomeFloatingRefreshOverlayButton: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var viewModel: HomeViewModel
+    let scrollActions: HomeFeedScrollActions
+    @State private var pendingRefreshTask: Task<Void, Never>?
+    @State private var pendingRefreshToken: UInt64 = 0
+    private func cancelPendingRefresh() {
+        pendingRefreshTask?.cancel()
+        pendingRefreshTask = nil
+        pendingRefreshToken &+= 1
+    }
+    var body: some View {
+        HomeFloatingRefreshButton(
+            isRefreshing: viewModel.isRefreshing || viewModel.isUserRefreshing || pendingRefreshTask != nil,
+            accessibilityLabel: viewModel.mode == .popular ? "刷新热门" : "刷新推荐"
+        ) {
+            guard pendingRefreshTask == nil else { return }
+            pendingRefreshToken &+= 1
+            let token = pendingRefreshToken
+            pendingRefreshTask = Task {
+                defer {
+                    if pendingRefreshToken == token {
+                        pendingRefreshTask = nil
+                    }
+                }
+                if !scrollActions.isAtTop {
+                    scrollActions.requestScrollToTop(animated: !reduceMotion)
+                    if !reduceMotion {
+                        for _ in 0..<16 {
+                            if scrollActions.isAtTop || Task.isCancelled { break }
+                            try? await Task.sleep(for: .milliseconds(25))
+                        }
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                await viewModel.refreshFromUserPull()
+            }
+        }
+        .onChange(of: viewModel.mode) { _, _ in
+            cancelPendingRefresh()
+        }
+        .onDisappear {
+            cancelPendingRefresh()
+        }
     }
 }
 

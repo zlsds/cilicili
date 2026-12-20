@@ -2,6 +2,19 @@
 
 更新于 2026-12-21（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-21 首页流畅度优化、详情 120Hz `CADisplayLink` 弹簧驱动与交互侧滑返回顺滑度升级（Build 1074，分支 `feat/lilite-polish-and-core-upgrades`）
+
+- **改动范围**（基于 `d56d1ca2` Build `1073`，合入 `patch/cilicili-20261221-050155.patch` 10 文件并修复 3 路独立 Gemini Helium High 审计检出的全部 P1，6 处目标同步升至 `2.2.3 (1074)`）：
+  1. **首页列表流畅度与 TabBar 图标同步**（`HomeView.swift`、`HomeViewModel.swift`、`HomeFeedCards.swift`、`HomeFeedPreload.swift`、`HomeFeedScrollView.swift`、`NativeBottomBarVisibility.swift`）：
+     - `HomeFeedCellStore` 在索引位移时复用 `VideoCardDisplayModel`，卡片按钮接入 `.equatable()`；`HomeFeedImagePrefetchPlan.make` 延后至防抖后执行；`HomeFeedScrollView` 改用 0 高 `Color.clear` 顶部锚点并追踪 `scrollActions.isAtTop`；`HomeViewModel` 去除重复 `@Published` 写入并将推荐元数据预取防抖至 120ms。
+     - **P1 修复**：`HomeView` 保留 `private let viewModel` 避免全页重绘的同时新增 `import Combine` + `@State observedPrimaryMode` 订阅 `viewModel.$mode.removeDuplicates()`，修复非 pager 模式切换后标题失步；`HomeFloatingRefreshOverlayButton` 加 `.id(ObjectIdentifier(activeViewModel))`、`pendingRefreshToken` 防竞态与 `.onChange(of: viewModel.mode)` 取消；`NativeBottomBarVisibility` 改用静态 `nonSearchTabsByTitle` 字典并移除会跳过 SwiftUI 切页图标覆写修复的 `configuredTabBarSignature`。
+  2. **视频详情 120Hz 弹簧驱动与交互侧滑返回顺滑度**（`VideoDetailShellContentView.swift`、`VideoDetailTabSwipeNavigation.swift`、`PlaybackDetailShell.swift`、`VideoDetailSwiftUIContainer.swift`、`VideoFullscreenPresentationTests.swift`）：
+     - `VideoDetailContentSheetDriver` 由 `UIViewPropertyAnimator` 切换为 120Hz 临界阻尼 `CADisplayLink` 弹簧，暂停态快速轻甩速度阈值调至 `0.35`，互动侧滑返回期间延迟状态栏/深色栏释放与小窗交接消除中途闪烁与卡顿。
+     - **P1 修复**：`VideoDetailNestedSheetChrome.apply` 增加 `preserveCurrentOffsetIfInteracting` 区分被动配置刷新与显式偏移/`register(chrome:)` 同步，反方向初速钳零，`scrollViewWillEndDragging` 移交弹簧前先同步清残留减速；`StatusBarStyleBridge` 交互侧滑提前弱捕获 `nav`/`tabBar`/`root` 传入 `fallbackAncestors` 修复离栈后漏刷新祖先状态栏，并同步更新 `testStatusBarBridgeCoordinatesEnterExitAndInteractiveCancelContrast` 覆盖取消与完成双路径；`VideoDetailSwiftUIContainer` 交互侧滑完成回调不再强持有 `rotationCoordinator` 并在顶层仍存在另一活跃视频详情页时跳过 `deactivate` 防覆盖全局横竖屏锁，同时修复 `liveFrameInWindow` 离窗回退、取消重置 `didRegisterNavigationStopCompletion` 及 DEBUG `contentCoverUpdates` 门控。
+- **独立审查（Gemini Helium High）**：3 路初审 + 1 路独立终审 **PASS（0 P0 / 0 P1）**，全部硬红线通过。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3，复用 `mpv_sim_stubs.o`）**：8 套关联单测（`HomeFeedModeSwitchTests`、`HomeColdStartLoadingOptimizationTests`、`RetainedPagerDeckTests`、`AppleHIGPartTwoNavigationAndGlassTests`、`AppleHIGPartTwentyCraftTests`、`VideoFullscreenPresentationTests`、`PlaybackDetailSharedLayoutTests`、`InAppMiniPlayerTests`）**100% PASSED（0 失败）**。
+- **待真机验收**：即将提交、推送 `fork` 并经 `sideload-resign.py` 打包安装 `2.2.3 (1074)` 到 `Zeng’s iPhone` 与 `Duhan’s iPad`，实机验证首页滑动跟手度、视频详情暂停态 120Hz 弹簧吸附及交互侧滑返回流畅度。
+
 ## 2026-12-21 首页每日必看置左/置顶且默认仍进推荐（Build 1073，分支 `feat/lilite-polish-and-core-upgrades`）
 
 - **改动范围**（基于 `fe3811e7` Build `1072`，6 处目标同步升至 `2.2.3 (1073)`）：

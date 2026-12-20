@@ -315,15 +315,25 @@ struct StatusBarStyleBridge: UIViewControllerRepresentable {
             super.viewWillDisappear(animated)
             guard !isStillTopOfNavigationStack else { return }
             let coordinator = activeTransitionCoordinator
-            setChromeActive(false, coordinator: coordinator)
-            if let coordinator {
-                if coordinator.isInteractive {
-                    coordinator.notifyWhenInteractionChanges { [weak self] context in
-                        if context.isCancelled {
-                            self?.setChromeActive(true, coordinator: nil)
+            if let coordinator, coordinator.isInteractive {
+                weak var capturedNav = navigationController
+                weak var capturedTabBar = tabBarController
+                weak var capturedRoot = view.window?.rootViewController
+                coordinator.animate(alongsideTransition: nil) { [weak self] context in
+                    guard let self else { return }
+                    if context.isCancelled {
+                        if !self.isChromeActive {
+                            self.setChromeActive(true, coordinator: nil)
                         }
+                    } else {
+                        let ancestors = [capturedNav, capturedTabBar, capturedRoot].compactMap { $0 }
+                        self.setChromeActive(false, coordinator: nil, fallbackAncestors: ancestors)
                     }
                 }
+                return
+            }
+            setChromeActive(false, coordinator: coordinator)
+            if let coordinator {
                 coordinator.animate(alongsideTransition: nil) { [weak self] context in
                     if context.isCancelled {
                         self?.setChromeActive(true, coordinator: nil)
@@ -427,7 +437,12 @@ struct StatusBarStyleBridge: UIViewControllerRepresentable {
                 onContrastActiveChange?(active)
             }
         }
-        private func setChromeActive(_ active: Bool, coordinator: UIViewControllerTransitionCoordinator?) {
+        private func setChromeActive(
+            _ active: Bool,
+            coordinator: UIViewControllerTransitionCoordinator?,
+            fallbackAncestors: [UIViewController] = []
+        ) {
+            guard isChromeActive != active || coordinator != nil else { return }
             isChromeActive = active
             reportContrastIfNeeded()
             if active && style == .lightContent {
@@ -445,7 +460,8 @@ struct StatusBarStyleBridge: UIViewControllerRepresentable {
                 homeIndicator: true,
                 verticalBar: true,
                 coordinator: coordinator,
-                includeAncestors: true
+                includeAncestors: true,
+                fallbackAncestors: fallbackAncestors
             )
         }
         private func applyNavigationBarStyleIfNeeded() {
@@ -507,7 +523,8 @@ struct StatusBarStyleBridge: UIViewControllerRepresentable {
             homeIndicator: Bool,
             verticalBar: Bool,
             coordinator: UIViewControllerTransitionCoordinator?,
-            includeAncestors: Bool
+            includeAncestors: Bool,
+            fallbackAncestors: [UIViewController] = []
         ) {
             var controllers = [UIViewController]()
             var current: UIViewController? = self
@@ -520,6 +537,7 @@ struct StatusBarStyleBridge: UIViewControllerRepresentable {
                 if let navigationController { controllers.append(navigationController) }
                 if let tabBarController { controllers.append(tabBarController) }
                 if let root = view.window?.rootViewController { controllers.append(root) }
+                controllers.append(contentsOf: fallbackAncestors)
             }
             var seen = Set<ObjectIdentifier>()
             let uniqueControllers = controllers.filter { seen.insert(ObjectIdentifier($0)).inserted }

@@ -130,6 +130,7 @@ struct HomeFeedLayoutMetrics: Equatable {
     @Published private(set) var topScrollRequestID = 0
     @Published private(set) var programmaticRefreshRequestID = 0
     private(set) var topScrollRequestIsAnimated = true
+    var isAtTop = true
     func requestScrollToTop(animated: Bool = true) {
         topScrollRequestIsAnimated = animated
         topScrollRequestID &+= 1
@@ -185,7 +186,7 @@ struct HomeFeedScrollView<FeedContent: View>: View {
     @Environment(\.rootTabScrollRequest) private var rootTabScrollRequest
     @Environment(\.feedChromeTitleState) private var chromeTitleState
     @Environment(\.isPagerPageActive) private var isPagerPageActive
-    @State private var isAtTop = false
+    @State private var isAtTop = true
     @State private var trailingChromeClearance: CGFloat = 0
     @ObservedObject var viewModel: HomeViewModel
     @Binding var viewportState: HomeFeedViewportState
@@ -198,10 +199,14 @@ struct HomeFeedScrollView<FeedContent: View>: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 0) {
+                    Color.clear
+                        .frame(height: 0)
+                        .id(HomeFeedScrollAnchor.top)
+                        .accessibilityHidden(true)
                     ZStack(alignment: .top) {
                         feedStateContent
-                    }.clipped().padding(.bottom, 18)
-                }.padding(.top, 6).padding(.trailing, trailingChromeClearance).id(HomeFeedScrollAnchor.top).background {
+                    }.clipped().padding(.top, 6).padding(.bottom, 18)
+                }.padding(.trailing, trailingChromeClearance).background {
                     NativeFeedRefreshControlTrigger(
                         requestID: scrollActions.programmaticRefreshRequestID, action: viewModel.refreshFromUserPull
                     ).frame(width: 0, height: 0)
@@ -238,7 +243,10 @@ struct HomeFeedScrollView<FeedContent: View>: View {
                 let sum = geometry.contentOffset.y + geometry.contentInsets.top
                 return HomeTitleScrollSample.quantized(sum: sum, insetsTop: geometry.contentInsets.top)
             } action: { _, sample in
-                if isAtTop != sample.isAtTop { isAtTop = sample.isAtTop }
+                if isAtTop != sample.isAtTop {
+                    isAtTop = sample.isAtTop
+                    scrollActions.isAtTop = sample.isAtTop
+                }
                 if isPagerPageActive, sample.sum > 24 { viewModel.markColdStartScrollInteractionIfNeeded() }
                 if isPagerPageActive {
                     chromeTitleState?.update(
@@ -276,8 +284,11 @@ struct HomeFeedScrollView<FeedContent: View>: View {
                             .frame(minHeight: 44)
                     }.frame(maxWidth: .infinity, maxHeight: .infinity).padding(.horizontal, 24)
                 }
+            }.onAppear {
+                scrollActions.isAtTop = isAtTop
             }.onChange(of: scrollActions.topScrollRequestID) { _, _ in
                 chromeTitleState?.reset()
+                guard !isAtTop else { return }
                 if reduceMotion || !scrollActions.topScrollRequestIsAnimated {
                     proxy.scrollTo(HomeFeedScrollAnchor.top, anchor: .top)
                 } else {

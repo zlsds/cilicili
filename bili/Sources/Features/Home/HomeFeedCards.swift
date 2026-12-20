@@ -7,11 +7,11 @@ struct HomeVideoCellModel: Identifiable, Equatable {
     let index: Int
     let video: VideoItem
     let display: VideoCardDisplayModel
-    init(video: VideoItem, index: Int) {
+    init(video: VideoItem, index: Int, display: VideoCardDisplayModel? = nil) {
         self.id = video.id
         self.index = index
         self.video = video
-        self.display = VideoCardDisplayModel(video: video)
+        self.display = display ?? VideoCardDisplayModel(video: video)
     }
 }
 
@@ -52,9 +52,14 @@ struct HomeFeedCellStore {
         var nextCache = [String: HomeVideoCellCacheEntry](minimumCapacity: videos.count)
         let cells = videos.enumerated().map { index, video in
             let signature = HomeVideoCellSignature(video: video)
-            if let cached = cache[video.id], cached.signature == signature, cached.cell.index == index {
-                nextCache[video.id] = cached
-                return cached.cell
+            if let cached = cache[video.id], cached.signature == signature {
+                if cached.cell.index == index {
+                    nextCache[video.id] = cached
+                    return cached.cell
+                }
+                let reindexed = HomeVideoCellModel(video: video, index: index, display: cached.cell.display)
+                nextCache[video.id] = HomeVideoCellCacheEntry(signature: signature, cell: reindexed)
+                return reindexed
             }
             let cell = HomeVideoCellModel(video: video, index: index)
             nextCache[video.id] = HomeVideoCellCacheEntry(signature: signature, cell: cell)
@@ -313,10 +318,11 @@ private struct HomeFeedSingleColumnCard: View, Equatable {
             && lhs.actions.recommendationFeedback?.isBusy == rhs.actions.recommendationFeedback?.isBusy
     }
     var body: some View {
-        HomeFeedVideoCardButton(metrics: metrics, video: cell.video, display: cell.display, actions: actions).padding(
-            .top, metrics.mode == .borderedSingleColumn ? 6 : (isFirstCell ? 0 : 9)
-        ).padding(.bottom, metrics.mode == .borderedSingleColumn ? 6 : 14).homeFeedCardLifecycle(
-            cell: cell, loadMoreTriggerCellID: loadMoreTriggerCellID, actions: actions)
+        HomeFeedVideoCardButton(metrics: metrics, video: cell.video, display: cell.display, actions: actions)
+            .equatable()
+            .padding(.top, metrics.mode == .borderedSingleColumn ? 6 : (isFirstCell ? 0 : 9))
+            .padding(.bottom, metrics.mode == .borderedSingleColumn ? 6 : 14)
+            .homeFeedCardLifecycle(cell: cell, loadMoreTriggerCellID: loadMoreTriggerCellID, actions: actions)
     }
 }
 
@@ -333,6 +339,7 @@ private struct HomeFeedDoubleColumnCard: View, Equatable {
     }
     var body: some View {
         HomeFeedVideoCardButton(metrics: metrics, video: cell.video, display: cell.display, actions: actions)
+            .equatable()
             .homeFeedCardLifecycle(cell: cell, loadMoreTriggerCellID: loadMoreTriggerCellID, actions: actions)
     }
 }

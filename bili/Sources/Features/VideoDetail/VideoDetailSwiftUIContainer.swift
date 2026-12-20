@@ -769,7 +769,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         }
         if contentFrame != layout.contentFrame { contentFrame = layout.contentFrame }
         let visibleTopY = contentVisibleTopY(for: layout)
-        if !contentState.sheetDriver.isAnimating {
+        if !contentState.sheetDriver.isActivelyTransitioning {
             let nextConfig = sheetConfiguration(for: layout)
             var targetOuterOffset: CGFloat?
             if layout.adaptiveMode == .compactStacked, !layout.usesFullscreenLayout,
@@ -1316,7 +1316,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 updatePausedCollapsedToolbarVisible(nextCollapsed)
             }
             #if DEBUG
-                if !contentState.sheetDriver.isScrollInteracting
+                if !contentState.sheetDriver.isActivelyTransitioning
                     || ProcessInfo.processInfo.arguments.contains("--ui-test-video-detail")
                 {
                     let logicalVisibleTopY = configuration.sheetTopY(forOuterOffset: outerOffset)
@@ -1379,7 +1379,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             resting: expanded, minimum: minimum, width: layout.contentFrame.width, isPausedCoverMode: false)
     }
     private func resetPausedContentCover(updatesLayout _: Bool) {
-        contentState.sheetDriver.cancelActiveAnimation()
+        contentState.sheetDriver.cancelActiveAnimation(applyPendingConfiguration: false)
         pausedContentCoverState.reset()
         updateStatusBarCoveredBySheet(false)
         updatePausedCollapsedToolbarVisible(false)
@@ -1453,7 +1453,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         if wasInteractive { lastScrollOffset = interactiveScrollOffset }
         let isCompact = lastAdaptiveMode == .compactStacked && !lastUsesFullscreenLayout && !isFullscreenStageActive
         if !isActive {
-            contentState.sheetDriver.cancelActiveAnimation()
+            contentState.sheetDriver.cancelActiveAnimation(applyPendingConfiguration: false)
             updateStatusBarCoveredBySheet(false)
             updatePausedCollapsedToolbarVisible(false)
             if isCompact {
@@ -1517,7 +1517,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 playingConfig, targetOuterOffset: targetPlayingOuterOffset)
         {
         } else {
-            contentState.sheetDriver.cancelActiveAnimation()
+            contentState.sheetDriver.cancelActiveAnimation(applyPendingConfiguration: false)
             if previousCoverOffset > 0.5, isCompact {
                 contentState.sheetDriver.animate(
                     to: 0, nextConfiguration: playingConfig, nextConfigurationOffset: targetPlayingOuterOffset)
@@ -3078,9 +3078,12 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        let isInteractiveTransition = transitionCoordinator?.isInteractive == true
         collapsedBarDragController.detach()
         navigationBarTouchPassthrough.end()
-        releasePortraitFeedDarkBarAppearance()
+        if !isInteractiveTransition {
+            releasePortraitFeedDarkBarAppearance()
+        }
         isViewActive = false
         let isLeavingHierarchy = isRemovedOrLeavingNavigationHierarchy
         if NativePlaybackControlsExperiment.stored(), !isLeavingHierarchy, isCoveredByNativePlayerFullscreenPresentation
@@ -3095,6 +3098,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             AppOrientationLock.update(to: .portrait, in: view.window?.windowScene)
         }
         let preferredWindow = view.window
+        let windowScene = preferredWindow?.windowScene
         let playerFrameInWindow = convertedPlayerFrame(in: preferredWindow)
         finishPlaybackStopAfterNavigationTransition(
             isLeavingHierarchy: isLeavingHierarchy, preferredFrameInWindow: playerFrameInWindow,
@@ -3103,10 +3107,36 @@ struct VideoRotationFrameReportFloatingWindow: View {
         fullscreenStage.forceAbortAndRestore()
         recoverInterruptedRotationIfNeeded(reason: "viewWillDisappear")
         cancelRotationTasks()
-        rotationCoordinator.deactivate(in: view.window?.windowScene)
+        if isInteractiveTransition, let transitionCoordinator {
+            weak var navController = navigationController
+            transitionCoordinator.animate(alongsideTransition: nil) { [weak self, weak windowScene] context in
+                guard !context.isCancelled else { return }
+                guard let self else { return }
+                self.releasePortraitFeedDarkBarAppearance()
+                if !Self.containsActiveVideoDetailBridge(in: navController?.topViewController, excluding: self) {
+                    self.rotationCoordinator.deactivate(in: self.view.window?.windowScene ?? windowScene)
+                }
+            }
+        } else {
+            rotationCoordinator.deactivate(in: windowScene)
+        }
         contentController.setBackgroundRenderFreezeActive(!isLeavingHierarchy)
         releaseSystemBackGestureOwnership(
-            preserveSuppressionDuringInteractiveTransition: transitionCoordinator?.isInteractive == true)
+            preserveSuppressionDuringInteractiveTransition: isInteractiveTransition)
+    }
+    private static func containsActiveVideoDetailBridge(
+        in controller: UIViewController?, excluding: VideoDetailRotationBridgeViewController
+    ) -> Bool {
+        guard let controller else { return false }
+        if let bridge = controller as? VideoDetailRotationBridgeViewController, bridge !== excluding {
+            return true
+        }
+        for child in controller.children {
+            if containsActiveVideoDetailBridge(in: child, excluding: excluding) {
+                return true
+            }
+        }
+        return false
     }
     private func resolveDestinationHostingController(in navigationController: UINavigationController)
         -> UIViewController?
@@ -3144,7 +3174,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
             guard isLeavingHierarchy || self.isRemovedOrLeavingNavigationHierarchy else { return false }
             viewModel.markExitingVideoDetailRoute()
             let currentWindow = self.view.window ?? preferredWindow
-            let liveFrameInWindow = self.convertedPlayerFrame(in: currentWindow) ?? preferredFrameInWindow
+            let liveFrameInWindow =
+                (self.view.window != nil ? self.convertedPlayerFrame(in: currentWindow) : nil) ?? preferredFrameInWindow
             return viewModel.handoffToSystemMiniPlayerIfEligible(
                 preferredFrameInWindow: liveFrameInWindow, preferredWindow: currentWindow)
         }
@@ -3163,17 +3194,17 @@ struct VideoRotationFrameReportFloatingWindow: View {
         }
         if transitionCoordinator.isInteractive {
             transitionCoordinator.notifyWhenInteractionChanges { [weak self] context in
-                guard !context.isCancelled else {
+                if context.isCancelled {
+                    self?.didRegisterNavigationStopCompletion = false
                     self?.contentController.viewModel.clearExitingVideoDetailRoute()
-                    return
                 }
-                _ = attemptHandoff()
             }
         } else {
             _ = attemptHandoff()
         }
         transitionCoordinator.animate(alongsideTransition: nil) { [weak self] context in
             guard !context.isCancelled else {
+                self?.didRegisterNavigationStopCompletion = false
                 self?.contentController.viewModel.clearExitingVideoDetailRoute()
                 return
             }
