@@ -1794,6 +1794,7 @@ nonisolated struct SponsorBlockConfig: Equatable, Sendable {
     var customServerURL: String
     var enabledCategories: Set<SponsorBlockCategory>
     var localChaptersEnabled, localCommentsEnabled, localDanmakuEnabled, localSubtitlesEnabled: Bool
+    var usesAutoServerRouting: Bool { customServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var resolvedServerURL: URL { SponsorBlockServerPolicy.resolveServerURL(customServerURL) }
     var usesCustomServer: Bool { SponsorBlockServerPolicy.isCustomServerURL(customServerURL) }
     var sortedEnabledCategoryRawValues: [String] { enabledCategories.map(\.rawValue).sorted() }
@@ -1805,10 +1806,164 @@ nonisolated struct SponsorBlockServerStatus: Equatable, Sendable {
     let message: String
 }
 
+nonisolated enum SponsorBlockServerRole: String, Codable, Equatable, Hashable, Sendable {
+    case primary
+    case mirror
+    case unknown
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        switch (try? container.decode(String.self))?.lowercased() {
+        case "primary": self = .primary
+        case "mirror": self = .mirror
+        default: self = .unknown
+        }
+    }
+}
+
+nonisolated enum SponsorBlockServerMode: String, Codable, Equatable, Hashable, Sendable {
+    case readWrite = "read-write"
+    case upstreamFirst = "upstream-first"
+    case readOnly = "read-only"
+    case unknown
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        switch (try? container.decode(String.self))?.lowercased() {
+        case "read-write": self = .readWrite
+        case "upstream-first": self = .upstreamFirst
+        case "read-only": self = .readOnly
+        default: self = .unknown
+        }
+    }
+}
+
+nonisolated struct SponsorBlockServerProvider: Codable, Equatable, Hashable, Sendable {
+    let name: String
+    let url: String?
+}
+
+nonisolated struct SponsorBlockServerNode: Codable, Equatable, Hashable, Identifiable, Sendable {
+    let owner: String?
+    let url: String
+    let upstreamUrl: String?
+    let role: SponsorBlockServerRole
+    let region: String?
+    let mode: SponsorBlockServerMode
+    let ipStack: String?
+    let provider: SponsorBlockServerProvider?
+
+    var id: String { apiBaseURL?.absoluteString ?? url.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
+    var apiBaseURL: URL? { SponsorBlockServerPolicy.normalizeServerURL(url) }
+    var host: String { apiBaseURL?.host ?? url }
+    var isReadOnly: Bool { mode == .readOnly }
+    var isWritable: Bool { mode != .readOnly }
+
+    init(
+        owner: String? = nil,
+        url: String,
+        upstreamUrl: String? = nil,
+        role: SponsorBlockServerRole,
+        region: String? = nil,
+        mode: SponsorBlockServerMode,
+        ipStack: String? = nil,
+        provider: SponsorBlockServerProvider? = nil
+    ) {
+        self.owner = owner
+        self.url = url
+        self.upstreamUrl = upstreamUrl
+        self.role = role
+        self.region = region
+        self.mode = mode
+        self.ipStack = ipStack
+        self.provider = provider
+    }
+}
+
+nonisolated struct SponsorBlockServerListSnapshot: Codable, Equatable, Sendable {
+    let schemaVersion: Int
+    let updatedAt: String?
+    let servers: [SponsorBlockServerNode]
+
+    static let bundledFallback = SponsorBlockServerListSnapshot(
+        schemaVersion: 4,
+        updatedAt: "2026-12-20T00:00:00Z",
+        servers: [
+            SponsorBlockServerNode(
+                owner: "prts", url: "https://bsb.prts.cc", upstreamUrl: nil,
+                role: .primary, region: "SG", mode: .readWrite, ipStack: "All",
+                provider: SponsorBlockServerProvider(name: "PRTS", url: nil)),
+            SponsorBlockServerNode(
+                owner: "mugendaimewtype", url: "https://bsb.mugendaimewtype.com", upstreamUrl: nil,
+                role: .primary, region: "Cloudflare", mode: .readWrite, ipStack: "All",
+                provider: SponsorBlockServerProvider(name: "Cloudflare", url: "https://cloudflare.com")),
+            SponsorBlockServerNode(
+                url: "https://120-25-171-215.sslip.io", upstreamUrl: "https://bsb.prts.cc",
+                role: .mirror, region: "CN-GZ", mode: .upstreamFirst),
+            SponsorBlockServerNode(
+                url: "https://bsb.958008.xyz", upstreamUrl: "https://bsb.prts.cc",
+                role: .mirror, region: "Cloudflare", mode: .readWrite),
+            SponsorBlockServerNode(
+                url: "https://bsb.nekoha149.dpdns.org", upstreamUrl: "https://bsb.prts.cc",
+                role: .mirror, region: "HK", mode: .readWrite),
+            SponsorBlockServerNode(
+                url: "https://bsb.yqu.moe", upstreamUrl: "https://bsb.prts.cc",
+                role: .mirror, region: "TW", mode: .readWrite),
+            SponsorBlockServerNode(
+                url: "https://bsb.9612306.xyz", upstreamUrl: "https://bsb.prts.cc",
+                role: .mirror, region: "Cloudflare", mode: .upstreamFirst),
+            SponsorBlockServerNode(
+                url: "https://eo.bsb.9612306.xyz", upstreamUrl: "https://bsb.prts.cc",
+                role: .mirror, region: "EdgeOne", mode: .upstreamFirst),
+            SponsorBlockServerNode(
+                url: "https://bsb.nkbe.top", upstreamUrl: "https://bsb.prts.cc",
+                role: .mirror, region: "EdgeOne", mode: .upstreamFirst),
+            SponsorBlockServerNode(
+                url: "https://bsb.moemc.eu.org", upstreamUrl: "https://bsb.prts.cc",
+                role: .mirror, region: "Cloudflare", mode: .readWrite),
+            SponsorBlockServerNode(
+                url: "https://bili.vps-hz2-ali.wzjer.com", upstreamUrl: "https://bsb.prts.cc",
+                role: .mirror, region: "CN", mode: .upstreamFirst),
+            SponsorBlockServerNode(
+                url: "https://bsb.0doo.dev", upstreamUrl: "https://bsb.prts.cc",
+                role: .mirror, region: "Cloudflare", mode: .upstreamFirst),
+        ])
+}
+
+nonisolated struct SponsorBlockNodeHealth: Equatable, Sendable {
+    let apiBaseURL: URL
+    let node: SponsorBlockServerNode?
+    let status: SponsorBlockServerStatus
+    let lastProbedAt: Date
+    let consecutiveFailures: Int
+    let cooldownUntil: Date?
+
+    var reachable: Bool { status.reachable }
+    var latencyMilliseconds: Int? { status.latencyMilliseconds }
+    var message: String { status.message }
+
+    func isInCooldown(at date: Date) -> Bool {
+        guard let cooldownUntil else { return false }
+        return date < cooldownUntil
+    }
+}
+
 nonisolated enum SponsorBlockServerPolicy {
     static let defaultBaseURL = URL(string: "https://bsb.prts.cc/api")!
     static let backupBaseURL = URL(string: "https://bsb.mugendaimewtype.com/api")!
+    private static let retiredHosts: Set<String> = ["bsbsb.top", "www.bsbsb.top"]
     private static let retiredServerURLs: Set<String> = ["https://bsbsb.top/api", "https://www.bsbsb.top/api"]
+
+    static func isRetiredServerURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if let components = URLComponents(string: trimmed), let host = components.host?.lowercased(),
+            retiredHosts.contains(host)
+        {
+            return true
+        }
+        return retiredServerURLs.contains(trimmed.lowercased())
+    }
 
     static func normalizeServerURL(_ raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1820,13 +1975,19 @@ nonisolated enum SponsorBlockServerPolicy {
             let host = components.host, !host.isEmpty,
             components.query == nil, components.fragment == nil, components.user == nil, components.password == nil
         else { return nil }
+        components.scheme = scheme
+        components.host = host.lowercased()
         let cleanedPath = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if cleanedPath.isEmpty { components.path = "/api" }
+        if cleanedPath.isEmpty {
+            components.path = "/api"
+        } else {
+            components.path = "/\(cleanedPath)"
+        }
         return components.url
     }
 
     static func resolveServerURL(_ raw: String?) -> URL {
-        if let raw, let normalized = normalizeServerURL(raw),
+        if let raw, !isRetiredServerURL(raw), let normalized = normalizeServerURL(raw),
             !retiredServerURLs.contains(normalized.absoluteString.lowercased())
         {
             return normalized
@@ -1851,9 +2012,392 @@ nonisolated enum SponsorBlockServerPolicy {
     }
 }
 
+actor SponsorBlockServerRegistry {
+    nonisolated static let shared = SponsorBlockServerRegistry()
+
+    nonisolated static let defaultRegistryURLs: [URL] = [
+        URL(string: "https://nkbe.top/bilisponsorblock/servers.v4.json")!,
+        URL(string: "https://raw.githubusercontent.com/BilibiliSponsorBlock/server_list/main/data/servers.json")!,
+    ]
+    nonisolated static let defaultCacheTTL: TimeInterval = 43_200
+    nonisolated static let baseCooldownSeconds: TimeInterval = 30
+    nonisolated static let maxCooldownSeconds: TimeInterval = 300
+
+    nonisolated static var defaultCacheFileURL: URL {
+        let cachesDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return cachesDirectory
+            .appending(path: "SponsorBlock", directoryHint: .isDirectory)
+            .appending(path: "server_list_v4_cache.json")
+    }
+
+    private nonisolated struct PersistedCache: Codable, Sendable {
+        let snapshot: SponsorBlockServerListSnapshot
+        let etagsByURL: [String: String]
+        let fetchedAt: Date
+    }
+
+    private let session: URLSession
+    private let cacheFileURL: URL?
+    private let registryURLs: [URL]
+    private let cacheTTL: TimeInterval
+    private let now: @Sendable () -> Date
+
+    private var currentSnapshot: SponsorBlockServerListSnapshot
+    private var etagsByURL: [String: String] = [:]
+    private var lastFetchedAt: Date?
+    private var hasLoadedDiskCache = false
+    private var healthByURL: [URL: SponsorBlockNodeHealth] = [:]
+    private var refreshTask: Task<Void, Never>?
+    private var refreshGeneration: UInt64 = 0
+
+    init(
+        session: URLSession = SponsorBlockService.sharedSession,
+        cacheFileURL: URL? = SponsorBlockServerRegistry.defaultCacheFileURL,
+        registryURLs: [URL] = SponsorBlockServerRegistry.defaultRegistryURLs,
+        cacheTTL: TimeInterval = SponsorBlockServerRegistry.defaultCacheTTL,
+        now: @Sendable @escaping () -> Date = Date.init
+    ) {
+        self.session = session
+        self.cacheFileURL = cacheFileURL
+        self.registryURLs = registryURLs
+        self.cacheTTL = cacheTTL
+        self.now = now
+        self.currentSnapshot = Self.sanitize(snapshot: .bundledFallback)
+    }
+
+    func snapshot() -> SponsorBlockServerListSnapshot {
+        loadCacheIfNeeded()
+        return currentSnapshot
+    }
+
+    func nodes() -> [SponsorBlockServerNode] {
+        loadCacheIfNeeded()
+        return currentSnapshot.servers
+    }
+
+    func lastUpdatedAt() -> Date? {
+        loadCacheIfNeeded()
+        return lastFetchedAt
+    }
+
+    func healthSnapshot() -> [URL: SponsorBlockNodeHealth] {
+        healthByURL
+    }
+
+    func isReadOnly(serverBaseURL: URL) -> Bool {
+        loadCacheIfNeeded()
+        let normalized = SponsorBlockServerPolicy.normalizeServerURL(serverBaseURL.absoluteString) ?? serverBaseURL
+        return currentSnapshot.servers.first(where: { $0.apiBaseURL == normalized })?.isReadOnly ?? false
+    }
+
+    func containsNode(serverBaseURL: URL) -> Bool {
+        loadCacheIfNeeded()
+        let normalized = SponsorBlockServerPolicy.normalizeServerURL(serverBaseURL.absoluteString) ?? serverBaseURL
+        return currentSnapshot.servers.contains(where: { $0.apiBaseURL == normalized })
+    }
+
+    func firstWritableServerURL() async -> URL {
+        let writable = await orderedAutoServerURLs(forWrite: true)
+        return writable.first ?? SponsorBlockServerPolicy.defaultBaseURL
+    }
+
+    func orderedAutoServerURLs(forWrite: Bool = false) async -> [URL] {
+        loadCacheIfNeeded()
+        triggerBackgroundRefreshIfStale()
+
+        let currentTime = now()
+        let indexedCandidates = currentSnapshot.servers.enumerated().compactMap { index, node -> (Int, SponsorBlockServerNode, URL)? in
+            guard let apiURL = node.apiBaseURL else { return nil }
+            if forWrite && node.isReadOnly { return nil }
+            return (index, node, apiURL)
+        }
+
+        let healthyCandidates = indexedCandidates.filter { _, _, apiURL in
+            guard let health = healthByURL[apiURL] else { return true }
+            return !health.isInCooldown(at: currentTime)
+        }
+        let pool = healthyCandidates.isEmpty ? indexedCandidates : healthyCandidates
+
+        return pool.sorted { lhs, rhs in
+            let roleRankL = Self.roleRank(lhs.1.role)
+            let roleRankR = Self.roleRank(rhs.1.role)
+            if roleRankL != roleRankR { return roleRankL < roleRankR }
+
+            let latencyL = healthByURL[lhs.2]?.status.reachable == true ? healthByURL[lhs.2]?.status.latencyMilliseconds : nil
+            let latencyR = healthByURL[rhs.2]?.status.reachable == true ? healthByURL[rhs.2]?.status.latencyMilliseconds : nil
+            switch (latencyL, latencyR) {
+            case let (l?, r?) where l != r: return l < r
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return lhs.0 < rhs.0
+            }
+        }.map(\.2)
+    }
+
+    func refreshNodes(force: Bool = false) async {
+        loadCacheIfNeeded()
+        if !force && isCacheFresh(at: now()) { return }
+        if !force, let existingTask = refreshTask {
+            await existingTask.value
+            return
+        }
+        if let existingTask = refreshTask {
+            existingTask.cancel()
+        }
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        let task = Task {
+            await self.performRefresh()
+            self.clearRefreshTask(generation: generation)
+        }
+        refreshTask = task
+        await task.value
+    }
+
+    func recordSuccess(for url: URL, latencyMilliseconds: Int? = nil) {
+        let normalized = SponsorBlockServerPolicy.normalizeServerURL(url.absoluteString) ?? url
+        let node = currentSnapshot.servers.first(where: { $0.apiBaseURL == normalized })
+        let resolvedLatency = latencyMilliseconds ?? healthByURL[normalized]?.status.latencyMilliseconds
+        let msg = resolvedLatency.map { "连接正常（\($0) ms）" } ?? "连接正常"
+        healthByURL[normalized] = SponsorBlockNodeHealth(
+            apiBaseURL: normalized,
+            node: node,
+            status: SponsorBlockServerStatus(reachable: true, latencyMilliseconds: resolvedLatency, message: msg),
+            lastProbedAt: now(),
+            consecutiveFailures: 0,
+            cooldownUntil: nil)
+    }
+
+    func recordFailure(for url: URL, message: String = "无法连接") {
+        let normalized = SponsorBlockServerPolicy.normalizeServerURL(url.absoluteString) ?? url
+        let node = currentSnapshot.servers.first(where: { $0.apiBaseURL == normalized })
+        let failures = (healthByURL[normalized]?.consecutiveFailures ?? 0) + 1
+        let backoff = Self.cooldownDuration(forFailureCount: failures)
+        let timestamp = now()
+        healthByURL[normalized] = SponsorBlockNodeHealth(
+            apiBaseURL: normalized,
+            node: node,
+            status: SponsorBlockServerStatus(reachable: false, latencyMilliseconds: nil, message: message),
+            lastProbedAt: timestamp,
+            consecutiveFailures: failures,
+            cooldownUntil: timestamp.addingTimeInterval(backoff))
+    }
+
+    func probeNode(apiBaseURL: URL) async -> SponsorBlockNodeHealth {
+        loadCacheIfNeeded()
+        let normalized = SponsorBlockServerPolicy.normalizeServerURL(apiBaseURL.absoluteString) ?? apiBaseURL
+        let status = await SponsorBlockService.probeServerStatus(baseURL: normalized, session: session)
+        if status.reachable {
+            recordSuccess(for: normalized, latencyMilliseconds: status.latencyMilliseconds)
+        } else {
+            recordFailure(for: normalized, message: status.message)
+        }
+        return healthByURL[normalized] ?? SponsorBlockNodeHealth(
+            apiBaseURL: normalized,
+            node: currentSnapshot.servers.first(where: { $0.apiBaseURL == normalized }),
+            status: status,
+            lastProbedAt: now(),
+            consecutiveFailures: status.reachable ? 0 : 1,
+            cooldownUntil: nil)
+    }
+
+    func probeAllNodes() async -> [SponsorBlockNodeHealth] {
+        loadCacheIfNeeded()
+        let activeNodes = currentSnapshot.servers
+        let activeSession = session
+
+        let results = await withTaskGroup(of: (URL, SponsorBlockServerStatus).self) { group in
+            for node in activeNodes {
+                guard let apiURL = node.apiBaseURL else { continue }
+                group.addTask {
+                    let status = await SponsorBlockService.probeServerStatus(baseURL: apiURL, session: activeSession)
+                    return (apiURL, status)
+                }
+            }
+            var collected: [(URL, SponsorBlockServerStatus)] = []
+            for await item in group { collected.append(item) }
+            return collected
+        }
+
+        var updated: [SponsorBlockNodeHealth] = []
+        updated.reserveCapacity(results.count)
+        for (apiURL, status) in results {
+            if status.reachable {
+                recordSuccess(for: apiURL, latencyMilliseconds: status.latencyMilliseconds)
+            } else {
+                recordFailure(for: apiURL, message: status.message)
+            }
+            if let entry = healthByURL[apiURL] { updated.append(entry) }
+        }
+        return updated.sorted { lhs, rhs in
+            if lhs.status.reachable != rhs.status.reachable { return lhs.status.reachable }
+            let roleRankL = Self.roleRank(lhs.node?.role ?? .unknown)
+            let roleRankR = Self.roleRank(rhs.node?.role ?? .unknown)
+            if roleRankL != roleRankR { return roleRankL < roleRankR }
+            switch (lhs.status.latencyMilliseconds, rhs.status.latencyMilliseconds) {
+            case let (l?, r?) where l != r: return l < r
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return lhs.apiBaseURL.absoluteString < rhs.apiBaseURL.absoluteString
+            }
+        }
+    }
+
+    private func triggerBackgroundRefreshIfStale() {
+        guard !isCacheFresh(at: now()), refreshTask == nil else { return }
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        refreshTask = Task {
+            await self.performRefresh()
+            self.clearRefreshTask(generation: generation)
+        }
+    }
+
+    private func clearRefreshTask(generation: UInt64) {
+        if refreshGeneration == generation { refreshTask = nil }
+    }
+
+    private func isCacheFresh(at date: Date) -> Bool {
+        guard let lastFetchedAt else { return false }
+        return date.timeIntervalSince(lastFetchedAt) < cacheTTL
+    }
+
+    private nonisolated static func makeCacheDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
+
+    private nonisolated static func makeCacheEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }
+
+    private func loadCacheIfNeeded() {
+        guard !hasLoadedDiskCache else { return }
+        hasLoadedDiskCache = true
+        guard let cacheFileURL, let data = try? Data(contentsOf: cacheFileURL),
+            let cached = try? Self.makeCacheDecoder().decode(PersistedCache.self, from: data)
+        else { return }
+        let sanitized = Self.sanitize(snapshot: cached.snapshot)
+        if !sanitized.servers.isEmpty {
+            currentSnapshot = sanitized
+            etagsByURL = cached.etagsByURL
+            lastFetchedAt = cached.fetchedAt
+        }
+    }
+
+    private func saveCacheToDisk() {
+        guard let cacheFileURL, let lastFetchedAt else { return }
+        let payload = PersistedCache(snapshot: currentSnapshot, etagsByURL: etagsByURL, fetchedAt: lastFetchedAt)
+        guard let data = try? Self.makeCacheEncoder().encode(payload) else { return }
+        let directory = cacheFileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? data.write(to: cacheFileURL, options: .atomic)
+    }
+
+    private func performRefresh() async {
+        for url in registryURLs {
+            guard !Task.isCancelled else { return }
+            let urlKey = url.absoluteString
+            let existingETag = etagsByURL[urlKey]
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 8
+            if let existingETag { request.setValue(existingETag, forHTTPHeaderField: "If-None-Match") }
+            SponsorBlockService.applyDefaultHeaders(to: &request)
+            do {
+                let (data, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse else { continue }
+                if http.statusCode == 304, existingETag != nil {
+                    if let updatedETag = http.value(forHTTPHeaderField: "ETag"), !updatedETag.isEmpty {
+                        etagsByURL[urlKey] = updatedETag
+                    }
+                    lastFetchedAt = now()
+                    saveCacheToDisk()
+                    return
+                }
+                guard (200...299).contains(http.statusCode),
+                    let decoded = try? JSONDecoder().decode(SponsorBlockServerListSnapshot.self, from: data)
+                else { continue }
+                let sanitized = Self.sanitize(snapshot: decoded)
+                guard !sanitized.servers.isEmpty else { continue }
+                currentSnapshot = sanitized
+                if let responseETag = http.value(forHTTPHeaderField: "ETag"), !responseETag.isEmpty {
+                    etagsByURL[urlKey] = responseETag
+                }
+                lastFetchedAt = now()
+                saveCacheToDisk()
+                return
+            } catch {
+                continue
+            }
+        }
+    }
+
+    nonisolated static func sanitize(snapshot: SponsorBlockServerListSnapshot) -> SponsorBlockServerListSnapshot {
+        var seen = Set<String>()
+        var validNodes: [SponsorBlockServerNode] = []
+        for node in snapshot.servers {
+            guard !SponsorBlockServerPolicy.isRetiredServerURL(node.url),
+                let apiURL = node.apiBaseURL,
+                apiURL.scheme?.lowercased() == "https",
+                let host = apiURL.host?.lowercased(),
+                Self.isPublicRegistryHost(host)
+            else { continue }
+            let key = apiURL.absoluteString.lowercased()
+            guard seen.insert(key).inserted else { continue }
+            validNodes.append(node)
+        }
+        return SponsorBlockServerListSnapshot(
+            schemaVersion: snapshot.schemaVersion,
+            updatedAt: snapshot.updatedAt,
+            servers: validNodes)
+    }
+
+    private nonisolated static func isPublicRegistryHost(_ host: String) -> Bool {
+        let bare = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard !bare.isEmpty,
+            bare != "localhost",
+            !bare.hasSuffix(".localhost"),
+            !bare.hasSuffix(".local"),
+            bare != "::1",
+            bare != "0.0.0.0"
+        else { return false }
+        let octets = bare.split(separator: ".").compactMap { Int($0) }
+        if octets.count == 4, octets.allSatisfy({ (0...255).contains($0) }) {
+            let (a, b) = (octets[0], octets[1])
+            if a == 0 || a == 10 || a == 127 { return false }
+            if a == 169 && b == 254 { return false }
+            if a == 172 && (16...31).contains(b) { return false }
+            if a == 192 && b == 168 { return false }
+            if a == 100 && (64...127).contains(b) { return false }
+        }
+        if bare.contains(":") {
+            if bare.hasPrefix("fc") || bare.hasPrefix("fd") || bare.hasPrefix("fe80") { return false }
+        }
+        return true
+    }
+
+    private nonisolated static func roleRank(_ role: SponsorBlockServerRole) -> Int {
+        switch role {
+        case .primary: 0
+        case .mirror: 1
+        case .unknown: 2
+        }
+    }
+
+    private nonisolated static func cooldownDuration(forFailureCount count: Int) -> TimeInterval {
+        let exponent = min(max(0, count - 1), 4)
+        return min(maxCooldownSeconds, baseCooldownSeconds * pow(2.0, Double(exponent)))
+    }
+}
+
 nonisolated struct SponsorBlockSegment: Identifiable, Codable, Equatable, Sendable {
     private static let titles: [String: String] = ["sponsor": "赞助", "selfpromo": "推广", "interaction": "互动提醒",
-        "intro": "开场", "outro": "片尾", "preview": "预览", "padding": "填充", "filler": "离题", "music_offtopic": "非音乐"]
+        "intro": "开场", "outro": "片尾", "preview": "预览", "padding": "填充", "filler": "离题",
+        "music_offtopic": "非音乐", "jumpscare": "跳吓"]
     var id: String { uuid }
     let uuid, category, actionType: String
     let startTime, endTime: TimeInterval
@@ -1879,6 +2423,7 @@ nonisolated struct SponsorBlockSegment: Identifiable, Codable, Equatable, Sendab
         self.remoteServerBaseURL = remoteServerBaseURL
     }
     var isSkippable: Bool { actionType.lowercased() == "skip" && endTime > startTime }
+    var isMuteAction: Bool { actionType.lowercased() == "mute" && endTime > startTime }
     var title: String { Self.titles[category.lowercased()] ?? "空降片段" }
 }
 
@@ -1951,9 +2496,12 @@ nonisolated final class SponsorBlockService: @unchecked Sendable {
     static let shared = SponsorBlockService(cache: .shared)
     private let baseURL: URL
     private let backupBaseURLs: [URL]
+    private let hasExplicitBackupOverride: Bool
     private let session: URLSession
     private let retryDelay: Duration
     private let cache: SponsorBlockSegmentCache
+    private let registry: SponsorBlockServerRegistry
+    private static let maxAutoFailoverServers = 5
     private static let fastFailoverURLErrorCodes: Set<URLError.Code> = [
         .dnsLookupFailed, .cannotFindHost, .cannotConnectToHost, .timedOut,
     ]
@@ -1961,13 +2509,16 @@ nonisolated final class SponsorBlockService: @unchecked Sendable {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?.trimmedNil ?? "2.0.1"
     init(baseURL: URL = SponsorBlockServerPolicy.defaultBaseURL, backupBaseURLs: [URL]? = nil,
         session: URLSession = SponsorBlockService.sharedSession, retryDelay: Duration = .milliseconds(250),
-        cache: SponsorBlockSegmentCache = SponsorBlockSegmentCache()) {
+        cache: SponsorBlockSegmentCache = SponsorBlockSegmentCache(),
+        registry: SponsorBlockServerRegistry = .shared) {
         self.baseURL = baseURL
+        self.hasExplicitBackupOverride = backupBaseURLs != nil
         self.backupBaseURLs = backupBaseURLs
             ?? (baseURL == SponsorBlockServerPolicy.defaultBaseURL ? [SponsorBlockServerPolicy.backupBaseURL] : [])
         self.session = session
         self.retryDelay = retryDelay
         self.cache = cache
+        self.registry = registry
     }
     func clearCache() { cache.clear() }
     func fetchSkipSegments(bvid: String, cid: Int) async throws -> [SponsorBlockSegment] {
@@ -1986,27 +2537,38 @@ nonisolated final class SponsorBlockService: @unchecked Sendable {
         let normalizedCategories = Array(Set(categories.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty })).sorted()
         guard !normalizedCategories.isEmpty else { return [] }
-        let primaryServer = serverURL ?? baseURL
-        let cacheKey = "\(primaryServer.absoluteString)|\(bvid)|\(cid)|\(normalizedCategories.joined(separator: ","))"
+        let usesDynamicAutoPool = serverURL == nil && baseURL == SponsorBlockServerPolicy.defaultBaseURL
+            && !hasExplicitBackupOverride
+        let cacheScope = usesDynamicAutoPool ? "auto" : (serverURL ?? baseURL).absoluteString
+        let cacheKey = "\(cacheScope)|\(bvid)|\(cid)|\(normalizedCategories.joined(separator: ","))"
         if useCache, let cached = cache.get(key: cacheKey) { return cached }
         let serverChain: [URL]
-        if primaryServer == SponsorBlockServerPolicy.defaultBaseURL {
-            let backups = backupBaseURLs.isEmpty ? [SponsorBlockServerPolicy.backupBaseURL] : backupBaseURLs
-            serverChain = [primaryServer] + backups.filter { $0 != primaryServer }
-        } else if serverURL == nil {
-            serverChain = [baseURL] + backupBaseURLs.filter { $0 != baseURL }
+        if usesDynamicAutoPool {
+            let dynamicServers = await registry.orderedAutoServerURLs(forWrite: false)
+            let resolved = Array(dynamicServers.prefix(Self.maxAutoFailoverServers))
+            serverChain = resolved.isEmpty
+                ? [SponsorBlockServerPolicy.defaultBaseURL, SponsorBlockServerPolicy.backupBaseURL]
+                : resolved
+        } else if let serverURL {
+            serverChain = [serverURL]
         } else {
-            serverChain = [primaryServer]
+            serverChain = [baseURL] + backupBaseURLs.filter { $0 != baseURL }
         }
+        guard !serverChain.isEmpty else { return [] }
         var lastError: Error = URLError(.unknown)
         for (index, server) in serverChain.enumerated() {
             let isLastServer = index == serverChain.count - 1
-            let maxAttempts = (serverChain.count == 1) ? 3 : (isLastServer ? 2 : 2)
+            let maxAttempts = (serverChain.count == 1) ? 3 : 2
             for attempt in 0..<maxAttempts {
                 try Task.checkCancellation()
+                let attemptStart = CFAbsoluteTimeGetCurrent()
                 do {
                     let segments = try await fetchSkipSegmentsOnce(
                         serverBaseURL: server, bvid: bvid, cid: cid, categories: normalizedCategories)
+                    let elapsedMs = max(1, Int(((CFAbsoluteTimeGetCurrent() - attemptStart) * 1000).rounded()))
+                    if usesDynamicAutoPool {
+                        await registry.recordSuccess(for: server, latencyMilliseconds: elapsedMs)
+                    }
                     if useCache { cache.set(key: cacheKey, segments: segments) }
                     return segments
                 } catch {
@@ -2032,6 +2594,9 @@ nonisolated final class SponsorBlockService: @unchecked Sendable {
                     if shouldRetrySameServer, attempt + 1 < maxAttempts {
                         if retryDelay > .zero { try await Task.sleep(for: retryDelay) }
                         continue
+                    }
+                    if usesDynamicAutoPool && shouldFailover {
+                        await registry.recordFailure(for: server)
                     }
                     if !isLastServer && shouldFailover { break }
                     throw error
@@ -2076,26 +2641,33 @@ nonisolated final class SponsorBlockService: @unchecked Sendable {
         }.filter(\.isSkippable).sorted { $0.startTime < $1.startTime }
     }
     func checkServerStatus(baseURL: URL) async -> SponsorBlockServerStatus {
-        let start = CFAbsoluteTimeGetCurrent()
-        for endpointName in ["status", "status/uptime"] {
+        await Self.probeServerStatus(baseURL: baseURL, session: session)
+    }
+    static func probeServerStatus(baseURL: URL, session: URLSession = sharedSession) async -> SponsorBlockServerStatus {
+        for endpointName in ["ready", "status", "status/uptime"] {
             guard let url = SponsorBlockServerPolicy.endpointURL(baseURL: baseURL, endpoint: endpointName) else {
                 return SponsorBlockServerStatus(reachable: false, latencyMilliseconds: nil, message: "服务器地址无效")
             }
+            let start = CFAbsoluteTimeGetCurrent()
             var request = URLRequest(url: url)
             request.timeoutInterval = 5
-            applySponsorBlockHeaders(to: &request)
+            applyDefaultHeaders(to: &request)
             do {
                 let (data, response) = try await session.data(for: request)
                 let elapsedMs = max(1, Int(((CFAbsoluteTimeGetCurrent() - start) * 1000).rounded()))
                 guard let httpResponse = response as? HTTPURLResponse else {
                     return SponsorBlockServerStatus(reachable: false, latencyMilliseconds: nil, message: "响应无效")
                 }
+                if httpResponse.statusCode == 503 && endpointName == "ready" {
+                    return SponsorBlockServerStatus(
+                        reachable: false, latencyMilliseconds: elapsedMs, message: "节点同步中（HTTP 503）")
+                }
                 if httpResponse.statusCode == 404 {
                     if Self.isHTML404Response(httpResponse, data: data) {
                         return SponsorBlockServerStatus(
                             reachable: false, latencyMilliseconds: elapsedMs, message: "服务器返回异常 404")
                     }
-                    if endpointName == "status" { continue }
+                    if endpointName != "status/uptime" { continue }
                     return SponsorBlockServerStatus(reachable: false, latencyMilliseconds: elapsedMs, message: "HTTP 404")
                 }
                 if (200...299).contains(httpResponse.statusCode) && !Self.isHTML404Response(httpResponse, data: data) {
@@ -2111,7 +2683,20 @@ nonisolated final class SponsorBlockService: @unchecked Sendable {
         return SponsorBlockServerStatus(reachable: false, latencyMilliseconds: nil, message: "无法连接")
     }
     func reportViewed(uuid: String, serverBaseURL: URL? = nil) async {
-        let targetBase = serverBaseURL ?? baseURL
+        let trimmedUUID = uuid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedUUID.isEmpty else { return }
+        let targetBase: URL
+        if let serverBaseURL {
+            if await registry.isReadOnly(serverBaseURL: serverBaseURL) {
+                targetBase = await registry.firstWritableServerURL()
+            } else {
+                targetBase = serverBaseURL
+            }
+        } else if baseURL == SponsorBlockServerPolicy.defaultBaseURL && !hasExplicitBackupOverride {
+            targetBase = await registry.firstWritableServerURL()
+        } else {
+            targetBase = baseURL
+        }
         guard let url = SponsorBlockServerPolicy.endpointURL(baseURL: targetBase, endpoint: "viewedVideoSponsorTime")
         else { return }
         var request = URLRequest(url: url)
@@ -2123,6 +2708,9 @@ nonisolated final class SponsorBlockService: @unchecked Sendable {
         _ = try? await session.data(for: request)
     }
     private func applySponsorBlockHeaders(to request: inout URLRequest) {
+        Self.applyDefaultHeaders(to: &request)
+    }
+    static func applyDefaultHeaders(to request: inout URLRequest) {
         request.setValue("https://github.com/Rone89/cilicili", forHTTPHeaderField: "Origin")
         request.setValue(Self.appVersion, forHTTPHeaderField: "x-ext-version")
         request.setValue("cilicili/\(Self.appVersion)", forHTTPHeaderField: "User-Agent")

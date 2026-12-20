@@ -88,21 +88,13 @@ private struct BiliPlayerClearGlassModifier<GlassShape: Shape>: ViewModifier {
                     Color.white.opacity(PlayerClearGlassLegibilityPolicy.reducedTransparencyBorderOpacity),
                     lineWidth: 0.75)
             }
-        } else if #available(iOS 26, *) {
+        } else {
             if addsDimmingBacking {
                 content
                     .background(Color.black.opacity(PlayerClearGlassLegibilityPolicy.dimmingBackingOpacity), in: shape)
                     .glassEffect(.clear.interactive(interactive), in: shape)
             } else {
                 content.glassEffect(.clear.interactive(interactive), in: shape)
-            }
-        } else {
-            if addsDimmingBacking {
-                content
-                    .background(Color.black.opacity(PlayerClearGlassLegibilityPolicy.dimmingBackingOpacity), in: shape)
-                    .background(.ultraThinMaterial, in: shape)
-            } else {
-                content.background(.ultraThinMaterial, in: shape)
             }
         }
     }
@@ -132,9 +124,86 @@ nonisolated struct PlayerControlsOverlayPresentation: Equatable {
     }
 }
 
+enum PlayerFullscreenBottomEdgeGeometry {
+    static let defaultMinimumTrackWidth: CGFloat = 120
+
+    static func straightEdgeHorizontalInset(
+        bottomLeftRadius: CGFloat,
+        bottomRightRadius: CGFloat,
+        containerWidth: CGFloat,
+        minimumTrackWidth: CGFloat = defaultMinimumTrackWidth
+    ) -> CGFloat {
+        let rawInset = max(bottomLeftRadius, bottomRightRadius)
+        guard rawInset.isFinite, rawInset > 0 else { return 0 }
+        guard containerWidth.isFinite, containerWidth > 0 else { return rawInset }
+        let maxAllowedInset = max(0, (containerWidth - minimumTrackWidth) / 2)
+        return min(rawInset, maxAllowedInset)
+    }
+}
+
+private struct PlayerFullscreenBottomCornerInsetReader: UIViewRepresentable {
+    let isEnabled: Bool
+    let onInsetChange: (CGFloat) -> Void
+
+    func makeUIView(context: Context) -> ConcentricCornerProbeView {
+        let view = ConcentricCornerProbeView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        view.onInsetChange = onInsetChange
+        view.isProbeEnabled = isEnabled
+        return view
+    }
+
+    func updateUIView(_ uiView: ConcentricCornerProbeView, context: Context) {
+        uiView.onInsetChange = onInsetChange
+        uiView.isProbeEnabled = isEnabled
+        uiView.reportEffectiveInsetIfNeeded()
+    }
+
+    final class ConcentricCornerProbeView: UIView {
+        var onInsetChange: ((CGFloat) -> Void)?
+        var isProbeEnabled = false
+        private var lastReportedInset: CGFloat = -1
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            cornerConfiguration = .corners(radius: .containerConcentric())
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            reportEffectiveInsetIfNeeded()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            reportEffectiveInsetIfNeeded()
+        }
+
+        func reportEffectiveInsetIfNeeded() {
+            let inset: CGFloat
+            if isProbeEnabled {
+                let bl = effectiveRadius(corner: .bottomLeft)
+                let br = effectiveRadius(corner: .bottomRight)
+                inset = PlayerFullscreenBottomEdgeGeometry.straightEdgeHorizontalInset(
+                    bottomLeftRadius: bl, bottomRightRadius: br, containerWidth: bounds.width)
+            } else {
+                inset = 0
+            }
+            guard abs(inset - lastReportedInset) > 0.25 else { return }
+            lastReportedInset = inset
+            let callback = onInsetChange
+            DispatchQueue.main.async { callback?(inset) }
+        }
+    }
+}
+
 struct BiliPlayerControlsOverlayLayer: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.playerNativeControlMetrics) private var controlMetrics
+    @State private var fullscreenBottomStraightEdgeInset: CGFloat = 0
     @AppStorage(LibraryStore.playerControlEdgeScrimEnabledKey) private var isEdgeScrimEnabled = true
     @ObservedObject private var scrubState: PlayerScrubChromeState
     let state: BiliPlayerSurfaceChromeState
@@ -144,6 +213,8 @@ struct BiliPlayerControlsOverlayLayer: View {
     let usesFullscreenSafeArea, usesEdgeToEdgeBottomProgress, allowsProgressOnlyOverlay: Bool
     let fullscreenSafeAreaOverride: EdgeInsets?
     private static let idleScrubState = PlayerScrubChromeState()
+    private static let topChromeSlideTransition = AnyTransition.opacity.combined(with: .offset(y: -4))
+    private static let bottomControlsSlideTransition = AnyTransition.opacity.combined(with: .offset(y: 6))
     init(state: BiliPlayerSurfaceChromeState, playbackControls: AnyView, usesFullscreenSafeArea: Bool = false,
         usesEdgeToEdgeBottomProgress: Bool = false, scrubState: PlayerScrubChromeState? = nil,
         allowsProgressOnlyOverlay: Bool = true, fullscreenSafeAreaOverride: EdgeInsets? = nil,
@@ -178,8 +249,8 @@ struct BiliPlayerControlsOverlayLayer: View {
         let topPad: CGFloat = usesFullscreenChromeSpacing ? 14 : 10
         let topGlideOffset: CGFloat = reduceMotion ? 0 : (1 - presentation.auxiliaryChromeOpacity) * -4
         let bottomGlideOffset: CGFloat = reduceMotion ? 0 : (1 - presentation.playbackControlsContainerOpacity) * 6
-        let topChromeTransition: AnyTransition = reduceMotion ? .identity : .opacity.combined(with: .offset(y: -4))
-        let bottomControlsTransition: AnyTransition = reduceMotion ? .identity : .opacity.combined(with: .offset(y: 6))
+        let topChromeTransition: AnyTransition = reduceMotion ? .identity : Self.topChromeSlideTransition
+        let bottomControlsTransition: AnyTransition = reduceMotion ? .identity : Self.bottomControlsSlideTransition
         ZStack(alignment: .bottom) {
             Group {
                 if isEdgeScrimEnabled, presentation.showsAuxiliaryChrome {
@@ -231,10 +302,18 @@ struct BiliPlayerControlsOverlayLayer: View {
                 {
                     idleBottomProgressBar
                         .frame(maxWidth: .infinity, alignment: .bottom)
-                        .padding(.horizontal, 0)
-                        .padding(.bottom, usesFullscreenChromeSpacing ? bottomInset : 0)
+                        .padding(.horizontal, usesFullscreenChromeSpacing ? fullscreenBottomStraightEdgeInset : 0)
+                        .padding(.bottom, 0)
                         .transition(.opacity)
                 }
+            }
+            .background {
+                PlayerFullscreenBottomCornerInsetReader(isEnabled: usesFullscreenChromeSpacing) { inset in
+                    if abs(fullscreenBottomStraightEdgeInset - inset) > 0.25 {
+                        fullscreenBottomStraightEdgeInset = inset
+                    }
+                }
+                .allowsHitTesting(false)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: showsIdleBottomProgressBar)
@@ -298,10 +377,11 @@ struct BiliPlayerSurfaceOverlayLayer: View {
     var chapterSnapshotFrame: CGRect? = nil
     var chapterSnapshotCanvasSize: CGSize? = nil
     var chapterSnapshotAnimation: Animation? = nil
+    private static let overlayScaleTransition = AnyTransition.opacity.combined(with: .scale(scale: 0.96))
     var body: some View {
         let topAccessoryPadding = max(0, state.contentInsets.top) + (state.presentation == .embedded ? 10 : 16)
         let overlayTransition: AnyTransition =
-            reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96))
+            reduceMotion ? .opacity : Self.overlayScaleTransition
         let sponsorBottomClearance: CGFloat =
             max(0, state.contentInsets.bottom) + state.controlsBottomLift
             + (state.showsActivePlaybackControls ? 68 : 20)

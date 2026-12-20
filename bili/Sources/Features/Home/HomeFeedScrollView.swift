@@ -199,7 +199,7 @@ struct HomeFeedScrollView<FeedContent: View>: View {
             ScrollView {
                 VStack(spacing: 0) {
                     ZStack(alignment: .top) {
-                        if viewModel.mode == .recommend { feedStateContent } else { feedStateContent }
+                        feedStateContent
                     }.clipped().padding(.bottom, 18)
                 }.padding(.top, 6).padding(.trailing, trailingChromeClearance).id(HomeFeedScrollAnchor.top).background {
                     NativeFeedRefreshControlTrigger(
@@ -501,7 +501,6 @@ struct LowThresholdPullToRefreshBridge: UIViewRepresentable {
         private var action: @MainActor () async -> Void
         private weak var attachedScrollView: UIScrollView?
         private weak var activeRefreshControl: UIRefreshControl?
-        private var contentOffsetObservation: NSKeyValueObservation?
         private var attachRetryTask: Task<Void, Never>?
         private var refreshTask: Task<Void, Never>?
         private var didTriggerForCurrentDrag = false
@@ -540,8 +539,6 @@ struct LowThresholdPullToRefreshBridge: UIViewRepresentable {
             refreshTask = nil
             activeRefreshControl?.endRefreshing()
             activeRefreshControl = nil
-            contentOffsetObservation?.invalidate()
-            contentOffsetObservation = nil
             attachedScrollView?.panGestureRecognizer.removeTarget(self, action: #selector(handlePan(_:)))
             attachedScrollView = nil
             didTriggerForCurrentDrag = false
@@ -564,18 +561,9 @@ struct LowThresholdPullToRefreshBridge: UIViewRepresentable {
 
         private func attach(to scrollView: UIScrollView) {
             guard scrollView !== attachedScrollView else { return }
-            contentOffsetObservation?.invalidate()
-            contentOffsetObservation = nil
             attachedScrollView?.panGestureRecognizer.removeTarget(self, action: #selector(handlePan(_:)))
             attachedScrollView = scrollView
             scrollView.panGestureRecognizer.addTarget(self, action: #selector(handlePan(_:)))
-            contentOffsetObservation = scrollView.observe(\.contentOffset, options: [.new]) {
-                [weak self, weak scrollView] _, _ in
-                MainActor.assumeIsolated {
-                    guard let self, let scrollView else { return }
-                    self.evaluatePull(in: scrollView)
-                }
-            }
         }
 
         @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
@@ -601,7 +589,8 @@ struct LowThresholdPullToRefreshBridge: UIViewRepresentable {
             guard isEnabled, !didTriggerForCurrentDrag, refreshTask == nil,
                 let refreshControl = scrollView.refreshControl
             else { return }
-            let topOverscroll = max(0, -(scrollView.contentOffset.y + scrollView.adjustedContentInset.top))
+            let topOverscroll = -(scrollView.contentOffset.y + scrollView.adjustedContentInset.top)
+            guard topOverscroll >= LowThresholdPullToRefreshPolicy.triggerOverscrollDistance else { return }
             let translation = scrollView.panGestureRecognizer.translation(in: scrollView)
             guard LowThresholdPullToRefreshPolicy.shouldTrigger(
                 topOverscroll: topOverscroll,

@@ -3541,6 +3541,9 @@ struct CachedRemoteImage<Content: View, Placeholder: View>: View {
             if let image = RemoteImageDecodedMemoryStore.shared.image(
                 for: candidateURL, scale: scale, targetPixelSize: targetPixelSize)
             {
+                if displayCachePolicy.retainsImage {
+                    RemoteImageDisplayMemoryCache.shared.store(image, for: identity)
+                }
                 return image
             }
         }
@@ -3821,11 +3824,14 @@ actor RemoteImageCache {
         var waiters: [UUID: ImageLoadWaiter]
     }
     private var inFlight: [ImageCacheKey: InFlightImageLoad] = [:]
+    private var inFlightKeysByIdentity: [String: Set<ImageCacheKey>] = [:]
     private var diskRequests = BoundedLRUDictionary<ImageCacheKey, URLRequest>()
     private var hits = 0, misses = 0, stores = 0, evictions = 0, inFlightReuseCount = 0, loadTaskCount = 0
     private var failedLoads: [ImageCacheKey: Date] = [:]
     private var avifUnsupportedBaseIdentities = Set<String>()
     private var appliedBudget: RemoteImageAdaptiveBudget?
+    private var lastAdaptiveBudgetCheckUptime: TimeInterval = 0
+    private let adaptiveBudgetCheckInterval: TimeInterval = 2.0
     private var diskTrimTask, preconnectTask: Task<Void, Never>?
     private var session: URLSession
     private let makeSession: @Sendable () -> URLSession
@@ -3868,7 +3874,7 @@ actor RemoteImageCache {
             fastDiskCache?.updateCapacity(initialBudget.diskCapacity)
         }
     #endif
-    func applyAdaptiveBudget() { applyAdaptiveBudgetIfNeeded() }
+    func applyAdaptiveBudget() { applyAdaptiveBudgetIfNeeded(force: true) }
     func clearMemoryCache(cancelInFlight: Bool = false) {
         let evicted = decodedMemoryStore.clear()
         if RemoteImageDiagnosticsSettings.isRecordingEnabled { evictions += evicted }
@@ -3886,7 +3892,7 @@ actor RemoteImageCache {
         await task.value
     }
     func refreshNetworkSessionForPathChange() {
-        applyAdaptiveBudgetIfNeeded()
+        applyAdaptiveBudgetIfNeeded(force: true)
         RemoteImageCDNHealthMemory.shared.reset()
         preconnectTask?.cancel()
         preconnectTask = nil
@@ -3898,6 +3904,7 @@ actor RemoteImageCache {
     private func cancelAllInFlightLoads() {
         let activeLoads = Array(inFlight.values)
         inFlight.removeAll()
+        inFlightKeysByIdentity.removeAll()
         failedLoads.removeAll()
         for load in activeLoads {
             load.task.cancel()
@@ -4010,13 +4017,13 @@ actor RemoteImageCache {
     func load(url: URL, scale: CGFloat, targetPixelSize: Int? = nil, cachePolicy: RemoteImageCachePolicy = .standard,
         priority: RemoteImageLoadPriority = .visible, decodePolicy: RemoteImageDecodePolicy = .standard
     ) async -> UIImage? {
-        applyAdaptiveBudgetIfNeeded()
         if cachePolicy == .standard,
             let cached = cachedImage(
                 for: url, scale: scale, targetPixelSize: targetPixelSize, decodePolicy: decodePolicy) {
             if RemoteImageDiagnosticsSettings.isRecordingEnabled { hits += 1 }
             return cached
         }
+        applyAdaptiveBudgetIfNeeded()
         if priority != .visible || RemoteImageDiagnosticsSettings.isRecordingEnabled {
             await RemoteImageLoadSuppressionGate.shared.waitUntilAllowed(priority: priority)
         }
@@ -4133,31 +4140,47 @@ actor RemoteImageCache {
                 diskRequests.touch(targetKey)
                 return
             }
-            inFlight[key] = makeLoadTask(key: key, url: url, originalURL: originalURL, scale: scale,
+            insertInFlight(makeLoadTask(key: key, url: url, originalURL: originalURL, scale: scale,
                 targetPixelSize: targetPixelSize, cachePolicy: cachePolicy, priority: priority,
-                decodePolicy: decodePolicy, initialWaiterID: waiterID, initialContinuation: continuation)
+                decodePolicy: decodePolicy, initialWaiterID: waiterID, initialContinuation: continuation), for: key)
         }
         assertIsolated()
         return result
     }
+    private func insertInFlight(_ load: InFlightImageLoad, for key: ImageCacheKey) {
+        inFlight[key] = load
+        inFlightKeysByIdentity[key.identity, default: []].insert(key)
+    }
+    private func removeInFlight(for key: ImageCacheKey) {
+        inFlight[key] = nil
+        guard var keys = inFlightKeysByIdentity[key.identity] else { return }
+        keys.remove(key)
+        if keys.isEmpty {
+            inFlightKeysByIdentity.removeValue(forKey: key.identity)
+        } else {
+            inFlightKeysByIdentity[key.identity] = keys
+        }
+    }
     private func reusableInFlightKey(for key: ImageCacheKey) -> ImageCacheKey? {
         if inFlight[key] != nil { return key }
-        guard let requestedPixelSize = key.targetPixelSize else { return nil }
-        let matchingSizes = inFlight.keys.compactMap { candidate -> Int? in
-            guard candidate.identity == key.identity else { return nil }
-            return candidate.targetPixelSize ?? 0
-        }
+        guard let requestedPixelSize = key.targetPixelSize,
+            let candidateKeys = inFlightKeysByIdentity[key.identity],
+            !candidateKeys.isEmpty
+        else { return nil }
+        let matchingSizes = candidateKeys.map { $0.targetPixelSize ?? 0 }
         guard let bestPixelSize = RemoteImageBucketCoalescingPolicy.reusableLargerBucket(
             requestedPixelSize: requestedPixelSize, availablePixelSizes: matchingSizes)
         else { return nil }
-        return inFlight.keys.first {
-            $0.identity == key.identity && ($0.targetPixelSize ?? 0) == bestPixelSize
-        }
+        return candidateKeys.first { ($0.targetPixelSize ?? 0) == bestPixelSize }
     }
     private func cancelWaiter(_ waiterID: UUID, for key: ImageCacheKey) {
         let resolvedKey: ImageCacheKey
-        if inFlight[key] != nil {
+        if inFlight[key]?.waiters[waiterID] != nil {
             resolvedKey = key
+        } else if let candidateKeys = inFlightKeysByIdentity[key.identity],
+            let coalesced = candidateKeys.first(where: { inFlight[$0]?.waiters[waiterID] != nil })
+        {
+            resolvedKey = coalesced
         } else if let coalesced = inFlight.first(where: { $0.value.waiters[waiterID] != nil })?.key {
             resolvedKey = coalesced
         } else {
@@ -4165,7 +4188,7 @@ actor RemoteImageCache {
         }
         guard var load = inFlight[resolvedKey], let waiter = load.waiters.removeValue(forKey: waiterID) else { return }
         if load.waiters.isEmpty {
-            inFlight[resolvedKey] = nil
+            removeInFlight(for: resolvedKey)
             diskRequests.removeValue(forKey: resolvedKey)
             load.task.cancel()
         } else {
@@ -4181,7 +4204,7 @@ actor RemoteImageCache {
     }
     private func finish(key: ImageCacheKey, loadID: UUID, result: ImageTaskResult) {
         guard let load = inFlight[key], load.id == loadID else { return }
-        inFlight[key] = nil
+        removeInFlight(for: key)
         switch result {
         case .image(let image, let sourcePixelSize, let allowsCaching):
             failedLoads[key] = nil
@@ -4328,7 +4351,12 @@ actor RemoteImageCache {
         failedLoads[key] = nil
         return false
     }
-    private func applyAdaptiveBudgetIfNeeded() {
+    private func applyAdaptiveBudgetIfNeeded(force: Bool = false) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force, appliedBudget != nil, now - lastAdaptiveBudgetCheckUptime < adaptiveBudgetCheckInterval {
+            return
+        }
+        lastAdaptiveBudgetCheckUptime = now
         RemoteImageDecodePool.applyAdaptiveEnvironment(PlaybackEnvironment.current)
         let budget = RemoteImageAdaptiveBudget.current
         guard appliedBudget != budget else { return }

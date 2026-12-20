@@ -1055,8 +1055,32 @@ struct SponsorBlockSettingsView: View {
     @State private var customServerDraft = ""
     @State private var serverInputMessage: String?
     @State private var isTestingServer = false
+    @State private var isRefreshingNodes = false
+    @State private var isProbingAllNodes = false
     @State private var serverStatus: SponsorBlockServerStatus?
     @State private var cacheClearedMessage: String?
+    @State private var registryNodes: [SponsorBlockServerNode] = SponsorBlockServerListSnapshot.bundledFallback.servers
+    @State private var nodeHealthByURL: [URL: SponsorBlockNodeHealth] = [:]
+    @State private var lastUpdatedAt: Date?
+    @State private var connectivityTask: Task<Void, Never>?
+
+    private var isAutoRouting: Bool {
+        libraryStore.sponsorBlockConfig.usesAutoServerRouting
+    }
+
+    private var currentPinnedNode: SponsorBlockServerNode? {
+        guard !isAutoRouting,
+            let url = SponsorBlockServerPolicy.normalizeServerURL(libraryStore.sponsorBlockServerURL)
+        else { return nil }
+        return registryNodes.first { $0.apiBaseURL == url }
+    }
+
+    private var currentRoutingSummary: String {
+        if isAutoRouting { return "自动优选（动态社区节点池）" }
+        if let pinned = currentPinnedNode { return pinned.host }
+        return libraryStore.sponsorBlockConfig.resolvedServerURL.host
+            ?? libraryStore.sponsorBlockConfig.resolvedServerURL.absoluteString
+    }
 
     var body: some View {
         Form {
@@ -1083,24 +1107,70 @@ struct SponsorBlockSettingsView: View {
 
             if libraryStore.sponsorBlockEnabled && libraryStore.sponsorBlockDataSourceMode != .localOnly {
                 Section {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("当前主服务器")
-                        Text(libraryStore.sponsorBlockConfig.resolvedServerURL.absoluteString)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+                    NavigationLink {
+                        SponsorBlockServerPickerView(libraryStore: libraryStore)
+                    } label: {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("社区节点路由")
+                                Text(currentRoutingSummary)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if isAutoRouting {
+                                SponsorBlockPillBadge(text: "自动", tint: libraryStore.appTintColor)
+                            } else if let pinned = currentPinnedNode {
+                                SponsorBlockPillBadge(
+                                    text: pinned.role == .primary ? "主节点" : "镜像",
+                                    tint: pinned.role == .primary ? libraryStore.appTintColor : .secondary)
+                            } else {
+                                SponsorBlockPillBadge(text: "自定义", tint: .secondary)
+                            }
+                        }
                     }
-                    TextField("自定义服务器地址（留空使用默认）", text: $customServerDraft)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            Task { await refreshNodeList() }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isRefreshingNodes { ProgressView().controlSize(.small) }
+                                else { Image(systemName: "arrow.clockwise") }
+                                Text("刷新节点列表")
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isRefreshingNodes)
+
+                        Button {
+                            Task { await probeAllNodes() }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isProbingAllNodes { ProgressView().controlSize(.small) }
+                                else { Image(systemName: "speedometer") }
+                                Text("全部测速")
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isProbingAllNodes)
+                    }
+                    .padding(.vertical, 2)
+
+                    TextField("自定义服务器地址（留空使用自动优选）", text: $customServerDraft)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
                         .submitLabel(.done)
                         .onSubmit { saveCustomServerURL() }
                     Button("保存服务器地址") { saveCustomServerURL() }
-                    if libraryStore.sponsorBlockConfig.usesCustomServer {
-                        Button("恢复默认服务器", role: .destructive) {
+                    if !isAutoRouting {
+                        Button("恢复自动优选", role: .destructive) {
                             customServerDraft = ""
                             libraryStore.setSponsorBlockServerURL("")
-                            serverInputMessage = "已恢复默认服务器（bsb.prts.cc）"
+                            serverInputMessage = "已恢复自动优选（动态社区节点池）"
                             serverStatus = nil
                         }
                     }
@@ -1111,7 +1181,7 @@ struct SponsorBlockSettingsView: View {
                         testServerConnectivity()
                     } label: {
                         HStack {
-                            MineSettingsLabel(isTestingServer ? "正在测试连通性..." : "测试服务器连通性")
+                            MineSettingsLabel(isTestingServer ? "正在测试连通性..." : "测试当前服务器连通性")
                             Spacer()
                             if isTestingServer { ProgressView() }
                         }
@@ -1131,7 +1201,7 @@ struct SponsorBlockSettingsView: View {
                 } header: {
                     MineSettingsSectionHeader("远程社区服务器")
                 } footer: {
-                    Text("默认使用 bsb.prts.cc，异常时自动切换至备用服务器 bsb.mugendaimewtype.com。")
+                    Text(registryFooterText)
                 }
             }
 
@@ -1171,15 +1241,71 @@ struct SponsorBlockSettingsView: View {
         }
         .navigationTitle("空降助手")
         .mineSettingsFormChrome(tint: libraryStore.appTintColor)
-        .onAppear { customServerDraft = libraryStore.sponsorBlockServerURL }
-        .onChange(of: libraryStore.sponsorBlockServerURL) { _, next in customServerDraft = next }
+        .onAppear {
+            customServerDraft = libraryStore.sponsorBlockServerURL
+            let allowsRemote = libraryStore.sponsorBlockEnabled && libraryStore.sponsorBlockDataSourceMode != .localOnly
+            Task { await syncRegistryState(forceRefresh: false, allowsNetworkRefresh: allowsRemote) }
+        }
+        .onDisappear {
+            connectivityTask?.cancel()
+            connectivityTask = nil
+            isTestingServer = false
+        }
+        .onChange(of: libraryStore.sponsorBlockServerURL) { _, next in
+            connectivityTask?.cancel()
+            connectivityTask = nil
+            isTestingServer = false
+            customServerDraft = next
+            serverStatus = nil
+        }
+    }
+
+    private var registryFooterText: String {
+        let count = registryNodes.count
+        if let lastUpdatedAt {
+            let formatted = lastUpdatedAt.formatted(date: .abbreviated, time: .shortened)
+            return "当前节点池共 \(count) 个节点 · 上次同步：\(formatted)。自动优选优先使用主节点，异常时自动故障转移至低延迟镜像。"
+        }
+        return "当前节点池共 \(count) 个节点（含内置 12 节点快照）。自动优选优先使用主节点，异常时自动故障转移至低延迟镜像。"
+    }
+
+    private func syncRegistryState(forceRefresh: Bool, allowsNetworkRefresh: Bool = true) async {
+        if allowsNetworkRefresh {
+            await SponsorBlockServerRegistry.shared.refreshNodes(force: forceRefresh)
+        }
+        registryNodes = await SponsorBlockServerRegistry.shared.nodes()
+        nodeHealthByURL = await SponsorBlockServerRegistry.shared.healthSnapshot()
+        lastUpdatedAt = await SponsorBlockServerRegistry.shared.lastUpdatedAt()
+    }
+
+    private func refreshNodeList() async {
+        isRefreshingNodes = true
+        defer { isRefreshingNodes = false }
+        await syncRegistryState(forceRefresh: true)
+        serverInputMessage = "节点列表已更新（共 \(registryNodes.count) 个节点）"
+    }
+
+    private func probeAllNodes() async {
+        isProbingAllNodes = true
+        defer { isProbingAllNodes = false }
+        let results = await SponsorBlockServerRegistry.shared.probeAllNodes()
+        nodeHealthByURL = await SponsorBlockServerRegistry.shared.healthSnapshot()
+        let reachableCount = results.filter(\.reachable).count
+        serverInputMessage = "测速完成：\(reachableCount)/\(results.count) 个节点可用"
     }
 
     private func saveCustomServerURL() {
         let trimmed = customServerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             libraryStore.setSponsorBlockServerURL("")
-            serverInputMessage = "已恢复默认服务器（bsb.prts.cc）"
+            serverInputMessage = "已恢复自动优选（动态社区节点池）"
+            serverStatus = nil
+            return
+        }
+        if SponsorBlockServerPolicy.isRetiredServerURL(trimmed) {
+            customServerDraft = ""
+            libraryStore.setSponsorBlockServerURL("")
+            serverInputMessage = "该旧节点已停用，已恢复自动优选"
             serverStatus = nil
             return
         }
@@ -1187,28 +1313,231 @@ struct SponsorBlockSettingsView: View {
             serverInputMessage = "请输入有效的 http:// 或 https:// 服务器地址"
             return
         }
-        if !SponsorBlockServerPolicy.isCustomServerURL(normalized.absoluteString) {
-            customServerDraft = ""
-            libraryStore.setSponsorBlockServerURL("")
-            serverInputMessage = "已切换为默认服务器（bsb.prts.cc）"
-        } else {
-            customServerDraft = normalized.absoluteString
-            libraryStore.setSponsorBlockServerURL(normalized.absoluteString)
-            serverInputMessage = "已保存：\(normalized.absoluteString)"
-        }
+        customServerDraft = normalized.absoluteString
+        libraryStore.setSponsorBlockServerURL(normalized.absoluteString)
+        serverInputMessage = "已固定节点：\(normalized.host ?? normalized.absoluteString)"
         serverStatus = nil
     }
 
     private func testServerConnectivity() {
+        connectivityTask?.cancel()
         isTestingServer = true
         serverStatus = nil
-        let targetURL = libraryStore.sponsorBlockConfig.resolvedServerURL
-        Task {
+        let usesAuto = isAutoRouting
+        let pinnedURL = libraryStore.sponsorBlockConfig.resolvedServerURL
+        connectivityTask = Task {
+            let targetURL: URL
+            if usesAuto {
+                targetURL = await SponsorBlockServerRegistry.shared.orderedAutoServerURLs(forWrite: false).first
+                    ?? SponsorBlockServerPolicy.defaultBaseURL
+            } else {
+                targetURL = pinnedURL
+            }
+            guard !Task.isCancelled else { return }
             let status = await SponsorBlockService.shared.checkServerStatus(baseURL: targetURL)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
                 serverStatus = status
                 isTestingServer = false
+                connectivityTask = nil
             }
         }
+    }
+}
+
+struct SponsorBlockServerPickerView: View {
+    @ObservedObject var libraryStore: LibraryStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var nodes: [SponsorBlockServerNode] = SponsorBlockServerListSnapshot.bundledFallback.servers
+    @State private var healthByURL: [URL: SponsorBlockNodeHealth] = [:]
+    @State private var isRefreshing = false
+    @State private var isProbing = false
+
+    private var isAutoSelected: Bool {
+        libraryStore.sponsorBlockConfig.usesAutoServerRouting
+    }
+
+    private var primaryNodes: [SponsorBlockServerNode] {
+        nodes.filter { $0.role == .primary }
+    }
+
+    private var mirrorNodes: [SponsorBlockServerNode] {
+        nodes.filter { $0.role != .primary }
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Button {
+                    libraryStore.setSponsorBlockServerURL("")
+                    dismiss()
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "sparkles")
+                            .foregroundStyle(libraryStore.appTintColor)
+                            .frame(width: 22)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("自动优选（推荐）")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Text("主节点优先，异常自动故障转移至低延迟镜像")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if isAutoSelected {
+                            Image(systemName: "checkmark")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(libraryStore.appTintColor)
+                        }
+                    }
+                }
+            } header: {
+                MineSettingsSectionHeader("路由模式")
+            }
+
+            if !primaryNodes.isEmpty {
+                Section {
+                    ForEach(primaryNodes) { node in nodeRow(node) }
+                } header: {
+                    MineSettingsSectionHeader("主节点")
+                }
+            }
+
+            if !mirrorNodes.isEmpty {
+                Section {
+                    ForEach(mirrorNodes) { node in nodeRow(node) }
+                } header: {
+                    MineSettingsSectionHeader("社区镜像节点")
+                }
+            }
+        }
+        .navigationTitle("选择社区节点")
+        .mineSettingsFormChrome(tint: libraryStore.appTintColor)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    Task {
+                        isRefreshing = true
+                        defer { isRefreshing = false }
+                        await SponsorBlockServerRegistry.shared.refreshNodes(force: true)
+                        nodes = await SponsorBlockServerRegistry.shared.nodes()
+                    }
+                } label: {
+                    if isRefreshing { ProgressView().controlSize(.small) }
+                    else { Image(systemName: "arrow.clockwise") }
+                }
+                .accessibilityLabel("刷新节点列表")
+                .disabled(isRefreshing)
+
+                Button {
+                    Task {
+                        isProbing = true
+                        defer { isProbing = false }
+                        _ = await SponsorBlockServerRegistry.shared.probeAllNodes()
+                        healthByURL = await SponsorBlockServerRegistry.shared.healthSnapshot()
+                    }
+                } label: {
+                    if isProbing { ProgressView().controlSize(.small) }
+                    else { Image(systemName: "speedometer") }
+                }
+                .accessibilityLabel("全部测速")
+                .disabled(isProbing)
+            }
+        }
+        .task {
+            nodes = await SponsorBlockServerRegistry.shared.nodes()
+            healthByURL = await SponsorBlockServerRegistry.shared.healthSnapshot()
+        }
+    }
+
+    private func nodeRow(_ node: SponsorBlockServerNode) -> some View {
+        let apiURL = node.apiBaseURL
+        let isSelected = !isAutoSelected && apiURL?.absoluteString.caseInsensitiveCompare(
+            libraryStore.sponsorBlockServerURL) == .orderedSame
+        let health = apiURL.flatMap { healthByURL[$0] }
+
+        return Button {
+            guard let apiURL else { return }
+            libraryStore.setSponsorBlockServerURL(apiURL.absoluteString)
+            dismiss()
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(node.host)
+                        .font(.body.monospaced().weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        if let region = node.region, !region.isEmpty {
+                            SponsorBlockPillBadge(text: region, tint: .secondary)
+                        }
+                        SponsorBlockPillBadge(text: modeLabel(node.mode), tint: modeTint(node.mode))
+                        if let provider = node.provider?.name, !provider.isEmpty, provider != node.region {
+                            Text(provider)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Spacer(minLength: 8)
+                latencyBadge(health)
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(libraryStore.appTintColor)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func modeLabel(_ mode: SponsorBlockServerMode) -> String {
+        switch mode {
+        case .readWrite: "读写"
+        case .upstreamFirst: "上游优先"
+        case .readOnly: "只读"
+        case .unknown: "未知"
+        }
+    }
+
+    private func modeTint(_ mode: SponsorBlockServerMode) -> Color {
+        switch mode {
+        case .readWrite: .green
+        case .upstreamFirst: .blue
+        case .readOnly: .orange
+        case .unknown: .secondary
+        }
+    }
+
+    @ViewBuilder
+    private func latencyBadge(_ health: SponsorBlockNodeHealth?) -> some View {
+        if let health {
+            if health.reachable, let ms = health.latencyMilliseconds {
+                Text("\(ms) ms")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(ms < 150 ? .green : (ms < 400 ? .orange : .red))
+            } else if health.reachable {
+                Text("可用").font(.caption.weight(.semibold)).foregroundStyle(.green)
+            } else {
+                Text("不可用").font(.caption.weight(.semibold)).foregroundStyle(.red)
+            }
+        } else {
+            Text("未测速").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct SponsorBlockPillBadge: View {
+    let text: String
+    let tint: Color
+
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.14), in: Capsule())
     }
 }

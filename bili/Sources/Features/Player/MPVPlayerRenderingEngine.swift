@@ -54,7 +54,7 @@ nonisolated enum MPVFrameDropPolicy {
     static func mode(for rate: Double, speedStatus: Int32) -> String? {
         guard speedStatus >= 0 else { return nil }
         // Let mpv skip non-reference frames only when high-speed playback falls behind.
-        return rate > 2 ? "decoder+vo" : "vo"
+        return rate >= 2 ? "decoder+vo" : "vo"
     }
 }
 

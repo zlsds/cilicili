@@ -9,7 +9,7 @@ final class MPV2x3xFrameDropOptimizationTests: XCTestCase {
         XCTAssertNil(MPVFrameDropPolicy.mode(for: 1, speedStatus: -12))
         XCTAssertNil(MPVFrameDropPolicy.mode(for: 3, speedStatus: -12))
         XCTAssertEqual(MPVFrameDropPolicy.mode(for: 3, speedStatus: 0), "decoder+vo")
-        XCTAssertEqual(MPVFrameDropPolicy.mode(for: 2, speedStatus: 0), "vo")
+        XCTAssertEqual(MPVFrameDropPolicy.mode(for: 2, speedStatus: 0), "decoder+vo")
         XCTAssertEqual(MPVFrameDropPolicy.mode(for: 1, speedStatus: 0), "vo")
     }
 

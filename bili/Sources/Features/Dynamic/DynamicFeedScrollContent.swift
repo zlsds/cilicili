@@ -445,6 +445,35 @@ struct DynamicTitleScrollSample: Equatable {
 
 // MARK: - List, Pagination & Skeletons
 
+private struct DynamicFeedListRow: View, Equatable {
+    let api: BiliAPIClient
+    let viewModel: DynamicViewModel
+    let cell: DynamicFeedCellModel
+    let contentWidth: CGFloat
+    let isLast: Bool
+    let isLoadMoreTrigger: Bool
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.cell == rhs.cell
+            && lhs.contentWidth == rhs.contentWidth
+            && lhs.isLast == rhs.isLast
+            && lhs.isLoadMoreTrigger == rhs.isLoadMoreTrigger
+            && lhs.api === rhs.api
+            && lhs.viewModel === rhs.viewModel
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            DynamicFeedCard(item: cell.item, display: cell.display, api: api, contentWidth: contentWidth).frame(
+                maxWidth: .infinity
+            ).padding(.vertical, 16).dynamicLoadMoreTask(if: isLoadMoreTrigger, id: cell.id) {
+                await viewModel.loadMoreIfNeeded(current: cell.item)
+            }
+            if !isLast { Divider().padding(.leading, 66) }
+        }
+    }
+}
+
 struct DynamicFeedItemsList: View {
     let api: BiliAPIClient
     let viewModel: DynamicViewModel
@@ -454,13 +483,14 @@ struct DynamicFeedItemsList: View {
         let lastID = cells.last?.id
         let triggerID = DynamicFeedPaginationSentinel.triggerID(in: cells)
         ForEach(cells) { cell in
-            VStack(spacing: 0) {
-                DynamicFeedCard(item: cell.item, display: cell.display, api: api, contentWidth: contentWidth).frame(
-                    maxWidth: .infinity
-                ).padding(.vertical, 16).dynamicLoadMoreTask(if: cell.id == triggerID || cell.id == lastID, id: cell.id)
-                { await viewModel.loadMoreIfNeeded(current: cell.item) }
-                if cell.id != lastID { Divider().padding(.leading, 66) }
-            }
+            DynamicFeedListRow(
+                api: api,
+                viewModel: viewModel,
+                cell: cell,
+                contentWidth: contentWidth,
+                isLast: cell.id == lastID,
+                isLoadMoreTrigger: cell.id == triggerID || cell.id == lastID
+            ).equatable()
         }
     }
 }

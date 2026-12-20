@@ -2,6 +2,23 @@
 
 更新于 2026-12-21（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-21 SponsorBlock 动态多节点路由、AppIntents/Spotlight、全屏底边圆角进度条、MPV 2x 按需跳帧与扩展模块合入（Build 1072，分支 `feat/lilite-polish-and-core-upgrades`）
+
+- **改动范围**（基于 `b7217469` Build `1071`，提取 `cilicili-20261221-030007.patch` 的 25 文件纯净增量并保留 1071 既有修复，修复 4 路独立 Gemini Helium High 审计及编译检出的全部 6 个 P0 与多处 P1，同时按用户要求合入 MPV 2.0× `decoder+vo` 策略改动，6 处目标同步升至 `2.2.3 (1072)`）：
+  1. **SponsorBlock 社区多节点动态路由与设置界面**（`DanmakuService.swift`、`MinePlaybackSettingsView.swift`、`LibraryStore.swift`、`VideoDetailPlayerLifecycleAndOrder.swift`、`SponsorBlockServerRegistryTests.swift`、`CommentPhaseTwoEnhancementTests.swift`）：
+     - 新增 `SponsorBlockServerRegistry`（12 节点内置快照、动态拉取+ETag 缓存、并发测速与指数退避冷却、自动故障转移及只读节点写回退）与 `SponsorBlockServerPickerView`。
+     - **P0/P1 修复**：`SponsorBlockServerRegistry` 全量静态成员与 `PersistedCache` 标 `nonisolated` 满足 Swift 6 SE-0466；`normalizeServerURL` 小写化 host；`sanitize(snapshot:)` 强制 `https` 且过滤回环/私网/链路本地地址防 SSRF/明文降级；`reportViewed` 在 `serverBaseURL == nil` 且自定义实例时尊重 `self.baseURL`；设置页关闭或 `.localOnly` 时不主动请求远程节点表，离页复位 `isTestingServer = false` 并补齐无障碍标签；更新 `CommentPhaseTwoEnhancementTests` mock 处理 `/ready` 404 回退 `/status`。
+  2. **AppIntents / Spotlight、全屏底边圆角进度条与界面/缓存微调**（`CiliciliAppIntentsAndSpotlight.swift`、`RootTabView.swift`、`BiliPlayerSurfaceOverlayLayer.swift`、`PlayerNativeControls.swift`、`DynamicFeedCard.swift`、`DynamicFeedScrollContent.swift`、`HomeFeedScrollView.swift`、`OfflineCacheManagementView.swift`、`OfflineVideoCacheStore.swift`、`AppUpdateService.swift`、`PerformanceServices.swift`）：
+     - 接入搜索/稍后再看/动态快捷指令及 Spotlight 索引解析、全屏同心圆角底部细进度条（拖动抬升 14pt）、动态/首页滚动与离线缓存存储异步统计、`AppUpdateService` 预编译正则（完整保留 `CiliciliDisableUpstreamUpdates`）及 `PerformanceServices` 2s 内存预算节流。
+     - **P0/P1 修复**：`CiliciliAppIntentsAndSpotlight.swift` 全部 `AppIntent`/`AppShortcutsProvider` 结构体与 `CiliciliSpotlightIndexer` 静态成员标 `nonisolated`；`RootTabView.swift` 补 `import Combine`（满足 `MEMBER_IMPORT_VISIBILITY`）并改用 `isAvailableRootTab`/`selectAvailableRootTab`/`selectRootPageFromMenu` 修复隐藏 Tab 路由失步。
+  3. **新增基础模块（已编译单测通过、待后续按需接入主 UI）**（`VideoAISummary.swift`、`PlayerKeyboardShortcuts.swift`、`CommunityQualityAndRemarks.swift`、`LiveTranslationAndSuperChat.swift`、`WatchLaterAndFavoritesRecovery.swift` 及对应 4 套单测）：
+     - **P0/P1 修复**：`VideoAISummary.swift` 将不存在的 `BiliRequestContext` 修正为 `cookieHeader: String? = nil`；`LiveTranslationSubtitleParser` 修复 `【说话人：】` 误判与带后缀弹幕误匹配，`LiveSuperChatQueue` 增加 `maxCapacity = 200` 上限；`DeadVideoRecoveryService` 补齐每步取消检查、10s 超时、`httpShouldHandleCookies = false`、`256` 缓存上限及 `https` URL 校验，`WatchLaterQueuePlanner.classify` 修复短时长与未知时长分类边界。
+  4. **MPV 2.0× 按需解码端跳帧策略**（`MPVPlayerRenderingEngine.swift`、`MPVFrameDropPolicyTests.swift`、`MPV2x3xFrameDropOptimizationTests.swift`）：
+     - 按用户指令将 `MPVFrameDropPolicy.mode(for:speedStatus:)` 由 `rate > 2` 调整为 `rate >= 2 ? "decoder+vo" : "vo"`（保持 1.25×/1.5× 仍为 `"vo"`，严守不动 `hwdec`/`vo`/`video-sync`/`vd-lavc-framedrop` 及 4 个 `@_silgen_name` ABI 钩子）。
+- **独立审查（Gemini Helium High）**：终审 **PASS（0 P0 / 0 P1）**，硬红线全通过。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3，复用 `mpv_sim_stubs.o`）**：12 套单测 **96/96 PASSED（0 失败）**（`HomeColdStartLoadingOptimizationTests` 6/6、`RetainedPagerDeckTests` 14/14、`OfflineVideoCacheTests` 16/16、`CommentPhaseTwoEnhancementTests` 12/12、`MPVFrameDropPolicyTests` 2/2、`CommunityQualityAndRemarksTests` 9/9、`LiveTranslationAndSuperChatTests` 6/6、`VideoAISummaryAndIntentsTests` 5/5、`MPV3xZeroStutterOptimizationTests` 6/6、`WatchLaterAndFavoritesRecoveryTests` 9/9、`MPV2x3xFrameDropOptimizationTests` 7/7、`SponsorBlockServerRegistryTests` 4/4）。
+- **待真机验收**：即将通过 `sideload-resign.py` 打包安装 `2.2.3 (1072)` 到 `Zeng’s iPhone` 与 `Duhan’s iPad`，实机验证 MPV 2.0× 4K60 流畅度、SponsorBlock 动态节点路由与测速、全屏底边进度条贴合观感及快捷指令跳转。
+
 ## 2026-12-21 首页冷启动加速、小窗 120Hz 自由纵轴吸附、12 格播放菜单与动态 UP 秒切（Build 1071，分支 `feat/lilite-polish-and-core-upgrades`）
 
 - **改动范围**（基于 `d71c2053` Build `1070`，合入外部补丁 `cilicili-20261221-013640.patch` 并修复 3 路独立 Gemini Helium High 审计检出的 1 个 P0 与全部 6 个 P1，6 处目标同步升至 `2.2.3 (1071)`）：

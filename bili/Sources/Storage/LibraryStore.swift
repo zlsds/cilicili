@@ -758,7 +758,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         sponsorBlockEnabled = readBool(Self.sponsorBlockEnabledKey, default: Self.defaultSponsorBlockEnabled)
         sponsorBlockDataSourceMode = readRaw(Self.sponsorBlockDataSourceModeKey, default: .hybrid)
         let storedServerURL = userDefaults.string(forKey: Self.sponsorBlockServerURLKey) ?? ""
-        if SponsorBlockServerPolicy.isCustomServerURL(storedServerURL),
+        if !storedServerURL.isEmpty,
+            !SponsorBlockServerPolicy.isRetiredServerURL(storedServerURL),
             let normalized = SponsorBlockServerPolicy.normalizeServerURL(storedServerURL)
         {
             sponsorBlockServerURL = normalized.absoluteString
@@ -1380,11 +1381,9 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     func setSponsorBlockServerURL(_ rawURL: String) {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let nextValue: String
-        if trimmed.isEmpty {
+        if trimmed.isEmpty || SponsorBlockServerPolicy.isRetiredServerURL(trimmed) {
             nextValue = ""
-        } else if SponsorBlockServerPolicy.isCustomServerURL(trimmed),
-            let normalized = SponsorBlockServerPolicy.normalizeServerURL(trimmed)
-        {
+        } else if let normalized = SponsorBlockServerPolicy.normalizeServerURL(trimmed) {
             nextValue = normalized.absoluteString
         } else {
             nextValue = ""

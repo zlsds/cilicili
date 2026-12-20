@@ -272,19 +272,51 @@ nonisolated enum GitHubWebReleaseParser {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    private static let expandedAssetItemRegex = try? NSRegularExpression(
+        pattern: "<li\\b[^>]*>[\\s\\S]*?</li>",
+        options: [.caseInsensitive]
+    )
+    private static let expandedAssetHrefRegex = try? NSRegularExpression(
+        pattern: #"href="((?:https://[^"\s]+)?/[^"\s]+/releases/download/[^"\s]+)""#,
+        options: [.caseInsensitive]
+    )
+    private static let expandedAssetSizeRegex = try? NSRegularExpression(
+        pattern: #">(\d+(?:\.\d+)?)\s*(Bytes?|B|KB|KiB|MB|MiB|GB|GiB)<"#,
+        options: [.caseInsensitive]
+    )
+    private static let numericHTMLEntityRegex = try? NSRegularExpression(pattern: #"&#(x?[0-9a-fA-F]+);"#)
+    private static let markdownReplacements: [(regex: NSRegularExpression, template: String)] = {
+        let specs: [(String, String)] = [
+            (#"<pre[^>]*>\s*<code[^>]*>"#, "\n"),
+            (#"</code>\s*</pre>"#, "\n"),
+            (#"<h1[^>]*>"#, "\n# "),
+            (#"<h2[^>]*>"#, "\n## "),
+            (#"<h3[^>]*>"#, "\n### "),
+            (#"<h[4-6][^>]*>"#, "\n#### "),
+            (#"</h[1-6]>"#, "\n"),
+            (#"<li[^>]*>"#, "\n- "),
+            (#"</li>"#, "\n"),
+            (#"<br\s*/?>"#, "\n"),
+            (#"<hr\s*/?>"#, "\n"),
+            (#"</p>|</div>|</ul>|</ol>"#, "\n"),
+            (#"<(?:strong|b)(?:\s+[^>]*)?>"#, "**"),
+            (#"</(?:strong|b)>"#, "**"),
+            (#"<code(?:\s+[^>]*)?>"#, "`"),
+            (#"</code>"#, "`"),
+            (#"<[^>]+>"#, ""),
+        ]
+        return specs.compactMap { pattern, template in
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+            return (regex, template)
+        }
+    }()
+
     static func parseExpandedAssets(_ html: String, baseURL: URL) -> [GitHubReleaseAPIResponse.Asset] {
         var assets: [GitHubReleaseAPIResponse.Asset] = []
         var seenURLs = Set<String>()
-        let itemRegex = try? NSRegularExpression(pattern: "<li\\b[^>]*>[\\s\\S]*?</li>", options: [.caseInsensitive])
-        let hrefRegex = try? NSRegularExpression(
-            pattern: #"href="((?:https://[^"\s]+)?/[^"\s]+/releases/download/[^"\s]+)""#,
-            options: [.caseInsensitive]
-        )
-        let sizeRegex = try? NSRegularExpression(
-            pattern: #">(\d+(?:\.\d+)?)\s*(Bytes?|B|KB|KiB|MB|MiB|GB|GiB)<"#,
-            options: [.caseInsensitive]
-        )
-        guard let hrefRegex else { return [] }
+        guard let hrefRegex = expandedAssetHrefRegex else { return [] }
+        let itemRegex = expandedAssetItemRegex
+        let sizeRegex = expandedAssetSizeRegex
 
         let nsHTML = html as NSString
         let blocks: [NSRange]
@@ -339,33 +371,12 @@ nonisolated enum GitHubWebReleaseParser {
 
     static func convertReleaseHTMLToMarkdown(_ html: String) -> String {
         var text = html.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-        let replacements: [(String, String)] = [
-            (#"<pre[^>]*>\s*<code[^>]*>"#, "\n"),
-            (#"</code>\s*</pre>"#, "\n"),
-            (#"<h1[^>]*>"#, "\n# "),
-            (#"<h2[^>]*>"#, "\n## "),
-            (#"<h3[^>]*>"#, "\n### "),
-            (#"<h[4-6][^>]*>"#, "\n#### "),
-            (#"</h[1-6]>"#, "\n"),
-            (#"<li[^>]*>"#, "\n- "),
-            (#"</li>"#, "\n"),
-            (#"<br\s*/?>"#, "\n"),
-            (#"<hr\s*/?>"#, "\n"),
-            (#"</p>|</div>|</ul>|</ol>"#, "\n"),
-            (#"<(?:strong|b)(?:\s+[^>]*)?>"#, "**"),
-            (#"</(?:strong|b)>"#, "**"),
-            (#"<code(?:\s+[^>]*)?>"#, "`"),
-            (#"</code>"#, "`"),
-            (#"<[^>]+>"#, ""),
-        ]
-        for (pattern, template) in replacements {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-                text = regex.stringByReplacingMatches(
-                    in: text,
-                    range: NSRange(location: 0, length: (text as NSString).length),
-                    withTemplate: template
-                )
-            }
+        for (regex, template) in markdownReplacements {
+            text = regex.stringByReplacingMatches(
+                in: text,
+                range: NSRange(location: 0, length: (text as NSString).length),
+                withTemplate: template
+            )
         }
         text = decodeHTMLEntities(text)
         let lines = text.components(separatedBy: "\n").map { rawLine -> String in
@@ -402,7 +413,7 @@ nonisolated enum GitHubWebReleaseParser {
             .replacingOccurrences(of: "&apos;", with: "'")
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
-        if let numericRegex = try? NSRegularExpression(pattern: #"&#(x?[0-9a-fA-F]+);"#) {
+        if let numericRegex = numericHTMLEntityRegex {
             let matches = numericRegex.matches(in: output, range: NSRange(location: 0, length: (output as NSString).length))
             for match in matches.reversed() where match.numberOfRanges >= 2 {
                 let ns = output as NSString

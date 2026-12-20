@@ -3,13 +3,16 @@ import UIKit
 
 // MARK: - Display Model & Cell Store
 
-struct DynamicFeedCellModel: Identifiable {
+struct DynamicFeedCellModel: Identifiable, Equatable {
     var id: String { item.id }
     let item: DynamicFeedItem
     let display: DynamicFeedCardDisplayModel
     init(item: DynamicFeedItem, display: DynamicFeedCardDisplayModel? = nil) {
         self.item = item
         self.display = display ?? DynamicFeedCardDisplayModel(item: item)
+    }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.item == rhs.item
     }
 }
 

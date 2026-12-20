@@ -422,6 +422,11 @@ import XCTest
                 let body = #"[{"UUID":"seg-backup-1","category":"sponsor","actionType":"skip","segment":[30.0,75.0],"votes":9}]"#
                 return (response, Data(body.utf8))
             }
+            if (url.host == "sb-backup.example" || url.host == "sb-primary.example") && url.path.hasSuffix("/ready") {
+                let response = HTTPURLResponse(
+                    url: url, statusCode: 404, httpVersion: nil, headerFields: ["Content-Type": "text/plain"])!
+                return (response, Data("not found".utf8))
+            }
             if url.host == "sb-backup.example" && url.path.hasSuffix("/status") {
                 let response = HTTPURLResponse(
                     url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!

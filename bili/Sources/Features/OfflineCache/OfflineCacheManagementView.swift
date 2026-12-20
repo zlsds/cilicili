@@ -10,15 +10,26 @@ enum OfflineCacheFilter: String, CaseIterable, Identifiable {
 }
 
 struct OfflineCacheManagementView: View {
+    private struct StorageRefreshKey: Equatable {
+        let entryCount: Int
+        let completedIDs: [String]
+        let failedCount: Int
+        let pausedCount: Int
+        let clearRevision: Int
+    }
+
     @ObservedObject private var store = OfflineVideoCacheStore.shared
     @ObservedObject private var manager = OfflineVideoDownloadManager.shared
     @EnvironmentObject private var dependencies: AppDependencies
     @Environment(\.openVideoAction) private var openVideoAction
     @Environment(\.appThemeTintColor) private var appTintColor
+    @Environment(\.displayScale) private var displayScale
 
     @State private var selectedFilter: OfflineCacheFilter = .all
     @State private var expandedGroupBVIDs: Set<String> = []
     @State private var showsClearConfirmation = false
+    @State private var cachedTotalStorageBytes: Int64 = 0
+    @State private var clearRevision = 0
 
     private var activeEntries: [OfflineVideoEntry] {
         store.entries
@@ -33,21 +44,37 @@ struct OfflineCacheManagementView: View {
         store.groupedCompletedEntries()
     }
 
-    private var showsActiveSection: Bool {
-        (selectedFilter == .all || selectedFilter == .active) && !activeEntries.isEmpty
-    }
-
-    private var showsCompletedSection: Bool {
-        (selectedFilter == .all || selectedFilter == .completed) && !completedGroups.isEmpty
-    }
-
-    private var totalStorageBytes: Int64 {
-        store.totalStorageBytes()
+    private var storageRefreshKey: StorageRefreshKey {
+        var completedIDs: [String] = []
+        var failedCount = 0
+        var pausedCount = 0
+        for entry in store.entries {
+            switch entry.status {
+            case .completed: completedIDs.append(entry.id)
+            case .failed: failedCount += 1
+            case .paused: pausedCount += 1
+            case .queued, .downloading: break
+            }
+        }
+        return StorageRefreshKey(
+            entryCount: store.entries.count,
+            completedIDs: completedIDs,
+            failedCount: failedCount,
+            pausedCount: pausedCount,
+            clearRevision: clearRevision
+        )
     }
 
     var body: some View {
+        let activeEntries = self.activeEntries
+        let completedGroups = self.completedGroups
+        let completedCount = completedGroups.reduce(0) { $0 + $1.entries.count }
+        let activeInProgressCount = activeEntries.reduce(0) { $0 + ($1.status.isActive ? 1 : 0) }
+        let showsActiveSection = (selectedFilter == .all || selectedFilter == .active) && !activeEntries.isEmpty
+        let showsCompletedSection = (selectedFilter == .all || selectedFilter == .completed) && !completedGroups.isEmpty
+
         List {
-            summaryHeaderSection
+            summaryHeaderSection(completedCount: completedCount, activeInProgressCount: activeInProgressCount)
             filterBarSection
 
             if showsActiveSection {
@@ -66,7 +93,7 @@ struct OfflineCacheManagementView: View {
             }
 
             if showsCompletedSection {
-                Section("已缓存视频（\(store.entries.filter(\.isCompleted).count)）") {
+                Section("已缓存视频（\(completedCount)）") {
                     ForEach(completedGroups) { group in
                         if group.isMultiPart {
                             multiPartGroupRow(group)
@@ -95,12 +122,17 @@ struct OfflineCacheManagementView: View {
         .oledPureBlackBackground()
         .navigationTitle("离线缓存")
         .navigationBarTitleDisplayMode(.large)
+        .task(id: storageRefreshKey) {
+            let bytes = await store.totalStorageBytesAsync()
+            guard !Task.isCancelled else { return }
+            cachedTotalStorageBytes = bytes
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("清空全部", role: .destructive) {
                     showsClearConfirmation = true
                 }
-                .disabled(store.entries.isEmpty && totalStorageBytes == 0)
+                .disabled(store.entries.isEmpty && cachedTotalStorageBytes == 0)
             }
         }
         .confirmationDialog(
@@ -108,9 +140,11 @@ struct OfflineCacheManagementView: View {
             isPresented: $showsClearConfirmation,
             titleVisibility: .visible
         ) {
-            Button("清空全部（\(OfflineVideoCacheStore.formatByteCount(totalStorageBytes))）", role: .destructive) {
+            Button("清空全部（\(OfflineVideoCacheStore.formatByteCount(cachedTotalStorageBytes))）", role: .destructive) {
                 Haptics.medium()
                 manager.clearAll()
+                OfflineLocalCoverThumbnailCache.shared.removeAll()
+                clearRevision &+= 1
             }
             Button("取消", role: .cancel) {}
         } message: {
@@ -118,7 +152,7 @@ struct OfflineCacheManagementView: View {
         }
     }
 
-    private var summaryHeaderSection: some View {
+    private func summaryHeaderSection(completedCount: Int, activeInProgressCount: Int) -> some View {
         Section {
             HStack(spacing: 14) {
                 Image(systemName: "internaldrive.fill")
@@ -129,9 +163,9 @@ struct OfflineCacheManagementView: View {
                     .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("已占用 \(OfflineVideoCacheStore.formatByteCount(totalStorageBytes))")
+                    Text("已占用 \(OfflineVideoCacheStore.formatByteCount(cachedTotalStorageBytes))")
                         .font(.headline.monospacedDigit())
-                    Text("已缓存 \(store.entries.filter(\.isCompleted).count) 个 · 进行中 \(activeEntries.filter(\.status.isActive).count) 个")
+                    Text("已缓存 \(completedCount) 个 · 进行中 \(activeInProgressCount) 个")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -381,22 +415,7 @@ struct OfflineCacheManagementView: View {
     }
 
     private func localCoverThumbnail(url: URL?) -> some View {
-        Group {
-            if let url, let image = UIImage(contentsOfFile: url.path) {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                ZStack {
-                    Color(uiColor: .tertiarySystemFill)
-                    Image(systemName: "film")
-                        .font(.headline)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-        .frame(width: 96, height: 54)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        OfflineLocalCoverThumbnailView(url: url, displayScale: displayScale)
     }
 
     private func statusTag(for status: OfflineCacheStatus) -> some View {
@@ -460,5 +479,100 @@ struct OfflineCacheManagementView: View {
         let siblings = store.siblingPages(for: entry.bvid)
         let item = entry.toVideoItem(coverFileURL: coverURL, siblingPages: siblings.isEmpty ? nil : siblings)
         openVideoAction?(item)
+    }
+}
+
+@MainActor
+private final class OfflineLocalCoverThumbnailCache {
+    static let shared = OfflineLocalCoverThumbnailCache()
+    private let cache = NSCache<NSString, UIImage>()
+
+    private init() {
+        cache.countLimit = 240
+        cache.totalCostLimit = 32 * 1024 * 1024
+    }
+
+    func image(forKey key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func store(_ image: UIImage, forKey key: String) {
+        let pixelCost: Int
+        if let cgImage = image.cgImage {
+            pixelCost = cgImage.bytesPerRow * cgImage.height
+        } else {
+            let scale = max(1, image.scale)
+            pixelCost = Int(image.size.width * scale * image.size.height * scale * 4)
+        }
+        cache.setObject(image, forKey: key as NSString, cost: max(1, pixelCost))
+    }
+
+    func removeAll() {
+        cache.removeAllObjects()
+    }
+}
+
+private struct OfflineLocalCoverThumbnailView: View {
+    let url: URL?
+    let displayScale: CGFloat
+
+    @State private var image: UIImage?
+    @State private var loadedKey: String?
+
+    private var requestKey: String? {
+        guard let url else { return nil }
+        return "\(url.path)@\(Int(max(1, displayScale).rounded()))"
+    }
+
+    var body: some View {
+        let resolvedImage: UIImage? = {
+            guard let requestKey else { return nil }
+            if loadedKey == requestKey, let image { return image }
+            return OfflineLocalCoverThumbnailCache.shared.image(forKey: requestKey)
+        }()
+
+        Group {
+            if let resolvedImage {
+                Image(uiImage: resolvedImage)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                ZStack {
+                    Color(uiColor: .tertiarySystemFill)
+                    Image(systemName: "film")
+                        .font(.headline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(width: 96, height: 54)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .task(id: requestKey) {
+            guard let url, let requestKey else {
+                image = nil
+                loadedKey = nil
+                return
+            }
+            if let cached = OfflineLocalCoverThumbnailCache.shared.image(forKey: requestKey) {
+                image = cached
+                loadedKey = requestKey
+                return
+            }
+            let decoded = await RemoteImageDecodePool.readAndDecodeFromDisk(
+                fileURL: url,
+                scale: max(1, displayScale),
+                targetPixelSize: 288,
+                priority: .visible
+            )
+            guard !Task.isCancelled else { return }
+            if let decodedImage = decoded?.image {
+                OfflineLocalCoverThumbnailCache.shared.store(decodedImage, forKey: requestKey)
+                image = decodedImage
+                loadedKey = requestKey
+            } else {
+                image = nil
+                loadedKey = requestKey
+            }
+        }
     }
 }

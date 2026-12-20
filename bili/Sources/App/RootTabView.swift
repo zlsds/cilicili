@@ -1,3 +1,5 @@
+import Combine
+import CoreSpotlight
 import Foundation
 import SwiftUI
 
@@ -419,6 +421,34 @@ struct RootTabView: View {
                 _ in cancelMediaWarmupsIfEnvironmentConstrained()
             }.onReceive(NotificationCenter.default.publisher(for: .biliPlaybackNetworkClassDidChange)) { _ in
                 cancelMediaWarmupsIfEnvironmentConstrained()
+            }.onReceive(
+                NotificationCenter.default.publisher(for: .ciliciliAppIntentNavigation).receive(on: DispatchQueue.main)
+            ) { notification in
+                guard let destination = CiliciliAppIntentDestination.from(notification: notification) else { return }
+                switch destination {
+                case .search:
+                    let canFocusSearch = isAvailableRootTab(.search)
+                    selectAvailableRootTab(.search)
+                    if canFocusSearch {
+                        rootSearchActivationRequestID &+= 1
+                    }
+                case .watchLater:
+                    if visibleRootTabs.contains(.watchLater) {
+                        selectAvailableRootTab(.watchLater)
+                    } else {
+                        selectRootPageFromMenu(.watchLater)
+                    }
+                case .dynamics:
+                    if visibleRootTabs.contains(.dynamic) {
+                        selectAvailableRootTab(.dynamic)
+                    } else {
+                        selectRootPageFromMenu(.dynamic)
+                    }
+                }
+            }.onContinueUserActivity(CSSearchableItemActionType) { activity in
+                if let bvid = CiliciliSpotlightIndexer.bvid(from: activity) {
+                    openVideo(Self.seedVideo(bvid: bvid))
+                }
             }
     }
     private var rootTabBar: some View {

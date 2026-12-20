@@ -936,6 +936,9 @@ struct PlayerBottomEdgeIdleProgressBar: View {
         if isDragging { return Self.draggingTrackHeight }
         return highContrast ? Self.highContrastIdleTrackHeight : Self.idleTrackHeight
     }
+    private var trackBottomLift: CGFloat {
+        (isFullscreen && isDragging) ? 14 : 0
+    }
     var body: some View {
         GeometryReader { proxy in
             let width = max(0, proxy.size.width)
@@ -989,6 +992,7 @@ struct PlayerBottomEdgeIdleProgressBar: View {
                     .scaleEffect(isDragging ? 1 : 0.65)
                     .position(x: thumbCenterX, y: height / 2)
                 }
+                .padding(.bottom, trackBottomLift)
                 .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: isDragging)
                 .allowsHitTesting(false)
                 PlayerNativeProgressGestureCaptureLayer(

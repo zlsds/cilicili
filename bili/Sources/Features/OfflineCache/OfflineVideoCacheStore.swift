@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import os
 
 private nonisolated struct OfflineManifestPayload: Codable, Sendable {
     var version: Int = 1
@@ -437,6 +438,17 @@ private actor OfflineManifestWriter {
     // MARK: - Storage Accounting
 
     func totalStorageBytes() -> Int64 {
+        Self.computeTotalStorageBytes(at: rootDirectory)
+    }
+
+    func totalStorageBytesAsync() async -> Int64 {
+        let directory = rootDirectory
+        return await Task.detached(priority: .utility) {
+            Self.computeTotalStorageBytes(at: directory)
+        }.value
+    }
+
+    nonisolated static func computeTotalStorageBytes(at rootDirectory: URL) -> Int64 {
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
             at: rootDirectory,
@@ -503,11 +515,18 @@ private actor OfflineManifestWriter {
             isAvailabilityPending: false)
     }
 
-    nonisolated static func formatByteCount(_ bytes: Int64) -> String {
+    private nonisolated static let byteCountFormatterLock = OSAllocatedUnfairLock()
+    private nonisolated(unsafe) static let byteCountFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
         formatter.allowedUnits = [.useMB, .useGB, .useKB]
         formatter.countStyle = .file
         formatter.includesUnit = true
-        return formatter.string(fromByteCount: max(0, bytes))
+        return formatter
+    }()
+
+    nonisolated static func formatByteCount(_ bytes: Int64) -> String {
+        byteCountFormatterLock.withLock {
+            byteCountFormatter.string(fromByteCount: max(0, bytes))
+        }
     }
 }

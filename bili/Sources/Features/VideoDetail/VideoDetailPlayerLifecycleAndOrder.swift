@@ -1419,8 +1419,9 @@ extension VideoDetailViewModel {
             return
         }
         let bvid = detail.bvid
+        let serverIdentity = config.usesAutoServerRouting ? "auto" : "pinned:\(config.resolvedServerURL.absoluteString)"
         let identity =
-            "\(bvid)-\(cid)-\(config.dataSourceMode.rawValue)-\(config.resolvedServerURL.absoluteString)-\(config.sortedEnabledCategoryRawValues.joined(separator: ","))"
+            "\(bvid)-\(cid)-\(config.dataSourceMode.rawValue)-\(serverIdentity)-\(config.sortedEnabledCategoryRawValues.joined(separator: ","))"
         if sponsorBlockIdentity == identity {
             recomputeAndApplySponsorBlockSegments(preservesSkippedIDs: true)
             return
@@ -1446,9 +1447,10 @@ extension VideoDetailViewModel {
                 self.recomputeAndApplySponsorBlockSegments(preservesSkippedIDs: true)
             } else {
                 do {
+                    let targetServerURL: URL? = config.usesAutoServerRouting ? nil : config.resolvedServerURL
                     let remote = try await self.sponsorBlockService.fetchSkipSegments(
                         bvid: bvid, cid: cid, categories: config.sortedEnabledCategoryRawValues,
-                        serverURL: config.resolvedServerURL)
+                        serverURL: targetServerURL)
                     guard isStillCurrent() else { return }
                     self.sponsorBlockIdentity = identity
                     self.sponsorBlockRemoteSegments = remote
