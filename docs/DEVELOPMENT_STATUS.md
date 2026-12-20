@@ -2,6 +2,17 @@
 
 更新于 2026-12-20（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-20 方案 B 精炼加固：MPV 弱网超时、429 禁重试、PlayURL 过期补全、强 ETag 校验与全链路 API 风控冷却（Build 1069，分支 `feat/lilite-polish-and-core-upgrades`）
+
+- **背景与取舍**：经 4 路独立 **Gemini Helium (High)** 审计外部 `cilicili-p0-p1-p2-all.patch`，明确拒绝整包合入（避免覆盖 `MPVDemuxerBufferPolicy` 3× 动态缓冲及引入 ~1,500 行与现有离线缓存/HLS 调度/弹幕层重复的未接入死代码），按用户确认执行**方案 B**，将 6 处目标构建号推进至 `2.2.3 (1069)`：
+  1. **MPV 弱网读写超时**（`MPVPlayerRenderingEngine.swift`）：在 `initializeIfNeeded` 保留全部 `MPVDemuxerBufferPolicy` 动态缩放与 4 个 `@_silgen_name` ABI 钩子的前提下，补入 `stream-lavf-o=rw_timeout=10000000`（10s 读写超时，不影响本地 `file://` 离线播放）。
+  2. **API 限流禁重试与 PlayURL 过期解析补全**（`ResourceLoadingServices.swift`）：从 `BiliNetworkRetryPolicy.defaultRetryStatusCodes` 移除 `429` 防限流放大；给 `PlayURLMediaExpiration.expirationTimestamp(in:)` 补齐短 `e=` 与 Akamai `hdnts=...~exp=...`（支持原样与 `%3D`/`%7E` 百分号编码及 13 位毫秒归一化）。
+  3. **离线续传强 ETag 校验**（`OfflineVideoDownloadManager.swift`）：新增 `normalizedStrongIfRangeETag`，按 RFC 9110 §13.1.5 裁剪空白、跳过弱 ETag（`W/`/`w/`）并按 UTF-8 字节拦截控制字符/CRLF（避免 Swift `String.contains("\r")` 对 `\r\n` 单字素簇失效）。
+  4. **全链路实例级 API 412/429 风控冷却**（新增 `BiliAPIRiskControl.swift`，接线 `BiliAPIClient.swift`、`AppDependencies.swift`）：作为 `BiliAPIClient` 实例属性避免全局单例串扰测试；通过 `executeTransportRequest` 统一接管 `data(for:)` 与 `readData(for:)` 消除 GET 绕过；按 `(accountScope, host, normalizedPath, sessionEpoch)` 隔离并豁免 `/x/web-interface/nav`、`/x/web-interface/spi`、`/x/passport-login/*`；尊重短正数 `Retry-After`（1s–300s，缺省/<=0 回退 15s）；在全部 5 类角色切换、登出、多账号及游客态切换时推进 epoch。
+- **独立审查（Gemini Helium High）**：全部生产改动 **PASS（0 P0 / 0 P1）**。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3，复用 `mpv_sim_stubs.o`）**：`PlanBHardeningAndRiskControlTests`、`ResourceLoadingServicesTests`、`OfflineVideoCacheTests`、`MPV3xZeroStutterOptimizationTests`、`MPV2x3xFrameDropOptimizationTests`、`DynamicDetailNavigationTests/testRateLimitLongRetryAfterDoesNotSendAnEarlySecondRequest` 全量通过。
+- **待真机验收**：经 `sideload-resign.py` 打包安装 `2.2.3 (1069)` 到 `Zeng’s iPhone` 与 `Duhan’s iPad` 后做真机验收（连同 Build `1068` 上游 `v2.2.3` 合并内容）。
+
 ## 2026-12-20 合入上游 `origin/main`（v2.2.3，`0e06c378`）至 `feat/lilite-polish-and-core-upgrades`（Build 1068）
 
 - **合并范围与版本号**：基于本地 `feat/lilite-polish-and-core-upgrades`（`659bd23c`，Build `1067`）与真实共同祖先 `a4b2df87`（v2.2.1）三路合入上游 `origin/main`（`v2.2.3`，`0e06c378`，共 51 个新提交），全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.3`、`CURRENT_PROJECT_VERSION = 1068`（严格单调递增 > `1067`，保留 `CILICILI_DISABLE_UPSTREAM_UPDATES = YES`）。由 3 路 Gemini Helium High 并行消解全部 16 个冲突文件并经独立 Gemini Helium High 复审收口。

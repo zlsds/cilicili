@@ -701,6 +701,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     Self.setOptionString(handle, "demuxer-max-back-bytes", String(demuxerBuffer.maxBackBytes))
                     Self.setOptionString(handle, "cache-secs", String(demuxerBuffer.cacheSecs))
                     Self.setOptionString(handle, "demuxer-hysteresis-secs", String(demuxerBuffer.hysteresisSecs))
+                    Self.setOptionString(handle, "stream-lavf-o", MPVPlayerRenderingEngine.weakNetworkStreamLavfOptions)
                     self.lastAppliedCacheSecs = demuxerBuffer.cacheSecs
                     self.lastAppliedHysteresisSecs = demuxerBuffer.hysteresisSecs
                     Self.setOptionString(handle, "hr-seek", "yes")
@@ -1503,6 +1504,7 @@ nonisolated struct MPVStartupMilestones {
     private static let logger = Logger(subsystem: "cc.bili", category: "MPVPlayerRenderingEngine")
     nonisolated static let audioFilterOption = "scaletempo2=max-speed=4.0"
     nonisolated static let initialTargetColorspaceHintOption = "yes"
+    nonisolated static let weakNetworkStreamLavfOptions = "rw_timeout=10000000"
 
     private let audioSession: PlaybackAudioSession
     private(set) var hostView: MPVMetalHostView

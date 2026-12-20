@@ -63,8 +63,15 @@ import UIKit
             sessionStore.$interactionAccountCredentialVersion,
             libraryStore.$multiAccountEnabled,
             libraryStore.$guestModeEnabled
-        ).removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 && $0.2 == $1.2 }.dropFirst().sink { _ in
+        ).removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 && $0.2 == $1.2 }.dropFirst().sink { [weak self] _ in
             BiliCommentFirstPageCache.shared.clear()
+            Task { await self?.api.resetRiskControlState() }
+        }.store(in: &sessionCancellables)
+        Publishers.CombineLatest(
+            sessionStore.$dynamicFeedAccountCredentialVersion,
+            sessionStore.$historyAccountCredentialVersion
+        ).removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 }.dropFirst().sink { [weak self] _ in
+            Task { await self?.api.resetRiskControlState() }
         }.store(in: &sessionCancellables)
         Publishers.CombineLatest(sessionStore.$playbackAccountCredentialVersion, libraryStore.$multiAccountEnabled)
             .removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 }.dropFirst().sink { [weak self] _ in

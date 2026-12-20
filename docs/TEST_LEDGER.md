@@ -187,3 +187,9 @@ ade203767f439200dbd3ae7bd423ed2cf1127a39923a5405b00fb21c168a977e  boost-flagoff.
   - **独立审查（Gemini Helium High）**：零 P0，全部硬红线 PASS；修复 2 条 P1（`BiliModels.swift` 无 `redirect_url` 时保留 `ep_id+season_id`、`LiveHLSLocalPrefetchProxy.swift` `start()` 提前 `.cancelled` 唤醒 continuation），并顺手修复 `fetchUploaderSpaceOverview` 游客态凭证隔离与推进冷启动迁移版本至 `2`。
   - **模拟器验证（`iPhone 18 Pro Max`，iOS 27.3，复用 `mpv_sim_stubs.o`）**：27 组全量合并回归首轮 **537/548 PASSED**（24 组 100% 全绿）；修复 2 条 P1 + 游客态隔离 + 迁移版本后，复跑 8 组目标验证套件 **100% PASSED（0 失败）**。
   - **未测（待真机装机验收）**：尚未经 `sideload-resign.py` 编译安装 `2.2.3 (1068)` 到物理 iPhone/iPad。
+
+- 2026-12-20 23:38 CST · **2.2.3 (1069) 方案 B 精炼加固：MPV 弱网超时、429 禁重试、PlayURL 过期补全、强 ETag 校验与全链路 `BiliAPIRiskControl`（分支 `feat/lilite-polish-and-core-upgrades`）**：
+  - 改动范围（基于 `fcddc1bb` Build `1068`，6 处构建号升至 `1069`）：① `MPVPlayerRenderingEngine.swift` 增加 `stream-lavf-o=rw_timeout=10000000`（完整保留 `MPVDemuxerBufferPolicy` 3× 缩放与 4 个 ABI 钩子）；② `ResourceLoadingServices.swift` 移除 `429` 默认重试并为 `PlayURLMediaExpiration` 补齐 `e=`/`hdnts=...~exp=...`（含百分号编码与毫秒归一化）；③ `OfflineVideoDownloadManager.swift` 按 RFC 9110 + UTF-8 字节级校验过滤弱 ETag 与控制字符/CRLF；④ 新增实例级 `BiliAPIRiskControl` 并通过 `executeTransportRequest` 覆盖 `readData(for:)` + `data(for:)`、按账号域隔离、豁免 `nav`/`spi`/`passport-login/*` 并在全角色切号/游客态切换时推进 epoch。
+  - **独立审查（Gemini Helium High）**：全部生产改动 **PASS（0 P0 / 0 P1）**。
+  - **模拟器验证（`iPhone 18 Pro Max`，iOS 27.3，复用 `mpv_sim_stubs.o`）**：6 组目标回归套件（`PlanBHardeningAndRiskControlTests` 6/6、`ResourceLoadingServicesTests`、`OfflineVideoCacheTests` 16/16、`MPV3xZeroStutterOptimizationTests` 6/6、`MPV2x3xFrameDropOptimizationTests` 7/7、`DynamicDetailNavigationTests/testRateLimitLongRetryAfterDoesNotSendAnEarlySecondRequest`）**100% PASSED（0 失败）**。
+  - **未测（待双机装机验收）**：物理 iPhone + iPad 的弱网 MPV 超时、上游 `v2.2.3` 每日必看/多节点 HLS/直播本地预拉片代理与弱 ETag 离线续传真机体验。

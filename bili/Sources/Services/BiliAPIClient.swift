@@ -481,6 +481,7 @@ nonisolated final class BiliAPIClient: @unchecked Sendable {
     let playURLCache: PlayURLCache
     let webPagePlayInfoStreamFetch: @Sendable (URLRequest, Float) async throws -> BiliWebPagePlayInfoStreamResult
     let state = BiliAPIClientState()
+    let riskControl = BiliAPIRiskControl()
     static let uploaderLogger = Logger(subsystem: "cc.bili", category: "Uploader")
     init(
         session: URLSession = .shared, sessionStore: SessionStore, libraryStore: LibraryStore,
@@ -636,6 +637,10 @@ nonisolated extension BiliAPIClient {
     func resetPlaybackAuthorizationState() async {
         await state.clearAllPlayURLFailuresAndTasks()
         await ResourceCacheCenter.clearAPI()
+        await riskControl.advanceSessionEpoch()
+    }
+    func resetRiskControlState() async {
+        await riskControl.advanceSessionEpoch()
     }
     func activeNavUserTask() async -> Task<NavUserInfo, Error>? { await state.navUserTask() }
     func storeNavUserTask(_ task: Task<NavUserInfo, Error>) async { await state.setNavUserTask(task) }
@@ -1054,12 +1059,39 @@ nonisolated extension BiliAPIClient {
     }
     func data(for request: URLRequest, priority: Float = URLSessionTask.defaultPriority,
         retryPolicy: BiliNetworkRetryPolicy = .api) async throws -> (Data, URLResponse) {
-        var request = request
-        request.networkServiceType = priority >= URLSessionTask.highPriority ? .responsiveData : .default
-        let response = try await BiliNetworkRetry.data(
-            session: transportSession(), request: request, priority: priority, policy: retryPolicy)
+        try await executeTransportRequest(
+            request, priority: priority, priorityHandle: nil, retryPolicy: retryPolicy)
+    }
+    private func executeTransportRequest(
+        _ request: URLRequest,
+        priority: Float,
+        priorityHandle: BiliNetworkTaskPriorityHandle?,
+        retryPolicy: BiliNetworkRetryPolicy
+    ) async throws -> (Data, URLResponse) {
+        let requestEpoch = await riskControl.currentEpoch
+        let cooldown = await riskControl.checkCooldown(for: request)
+        if cooldown.isCoolingDown {
+            let rawSeconds = cooldown.retryAfterSeconds
+            let safeSeconds = rawSeconds.isFinite
+                ? min(max(0, rawSeconds), BiliAPIRiskControl.maxCooldownSeconds)
+                : BiliAPIRiskControl.defaultCooldownSeconds
+            let waitSeconds = max(1, Int(ceil(safeSeconds)))
+            throw BiliAPIError.api(
+                code: cooldown.reasonCode == 0 ? -412 : cooldown.reasonCode,
+                message: "接口触发风控冷却，请 \(waitSeconds) 秒后重试")
+        }
+        var req = request
+        req.networkServiceType = priority >= URLSessionTask.highPriority ? .responsiveData : .default
+        let (data, response) = try await BiliNetworkRetry.data(
+            session: transportSession(), request: req, priority: priority, priorityHandle: priorityHandle,
+            policy: retryPolicy)
+        if let httpResponse = response as? HTTPURLResponse,
+            BiliAPIRiskControl.isRiskHTTPStatus(httpResponse.statusCode)
+        {
+            await riskControl.recordHTTPResponse(httpResponse, for: req, expectedEpoch: requestEpoch)
+        }
         ResourceCacheAutoTrim.schedule()
-        return response
+        return (data, response)
     }
     func requireCSRF() async throws -> String {
         let context = await transportRequestContext(purpose: .main)
@@ -1193,13 +1225,9 @@ nonisolated extension BiliAPIClient {
         guard let key = Self.readRequestCoalescingKey(for: request) else {
             return try await data(for: request, priority: priority).0
         }
-        let session = transportSession()
-        return try await BiliReadRequestCoalescer.shared.data(for: key, priority: priority) { priorityHandle in
-            var req = request
-            req.networkServiceType = priority >= URLSessionTask.highPriority ? .responsiveData : .default
-            let (data, _) = try await BiliNetworkRetry.data(
-                session: session, request: req, priority: priority, priorityHandle: priorityHandle, policy: .api)
-            ResourceCacheAutoTrim.schedule()
+        return try await BiliReadRequestCoalescer.shared.data(for: key, priority: priority) { [self] priorityHandle in
+            let (data, _) = try await self.executeTransportRequest(
+                request, priority: priority, priorityHandle: priorityHandle, retryPolicy: .api)
             return data
         }
     }

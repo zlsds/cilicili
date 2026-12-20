@@ -904,8 +904,8 @@ actor OfflineChunkWriter {
             request.setValue(referer, forHTTPHeaderField: "Referer")
             request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
             request.setValue("bytes=\(offset)-\(endInclusive)", forHTTPHeaderField: "Range")
-            if offset > 0, let etag, !etag.isEmpty {
-                request.setValue(etag, forHTTPHeaderField: "If-Range")
+            if offset > 0, let strongETag = Self.normalizedStrongIfRangeETag(etag) {
+                request.setValue(strongETag, forHTTPHeaderField: "If-Range")
             }
 
             let (asyncBytes, response) = try await session.bytes(for: request)
@@ -1044,6 +1044,19 @@ actor OfflineChunkWriter {
     }
 
     // MARK: - Extras (Cover & Danmaku — best-effort, never fail video)
+
+    /// Validates an ETag for `If-Range` per RFC 9110 §13.1.5 (trims whitespace, rejects weak `W/`/`w/` and control/CRLF bytes).
+    nonisolated static func normalizedStrongIfRangeETag(_ rawETag: String?) -> String? {
+        guard let trimmed = rawETag?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !trimmed.hasPrefix("W/"),
+              !trimmed.hasPrefix("w/"),
+              !trimmed.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F })
+        else {
+            return nil
+        }
+        return trimmed
+    }
 
     private func isEntryStillActiveForExtras(_ id: String) -> Bool {
         !Task.isCancelled && !pausedOrCancelledIDs.contains(id) && store.entry(id: id) != nil

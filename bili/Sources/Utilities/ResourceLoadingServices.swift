@@ -92,12 +92,18 @@ nonisolated enum PlayURLMediaExpiration {
                 let isMatch: Bool
                 if asciiEqualsLowercase(rawKey, "deadline") || asciiEqualsLowercase(rawKey, "expires")
                     || asciiEqualsLowercase(rawKey, "expire") || asciiEqualsLowercase(rawKey, "expiration")
+                    || asciiEqualsLowercase(rawKey, "e")
                 {
                     isMatch = true
                     allowsHex = false
                 } else if asciiEqualsLowercase(rawKey, "wstime") {
                     isMatch = true
                     allowsHex = true
+                } else if asciiEqualsLowercase(rawKey, "hdnts") {
+                    let value = pair[pair.index(after: eq)...]
+                    if let ts = hdntsExpirationTimestamp(from: value) { return ts }
+                    isMatch = false
+                    allowsHex = false
                 } else {
                     isMatch = false
                     allowsHex = false
@@ -138,6 +144,19 @@ nonisolated enum PlayURLMediaExpiration {
         guard let intVal = (allowsHex ? Int64(trimmed, radix: 16) : nil) ?? Int64(trimmed) else { return nil }
         let seconds = intVal > 10_000_000_000 ? TimeInterval(intVal) / 1000 : TimeInterval(intVal)
         return (seconds > 1_500_000_000 && seconds < 4_102_444_800) ? seconds : nil
+    }
+    private static func hdntsExpirationTimestamp(from rawValue: Substring) -> TimeInterval? {
+        let decoded = String(rawValue).removingPercentEncoding ?? String(rawValue)
+        for token in decoded.split(separator: "~") {
+            guard token.count > 4 else { continue }
+            let prefix = token.prefix(4)
+            if asciiEqualsLowercase(prefix, "exp=") {
+                if let ts = timestamp(from: token.dropFirst(4), allowsHex: false) {
+                    return ts
+                }
+            }
+        }
+        return nil
     }
 }
 
@@ -634,7 +653,7 @@ nonisolated struct BiliNetworkRetryPolicy: Sendable {
         label: "playbackShortResource", attempts: 2, baseDelayNanoseconds: 90_000_000, maxDelayNanoseconds: 220_000_000,
         jitterNanoseconds: 60_000_000, retriesEmptyData: true)
     private static let defaultRetryMethods: Set<String> = ["GET", "HEAD", "OPTIONS"]
-    private static let defaultRetryStatusCodes: Set<Int> = [408, 425, 429, 500, 502, 503, 504, 522, 523, 524]
+    private static let defaultRetryStatusCodes: Set<Int> = [408, 425, 500, 502, 503, 504, 522, 523, 524]
     func delayNanoseconds(afterFailureAt attemptIndex: Int) -> UInt64 {
         let scaled = min(maxDelayNanoseconds, baseDelayNanoseconds * UInt64(max(attemptIndex + 1, 1)))
         let jitter = jitterNanoseconds > 0 ? UInt64.random(in: 0...jitterNanoseconds) : 0
