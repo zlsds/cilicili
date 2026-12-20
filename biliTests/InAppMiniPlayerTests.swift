@@ -114,27 +114,127 @@ import XCTest
             safeAreaInsets: insets,
             isTabBarVisible: true,
             keyboardHeight: 0,
-            isPad: false
+            isPad: false,
+            isCompactWidth: true
         )
         let withoutTabBar = InAppMiniPlayerLayoutPolicy.safeBounds(
             containerSize: size,
             safeAreaInsets: insets,
             isTabBarVisible: false,
             keyboardHeight: 0,
-            isPad: false
+            isPad: false,
+            isCompactWidth: true
         )
         XCTAssertEqual(withTabBar.minX, 12, accuracy: 0.5)
-        XCTAssertEqual(withTabBar.minY, 59 + 12, accuracy: 0.5)
-        XCTAssertEqual(withoutTabBar.maxY - withTabBar.maxY, InAppMiniPlayerLayoutPolicy.tabBarClearance, accuracy: 0.5)
+        XCTAssertEqual(withTabBar.minY, 59 + InAppMiniPlayerLayoutPolicy.phoneTopClearance, accuracy: 0.5)
+        XCTAssertEqual(
+            withoutTabBar.maxY - withTabBar.maxY,
+            InAppMiniPlayerLayoutPolicy.tabBarClearance - InAppMiniPlayerLayoutPolicy.verticalHiddenChromeMargin,
+            accuracy: 0.5
+        )
+        XCTAssertEqual(
+            size.height - withTabBar.maxY,
+            34 + InAppMiniPlayerLayoutPolicy.tabBarClearance,
+            accuracy: 0.5
+        )
 
         let withKeyboard = InAppMiniPlayerLayoutPolicy.safeBounds(
             containerSize: size,
             safeAreaInsets: insets,
             isTabBarVisible: true,
             keyboardHeight: 336,
-            isPad: false
+            isPad: false,
+            isCompactWidth: true
         )
-        XCTAssertEqual(size.height - withKeyboard.maxY, 336 + 12, accuracy: 0.5)
+        XCTAssertEqual(size.height - withKeyboard.maxY, 336 + InAppMiniPlayerLayoutPolicy.edgeMargin, accuracy: 0.5)
+    }
+
+    func testSafeBoundsIPadCompactAndRegularTabBarClearance() {
+        let insets = EdgeInsets(top: 24, leading: 0, bottom: 20, trailing: 0)
+        let regularSize = CGSize(width: 1024, height: 1366)
+        let regularBounds = InAppMiniPlayerLayoutPolicy.safeBounds(
+            containerSize: regularSize,
+            safeAreaInsets: insets,
+            isTabBarVisible: true,
+            keyboardHeight: 0,
+            isPad: true,
+            isCompactWidth: false
+        )
+        XCTAssertEqual(regularBounds.minY, 24 + InAppMiniPlayerLayoutPolicy.padTopClearance, accuracy: 0.5)
+        XCTAssertEqual(
+            regularSize.height - regularBounds.maxY,
+            20 + InAppMiniPlayerLayoutPolicy.padBottomTabBarClearance,
+            accuracy: 0.5
+        )
+
+        let compactSize = CGSize(width: 375, height: 1024)
+        let compactBounds = InAppMiniPlayerLayoutPolicy.safeBounds(
+            containerSize: compactSize,
+            safeAreaInsets: insets,
+            isTabBarVisible: true,
+            keyboardHeight: 0,
+            isPad: true,
+            isCompactWidth: true
+        )
+        XCTAssertEqual(compactBounds.minY, 24 + InAppMiniPlayerLayoutPolicy.phoneTopClearance, accuracy: 0.5)
+        XCTAssertEqual(
+            compactSize.height - compactBounds.maxY,
+            20 + InAppMiniPlayerLayoutPolicy.padBottomTabBarClearance,
+            accuracy: 0.5
+        )
+
+        let hiddenTabBarBounds = InAppMiniPlayerLayoutPolicy.safeBounds(
+            containerSize: regularSize,
+            safeAreaInsets: insets,
+            isTabBarVisible: false,
+            keyboardHeight: 0,
+            isPad: true,
+            isCompactWidth: false
+        )
+        XCTAssertEqual(hiddenTabBarBounds.minY, 24 + InAppMiniPlayerLayoutPolicy.phoneTopClearance, accuracy: 0.5)
+        XCTAssertEqual(
+            regularSize.height - hiddenTabBarBounds.maxY,
+            20 + InAppMiniPlayerLayoutPolicy.verticalHiddenChromeMargin,
+            accuracy: 0.5
+        )
+    }
+
+    func testClampedDragCenterYRubberBandsTopAndBottom() {
+        let safe = CGRect(x: 12, y: 111, width: 378, height: 661)
+        let cardHeight: CGFloat = 104
+        let minY = safe.minY + cardHeight / 2
+        let maxY = safe.maxY - cardHeight / 2
+
+        XCTAssertEqual(
+            InAppMiniPlayerLayoutPolicy.clampedDragCenterY(rawCenterY: 400, cardHeight: cardHeight, safeBounds: safe),
+            400,
+            accuracy: 0.01
+        )
+        let clampedTop = InAppMiniPlayerLayoutPolicy.clampedDragCenterY(
+            rawCenterY: minY - 100,
+            cardHeight: cardHeight,
+            safeBounds: safe
+        )
+        XCTAssertEqual(
+            clampedTop,
+            minY - 100 * InAppMiniPlayerLayoutPolicy.verticalRubberBandFactor,
+            accuracy: 0.01
+        )
+        let clampedBottom = InAppMiniPlayerLayoutPolicy.clampedDragCenterY(
+            rawCenterY: maxY + 100,
+            cardHeight: cardHeight,
+            safeBounds: safe
+        )
+        XCTAssertEqual(
+            clampedBottom,
+            maxY + 100 * InAppMiniPlayerLayoutPolicy.verticalRubberBandFactor,
+            accuracy: 0.01
+        )
+        XCTAssertEqual(
+            InAppMiniPlayerLayoutPolicy.clampedDragCenterY(rawCenterY: 100, cardHeight: 900, safeBounds: safe),
+            safe.midY,
+            accuracy: 0.01
+        )
     }
 
     func testCenterPointAllFourCorners() {
@@ -216,7 +316,8 @@ import XCTest
         let differentCIDVideo = makeVideo(bvid: "BV1InAppMiniA", cid: 999)
         XCTAssertFalse(coordinator.hasRetainedSession(for: differentCIDVideo))
 
-        coordinator.beginRestoreToDetail()
+        let restoreToken = coordinator.beginRestoreToDetail()
+        XCTAssertNotNil(restoreToken)
         XCTAssertTrue(coordinator.isRestoringToDetail)
 
         let claimed = coordinator.claimSessionIfMatching(for: video)
@@ -224,12 +325,120 @@ import XCTest
         XCTAssertTrue(claimed?.playerViewModel === player)
         XCTAssertFalse(coordinator.isActive)
         XCTAssertTrue(coordinator.isRestoring(player: player))
-        coordinator.endRestoreToDetailIfNeeded()
+        XCTAssertEqual(coordinator.restoringToken, restoreToken)
+        coordinator.endRestoreToDetailIfNeeded(token: restoreToken)
         XCTAssertFalse(coordinator.isRestoring(player: player))
         XCTAssertFalse(coordinator.isRestoringToDetail)
         XCTAssertFalse(player.isTerminated)
         XCTAssertEqual(engine.stopCallCount, 0)
         XCTAssertEqual(engine.pauseCallCount, 0)
+    }
+
+    func testIsRestoringIsScopedToMatchingPlayerOnly() {
+        let videoA = makeVideo(bvid: "BV1ScopeA", cid: 1)
+        let videoB = makeVideo(bvid: "BV1ScopeB", cid: 2)
+        let (playerA, _) = makePlayer(video: videoA)
+        let (playerB, _) = makePlayer(video: videoB)
+
+        XCTAssertTrue(coordinator.begin(with: makeSession(video: videoA, cid: 1, player: playerA)))
+        let token = coordinator.beginRestoreToDetail()
+        XCTAssertNotNil(token)
+        XCTAssertTrue(coordinator.isRestoringToDetail)
+        XCTAssertTrue(coordinator.isRestoring(player: playerA))
+        XCTAssertFalse(coordinator.isRestoring(player: playerB))
+
+        coordinator.completeRestoreToDetail(for: playerA)
+        XCTAssertFalse(coordinator.isRestoring(player: playerA))
+        XCTAssertFalse(coordinator.isRestoring(player: playerB))
+        XCTAssertFalse(coordinator.isRestoringToDetail)
+    }
+
+    func testEventDrivenCompleteRestoreAndStaleTokenSafety() {
+        let videoA = makeVideo(bvid: "BV1TokenA", cid: 10)
+        let videoB = makeVideo(bvid: "BV1TokenB", cid: 20)
+        let (playerA, _) = makePlayer(video: videoA)
+        let (playerB, _) = makePlayer(video: videoB)
+
+        XCTAssertTrue(coordinator.begin(with: makeSession(video: videoA, cid: 10, player: playerA)))
+        let tokenA = coordinator.beginRestoreToDetail()
+        XCTAssertNotNil(tokenA)
+
+        // Unrelated player completion must not clear restore state.
+        coordinator.completeRestoreToDetail(for: playerB)
+        XCTAssertTrue(coordinator.isRestoring(player: playerA))
+        XCTAssertEqual(coordinator.restoringToken, tokenA)
+
+        // Matching player completion clears immediately.
+        coordinator.completeRestoreToDetail(for: playerA)
+        XCTAssertFalse(coordinator.isRestoringToDetail)
+        XCTAssertNil(coordinator.restoringToken)
+
+        // Stale or nil tokens must never clear a newer restore.
+        XCTAssertTrue(coordinator.begin(with: makeSession(video: videoB, cid: 20, player: playerB)))
+        let tokenB = coordinator.beginRestoreToDetail()
+        XCTAssertNotNil(tokenB)
+        XCTAssertNotEqual(tokenA, tokenB)
+
+        coordinator.endRestoreToDetailIfNeeded(token: nil)
+        XCTAssertTrue(coordinator.isRestoring(player: playerB))
+
+        coordinator.endRestoreToDetailIfNeeded(token: tokenA)
+        XCTAssertTrue(coordinator.isRestoring(player: playerB))
+
+        coordinator.endRestoreToDetailIfNeeded(token: tokenB)
+        XCTAssertFalse(coordinator.isRestoring(player: playerB))
+        XCTAssertFalse(coordinator.isRestoringToDetail)
+    }
+
+    func testHandoffToInAppMiniPlayerRollsBackWhenBeginFails() {
+        let video = makeVideo(bvid: "BV1Rollback", cid: 77)
+        let (player, engine) = makePlayer(video: video)
+        let detailVM = VideoDetailViewModel(
+            seedVideo: video,
+            api: api,
+            libraryStore: libraryStore,
+            sessionStore: sessionStore,
+            sponsorBlockService: SponsorBlockService()
+        )
+        let variant = PlayVariant(
+            quality: 80,
+            title: "1080P",
+            videoURL: URL(string: "https://example.com/v.m4s"),
+            audioURL: URL(string: "https://example.com/a.m4s"),
+            videoStream: nil,
+            audioStream: nil,
+            codec: "AVC",
+            resolution: nil,
+            frameRate: "30",
+            bandwidth: 2_000_000,
+            isHDR: false,
+            badge: nil
+        )
+        detailVM.playVariants = [variant]
+        detailVM.selectedPlayVariant = variant
+        detailVM.state = .loaded
+        detailVM.playURLState = .loaded
+        detailVM.installStablePlayerViewModel(
+            player,
+            variant: variant,
+            resumeCandidate: PlaybackResumeCandidate(time: 0, sourceTitle: "test", reason: "test", cid: 77),
+            resumeTime: 0,
+            playbackRate: .x10,
+            shouldAutoplay: true,
+            playbackHandoffSource: nil
+        )
+        player.play()
+
+        InAppMiniPlayerCoordinator.shared.shouldAllowBeginForTesting = { _ in false }
+        let didHandoff = detailVM.handoffToInAppMiniPlayer()
+
+        XCTAssertFalse(didHandoff)
+        XCTAssertFalse(detailVM.didTransferToSystemMiniPlayer)
+        XCTAssertFalse(detailVM.isPlaybackInvalidatedForNavigation)
+        XCTAssertTrue(detailVM.stablePlayerViewModel === player)
+        XCTAssertFalse(player.isTerminated)
+        XCTAssertEqual(engine.stopCallCount, 0)
+        XCTAssertFalse(InAppMiniPlayerCoordinator.shared.isActive)
     }
 
     func testPrepareForOpeningVideoKeepsMatchAndClosesMismatch() {

@@ -111,6 +111,50 @@ private struct DynamicFollowingAvatarBadge: View {
     }
 }
 
+struct DynamicOnlyVideoFilterToggle: View {
+    @Environment(\.appThemeTintColor) private var appTintColor
+    @Environment(\.appThemeTintFillColor) private var appTintFillColor
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    let isOn: Bool
+    let onToggle: () -> Void
+    var accessibilityID: String = "dynamic.filter.onlyVideo"
+
+    var body: some View {
+        Button {
+            Haptics.light()
+            onToggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: isOn ? "play.rectangle.fill" : "play.rectangle")
+                    .font(.caption2.weight(.semibold))
+                    .accessibilityHidden(true)
+                Text("仅投稿")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isOn ? Color.white : Color.primary)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 28)
+            .background(
+                isOn ? appTintFillColor : Color(.secondarySystemFill),
+                in: Capsule()
+            )
+            .overlay {
+                if !isOn, colorSchemeContrast == .increased {
+                    Capsule().strokeBorder(Color(.separator).opacity(0.5), lineWidth: 1)
+                }
+            }
+            .contentShape(Rectangle().inset(by: -8))
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: true)
+        .accessibilityLabel("仅看视频投稿")
+        .accessibilityValue(isOn ? "已开启" : "已关闭")
+        .accessibilityAddTraits(isOn ? [.isSelected] : [])
+        .accessibilityIdentifier(accessibilityID)
+    }
+}
+
 struct DynamicFollowingHorizontalBar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.appThemeTintColor) private var appTintColor
@@ -126,6 +170,12 @@ struct DynamicFollowingHorizontalBar: View {
     let layoutMode: DynamicFeedLayoutMode
     let onSelectAll: () -> Void
     let onSelectUP: (VideoOwner) -> Void
+    var onlyVideoPosts: Bool = false
+    var onToggleOnlyVideo: (() -> Void)? = nil
+
+    private var selectedScrollTarget: Int {
+        isAllSelected ? 0 : (selectedUPMID ?? 0)
+    }
 
     private var dotStrokeColor: Color {
         if AppOLEDBackgroundPolicy.usesPureBlack(enabled: oledPureBlackEnabled, colorScheme: colorScheme) {
@@ -155,102 +205,131 @@ struct DynamicFollowingHorizontalBar: View {
                 Text(headerTitle)
                     .appTypography(.homeCardAuthor, fallback: .footnote.weight(.semibold))
                     .foregroundStyle(CommentPalette.authorName)
+                    .lineLimit(1)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
+                if let onToggleOnlyVideo {
+                    DynamicOnlyVideoFilterToggle(isOn: onlyVideoPosts, onToggle: onToggleOnlyVideo)
+                }
             }
             .padding(.horizontal, 2)
 
-            ScrollView(.horizontal) {
-                LazyHStack(alignment: .top, spacing: 10) {
-                    allDynamicsButton(itemWidth: itemWidth, lineLimit: lineLimit)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) {
+                    LazyHStack(alignment: .top, spacing: 10) {
+                        allDynamicsButton(itemWidth: itemWidth, lineLimit: lineLimit)
+                            .id(0)
 
-                    if store.entries.isEmpty && store.isLoadingInitial {
-                        SkeletonLoadingContainer {
-                            HStack(spacing: 10) {
-                                ForEach(0..<8, id: \.self) { _ in
-                                    VStack(spacing: 6) {
-                                        SkeletonBlock(
-                                            width: DynamicFollowingRailLayoutPolicy.horizontalAvatarDiameter,
-                                            height: DynamicFollowingRailLayoutPolicy.horizontalAvatarDiameter,
-                                            shape: .circle)
-                                        SkeletonBlock(width: 42, height: 10, shape: .capsule)
+                        if store.entries.isEmpty && store.isLoadingInitial {
+                            SkeletonLoadingContainer {
+                                HStack(spacing: 10) {
+                                    ForEach(0..<8, id: \.self) { _ in
+                                        VStack(spacing: 6) {
+                                            SkeletonBlock(
+                                                width: DynamicFollowingRailLayoutPolicy.horizontalAvatarDiameter,
+                                                height: DynamicFollowingRailLayoutPolicy.horizontalAvatarDiameter,
+                                                shape: .circle)
+                                            SkeletonBlock(width: 42, height: 10, shape: .capsule)
+                                        }
+                                        .frame(width: itemWidth)
+                                    }
+                                }
+                            }
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("正在加载关注列表")
+                        } else if store.entries.isEmpty, store.initialErrorMessage != nil {
+                            Button {
+                                Haptics.light()
+                                store.triggerRetryInitial()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.caption.weight(.bold))
+                                    Text("关注列表加载失败，点按重试")
+                                        .font(.footnote.weight(.medium))
+                                }
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: DynamicFollowingRailLayoutPolicy.rowMinimumHeight)
+                                .background(Color(.secondarySystemFill), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("dynamic.following.retryInitial")
+                        } else {
+                            ForEach(store.entries) { entry in
+                                uploaderItemButton(entry, itemWidth: itemWidth, lineLimit: lineLimit)
+                                    .id(entry.mid)
+                                    .onAppear { store.loadMoreIfNeeded(currentMID: entry.mid) }
+                            }
+
+                            if store.isLoadingMore {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .frame(width: 44, height: DynamicFollowingRailLayoutPolicy.horizontalAvatarDiameter)
+                                    .accessibilityLabel("正在加载更多关注")
+                            } else if store.loadMoreErrorMessage != nil {
+                                Button {
+                                    Haptics.light()
+                                    store.triggerRetryLoadMore()
+                                } label: {
+                                    VStack(spacing: 4) {
+                                        Image(systemName: "arrow.clockwise")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(appTintColor)
+                                            .frame(
+                                                width: DynamicFollowingRailLayoutPolicy.horizontalAvatarDiameter,
+                                                height: DynamicFollowingRailLayoutPolicy.horizontalAvatarDiameter)
+                                            .background(Color(.secondarySystemFill), in: Circle())
+                                        Text("重试")
+                                            .appTypography(.compactAuthor, fallback: .caption2.weight(.semibold))
+                                            .foregroundStyle(.secondary)
                                     }
                                     .frame(width: itemWidth)
                                 }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("加载更多关注失败，点按重试")
+                                .accessibilityIdentifier("dynamic.following.retryMore")
+                            } else if store.hasLoadedInitialPage && store.hasMore {
+                                Color.clear
+                                    .frame(width: 1, height: DynamicFollowingRailLayoutPolicy.horizontalAvatarDiameter)
+                                    .onAppear { store.triggerLoadMore() }
                             }
-                        }
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("正在加载关注列表")
-                    } else if store.entries.isEmpty, store.initialErrorMessage != nil {
-                        Button {
-                            Haptics.light()
-                            store.triggerRetryInitial()
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.caption.weight(.bold))
-                                Text("关注列表加载失败，点按重试")
-                                    .font(.footnote.weight(.medium))
-                            }
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: DynamicFollowingRailLayoutPolicy.rowMinimumHeight)
-                            .background(Color(.secondarySystemFill), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("dynamic.following.retryInitial")
-                    } else {
-                        ForEach(store.entries) { entry in
-                            uploaderItemButton(entry, itemWidth: itemWidth, lineLimit: lineLimit)
-                                .onAppear { store.loadMoreIfNeeded(currentMID: entry.mid) }
-                        }
-
-                        if store.isLoadingMore {
-                            ProgressView()
-                                .controlSize(.small)
-                                .frame(width: 44, height: DynamicFollowingRailLayoutPolicy.horizontalAvatarDiameter)
-                                .accessibilityLabel("正在加载更多关注")
-                        } else if store.loadMoreErrorMessage != nil {
-                            Button {
-                                Haptics.light()
-                                store.triggerRetryLoadMore()
-                            } label: {
-                                VStack(spacing: 4) {
-                                    Image(systemName: "arrow.clockwise")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(appTintColor)
-                                        .frame(
-                                            width: DynamicFollowingRailLayoutPolicy.horizontalAvatarDiameter,
-                                            height: DynamicFollowingRailLayoutPolicy.horizontalAvatarDiameter)
-                                        .background(Color(.secondarySystemFill), in: Circle())
-                                    Text("重试")
-                                        .appTypography(.compactAuthor, fallback: .caption2.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .frame(width: itemWidth)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("加载更多关注失败，点按重试")
-                            .accessibilityIdentifier("dynamic.following.retryMore")
-                        } else if store.hasLoadedInitialPage && store.hasMore {
-                            Color.clear
-                                .frame(width: 1, height: DynamicFollowingRailLayoutPolicy.horizontalAvatarDiameter)
-                                .onAppear { store.triggerLoadMore() }
                         }
                     }
+                    .padding(.horizontal, 2)
+                    .padding(.top, 2)
                 }
-                .padding(.horizontal, 2)
-                .padding(.top, 2)
+                .scrollIndicators(.hidden)
+                .scrollClipDisabled()
+                .fixedSize(horizontal: false, vertical: true)
+                .onChange(of: selectedScrollTarget) { _, target in
+                    scrollToSelection(target, proxy: proxy)
+                }
+                .onAppear {
+                    if selectedScrollTarget != 0 {
+                        scrollToSelection(selectedScrollTarget, proxy: proxy)
+                    }
+                }
             }
-            .scrollIndicators(.hidden)
-            .scrollClipDisabled()
-            .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.bottom, 10)
         .fixedSize(horizontal: false, vertical: true)
         .transition(barTransition)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("dynamic.following.horizontalBar")
+    }
+
+    private func scrollToSelection(_ target: Int, proxy: ScrollViewProxy) {
+        if target > 0 {
+            store.loadMoreIfNeeded(currentMID: target)
+        }
+        if reduceMotion {
+            proxy.scrollTo(target, anchor: .center)
+        } else {
+            withAnimation(.snappy(duration: 0.28)) {
+                proxy.scrollTo(target, anchor: .center)
+            }
+        }
     }
 
     private func allDynamicsButton(itemWidth: CGFloat, lineLimit: Int) -> some View {
@@ -364,6 +443,8 @@ struct DynamicFollowingSidebar: View {
     let onSelectAll: () -> Void
     let onSelectUP: (VideoOwner) -> Void
     var onSearchUP: (() -> Void)? = nil
+    var onlyVideoPosts: Bool = false
+    var onToggleOnlyVideo: (() -> Void)? = nil
 
     private var sidebarBackgroundColor: Color {
         layoutMode.usesMultiColumnFeed ? Color(.secondarySystemGroupedBackground) : Color(.secondarySystemBackground)
@@ -410,6 +491,12 @@ struct DynamicFollowingSidebar: View {
             .padding(.trailing, 6)
             .padding(.top, 8)
             .padding(.bottom, 4)
+
+            if let onToggleOnlyVideo {
+                DynamicOnlyVideoFilterToggle(isOn: onlyVideoPosts, onToggle: onToggleOnlyVideo)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+            }
 
             allDynamicsSidebarRow
                 .padding(.horizontal, 10)

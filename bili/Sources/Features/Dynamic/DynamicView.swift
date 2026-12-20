@@ -45,6 +45,37 @@ nonisolated enum DynamicTitleScrollPolicy {
     }
 }
 
+nonisolated enum DynamicUPPagerChoice: Hashable, Sendable {
+    case all
+    case uploader(mid: Int)
+
+    var hostMID: Int? {
+        switch self {
+        case .all: nil
+        case .uploader(let mid): mid
+        }
+    }
+}
+
+nonisolated enum DynamicUPPagerPolicy {
+    static func choices(
+        entries: [DynamicFollowingEntry],
+        selectedUP: VideoOwner?
+    ) -> [DynamicUPPagerChoice] {
+        var result: [DynamicUPPagerChoice] = [.all]
+        var seenMIDs = Set<Int>()
+        for entry in entries where entry.mid > 0 {
+            if seenMIDs.insert(entry.mid).inserted {
+                result.append(.uploader(mid: entry.mid))
+            }
+        }
+        if let selectedUP, selectedUP.mid > 0, !seenMIDs.contains(selectedUP.mid) {
+            result.insert(.uploader(mid: selectedUP.mid), at: 1)
+        }
+        return result
+    }
+}
+
 struct DynamicView: View {
     @EnvironmentObject private var dependencies: AppDependencies
     var body: some View {
@@ -54,8 +85,6 @@ struct DynamicView: View {
 }
 
 struct DynamicContentRoot: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.appThemeTintFillColor) private var appTintFillColor
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.isRootTabContent) private var isRootTabContent
@@ -65,10 +94,10 @@ struct DynamicContentRoot: View {
     @StateObject private var runtimeSettings: DynamicRuntimeSettingsStore
     @StateObject private var holder: DynamicViewModelHolder
     @StateObject private var titleState = FeedChromeTitleState()
-    @State private var kindMotion = PagerIndicatorMotion()
-    @State private var selectedFeed: DynamicFeedKind
+    @State private var onlyVideoPosts = false
     @State private var selectedUP: VideoOwner?
     @State private var showsUPSelector = false
+
     init(api: BiliAPIClient, libraryStore: LibraryStore, sessionStore: SessionStore) {
         self.api = api
         self.libraryStore = libraryStore
@@ -76,194 +105,46 @@ struct DynamicContentRoot: View {
         _runtimeSettings = StateObject(wrappedValue: DynamicRuntimeSettingsStore(libraryStore: libraryStore))
         _holder = StateObject(
             wrappedValue: DynamicViewModelHolder(api: api, libraryStore: libraryStore, sessionStore: sessionStore))
-        _selectedFeed = State(
-            initialValue: DynamicFeedKind.pagerFeedKinds(from: libraryStore.visibleDynamicFeedKinds).first ?? .all)
     }
-    private var visibleFeedKinds: [DynamicFeedKind] { runtimeSettings.visibleDynamicFeedKinds }
-    private var pagerFeedKinds: [DynamicFeedKind] { DynamicFeedKind.pagerFeedKinds(from: visibleFeedKinds) }
+
+    private var activeFeedKind: DynamicFeedKind { onlyVideoPosts ? .video : .all }
     private var visibleLayoutModes: [DynamicFeedLayoutMode] { runtimeSettings.visibleDynamicFeedLayoutModes }
     private var usesRootNavigationToolbar: Bool { isRootTabContent }
-    private var activeSelectedUP: VideoOwner? { selectedUP }
     private var keepsTitleFixedOnScroll: Bool {
         DynamicTitleScrollPolicy.keepsTitleFixedOnScroll(
             userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
-            hasSelectedUP: activeSelectedUP != nil)
+            hasSelectedUP: selectedUP != nil)
     }
-    private var isAllFeedSelected: Bool { selectedFeed == .all && selectedUP == nil }
-    private var usesKindPager: Bool { pagerFeedKinds.count > 1 }
+    private var upChoices: [DynamicUPPagerChoice] {
+        guard sessionStore.isLoggedIn else { return [.all] }
+        return DynamicUPPagerPolicy.choices(
+            entries: holder.followingListStore?.entries ?? [],
+            selectedUP: selectedUP)
+    }
+    private var activeUPChoiceBinding: Binding<DynamicUPPagerChoice> {
+        Binding(
+            get: { selectedUP.map { .uploader(mid: $0.mid) } ?? .all },
+            set: { next in
+                switch next {
+                case .all:
+                    if selectedUP != nil {
+                        clearSelectedUPFilter()
+                    }
+                case .uploader(let mid):
+                    if selectedUP?.mid != mid {
+                        filterFeedByUP(ownerForUPMID(mid))
+                    }
+                }
+            })
+    }
+
     var body: some View {
-        let usesPager = usesKindPager
-        Group {
-            if usesPager {
-                dynamicPagerContent
-            } else if selectedFeed == .up, selectedUP == nil {
-                GeometryReader { proxy in
-                    let safeSize = AdaptiveLayoutPolicy.safeContentSize(for: proxy)
-                    let trailingChromeClearance = AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: proxy)
-                    let usesSidebar =
-                        sessionStore.isLoggedIn && holder.followingListStore != nil
-                        && DynamicFollowingRailLayoutPolicy.usesSidebar(
-                            containerWidth: safeSize.width,
-                            horizontalSizeClass: horizontalSizeClass,
-                            userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
-                    let sidebarWidth = DynamicFollowingRailLayoutPolicy.sidebarWidth(
-                        isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
-                    let feedSize = DynamicFollowingRailLayoutPolicy.feedContainerSize(
-                        totalSize: safeSize, usesSidebar: usesSidebar, sidebarWidth: sidebarWidth)
-                    let metrics = DynamicFeedLayoutGeometry.resolve(
-                        containerSize: feedSize, horizontalSizeClass: horizontalSizeClass,
-                        layoutMode: runtimeSettings.dynamicFeedLayoutMode)
-                    HStack(spacing: 0) {
-                        if usesSidebar, let followingListStore = holder.followingListStore {
-                            DynamicFollowingSidebar(
-                                store: followingListStore,
-                                selectedUPMID: nil,
-                                isAllSelected: false,
-                                layoutMode: runtimeSettings.dynamicFeedLayoutMode,
-                                onSelectAll: clearSelectedUPFilter,
-                                onSelectUP: filterFeedByUP,
-                                onSearchUP: { showsUPSelector = true }
-                            )
-                            .frame(width: sidebarWidth)
-                            Divider()
-                        }
-                        ScrollView {
-                            VStack(spacing: 0) {
-                                if !usesSidebar, sessionStore.isLoggedIn,
-                                    let followingListStore = holder.followingListStore
-                                {
-                                    DynamicFollowingHorizontalBar(
-                                        store: followingListStore,
-                                        selectedUPMID: nil,
-                                        isAllSelected: false,
-                                        layoutMode: runtimeSettings.dynamicFeedLayoutMode,
-                                        onSelectAll: clearSelectedUPFilter,
-                                        onSelectUP: filterFeedByUP)
-                                }
-                                ContentUnavailableView {
-                                    Label("选择 UP 主", systemImage: "person.crop.circle")
-                                } description: {
-                                    Text(sessionStore.isLoggedIn ? "选择一个 UP 主，查看 TA 的动态。" : "登录后可选择 UP 主查看动态。")
-                                } actions: {
-                                    Button {
-                                        Haptics.light()
-                                        showsUPSelector = true
-                                    } label: {
-                                        Label("选择 UP 主", systemImage: "person.crop.circle.badge.checkmark")
-                                            .padding(.horizontal, 12).frame(minHeight: 36)
-                                    }.buttonStyle(.borderedProminent).buttonBorderShape(.capsule).tint(appTintFillColor)
-                                        .frame(minHeight: 44).disabled(!sessionStore.isLoggedIn)
-                                }
-                            }.adaptiveCenteredFeedContainer(
-                                maxWidth: nil, fixedWidth: metrics.contentWidth, horizontalInset: metrics.horizontalInset,
-                                trailingChromeClearance: trailingChromeClearance)
-                        }.modifier(DynamicAdaptiveBottomPadding(isRegularWidth: horizontalSizeClass == .regular))
-                            .duoCoverFullWidthContainer().nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false)
-                    }
-                    .task(id: sessionStore.isLoggedIn) {
-                        if sessionStore.isLoggedIn {
-                            holder.followingListStore?.triggerLoadInitialIfNeeded()
-                        }
-                    }
-                }
-            } else if let viewModel = holder.viewModel {
-                DynamicFeedScreenContent(
-                    api: api, viewModel: viewModel,
-                    followingListStore: holder.followingListStore,
-                    isLoggedIn: sessionStore.isLoggedIn, isAllFeedSelected: isAllFeedSelected,
-                    layoutMode: runtimeSettings.dynamicFeedLayoutMode,
-                    selectedUP: activeSelectedUP, onChooseUP: { showsUPSelector = true },
-                    onFilterByUP: filterFeedByUP, onClearSelectedUP: clearSelectedUPFilter,
-                    titleState: DynamicTitleScrollPolicy.scrollDrivenTitleState(
-                        titleState, userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
-                        hasSelectedUP: activeSelectedUP != nil))
-            } else {
-                DynamicInitialFeedContent(
-                    isLoggedIn: sessionStore.isLoggedIn, layoutMode: runtimeSettings.dynamicFeedLayoutMode)
-            }
-        }.contentMargins(.top, (usesRootNavigationToolbar && !usesPager) ? 12 : 0, for: .scrollContent).safeAreaInset(
-            edge: .top, spacing: usesRootNavigationToolbar ? 0 : 12
-        ) {
-            if !usesRootNavigationToolbar {
-                DynamicTopBar(
-                    titleState: titleState, kinds: pagerFeedKinds, currentKind: selectedFeed,
-                    hasSelectedUP: activeSelectedUP != nil,
-                    layoutMode: runtimeSettings.dynamicFeedLayoutMode, visibleLayoutModes: visibleLayoutModes,
-                    onSelect: { selectedFeed = $0 },
-                    onSelectLayoutMode: { libraryStore.setDynamicFeedLayoutMode($0) },
-                    onSetLayoutModeVisible: { libraryStore.setDynamicFeedLayoutMode($0, isVisible: $1) })
-            }
-        }.toolbarVisibility(
-            usesRootNavigationToolbar ? .visible : (isRootTabContent ? .hidden : .visible), for: .navigationBar
-        ).toolbarTitleDisplayMode(.inline).rootFloatingFeedTitle(
-            selectedFeed.pageTitle, state: titleState, accessibilityID: "dynamic.feed.title",
-            isEnabled: usesRootNavigationToolbar
-        ).toolbar {
-            if usesRootNavigationToolbar && visibleLayoutModes.count > 1 {
-                ToolbarItem(placement: .topBarTrailing) {
-                    DynamicLayoutModeMenu(
-                        layoutMode: runtimeSettings.dynamicFeedLayoutMode, visibleModes: visibleLayoutModes,
-                        usesGlassCircle: false, onSelect: { libraryStore.setDynamicFeedLayoutMode($0) },
-                        onSetModeVisible: { libraryStore.setDynamicFeedLayoutMode($0, isVisible: $1) })
-                }
-            }
-            if usesRootNavigationToolbar && pagerFeedKinds.count > 1 {
-                ToolbarItem(placement: .topBarTrailing) {
-                    DynamicFeedKindMenu(
-                        kinds: pagerFeedKinds, current: selectedFeed, usesGlassCircle: false,
-                        onSelect: { selectedFeed = $0 })
-                }
-            }
-        }.onChange(of: selectedFeed) { _, kind in
-            titleState.resetBaseline()
-            if kind == .up, selectedUP == nil, sessionStore.isLoggedIn { showsUPSelector = true }
-        }.onChange(of: activeSelectedUP?.mid) { _, _ in
-            titleState.resetBaseline()
-        }.onChange(of: runtimeSettings.visibleDynamicFeedKinds) { _, kinds in
-            let allowedKinds = DynamicFeedKind.pagerFeedKinds(from: kinds)
-            guard !allowedKinds.contains(selectedFeed) else { return }
-            if !kinds.contains(.up) {
-                showsUPSelector = false
-                selectedUP = nil
-            }
-            selectedFeed = allowedKinds.first ?? .all
-        }.onAppear {
-            if keepsTitleFixedOnScroll { titleState.resetBaseline() }
-            if pagerFeedKinds.count <= 1, selectedFeed == .up, selectedUP == nil, sessionStore.isLoggedIn {
-                showsUPSelector = true
-            }
-        }.task(id: DynamicFeedQuery(kind: selectedFeed, hostMID: selectedUP?.mid)) {
-            await Task.yield()
-            guard !Task.isCancelled, selectedFeed != .up || selectedUP != nil else { return }
-            holder.selectFeed(
-                selectedFeed, hostMID: selectedUP?.mid, api: api,
-                libraryStore: libraryStore, sessionStore: sessionStore)
-        }.onDisappear {
-            holder.cancelAdjacentAuthorPrefetch()
-        }.onChange(
-            of: DynamicFeedAccountContext(
-                isLoggedIn: sessionStore.isLoggedIn,
-                accountIdentityKey: sessionStore.accountCacheIdentityKey(
-                    for: .dynamicFeed, multiAccountEnabled: libraryStore.multiAccountEnabled),
-                mainCredentialVersion: sessionStore.playbackCredentialVersion,
-                dynamicFeedCredentialVersion: sessionStore.dynamicFeedAccountCredentialVersion,
-                multiAccountEnabled: libraryStore.multiAccountEnabled)
-        ) { _, _ in
-            showsUPSelector = false
-            selectedUP = nil
-            selectedFeed = pagerFeedKinds.first ?? .all
-            kindMotion.reset(to: 0)
-            holder.reconfigure(api: api, libraryStore: libraryStore, sessionStore: sessionStore)
-        }.sheet(isPresented: $showsUPSelector) {
-            DynamicUPSelector(
-                api: api, recentOwners: holder.followingListStore?.entries.map(\.owner) ?? []
-            ) { filterFeedByUP($0) }.softTopScrollEdgeContainer()
-        }
-    }
-    private var dynamicPagerContent: some View {
         let layoutMode = runtimeSettings.dynamicFeedLayoutMode
         let feedBackgroundColor = layoutMode == .list ? Color(.systemBackground) : Color(.systemGroupedBackground)
-        return GeometryReader { proxy in
+        let choices = upChoices
+        let usesUPPager = sessionStore.isLoggedIn && choices.count > 1
+
+        GeometryReader { proxy in
             let safeSize = AdaptiveLayoutPolicy.safeContentSize(for: proxy)
             let trailingChromeClearance = AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: proxy)
             let usesSidebar =
@@ -278,6 +159,7 @@ struct DynamicContentRoot: View {
                 totalSize: safeSize, usesSidebar: usesSidebar, sidebarWidth: sidebarWidth)
             let metrics = DynamicFeedLayoutGeometry.resolve(
                 containerSize: feedSize, horizontalSizeClass: horizontalSizeClass, layoutMode: layoutMode)
+
             HStack(spacing: 0) {
                 if usesSidebar, let followingListStore = holder.followingListStore {
                     DynamicFollowingSidebar(
@@ -286,12 +168,15 @@ struct DynamicContentRoot: View {
                         isAllSelected: selectedUP == nil,
                         layoutMode: layoutMode,
                         onSelectAll: clearSelectedUPFilter,
-                        onSelectUP: filterFeedByUP,
-                        onSearchUP: { showsUPSelector = true }
+                        onSelectUP: { filterFeedByUP($0) },
+                        onSearchUP: { showsUPSelector = true },
+                        onlyVideoPosts: onlyVideoPosts,
+                        onToggleOnlyVideo: toggleOnlyVideoPosts
                     )
                     .frame(width: sidebarWidth)
                     Divider()
                 }
+
                 VStack(spacing: 0) {
                     if !usesSidebar, sessionStore.isLoggedIn, let followingListStore = holder.followingListStore {
                         DynamicFollowingHorizontalBar(
@@ -300,7 +185,9 @@ struct DynamicContentRoot: View {
                             isAllSelected: selectedUP == nil,
                             layoutMode: layoutMode,
                             onSelectAll: clearSelectedUPFilter,
-                            onSelectUP: filterFeedByUP
+                            onSelectUP: { filterFeedByUP($0) },
+                            onlyVideoPosts: onlyVideoPosts,
+                            onToggleOnlyVideo: toggleOnlyVideoPosts
                         )
                         .adaptiveCenteredFeedContainer(
                             maxWidth: nil, fixedWidth: metrics.contentWidth, horizontalInset: metrics.horizontalInset,
@@ -308,34 +195,35 @@ struct DynamicContentRoot: View {
                         )
                         .padding(.top, 8)
                         .frame(maxWidth: .infinity)
+                        .fixedSize(horizontal: false, vertical: true)
                         .oledPureBlackBackground(fallback: feedBackgroundColor)
                         .overlay(alignment: .bottom) { Divider().opacity(0.4) }
                     }
 
-                    DynamicKindUnderlineBar(
-                        kinds: pagerFeedKinds,
-                        selection: $selectedFeed,
-                        motion: kindMotion,
-                        horizontalInset: metrics.horizontalInset
-                    )
-                    .oledPureBlackBackground(fallback: feedBackgroundColor)
-
-                    RetainedPagerDeck(
-                        choices: pagerFeedKinds,
-                        selection: $selectedFeed,
-                        onProgress: kindMotion.update
-                    ) { kind in
-                        dynamicPagerPage(
-                            for: kind,
+                    if usesUPPager {
+                        RetainedPagerDeck(
+                            choices: choices,
+                            selection: activeUPChoiceBinding,
+                            maxRetainedPages: 5,
+                            usesLazyStack: true
+                        ) { choice in
+                            dynamicUPPagerPage(
+                                for: choice,
+                                metrics: metrics,
+                                trailingChromeClearance: trailingChromeClearance,
+                                layoutMode: layoutMode)
+                        }
+                        .background {
+                            TabBarContentScrollViewBinder()
+                                .frame(width: 0, height: 0)
+                                .allowsHitTesting(false)
+                        }
+                    } else {
+                        dynamicUPPagerPage(
+                            for: selectedUP.map { .uploader(mid: $0.mid) } ?? .all,
                             metrics: metrics,
                             trailingChromeClearance: trailingChromeClearance,
-                            layoutMode: layoutMode,
-                            feedBackgroundColor: feedBackgroundColor)
-                    }
-                    .background {
-                        TabBarContentScrollViewBinder()
-                            .frame(width: 0, height: 0)
-                            .allowsHitTesting(false)
+                            layoutMode: layoutMode)
                     }
                 }
             }
@@ -347,125 +235,162 @@ struct DynamicContentRoot: View {
         }
         .duoCoverFullWidthContainer()
         .oledPureBlackBackground(fallback: feedBackgroundColor)
-    }
-
-    @ViewBuilder
-    private func dynamicPagerPage(
-        for kind: DynamicFeedKind,
-        metrics: DynamicFeedLayoutGeometry.Metrics,
-        trailingChromeClearance: CGFloat,
-        layoutMode: DynamicFeedLayoutMode,
-        feedBackgroundColor: Color
-    ) -> some View {
-        if kind == .up, selectedUP == nil {
-            ScrollView {
-                ContentUnavailableView {
-                    Label("选择 UP 主", systemImage: "person.crop.circle")
-                } description: {
-                    Text(sessionStore.isLoggedIn ? "选择一个 UP 主，查看 TA 的动态。" : "登录后可选择 UP 主查看动态。")
-                } actions: {
+        .contentMargins(.top, 0, for: .scrollContent)
+        .safeAreaInset(edge: .top, spacing: usesRootNavigationToolbar ? 0 : 12) {
+            if !usesRootNavigationToolbar {
+                DynamicTopBar(
+                    titleState: titleState,
+                    pageTitle: activeFeedKind.pageTitle,
+                    hasSelectedUP: selectedUP != nil,
+                    layoutMode: layoutMode,
+                    visibleLayoutModes: visibleLayoutModes,
+                    showsUPSearch: sessionStore.isLoggedIn,
+                    onSelectLayoutMode: { libraryStore.setDynamicFeedLayoutMode($0) },
+                    onSetLayoutModeVisible: { libraryStore.setDynamicFeedLayoutMode($0, isVisible: $1) },
+                    onSearchUP: { showsUPSelector = true })
+            }
+        }
+        .toolbarVisibility(
+            usesRootNavigationToolbar ? .visible : (isRootTabContent ? .hidden : .visible), for: .navigationBar
+        )
+        .toolbarTitleDisplayMode(.inline)
+        .rootFloatingFeedTitle(
+            activeFeedKind.pageTitle, state: titleState, accessibilityID: "dynamic.feed.title",
+            isEnabled: usesRootNavigationToolbar
+        )
+        .toolbar {
+            if usesRootNavigationToolbar && visibleLayoutModes.count > 1 {
+                ToolbarItem(placement: .topBarTrailing) {
+                    DynamicLayoutModeMenu(
+                        layoutMode: layoutMode, visibleModes: visibleLayoutModes,
+                        usesGlassCircle: false, onSelect: { libraryStore.setDynamicFeedLayoutMode($0) },
+                        onSetModeVisible: { libraryStore.setDynamicFeedLayoutMode($0, isVisible: $1) })
+                }
+            }
+            if usesRootNavigationToolbar && sessionStore.isLoggedIn {
+                ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         Haptics.light()
                         showsUPSelector = true
                     } label: {
-                        Label("选择 UP 主", systemImage: "person.crop.circle.badge.checkmark")
-                            .padding(.horizontal, 12).frame(minHeight: 36)
-                    }.buttonStyle(.borderedProminent).buttonBorderShape(.capsule).tint(appTintFillColor)
-                        .frame(minHeight: 44).disabled(!sessionStore.isLoggedIn)
-                }
-                .adaptiveCenteredFeedContainer(
-                    maxWidth: nil, fixedWidth: metrics.contentWidth, horizontalInset: metrics.horizontalInset,
-                    trailingChromeClearance: trailingChromeClearance)
-                .padding(.top, 48)
-            }
-            .modifier(DynamicAdaptiveBottomPadding(isRegularWidth: horizontalSizeClass == .regular))
-            .duoCoverFullWidthContainer()
-            .oledPureBlackBackground(fallback: feedBackgroundColor)
-        } else {
-            let pageSelectedUP: VideoOwner? = selectedUP
-            let pageViewModel = holder.viewModel(
-                for: kind, hostMID: pageSelectedUP?.mid, api: api, libraryStore: libraryStore,
-                sessionStore: sessionStore)
-            let pinsSelectedUPHeader = DynamicSelectedUPHeaderPolicy.pinsHeaderAboveScrollContent(
-                userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
-                hasSelectedUP: pageSelectedUP != nil)
-            DynamicFeedScrollContent(
-                api: api,
-                viewModel: pageViewModel,
-                followingListStore: holder.followingListStore,
-                showsInlineFollowingBar: false,
-                isLoggedIn: sessionStore.isLoggedIn,
-                isAllFeedSelected: kind == .all && selectedUP == nil,
-                contentWidth: metrics.contentWidth,
-                horizontalInset: metrics.horizontalInset,
-                trailingChromeClearance: trailingChromeClearance,
-                layoutMode: layoutMode,
-                waterfallColumnCount: metrics.columnCount,
-                selectedUP: pageSelectedUP,
-                onChooseUP: { showsUPSelector = true },
-                onFilterByUP: filterFeedByUP,
-                onClearSelectedUP: clearSelectedUPFilter,
-                showsInlineSelectedUPHeader: !pinsSelectedUPHeader,
-                enablesLegacyAuthorSwipe: false,
-                titleState: DynamicTitleScrollPolicy.scrollDrivenTitleState(
-                    titleState, userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
-                    hasSelectedUP: pageSelectedUP != nil)
-            )
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if pinsSelectedUPHeader, let pageSelectedUP {
-                    DynamicSelectedUPHeaderBar(
-                        owner: pageSelectedUP,
-                        onChooseUP: { showsUPSelector = true },
-                        onClearSelectedUP: clearSelectedUPFilter
-                    )
-                    .adaptiveCenteredFeedContainer(
-                        maxWidth: nil, fixedWidth: metrics.contentWidth, horizontalInset: metrics.horizontalInset,
-                        trailingChromeClearance: trailingChromeClearance
-                    )
-                    .padding(.top, 4)
-                    .padding(.bottom, 8)
-                    .frame(maxWidth: .infinity)
-                    .oledPureBlackBackground(fallback: feedBackgroundColor)
-                    .overlay(alignment: .bottom) { Divider() }
+                        Image(systemName: "magnifyingglass")
+                    }
+                    .tint(.primary)
+                    .foregroundStyle(.primary)
+                    .accessibilityLabel("搜索已关注 UP 主")
+                    .accessibilityIdentifier("dynamic.up.search")
                 }
             }
         }
+        .onChange(of: selectedUP?.mid) { _, _ in
+            titleState.resetBaseline()
+        }
+        .onAppear {
+            if keepsTitleFixedOnScroll { titleState.resetBaseline() }
+        }
+        .onDisappear {
+            holder.cancelAdjacentAuthorPrefetch()
+        }
+        .onChange(
+            of: DynamicFeedAccountContext(
+                isLoggedIn: sessionStore.isLoggedIn,
+                accountIdentityKey: sessionStore.accountCacheIdentityKey(
+                    for: .dynamicFeed, multiAccountEnabled: libraryStore.multiAccountEnabled),
+                mainCredentialVersion: sessionStore.playbackCredentialVersion,
+                dynamicFeedCredentialVersion: sessionStore.dynamicFeedAccountCredentialVersion,
+                multiAccountEnabled: libraryStore.multiAccountEnabled)
+        ) { _, _ in
+            showsUPSelector = false
+            selectedUP = nil
+            onlyVideoPosts = false
+            holder.reconfigure(api: api, libraryStore: libraryStore, sessionStore: sessionStore)
+        }
+        .sheet(isPresented: $showsUPSelector) {
+            DynamicUPSelector(
+                api: api, recentOwners: holder.followingListStore?.entries.map(\.owner) ?? []
+            ) { filterFeedByUP($0) }.softTopScrollEdgeContainer()
+        }
     }
+
+    private func dynamicUPPagerPage(
+        for choice: DynamicUPPagerChoice,
+        metrics: DynamicFeedLayoutGeometry.Metrics,
+        trailingChromeClearance: CGFloat,
+        layoutMode: DynamicFeedLayoutMode
+    ) -> some View {
+        let pageViewModel = holder.viewModel(
+            for: activeFeedKind,
+            hostMID: choice.hostMID,
+            api: api,
+            libraryStore: libraryStore,
+            sessionStore: sessionStore)
+        return DynamicFeedScrollContent(
+            api: api,
+            viewModel: pageViewModel,
+            followingListStore: holder.followingListStore,
+            showsInlineFollowingBar: false,
+            isLoggedIn: sessionStore.isLoggedIn,
+            isAllFeedSelected: choice == .all,
+            contentWidth: metrics.contentWidth,
+            horizontalInset: metrics.horizontalInset,
+            trailingChromeClearance: trailingChromeClearance,
+            layoutMode: layoutMode,
+            waterfallColumnCount: metrics.columnCount,
+            selectedUP: ownerForChoice(choice),
+            onChooseUP: { showsUPSelector = true },
+            onFilterByUP: { filterFeedByUP($0) },
+            onClearSelectedUP: clearSelectedUPFilter,
+            showsInlineSelectedUPHeader: false,
+            enablesLegacyAuthorSwipe: false,
+            titleState: DynamicTitleScrollPolicy.scrollDrivenTitleState(
+                titleState,
+                userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
+                hasSelectedUP: choice != .all)
+        )
+    }
+
+    private func ownerForUPMID(_ mid: Int) -> VideoOwner {
+        if let entry = holder.followingListStore?.entries.first(where: { $0.mid == mid }) {
+            return entry.owner
+        }
+        if let selectedUP, selectedUP.mid == mid {
+            return selectedUP
+        }
+        return VideoOwner(mid: mid, name: "", face: nil)
+    }
+
+    private func ownerForChoice(_ choice: DynamicUPPagerChoice) -> VideoOwner? {
+        switch choice {
+        case .all: nil
+        case .uploader(let mid): ownerForUPMID(mid)
+        }
+    }
+
+    private func toggleOnlyVideoPosts() {
+        onlyVideoPosts.toggle()
+        titleState.resetBaseline()
+        AccessibilityNotification.Announcement(
+            onlyVideoPosts ? "已切换为仅看视频投稿" : "已切换为全部动态"
+        ).post()
+    }
+
     private func filterFeedByUP(_ owner: VideoOwner) {
         guard owner.mid > 0 else { return }
         selectedUP = owner
-        let targetKind: DynamicFeedKind =
-            (selectedFeed == .up || !pagerFeedKinds.contains(selectedFeed))
-            ? (pagerFeedKinds.first ?? .all)
-            : selectedFeed
-        if selectedFeed != targetKind {
-            if reduceMotion {
-                selectedFeed = targetKind
-            } else {
-                withAnimation(.snappy(duration: 0.25)) {
-                    selectedFeed = targetKind
-                }
-            }
-        }
         titleState.resetBaseline()
         holder.followingListStore?.markUploaderReadOnTap(mid: owner.mid)
-        holder.selectFeed(
-            targetKind, hostMID: owner.mid, api: api, libraryStore: libraryStore, sessionStore: sessionStore)
-        AccessibilityNotification.Announcement("已切换为查看 \(owner.name) 的\(targetKind.title)").post()
+        holder.followingListStore?.loadMoreIfNeeded(currentMID: owner.mid)
+        holder.recordPagerHostMID(owner.mid)
+        let trimmedName = owner.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = trimmedName.isEmpty ? "该 UP 主" : trimmedName
+        AccessibilityNotification.Announcement(
+            "已切换为查看 \(displayName) 的\(onlyVideoPosts ? "投稿" : "动态")"
+        ).post()
     }
+
     private func clearSelectedUPFilter() {
-        let targetKind = pagerFeedKinds.first ?? .all
         selectedUP = nil
-        if reduceMotion {
-            selectedFeed = targetKind
-        } else {
-            withAnimation(.snappy(duration: 0.25)) {
-                selectedFeed = targetKind
-            }
-        }
         titleState.resetBaseline()
-        holder.selectFeed(
-            targetKind, hostMID: nil, api: api, libraryStore: libraryStore, sessionStore: sessionStore)
         AccessibilityNotification.Announcement("已返回全部动态").post()
     }
 }
@@ -489,21 +414,21 @@ struct DynamicTopBar: View {
     private static let controlHeight: CGFloat = 44
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var titleState: FeedChromeTitleState
-    let kinds: [DynamicFeedKind]
-    let currentKind: DynamicFeedKind
+    var pageTitle: String = DynamicFeedKind.all.pageTitle
     var hasSelectedUP = false
     var layoutMode: DynamicFeedLayoutMode = LibraryStore.defaultDynamicFeedLayoutMode
     var visibleLayoutModes: [DynamicFeedLayoutMode] = DynamicFeedLayoutMode.defaultOrder
-    let onSelect: (DynamicFeedKind) -> Void
+    var showsUPSearch = false
     var onSelectLayoutMode: ((DynamicFeedLayoutMode) -> Void)?
     var onSetLayoutModeVisible: ((DynamicFeedLayoutMode, Bool) -> Void)?
+    var onSearchUP: (() -> Void)?
     var body: some View {
         let titleProgress = DynamicTitleScrollPolicy.effectiveTitleProgress(
             rawProgress: titleState.progress, userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
             hasSelectedUP: hasSelectedUP)
         HStack(spacing: 10) {
             if titleProgress <= 0.9 {
-                Text(currentKind.pageTitle).appTypography(.pageTitle, fallback: .largeTitle.bold()).foregroundStyle(
+                Text(pageTitle).appTypography(.pageTitle, fallback: .largeTitle.bold()).foregroundStyle(
                     .primary
                 ).lineLimit(1).minimumScaleFactor(0.75).fixedSize(horizontal: true, vertical: false).offset(
                     y: reduceMotion ? 0 : -titleProgress * FeedChromeTitleState.slideDistance
@@ -517,8 +442,18 @@ struct DynamicTopBar: View {
                     layoutMode: layoutMode, visibleModes: visibleLayoutModes, usesGlassCircle: true,
                     onSelect: onSelectLayoutMode, onSetModeVisible: onSetLayoutModeVisible)
             }
-            if kinds.count > 1 {
-                DynamicFeedKindMenu(kinds: kinds, current: currentKind, usesGlassCircle: true, onSelect: onSelect)
+            if showsUPSearch, let onSearchUP {
+                Button {
+                    Haptics.light()
+                    onSearchUP()
+                } label: {
+                    Image(systemName: "magnifyingglass").frame(width: 44, height: 44)
+                }
+                .tint(.primary)
+                .foregroundStyle(.primary)
+                .biliGlassEffect(interactive: true, in: Circle())
+                .accessibilityLabel("搜索已关注 UP 主")
+                .accessibilityIdentifier("dynamic.up.search")
             }
         }.padding(.horizontal, 16).frame(height: Self.controlHeight).frame(maxWidth: .infinity)
     }
@@ -569,38 +504,6 @@ private struct DynamicLayoutModeMenu: View {
             }
         }.tint(.primary).foregroundStyle(.primary).accessibilityLabel("切换信息流布局").accessibilityValue(layoutMode.title)
             .accessibilityIdentifier("dynamic.layoutMode.toggle")
-        if usesGlassCircle { menu.biliGlassEffect(interactive: true, in: Circle()) } else { menu }
-    }
-}
-
-private struct DynamicFeedKindMenu: View {
-    let kinds: [DynamicFeedKind]
-    let current: DynamicFeedKind
-    let usesGlassCircle: Bool
-    let onSelect: (DynamicFeedKind) -> Void
-    @ViewBuilder var body: some View {
-        let menu = Menu {
-            Picker(
-                "切换动态选项",
-                selection: Binding(
-                    get: { current },
-                    set: {
-                        if $0 != current {
-                            Haptics.light()
-                            onSelect($0)
-                        }
-                    })
-            ) {
-                ForEach(kinds, id: \.self) { kind in Label(kind.title, systemImage: kind.systemImage).tag(kind) }
-            }
-        } label: {
-            if usesGlassCircle {
-                Image(systemName: current.systemImage).frame(width: 44, height: 44)
-            } else {
-                Image(systemName: current.systemImage)
-            }
-        }.tint(.primary).foregroundStyle(.primary).accessibilityLabel("切换动态选项").accessibilityValue(current.title)
-            .accessibilityIdentifier("dynamic.feedPicker")
         if usesGlassCircle { menu.biliGlassEffect(interactive: true, in: Circle()) } else { menu }
     }
 }

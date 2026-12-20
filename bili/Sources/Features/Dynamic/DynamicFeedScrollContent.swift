@@ -9,17 +9,26 @@ nonisolated enum DynamicFeedLayoutGeometry {
     static func resolve(
         containerSize: CGSize, horizontalSizeClass: UserInterfaceSizeClass?, layoutMode: DynamicFeedLayoutMode
     ) -> Metrics {
-        let horizontalInset = AdaptiveLayoutPolicy.horizontalInset(
+        let baseHorizontalInset = AdaptiveLayoutPolicy.horizontalInset(
             for: containerSize.width, horizontalSizeClass: horizontalSizeClass, containerHeight: containerSize.height,
             adaptiveEnabled: true)
+        let usesRegularMultiColumn = layoutMode.usesMultiColumnFeed && horizontalSizeClass == .regular
+        let horizontalInset =
+            usesRegularMultiColumn
+            ? max(baseHorizontalInset, min(max(containerSize.width * 0.06, 28), 56))
+            : baseHorizontalInset
         let maxWidth =
             layoutMode.usesMultiColumnFeed
-            ? AdaptiveLayoutPolicy.multiColumnFeedMaxWidth : AdaptiveLayoutPolicy.readingColumnMaxWidth
+            ? (usesRegularMultiColumn
+                ? min(AdaptiveLayoutPolicy.multiColumnFeedMaxWidth, 920)
+                : AdaptiveLayoutPolicy.multiColumnFeedMaxWidth)
+            : AdaptiveLayoutPolicy.readingColumnMaxWidth
         let contentWidth = AdaptiveLayoutPolicy.centeredContentWidth(
             containerWidth: containerSize.width, maxContentWidth: maxWidth, horizontalInset: horizontalInset)
-        let columnCount = AdaptiveLayoutPolicy.dynamicWaterfallColumnCount(
+        let rawColumnCount = AdaptiveLayoutPolicy.dynamicWaterfallColumnCount(
             containerWidth: containerSize.width, containerHeight: containerSize.height,
             horizontalSizeClass: horizontalSizeClass, horizontalInset: horizontalInset, columnSpacing: 12)
+        let columnCount = usesRegularMultiColumn ? min(rawColumnCount, 2) : rawColumnCount
         return Metrics(horizontalInset: horizontalInset, contentWidth: contentWidth, columnCount: columnCount)
     }
 }
@@ -65,12 +74,6 @@ struct DynamicFeedScreenContent: View {
                 totalSize: safeSize, usesSidebar: usesSidebar, sidebarWidth: sidebarWidth)
             let metrics = DynamicFeedLayoutGeometry.resolve(
                 containerSize: feedSize, horizontalSizeClass: horizontalSizeClass, layoutMode: layoutMode)
-            let hasSelectedUPHeader = selectedUP != nil && onChooseUP != nil
-            let pinsSelectedUPHeader = DynamicSelectedUPHeaderPolicy.pinsHeaderAboveScrollContent(
-                userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
-                hasSelectedUP: hasSelectedUPHeader)
-            let feedBackgroundColor =
-                layoutMode == .list ? Color(.systemBackground) : Color(.systemGroupedBackground)
             HStack(spacing: 0) {
                 if usesSidebar, let followingListStore {
                     DynamicFollowingSidebar(
@@ -93,27 +96,9 @@ struct DynamicFeedScreenContent: View {
                     trailingChromeClearance: trailingChromeClearance, layoutMode: layoutMode,
                     waterfallColumnCount: metrics.columnCount, selectedUP: selectedUP, onChooseUP: onChooseUP,
                     onFilterByUP: onFilterByUP, onClearSelectedUP: onClearSelectedUP,
-                    showsInlineSelectedUPHeader: !pinsSelectedUPHeader,
+                    showsInlineSelectedUPHeader: false,
                     titleState: titleState
                 )
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    if pinsSelectedUPHeader, let selectedUP, let onChooseUP {
-                        DynamicSelectedUPHeaderBar(
-                            owner: selectedUP,
-                            onChooseUP: onChooseUP,
-                            onClearSelectedUP: onClearSelectedUP
-                        )
-                        .adaptiveCenteredFeedContainer(
-                            maxWidth: nil, fixedWidth: metrics.contentWidth, horizontalInset: metrics.horizontalInset,
-                            trailingChromeClearance: trailingChromeClearance
-                        )
-                        .padding(.top, 4)
-                        .padding(.bottom, 8)
-                        .frame(maxWidth: .infinity)
-                        .background(feedBackgroundColor)
-                        .overlay(alignment: .bottom) { Divider() }
-                    }
-                }
             }
         }.duoCoverFullWidthContainer().background(
             layoutMode.usesMultiColumnFeed ? Color(.systemGroupedBackground) : Color(.systemBackground))
@@ -140,7 +125,7 @@ struct DynamicFeedScrollContent: View {
     var onChooseUP: (() -> Void)?
     var onFilterByUP: ((VideoOwner) -> Void)? = nil
     var onClearSelectedUP: (() -> Void)? = nil
-    var showsInlineSelectedUPHeader = true
+    var showsInlineSelectedUPHeader = false
     var enablesLegacyAuthorSwipe = true
     var titleState: FeedChromeTitleState?
     var body: some View {
@@ -341,13 +326,6 @@ private struct DynamicFeedBodyContent: View {
                     layoutMode: layoutMode,
                     onSelectAll: { onClearSelectedUP?() },
                     onSelectUP: { onFilterByUP?($0) })
-            }
-            if showsInlineSelectedUPHeader, let selectedUP, let onChooseUP {
-                DynamicSelectedUPHeaderBar(
-                    owner: selectedUP,
-                    onChooseUP: onChooseUP,
-                    onClearSelectedUP: onClearSelectedUP
-                ).padding(.bottom, 10)
             }
             if !isLoggedIn {
                 DynamicLoginEmptyState().frame(maxWidth: .infinity).padding(.top, 110)

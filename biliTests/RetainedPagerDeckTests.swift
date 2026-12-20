@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import SwiftUI
 import XCTest
 
 @testable import bili
@@ -306,6 +307,117 @@ final class RetainedPagerDeckTests: XCTestCase {
 
         let globalAfterUP = await DynamicFeedDiskSnapshotStore.shared.freshData(for: snapshotIdentity)
         XCTAssertEqual(globalAfterUP, sentinelBody, "Specific UP requests must not overwrite global disk snapshot")
+    }
+
+    func testDynamicUPPagerPolicyOrdersDeduplicatesAndInsertsSearchedUPAtIndexOne() {
+        let entries = [
+            DynamicFollowingEntry(mid: 101, name: "UP1", face: nil, hasUnreadUpdate: true),
+            DynamicFollowingEntry(mid: 102, name: "UP2", face: nil, hasUnreadUpdate: false),
+            DynamicFollowingEntry(mid: 101, name: "UP1 Duplicate", face: nil, hasUnreadUpdate: false),
+            DynamicFollowingEntry(mid: 0, name: "Invalid", face: nil, hasUnreadUpdate: false),
+        ]
+
+        XCTAssertEqual(
+            DynamicUPPagerPolicy.choices(entries: entries, selectedUP: nil),
+            [.all, .uploader(mid: 101), .uploader(mid: 102)])
+        XCTAssertEqual(DynamicUPPagerChoice.all.hostMID, nil)
+        XCTAssertEqual(DynamicUPPagerChoice.uploader(mid: 101).hostMID, 101)
+
+        // Selected UP already in entries stays in place without duplication
+        let existingUP = VideoOwner(mid: 102, name: "UP2", face: nil)
+        XCTAssertEqual(
+            DynamicUPPagerPolicy.choices(entries: entries, selectedUP: existingUP),
+            [.all, .uploader(mid: 101), .uploader(mid: 102)])
+
+        // Searched UP not in entries is inserted right after .all (index 1)
+        let searchedUP = VideoOwner(mid: 999, name: "SearchedUP", face: nil)
+        XCTAssertEqual(
+            DynamicUPPagerPolicy.choices(entries: entries, selectedUP: searchedUP),
+            [.all, .uploader(mid: 999), .uploader(mid: 101), .uploader(mid: 102)])
+
+        // Works even when entries are empty
+        XCTAssertEqual(
+            DynamicUPPagerPolicy.choices(entries: [], selectedUP: searchedUP),
+            [.all, .uploader(mid: 999)])
+        XCTAssertEqual(
+            DynamicUPPagerPolicy.choices(entries: [], selectedUP: nil),
+            [.all])
+    }
+
+    func testRetainedPagerDeckPolicyPrunedVisitedCapsLRUAndPreservesSelection() {
+        let choices = ["all", "up1", "up2", "up3", "up4", "up5", "up6"]
+
+        // Unbounded (nil) preserves all valid visited choices
+        let unbounded = RetainedPagerDeckPolicy.prunedVisited(
+            recentVisited: ["all", "up1", "up2"],
+            selection: "up3",
+            in: choices,
+            maxRetainedPages: nil)
+        XCTAssertEqual(unbounded.recentVisited, ["all", "up1", "up2", "up3"])
+        XCTAssertEqual(unbounded.visited, Set(["all", "up1", "up2", "up3"]))
+
+        // Bounded LRU evicts oldest entry beyond maxRetainedPages while keeping selection
+        let pruned = RetainedPagerDeckPolicy.prunedVisited(
+            recentVisited: ["all", "up1", "up2", "up3", "up4"],
+            selection: "up5",
+            in: choices,
+            maxRetainedPages: 5)
+        XCTAssertEqual(pruned.recentVisited, ["up1", "up2", "up3", "up4", "up5"])
+        XCTAssertEqual(pruned.visited, Set(["up1", "up2", "up3", "up4", "up5"]))
+        XCTAssertFalse(pruned.visited.contains("all"))
+        XCTAssertTrue(pruned.visited.contains("up5"))
+
+        // Revisiting an older item promotes it to newest and deduplicates
+        let promoted = RetainedPagerDeckPolicy.prunedVisited(
+            recentVisited: ["up1", "up2", "up3", "up4", "up5"],
+            selection: "up1",
+            in: choices,
+            maxRetainedPages: 5)
+        XCTAssertEqual(promoted.recentVisited, ["up2", "up3", "up4", "up5", "up1"])
+        XCTAssertEqual(promoted.visited.count, 5)
+        XCTAssertTrue(promoted.visited.contains("up1"))
+
+        // Drops removed choices cleanly
+        let filtered = RetainedPagerDeckPolicy.prunedVisited(
+            recentVisited: ["all", "removed", "up2"],
+            selection: "up3",
+            in: choices,
+            maxRetainedPages: 5)
+        XCTAssertEqual(filtered.recentVisited, ["all", "up2", "up3"])
+        XCTAssertFalse(filtered.visited.contains("removed"))
+    }
+
+    func testDynamicTitleScrollPolicyFixesTitleOnIPadWithSelectedUP() {
+        XCTAssertTrue(
+            DynamicTitleScrollPolicy.keepsTitleFixedOnScroll(
+                userInterfaceIdiom: .pad, hasSelectedUP: true))
+        XCTAssertTrue(
+            DynamicTitleScrollPolicy.keepsTitleFixedOnScroll(
+                userInterfaceIdiom: .phone, hasSelectedUP: true))
+        XCTAssertTrue(
+            DynamicTitleScrollPolicy.keepsTitleFixedOnScroll(
+                userInterfaceIdiom: .pad, hasSelectedUP: false))
+        XCTAssertFalse(
+            DynamicTitleScrollPolicy.keepsTitleFixedOnScroll(
+                userInterfaceIdiom: .phone, hasSelectedUP: false))
+    }
+
+    func testDynamicFeedLayoutGeometryCapsIPadWaterfallToTwoCenteredWideColumns() {
+        for size in [CGSize(width: 960, height: 800), CGSize(width: 1180, height: 820)] {
+            let metrics = DynamicFeedLayoutGeometry.resolve(
+                containerSize: size, horizontalSizeClass: .regular, layoutMode: .waterfall)
+            XCTAssertEqual(metrics.columnCount, 2)
+            XCTAssertLessThanOrEqual(metrics.contentWidth, 920)
+            XCTAssertGreaterThanOrEqual((size.width - metrics.contentWidth) / 2, 28)
+            XCTAssertGreaterThanOrEqual(metrics.horizontalInset, 28)
+        }
+
+        // Compact waterfall & list stay unchanged
+        let compactWaterfall = DynamicFeedLayoutGeometry.resolve(
+            containerSize: CGSize(width: 390, height: 844), horizontalSizeClass: .compact, layoutMode: .waterfall)
+        XCTAssertEqual(compactWaterfall.horizontalInset, 16)
+        XCTAssertEqual(compactWaterfall.contentWidth, 358)
+        XCTAssertEqual(compactWaterfall.columnCount, 2)
     }
 }
 

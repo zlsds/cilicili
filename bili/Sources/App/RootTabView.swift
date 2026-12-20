@@ -1163,9 +1163,10 @@ struct RootTabView: View {
     }
     func restoreFromInAppMiniPlayer(_ video: VideoItem) {
         let coordinator = InAppMiniPlayerCoordinator.shared
-        guard coordinator.hasRetainedSession(for: video) else { return }
+        guard coordinator.hasRetainedSession(for: video),
+            let restoreToken = coordinator.beginRestoreToDetail()
+        else { return }
         AppOrientationLock.restorePortrait()
-        coordinator.beginRestoreToDetail()
         let currentVM = VideoDetailPlaybackLocator.currentViewModel
         let matchesCurrentCID = (video.cid ?? 0) <= 0 || currentVM?.selectedCID == video.cid
         let alreadyShowingSameVideo =
@@ -1181,8 +1182,8 @@ struct RootTabView: View {
                 coordinator.close(flushHistory: true)
             }
             Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                coordinator.endRestoreToDetailIfNeeded()
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                coordinator.endRestoreToDetailIfNeeded(token: restoreToken)
             }
             return
         }
@@ -1193,8 +1194,8 @@ struct RootTabView: View {
             appendActiveRootRoute(video)
         }
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            coordinator.endRestoreToDetailIfNeeded()
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            coordinator.endRestoreToDetailIfNeeded(token: restoreToken)
         }
     }
     func restoreLiveRoomPlaybackUIForPictureInPicture(_ room: LiveRoom) async -> Bool {

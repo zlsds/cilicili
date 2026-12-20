@@ -515,12 +515,16 @@ extension VideoDetailViewModel {
         playerViewModel.setAutomaticPictureInPictureFromInlineAllowed(libraryStore.pictureInPictureEnabled)
         playerViewModel.setPictureInPictureEnabled(libraryStore.allowsPictureInPictureController)
         playerViewModel.beginSurfaceMigrationHold()
+        let wasAlreadyStablePlayer = (stablePlayerViewModel === playerViewModel)
         stablePlayerViewModel = playerViewModel
         syncCommentsRenderStore()
         syncPlayerIdentityRenderStore()
         if let variant = session.selectedPlayVariant { observePlaybackErrors(playerViewModel, variant: variant) }
         applySponsorBlockSegmentsToPlayer()
         scheduleSponsorBlockSegmentsAfterFirstFrame()
+        if fromInAppMiniPlayer, wasAlreadyStablePlayer, playerViewModel.isCurrentPlaybackSurfaceReadyForDisplay {
+            InAppMiniPlayerCoordinator.shared.completeRestoreToDetail(for: playerViewModel)
+        }
         if !fromInAppMiniPlayer, !session.isRestoringUserInterface {
             Task { @MainActor [weak playerViewModel] in
                 await Task.yield()
@@ -787,9 +791,19 @@ extension VideoDetailViewModel {
             isDanmakuEnabled: isDanmakuEnabled, hasResolvedDetailMetadata: hasResolvedDetailMetadata,
             stablePlayerIdentity: stablePlayerIdentity, playerViewModel: playerViewModel,
             recordsPlaybackHistory: playbackOptions.recordsPlaybackHistory, api: api, libraryStore: libraryStore)
-        SystemMiniPlayerCoordinator.shared.stopActiveMiniPlayer()
         playerViewModel.beginSurfaceMigrationHold()
-        guard InAppMiniPlayerCoordinator.shared.begin(with: session) else { return false }
+        guard InAppMiniPlayerCoordinator.shared.begin(with: session) else {
+            playerViewModel.endSurfaceMigrationHold()
+            return false
+        }
+
+        if let systemSession = SystemMiniPlayerCoordinator.shared.activeSession,
+            systemSession.playerViewModel !== playerViewModel
+        {
+            SystemMiniPlayerCoordinator.shared.stopActiveMiniPlayer()
+        } else if SystemMiniPlayerCoordinator.shared.activeSession == nil {
+            SystemMiniPlayerCoordinator.shared.stopActiveMiniPlayer()
+        }
 
         didTransferToSystemMiniPlayer = true
         isPlaybackInvalidatedForNavigation = true

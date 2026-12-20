@@ -86,4 +86,65 @@ final class MPV2x3xFrameDropOptimizationTests: XCTestCase {
         XCTAssertTrue(header.contains("displayFpsOverride=0"))
         XCTAssertTrue(header.contains("estimatedDisplayFps=119.88"))
     }
+
+    func testRuntimeDrainCoordinatorBlocksPrepareUntilAllDrainsComplete() async {
+        let coordinator = MPVRuntimeDrainCoordinator()
+        XCTAssertEqual(coordinator.activeDrainCount, 0)
+        await coordinator.waitForAllDrains()
+
+        let token1 = coordinator.beginDrain()
+        let token2 = coordinator.beginDrain()
+        XCTAssertEqual(coordinator.activeDrainCount, 2)
+
+        final class EventLog: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+            func append(_ value: String) {
+                lock.lock()
+                items.append(value)
+                lock.unlock()
+            }
+            var values: [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return items
+            }
+        }
+        let log = EventLog()
+
+        let waitTask = Task {
+            await coordinator.waitForAllDrains()
+            log.append("prepare-started")
+        }
+
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(log.values, [])
+
+        log.append("drained-1")
+        coordinator.endDrain(token1)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(log.values, ["drained-1"])
+
+        log.append("drained-2")
+        coordinator.endDrain(token2)
+        await waitTask.value
+        XCTAssertEqual(coordinator.activeDrainCount, 0)
+        XCTAssertEqual(log.values, ["drained-1", "drained-2", "prepare-started"])
+    }
+
+    func testRuntimeDrainCoordinatorWaitAbortsOnCancellation() async {
+        let coordinator = MPVRuntimeDrainCoordinator()
+        let token = coordinator.beginDrain()
+        defer { coordinator.endDrain(token) }
+
+        let waitTask = Task {
+            await coordinator.waitForAllDrains()
+            return Task.isCancelled
+        }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        waitTask.cancel()
+        let wasCancelled = await waitTask.value
+        XCTAssertTrue(wasCancelled)
+        XCTAssertEqual(coordinator.activeDrainCount, 1)
+    }
 }

@@ -65,6 +65,35 @@ nonisolated enum RetainedPagerDeckPolicy {
         selection == candidate || visited.contains(candidate) || isAdjacent(candidate, to: center, in: choices)
     }
 
+    static func prunedVisited<Choice: Hashable>(
+        recentVisited: [Choice],
+        selection: Choice,
+        in choices: [Choice],
+        maxRetainedPages: Int?
+    ) -> (recentVisited: [Choice], visited: Set<Choice>) {
+        let allowed = Set(choices)
+        var deduped: [Choice] = []
+        deduped.reserveCapacity(recentVisited.count + 1)
+        var seen = Set<Choice>()
+        for item in recentVisited.reversed() {
+            guard item != selection else { continue }
+            guard allowed.isEmpty || allowed.contains(item) else { continue }
+            if seen.insert(item).inserted {
+                deduped.append(item)
+            }
+        }
+        deduped.reverse()
+        if allowed.isEmpty || allowed.contains(selection) {
+            deduped.append(selection)
+        }
+        guard let maxRetainedPages else {
+            return (deduped, Set(deduped))
+        }
+        let cap = max(1, maxRetainedPages)
+        let kept = Array(deduped.suffix(cap))
+        return (kept, Set(kept))
+    }
+
     static func clampedProgress(contentOffsetX: CGFloat, containerWidth: CGFloat, pageCount: Int) -> CGFloat {
         guard contentOffsetX.isFinite, containerWidth.isFinite, containerWidth > 0, pageCount > 1 else { return 0 }
         return min(max(contentOffsetX / containerWidth, 0), CGFloat(pageCount - 1))
@@ -110,11 +139,14 @@ struct RetainedPagerDeck<Choice: Hashable, Content: View>: View {
     let choices: [Choice]
     @Binding var selection: Choice
     var isScrollEnabled: Bool = true
+    var maxRetainedPages: Int? = nil
+    var usesLazyStack: Bool = false
     var onProgress: ((CGFloat) -> Void)? = nil
     @ViewBuilder let content: (Choice) -> Content
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var scrolled: Choice?
+    @State private var recentVisited: [Choice]
     @State private var visited: Set<Choice>
     @State private var center: Choice? = nil
     @State private var pageWidth: CGFloat = 0
@@ -124,44 +156,60 @@ struct RetainedPagerDeck<Choice: Hashable, Content: View>: View {
         choices: [Choice],
         selection: Binding<Choice>,
         isScrollEnabled: Bool = true,
+        maxRetainedPages: Int? = nil,
+        usesLazyStack: Bool = false,
         onProgress: ((CGFloat) -> Void)? = nil,
         @ViewBuilder content: @escaping (Choice) -> Content
     ) {
         self.choices = choices
         self._selection = selection
         self.isScrollEnabled = isScrollEnabled
+        self.maxRetainedPages = maxRetainedPages
+        self.usesLazyStack = usesLazyStack
         self.onProgress = onProgress
         self.content = content
         let initial = selection.wrappedValue
         self._scrolled = State(initialValue: initial)
+        self._recentVisited = State(initialValue: [initial])
         self._visited = State(initialValue: [initial])
+    }
+
+    @ViewBuilder private var pagerPages: some View {
+        ForEach(choices, id: \.self) { key in
+            let isActive = selection == key
+            let isMounted = RetainedPagerDeckPolicy.shouldMount(
+                key, selection: selection, visited: visited, center: center, in: choices)
+            Group {
+                if isMounted {
+                    content(key)
+                        .environment(\.isPagerPageActive, isActive)
+                        .environment(\.isPagerPagePrepared, isMounted)
+                } else {
+                    Color.clear
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .containerRelativeFrame(.horizontal)
+            .id(key)
+            .accessibilityHidden(!isActive)
+            .allowsHitTesting(isActive)
+        }
     }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal) {
-                HStack(spacing: 0) {
-                    ForEach(choices, id: \.self) { key in
-                        let isActive = selection == key
-                        let isMounted = RetainedPagerDeckPolicy.shouldMount(
-                            key, selection: selection, visited: visited, center: center, in: choices)
-                        Group {
-                            if isMounted {
-                                content(key)
-                                    .environment(\.isPagerPageActive, isActive)
-                                    .environment(\.isPagerPagePrepared, isMounted)
-                            } else {
-                                Color.clear
-                            }
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .containerRelativeFrame(.horizontal)
-                        .id(key)
-                        .accessibilityHidden(!isActive)
-                        .allowsHitTesting(isActive)
+                if usesLazyStack {
+                    LazyHStack(spacing: 0) {
+                        pagerPages
                     }
+                    .scrollTargetLayout()
+                } else {
+                    HStack(spacing: 0) {
+                        pagerPages
+                    }
+                    .scrollTargetLayout()
                 }
-                .scrollTargetLayout()
             }
             .scrollTargetBehavior(.paging)
             .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
@@ -186,12 +234,12 @@ struct RetainedPagerDeck<Choice: Hashable, Content: View>: View {
                     isIdle: phase == .idle, scrolled: scrolled, selection: selection),
                     choices.contains(committed)
                 {
-                    visited.insert(committed)
+                    recordVisit(committed, in: choices)
                     selection = committed
                 }
             }
             .onChange(of: selection) { _, next in
-                visited.insert(next)
+                recordVisit(next, in: choices)
                 if scrolled != next {
                     if reduceMotion {
                         var transaction = Transaction(animation: nil)
@@ -203,11 +251,24 @@ struct RetainedPagerDeck<Choice: Hashable, Content: View>: View {
                 }
                 scheduleCenterUpdate(to: next)
             }
-            .onChange(of: choices) { _, nextChoices in
+            .onChange(of: choices) { oldChoices, nextChoices in
                 guard !nextChoices.isEmpty else { return }
                 if !nextChoices.contains(selection), let fallback = nextChoices.first {
-                    visited.insert(fallback)
+                    recordVisit(fallback, in: nextChoices)
                     selection = fallback
+                } else {
+                    recordVisit(selection, in: nextChoices)
+                    if oldChoices.firstIndex(of: selection) != nextChoices.firstIndex(of: selection) {
+                        var transaction = Transaction(animation: nil)
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) {
+                            scrolled = selection
+                            proxy.scrollTo(selection, anchor: .leading)
+                        }
+                    }
+                }
+                if let currentCenter = center, !nextChoices.contains(currentCenter) {
+                    center = selection
                 }
                 if let currentScrolled = scrolled, !nextChoices.contains(currentScrolled) {
                     var transaction = Transaction(animation: nil)
@@ -235,7 +296,7 @@ struct RetainedPagerDeck<Choice: Hashable, Content: View>: View {
                 }
             }
             .onAppear {
-                visited.insert(selection)
+                recordVisit(selection, in: choices)
                 if scrolled != selection, choices.contains(selection) {
                     var transaction = Transaction(animation: nil)
                     transaction.disablesAnimations = true
@@ -252,6 +313,16 @@ struct RetainedPagerDeck<Choice: Hashable, Content: View>: View {
                 settleTask = nil
             }
         }
+    }
+
+    private func recordVisit(_ target: Choice, in targetChoices: [Choice]) {
+        let result = RetainedPagerDeckPolicy.prunedVisited(
+            recentVisited: recentVisited,
+            selection: target,
+            in: targetChoices,
+            maxRetainedPages: maxRetainedPages)
+        recentVisited = result.recentVisited
+        visited = result.visited
     }
 
     private func scheduleCenterUpdate(to target: Choice) {

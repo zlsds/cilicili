@@ -12,7 +12,14 @@ nonisolated enum InAppMiniPlayerCorner: String, CaseIterable, Codable, Sendable 
 
 nonisolated enum InAppMiniPlayerLayoutPolicy {
     static let edgeMargin: CGFloat = 12
-    static let tabBarClearance: CGFloat = 60
+    static let tabBarClearance: CGFloat = 68
+    static let phoneTopClearance: CGFloat = 52
+    static let padTopClearance: CGFloat = 64
+    static let padBottomTabBarClearance: CGFloat = 68
+    static let verticalHiddenChromeMargin: CGFloat = 16
+    static let verticalRubberBandFactor: CGFloat = 0.22
+    static let snapSpringResponse: Double = 0.50
+    static let snapSpringDampingFraction: Double = 0.86
     static let phoneDefaultWidth: CGFloat = 184
     static let padDefaultWidth: CGFloat = 260
     static let phoneMaxHeight: CGFloat = 196
@@ -67,15 +74,23 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
         safeAreaInsets: EdgeInsets,
         isTabBarVisible: Bool,
         keyboardHeight: CGFloat,
-        isPad: Bool = false
+        isPad: Bool = false,
+        isCompactWidth: Bool = false
     ) -> CGRect {
         let left = max(safeAreaInsets.leading, 0) + edgeMargin
         let right = max(safeAreaInsets.trailing, 0) + edgeMargin
-        let top = max(safeAreaInsets.top, 0) + edgeMargin
+        let topClearance = (isPad && isTabBarVisible && !isCompactWidth)
+            ? padTopClearance
+            : phoneTopClearance
+        let top = max(safeAreaInsets.top, 0) + topClearance
 
-        let baseBottom = max(safeAreaInsets.bottom, 0)
-            + (isTabBarVisible && !isPad ? tabBarClearance : 0)
-            + edgeMargin
+        let bottomClearance: CGFloat
+        if isTabBarVisible {
+            bottomClearance = isPad ? padBottomTabBarClearance : tabBarClearance
+        } else {
+            bottomClearance = verticalHiddenChromeMargin
+        }
+        let baseBottom = max(safeAreaInsets.bottom, 0) + bottomClearance
         let keyboardBottom = max(keyboardHeight, 0) > 0
             ? max(keyboardHeight, 0) + edgeMargin
             : 0
@@ -84,6 +99,37 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
         let width = max(0, containerSize.width - left - right)
         let height = max(0, containerSize.height - top - bottom)
         return CGRect(x: left, y: top, width: width, height: height)
+    }
+
+    static func rubberBandClamp(
+        _ value: CGFloat,
+        min minValue: CGFloat,
+        max maxValue: CGFloat,
+        factor: CGFloat = verticalRubberBandFactor
+    ) -> CGFloat {
+        guard minValue <= maxValue else { return (minValue + maxValue) / 2 }
+        if value < minValue {
+            return minValue - (minValue - value) * factor
+        }
+        if value > maxValue {
+            return maxValue + (value - maxValue) * factor
+        }
+        return value
+    }
+
+    static func clampedDragCenterY(
+        rawCenterY: CGFloat,
+        cardHeight: CGFloat,
+        safeBounds: CGRect,
+        rubberBandFactor: CGFloat = verticalRubberBandFactor
+    ) -> CGFloat {
+        let halfH = cardHeight / 2
+        if cardHeight >= safeBounds.height {
+            return safeBounds.midY
+        }
+        let minY = safeBounds.minY + halfH
+        let maxY = safeBounds.maxY - halfH
+        return rubberBandClamp(rawCenterY, min: minY, max: maxY, factor: rubberBandFactor)
     }
 
     static func centerPoint(
@@ -178,12 +224,18 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
             userDefaults.set(corner.rawValue, forKey: Self.cornerDefaultsKey)
         }
     }
-    @Published private(set) var isRestoringToDetail = false
-    private(set) var restoringPlayerID: ObjectIdentifier?
+    @Published private(set) var restoringPlayerID: ObjectIdentifier?
+    @Published private(set) var restoringToken: UUID?
+
+    var isRestoringToDetail: Bool { restoringPlayerID != nil }
 
     func isRestoring(player: PlayerStateViewModel) -> Bool {
-        isRestoringToDetail || restoringPlayerID == ObjectIdentifier(player)
+        restoringPlayerID == ObjectIdentifier(player)
     }
+
+    #if DEBUG
+        var shouldAllowBeginForTesting: ((SystemMiniPlayerCoordinator.RetainedSession) -> Bool)?
+    #endif
 
     private let userDefaults: UserDefaults
 
@@ -209,6 +261,11 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
     func begin(with session: SystemMiniPlayerCoordinator.RetainedSession) -> Bool {
         let player = session.playerViewModel
         guard !player.isTerminated else { return false }
+        #if DEBUG
+            if let shouldAllowBeginForTesting, !shouldAllowBeginForTesting(session) {
+                return false
+            }
+        #endif
 
         if let existing = activeSession, existing.playerViewModel !== player {
             if existing.recordsPlaybackHistory {
@@ -226,8 +283,8 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
 
         player.beginSurfaceMigrationHold()
         ActivePlaybackCoordinator.shared.activate(player)
-        isRestoringToDetail = false
         restoringPlayerID = nil
+        restoringToken = nil
         activeSession = session
         return true
     }
@@ -239,22 +296,35 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
         else { return nil }
 
         let player = session.playerViewModel
+        let playerID = ObjectIdentifier(player)
         player.beginSurfaceMigrationHold()
-        restoringPlayerID = ObjectIdentifier(player)
-        isRestoringToDetail = true
+        if restoringPlayerID != playerID || restoringToken == nil {
+            restoringToken = UUID()
+        }
+        restoringPlayerID = playerID
         activeSession = nil
         return session
     }
 
-    func beginRestoreToDetail() {
-        guard let session = activeSession else { return }
+    @discardableResult
+    func beginRestoreToDetail() -> UUID? {
+        guard let session = activeSession else { return nil }
+        let token = UUID()
         restoringPlayerID = ObjectIdentifier(session.playerViewModel)
-        isRestoringToDetail = true
+        restoringToken = token
+        return token
     }
 
-    func endRestoreToDetailIfNeeded() {
-        isRestoringToDetail = false
+    func completeRestoreToDetail(for player: PlayerStateViewModel) {
+        guard restoringPlayerID == ObjectIdentifier(player) else { return }
         restoringPlayerID = nil
+        restoringToken = nil
+    }
+
+    func endRestoreToDetailIfNeeded(token: UUID?) {
+        guard let token, restoringToken == token else { return }
+        restoringPlayerID = nil
+        restoringToken = nil
     }
 
     func prepareForOpeningVideo(_ video: VideoItem) {
@@ -271,13 +341,13 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
 
     func close(flushHistory: Bool = true) {
         guard let session = activeSession else {
-            isRestoringToDetail = false
             restoringPlayerID = nil
+            restoringToken = nil
             return
         }
         activeSession = nil
-        isRestoringToDetail = false
         restoringPlayerID = nil
+        restoringToken = nil
 
         let player = session.playerViewModel
         if flushHistory && session.recordsPlaybackHistory {
@@ -328,6 +398,7 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
 
     #if DEBUG
         func resetForTesting(defaultCorner: InAppMiniPlayerCorner = .bottomTrailing) {
+            shouldAllowBeginForTesting = nil
             close(flushHistory: false)
             corner = defaultCorner
             userDefaults.removeObject(forKey: Self.cornerDefaultsKey)

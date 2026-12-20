@@ -733,10 +733,13 @@ actor DynamicFeedDiskSnapshotStore {
     private(set) var followingListStore: DynamicFollowingListStore?
     private(set) var selectionState = DynamicFeedSelectionCoordinatorState()
     private var cancellable: AnyCancellable?
+    private var followingEntriesCancellable: AnyCancellable?
     private var snapshotRefreshTask: Task<Void, Never>?
     private var lastSnapshot: DynamicRenderSnapshot?
     private var viewModels: [DynamicFeedQuery: DynamicViewModel] = [:]
     private var recentHostMIDs: [Int] = []
+    private var recentPagerHostMIDs: [Int] = []
+    private static let maxRecentPagerHostMIDs = 6
     private let authorPrefetchController = DynamicAuthorFirstPagePrefetchController()
     private var activeAPI: BiliAPIClient?
     private var activeLibraryStore: LibraryStore?
@@ -747,8 +750,10 @@ actor DynamicFeedDiskSnapshotStore {
             activeAPI = api
             activeLibraryStore = libraryStore
             activeSessionStore = sessionStore
-            followingListStore = DynamicFollowingListStore(
+            let store = DynamicFollowingListStore(
                 api: api, libraryStore: libraryStore, sessionStore: sessionStore)
+            followingListStore = store
+            observeFollowingListStore(store)
             _ = selectionState.resetForAccount(
                 accountIdentityKey: sessionStore.accountCacheIdentityKey(
                     for: .dynamicFeed, multiAccountEnabled: libraryStore.multiAccountEnabled))
@@ -760,8 +765,10 @@ actor DynamicFeedDiskSnapshotStore {
         activeLibraryStore = libraryStore
         activeSessionStore = sessionStore
         if followingListStore == nil {
-            followingListStore = DynamicFollowingListStore(
+            let store = DynamicFollowingListStore(
                 api: api, libraryStore: libraryStore, sessionStore: sessionStore)
+            followingListStore = store
+            observeFollowingListStore(store)
         }
         if viewModel == nil {
             _ = selectionState.resetForAccount(
@@ -784,16 +791,29 @@ actor DynamicFeedDiskSnapshotStore {
         viewModels.values.forEach { $0.invalidateAccount() }
         viewModels.removeAll()
         recentHostMIDs = []
+        recentPagerHostMIDs = []
         if let followingListStore {
             followingListStore.reconfigure(api: api, libraryStore: libraryStore, sessionStore: sessionStore)
+            observeFollowingListStore(followingListStore)
         } else {
-            followingListStore = DynamicFollowingListStore(
+            let store = DynamicFollowingListStore(
                 api: api, libraryStore: libraryStore, sessionStore: sessionStore)
+            followingListStore = store
+            observeFollowingListStore(store)
         }
         _ = selectionState.resetForAccount(
             accountIdentityKey: sessionStore.accountCacheIdentityKey(
                 for: .dynamicFeed, multiAccountEnabled: libraryStore.multiAccountEnabled))
         observe(DynamicViewModel(api: api, libraryStore: libraryStore, sessionStore: sessionStore))
+    }
+    private func observeFollowingListStore(_ store: DynamicFollowingListStore) {
+        followingEntriesCancellable = store.$entries
+            .map { $0.map(\.mid) }
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
     }
     /// Non-destructive lookup/creation for pager pages so mounting or preparing a neighbor kind
     /// does not cancel in-flight requests on the currently active page.
@@ -804,9 +824,22 @@ actor DynamicFeedDiskSnapshotStore {
         let query = DynamicFeedQuery(kind: kind, hostMID: hostMID)
         if let existing = viewModels[query] { return existing }
         let model = DynamicViewModel(
-            api: api, libraryStore: libraryStore, sessionStore: sessionStore, feedKind: kind, hostMID: hostMID)
+            api: api, libraryStore: libraryStore, sessionStore: sessionStore, feedKind: kind, hostMID: query.hostMID)
         viewModels[query] = model
         return model
+    }
+    func recordPagerHostMID(_ mid: Int) {
+        guard mid > 0 else { return }
+        recentPagerHostMIDs.removeAll { $0 == mid }
+        recentPagerHostMIDs.append(mid)
+        while recentPagerHostMIDs.count > Self.maxRecentPagerHostMIDs {
+            let evictedMID = recentPagerHostMIDs.removeFirst()
+            guard !recentHostMIDs.contains(evictedMID), viewModel?.query.hostMID != evictedMID else { continue }
+            let evictedKeys = viewModels.keys.filter { $0.hostMID == evictedMID }
+            for key in evictedKeys {
+                viewModels.removeValue(forKey: key)?.invalidateAccount()
+            }
+        }
     }
     func selectFeed(
         _ kind: DynamicFeedKind, hostMID: Int? = nil, api: BiliAPIClient, libraryStore: LibraryStore,

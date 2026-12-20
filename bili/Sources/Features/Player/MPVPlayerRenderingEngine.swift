@@ -176,6 +176,73 @@ final class MPVDrainingRuntimeRegistry {
     }
 }
 
+/// Thread-safe async barrier tracking in-flight `shutdownAsync` work across all MPV runtimes.
+/// Ensures a subsequent `prepare()` never initializes a new MoltenVK `MPVRuntime` until every
+/// prior runtime has finished `mpv_terminate_destroy`, without blocking the MainActor.
+nonisolated final class MPVRuntimeDrainCoordinator: @unchecked Sendable {
+    static let shared = MPVRuntimeDrainCoordinator()
+
+    private struct State {
+        var activeTokens = Set<UUID>()
+        var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    var activeDrainCount: Int {
+        lock.withLock { $0.activeTokens.count }
+    }
+
+    @discardableResult
+    func beginDrain() -> UUID {
+        let token = UUID()
+        lock.withLock { state in
+            state.activeTokens.insert(token)
+        }
+        return token
+    }
+
+    func endDrain(_ token: UUID) {
+        let waitersToResume: [CheckedContinuation<Void, Never>] = lock.withLock { state in
+            guard state.activeTokens.remove(token) != nil, state.activeTokens.isEmpty else {
+                return []
+            }
+            let waiters = Array(state.waiters.values)
+            state.waiters.removeAll(keepingCapacity: false)
+            return waiters
+        }
+        for waiter in waitersToResume {
+            waiter.resume()
+        }
+    }
+
+    /// Awaits completion of all currently active drains without blocking the caller's actor.
+    /// Returns immediately when no drains are active or when the current task is cancelled.
+    func waitForAllDrains() async {
+        guard activeDrainCount > 0 else { return }
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let shouldResumeImmediately: Bool = lock.withLock { state in
+                    if state.activeTokens.isEmpty || Task.isCancelled {
+                        return true
+                    }
+                    state.waiters[waiterID] = continuation
+                    return false
+                }
+                if shouldResumeImmediately {
+                    continuation.resume()
+                }
+            }
+        } onCancel: {
+            let waiterToResume: CheckedContinuation<Void, Never>? = lock.withLock { state in
+                state.waiters.removeValue(forKey: waiterID)
+            }
+            waiterToResume?.resume()
+        }
+    }
+}
+
 nonisolated struct MPVAutoRateBenchConfig: Sendable {
     struct Step: Sendable {
         let rate: Double
@@ -1573,7 +1640,10 @@ nonisolated struct MPVStartupMilestones {
         #if canImport(Libmpv)
             if let activeRuntime = runtime {
                 runtime = nil
-                activeRuntime.shutdownAsync()
+                let barrierToken = MPVRuntimeDrainCoordinator.shared.beginDrain()
+                activeRuntime.shutdownAsync {
+                    MPVRuntimeDrainCoordinator.shared.endDrain(barrierToken)
+                }
             }
         #endif
     }
@@ -1921,6 +1991,10 @@ nonisolated struct MPVStartupMilestones {
         publishPlaybackState(.preparing)
 
         #if canImport(Libmpv)
+            if MPVRuntimeDrainCoordinator.shared.activeDrainCount > 0 {
+                await MPVRuntimeDrainCoordinator.shared.waitForAllDrains()
+                guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
+            }
             let forceHardwareDecode = PlayerSettings.shared.forceHardwareDecodeEnabled
             let bridge = ensureRuntimeBridge()
             let metalLayer = hostView.metalLayer
@@ -2115,12 +2189,14 @@ nonisolated struct MPVStartupMilestones {
                     activeRuntime.suspendVideoOutputSynchronously(pausePlayback: true)
                 }
 
+                let drainBarrierToken = MPVRuntimeDrainCoordinator.shared.beginDrain()
                 let drainToken = MPVDrainingRuntimeRegistry.shared.register {
                     activeRuntime.suspendVideoOutputSynchronously(pausePlayback: true)
                 }
                 let shouldDeactivateAudioAfterTeardown = (viewModel != nil)
                 activeRuntime.shutdownAsync { [weak self] in
                     MPVDrainingRuntimeRegistry.shared.unregister(drainToken)
+                    MPVRuntimeDrainCoordinator.shared.endDrain(drainBarrierToken)
                     guard let self, self.playbackGeneration == stopGeneration, self.isStopped else { return }
                     if shouldDeactivateAudioAfterTeardown {
                         self.deactivateAudioSessionIfPossible()

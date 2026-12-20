@@ -52,6 +52,72 @@ nonisolated struct VideoSubtitleCue: Decodable, Sendable, Equatable {
     let content: String
 }
 
+nonisolated final class VideoSubtitleCueCache: @unchecked Sendable {
+    static let defaultTTL: TimeInterval = 15 * 60
+    static let defaultMaxEntries = 64
+    static let shared = VideoSubtitleCueCache()
+
+    private struct Entry {
+        let cues: [VideoSubtitleCue]
+        let storedAt: Date
+    }
+
+    private let lock = NSLock()
+    private let ttl: TimeInterval
+    private let maxEntries: Int
+    private let nowProvider: @Sendable () -> Date
+    private var entries: [String: Entry] = [:]
+
+    init(
+        ttl: TimeInterval = VideoSubtitleCueCache.defaultTTL,
+        maxEntries: Int = VideoSubtitleCueCache.defaultMaxEntries,
+        nowProvider: @escaping @Sendable () -> Date = Date.init
+    ) {
+        self.ttl = max(0, ttl)
+        self.maxEntries = max(1, maxEntries)
+        self.nowProvider = nowProvider
+    }
+
+    func cues(for canonicalURL: String, now: Date? = nil) -> [VideoSubtitleCue]? {
+        let current = now ?? nowProvider()
+        return lock.withLock {
+            guard let entry = entries[canonicalURL] else { return nil }
+            if current.timeIntervalSince(entry.storedAt) >= ttl {
+                entries.removeValue(forKey: canonicalURL)
+                return nil
+            }
+            return entry.cues
+        }
+    }
+
+    func store(_ cues: [VideoSubtitleCue], for canonicalURL: String, now: Date? = nil) {
+        let current = now ?? nowProvider()
+        lock.withLock {
+            purgeExpiredLocked(now: current)
+            entries[canonicalURL] = Entry(cues: cues, storedAt: current)
+            if entries.count > maxEntries {
+                let overflow = entries.count - maxEntries
+                let oldestKeys = entries.sorted { $0.value.storedAt < $1.value.storedAt }
+                    .prefix(overflow)
+                    .map(\.key)
+                for key in oldestKeys { entries.removeValue(forKey: key) }
+            }
+        }
+    }
+
+    func remove(for canonicalURL: String) {
+        lock.withLock { entries.removeValue(forKey: canonicalURL) }
+    }
+
+    func reset() {
+        lock.withLock { entries.removeAll() }
+    }
+
+    private func purgeExpiredLocked(now: Date) {
+        entries = entries.filter { now.timeIntervalSince($0.value.storedAt) < ttl }
+    }
+}
+
 nonisolated struct VideoSubtitleCueList: Decodable, Sendable, Equatable { let body: [VideoSubtitleCue]? }
 nonisolated struct VideoPlayerSubtitleInfo: Decodable, Sendable, Equatable { let subtitles: [VideoSubtitleTrack]? }
 nonisolated struct VideoPlayerDanmakuMaskInfo: Decodable, Sendable, Equatable {
@@ -531,19 +597,53 @@ extension BiliAPIClient {
     func fetchVideoSubtitleTracks(aid: Int, cid: Int, bvid: String?) async throws -> [VideoSubtitleTrack] {
         try await fetchVideoPlayerSupplementalInfo(aid: aid, cid: cid, bvid: bvid).subtitles
     }
-    func fetchVideoSubtitleCues(subtitleURL: String) async throws -> [VideoSubtitleCue] {
-        guard let requestURL = URL(string: Self.normalizedSubtitleURL(subtitleURL)) else {
+    nonisolated static let subtitleFetchRetryPolicy = BiliNetworkRetryPolicy(
+        label: "subtitle",
+        attempts: 2,
+        baseDelayNanoseconds: 150_000_000,
+        maxDelayNanoseconds: 300_000_000,
+        jitterNanoseconds: 0,
+        retriesEmptyData: true)
+
+    func fetchVideoSubtitleCues(
+        subtitleURL: String,
+        cache: VideoSubtitleCueCache = .shared,
+        coalescer: BiliReadRequestCoalescer = .shared,
+        retryPolicy: BiliNetworkRetryPolicy = BiliAPIClient.subtitleFetchRetryPolicy
+    ) async throws -> [VideoSubtitleCue] {
+        let normalizedURL = Self.normalizedSubtitleURL(subtitleURL)
+        guard let requestURL = URL(string: normalizedURL) else {
             throw BiliAPIError.missingPayload
         }
-        var request = URLRequest(url: requestURL, cachePolicy: .returnCacheDataElseLoad)
+        if let cached = cache.cues(for: normalizedURL) {
+            return cached
+        }
+        var request = URLRequest(url: requestURL, cachePolicy: .reloadIgnoringLocalCacheData)
         let context = await interactionRequestContext()
         for (field, value) in BiliURLSessionFactory.apiHeaders(
             referer: "https://www.bilibili.com/", userAgent: nil, cookieHeader: context.cookieHeader) {
             request.setValue(value, forHTTPHeaderField: field)
         }
-        let data = try await readData(for: request, priority: URLSessionTask.lowPriority)
-        guard !data.isEmpty else { throw BiliAPIError.emptyData }
-        return try JSONDecoder.bili.decode(VideoSubtitleCueList.self, from: data).body ?? []
+        let coalescingKey = Self.readRequestCoalescingKey(for: request) ?? normalizedURL
+        let session = transportSession()
+        let data = try await coalescer.data(for: coalescingKey, priority: URLSessionTask.lowPriority) { priorityHandle in
+            var req = request
+            req.networkServiceType = .default
+            let (data, response) = try await BiliNetworkRetry.data(
+                session: session, request: req, priority: URLSessionTask.lowPriority,
+                priorityHandle: priorityHandle, policy: retryPolicy)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                throw BiliAPIError.api(
+                    code: http.statusCode,
+                    message: HTTPURLResponse.localizedString(forStatusCode: http.statusCode))
+            }
+            guard !data.isEmpty else { throw BiliAPIError.emptyData }
+            ResourceCacheAutoTrim.schedule()
+            return data
+        }
+        let cues = try JSONDecoder.bili.decode(VideoSubtitleCueList.self, from: data).body ?? []
+        cache.store(cues, for: normalizedURL)
+        return cues
     }
     static func normalizedSubtitleURL(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)

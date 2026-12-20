@@ -311,6 +311,8 @@ nonisolated enum LivePlaybackPolicy {
     static let fastProbeMaxCandidates = 3
     static let fastProbeBudgetNanoseconds: UInt64 = 550_000_000
     static let fastProbeRequestTimeoutSeconds: TimeInterval = 1.2
+    static let cachedWinnerVerificationBudgetNanoseconds: UInt64 = 300_000_000
+    static let cachedWinnerVerificationTimeoutSeconds: TimeInterval = 0.6
     static let preloadCacheLifetimeSeconds: TimeInterval = 12.0
     static func danmakuRenderBatchWindowNanoseconds(isPowerConstrained: Bool) -> UInt64 {
         isPowerConstrained ? 320_000_000 : danmakuRenderBatchWindowNanoseconds
@@ -630,6 +632,26 @@ nonisolated struct LiveStreamStartupProfile: Hashable {
     }
 }
 
+nonisolated struct LiveStreamNetworkEpoch: Hashable, Sendable {
+    let generation: UInt64
+    let networkClass: String
+    let protocolFamily: String
+
+    init(generation: UInt64, networkClass: String = "unknown", protocolFamily: String = "automatic") {
+        self.generation = generation
+        self.networkClass = networkClass
+        self.protocolFamily = protocolFamily
+    }
+
+    static func current() -> LiveStreamNetworkEpoch {
+        let scope = PlaybackCDNRouteHealthScope.current()
+        return LiveStreamNetworkEpoch(
+            generation: scope.networkGeneration,
+            networkClass: scope.networkClass,
+            protocolFamily: scope.protocolFamily)
+    }
+}
+
 nonisolated final class LiveStreamStartupHealthMemory: @unchecked Sendable {
     static let shared = LiveStreamStartupHealthMemory()
     private struct RouteKey: Hashable {
@@ -637,6 +659,7 @@ nonisolated final class LiveStreamStartupHealthMemory: @unchecked Sendable {
         let profile: LiveStreamStartupProfile
     }
     private struct HostHealth {
+        var networkEpoch: LiveStreamNetworkEpoch
         var consecutiveFailures, slowStartCount: Int
         var lastFailure: Date?
         var lastSlowStart: Date?
@@ -644,21 +667,35 @@ nonisolated final class LiveStreamStartupHealthMemory: @unchecked Sendable {
         var lastFirstFrameMilliseconds: Int?
     }
     private let lock = NSLock()
-    private let healthLifetime: TimeInterval = 10 * 60
+    private let healthLifetime: TimeInterval
+    private let networkEpochProvider: @Sendable () -> LiveStreamNetworkEpoch
+    private let nowProvider: @Sendable () -> Date
     private var healthByRoute = [RouteKey: HostHealth]()
+
+    init(
+        healthLifetime: TimeInterval = 10 * 60,
+        networkEpochProvider: @escaping @Sendable () -> LiveStreamNetworkEpoch = { .current() },
+        nowProvider: @escaping @Sendable () -> Date = Date.init
+    ) {
+        self.healthLifetime = healthLifetime
+        self.networkEpochProvider = networkEpochProvider
+        self.nowProvider = nowProvider
+    }
+
     func orderedStartupCandidates(_ candidates: [LiveStreamURLCandidate]) -> [LiveStreamURLCandidate] {
         guard candidates.count > 1 else { return candidates }
-        let now = Date()
+        let now = nowProvider()
+        let currentEpoch = networkEpochProvider()
         return lock.withLock {
-            purgeExpiredHealthLocked(now: now)
+            purgeExpiredHealthLocked(now: now, currentEpoch: currentEpoch)
             let indexed = candidates.enumerated().map { (offset: $0.offset, candidate: $0.element) }
             var ordered = candidates
             for group in Dictionary(grouping: indexed, by: { LiveStreamStartupProfile($0.candidate) }).values
             where group.count > 1 {
                 let originalOrder = group.sorted { $0.offset < $1.offset }
                 let ranked = originalOrder.sorted { lhs, rhs in
-                    let lhsRank = healthRankLocked(for: lhs.candidate, now: now)
-                    let rhsRank = healthRankLocked(for: rhs.candidate, now: now)
+                    let lhsRank = healthRankLocked(for: lhs.candidate, now: now, currentEpoch: currentEpoch)
+                    let rhsRank = healthRankLocked(for: rhs.candidate, now: now, currentEpoch: currentEpoch)
                     return lhsRank != rhsRank ? lhsRank < rhsRank : lhs.offset < rhs.offset
                 }.map(\.candidate)
                 for (entry, candidate) in zip(originalOrder, ranked) { ordered[entry.offset] = candidate }
@@ -668,11 +705,13 @@ nonisolated final class LiveStreamStartupHealthMemory: @unchecked Sendable {
     }
     func recordStartupFailure(for candidate: LiveStreamURLCandidate) {
         guard let key = routeKey(for: candidate) else { return }
-        let now = Date()
+        let now = nowProvider()
+        let currentEpoch = networkEpochProvider()
         lock.withLock {
-            purgeExpiredHealthLocked(now: now)
+            purgeExpiredHealthLocked(now: now, currentEpoch: currentEpoch)
             let existing = healthByRoute[key]
             healthByRoute[key] = HostHealth(
+                networkEpoch: currentEpoch,
                 consecutiveFailures: min((existing?.consecutiveFailures ?? 0) + 1, 3),
                 slowStartCount: existing?.slowStartCount ?? 0, lastFailure: now,
                 lastSlowStart: existing?.lastSlowStart, lastSuccess: nil,
@@ -681,13 +720,16 @@ nonisolated final class LiveStreamStartupHealthMemory: @unchecked Sendable {
     }
     func recordStartupSuccess(for candidate: LiveStreamURLCandidate) {
         guard let key = routeKey(for: candidate) else { return }
-        let now = Date()
+        let now = nowProvider()
+        let currentEpoch = networkEpochProvider()
         lock.withLock {
-            purgeExpiredHealthLocked(now: now)
+            purgeExpiredHealthLocked(now: now, currentEpoch: currentEpoch)
             var health = healthByRoute[key]
                 ?? HostHealth(
+                    networkEpoch: currentEpoch,
                     consecutiveFailures: 0, slowStartCount: 0, lastFailure: nil, lastSlowStart: nil,
                     lastSuccess: now, lastFirstFrameMilliseconds: nil)
+            health.networkEpoch = currentEpoch
             health.consecutiveFailures = 0
             health.lastFailure = nil
             if health.slowStartCount == 0 { health.lastSuccess = now }
@@ -696,27 +738,33 @@ nonisolated final class LiveStreamStartupHealthMemory: @unchecked Sendable {
     }
     func recordProbeSuccess(for candidate: LiveStreamURLCandidate) {
         guard let key = routeKey(for: candidate) else { return }
-        let now = Date()
+        let now = nowProvider()
+        let currentEpoch = networkEpochProvider()
         lock.withLock {
-            purgeExpiredHealthLocked(now: now)
+            purgeExpiredHealthLocked(now: now, currentEpoch: currentEpoch)
             var health = healthByRoute[key]
                 ?? HostHealth(
+                    networkEpoch: currentEpoch,
                     consecutiveFailures: 0, slowStartCount: 0, lastFailure: nil, lastSlowStart: nil,
                     lastSuccess: now, lastFirstFrameMilliseconds: nil)
             guard health.consecutiveFailures == 0, health.slowStartCount == 0 else { return }
+            health.networkEpoch = currentEpoch
             health.lastSuccess = now
             healthByRoute[key] = health
         }
     }
     func recordStartupResult(for candidate: LiveStreamURLCandidate, firstFrameMilliseconds: Int) {
         guard firstFrameMilliseconds >= 0, let key = routeKey(for: candidate) else { return }
-        let now = Date()
+        let now = nowProvider()
+        let currentEpoch = networkEpochProvider()
         lock.withLock {
-            purgeExpiredHealthLocked(now: now)
+            purgeExpiredHealthLocked(now: now, currentEpoch: currentEpoch)
             var health = healthByRoute[key]
                 ?? HostHealth(
+                    networkEpoch: currentEpoch,
                     consecutiveFailures: 0, slowStartCount: 0, lastFailure: nil, lastSlowStart: nil,
                     lastSuccess: nil, lastFirstFrameMilliseconds: nil)
+            health.networkEpoch = currentEpoch
             health.consecutiveFailures = 0
             health.lastFailure = nil
             health.lastFirstFrameMilliseconds = firstFrameMilliseconds
@@ -739,10 +787,13 @@ nonisolated final class LiveStreamStartupHealthMemory: @unchecked Sendable {
         }
     }
     func snapshot(for candidate: LiveStreamURLCandidate) -> LiveStreamStartupHealthSnapshot? {
-        let now = Date()
+        let now = nowProvider()
+        let currentEpoch = networkEpochProvider()
         return lock.withLock {
-            purgeExpiredHealthLocked(now: now)
-            guard let key = routeKey(for: candidate), let health = healthByRoute[key] else { return nil }
+            purgeExpiredHealthLocked(now: now, currentEpoch: currentEpoch)
+            guard let key = routeKey(for: candidate), let health = healthByRoute[key],
+                health.networkEpoch == currentEpoch
+            else { return nil }
             guard health.consecutiveFailures > 0 || health.slowStartCount > 0 || health.lastFirstFrameMilliseconds != nil
             else { return nil }
             return LiveStreamStartupHealthSnapshot(
@@ -751,18 +802,23 @@ nonisolated final class LiveStreamStartupHealthMemory: @unchecked Sendable {
         }
     }
     func hasRecentFailure(for candidate: LiveStreamURLCandidate) -> Bool {
-        let now = Date()
+        let now = nowProvider()
+        let currentEpoch = networkEpochProvider()
         return lock.withLock {
-            purgeExpiredHealthLocked(now: now)
-            guard let key = routeKey(for: candidate), let health = healthByRoute[key] else { return false }
+            purgeExpiredHealthLocked(now: now, currentEpoch: currentEpoch)
+            guard let key = routeKey(for: candidate), let health = healthByRoute[key],
+                health.networkEpoch == currentEpoch
+            else { return false }
             return health.consecutiveFailures > 0
         }
     }
     func isRecentlyHealthy(for candidate: LiveStreamURLCandidate) -> Bool {
-        let now = Date()
+        let now = nowProvider()
+        let currentEpoch = networkEpochProvider()
         return lock.withLock {
-            purgeExpiredHealthLocked(now: now)
+            purgeExpiredHealthLocked(now: now, currentEpoch: currentEpoch)
             guard let key = routeKey(for: candidate), let health = healthByRoute[key],
+                health.networkEpoch == currentEpoch,
                 health.consecutiveFailures == 0, health.slowStartCount == 0,
                 let lastSuccess = health.lastSuccess
             else { return false }
@@ -770,8 +826,12 @@ nonisolated final class LiveStreamStartupHealthMemory: @unchecked Sendable {
         }
     }
     func reset() { lock.withLock { healthByRoute.removeAll() } }
-    private func healthRankLocked(for candidate: LiveStreamURLCandidate, now: Date) -> Int {
-        guard let key = routeKey(for: candidate), let health = healthByRoute[key] else { return 0 }
+    private func healthRankLocked(
+        for candidate: LiveStreamURLCandidate, now: Date, currentEpoch: LiveStreamNetworkEpoch
+    ) -> Int {
+        guard let key = routeKey(for: candidate), let health = healthByRoute[key],
+            health.networkEpoch == currentEpoch
+        else { return 0 }
         let failureWeight = health.lastFailure.map { now.timeIntervalSince($0) < healthLifetime } == true
             ? health.consecutiveFailures * 10 : 0
         let slowWeight = health.lastSlowStart.map { now.timeIntervalSince($0) < healthLifetime } == true
@@ -781,8 +841,9 @@ nonisolated final class LiveStreamStartupHealthMemory: @unchecked Sendable {
     private func routeKey(for candidate: LiveStreamURLCandidate) -> RouteKey? {
         candidate.normalizedStartupHost.map { RouteKey(host: $0, profile: LiveStreamStartupProfile(candidate)) }
     }
-    private func purgeExpiredHealthLocked(now: Date) {
+    private func purgeExpiredHealthLocked(now: Date, currentEpoch: LiveStreamNetworkEpoch) {
         healthByRoute = healthByRoute.filter { _, health in
+            guard health.networkEpoch == currentEpoch else { return false }
             let hasActiveFailure = health.lastFailure.map { now.timeIntervalSince($0) < healthLifetime } == true
             let hasActiveSlowStart = health.lastSlowStart.map { now.timeIntervalSince($0) < healthLifetime } == true
             let hasActiveSuccess = health.lastSuccess.map { now.timeIntervalSince($0) < healthLifetime } == true
@@ -951,6 +1012,98 @@ nonisolated enum LiveStreamCandidateFastProber {
         return text.contains("#EXTM3U")
     }
 
+    enum CachedWinnerVerificationStatus: Equatable, Sendable {
+        case healthy
+        case failed
+        case timedOut
+    }
+
+    struct CachedWinnerVerificationOutcome: Equatable, Sendable {
+        let probeOutcome: LiveStreamFastProbeOutcome
+        let usedCachedWinnerFastPath: Bool
+        let cachedWinnerVerificationStatus: CachedWinnerVerificationStatus?
+        let demotedCachedWinner: LiveStreamURLCandidate?
+    }
+
+    private static func probePrefixEvent(
+        index: Int,
+        candidate: LiveStreamURLCandidate,
+        headers: [String: String],
+        session: URLSession,
+        requestTimeout: TimeInterval
+    ) async -> RaceEvent {
+        let host = candidate.normalizedStartupHost ?? "-"
+        let request = makePrefixProbeRequest(
+            url: candidate.url, headers: headers, requestTimeout: requestTimeout)
+        do {
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                bytes.task.cancel()
+                return .probeFailure(index: index)
+            }
+            var prefix = Data()
+            prefix.reserveCapacity(prefixProbeByteLimit)
+            for try await byte in bytes {
+                if Task.isCancelled {
+                    bytes.task.cancel()
+                    return .probeCancelled(index: index)
+                }
+                prefix.append(byte)
+                if prefix.count >= prefixProbeByteLimit
+                    || (prefix.count >= 7 && isValidHLSPlaylistData(prefix))
+                {
+                    bytes.task.cancel()
+                    break
+                }
+            }
+            guard isValidHLSPlaylistData(prefix) else {
+                return .probeFailure(index: index)
+            }
+            return .probeSuccess(index: index, host: host)
+        } catch {
+            if Task.isCancelled || error is CancellationError
+                || (error as? URLError)?.code == .cancelled
+            {
+                return .probeCancelled(index: index)
+            }
+            return .probeFailure(index: index)
+        }
+    }
+
+    static func verifyCandidatePrefix(
+        _ candidate: LiveStreamURLCandidate,
+        headers: [String: String],
+        session: URLSession,
+        budgetNanoseconds: UInt64 = LivePlaybackPolicy.cachedWinnerVerificationBudgetNanoseconds,
+        requestTimeout: TimeInterval = LivePlaybackPolicy.cachedWinnerVerificationTimeoutSeconds
+    ) async -> CachedWinnerVerificationStatus {
+        let coordinator = ProbeRaceCoordinator(probeCount: 1)
+        let race = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                coordinator.install(continuation)
+                let task = Task.detached(priority: .userInitiated) {
+                    let event = await probePrefixEvent(
+                        index: 0, candidate: candidate, headers: headers,
+                        session: session, requestTimeout: requestTimeout)
+                    coordinator.record(event)
+                }
+                coordinator.register(task)
+                let budgetTask = Task.detached(priority: .userInitiated) {
+                    do {
+                        try await Task.sleep(nanoseconds: budgetNanoseconds)
+                        coordinator.record(.budgetExpired)
+                    } catch {}
+                }
+                coordinator.register(budgetTask)
+            }
+        } onCancel: {
+            coordinator.cancelAll()
+        }
+        if race.winnerIndex == 0 { return .healthy }
+        if race.failedIndices.contains(0) { return .failed }
+        return .timedOut
+    }
+
     static func selectFastestCandidates(
         _ candidates: [LiveStreamURLCandidate],
         headers: [String: String],
@@ -970,47 +1123,11 @@ nonisolated enum LiveStreamCandidateFastProber {
                 coordinator.install(continuation)
                 for index in indices {
                     let candidate = candidates[index]
-                    let host = candidate.normalizedStartupHost ?? "-"
                     let task = Task.detached(priority: .userInitiated) {
-                        let request = makePrefixProbeRequest(
-                            url: candidate.url, headers: headers, requestTimeout: requestTimeout)
-                        do {
-                            let (bytes, response) = try await session.bytes(for: request)
-                            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                                bytes.task.cancel()
-                                coordinator.record(.probeFailure(index: index))
-                                return
-                            }
-                            var prefix = Data()
-                            prefix.reserveCapacity(prefixProbeByteLimit)
-                            for try await byte in bytes {
-                                if Task.isCancelled {
-                                    bytes.task.cancel()
-                                    coordinator.record(.probeCancelled(index: index))
-                                    return
-                                }
-                                prefix.append(byte)
-                                if prefix.count >= prefixProbeByteLimit
-                                    || (prefix.count >= 7 && isValidHLSPlaylistData(prefix))
-                                {
-                                    bytes.task.cancel()
-                                    break
-                                }
-                            }
-                            guard isValidHLSPlaylistData(prefix) else {
-                                coordinator.record(.probeFailure(index: index))
-                                return
-                            }
-                            coordinator.record(.probeSuccess(index: index, host: host))
-                        } catch {
-                            if Task.isCancelled || error is CancellationError
-                                || (error as? URLError)?.code == .cancelled
-                            {
-                                coordinator.record(.probeCancelled(index: index))
-                            } else {
-                                coordinator.record(.probeFailure(index: index))
-                            }
-                        }
+                        let event = await probePrefixEvent(
+                            index: index, candidate: candidate, headers: headers,
+                            session: session, requestTimeout: requestTimeout)
+                        coordinator.record(event)
                     }
                     coordinator.register(task)
                 }
@@ -1033,6 +1150,161 @@ nonisolated enum LiveStreamCandidateFastProber {
         return LiveStreamFastProbeOutcome(
             candidates: reordered, winnerHost: winnerHost, probedCount: indices.count,
             elapsedMilliseconds: elapsedMs, failedCandidates: failedCandidates)
+    }
+
+    static func resolveWithCachedWinnerVerification(
+        _ candidates: [LiveStreamURLCandidate],
+        healthMemory: LiveStreamStartupHealthMemory = .shared,
+        verificationBudgetNanoseconds: UInt64 = LivePlaybackPolicy.cachedWinnerVerificationBudgetNanoseconds,
+        verifyCandidate: @escaping @Sendable (LiveStreamURLCandidate, UInt64) async -> CachedWinnerVerificationStatus,
+        raceCandidates: @escaping @Sendable ([LiveStreamURLCandidate]) async -> LiveStreamFastProbeOutcome
+    ) async -> CachedWinnerVerificationOutcome {
+        let startedAt = CACurrentMediaTime()
+        guard let preferred = candidates.first,
+              LiveRoomPreloadCenter.canBypassBlockingProbe(for: candidates, healthMemory: healthMemory)
+        else {
+            let outcome = await raceCandidates(candidates)
+            if !Task.isCancelled {
+                applyProbeOutcome(outcome, to: healthMemory)
+            }
+            return CachedWinnerVerificationOutcome(
+                probeOutcome: outcome,
+                usedCachedWinnerFastPath: false,
+                cachedWinnerVerificationStatus: nil,
+                demotedCachedWinner: nil)
+        }
+
+        let verificationStatus = await verifyCandidate(preferred, verificationBudgetNanoseconds)
+        if Task.isCancelled {
+            let elapsedMs = max(0, Int(PlayerMetricsLog.elapsedMilliseconds(since: startedAt).rounded()))
+            return CachedWinnerVerificationOutcome(
+                probeOutcome: LiveStreamFastProbeOutcome(
+                    candidates: candidates, winnerHost: nil, probedCount: 1,
+                    elapsedMilliseconds: elapsedMs, failedCandidates: []),
+                usedCachedWinnerFastPath: false,
+                cachedWinnerVerificationStatus: nil,
+                demotedCachedWinner: nil)
+        }
+
+        if verificationStatus == .healthy {
+            let elapsedMs = max(0, Int(PlayerMetricsLog.elapsedMilliseconds(since: startedAt).rounded()))
+            healthMemory.recordProbeSuccess(for: preferred)
+            let outcome = LiveStreamFastProbeOutcome(
+                candidates: candidates,
+                winnerHost: preferred.normalizedStartupHost,
+                probedCount: 1,
+                elapsedMilliseconds: elapsedMs,
+                failedCandidates: [])
+            return CachedWinnerVerificationOutcome(
+                probeOutcome: outcome,
+                usedCachedWinnerFastPath: true,
+                cachedWinnerVerificationStatus: .healthy,
+                demotedCachedWinner: nil)
+        }
+
+        // Cached winner failed or exceeded the short verification budget: demote it immediately
+        // and probe the remaining candidates without blindly returning the degraded route.
+        healthMemory.recordStartupFailure(for: preferred)
+        let remaining = Array(candidates.dropFirst())
+        let fallbackOutcome = await raceCandidates(remaining)
+        if !Task.isCancelled {
+            applyProbeOutcome(fallbackOutcome, to: healthMemory)
+        }
+
+        let profile = LiveStreamStartupProfile(preferred)
+        var finalCandidates = fallbackOutcome.candidates
+        if let lastSameProfileIndex = finalCandidates.lastIndex(where: {
+            $0.isLikelyHLS && LiveStreamStartupProfile($0) == profile
+        }) {
+            finalCandidates.insert(preferred, at: lastSameProfileIndex + 1)
+        } else {
+            finalCandidates.append(preferred)
+        }
+
+        let totalElapsedMs = max(0, Int(PlayerMetricsLog.elapsedMilliseconds(since: startedAt).rounded()))
+        let combinedOutcome = LiveStreamFastProbeOutcome(
+            candidates: finalCandidates,
+            winnerHost: fallbackOutcome.winnerHost,
+            probedCount: 1 + fallbackOutcome.probedCount,
+            elapsedMilliseconds: totalElapsedMs,
+            failedCandidates: [preferred] + fallbackOutcome.failedCandidates)
+        return CachedWinnerVerificationOutcome(
+            probeOutcome: combinedOutcome,
+            usedCachedWinnerFastPath: false,
+            cachedWinnerVerificationStatus: verificationStatus,
+            demotedCachedWinner: preferred)
+    }
+
+    static func selectCandidatesWithCachedWinnerVerification(
+        _ candidates: [LiveStreamURLCandidate],
+        headers: [String: String],
+        session: URLSession,
+        healthMemory: LiveStreamStartupHealthMemory = .shared,
+        verificationBudgetNanoseconds: UInt64 = LivePlaybackPolicy.cachedWinnerVerificationBudgetNanoseconds,
+        verificationRequestTimeout: TimeInterval = LivePlaybackPolicy.cachedWinnerVerificationTimeoutSeconds,
+        fallbackBudgetNanoseconds: UInt64 = LivePlaybackPolicy.fastProbeBudgetNanoseconds,
+        fallbackRequestTimeout: TimeInterval = LivePlaybackPolicy.fastProbeRequestTimeoutSeconds
+    ) async -> CachedWinnerVerificationOutcome {
+        let preferredProfile = candidates.first.map(LiveStreamStartupProfile.init)
+        return await resolveWithCachedWinnerVerification(
+            candidates,
+            healthMemory: healthMemory,
+            verificationBudgetNanoseconds: verificationBudgetNanoseconds,
+            verifyCandidate: { candidate, budget in
+                await verifyCandidatePrefix(
+                    candidate, headers: headers, session: session,
+                    budgetNanoseconds: budget, requestTimeout: verificationRequestTimeout)
+            },
+            raceCandidates: { pool in
+                let indices = candidateIndicesToProbe(in: pool)
+                if indices.count >= 2 {
+                    return await selectFastestCandidates(
+                        pool, headers: headers, session: session,
+                        budgetNanoseconds: fallbackBudgetNanoseconds, requestTimeout: fallbackRequestTimeout)
+                }
+                if let preferredProfile,
+                   let singleIndex = pool.firstIndex(where: {
+                       $0.isLikelyHLS && LiveStreamStartupProfile($0) == preferredProfile
+                           && $0.normalizedStartupHost != nil
+                   })
+                {
+                    let singleStartedAt = CACurrentMediaTime()
+                    let status = await verifyCandidatePrefix(
+                        pool[singleIndex], headers: headers, session: session,
+                        budgetNanoseconds: fallbackBudgetNanoseconds, requestTimeout: fallbackRequestTimeout)
+                    let elapsedMs = max(0, Int(PlayerMetricsLog.elapsedMilliseconds(since: singleStartedAt).rounded()))
+                    switch status {
+                    case .healthy:
+                        return LiveStreamFastProbeOutcome(
+                            candidates: pool, winnerHost: pool[singleIndex].normalizedStartupHost,
+                            probedCount: 1, elapsedMilliseconds: elapsedMs, failedCandidates: [])
+                    case .failed:
+                        return LiveStreamFastProbeOutcome(
+                            candidates: pool, winnerHost: nil, probedCount: 1,
+                            elapsedMilliseconds: elapsedMs, failedCandidates: [pool[singleIndex]])
+                    case .timedOut:
+                        return LiveStreamFastProbeOutcome(
+                            candidates: pool, winnerHost: nil, probedCount: 1,
+                            elapsedMilliseconds: elapsedMs, failedCandidates: [])
+                    }
+                }
+                return LiveStreamFastProbeOutcome(
+                    candidates: pool, winnerHost: nil, probedCount: 0, elapsedMilliseconds: 0, failedCandidates: [])
+            })
+    }
+
+    static func applyProbeOutcome(
+        _ probeOutcome: LiveStreamFastProbeOutcome,
+        to healthMemory: LiveStreamStartupHealthMemory
+    ) {
+        for failed in probeOutcome.failedCandidates {
+            healthMemory.recordStartupFailure(for: failed)
+        }
+        if let winnerHost = probeOutcome.winnerHost,
+           let winner = probeOutcome.candidates.first(where: { $0.normalizedStartupHost == winnerHost })
+        {
+            healthMemory.recordProbeSuccess(for: winner)
+        }
     }
 
     static func reorder(
@@ -1159,38 +1431,10 @@ struct PreloadedLiveStreamResult {
                     probedWinnerHost: nil, probedCount: 0, probeElapsedMilliseconds: 0)
             }
             let session = api.transportSession()
-            if Self.canBypassBlockingProbe(for: healthOrdered) {
-                Task.detached(priority: .utility) {
-                    let probeOutcome = await LiveStreamCandidateFastProber.selectFastestCandidates(
-                        healthOrdered, headers: headers, session: session)
-                    for failed in probeOutcome.failedCandidates {
-                        LiveStreamStartupHealthMemory.shared.recordStartupFailure(for: failed)
-                    }
-                    if let winnerHost = probeOutcome.winnerHost,
-                        let winner = probeOutcome.candidates.first(where: { $0.normalizedStartupHost == winnerHost })
-                    {
-                        LiveStreamStartupHealthMemory.shared.recordProbeSuccess(for: winner)
-                    }
-                }
-                return PreloadedLiveStreamResult(
-                    candidates: healthOrdered,
-                    playableQualities: streamResult.playableQualities,
-                    headers: headers,
-                    probedWinnerHost: healthOrdered.first?.normalizedStartupHost,
-                    probedCount: 0,
-                    probeElapsedMilliseconds: 0)
-            }
-            let probeOutcome = await LiveStreamCandidateFastProber.selectFastestCandidates(
-                healthOrdered, headers: headers, session: session)
+            let resolution = await LiveStreamCandidateFastProber.selectCandidatesWithCachedWinnerVerification(
+                healthOrdered, headers: headers, session: session, healthMemory: .shared)
             try Task.checkCancellation()
-            for failed in probeOutcome.failedCandidates {
-                LiveStreamStartupHealthMemory.shared.recordStartupFailure(for: failed)
-            }
-            if let winnerHost = probeOutcome.winnerHost,
-                let winner = probeOutcome.candidates.first(where: { $0.normalizedStartupHost == winnerHost })
-            {
-                LiveStreamStartupHealthMemory.shared.recordProbeSuccess(for: winner)
-            }
+            let probeOutcome = resolution.probeOutcome
             return PreloadedLiveStreamResult(
                 candidates: probeOutcome.candidates,
                 playableQualities: streamResult.playableQualities,

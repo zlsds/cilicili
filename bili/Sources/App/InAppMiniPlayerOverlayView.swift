@@ -47,7 +47,9 @@ private struct InAppMiniPlayerCardView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
-    @State private var dragOffset: CGSize = .zero
+    @State private var animatedCenter: CGPoint?
+    @State private var dragStartCenter: CGPoint?
+    @State private var dragTranslation: CGSize = .zero
     @State private var isDragging = false
     @State private var isDismissing = false
     @State private var dismissOffsetX: CGFloat = 0
@@ -57,6 +59,19 @@ private struct InAppMiniPlayerCardView: View {
 
     private var isPad: Bool {
         UIDevice.current.userInterfaceIdiom == .pad || horizontalSizeClass == .regular
+    }
+
+    private var isCompactWidth: Bool {
+        horizontalSizeClass == .compact
+    }
+
+    private var snapAnimation: Animation? {
+        reduceMotion
+            ? nil
+            : .spring(
+                response: InAppMiniPlayerLayoutPolicy.snapSpringResponse,
+                dampingFraction: InAppMiniPlayerLayoutPolicy.snapSpringDampingFraction
+            )
     }
 
     private var resolvedAspectRatio: CGFloat? {
@@ -83,7 +98,8 @@ private struct InAppMiniPlayerCardView: View {
             safeAreaInsets: safeAreaInsets,
             isTabBarVisible: isTabBarVisible,
             keyboardHeight: keyboardHeight,
-            isPad: isPad
+            isPad: isPad,
+            isCompactWidth: isCompactWidth
         )
     }
 
@@ -109,9 +125,10 @@ private struct InAppMiniPlayerCardView: View {
 
     var body: some View {
         let size = cardSize
-        let center = anchorCenter
-        let posX = center.x + dragOffset.width + dismissOffsetX
-        let posY = center.y + dragOffset.height
+        let bounds = safeBounds
+        let restingCenter = animatedCenter ?? anchorCenter
+        let posX = restingCenter.x + dragTranslation.width + dismissOffsetX
+        let posY = restingCenter.y + dragTranslation.height
 
         ZStack {
             InAppMiniPlayerSurfaceContainer(player: player, coordinator: coordinator)
@@ -129,6 +146,7 @@ private struct InAppMiniPlayerCardView: View {
             }
             .allowsHitTesting(false)
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: areControlsDisplayed)
         .frame(width: size.width, height: size.height)
         .background(Color.black)
         .clipShape(cardShape)
@@ -140,6 +158,7 @@ private struct InAppMiniPlayerCardView: View {
         .shadow(color: Color.black.opacity(0.34), radius: 14, x: 0, y: 6)
         .opacity(isDismissing ? 0 : 1)
         .scaleEffect(isDragging ? 1.03 : 1.0)
+        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85), value: isDragging)
         .contentShape(cardShape)
         .simultaneousGesture(
             TapGesture(count: 2)
@@ -150,13 +169,10 @@ private struct InAppMiniPlayerCardView: View {
         .onTapGesture {
             toggleControlsVisibility()
         }
-        .gesture(dragGesture(cardSize: size, anchor: center, bounds: safeBounds))
-        .position(x: posX, y: posY)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: areControlsDisplayed)
-        .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.85), value: isDragging)
-        .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.80), value: size)
-        .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.80), value: safeBounds)
+        .gesture(dragGesture(cardSize: size, anchor: restingCenter, bounds: bounds))
+        .offset(x: posX - size.width / 2, y: posY - size.height / 2)
         .onAppear {
+            animatedCenter = anchorCenter
             showsControls = true
             scheduleAutoHideIfPlaying()
         }
@@ -180,9 +196,10 @@ private struct InAppMiniPlayerCardView: View {
                 showsControls = true
             }
         }
-        .onChange(of: containerSize) { _, _ in
-            if !isDragging && !isDismissing {
-                dragOffset = .zero
+        .onChange(of: anchorCenter) { _, newCenter in
+            guard !isDragging, !isDismissing, animatedCenter != newCenter else { return }
+            withAnimation(snapAnimation) {
+                animatedCenter = newCenter
             }
         }
         .accessibilityElement(children: .contain)
@@ -291,13 +308,33 @@ private struct InAppMiniPlayerCardView: View {
         DragGesture(minimumDistance: 4, coordinateSpace: .global)
             .onChanged { value in
                 guard !isDismissing else { return }
-                if !isDragging {
+                let start: CGPoint
+                if let existing = dragStartCenter {
+                    start = existing
+                } else {
+                    start = animatedCenter ?? anchor
+                    dragStartCenter = start
                     isDragging = true
+                    if animatedCenter == nil {
+                        animatedCenter = start
+                    }
                 }
-                dragOffset = value.translation
+                let rawY = start.y + value.translation.height
+                let clampedY = InAppMiniPlayerLayoutPolicy.clampedDragCenterY(
+                    rawCenterY: rawY,
+                    cardHeight: cardSize.height,
+                    safeBounds: bounds
+                )
+                dragTranslation = CGSize(
+                    width: value.translation.width,
+                    height: clampedY - start.y
+                )
             }
             .onEnded { value in
                 guard !isDismissing else { return }
+                let start = dragStartCenter ?? animatedCenter ?? anchor
+                let releasedTranslation = dragTranslation
+                dragStartCenter = nil
                 isDragging = false
 
                 let shouldDismiss = InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(
@@ -333,8 +370,8 @@ private struct InAppMiniPlayerCardView: View {
                 }
 
                 let releasedCenter = CGPoint(
-                    x: anchor.x + value.translation.width,
-                    y: anchor.y + value.translation.height
+                    x: start.x + releasedTranslation.width,
+                    y: start.y + releasedTranslation.height
                 )
                 let projected = InAppMiniPlayerLayoutPolicy.projectedPoint(
                     from: releasedCenter,
@@ -344,13 +381,16 @@ private struct InAppMiniPlayerCardView: View {
                     forProjectedPoint: projected,
                     safeBounds: bounds
                 )
+                let targetCenter = InAppMiniPlayerLayoutPolicy.centerPoint(
+                    for: targetCorner,
+                    cardSize: cardSize,
+                    safeBounds: bounds
+                )
 
-                let snapAnimation: Animation? = reduceMotion
-                    ? nil
-                    : .spring(response: 0.34, dampingFraction: 0.80)
+                coordinator.corner = targetCorner
                 withAnimation(snapAnimation) {
-                    coordinator.corner = targetCorner
-                    dragOffset = .zero
+                    animatedCenter = targetCenter
+                    dragTranslation = .zero
                 }
             }
     }

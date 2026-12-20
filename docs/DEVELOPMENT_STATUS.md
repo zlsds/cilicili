@@ -2,6 +2,26 @@
 
 更新于 2026-12-20（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-20 动态页 UP 横滑重构、MPV/小窗生命周期闭环与网络/字幕加固（Build 1065，分支 `feat/lilite-polish-and-core-upgrades`）
+
+- **改动范围**（基于 `751c0d0f` Build `1064`，6 处目标同步升至 `2.2.1 (1065)`，3 路 Gemini Helium High 并行实现 + 独立 Gemini Helium High 交叉审查修复全部 1 条 P1，并将 [TEST_LEDGER.md](TEST_LEDGER.md) 补齐 `1058–1065` 纳入 Git 跟踪）：
+  1. **动态页重构与 iPad 2 列居中瀑布流**（`RetainedPagerDeck.swift`、`DynamicView.swift`、`DynamicFollowingRailViews.swift`、`DynamicFeedScrollContent.swift`、`DynamicViewModel.swift`）：
+     - 彻底移除动态页的 `番剧`、`专栏`、`DynamicKindUnderlineBar`、`DynamicFeedKindMenu` 与冗余的 `DynamicSelectedUPHeaderBar`。
+     - 顶部仅保留 UP 头像横栏（`ScrollViewReader` 随滑自动居中）与同行右侧紧凑 **`仅投稿`** 开关（跨 UP 横滑保持状态）；整页改为按 UP 顺序（`全部动态 ↔ UP 1 ↔ UP 2 ...`）连续跟手横滑（`RetainedPagerDeck` 新增 `usesLazyStack` + `maxRetainedPages: 5` 有界 LRU，`DynamicViewModelHolder` 转发 `followingListStore.$entries` 变更防止冷启滞后）。
+     - iPad 常规宽度瀑布流封顶 **2 列**并加宽卡片（`contentWidth <= 920`、`horizontalInset 28–56pt` 居中留白）；`DynamicTitleScrollPolicy` 保持 iPad/iPhone 选 UP 时标题固定不随内容滚动（#5）。
+  2. **MPV 与应用内小窗生命周期闭环 + 柔顺限位吸附**（`MPVPlayerRenderingEngine.swift`、`InAppMiniPlayerCoordinator.swift`、`InAppMiniPlayerOverlayView.swift`、`RootTabView.swift`、`VideoDetailPlayerLifecycleAndOrder.swift`、`VideoDetailShellSurfaceHost.swift`）：
+     - 新增 `MPVRuntimeDrainCoordinator`，`prepare()` 等待所有异步 `shutdownAsync` drain 完毕后再创建新 MoltenVK runtime，杜绝快切/小窗/全屏闪屏与音频竞争（#1；4 个 `@_silgen_name` ABI 钩子未改）。
+     - `isRestoring(player:)` 严格仅按 `restoringPlayerID` 判定（#3）；`VideoDetailShellSurfaceHost.bindSurface` 在 surface 接管后立刻调用 `completeRestoreToDetail(for:)` 解锁，`RootTabView` 1.5s 定时器严格按 `restoringToken` 兜底（#2）。
+     - `handoffToInAppMiniPlayer()` 改为先执行 `begin(with:)`，失败时自动 `endSurfaceMigrationHold()` 回滚且不破坏旧播放与系统 PiP（#4）。
+     - `InAppMiniPlayerLayoutPolicy.safeBounds` 补齐 iPad 常规/分屏 TabBar 与顶部安全避让（#6）；拖动垂直方向接入橡皮筋限位（`0.22`），松手改用统一状态驱动的 `0.50s / 0.86` 阻尼柔顺弹簧吸附。
+  3. **直播路由与字幕网络加固**（`LivePlaybackDiagnosticsSheet.swift`、`BiliAPIClient+VideoPlayback.swift`）：
+     - `LiveStreamStartupHealthMemory` 接入 `LiveStreamNetworkEpoch`（复用 `PlaybackCDNRouteHealthScope`），切 Wi-Fi/蜂窝/Surge 后旧健康缓存立刻失效（#7）。
+     - 缓存健康赢家先执行 `300ms` 有界短探测验证，失败或超时立刻降级并切到健康备线（#8）。
+     - `fetchVideoSubtitleCues` 新增 15 分钟显式 TTL（`VideoSubtitleCueCache`）与 2 次瞬时 503 有界重试，保留并发请求去重（#9）。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3）**：
+  - 17 组测试套件 **全绿（0 失败）**（含 `InAppMiniPlayerTests` 18/18、`RetainedPagerDeckTests` 13/13、`LiveRouteHealthAndSubtitleTests` 11/11、`LiveRoomPlaybackLifecycleTests` 11/11、`DynamicFollowingListTests` 17/17、`MPV2x3xFrameDropOptimizationTests` 7/7、`MPV3xZeroStutterOptimizationTests` 6/6、`MPVFrameDropPolicyTests` 2/2、`PlayerBottomProgressBarTests` 11/11、`PlayerHUDAndComposerPolishTests` 10/10、`PlayerEndedOverlayPolicyTests` 8/8、`CommentReliabilityFixesTests` 8/8、`DanmakuAndCommentMediaPolishTests` 11/11、`AudioWireImageAndUIPolishTests` 14/14、`LiveDanmakuServiceTests` 10/10、`DynamicFeedCategoriesTests` 4/4、`BiliAPIClientRequestContractTests` 1/1）。
+- **待真机验收**：真机 iPhone + iPad 的小窗 handoff/限位拖拽/柔顺吸附/还原/分屏、连续快切音视频、动态页冷启 UP 横滑+`仅投稿`、iPad 2 列瀑布流居中留白、切网后直播路由验证。下一步按用户计划单独重新设计播放器与更多/设置按钮布局。
+
 ## 2026-12-20 真机反馈修补与真正应用内悬浮小窗（Build 1064，分支 `feat/lilite-polish-and-core-upgrades`）
 
 - **改动范围**（基于 `f6f4aa88` Build `1063`，6 处目标同步升至 `2.2.1 (1064)`，由 Gemini Helium 实现并由独立 Gemini Helium High 交叉审查修完全部 5 个 P1）：

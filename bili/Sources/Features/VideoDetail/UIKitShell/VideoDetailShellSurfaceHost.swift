@@ -155,6 +155,7 @@ extension UIView {
             surfaceView, prefersNativePlaybackControls: prefersNativeControls,
             preservesReadinessDuringSurfaceHandoff: surfaceView.isLiveSurfaceHandoffActive)
         playerViewModel.endSurfaceMigrationHold()
+        InAppMiniPlayerCoordinator.shared.completeRestoreToDetail(for: playerViewModel)
         surfaceView.setNeedsLayout()
         surfaceView.invalidateVideoLayout()
         if startsPlayback { playerViewModel.play() }
