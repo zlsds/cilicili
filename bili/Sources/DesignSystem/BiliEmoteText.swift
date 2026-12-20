@@ -338,6 +338,57 @@ struct BiliLinkedText: View {
     }
 }
 
+nonisolated enum BiliEmoteLabelUpdatePolicy {
+    struct ResolvedDisplay {
+        let attributedText: NSAttributedString
+        let displayKey: String
+        let shouldApply: Bool
+    }
+
+    /// Returns true when both attributed strings have identical text and attachment bounds,
+    /// meaning swapping placeholder emote images for decoded images cannot change layout size.
+    static func attachmentBoundsMatch(_ lhs: NSAttributedString?, _ rhs: NSAttributedString?) -> Bool {
+        guard let lhs, let rhs, lhs.length == rhs.length, lhs.string == rhs.string else { return false }
+        var matches = true
+        let fullRange = NSRange(location: 0, length: lhs.length)
+        lhs.enumerateAttribute(.attachment, in: fullRange) { lhsValue, range, stop in
+            let lhsBounds = (lhsValue as? NSTextAttachment)?.bounds
+            let rhsBounds = (rhs.attribute(.attachment, at: range.location, effectiveRange: nil) as? NSTextAttachment)?.bounds
+            if lhsBounds != rhsBounds {
+                matches = false
+                stop.pointee = true
+            }
+        }
+        return matches
+    }
+
+    /// Preserves an active collapsed inline preview when async emote images finish loading.
+    static func resolveDisplayText(
+        sourceAttributedText: NSAttributedString,
+        sourceKey: String,
+        hasExpandAction: Bool,
+        lineLimit: Int?,
+        measuredWidth: CGFloat?,
+        previewProvider: (CGFloat, Int) -> NSAttributedString?,
+        previewDisplayKeyProvider: (CGFloat, Int) -> String
+    ) -> ResolvedDisplay {
+        guard hasExpandAction, let lineLimit else {
+            return ResolvedDisplay(attributedText: sourceAttributedText, displayKey: sourceKey, shouldApply: true)
+        }
+        guard let measuredWidth, measuredWidth.isFinite, measuredWidth > 1 else {
+            // Avoid overwriting a potentially collapsed label with un-truncated full text before width is known.
+            return ResolvedDisplay(attributedText: sourceAttributedText, displayKey: sourceKey, shouldApply: false)
+        }
+        if let preview = previewProvider(measuredWidth, lineLimit) {
+            return ResolvedDisplay(
+                attributedText: preview,
+                displayKey: previewDisplayKeyProvider(measuredWidth, lineLimit),
+                shouldApply: true)
+        }
+        return ResolvedDisplay(attributedText: sourceAttributedText, displayKey: sourceKey, shouldApply: true)
+    }
+}
+
 private struct BiliAttributedEmoteLabel: UIViewRepresentable {
     let input: BiliEmoteRenderInput
     let onURLTap: (URL) -> Void
@@ -381,6 +432,7 @@ private struct BiliAttributedEmoteLabel: UIViewRepresentable {
             }
         }
         context.coordinator.currentInput = input
+        context.coordinator.activeOnExpand = onExpand
         if !context.environment.isOffscreenCommentHeightMeasurement {
             context.coordinator.loadMissingImages(renderResult.missingImageURLs, into: label)
         }
@@ -421,12 +473,14 @@ private struct BiliAttributedEmoteLabel: UIViewRepresentable {
     }
     final class Coordinator {
         var currentInput: BiliEmoteRenderInput?
+        var activeOnExpand: (() -> Void)?
         var appliedRenderKey: String?
         var appliedDisplayKey: String?
         var lastMeasuredWidth: CGFloat?
         private var cachedInputKey: String?
         private var cachedRenderResult: BiliEmoteRenderResult?
-        private var imageTasks: [URL: Task<Void, Never>] = [:]
+        private var missingImagesTask: Task<Void, Never>?
+        private var missingImageURLs: Set<URL> = []
         private var previewKey: String?
         private var preview: NSAttributedString?
         func appliedPreviewDisplayKey(source: BiliEmoteRenderResult, width: CGFloat, limit: Int, tint: UIColor) -> String {
@@ -468,31 +522,64 @@ private struct BiliAttributedEmoteLabel: UIViewRepresentable {
         }
         func loadMissingImages(_ urls: [URL], into label: BiliInteractiveAttributedLabel) {
             let urlSet = Set(urls)
-            for (existingURL, task) in imageTasks where !urlSet.contains(existingURL) {
-                task.cancel()
-                imageTasks[existingURL] = nil
+            guard !urlSet.isEmpty else {
+                missingImagesTask?.cancel()
+                missingImagesTask = nil
+                missingImageURLs = []
+                return
             }
-            for url in urls where imageTasks[url] == nil {
-                imageTasks[url] = Task { [weak self, weak label] in
-                    _ = await BiliEmoteImageStore.shared.image(for: url)
-                    await MainActor.run {
-                        guard !Task.isCancelled, let self else { return }
-                        self.imageTasks[url] = nil
-                        guard let label, let currentInput = self.currentInput else { return }
-                        self.cachedInputKey = nil
-                        let renderResult = self.render(currentInput)
-                        if renderResult.missingImageURLs.isEmpty {
-                            BiliAttributedEmoteLabel.sharedRenderCache.set(renderResult, for: currentInput.cacheKey)
+            if urlSet == missingImageURLs, missingImagesTask != nil { return }
+            missingImagesTask?.cancel()
+            missingImageURLs = urlSet
+            missingImagesTask = Task { [weak self, weak label] in
+                await withTaskGroup(of: Void.self) { group in
+                    for url in urls {
+                        group.addTask {
+                            _ = await BiliEmoteImageStore.shared.image(for: url)
                         }
-                        self.appliedRenderKey = renderResult.key
-                        self.appliedDisplayKey = renderResult.key
-                        label.attributedText = renderResult.attributedString
-                        label.invalidateIntrinsicContentSize()
                     }
+                }
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard !Task.isCancelled, let self else { return }
+                    self.missingImagesTask = nil
+                    self.missingImageURLs = []
+                    guard let label, let currentInput = self.currentInput else { return }
+                    self.flushRenderedText(for: currentInput, into: label)
                 }
             }
         }
-        deinit { imageTasks.values.forEach { $0.cancel() } }
+        func flushRenderedText(for input: BiliEmoteRenderInput, into label: BiliInteractiveAttributedLabel) {
+            cachedInputKey = nil
+            previewKey = nil
+            let renderResult = render(input)
+            if renderResult.missingImageURLs.isEmpty {
+                BiliAttributedEmoteLabel.sharedRenderCache.set(renderResult, for: input.cacheKey)
+            }
+            let width = measuredWidth(proposedWidth: lastMeasuredWidth, boundsWidth: label.bounds.width)
+            let resolved = BiliEmoteLabelUpdatePolicy.resolveDisplayText(
+                sourceAttributedText: renderResult.attributedString,
+                sourceKey: renderResult.key,
+                hasExpandAction: activeOnExpand != nil,
+                lineLimit: input.lineLimit,
+                measuredWidth: width,
+                previewProvider: { resolvedWidth, limit in
+                    self.inlinePreview(renderResult, width: resolvedWidth, limit: limit, tint: input.expandTintColor)
+                },
+                previewDisplayKeyProvider: { resolvedWidth, limit in
+                    self.appliedPreviewDisplayKey(
+                        source: renderResult, width: resolvedWidth, limit: limit, tint: input.expandTintColor)
+                })
+            guard resolved.shouldApply else { return }
+            let previousAttributedText = label.attributedText
+            appliedRenderKey = renderResult.key
+            appliedDisplayKey = resolved.displayKey
+            label.attributedText = resolved.attributedText
+            if !BiliEmoteLabelUpdatePolicy.attachmentBoundsMatch(previousAttributedText, resolved.attributedText) {
+                label.invalidateIntrinsicContentSize()
+            }
+        }
+        deinit { missingImagesTask?.cancel() }
     }
 }
 

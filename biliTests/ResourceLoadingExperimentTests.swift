@@ -509,7 +509,7 @@ final class ResourceLoadingExperimentTests: XCTestCase {
         XCTAssertEqual(loadingAccel.status, .pass)
         XCTAssertTrue(loadingAccel.metrics.contains(.init(key: "deferNav", value: "true")))
         XCTAssertTrue(loadingAccel.metrics.contains(.init(key: "commentPolicy", value: "0ms/240ms")))
-        XCTAssertTrue(loadingAccel.metrics.contains(.init(key: "relatedPolicy", value: "0ms/700ms")))
+        XCTAssertTrue(loadingAccel.metrics.contains(.init(key: "relatedPolicy", value: "0ms/150ms")))
         let homeSnapshotCheck = await PerformanceAcceptanceSelfTestRunner.runHomeColdStartSnapshotCheck(
             libraryStore: testLibrary, sessionStore: testSessionStore)
         XCTAssertEqual(homeSnapshotCheck.status, .pass)
@@ -680,7 +680,7 @@ final class ResourceLoadingExperimentTests: XCTestCase {
             VideoDetailViewModel.postFirstFrameRelatedDelayNanoseconds(shouldPreferConservativePlayback: false), 0)
         XCTAssertEqual(
             VideoDetailViewModel.postFirstFrameRelatedDelayNanoseconds(shouldPreferConservativePlayback: true),
-            700_000_000)
+            150_000_000)
     }
     private func makeUserDefaults() -> UserDefaults {
         let suiteName = "cc.bili.tests.resource-loading.\(UUID().uuidString)"

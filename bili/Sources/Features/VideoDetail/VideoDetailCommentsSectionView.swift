@@ -277,10 +277,13 @@ struct VideoDetailCommentsSectionActions {
     @MainActor static func embedded(
         viewModel: VideoDetailViewModel, onReply: @escaping (Comment) -> Void,
         onReplyInThread: ((Comment, Comment) -> Void)? = nil, onComposeReply: ((Comment) -> Void)?,
-        onOpenCommentComposer: (() -> Void)? = nil
+        onOpenCommentComposer: (() -> Void)? = nil,
+        waitForPlaybackStart: Bool = true
     ) -> VideoDetailCommentsSectionActions {
         VideoDetailCommentsSectionActions(
-            beginInitialCommentsLoad: { [weak viewModel] in viewModel?.beginInitialCommentsLoadIfNeeded() },
+            beginInitialCommentsLoad: { [weak viewModel] in
+                viewModel?.beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: waitForPlaybackStart)
+            },
             selectCommentSort: { [weak viewModel] sort in await viewModel?.selectCommentSort(sort) },
             retryComments: { [weak viewModel] in await viewModel?.retryComments() },
             loadMoreComments: { [weak viewModel] in await viewModel?.loadMoreComments() },
@@ -570,7 +573,7 @@ struct VideoDetailLoadedCommentsContentPage: View {
         let store = viewModel.commentsRenderStore
         let actions = VideoDetailCommentsSectionActions.embedded(
             viewModel: viewModel, onReply: onReply, onReplyInThread: onReplyInThread, onComposeReply: onComposeReply,
-            onOpenCommentComposer: onOpenCommentComposer)
+            onOpenCommentComposer: onOpenCommentComposer, waitForPlaybackStart: !context.isActive)
         VideoDetailCommentsTableViewHost(
             store: store, actions: actions, style: .plain, horizontalPadding: context.standardHorizontalInset,
             trailingPadding: context.effectiveTrailingHorizontalInset,
@@ -586,6 +589,9 @@ struct VideoDetailLoadedCommentsContentPage: View {
             Color.clear.allowsHitTesting(false).accessibilityHidden(true).task(
                 id: store.commentsLoadTaskID(autoLoads: true)
             ) { actions.beginInitialCommentsLoad() }
+            .onChange(of: context.isActive) { _, isActive in
+                if isActive { actions.beginInitialCommentsLoad() }
+            }
         }
     }
 }

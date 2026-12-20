@@ -806,7 +806,7 @@ nonisolated enum PerformanceAcceptancePlayerLogAnalyzer {
             VideoDetailViewModel.postFirstFrameRelatedDelayNanoseconds(shouldPreferConservativePlayback: true)
             / 1_000_000
         let policyValid =
-            normalDelayMs == 0 && throttledDelayMs == 240 && normalRelatedDelayMs == 0 && throttledRelatedDelayMs == 700
+            normalDelayMs == 0 && throttledDelayMs == 240 && normalRelatedDelayMs == 0 && throttledRelatedDelayMs == 150
         var metrics: [(String, String)] = [
             ("feedSource", feedSource.rawValue), ("deferNav", boolText(defersNav)),
             ("earlyPrefetch", boolText(earlyPrefetchEligible)), ("conservativeEnv", boolText(isConservativeEnv)),

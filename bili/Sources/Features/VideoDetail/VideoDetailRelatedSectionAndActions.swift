@@ -782,12 +782,18 @@ extension VideoDetailViewModel {
         scheduleRelatedPlaybackPreloadIfAppropriate(for: filteredFallback)
         return true
     }
+    nonisolated static func relatedArtworkPrefetchLimit(prefersConservativePlayback: Bool) -> Int {
+        prefersConservativePlayback ? 4 : 6
+    }
+    nonisolated static let relatedArtworkPrefetchDelayNanoseconds: UInt64 = 0
     static func relatedArtworkPrefetchSpec(
         layoutWidth: CGFloat, displayScale: CGFloat, prefersConservativePlayback: Bool,
-        coverAspectRatio: VideoCoverAspectRatio = .defaultValue
+        coverAspectRatio: VideoCoverAspectRatio = .defaultValue,
+        horizontalPadding: CGFloat = VideoDetailRelatedStyle.horizontalPadding
     ) -> (coverSize: CGSize, maximumPixelLength: Int, targetPixelSize: Int) {
         let coverSize = VideoDetailRelatedListLayout(
-            layoutWidth: layoutWidth, coverAspectRatio: coverAspectRatio
+            layoutWidth: layoutWidth, horizontalPadding: horizontalPadding,
+            coverAspectRatio: coverAspectRatio
         ).coverSize
         let maximumPixelLength =
             prefersConservativePlayback
@@ -797,20 +803,36 @@ extension VideoDetailViewModel {
             fitting: coverSize, scale: displayScale, maximumPixelLength: maximumPixelLength)
         return (coverSize, maximumPixelLength, targetPixelSize)
     }
+    func updateRelatedArtworkLayout(width: CGFloat, horizontalInset: CGFloat) {
+        guard width > 0 else { return }
+        relatedArtworkLayoutWidth = width
+        relatedArtworkHorizontalInset = max(0, horizontalInset)
+    }
     func prefetchRelatedArtwork(_ videos: [VideoItem]) {
         let bvid = detail.bvid
-        let usesCompactArtwork = shouldUseCompactRelatedArtwork
-        let prefetchLimit = usesCompactArtwork ? 2 : 3
+        let prefersConservativePlayback = PlaybackEnvironment.current.shouldPreferConservativePlayback
+        let prefetchLimit = Self.relatedArtworkPrefetchLimit(prefersConservativePlayback: prefersConservativePlayback)
         let activeScene =
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first {
                 $0.activationState == .foregroundActive
             } ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-        let screenWidth = activeScene?.screen.bounds.width ?? 390
+        let screenBounds = activeScene?.screen.bounds ?? CGRect(x: 0, y: 0, width: 390, height: 844)
+        let screenWidth = screenBounds.width
+        let screenHeight = screenBounds.height
         let displayScale = activeScene?.screen.scale ?? 3
+        let horizontalSizeClass: UserInterfaceSizeClass? =
+            activeScene?.traitCollection.horizontalSizeClass == .regular ? .regular : .compact
+        let fallbackHorizontalInset = AdaptiveLayoutPolicy.horizontalInset(
+            for: screenWidth, horizontalSizeClass: horizontalSizeClass,
+            containerHeight: screenHeight, adaptiveEnabled: true)
+        let resolvedLayoutWidth =
+            (relatedArtworkLayoutWidth.map { $0 > 0 ? $0 : nil } ?? nil) ?? screenWidth
+        let resolvedHorizontalInset = relatedArtworkHorizontalInset ?? fallbackHorizontalInset
         let spec = Self.relatedArtworkPrefetchSpec(
-            layoutWidth: screenWidth, displayScale: displayScale,
-            prefersConservativePlayback: PlaybackEnvironment.current.shouldPreferConservativePlayback,
-            coverAspectRatio: libraryStore.videoCoverAspectRatio)
+            layoutWidth: resolvedLayoutWidth, displayScale: displayScale,
+            prefersConservativePlayback: prefersConservativePlayback,
+            coverAspectRatio: libraryStore.videoCoverAspectRatio,
+            horizontalPadding: resolvedHorizontalInset)
         let sources = videos.prefix(prefetchLimit).compactMap { video -> RemoteImageSource? in
             let display = VideoCardDisplayModel(video: video)
             guard
@@ -822,18 +844,19 @@ extension VideoDetailViewModel {
         guard !sources.isEmpty else { return }
         cancelRelatedArtworkPrefetchTask(advancesGeneration: false)
         let prefetchGeneration = advanceRelatedArtworkPrefetchGeneration()
-        relatedArtworkPrefetchTask = Task(priority: .background) { [weak self] in
+        let taskPriority: TaskPriority = prefersConservativePlayback ? .background : .utility
+        relatedArtworkPrefetchTask = Task(priority: taskPriority) { [weak self] in
             defer {
                 Task { @MainActor [weak self] in
                     self?.clearRelatedArtworkPrefetchTaskIfCurrent(generation: prefetchGeneration)
                 }
             }
-            try? await Task.sleep(nanoseconds: 180_000_000)
             guard let self, !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation, self.detail.bvid == bvid,
                 self.relatedArtworkPrefetchGeneration == prefetchGeneration
             else { return }
             await RemoteImageCache.shared.prefetch(
-                sources, targetPixelSize: spec.targetPixelSize, maximumConcurrentLoads: usesCompactArtwork ? 2 : 4)
+                sources, targetPixelSize: spec.targetPixelSize,
+                maximumConcurrentLoads: prefersConservativePlayback ? 2 : 4)
         }
     }
     func refreshRelatedInBackgroundIfNeeded() async {
@@ -960,8 +983,13 @@ extension VideoDetailViewModel {
         case .cellular, .constrained: return 2_400_000_000
         }
     }
+    nonisolated static func shouldWaitForFirstFrameForRelated(
+        autoplayEnabled: Bool, shouldPreferConservativePlayback: Bool
+    ) -> Bool {
+        autoplayEnabled && shouldPreferConservativePlayback
+    }
     nonisolated static func postFirstFrameRelatedDelayNanoseconds(shouldPreferConservativePlayback: Bool) -> UInt64 {
-        shouldPreferConservativePlayback ? 700_000_000 : 0
+        shouldPreferConservativePlayback ? 150_000_000 : 0
     }
     func scheduleRelatedLoadIfNeeded() { scheduleRelatedLoadAfterPlaybackStartIfNeeded() }
     func scheduleRelatedLoadAfterPlaybackStartIfNeeded() {
@@ -969,12 +997,15 @@ extension VideoDetailViewModel {
         guard !detail.isPGCEpisode else { return }
         guard related.isEmpty, !relatedState.isLoading, relatedLoadingTask == nil else { return }
         let loadGeneration = advanceRelatedLoadingGeneration()
-        let taskPriority: TaskPriority =
-            PlaybackEnvironment.current.shouldPreferConservativePlayback ? .utility : .userInitiated
+        let shouldPreferConservativePlayback = PlaybackEnvironment.current.shouldPreferConservativePlayback
+        let waitsForFirstFrame = Self.shouldWaitForFirstFrameForRelated(
+            autoplayEnabled: libraryStore.videoDetailAutoplayEnabled,
+            shouldPreferConservativePlayback: shouldPreferConservativePlayback)
+        let taskPriority: TaskPriority = shouldPreferConservativePlayback ? .utility : .userInitiated
         relatedLoadingTask = Task(priority: taskPriority) { [weak self] in
             guard let self else { return }
             defer { self.clearRelatedLoadingTaskIfCurrent(generation: loadGeneration) }
-            if self.libraryStore.videoDetailAutoplayEnabled {
+            if waitsForFirstFrame {
                 guard let release = await self.waitForPlaybackStartupRelease(acceptsFailure: true), !Task.isCancelled,
                     !self.isPlaybackInvalidatedForNavigation, self.relatedLoadingGeneration == loadGeneration
                 else { return }

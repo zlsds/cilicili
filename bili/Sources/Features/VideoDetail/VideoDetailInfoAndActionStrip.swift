@@ -975,6 +975,11 @@ struct VideoDetailDescriptionRenderSnapshot: Equatable {
     var publishDateSubtitleText: String? { snapshot.publishDateSubtitleText }
     var descriptionText: String { snapshot.descriptionText }
     var hasResolvedDetailMetadata: Bool { snapshot.hasResolvedDetailMetadata }
+    var hasSeededMetadata: Bool {
+        VideoDetailInfoPresentation.hasSeededMetadata(
+            ownerName: snapshot.owner?.name, viewCountText: snapshot.viewCountText,
+            danmakuCountText: snapshot.danmakuCountText, publishDateText: snapshot.publishDateText)
+    }
     var canFavorite: Bool { snapshot.canFavorite }
     var isChargingExclusive: Bool { snapshot.isChargingExclusive }
     var shareURL: URL? { snapshot.shareURL }
@@ -1010,6 +1015,42 @@ struct VideoDetailInfoPresentation {
     var hasExpandedContent: Bool {
         hasDescriptionContent || isChargingExclusive
     }
+    static func hasSeededMetadata(
+        ownerName: String?, viewCountText: String, danmakuCountText: String, publishDateText: String
+    ) -> Bool {
+        let hasOwner = ownerName.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+        return hasOwner || viewCountText != "-" || (danmakuCountText != "-" && danmakuCountText != "0")
+            || publishDateText != "-"
+    }
+    static func seededMetadataParts(viewCountText: String, danmakuCountText: String, publishDateText: String)
+        -> String
+    {
+        var parts = [String]()
+        if viewCountText != "-" { parts.append("\(viewCountText)观看") }
+        if danmakuCountText != "-" && danmakuCountText != "0" {
+            parts.append("\(danmakuCountText)弹幕")
+        }
+        if publishDateText != "-" { parts.append(publishDateText) }
+        return parts.joined(separator: " · ")
+    }
+    static func seededMetadataText(
+        ownerName: String?, viewCount: Int?, danmakuCount: Int?, pubdate: Int?
+    ) -> (ownerName: String?, detailMetadataText: String)? {
+        let trimmedOwner = ownerName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedOwner = (trimmedOwner?.isEmpty == false) ? trimmedOwner : nil
+        let viewText = BiliFormatters.compactCount(viewCount)
+        let danmakuText = BiliFormatters.compactCount(danmakuCount)
+        let publishText = BiliFormatters.publishDate(pubdate)
+        guard
+            hasSeededMetadata(
+                ownerName: resolvedOwner, viewCountText: viewText, danmakuCountText: danmakuText,
+                publishDateText: publishText)
+        else { return nil }
+        return (
+            resolvedOwner,
+            seededMetadataParts(viewCountText: viewText, danmakuCountText: danmakuText, publishDateText: publishText)
+        )
+    }
     init(store: VideoDetailDescriptionRenderStore, isExpanded: Bool) {
         _ = isExpanded
         titleText = store.titleText.isEmpty ? "视频详情" : store.titleText
@@ -1022,13 +1063,9 @@ struct VideoDetailInfoPresentation {
         let name = store.owner?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         ownerName = name.isEmpty ? nil : name
         isChargingExclusive = store.isChargingExclusive
-        var parts = [String]()
-        if store.viewCountText != "-" { parts.append("\(store.viewCountText)观看") }
-        if store.danmakuCountText != "-" && store.danmakuCountText != "0" {
-            parts.append("\(store.danmakuCountText)弹幕")
-        }
-        if store.publishDateText != "-" { parts.append(store.publishDateText) }
-        detailMetadataText = parts.joined(separator: " · ")
+        detailMetadataText = Self.seededMetadataParts(
+            viewCountText: store.viewCountText, danmakuCountText: store.danmakuCountText,
+            publishDateText: store.publishDateText)
         let components = [ownerName, detailMetadataText].compactMap { ($0?.isEmpty == false) ? $0 : nil }
         metadataText = components.isEmpty ? "视频详情" : components.joined(separator: " · ")
     }
@@ -1049,20 +1086,47 @@ struct VideoDetailInfoTitleText: View {
 struct VideoDetailInfoLoadingPlaceholder: View {
     let titleText: String
     var isExpanded = false
+    var ownerName: String? = nil
+    var viewCount: Int? = nil
+    var danmakuCount: Int? = nil
+    var pubdate: Int? = nil
     var body: some View {
+        let seeded = VideoDetailInfoPresentation.seededMetadataText(
+            ownerName: ownerName, viewCount: viewCount, danmakuCount: danmakuCount, pubdate: pubdate)
         VStack(alignment: .leading, spacing: 6) {
             if titleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 SkeletonBlock(height: 18, shape: .rounded(5)).accessibilityHidden(true)
             } else {
                 VideoDetailInfoTitleText(text: titleText, isExpanded: isExpanded)
             }
-            HStack(spacing: 8) {
-                SkeletonBlock(width: 72, height: 11, shape: .capsule)
-                SkeletonBlock(width: 84, height: 11, shape: .capsule)
-                SkeletonBlock(width: 58, height: 11, shape: .capsule)
-                Spacer(minLength: 0)
-            }.frame(height: 24, alignment: .center).allowsHitTesting(false).accessibilityHidden(true)
+            if let seeded {
+                metadataText(ownerName: seeded.ownerName, detailMetadataText: seeded.detailMetadataText)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, minHeight: 18, alignment: .leading)
+                    .transaction { $0.animation = nil }
+            } else {
+                HStack(spacing: 8) {
+                    SkeletonBlock(width: 72, height: 11, shape: .capsule)
+                    SkeletonBlock(width: 84, height: 11, shape: .capsule)
+                    SkeletonBlock(width: 58, height: 11, shape: .capsule)
+                    Spacer(minLength: 0)
+                }.frame(height: 24, alignment: .center).allowsHitTesting(false).accessibilityHidden(true)
+            }
         }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+    private func metadataText(ownerName: String?, detailMetadataText: String) -> Text {
+        if let ownerName, !ownerName.isEmpty {
+            let prefix = Text(ownerName).font(.system(.footnote, weight: .semibold)).foregroundStyle(
+                CommentPalette.authorName)
+            guard !detailMetadataText.isEmpty else { return prefix }
+            return prefix
+                + Text(" · \(detailMetadataText)").font(.caption).foregroundStyle(
+                    CommentPalette.secondaryMeta)
+        }
+        return Text(detailMetadataText.isEmpty ? "视频详情" : detailMetadataText).font(.caption)
+            .foregroundStyle(CommentPalette.secondaryMeta)
     }
 }
 
@@ -1198,7 +1262,7 @@ struct VideoDetailInfoBlock: View {
     }
     var body: some View {
         Group {
-            if store.hasResolvedDetailMetadata {
+            if store.hasResolvedDetailMetadata || store.hasSeededMetadata {
                 VideoDetailResolvedInfoContent(
                     store: store, isExpanded: defaultExpanded ? .constant(true) : $isExpanded,
                     allowsCollapse: !defaultExpanded)

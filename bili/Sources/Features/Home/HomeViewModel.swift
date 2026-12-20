@@ -145,13 +145,35 @@ private enum RecommendationUndoRecord {
         }
         await ResourceLoadingForegroundPriorityGate.shared.beginFirstScreenPriorityWindow(for: .home)
         guard revision == requestRevision, mode == requestedMode, !Task.isCancelled else { return }
+        let snapshotCoordinator = self.snapshotCoordinator
+        let snapshotTask = Task { @MainActor [weak self] () -> Bool in
+            guard let snapshot = await snapshotCoordinator.load(mode: requestedMode),
+                let self, !Task.isCancelled, revision == self.requestRevision,
+                self.mode == requestedMode, self.videos.isEmpty
+            else { return false }
+            let filteredSnapshot = self.filteredIncomingVideos(snapshot.videos, for: requestedMode)
+            guard !filteredSnapshot.isEmpty else { return false }
+            self.updateFeed(filteredSnapshot)
+            self.updateLastSeenMarkerIndex(snapshot.lastSeenMarkerIndex)
+            self.isDisplayingColdStartSnapshot = true
+            self.state = .loaded
+            self.mediaPreloadCoordinator.scheduleImagePrefetch(for: Array(filteredSnapshot.prefix(8)))
+            return true
+        }
         do {
             let refreshed = try await pageCoordinator.fetchFreshPage(
                 for: requestedMode, replacing: [], minimumFreshCount: nil, maximumFreshCount: nil)
+            snapshotTask.cancel()
             guard revision == requestRevision, mode == requestedMode, !Task.isCancelled else { return }
             let filteredFresh = filteredIncomingVideos(refreshed, for: requestedMode)
             guard !filteredFresh.isEmpty else {
-                state = .failed("暂无内容")
+                isDisplayingColdStartSnapshot = false
+                state = videos.isEmpty ? .failed("暂无内容") : .loaded
+                return
+            }
+            if isDisplayingColdStartSnapshot, hasUserScrolledDuringColdStartRefresh {
+                stagePendingColdStartFreshVideos(filteredFresh)
+                state = .loaded
                 return
             }
             clearColdStartPendingState()
@@ -159,8 +181,10 @@ private enum RecommendationUndoRecord {
             snapshotCoordinator.save(videos: videos, mode: requestedMode, lastSeenMarkerIndex: lastSeenMarkerIndex)
             state = .loaded
         } catch {
+            _ = await snapshotTask.value
             guard revision == requestRevision, mode == requestedMode, !Task.isCancelled else { return }
-            state = .failed(error.localizedDescription)
+            isDisplayingColdStartSnapshot = false
+            state = videos.isEmpty ? .failed(error.localizedDescription) : .loaded
         }
     }
     func refresh(

@@ -10,6 +10,7 @@ import UIKit
     let accountMessageService: AccountMessageService
     let sponsorBlockService: SponsorBlockService
     let appUpdateStore: AppUpdateStore
+    private var initialHomeViewModel: HomeViewModel?
     private let networkMetricsRecorder: BiliNetworkMetricsRecorder
     private var sessionCancellables = Set<AnyCancellable>()
     private var hasScheduledStartupWork = false
@@ -39,7 +40,8 @@ import UIKit
             session: apiSession, sessionStore: sessionStore, libraryStore: libraryStore,
             homeRecommendDiagnosticsStore: homeRecommendDiagnosticsStore)
         self.api = api
-        self.accountMessageService = AccountMessageService(sessionStore: sessionStore, api: api)
+        self.accountMessageService = AccountMessageService(
+            sessionStore: sessionStore, api: api, session: apiSession)
         self.sponsorBlockService = SponsorBlockService.shared
         self.appUpdateStore = AppUpdateStore(
             upstreamChecksEnabled: AppUpdatePolicy.allowsUpstreamChecks(
@@ -142,6 +144,13 @@ import UIKit
             if !value.isEmpty && value != "home" { return false }
         }
         return !(feedSource == .web && guestModeEnabled)
+    }
+    func resolveHomeViewModel(initialMode: HomeFeedMode) -> HomeViewModel {
+        if let existing = initialHomeViewModel { return existing }
+        let model = HomeViewModel(
+            api: api, libraryStore: libraryStore, sessionStore: sessionStore, initialMode: initialMode)
+        initialHomeViewModel = model
+        return model
     }
     func refreshPlaybackCDNProbeOnAppActivationIfNeeded() {
         PlaybackCDNProbeCoordinator.shared.refreshOnAppActivationIfNeeded(libraryStore: libraryStore)

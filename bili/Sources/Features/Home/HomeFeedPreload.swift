@@ -49,7 +49,7 @@ nonisolated struct HomeFeedCoverPrefetchProfile: Equatable {
         switch layout {
         case .singleColumn:
             maxLen = 720
-            style = .maxSide
+            style = .exactCrop
             size = metrics.singleColumnFixedCoverSize
         case .borderedSingleColumn:
             maxLen = 480
@@ -60,24 +60,27 @@ nonisolated struct HomeFeedCoverPrefetchProfile: Equatable {
             style = .exactCrop
             size = metrics.doubleColumnFixedCoverSize
         }
-        guard let size, size.width > 0, size.height > 0 else { return fallback(for: layout) }
+        guard let size, size.width > 0, size.height > 0 else {
+            return fallback(for: layout, coverAspectRatio: metrics.coverAspectRatio)
+        }
         return HomeFeedCoverPrefetchProfile(
             style: style, size: size, displayScale: max(displayScale, 1), maximumPixelLength: maxLen)
     }
-    static func fallback(for layout: HomeFeedLayout) -> HomeFeedCoverPrefetchProfile {
+    static func fallback(for layout: HomeFeedLayout, coverAspectRatio: VideoCoverAspectRatio = .defaultValue)
+        -> HomeFeedCoverPrefetchProfile
+    {
         switch layout {
         case .singleColumn:
             HomeFeedCoverPrefetchProfile(
-                style: .maxSide, size: CGSize(width: 240, height: 135), displayScale: 3, maximumPixelLength: 720)
+                style: .exactCrop, size: CGSize(width: 240, height: 240 * coverAspectRatio.heightToWidthRatio),
+                displayScale: 3, maximumPixelLength: 720)
         case .borderedSingleColumn:
             HomeFeedCoverPrefetchProfile(
-                style: .exactCrop, size: CGSize(width: 140, height: 88), displayScale: 3, maximumPixelLength: 480)
-        case .doubleColumn:
+                style: .exactCrop, size: coverAspectRatio.compactRowCoverSize, displayScale: 3, maximumPixelLength: 480)
+        case .doubleColumn, .borderedDoubleColumn:
             HomeFeedCoverPrefetchProfile(
-                style: .exactCrop, size: CGSize(width: 160, height: 90), displayScale: 3, maximumPixelLength: 480)
-        case .borderedDoubleColumn:
-            HomeFeedCoverPrefetchProfile(
-                style: .exactCrop, size: CGSize(width: 160, height: 100), displayScale: 3, maximumPixelLength: 480)
+                style: .exactCrop, size: CGSize(width: 160, height: 160 * coverAspectRatio.heightToWidthRatio),
+                displayScale: 3, maximumPixelLength: 480)
         }
     }
     func source(for originalSource: String) -> RemoteImageSource? {
@@ -152,7 +155,9 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         let isConservative = PlaybackEnvironment.current.shouldPreferConservativePlayback
         let layout = effectiveHomeFeedLayout
         let plan = HomeFeedImagePrefetchPlan.make(
-            for: videos, profile: imagePrefetchProfile ?? .fallback(for: layout),
+            for: videos,
+            profile: imagePrefetchProfile
+                ?? .fallback(for: layout, coverAspectRatio: libraryStore.videoCoverAspectRatio),
             limit: HomeFeedImagePrefetchPolicy.initialPrefetchLimit(layout: layout, isConservative: isConservative))
         guard !plan.coverSources.isEmpty else { return }
         let sources = plan.coverSources
@@ -171,7 +176,8 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         let layout = effectiveHomeFeedLayout
         let startIndex = HomeFeedImagePrefetchPolicy.lookaheadStartIndex(visibleIndex: visibleIndex, layout: layout)
         guard startIndex < videos.count else { return }
-        let profile = imagePrefetchProfile ?? .fallback(for: layout)
+        let profile =
+            imagePrefetchProfile ?? .fallback(for: layout, coverAspectRatio: libraryStore.videoCoverAspectRatio)
         let request = HomeFeedImageLookaheadRequest(
             feedRootBVID: imageLookaheadFeedRootBVID, startIndex: startIndex, profile: profile)
         guard request != imageLookaheadRequest else { return }
@@ -195,6 +201,9 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             self.imageLookaheadTask = nil
         }
     }
+    nonisolated static func normalizedPlaybackPreloadInitialDelay(_ initialDelay: TimeInterval) -> TimeInterval {
+        max(0.04, initialDelay)
+    }
     func schedulePlaybackPreload(for videos: [VideoItem], initialDelay: TimeInterval) {
         playbackPreloadTask?.cancel()
         let limit = PlaybackEnvironment.current.shouldPreferConservativePlayback ? 1 : 3
@@ -207,7 +216,7 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         let preferredQuality = libraryStore.effectivePreferredVideoQuality
         let cdnPreference = libraryStore.effectivePlaybackCDNPreference
         playbackPreloadTask = Task(priority: .utility) { [api, cdnPreference] in
-            let startupDelay = max(0.04, min(initialDelay, 0.16))
+            let startupDelay = Self.normalizedPlaybackPreloadInitialDelay(initialDelay)
             try? await Task.sleep(nanoseconds: UInt64(startupDelay * 1_000_000_000))
             let fgDelay = await ResourceLoadingForegroundPriorityGate.shared.backgroundDelayNanoseconds(for: .home)
             if fgDelay > 0 { try? await Task.sleep(nanoseconds: fgDelay) }

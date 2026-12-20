@@ -1,5 +1,39 @@
 import SwiftUI
 
+nonisolated enum CommentMediaThumbnailSizing {
+    /// Matches `CommentAvatar(size: CommentRowMetrics.avatarSize)` (`Int(34 * 3) = 102`).
+    static let avatarPixelSize = 102
+
+    /// Shared thumbnail target pixel size for both single and multi comment photos.
+    /// Matches `DynamicImageCell` (`DynamicImageThumbnailSizing`) so prefetch and display
+    /// produce the exact same URL, `biliImageCacheIdentityURLString()`, and `targetPixelSize`.
+    static func pictureTargetPixelSize(usesCompactImages: Bool) -> Int {
+        DynamicImageThumbnailSizing.targetPixelSize(usesExpandedImage: false, usesCompactImages: usesCompactImages)
+    }
+
+    static func pictureThumbnailURL(from normalizedURL: String, usesCompactImages: Bool) -> URL? {
+        URL(
+            string: normalizedURL.biliImageThumbnailURL(
+                maxSide: pictureTargetPixelSize(usesCompactImages: usesCompactImages)))
+    }
+
+    static func avatarThumbnailURL(from normalizedURL: String) -> URL? {
+        URL(string: normalizedURL.biliAvatarThumbnailURL(size: avatarPixelSize))
+    }
+
+    static func pictureSource(from normalizedURL: String, usesCompactImages: Bool) -> RemoteImageSource? {
+        guard let thumb = pictureThumbnailURL(from: normalizedURL, usesCompactImages: usesCompactImages) else {
+            return nil
+        }
+        return RemoteImageSource(url: thumb, fallbackURL: URL(string: normalizedURL))
+    }
+
+    static func avatarSource(from normalizedURL: String) -> RemoteImageSource? {
+        guard let thumb = avatarThumbnailURL(from: normalizedURL) else { return nil }
+        return RemoteImageSource(url: thumb, fallbackURL: URL(string: normalizedURL))
+    }
+}
+
 enum CompactDynamicImageMosaicMetrics {
     static let spacing: CGFloat = 6
     static let compactWidth: CGFloat = 270
@@ -129,14 +163,16 @@ private struct CompactDynamicImageTile: View {
     let accessibilityName: String
     let placeholderFill: Color
     @State private var thumbnailShadowOpacityScale = 1.0
-    @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         let normalized = item.image.normalizedURL
         let size = Self.thumbnailSize(imageCount: imageCount, aspectRatio: item.aspectRatio)
-        let targetPixelSize = Int(ceil(max(size.width, size.height) * displayScale))
+        let usesCompactImages = PlaybackEnvironment.current.shouldPreferConservativePlayback
+        let targetPixelSize = CommentMediaThumbnailSizing.pictureTargetPixelSize(usesCompactImages: usesCompactImages)
         ZoomyRemoteImage(
-            url: normalized.flatMap { URL(string: $0.biliCoverThumbnailURL(fitting: size, scale: displayScale)) },
+            url: normalized.flatMap {
+                CommentMediaThumbnailSizing.pictureThumbnailURL(from: $0, usesCompactImages: usesCompactImages)
+            },
             fallbackURL: normalized.flatMap(URL.init(string:)), viewerURL: normalized.flatMap(URL.init(string:)),
             viewerItems: previewItems, viewerItemID: item.id, viewerGroup: previewGroup,
             targetPixelSize: targetPixelSize, cornerRadius: 8,

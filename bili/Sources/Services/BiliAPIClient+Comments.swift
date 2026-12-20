@@ -946,46 +946,60 @@ extension BiliAPIClient {
         !(Self.cookieValue(named: "SESSDATA", in: context.cookieHeader)?.trimmingCharacters(
             in: .whitespacesAndNewlines) ?? "").isEmpty
     }
-    func fetchCommentsViaGrpc(oid: Int, type: Int, cursor: String, sort: CommentSort, rpid: Int? = nil) async throws
-        -> CommentPage {
-        let payload = try await performCommentsGrpcRequest(
+    nonisolated static let commentsGrpcRetryPolicy = BiliNetworkRetryPolicy(
+        label: "commentsGrpc", attempts: 1, baseDelayNanoseconds: 0, maxDelayNanoseconds: 0, jitterNanoseconds: 0)
+    nonisolated static func unframeAndDecodeGrpcPayload<T: Sendable>(
+        _ framedData: Data, decode: @escaping @Sendable (Data) throws -> T
+    ) async throws -> T {
+        try await Task.detached(priority: .userInitiated) {
+            let payload = try BiliListenerPlaylistCodec.unframe(framedData)
+            return try decode(payload)
+        }.value
+    }
+    func fetchCommentsViaGrpc(
+        oid: Int, type: Int, cursor: String, sort: CommentSort, rpid: Int? = nil,
+        retryPolicy: BiliNetworkRetryPolicy = .api
+    ) async throws -> CommentPage {
+        let framedData = try await performCommentsGrpcRequest(
             path: BiliReplyMainListCodec.endpointPath,
             message: BiliReplyMainListCodec.encodeRequest(oid: oid, type: type, sort: sort, offset: cursor, rpid: rpid),
-            priority: URLSessionTask.highPriority)
-        return try BiliReplyMainListCodec.decodePage(payload)
+            priority: URLSessionTask.highPriority, retryPolicy: retryPolicy)
+        return try await Self.unframeAndDecodeGrpcPayload(framedData) { try BiliReplyMainListCodec.decodePage($0) }
     }
     func fetchCommentRepliesViaGrpc(oid: Int, type: Int, root: Int, rpid: Int? = nil, sort: CommentSort? = nil,
         offset: String? = nil) async throws -> CommentPage {
-        let payload = try await performCommentsGrpcRequest(
+        let framedData = try await performCommentsGrpcRequest(
             path: BiliReplyDetailListCodec.endpointPath, message: BiliReplyDetailListCodec.encodeRequest(
                 oid: oid, type: type, root: root, rpid: rpid, sort: sort, offset: offset),
             priority: URLSessionTask.defaultPriority)
-        return try BiliReplyDetailListCodec.decodePage(payload)
+        return try await Self.unframeAndDecodeGrpcPayload(framedData) { try BiliReplyDetailListCodec.decodePage($0) }
     }
     func fetchCommentDialogViaGrpc(oid: Int, type: Int, root: Int, dialog: Int,
         size: Int = BiliReplyDialogListCodec.pageSize, offset: String? = nil) async throws -> CommentPage {
-        let payload = try await performCommentsGrpcRequest(
+        let framedData = try await performCommentsGrpcRequest(
             path: BiliReplyDialogListCodec.endpointPath, message: BiliReplyDialogListCodec.encodeRequest(
                 oid: oid, type: type, root: root, dialog: dialog, size: size, offset: offset),
             priority: URLSessionTask.defaultPriority)
-        return try BiliReplyDialogListCodec.decodePage(payload)
+        return try await Self.unframeAndDecodeGrpcPayload(framedData) { try BiliReplyDialogListCodec.decodePage($0) }
     }
     func fetchFoldedCommentsViaGrpc(oid: Int, type: Int, foldCard: CommentFoldCard) async throws -> CommentPage {
-        let payload = try await performCommentsGrpcRequest(
+        let framedData = try await performCommentsGrpcRequest(
             path: BiliReplyFoldListCodec.endpointPath,
             message: BiliReplyFoldListCodec.encodeRequest(oid: oid, type: type, foldCard: foldCard),
             priority: URLSessionTask.defaultPriority)
-        return try BiliReplyFoldListCodec.decodePage(payload)
+        return try await Self.unframeAndDecodeGrpcPayload(framedData) { try BiliReplyFoldListCodec.decodePage($0) }
     }
     func translateCommentsViaGrpc(oid: Int, type: Int, rpids: [Int]) async throws -> [Int: CommentContent] {
-        let payload = try await performCommentsGrpcRequest(
+        let framedData = try await performCommentsGrpcRequest(
             path: BiliReplyTranslateCodec.endpointPath,
             message: BiliReplyTranslateCodec.encodeRequest(type: type, oid: oid, rpids: rpids),
             priority: URLSessionTask.highPriority, requiresAuthentication: true)
-        return try BiliReplyTranslateCodec.decodeResponse(payload)
+        return try await Self.unframeAndDecodeGrpcPayload(framedData) {
+            try BiliReplyTranslateCodec.decodeResponse($0)
+        }
     }
     private func performCommentsGrpcRequest(path: String, message: Data, priority: Float,
-        requiresAuthentication: Bool = false) async throws -> Data {
+        requiresAuthentication: Bool = false, retryPolicy: BiliNetworkRetryPolicy = .api) async throws -> Data {
         let context = await videoListenPlaylistRequestContext()
         let effectiveAccessKey = Self.commentsGrpcAccessKey(from: context)
         if requiresAuthentication {
@@ -1009,7 +1023,7 @@ extension BiliAPIClient {
             cookieHeader: primaryCookies, additionalHeaders: headers, cachePolicy: .reloadIgnoringLocalCacheData)
         request.httpMethod = "POST"
         request.httpBody = BiliListenerPlaylistCodec.frame(message)
-        let (data, response) = try await self.data(for: request, priority: priority, retryPolicy: .api)
+        let (data, response) = try await self.data(for: request, priority: priority, retryPolicy: retryPolicy)
         guard let httpResponse = response as? HTTPURLResponse, (200..<300).contains(httpResponse.statusCode) else {
             throw BiliReplyMainListCodec.CodecError.invalidResponse
         }
@@ -1018,7 +1032,7 @@ extension BiliAPIClient {
                 throw BiliReplyMainListCodec.CodecError.invalidResponse
             }
         }
-        return try BiliListenerPlaylistCodec.unframe(data)
+        return data
     }
     @discardableResult func addDynamicComment(oid: String, type: Int, message: String, root: Int? = nil,
         parent: Int? = nil, pictures: [DynamicCommentImage]? = nil, atNameToMid: [String: Int]? = nil,
@@ -1143,7 +1157,9 @@ extension BiliAPIClient {
             var lastGrpcError: Error?
             for attempt in 0..<2 {
                 do {
-                    let page = try await fetchCommentsViaGrpc(oid: oidNumber, type: type, cursor: cursor, sort: sort)
+                    let page = try await fetchCommentsViaGrpc(
+                        oid: oidNumber, type: type, cursor: cursor, sort: sort,
+                        retryPolicy: Self.commentsGrpcRetryPolicy)
                     Self.logCommentChannel(
                         oid: oid,
                         message: "commentSource=grpc items=\(page.replies?.count ?? 0) cursor=\(cursor.isEmpty ? "-" : "set") attempt=\(attempt + 1) ms=\(Int((CACurrentMediaTime() - startedAt) * 1000))")

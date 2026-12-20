@@ -2,6 +2,23 @@
 
 更新于 2026-12-20（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-20 首页冷启动、视频详情页与评论区出图全链路提速（Build 1060，分支 `release/installed`）
+
+- **改动范围**（基于 `58be6fdd` Build `1059`，6 处目标同步升至 `2.2.1 (1060)`，由 3 路 Gemini Helium 并行实现并经 DeepSeek V4.1 Flash（DSF）交叉审查修复全部 4 个 P1）：
+  1. **首页冷启动与封面预取缓存键对齐**（`BiliModels.swift`、`BiliAPIClient+FeedSearch.swift`、`HomeFeedPreload.swift`、`HomeViewModel.swift`、`RootTabView.swift`、`AppDependencies.swift`、`AccountMessageService.swift`、`LibraryStore.swift`）：
+     - `biliCoverThumbnailURL` 改为等比缩放（`biliProportionalThumbnailPixelSize`），彻底消除 3× iPhone 双列 `@480w_336h`/`@480w_304h` 与冷启预热 `@480w_270h` 100% 失配及画面比例裁偏；`.singleColumn` 统一 `.exactCrop`；`prewarmInitialRecommendFeed` 与 nil-size `fallback` 复用持久化布局及封面比例。
+     - `HomeViewModel.loadInitial()` 恢复冷启动磁盘快照先出（SWR）并保留滚动后新推荐横幅与离线回退；`RootTabView` 首帧直接挂载 `HomeViewModel` 消除 `ProgressView` 中间帧，延后首页启动期未读/表情面板抢跑并让 `AccountMessageService` 复用 `apiSession`；取消 `HomeFeedPreload` 的 `0.16s` clamp；`LibraryStore.migrateColdLaunchDefaultsIfNeeded()` 提前检查版本号跳过 133 键循环；`CommentContent` 增加快路径免冗余 `DynamicJSONValue` 全解析并保留 `emote`/`vote` 带货与抽奖检测。
+  2. **视频详情页加载与出图提速**（`VideoDetailView.swift`、`VideoDetailSwiftUIContainer.swift`、`VideoDetailViewModel.swift`、`VideoDetailInfoAndActionStrip.swift`、`VideoDetailInteractionActions.swift`、`VideoDetailRelatedSectionAndActions.swift`、`VideoDetailPlayerLifecycleAndOrder.swift`、`PerformanceAcceptanceSelfTest.swift`）：
+     - 首帧立即可见 `seedVideo` UP 头像/名称/播放/弹幕/发布时间，消除不必要骨架遮挡；接线 `VideoDetailTransitionCoverPlaceholder` 与 `VideoDetailTransitionCoverResolver`（覆盖全部布局与 `16:9`/`16:10`/`4:3` 含 `432×240` 与 `#fit` 内存桶）消除起播前黑屏。
+     - 非保守网络下详情元数据、UP 互动、相关推荐与 `playurl` 并行拉取不再硬卡首帧，保守网络相关推荐延后从 `700ms` 降至 `150ms`；移除相关封面 `180ms` `.background` 休眠、预取扩至 `6/4` 张并绑定实际内容栏宽与 inset（修复 iPad 横屏分栏失配）；提前在 `configureInitial()` 幂等触发 `beginInitialLoadIfNeeded()`、进页即预热 UP 头像，切评论 Tab 立即解除首帧阻塞。
+  3. **评论区加载与头像/表情/配图流提速**（`VideoDetailCommentStoreAndActions.swift`、`VideoDetailCommentsSectionView.swift`、`VideoDetailCommentsTableViewHost.swift`、`CompactDynamicImageMosaicGrid.swift`、`ZoomyImagePreview.swift`、`BiliEmoteText.swift`、`BiliAPIClient+Comments.swift`）：
+     - `beginInitialCommentsLoadIfNeeded` 首帧同步抢先命中 `BiliCommentFirstPageCache`（0ms）；iPad 分屏与主动切评论 Tab（`waitForPlaybackStart: false`）及非保守网络不再硬卡播放器首帧，并去掉保守模式额外 `240ms` sleep。
+     - 通过 `CommentMediaThumbnailSizing` 统一评论单图、多图（`420`/`360`）与头像（`102`）预取与渲染缓存键；`ZoomyRemoteImage` 补齐同步内存快路径消除 1 帧白框闪烁。
+     - `BiliEmoteText` 合批并发加载缺失表情、单次主线程刷新并保留 6 行折叠预览、跳过等大 bounds 无效布局；5 处评论 gRPC Protobuf 解码经 `Task.detached` 移出 MainActor，内层重试封顶 `attempts: 1` 消除 4× 重试放大；评论表忽略无关 `duration` 漂移全表重载，切 Tab 同步测高预算降至 `5`。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3）**：
+  - 14 组测试套件共 **121/121 PASSED，0 失败**（含新增 `HomeColdStartLoadingOptimizationTests` 6/6、`VideoDetailLoadingOptimizationTests` 5/5、`CommentLoadingAndImageFlowTests` 7/7，以及 `ResourceLoadingExperimentTests` 26/26、`PhaseNineCommentRenderingAndTableOptimizationTests`、`PhaseEleven`、`HomeFeedImagePrefetchPolicyTests`、`HomeFeedSnapshotStorageTests`、`VideoDetailOwnerMenuTests`、`VideoDetailLoadingSpeedTests`、`VideoDetailIPadPlayerBackButtonTests`、`NavigationHistoryTests`、`HotPathOptimizationTests`、`BiliAPIClientRequestContractTests` 4 条冷启动契约用例）。
+- **待真机验收**：经 `sideload-resign.py --app cilicili --build --allow-dirty` 编译并双机安装 `2.2.1 (1060)` 后，在真机验收首页冷启动秒出快照与首屏出图速度、详情页起播前封面无缝衔接与相关推荐出图、以及 iPhone/iPad 评论区首屏加载与头像/表情/配图出图流畅度。
+
 ## 2026-12-20 深度加载加速、iPad 播放器返回键与 MPV 2×/3× 优化（Build 1059，分支 `release/installed`）
 
 - **改动范围**（基于 `57698335` iPad 播放器返回键，6 处目标同步升至 `2.2.1 (1059)`，经 GPT-6.3-Astra 与 Gemini Helium 双向交叉审查并修复全部 1 P0 + 4 P1）：

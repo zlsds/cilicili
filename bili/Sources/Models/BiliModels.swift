@@ -2219,8 +2219,42 @@ nonisolated struct CommentContent: Decodable, Hashable, Sendable {
         self.hasGoodsMetadata = hasGoodsMetadata
         self.hasLotteryMetadata = hasLotteryMetadata
     }
+    private static let fastPathSafeKeys: Set<String> = [
+        "message", "emote", "emotes", "jump_url", "jump_urls", "urls",
+        "pictures", "pics", "images", "topics", "vote", "max_line", "plat", "device",
+    ]
+    private static let emptySkippableArrayKeys: Set<String> = [
+        "members", "member", "at_members", "atMembers", "users", "user",
+    ]
+    private static let emptySkippableObjectKeys: Set<String> = [
+        "at_name_to_mid", "atNameToMid", "at_name_to_mid_map", "atNameToMidMap",
+    ]
+    private static func needsRawMetadataScan(in container: KeyedDecodingContainer<DynamicCodingKey>) -> Bool {
+        for key in container.allKeys {
+            let name = key.stringValue
+            if fastPathSafeKeys.contains(name) { continue }
+            if emptySkippableArrayKeys.contains(name) {
+                if (try? container.decodeNil(forKey: key)) == true { continue }
+                if let unkeyed = try? container.nestedUnkeyedContainer(forKey: key), unkeyed.isAtEnd { continue }
+                return true
+            }
+            if emptySkippableObjectKeys.contains(name) {
+                if (try? container.decodeNil(forKey: key)) == true { continue }
+                if let nested = try? container.nestedContainer(keyedBy: DynamicCodingKey.self, forKey: key),
+                    nested.allKeys.isEmpty
+                {
+                    continue
+                }
+                return true
+            }
+            return true
+        }
+        return false
+    }
     init(from decoder: Decoder) throws {
-        let raw = try? DynamicJSONValue(from: decoder)
+        let allKeysContainer = try? decoder.container(keyedBy: DynamicCodingKey.self)
+        let shouldScanRaw = allKeysContainer.map(Self.needsRawMetadataScan(in:)) ?? true
+        let raw = shouldScanRaw ? (try? DynamicJSONValue(from: decoder)) : nil
         let c = try decoder.container(keyedBy: CodingKeys.self)
         message = c.lossyStr(.message)
         emotes = try c.firstOpt(.emote, .emotes) ?? [:]
@@ -2230,8 +2264,34 @@ nonisolated struct CommentContent: Decodable, Hashable, Sendable {
         topics = c.soft(.topics) ?? [:]
         vote = c.soft(.vote)
         richNote = (c.soft(.richText) as CommentWebRichText?)?.note
-        hasGoodsMetadata = raw?.containsGoodsMetadata == true
-        hasLotteryMetadata = raw?.containsLotteryMetadata == true
+        if let raw {
+            hasGoodsMetadata = raw.containsGoodsMetadata
+            hasLotteryMetadata = raw.containsLotteryMetadata
+        } else {
+            let topicGoods =
+                topics.keys.contains(where: BiliContentFilter.isGoodsText)
+                || topics.values.contains(where: {
+                    BiliContentFilter.isGoodsText($0.title) || ($0.link.map(BiliContentFilter.isGoodsText) == true)
+                })
+            let pictureGoods = pictures.contains(where: { BiliContentFilter.isGoodsText($0.url) })
+            let emoteGoods = emotes.values.contains(where: {
+                ($0.jumpTitle.map(BiliContentFilter.isGoodsText) == true)
+                    || ($0.jumpURL.map(BiliContentFilter.isGoodsText) == true)
+                    || ($0.text.map(BiliContentFilter.isGoodsText) == true)
+            })
+            let voteGoods = vote.map { BiliContentFilter.isGoodsText($0.title) } == true
+            hasGoodsMetadata = topicGoods || pictureGoods || emoteGoods || voteGoods
+
+            let messageLottery = message.map(BiliContentFilter.isLotteryMetadataText) == true
+            let pictureLottery = pictures.contains(where: { BiliContentFilter.isLotteryMetadataText($0.url) })
+            let emoteLottery = emotes.values.contains(where: {
+                ($0.jumpTitle.map(BiliContentFilter.isLotteryMetadataText) == true)
+                    || ($0.jumpURL.map(BiliContentFilter.isLotteryMetadataText) == true)
+                    || ($0.text.map(BiliContentFilter.isLotteryMetadataText) == true)
+            })
+            let voteLottery = vote.map { BiliContentFilter.isLotteryMetadataText($0.title) } == true
+            hasLotteryMetadata = messageLottery || pictureLottery || emoteLottery || voteLottery
+        }
     }
     func emote(for text: String) -> CommentEmote? { emotes[text] ?? emotes.values.first { $0.text == text } }
     var containsGoodsPromotion: Bool {
@@ -5328,9 +5388,9 @@ nonisolated extension String {
         return normalized.biliResizeSuffixURL(dimensions: "\(size.width)w_\(size.height)h")
     }
     func biliCoverThumbnailURL(fitting size: CGSize, scale: CGFloat, maximumPixelLength: Int = 1280) -> String {
-        biliCoverThumbnailURL(
-            width: Self.biliThumbnailPixelLength(size.width, scale: scale, maximum: maximumPixelLength),
-            height: Self.biliThumbnailPixelLength(size.height, scale: scale, maximum: maximumPixelLength))
+        let resolved = Self.biliProportionalThumbnailPixelSize(
+            fitting: size, scale: scale, maximum: maximumPixelLength)
+        return biliCoverThumbnailURL(width: resolved.width, height: resolved.height)
     }
     func biliAvatarThumbnailURL(size: Int = 96) -> String {
         let normalized = normalizedBiliURL()
@@ -5555,6 +5615,27 @@ nonisolated extension String {
         -> Int {
         let scaled = Int(ceil(Swift.max(points, 1) * Swift.max(scale, 1)))
         return Swift.min(Swift.max(((scaled + 15) / 16) * 16, minimum), maximum)
+    }
+    private static func biliProportionalThumbnailPixelSize(
+        fitting size: CGSize, scale: CGFloat, minimum: Int = 96, maximum: Int
+    ) -> (width: Int, height: Int) {
+        let safeScale = Swift.max(scale, 1)
+        let rawWidth = Swift.max(size.width, 1) * safeScale
+        let rawHeight = Swift.max(size.height, 1) * safeScale
+        let maxRaw = Swift.max(rawWidth, rawHeight)
+        let maxBound = CGFloat(Swift.max(maximum, minimum))
+        if maxRaw >= maxBound {
+            let factor = maxBound / maxRaw
+            let targetWidth = Swift.min(
+                Swift.max(Int((rawWidth * factor).rounded()), minimum), maximum)
+            let targetHeight = Swift.min(
+                Swift.max(Int((rawHeight * factor).rounded()), minimum), maximum)
+            return (targetWidth, targetHeight)
+        }
+        return (
+            biliThumbnailPixelLength(size.width, scale: scale, minimum: minimum, maximum: maximum),
+            biliThumbnailPixelLength(size.height, scale: scale, minimum: minimum, maximum: maximum)
+        )
     }
     private func biliImageBaseURL() -> String {
         let queryBound = firstIndex(of: "?") ?? endIndex

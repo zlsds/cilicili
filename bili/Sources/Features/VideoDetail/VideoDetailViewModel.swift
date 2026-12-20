@@ -250,6 +250,8 @@ extension UIApplication {
     var relatedRefreshGeneration = 0
     var relatedPreloadGeneration = 0
     var relatedArtworkPrefetchGeneration = 0
+    var relatedArtworkLayoutWidth: CGFloat?
+    var relatedArtworkHorizontalInset: CGFloat?
     var commentListState = VideoDetailCommentListState()
     let replyPreviewHydrator = CommentReplyPreviewHydrator()
     var replyThreads: [Int: [Comment]] = [:] { didSet { syncCommentThreadRenderStore() } }
@@ -477,6 +479,10 @@ extension UIApplication {
     var portraitFeedStandbyEntry: PortraitFeedStandbyEntry?
     var portraitFeedStandbyTask: Task<Void, Never>?
     var manuallySelectedPageCID: Int?
+    var hasStartedInitialLoad = false
+    private var isInitialLoadInFlight = false
+    private(set) var initialLoadExecutionCount = 0
+    private var prefetchedSeedAvatarURLString: String?
     var uploaderInteractionTask: Task<Void, Never>?
     var uploaderInteractionLoadIdentity: String?
     var uploaderInteractionLoadGeneration = 0
@@ -604,8 +610,40 @@ extension UIApplication {
             }
         }
     }
+    nonisolated static func shouldWaitForFirstFrameForDetailMetadata(
+        autoplayEnabled: Bool, shouldPreferConservativePlayback: Bool
+    ) -> Bool {
+        autoplayEnabled && shouldPreferConservativePlayback
+    }
+    func prefetchSeedUploaderAvatarIfNeeded() {
+        guard !isPlaybackInvalidatedForNavigation,
+            let rawFace = detail.owner?.face?.normalizedBiliURL(), !rawFace.isEmpty,
+            prefetchedSeedAvatarURLString != rawFace
+        else { return }
+        prefetchedSeedAvatarURLString = rawFace
+        let resolved = AvatarRemoteImageURLCache.resolve(
+            urlString: rawFace, pixelSize: VideoDetailActionStrip.Metrics.avatarPixelSize)
+        guard let url = resolved.thumbnailURL ?? resolved.sourceURL else { return }
+        let source = RemoteImageSource(url: url, fallbackURL: resolved.sourceURL)
+        Task(priority: .userInitiated) {
+            await RemoteImageCache.shared.prefetch(
+                [source],
+                targetPixelSize: VideoDetailActionStrip.Metrics.avatarPixelSize,
+                maximumConcurrentLoads: 1)
+        }
+    }
+    func beginInitialLoadIfNeeded() {
+        guard !isPlaybackInvalidatedForNavigation, !hasStartedInitialLoad else { return }
+        hasStartedInitialLoad = true
+        prefetchSeedUploaderAvatarIfNeeded()
+        Task { @MainActor [weak self] in
+            await self?.load()
+        }
+    }
     func load() async {
         guard !isPlaybackInvalidatedForNavigation else { return }
+        prefetchSeedUploaderAvatarIfNeeded()
+        if isInitialLoadInFlight { return }
         if playbackOptions.recordsPlaybackHistory { libraryStore.recordSessionWatchedVideo(bvid: detail.bvid) }
         discardTerminatedStablePlayerIfNeeded()
         if state == .loading { return }
@@ -613,6 +651,10 @@ extension UIApplication {
             await resumeLoadedDetailIfNeeded()
             return
         }
+        hasStartedInitialLoad = true
+        isInitialLoadInFlight = true
+        initialLoadExecutionCount += 1
+        defer { isInitialLoadInFlight = false }
         if detailLoadStartTime == nil {
             detailLoadStartTime = CACurrentMediaTime()
             detailLoadElapsedMilliseconds = nil
@@ -669,7 +711,10 @@ extension UIApplication {
         beginCloudHistoryResumeFetchIfNeeded()
         await prioritizeCurrentPlaybackForStartup()
         scheduleUploaderAndInteractionLoadIfNeeded()
-        scheduleFullDetailLoadIfNeeded(priority: .utility, waitsForFirstFrame: libraryStore.videoDetailAutoplayEnabled)
+        let waitsForFirstFrame = Self.shouldWaitForFirstFrameForDetailMetadata(
+            autoplayEnabled: libraryStore.videoDetailAutoplayEnabled,
+            shouldPreferConservativePlayback: PlaybackEnvironment.current.shouldPreferConservativePlayback)
+        scheduleFullDetailLoadIfNeeded(priority: .utility, waitsForFirstFrame: waitsForFirstFrame)
         beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: true)
         await loadPlayURLIfNeeded()
     }

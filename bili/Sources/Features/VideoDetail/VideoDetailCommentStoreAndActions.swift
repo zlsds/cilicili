@@ -1491,48 +1491,18 @@ extension VideoDetailViewModel {
     nonisolated static func postFirstFrameCommentDelayNanoseconds(shouldPreferConservativePlayback: Bool) -> UInt64 {
         shouldPreferConservativePlayback ? 240_000_000 : 0
     }
-    func beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: Bool = true) {
-        guard commentTarget != nil else {
-            if comments.isEmpty, !commentState.isLoading { commentState = .idle }
-            return
-        }
-        if commentState.isLoading, commentsLoadingTask == nil { commentState = comments.isEmpty ? .idle : .loaded }
-        guard comments.isEmpty, !commentState.isLoading else { return }
-        cancelCommentsLoadingTask()
-        let waitsForPlaybackStart =
-            waitForPlaybackStart && !isAwaitingInitialManualPlayback && !isAwaitingRelatedVideoReturnPlayback
-        let shouldPreferConservativePlayback = PlaybackEnvironment.current.shouldPreferConservativePlayback
-        let taskPriority: TaskPriority =
-            (!waitsForPlaybackStart || !shouldPreferConservativePlayback) ? .userInitiated : .utility
-        let token = UUID()
-        commentsLoadingToken = token
-        commentsLoadingTask = Task(priority: taskPriority) { [weak self] in
-            guard let self else { return }
-            defer { self.clearCommentsLoadingTaskIfCurrent(token) }
-            if waitsForPlaybackStart {
-                guard let release = await self.waitForPlaybackStartupRelease(acceptsFailure: true), !Task.isCancelled,
-                    !self.isPlaybackInvalidatedForNavigation
-                else { return }
-                if case .firstFrame = release {
-                    let delayNanoseconds = Self.postFirstFrameCommentDelayNanoseconds(
-                        shouldPreferConservativePlayback: PlaybackEnvironment.current.shouldPreferConservativePlayback)
-                    if delayNanoseconds > 0 {
-                        try? await Task.sleep(nanoseconds: delayNanoseconds)
-                        guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation else { return }
-                    }
-                }
-            }
-            await self.loadInitialComments()
-        }
+    nonisolated static func shouldWaitForPlaybackStartBeforeInitialComments(
+        waitForPlaybackStart: Bool,
+        isAwaitingInitialManualPlayback: Bool,
+        isAwaitingRelatedVideoReturnPlayback: Bool,
+        shouldPreferConservativePlayback: Bool
+    ) -> Bool {
+        waitForPlaybackStart
+            && !isAwaitingInitialManualPlayback
+            && !isAwaitingRelatedVideoReturnPlayback
+            && shouldPreferConservativePlayback
     }
-    func loadInitialComments(bypassCache: Bool = false) async {
-        guard commentTarget != nil else {
-            if comments.isEmpty { commentState = .idle }
-            return
-        }
-        if bypassCache, let target = commentTarget {
-            BiliCommentFirstPageCache.shared.invalidate(oid: target.oid, type: target.type)
-        }
+    private func resetCommentStateForInitialLoad() {
         commentCursor = ""
         commentsEnd = false
         commentFoldCard = nil
@@ -1545,11 +1515,65 @@ extension VideoDetailViewModel {
         }
         commentLoadMoreState = .idle
         didCompleteInitialCommentLoad = false
+    }
+    @discardableResult
+    func applyCachedInitialCommentPageIfAvailable(for target: VideoDetailCommentTarget, sort: CommentSort) -> Bool {
+        guard !PlaybackDiagnosticsExperiment.skipCommentLoading,
+            let cachedPage = BiliCommentFirstPageCache.shared.page(oid: target.oid, type: target.type, sort: sort)
+        else { return false }
+        cancelCommentsLoadingTask()
+        resetCommentStateForInitialLoad()
+        applyLoadedCommentPage(cachedPage, isInitialPage: true)
+        let pageComments = (cachedPage.topReplies ?? []) + (cachedPage.replies ?? [])
+        scheduleCommentMediaPrefetch(for: pageComments)
+        finishCommentPageLoadWithoutSkip(previousCount: 0, previousCursor: "")
+        return true
+    }
+    func beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: Bool = true) {
+        guard let target = commentTarget else {
+            if comments.isEmpty, !commentState.isLoading { commentState = .idle }
+            return
+        }
+        if commentState.isLoading, commentsLoadingTask == nil { commentState = comments.isEmpty ? .idle : .loaded }
+        guard comments.isEmpty, !commentState.isLoading else { return }
+        if applyCachedInitialCommentPageIfAvailable(for: target, sort: selectedCommentSort) { return }
+        cancelCommentsLoadingTask()
+        let shouldPreferConservativePlayback = PlaybackEnvironment.current.shouldPreferConservativePlayback
+        let waitsForPlaybackStart = Self.shouldWaitForPlaybackStartBeforeInitialComments(
+            waitForPlaybackStart: waitForPlaybackStart,
+            isAwaitingInitialManualPlayback: isAwaitingInitialManualPlayback,
+            isAwaitingRelatedVideoReturnPlayback: isAwaitingRelatedVideoReturnPlayback,
+            shouldPreferConservativePlayback: shouldPreferConservativePlayback)
+        let taskPriority: TaskPriority = waitForPlaybackStart ? .utility : .userInitiated
+        let token = UUID()
+        commentsLoadingToken = token
+        commentsLoadingTask = Task(priority: taskPriority) { [weak self] in
+            guard let self else { return }
+            defer { self.clearCommentsLoadingTaskIfCurrent(token) }
+            if waitsForPlaybackStart {
+                guard await self.waitForPlaybackStartupRelease(acceptsFailure: true) != nil, !Task.isCancelled,
+                    !self.isPlaybackInvalidatedForNavigation
+                else { return }
+            }
+            await self.loadInitialComments()
+        }
+    }
+    func loadInitialComments(bypassCache: Bool = false) async {
+        guard commentTarget != nil else {
+            if comments.isEmpty { commentState = .idle }
+            return
+        }
+        if bypassCache, let target = commentTarget {
+            BiliCommentFirstPageCache.shared.invalidate(oid: target.oid, type: target.type)
+        }
+        resetCommentStateForInitialLoad()
         await loadCommentsPage(presentsErrors: true, bypassInitialCache: bypassCache)
     }
     func scheduleCommentMediaPrefetch(for incomingComments: [Comment]) {
         guard !incomingComments.isEmpty, !isPlaybackInvalidatedForNavigation else { return }
         let conservative = PlaybackEnvironment.current.shouldPreferConservativePlayback
+        let avatarPixelSize = CommentMediaThumbnailSizing.avatarPixelSize
+        let picturePixelSize = CommentMediaThumbnailSizing.pictureTargetPixelSize(usesCompactImages: conservative)
         let commentLimit = conservative ? 6 : 12
         let pictureLimit = conservative ? 3 : 6
         var seenAvatars = Set<String>()
@@ -1562,9 +1586,9 @@ extension VideoDetailViewModel {
             if avatarSources.count < commentLimit,
                 let rawAvatar = comment.member?.avatar?.normalizedBiliURL(),
                 seenAvatars.insert(rawAvatar).inserted,
-                let thumb = URL(string: rawAvatar.biliAvatarThumbnailURL(size: 96))
+                let source = CommentMediaThumbnailSizing.avatarSource(from: rawAvatar)
             {
-                avatarSources.append(RemoteImageSource(url: thumb, fallbackURL: URL(string: rawAvatar)))
+                avatarSources.append(source)
             }
             if emoteURLs.count < (conservative ? 8 : 18), let emotes = comment.content?.emotes {
                 for emote in emotes.values {
@@ -1581,9 +1605,10 @@ extension VideoDetailViewModel {
                     guard pictureSources.count < pictureLimit else { break }
                     let rawPic = picture.url.normalizedBiliURL()
                     guard seenPictures.insert(rawPic).inserted,
-                        let thumb = URL(string: rawPic.biliImageThumbnailURL(maxSide: 360))
+                        let source = CommentMediaThumbnailSizing.pictureSource(
+                            from: rawPic, usesCompactImages: conservative)
                     else { continue }
-                    pictureSources.append(RemoteImageSource(url: thumb, fallbackURL: URL(string: rawPic)))
+                    pictureSources.append(source)
                 }
             }
         }
@@ -1598,7 +1623,7 @@ extension VideoDetailViewModel {
             async let avatarsTask: Void = {
                 guard !avatarSources.isEmpty else { return }
                 await RemoteImageCache.shared.prefetch(
-                    avatarSources, targetPixelSize: 96, maximumConcurrentLoads: concurrency)
+                    avatarSources, targetPixelSize: avatarPixelSize, maximumConcurrentLoads: concurrency)
             }()
             async let emotesTask: Void = {
                 guard !emoteURLs.isEmpty else { return }
@@ -1607,7 +1632,7 @@ extension VideoDetailViewModel {
             async let picturesTask: Void = {
                 guard !pictureSources.isEmpty else { return }
                 await RemoteImageCache.shared.prefetch(
-                    pictureSources, targetPixelSize: 360, maximumConcurrentLoads: conservative ? 1 : 3)
+                    pictureSources, targetPixelSize: picturePixelSize, maximumConcurrentLoads: conservative ? 1 : 3)
             }()
             _ = await (avatarsTask, emotesTask, picturesTask)
         }

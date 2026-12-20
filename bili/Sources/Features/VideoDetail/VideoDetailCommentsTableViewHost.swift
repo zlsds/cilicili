@@ -421,11 +421,14 @@ private struct VideoDetailCommentRowHostView: View {
             let paddingChanged =
                 abs(self.props.horizontalPadding - props.horizontalPadding) > 0.5
                 || abs(self.props.likeButtonTrailingPadding - props.likeButtonTrailingPadding) > 0.5
+            let durationAffectsComments = Self.timestampDurationChangeAffectsComments(
+                oldDuration: self.props.cellEnvironment.commentTimestampJumpContext?.videoDurationSeconds,
+                newDuration: props.cellEnvironment.commentTimestampJumpContext?.videoDurationSeconds,
+                itemsByID: itemsByID)
             let layoutChanged =
                 self.props.style != props.style || paddingChanged
                 || self.props.ownerMID != props.ownerMID || collapseLineLimitChanged
-                || self.props.cellEnvironment.commentTimestampJumpContext?.videoDurationSeconds
-                    != props.cellEnvironment.commentTimestampJumpContext?.videoDurationSeconds
+                || durationAffectsComments
             let showsInlineHeaderChanged = self.props.showsInlineHeader != props.showsInlineHeader
             let activeChanged = self.props.isActive != props.isActive
             let previousDriver = self.props.tabSwipeDriver
@@ -1092,7 +1095,8 @@ private struct VideoDetailCommentRowHostView: View {
                 return minRow...maxRow
             }()
             let partition = VideoDetailCommentHeightSeedPlanner.partition(
-                items: items, alreadySeeded: Set(seededHeights.keys), visibleIndices: visibleRange, immediateBudget: 8,
+                items: items, alreadySeeded: Set(seededHeights.keys), visibleIndices: visibleRange,
+                immediateBudget: VideoDetailCommentHeightSeedingPolicy.immediateSeedBudget,
                 viewportBuffer: 4)
             for item in partition.immediate { measureSeedHeight(for: item, width: width) }
             guard props.isActive else { return }
@@ -1178,7 +1182,7 @@ private struct VideoDetailCommentRowHostView: View {
                 async let avatarsTask: Void = {
                     guard !batch.avatarSources.isEmpty else { return }
                     await RemoteImageCache.shared.prefetch(
-                        batch.avatarSources, targetPixelSize: 96, maximumConcurrentLoads: 3)
+                        batch.avatarSources, targetPixelSize: batch.avatarTargetPixelSize, maximumConcurrentLoads: 3)
                 }()
                 async let emotesTask: Void = {
                     guard !batch.emoteURLs.isEmpty else { return }
@@ -1187,7 +1191,7 @@ private struct VideoDetailCommentRowHostView: View {
                 async let picturesTask: Void = {
                     guard !batch.pictureSources.isEmpty else { return }
                     await RemoteImageCache.shared.prefetch(
-                        batch.pictureSources, targetPixelSize: 360, maximumConcurrentLoads: 2)
+                        batch.pictureSources, targetPixelSize: batch.pictureTargetPixelSize, maximumConcurrentLoads: 2)
                 }()
                 _ = await (avatarsTask, emotesTask, picturesTask)
             }
@@ -1214,6 +1218,43 @@ private struct VideoDetailCommentRowHostView: View {
             reportPhase(.idle)
         }
         func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) { reportPhase(.idle) }
+        static func timestampDurationChangeAffectsComments(
+            oldDuration: Int?, newDuration: Int?, itemsByID: [Int: VideoDetailCommentDisplayItem]
+        ) -> Bool {
+            guard oldDuration != newDuration else { return false }
+            var messages: [String] = []
+            messages.reserveCapacity(itemsByID.count)
+            for item in itemsByID.values {
+                if let text = item.comment.content?.message, !text.isEmpty { messages.append(text) }
+                if let replies = item.comment.replies {
+                    for reply in replies {
+                        if let text = reply.content?.message, !text.isEmpty { messages.append(text) }
+                    }
+                }
+            }
+            return VideoDetailCommentTimestampDurationPolicy.changeAffectsMessages(
+                oldDuration: oldDuration, newDuration: newDuration, messages: messages)
+        }
+    }
+}
+
+nonisolated enum VideoDetailCommentTimestampDurationPolicy {
+    static func changeAffectsMessages(oldDuration: Int?, newDuration: Int?, messages: [String]) -> Bool {
+        guard oldDuration != newDuration, !messages.isEmpty else { return false }
+        guard let oldDuration, let newDuration, oldDuration > 0, newDuration > 0 else {
+            let reference = max(oldDuration ?? 0, newDuration ?? 0)
+            guard reference > 0 else { return false }
+            return messages.contains {
+                !BiliCommentTimestampExtractor.matches(in: $0, maxDurationSeconds: reference).isEmpty
+            }
+        }
+        let low = min(oldDuration, newDuration)
+        let high = max(oldDuration, newDuration)
+        return messages.contains { text in
+            BiliCommentTimestampExtractor.matches(in: text, maxDurationSeconds: high).contains {
+                $0.seconds > low && $0.seconds <= high
+            }
+        }
     }
 }
 
@@ -1324,6 +1365,7 @@ nonisolated enum VideoDetailCommentHeightSeedPlanner {
 }
 
 nonisolated enum VideoDetailCommentHeightSeedingPolicy {
+    static let immediateSeedBudget = 5
     static let maxDeferredSeedCount = 24
     static let deferredChunkSize = 4
     static let deferredChunkSleepNanoseconds: UInt64 = 16_000_000
@@ -1378,10 +1420,21 @@ nonisolated enum VideoDetailCommentTablePrefetchPolicy {
         let avatarSources: [RemoteImageSource]
         let emoteURLs: [URL]
         let pictureSources: [RemoteImageSource]
+        let avatarTargetPixelSize: Int
+        let pictureTargetPixelSize: Int
         var isEmpty: Bool { avatarSources.isEmpty && emoteURLs.isEmpty && pictureSources.isEmpty }
     }
-    static func extractMedia(from comments: [Comment]) -> MediaBatch {
-        guard !comments.isEmpty else { return MediaBatch(avatarSources: [], emoteURLs: [], pictureSources: []) }
+    static func extractMedia(
+        from comments: [Comment],
+        usesCompactImages: Bool = PlaybackEnvironment.current.shouldPreferConservativePlayback
+    ) -> MediaBatch {
+        let avatarPixelSize = CommentMediaThumbnailSizing.avatarPixelSize
+        let picturePixelSize = CommentMediaThumbnailSizing.pictureTargetPixelSize(usesCompactImages: usesCompactImages)
+        guard !comments.isEmpty else {
+            return MediaBatch(
+                avatarSources: [], emoteURLs: [], pictureSources: [],
+                avatarTargetPixelSize: avatarPixelSize, pictureTargetPixelSize: picturePixelSize)
+        }
         var seenAvatars = Set<String>()
         var avatarSources: [RemoteImageSource] = []
         var seenEmotes = Set<String>()
@@ -1392,9 +1445,9 @@ nonisolated enum VideoDetailCommentTablePrefetchPolicy {
             if avatarSources.count < maxAvatarsPerBatch,
                 let rawAvatar = comment.member?.avatar?.normalizedBiliURL(),
                 seenAvatars.insert(rawAvatar).inserted,
-                let thumb = URL(string: rawAvatar.biliAvatarThumbnailURL(size: 96))
+                let source = CommentMediaThumbnailSizing.avatarSource(from: rawAvatar)
             {
-                avatarSources.append(RemoteImageSource(url: thumb, fallbackURL: URL(string: rawAvatar)))
+                avatarSources.append(source)
             }
             if emoteURLs.count < maxEmotesPerBatch, let emotes = comment.content?.emotes {
                 for key in emotes.keys.sorted() {
@@ -1411,9 +1464,10 @@ nonisolated enum VideoDetailCommentTablePrefetchPolicy {
                     guard pictureSources.count < maxPicturesPerBatch else { break }
                     let rawPic = picture.url.normalizedBiliURL()
                     guard seenPictures.insert(rawPic).inserted,
-                        let thumb = URL(string: rawPic.biliImageThumbnailURL(maxSide: 360))
+                        let source = CommentMediaThumbnailSizing.pictureSource(
+                            from: rawPic, usesCompactImages: usesCompactImages)
                     else { continue }
-                    pictureSources.append(RemoteImageSource(url: thumb, fallbackURL: URL(string: rawPic)))
+                    pictureSources.append(source)
                 }
             }
         }
@@ -1421,6 +1475,8 @@ nonisolated enum VideoDetailCommentTablePrefetchPolicy {
             collect(from: comment)
             for preview in (comment.replies ?? []).prefix(2) { collect(from: preview) }
         }
-        return MediaBatch(avatarSources: avatarSources, emoteURLs: emoteURLs, pictureSources: pictureSources)
+        return MediaBatch(
+            avatarSources: avatarSources, emoteURLs: emoteURLs, pictureSources: pictureSources,
+            avatarTargetPixelSize: avatarPixelSize, pictureTargetPixelSize: picturePixelSize)
     }
 }

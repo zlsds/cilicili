@@ -1,6 +1,105 @@
 import Foundation
 import UIKit
 
+nonisolated enum VideoDetailTransitionCoverResolver {
+    static func candidateCoverURLs(
+        for rawPic: String?,
+        prefersConservativePlayback: Bool = PlaybackEnvironment.current.shouldPreferConservativePlayback,
+        displayScale: CGFloat = 3
+    ) -> [URL] {
+        guard let normalized = rawPic?.normalizedBiliURL(), !normalized.isEmpty else { return [] }
+        let primaryWidth = prefersConservativePlayback ? 480 : 720
+        let primaryHeight = Int((Double(primaryWidth) * 9.0 / 16.0).rounded())
+        let scale = max(displayScale, 1)
+        var candidates: [String] = [
+            // Exact transition cover size
+            normalized.biliCoverThumbnailURL(width: primaryWidth, height: primaryHeight),
+            // Double-column (#crop-178) & common card/related variants
+            normalized.biliCoverThumbnailURL(width: 480, height: 270),
+            normalized.biliCoverThumbnailURL(width: 672, height: 378),
+            normalized.biliCoverThumbnailURL(width: 360, height: 203),
+            normalized.biliCoverThumbnailURL(width: 960, height: 540),
+        ]
+        // Cover all persisted Home layouts & VideoCoverAspectRatio crops (16:9, 16:10, 4:3,
+        // including bordered single-column compactRowCoverSize such as 432x240 #crop-180).
+        for ratio in VideoCoverAspectRatio.allCases {
+            candidates.append(
+                normalized.biliCoverThumbnailURL(
+                    fitting: CGSize(width: 160, height: 160 * ratio.heightToWidthRatio),
+                    scale: scale, maximumPixelLength: 480))
+            candidates.append(
+                normalized.biliCoverThumbnailURL(
+                    fitting: ratio.compactRowCoverSize, scale: scale, maximumPixelLength: 480))
+            candidates.append(
+                normalized.biliCoverThumbnailURL(
+                    fitting: CGSize(width: 240, height: 240 * ratio.heightToWidthRatio),
+                    scale: scale, maximumPixelLength: 720))
+        }
+        candidates.append(contentsOf: [
+            // Single-column (#fit) variants
+            normalized.biliImageThumbnailURL(maxSide: primaryWidth),
+            normalized.biliImageThumbnailURL(maxSide: 720),
+            normalized.biliImageThumbnailURL(maxSide: 480),
+            normalized.biliImageThumbnailURL(maxSide: 672),
+            // Bordered home feed legacy variants (#crop-160 / #crop-159)
+            normalized.biliCoverThumbnailURL(width: 480, height: 300),
+            normalized.biliCoverThumbnailURL(width: 420, height: 264),
+            // Normalized source fallback
+            normalized,
+        ])
+        // Also cover the default scale-fitted single-column home profile (240x135)
+        let scaledFit = normalized.biliImageThumbnailURL(
+            fitting: CGSize(width: 240, height: 135), scale: scale, maximumPixelLength: 720)
+        candidates.insert(scaledFit, at: min(1, candidates.count))
+        var seen = Set<String>()
+        var urls: [URL] = []
+        urls.reserveCapacity(candidates.count)
+        for candidate in candidates {
+            guard let url = URL(string: candidate), seen.insert(candidate).inserted else { continue }
+            urls.append(url)
+        }
+        return urls
+    }
+
+    static func cachedTransitionCover(
+        for rawPic: String?,
+        memoryStore: RemoteImageDecodedMemoryStore = .shared,
+        prefersConservativePlayback: Bool = PlaybackEnvironment.current.shouldPreferConservativePlayback,
+        displayScale: CGFloat = 3
+    ) -> (image: UIImage, url: URL)? {
+        let candidates = candidateCoverURLs(
+            for: rawPic, prefersConservativePlayback: prefersConservativePlayback, displayScale: displayScale)
+        guard !candidates.isEmpty else { return nil }
+        let probePixelSizes: [Int] = prefersConservativePlayback ? [480, 360, 720] : [720, 480, 360]
+        for candidate in candidates {
+            for pixelSize in probePixelSizes {
+                if let image = memoryStore.image(for: candidate, scale: displayScale, targetPixelSize: pixelSize) {
+                    return (image, candidate)
+                }
+            }
+        }
+        return nil
+    }
+
+    static func resolvedTransitionCoverURL(
+        for rawPic: String?,
+        memoryStore: RemoteImageDecodedMemoryStore = .shared,
+        prefersConservativePlayback: Bool = PlaybackEnvironment.current.shouldPreferConservativePlayback,
+        displayScale: CGFloat = 3
+    ) -> URL? {
+        if let hit = cachedTransitionCover(
+            for: rawPic, memoryStore: memoryStore, prefersConservativePlayback: prefersConservativePlayback,
+            displayScale: displayScale)
+        {
+            return hit.url
+        }
+        guard let cover = rawPic?.normalizedBiliURL(), !cover.isEmpty else { return nil }
+        let width = prefersConservativePlayback ? 480 : 720
+        let height = Int((Double(width) * 9.0 / 16.0).rounded())
+        return URL(string: cover.biliCoverThumbnailURL(width: width, height: height)) ?? URL(string: cover)
+    }
+}
+
 @MainActor final class RelatedVideoSuspendedPlaybackRegistry {
     static let shared = RelatedVideoSuspendedPlaybackRegistry()
     private struct WeakEntry {
@@ -568,10 +667,9 @@ extension VideoDetailViewModel {
         }
     }
     func playbackTransitionCoverURL() -> URL? {
-        guard let cover = detail.pic?.normalizedBiliURL() else { return nil }
-        let width = PlaybackEnvironment.current.shouldPreferConservativePlayback ? 480 : 720
-        let height = Int((Double(width) * 9.0 / 16.0).rounded())
-        return URL(string: cover.biliCoverThumbnailURL(width: width, height: height)) ?? URL(string: cover)
+        VideoDetailTransitionCoverResolver.resolvedTransitionCoverURL(
+            for: detail.pic,
+            prefersConservativePlayback: PlaybackEnvironment.current.shouldPreferConservativePlayback)
     }
     func releasePlaybackTransitionPlayer(after delay: UInt64, fadeDuration: UInt64? = nil) {
         guard !isPlaybackInvalidatedForNavigation, let transitionPlayer = playbackTransitionPlayerViewModel else {

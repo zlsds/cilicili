@@ -96,6 +96,73 @@ private struct InitialRelatedSection: View {
     }
 }
 
+struct VideoDetailTransitionCoverPlaceholder: View {
+    let rawCoverURL: String?
+    let fallbackURL: URL?
+    var showsChromeSkeleton = false
+    var showsProgress = false
+    private let metrics = PlayerNativeControlMetrics.portrait
+    var body: some View {
+        let cachedHit = VideoDetailTransitionCoverResolver.cachedTransitionCover(for: rawCoverURL)
+        let normalizedSourceURL = rawCoverURL?.normalizedBiliURL().emptyToNil.flatMap(URL.init(string:))
+        let targetPixelSize = PlaybackEnvironment.current.shouldPreferConservativePlayback ? 480 : 720
+        ZStack {
+            Color.black
+            if let cachedHit {
+                Image(uiImage: cachedHit.image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transition(.identity)
+            } else if let resolvedURL = fallbackURL ?? normalizedSourceURL {
+                CachedRemoteImage(
+                    url: resolvedURL, fallbackURL: normalizedSourceURL, targetPixelSize: targetPixelSize,
+                    displayCachePolicy: .retained, animatesAppearance: false
+                ) {
+                    $0.resizable().aspectRatio(contentMode: .fit)
+                } placeholder: {
+                    Color.black
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            if cachedHit != nil || fallbackURL != nil || normalizedSourceURL != nil {
+                Color.black.opacity(0.18).allowsHitTesting(false)
+            }
+            if showsProgress {
+                DelayedLoadingContent {
+                    ProgressView().progressViewStyle(.circular).controlSize(.regular).tint(.white)
+                }
+            }
+            if showsChromeSkeleton {
+                let circle = Circle().fill(Color.white.opacity(0.16))
+                    .frame(width: metrics.controlHeight, height: metrics.controlHeight)
+                ZStack {
+                    circle.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(.top, 10).padding(.leading, 20)
+                    VStack(spacing: metrics.stackSpacing) {
+                        Capsule().fill(Color.white.opacity(0.20)).frame(height: 3)
+                            .frame(height: metrics.progressControlHeight, alignment: .center)
+                        HStack(spacing: metrics.controlSpacing) {
+                            circle
+                            Capsule().fill(Color.white.opacity(0.14))
+                                .frame(width: metrics.timeLabelWidth, height: metrics.controlHeight)
+                            Spacer(minLength: 0)
+                            Capsule().fill(Color.white.opacity(0.14))
+                                .frame(width: metrics.qualityButtonMaxWidth, height: metrics.controlHeight)
+                            circle
+                            circle
+                        }.frame(height: metrics.controlHeight)
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                        .padding(.horizontal, 20).padding(.bottom, 8)
+                }.opacity(0.36).allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
+        .clipped()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityHidden(true)
+    }
+}
+
 private struct VideoDetailInitialContent: View {
     @Environment(\.videoDetailStandardHorizontalInset) private var standardHorizontalInset
     let seedVideo: VideoItem
@@ -146,10 +213,18 @@ private struct VideoDetailInitialContent: View {
                 }
             } player: {
                 PlaybackDetailPlayerSurface(width: width, height: playerHeight) {
-                    PlayerLoadingPlaceholder(
-                        progress: 0.08, message: "加载视频信息", isFinishing: false, showsChromeSkeleton: true,
-                        showsProgress: false
-                    ).overlay(alignment: .bottom) {
+                    let coverURL = VideoDetailTransitionCoverResolver.resolvedTransitionCoverURL(for: seedVideo.pic)
+                    Group {
+                        if seedVideo.pic != nil || coverURL != nil {
+                            VideoDetailTransitionCoverPlaceholder(
+                                rawCoverURL: seedVideo.pic, fallbackURL: coverURL,
+                                showsChromeSkeleton: true, showsProgress: false)
+                        } else {
+                            PlayerLoadingPlaceholder(
+                                progress: 0.08, message: "加载视频信息", isFinishing: false, showsChromeSkeleton: true,
+                                showsProgress: false)
+                        }
+                    }.overlay(alignment: .bottom) {
                         if runtimeSettings.showsPinnedProgressBar {
                             VideoDetailPinnedStaticProgressTrack(progress: 0).accessibilityHidden(true).frame(
                                 width: width, height: VideoDetailPinnedProgressBar.height)
@@ -174,11 +249,25 @@ private struct VideoDetailInitialContent: View {
             let stripLayout = VideoDetailActionStripLayout(contentWidth: contentWidth)
             let fill = VideoDetailTheme.secondarySurface.opacity(VideoDetailSkeletonStyle.actionStripFillOpacity)
             VStack(alignment: .leading, spacing: 12) {
-                VideoDetailInfoLoadingPlaceholder(titleText: seedVideo.title)
+                VideoDetailInfoLoadingPlaceholder(
+                    titleText: seedVideo.title, ownerName: seedVideo.owner?.name, viewCount: seedVideo.stat?.view,
+                    danmakuCount: seedVideo.stat?.danmaku, pubdate: seedVideo.pubdate)
                 HStack(spacing: stripLayout.actionSpacing) {
-                    Circle().fill(fill).frame(width: stripLayout.avatarImageSide, height: stripLayout.avatarImageSide)
-                        .frame(width: stripLayout.avatarColumnWidth, height: stripLayout.rowHeight).padding(
-                            .trailing, stripLayout.avatarActionSpacing - stripLayout.actionSpacing)
+                    Group {
+                        if let face = seedVideo.owner?.face?.normalizedBiliURL(), !face.isEmpty {
+                            AvatarRemoteImage(
+                                urlString: face, pixelSize: VideoDetailActionStrip.Metrics.avatarPixelSize
+                            ) {
+                                Circle().fill(fill)
+                            }
+                            .frame(width: stripLayout.avatarImageSide, height: stripLayout.avatarImageSide)
+                            .clipShape(Circle())
+                        } else {
+                            Circle().fill(fill).frame(
+                                width: stripLayout.avatarImageSide, height: stripLayout.avatarImageSide)
+                        }
+                    }.frame(width: stripLayout.avatarColumnWidth, height: stripLayout.rowHeight).padding(
+                        .trailing, stripLayout.avatarActionSpacing - stripLayout.actionSpacing)
                     ForEach(0..<4, id: \.self) { _ in
                         Circle().fill(fill).frame(
                             width: stripLayout.actionLabelSide, height: stripLayout.actionLabelSide
@@ -320,10 +409,23 @@ struct VideoDetailLoadedDetailContentPage: View {
                     VideoDetailRelatedSection(
                         store: viewModel.relatedRenderStore, layoutWidth: layoutWidth, runtimeSettings: runtimeSettings,
                         retryRelated: { [weak viewModel] in await viewModel?.retryRelated() },
-                        loadMoreRelated: { [weak viewModel] in viewModel?.loadMoreRelatedIfNeeded() })
+                        loadMoreRelated: { [weak viewModel] in viewModel?.loadMoreRelatedIfNeeded() }
+                    )
+                    .onAppear {
+                        viewModel.updateRelatedArtworkLayout(width: layoutWidth, horizontalInset: standardHorizontalInset)
+                    }
+                    .onChange(of: layoutWidth) { _, newWidth in
+                        viewModel.updateRelatedArtworkLayout(width: newWidth, horizontalInset: standardHorizontalInset)
+                    }
+                    .onChange(of: standardHorizontalInset) { _, newInset in
+                        viewModel.updateRelatedArtworkLayout(width: layoutWidth, horizontalInset: newInset)
+                    }
                 }
             } else if !detail.isPGCEpisode {
                 InitialRelatedSection(layoutWidth: layoutWidth)
+                    .onAppear {
+                        viewModel.updateRelatedArtworkLayout(width: layoutWidth, horizontalInset: standardHorizontalInset)
+                    }
             }
         }
     }
@@ -1486,6 +1588,12 @@ struct VideoDetailView: View {
             playbackOptions: playbackOptions, portraitFeed: portraitFeed,
             returnsToPortraitSwipeFeedOnPop: returnsToPortraitSwipeFeedOnPop,
             initialPortraitDetailResumeTime: initialPortraitDetailResumeTime)
+        if let viewModel = holder.viewModel {
+            if presentationState.selectedContentTab == .comments {
+                viewModel.beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: false)
+            }
+            viewModel.beginInitialLoadIfNeeded()
+        }
     }
     private func clearPerformanceTestCache(bvid: String, mediaURLs: Set<String>) {
         let app = UIApplication.shared

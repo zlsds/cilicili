@@ -636,6 +636,11 @@ extension VideoDetailViewModel {
         let aid = detail.aid ?? 0
         return (mid > 0 || aid > 0) ? "\(mid)-\(aid)" : nil
     }
+    nonisolated static func shouldWaitForFirstFrameForUploaderAndInteraction(
+        autoplayEnabled: Bool, shouldPreferConservativePlayback: Bool
+    ) -> Bool {
+        autoplayEnabled && shouldPreferConservativePlayback
+    }
     func scheduleUploaderAndInteractionLoadIfNeeded() {
         guard !detail.isPGCEpisode, !isPlaybackInvalidatedForNavigation, uploaderInteractionTask == nil,
             let identity = currentUploaderInteractionIdentity, uploaderInteractionLoadIdentity != identity,
@@ -659,8 +664,11 @@ extension VideoDetailViewModel {
                     && self.currentUploaderInteractionIdentity == identity
                     && self.uploaderInteractionLoadGeneration == generation
             }
-            if self.libraryStore.videoDetailAutoplayEnabled {
-                guard let release = await self.waitForPlaybackStartupRelease(acceptsFailure: true), isStillValid()
+            let waitsForFirstFrame = Self.shouldWaitForFirstFrameForUploaderAndInteraction(
+                autoplayEnabled: self.libraryStore.videoDetailAutoplayEnabled,
+                shouldPreferConservativePlayback: PlaybackEnvironment.current.shouldPreferConservativePlayback)
+            if waitsForFirstFrame {
+                guard await self.waitForPlaybackStartupRelease(acceptsFailure: true) != nil, isStillValid()
                 else {
                     if self.uploaderInteractionLoadIdentity == identity,
                         self.uploaderInteractionLoadGeneration == generation
@@ -668,11 +676,6 @@ extension VideoDetailViewModel {
                         self.uploaderInteractionLoadIdentity = nil
                     }
                     return
-                }
-                if case .firstFrame = release {
-                    let delayNanoseconds: UInt64 =
-                        PlaybackEnvironment.current.shouldPreferConservativePlayback ? 120_000_000 : 0
-                    if delayNanoseconds > 0 { try? await Task.sleep(nanoseconds: delayNanoseconds) }
                 }
             }
             guard isStillValid() else {

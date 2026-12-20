@@ -364,7 +364,9 @@ struct RootTabView: View {
                 openStartupUploaderIfNeeded()
                 openDefaultPortraitStreamIfNeeded()
                 dependencies.scheduleStartupWorkIfNeeded()
-            }.task(id: dependencies.sessionStore.playbackCredentialVersion) { await refreshHomeMessageUnreadIfNeeded() }
+            }.task(id: dependencies.sessionStore.playbackCredentialVersion) {
+                await refreshHomeMessageUnreadIfNeeded(deferDuringHomeStartup: true)
+            }
             .onChange(of: visibleRootTabs) { _, tabs in
                 guard activeRootNavigationPathIsEmpty else { return }
                 repairSelectedTabIfNeeded(visibleTabs: tabs)
@@ -394,7 +396,7 @@ struct RootTabView: View {
                 case .active:
                     refreshSystemColorScheme()
                     openDefaultPortraitStreamIfNeeded()
-                    Task { await refreshHomeMessageUnreadIfNeeded() }
+                    Task { await refreshHomeMessageUnreadIfNeeded(deferDuringHomeStartup: true) }
                 case .background: Task { await VideoPreloadCenter.shared.cancelMediaWarmups(clearCache: false) }
                 default: break
                 }
@@ -631,23 +633,21 @@ struct RootTabView: View {
     @ViewBuilder private func rootTabContent(for tab: AppTab, detailPath: Binding<NavigationPath>) -> some View {
         switch tab {
         case .home:
-            if let viewModel = homeViewModelHolder.viewModel {
-                HomeView(
-                    viewModel: viewModel, detailPath: detailPath, showsLiveFeed: $showsHomeLiveFeed,
-                    actionStore: homeActionStore,
-                    launchConfiguration: HomeFeedLaunchConfiguration(
-                        autoOpenDetail: shouldAutoOpenDetail, startVideo: startBVID.map(Self.seedVideo),
-                        onVideoSelect: openVideo, onFeedVideoSelect: openHomeFeedVideo,
-                        onOpenPortraitStream: { openPortraitSwipeFeed() }))
-            } else {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity).background(Color(.systemBackground))
-                    .task {
-                        let initialMode: HomeFeedMode =
-                            Self.initialBaseHomeSelection() == .feed(.popular) ? .popular : .recommend
-                        homeViewModelHolder.configure(
-                            api: dependencies.api, libraryStore: dependencies.libraryStore,
-                            sessionStore: dependencies.sessionStore, initialMode: initialMode)
-                    }
+            let viewModel =
+                homeViewModelHolder.viewModel
+                ?? dependencies.resolveHomeViewModel(
+                    initialMode: Self.initialBaseHomeSelection() == .feed(.popular) ? .popular : .recommend)
+            HomeView(
+                viewModel: viewModel, detailPath: detailPath, showsLiveFeed: $showsHomeLiveFeed,
+                actionStore: homeActionStore,
+                launchConfiguration: HomeFeedLaunchConfiguration(
+                    autoOpenDetail: shouldAutoOpenDetail, startVideo: startBVID.map(Self.seedVideo),
+                    onVideoSelect: openVideo, onFeedVideoSelect: openHomeFeedVideo,
+                    onOpenPortraitStream: { openPortraitSwipeFeed() })
+            ).onAppear {
+                if homeViewModelHolder.viewModel == nil {
+                    homeViewModelHolder.viewModel = viewModel
+                }
             }
         case .dynamic: DynamicView()
         case .favorites: rootAccountLibraryTabContent(kind: .favorites)
@@ -738,7 +738,15 @@ struct RootTabView: View {
         case .mine: $mineNavigationPath
         }
     }
-    private func refreshHomeMessageUnreadIfNeeded() async {
+    private func refreshHomeMessageUnreadIfNeeded(deferDuringHomeStartup: Bool = false) async {
+        if deferDuringHomeStartup, selectedTab == .home {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            let foregroundDelay = await ResourceLoadingForegroundPriorityGate.shared.backgroundDelayNanoseconds(
+                for: .home)
+            if foregroundDelay > 0 { try? await Task.sleep(nanoseconds: foregroundDelay) }
+            guard !Task.isCancelled else { return }
+        }
         mineViewModelHolder.configure(
             api: dependencies.api, sessionStore: dependencies.sessionStore,
             accountMessageService: dependencies.accountMessageService)
@@ -825,9 +833,7 @@ struct RootTabView: View {
                     mode, viewModel: viewModel, scrollActions: homeActionStore.scroll,
                     nativeRefreshActionStore: homeActionStore.nativeRefresh)
             } else {
-                homeViewModelHolder.configure(
-                    api: dependencies.api, libraryStore: dependencies.libraryStore,
-                    sessionStore: dependencies.sessionStore, initialMode: mode)
+                homeViewModelHolder.viewModel = dependencies.resolveHomeViewModel(initialMode: mode)
             }
         case .live:
             showsHomeLiveFeed = true

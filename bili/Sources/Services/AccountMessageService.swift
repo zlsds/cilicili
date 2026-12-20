@@ -6,13 +6,19 @@ import Foundation
     private let privateMessageBaseURL = URL(string: "https://api.vc.bilibili.com")!
     private let sessionStore: SessionStore
     private let api: BiliAPIClient
-    private let session: URLSession
+    private var sessionStorage: URLSession?
     private let diagnostics: AccountMessageDiagnosticsStore
+    private var session: URLSession {
+        if let sessionStorage { return sessionStorage }
+        let created = Self.makeSession()
+        sessionStorage = created
+        return created
+    }
     init(sessionStore: SessionStore, api: BiliAPIClient, session: URLSession? = nil,
         diagnostics: AccountMessageDiagnosticsStore? = nil) {
         self.sessionStore = sessionStore
         self.api = api
-        self.session = session ?? Self.makeSession()
+        self.sessionStorage = session
         self.diagnostics = diagnostics ?? .shared
     }
     func fetchUnreadSummary() async throws -> AccountMessageUnreadSummary {

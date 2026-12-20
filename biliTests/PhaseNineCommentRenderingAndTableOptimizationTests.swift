@@ -63,8 +63,10 @@ import XCTest
         XCTAssertEqual(Set(batch.emoteURLs).count, batch.emoteURLs.count)
         XCTAssertEqual(Set(batch.pictureSources.map(\.url)).count, batch.pictureSources.count)
         XCTAssertTrue(batch.avatarSources.first?.url.absoluteString.hasPrefix("https://") == true)
-        XCTAssertTrue(batch.avatarSources.first?.url.absoluteString.contains("96w_96h") == true)
-        XCTAssertTrue(batch.pictureSources.first?.url.absoluteString.contains("360w") == true)
+        XCTAssertTrue(batch.avatarSources.first?.url.absoluteString.contains("102w_102h") == true)
+        XCTAssertTrue(batch.pictureSources.first?.url.absoluteString.contains("420w") == true)
+        let compactBatch = VideoDetailCommentTablePrefetchPolicy.extractMedia(from: comments, usesCompactImages: true)
+        XCTAssertTrue(compactBatch.pictureSources.first?.url.absoluteString.contains("360w") == true)
     }
 
     func testCommentTranslatableBodyViewRequiresTranslationObserverOnlyWhenCanTranslate() {

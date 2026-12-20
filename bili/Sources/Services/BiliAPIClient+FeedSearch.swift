@@ -2,6 +2,8 @@ import CoreGraphics
 import Foundation
 import OSLog
 import QuartzCore
+import SwiftUI
+import UIKit
 
 private let dynamicUploaderWebUserAgent =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.2 Safari/605.1.15"
@@ -153,16 +155,36 @@ extension BiliAPIClient {
         else { return }
         let conservative = PlaybackEnvironment.current.shouldPreferConservativePlayback
         let prefetchCount = conservative ? 4 : 8
+        let profile = await MainActor.run {
+            let window = UIApplication.shared.playbackDetailForegroundKeyWindow
+            let restricts = AdaptiveLayoutPolicy.restrictsHomeFeedLayoutToAdaptiveGrid(for: window)
+            let layout = AdaptiveLayoutPolicy.effectiveHomeFeedLayout(
+                libraryStore.homeFeedLayout, restrictsToAdaptiveGrid: restricts)
+            let coverAspectRatio = libraryStore.videoCoverAspectRatio
+            if let window, window.bounds.width > 0 {
+                let horizontalSizeClass: UserInterfaceSizeClass? =
+                    switch window.traitCollection.horizontalSizeClass {
+                    case .compact: .compact
+                    case .regular: .regular
+                    default: nil
+                    }
+                let metrics = HomeFeedLayoutMetrics(
+                    mode: layout, containerWidth: window.bounds.width, viewportHeight: window.bounds.height,
+                    horizontalSizeClass: horizontalSizeClass, coverAspectRatio: coverAspectRatio)
+                let scale = window.windowScene?.screen.scale ?? window.traitCollection.displayScale
+                return HomeFeedCoverPrefetchProfile.make(layout: layout, metrics: metrics, displayScale: scale)
+            }
+            return HomeFeedCoverPrefetchProfile.fallback(for: layout, coverAspectRatio: coverAspectRatio)
+        }
         let coverSources: [RemoteImageSource] = videos.prefix(prefetchCount).compactMap { video in
-            guard let normalized = video.pic?.normalizedBiliURL(),
-                let thumbURL = URL(string: normalized.biliCoverThumbnailURL(width: 480, height: 270))
-            else { return nil }
-            return RemoteImageSource(url: thumbURL, fallbackURL: URL(string: normalized))
+            guard let normalized = video.pic?.normalizedBiliURL() else { return nil }
+            return profile.source(for: normalized)
         }
         guard !coverSources.isEmpty else { return }
+        let targetPixelSize = profile.targetPixelSize
         Task(priority: .userInitiated) {
             await RemoteImageCache.shared.prefetch(
-                coverSources, targetPixelSize: 480, maximumConcurrentLoads: conservative ? 2 : 6)
+                coverSources, targetPixelSize: targetPixelSize, maximumConcurrentLoads: conservative ? 2 : 6)
         }
     }
     func fetchRecommendFeed(freshIndex: Int = 0, limit: Int? = nil, cursorScope: RecommendFeedCursorScope = .home)

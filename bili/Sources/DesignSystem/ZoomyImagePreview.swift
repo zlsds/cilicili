@@ -344,22 +344,23 @@ struct ZoomyRemoteImage<Placeholder: View>: View {
     var body: some View {
         let cacheIdentity =
             [url, fallbackURL].compactMap { $0?.absoluteString }.joined(separator: "|") + "|\(targetPixelSize ?? 0)"
+        let displayedImage = currentDisplayImage
         let shouldHide = viewerGroup?.isItemHidden(resolvedViewerItemID) ?? isSourceContentHidden
         let items = resolvedViewerItems
         let currentIndex = items.firstIndex(where: { $0.id == resolvedViewerItemID })
         let currentItem = currentIndex.map { items[$0] } ?? items.first
         let isFailedLoad: Bool = {
-            if case .failed = loader.phase, loader.image == nil { return true }
+            if case .failed = loader.phase, displayedImage == nil { return true }
             return false
         }()
-        let canOpenViewer = loader.image != nil || items.contains(where: { $0.displayURL != nil })
+        let canOpenViewer = displayedImage != nil || items.contains(where: { $0.displayURL != nil })
         Button(action: presentViewer) {
             ZStack {
                 ZoomyThumbnailImageView(
-                    image: loader.image, cornerRadius: cornerRadius, contentMode: contentMode.uiViewContentMode,
+                    image: displayedImage, cornerRadius: cornerRadius, contentMode: contentMode.uiViewContentMode,
                     contentAlignment: contentAlignment
                 ).frame(maxWidth: .infinity, maxHeight: .infinity).allowsHitTesting(false)
-                if loader.image == nil {
+                if displayedImage == nil {
                     placeholder(loader.phase).frame(maxWidth: .infinity, maxHeight: .infinity).allowsHitTesting(false)
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity).opacity(shouldHide ? 0 : 1).animation(
@@ -384,7 +385,7 @@ struct ZoomyRemoteImage<Placeholder: View>: View {
                 if loader.image == nil { loader.reset() }
             }.background(
                 ZoomyImageViewerPresenter(
-                    isPresented: $isViewerPresented, initialImage: loader.image, url: viewerURL ?? url,
+                    isPresented: $isViewerPresented, initialImage: displayedImage, url: viewerURL ?? url,
                     items: resolvedViewerItems, initialItemID: resolvedViewerItemID, viewerGroup: viewerGroup,
                     targetPixelSize: viewerTargetPixelSize, sourceAnchor: sourceAnchor,
                     sourceCornerRadius: cornerRadius, sourceContentMode: contentMode.uiViewContentMode,
@@ -418,8 +419,29 @@ struct ZoomyRemoteImage<Placeholder: View>: View {
                     viewerURL: viewerURL ?? fallbackURL ?? url)
             ] : viewerItems
     }
+    private var currentDisplayImage: UIImage? {
+        loader.image ?? Self.syncMemoryCachedImage(
+            url: url, fallbackURL: fallbackURL, targetPixelSize: targetPixelSize)
+    }
+    static func syncMemoryCachedImage(
+        url: URL?, fallbackURL: URL?, targetPixelSize: Int?
+    ) -> UIImage? {
+        if let url,
+            let image = RemoteImageDecodedMemoryStore.shared.image(
+                for: url, scale: 1, targetPixelSize: targetPixelSize)
+        {
+            return image
+        }
+        if let fallbackURL, fallbackURL != url,
+            let image = RemoteImageDecodedMemoryStore.shared.image(
+                for: fallbackURL, scale: 1, targetPixelSize: targetPixelSize)
+        {
+            return image
+        }
+        return nil
+    }
     private func presentViewer() {
-        guard loader.image != nil || resolvedViewerItems.contains(where: { $0.displayURL != nil }) else { return }
+        guard currentDisplayImage != nil || resolvedViewerItems.contains(where: { $0.displayURL != nil }) else { return }
         let viewerItem = resolvedViewerItems.first(where: { $0.id == resolvedViewerItemID }) ?? resolvedViewerItems[0]
         if let loadingURL = viewerItem.loadingURL(targetPixelSize: viewerTargetPixelSize),
             !viewerItem.needsOriginalMedia
@@ -440,7 +462,7 @@ struct ZoomyRemoteImage<Placeholder: View>: View {
     private func registerWithViewerGroup() {
         guard let viewerGroup else { return }
         viewerGroup.register(anchor: sourceAnchor, itemID: resolvedViewerItemID)
-        if let image = loader.image { viewerGroup.setImage(image, for: resolvedViewerItemID) }
+        if let image = currentDisplayImage { viewerGroup.setImage(image, for: resolvedViewerItemID) }
     }
     private func reportLoadedImageIfNeeded() {
         guard let image = loader.image else { return }

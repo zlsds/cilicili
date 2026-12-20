@@ -1644,11 +1644,18 @@ struct VideoRotationFrameReportFloatingWindow: View {
                     x: layout.playerFrame.midX, y: layout.playerFrame.midY
                 ).allowsHitTesting(false).disablingRotationTransaction(suppressesRotationAnimation).zIndex(2)
             } else {
+                let transitionCoverURL =
+                    viewModel.playbackTransitionFallbackCoverURL ?? viewModel.playbackTransitionCoverURL()
                 Group {
                     if let episodeID = viewModel.detail.pgcEpisodeID {
                         VideoDetailPgcResolutionPlaceholder(
                             store: viewModel.playbackRenderStore.placeholderStore, episodeID: episodeID,
                             retry: { await viewModel.load() })
+                    } else if viewModel.detail.pic != nil || transitionCoverURL != nil {
+                        VideoDetailTransitionCoverPlaceholder(
+                            rawCoverURL: viewModel.detail.pic, fallbackURL: transitionCoverURL,
+                            showsChromeSkeleton: false, showsProgress: false
+                        ).allowsHitTesting(false)
                     } else {
                         PlayerLoadingPlaceholder(
                             progress: 0.08, message: "加载视频信息", isFinishing: false, showsProgress: false
@@ -1809,6 +1816,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
                         onOpenCommentComposer: onOpenCommentComposer, onReply: onReply,
                         onReplyInThread: onReplyInThread, openVideoOwnerRoute: openVideoOwnerRoute,
                         onSelectedTabChange: { tab in
+                            if tab == .comments {
+                                viewModel.beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: false)
+                            }
                             if layout.adaptiveMode == .compactStacked,
                                 !model.contentState.sheetDriver.configuration.isCompactStacked
                             {
@@ -2133,7 +2143,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
             self?.playbackDiagnostics.observe(player: player)
         }.store(in: &cancellables)
         playbackDiagnostics.begin(metricsID: viewModel.detail.bvid, title: viewModel.detail.title)
-        Task { await viewModel.load() }
+        if !viewModel.hasStartedInitialLoad {
+            Task { await viewModel.load() }
+        }
     }
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()

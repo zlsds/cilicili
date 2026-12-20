@@ -4246,11 +4246,11 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         let load = Task { await model.loadInitial() }
         await fulfillment(of: [entered], timeout: 3)
         try? await Task.sleep(nanoseconds: 50_000_000)
-        XCTAssertTrue(
-            model.videos.isEmpty,
-            "Cold start must show skeleton placeholders instead of restoring previous disk snapshot")
-        XCTAssertEqual(model.state, .loading)
-        XCTAssertTrue(model.isRefreshing)
+        XCTAssertEqual(
+            model.videos.map(\.bvid), ["BV1"],
+            "Cold start must restore previous disk snapshot immediately while fresh network loads")
+        XCTAssertEqual(model.state, .loaded)
+        XCTAssertTrue(model.isDisplayingColdStartSnapshot)
         XCTAssertTrue(model.isBackgroundColdStartRefreshing)
         release.signal()
         await load.value
@@ -4326,14 +4326,12 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         let load = Task { await model.loadInitial() }
         await fulfillment(of: [entered], timeout: 3)
         try? await Task.sleep(nanoseconds: 50_000_000)
-        XCTAssertTrue(model.videos.isEmpty)
-        XCTAssertEqual(model.state, .loading)
+        XCTAssertEqual(model.videos.map(\.bvid), ["BV1"])
+        XCTAssertEqual(model.state, .loaded)
         release.signal()
         await load.value
-        XCTAssertTrue(model.videos.isEmpty)
-        if case .failed = model.state {
-            // Expected failure state when initial cold-start fetch fails without flashing stale snapshot.
-        } else { XCTFail("Expected failed state, got \(model.state)") }
+        XCTAssertEqual(model.videos.map(\.bvid), ["BV1"])
+        XCTAssertEqual(model.state, .loaded)
         XCTAssertEqual(recorder.requests.count, BiliNetworkRetryPolicy.api.attempts)
     }
     @MainActor func testHomeColdStartKeepsSkeletonWhenNoSnapshotExists() async throws {

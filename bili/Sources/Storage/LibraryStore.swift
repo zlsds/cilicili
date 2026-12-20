@@ -593,12 +593,12 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         PlayerSettings.shared.reload()
     }
     private func migrateColdLaunchDefaultsIfNeeded() {
-        for key in Self.retiredExperimentKeys where userDefaults.object(forKey: key) != nil {
-            userDefaults.removeObject(forKey: key)
-        }
         if userDefaults.integer(forKey: Self.coldLaunchMigrationVersionKey) >= Self.currentColdLaunchMigrationVersion {
             didSkipColdLaunchMigrationOnInit = true
             return
+        }
+        for key in Self.retiredExperimentKeys where userDefaults.object(forKey: key) != nil {
+            userDefaults.removeObject(forKey: key)
         }
         let storedTint = AppThemeTintColor.normalizedHex(userDefaults.string(forKey: Self.appTintColorHexKey))
         let migratedTone = userDefaults.bool(forKey: Self.appTintColorDefaultToneMigrationKey)
