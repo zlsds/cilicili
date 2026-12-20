@@ -2,6 +2,13 @@
 
 更新于 2026-12-21（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-21 首页默认顺序调回「推荐-每日必看-热门」并明确设置内横滑排序说明（Build 1076，分支 `feat/lilite-polish-and-core-upgrades`）
+
+- **改动范围**（基于 `e69e30bf` Build `1075`，6 处目标同步升至 `2.2.3 (1076)`）：
+  - `HomeView.swift`、`LibraryStore.swift`、`MineSettingsViews.swift`、`HomeFeedModeSwitchTests.swift`、`RetainedPagerDeckTests.swift`：将 `HomePageOption.defaultOrder` 与 `HomePageSelection.menuOrder` 调整为 `[.recommend, .dailyPicks, .popular, .live, .portraitStream]`，一次性迁移两版旧未改动默认顺序（保留自定义排序），并在「我的 → 首页与搜索 → 首页自定义」的区块说明中明确拖拽排序同时作用于首页横滑分页与左上角菜单。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3，复用 `mpv_sim_stubs.o`）**：`HomeFeedModeSwitchTests`、`RetainedPagerDeckTests` **100% PASSED（0 失败）**。
+- **待真机验收**：即将提交、推送 `fork` 并经 `sideload-resign.py` 打包安装 `2.2.3 (1076)` 到 `Zeng’s iPhone` 与 `Duhan’s iPad`。
+
 ## 2026-12-21 首页顺序「推荐-热门-每日必看」与胶囊对比度、播放器按需音量 HUD 抑制、自适应条形 HUD 及全屏片尾顶栏优化（Build 1075，分支 `feat/lilite-polish-and-core-upgrades`）
 
 - **改动范围**（基于 `2716133a` Build `1074`，合入 `cilicili-20261221-042203.patch` 8 文件并修复 2 路独立 Gemini Helium High 审计检出的全部 P1，同步落盘首页顺序与胶囊点对比度调整，6 处目标升至 `2.2.3 (1075)`）：

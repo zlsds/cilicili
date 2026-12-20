@@ -29,8 +29,8 @@ final class HomeFeedModeSwitchTests: XCTestCase {
     }
 
     func testHomePageOptionDefaultsRenameAndNormalization() {
-        XCTAssertEqual(HomePageOption.defaultOrder, [.recommend, .popular, .dailyPicks, .live, .portraitStream])
-        XCTAssertEqual(HomePageOption.defaultOrder.map(\.title), ["推荐", "热门", "每日必看", "直播", "视频流"])
+        XCTAssertEqual(HomePageOption.defaultOrder, [.recommend, .dailyPicks, .popular, .live, .portraitStream])
+        XCTAssertEqual(HomePageOption.defaultOrder.map(\.title), ["推荐", "每日必看", "热门", "直播", "视频流"])
         XCTAssertEqual(HomePageOption.defaultDefaultPage, .recommend)
         XCTAssertEqual(
             HomePageOption.normalizedDefaultPage(nil, visibleOptions: HomePageOption.defaultOrder),
@@ -111,7 +111,7 @@ final class HomeFeedModeSwitchTests: XCTestCase {
 
         // Hiding the currently active default page automatically falls back to .recommend when visible.
         store.setHomePageOption(.portraitStream, isVisible: false)
-        XCTAssertEqual(store.visibleHomePageOptions, [.recommend, .popular, .dailyPicks, .live])
+        XCTAssertEqual(store.visibleHomePageOptions, [.recommend, .dailyPicks, .popular, .live])
         XCTAssertEqual(store.defaultHomePageOption, .recommend)
 
         // Attempting to set a hidden option as default is ignored.
@@ -120,21 +120,21 @@ final class HomeFeedModeSwitchTests: XCTestCase {
 
         // Re-enabling inserts back in default order; reordering persists.
         store.setHomePageOption(.portraitStream, isVisible: true)
-        XCTAssertEqual(store.visibleHomePageOptions, [.recommend, .popular, .dailyPicks, .live, .portraitStream])
+        XCTAssertEqual(store.visibleHomePageOptions, [.recommend, .dailyPicks, .popular, .live, .portraitStream])
         store.moveVisibleHomePageOptions(fromOffsets: IndexSet(integer: 3), toOffset: 0)
-        XCTAssertEqual(store.visibleHomePageOptions, [.live, .recommend, .popular, .dailyPicks, .portraitStream])
+        XCTAssertEqual(store.visibleHomePageOptions, [.live, .recommend, .dailyPicks, .popular, .portraitStream])
         store.setDefaultHomePageOption(.live)
 
         // Reloading from defaults preserves order and default page.
         let reloaded = LibraryStore(userDefaults: defaults)
-        XCTAssertEqual(reloaded.visibleHomePageOptions, [.live, .recommend, .popular, .dailyPicks, .portraitStream])
+        XCTAssertEqual(reloaded.visibleHomePageOptions, [.live, .recommend, .dailyPicks, .popular, .portraitStream])
         XCTAssertEqual(reloaded.defaultHomePageOption, .live)
 
         // SettingsBackupService exports and imports Home customization cleanly.
         let archive = SettingsBackupService.exportArchive(from: defaults, appVersion: "2.1.1", buildNumber: "851")
         _ = try SettingsBackupService.importArchive(archive, into: restoreDefaults)
         let restoredStore = LibraryStore(userDefaults: restoreDefaults)
-        XCTAssertEqual(restoredStore.visibleHomePageOptions, [.live, .recommend, .popular, .dailyPicks, .portraitStream])
+        XCTAssertEqual(restoredStore.visibleHomePageOptions, [.live, .recommend, .dailyPicks, .popular, .portraitStream])
         XCTAssertEqual(restoredStore.defaultHomePageOption, .live)
 
         // Cannot hide the last remaining base feed page even when portraitStream is enabled.
@@ -150,7 +150,7 @@ final class HomeFeedModeSwitchTests: XCTestCase {
         XCTAssertEqual(store.visibleHomePageOptions, HomePageOption.defaultOrder)
         XCTAssertEqual(store.defaultHomePageOption, .recommend)
 
-        // Legacy uncustomized default orders migrate once to recommend -> popular -> dailyPicks while preserving .recommend default.
+        // Legacy uncustomized default orders migrate once to recommend -> dailyPicks -> popular while preserving .recommend default.
         for legacyOrder in HomePageOption.legacyDefaultOrders {
             let legacySuite = "cc.bili.tests.homeCustomization.legacy.\(UUID().uuidString)"
             let legacyDefaults = UserDefaults(suiteName: legacySuite)!
@@ -164,8 +164,8 @@ final class HomeFeedModeSwitchTests: XCTestCase {
             XCTAssertEqual(migratedStore.defaultHomePageOption, .recommend)
 
             // After migration, an intentional manual reorder back is preserved across relaunches.
-            migratedStore.moveVisibleHomePageOptions(fromOffsets: IndexSet(integer: 2), toOffset: 0)
-            let expectedManualOrder: [HomePageOption] = [.dailyPicks, .recommend, .popular, .live, .portraitStream]
+            migratedStore.moveVisibleHomePageOptions(fromOffsets: IndexSet(integer: 2), toOffset: 1)
+            let expectedManualOrder: [HomePageOption] = [.recommend, .popular, .dailyPicks, .live, .portraitStream]
             XCTAssertEqual(migratedStore.visibleHomePageOptions, expectedManualOrder)
             let reloadedLegacy = LibraryStore(userDefaults: legacyDefaults)
             XCTAssertEqual(reloadedLegacy.visibleHomePageOptions, expectedManualOrder)

@@ -228,4 +228,9 @@ ade203767f439200dbd3ae7bd423ed2cf1127a39923a5405b00fb21c168a977e  boost-flagoff.
   - 改动范围（基于 `2716133a` Build `1074`，6 处构建号升至 `1075`）：合入 `cilicili-20261221-042203.patch` 并修复 2 路 Helium 审计全部 P1（`PlayerDialHUDOverlay` 安全区回退避让灵动岛、`NativePlayerSurfaceGestureController` & `PlayerCastAirPlayVolumeRow` 补齐 `begin/endVolumeAdjustment`、中断/退后台 `cooldown: 0` 立即释放、全屏片尾左上轻点退全屏/长按回首页 + 右上保留 `xmark` 关闭浮层且统一 `cancelCountdown()`、修正 `390 * 0.34 -> 133` 单测断言）；同时按用户要求调整首页默认顺序为 `推荐-热门-每日必看`（一次性迁移两版旧默认）并提升非强调胶囊点有效不透明度至 `27%`。
   - **独立审查（Gemini Helium High）**：2 路初审 + 终审 **PASS（0 P0 / 0 P1）**，硬红线全通过。
   - **模拟器验证（`iPhone 18 Pro Max` `CA22434A-C1FF-4A1B-B773-435E08CB64CF`，iOS 27.3，复用 `mpv_sim_stubs.o`，`Test-bili-2026.12.21_04-31-26-+0800.xcresult`）**：`PlayerEndedOverlayPolicyTests`、`PlayerSurfaceVerticalAdjustmentPolicyTests`、`PlayerVolumeHUDSuppressionTests`、`PlayerSpeedBoostPolicyTests`、`HomeFeedModeSwitchTests`、`RetainedPagerDeckTests` 6 套套件 **100% PASSED（0 失败）**。
+  - **双机装机回执（2026-12-21 04:36 CST）**：`2.2.3 (1075)`（commit `e69e30bf`，`ipaSha256: dcddc0a691ed`）已推送至 `fork` 并经 `sideload-resign.py` 装入 `Zeng’s iPhone` 与 `Duhan’s iPad`。
+
+- 2026-12-21 04:40 CST · **2.2.3 (1076) 首页默认顺序调整为「推荐-每日必看-热门」并完善「首页自定义」横滑排序提示（分支 `feat/lilite-polish-and-core-upgrades`）**：
+  - 改动范围（基于 `e69e30bf` Build `1075`，6 处构建号升至 `1076`）：`HomePageOption.defaultOrder` / `HomePageSelection.menuOrder` 设为 `推荐 → 每日必看 → 热门 → 直播 → 视频流`；`LibraryStore` 一次性迁移两版历史未改动默认顺序（保留用户自定义）；`MineSettingsViews` 明确拖拽排序同时控制横滑与菜单顺序。
+  - **模拟器验证（`iPhone 18 Pro Max` `CA22434A-C1FF-4A1B-B773-435E08CB64CF`，iOS 27.3，复用 `mpv_sim_stubs.o`）**：`HomeFeedModeSwitchTests`、`RetainedPagerDeckTests` **100% PASSED（0 失败）**。
   - **待真机验收**：提交推送 `fork` 并经 `sideload-resign.py` 编译安装至 `Zeng’s iPhone` 与 `Duhan’s iPad`。

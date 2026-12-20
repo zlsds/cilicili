@@ -10,10 +10,10 @@ nonisolated enum HomePageOption: String, CaseIterable, Hashable, Identifiable, C
     case live
     case portraitStream
 
-    static let defaultOrder: [Self] = [.recommend, .popular, .dailyPicks, .live, .portraitStream]
+    static let defaultOrder: [Self] = [.recommend, .dailyPicks, .popular, .live, .portraitStream]
     static let legacyDefaultOrders: [[Self]] = [
-        [.recommend, .dailyPicks, .popular, .live, .portraitStream],
         [.dailyPicks, .recommend, .popular, .live, .portraitStream],
+        [.recommend, .popular, .dailyPicks, .live, .portraitStream],
     ]
     static let defaultDefaultPage: Self = .recommend
 
@@ -203,7 +203,7 @@ nonisolated enum HomePageSelection: Equatable {
     case feed(HomeFeedMode)
     case dailyPicks
     case live
-    static var menuOrder: [Self] { [.feed(.recommend), .feed(.popular), .dailyPicks, .live] }
+    static var menuOrder: [Self] { [.feed(.recommend), .dailyPicks, .feed(.popular), .live] }
     var title: String {
         switch self {
         case .feed(let mode): mode.title
