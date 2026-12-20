@@ -35,6 +35,8 @@ struct PlayerStreamSource: Equatable, Sendable {
     let cdnPreference: PlaybackCDNPreference
     var playbackContentMode: PlayerPlaybackContentMode = .video
     var advertisedAudio: [DASHStream] = []
+    var liveFallbackURLs: [URL] = []
+    var liveWarmStartup: LiveHLSWarmStartupPayload? = nil
     var audioRecoveryTracks: [DASHAudioRecovery.Track] {
         guard playbackContentMode == .video, !isLiveStream else { return [] }
         return DASHAudioRecovery.tracks(selected: audioStream, selectedURL: audioURL, advertised: advertisedAudio)
@@ -45,7 +47,7 @@ struct PlayerStreamSource: Equatable, Sendable {
             httpHeaders: httpHeaders, title: title, durationHint: durationHint, isLiveStream: isLiveStream,
             isLiveHLS: isLiveHLS, liveHLSFormat: liveHLSFormat, resumeTime: max(resumeTime, 0),
             dynamicRange: dynamicRange, cdnPreference: cdnPreference, playbackContentMode: playbackContentMode,
-            advertisedAudio: advertisedAudio)
+            advertisedAudio: advertisedAudio, liveFallbackURLs: liveFallbackURLs, liveWarmStartup: liveWarmStartup)
     }
     func withDirectExternalStream(url: URL, isLive: Bool) -> PlayerStreamSource {
         let lowercasedPath = url.pathExtension.lowercased()

@@ -9,6 +9,15 @@ nonisolated struct StoredPlaybackProgress: Codable, Equatable, Sendable {
     let playbackTime: TimeInterval
     let playbackDuration: TimeInterval?
     let updatedAt: Date
+    var pgcSeasonID: Int? = nil
+    var pgcEpisodeID: Int? = nil
+}
+
+nonisolated struct StoredPGCIdentity: Codable, Equatable, Sendable {
+    let bvid: String
+    let pgcSeasonID: Int?
+    let pgcEpisodeID: Int?
+    let updatedAt: Date
 }
 
 nonisolated final class PlaybackProgressStorage: @unchecked Sendable {
@@ -252,6 +261,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var visibleRootTabs: [AppTab] = AppTab.defaultVisibleTabs
     @Published private(set) var visibleHomePageOptions: [HomePageOption] = HomePageOption.defaultOrder
     @Published private(set) var defaultHomePageOption: HomePageOption = HomePageOption.defaultDefaultPage
+    @Published private(set) var dailyPicksPerRegionCount: Int = DailyPicksScoringConfiguration.defaultItemsPerRegion
+    @Published private(set) var dailyPicksRecommendationStyle: DailyPicksRecommendationStyle = .balanced
     @Published private(set) var visibleDynamicFeedKinds: [DynamicFeedKind] = DynamicFeedKind.defaultOrder
     @Published private(set) var visibleDynamicFeedLayoutModes: [DynamicFeedLayoutMode] =
         DynamicFeedLayoutMode.defaultOrder
@@ -308,6 +319,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let playbackCDNProbeSnapshotKey = "cc.bili.playback.cdnProbeSnapshot.v1"
     private static let playbackCDNProbeSnapshotsByContextKey = "cc.bili.playback.cdnProbeSnapshotsByContext.v1"
     private static let playbackProgressByBVIDKey = "cc.bili.playback.progressByBVID.v1"
+    private static let pgcIdentityByBVIDKey = "cc.bili.playback.pgcIdentityByBVID.v1"
     private static let blocksAdDynamicsKey = "cc.bili.content.blocksAdDynamics.v1"
     private static let blocksGoodsDynamicsKey = "cc.bili.content.blocksGoodsDynamics.v1"
     private static let blocksGoodsCommentsKey = "cc.bili.content.blocksGoodsComments.v1"
@@ -395,6 +407,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let visibleRootTabsKey = "cc.bili.display.visibleRootTabs.v1"
     private static let visibleHomePageOptionsKey = "cc.bili.home.visiblePageOptions.v1"
     private static let defaultHomePageOptionKey = "cc.bili.home.defaultPageOption.v1"
+    private static let dailyPicksPerRegionCountKey = "cc.bili.dailyPicks.itemsPerRegion.v1"
+    private static let dailyPicksRecommendationStyleKey = "cc.bili.dailyPicks.recommendationStyle.v1"
     private static let visibleDynamicFeedKindsKey = "cc.bili.display.visibleDynamicFeedKinds.v1"
     private static let visibleDynamicFeedLayoutModesKey = "cc.bili.display.visibleDynamicFeedLayoutModes.v1"
     private static let dynamicFeedDefaultLayoutModeKey = "cc.bili.dynamic.feedLayoutMode.v1"
@@ -475,6 +489,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         "cc.bili.dynamic.pgcCardExperimentEnabled.v1", "cc.bili.videoDetail.compactPageSelectorExperimentEnabled.v1",
         "cc.bili.experimental.aiSubtitle.v1",
         "cc.bili.playback.iconOnlyControlsExperimentEnabled.v1", "cc.bili.playback.fullscreenStatusExperimentEnabled.v1",
+        "cc.bili.dailyPicks.reminderEnabled.v1", "cc.bili.dailyPicks.reminderHour.v1",
+        "cc.bili.dailyPicks.reminderMinute.v1",
         CommentInteractionSettings.limitsSheetMaxHeightKey,
     ]
     static let supportedBlockedCommentAtLimits = [0, 1, 2, 3, 5, 10]
@@ -520,11 +536,14 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     nonisolated static let supportedRecommendMinimumViews = [0, 50, 100, 500, 1000]
     nonisolated static let supportedRecommendMinimumLikeRatios = [0, 1, 2, 3, 4]
     private static let maxStoredPlaybackProgressCount = 240
+    private static let maxStoredPGCIdentityCount = 400
     private var playbackCDNProbeSnapshotsByContext: [String: PlaybackCDNProbeSnapshot] = [:]
     private var playbackCDNProbeEpochGate = PlaybackCDNProbeEpochGate()
     private var playbackProgressByBVID: [String: StoredPlaybackProgress] = [:]
+    private var pgcIdentityByBVID: [String: StoredPGCIdentity] = [:]
     private var sessionWatchedBVIDs = Set<String>()
     private var hasLoadedPlaybackProgress = false
+    private var hasLoadedPGCIdentities = false
     var hasDecodedPlaybackProgress: Bool { hasLoadedPlaybackProgress }
     var effectivePlaybackCDNPreference: PlaybackCDNPreference {
         effectivePlaybackCDNPreference(for: playbackCDNPreference)
@@ -581,7 +600,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     }
     var playbackCDNProbeRefreshInterval: TimeInterval { TimeInterval(playbackCDNProbeRefreshIntervalMinutes * 60) }
     private static let coldLaunchMigrationVersionKey = "cc.bili.coldLaunchMigrationVersion.v1"
-    private static let currentColdLaunchMigrationVersion = 1
+    private static let currentColdLaunchMigrationVersion = 2
     private(set) var didSkipColdLaunchMigrationOnInit = false
     init(userDefaults: UserDefaults = .standard) {
         self.userDefaults = userDefaults
@@ -867,6 +886,12 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         visibleHomePageOptions = loadedHomeOptions
         defaultHomePageOption = HomePageOption.normalizedDefaultPage(
             userDefaults.string(forKey: Self.defaultHomePageOptionKey), visibleOptions: loadedHomeOptions)
+        let storedDailyPicksCount = userDefaults.object(forKey: Self.dailyPicksPerRegionCountKey) as? Int
+        dailyPicksPerRegionCount = DailyPicksScoringConfiguration.clampedItemsPerRegion(
+            storedDailyPicksCount ?? DailyPicksScoringConfiguration.defaultItemsPerRegion)
+        dailyPicksRecommendationStyle =
+            userDefaults.string(forKey: Self.dailyPicksRecommendationStyleKey)
+            .flatMap(DailyPicksRecommendationStyle.init(rawValue:)) ?? .balanced
         visibleDynamicFeedKinds = DynamicFeedKind.normalizedVisibleKinds(
             userDefaults.stringArray(forKey: Self.visibleDynamicFeedKindsKey))
         let loadedVisibleLayoutModes = DynamicFeedLayoutMode.normalizedVisibleModes(
@@ -924,13 +949,60 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             let progress = try? JSONDecoder.bili.decode([String: StoredPlaybackProgress].self, from: data)
         { playbackProgressByBVID = progress }
     }
+    private func ensurePGCIdentitiesLoaded() {
+        guard !hasLoadedPGCIdentities else { return }
+        hasLoadedPGCIdentities = true
+        if let data = userDefaults.data(forKey: Self.pgcIdentityByBVIDKey),
+            let decoded = try? JSONDecoder.bili.decode([String: StoredPGCIdentity].self, from: data)
+        { pgcIdentityByBVID = decoded }
+    }
+    func recordPGCIdentity(bvid: String, seasonID: Int?, episodeID: Int?) {
+        let validSeasonID = (seasonID ?? 0) > 0 ? seasonID : nil
+        let validEpisodeID = (episodeID ?? 0) > 0 ? episodeID : nil
+        guard !incognitoModeEnabled, let normalizedBVID = bvid.trimmedNil,
+            validSeasonID != nil || validEpisodeID != nil
+        else { return }
+        ensurePGCIdentitiesLoaded()
+        let existing = pgcIdentityByBVID[normalizedBVID]
+        let mergedSeasonID = validSeasonID ?? existing?.pgcSeasonID
+        let mergedEpisodeID = validEpisodeID ?? existing?.pgcEpisodeID
+        if let existing, existing.pgcSeasonID == mergedSeasonID, existing.pgcEpisodeID == mergedEpisodeID {
+            return
+        }
+        pgcIdentityByBVID[normalizedBVID] = StoredPGCIdentity(
+            bvid: normalizedBVID, pgcSeasonID: mergedSeasonID, pgcEpisodeID: mergedEpisodeID, updatedAt: Date())
+        persistPGCIdentities()
+    }
+    func enrichedVideoWithLocalPGCIdentity(_ video: VideoItem) -> VideoItem {
+        if (video.pgcSeasonID ?? 0) > 0 && (video.pgcEpisodeID ?? 0) > 0 { return video }
+        guard let normalizedBVID = video.bvid.trimmedNil else { return video }
+        ensurePGCIdentitiesLoaded()
+        ensurePlaybackProgressLoaded()
+        let cachedPGC = pgcIdentityByBVID[normalizedBVID]
+        let cachedProgress = playbackProgressByBVID[normalizedBVID]
+        let resolvedSeasonID = video.pgcSeasonID ?? cachedPGC?.pgcSeasonID ?? cachedProgress?.pgcSeasonID
+        let resolvedEpisodeID = video.pgcEpisodeID ?? cachedPGC?.pgcEpisodeID ?? cachedProgress?.pgcEpisodeID
+        guard resolvedSeasonID != video.pgcSeasonID || resolvedEpisodeID != video.pgcEpisodeID else { return video }
+        return VideoItem(
+            bvid: video.bvid, aid: video.aid, title: video.title, pic: video.pic, desc: video.desc,
+            duration: video.duration, pubdate: video.pubdate, owner: video.owner, stat: video.stat, cid: video.cid,
+            pages: video.pages, dimension: video.dimension, historyResumeTime: video.historyResumeTime,
+            historyCID: video.historyCID, recommendReason: video.recommendReason,
+            recommendationFeedback: video.recommendationFeedback, pgcSeasonID: resolvedSeasonID,
+            pgcEpisodeID: resolvedEpisodeID, ugcSeason: video.ugcSeason,
+            isChargingExclusive: video.isChargingExclusive, contentNotice: video.contentNotice,
+            prefersPGCPlaceholder: video.prefersPGCPlaceholder)
+    }
     func recordPlaybackProgress(video: VideoItem, cid: Int?, progress: TimeInterval, duration: TimeInterval?) {
         guard let bvid = video.bvid.trimmedNil, progress.isFinite,
             progress >= TimeInterval(playbackHistorySyncThresholdSeconds)
         else { return }
         ensurePlaybackProgressLoaded()
         let resolvedCID = cid ?? video.cid
-        if let existing = playbackProgressByBVID[bvid], existing.cid == resolvedCID,
+        let existing = playbackProgressByBVID[bvid]
+        let resolvedSeasonID = video.pgcSeasonID ?? existing?.pgcSeasonID
+        let resolvedEpisodeID = video.pgcEpisodeID ?? existing?.pgcEpisodeID
+        if let existing, existing.cid == resolvedCID,
             abs(progress - existing.playbackTime) < 1.0
         {
             let durationChanged: Bool =
@@ -939,11 +1011,17 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
                 case let (old?, new?): abs(new - old) >= 1.0
                 default: true
                 }
-            guard durationChanged else { return }
+            let pgcIdentityChanged =
+                existing.pgcSeasonID != resolvedSeasonID || existing.pgcEpisodeID != resolvedEpisodeID
+            guard durationChanged || pgcIdentityChanged else { return }
         }
         playbackProgressByBVID[bvid] = StoredPlaybackProgress(
-            bvid: bvid, cid: resolvedCID, playbackTime: progress, playbackDuration: duration, updatedAt: Date())
+            bvid: bvid, cid: resolvedCID, playbackTime: progress, playbackDuration: duration, updatedAt: Date(),
+            pgcSeasonID: resolvedSeasonID, pgcEpisodeID: resolvedEpisodeID)
         persistPlaybackProgress()
+        if (resolvedSeasonID ?? 0) > 0 || (resolvedEpisodeID ?? 0) > 0 {
+            recordPGCIdentity(bvid: bvid, seasonID: resolvedSeasonID, episodeID: resolvedEpisodeID)
+        }
     }
     func localPlaybackResumeTime(for video: VideoItem, cid: Int?, duration: TimeInterval?) -> TimeInterval? {
         guard let progress = localPlaybackProgress(for: video, duration: duration) else { return nil }
@@ -968,6 +1046,15 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         guard !incognitoModeEnabled else { return [] }
         ensurePlaybackProgressLoaded()
         return sessionWatchedBVIDs.union(playbackProgressByBVID.keys)
+    }
+    func localCompletionRatio(for bvid: String, fallbackDuration: Int? = nil) -> Double? {
+        guard !incognitoModeEnabled, let normalized = bvid.trimmedNil else { return nil }
+        ensurePlaybackProgressLoaded()
+        guard let entry = playbackProgressByBVID[normalized], entry.playbackTime.isFinite, entry.playbackTime >= 0
+        else { return nil }
+        let total = entry.playbackDuration ?? fallbackDuration.map(TimeInterval.init)
+        guard let total, total > 0 else { return nil }
+        return min(max(entry.playbackTime / total, 0), 1)
     }
     func setPreferredVideoQuality(_ quality: Int?) {
         let normalized = Self.normalizedVideoQuality(quality)
@@ -1130,6 +1217,16 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
                     .prefix(Self.maxStoredPlaybackProgressCount).map { ($0.bvid, $0) })
         }
         playbackProgressStorage.save(playbackProgressByBVID)
+    }
+    private func persistPGCIdentities() {
+        if pgcIdentityByBVID.count > Self.maxStoredPGCIdentityCount {
+            pgcIdentityByBVID = Dictionary(
+                uniqueKeysWithValues: pgcIdentityByBVID.values.sorted { $0.updatedAt > $1.updatedAt }
+                    .prefix(Self.maxStoredPGCIdentityCount).map { ($0.bvid, $0) })
+        }
+        if let data = try? JSONEncoder.bili.encode(pgcIdentityByBVID) {
+            userDefaults.set(data, forKey: Self.pgcIdentityByBVIDKey)
+        }
     }
     func setBlocksAdDynamics(_ isEnabled: Bool) { store(\.blocksAdDynamics, isEnabled, key: Self.blocksAdDynamicsKey) }
     func setBlocksGoodsDynamics(_ isEnabled: Bool) { store(\.blocksGoodsDynamics, isEnabled,
@@ -1644,6 +1741,17 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         guard normalized != defaultHomePageOption else { return }
         defaultHomePageOption = normalized
         userDefaults.set(normalized.rawValue, forKey: Self.defaultHomePageOptionKey)
+    }
+    func setDailyPicksPerRegionCount(_ count: Int) {
+        let clamped = DailyPicksScoringConfiguration.clampedItemsPerRegion(count)
+        guard clamped != dailyPicksPerRegionCount else { return }
+        dailyPicksPerRegionCount = clamped
+        userDefaults.set(clamped, forKey: Self.dailyPicksPerRegionCountKey)
+    }
+    func setDailyPicksRecommendationStyle(_ style: DailyPicksRecommendationStyle) {
+        guard style != dailyPicksRecommendationStyle else { return }
+        dailyPicksRecommendationStyle = style
+        userDefaults.set(style.rawValue, forKey: Self.dailyPicksRecommendationStyleKey)
     }
     func resetHomePageCustomization() {
         setVisibleHomePageOptions(HomePageOption.defaultOrder)

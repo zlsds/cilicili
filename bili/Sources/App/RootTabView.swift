@@ -110,10 +110,10 @@ struct RootTabView: View {
     @State var hostedRootTabs: [AppTab]?
     @State var openedHiddenRootPage = false
     @State var selectedTab = Self.initialTab == .live ? .home : Self.initialTab.appTab
-    @State var showsHomeLiveFeed =
-        Self.initialTab == .live || (Self.initialTab.appTab == .home && Self.initialBaseHomeSelection() == .live)
-    @State var selectedHomeFeedMode: HomeFeedMode =
-        Self.initialBaseHomeSelection() == .feed(.popular) ? .popular : .recommend
+    @State var homePageSelection: HomePageSelection =
+        Self.initialTab == .live
+        ? .live
+        : (Self.initialTab.appTab == .home ? Self.initialBaseHomeSelection() : .feed(.recommend))
     @State var rootTabScrollRequests: [AppTab: RootTabScrollRequest] = [:]
     @State var homeNavigationPath = NavigationPath()
     @State var searchNavigationPath = NavigationPath()
@@ -644,12 +644,13 @@ struct RootTabView: View {
     @ViewBuilder private func rootTabContent(for tab: AppTab, detailPath: Binding<NavigationPath>) -> some View {
         switch tab {
         case .home:
+            let initialMode: HomeFeedMode =
+                Self.initialBaseHomeSelection() == .feed(.popular) ? .popular : .recommend
             let viewModel =
                 homeViewModelHolder.viewModel
-                ?? dependencies.resolveHomeViewModel(for: .recommend)
+                ?? dependencies.resolveHomeViewModel(for: initialMode)
             HomeView(
-                viewModel: viewModel, detailPath: detailPath, showsLiveFeed: $showsHomeLiveFeed,
-                selectedMode: $selectedHomeFeedMode,
+                viewModel: viewModel, detailPath: detailPath, pageSelection: $homePageSelection,
                 actionStore: homeActionStore,
                 launchConfiguration: HomeFeedLaunchConfiguration(
                     autoOpenDetail: shouldAutoOpenDetail, startVideo: startBVID.map(Self.seedVideo),
@@ -836,15 +837,18 @@ struct RootTabView: View {
         }
     }
     func selectHomePageFromPortraitFeed(_ selection: HomePageSelection) {
-        switch selection {
-        case .feed(let mode):
-            showsHomeLiveFeed = false
-            selectedHomeFeedMode = mode
-            if homeViewModelHolder.viewModel == nil {
-                homeViewModelHolder.viewModel = dependencies.resolveHomeViewModel(for: .recommend)
+        homePageSelection = selection
+        if case .feed(let mode) = selection {
+            if let viewModel = homeViewModelHolder.viewModel {
+                let pagerModes = HomePageOption.pagerFeedModes(from: dependencies.libraryStore.visibleHomePageOptions)
+                if pagerModes.count <= 1 || !pagerModes.contains(mode) {
+                    homeActionStore.mode.switchMode(
+                        mode, viewModel: viewModel, scrollActions: homeActionStore.scroll,
+                        nativeRefreshActionStore: homeActionStore.nativeRefresh)
+                }
+            } else {
+                homeViewModelHolder.viewModel = dependencies.resolveHomeViewModel(for: mode)
             }
-        case .live:
-            showsHomeLiveFeed = true
         }
         if selectedTab != .home {
             selectAvailableRootTab(.home)
@@ -922,7 +926,7 @@ struct RootTabView: View {
         }
         if !activeRootNavigationPathIsEmpty { ActivePlaybackCoordinator.shared.stopActivePlayback() }
         withAnimation(.smooth(duration: 0.30)) {
-            if !showsHomeLiveFeed { showsHomeLiveFeed = true }
+            if homePageSelection != .live { homePageSelection = .live }
             selectAvailableRootTab(.home)
             appendActiveRootRoute(room)
         }
@@ -973,7 +977,7 @@ struct RootTabView: View {
             let ratio = await HomePortraitPlaybackPolicy.resolvedAspectRatio(
                 for: video, preferredQuality: preferredQuality)
             guard gate.consume(token), selectedTab == .home, homeNavigationPath.isEmpty,
-                !showsHomeLiveFeed, homeViewModelHolder.viewModel === homeViewModel,
+                homePageSelection == .feed(.recommend), homeViewModelHolder.viewModel === homeViewModel,
                 homeViewModel.mode == .recommend, dependencies.libraryStore.homeVideoPlaybackMode == .automatic
             else { return }
             if HomePortraitPlaybackPolicy.opensPortraitFeed(mode: .automatic, aspectRatio: ratio),

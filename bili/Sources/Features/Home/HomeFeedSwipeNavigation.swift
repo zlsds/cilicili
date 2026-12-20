@@ -48,7 +48,7 @@ nonisolated enum HomeFeedSwipeSwitchPolicy {
         switch selection {
         case .feed(.recommend): return horizontalDelta < 0 ? .popular : nil
         case .feed(.popular): return horizontalDelta > 0 ? .recommend : nil
-        case .live: return nil
+        case .live, .dailyPicks: return nil
         }
     }
 

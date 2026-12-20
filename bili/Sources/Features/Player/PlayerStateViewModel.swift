@@ -668,7 +668,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
         startupResumePolicy: PlayerStartupResumePolicy = .deferred, dynamicRange: BiliVideoDynamicRange = .sdr,
         cdnPreference: PlaybackCDNPreference = .automatic, metricsID: String? = nil,
         httpHeaders: [String: String]? = nil, artworkURL: URL? = nil,
-        playbackContentMode: PlayerPlaybackContentMode = .video, engine: PlayerRenderingEngine? = nil) {
+        playbackContentMode: PlayerPlaybackContentMode = .video, liveFallbackURLs: [URL] = [],
+        liveWarmStartup: LiveHLSWarmStartupPayload? = nil, engine: PlayerRenderingEngine? = nil) {
         let resolvedMetricsID = metricsID?.isEmpty == false ? metricsID! : UUID().uuidString
         self.title = title
         self.authorName = authorName
@@ -680,7 +681,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
             httpHeaders: httpHeaders ?? BiliHLSManifestBuilder.httpHeaders(referer: referer), title: title,
             durationHint: durationHint, isLiveStream: isLiveStream, isLiveHLS: isLiveHLS, liveHLSFormat: liveHLSFormat,
             resumeTime: resumeTime, dynamicRange: dynamicRange, cdnPreference: cdnPreference,
-            playbackContentMode: playbackContentMode, advertisedAudio: advertisedAudio)
+            playbackContentMode: playbackContentMode, advertisedAudio: advertisedAudio,
+            liveFallbackURLs: liveFallbackURLs, liveWarmStartup: liveWarmStartup)
         self.durationHint = durationHint
         self.duration = durationHint
         self.playbackClock.update(time: 0, duration: durationHint, force: true)

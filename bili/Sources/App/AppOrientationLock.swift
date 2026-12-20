@@ -1,6 +1,7 @@
 import Combine
 import SwiftUI
 import UIKit
+import UserNotifications
 
 @MainActor final class PlayerHostWindow: UIWindow {}
 
@@ -174,6 +175,10 @@ extension UIWindow {
                 name: UIScene.willEnterForegroundNotification, object: nil)
         }
         AppMemoryPressureMonitor.shared.start()
+        let retiredDailyPicksReminderIDs = ["cc.bili.dailyPicks.dailyReminder"]
+        let notificationCenter = UNUserNotificationCenter.current()
+        notificationCenter.removePendingNotificationRequests(withIdentifiers: retiredDailyPicksReminderIDs)
+        notificationCenter.removeDeliveredNotifications(withIdentifiers: retiredDailyPicksReminderIDs)
         return true
     }
     @objc private func handleSceneDidEnterBackgroundNotification(_ notification: Notification) {

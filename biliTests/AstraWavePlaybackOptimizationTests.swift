@@ -121,7 +121,9 @@ import XCTest
         XCTAssertEqual(outcome.winnerHost, "fast-prefix.example.com")
         XCTAssertEqual(outcome.candidates.first?.url.host, "fast-prefix.example.com")
         XCTAssertTrue(outcome.failedCandidates.isEmpty, "Cancelled slow loser must not be marked failed")
-        XCTAssertEqual(observedRanges.value(for: "fast-prefix.example.com"), "bytes=0-255")
+        XCTAssertTrue(
+            outcome.winnerPlaylist?.playlistText.hasPrefix("#EXTM3U") == true,
+            "Full M3U8 probe should capture reusable playlist for 3-segment prewarm")
         XCTAssertLessThan(elapsedMs, 250, "Winner must return without blocking on 600ms loser (actual: \(Int(elapsedMs))ms)")
     }
 

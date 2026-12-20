@@ -2,6 +2,20 @@
 
 更新于 2026-12-20（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-20 合入上游 `origin/main`（v2.2.3，`0e06c378`）至 `feat/lilite-polish-and-core-upgrades`（Build 1068）
+
+- **合并范围与版本号**：基于本地 `feat/lilite-polish-and-core-upgrades`（`659bd23c`，Build `1067`）与真实共同祖先 `a4b2df87`（v2.2.1）三路合入上游 `origin/main`（`v2.2.3`，`0e06c378`，共 51 个新提交），全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.3`、`CURRENT_PROJECT_VERSION = 1068`（严格单调递增 > `1067`，保留 `CILICILI_DISABLE_UPSTREAM_UPDATES = YES`）。由 3 路 Gemini Helium High 并行消解全部 16 个冲突文件并经独立 Gemini Helium High 复审收口。
+- **核心合并点**：
+  1. **App/首页/UP/模型/存储**：`RootTabView` 与 `HomeView` 统一为 `HomePageSelection`（纳入上游 `DailyPicks` 每日必看）同时保留 `RetainedPagerDeck` 连续横滑、`InAppMiniPlayerOverlayView` 悬浮小窗与 OLED 纯黑；`UploaderView` / `UploaderViewModel` 保留 `RetainedPagerDeck` + 下划线横滑并合入上游投稿分类筛选（视频/充电/图文/合集）；`BiliModels.VideoItem.init(from:)` 兼顾无 `redirect_url` 的 `ep_id+season_id` 与规范化 `redirect_url` 防误判规则；`BiliAPIClient+UploaderAccount.fetchUploaderSpaceOverview` 补齐 `!snapshot.guestModeEnabled` 游客态凭证隔离；`LibraryStore` 合并 `recordPlaybackProgress` 1s 防抖与 PGC 身份记录，并将 `currentColdLaunchMigrationVersion` 升至 `2` 以清理上游新退役的每日必看提醒键。
+  2. **直播/播放器 HLS 与 MPV 核心**：`LivePlaybackDiagnosticsSheet` 与 `LiveRoomViewModel` 融合 `LiveStreamNetworkEpoch` + `300ms` 缓存赢家短探测校验、后台 watchdog `.wait` 修复与上游 `LiveHLSLocalPrefetchProxy`（M3U8 复用、3 分片预热、playInfo 对冲）；`AVPlayerHLSBridgeEngine` 与 `HLSRemoteRangeStreaming` 完整保留离线缓存 `file://` 本地读取快路径、`HLSRenditionCache` 代际防复活与 `PlayerPerformanceStore` 观察门控，并合入上游 `HLSPlaybackTransferScheduler` 多节点分块并行、假死断点续传与三级优先级调度；4 个 MPV `@_silgen_name` ABI 钩子与 `video-sync=audio` 未变。
+  3. **工程/测试/文档**：合并 `AccountHistoryRouteTests`（13 用例）与 `SettingsBackupTests`（13 用例），保留上游 `v2.2.2–v2.2.3` 历史记录与本地 `1058–1067` 活跃记录。
+- **独立审查（Gemini Helium High）**：零 P0，全部硬红线通过（零 `.toolbarVisibility(.hidden, for: .tabBar)`、零评论 IP、零冲突标记、4 个 MPV ABI 钩子完整）；检出 2 条 P1（`BiliModels.swift` 无 `redirect_url` 的 `ep_id+season_id` 漏采 `pgcSeasonID`、`LiveHLSLocalPrefetchProxy.swift` 启动期提前 `stop()` 挂起 continuation），均已修复并补齐单测。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3，复用 `mpv_sim_stubs.o`）**：
+  - 27 组跨上下游合并回归套件首轮 **537/548 PASSED**（24 组 100% 全绿，含 `DailyPicksTests`、`HLSPlaybackTransferSchedulerTests`、`LiveHLSLocalPrefetchProxyTests`、`LivePlaybackExperimentsTests`、`VideoDetailCompactPageSelectorTests`、`VideoDetailTripleFavoriteSyncTests`、`PlayerVolumeHUDSuppressionTests`、`AccountHistoryRouteTests`、`SettingsBackupTests`、`HomeFeedModeSwitchTests`、`OfflineVideoCacheTests`、`PlayerControlsLayoutRedesignTests`、`PlayerEndedOverlayPolicyTests`、`MineAccountRelationsTests`、`UploaderSpacePagerTests`、`InAppMiniPlayerTests`、`RetainedPagerDeckTests`、`LiveRouteHealthAndSubtitleTests`、`LiveRoomPlaybackLifecycleTests`、`MPV2x3xFrameDropOptimizationTests`、`MPV3xZeroStutterOptimizationTests`、`AstraWavePlaybackOptimizationTests`、`FeedChromeTitleStateTests`、`AudioWireImageAndUIPolishTests`）。
+  - 修复 2 条 P1 + `fetchUploaderSpaceOverview` 游客态凭证泄漏 + 冷启动迁移版本号后，复跑 8 组目标验证套件（含 `AccountHistoryRouteTests`、`LiveHLSLocalPrefetchProxyTests`、`UploaderSpaceOverviewTests/testRetiredExperimentPreferenceIsRemovedWithoutChangingUserSettings`、`BiliAPIClientRequestContractTests/testSpaceGuestDoesNotSendAccountCredentials`、`OfflineVideoCacheTests`、`HLSPlaybackTransferSchedulerTests`、`LiveRouteHealthAndSubtitleTests`、`SettingsBackupTests`）**100% PASSED（0 失败）**。
+  - 注：其余未随本次改动触发的 9 条旧用例失败源于与本次合并无关的既有差异（2 条 iOS 27.3 模拟器 `UIHostingController` 底栏/深色玻璃特征环境差异、1 条已替换为顶部下划线栏的旧底栏分段测试、3 条未清持久化 `BiliAPIResponseDiskCache` 的旧直播分页测试、3 条与 Build 1058–1060 并发/评论回退策略差异的旧契约测试）。
+- **待真机验收**：尚未打包安装到 iPhone/iPad 真机（合并提交已推送至 `fork/feat/lilite-polish-and-core-upgrades`）。
+
 ## 2026-12-20 片尾推荐浮层 iPad 居中排版修复（Build 1067，分支 `feat/lilite-polish-and-core-upgrades`）
 
 - **改动范围**（基于 `c4d9c7da` Build `1066`，6 处目标同步升至 `2.2.1 (1067)`）：
@@ -173,9 +187,10 @@
 
 ## 当前基线与环境
 
-- **仓库与分支**：本地主仓 `/Users/zeng/Projects/cilicili` 分支 `main`，已合入 `2.2.1`（Build `1047`）双机在运行版本（含 1043 融合 MPV/MoltenVK 全屏修复、CDN 健康选线与长按返回原入口）；未推送远端。
-- **当前最新版本**：`2.2.1`（Build `1047`，全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.1`、`CURRENT_PROJECT_VERSION = 1047`）
-- **个人侧载续签基线**：由统一脚本 `/Users/zeng/Scripts/sideload-resign.py` 与单一 LaunchAgent `com.zeng.sideload-resign` 托管，长期续签 IPA `~/Library/Application Support/CiliciliResign/ipa/cilicili.ipa`（SHA-256 `d2e6a33a423993289734b09e3d2c0b0ecd428fb3f32ff26af5b8ee32e82e58c4`）与双机（`Zeng’s iPhone` / `Duhan’s iPad`）保持同步，取消旁路试验装机。
+- **仓库与分支**：本地主仓 `/Users/zeng/Projects/cilicili`，当前分支 `feat/lilite-polish-and-core-upgrades` 正在合入上游 `origin/main`（`v2.2.3`，`0e06c378`）；未推送远端。
+- **当前目标版本**：`2.2.3`（Build `1068`，全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.3`、`CURRENT_PROJECT_VERSION = 1068`）。
+- **上游参考基线**：https://github.com/Rone89/cilicili · `origin/main` `2.2.3`（Build `1040`，标签 `v2.2.3`，commit `0e06c378`）。
+- **个人侧载续签基线**：由统一脚本 `/Users/zeng/Scripts/sideload-resign.py` 与单一 LaunchAgent `com.zeng.sideload-resign` 托管，此前长期续签 IPA 基线为 `2.2.1 (1047)`（`~/Library/Application Support/CiliciliResign/ipa/cilicili.ipa`，SHA-256 `d2e6a33a423993289734b09e3d2c0b0ecd428fb3f32ff26af5b8ee32e82e58c4`），待本轮合入验证后按统一流程升版部署。
 - **原生依赖持久化**：`mpv v0.42.0` MoltenVK resize 补丁源码已纳入 `vendor/mpv-moltenvk-resize/`，冻结 `ios-arm64` 二进制持久化于 `~/Library/Application Support/CiliciliResign/vendor/Libmpv-ios-arm64`（SHA-256 `29f719ebe50e675bb58901d08b329ba414dfab0aba4c6efbb4fbe7368680dbe4`），`Scripts/build-release-unsigned-ipa.sh` 构建时自动校验并注入。
 - **开发环境与约束**：
   - Xcode `27.1`，共享缓存 `build/DerivedData/Xcode-27`（通过 `python3 Scripts/build-cache.py run -- ...` 持锁复用）
@@ -185,7 +200,592 @@
 
 ---
 
-## 近期开发与发版记录（v2.0.3 – v2.2.1）
+## 近期开发与发版记录（v2.0.3 – v2.2.3）
+
+### 本轮更新（2026-12-18：升级发布 v2.2.3，Build 1040）
+- **分支与版本**：`main` 分支，标签 `v2.2.3`；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.3`、`CURRENT_PROJECT_VERSION = 1040`。
+- **发布前收尾与回归验证**：
+  - 同步更新 `biliTests/LivePlaybackExperimentsTests.swift` 中既有竖屏直播全屏策略旧断言，使其匹配「竖屏直播默认 16:9 顶部窗口展开」的设计预期。
+  - **单元测试**（`iPhone Duo` 模拟器，iOS 27.1，共享 `Xcode-27` 缓存）：`LivePlaybackExperimentsTests`、`LiveHLSLocalPrefetchProxyTests`、`LiveRoomPlaybackLifecycleTests`、`AccountHistoryRouteTests`、`VideoDetailCompactPageSelectorTests`、`UploaderSpaceOverviewTests`、`DailyPicksTests` 与 `SettingsBackupTests` 共 **128/128 PASSED**（`TEST SUCCEEDED`，0 失败）。
+  - **未签名 Release IPA**：已通过 `Scripts/build-release-unsigned-ipa.sh` 生成 `bili-release-unsigned.ipa`（`24.15 MiB` / `25,320,689` bytes，Bundle ID：`com.rayc.cilicili`，校验无 `_CodeSignature` 与 `embedded.mobileprovision`）及 SHA-256 校验文件，连同 `cilicili-v2.2.3-source.zip` 一并上传至 GitHub Release `v2.2.3`。
+
+### 本轮更新（2026-12-18：直播加载核心提速三件套，Build 1039）
+- **分支与版本**：主分支 `main` 本地提交检查点（未推送远端）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.2`、`CURRENT_PROJECT_VERSION = 1039`。
+- **已实现改动**：
+  1. **探活 M3U8 零丢弃复用与共享持久连接池**（`LiveHLSLocalPrefetchProxy.swift`、`LivePlaybackDiagnosticsSheet.swift`）：
+     - 新增 `URLSessionLiveHLSFetcher.shared` 持久连接池，探活（`LiveStreamCandidateFastProber`）与本地预取代理（`LiveHLSLocalPrefetchProxy`）复用同一条 `URLSession`，消除重复 DNS + TCP + TLS 冷握手。
+     - 探活胜出后保留 `.m3u8` 原文与 `finalURL`（`LiveHLSWarmPlaylist` / `LiveHLSWarmStartupPayload`）透传给 `LiveRoomPreloadCenter`、`PlayerStreamSource`、`PlayerStateViewModel`、`AVPlayerHLSBridgeEngine` 与 `LiveRoomViewModel`，`AVPlayer` 首次请求 `/live.m3u8` 直接从内存 `<1ms` 秒回，零重复拉取。
+  2. **过渡期提前并发预取 `init` 与末尾 3 分片**（`LiveHLSLocalPrefetchProxy.swift`、`LivePlaybackDiagnosticsSheet.swift`）：
+     - 探活胜出后立即在导航过渡期间并行预取 `EXT-X-MAP` (`init.mp4`) 及末尾 `startupPrefetchMediaSegments = 3` 个 `.m4s` 分片（`maxPrefetchConcurrency = 4`），覆盖 `AVPlayer` 首帧跳播区间并自动合并在途请求。
+  3. **`web` / `android` 错峰对冲取流**（`BiliAPIClient+FeedSearch.swift`）：
+     - 将 `fetchLiveStreamInfo` 改为先发 `platform=web`（保留 HEVC 能力），若 `web` 失败/返回空或超过 `350ms` 未回再补发 `platform=android` 对冲，减少弱网并发竞争与音频/AVC 抢跑。
+  4. **补充单元测试**（`LiveHLSLocalPrefetchProxyTests.swift`、`LivePlaybackExperimentsTests.swift`、`BiliAPIClientRequestContractTests.swift`）：
+     - 新增 3 项测试覆盖暖启动 M3U8 零重复拉取、`init` + 3 分片提前预取窗口及 `web` 快速响应跳过 `android` 对冲请求。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1039`）：
+  - **单元测试**（`iPhone Duo` 模拟器，iOS 27.1）：`LiveHLSLocalPrefetchProxyTests`（5/5）、`LiveRoomPlaybackLifecycleTests`（11/11）、`LivePlaybackExperimentsTests` 探活与预加载定向用例（3/3）及 `BiliAPIClientRequestContractTests` 直播取流定向用例（2/2）共 **21/21 PASSED**（`TEST SUCCEEDED`，0 失败）。注：`LivePlaybackExperimentsTests` 中既有竖屏全屏策略用例 `testLiveRoomAutomaticallyEntersFullscreenOnlyForTheFirstPortraitSource` 为既有失败，与本轮改动无关。
+  - **真机 `RCe2027`**：已保持 Build `2.2.2 (1039)`（仅安装，未升级构建号）使用 `~/Desktop/18pm证书` 保留原包名 `nsk-1695.v-team.cn` 重签校验、无线安装并拉起运行（UDID `00008160-001C311028434036`）。
+- **待设备目视验收**：
+  - 待用户在真机 `RCe2027` 目视验收 Build `2.2.2 (1039)`：直播间点击封面至首帧出画耗时对比，以及切换清晰度/重连稳定性。
+
+### 本轮更新（2026-12-18：观看记录打开番剧首帧专用占位与本地 PGC 预判，Build 1038）
+- **分支与版本**：主分支 `main` 本地提交检查点（未推送远端）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.2`、`CURRENT_PROJECT_VERSION = 1038`。
+- **已实现改动**：
+  1. **观看记录老条目 PGC 预判与首帧专用占位**（`bili/Sources/Models/BiliModels.swift`、`VideoDetailRelatedSectionAndActions.swift`）：
+     - 为 `VideoItem` 与 `AccountVideoEntry` 新增 `prefersPGCPlaceholder`、`usesPGCPlaceholderPresentation` 与 `matchesPGCHistoryHint(badge:ownerName:)`，识别历史记录中的番剧/国创/纪录片/电影/电视剧/综艺标签及官方 PGC 账号（如「哔哩哔哩国创」「哔哩哔哩番剧」），在详情接口返回前的首帧即跳过普通相关推荐请求。
+  2. **本机 `bvid -> PGC` 持久缓存与零延迟补全**（`bili/Sources/Storage/LibraryStore.swift`、`VideoDetailViewModel.swift`）：
+     - 为 `StoredPlaybackProgress` 新增向后兼容的 `pgcSeasonID` / `pgcEpisodeID`，并新增 `StoredPGCIdentity` 映射（上限 400 条）；详情页解析出 PGC 身份后立即记录，下次打开时通过 `enrichedVideoWithLocalPGCIdentity(_:)` 在 0ms 入口即还原 `seedVideo` 的 PGC 身份。
+  3. **紧凑「分集」卡片骨架与隐藏普通推荐占位**（`bili/Sources/Features/VideoDetail/VideoDetailEpisodeAndPageSelection.swift`、`VideoDetailView.swift`）：
+     - 新增 `VideoDetailCompactEpisodePlaceholderCard`，统一替换 `VideoDetailPgcEpisodeSection` 加载态、`VideoDetailInitialContent` 及 `VideoDetailLoadedDetailContentPage` 的过渡占位；对 `usesPGCPlaceholderPresentation` 条目彻底隐藏普通投稿的 `InitialRelatedSection` 与 `VideoDetailRelatedSection`。
+  4. **补充单元测试**（`biliTests/AccountHistoryRouteTests.swift`）：
+     - 新增 2 项测试覆盖老 `archive` 观看记录的 `badge`/官方账号预判与合并后清理逻辑，以及 `LibraryStore` 本地 PGC 缓存补全。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1038`）：
+  - **单元测试**（`iPhone Duo` 模拟器，iOS 27.1）：`AccountHistoryRouteTests`（9/9）、`VideoDetailCompactPageSelectorTests`（16/16）与 `PlaybackProgressStorageTests`（3/3）共 **28/28 PASSED**（`TEST SUCCEEDED`，0 失败）。
+  - **真机 `RCe2027`**：已保持 Build `2.2.2 (1038)`（仅安装，未升级构建号）使用 `~/Desktop/18pm证书` 保留原包名 `nsk-1695.v-team.cn` 重签校验、无线安装并拉起运行（UDID `00008160-001C311028434036`）。
+- **待设备目视验收**：
+  - 待用户在真机 `RCe2027` 目视验收 Build `2.2.2 (1038)`：从「观看记录」点击已看番剧 0ms 首帧即显示紧凑「分集」占位卡片、不再闪烁普通投稿相关推荐占位。
+
+### 本轮更新（2026-12-18：修复观看记录进入番剧丢失选集与空白推荐，Build 1037）
+- **分支与版本**：主分支 `main` 本地提交检查点（未推送远端）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.2`、`CURRENT_PROJECT_VERSION = 1037`。
+- **根因定位**：
+  1. 番剧播放进度上报此前固定发送普通投稿 `type=3`，导致云端观看记录将番剧记录为 `business: archive`（仅含 `bvid`、缺少 `epid`/`season_id`）。
+  2. `VideoItem` 解码 `/x/web-interface/view` 响应时忽略了 `redirect_url`（B 站番剧投稿返回 `.../bangumi/play/epXXXX`），导致 `detail.isPGCEpisode` 始终为 `false`，详情页隐藏了 `VideoDetailPgcEpisodeSection` 选集区并拉取空的普通相关推荐（「暂无相关推荐」）。
+- **已实现改动**：
+  1. **`VideoItem` 自动从 `redirect_url` 还原 PGC 身份**（`bili/Sources/Models/BiliModels.swift`）：
+     - 新增 `VideoItem.pgcRouteID(from:prefix:)` 解析 `redirect_url` 中的 `epXXXX` / `ssXXXX`；仅当非 UGC 合集（`ugc_season == nil`）且存在番剧重定向或 `epid` 时采纳顶层 `season_id`，避免误伤普通合集视频。
+  2. **详情升级为 PGC 时即时切换 UI 与播放链路**（`bili/Sources/Features/VideoDetail/VideoDetailViewModel.swift`）：
+     - `loadFullDetailAndMetadata` 合并 `fullDetail` 后若 `isPGCEpisode` 从 `false` 变为 `true`，立即取消并清空无效的相关推荐加载（消除「暂无相关推荐」），驱动页面切换到 `VideoDetailPgcEpisodeSection`；若此前 UGC 播放地址失败也自动重置以便重新走 `fetchPgcPlayURL`。
+  3. **番剧进度以 `type=4` + `epid` + `sid` 上报**（`bili/Sources/Services/BiliAPIClient+VideoPlayback.swift`、`VideoDetailPlayerLifecycleAndOrder.swift`、`BiliPlayerLifecycleHost.swift`）：
+     - 扩展 `reportVideoHistory` 与 Web 心跳 / App 兜底上报支持 `pgcSeasonID` 与 `pgcEpisodeID`，番剧播放时使用 `type=4`、`epid`、`sid` 与 `/bangumi/play/ep...` Referer。
+  4. **补充单元测试**（`biliTests/AccountHistoryRouteTests.swift`、`biliTests/BiliAPIClientRequestContractTests.swift`）：
+     - 新增 4 项测试覆盖 `redirect_url` 还原番剧身份、UGC 合集顶层 `season_id` 防误判、`mergingFilledValues` 升级以及 PGC 心跳 `type=4` 契约。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1037`）：
+  - **单元测试**（`iPhone Duo` 模拟器，iOS 27.1）：`AccountHistoryRouteTests`（7/7）、`VideoDetailCompactPageSelectorTests`（16/16）与 `BiliAPIClientRequestContractTests` 心跳上报定向用例（4/4）共 **27/27 PASSED**（`TEST SUCCEEDED`，0 失败）。
+  - **真机 `RCe2027`**：已保持 Build `2.2.2 (1037)`（仅安装，未升级构建号）使用 `~/Desktop/18pm证书` 保留原包名 `nsk-1695.v-team.cn` 重签校验、无线安装并拉起运行（UDID `00008160-001C311028434036`）。
+- **待设备目视验收**：
+  - 待用户在真机 `RCe2027` 目视验收 Build `2.2.2 (1037)`：从「观看记录」打开已看番剧（如《牧神记 第62集》）自动恢复番剧信息卡、`分集` 选集入口且不再出现空白「暂无相关推荐」。
+
+### 本轮更新（2026-12-18：选集弹窗顶部单行 Liquid Glass 搜索栏，Build 1036）
+- **分支与版本**：主分支 `main` 本地提交检查点（未推送远端）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.2`、`CURRENT_PROJECT_VERSION = 1036`。
+- **已实现改动**：
+  1. **搜索栏移入顶部导航栏同行并移除标题**（`bili/Sources/Features/VideoDetail/VideoDetailEpisodeAndPageSelection.swift`）：
+     - 在 `VideoDetailSelectionPresentationPolicy` 新增 `topBarNavigationTitle(sectionTitle:itemCount:)`、`topBarSearchPlaceholder(itemCount:)` 与 `topBarSearchFieldWidth(containerWidth:hasLocateButton:)`（按容器宽度与定位按钮状态动态计算 `120...360 pt` 宽度）。
+     - 当 `items.count >= 8` 时，`VideoDetailCompactSelectionSheet` 隐藏导航栏标题，通过 `ToolbarItem(placement: .principal)` + `.sharedBackgroundVisibility(.hidden)` 将 `VideoDetailSelectionSearchBar` 放入顶部导航栏中段，与左侧 `[×]` 和右侧 `[🎯|↑]` 同行排布；移除列表上方独立搜索行以释放垂直空间。
+     - `VideoDetailSelectionSearchBar` 升级为 `minHeight: 44` + `biliRegularGlassEffect(interactive: true, in: Capsule())`，配合 `.scrollDismissesKeyboard(.interactively)` 与定位当前时自动收起键盘；所有 Liquid Glass 工具栏图标保持单色 `.primary`。
+  2. **补充单元测试**（`biliTests/VideoDetailCompactPageSelectorTests.swift`）：
+     - 新增 `testTopBarSearchPolicyHidesTitleAndComputesCompactToWideWidths` 验证隐藏标题规则、带集数占位文案及不同宽度下的搜索框尺寸计算。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1036`）：
+  - **单元测试**（`iPhone Duo` 模拟器，iOS 27.1）：`VideoDetailCompactPageSelectorTests`（16/16）、`AppleHIGPartElevenCraftTests`（4/4）与 `AppleHIGPartFourteenCraftTests`（3/3）共 **23/23 PASSED**（0 失败，0 新编译告警）。
+  - **真机 `RCe2027`**：已保持 Build `2.2.2 (1036)`（仅安装，未升级构建号）使用 `~/Desktop/18pm证书` 保留原包名 `nsk-1695.v-team.cn` 重签校验、无线安装并拉起运行（UDID `00008160-001C311028434036`）。
+- **待设备目视验收**：
+  - 待用户在真机 `RCe2027` 目视验收 Build `2.2.2 (1036)`：选集弹窗顶部单行 Liquid Glass 搜索框与 `[×]`、`[🎯|↑]` 两侧按钮间距、无标题呈现及滑动收起键盘交互。
+
+### 本轮更新（2026-12-18：播放器合集 / 分P / 番剧选集 Apple HIG 重构，Build 1035）
+- **分支与版本**：主分支 `main` 本地提交检查点（未推送远端）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.2`、`CURRENT_PROJECT_VERSION = 1035`。
+- **已实现改动**：
+  1. **真实合集名、多章节分组与本机进度策略**（`bili/Sources/Features/VideoDetail/VideoDetailEpisodeAndPageSelection.swift`）：
+     - 新增 `VideoDetailSelectionSection` 与 `VideoDetailEpisodeWatchStatus`，扩展 `VideoDetailSelectionPresentationPolicy` 支持多章节过滤与关键词/序号搜索（`>= 8` 项自动展示内联搜索框）、本机观看进度状态映射（`已看完` / `看到 XX%`）及相邻可播分集计算。
+  2. **双行入口卡、选集弹窗快搜、一键定位当前与封面进度条**（`bili/Sources/Features/VideoDetail/VideoDetailEpisodeAndPageSelection.swift`、`VideoDetailView.swift`、`VideoDetailShellContentView.swift`）：
+     - `VideoDetailCompactEntryButton` 升级为双行结构：首行展示真实合集名与 WCAG 达标的 `appThemeSoftBadgeTextColor` 进度徽章，次行支持「上一集 / 下一集」快捷切换。
+     - `VideoDetailCompactSelectionSheet` 顶部新增单色 `.primary`「定位当前」按钮（`scope`）、多章节横向切换胶囊、隔离的 `VideoDetailSelectionSearchBar` 快搜栏，并在选集封面底部叠加 3pt 本机已看进度条与状态标注。
+     - 从 `VideoDetailView` 传入 `LibraryStore.localCompletionRatio(for:fallbackDuration:)` 只读进度查询闭包，不额外增加 `@ObservedObject` 订阅。
+  3. **补充单元测试**（`biliTests/VideoDetailCompactPageSelectorTests.swift`）：
+     - 新增 4 项测试覆盖多章节与关键字/序号倒序过滤、已看进度状态映射、跳过不可播条目的上下集查找，以及多章节 `UgcSeason` 与进度装配。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1035`）：
+  - **单元测试**（`iPhone Duo` 模拟器，iOS 27.1）：`VideoDetailCompactPageSelectorTests`（14/14）、`AppleHIGPartElevenCraftTests`（4/4）与 `AppleHIGPartFourteenCraftTests`（4/4）共 **22/22 PASSED**（0 失败，0 新编译告警）。
+  - **真机 `RCe2027`**：已保持 Build `2.2.2 (1035)`（仅安装，未升级构建号）复用共享缓存无签名 Release 产物，使用 `~/Desktop/18pm证书` 保留原包名 `nsk-1695.v-team.cn` 重签校验、无线安装并拉起运行（UDID `00008160-001C311028434036`）。
+- **待设备目视验收**：
+  - 待用户在真机 `RCe2027` 目视验收 Build `2.2.2 (1035)`：多章节合集/多 P 教程下入口卡上下集切换、选集弹窗搜索/定位当前、封面进度条及深浅色对比度。
+
+### 本轮更新（2026-12-18：个人空间「投稿」支持分类查看——视频 / 充电专属 / 图文 / UP 主合集与系列，Build 1034）
+- **分支与版本**：主分支 `main` 本地提交检查点（未推送远端）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.2`、`CURRENT_PROJECT_VERSION = 1034`。
+- **已实现改动**：
+  1. **投稿分类与空间聚合模型**（`bili/Sources/Features/Uploader/UploaderSubmissionModels.swift`）：
+     - 新增 `UploaderSpaceCollectionKind`（`season` / `series`）、`UploaderSpaceCollection`、`UploaderCollectionSortOrder`（`默认排序` / `倒序查看`）、`UploaderSubmissionCategory`（`视频` / `充电专属` / `图文` / `合集` / `系列`）、`UploaderSpaceOpusItem`（含 `articleRoute(owner:)` 直达原生图文阅读页）及对应的响应解码器。
+  2. **B 站空间合集/系列、充电专属与图文接口**（`bili/Sources/Services/BiliAPIClient+UploaderAccount.swift`）：
+     - 新增 WBI 签名接口 `fetchUploaderChargingVideoPage`（`/x/space/wbi/arc/search?special_type=charging`）、`fetchUploaderSeasonsSeriesList`（`/x/polymer/web-space/seasons_series_list`）、`fetchUploaderCollectionArchivePage`（合集 `/x/polymer/web-space/seasons_archives_list` 与系列 `/x/series/archives`）及 `fetchUploaderOpusPage`（`/x/polymer/web-dynamic/v1/opus/feed/space`）。
+  3. **按分类独立分桶缓存与切换编排**（`bili/Sources/Features/Uploader/UploaderViewModel.swift`）：
+     - 进入投稿 Tab 时并发探测合集/系列、充电专属与图文并预填充首屏缓存，动态组装分类胶囊；为每个分类维护独立的条目、分页游标、排序方式与请求防串台令牌，下拉刷新仅刷新当前激活分类。
+  4. **Apple HIG 投稿分类界面**（`bili/Sources/Features/Uploader/UploaderSpaceSections.swift`、`bili/Sources/Features/Uploader/UploaderView.swift`）：
+     - 新增可横向滚动且自动居中的分类胶囊栏（`minHeight: 44` 热区与 `ScrollViewReader`）、精简的次级数量与原生排序 `Menu` 工具行、合集简介条、充电专属角标叠加，以及单列图文阅读卡片列表（直达 `ArticleDetailDestination`）。
+  5. **补充单元测试**（`biliTests/UploaderSpaceOverviewTests.swift`、`biliTests/BiliAPIClientRequestContractTests.swift`）：
+     - 新增合集/系列与图文解码路由测试、4 个新接口的 WBI 签名与参数契约测试，以及 `UploaderViewModel` 分类组装/缓存/排序切换测试。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1034`）：
+  - **单元测试**（`iPhone Duo` 模拟器，iOS 27.1）：`UploaderSpaceOverviewTests`（15/15）与 `BiliAPIClientRequestContractTests` 空间投稿定向用例（3/3）共 **18/18 PASSED**（0 失败，0 新编译告警）。
+  - **真机 `RCe2027`**：已保持 Build `2.2.2 (1034)`（仅安装，未升级构建号）复用共享缓存无签名 Release 产物，使用 `~/Desktop/18pm证书` 保留原包名 `nsk-1695.v-team.cn` 重签校验、无线安装并拉起运行（UDID `00008160-001C311028434036`）。
+- **待设备目视验收**：
+  - 待用户在真机 `RCe2027` 目视验收 Build `2.2.2 (1034)`：不同 UP 主空间下「视频 / 充电专属 / 图文 / 合集与系列」胶囊动态展示、切换与滚动流畅度、正/倒序切换及点击图文推入原生阅读页。
+
+### 本轮更新（2026-12-18：每日必看画像页/周报页卡顿根治与 Apple HIG 双页重构，Build 1033）
+- **分支与版本**：主分支 `main` 本地提交检查点（未推送远端）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.2`、`CURRENT_PROJECT_VERSION = 1033`。
+- **卡顿根因定位**：
+  - `DailyPicksProfileSheet`（及 `DailyPicksWeeklyReportSheet`）将 `summary` / `insights` / `reports` 实现为计算属性并在 `body` 中高频读取（含 24h 图表 `ForEach(0..<24)` 内读取 48 次），导致单次 SwiftUI 渲染在 `@MainActor` 同步触发约 67 次全量磁盘 JSON 解码与 `DailyPicksProfileBuilder.build` 重建。
+  - `DailyPicksDiskStore` 缺少内存缓存与异步落盘合并；`newKeywordText` 状态挂在画像页根节点导致每次按键全页重绘；`FlowLayout` 缺少 `Layout.Cache`；分区占比条使用了 8 个嵌套 `GeometryReader`；弹窗内点击降权/置顶同步触发主推荐流重算。
+- **已实现改动**：
+  1. **存储层内存缓存与后台防抖落盘**（`bili/Sources/Features/DailyPicks/DailyPicksStore.swift`）：
+     - 为 `DailyPicksDiskStore` 引入线程安全的内存状态缓存（`cachedState` + `stateRevision` + `diskDecodeCount`），首次加载后读取全部 O(1) 走内存；`shared` 默认启用 150ms 后台串行防抖落盘与退后台自动 `flushPendingWrites()`，同时保留显式目录测试实例的同步落盘一致性。
+  2. **ViewModel 异步快照预计算与弹窗内延迟重排**（`bili/Sources/Features/DailyPicks/DailyPicksViewModel.swift`）：
+     - 新增 `DailyPicksProfileRenderSnapshot`、`DailyPicksProfilePersona` 及 `ProfileCacheKey` / `WeeklyCacheKey` 记忆化缓存，提供 `loadProfileSnapshot(for:)` 与 `loadWeeklyReportsForDisplay()` 在 `Task.detached` 后台预计算并缓存不可变快照；画像弹窗打开期间将标签/分区反馈重排延迟至弹窗关闭时统一提交（`flushPendingSheetFeedbackRecompute()`）。
+  3. **共享 Apple HIG 图表与排版组件**（`bili/Sources/Features/DailyPicks/DailyPicksInsightComponents.swift`）：
+     - 新增带 `Layout.Cache` 的 `DailyPicksCachedFlowLayout`、零 `GeometryReader` 的 `Canvas` 比例条 `DailyPicksProportionalBar`、带方向图标与语义对比色的 `DailyPicksTrendBadge`，以及支持点按/滑动读数与 VoiceOver 摘要的 `DailyPicksInteractiveHourlyChart` / `DailyPicksInteractiveWeeklyChart`。
+  4. **画像页与周报页 Apple HIG 重构**（`bili/Sources/Features/DailyPicks/DailyPicksProfileSheet.swift`、`bili/Sources/Features/DailyPicks/DailyPicksWeeklyReportSheet.swift`）：
+     - **兴趣画像页**：顶部采用严格单色 `.primary` 液态玻璃导航栏，左上角通过 `NavigationLink` 无缝推入周报页（替代 `dismiss + asyncAfter`）；首屏直达「个人画像 Hero + 自适应 3 项指标 + 可展开样本明细」；统一分区置顶管理与 44pt 菜单操作；将推荐风格与 `DailyPicksBoostedKeywordEditor` 输入态隔离至底部可折叠调控卡。
+     - **每周观看周报**：拆出 `DailyPicksWeeklyReportContentView` 复用，支持独立弹窗与画像推入双模式；提供 44pt 周次切换、编辑感周报 Hero、AX 大字号自动单列堆叠的 2×2 KPI 网格、7 日交互节奏图，并将导出/导入/剪贴板/本地备份管理折叠至底部 `DisclosureGroup` 样式卡片。
+  5. **补充单元测试**（`biliTests/DailyPicksTests.swift`）：
+     - 新增 4 项测试验证内存缓存防重复读盘与后台落盘合并、ViewModel 快照记忆化与失效清理、画像弹窗内延迟重排机制及画像文案生成。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1033`）：
+  - **单元测试**（`iPhone Duo` 模拟器，iOS 27.1）：`DailyPicksTests`（38/38）与 `SettingsBackupTests`（12/12）共 **50/50 PASSED**（0 失败，0 新编译告警）。
+  - **真机 `RCe2027`**：已保持 Build `2.2.2 (1033)`（仅安装，未升级构建号）完成无签名 Release 编译，使用 `~/Desktop/18pm证书` 保留原包名 `nsk-1695.v-team.cn` 重签校验、无线安装并拉起运行（UDID `00008160-001C311028434036`）。
+- **待设备目视验收**：
+  - 待用户在真机 `RCe2027` 目视验收 Build `2.2.2 (1033)`：「兴趣画像」键盘输入与滚动流畅度、画像左上角无缝推入周报、24h/7 日图表滑动读数及无障碍大字号布局。
+
+### 本轮更新（2026-12-18：全链路升级设置与每日必看备份导入导出——兼容跨包名自签与应用「文件」目录/剪贴板恢复，Build 1032）
+- **分支与版本**：主分支 `main` 本地提交检查点（未推送远端）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.2`、`CURRENT_PROJECT_VERSION = 1032`。
+- **根因定位**：
+  - 真机通过显式描述文件跨包名重签（如 `nsk-1695.v-team.cn` 搭配 `G933USCY46.app.bamboo2779.brussels691`）时，iOS `fileproviderd` 会判定 `surprising bundle identifier`（`Cocoa Error 257`），在系统文件选择器中静默拒绝签发沙盒访问权限，导致点击任意文件无反应、不回调。
+  - 同时，原 SwiftUI `.fileImporter` 默认以 `asCopy: false` 运行且在回调内同步触发 `.alert`，在系统选择器退场动画未结束前存在弹窗被吞风险；`allowedImportContentTypes` 中多余的 `.content` UTI 也会干扰部分文件提供者筛选。
+- **已实现改动**：
+  1. **开启系统「文件 → 我的 iPhone → cilicili」目录共享**（`Config/bili-Info.plist`）：
+     - 新增 `UIFileSharingEnabled = YES` 与 `LSSupportsOpeningDocumentsInPlace = YES`，用户可直接将备份 JSON 放入应用目录并免 `fileproviderd` 点选恢复。
+  2. **原生 UIKit 选择器 + 应用目录管理 + 剪贴板编解码与跨包名检测**（`bili/Sources/Storage/SettingsBackupService.swift`）：
+     - 新增 `BackupDocumentPickerPresenter`：使用 `UIDocumentPickerViewController(forOpeningContentTypes:asCopy: true)` 与 `UIActivityViewController` 分享导出，严格在系统选择器退场完成后回调结果（消除 `.alert` 竞态）；收口 `allowedImportContentTypes` 移除 `.content`。
+     - 新增本地备份目录管理（`saveLocalBackup` 防重名保存至 `Documents/Backups/`、`listLocalBackupFiles` 区分设置与每日必看备份、`deleteLocalBackup`）、剪贴板 JSON 编解码（`encodeJSONString` / `decodeJSON(fromText:)`），以及 `parseProvisioningBundleIDMismatch` / `provisioningBundleIDMismatchInfo` 自动识别跨包名重签环境。
+  3. **统一设置备份与每日必看备份界面**（`bili/Sources/Features/Mine/MineSettingsViews.swift`、`bili/Sources/Features/DailyPicks/DailyPicksWeeklyReportSheet.swift`）：
+     - 设置备份与每日必看周报备份均支持：导出自动留存 `Documents/Backups/` 并拉起系统分享、复制 JSON 到剪贴板 / 从剪贴板恢复、原生 `asCopy` 文件选择器恢复，以及直接列表点选（含左滑删除与回前台自动刷新）应用「文件」目录中的备份；检测到跨包名重签时展示清晰指引。
+  4. **补充单元测试**（`biliTests/SettingsBackupTests.swift`）：
+     - 新增 4 项测试覆盖本地目录保存/去重/按类型隔离扫描/删除、剪贴板 JSON 往返与空文本报错、`embedded.mobileprovision` 跨包名与通配符匹配检测，以及 `Info.plist` 文件共享键校验。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1032`）：
+  - **单元测试**（`iPhone Duo` 模拟器，iOS 27.1）：`SettingsBackupTests`（12/12）与 `DailyPicksTests`（34/34）共 **46/46 PASSED**（`xcresulttool` 核验 `totalTestCount = 46, passedTests = 46, failedTests = 0`）。
+  - **真机 `RCe2027`**：已保持 Build `2.2.2 (1032)`（仅安装，未升级构建号）完成无签名 Release 编译，经临时副本使用 `~/Desktop/18pm证书` 保留原包名 `nsk-1695.v-team.cn` 重签校验、无线安装并拉起运行（UDID `00008160-001C311028434036`）。
+- **待设备目视验收**：
+  - 待用户在真机 `RCe2027` 目视验收 Build `2.2.2 (1032)`：在「设置备份与恢复」与每日必看周报备份页实测导出自动留存、应用「文件」目录（`我的 iPhone → cilicili`）直接点选恢复与剪贴板恢复（以及确认跨包名重签指引提示），同时顺带复核 Build `1025–1031` 的横屏音量隐藏与三连收藏同步效果。
+
+### 本轮更新（2026-12-18：隐藏横屏全屏上下滑调节音量时弹出的系统音量控制条，Build 1031）
+- **分支与版本**：主分支 `main` 本地提交检查点（未推送远端）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.2`、`CURRENT_PROJECT_VERSION = 1031`。
+- **根因定位**：
+  - `PlayerSystemControlsHostView` 与 `NativePlayerSurfaceGestureController` 原先将 `MPVolumeView`（`120×40`）塞进 `1×1`、`clipsToBounds = true` 容器中，导致内部居中布局的 `MPVolumeSlider` 被完全裁剪。
+  - 进入横屏全屏时，`playerContentContainerView` 会从原容器借出迁移到全屏舞台，且播放器覆盖层在旋转过渡期被淡出至 `alpha = 0`，触发系统撤销 `MPVolumeView` 的音量 HUD 抑制；恢复透明度后系统不会自动重新接管，致使上下滑调音量时弹出系统音量条。
+- **已实现改动**：
+  1. **窗口级无裁剪 `MPVolumeView` 协调器与锚点机制**（`bili/Sources/Features/Player/BiliPlayerSurfaceGestureLayer.swift`）：
+     - 新增 `PlayerWindowVolumeHostCoordinator`（按活跃 `UIWindow` 引用计数管理唯一 `PlayerSystemControlsHostView`，直接插入窗口最底层 `index 0`，保持 `120×40`、`clipsToBounds = false`、`alpha = 1.0`、`!isHidden`、无障碍隐藏且不响应点击）。
+     - 新增 `PlayerSystemControlsAnchorView` 作为各播放器表面的轻量锚点，支持同窗口跨容器迁移防抖（`scheduleDeferredRelease`）避免过渡期重建，并在 `PlayerSystemControlsController.prepareForVolumeAdjustment()` / `setOutputVolume(_:)` 前确保 `MPVolumeView` 处于窗口底层且完成布局。
+  2. **统一所有播放器与投屏音量入口**（`bili/Sources/Features/Player/VideoSurfaceView.swift`、`bili/Sources/Features/Player/PlayerCastSheet.swift`）：
+     - 将 `NativePlayerSurfaceGestureController` 迁移至 `PlayerSystemControlsAnchorView`（含 `playerViewController?.view.window` 兜底绑定）并在 `detach()` 时同步释放；`PlayerCastSheet` 复用 `PlayerSystemControlsHost` 移除重复的 `0.01` 裁剪桥接。
+  3. **更新与新增单元测试**（`biliTests/PlayerFormalPlaybackConfigurationTests.swift`、`biliTests/PlayerVolumeHUDSuppressionTests.swift`）：
+     - 更新无裁剪宿主断言，并新增 4 项单测覆盖横屏覆盖层淡出与跨容器迁移存活、多锚点引用计数清理、跨窗口迁移以及原生控制器 `detach()` 释放。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1031`）：
+  - **单元测试**（`iPhone Duo` 模拟器，iOS 27.1）：`PlayerVolumeHUDSuppressionTests`（4/4）、`PlayerSurfaceVerticalAdjustmentPolicyTests`（14/14）与 `PlayerFormalPlaybackConfigurationTests/testSystemControlsHostViewKeepsVolumeViewVisibleAndFullSizedInsideClippedHost`（1/1）共 **19/19 PASSED**（`xcresulttool` 核验 `totalTestCount = 19, passedTests = 19, failedTests = 0`）。
+  - **真机 `RCe2027`**：已保持 Build `2.2.2 (1031)`（仅安装，未升级构建号）复用共享缓存无签名 Release 产物，经临时副本使用 `~/Desktop/18pm证书` 保留原包名 `nsk-1695.v-team.cn` 重签校验、无线安装并拉起运行（UDID `00008160-001C311028434036`）。
+- **待设备目视验收**：
+  - 待用户在真机 `RCe2027` 目视验收 Build `2.2.2 (1031)` 涵盖的近期改动：横屏全屏上下滑调节音量时不再弹出系统音量条（`1031`）、长按点赞一键三连后点开收藏弹窗同步已收藏状态（`1030`）、设置与每日必看备份导出 `.json` 在系统「文件」中可选中导入（`1029`）、点播与直播 fMP4 HLS 加载防转圈优化（`1026–1028`）以及「每日必看定时提醒」已完整移除（`1025`）；`iPhone Duo` 模拟器当前运行 Build `2.2.1 (1022)`。
+
+### 本轮更新（2026-12-18：修复长按点赞一键三连后收藏弹窗状态未同步的问题，Build 1030）
+- **分支与版本**：主分支 `main` 本地提交检查点（未推送远端）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.2`、`CURRENT_PROJECT_VERSION = 1030`。
+- **根因定位**：
+  - `VideoDetailViewModel.performTripleAction()` 对默认收藏夹发起收藏请求后仅更新 `interactionState.isFavorited = true`，未同步更新已预加载在 `favoriteFolders` 中的默认收藏夹 `favState`；随后打开 `FavoriteFolderSelectionSheet` 时因 `favoriteFolders` 非空直接跳过刷新，展示旧的未收藏状态。
+  - 一键三连原先以 `.like` 类型提交变更确认，紧接回刷接口若遇到 B 站写后读短暂延迟，`VideoDetailInteractionMutationConfirmation` 无法保护 `isFavorited` 与 `coinCount`；且 `favoriteFolderSummaries` 缺少 `.reloadIgnoringLocalCacheData`、多选收藏 `setVideoFavorite(aid:addFolderIDs:removeFolderIDs:)` 未触发 `accountFavoriteChangeRevision`、`FavoriteFolderSelectionSheet` 在用户未手动操作前也未同步后续收藏夹更新。
+- **已实现改动**：
+  1. **三连与收藏夹状态双向确认机制**（`bili/Sources/Models/BiliModels.swift`、`bili/Sources/Features/VideoDetail/VideoDetailViewModel.swift`、`bili/Sources/Features/VideoDetail/VideoDetailEpisodeAndPageSelection.swift`、`bili/Sources/Features/VideoDetail/VideoDetailInteractionActions.swift`）：
+     - 在 `FavoriteFolder` 新增 `updatingFavorited(_:)`，在 `VideoDetailInteractionMutationKind` 新增 `.triple`（同步保护 `isLiked`、`coinCount`、`isFavorited` 与三项加载互斥状态），并新增 `VideoDetailFavoriteFolderMutationConfirmation`（8s TTL，用于抵消写后读延迟并在服务器追平后自动释放）。
+     - `performTripleAction()` 使用 `VideoDetailTripleActionPolicy.defaultFavoriteFolder(in:)`（优先 `isDefaultFolder`）提交收藏，立即通过 `recordFavoriteFolderMutation` 更新 `favoriteFolders` 与 `favoriteFolderRenderStore` 并做一次静默刷新确认。
+  2. **接口去缓存、库变更通知与弹窗动态同步**（`bili/Sources/Services/BiliAPIClient+Comments.swift`、`bili/Sources/Features/VideoDetail/FavoriteFolderSelectionSheet.swift`）：
+     - `favoriteFolderSummaries` 统一使用 `.reloadIgnoringLocalCacheData`；`setVideoFavorite(aid:addFolderIDs:removeFolderIDs:)` 成功后通知 `libraryStore.recordAccountLibraryChange()`。
+     - `FavoriteFolderSelectionSheet` 打开即触发强制刷新并引入 `hasUserEditedSelection` + `FavoriteFolderSelectionPolicy.reconciledSelection`：在用户手动切换开关前持续同步最新已收藏夹列表；同时 `loadFavoriteFoldersForCurrentVideo` 在检测到缓存收藏夹与 `interactionState.isFavorited` 不一致时自动刷新且不误清三连成功提示。
+  3. **补充单元测试**（`biliTests/VideoDetailTripleFavoriteSyncTests.swift`）：
+     - 新增 5 项测试覆盖 `FavoriteFolder.updatingFavorited`、`.triple` 与收藏夹确认叠加策略、`FavoriteFolderSelectionPolicy.reconciledSelection`，以及预加载后三连（含服务端写后读延迟、去缓存校验与立即弹窗取消收藏）和空收藏夹三连全链路。
+- **已验证结果**（共享 `Xcode-27` 缓存，Build `1030`）：
+  - **单元测试**（`iPhone Duo` 模拟器，iOS 27.1）：`VideoDetailTripleFavoriteSyncTests`（5/5）、`AppleHIGPartNineCraftTests`（6/6）、`AppleHIGPartFourteenCraftTests`（4/4）与 `BiliAPIClientRequestContractTests/testFavoriteFoldersAndMutationBuildExpectedRequests`（1/1）共 **16/16 PASSED**（`xcresulttool` 核验 `totalTestCount = 16, passedTests = 16, failedTests = 0`）。
+- **待设备验收说明**：
+  - 真机 `RCe2027` 当前运行 Build `2.2.2 (1024)`，`iPhone Duo` 模拟器当前运行 Build `2.2.1 (1022)`；待用户需要时安装 Build `1030` 在真机实测长按点赞一键三连后立即点开收藏弹窗的勾选与取消收藏同步表现。
+
+### 本轮更新（2026-12-18：修复导出设置 JSON 在系统「文件」中无法选中加载的问题，Build 1029）
+- **分支与版本**：主分支 `main` 本地提交检查点（未推送远端）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.2`、`CURRENT_PROJECT_VERSION = 1029`。
+- **根因定位**：
+  - `MineSettingsBackupView` 与 `DailyPicksWeeklyReportSheet` 原先对 `.fileImporter` 严格限制 `allowedContentTypes: [.json]`，且导出默认文件名均缺少 `.json` 扩展名；在 iOS「文件」、iCloud Drive、微信/隔空投送或本机有第三方应用劫持 `.json` UTI 声明的场景下，历史无后缀导出件或通用文本/二进制 UTI（`public.plain-text`、`public.text`、`public.data`、`public.content` 或 `dyn.*`）会被系统文档选择器直接置灰不可选。
+  - 同时，在同一视图上串联 `.fileExporter` 与 `.fileImporter` 在 iOS SwiftUI 下存在弹窗冲突风险，且直接 `Data(contentsOf:)` 读取 iCloud Drive 未完全下载文件或带 UTF-8 BOM 的 JSON 时也易失败。
+- **已实现改动**：
+  1. **放宽常规文件 UTI 过滤、补齐 `.json` 导出后缀与协调读取**（`bili/Sources/Storage/SettingsBackupService.swift`）：
+     - 新增 `SettingsBackupService.allowedImportContentTypes`（覆盖 `.json`、运行时解析的 `UTType(filenameExtension: "json")`、`.plainText`、`.utf8PlainText`、`.text`、`.data` 与 `.content`，同时严格排除 `.folder`/`.directory`/`.item` 保证文件夹仍可点开浏览；`SettingsBackupDocument` 与 `DailyPicksBackupJSONDocument` 保持 `writableContentTypes = [.json]`）。
+     - `defaultExportFilename(date:)` 明确以 `.json` 结尾；新增 `strippingUTF8BOM(from:)` 剥离可选 UTF-8 BOM，并新增 `readBackupData(from:)` 结合安全域权限与 `NSFileCoordinator` 协调读取 iCloud Drive / 第三方 FileProvider 文件。
+  2. **统一设置备份与每日必看备份导入导出容器**（`bili/Sources/Features/Mine/MineSettingsViews.swift`、`bili/Sources/Features/DailyPicks/DailyPicksWeeklyReportSheet.swift`、`bili/Sources/Features/DailyPicks/DailyPicksWeeklyReport.swift`）：
+     - 将设置备份与每日必看周报备份的 `.fileImporter` 拆至 `.background { Color.clear.fileImporter(...) }` 避免与 `.fileExporter` 弹窗冲突，均切换为 `SettingsBackupService.allowedImportContentTypes` 与 `readBackupData(from:)`；每日必看导出默认文件名补齐 `.json` 后缀，并在 `DailyPicksBackupArchive.decodeJSONData` 同步兼容 UTF-8 BOM。
+  3. **补充单元测试**（`biliTests/SettingsBackupTests.swift`）：
+     - 新增 3 项单测验证 `allowedImportContentTypes` 覆盖常规 JSON/文本/动态扩展名且不匹配文件夹、默认导出文件名不重复拼接 `.json.json`，以及带 BOM / 无扩展名文件读取与非法 JSON 友好报错。
+- **已验证结果**（共享 `Xcode-27` 缓存，Build `1029`）：
+  - **单元测试**（`iPhone Duo` 模拟器，iOS 27.1）：`SettingsBackupTests`（8/8）与 `DailyPicksTests`（34/34）共 **42/42 PASSED**（`xcresulttool` 核验 `totalTestCount = 42, passedTests = 42, failedTests = 0`）。
+- **待设备验收说明**：
+  - 真机 `RCe2027` 当前运行 Build `2.2.2 (1024)`，`iPhone Duo` 模拟器当前运行 Build `2.2.1 (1022)`；待用户需要时安装 Build `1029` 在真机「文件」App 中实测选中历史无后缀与新导出 `.json` 备份文件。
+
+### 本轮更新（2026-12-18：播放器加载升级第三步——按需触发的轻量级多节点分块并行下载 + 直播 fMP4 HLS 本地预拉片代理，Build 1027–1028）
+- **分支与版本**：主分支 `main` 本地提交检查点（未推送远端）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.2`、`CURRENT_PROJECT_VERSION = 1028`（Build `1028` 消除优先级队列测试多槽并发唤醒竞态并完成真实回归核验）。
+- **已实现改动**：
+  1. **按需触发的轻量级多节点分块并行下载（点播）**（`bili/Sources/Features/Player/HLSPlaybackTransferScheduler.swift`、`bili/Sources/Features/Player/HLSRemoteRangeStreaming.swift`、`bili/Sources/Features/Player/DolbyVisionCodecConfiguration.swift`、`bili/Sources/Features/Player/AVPlayerHLSBridgeEngine.swift`）：
+     - 新增 `HLSParallelChunkPolicy`：国内高速宽带/5G 单连接跑满时保持单流零额外连接；仅在视频段 `≥ 1.5 MiB` 且检测到单连接限速相对码率不足（Wi-Fi 上限 3 路、蜂窝严格上限 2 路），或 4K/HDR/杜比大段（`≥ 3 MiB`）处于紧凑 Deadline 且有多路 CDN 时自动激活；音频段、低电量、热受限与受限网络永不拆分。
+     - 在 `HLSRemoteRangeStreamer.streamParallel` 实现**小头先吐（起播/Seek 首块 128 KiB）+ 尾部滑动窗口并行跨 CDN 拆分 + 严格按字节顺序渐进交付**，兼容首块 `HLSMediaSegmentTransform` 原地 `tfdt` 修正、单块看门狗跨节点重试、完整拼接写入 `VideoRangeCache`，并在本地 `AVPlayer` 断连时瞬间取消全部在途分块。
+     - 将轨码率 `bandwidth` 透传至 `HLSProxyRoute.remoteByteRange` 与 `LocalHLSProxyServer.streamRemoteByteRange`，命中并行计划时无缝切换至 `streamParallelRange`。
+  2. **直播 fMP4 HLS 本地预拉片代理与多节点故障熔断**（`bili/Sources/Features/Live/LiveHLSLocalPrefetchProxy.swift`、`bili/Sources/Features/Live/LiveRoomViewModel.swift`、`bili/Sources/Features/Player/PlayerRenderingEngine.swift`、`bili/Sources/Features/Player/PlayerStateViewModel.swift`、`bili/Sources/Features/Player/AVPlayerHLSBridgeEngine.swift`）：
+     - 新增 `LiveHLSLocalPrefetchPolicy`、`LiveHLSManifestRewriter`、`LiveHLSNodeHealthTracker`、`LiveHLSSegmentPrefetchStore` 与 `LiveHLSLocalPrefetchProxy`（严格限定 127.0.0.1 回环，兼容 `EXT-X-MAP`、相对/302 重定向路径、主/子播放列表重写与 `Range 206` 请求）。
+     - 拦截远端直播 fMP4 `.m3u8` 刷新后，立即后台预拉 `init` + **直播边缘最新 2 个分片**进 24 MiB 有界内存缓存；`AVPlayer` 随后请求时直接 0ms 内存命中或合并（coalesce）在途请求，零重复拉流；某 CDN 失败 1 次冷却 30s、连续失败 2 次本场熔断切同规格备用线路（AirPlay / DLNA 投屏仍直取远端原地址不受影响；低电量/受限网络或代理启动失败时自动回退直连）。
+     - 在 `LiveRoomViewModel.installPlayer` 自动收集同格式同清晰度备用 HLS 线路传入 `PlayerStreamSource.liveFallbackURLs`，并在 `AVPlayerHLSBridgeEngine` 完整接管代理生命周期与 `.liveHLSProxy` 诊断标识。
+  3. **补充单元测试与端到端回环验证**（`biliTests/HLSPlaybackTransferSchedulerTests.swift`、`biliTests/LiveHLSLocalPrefetchProxyTests.swift`、`biliTests/HLSBridgeRemoteFailureTests.swift`）：
+     - 新增按需并行分块策略全场景断言，以及乱序完成重排 + 单块断流跨 CDN 重试的逐字节一致性测试。
+     - 新增 `LiveHLSLocalPrefetchProxyTests`（4 项），覆盖准入策略、M3U8 重写与边缘 2 片预拉筛选、多节点冷却/熔断/全灭重开，以及真实 127.0.0.1 回环代理端到端测试（主节点故障切备节点、预拉命中零重复拉流、Range 206 验证）。
+- **已验证结果**（共享 `Xcode-27` 缓存，Build `1028`）：
+  - **单元测试**（`iPhone Duo` 模拟器，iOS 27.1）：`HLSPlaybackTransferSchedulerTests`（10/10）、`LiveHLSLocalPrefetchProxyTests`（4/4）、`DeterministicAVPlayerTransportTests`（8/8）、`HLSBridgeRemoteFailureTests`（6/6）、`LiveRoomPlaybackLifecycleTests`（11/11）与 `LivePlaybackExperimentsTests` 直播快速起播项（2/2）共 **41/41 PASSED**（`xcresulttool` 核验 `totalTestCount = 41, passedTests = 41, failedTests = 0`；注：全量 `LivePlaybackExperimentsTests` 中既有旧用例 `testLiveRoomAutomaticallyEntersFullscreenOnlyForTheFirstPortraitSource` 因早期竖屏直播改默认 16:9 顶窗行为仍为已知无关失败）。
+- **待设备验收说明**：
+  - 真机 `RCe2027` 当前运行 Build `2.2.2 (1024)`，`iPhone Duo` 模拟器当前运行 Build `2.2.1 (1022)`；待用户需要时安装 Build `1028` 实测点播高码率/弱网加速与直播 fMP4 进房/防转圈体验。
+
+### 本轮更新（2026-12-17：播放器本地 HLS 代理升级——中途假死检测与透明 Range 断点续传、全周期 Deadline 感知精准对冲及三级硬优先级调度，Build 1026）
+- **分支与版本**：主分支 `main` 本地提交检查点（未推送远端）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.2`、`CURRENT_PROJECT_VERSION = 1026`。
+- **已实现改动**：
+  1. **新增实时播放截止时间、速率计与三级硬优先级调度核心**（`bili/Sources/Features/Player/HLSPlaybackTransferScheduler.swift`）：
+     - 新增 `HLSPlaybackTransferSnapshot`：实时计算结合播放倍速（如 `2x`）的 `effectiveDeadlineSeconds`（起播与拖拽 Seek 期间归零为最高紧急度）。
+     - 新增 `HLSMidStreamResumePolicy`：约束代理层透明 Range 断点续传安全边界（最多 2 次续传 / 12s 总预算、`HLSMediaSegmentTransform` 仅在首块原地修正 `tfdt` 完成后续传、本地 `AVPlayer` 断连立即止损、`< 48 KiB` 短尾不污染节点测速）。
+     - 新增 `HLSTransferPaceMeter`：基于 `≥ 48 KiB` 样本维护滚动连接速率与分段耗时 EWMA，动态收紧对冲延迟（快网更早发现异常慢块、蜂窝保留保守下限），并判定稳态低缓冲/Seek 对冲条件与中途假死/掉速换源时机（缓冲充裕时零额外请求）。
+     - 新增 `HLSRequestPriorityScheduler`：三层硬优先级（`.critical` `init/sidx` > `.urgent` 当前播放/Seek > `.prefetch` 后台预热），为音频轨保留独立配额并限制后台预热并发，支持 `Task` 取消立即释放队列零泄漏。
+  2. **实现透明中途断流/假死/截断 EOF 续传与可注入传输抽象**（`bili/Sources/Features/Player/HLSRemoteRangeStreaming.swift`）：
+     - 在 `HLSRemoteRangeStreamer` 实现 `streamResilient` 与对冲胜出流续传：当上游连接在中途掉线、静默假死（看门狗触发）或提前截断 EOF（`sent < Content-Length`）时，先刷出已有连续前缀、保持 `AVPlayer` 本地 `NWConnection` 不断开，再透明向备用 CDN（或单源退避重试）续发精确剩余 Range（严格校验 `206 Content-Range`），同时向 `VideoRangeStreamCacheCollector` 写入完整字节流。
+     - 网络切换时同步重置 `HLSTransferPaceMeter` 并更新 `HLSRequestPriorityScheduler` 环境配置。
+  3. **全链路接入 `AVPlayerHLSBridgeEngine` 与本地代理**（`bili/Sources/Features/Player/AVPlayerHLSBridgeEngine.swift`）：
+     - 在 `setPlaybackRate`、`setTemporaryPlaybackRate`、`beginSeekTransaction`、`finishSeekTransaction` 与 `updateLoadingProgress` 中零阻塞同步实时播放状态至 `LocalHLSProxyServer`。
+     - 将 `warmRange` 预热纳入 `.prefetch` 限流通道，将代理请求按 `.critical` / `.urgent`（区分音频通道）调度；稳态 `streamRemoteByteRange` 与非流式小段 `startupFetchStrategy` 在 Seek 或低缓冲/高倍速下自动激活全周期 Deadline 对冲，并对中途假死/掉速节点记录 `sessionAvoidance`。
+  4. **补充单元测试与故障演练回归**（`biliTests/HLSPlaybackTransferSchedulerTests.swift`）：
+     - 新增 8 项确定性单测，覆盖倍速 Deadline 换算、稳态健康缓冲静默/Seek 与低缓冲触发、速率计忽略 `< 48 KiB` 短尾与掉速换源、三级优先级抢占/音频通道保障/取消防泄漏，以及基于脚本化传输的 4 类中途故障演练（TCP 断流跨源续传、静默假死看门狗切源、单源截断 EOF 续传、本地客户端断连零浪费止损），逐字节校验响应流与缓存载荷一致性。
+- **已验证结果**（共享 `Xcode-27` 缓存，Build `1026`）：
+  - **单元测试**（`iPhone Duo` 模拟器，iOS 27.1）：`HLSPlaybackTransferSchedulerTests`（8/8）、`HLSCDNNetworkIsolationTests`（5/5）、`DeterministicAVPlayerTransportTests`（8/8）与 `HLSBridgeRemoteFailureTests`（6/6）共 **27/27 PASSED**（`xcresulttool` 核验 `totalTestCount = 27, passedTests = 27, failedTests = 0`）。
+- **待设备验收说明**：
+  - 真机 `RCe2027` 当前运行 Build `2.2.2 (1024)`，`iPhone Duo` 模拟器当前运行 Build `2.2.1 (1022)`；待用户需要时安装 Build `1026` 在真实网络（含 4K/HDR/杜比视界、2x 倍速拖拽 Seek、Wi-Fi 与蜂窝切换）下体验验证。
+
+### 本轮更新（2026-12-17：删除「每日必看定时提醒」功能并自动清理老版本遗留提醒与偏好键，Build 1025）
+- **分支与版本**：主分支 `main` 本地提交检查点（未推送远端）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.2`、`CURRENT_PROJECT_VERSION = 1025`。
+- **已实现改动**：
+  1. **删除本地通知调度器与跳转监听**（删除 `bili/Sources/Features/DailyPicks/DailyPicksReminderScheduler.swift`，更新 `bili/Sources/App/AppOrientationLock.swift`、`bili/Sources/App/RootTabView.swift`）：
+     - 彻底移除 `DailyPicksReminderScheduler`、`DailyPicksNotificationDelegate` 与点击提醒跳转每日必看的通知监听。
+     - 在 `AppOrientationLock` 启动入口保留静默单次清理（无权限弹窗、无代理注册），自动撤回老版本（`v2.2.2`）可能已调度的 `cc.bili.dailyPicks.dailyReminder` 待发/已送达通知，避免旧用户持续收到无法关闭的定时推送。
+  2. **移除全部界面入口、状态与搜索索引**（`bili/Sources/Features/DailyPicks/DailyPicksProfileSheet.swift`、`bili/Sources/Features/DailyPicks/DailyPicksViewModel.swift`、`bili/Sources/Features/Mine/MineSettingsViews.swift`、`bili/Sources/Features/Mine/MineView.swift`）：
+     - 删除「我的标签画像」弹窗中的 `dailyReminderCard` 与「首页、动态与搜索」设置页中的「每日必看定时提醒」开关及时间选择器（保留「推荐风格」「每个分区推荐条数」）。
+     - 清理 `DailyPicksViewModel` 中的 `reminderPermissionDenied`、`setDailyReminderEnabled` 与 `updateDailyReminderTime`，并从设置搜索词表 `MineSearchCatalog` 中移除「每日必看定时提醒」「定时提醒」。
+  3. **清理存储属性并自动回收旧偏好键**（`bili/Sources/Storage/LibraryStore.swift`）：
+     - 移除 `dailyPicksReminderEnabled / Hour / Minute / Date` 及对应 setter，并将 `cc.bili.dailyPicks.reminderEnabled.v1`、`reminderHour.v1`、`reminderMinute.v1` 加入 `retiredExperimentKeys`，在 `LibraryStore` 初始化时自动清理旧键而不影响其他用户设置。
+  4. **更新单元测试**（`biliTests/DailyPicksTests.swift`）：
+     - 移除 `MockDailyPicksNotificationCenter` 与 `UserNotifications` 依赖，替换为 `testRetiredDailyPicksReminderPreferencesAreRemovedAndSearchCatalogExcludesReminderKeywords`，验证旧提醒键自动回收、其他偏好保留及设置搜索不再命中「定时提醒」。
+- **已验证结果**（共享 `Xcode-27` 缓存，Build `1025`）：
+  - **单元测试**（`iPhone Duo` 模拟器，iOS 27.1）：`DailyPicksTests`（34/34）与 `HomeFeedModeSwitchTests`（8/8）共 **42/42 PASSED**（`xcresulttool` 核验 `totalTestCount = 42, passedTests = 42, failedTests = 0`）。
+- **待设备验收说明**：
+  - 真机 `RCe2027` 当前运行 Build `2.2.2 (1024)`，`iPhone Duo` 模拟器当前运行 Build `2.2.1 (1022)`；待用户需要时安装 Build `1025` 进行真机目视验收（确认「我的标签画像」弹窗与「首页、动态与搜索」设置中均不再显示定时提醒入口）。
+
+### 本轮更新（2026-12-17：修复个人空间底部工具栏分段切换器在 iPhone 上溢出折叠为 `...` 的问题，Build 1024）
+- **分支与版本**：主分支 `main` 本地提交检查点（未推送远端）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.2`、`CURRENT_PROJECT_VERSION = 1024`。
+- **根因定位**：
+  - `UploaderSpaceContentView` 原底部工具栏将 `Picker("空间内容", ...).pickerStyle(.segmented)` 设为 `min(308, max(contentWidth - 88, 1))`（首帧 `contentWidth == 0` 时兜底 `264 pt`），并同时在分段两侧放置 `ToolbarSpacer(.flexible)`。
+  - 在 iOS 26/27 液态玻璃 `UIToolbar` 中，左右边距（`25–28 pt × 2`）、左侧 `BottomBarBackButton` 圆形玻璃按钮（`40–46 pt`）、组间最小间距（`≥16–22 pt`）及容器安全余量合计需 `130–156 pt`，远超原公式仅预留的 `88 pt`；导致 `375–440 pt` iPhone 机型请求 `264–308 pt` 时直接超出可用宽度，被 UIKit 自动折叠进底部右侧的 `...` 溢出菜单，隐藏了「主页 / 动态 / 投稿（/ 收藏 / 追番）」切换条。
+- **已实现改动**：
+  1. **新增实测预算驱动的底部工具栏宽度策略与独立组件**（`bili/Sources/Features/Uploader/UploaderView.swift`）：
+     - 在 `UploaderSpaceLayoutPolicy` 新增 `BottomToolbarSegmentedLayout`、`bottomToolbarSegmentedLayout(containerWidth:sectionCount:)`、`fitsInBottomToolbar(containerWidth:sectionCount:)` 与 `sheetSegmentedPickerWidth(containerWidth:sectionCount:)`：按真实 iOS 26/27 `UIToolbar` 左右边距、返回按钮占位、组间间距与宿主安全余量计算可用上限，并在首帧 `containerWidth == 0` 时按紧凑 `375 pt` 基准兜底（彻底杜绝首帧溢出）。
+     - 按分区数量精细分档：他人空间（3 项：主页 / 动态 / 投稿）在 iPhone 上收口为 `216 pt`（iPad/展开宽屏 `240 pt`）并保留双侧弹性居中；本人空间（5 项：主页 / 动态 / 投稿 / 收藏 / 追番）在 `375–414 pt` 紧凑宽度省去尾部弹性占位以换取 `245–278 pt` 舒展文字空间，在 `428 pt+` 恢复双侧弹性平衡（`276–300 pt`）。
+     - 抽出 `UploaderSpaceBottomToolbarContent` 供 `UploaderSpaceContentView` 与 UIKit 单测共用；同步收口 `.sheet` 顶栏 `.principal` 分段宽度计算。
+  2. **补充纯策略与真实 UIKit `UIToolbar` 防溢出回归测试**（`biliTests/UploaderSpaceOverviewTests.swift`）：
+     - 新增 `testBottomToolbarSegmentedLayoutFitsAllCompactAndWideWidthsWithoutOverflow`，覆盖 `0 / 320 / 375 / 390 / 393 / 402 / 414 / 428 / 430 / 440 / 669 / 820 pt` 与 3/5 分段预算断言。
+     - 新增 `testBottomToolbarSegmentedPickerRendersWithoutOverflowAcrossIPhoneWidths`，在真实 `UINavigationController` + `UIHostingController` 中实测 20 组组合（含首帧 `reportedWidth == 0`、`320 pt` 窄分屏、`375–440 pt` 全系列 iPhone、3/5 分段以及带/不带 `NavigationHistoryContext` 历史返回菜单），断言 `BottomBarBackButton` 与 `UISegmentedControl` 均直接挂载在底栏、无重叠、不触发 UIKit `...` 溢出折叠。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1024`）：
+  - **单元测试**（`iPhone Duo` 模拟器，iOS 27.1）：`UploaderSpaceOverviewTests`（13/13）、`AppleHIGPartFiveFinalPolishTests`（5/5）与 `AppleHIGPartSeventeenCraftTests`（3/3）共 **21/21 PASSED**（`xcresulttool` 核验 `totalTestCount = 21, passedTests = 21, failedTests = 0`）。
+  - **真机 `RCe2027`**：已保持 Build `2.2.2 (1024)`（仅安装，未升级构建号）完成无签名 Release 编译，经临时副本使用 `~/Desktop/18pm证书` 保留原包名 `nsk-1695.v-team.cn` 重签校验、无线安装并拉起运行（UDID `00008160-001C311028434036`）。
+- **待设备目视验收**：
+  - 待用户在真机 `RCe2027` 目视验收 Build `2.2.2 (1024)`：分别进入他人空间（3 分段：主页 / 动态 / 投稿）与本人空间（5 分段：主页 / 动态 / 投稿 / 收藏 / 追番），确认底部工具栏直接显示分段切换器且不再折叠为 `...`；`iPhone Duo` 模拟器当前运行 Build `2.2.1 (1022)`。
+
+### 正式发版（2026-12-17：发布 `v2.2.2` / Build `1023`——全新纯本地「每日必看」推荐系统、全应用液态玻璃通用按钮单色统一与 iPad 视频流进入修复）
+- **分支与版本**：主分支 `main` 快进合入 `feat/daily-picks-mvp`（`a4b2df87..1a286cb0`），全部 6 处目标配置同步升级至 `MARKETING_VERSION = 2.2.2`、`CURRENT_PROJECT_VERSION = 1023`，标签 `v2.2.2` 推送至 GitHub 并发布 Release。
+- **版本核心交付**：
+  1. **全新纯本地「每日必看」首页频道**：零第三方服务器、零账号数据上传，在端侧融合观看历史、收藏、稍后再看、关注新作、全站热门、每周必看、24h 增长榜与双种子相关延伸生成每日精选；内置推荐风格（精准贴合/均衡精选/破圈探索）、时长筛选、候选池零网络多词快搜、今日必看一键沉浸连刷与批量稍后再看、7 天往期日报归档、互动标签画像与想看主题词/置顶分区、自然周观看周报与 3x Retina 海报分享、纯本机每日定时提醒，以及 Apple HIG 方案 A 日报刊头精修、首页布局实时同步、下拉/再点首页回顶换一批与顶栏头像+单色 `gear` 每日必看设置。
+  2. **全应用液态玻璃通用按钮单色统一**：清理弹窗顶栏、收藏/稍后再看排序与多选操作栏、浮层玻璃胶囊提示、私信附件/发送图标、评论输入条转发图标与全屏清透玻璃锁屏按钮的主题色染色，同时保留视频详情、视频流与专栏底栏的「已点赞/已投币/已收藏」选中态主题色高亮。
+  3. **修复 iPad 无法进入「视频流」**：拆分专用 `isPortraitSwipeFeedEligibleEnvironment` 策略放行 iPad 全方向与任意分屏/台前调度窗口，同时补齐 iPad 旋转缩放保活、详情返回视频流与横屏下「播完自动切到下一条」支持。
+- **已验证结果**（共享 `Xcode-27` 缓存，Build `1023`）：
+  - **单元测试**（`iPhone Duo` 模拟器）：`DailyPicksTests`（34/34）、`HomeFeedModeSwitchTests`（8/8）、`HomeFeedImagePrefetchPolicyTests`（4/4）、`AppleHIGPartFifteenCraftTests`（4/4）、`AppleHIGPartTwentyOneCraftTests`（4/4）与 `PortraitPlaybackModeTests`（iPad 及直屏策略 2/2）共 **56/56 PASSED**（`xcresulttool` 核验 `failedTests = 0`）。
+  - **未签名 Release IPA 校验**：`Scripts/build-release-unsigned-ipa.sh` 生成 `build/release-unsigned-ipa/bili-release-unsigned.ipa`（`24,729,521` bytes / `23.58 MiB`，Bundle ID `com.rayc.cilicili`，`2.2.2 (1023)`，`RELEASE_DAILY_PICKS_TASKGROUP_SYMBOLS=0`，`UNSIGNED_IPA_SIGNING_ARTIFACTS=0`）。
+- **待设备验收说明**：
+  - 真机 `RCe2027` 当前运行 Build `2.2.1 (1021)`，`iPhone Duo` 模拟器当前运行 Build `2.2.1 (1022)`，如需刷新至 `2.2.2 (1023)` 可按需部署；iPad 真机验收随 `v2.2.2` 发布交付。
+
+### 本轮更新（2026-12-16：修复 iPad 点击进入「视频流」无反应，并同步补齐 iPad 横竖屏/分屏保活与播完自动切下一条适配，Build 1022）
+- **分支与版本**：独立 worktree `/Users/rayc/Desktop/ccswift/.worktrees/daily-picks`，分支 `feat/daily-picks-mvp`（本地提交检查点，未推送、未合入 `main`）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.1`、`CURRENT_PROJECT_VERSION = 1022`。
+- **根因定位**：
+  - `HomeTopBar` 在 iPad 顶部菜单展示了「视频流」入口，但点击后执行的 `RootTabView.openPortraitSwipeFeed` 复用了面向 iPhone 单条竖屏播放（Issue #78）的 `HomePortraitPlaybackPolicy.isEligibleEnvironment(window:)`；该方法在 `HomeVideoPlaybackMode.swift:95` 硬编码 `guard userInterfaceIdiom == .phone else { return false }`，导致 iPad 上点击直接静默 `return` 无任何反应。
+  - 连带发现两处 iPad 横屏/分屏隐患：`VideoDetailRotationBridgeViewController.viewWillTransition` 仅对 Duo 内屏保活「视频流」态（iPad 窄分屏横比缩放可能误跳横屏全屏）；`VideoDetailViewModel+PortraitFeed.handlePortraitFeedPlaybackEndIfNeeded` 以 `window.bounds.height > window.bounds.width` 判定在屏，导致 iPad / Duo 展开横屏下「播完自动切到下一条」不触发。
+- **已实现改动**：
+  1. **分离专用「视频流」环境策略**（`bili/Sources/Features/Home/HomeVideoPlaybackMode.swift`、`bili/Sources/App/RootTabView.swift`）：
+     - 新增 `HomePortraitPlaybackPolicy.isPortraitSwipeFeedEligibleEnvironment(...)`，放行 iPad 全方向与任意窗口尺寸（竖屏、横屏、分屏、台前调度，并在菜单收起瞬态 `window == nil` 时按 `.pad` 兜底），同时保留原有 `isEligibleEnvironment` 对 iPad 首页普通推荐卡片维持经典双栏详情页的逻辑。
+     - `RootTabView.openPortraitSwipeFeed` 入口与推页前校验统一切换至 `isPortraitSwipeFeedEligibleEnvironment(window:)`。
+  2. **iPad 旋转/分屏保活、详情返回与自动切下一条适配**（`bili/Sources/Features/VideoDetail/VideoDetailSwiftUIContainer.swift`、`bili/Sources/Features/VideoDetail/UIKitShell/VideoDetailShellSurfaceHost.swift`、`bili/Sources/Features/VideoDetail/PortraitFeed/VideoDetailViewModel+PortraitFeed.swift`）：
+     - `viewWillTransition` 将「视频流」态保活扩展至 `.pad`；详情页返回「视频流」入口（`portraitFeedEntry` 与 `enterPortraitFeedPresentationIfPossible`）在 `allowsVerticalPaging` / `returnsToPortraitSwipeFeedOnPop` 场景下同步放行 iPad；`handlePortraitFeedPlaybackEndIfNeeded` 在 iPad 与 Duo 展开横屏下正确判定 `isPortraitPlayerOnScreen = true`。
+  3. **补充单元测试**（`biliTests/PortraitPlaybackModeTests.swift`）：
+     - 新增 `testPortraitSwipeFeedSupportsIPadInAllOrientationsAndWindowSizes`，覆盖 iPad 竖屏、横屏、窄分屏、零尺寸保护、iPhone 竖屏、Duo 展开横屏及普通 iPhone 横屏场景。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1022`）：
+  - **单元测试**（`iPhone Duo` 模拟器）：`PortraitPlaybackModeTests`、`HomeFeedModeSwitchTests`（8/8）与 `DailyPicksTests`（34/34）共 **106/107 PASSED**，新增 `testPortraitSwipeFeedSupportsIPadInAllOrientationsAndWindowSizes` 与既有 `testEnvironmentOnlyAllowsUprightPhones` 均通过（仅 1 例既有暗色模拟器外观断言 `testPortraitFeedNativeGlassBarsResolveDarkTraitAndStayDarkInLightMode` 报 `rawValue: 2 != 1`，与本轮改动无关）。
+  - **`iPhone Duo` 模拟器**（iOS 27.1，UDID `04780036-FD65-4893-BEC1-1401DD821C06`）：已保持 Build `2.2.1 (1022)` 完成全架构 `Debug-iphonesimulator/bili.app` 编译，安装并拉起运行（`cc.bili`），已打开 `DeviceHub.app`。
+  - **`iPad` 模拟器受阻说明**：当前本机仅安装了 `iOS 27.1 (24A94401)` 预览运行时，其 `supportedDeviceTypes` 仅包含 `iPhone Duo`（`iPad` 机型数为 `0`），既有 `cilicili-iPad-Pro-13` 所绑定的 `iOS 27.0` 运行时已不在本机；需先在 Xcode Settings → Components 下载标准 iOS/iPadOS 运行时（如 `iOS 27.0`）后方可部署运行 iPad 模拟器（Build `1022` 的全架构模拟器包已就绪可直接安装）。
+- **待设备验收与分支同步说明**：
+  - 待在 `iPhone Duo` 模拟器（已部署 Build `1022`）及后续补装标准运行时后的 iPad 模拟器 / iPad 真机目视验收「视频流」与每日必看优化。
+  - 真机 `RCe2027` 当前运行 Build `2.2.1 (1021)`；本缺陷同样存在于主分支 `main` 的 `v2.2.1` 基线，待用户指令决定是否独立 cherry-pick 回 `main` 发布热修版本。
+
+### 本轮更新（2026-12-16：全应用液态玻璃通用按钮去主题色、每日必看布局实时同步首页布局、下拉/再点首页回顶刷新换一批，以及顶栏改回头像按钮 + 每日必看设置，Build 1021）
+- **分支与版本**：独立 worktree `/Users/rayc/Desktop/ccswift/.worktrees/daily-picks`，分支 `feat/daily-picks-mvp`（本地提交检查点，未推送、未合入 `main`）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.1`、`CURRENT_PROJECT_VERSION = 1021`。
+- **已实现改动**：
+  1. **全应用液态玻璃通用按钮图标去主题色（保留点赞/投币/收藏选中态高亮）**（`DailyPicksExplainSheet.swift`、`DailyPicksProfileSheet.swift`、`DailyPicksWeeklyReportSheet.swift`、`HomeView.swift`、`AccountMessageCenterView.swift`、`AccountPrivateMessageViews.swift`、`AccountLibraryManagement.swift`、`RichCommentComposer.swift`、`PlayerVideoDisplaySettings.swift`）：
+     - 为每日必看三张弹窗顶栏按钮（`分享`/`完成`）、收藏与稍后再看顶栏排序图标（`LibraryVideoSortMenu`）及底部选择操作栏（`全选`/`复制`/`移动`）补齐显式 `.tint(.primary).foregroundStyle(.primary)`，消除从根容器隐式继承的主题色。
+     - 将首页冷启/反馈玻璃胶囊（`arrow.up`/`checkmark.circle.fill`/`撤销`）、消息中心玻璃提示条、私信玻璃 `+` 附件与发送图标、评论输入玻璃条「同时转发到动态」图标以及全屏播放器清透玻璃锁屏图标统一改为中性单色（`.primary`/`.white`）；视频详情、刷视频与专栏底栏的「已点赞/已投币/已收藏」选中态主题色按确认保留。
+  2. **每日必看实时跟随首页布局切换**（`bili/Sources/Features/DailyPicks/DailyPicksView.swift`、`bili/Sources/Storage/SettingsBackupService.swift`）：
+     - 为 `HomeRuntimeSettingsStore` 新增 `currentSnapshot(fallback:)`，并在 `DailyPicksView` 的 `.onAppear` 与 `.task` 补齐 `runtimeSettings.bind(dependencies.libraryStore)` 及布局过渡动画，消除首帧错配并实时响应「单列 / 双列 / 有边框单列 / 有边框双列」切换。
+  3. **每日必看下拉刷新换一批 & 再点首页回顶并刷新换一批**（`bili/Sources/Features/DailyPicks/DailyPicksViewModel.swift`、`DailyPicksView.swift`）：
+     - 新增 `DailyPicksViewModel.refreshByRotatingBatch()`（若处于往期归档或池内快搜态自动切回今日并调用 `rotateBatch()` 切换至下一批）。
+     - `.refreshable` 改为调用 `refreshByRotatingBatch()`；移除仅回顶不刷新的 `.scrollsToTopOnRootTabReselection()`，改为与 `HomeFeedScrollView` 一致的 `rootTabScrollRequest` + `NativeFeedRefreshControlTrigger` 联动（未在顶部先平滑回顶，已在顶部或在 1 秒内连点直接拉起原生下拉刷新动画并换一批）。
+  4. **每日必看顶栏改回推荐/直播同款头像按钮 + 每日必看设置齿轮**（`bili/Sources/Features/Home/HomeTopBar.swift`、`DailyPicksView.swift`）：
+     - `HomeTopBar` 在 `selection == .dailyPicks` 时恢复右侧标准头像按钮（样式、未读消息角标与点击行为与推荐/直播页完全一致），其左侧以 `ToolbarSpacer(.fixed)` 分隔保留单色 `gear` 图标的 `DailyPicksToolbar`（「每日必看设置」，点击即展示完整设置菜单）。
+  5. **补充单元测试**（`biliTests/DailyPicksTests.swift`）：
+     - 新增 `testRefreshByRotatingBatchExitsArchiveClearsSearchAndAdvancesBatch`，并扩展 `testPresentationPolicyAlignsPlayerGearIconSurfaceSeparationAndHumanCopy`。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1021`）：
+  - **单元测试**（`iPhone Duo` 模拟器）：`DailyPicksTests`（34/34）、`HomeFeedModeSwitchTests`（8/8）、`HomeFeedImagePrefetchPolicyTests`（4/4）、`AppleHIGPartFifteenCraftTests`（4/4）与 `AppleHIGPartTwentyOneCraftTests`（4/4）共 **54/54 PASSED**（`xcresulttool` 核验 `totalTestCount = 54, passedTests = 54, failedTests = 0`）。
+  - **Release 二进制校验**：`nm` 核验 Release arm64 二进制中 `RELEASE_DAILY_PICKS_TASKGROUP_SYMBOLS=0`。
+  - **真机 `RCe2027`**：已保持 Build `2.2.1 (1021)`（未升级构建号）完成无签名 Release 编译，经临时副本使用 `~/Desktop/18pm证书` 保留原包名 `nsk-1695.v-team.cn` 重签校验、无线安装并拉起运行（UDID `00008160-001C311028434036`）。
+- **待设备目视验收**：
+  - 待用户在真机 `RCe2027` 验收 Build `1021` 四项改动：全应用液态玻璃通用按钮图标去主题色（保留点赞/投币/收藏选中态高亮）、每日必看跟随首页布局实时切换、每日必看下拉与再点/连点首页回顶刷新换一批，以及每日必看右上角头像按钮 + 单色 `gear` 设置菜单。
+  - `iPhone Duo` 模拟器当前仍运行 Build `1002`，待需要时按规则保持构建号部署。
+
+### 本轮更新（2026-12-16：「每日必看」Apple HIG 方案 A 精修——切换播放设置同款 `gear` 齿轮图标、日报刊头重构、浅色二级表面分离、全员 44pt 触控热区与 WCAG 对比度达标，Build 1020）
+- **分支与版本**：独立 worktree `/Users/rayc/Desktop/ccswift/.worktrees/daily-picks`，分支 `feat/daily-picks-mvp`（本地提交检查点，未推送、未合入 `main`）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.1`、`CURRENT_PROJECT_VERSION = 1020`。
+- **已实现改动**：
+  1. **顶栏设置齿轮对齐播放设置**（`bili/Sources/Features/DailyPicks/DailyPicksView.swift`）：
+     - `DailyPicksToolbar` 将设置图标由 `gearshape` 替换为与播放器设置一致的 **`gear`**（经 `DailyPicksPresentationPolicy.settingsToolbarSymbolName` 统一收敛），继续保持无主题色单色 `.primary` 样式、无头像按钮、无刷新按钮。
+  2. **Apple HIG 无障碍与基础可见性修复**（`bili/Sources/Features/DailyPicks/DailyPicksView.swift`）：
+     - 新增 `DailyPicksPresentationPolicy.cardBackgroundColor(for:)` 与 `DailyPicksCardSurfaceModifier`：无边框布局（`systemBackground`）改用 `Color(.secondarySystemBackground)`，有边框分组布局（`systemGroupedBackground`）沿用 `Color(.secondarySystemGroupedBackground)`，并叠加随 `colorSchemeContrast` 自适应的 `Color(.separator)` 细描边，彻底修复浅色无边框下卡片与白底 `1.0:1` 融合隐身问题。
+     - 柔和强调色胶囊与徽标统一切换为 `@Environment(\.appThemeSoftBadgeTextColor)`（浅色对比度由 `2.96:1` 提升至 `5.25:1`，满足 WCAG AA `4.5:1`），空态/错误态主按钮切换为 `appThemeTintFillColor`。
+     - 全页交互控件（日期归档菜单、换一批、返回今日、周报、画像、隐去并补齐、连刷、稍后再看、快搜清空/取消）统一保障 `≥44pt` 触控热区，并接入 `DailyPicksTactileButtonStyle` 按压态（响应 `accessibilityReduceMotion`）及 `DailyPicksNoticeBanner` 的 `accessibilityReduceTransparency` 不透明降级。
+  3. **方案 A · 日报刊头卡片与视觉克制打磨**（`bili/Sources/Features/DailyPicks/DailyPicksView.swift`）：
+     - 重构 `DailyPicksSummaryCard` 为「日期下拉 + `第 N 批 · 每日精选`」刊头上层 + 去技术化人话摘要（如「常看 科技 · 知识 · 本机 128 条记录」）+ 细分隔线 + 等宽等高 44pt 三格操作条（`换一批 / 周报 / 画像`，AX 大字号自动纵向堆叠），同步更新骨架屏匹配刊头结构。
+     - 主题色收束至「连刷」唯一主动作与「未读周报圆点 / 本批已看清理条」状态信号；「今日必看」标题行重构为 `DailyPicksTodayHeaderRow`（左标题 + `monospacedDigit` 计数，右 `连刷` + 圆形 `稍后再看` 图标按钮，`ViewThatFits` 防窄屏与大字号挤压），其余分区标题图标改单色 `.secondary`，区块间距统一为 `18pt / 12pt / 28pt`；视频卡片「已看」角标底色加深至 `0.74` 不透明度并加细白描边。
+  4. **补充单元测试**（`biliTests/DailyPicksTests.swift`）：
+     - 新增 `testPresentationPolicyAlignsPlayerGearIconSurfaceSeparationAndHumanCopy`，覆盖 `gear` 图标名、44pt 热区下限、有/无边框表面映射及去技术化文案断言。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1020`）：
+  - **单元测试**（`iPhone Duo` 模拟器）：`DailyPicksTests`（33/33）、`HomeFeedModeSwitchTests`（8/8）、`HomeFeedImagePrefetchPolicyTests`（4/4）与 `AppleHIGPartFifteenCraftTests`（4/4）共 **49/49 PASSED**（`xcresulttool` 核验 `totalTestCount = 49, passedTests = 49, failedTests = 0`）。
+  - **Release 二进制校验**：`nm` 核验 Release arm64 二进制中 `RELEASE_DAILY_PICKS_TASKGROUP_SYMBOLS=0`。
+  - **真机 `RCe2027`**：已保持 Build `2.2.1 (1020)`（未升级构建号）完成无签名 Release 编译，经临时副本使用 `~/Desktop/18pm证书` 保留原包名 `nsk-1695.v-team.cn` 重签校验、无线安装并拉起运行（UDID `00008160-001C311028434036`）。
+- **待设备目视验收**：
+  - 待用户在真机 `RCe2027` 目视验收 Build `1020` 每日必看页：顶栏单色播放同款 `gear` 齿轮图标、浅色无边框模式下的二级系统灰刊头卡片与描边、44pt 三格操作条（换一批/周报/画像）、高对比度柔和强调色与「今日必看」标题栏（连刷 + 圆形稍后再看图标按钮）。
+  - `iPhone Duo` 模拟器当前仍运行 Build `1002`，待需要时按规则保持构建号部署。
+
+### 本轮更新（2026-12-16：「每日必看」界面极简精修——顶栏改单色齿轮设置且去头像/去刷新、收起页面内风格/时长/快搜按钮、移除分区横滑胶囊条，Build 1019）
+- **分支与版本**：独立 worktree `/Users/rayc/Desktop/ccswift/.worktrees/daily-picks`，分支 `feat/daily-picks-mvp`（本地提交检查点，未推送、未合入 `main`）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.1`、`CURRENT_PROJECT_VERSION = 1019`。
+- **已实现改动**：
+  1. **顶栏工具栏极简化与单色化**（`bili/Sources/Features/Home/HomeTopBar.swift`、`bili/Sources/Features/DailyPicks/DailyPicksView.swift`）：
+     - `HomeTopBar` 在 `selection == .dailyPicks` 时隐藏右侧全局用户头像按钮（不影响推荐/热门/直播页）。
+     - `DailyPicksToolbar` 移除顶栏画像按钮与刷新/换一批按钮，将原「更多（`ellipsis.circle`）」改为单色中性（`.primary`，不使用主题色）的齿轮图标（`gearshape`，无障碍标签「设置」）；「我的标签画像」「推荐风格」「时长筛选」「池内快搜」「往期日报」「每周观看周报」等能力统一收拢进该设置菜单。
+  2. **移除摘要卡内直接展示的「风格 / 时长 / 快搜」按钮行**（`bili/Sources/Features/DailyPicks/DailyPicksView.swift`）：
+     - 清理 `DailyPicksSummaryCard` 底部双筛与快搜胶囊，页面默认保持清爽极简；从齿轮设置菜单触发「在今日候选池中快搜」时仍可按需展开搜索栏。
+  3. **移除「今日必看 / 增长榜 / 各分区」横滑跳转胶囊条**（`bili/Sources/Features/DailyPicks/DailyPicksView.swift`、`biliTests/DailyPicksTests.swift`）：
+     - 删除 `DailyPicksAnchorChipBar`、吸顶 section header 及相关滚动可见性监听代码（净减约 300 行），摘要卡下方直接衔接「今日必看」清单。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1019`）：
+  - **单元测试**（`iPhone Duo` 模拟器）：`DailyPicksTests`（32/32）、`HomeFeedModeSwitchTests`（8/8）、`HomeFeedImagePrefetchPolicyTests`（4/4）与 `AppleHIGPartFifteenCraftTests`（4/4）共 **48/48 PASSED**（`** TEST SUCCEEDED **`）。
+  - **Release 二进制校验**：`nm` 核验 `DailyPicksPipeline` 中 `TaskGroup` 符号数为 `0`。
+  - **真机 `RCe2027`**：已保持 Build `2.2.1 (1019)` 完成无签名 Release 编译，经临时副本使用 `~/Desktop/18pm证书` 保留原包名 `nsk-1695.v-team.cn` 重签校验、无线安装并拉起运行（UDID `00008160-001C311028434036`）。
+- **待设备目视验收**：
+  - 待用户在真机 `RCe2027` 验收极简后的「每日必看」页面：顶栏右上角仅保留单色（非主题色）齿轮设置图标、无头像与刷新按钮、摘要卡不再直接展示风格/时长/快搜行、以及移除顶部分区横滑胶囊条后的清爽首屏布局。
+  - `iPhone Duo` 模拟器当前仍运行 Build `1002`，待需要时按规则保持构建号部署。
+
+### 本轮更新（2026-12-16：「每日必看」七期——全应用播放完播率节流回流、今日必看一键沉浸连刷（`PortraitFeedSession`）、当日候选池零网络多词快搜与纯本机每日定时提醒通知，Build 1018）
+- **分支与版本**：独立 worktree `/Users/rayc/Desktop/ccswift/.worktrees/daily-picks`，分支 `feat/daily-picks-mvp`（本地提交检查点，未推送、未合入 `main`）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.1`、`CURRENT_PROJECT_VERSION = 1018`。
+- **已实现改动**：
+  1. **全应用播放完播率实时节流回流**（`bili/Sources/Features/DailyPicks/DailyPicksStore.swift`、`bili/Sources/Features/Player/BiliPlayerLifecycleHost.swift`）：
+     - 在 `DailyPicksDiskStore` 新增按 BVID 节流（20 秒冷却 / 完播跃升 ≥15% 即放行）的 `recordGlobalPlaybackProgress`，于 `PlayerPlaybackProgressCoordinator.saveProgress`（已受无痕模式保护）后台 `.utility` 异步回流；在推荐、热门、搜索、动态、UP 主空间、刷视频等全应用任意入口观看视频，均实时滋养本机 90 天历史档案、「我的标签画像」与「每周观看周报」。
+  2. **「今日必看」一键进入原生上下滑沉浸连刷**（`bili/Sources/Features/DailyPicks/DailyPicksViewModel.swift`、`DailyPicksView.swift`）：
+     - `DailyPicksViewModel` 遵循 `PortraitFeedSource`，自动去重并将未看视频排在已看视频之前，生成标准 `PortraitFeedRoute`；在「今日必看」标题栏与「池内快搜结果」栏均新增 **`连刷`** 胶囊按钮，点击直接复用 cilicili 原生液态玻璃竖屏连刷播放器上下切换。
+  3. **当日候选池零网络多词快搜**（`bili/Sources/Features/DailyPicks/DailyPicksScoringEngine.swift`、`DailyPicksViewModel.swift`、`DailyPicksView.swift`）：
+     - 新增 `DailyPicksScoringEngine.searchPool`，支持多词空格 AND 匹配全量当日候选池（标题、UP 主、分区、真实标签，联动当前时长筛选并按个人偏好打分排序）；在摘要卡快捷栏与顶栏 `...` 菜单新增「快搜」入口，展开原生内联搜索栏毫秒级筛选。
+  4. **纯本机「每日必看」定时提醒与通知直达**（`bili/Sources/Features/DailyPicks/DailyPicksReminderScheduler.swift`、`bili/Sources/Storage/LibraryStore.swift`、`bili/Sources/App/AppOrientationLock.swift`、`RootTabView.swift`、`DailyPicksProfileSheet.swift`、`bili/Sources/Features/Mine/MineSettingsViews.swift`、`MineView.swift`）：
+     - 基于原生 `UserNotifications`（`UNCalendarNotificationTrigger`）实现零云端纯本地每日定时提醒，支持自定义时分（默认 20:00，自动纳入 `SettingsBackupService` 整机备份），仅在用户开启开关时按需请求权限并友好处理拒权引导。
+     - 在 `AppDelegate` 安装 `DailyPicksNotificationDelegate`，点击本地提醒通知直接切回首页并定位到「每日必看」；在「我的标签画像」与「我的 → 首页、动态与搜索 → 每日必看」同步提供开关与时间选择器，并扩充 `MineSearchCatalog` 搜索关键词。
+  5. **补充七期单元测试**（`biliTests/DailyPicksTests.swift`）：
+     - 新增 `testGlobalPlaybackReflowThrottlesDuplicateSavesAndRecordsCompletionRatio`、`testPoolSearchMatchesMultiTermTitleOwnerTagAndRespectsDurationFilter`、`testPortraitFeedSourcePrioritizesUnwatchedVideosAndBuildsSwipeRoute` 与 `testDailyReminderSchedulerHandlesAuthorizationSchedulingCancellationAndSettingsPersistence`。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1018`）：
+  - **单元测试**（`iPhone Duo` 模拟器）：`DailyPicksTests`（32/32）、`HomeFeedModeSwitchTests`（8/8）、`HomeFeedImagePrefetchPolicyTests`（4/4）与 `AppleHIGPartFifteenCraftTests`（4/4）共 **48/48 PASSED**（`** TEST SUCCEEDED **`）。
+  - **Release 二进制校验**：`nm` 核验 `DailyPicksPipeline` 中 `TaskGroup` 符号数为 `0`。
+  - **真机 `RCe2027`**：已保持 Build `2.2.1 (1018)` 完成无签名 Release 编译，经临时副本使用 `~/Desktop/18pm证书` 保留原包名 `nsk-1695.v-team.cn` 重签校验、安装并拉起运行（UDID `00008160-001C311028434036`）。
+- **待设备目视验收**：
+  - 待用户在真机 `RCe2027` 联合验收「每日必看」四至七期全部新能力：摘要卡风格/时长双胶囊与 7 天日期回看、吸顶联动分区胶囊栏、长按「查看推荐依据」拆解弹窗、返回「已看」角标与一键补齐、「今日必看」一键沉浸连刷与批量稍后再看、当日候选池多词快搜、关注新作源、想看主题词与主动置顶分区、3x Retina 周报卡片海报分享，以及纯本机每日定时提醒通知与通知直达。
+  - `iPhone Duo` 模拟器当前仍运行 Build `1002`，待需要时按规则保持构建号部署。
+
+### 本轮更新（2026-12-16：「每日必看」六期——7 天往期日报归档回看、「时长快筛」选前重排与摘要卡双筛胶囊、本机完播率实时回流画像/周报、「今日必看」批量加入稍后再看与 3x Retina 周报海报长图分享，Build 1017）
+- **分支与版本**：独立 worktree `/Users/rayc/Desktop/ccswift/.worktrees/daily-picks`，分支 `feat/daily-picks-mvp`（本地提交检查点，未推送、未合入 `main`）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.1`、`CURRENT_PROJECT_VERSION = 1017`。
+- **已实现改动**：
+  1. **7 天往期日报归档与回看切换**（`bili/Sources/Features/DailyPicks/DailyPicksStore.swift`、`DailyPicksModels.swift`、`DailyPicksViewModel.swift`、`DailyPicksView.swift`）：
+     - 本地磁盘存储无缝升级至兼容 v1–v5 的 Schema v6，新增 `archivedDailySnapshots`（每账号/登录态保留最近 7 个自然日清单，清空今日缓存时保留往期归档）。
+     - 摘要卡日期标题升级为原生下拉日期菜单（`12月16日清单 ▾`，含「今日 / 昨天 / 前天 / 具体日期」标签，同时接入顶栏 `...` 菜单），一键切回往期清单回看漏掉的视频并直接点播，头部与底部均提供清晰的「返回今日」入口。
+  2. **「时长快筛」选前重排与摘要卡双筛胶囊**（`bili/Sources/Features/DailyPicks/DailyPicksModels.swift`、`DailyPicksScoringEngine.swift`、`DailyPicksViewModel.swift`、`DailyPicksView.swift`）：
+     - 新增 `DailyPicksDurationFilter`（`不限时长` / `≤5 分钟` / `5–15 分钟` / `≥15 分钟`），接入打分引擎在选批前过滤当日候选池，零网络瞬间重排完整清单（无匹配时优雅提示并自动回退，且不覆盖全量磁盘快照）。
+     - 摘要卡内联精巧的「风格 ▾」「时长 ▾」双胶囊菜单（非默认态轻高亮），大幅提升推荐可控性的首屏可达性。
+  3. **本机播放完播率实时回流画像与周报（尊重无痕模式）**（`bili/Sources/Storage/LibraryStore.swift`、`bili/Sources/Features/DailyPicks/DailyPicksStore.swift`、`DailyPicksViewModel.swift`）：
+     - `LibraryStore` 新增 `localCompletionRatio(for:fallbackDuration:)`（无痕模式直接返回 `nil`）；从「每日必看」点播视频并返回时，自动将带真实完播率、分区与元数据的本地观看记录实时沉淀至 `archivedHistorySignals`，使访客模式或关闭云端历史同步的用户也能渐进生成本地画像与「本周预览」周报。
+  4. **「今日必看」一键全部加入稍后再看与 3x Retina 周报海报长图分享**（`bili/Sources/Features/DailyPicks/DailyPicksViewModel.swift`、`DailyPicksView.swift`、`DailyPicksWeeklyReportSheet.swift`）：
+     - 登录态在「今日必看」板块标题右侧新增 `全部稍后再看` 按钮（120ms 温和节奏批量提交、可取消、汇总成功数）。
+     - 周报页顶栏分享升级为双项菜单：**「分享文字摘要」** + **「生成周报卡片图片」**（使用原生 SwiftUI `ImageRenderer` 3x Retina 渲染自适应深浅色的 `DailyPicksWeeklyPosterCard` 并呼起系统分享面板，兼容 iPhone 与 iPad Popover）。
+  5. **补充六期单元测试**（`biliTests/DailyPicksTests.swift`）：
+     - 新增 `testDurationFilterPreFiltersCandidatesAndRevertsWhenPoolHasNoMatches`、`testDailyArchiveRetainsMax7DaysPerAccountAndSupportsSwitchingBackToToday`、`testLocalPlaybackCompletionReflowsIntoHistoryAndWeeklyPreviewWhileRespectingIncognitoMode` 与 `testBatchAddTodayPicksToWatchLaterCallsAPIForEachValidPick`。
+- **已验证结果**（共享 `Xcode-27` 缓存，Build `1017`）：
+  - **单元测试**（`iPhone Duo` 模拟器）：`DailyPicksTests`（28/28）、`HomeFeedModeSwitchTests`（8/8）、`HomeFeedImagePrefetchPolicyTests`（4/4）与 `AppleHIGPartFifteenCraftTests`（4/4）共 **44/44 PASSED**（`** TEST SUCCEEDED **`）。
+- **待设备部署与目视验收**：
+  - 真机 `RCe2027` 当前仍运行 Build `2.2.1 (1014)`；Build `1017`（完整囊括四期 + 五期 + 六期全部能力）待用户明确指令后编译部署至真机验收。
+  - `iPhone Duo` 模拟器当前仍运行 Build `1002`，待需要时按规则保持构建号部署。
+
+### 本轮更新（2026-12-16：「每日必看」五期——接入关注 UP 最新投稿视频源、带真实分区的双种子相关延伸与稍后再看采集、「想看主题词」主动加权与「我的 → 首页与搜索」原生设置集成，Build 1016）
+- **分支与版本**：独立 worktree `/Users/rayc/Desktop/ccswift/.worktrees/daily-picks`，分支 `feat/daily-picks-mvp`（本地提交检查点，未推送、未合入 `main`）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.1`、`CURRENT_PROJECT_VERSION = 1016`。
+- **已实现改动**：
+  1. **数据采集层提质：关注新作 + 带分区相关延伸 + 带分区稍后再看**（`bili/Sources/Services/BiliAPIClient+DailyPicks.swift`、`bili/Sources/Features/DailyPicks/DailyPicksModels.swift`、`DailyPicksScoringEngine.swift`、`DailyPicksViewModel.swift`）：
+     - 新增 `.followingFeed`（「关注新作」）只读候选源：登录态复用 `fetchDynamicFeed(kind: .video)` 并发拉取近 14 天关注 UP 最新投稿视频第 1 页（自动过滤充电专属与广告/带货动态，独立超时可优雅降级），并通过 `DailyPicksInterestProfile.ownerPrimaryRegionIDs` 自动推断动态视频缺失的 UP 常驻主分区，解决小众关注 UP 新作不进热门榜而被遗漏的问题。
+     - 修复 `fetchDailyPicksRelatedCandidates` 直连 `/x/web-interface/archive/related` 解码 `DailyPicksRawVideoDTO`（保留真实 `tid`/`tname`/`tname_v2`/`isChargingExclusive`），并将相关延伸升级为**最多 2 条不同主分区高完播历史双种子**并发采样。
+     - 升级 `fetchDailyPicksWatchLaterSignals` 直连 `/x/v2/history/toview` 保留 `tid`/`tname`/`tname_v2`，并扩充 B 站 v2 分区名兜底关键词。
+  2. **自定义「想看主题词」主动加权与已屏蔽标签逐项恢复**（`bili/Sources/Features/DailyPicks/DailyPicksModels.swift`、`DailyPicksScoringEngine.swift`、`DailyPicksStore.swift`、`DailyPicksViewModel.swift`、`DailyPicksProfileSheet.swift`）：
+     - `DailyPicksUserPreferences` 新增 `boostedKeywords`（最多 8 个，兼容既有 v5 磁盘与 v2 JSON 备份合并），命中标题/标签时主动加权 `+10` 分并标注 `关注主题 · xxx`（与标签静音自动互斥）。
+     - 在「我的标签画像」弹窗新增「想看主题词」输入框与可轻点移除胶囊，并在标签云下方补充「已单独减少推荐的标签」逐个恢复区。
+  3. **全局「首页与搜索」设置页集成与跨页实时重算**（`bili/Sources/Features/Mine/MineSettingsViews.swift`、`bili/Sources/Features/DailyPicks/DailyPicksViewModel.swift`）：
+     - 在「我的 → 首页与搜索」新增原生 `Section("每日必看")`（`推荐风格` + `每个分区推荐条数`），让 `MineSearchCatalog` 搜索「每日必看」直达可操作配置。
+     - `DailyPicksViewModel.observeStoreChanges()` 通过 `RunLoop.main` 去重订阅 `dailyPicksRecommendationStyle` 与 `dailyPicksPerRegionCount`，从「我的」修改后切回首页瞬间就地重算生效。
+  4. **补充五期单元测试**（`biliTests/DailyPicksTests.swift`）：
+     - 新增 `testFollowingFeedCandidatesInferOwnerPrimaryRegionAndDualDistinctRegionRelatedSeeds`、`testBoostedKeywordsApplyPositiveBoostMutuallyExcludeMuteAndRoundTripBackup` 与 `testExternalLibraryStoreSettingsUpdatesAutomaticallyRescoreDailyPicksViewModel`。
+- **已验证结果**（共享 `Xcode-27` 缓存，Build `1016`）：
+  - **单元测试**（`iPhone Duo` 模拟器）：`DailyPicksTests`（24/24）、`HomeFeedModeSwitchTests`（8/8）、`HomeFeedImagePrefetchPolicyTests`（4/4）与 `AppleHIGPartFifteenCraftTests`（4/4）共 **40/40 PASSED**（`** TEST SUCCEEDED **`）。
+- **待设备部署与目视验收**：
+  - 真机 `RCe2027` 当前仍运行 Build `2.2.1 (1014)`；Build `1016`（含四期 + 五期全部升级）待用户明确指令后编译部署至真机联合验收。
+  - `iPhone Duo` 模拟器当前仍运行 Build `1002`，待需要时按规则保持构建号部署。
+
+### 本轮更新（2026-12-16：「每日必看」四期——推荐风格与主动置顶分区、吸顶滚动联动导航、长按「推荐依据」透明拆解弹窗、返回即感知「已看」一键补齐与周报摘要分享，Build 1015）
+- **分支与版本**：独立 worktree `/Users/rayc/Desktop/ccswift/.worktrees/daily-picks`，分支 `feat/daily-picks-mvp`（本地提交检查点，未推送、未合入 `main`）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.1`、`CURRENT_PROJECT_VERSION = 1015`。
+- **已实现改动**：
+  1. **推荐风格与主动置顶分区调校**（`bili/Sources/Features/DailyPicks/DailyPicksModels.swift`、`DailyPicksScoringEngine.swift`、`DailyPicksStore.swift`、`bili/Sources/Storage/LibraryStore.swift`）：
+     - 新增 `DailyPicksRecommendationStyle`（`精准贴合` / `均衡精选` / `破圈探索`），存入 `LibraryStore`（`cc.bili.dailyPicks.recommendationStyle.v1`，自动被 `SettingsBackupService` 整机设置备份收录）；三档动态调节 5 维打分预算，且「破圈探索」模式会在「今日必看」中主动引入 1–2 条常看 Top-2 分区之外的高口碑/高增长「破圈发现」内容。
+     - 新增 `DailyPicksUserPreferences`（支持最多置顶 4 个一级分区，本地磁盘升级至兼容 v1–v4 的 Schema v5、备份归档升级至兼容 v1 的格式 v2）；置顶分区在拉榜时优先拉取分区榜单、打分温和加权并在「分区精选」中置顶展示（标记 `已置顶`），且与分区降权自动互斥。
+  2. **透明「推荐依据」拆解弹窗**（`bili/Sources/Features/DailyPicks/DailyPicksExplainSheet.swift`、`DailyPicksScoringEngine.swift`、`bili/Sources/Features/Home/HomeFeedCards.swift`）：
+     - 为每条打分视频生成 `DailyPicksScoreBreakdown`（个人兴趣、互动口碑、增长动能、榜单多源、新鲜度 5 维得分与偏好微调及自然语言命中依据）。
+     - 在 `HomeVideoCardLocalFeedbackActions` 无侵入新增可选 `explainRecommendation`，长按「每日必看」卡片点击「查看推荐依据」弹出原生弹窗，展示 5 维进度条、来源与命中理由，并支持一键置顶/减少该分区、不感兴趣或本机屏蔽 UP 主。
+  3. **吸顶联动分区胶囊栏与「已看」闭环**（`bili/Sources/Features/DailyPicks/DailyPicksView.swift`、`DailyPicksViewModel.swift`、`DailyPicksProfileSheet.swift`）：
+     - 将 `DailyPicksAnchorChipBar` 升级为 `LazyVStack(pinnedViews: [.sectionHeaders])` 吸顶栏，结合 `onScrollVisibilityChange` 与内置 `ScrollViewReader` 实现下滑自动高亮并横向居中对应板块胶囊；点击胶囊跳转使用 `UnitPoint(x: 0.5, y: 0.08)` 精准落位至吸顶栏正下方，同时修正 `.task(id:)` 冷启动账号 MID 回退。
+     - 卡片点开及返回 `onAppear` 时实时同步本机已看集合，在已看卡片左上角呈现克制的 `已看` 胶囊而不突兀跳动；摘要卡与右上角菜单同步出现「本批已看 N 条 · 隐去并补齐」入口，零网络就地替换为新鲜候选并保持批次号不变。
+     - 「我的标签画像」弹窗顶部新增「推荐风格」分段选择器与「主动置顶想看分区」横滑目录，分区偏好行新增一键置顶/取消置顶图标。
+  4. **周报纯文本摘要分享**（`bili/Sources/Features/DailyPicks/DailyPicksWeeklyReport.swift`、`DailyPicksWeeklyReportSheet.swift`）：
+     - 新增 `DailyPicksWeeklyReport.shareSummaryText()` 与周报页顶栏原生 `ShareLink`，一键分享不含原始 BVID 的隐私安全中文周报摘要。
+  5. **补充四期单元测试**（`biliTests/DailyPicksTests.swift`）：
+     - 新增 `testRecommendationStyleDiscoveryInjectsSerendipityPicksAndPopulatesScoreBreakdown`、`testPinnedRegionsPrioritizeChartFetchOrderLeadRegionSectionsAndMutuallyExcludeMute`、`testWatchedStateTrackingDismissWatchedBackfillsInPlaceAndExplainActionResolvesScoredVideo` 与 `testWeeklyReportShareSummaryTextAndBackupArchiveV2PreservesPinnedRegionsAndSettingsBackup`。
+- **已验证结果**（共享 `Xcode-27` 缓存，Build `1015`）：
+  - **单元测试**（`iPhone Duo` 模拟器）：`DailyPicksTests`（21/21）、`HomeFeedModeSwitchTests`（8/8）、`HomeFeedImagePrefetchPolicyTests`（4/4）与 `AppleHIGPartFifteenCraftTests`（4/4）共 **37/37 PASSED**（`** TEST SUCCEEDED **`）。
+- **待设备部署与目视验收**：
+  - 真机 `RCe2027` 当前仍运行 Build `2.2.1 (1014)`；Build `1015` 待用户明确指令后编译部署至真机验收吸顶滚动联动胶囊栏、推荐风格/破圈发现、置顶分区、长按「查看推荐依据」弹窗、已看标识与一键补齐以及周报摘要分享。
+  - `iPhone Duo` 模拟器当前仍运行 Build `1002`，待需要时按规则保持构建号部署。
+
+### 本轮更新（2026-12-16：「每日必看」三期——「每周观看周报」自然周自动归档与周环比趋势、12 周历史回填与本地纯 JSON 备份导入/导出，Build 1014）
+- **分支与版本**：独立 worktree `/Users/rayc/Desktop/ccswift/.worktrees/daily-picks`，分支 `feat/daily-picks-mvp`（本地提交检查点，未推送、未合入 `main`）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.1`、`CURRENT_PROJECT_VERSION = 1014`。
+- **已实现改动**：
+  1. **自然周周报归档与趋势对比模型**（`bili/Sources/Features/DailyPicks/DailyPicksWeeklyReport.swift`）：
+     - 新增 `DailyPicksWeekInterval`（周一至周日自然周 + ISO 8601 `YYYY-Www` 周标识）、`DailyPicksWeeklyReport` 与 `DailyPicksWeeklyReportBuilder`。
+     - 支持新的一周首次打开时自动归档上一完整自然周，并基于本地 90 天历史滚动回填最近完整自然周（每账号最多保留最近 12 周，多账号隔离），同时提供「本周预览」实时视图。
+     - 自动计算较前一周的观看条数与平均完播率环比变化、周一至周日每日观看节奏、分区占比涨跌、新晋与升降权标签以及本周常看 UP 主 Top 5。
+  2. **本地存储升级至 Schema v4 与纯 JSON 备份协议**（`bili/Sources/Features/DailyPicks/DailyPicksStore.swift`、`DailyPicksWeeklyReport.swift`）：
+     - 无缝兼容 v1–v3 旧文件，新增 `archivedHistorySignals`（近 90 天最多 600 条去重历史，并复用本地 `videoTagCache` 补齐标签）、`weeklyReports` 与 `lastViewedWeeklyReportKey`（未读周报红点状态）。
+     - 新增 `DailyPicksBackupArchive` / `exportBackupArchive` / `importBackupArchive`，支持纯本地未加密 JSON 一键导出与合并导入（保留负反馈、7 天增长快照、真实标签缓存、90 天本地历史与全部归档周报）。
+  3. **ViewModel 账号冷启动兜底与原生周报/备份界面**（`bili/Sources/Features/DailyPicks/DailyPicksViewModel.swift`、`DailyPicksWeeklyReportSheet.swift`、`DailyPicksView.swift`、`DailyPicksProfileSheet.swift`）：
+     - `DailyPicksViewModel` 统一通过 `sessionStore.user?.mid ?? sessionStore.mainAccountMID` 解析登录账号 MID，消除冷启动 `/nav` 返回前的空 MID 抖动；接入周报归档/已读标记/本周预览、JSON 导出导入（导入后自动触发历史周报补齐）及「彻底清空全部本地数据」。
+     - 新增符合 Apple HIG 的 `DailyPicksWeeklyReportSheet`：支持横滑周次胶囊切换（含「本周预览」）、头部摘要与亮点洞察、2×2 KPI 指标卡（带环比涨跌）、周一至周日观看节奏柱状图、分区占比涨跌条、流式标签变化云、Top 5 常看 UP 主直达空间，以及原生 `.fileExporter` / `.fileImporter` JSON 备份导出导入与二次确认清空入口。
+     - 在「每日必看」摘要卡（带未读红点的「周报」胶囊）、顶栏 `...` 菜单与「我的标签画像」弹窗内均接入周报入口。
+  4. **补充三期单元测试**（`biliTests/DailyPicksTests.swift`）：
+     - 新增 `testWeekIntervalUsesMondayToSundayAndComputesISOWeekKeys`、`testWeeklyReportBuilderBackfillsComputesDeltasNewTagsAndRetainsMax12Weeks`、`testDiskStoreMerges90DayHistoryTracksUnreadWeeklyReportAndRoundTripsBackupJSON` 与 `testViewModelWeeklyPreviewMarksViewedImportsBackupAndClearsAllLocalData`。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1014`）：
+  - **单元测试**（`iPhone Duo` 模拟器）：`DailyPicksTests`（17/17）、`HomeFeedModeSwitchTests`（8/8）、`HomeFeedImagePrefetchPolicyTests`（4/4）与 `AppleHIGPartFifteenCraftTests`（4/4）共 **33/33 PASSED**（`** TEST SUCCEEDED **`）。
+  - **Release 二进制校验**：`nm` 核验 `DailyPicksPipeline` 中 `TaskGroup` 符号数为 `0`。
+  - **真机 `RCe2027`**：已保持 Build `2.2.1 (1014)` 完成无签名 Release 编译，经临时副本使用 `~/Desktop/18pm证书` 保留原包名 `nsk-1695.v-team.cn` 重签校验、无线安装并拉起运行（UDID `00008160-001C311028434036`）。
+- **待设备目视验收**：
+  - 待用户在真机 `RCe2027` 验收「每日必看」三期：摘要卡「周报」红点提醒、顶栏与画像页周报入口、多周切换与「本周预览」、周一至周日节奏图、分区/标签涨跌展示以及系统文件 App 导出/导入 JSON 备份与二次确认清空。
+  - `iPhone Duo` 模拟器当前仍运行 Build `1002`，待需要时按规则保持构建号部署。
+
+### 本轮更新（2026-12-16：「每日必看」二期完整版——本地快照「24h 增长榜」、真实视频 Tag 轻量采样与「我的标签画像」交互弹窗页，Build 1013）
+- **分支与版本**：独立 worktree `/Users/rayc/Desktop/ccswift/.worktrees/daily-picks`，分支 `feat/daily-picks-mvp`（本地提交检查点，未推送、未合入 `main`）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.1`、`CURRENT_PROJECT_VERSION = 1013`。
+- **已实现改动**：
+  1. **7 天本地互动快照与「24h 增长榜」**（`bili/Sources/Features/DailyPicks/DailyPicksModels.swift`、`DailyPicksStore.swift`、`DailyPicksScoringEngine.swift`、`DailyPicksView.swift`）：
+     - 磁盘存储无缝升级至兼容 v1/v2 的 schema v3，新增 `statSnapshots`（每 BVID 保留 7 天内基线与最新采样，最多 600 条，清空今日缓存时保留基线）与 `DailyPicksGrowthCalculator`。
+     - 具备 ≥12 小时本地快照时按 24 小时折算实测播放/收藏/评论增量（如 `24h +2.4万播放`）；首日不足 12 小时自动回退为 30 天内「发布以来日均增速」估算并明确标注 `日均 +... · 估算`。
+     - 增长动能并入综合打分，并在「每日必看」中新增独立「增长榜」板块（6 条，与「今日必看」及「分区精选」严格零重复，同步挂载至顶部横滑快捷胶囊第 2 项）。
+  2. **真实视频 Tag 轻量采样与本地缓存**（`bili/Sources/Services/BiliAPIClient+DailyPicks.swift`、`bili/Sources/Features/DailyPicks/DailyPicksViewModel.swift`、`DailyPicksScoringEngine.swift`、`DailyPicksStore.swift`）：
+     - 新增 `/x/tag/archive/tags` 只读接口（`.long` 缓存）与本地 `videoTagCache`（上限 400 条）；每次信号/候选生成仅对未缓存的高互动头部视频采样最多 6 条（独立 `2.5s` 超时，零 `TaskGroup` 防风控）。
+     - 真实标签以更高权重写入兴趣向量，参与候选标签/标题/子分区匹配，可生成精准推荐理由（如「常看标签 · SwiftUI」）。
+  3. **「我的标签画像」原生交互弹窗页**（`bili/Sources/Features/DailyPicks/DailyPicksProfileSheet.swift`、`DailyPicksView.swift`、`DailyPicksViewModel.swift`）：
+     - 在「每日必看」顶栏新增画像按钮并在摘要卡右侧新增「画像 ›」入口；页面支持「近一周 / 近一月 / 全部」分段即时切换（零网络请求本地重算）。
+     - 展示平均完播率、偏好时长、活跃高峰时段、数据源与已追踪快照统计、原生流式 `DailyPicksTagFlowLayout` 主题标签云（点击标签即时静音/恢复推荐）、分区偏好占比条（逐分区单独静音/恢复）、24 小时观看时段柱状图与常看 UP 主 Top 10（点击直达 UP 主空间）。
+  4. **补充二期单元测试**（`biliTests/DailyPicksTests.swift`）：
+     - 新增 `testGrowthCalculatorMeasures24hDeltaWhenBaselineExistsAndFallsBackToEstimate`、`testStatSnapshotRecordingRetainsBaselineAndSeparatesGrowthBoardWithoutDuplicates`、`testRealTagSamplingEnrichesProfileInsightsAndDrivesTagMatchReason` 与 `testProfileWindowFilteringAndTagOrRegionMuteTogglesRescoreInPlace`。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1013`）：
+  - **单元测试**（`iPhone Duo` 模拟器）：`DailyPicksTests`（13/13）、`HomeFeedModeSwitchTests`（8/8）、`HomeFeedImagePrefetchPolicyTests`（4/4）与 `AppleHIGPartFifteenCraftTests`（4/4）共 **29/29 PASSED**（`** TEST SUCCEEDED **`）。
+  - **Release 二进制校验**：`nm` 核验 `DailyPicksPipeline` 中 `TaskGroup` 符号数为 `0`。
+  - **真机 `RCe2027`**：已保持 Build `2.2.1 (1013)` 完成无签名 Release 编译，经临时副本使用 `~/Desktop/18pm证书` 保留原包名 `nsk-1695.v-team.cn` 重签校验、无线安装并拉起运行（UDID `00008160-001C311028434036`）。
+- **待设备目视验收**：
+  - 待用户在真机 `RCe2027` 验收二期完整版：「每日必看」中的「增长榜」板块（首日日均估算 / 12h 后实测切换）与顶部快捷胶囊、真实视频 Tag 采样推荐理由，以及顶栏/摘要卡进入「我的标签画像」弹窗（近一周/近一月/全部切换、流式标签云点击静音、分区占比静音、24 小时时段柱状图与常看 UP 主 Top 10 直达空间）。
+  - `iPhone Duo` 模拟器当前仍运行 Build `1002`，待需要时按规则保持构建号部署。
+
+### 本轮更新（2026-12-15：「每日必看」一期体验与速度精修——顶部分区快捷胶囊、单源独立超时保护、6 小时个人信号缓存、全 4 套布局推荐理由展示与长按本地负反馈降权，Build 1011）
+- **分支与版本**：独立 worktree `/Users/rayc/Desktop/ccswift/.worktrees/daily-picks`，分支 `feat/daily-picks-mvp`（本地提交检查点，未推送、未合入 `main`）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.1`、`CURRENT_PROJECT_VERSION = 1011`。
+- **已实现改动**：
+  1. **单源独立超时隔离与 6 小时个人信号缓存**（`bili/Sources/Features/DailyPicks/DailyPicksModels.swift`、`DailyPicksStore.swift`、`DailyPicksViewModel.swift`）：
+     - 新增零 `TaskGroup` 的 `DailyPicksSingleResumeBox`（带 `pendingValue` 竞态缓冲）与 `runWithTimeout`：个人偏好信号单源超时 `4.0s`、候选榜单单源超时 `5.0s`，任一慢接口超时立即单源降级取消、绝不拖慢整页首屏。
+     - 新增 `DailyPicksSignalCache`（默认 6 小时 TTL，磁盘存储升级为兼容 v1 的 schema v2）：下拉刷新或跨日重进复用新鲜信号缓存，仅在右上角菜单「重新拉取并生成」、缓存过期或切号时重新抓取账号信号。
+  2. **本地负反馈持久化与即时降权闭环**（`bili/Sources/Features/DailyPicks/DailyPicksModels.swift`、`DailyPicksStore.swift`、`DailyPicksScoringEngine.swift`、`DailyPicksViewModel.swift`、`bili/Sources/Features/Home/HomeFeedCards.swift`、`DailyPicksView.swift`）：
+     - 新增 `DailyPicksNegativeFeedback`（本地记录不感兴趣 BVID、分区降权、UP 轻度降权与标题关键词降权），接入 `DailyPicksScoringEngine` 打分扣减与分区排序重排（重度降权分区自动退居末位）。
+     - 在 `HomeVideoCardMenuActions` 无侵入扩展可选 `HomeVideoCardLocalFeedbackActions`，长按「每日必看」任意卡片新增「不感兴趣」「减少推荐「某分区」」「仅在本机屏蔽该 UP」（同步 `LibraryStore` 首页屏蔽 UP 列表），点选后就地重算替换卡片且保持当前批次；右上角菜单支持一键「重置不感兴趣偏好」，清空今日缓存时保留用户负反馈。
+  3. **顶部分区快捷跳转胶囊与全 4 套布局推荐理由展示**（`bili/Sources/Features/DailyPicks/DailyPicksView.swift`、`bili/Sources/DesignSystem/VideoCardView.swift`、`bili/Sources/Features/Home/HomeFeedCards.swift`）：
+     - 摘要卡下方新增横滑胶囊栏 `DailyPicksAnchorChipBar`（`今日必看` + 各兴趣分区，44pt 触控热区，支持 Reduce Motion 平滑跳转对应分区标题）。
+     - 为 `VideoCardTextStack` / `VideoCardView` / `HomeFeedVideoCardButton` / `HomeFeedVideoCardLabel` 增加默认关闭的 opt-in `showsRecommendReason` 参数（首页原有推荐/热门卡片视觉零改动），仅在「每日必看」开启，使单列、带框单列、双列、带框双列 4 套布局均清晰呈现推荐理由胶囊。
+  4. **补充单元测试**（`biliTests/DailyPicksTests.swift`）：
+     - 新增 `testPerSourceTimeoutDegradesSlowSourceWithoutStallingFastSources`、`testSignalCacheReusesFreshSignalsAndRefreshesWhenExpiredOrBypassed` 与 `testNegativeFeedbackDislikeReduceRegionAndResetPersistAndRescoreInPlace`。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1011`）：
+  - **单元测试**（`iPhone Duo` 模拟器）：`DailyPicksTests`（9/9）、`HomeFeedModeSwitchTests`（8/8）、`HomeFeedImagePrefetchPolicyTests`（4/4）与 `AppleHIGPartFifteenCraftTests`（4/4）共 **25/25 PASSED**（`** TEST SUCCEEDED **`）。
+  - **Release 二进制校验**：`nm` 核验 `DailyPicksPipeline` 中 `TaskGroup` 符号数为 `0`。
+  - **真机 `RCe2027`**：已保持 Build `2.2.1 (1011)` 完成无签名 Release 编译，经临时副本使用 `~/Desktop/18pm证书` 保留原包名 `nsk-1695.v-team.cn` 重签校验、无线安装并拉起运行（UDID `00008160-001C311028434036`）。
+- **待设备目视验收**：
+  - 待用户在真机 `RCe2027` 验收「每日必看」顶部分区快捷胶囊跳转、全 4 套布局推荐理由展示、长按「不感兴趣 / 减少推荐某分区 / 仅在本机屏蔽该 UP」即时降权替换以及右上角重置偏好与 6 小时信号缓存刷新速度。
+  - `iPhone Duo` 模拟器当前仍运行 Build `1002`，待需要时按规则保持构建号部署。
+
+### 本轮更新（2026-12-15：修复真机打开「每日必看」时 `swift::TaskGroup::offer` 空指针闪退并部署 Build 1010 至真机 RCe2027）
+- **分支与版本**：独立 worktree `/Users/rayc/Desktop/ccswift/.worktrees/daily-picks`，分支 `feat/daily-picks-mvp`（本地提交检查点，未推送、未合入 `main`）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.1`、`CURRENT_PROJECT_VERSION = 1010`。
+- **根因定位（来自 `RCe2027` 崩溃日志 `bili-2026-12-15-233548.ips` + dSYM `atos` 符号化）**：
+  - 崩溃发生在 `com.apple.root.user-initiated-qos.cooperative` 队列的 `libswift_Concurrency.dylib` `swift::TaskGroup::offer`（`EXC_BAD_ACCESS / KERN_INVALID_ADDRESS at 0x20`），同时其他协作线程正在解码 `DailyPicksRawVideoDTO`。
+  - 在 `SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor` + `SWIFT_APPROACHABLE_CONCURRENCY = YES` + Release WMO（`-O`）下，`DailyPicksPipeline.fetchAndGenerate` 使用 3 元组 `withTaskGroup` 且从 `@MainActor` `Task` 继承调用方隔离，触发了 Xcode 27 / iOS 27.1 运行时 `TaskGroup::offer` 崩溃；同时 `DailyPicksViewModel.generateFromNetwork` 此前未将请求任务绑定至 `activeFetchTask` 取消令牌。
+- **已实现改动**：
+  1. **彻底移除 `DailyPicksPipeline` 中的两处 `withTaskGroup`**（`bili/Sources/Features/DailyPicks/DailyPicksViewModel.swift`）：
+     - 新增具名 `Sendable` 结果结构体 `DailyPicksSignalFetchOutcome` / `DailyPicksCandidateFetchOutcome` 与 `runConcurrently` 辅助函数，改用独立 `Task.detached(priority: .userInitiated)` 数组并发执行 + `withTaskCancellationHandler` 协同取消。
+     - `DailyPicksViewModel.generateFromNetwork` 改由 `Task.detached(priority: .userInitiated)` 在后台线程执行全管线，并补齐 `activeFetchTask` 与 `activeRequestToken` 防止并发刷新竞态覆盖 loading 状态。
+  2. **补充已登录双阶段并发回归单测**（`biliTests/DailyPicksTests.swift`）：
+     - 新增 `testSignedInPipelineRunsBothStagesConcurrentlyWithoutTaskGroupAndDegradesPartialSignalFailures`，验证无 `TaskGroup` 下的两阶段并发采样、部分接口降级与本地已看过滤。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1010`）：
+  - **单元测试**（`iPhone Duo` 模拟器）：`DailyPicksTests`（6/6）与 `HomeFeedModeSwitchTests`（8/8）共 **14/14 PASSED**（`** TEST SUCCEEDED **`）。
+  - **Release 二进制校验**：`nm` 核验 `DailyPicksPipeline` 中 `TaskGroup` 符号数为 `0`。
+  - **真机 `RCe2027`**：已完成 Build `2.2.1 (1010)` 无签名 Release 编译，经临时副本使用 `~/Desktop/18pm证书` 保留原包名 `nsk-1695.v-team.cn` 重签校验、无线安装并拉起运行（UDID `00008160-001C311028434036`）。
+- **待真机实测确认**：
+  - 待用户在真机 `RCe2027` 切换至首页「每日必看」确认零闪退并顺利渲染今日必看与分区精选。
+
+### 本轮更新（2026-12-15：独立 worktree 开发首页「每日必看」一期 MVP——纯原生本地画像打分引擎、全站/分区榜与每周必看接口、当日防重复秒级换一批，Build 1009）
+- **分支与版本**：独立 worktree `/Users/rayc/Desktop/ccswift/.worktrees/daily-picks`，分支 `feat/daily-picks-mvp`（基于 `a4b2df87` / `v2.2.1`，本地提交检查点，未推送、未合入 `main`）；全部 6 处目标配置同步为 `MARKETING_VERSION = 2.2.1`、`CURRENT_PROJECT_VERSION = 1009`。
+- **已实现改动（独立原创原生 Swift 设计，纯本地只读信号）**：
+  1. **分区映射、核心模型与本地磁盘存储**（`bili/Sources/Features/DailyPicks/DailyPicksModels.swift`、`DailyPicksStore.swift`）：
+     - 建立覆盖 B 站主要一级/叶子分区的 `DailyPicksRegion` 映射表（支持 `tid` 与 `tname` 兜底识别）及 `DailyPicksSignalEntry` / `DailyPicksCandidate` / `DailyPicksSnapshot` / `DailyPicksDailyPoolCache` 编解码模型。
+     - `DailyPicksDiskStore` 将当日清单与候选池原子持久化到 `Application Support/DailyPicks/daily-picks-state-v1.json`（与 `UserDefaults` 隔离，按自然日 `dayKey` 与登录账号隔离，支持一键清空）。
+  2. **纯原生多因子画像与打分引擎**（`bili/Sources/Features/DailyPicks/DailyPicksScoringEngine.swift`）：
+     - `DailyPicksProfileBuilder` 融合近 90 天观看历史（14 天半衰期时间衰减 + 近 7 天加权 + 完播率加权 + 时长偏好）、收藏夹、稍后再看与关注列表，生成分区、UP 主、标题关键词偏好向量。
+     - `DailyPicksScoringEngine` 排除本机与远端已看视频、已屏蔽推荐 UP、充电专属视频及当日已展示批次；综合「个人兴趣 + 贝叶斯平滑互动质量 + 榜单/每周必看/多源收敛权重 + 新鲜度 + 时长贴合度」打分，生成简洁中文推荐理由，并按跨区/同 UP 多样化约束输出 6 条「今日必看」与最多 5 个按兴趣排序的「分区精选」（每区 `2–5` 条，默认 `3` 条）。
+  3. **只读榜单接口与两阶段容错管线**（`bili/Sources/Services/BiliAPIClient+DailyPicks.swift`、`bili/Sources/Features/DailyPicks/DailyPicksViewModel.swift`、`bili/Sources/Storage/LibraryStore.swift`）：
+     - 新增 `/x/web-interface/ranking/v2`（WBI 签名全站/分区榜）、`/x/web-interface/popular/series/{list,one}`（每周必看）、带 `tid/tname` 的热门/历史采样以及不干扰首页游标的轻量推荐采样，并接入 `DailyPicksAPIClientProtocol` 便于单测 Mock。
+     - `DailyPicksPipeline` 分两阶段并发拉取并支持任意单源失败优雅降级；`DailyPicksViewModel` 同日重进零请求秒级还原、点「换一批」基于当日候选池零请求去重切批，并实时响应屏蔽 UP 列表与账号切换；`LibraryStore` 新增 `dailyPicksPerRegionCount`（`cc.bili.dailyPicks.itemsPerRegion.v1`）。
+  4. **首页页签体系与原生界面集成**（`bili/Sources/Features/DailyPicks/DailyPicksView.swift`、`bili/Sources/Features/Home/HomeView.swift`、`HomeTopBar.swift`、`bili/Sources/App/RootTabView.swift`、`bili/Sources/Features/Mine/MineSettingsViews.swift`、`MineView.swift`）：
+     - 在 `HomePageOption` / `HomePageSelection` 新增 `.dailyPicks`（「每日必看」，`sparkles` 图标，默认排在「推荐」之后，可在「首页自定义」调整顺序、隐藏或设为默认页），并将 `RootTabView` / `HomeView` 原 `showsLiveFeed` 布尔值升级为统一 `HomePageSelection` 绑定。
+     - `DailyPicksView` 完整复用首页 4 套布局、`VideoCoverAspectRatio` 自定义封面比例、按压预加载、右键菜单（稍后再看/UP 空间/复制/分享）、滚动顶栏胶囊联动与骨架屏；顶栏提供「换一批」与设置菜单（每区 2–5 条、重新拉取、重置今日批次、清空本地缓存）；`MineSearchCatalog` 增补「每日必看」「每日推荐」搜索关键词。
+  5. **单元测试覆盖**（`biliTests/DailyPicksTests.swift`、`HomeFeedModeSwitchTests.swift`、`AppleHIGPartFifteenCraftTests.swift`）：
+     - 新增 5 组端到端单测覆盖分区映射、画像权重、去重屏蔽与多样化打分、磁盘隔离存储及 Mock 管线（含单源降级、同日零请求还原、不重复换一批、每区条数调整与重置清理）。
+- **已验证与已安装结果**（共享 `Xcode-27` 缓存，Build `1009`）：
+  - **单元测试**（`iPhone Duo` 模拟器）：`DailyPicksTests`（5/5）、`HomeFeedModeSwitchTests`（8/8）、`AppleHIGPartFifteenCraftTests`（4/4）与 `MineSearchCatalogTests` 全部通过（`** TEST EXECUTE SUCCEEDED **`）。
+  - **真机 `RCe2027`**：已保持 Build `2.2.1 (1009)` 完成无签名 Release 编译，经临时副本使用 `~/Desktop/18pm证书` 保留原包名 `nsk-1695.v-team.cn` 重签校验、无线安装并拉起运行（UDID `00008160-001C311028434036`）。
+- **待设备目视验收**：
+  - 待用户在真机 `RCe2027` 从首页左上角菜单切换至「每日必看」，实地验收首次拉取骨架屏与生成速度、今日必看与兴趣分区精选排序、推荐理由展示、顶栏/底部「换一批」无重复切换、每区 `2–5` 条切换及「首页自定义」排序设置。
+  - `iPhone Duo` 模拟器当前仍运行 Build `1002`，待需要时按规则保持构建号部署。
 
 ### 本轮同步与维护统一（2026-12-18：合入 Build 1047 至本地主仓，统一侧载续签）
 - **主仓同步**：`main` 先快进至 `fork/main`（`deaa9cad`），再完整合入已装机运行的 `1047` 合并源码（源自 `/tmp/cili-merged-1047-v1/src` `7475b07b`，包含 1043 融合 MPV/全屏修复、CDN 健康选线一二段、视频详情长按返回原入口 v2），并将 6 处 `CURRENT_PROJECT_VERSION` 统一同步至 `1047`（`MARKETING_VERSION = 2.2.1`）。

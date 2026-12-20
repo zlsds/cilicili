@@ -140,6 +140,12 @@ nonisolated enum VideoDetailTripleActionPolicy {
     static func targetCoinDelta(currentCoinCount: Int, maxCoinCount: Int = 2) -> Int {
         max(0, maxCoinCount - max(0, currentCoinCount))
     }
+
+    static func defaultFavoriteFolder(in folders: [FavoriteFolder]) -> FavoriteFolder? {
+        folders.first(where: \.isDefaultFolder)
+            ?? folders.first(where: { $0.displayTitle == "默认收藏夹" })
+            ?? folders.first
+    }
 }
 
 struct VideoDetailInteractionNotice: View {
@@ -349,7 +355,7 @@ extension VideoDetailViewModel {
         let bvid = detail.bvid
         let coinDelta = VideoDetailTripleActionPolicy.targetCoinDelta(currentCoinCount: interactionState.coinCount)
         let succeeded = await performInteractionMutation(
-            .like, isCurrent: { isCurrentVideoContext(aid: aid, bvid: bvid) }
+            .triple, isCurrent: { isCurrentVideoContext(aid: aid, bvid: bvid) }
         ) {
             if coinDelta > 0 {
                 let likedByCoin = try await api.addVideoCoin(aid: aid, multiply: coinDelta, selectLike: true)
@@ -372,13 +378,28 @@ extension VideoDetailViewModel {
                 if !favoriteFolders.isEmpty {
                     folders = favoriteFolders
                 } else {
-                    folders = (try? await api.fetchFavoriteFolders(for: aid)) ?? []
+                    folders = try await api.fetchFavoriteFolders(for: aid)
                 }
                 guard isCurrentVideoContext(aid: aid, bvid: bvid) else { throw CancellationError() }
-                if let defaultFolder = folders.first(where: { $0.displayTitle == "默认收藏夹" }) ?? folders.first {
-                    try? await api.setVideoFavorite(aid: aid, addFolderIDs: [defaultFolder.id], removeFolderIDs: [])
+                if let defaultFolder = VideoDetailTripleActionPolicy.defaultFavoriteFolder(in: folders) {
+                    do {
+                        try await api.setVideoFavorite(aid: aid, addFolderIDs: [defaultFolder.id], removeFolderIDs: [])
+                    } catch {
+                        guard isCurrentVideoContext(aid: aid, bvid: bvid) else { throw CancellationError() }
+                        guard
+                            await verifiedInteractionStateAfterAmbiguousMutation(
+                                error, aid: aid, bvid: bvid, matches: { $0.isFavorited }) != nil
+                        else { throw error }
+                    }
                     guard isCurrentVideoContext(aid: aid, bvid: bvid) else { throw CancellationError() }
                     interactionState.isFavorited = true
+                    recordFavoriteFolderMutation(
+                        aid: aid, addedFolderIDs: [defaultFolder.id], removedFolderIDs: [], baseFolders: folders)
+                    if let refreshed = try? await api.fetchFavoriteFolders(for: aid),
+                        isCurrentVideoContext(aid: aid, bvid: bvid)
+                    {
+                        applyFetchedFavoriteFolders(refreshed, aid: aid)
+                    }
                 }
             }
         }
@@ -449,6 +470,10 @@ extension VideoDetailViewModel {
         case .coin: isMutatingCoin = active
         case .favorite: isMutatingFavorite = active
         case .follow: isMutatingFollow = active
+        case .triple:
+            isMutatingLike = active
+            isMutatingCoin = active
+            isMutatingFavorite = active
         }
     }
     private func verifiedInteractionStateAfterAmbiguousMutation(

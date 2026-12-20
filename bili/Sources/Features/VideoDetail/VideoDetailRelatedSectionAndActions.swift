@@ -994,7 +994,7 @@ extension VideoDetailViewModel {
     func scheduleRelatedLoadIfNeeded() { scheduleRelatedLoadAfterPlaybackStartIfNeeded() }
     func scheduleRelatedLoadAfterPlaybackStartIfNeeded() {
         scheduleDanmakuLoadIfNeeded()
-        guard !detail.isPGCEpisode else { return }
+        guard !detail.usesPGCPlaceholderPresentation else { return }
         guard related.isEmpty, !relatedState.isLoading, relatedLoadingTask == nil else { return }
         let loadGeneration = advanceRelatedLoadingGeneration()
         let shouldPreferConservativePlayback = PlaybackEnvironment.current.shouldPreferConservativePlayback
@@ -1053,7 +1053,7 @@ extension VideoDetailViewModel {
     }
     func loadRelated(forceRefresh: Bool = false) async {
         guard !relatedState.isLoading else { return }
-        if detail.isPGCEpisode {
+        if detail.usesPGCPlaceholderPresentation {
             related = []
             relatedState = .idle
             lastRelatedLoadTimedOut = false

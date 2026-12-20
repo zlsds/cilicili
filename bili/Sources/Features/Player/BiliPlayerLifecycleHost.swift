@@ -420,13 +420,28 @@ struct PlayerPlaybackProgressContext {
         let cid = context.historyCID ?? historyVideo.cid
         context.libraryStore.recordPlaybackProgress(video: historyVideo, cid: cid, progress: time, duration: duration)
         HomeRecommendFeedbackCenter.shared.recordPlayProgress(video: historyVideo, progress: time, duration: duration)
+        let storedForDailyPicks = DailyPicksStoredVideo(video: historyVideo)
+        let dailyPicksMID =
+            context.dependencies.sessionStore.isLoggedIn
+            ? (context.dependencies.sessionStore.user?.mid ?? context.dependencies.sessionStore.mainAccountMID)
+            : nil
+        Task.detached(priority: .utility) {
+            DailyPicksDiskStore.shared.recordGlobalPlaybackProgress(
+                video: storedForDailyPicks,
+                progress: time,
+                duration: duration,
+                accountMID: dailyPicksMID)
+        }
         let api = context.dependencies.api
+        let pgcSeasonID = historyVideo.pgcSeasonID
+        let pgcEpisodeID = historyVideo.pgcEpisodeID
         let logger = self.logger
         progressSaveTask?.cancel()
         progressSaveTask = Task.detached(priority: .utility) {
             do {
                 try await api.reportVideoHistory(
-                    aid: aid, cid: cid, progress: time, duration: duration, bvid: bvid)
+                    aid: aid, cid: cid, progress: time, duration: duration, bvid: bvid,
+                    pgcSeasonID: pgcSeasonID, pgcEpisodeID: pgcEpisodeID)
             } catch is CancellationError { return } catch {
                 logger.error(
                     "progressReport failed aid=\(aid ?? 0, privacy: .public) time=\(Int(time), privacy: .public) error=\(error.localizedDescription, privacy: .public)"

@@ -1,0 +1,708 @@
+import Foundation
+import XCTest
+import os
+
+@testable import bili
+
+final class HLSPlaybackTransferSchedulerTests: XCTestCase {
+    private let wifiEnv = PlaybackEnvironment(
+        networkClass: .wifi, isLowPowerModeEnabled: false, isThermallyConstrained: false, thermalPressure: .nominal)
+    private let cellularEnv = PlaybackEnvironment(
+        networkClass: .cellular, isLowPowerModeEnabled: false, isThermallyConstrained: false, thermalPressure: .nominal)
+    private let constrainedEnv = PlaybackEnvironment(
+        networkClass: .constrained, isLowPowerModeEnabled: false, isThermallyConstrained: false,
+        thermalPressure: .nominal)
+    private let lowPowerWifiEnv = PlaybackEnvironment(
+        networkClass: .wifi, isLowPowerModeEnabled: true, isThermallyConstrained: false, thermalPressure: .nominal)
+
+    func testEffectiveDeadlineScalesWithPlaybackRateAndZeroesDuringStartupOrSeek() {
+        let startup = HLSPlaybackTransferSnapshot(
+            bufferAheadSeconds: 12, playbackRate: 1.0, isSeeking: false, isStartupPending: true, updatedAt: 0)
+        XCTAssertEqual(startup.effectiveDeadlineSeconds, 0)
+
+        let seeking = HLSPlaybackTransferSnapshot(
+            bufferAheadSeconds: 12, playbackRate: 1.0, isSeeking: true, isStartupPending: false, updatedAt: 0)
+        XCTAssertEqual(seeking.effectiveDeadlineSeconds, 0)
+
+        let normal1x = HLSPlaybackTransferSnapshot(
+            bufferAheadSeconds: 10, playbackRate: 1.0, isSeeking: false, isStartupPending: false, updatedAt: 0)
+        XCTAssertEqual(normal1x.effectiveDeadlineSeconds, 10.0, accuracy: 0.001)
+
+        let fast2x = HLSPlaybackTransferSnapshot(
+            bufferAheadSeconds: 10, playbackRate: 2.0, isSeeking: false, isStartupPending: false, updatedAt: 0)
+        XCTAssertEqual(fast2x.effectiveDeadlineSeconds, 5.0, accuracy: 0.001)
+    }
+
+    func testSteadyStateHedgeStaysSilentWhenBufferIsHealthyAndActivatesOnSeekOrLowBuffer() {
+        let meter = HLSTransferPaceMeter()
+        let healthy = HLSPlaybackTransferSnapshot(
+            bufferAheadSeconds: 18, playbackRate: 1.0, isSeeking: false, isStartupPending: false, updatedAt: 0)
+        XCTAssertFalse(
+            meter.shouldTriggerSteadyStateHedge(
+                snapshot: healthy, sourceURLCount: 3, environment: wifiEnv, isAudio: false))
+        XCTAssertFalse(
+            meter.shouldTriggerSteadyStateHedge(
+                snapshot: healthy, sourceURLCount: 3, environment: cellularEnv, isAudio: false))
+
+        // 10 s buffered at 2x speed => 5 s effective deadline => activates Wi-Fi video hedge, keeps cellular silent.
+        let fastRateTightBuffer = HLSPlaybackTransferSnapshot(
+            bufferAheadSeconds: 10, playbackRate: 2.0, isSeeking: false, isStartupPending: false, updatedAt: 0)
+        XCTAssertTrue(
+            meter.shouldTriggerSteadyStateHedge(
+                snapshot: fastRateTightBuffer, sourceURLCount: 2, environment: wifiEnv, isAudio: false))
+        XCTAssertFalse(
+            meter.shouldTriggerSteadyStateHedge(
+                snapshot: fastRateTightBuffer, sourceURLCount: 2, environment: cellularEnv, isAudio: false))
+
+        // Cellular triggers only when buffer gets genuinely tight (<= 3.5 s for video, <= 4.5 s for audio).
+        let cellularTight = HLSPlaybackTransferSnapshot(
+            bufferAheadSeconds: 3.0, playbackRate: 1.0, isSeeking: false, isStartupPending: false, updatedAt: 0)
+        XCTAssertTrue(
+            meter.shouldTriggerSteadyStateHedge(
+                snapshot: cellularTight, sourceURLCount: 2, environment: cellularEnv, isAudio: false))
+
+        // Audio enjoys a wider 8 s Wi-Fi protection window so video bursts don't cause audio silence.
+        let audioWarning = HLSPlaybackTransferSnapshot(
+            bufferAheadSeconds: 7.5, playbackRate: 1.0, isSeeking: false, isStartupPending: false, updatedAt: 0)
+        XCTAssertTrue(
+            meter.shouldTriggerSteadyStateHedge(
+                snapshot: audioWarning, sourceURLCount: 2, environment: wifiEnv, isAudio: true))
+        XCTAssertFalse(
+            meter.shouldTriggerSteadyStateHedge(
+                snapshot: audioWarning, sourceURLCount: 2, environment: wifiEnv, isAudio: false))
+
+        // Seeking activates hedge on Wi-Fi and Cellular, but stays off on constrained or Low Power Mode.
+        let seeking = HLSPlaybackTransferSnapshot(
+            bufferAheadSeconds: 15, playbackRate: 1.0, isSeeking: true, isStartupPending: false, updatedAt: 0)
+        XCTAssertTrue(
+            meter.shouldTriggerSteadyStateHedge(
+                snapshot: seeking, sourceURLCount: 2, environment: wifiEnv, isAudio: false))
+        XCTAssertTrue(
+            meter.shouldTriggerSteadyStateHedge(
+                snapshot: seeking, sourceURLCount: 2, environment: cellularEnv, isAudio: false))
+        XCTAssertFalse(
+            meter.shouldTriggerSteadyStateHedge(
+                snapshot: seeking, sourceURLCount: 2, environment: constrainedEnv, isAudio: false))
+        XCTAssertFalse(
+            meter.shouldTriggerSteadyStateHedge(
+                snapshot: seeking, sourceURLCount: 2, environment: lowPowerWifiEnv, isAudio: false))
+        XCTAssertFalse(
+            meter.shouldTriggerSteadyStateHedge(
+                snapshot: seeking, sourceURLCount: 1, environment: wifiEnv, isAudio: false))
+    }
+
+    func testTransferPaceMeterIgnoresShortTailsAdaptsHedgeDelayAndEvaluatesSlowdown() {
+        let meter = HLSTransferPaceMeter()
+        // Samples below 48 KiB must be ignored so short rescue tails don't skew throughput.
+        meter.recordTransfer(bytes: 16 * 1024, elapsedMilliseconds: 900)
+        XCTAssertEqual(meter.snapshot().sampleCount, 0)
+
+        // Record a fast 512 KiB segment in 200 ms (~2.56 MB/s).
+        meter.recordTransfer(bytes: 512 * 1024, elapsedMilliseconds: 200)
+        XCTAssertEqual(meter.snapshot().sampleCount, 1)
+        XCTAssertEqual(meter.snapshot().connectionBytesPerSecond, Double(512 * 1024) / 0.2, accuracy: 100)
+
+        let startupSnap = HLSPlaybackTransferSnapshot.startupDefault
+        let wifiAdaptive = meter.adaptiveHedgeDelayNanoseconds(
+            baseDelayNanoseconds: 420_000_000, environment: wifiEnv, snapshot: startupSnap)
+        // 1.5 * 200ms = 300ms, tighter than fixed 420ms!
+        XCTAssertEqual(wifiAdaptive, 300_000_000)
+
+        // Cellular respects its >= 520ms floor even when recent transfers were fast.
+        let cellAdaptive = meter.adaptiveHedgeDelayNanoseconds(
+            baseDelayNanoseconds: 520_000_000, environment: cellularEnv, snapshot: startupSnap)
+        XCTAssertEqual(cellAdaptive, 520_000_000)
+
+        // Healthy buffer (20s) must NOT trigger mid-stream slowdown switch if projected to finish in 6s.
+        let healthySnap = HLSPlaybackTransferSnapshot(
+            bufferAheadSeconds: 20, playbackRate: 1.0, isSeeking: false, isStartupPending: false, updatedAt: 0)
+        XCTAssertFalse(
+            meter.shouldSwitchForMidStreamSlowdown(
+                receivedBytes: 256 * 1024, totalBytes: 2 * 1024 * 1024, elapsedSeconds: 1.0,
+                snapshot: healthySnap, hasAlternateSource: true, environment: wifiEnv))
+
+        // Tight buffer (3s) + slow 200 KB/s trickle (< 45% of 2.56 MB/s) projected to take ~9s => switch!
+        let tightSnap = HLSPlaybackTransferSnapshot(
+            bufferAheadSeconds: 3.0, playbackRate: 1.0, isSeeking: false, isStartupPending: false, updatedAt: 0)
+        XCTAssertTrue(
+            meter.shouldSwitchForMidStreamSlowdown(
+                receivedBytes: 200 * 1024, totalBytes: 2 * 1024 * 1024, elapsedSeconds: 1.0,
+                snapshot: tightSnap, hasAlternateSource: true, environment: wifiEnv))
+        // Tiny remaining tail (< 64 KiB) never switches proactively.
+        XCTAssertFalse(
+            meter.shouldSwitchForMidStreamSlowdown(
+                receivedBytes: 2 * 1024 * 1024 - 32 * 1024, totalBytes: 2 * 1024 * 1024, elapsedSeconds: 2.0,
+                snapshot: tightSnap, hasAlternateSource: true, environment: wifiEnv))
+    }
+
+    func testPrioritySchedulerPreemptsPrefetchProtectsAudioLaneAndCleansUpCancelledWaiters() async throws {
+        // Total 2, prefetch cap 1, reserved audio 1 => non-audio max 1 (strictly deterministic grant order!).
+        let scheduler = HLSRequestPriorityScheduler(
+            configuration: .init(maxTotalConcurrency: 2, maxPrefetchConcurrency: 1, reservedAudioSlots: 1))
+
+        let releaseHold = AsyncGate()
+        let video1Started = AsyncGate()
+
+        // Saturate the single non-audio slot with an urgent video task.
+        let v1 = Task {
+            try await scheduler.withPermit(priority: .urgent, isAudio: false, deadlineSeconds: 5) {
+                video1Started.open()
+                await releaseHold.wait()
+            }
+        }
+        await video1Started.wait()
+
+        // Audio urgent task MUST still acquire immediately via reservedAudioSlots!
+        let audioRan = OSAllocatedUnfairLock(initialState: false)
+        try await scheduler.withPermit(priority: .urgent, isAudio: true, deadlineSeconds: 2) {
+            audioRan.withLock { $0 = true }
+        }
+        XCTAssertTrue(audioRan.withLock { $0 })
+
+        // Enqueue mixed-priority waiters while the single non-audio slot is held.
+        let order = OSAllocatedUnfairLock(initialState: [String]())
+        let prefetchTask = Task {
+            try await scheduler.withPermit(priority: .prefetch, isAudio: false, deadlineSeconds: .infinity) {
+                order.withLock { $0.append("prefetch") }
+            }
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        let urgentLate = Task {
+            try await scheduler.withPermit(priority: .urgent, isAudio: false, deadlineSeconds: 8) {
+                order.withLock { $0.append("urgent-8s") }
+            }
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        let urgentSoon = Task {
+            try await scheduler.withPermit(priority: .urgent, isAudio: false, deadlineSeconds: 1) {
+                order.withLock { $0.append("urgent-1s") }
+            }
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        let cancelledTask = Task {
+            try await scheduler.withPermit(priority: .prefetch, isAudio: false, deadlineSeconds: .infinity) {
+                order.withLock { $0.append("cancelled") }
+            }
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        cancelledTask.cancel()
+        do {
+            try await cancelledTask.value
+            XCTFail("Expected cancelled waiter to throw CancellationError")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        // Critical task preempts everything (uses the free total slot immediately!).
+        try await scheduler.withPermit(priority: .critical, isAudio: false, deadlineSeconds: 0) {
+            order.withLock { $0.append("critical") }
+        }
+
+        // Release the single video holder; remaining non-audio waiters drain strictly one-by-one in priority order.
+        releaseHold.open()
+        _ = try await (v1.value, urgentSoon.value, urgentLate.value, prefetchTask.value)
+
+        let recordedOrder = order.withLock { $0 }
+        XCTAssertEqual(recordedOrder, ["critical", "urgent-1s", "urgent-8s", "prefetch"])
+
+        let metrics = scheduler.metricsSnapshot()
+        XCTAssertEqual(metrics.activeTotal, 0)
+        XCTAssertEqual(metrics.activePrefetch, 0)
+        XCTAssertEqual(metrics.activeAudio, 0)
+        XCTAssertEqual(metrics.queuedCount, 0)
+    }
+
+    func testStreamResilientResumesMidStreamTCPDropOntoAlternateCDNByteForByte() async throws {
+        let totalLength = 192 * 1024
+        let payload = makeDeterministicPayload(length: totalLength)
+        let range = HTTPByteRange(start: 0, endInclusive: Int64(totalLength - 1))
+        let cdnA = URL(string: "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/seg.m4s")!
+        let cdnB = URL(string: "https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/seg.m4s")!
+
+        let transport = ScriptedRangeTransport(fullPayload: payload) { request, attempt in
+            let reqRange = Self.parseRequestRange(request)
+            if attempt == 0 {
+                XCTAssertEqual(request.url, cdnA)
+                XCTAssertEqual(reqRange, range)
+                // Send 80 KiB (two 32 KiB flushes + 16 KiB buffered prefix), then drop TCP connection!
+                return .chunks(
+                    [
+                        Data(payload[0..<(32 * 1024)]),
+                        Data(payload[(32 * 1024)..<(64 * 1024)]),
+                        Data(payload[(64 * 1024)..<(80 * 1024)]),
+                    ],
+                    terminalError: URLError(.networkConnectionLost))
+            } else {
+                XCTAssertEqual(request.url, cdnB)
+                XCTAssertEqual(reqRange.start, 80 * 1024)
+                XCTAssertEqual(reqRange.endInclusive, Int64(totalLength - 1))
+                return .chunks([Data(payload[(80 * 1024)..<totalLength])], terminalError: nil)
+            }
+        }
+
+        let header = Data("HTTP/1.1 200 OK\r\nContent-Length: \(totalLength)\r\n\r\n".utf8)
+        let sink = RecordingRangeSink()
+        let meter = HLSTransferPaceMeter()
+
+        let result = try await HLSRemoteRangeStreamer.streamResilient(
+            range: range, from: cdnA, fallbackURLs: [cdnB], headers: [:], responseHeader: header,
+            sink: sink, cacheLimit: 4 * 1024 * 1024, startupChunkSize: 32 * 1024,
+            closesConnection: false, transferSnapshot: .startupDefault, environment: wifiEnv,
+            paceMeter: meter, transport: transport, stallCheckIntervalNanoseconds: 25_000_000)
+
+        XCTAssertEqual(result.resumedCount, 1)
+        XCTAssertEqual(result.finalSourceURL, cdnB)
+        XCTAssertEqual(result.stalledURLs, [cdnA])
+        XCTAssertEqual(result.bytesReceived, totalLength)
+        XCTAssertTrue(result.keptConnectionAlive)
+
+        let written = sink.collectedData()
+        XCTAssertEqual(written.prefix(header.count), header)
+        XCTAssertEqual(Data(written.dropFirst(header.count)), payload)
+
+        let cachedData = try XCTUnwrap(result.cachePayload?.loadData())
+        XCTAssertEqual(cachedData, payload)
+        result.cachePayload?.cleanup()
+        XCTAssertEqual(transport.recordedRanges.count, 2)
+    }
+
+    func testStreamResilientRescuesSilentMidStreamStallViaWatchdog() async throws {
+        let totalLength = 128 * 1024
+        let payload = makeDeterministicPayload(length: totalLength)
+        let range = HTTPByteRange(start: 0, endInclusive: Int64(totalLength - 1))
+        let cdnA = URL(string: "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/stall.m4s")!
+        let cdnB = URL(string: "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/stall.m4s")!
+
+        let transport = ScriptedRangeTransport(fullPayload: payload) { request, attempt in
+            let reqRange = Self.parseRequestRange(request)
+            if attempt == 0 {
+                XCTAssertEqual(request.url, cdnA)
+                // Deliver 48 KiB then hang silently until cancelled by watchdog.
+                return .stallAfter([Data(payload[0..<(48 * 1024)])])
+            } else {
+                XCTAssertEqual(request.url, cdnB)
+                XCTAssertEqual(reqRange.start, 48 * 1024)
+                return .chunks([Data(payload[(48 * 1024)..<totalLength])], terminalError: nil)
+            }
+        }
+
+        let header = Data("HTTP/1.1 200 OK\r\nContent-Length: \(totalLength)\r\n\r\n".utf8)
+        let sink = RecordingRangeSink()
+
+        let result = try await HLSRemoteRangeStreamer.streamResilient(
+            range: range, from: cdnA, fallbackURLs: [cdnB], headers: [:], responseHeader: header,
+            sink: sink, cacheLimit: 4 * 1024 * 1024, startupChunkSize: 32 * 1024,
+            closesConnection: false, transferSnapshot: .startupDefault, environment: wifiEnv,
+            paceMeter: HLSTransferPaceMeter(), transport: transport,
+            stallCheckIntervalNanoseconds: 20_000_000, stallTimeoutOverrideSeconds: 0.12)
+
+        XCTAssertEqual(result.resumedCount, 1)
+        XCTAssertEqual(result.finalSourceURL, cdnB)
+        XCTAssertEqual(result.stalledURLs, [cdnA])
+        XCTAssertEqual(Data(sink.collectedData().dropFirst(header.count)), payload)
+        XCTAssertEqual(try result.cachePayload?.loadData(), payload)
+        result.cachePayload?.cleanup()
+    }
+
+    func testStreamResilientResumesPrematureTruncatedEOFOnSingleSource() async throws {
+        let totalLength = 128 * 1024
+        let payload = makeDeterministicPayload(length: totalLength)
+        let range = HTTPByteRange(start: 1024, endInclusive: Int64(1024 + totalLength - 1))
+        let cdnA = URL(string: "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/eof.m4s")!
+
+        let transport = ScriptedRangeTransport(fullPayload: payload, baseOffset: 1024) { request, attempt in
+            let reqRange = Self.parseRequestRange(request)
+            XCTAssertEqual(request.url, cdnA)
+            if attempt == 0 {
+                XCTAssertEqual(reqRange, range)
+                // Premature clean EOF after 64 KiB!
+                return .chunks([Data(payload[0..<(64 * 1024)])], terminalError: nil)
+            } else {
+                XCTAssertEqual(reqRange.start, 1024 + 64 * 1024)
+                XCTAssertEqual(reqRange.endInclusive, range.endInclusive)
+                return .chunks([Data(payload[(64 * 1024)..<totalLength])], terminalError: nil)
+            }
+        }
+
+        let header = Data("HTTP/1.1 200 OK\r\nContent-Length: \(totalLength)\r\n\r\n".utf8)
+        let sink = RecordingRangeSink()
+
+        let result = try await HLSRemoteRangeStreamer.streamResilient(
+            range: range, from: cdnA, fallbackURLs: [], headers: [:], responseHeader: header,
+            sink: sink, cacheLimit: 4 * 1024 * 1024, startupChunkSize: 32 * 1024,
+            closesConnection: false, transferSnapshot: .startupDefault, environment: wifiEnv,
+            paceMeter: HLSTransferPaceMeter(), transport: transport, stallCheckIntervalNanoseconds: 25_000_000)
+
+        XCTAssertEqual(result.resumedCount, 1)
+        XCTAssertEqual(result.finalSourceURL, cdnA)
+        XCTAssertEqual(Data(sink.collectedData().dropFirst(header.count)), payload)
+        XCTAssertEqual(try result.cachePayload?.loadData(), payload)
+        result.cachePayload?.cleanup()
+    }
+
+    func testStreamResilientAbortsImmediatelyWhenLocalSinkDisconnects() async {
+        let totalLength = 128 * 1024
+        let payload = makeDeterministicPayload(length: totalLength)
+        let range = HTTPByteRange(start: 0, endInclusive: Int64(totalLength - 1))
+        let cdnA = URL(string: "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/localclose.m4s")!
+        let cdnB = URL(string: "https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/localclose.m4s")!
+
+        let transport = ScriptedRangeTransport(fullPayload: payload) { _, _ in
+            .chunks(
+                [
+                    Data(payload[0..<(32 * 1024)]),
+                    Data(payload[(32 * 1024)..<(64 * 1024)]),
+                    Data(payload[(64 * 1024)..<totalLength]),
+                ],
+                terminalError: nil)
+        }
+
+        let header = Data("HTTP/1.1 200 OK\r\nContent-Length: \(totalLength)\r\n\r\n".utf8)
+        let failingSink = RecordingRangeSink(failAfterWrites: 2)
+
+        do {
+            _ = try await HLSRemoteRangeStreamer.streamResilient(
+                range: range, from: cdnA, fallbackURLs: [cdnB], headers: [:], responseHeader: header,
+                sink: failingSink, cacheLimit: 4 * 1024 * 1024, startupChunkSize: 32 * 1024,
+                closesConnection: false, transferSnapshot: .startupDefault, environment: wifiEnv,
+                paceMeter: HLSTransferPaceMeter(), transport: transport, stallCheckIntervalNanoseconds: 25_000_000)
+            XCTFail("Expected streamResilient to throw when local sink disconnects")
+        } catch let streamError as HLSRangeStreamError {
+            XCTAssertFalse(streamError.isRetryable)
+        } catch {
+            XCTFail("Unexpected error type: \(error)")
+        }
+
+        // Must NOT waste any upstream resume request when the local AVPlayer connection closed.
+        XCTAssertEqual(transport.recordedRanges.count, 1)
+        XCTAssertTrue(failingSink.wasClosed)
+    }
+
+    func testParallelChunkPolicyStaysSingleStreamOnHealthyFastNetworkAndActivatesWhenThrottledOr4K() {
+        let range2MB = HTTPByteRange(start: 0, endInclusive: 2 * 1024 * 1024 - 1)
+        let range4MB = HTTPByteRange(start: 0, endInclusive: 4 * 1024 * 1024 - 1)
+        let smallRange = HTTPByteRange(start: 0, endInclusive: 512 * 1024 - 1)
+
+        let healthySnap = HLSPlaybackTransferSnapshot(
+            bufferAheadSeconds: 18, playbackRate: 1.0, isSeeking: false, isStartupPending: false, updatedAt: 0)
+        let startupSnap = HLSPlaybackTransferSnapshot.startupDefault
+        let fastPace = HLSTransferPaceMeter.State(
+            connectionBytesPerSecond: 12 * 1024 * 1024, recentTransferMilliseconds: 180, sampleCount: 5)
+        let slowPace = HLSTransferPaceMeter.State(
+            connectionBytesPerSecond: 1_100_000, recentTransferMilliseconds: 1200, sampleCount: 4)
+        let cellularSlowPace = HLSTransferPaceMeter.State(
+            connectionBytesPerSecond: 650_000, recentTransferMilliseconds: 1800, sampleCount: 4)
+
+        // Audio and small ranges never split.
+        XCTAssertNil(
+            HLSParallelChunkPolicy.plan(
+                range: range4MB, sourceURLCount: 3, trackBitrateBps: 12_000_000, paceState: slowPace,
+                snapshot: startupSnap, environment: wifiEnv, isAudio: true))
+        XCTAssertNil(
+            HLSParallelChunkPolicy.plan(
+                range: smallRange, sourceURLCount: 3, trackBitrateBps: 12_000_000, paceState: slowPace,
+                snapshot: startupSnap, environment: wifiEnv, isAudio: false))
+
+        // Fast domestic Wi-Fi stays single-stream (zero extra connection overhead).
+        XCTAssertNil(
+            HLSParallelChunkPolicy.plan(
+                range: range4MB, sourceURLCount: 3, trackBitrateBps: 12_000_000, paceState: fastPace,
+                snapshot: healthySnap, environment: wifiEnv, isAudio: false))
+
+        // Throttled Wi-Fi activates 2-3 contiguous head-first pieces.
+        let throttledPlan = HLSParallelChunkPolicy.plan(
+            range: range2MB, sourceURLCount: 3, trackBitrateBps: 12_000_000, paceState: slowPace,
+            snapshot: startupSnap, environment: wifiEnv, isAudio: false)
+        XCTAssertNotNil(throttledPlan)
+        if let plan = throttledPlan {
+            XCTAssertEqual(plan.maxConcurrency, 3)
+            XCTAssertEqual(plan.pieces.first?.length, HLSParallelChunkPolicy.urgentHeadPieceBytes)
+            XCTAssertEqual(plan.pieces.first?.start, range2MB.start)
+            XCTAssertEqual(plan.pieces.last?.endInclusive, range2MB.endInclusive)
+            for idx in 1..<plan.pieces.count {
+                XCTAssertEqual(plan.pieces[idx].start, plan.pieces[idx - 1].endInclusive + 1)
+            }
+        }
+
+        // Large 4K segment on multi-CDN during startup activates even before pace is measured.
+        let unmeasured4KPlan = HLSParallelChunkPolicy.plan(
+            range: range4MB, sourceURLCount: 2, trackBitrateBps: 16_000_000, paceState: .init(),
+            snapshot: startupSnap, environment: wifiEnv, isAudio: false)
+        XCTAssertNotNil(unmeasured4KPlan)
+        XCTAssertEqual(unmeasured4KPlan?.maxConcurrency, 2)
+
+        // Cellular stays single-stream unless severely throttled below bitrate, then caps at 2.
+        XCTAssertNil(
+            HLSParallelChunkPolicy.plan(
+                range: range4MB, sourceURLCount: 3, trackBitrateBps: 8_000_000, paceState: fastPace,
+                snapshot: startupSnap, environment: cellularEnv, isAudio: false))
+        let cellularPlan = HLSParallelChunkPolicy.plan(
+            range: range2MB, sourceURLCount: 3, trackBitrateBps: 8_000_000, paceState: cellularSlowPace,
+            snapshot: healthySnap, environment: cellularEnv, isAudio: false)
+        XCTAssertEqual(cellularPlan?.maxConcurrency, 2)
+
+        // Low power & constrained networks never split.
+        XCTAssertNil(
+            HLSParallelChunkPolicy.plan(
+                range: range4MB, sourceURLCount: 3, trackBitrateBps: 12_000_000, paceState: slowPace,
+                snapshot: startupSnap, environment: lowPowerWifiEnv, isAudio: false))
+        XCTAssertNil(
+            HLSParallelChunkPolicy.plan(
+                range: range4MB, sourceURLCount: 3, trackBitrateBps: 12_000_000, paceState: slowPace,
+                snapshot: startupSnap, environment: constrainedEnv, isAudio: false))
+    }
+
+    func testStreamParallelDeliversOutOfOrderPiecesInExactOrderAndRetriesFailedPieceAcrossCDNs() async throws {
+        let totalLength = 512 * 1024
+        let payload = makeDeterministicPayload(length: totalLength)
+        let range = HTTPByteRange(start: 0, endInclusive: Int64(totalLength - 1))
+        let pieces: [HTTPByteRange] = [
+            HTTPByteRange(start: 0, endInclusive: 128 * 1024 - 1),
+            HTTPByteRange(start: 128 * 1024, endInclusive: 256 * 1024 - 1),
+            HTTPByteRange(start: 256 * 1024, endInclusive: 384 * 1024 - 1),
+            HTTPByteRange(start: 384 * 1024, endInclusive: 512 * 1024 - 1),
+        ]
+        let plan = HLSParallelChunkPlan(pieces: pieces, maxConcurrency: 3)
+        let cdnA = URL(string: "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/par.m4s")!
+        let cdnB = URL(string: "https://upos-sz-mirrorhw.bilivideo.com/upgcxcode/par.m4s")!
+        let piece3FailedOnce = OSAllocatedUnfairLock(initialState: false)
+
+        let transport = ScriptedRangeTransport(fullPayload: payload) { request, _ in
+            let reqRange = Self.parseRequestRange(request)
+            let start = Int(reqRange.start)
+            let endExclusive = Int(reqRange.endInclusive) + 1
+            let slice = Data(payload[start..<endExclusive])
+
+            // Piece 0 arrives slower than Pieces 1 & 2 to force out-of-order completion.
+            if start == 0 {
+                return .delayedChunks([slice], delayMilliseconds: 45, terminalError: nil)
+            }
+            // Piece 3 fails on first attempt (CDN B) and succeeds on retry (CDN A).
+            if start == 384 * 1024 {
+                let firstFailure = piece3FailedOnce.withLock { failed -> Bool in
+                    if !failed {
+                        failed = true
+                        return true
+                    }
+                    return false
+                }
+                if firstFailure {
+                    return .chunks([], terminalError: URLError(.networkConnectionLost))
+                }
+            }
+            return .chunks([slice], terminalError: nil)
+        }
+
+        let header = Data("HTTP/1.1 200 OK\r\nContent-Length: \(totalLength)\r\n\r\n".utf8)
+        let sink = RecordingRangeSink()
+
+        let result = try await HLSRemoteRangeStreamer.streamParallel(
+            range: range, plan: plan, from: [cdnA, cdnB], headers: [:], responseHeader: header,
+            sink: sink, cacheLimit: 4 * 1024 * 1024, closesConnection: false,
+            transferSnapshot: .startupDefault, environment: wifiEnv, paceMeter: HLSTransferPaceMeter(),
+            transport: transport, stallCheckIntervalNanoseconds: 25_000_000)
+
+        XCTAssertEqual(result.bytesReceived, totalLength)
+        XCTAssertEqual(result.resumedCount, 1)
+        XCTAssertEqual(result.stalledURLs.count, 1)
+        XCTAssertTrue(result.keptConnectionAlive)
+
+        let written = sink.collectedData()
+        XCTAssertEqual(written.prefix(header.count), header)
+        XCTAssertEqual(Data(written.dropFirst(header.count)), payload)
+        XCTAssertEqual(try result.cachePayload?.loadData(), payload)
+        result.cachePayload?.cleanup()
+    }
+
+    private func makeDeterministicPayload(length: Int) -> Data {
+        var bytes = [UInt8](repeating: 0, count: length)
+        for index in 0..<length {
+            bytes[index] = UInt8((index &* 31 &+ (index >> 8) &* 17) & 0xFF)
+        }
+        return Data(bytes)
+    }
+
+    private static func parseRequestRange(_ request: URLRequest) -> HTTPByteRange {
+        let header = request.value(forHTTPHeaderField: "Range") ?? ""
+        let raw = header.replacingOccurrences(of: "bytes=", with: "")
+        return HTTPByteRange(rawValue: raw)!
+    }
+}
+
+private final class AsyncGate: @unchecked Sendable {
+    private struct State {
+        var opened = false
+        var waiters: [CheckedContinuation<Void, Never>] = []
+    }
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    func open() {
+        let waiters = lock.withLock { state -> [CheckedContinuation<Void, Never>] in
+            guard !state.opened else { return [] }
+            state.opened = true
+            let list = state.waiters
+            state.waiters.removeAll()
+            return list
+        }
+        waiters.forEach { $0.resume() }
+    }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let immediate = lock.withLock { state -> Bool in
+                if state.opened { return true }
+                state.waiters.append(continuation)
+                return false
+            }
+            if immediate { continuation.resume() }
+        }
+    }
+}
+
+private final class RecordingRangeSink: HLSRangeOutputSink, @unchecked Sendable {
+    private struct State {
+        var data = Data()
+        var writes = 0
+        var closed = false
+    }
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+    private let failAfterWrites: Int?
+
+    init(failAfterWrites: Int? = nil) {
+        self.failAfterWrites = failAfterWrites
+    }
+
+    func write(_ data: Data) async throws {
+        let shouldFail = lock.withLock { state -> Bool in
+            state.writes += 1
+            if let limit = failAfterWrites, state.writes > limit { return true }
+            state.data.append(data)
+            return false
+        }
+        if shouldFail {
+            throw HLSRangeLocalConnectionFailure.brokenPipe
+        }
+    }
+
+    func close() {
+        lock.withLock { $0.closed = true }
+    }
+
+    func collectedData() -> Data { lock.withLock { $0.data } }
+    var wasClosed: Bool { lock.withLock { $0.closed } }
+}
+
+private enum HLSRangeLocalConnectionFailure: Error { case brokenPipe }
+
+private final class ScriptedRangeTransport: HLSRemoteRangeTransport, @unchecked Sendable {
+    enum Behavior: Sendable {
+        case chunks([Data], terminalError: Error?)
+        case delayedChunks([Data], delayMilliseconds: Int, terminalError: Error?)
+        case stallAfter([Data])
+    }
+
+    private final class ScriptedStream: HLSRemoteRangeTransportStream, @unchecked Sendable {
+        let urlResponse: URLResponse
+        let chunks: AsyncThrowingStream<Data, Error>
+        private let continuation: AsyncThrowingStream<Data, Error>.Continuation
+        private let cancelled = OSAllocatedUnfairLock(initialState: false)
+        private var producerTask: Task<Void, Never>?
+
+        init(response: URLResponse, behavior: Behavior) {
+            self.urlResponse = response
+            var cont: AsyncThrowingStream<Data, Error>.Continuation?
+            self.chunks = AsyncThrowingStream(Data.self) { cont = $0 }
+            self.continuation = cont!
+            self.producerTask = Task { [weak self] in
+                guard let self else { return }
+                switch behavior {
+                case .chunks(let pieces, let terminalError):
+                    for piece in pieces {
+                        if self.isCancelled { return }
+                        self.continuation.yield(piece)
+                        try? await Task.sleep(for: .milliseconds(5))
+                    }
+                    if self.isCancelled { return }
+                    if let terminalError {
+                        self.continuation.finish(throwing: terminalError)
+                    } else {
+                        self.continuation.finish()
+                    }
+                case .delayedChunks(let pieces, let delayMilliseconds, let terminalError):
+                    try? await Task.sleep(for: .milliseconds(delayMilliseconds))
+                    for piece in pieces {
+                        if self.isCancelled { return }
+                        self.continuation.yield(piece)
+                        try? await Task.sleep(for: .milliseconds(5))
+                    }
+                    if self.isCancelled { return }
+                    if let terminalError {
+                        self.continuation.finish(throwing: terminalError)
+                    } else {
+                        self.continuation.finish()
+                    }
+                case .stallAfter(let pieces):
+                    for piece in pieces {
+                        if self.isCancelled { return }
+                        self.continuation.yield(piece)
+                        try? await Task.sleep(for: .milliseconds(5))
+                    }
+                    // Hang indefinitely until cancelled by watchdog!
+                    while !self.isCancelled && !Task.isCancelled {
+                        try? await Task.sleep(for: .milliseconds(50))
+                    }
+                }
+            }
+        }
+
+        private var isCancelled: Bool { cancelled.withLock { $0 } }
+
+        func response() async throws -> URLResponse {
+            if isCancelled { throw URLError(.cancelled) }
+            return urlResponse
+        }
+
+        func cancel() {
+            let first = cancelled.withLock { state -> Bool in
+                guard !state else { return false }
+                state = true
+                return true
+            }
+            guard first else { return }
+            producerTask?.cancel()
+            continuation.finish(throwing: URLError(.cancelled))
+        }
+    }
+
+    private let fullPayload: Data
+    private let baseOffset: Int64
+    private let handler: @Sendable (URLRequest, Int) -> Behavior
+    private let stateLock = OSAllocatedUnfairLock(initialState: (attempts: 0, ranges: [String]()))
+
+    var recordedRanges: [String] { stateLock.withLock { $0.ranges } }
+
+    init(fullPayload: Data, baseOffset: Int64 = 0, handler: @escaping @Sendable (URLRequest, Int) -> Behavior) {
+        self.fullPayload = fullPayload
+        self.baseOffset = baseOffset
+        self.handler = handler
+    }
+
+    func start(request: URLRequest) -> any HLSRemoteRangeTransportStream {
+        let rangeHeader = request.value(forHTTPHeaderField: "Range") ?? ""
+        let attempt = stateLock.withLock { state -> Int in
+            let current = state.attempts
+            state.attempts += 1
+            state.ranges.append(rangeHeader)
+            return current
+        }
+        let raw = rangeHeader.replacingOccurrences(of: "bytes=", with: "")
+        let reqRange = HTTPByteRange(rawValue: raw) ?? HTTPByteRange(start: 0, endInclusive: 0)
+        let total = baseOffset + Int64(fullPayload.count)
+        let response = HTTPURLResponse(
+            url: request.url!,
+            statusCode: 206,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Range": "bytes \(reqRange.start)-\(reqRange.endInclusive)/\(total)"])!
+        return ScriptedStream(response: response, behavior: handler(request, attempt))
+    }
+}

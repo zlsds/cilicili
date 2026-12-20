@@ -32,7 +32,7 @@ enum VideoDetailLoadIdentity: Equatable {
 
 enum VideoDetailLoadTimeoutError: Error { case playURL, related }
 
-nonisolated enum VideoDetailInteractionMutationKind: Equatable, Sendable { case like, coin, favorite, follow }
+nonisolated enum VideoDetailInteractionMutationKind: Equatable, Sendable { case like, coin, favorite, follow, triple }
 
 nonisolated enum VideoDetailPlaybackHistorySelectionPolicy {
     static func preservesManualPage(manuallySelectedCID: Int?, currentCID: Int) -> Bool {
@@ -49,9 +49,15 @@ nonisolated struct VideoDetailInteractionMutationConfirmation: Equatable, Sendab
         var reconciled = refreshedState
         switch kind {
         case .like: reconciled.isLiked = state.isLiked
-        case .coin: reconciled.coinCount = max(refreshedState.coinCount, state.coinCount)
+        case .coin:
+            reconciled.coinCount = max(refreshedState.coinCount, state.coinCount)
+            if state.isLiked { reconciled.isLiked = true }
         case .favorite: reconciled.isFavorited = state.isFavorited
         case .follow: reconciled.isFollowing = state.isFollowing
+        case .triple:
+            if state.isLiked { reconciled.isLiked = true }
+            reconciled.coinCount = max(refreshedState.coinCount, state.coinCount)
+            if state.isFavorited { reconciled.isFavorited = true }
         }
         return reconciled
     }
@@ -78,6 +84,44 @@ nonisolated struct VideoDetailInteractionMutationConfirmation: Equatable, Sendab
         return VideoStat(
             view: refreshedStat.view, danmaku: refreshedStat.danmaku, reply: refreshedStat.reply,
             like: resolvedLike, coin: resolvedCoin, favorite: resolvedFavorite)
+    }
+}
+
+nonisolated struct VideoDetailFavoriteFolderMutationConfirmation: Equatable, Sendable {
+    static let defaultTTL: TimeInterval = 8.0
+    let aid: Int
+    let addedFolderIDs: Set<Int>
+    let removedFolderIDs: Set<Int>
+    let recordedAt: Date
+    var ttl: TimeInterval = defaultTTL
+
+    func isExpired(at now: Date = Date()) -> Bool {
+        now.timeIntervalSince(recordedAt) > ttl
+    }
+
+    func isSatisfied(by folders: [FavoriteFolder]) -> Bool {
+        let byID = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0) })
+        let allAddedMatch = addedFolderIDs.allSatisfy { id in
+            guard let folder = byID[id] else { return true }
+            return folder.isFavorited
+        }
+        let allRemovedMatch = removedFolderIDs.allSatisfy { id in
+            guard let folder = byID[id] else { return true }
+            return !folder.isFavorited
+        }
+        return allAddedMatch && allRemovedMatch
+    }
+
+    func applying(to folders: [FavoriteFolder]) -> [FavoriteFolder] {
+        folders.map { folder in
+            if addedFolderIDs.contains(folder.id) {
+                return folder.updatingFavorited(true)
+            }
+            if removedFolderIDs.contains(folder.id) {
+                return folder.updatingFavorited(false)
+            }
+            return folder
+        }
     }
 }
 
@@ -360,6 +404,7 @@ extension UIApplication {
     var interactionMutationRevision = 0
     @Published var favoriteFolders: [FavoriteFolder] = [] { didSet { scheduleRenderStoreSync(.favoriteFolder) } }
     @Published var favoriteFolderState: LoadingState = .idle { didSet { scheduleRenderStoreSync(.favoriteFolder) } }
+    var pendingFavoriteFolderConfirmation: VideoDetailFavoriteFolderMutationConfirmation?
     let playbackSession = PlaybackSession()
     let endedOverlayController = PlayerEndedOverlayController()
     var stablePlayerIdentity: String?
@@ -863,7 +908,23 @@ extension UIApplication {
                 signpostMessage = "\(detailIdentity.metricsMessage) stale"
                 return
             }
+            let wasPGCEpisode = detail.isPGCEpisode
             detail = detail.mergingFilledValues(from: fullDetail)
+            if detail.isPGCEpisode {
+                libraryStore.recordPGCIdentity(
+                    bvid: detail.bvid, seasonID: detail.pgcSeasonID, episodeID: detail.pgcEpisodeID)
+            }
+            if !wasPGCEpisode && detail.isPGCEpisode {
+                cancelRelatedLoadingTask()
+                cancelRelatedRefreshTask()
+                related = []
+                relatedState = .idle
+                lastRelatedLoadTimedOut = false
+                if case .failed = playURLState {
+                    await api.clearCachedPlayURLFailures(bvid: detail.bvid)
+                    playURLState = .idle
+                }
+            }
             hasResolvedDetailMetadata = true
             syncCommentsRenderStore()
             selectedCID = selectedCID ?? fullDetail.pages?.first?.cid ?? fullDetail.cid
