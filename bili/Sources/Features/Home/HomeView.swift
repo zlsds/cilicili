@@ -9,7 +9,8 @@ nonisolated enum HomePageOption: String, CaseIterable, Hashable, Identifiable, C
     case live
     case portraitStream
 
-    static let defaultOrder: [Self] = [.recommend, .dailyPicks, .popular, .live, .portraitStream]
+    static let defaultOrder: [Self] = [.dailyPicks, .recommend, .popular, .live, .portraitStream]
+    static let legacyRecommendFirstDefaultOrder: [Self] = [.recommend, .dailyPicks, .popular, .live, .portraitStream]
     static let defaultDefaultPage: Self = .recommend
 
     var id: String { rawValue }
@@ -62,11 +63,17 @@ nonisolated enum HomePageOption: String, CaseIterable, Hashable, Identifiable, C
         if let rawValue, let option = Self(rawValue: rawValue), normalizedVisible.contains(option) {
             return option
         }
+        if normalizedVisible.contains(defaultDefaultPage) {
+            return defaultDefaultPage
+        }
         return normalizedVisible.first(where: \.isBaseFeedPage) ?? normalizedVisible.first ?? defaultDefaultPage
     }
 
     static func fallbackBaseFeedPage(for visibleOptions: [Self], defaultPage: Self) -> HomePageSelection {
         if visibleOptions.contains(defaultPage), let selection = defaultPage.asPageSelection {
+            return selection
+        }
+        if visibleOptions.contains(defaultDefaultPage), let selection = defaultDefaultPage.asPageSelection {
             return selection
         }
         return visibleOptions.compactMap(\.asPageSelection).first ?? .feed(.recommend)
@@ -192,7 +199,7 @@ nonisolated enum HomePageSelection: Equatable {
     case feed(HomeFeedMode)
     case dailyPicks
     case live
-    static var menuOrder: [Self] { [.feed(.recommend), .dailyPicks, .feed(.popular), .live] }
+    static var menuOrder: [Self] { [.dailyPicks, .feed(.recommend), .feed(.popular), .live] }
     var title: String {
         switch self {
         case .feed(let mode): mode.title
@@ -355,7 +362,7 @@ struct HomeView: View {
     @StateObject private var liveFeedHolder = LiveViewModelHolder()
     @StateObject private var dailyPicksHolder = DailyPicksViewModelHolder()
     @State private var secondaryActionStore = HomeFeedScreenActionStore()
-    @State private var channelMotion = PagerIndicatorMotion()
+    @State private var channelMotion: PagerIndicatorMotion
     init(
         viewModel: HomeViewModel, detailPath: Binding<NavigationPath>, pageSelection: Binding<HomePageSelection>,
         actionStore: HomeFeedScreenActionStore, launchConfiguration: HomeFeedLaunchConfiguration
@@ -365,6 +372,15 @@ struct HomeView: View {
         _pageSelection = pageSelection
         self.actionStore = actionStore
         self.launchConfiguration = launchConfiguration
+        let storedPages = HomePageOption.pagerPages(from: LibraryStore.storedVisibleHomePageOptions())
+        let initialPage: HomePagerPage =
+            switch pageSelection.wrappedValue {
+            case .feed(let mode): .feed(mode)
+            case .dailyPicks: .dailyPicks
+            case .live: .feed(viewModel.mode)
+            }
+        let initialIndex = storedPages.firstIndex(of: initialPage) ?? 0
+        _channelMotion = State(initialValue: PagerIndicatorMotion(initialIndex: initialIndex))
     }
     private var pagerPages: [HomePagerPage] {
         HomePageOption.pagerPages(from: visibleHomePageOptions)

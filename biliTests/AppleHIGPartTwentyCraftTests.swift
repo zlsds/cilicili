@@ -116,7 +116,7 @@ final class AppleHIGPartTwentyCraftTests: XCTestCase {
                 .toolbarTitleDisplayMode(.inline)
                 .toolbar {
                     HomeTopBar(
-                        selection: HomePageSelection.menuOrder[0],
+                        selection: .feed(.recommend),
                         titleState: titleState,
                         hiddenTabs: [.dynamic, .mine, .search],
                         actions: .none,
@@ -301,7 +301,7 @@ final class AppleHIGPartTwentyCraftTests: XCTestCase {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     HomeTitleSwitcherMenu(
-                        selection: HomePageSelection.menuOrder[0],
+                        selection: .feed(.recommend),
                         titleState: titleState,
                         hiddenTabs: [.dynamic, .mine, .search],
                         usesToolbarOpticalLeadingInset: false,

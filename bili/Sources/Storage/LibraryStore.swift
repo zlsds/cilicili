@@ -407,6 +407,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let visibleRootTabsKey = "cc.bili.display.visibleRootTabs.v1"
     private static let visibleHomePageOptionsKey = "cc.bili.home.visiblePageOptions.v1"
     private static let defaultHomePageOptionKey = "cc.bili.home.defaultPageOption.v1"
+    private static let dailyPicksLeadingOrderMigrationKey = "cc.bili.home.dailyPicksLeadingOrder.migration.v1"
     private static let dailyPicksPerRegionCountKey = "cc.bili.dailyPicks.itemsPerRegion.v1"
     private static let dailyPicksRecommendationStyleKey = "cc.bili.dailyPicks.recommendationStyle.v1"
     private static let visibleDynamicFeedKindsKey = "cc.bili.display.visibleDynamicFeedKinds.v1"
@@ -882,6 +883,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             Self.remoteImageDiagnosticsEnabledKey, default: RemoteImageDiagnosticsSettings.defaultIsEnabled)
         force120HzScrollingEnabled = readBool(Self.force120HzScrollingEnabledKey, default: false)
         visibleRootTabs = Self.normalizedVisibleRootTabs(userDefaults.stringArray(forKey: Self.visibleRootTabsKey))
+        Self.migrateLegacyHomePageOrderIfNeeded(userDefaults: userDefaults)
         let loadedHomeOptions = HomePageOption.normalizedVisibleOptions(
             userDefaults.stringArray(forKey: Self.visibleHomePageOptionsKey))
         visibleHomePageOptions = loadedHomeOptions
@@ -1709,8 +1711,18 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         visibleRootTabs = normalized
         userDefaults.set(normalized.map(\.rawValue), forKey: Self.visibleRootTabsKey)
     }
+    private static func migrateLegacyHomePageOrderIfNeeded(userDefaults: UserDefaults) {
+        guard !userDefaults.bool(forKey: Self.dailyPicksLeadingOrderMigrationKey) else { return }
+        if let stored = userDefaults.stringArray(forKey: Self.visibleHomePageOptionsKey),
+            HomePageOption.normalizedVisibleOptions(stored) == HomePageOption.legacyRecommendFirstDefaultOrder
+        {
+            userDefaults.set(HomePageOption.defaultOrder.map(\.rawValue), forKey: Self.visibleHomePageOptionsKey)
+        }
+        userDefaults.set(true, forKey: Self.dailyPicksLeadingOrderMigrationKey)
+    }
     static func storedVisibleHomePageOptions(userDefaults: UserDefaults = .standard) -> [HomePageOption] {
-        HomePageOption.normalizedVisibleOptions(userDefaults.stringArray(forKey: Self.visibleHomePageOptionsKey))
+        migrateLegacyHomePageOrderIfNeeded(userDefaults: userDefaults)
+        return HomePageOption.normalizedVisibleOptions(userDefaults.stringArray(forKey: Self.visibleHomePageOptionsKey))
     }
     static func storedDefaultHomePageOption(userDefaults: UserDefaults = .standard) -> HomePageOption {
         let visible = storedVisibleHomePageOptions(userDefaults: userDefaults)

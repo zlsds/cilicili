@@ -2,6 +2,20 @@
 
 更新于 2026-12-21（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-21 首页每日必看置左/置顶且默认仍进推荐（Build 1073，分支 `feat/lilite-polish-and-core-upgrades`）
+
+- **改动范围**（基于 `fe3811e7` Build `1072`，6 处目标同步升至 `2.2.3 (1073)`）：
+  1. **首页默认顺序与冷启默认页分离**（`HomeView.swift`、`LibraryStore.swift`、`MineSettingsViews.swift`、`HomeFeedModeSwitchTests.swift`、`AppleHIGPartTwentyCraftTests.swift`）：
+     - `HomePageOption.defaultOrder` 调整为 `[.dailyPicks, .recommend, .popular, .live, .portraitStream]`，`HomePageSelection.menuOrder` 同步调整为 `[.dailyPicks, .feed(.recommend), .feed(.popular), .live]`，使「每日必看」在首页横滑中位于「推荐」左侧、在切换列表与设置列表中位于「推荐」上方。
+     - 保持 `HomePageOption.defaultDefaultPage = .recommend`；`normalizedDefaultPage` 与 `fallbackBaseFeedPage` 改为在 `.recommend` 可见时优先落回 `.recommend`，确保未自定义或重置后冷启动默认仍进入「推荐」。
+     - `LibraryStore` 增加一次性迁移 `migrateLegacyHomePageOrderIfNeeded`（键含 `migration` 不进入备份），仅将存量未改动的旧默认顺序自动迁至新顺序，不覆写用户自定义顺序或后续手动调回的排序。
+  2. **非首项分页初始对齐防闪烁**（`RetainedPagerDeck.swift`、`HomeView.swift`、`RetainedPagerDeckTests.swift`）：
+     - `PagerIndicatorMotion` 支持 `initialIndex`，`HomeView.init` 按当前初始分页索引初始化 `channelMotion`，消除首帧标题与胶囊闪现「每日必看」。
+     - `RetainedPagerDeck` 新增 `RetainedPagerDeckPolicy.shouldAlignInitialNonLeadingPage`，在首宽就绪时无动画对齐非首项分页；结合独立 Helium 审查修复 1 条 P1（不在 `needsInitialAlign` 同步提前释放 `hasAlignedInitialSelection`，待 `onScrollGeometryChange` 确认偏移落位或用户开始拖动/切换时再放行），彻底杜绝首帧 `contentOffset.x == 0` 导致的 1 帧回闪。
+- **独立审查（Gemini Helium High）**：发现并修复上述 1 条 P1（0 P0 / 0 剩余 P1），Swift 6 隔离与回退逻辑全部 PASS。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3，复用 `mpv_sim_stubs.o`）**：5 套相关单测（`HomeFeedModeSwitchTests`、`RetainedPagerDeckTests`、`AppleHIGPartTwentyCraftTests`、`AppleHIGPartFifteenCraftTests`、`HomeColdStartLoadingOptimizationTests`）**100% PASSED（0 失败）**。
+- **待真机验收**：即将提交、推送至 `fork` 并经 `sideload-resign.py` 打包安装 `2.2.3 (1073)` 到 `Zeng’s iPhone` 与 `Duhan’s iPad`，实机确认冷启默认落「推荐」、左滑进「每日必看」、右滑进「热门」以及切换菜单「每日必看」位于「推荐」上方且无首帧闪烁。
+
 ## 2026-12-21 SponsorBlock 动态多节点路由、AppIntents/Spotlight、全屏底边圆角进度条、MPV 2x 按需跳帧与扩展模块合入（Build 1072，分支 `feat/lilite-polish-and-core-upgrades`）
 
 - **改动范围**（基于 `b7217469` Build `1071`，提取 `cilicili-20261221-030007.patch` 的 25 文件纯净增量并保留 1071 既有修复，修复 4 路独立 Gemini Helium High 审计及编译检出的全部 6 个 P0 与多处 P1，同时按用户要求合入 MPV 2.0× `decoder+vo` 策略改动，6 处目标同步升至 `2.2.3 (1072)`）：

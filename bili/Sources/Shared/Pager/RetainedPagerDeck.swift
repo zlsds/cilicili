@@ -7,8 +7,14 @@ import UIKit.UIGestureRecognizerSubclass
 /// Leaf indicator views read `progress` directly so dragging between pages
 /// never invalidates parent feed containers or scroll views.
 @MainActor @Observable final class PagerIndicatorMotion {
-    private(set) var progress: CGFloat = 0
-    private(set) var nearestIndex: Int = 0
+    private(set) var progress: CGFloat
+    private(set) var nearestIndex: Int
+
+    init(initialIndex: Int = 0) {
+        let clampedIndex = max(0, initialIndex)
+        self.progress = CGFloat(clampedIndex)
+        self.nearestIndex = clampedIndex
+    }
 
     func update(_ value: CGFloat) {
         guard value.isFinite, value != progress else { return }
@@ -112,6 +118,18 @@ nonisolated enum RetainedPagerDeckPolicy {
         guard previousWidth.isFinite, newWidth.isFinite, previousWidth > 0, newWidth > 0 else { return false }
         return abs(previousWidth - newWidth) > widthRealignmentThreshold
     }
+
+    static func shouldAlignInitialNonLeadingPage<Choice: Hashable>(
+        previousWidth: CGFloat,
+        newWidth: CGFloat,
+        selection: Choice,
+        in choices: [Choice]
+    ) -> Bool {
+        guard previousWidth <= 0, newWidth.isFinite, newWidth > 0,
+            let index = choices.firstIndex(of: selection)
+        else { return false }
+        return index > 0
+    }
 }
 
 /// Eligibility rules for binding a vertical feed `UIScrollView` to the tab root controller's
@@ -150,6 +168,7 @@ struct RetainedPagerDeck<Choice: Hashable, Content: View>: View {
     @State private var visited: Set<Choice>
     @State private var center: Choice? = nil
     @State private var pageWidth: CGFloat = 0
+    @State private var hasAlignedInitialSelection: Bool
     @State private var settleTask: Task<Void, Never>?
 
     init(
@@ -172,6 +191,7 @@ struct RetainedPagerDeck<Choice: Hashable, Content: View>: View {
         self._scrolled = State(initialValue: initial)
         self._recentVisited = State(initialValue: [initial])
         self._visited = State(initialValue: [initial])
+        self._hasAlignedInitialSelection = State(initialValue: (choices.firstIndex(of: initial) ?? 0) == 0)
     }
 
     @ViewBuilder private var pagerPages: some View {
@@ -216,19 +236,31 @@ struct RetainedPagerDeck<Choice: Hashable, Content: View>: View {
             .scrollIndicators(.hidden)
             .scrollDisabled(!isScrollEnabled)
             .scrollPosition(id: $scrolled)
-            .onScrollGeometryChange(for: CGFloat.self) { geo in
-                RetainedPagerDeckPolicy.clampedProgress(
+            .onScrollGeometryChange(for: CGFloat?.self) { geo in
+                guard geo.containerSize.width > 0, choices.count > 1 else { return nil }
+                return RetainedPagerDeckPolicy.clampedProgress(
                     contentOffsetX: geo.contentOffset.x,
                     containerWidth: geo.containerSize.width,
                     pageCount: choices.count)
             } action: { _, next in
+                guard let next else { return }
+                if !hasAlignedInitialSelection {
+                    if let idx = choices.firstIndex(of: selection), abs(next - CGFloat(idx)) < 0.05 {
+                        hasAlignedInitialSelection = true
+                    } else {
+                        return
+                    }
+                }
                 onProgress?(next)
             }
             .onScrollPhaseChange { _, phase in
-                if phase != .idle, center != selection {
-                    settleTask?.cancel()
-                    settleTask = nil
-                    center = selection
+                if phase != .idle {
+                    hasAlignedInitialSelection = true
+                    if center != selection {
+                        settleTask?.cancel()
+                        settleTask = nil
+                        center = selection
+                    }
                 }
                 if let committed = RetainedPagerDeckPolicy.idleCommitSelection(
                     isIdle: phase == .idle, scrolled: scrolled, selection: selection),
@@ -239,6 +271,7 @@ struct RetainedPagerDeck<Choice: Hashable, Content: View>: View {
                 }
             }
             .onChange(of: selection) { _, next in
+                hasAlignedInitialSelection = true
                 recordVisit(next, in: choices)
                 if scrolled != next {
                     if reduceMotion {
@@ -252,6 +285,7 @@ struct RetainedPagerDeck<Choice: Hashable, Content: View>: View {
                 scheduleCenterUpdate(to: next)
             }
             .onChange(of: choices) { oldChoices, nextChoices in
+                hasAlignedInitialSelection = true
                 guard !nextChoices.isEmpty else { return }
                 if !nextChoices.contains(selection), let fallback = nextChoices.first {
                     recordVisit(fallback, in: nextChoices)
@@ -282,14 +316,22 @@ struct RetainedPagerDeck<Choice: Hashable, Content: View>: View {
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
                 let previousWidth = pageWidth
                 pageWidth = newWidth
-                guard RetainedPagerDeckPolicy.shouldRealignForWidthChange(
-                    previousWidth: previousWidth, newWidth: newWidth),
-                    choices.contains(selection)
-                else { return }
+                let needsInitialAlign = RetainedPagerDeckPolicy.shouldAlignInitialNonLeadingPage(
+                    previousWidth: previousWidth, newWidth: newWidth, selection: selection, in: choices)
+                let needsWidthRealign = RetainedPagerDeckPolicy.shouldRealignForWidthChange(
+                    previousWidth: previousWidth, newWidth: newWidth)
+                guard (needsInitialAlign || needsWidthRealign), choices.contains(selection) else {
+                    if newWidth > 0 { hasAlignedInitialSelection = true }
+                    return
+                }
                 var transaction = Transaction(animation: nil)
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {
+                    scrolled = selection
                     proxy.scrollTo(selection, anchor: .leading)
+                }
+                if needsWidthRealign {
+                    hasAlignedInitialSelection = true
                 }
                 if let idx = choices.firstIndex(of: selection) {
                     onProgress?(CGFloat(idx))
@@ -297,11 +339,15 @@ struct RetainedPagerDeck<Choice: Hashable, Content: View>: View {
             }
             .onAppear {
                 recordVisit(selection, in: choices)
-                if scrolled != selection, choices.contains(selection) {
+                if choices.contains(selection),
+                    scrolled != selection || choices.firstIndex(of: selection) != 0
+                {
                     var transaction = Transaction(animation: nil)
                     transaction.disablesAnimations = true
-                    withTransaction(transaction) { scrolled = selection }
-                    proxy.scrollTo(selection, anchor: .leading)
+                    withTransaction(transaction) {
+                        scrolled = selection
+                        proxy.scrollTo(selection, anchor: .leading)
+                    }
                 }
                 if let idx = choices.firstIndex(of: selection) {
                     onProgress?(CGFloat(idx))

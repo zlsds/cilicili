@@ -46,6 +46,14 @@ final class RetainedPagerDeckTests: XCTestCase {
         motion.reset(to: 0)
         XCTAssertEqual(motion.progress, 0)
         XCTAssertEqual(motion.nearestIndex, 0)
+
+        let nonZeroMotion = PagerIndicatorMotion(initialIndex: 1)
+        XCTAssertEqual(nonZeroMotion.progress, 1)
+        XCTAssertEqual(nonZeroMotion.nearestIndex, 1)
+
+        let clampedMotion = PagerIndicatorMotion(initialIndex: -3)
+        XCTAssertEqual(clampedMotion.progress, 0)
+        XCTAssertEqual(clampedMotion.nearestIndex, 0)
     }
 
     func testNeighborAdjacencyAndMountRules() {
@@ -119,6 +127,20 @@ final class RetainedPagerDeckTests: XCTestCase {
         XCTAssertTrue(RetainedPagerDeckPolicy.shouldRealignForWidthChange(previousWidth: 393, newWidth: 852))
         XCTAssertFalse(RetainedPagerDeckPolicy.shouldRealignForWidthChange(previousWidth: .nan, newWidth: 393))
         XCTAssertFalse(RetainedPagerDeckPolicy.shouldRealignForWidthChange(previousWidth: 393, newWidth: .infinity))
+
+        let homePages: [HomePagerPage] = [.dailyPicks, .feed(.recommend), .feed(.popular)]
+        XCTAssertTrue(
+            RetainedPagerDeckPolicy.shouldAlignInitialNonLeadingPage(
+                previousWidth: 0, newWidth: 393, selection: .feed(.recommend), in: homePages))
+        XCTAssertFalse(
+            RetainedPagerDeckPolicy.shouldAlignInitialNonLeadingPage(
+                previousWidth: 0, newWidth: 393, selection: .dailyPicks, in: homePages))
+        XCTAssertFalse(
+            RetainedPagerDeckPolicy.shouldAlignInitialNonLeadingPage(
+                previousWidth: 393, newWidth: 393, selection: .feed(.recommend), in: homePages))
+        XCTAssertFalse(
+            RetainedPagerDeckPolicy.shouldAlignInitialNonLeadingPage(
+                previousWidth: 0, newWidth: 0, selection: .feed(.recommend), in: homePages))
     }
 
     func testTabBarContentScrollViewBinderEligibilityPolicy() {
@@ -191,7 +213,7 @@ final class RetainedPagerDeckTests: XCTestCase {
 
         XCTAssertEqual(
             HomePageOption.pagerPages(from: HomePageOption.defaultOrder),
-            [.feed(.recommend), .dailyPicks, .feed(.popular)])
+            [.dailyPicks, .feed(.recommend), .feed(.popular)])
         XCTAssertEqual(
             HomePageOption.pagerPages(from: [.recommend, .dailyPicks, .live]),
             [.feed(.recommend), .dailyPicks])
