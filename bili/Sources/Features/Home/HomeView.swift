@@ -87,6 +87,17 @@ nonisolated enum HomePageOption: String, CaseIterable, Hashable, Identifiable, C
         }
     }
 
+    static func pagerPages(from visibleOptions: [Self]) -> [HomePagerPage] {
+        visibleOptions.compactMap { option in
+            switch option {
+            case .recommend: .feed(.recommend)
+            case .dailyPicks: .dailyPicks
+            case .popular: .feed(.popular)
+            case .live, .portraitStream: nil
+            }
+        }
+    }
+
     init(pageSelection: HomePageSelection) {
         switch pageSelection {
         case .feed(.recommend): self = .recommend
@@ -233,6 +244,29 @@ nonisolated enum HomeFeedMode: String, CaseIterable, Hashable, Identifiable, Sen
     }
 }
 
+nonisolated enum HomePagerPage: Hashable, Identifiable, Sendable {
+    case feed(HomeFeedMode)
+    case dailyPicks
+    var id: String {
+        switch self {
+        case .feed(let mode): "feed.\(mode.rawValue)"
+        case .dailyPicks: "dailyPicks"
+        }
+    }
+    var title: String {
+        switch self {
+        case .feed(let mode): mode.title
+        case .dailyPicks: "每日必看"
+        }
+    }
+    var asPageSelection: HomePageSelection {
+        switch self {
+        case .feed(let mode): .feed(mode)
+        case .dailyPicks: .dailyPicks
+        }
+    }
+}
+
 struct HomeFeedLaunchConfiguration {
     let autoOpenDetail: Bool
     let startVideo: VideoItem?
@@ -317,6 +351,7 @@ struct HomeView: View {
     @Binding var pageSelection: HomePageSelection
     @StateObject private var titleState = FeedChromeTitleState()
     @StateObject private var secondaryTitleState = FeedChromeTitleState()
+    @StateObject private var dailyPicksTitleState = FeedChromeTitleState()
     @StateObject private var liveFeedHolder = LiveViewModelHolder()
     @StateObject private var dailyPicksHolder = DailyPicksViewModelHolder()
     @State private var secondaryActionStore = HomeFeedScreenActionStore()
@@ -331,22 +366,33 @@ struct HomeView: View {
         self.actionStore = actionStore
         self.launchConfiguration = launchConfiguration
     }
-    private var feedModes: [HomeFeedMode] {
-        HomePageOption.pagerFeedModes(from: visibleHomePageOptions)
+    private var pagerPages: [HomePagerPage] {
+        HomePageOption.pagerPages(from: visibleHomePageOptions)
     }
     private var isFeedPage: Bool {
         if case .feed = pageSelection { return true }
         return false
     }
-    private var resolvedActiveMode: HomeFeedMode {
-        if case .feed(let mode) = pageSelection, feedModes.contains(mode) { return mode }
-        if feedModes.contains(viewModel.mode) { return viewModel.mode }
-        return feedModes.first ?? viewModel.mode
+    private var isPagerPage: Bool {
+        switch pageSelection {
+        case .feed, .dailyPicks: true
+        case .live: false
+        }
     }
-    private var activeModeBinding: Binding<HomeFeedMode> {
+    private var resolvedActivePagerPage: HomePagerPage {
+        if case .feed(let mode) = pageSelection, pagerPages.contains(.feed(mode)) { return .feed(mode) }
+        if pageSelection == .dailyPicks, pagerPages.contains(.dailyPicks) { return .dailyPicks }
+        if pagerPages.contains(.feed(viewModel.mode)) { return .feed(viewModel.mode) }
+        return pagerPages.first ?? .feed(viewModel.mode)
+    }
+    private var activePagerPageBinding: Binding<HomePagerPage> {
         Binding(
-            get: { resolvedActiveMode },
-            set: { next in pageSelection = .feed(next) })
+            get: { resolvedActivePagerPage },
+            set: { next in pageSelection = next.asPageSelection })
+    }
+    private var resolvedActiveMode: HomeFeedMode {
+        if case .feed(let mode) = resolvedActivePagerPage { return mode }
+        return viewModel.mode
     }
     private func feedViewModel(for mode: HomeFeedMode) -> HomeViewModel {
         if mode == viewModel.mode { return viewModel }
@@ -359,18 +405,24 @@ struct HomeView: View {
         mode == viewModel.mode ? titleState : secondaryTitleState
     }
     var body: some View {
-        let modes = feedModes
-        let usesPager = isFeedPage && modes.count > 1
-        let activeMode = resolvedActiveMode
+        let pages = pagerPages
+        let usesPager = isPagerPage && pages.count > 1
+        let pagerTitles = usesPager ? pages.map(\.title) : []
+        let activePagerPage = resolvedActivePagerPage
         let activeSelection: HomePageSelection =
             switch pageSelection {
             case .live: .live
-            case .dailyPicks: .dailyPicks
-            case .feed: .feed(usesPager ? activeMode : viewModel.mode)
+            case .dailyPicks: usesPager ? activePagerPage.asPageSelection : .dailyPicks
+            case .feed: usesPager ? activePagerPage.asPageSelection : .feed(viewModel.mode)
             }
-        let activeTitleState = isFeedPage ? chromeTitleState(for: usesPager ? activeMode : viewModel.mode) : titleState
-        let activeViewModel = feedViewModel(for: usesPager ? activeMode : viewModel.mode)
-        let activeActionStore = screenActionStore(for: usesPager ? activeMode : viewModel.mode)
+        let activeTitleState: FeedChromeTitleState =
+            switch activeSelection {
+            case .feed(let mode): chromeTitleState(for: mode)
+            case .dailyPicks: dailyPicksTitleState
+            case .live: titleState
+            }
+        let activeViewModel = feedViewModel(for: usesPager ? resolvedActiveMode : viewModel.mode)
+        let activeActionStore = screenActionStore(for: usesPager ? resolvedActiveMode : viewModel.mode)
         let hiddenTabs = hiddenRootMenuPages ?? AppTab.hiddenDefaultRootPages(visibleTabs: visibleRootTabs)
         let idiom = UIDevice.current.userInterfaceIdiom
         Group {
@@ -378,28 +430,34 @@ struct HomeView: View {
             case .live:
                 LiveFeedScreenContent(holder: liveFeedHolder)
                     .environment(\.feedChromeTitleState, titleState)
-            case .dailyPicks:
-                DailyPicksScreenContent(
-                    holder: dailyPicksHolder, detailPath: $detailPath, actionStore: actionStore,
-                    launchConfiguration: launchConfiguration)
-                    .environment(\.feedChromeTitleState, titleState)
-            case .feed:
+            case .dailyPicks, .feed:
                 if usesPager {
                     RetainedPagerDeck(
-                        choices: modes,
-                        selection: activeModeBinding,
+                        choices: pages,
+                        selection: activePagerPageBinding,
                         onProgress: channelMotion.update
-                    ) { mode in
-                        HomeFeedScreenContent(
-                            viewModel: feedViewModel(for: mode),
-                            detailPath: $detailPath,
-                            actionStore: screenActionStore(for: mode),
-                            launchConfiguration: launchConfiguration,
-                            onSelectPage: nil,
-                            isAtHomeRoot: { isFeedPage && detailPath.isEmpty && resolvedActiveMode == mode },
-                            showsFloatingRefreshButton: false
-                        )
-                        .environment(\.feedChromeTitleState, chromeTitleState(for: mode))
+                    ) { page in
+                        switch page {
+                        case .feed(let mode):
+                            HomeFeedScreenContent(
+                                viewModel: feedViewModel(for: mode),
+                                detailPath: $detailPath,
+                                actionStore: screenActionStore(for: mode),
+                                launchConfiguration: launchConfiguration,
+                                onSelectPage: nil,
+                                isAtHomeRoot: { detailPath.isEmpty && activeSelection == .feed(mode) },
+                                showsFloatingRefreshButton: false
+                            )
+                            .environment(\.feedChromeTitleState, chromeTitleState(for: mode))
+                        case .dailyPicks:
+                            DailyPicksScreenContent(
+                                holder: dailyPicksHolder,
+                                detailPath: $detailPath,
+                                actionStore: actionStore,
+                                launchConfiguration: launchConfiguration
+                            )
+                            .environment(\.feedChromeTitleState, dailyPicksTitleState)
+                        }
                     }
                     .background {
                         TabBarContentScrollViewBinder()
@@ -407,13 +465,21 @@ struct HomeView: View {
                             .allowsHitTesting(false)
                     }
                 } else {
-                    HomeFeedScreenContent(
-                        viewModel: activeViewModel, detailPath: $detailPath, actionStore: activeActionStore,
-                        launchConfiguration: launchConfiguration, onSelectPage: selectPage,
-                        isAtHomeRoot: { isFeedPage && detailPath.isEmpty },
-                        showsFloatingRefreshButton: false
-                    )
-                    .environment(\.feedChromeTitleState, activeTitleState)
+                    switch pageSelection {
+                    case .dailyPicks:
+                        DailyPicksScreenContent(
+                            holder: dailyPicksHolder, detailPath: $detailPath, actionStore: actionStore,
+                            launchConfiguration: launchConfiguration)
+                            .environment(\.feedChromeTitleState, dailyPicksTitleState)
+                    case .feed, .live:
+                        HomeFeedScreenContent(
+                            viewModel: activeViewModel, detailPath: $detailPath, actionStore: activeActionStore,
+                            launchConfiguration: launchConfiguration, onSelectPage: selectPage,
+                            isAtHomeRoot: { isFeedPage && detailPath.isEmpty },
+                            showsFloatingRefreshButton: false
+                        )
+                        .environment(\.feedChromeTitleState, activeTitleState)
+                    }
                 }
             }
         }.contentMargins(.top, 12, for: .scrollContent)
@@ -439,7 +505,7 @@ struct HomeView: View {
                         visibleOptions: visibleHomePageOptions,
                         onSelect: selectPage, onOpenPortraitStream: launchConfiguration.onOpenPortraitStream,
                         onOpenRootPage: topBarActions.onOpenRootPage,
-                        channelMotion: usesPager ? channelMotion : nil, feedModes: usesPager ? modes : []
+                        channelMotion: usesPager ? channelMotion : nil, pagerTitles: pagerTitles
                     )
                     .padding(.leading, 20)
                 }
@@ -447,18 +513,25 @@ struct HomeView: View {
                 HomeTopBar(
                     selection: activeSelection, titleState: activeTitleState,
                     hiddenTabs: hiddenTabs, visibleOptions: visibleHomePageOptions,
-                    actions: topBarActions, liveViewModel: pageSelection == .live ? liveFeedHolder.viewModel : nil,
-                    dailyPicksViewModel: pageSelection == .dailyPicks ? dailyPicksHolder.viewModel : nil,
+                    actions: topBarActions, liveViewModel: activeSelection == .live ? liveFeedHolder.viewModel : nil,
+                    dailyPicksViewModel: activeSelection == .dailyPicks ? dailyPicksHolder.viewModel : nil,
                     usesDuoVerticalBar: usesDuoVerticalBar,
                     onRefreshLive: { Task { await liveFeedHolder.refresh() } }, onSelect: selectPage,
                     onOpenPortraitStream: launchConfiguration.onOpenPortraitStream,
-                    channelMotion: usesPager ? channelMotion : nil, feedModes: usesPager ? modes : [])
-            }.toolbarVisibility(.visible, for: .navigationBar).onChange(of: pageSelection) { _, _ in
-                titleState.reset()
-                secondaryTitleState.reset()
+                    channelMotion: usesPager ? channelMotion : nil, pagerTitles: pagerTitles)
+            }.toolbarVisibility(.visible, for: .navigationBar).onChange(of: pageSelection) { oldSelection, newSelection in
+                let staysInPager =
+                    pagerPages.count > 1
+                    && oldSelection != .live
+                    && newSelection != .live
+                if !staysInPager {
+                    titleState.reset()
+                    secondaryTitleState.reset()
+                    dailyPicksTitleState.reset()
+                }
             }.onChange(of: visibleHomePageOptions) { _, nextOptions in
                 let allowedSelections = nextOptions.compactMap(\.asPageSelection)
-                if !allowedSelections.contains(activeSelection) {
+                if !allowedSelections.contains(pageSelection) {
                     selectPage(HomePageOption.fallbackBaseFeedPage(for: nextOptions, defaultPage: defaultHomePageOption))
                 }
             }
@@ -466,7 +539,7 @@ struct HomeView: View {
     private func selectPage(_ selection: HomePageSelection) {
         pageSelection = selection
         if case .feed(let mode) = selection {
-            if feedModes.count > 1, feedModes.contains(mode) {
+            if pagerPages.count > 1, pagerPages.contains(.feed(mode)) {
                 return
             }
             actionStore.mode.switchMode(

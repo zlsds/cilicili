@@ -273,6 +273,17 @@ struct MineDisplaySettingsSection: View {
                 "外观", get: { libraryStore.appearanceMode }, set: { libraryStore.setAppearanceMode($0) }
             ) { ForEach(AppAppearanceMode.allCases) { mode in Text(mode.title).tag(mode) } }.tint(
                 libraryStore.appTintColor)
+            MineSettingsMenuPicker(
+                "界面材质",
+                info: libraryStore.liquidGlassStylePreference.detail,
+                get: { libraryStore.liquidGlassStylePreference },
+                set: { libraryStore.setLiquidGlassStylePreference($0) }
+            ) {
+                ForEach(AppLiquidGlassStylePreference.allCases) { style in
+                    Text(style.title).tag(style)
+                }
+            }
+            .accessibilityIdentifier("settings.display.liquidGlassStylePreference")
             MineSettingsToggle(
                 "深色模式纯黑背景", info: "深色模式下使用 OLED 纯黑背景，降低夜间亮度与功耗。",
                 get: { libraryStore.oledPureBlackEnabled },

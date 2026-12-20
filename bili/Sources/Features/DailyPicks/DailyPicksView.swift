@@ -78,6 +78,7 @@ private struct DailyPicksTactileButtonStyle: ButtonStyle {
 
 struct DailyPicksScreenContent: View {
     @EnvironmentObject private var dependencies: AppDependencies
+    @Environment(\.isPagerPageActive) private var isPagerPageActive
     @ObservedObject var holder: DailyPicksViewModelHolder
     @Binding var detailPath: NavigationPath
     let actionStore: HomeFeedScreenActionStore
@@ -94,7 +95,8 @@ struct DailyPicksScreenContent: View {
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(.systemGroupedBackground))
-                .task {
+                .task(id: isPagerPageActive) {
+                    guard isPagerPageActive else { return }
                     holder.configure(
                         api: dependencies.api,
                         libraryStore: dependencies.libraryStore,
@@ -261,6 +263,7 @@ struct DailyPicksView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.feedChromeTitleState) private var titleState
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.isPagerPageActive) private var isPagerPageActive
     @Environment(\.openVideoOwnerRouteAction) private var openVideoOwnerRoute
     @Environment(\.restrictsHomeFeedLayoutToAdaptiveGrid) private var restrictsHomeFeedLayoutToAdaptiveGrid
     @Environment(\.rootTabScrollRequest) private var rootTabScrollRequest
@@ -652,6 +655,8 @@ struct DailyPicksView: View {
                     requestID: programmaticRefreshRequestID,
                     action: { await viewModel.refreshByRotatingBatch() }
                 ).frame(width: 0, height: 0)
+                PagerScrollsToTopBehavior(isEnabled: isPagerPageActive)
+                    .frame(width: 0, height: 0)
             }
         }
         .onGeometryChange(for: DailyPicksViewportGeometry.self) { geometry in
@@ -682,7 +687,7 @@ struct DailyPicksView: View {
                 isRefreshing: viewModel.isRefreshing)
         }
         .onChange(of: rootTabScrollRequest) { _, request in
-            guard request != nil else { return }
+            guard isPagerPageActive, request != nil else { return }
             let now = Date()
             let isRapidFollowUpTap =
                 lastReselectionScrollToTopAt.map { now.timeIntervalSince($0) <= 1.0 } ?? false
@@ -722,10 +727,15 @@ struct DailyPicksView: View {
             runtimeSettings.bind(dependencies.libraryStore)
             viewModel.syncLocalWatchedState()
         }
+        .onChange(of: isPagerPageActive) { _, isActive in
+            guard isActive else { return }
+            viewModel.syncLocalWatchedState()
+        }
         .task(
             id:
-                "\(dependencies.sessionStore.isLoggedIn)|\(dependencies.sessionStore.user?.mid ?? dependencies.sessionStore.mainAccountMID ?? 0)"
+                "\(isPagerPageActive)|\(dependencies.sessionStore.isLoggedIn)|\(dependencies.sessionStore.user?.mid ?? dependencies.sessionStore.mainAccountMID ?? 0)"
         ) {
+            guard isPagerPageActive else { return }
             runtimeSettings.bind(dependencies.libraryStore)
             await viewModel.loadIfNeeded()
         }

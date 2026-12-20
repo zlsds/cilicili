@@ -2151,6 +2151,8 @@ extension EnvironmentValues {
             content.environmentObject(dependencies).environmentObject(dependencies.libraryStore).environmentObject(
                 dependencies.sessionStore
             ).environment(\.appThemeTintColor, dependencies.libraryStore.appTintColor).environment(
+                \.liquidGlassStylePreference, dependencies.libraryStore.liquidGlassStylePreference
+            ).environment(
                 \.commentBodyCollapseLineLimit, dependencies.libraryStore.commentBodyCollapseLineLimit
             ).environment(
                 \.commentInlineReplyExpandThreshold, dependencies.libraryStore.commentInlineReplyExpandThreshold

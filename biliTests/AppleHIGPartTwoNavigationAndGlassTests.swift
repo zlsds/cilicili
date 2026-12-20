@@ -26,14 +26,33 @@ final class AppleHIGPartTwoNavigationAndGlassTests: XCTestCase {
             BiliAdaptiveGlassPolicy.resolve(reduceTransparency: false, colorSchemeContrast: .standard),
             .liquidGlass)
         XCTAssertEqual(
-            BiliAdaptiveGlassPolicy.resolve(reduceTransparency: true, colorSchemeContrast: .standard),
+            BiliAdaptiveGlassPolicy.resolve(
+                reduceTransparency: false, colorSchemeContrast: .standard, preference: .current),
+            .liquidGlass)
+        XCTAssertEqual(
+            BiliAdaptiveGlassPolicy.resolve(
+                reduceTransparency: false, colorSchemeContrast: .standard, preference: .opaqueHighContrast),
             .opaqueHighContrast)
         XCTAssertEqual(
-            BiliAdaptiveGlassPolicy.resolve(reduceTransparency: false, colorSchemeContrast: .increased),
+            BiliAdaptiveGlassPolicy.resolve(
+                reduceTransparency: true, colorSchemeContrast: .standard, preference: .current),
+            .opaqueHighContrast)
+        XCTAssertEqual(
+            BiliAdaptiveGlassPolicy.resolve(
+                reduceTransparency: false, colorSchemeContrast: .increased, preference: .current),
             .opaqueHighContrast)
         XCTAssertEqual(
             BiliAdaptiveGlassPolicy.resolve(reduceTransparency: true, colorSchemeContrast: .increased),
             .opaqueHighContrast)
+    }
+
+    func testLiquidGlassStylePreferenceCasesAndBackupEligibility() {
+        XCTAssertEqual(AppLiquidGlassStylePreference.allCases, [.current, .opaqueHighContrast])
+        XCTAssertEqual(AppLiquidGlassStylePreference.current.rawValue, "current")
+        XCTAssertEqual(AppLiquidGlassStylePreference.opaqueHighContrast.rawValue, "opaqueHighContrast")
+        XCTAssertEqual(AppLiquidGlassStylePreference.current.title, "液态玻璃")
+        XCTAssertEqual(AppLiquidGlassStylePreference.opaqueHighContrast.title, "实心高对比")
+        XCTAssertTrue(SettingsBackupKeyFilter.isEligibleKey(AppLiquidGlassStylePreference.storageKey))
     }
 
     func testAppTabSymbolsAreValidAndPairOutlineUnselectedWithFilledSelected() {

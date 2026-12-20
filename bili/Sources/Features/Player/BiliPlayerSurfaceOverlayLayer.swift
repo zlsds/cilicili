@@ -75,11 +75,12 @@ nonisolated enum PlayerClearGlassLegibilityPolicy {
 private struct BiliPlayerClearGlassModifier<GlassShape: Shape>: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.liquidGlassStylePreference) private var liquidGlassStylePreference
     let interactive: Bool
     let shape: GlassShape
     var addsDimmingBacking = false
     @ViewBuilder func body(content: Content) -> some View {
-        if reduceTransparency || colorSchemeContrast == .increased {
+        if liquidGlassStylePreference == .opaqueHighContrast || reduceTransparency || colorSchemeContrast == .increased {
             content.background(
                 Color.black.opacity(PlayerClearGlassLegibilityPolicy.reducedTransparencyBackingOpacity), in: shape
             ).overlay {

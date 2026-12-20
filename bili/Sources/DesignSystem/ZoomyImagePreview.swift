@@ -475,6 +475,7 @@ struct ZoomyRemoteImage<Placeholder: View>: View {
 }
 
 private struct ZoomyImageViewerPresenter: UIViewControllerRepresentable {
+    @Environment(\.liquidGlassStylePreference) private var liquidGlassStylePreference
     @Binding var isPresented: Bool
     let initialImage: UIImage?
     let url: URL?
@@ -495,7 +496,8 @@ private struct ZoomyImageViewerPresenter: UIViewControllerRepresentable {
         context.coordinator.update(
             isPresented: isPresented, initialImage: initialImage, url: url, items: items, initialItemID: initialItemID,
             viewerGroup: viewerGroup, targetPixelSize: targetPixelSize, sourceAnchor: sourceAnchor,
-            sourceCornerRadius: sourceCornerRadius, sourceContentMode: sourceContentMode, onDismissed: onDismissed,
+            sourceCornerRadius: sourceCornerRadius, sourceContentMode: sourceContentMode,
+            liquidGlassStylePreference: liquidGlassStylePreference, onDismissed: onDismissed,
             from: controller, binding: $isPresented)
     }
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -506,7 +508,8 @@ private struct ZoomyImageViewerPresenter: UIViewControllerRepresentable {
         @MainActor func update(
             isPresented: Bool, initialImage: UIImage?, url: URL?, items: [ZoomyImagePreviewItem], initialItemID: String,
             viewerGroup: ZoomyImagePreviewGroup?, targetPixelSize: Int, sourceAnchor: ZoomySourceAnchor,
-            sourceCornerRadius: CGFloat, sourceContentMode: UIView.ContentMode, onDismissed: @escaping () -> Void,
+            sourceCornerRadius: CGFloat, sourceContentMode: UIView.ContentMode,
+            liquidGlassStylePreference: AppLiquidGlassStylePreference, onDismissed: @escaping () -> Void,
             from presenter: UIViewController, binding: Binding<Bool>
         ) {
             if isPresented {
@@ -542,7 +545,8 @@ private struct ZoomyImageViewerPresenter: UIViewControllerRepresentable {
                         delegate?.dismissDragScale = scale
                         delegate?.dismissBackgroundOpacity = CGFloat(bgOpacity)
                     }, onImageUpdated: { [weak delegate] image in delegate?.currentImage = image })
-                let hosting = UIHostingController(rootView: viewer)
+                let hosting = UIHostingController(
+                    rootView: viewer.environment(\.liquidGlassStylePreference, liquidGlassStylePreference))
                 hosting.safeAreaRegions = []
                 hosting.view.backgroundColor = .clear
                 hosting.modalPresentationStyle = .custom

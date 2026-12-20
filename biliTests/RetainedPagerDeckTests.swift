@@ -188,6 +188,20 @@ final class RetainedPagerDeckTests: XCTestCase {
             HomePageOption.pagerFeedModes(from: [.recommend, .live]),
             [.recommend])
         XCTAssertEqual(HomePageOption.pagerFeedModes(from: [.live]), [])
+
+        XCTAssertEqual(
+            HomePageOption.pagerPages(from: HomePageOption.defaultOrder),
+            [.feed(.recommend), .dailyPicks, .feed(.popular)])
+        XCTAssertEqual(
+            HomePageOption.pagerPages(from: [.recommend, .dailyPicks, .live]),
+            [.feed(.recommend), .dailyPicks])
+        XCTAssertEqual(
+            HomePageOption.pagerPages(from: [.popular, .recommend]),
+            [.feed(.popular), .feed(.recommend)])
+        XCTAssertEqual(
+            HomePageOption.pagerPages(from: [.dailyPicks, .live]),
+            [.dailyPicks])
+        XCTAssertEqual(HomePageOption.pagerPages(from: [.live, .portraitStream]), [])
     }
 
     func testDynamicPagerFeedKindsExcludesUPAndFallsBackToAll() {

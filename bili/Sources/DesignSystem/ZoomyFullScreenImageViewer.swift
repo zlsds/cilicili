@@ -167,6 +167,7 @@ struct ZoomyFullScreenImageViewer: View {
     let onDismissDragChanged: (CGSize, CGFloat, Double) -> Void
     let onImageUpdated: (UIImage) -> Void
     @Binding var isPresented: Bool
+    @Environment(\.liquidGlassStylePreference) private var liquidGlassStylePreference
     @State private var selectedItemID: String
     @State private var dismissDragOffset: CGSize = .zero
     @State private var dismissDragScale: CGFloat = 1
@@ -438,6 +439,7 @@ struct ZoomyFullScreenImageViewer: View {
                     selectedSnapshot = snapshot
                     if let image = snapshot.image { onImageUpdated(image) }
                 })
+                .environment(\.liquidGlassStylePreference, liquidGlassStylePreference)
         } else {
             ProgressView().tint(.primary)
         }
@@ -904,7 +906,8 @@ private struct ZoomyViewerImagePage: View {
                             width: 38, height: 38)
                     }.buttonStyle(.plain).biliLiquidGlassForeground(shadowOpacity: 0.34).biliGlassEffect(
                         tint: .black.opacity(0.24), interactive: true, in: Circle()
-                    ).accessibilityLabel(loadsOriginalImage ? "重新加载原图" : "重新加载图片")
+                    ).environment(\.colorScheme, .dark)
+                        .accessibilityLabel(loadsOriginalImage ? "重新加载原图" : "重新加载图片")
                 }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity).task(
@@ -960,7 +963,8 @@ private struct ZoomyViewerImagePage: View {
                     .horizontal, 14
                 ).frame(height: 38)
             }.buttonStyle(.plain).biliLiquidGlassForeground(shadowOpacity: 0.34).biliGlassEffect(
-                tint: .black.opacity(0.24), interactive: true, in: Capsule())
+                tint: .black.opacity(0.24), interactive: true, in: Capsule()
+            ).environment(\.colorScheme, .dark)
         }.foregroundStyle(.primary).accessibilityElement(children: .contain)
     }
     private func retryLoading() {

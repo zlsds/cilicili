@@ -1,6 +1,20 @@
 # 开发接续状态
 
-更新于 2026-12-20（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+更新于 2026-12-21（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+
+## 2026-12-21 首页每日必看横滑与实心高对比界面材质（Build 1070，分支 `feat/lilite-polish-and-core-upgrades`）
+
+- **改动范围**（基于 `77deb51f` Build `1069`，合入修订补丁 `cilicili-20261221-003509.patch` 并修复 2 路独立 Gemini Helium High 复审检出的全部 5 条 P1 边界遗漏，6 处目标同步升至 `2.2.3 (1070)`）：
+  1. **首页 `dailyPicks` 接入 `RetainedPagerDeck` 连续横滑**（`HomeView.swift`、`HomeTopBar.swift`、`DailyPicksView.swift`、`RootTabView.swift`、`RetainedPagerDeckTests.swift`）：
+     - 新增 `HomePagerPage` 与 `HomePageOption.pagerPages(from:)`，在 `[推荐, 每日必看, 热门]` 间支持连续跟手横滑；保留各分页独立 `FeedChromeTitleState`（页内横滑不重置标题态）、隐藏当前 `dailyPicks` 时正确同步回退 `pageSelection`。
+     - `DailyPicksScreenContent` 与 `DailyPicksView` 全量接入 `\.isPagerPageActive`：离屏不触发冷启或切号后台拉取、不响应首页 Tab 重复点击换批、绑定 `PagerScrollsToTopBehavior(isEnabled: isPagerPageActive)` 保护状态栏回顶，且切回活跃时同步本地已看状态。
+     - `HomePagerRestingTitleText` / `HomePagerCompactTitleText` 改为按当前 `activeTitle` 动态排版并收紧过渡衰减系数至 `2.0`，消除 2 字/4 字标题切换时与下拉箭头重叠及胶囊溢出。
+  2. **界面材质 `AppLiquidGlassStylePreference.opaqueHighContrast`**（`ThemeAndFormatters.swift`、`LiquidGlassTabBar.swift`、`MineSettingsViews.swift`、`LibraryStore.swift`、`SettingsBackupService.swift`、`BiliPlayerSurfaceOverlayLayer.swift`、`PlayerCastSheet.swift`、`VideoDetailShellSurfaceHost.swift`、`VideoDetailShellContentView.swift`、`VideoDetailDanmakuActions.swift`、`RichCommentComposer.swift`、`ZoomyImagePreview.swift`、`ZoomyFullScreenImageViewer.swift`、`AppleHIGPartTwoNavigationAndGlassTests.swift`）：
+     - 外观设置新增“界面材质”选择器（`液态玻璃` / `实心高对比`），纳入 `SettingsBackupService` 备份与 `RootRuntimeSettingsSnapshot` / `VideoDetailRuntimeSettingsSnapshot` 响应式刷新。
+     - 覆盖 `.biliGlassEffect` / `.biliGlassButtonStyle`、播放器 `BiliPlayerClearGlassModifier`、UIKit `AdaptiveNativeMediaGlassView`、投屏 `PlayerCastAdaptiveGlassModifier`（含全屏 `PlayerCastFullScreenPresenter`）及全部独立 `UIHostingController` 边界（详情内联输入、弹幕输入、评论输入、单图与多图看图器分页），并修正浅色模式下看图器重试按钮暗底对比度。
+- **独立审查（Gemini Helium High）**：确认 0 P0、全部 5 条 P1 边界遗漏已修清，零 `.toolbarVisibility(.hidden, for: .tabBar)`、零评论 IP、MPV 与 4 个 `@_silgen_name` ABI 钩子未改动。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3，复用 `mpv_sim_stubs.o`）**：`RetainedPagerDeckTests`、`AppleHIGPartTwoNavigationAndGlassTests`、`DailyPicksTests`、`HomeFeedModeSwitchTests`、`SettingsBackupTests`、`PlayerControlsLayoutRedesignTests` 全量通过。
+- **待真机验收**：经 `sideload-resign.py` 编译安装 `2.2.3 (1070)` 到 `Zeng’s iPhone` 与 `Duhan’s iPad` 后验证首页 3 页横滑与实心高对比材质。
 
 ## 2026-12-20 方案 B 精炼加固：MPV 弱网超时、429 禁重试、PlayURL 过期补全、强 ETag 校验与全链路 API 风控冷却（Build 1069，分支 `feat/lilite-polish-and-core-upgrades`）
 

@@ -526,6 +526,7 @@ nonisolated enum DanmakuComposerAccessibilityPolicy {
 struct VideoDetailDanmakuComposerPresenter: UIViewControllerRepresentable {
     @Environment(\.colorScheme) private var inheritedColorScheme
     @Environment(\.appContentColorScheme) private var appContentColorScheme
+    @Environment(\.liquidGlassStylePreference) private var liquidGlassStylePreference
     @Environment(\.videoDetailSplitColumnOverlay) private var splitColumnOverlay
     @Binding var target: VideoDetailDanmakuComposerTarget?
     @Binding var style: DanmakuSendStylePreference
@@ -544,7 +545,8 @@ struct VideoDetailDanmakuComposerPresenter: UIViewControllerRepresentable {
     }
     func updateUIViewController(_ controller: PresenterViewController, context: Context) {
         context.coordinator.update(
-            target: target, colorScheme: appContentColorScheme ?? inheritedColorScheme, style: $style,
+            target: target, colorScheme: appContentColorScheme ?? inheritedColorScheme,
+            liquidGlassStylePreference: liquidGlassStylePreference, style: $style,
             initialDraft: initialDraft, isVIPAccount: isVIPAccount, isLoggedIn: isLoggedIn,
             horizontalPadding: horizontalPadding, onDraftChange: onDraftChange, onSubmit: onSubmit,
             onDismiss: onDismiss, presenter: controller, targetBinding: $target, splitColumnOverlay: splitColumnOverlay)
@@ -577,6 +579,7 @@ struct VideoDetailDanmakuComposerPresenter: UIViewControllerRepresentable {
         }
         func update(
             target: VideoDetailDanmakuComposerTarget?, colorScheme: ColorScheme,
+            liquidGlassStylePreference: AppLiquidGlassStylePreference,
             style: Binding<DanmakuSendStylePreference>, initialDraft: String, isVIPAccount: Bool, isLoggedIn: Bool,
             horizontalPadding: CGFloat, onDraftChange: @escaping (String) -> Void,
             onSubmit: @escaping (String, DanmakuSendStylePreference) async throws -> Void,
@@ -623,6 +626,8 @@ struct VideoDetailDanmakuComposerPresenter: UIViewControllerRepresentable {
                         onClose: closeComposer)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom).environment(
                     \.colorScheme, colorScheme
+                ).environment(
+                    \.liquidGlassStylePreference, liquidGlassStylePreference
                 ).environment(\.appContentColorScheme, colorScheme).preferredColorScheme(colorScheme))
             if let splitColumnOverlay, splitColumnOverlay.isSplitColumnMode {
                 _ = dismissPresentedController(animated: false)

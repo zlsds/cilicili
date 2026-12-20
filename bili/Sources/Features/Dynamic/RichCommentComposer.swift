@@ -575,6 +575,7 @@ struct RichCommentDraft: Equatable, Sendable {
 struct RichCommentComposerPresenter: UIViewControllerRepresentable {
     @Environment(\.colorScheme) private var inheritedColorScheme
     @Environment(\.appContentColorScheme) private var appContentColorScheme
+    @Environment(\.liquidGlassStylePreference) private var liquidGlassStylePreference
     @Environment(\.commentLikeTarget) private var inheritedCommentTarget
     @Environment(\.videoDetailSplitColumnOverlay) private var splitColumnOverlay
     @Environment(\.appVideoSheetContext) private var envVideoSheetContext
@@ -626,7 +627,8 @@ struct RichCommentComposerPresenter: UIViewControllerRepresentable {
                 && sheetContext.playerBottomY > 0)
             ? (sheetContext.playerBottomY + 8) : 0
         context.coordinator.update(
-            target: target, colorScheme: appContentColorScheme ?? inheritedColorScheme, draft: draft, api: api,
+            target: target, colorScheme: appContentColorScheme ?? inheritedColorScheme,
+            liquidGlassStylePreference: liquidGlassStylePreference, draft: draft, api: api,
             horizontalPadding: horizontalPadding, contentTarget: contentTarget ?? inheritedCommentTarget,
             extras: extras, submit: submit, submitWithMetadata: submitWithMetadata, presenter: controller,
             targetBinding: $target, splitColumnOverlay: splitColumnOverlay, minimumTopY: minimumTopY)
@@ -717,6 +719,7 @@ struct RichCommentComposerPresenter: UIViewControllerRepresentable {
         }
         func update(
             target: DynamicCommentComposerTarget?, colorScheme: ColorScheme,
+            liquidGlassStylePreference: AppLiquidGlassStylePreference,
             draft: @escaping (DynamicCommentComposerTarget) -> Binding<RichCommentDraft>, api: BiliAPIClient,
             horizontalPadding: CGFloat?, contentTarget: CommentLikeTarget?, extras: RichCommentComposerExtras?,
             submit: @escaping (DynamicCommentComposerTarget, String, [DynamicCommentImage]?) async throws -> Void,
@@ -774,6 +777,7 @@ struct RichCommentComposerPresenter: UIViewControllerRepresentable {
                 }
                 .environment(\.colorScheme, colorScheme)
                 .environment(\.appContentColorScheme, colorScheme)
+                .environment(\.liquidGlassStylePreference, liquidGlassStylePreference)
                 .preferredColorScheme(colorScheme)
             )
             if let presentedController {

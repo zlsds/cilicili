@@ -80,22 +80,28 @@ nonisolated enum BiliAdaptiveGlassPolicy: Equatable {
     case liquidGlass
     case opaqueHighContrast
     static func resolve(
-        reduceTransparency: Bool, colorSchemeContrast: ColorSchemeContrast
+        reduceTransparency: Bool,
+        colorSchemeContrast: ColorSchemeContrast,
+        preference: AppLiquidGlassStylePreference = .current
     ) -> Self {
-        (reduceTransparency || colorSchemeContrast == .increased) ? .opaqueHighContrast : .liquidGlass
+        (preference == .opaqueHighContrast || reduceTransparency || colorSchemeContrast == .increased)
+            ? .opaqueHighContrast : .liquidGlass
     }
 }
 
 private struct BiliAdaptiveGlassModifier<GlassShape: Shape>: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.liquidGlassStylePreference) private var liquidGlassStylePreference
     @Environment(\.colorScheme) private var colorScheme
     let tint: Color?
     let interactive: Bool
     let shape: GlassShape
     @ViewBuilder func body(content: Content) -> some View {
         switch BiliAdaptiveGlassPolicy.resolve(
-            reduceTransparency: reduceTransparency, colorSchemeContrast: colorSchemeContrast
+            reduceTransparency: reduceTransparency,
+            colorSchemeContrast: colorSchemeContrast,
+            preference: liquidGlassStylePreference
         ) {
         case .opaqueHighContrast:
             let base = Color(
@@ -124,10 +130,13 @@ private struct BiliAdaptiveGlassModifier<GlassShape: Shape>: ViewModifier {
 private struct BiliAdaptiveGlassButtonModifier: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.liquidGlassStylePreference) private var liquidGlassStylePreference
     let prominent: Bool
     @ViewBuilder func body(content: Content) -> some View {
         switch BiliAdaptiveGlassPolicy.resolve(
-            reduceTransparency: reduceTransparency, colorSchemeContrast: colorSchemeContrast
+            reduceTransparency: reduceTransparency,
+            colorSchemeContrast: colorSchemeContrast,
+            preference: liquidGlassStylePreference
         ) {
         case .opaqueHighContrast:
             if prominent { content.buttonStyle(.borderedProminent) } else { content.buttonStyle(.bordered) }

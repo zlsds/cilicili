@@ -299,6 +299,8 @@ struct RootTabView: View {
             ).environment(\.showsVideoCoverStats, rootSettings.showsVideoCoverStats).environment(
                 \.videoCoverAspectRatio, rootSettings.videoCoverAspectRatio
             ).environment(\.oledPureBlackEnabled, rootSettings.oledPureBlackEnabled).environment(
+                \.liquidGlassStylePreference, rootSettings.liquidGlassStylePreference
+            ).environment(
                 \.darkModeCoverDimmingEnabled, rootSettings.darkModeCoverDimmingEnabled
             ).environment(
                 \.visibleRootTabs, visibleRootTabs
@@ -840,8 +842,8 @@ struct RootTabView: View {
         homePageSelection = selection
         if case .feed(let mode) = selection {
             if let viewModel = homeViewModelHolder.viewModel {
-                let pagerModes = HomePageOption.pagerFeedModes(from: dependencies.libraryStore.visibleHomePageOptions)
-                if pagerModes.count <= 1 || !pagerModes.contains(mode) {
+                let pagerPages = HomePageOption.pagerPages(from: dependencies.libraryStore.visibleHomePageOptions)
+                if pagerPages.count <= 1 || !pagerPages.contains(.feed(mode)) {
                     homeActionStore.mode.switchMode(
                         mode, viewModel: viewModel, scrollActions: homeActionStore.scroll,
                         nativeRefreshActionStore: homeActionStore.nativeRefresh)

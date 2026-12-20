@@ -1500,6 +1500,7 @@ final class PlayerCastFullScreenContainerViewController: UIViewController, UIGes
 }
 
 private struct PlayerCastFullScreenPresenter<PageContent: View>: UIViewControllerRepresentable {
+    @Environment(\.liquidGlassStylePreference) private var liquidGlassStylePreference
     @Binding var isPresented: Bool
     let navigationBridge: PlayerCastNavigationBridge
     let pageContent: () -> PageContent
@@ -1515,19 +1516,22 @@ private struct PlayerCastFullScreenPresenter<PageContent: View>: UIViewControlle
     func updateUIViewController(_ anchor: AnchorViewController, context: Context) {
         let coordinator = context.coordinator
         if isPresented {
-            let content = AnyView(pageContent())
+            let content = AnyView(
+                pageContent().environment(\.liquidGlassStylePreference, liquidGlassStylePreference))
             if let presented = coordinator.presentedController {
                 presented.updateRootView(content)
                 return
             }
             guard !coordinator.isPresentationQueued else { return }
             coordinator.isPresentationQueued = true
+            let capturedGlassPreference = liquidGlassStylePreference
             DispatchQueue.main.async {
                 coordinator.isPresentationQueued = false
                 guard isPresented, coordinator.presentedController == nil else { return }
                 guard let host = Self.resolvePresentingController(from: anchor) else { return }
                 let container = PlayerCastFullScreenContainerViewController(
-                    rootView: AnyView(pageContent()),
+                    rootView: AnyView(
+                        pageContent().environment(\.liquidGlassStylePreference, capturedGlassPreference)),
                     navigationBridge: navigationBridge,
                     onDismissed: {
                         coordinator.presentedController = nil
@@ -1871,14 +1875,17 @@ struct PlayerActiveCastPlaceholderOverlay: View {
 private struct PlayerCastAdaptiveGlassModifier<GlassShape: InsettableShape>: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.liquidGlassStylePreference) private var liquidGlassStylePreference
     let interactive: Bool
     let shape: GlassShape
 
     @ViewBuilder func body(content: Content) -> some View {
-        if PlayerCastConsolePolicy.prefersOpaqueAccessibilitySurface(
-            reduceTransparency: reduceTransparency,
-            colorSchemeContrast: colorSchemeContrast
-        ) {
+        if liquidGlassStylePreference == .opaqueHighContrast
+            || PlayerCastConsolePolicy.prefersOpaqueAccessibilitySurface(
+                reduceTransparency: reduceTransparency,
+                colorSchemeContrast: colorSchemeContrast
+            )
+        {
             content
                 .background(Color(.secondarySystemGroupedBackground), in: shape)
                 .overlay {

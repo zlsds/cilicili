@@ -183,7 +183,7 @@ struct HomeTopBar: ToolbarContent {
     let onSelect: (HomePageSelection) -> Void
     var onOpenPortraitStream: (() -> Void)? = nil
     var channelMotion: PagerIndicatorMotion? = nil
-    var feedModes: [HomeFeedMode] = []
+    var pagerTitles: [String] = []
     var body: some ToolbarContent {
         if !usesDuoVerticalBar {
             let usesSystemGlass = titleState.isCompactPillActive
@@ -195,7 +195,7 @@ struct HomeTopBar: ToolbarContent {
                     usesSystemGlassCompactPill: usesSystemGlass, onSelect: onSelect,
                     onOpenPortraitStream: onOpenPortraitStream,
                     onOpenRootPage: actions.onOpenRootPage,
-                    channelMotion: channelMotion, feedModes: feedModes)
+                    channelMotion: channelMotion, pagerTitles: pagerTitles)
             }
             .sharedBackgroundVisibility(usesSystemGlass ? .automatic : .hidden)
         }
@@ -227,14 +227,14 @@ struct RootTitleSwitcherLabel: View {
     var usesToolbarOpticalLeadingInset = false
     var usesSystemGlassCompactPill = false
     var channelMotion: PagerIndicatorMotion? = nil
-    var feedModes: [HomeFeedMode] = []
-    private var usesContinuousChannelTitle: Bool { channelMotion != nil && feedModes.count > 1 }
+    var pagerTitles: [String] = []
+    private var usesContinuousChannelTitle: Bool { channelMotion != nil && pagerTitles.count > 1 }
     var body: some View {
         let progress = state.progress
         if usesSystemGlassCompactPill {
             HStack(spacing: 4) {
                 if let channelMotion, usesContinuousChannelTitle {
-                    HomePagerCompactTitleText(feedModes: feedModes, motion: channelMotion)
+                    HomePagerCompactTitleText(titles: pagerTitles, motion: channelMotion)
                 } else {
                     Text(title)
                         .font(.system(size: 16.5, weight: .semibold))
@@ -257,7 +257,7 @@ struct RootTitleSwitcherLabel: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 5) {
                         if let channelMotion, usesContinuousChannelTitle {
-                            HomePagerRestingTitleText(feedModes: feedModes, motion: channelMotion)
+                            HomePagerRestingTitleText(titles: pagerTitles, motion: channelMotion)
                         } else {
                             Text(title)
                                 .appTypography(.pageTitle, fallback: .largeTitle.bold())
@@ -272,7 +272,7 @@ struct RootTitleSwitcherLabel: View {
                             .padding(.top, 2)
                     }
                     if let channelMotion, usesContinuousChannelTitle {
-                        HomeChannelCapsuleIndicator(count: feedModes.count, motion: channelMotion)
+                        HomeChannelCapsuleIndicator(count: pagerTitles.count, motion: channelMotion)
                             .padding(.leading, 1)
                     }
                 }
@@ -285,7 +285,7 @@ struct RootTitleSwitcherLabel: View {
                 if compactOpacity > 0.01 {
                     HStack(spacing: 5) {
                         if let channelMotion, usesContinuousChannelTitle {
-                            HomePagerCompactTitleText(feedModes: feedModes, motion: channelMotion)
+                            HomePagerCompactTitleText(titles: pagerTitles, motion: channelMotion)
                         } else {
                             Text(title)
                                 .font(.system(size: 16.5, weight: .semibold))
@@ -312,46 +312,93 @@ struct RootTitleSwitcherLabel: View {
 
 private struct HomePagerRestingTitleText: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let feedModes: [HomeFeedMode]
+    let titles: [String]
     let motion: PagerIndicatorMotion
 
+    private var safeProgress: CGFloat {
+        motion.progress.isFinite ? motion.progress : 0
+    }
+
+    private var activeTitle: String {
+        guard !titles.isEmpty else { return "" }
+        let index = min(max(Int(safeProgress.rounded()), 0), titles.count - 1)
+        return titles[index]
+    }
+
     var body: some View {
-        ZStack(alignment: .leading) {
-            ForEach(Array(feedModes.enumerated()), id: \.element) { index, mode in
-                let distance = motion.progress - CGFloat(index)
-                let opacity = max(0, 1 - abs(distance) * 1.45)
-                Text(mode.title)
-                    .appTypography(.pageTitle, fallback: .largeTitle.bold())
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .offset(x: reduceMotion ? 0 : -distance * 18)
-                    .opacity(Double(opacity))
+        let progress = safeProgress
+        Text(activeTitle)
+            .appTypography(.pageTitle, fallback: .largeTitle.bold())
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            .fixedSize(horizontal: true, vertical: false)
+            .hidden()
+            .overlay(alignment: .leading) {
+                ZStack(alignment: .leading) {
+                    ForEach(Array(titles.enumerated()), id: \.offset) { index, title in
+                        let distance = progress - CGFloat(index)
+                        let opacity = max(0, 1 - abs(distance) * 2.0)
+                        Text(title)
+                            .appTypography(.pageTitle, fallback: .largeTitle.bold())
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .offset(x: reduceMotion ? 0 : -distance * 18)
+                            .opacity(Double(opacity))
+                    }
+                }
+                .allowsHitTesting(false)
+                .animation(nil, value: activeTitle)
             }
-        }
+            .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: activeTitle)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(activeTitle)
     }
 }
 
 private struct HomePagerCompactTitleText: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let feedModes: [HomeFeedMode]
+    let titles: [String]
     let motion: PagerIndicatorMotion
 
+    private var safeProgress: CGFloat {
+        motion.progress.isFinite ? motion.progress : 0
+    }
+
+    private var activeTitle: String {
+        guard !titles.isEmpty else { return "" }
+        let index = min(max(Int(safeProgress.rounded()), 0), titles.count - 1)
+        return titles[index]
+    }
+
     var body: some View {
-        ZStack(alignment: .leading) {
-            ForEach(Array(feedModes.enumerated()), id: \.element) { index, mode in
-                let distance = motion.progress - CGFloat(index)
-                let opacity = max(0, 1 - abs(distance) * 1.45)
-                Text(mode.title)
-                    .font(.system(size: 16.5, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .offset(x: reduceMotion ? 0 : -distance * 10)
-                    .opacity(Double(opacity))
+        let progress = safeProgress
+        Text(activeTitle)
+            .font(.system(size: 16.5, weight: .semibold))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .hidden()
+            .overlay(alignment: .leading) {
+                ZStack(alignment: .leading) {
+                    ForEach(Array(titles.enumerated()), id: \.offset) { index, title in
+                        let distance = progress - CGFloat(index)
+                        let opacity = max(0, 1 - abs(distance) * 2.0)
+                        Text(title)
+                            .font(.system(size: 16.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .offset(x: reduceMotion ? 0 : -distance * 10)
+                            .opacity(Double(opacity))
+                    }
+                }
+                .allowsHitTesting(false)
+                .animation(nil, value: activeTitle)
             }
-        }
+            .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: activeTitle)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(activeTitle)
     }
 }
 
@@ -366,7 +413,7 @@ struct HomeTitleSwitcherMenu: View {
     var onOpenPortraitStream: (() -> Void)? = nil
     let onOpenRootPage: (AppTab) -> Void
     var channelMotion: PagerIndicatorMotion? = nil
-    var feedModes: [HomeFeedMode] = []
+    var pagerTitles: [String] = []
     var body: some View {
         let menuOptions = HomePageOption.homeMenuOptions(
             from: visibleOptions, allowsPortraitStream: onOpenPortraitStream != nil)
@@ -413,7 +460,7 @@ struct HomeTitleSwitcherMenu: View {
                     title: selection.title, state: titleState,
                     usesToolbarOpticalLeadingInset: usesToolbarOpticalLeadingInset,
                     usesSystemGlassCompactPill: usesSystemGlassCompactPill,
-                    channelMotion: channelMotion, feedModes: feedModes)
+                    channelMotion: channelMotion, pagerTitles: pagerTitles)
             }
             .menuIndicator(.hidden)
             .tint(.primary)

@@ -1402,6 +1402,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
     }
     private final class AdaptiveNativeMediaGlassView: UIVisualEffectView {
         private var observers: [NSObjectProtocol] = []
+        private var lastAppliedOpaqueState: Bool?
         init() {
             super.init(effect: nil)
             translatesAutoresizingMaskIntoConstraints = false
@@ -1419,6 +1420,10 @@ struct VideoDetailFullscreenBatteryStatus: View {
                         Task { @MainActor in self?.applyAdaptiveAppearance() }
                     })
             }
+            observers.append(
+                center.addObserver(forName: UserDefaults.didChangeNotification, object: UserDefaults.standard, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.applyAdaptiveAppearance() }
+                })
         }
         @available(*, unavailable) required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
         deinit {
@@ -1426,7 +1431,14 @@ struct VideoDetailFullscreenBatteryStatus: View {
             observers.forEach { center.removeObserver($0) }
         }
         private func applyAdaptiveAppearance() {
-            if UIAccessibility.isReduceTransparencyEnabled || UIAccessibility.isDarkerSystemColorsEnabled {
+            let prefersOpaque = AppLiquidGlassStylePreference(
+                storedRawValue: UserDefaults.standard.string(forKey: AppLiquidGlassStylePreference.storageKey)
+            ) == .opaqueHighContrast
+            let shouldBeOpaque =
+                prefersOpaque || UIAccessibility.isReduceTransparencyEnabled || UIAccessibility.isDarkerSystemColorsEnabled
+            guard lastAppliedOpaqueState != shouldBeOpaque else { return }
+            lastAppliedOpaqueState = shouldBeOpaque
+            if shouldBeOpaque {
                 effect = nil
                 backgroundColor = UIColor.black.withAlphaComponent(0.78)
                 layer.borderWidth = 0.75
@@ -3384,6 +3396,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 playerViewModel: viewModel, context: .video(overlaySnapshot.historyVideo))
         }.environmentObject(dependencies).environmentObject(libraryStore).environment(
             \.appThemeTintColor, runtimeSettings.appTintColor
+        ).environment(
+            \.liquidGlassStylePreference, runtimeSettings.liquidGlassStylePreference
         ).environment(\.commentBodyCollapseLineLimit, runtimeSettings.commentBodyCollapseLineLimit).environment(
             \.commentInlineReplyExpandThreshold, runtimeSettings.commentInlineReplyExpandThreshold
         ).biliPlayerLifecycle(

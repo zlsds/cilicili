@@ -193,3 +193,9 @@ ade203767f439200dbd3ae7bd423ed2cf1127a39923a5405b00fb21c168a977e  boost-flagoff.
   - **独立审查（Gemini Helium High）**：全部生产改动 **PASS（0 P0 / 0 P1）**。
   - **模拟器验证（`iPhone 18 Pro Max`，iOS 27.3，复用 `mpv_sim_stubs.o`）**：6 组目标回归套件（`PlanBHardeningAndRiskControlTests` 6/6、`ResourceLoadingServicesTests`、`OfflineVideoCacheTests` 16/16、`MPV3xZeroStutterOptimizationTests` 6/6、`MPV2x3xFrameDropOptimizationTests` 7/7、`DynamicDetailNavigationTests/testRateLimitLongRetryAfterDoesNotSendAnEarlySecondRequest`）**100% PASSED（0 失败）**。
   - **未测（待双机装机验收）**：物理 iPhone + iPad 的弱网 MPV 超时、上游 `v2.2.3` 每日必看/多节点 HLS/直播本地预拉片代理与弱 ETag 离线续传真机体验。
+
+- 2026-12-21 00:50 CST · **2.2.3 (1070) 首页每日必看横滑 + 实心高对比界面材质与 5 项复审 P1 收口（分支 `feat/lilite-polish-and-core-upgrades`）**：
+  - 改动范围（基于 `77deb51f` Build `1069`，6 处构建号升至 `1070`）：合入修订补丁 `cilicili-20261221-003509.patch`（彻底剔除无 `alimiter` 支持的 MPV 音量增强），并补全 5 处 P1 边界：① `DailyPicksView` 离屏切号门控 `isPagerPageActive` + 切回同步已看；② `HomeTopBar` 横滑标题衰减收紧至 `2.0` 零重叠；③ 多图 `ZoomyFullScreenImageViewer.imagePage(for:)` 透传材质环境；④ `VideoDetailRuntimeSettingsSnapshot` 补齐 `liquidGlassStylePreference` 实时刷新播放器 SwiftUI 浮层；⑤ `PlayerCastFullScreenPresenter` 透传材质环境。
+  - **独立审查（Gemini Helium High）**：零 P0，全部 5 项 P1 收口，硬红线全通过。
+  - **模拟器验证（`iPhone 18 Pro Max`，iOS 27.3，复用 `mpv_sim_stubs.o`）**：`RetainedPagerDeckTests`、`AppleHIGPartTwoNavigationAndGlassTests`、`DailyPicksTests`、`HomeFeedModeSwitchTests`、`SettingsBackupTests`、`PlayerControlsLayoutRedesignTests` **100% PASSED（0 失败）**。
+  - **未测（待双机装机验收）**：物理 iPhone + iPad 的首页 3 页连续横滑与全应用实心高对比材质效果。

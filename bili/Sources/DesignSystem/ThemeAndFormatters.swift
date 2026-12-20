@@ -2,14 +2,25 @@ import Foundation
 import SwiftUI
 import UIKit
 
-enum AppLiquidGlassStylePreference: String, CaseIterable, Identifiable {
+nonisolated enum AppLiquidGlassStylePreference: String, CaseIterable, Identifiable, Sendable {
     case current
+    case opaqueHighContrast
     static let storageKey = "cc.bili.display.liquidGlassStylePreference.v1"
     static let defaultValue: AppLiquidGlassStylePreference = .current
     var id: String { rawValue }
     init(storedRawValue: String?) { self = Self(rawValue: storedRawValue ?? "") ?? Self.defaultValue }
-    var title: String { "这才叫液态玻璃" }
-    var detail: String { "保留偏透明、轻着色和播放器清透玻璃效果。" }
+    var title: String {
+        switch self {
+        case .current: "液态玻璃"
+        case .opaqueHighContrast: "实心高对比"
+        }
+    }
+    var detail: String {
+        switch self {
+        case .current: "保留偏透明、轻着色和播放器清透玻璃效果。"
+        case .opaqueHighContrast: "玻璃控件与播放器浮层优先使用高对比度实心底板与描边，弱化透明效果以提升文字可读性。"
+        }
+    }
 }
 
 enum AppThemeTintColor {
@@ -277,6 +288,7 @@ extension EnvironmentValues {
         set { self[AppThemeSoftBadgeTextColorKey.self] = newValue }
     }
     @Entry var oledPureBlackEnabled = false
+    @Entry var liquidGlassStylePreference: AppLiquidGlassStylePreference = .defaultValue
     @Entry var darkModeCoverDimmingEnabled = false
 }
 

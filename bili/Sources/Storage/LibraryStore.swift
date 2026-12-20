@@ -1651,6 +1651,9 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     func setOledPureBlackEnabled(_ isEnabled: Bool) {
         store(\.oledPureBlackEnabled, isEnabled, key: Self.oledPureBlackEnabledKey)
     }
+    func setLiquidGlassStylePreference(_ preference: AppLiquidGlassStylePreference) {
+        storeRaw(\.liquidGlassStylePreference, preference, key: Self.liquidGlassStylePreferenceKey)
+    }
     func setDarkModeCoverDimmingEnabled(_ isEnabled: Bool) {
         store(\.darkModeCoverDimmingEnabled, isEnabled, key: Self.darkModeCoverDimmingEnabledKey)
     }

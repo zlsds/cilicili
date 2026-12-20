@@ -167,6 +167,7 @@ struct RootRuntimeSettingsSnapshot: Equatable {
     var showsVideoCoverStats = false
     var videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
     var oledPureBlackEnabled = false
+    var liquidGlassStylePreference: AppLiquidGlassStylePreference = .defaultValue
     var darkModeCoverDimmingEnabled = false
     var visibleDynamicFeedKinds: [DynamicFeedKind] = DynamicFeedKind.defaultOrder
     var visibleDynamicFeedLayoutModes: [DynamicFeedLayoutMode] = DynamicFeedLayoutMode.defaultOrder
@@ -193,6 +194,7 @@ extension RootRuntimeSettingsSnapshot {
             showsVideoCoverStats: libraryStore.showsVideoCoverStats,
             videoCoverAspectRatio: libraryStore.videoCoverAspectRatio,
             oledPureBlackEnabled: libraryStore.oledPureBlackEnabled,
+            liquidGlassStylePreference: libraryStore.liquidGlassStylePreference,
             darkModeCoverDimmingEnabled: libraryStore.darkModeCoverDimmingEnabled,
             visibleDynamicFeedKinds: libraryStore.visibleDynamicFeedKinds,
             visibleDynamicFeedLayoutModes: libraryStore.visibleDynamicFeedLayoutModes,
@@ -277,6 +279,7 @@ struct VideoDetailRuntimeSettingsSnapshot: Equatable {
     var pictureInPictureEnabled = false
     var autoPictureInPictureOnExitEnabled = false
     var appTintColorHex = LibraryStore.defaultAppTintColorHex
+    var liquidGlassStylePreference: AppLiquidGlassStylePreference = .defaultValue
     var defaultPlaybackRate = 1.0
     var showsNetworkDiagnosticsButton = false
     var showsPinnedProgressBar = false
@@ -309,7 +312,9 @@ struct VideoDetailRuntimeSettingsSnapshot: Equatable {
                 videoRotationFrameReportOverlayEnabled: store.videoRotationFrameReportOverlayEnabled,
                 pictureInPictureEnabled: store.pictureInPictureEnabled,
                 autoPictureInPictureOnExitEnabled: store.autoPictureInPictureOnExitEnabled,
-                appTintColorHex: store.appTintColorHex, defaultPlaybackRate: store.defaultPlaybackRate,
+                appTintColorHex: store.appTintColorHex,
+                liquidGlassStylePreference: store.liquidGlassStylePreference,
+                defaultPlaybackRate: store.defaultPlaybackRate,
                 showsNetworkDiagnosticsButton: store.showsVideoDetailNetworkDiagnosticsButton,
                 showsPinnedProgressBar: store.showsVideoDetailPinnedProgressBar,
                 bottomProgressBarMode: store.bottomProgressBarMode,
