@@ -67,6 +67,12 @@ nonisolated struct PlayerFormatChipInfo: Equatable, Sendable {
             .joined(separator: "，")
     }
 
+    var compactInlineSummary: String {
+        [headline, detailLine, audioBadge]
+            .compactMap { $0?.isEmpty == false ? $0 : nil }
+            .joined(separator: " · ")
+    }
+
     static func from(diagnostics: PlayerEngineDiagnostics) -> PlayerFormatChipInfo? {
         let info = PlayerFormatChipInfo(
             resolution: diagnostics.resolution,

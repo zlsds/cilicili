@@ -143,7 +143,9 @@ extension UIApplication {
             vm.pendingPlaybackHistoryResumeTime = initialPortraitDetailResumeTime
             vm.pendingPlaybackHistoryResumeCID = seedVideo.cid
         }
-        if let retainedSession = SystemMiniPlayerCoordinator.shared.claimSessionIfMatching(for: seedVideo) {
+        if let inAppRetainedSession = InAppMiniPlayerCoordinator.shared.claimSessionIfMatching(for: seedVideo) {
+            vm.adoptRetainedMiniPlayerSession(inAppRetainedSession, fromInAppMiniPlayer: true)
+        } else if let retainedSession = SystemMiniPlayerCoordinator.shared.claimSessionIfMatching(for: seedVideo) {
             vm.adoptRetainedMiniPlayerSession(retainedSession)
         }
         if let portraitFeed {
@@ -387,11 +389,17 @@ extension UIApplication {
                         self?.endedOverlayController.reset()
                     }
                     .store(in: &stablePlayerEndedResetCancellables)
+                player.$engineDiagnostics
+                    .removeDuplicates()
+                    .sink { [weak self] _ in
+                        self?.scheduleRenderStoreSync(.description)
+                    }
+                    .store(in: &stablePlayerEndedResetCancellables)
             }
             cleanupStablePlaybackBeforeDeinit = stablePlayerViewModel.map { player in
                 { Task { @MainActor [player] in player.stop(reason: .deallocated) } }
             }
-            scheduleRenderStoreSync([.networkDiagnostics, .playerIdentity])
+            scheduleRenderStoreSync([.networkDiagnostics, .playerIdentity, .description])
         }
     }
     @Published var playbackFallbackMessage: String? {

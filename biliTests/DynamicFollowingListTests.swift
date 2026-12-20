@@ -479,6 +479,7 @@ import XCTest
 
     func testRapidUPSwitchingCancelsInFlightFeedRequestAndPreventsStaleOverwrite() async throws {
         await BiliAPIResponseMemoryCache.shared.clear()
+        await DynamicAuthorFirstPagePrefetchCache.shared.clearAll()
         let upAStarted = expectation(description: "UP A request started")
         let releaseUPA = DispatchSemaphore(value: 0)
         DynamicFollowingMockURLProtocol.install { request in

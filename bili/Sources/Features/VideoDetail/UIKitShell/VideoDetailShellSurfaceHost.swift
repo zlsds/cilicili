@@ -446,6 +446,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
     var onOpenDanmakuComposer: () -> Void = {}
     var onNavigateBack: (() -> Void)? = nil
     var onReturnToOrigin: (() -> Void)? = nil
+    var onMinimizeToInAppMiniPlayer: (() -> Void)? = nil
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIView(context: Context) -> VideoDetailShellSurfaceHost {
         let host = VideoDetailShellSurfaceHost(
@@ -455,7 +456,8 @@ struct VideoDetailFullscreenBatteryStatus: View {
             onRequestFullscreen: onRequestFullscreen, onExitFullscreen: onExitFullscreen,
             onToggleDanmaku: onToggleDanmaku, onShowDanmakuSettings: onShowDanmakuSettings,
             onOpenDanmakuComposer: onOpenDanmakuComposer,
-            onNavigateBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin)
+            onNavigateBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin,
+            onMinimizeToInAppMiniPlayer: onMinimizeToInAppMiniPlayer)
         host.setPageColorScheme(pageColorScheme)
         host.bindChapterInlineHost(chapterInlineHost, isAllowed: allowsInlineChapters)
         guard !detailViewModel.didTransferToSystemMiniPlayer else { return host }
@@ -784,7 +786,8 @@ struct VideoDetailFullscreenBatteryStatus: View {
         onRequestFullscreen: @escaping () -> Void, onExitFullscreen: @escaping () -> Void,
         onToggleDanmaku: @escaping () -> Void, onShowDanmakuSettings: @escaping () -> Void,
         onOpenDanmakuComposer: @escaping () -> Void = {},
-        onNavigateBack: (() -> Void)? = nil, onReturnToOrigin: (() -> Void)? = nil
+        onNavigateBack: (() -> Void)? = nil, onReturnToOrigin: (() -> Void)? = nil,
+        onMinimizeToInAppMiniPlayer: (() -> Void)? = nil
     ) {
         #if DEBUG
             PlayerMetricsLog.signpostEvent("VideoDetailDirectSurfaceHost")
@@ -831,7 +834,8 @@ struct VideoDetailFullscreenBatteryStatus: View {
             onDismissMoreControls: onDismissMoreControls, onToggleDanmaku: onToggleDanmaku,
             onShowDanmakuSettings: onShowDanmakuSettings, onOpenDanmakuComposer: onOpenDanmakuComposer,
             onRequestFullscreen: onRequestFullscreen, onExitFullscreen: onExitFullscreen,
-            onNavigateBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin
+            onNavigateBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin,
+            onMinimizeToInAppMiniPlayer: onMinimizeToInAppMiniPlayer
         ).ignoresSafeArea()
         self.overlayHostingController = UIHostingController(rootView: AnyView(overlayRoot))
         super.init(frame: .zero)
@@ -2580,6 +2584,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
     let onExitFullscreen: () -> Void
     let onNavigateBack: (() -> Void)?
     let onReturnToOrigin: (() -> Void)?
+    let onMinimizeToInAppMiniPlayer: (() -> Void)?
     @StateObject private var surfaceState: PlayerSurfaceStateModel
     @StateObject private var rotationTransitionSnapshotModel = PlayerRotationTransitionSnapshotModel()
     @StateObject private var seekTransitionSnapshotModel = PlayerRotationTransitionSnapshotModel()
@@ -2853,7 +2858,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         onDismissMoreControls: @escaping () -> Void, onToggleDanmaku: @escaping () -> Void,
         onShowDanmakuSettings: @escaping () -> Void, onOpenDanmakuComposer: @escaping () -> Void = {},
         onRequestFullscreen: @escaping () -> Void, onExitFullscreen: @escaping () -> Void,
-        onNavigateBack: (() -> Void)? = nil, onReturnToOrigin: (() -> Void)? = nil
+        onNavigateBack: (() -> Void)? = nil, onReturnToOrigin: (() -> Void)? = nil,
+        onMinimizeToInAppMiniPlayer: (() -> Void)? = nil
     ) {
         self.detailViewModel = detailViewModel
         self.state = state
@@ -2873,6 +2879,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         self.onExitFullscreen = onExitFullscreen
         self.onNavigateBack = onNavigateBack
         self.onReturnToOrigin = onReturnToOrigin
+        self.onMinimizeToInAppMiniPlayer = onMinimizeToInAppMiniPlayer
         _chapterStore = ObservedObject(wrappedValue: detailViewModel.chapterStore)
         _surfaceState = StateObject(wrappedValue: PlayerSurfaceStateModel(viewModel: state.playerViewModel))
         _portraitFeedDuoBarAxis = State(initialValue: dependencies.libraryStore.duoBarAxis)
@@ -4092,7 +4099,14 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 : nil,
             topTrailingControlsAccessory: (!isPortraitFeedChromeActive && !showsFullscreenStatusControls
                 && !isAudioOnlyPlayback)
-                ? AnyView(PlayerCastOverlayButton(action: presentCast)) : nil,
+                ? AnyView(
+                    HStack(spacing: 8) {
+                        if !configuration.isFullscreenActive, let onMinimizeToInAppMiniPlayer {
+                            InAppMiniPlayerMinimizeButton(action: onMinimizeToInAppMiniPlayer)
+                        }
+                        PlayerCastOverlayButton(action: presentCast)
+                    }
+                ) : nil,
             isFullscreenActive: context.configuration.isFullscreenActive,
             controlsBottomLift: isPortraitSwipeFeedActive
                 ? PortraitFeedChromePolicy.swipeFeedBottomClearance(
@@ -4109,9 +4123,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 } else {
                     viewModel.retryPlaybackFromError()
                 }
-            },
-            formatChipInfo: (!isAudioOnlyPlayback && !isPortraitFeedChromeActive && !isEndedOverlayActive)
-                ? PlayerFormatChipInfo.from(diagnostics: viewModel.engineDiagnostics) : nil)
+            })
     }
     private func prepareUserSeekWarmupIfNeeded(_ progress: Double, force: Bool = false) {
         let clampedProgress = min(max(progress, 0), 1)
@@ -4527,6 +4539,42 @@ struct VideoDetailIPadPlayerBackButton: View {
             .accessibilityAction { performShortTap() }
             .accessibilityAction(named: Text("返回首页")) { performLongPressReturnToOrigin() }
             .accessibilityIdentifier("video.detail.ipad.player-back")
+    }
+}
+
+private struct InAppMiniPlayerMinimizeButton: View {
+    @Environment(\.playerNativeControlMetrics) private var metrics
+    var diameter: CGFloat? = nil
+    let action: () -> Void
+
+    private var resolvedDiameter: CGFloat {
+        diameter ?? metrics.controlHeight
+    }
+
+    private var iconSize: CGFloat {
+        min(max((resolvedDiameter * 0.40).rounded(.toNearestOrEven), 13), max(metrics.iconSize - 1, 13))
+    }
+
+    var body: some View {
+        let hitInset = max((44 - resolvedDiameter) / 2, 0)
+        Button {
+            Haptics.light()
+            action()
+        } label: {
+            Image(systemName: "pip.enter")
+                .font(.system(size: iconSize, weight: .semibold))
+                .foregroundStyle(Color.white)
+                .frame(width: resolvedDiameter, height: resolvedDiameter)
+        }
+        .frame(width: resolvedDiameter, height: resolvedDiameter)
+        .fixedSize()
+        .buttonStyle(.plain)
+        .contentShape(Circle())
+        .biliPlayerClearGlass(interactive: true, in: Circle())
+        .biliPlayerExpandedHitTarget(horizontal: hitInset, vertical: hitInset)
+        .accessibilityLabel("应用内小窗")
+        .accessibilityHint("轻点将当前视频收起为应用内悬浮小窗")
+        .accessibilityIdentifier("ui.player.inAppMiniPlayer.button")
     }
 }
 

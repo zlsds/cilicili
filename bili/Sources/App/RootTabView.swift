@@ -216,6 +216,11 @@ struct RootTabView: View {
         let hidesGlobalHomeIndicator = AdaptiveLayoutPolicy.shouldHideRootBrowsingHomeIndicator(
             hidesPlaybackStatusBar: hidesPlaybackStatusBar)
         return rootTabBar.overlay {
+            InAppMiniPlayerOverlayView(
+                coordinator: InAppMiniPlayerCoordinator.shared,
+                isTabBarVisible: !hasActiveDetailRoute && visibleRootTabs.count > 1,
+                onRestore: { restoreFromInAppMiniPlayer($0) }
+            )
             if showsColdLaunchPortraitCurtain {
                 PortraitFeedColdLaunchCurtain()
             }
@@ -401,7 +406,9 @@ struct RootTabView: View {
                     refreshSystemColorScheme()
                     openDefaultPortraitStreamIfNeeded()
                     Task { await refreshHomeMessageUnreadIfNeeded(deferDuringHomeStartup: true) }
-                case .background: Task { await VideoPreloadCenter.shared.cancelMediaWarmups(clearCache: false) }
+                case .background:
+                    InAppMiniPlayerCoordinator.shared.handleSceneBackground()
+                    Task { await VideoPreloadCenter.shared.cancelMediaWarmups(clearCache: false) }
                 default: break
                 }
             }.onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
@@ -904,6 +911,7 @@ struct RootTabView: View {
     }
     func openLiveRoomFromLink(_ room: LiveRoom) {
         AppOrientationLock.restorePortrait()
+        InAppMiniPlayerCoordinator.shared.prepareForOpeningLiveRoom(room)
         SystemMiniPlayerCoordinator.shared.prepareForOpeningLiveRoom(room)
         if room.roomID > 0, !SystemMiniPlayerCoordinator.shared.hasRetainedLiveSession(for: room.roomID) {
             LiveRoomPreloadCenter.shared.beginPreload(
@@ -921,6 +929,7 @@ struct RootTabView: View {
     }
     func openLiveRoom(_ room: LiveRoom) {
         AppOrientationLock.restorePortrait()
+        InAppMiniPlayerCoordinator.shared.prepareForOpeningLiveRoom(room)
         SystemMiniPlayerCoordinator.shared.prepareForOpeningLiveRoom(room)
         if room.roomID > 0, !SystemMiniPlayerCoordinator.shared.hasRetainedLiveSession(for: room.roomID) {
             LiveRoomPreloadCenter.shared.beginPreload(
@@ -1103,6 +1112,7 @@ struct RootTabView: View {
     ) {
         homePortraitFeedOpenGate.cancel()
         AppOrientationLock.restorePortrait()
+        InAppMiniPlayerCoordinator.shared.prepareForOpeningVideo(video)
         SystemMiniPlayerCoordinator.shared.prepareForOpeningVideo(video)
         PlayerMetricsLog.record(.routeOpen, metricsID: video.bvid, title: video.title)
         if dependencies.libraryStore.videoDetailNavigationLatencyDiagnosticsEnabled {
@@ -1110,8 +1120,13 @@ struct RootTabView: View {
                 to: .video(video),
                 detail: "source=\(traceSource) \(VideoDetailFormalPerformancePolicy.navigationTraceDetail)")
         }
-        if !SystemMiniPlayerCoordinator.shared.hasRetainedSession(for: video) { beginPlaybackPreload(for: video) }
-        if !activeRootNavigationPathIsEmpty { ActivePlaybackCoordinator.shared.pauseActivePlaybackForNavigation() }
+        let hasRetainedMiniPlayer =
+            InAppMiniPlayerCoordinator.shared.hasRetainedSession(for: video)
+            || SystemMiniPlayerCoordinator.shared.hasRetainedSession(for: video)
+        if !hasRetainedMiniPlayer { beginPlaybackPreload(for: video) }
+        if !activeRootNavigationPathIsEmpty, !hasRetainedMiniPlayer {
+            ActivePlaybackCoordinator.shared.pauseActivePlaybackForNavigation()
+        }
         let opensFromStartup = shouldStartDetail && !didConsumeStartupVideo
         let push = {
             if !didConsumeStartupVideo { didConsumeStartupVideo = true }
@@ -1144,6 +1159,42 @@ struct RootTabView: View {
                 video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
                 priority: .userInitiated, warmsMedia: true, mediaWarmupMode: .full, mediaWarmupDelay: 0,
                 preloadSource: "manual")
+        }
+    }
+    func restoreFromInAppMiniPlayer(_ video: VideoItem) {
+        let coordinator = InAppMiniPlayerCoordinator.shared
+        guard coordinator.hasRetainedSession(for: video) else { return }
+        AppOrientationLock.restorePortrait()
+        coordinator.beginRestoreToDetail()
+        let currentVM = VideoDetailPlaybackLocator.currentViewModel
+        let matchesCurrentCID = (video.cid ?? 0) <= 0 || currentVM?.selectedCID == video.cid
+        let alreadyShowingSameVideo =
+            !activeRootNavigationPathIsEmpty
+            && currentVM?.detail.bvid == video.bvid
+            && matchesCurrentCID
+            && currentVM?.didTransferToSystemMiniPlayer == false
+            && currentVM?.isPlaybackInvalidatedForNavigation == false
+        if alreadyShowingSameVideo {
+            if let currentVM, let claimed = coordinator.claimSessionIfMatching(for: video) {
+                currentVM.adoptRetainedMiniPlayerSession(claimed, fromInAppMiniPlayer: true)
+            } else {
+                coordinator.close(flushHistory: true)
+            }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                coordinator.endRestoreToDetailIfNeeded()
+            }
+            return
+        }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            if !didConsumeStartupVideo { didConsumeStartupVideo = true }
+            appendActiveRootRoute(video)
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            coordinator.endRestoreToDetailIfNeeded()
         }
     }
     func restoreLiveRoomPlaybackUIForPictureInPicture(_ room: LiveRoom) async -> Bool {

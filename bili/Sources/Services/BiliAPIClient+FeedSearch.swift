@@ -51,6 +51,10 @@ nonisolated enum DynamicFeedKind: String, CaseIterable, Hashable, Sendable {
         }
         return kinds.isEmpty ? defaultOrder : kinds
     }
+    static func pagerFeedKinds(from visibleKinds: [DynamicFeedKind]) -> [DynamicFeedKind] {
+        let filtered = visibleKinds.filter { $0 != .up }
+        return filtered.isEmpty ? [.all] : filtered
+    }
     func includes(_ item: DynamicFeedItem) -> Bool {
         switch self {
         case .all, .up, .article: true
@@ -892,10 +896,14 @@ extension BiliAPIClient {
             throw CancellationError()
         }
         var query = ["platform": "web", "features": dynamicWebFeatures, "web_location": "333.1365"]
-        if kind == .up, let hostMID { query["host_mid"] = String(hostMID) } else { query["type"] = kind.rawValue }
+        let normalizedHostMID = (hostMID ?? 0) > 0 ? hostMID : nil
+        if let normalizedHostMID {
+            query["host_mid"] = String(normalizedHostMID)
+        }
+        query["type"] = (kind == .up ? DynamicFeedKind.all.rawValue : kind.rawValue)
         if let offset, !offset.isEmpty { query["offset"] = offset }
         let isInitialRequest = offset?.isEmpty != false
-        let diskSnapshotIdentity = isInitialRequest && kind == .all
+        let diskSnapshotIdentity = isInitialRequest && kind == .all && normalizedHostMID == nil
             ? DynamicFeedDiskSnapshotStore.accountIdentity(for: authSnapshot.currentUserMID) : nil
         if !bypassCache, let diskSnapshotIdentity,
             let cachedData = await DynamicFeedDiskSnapshotStore.shared.freshData(for: diskSnapshotIdentity) {

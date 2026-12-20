@@ -231,6 +231,7 @@ struct BiliPlayerControlsOverlayLayer: View {
                         .transition(.opacity)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: showsIdleBottomProgressBar)
             .zIndex(7.5)
         }.frame(maxWidth: .infinity, maxHeight: .infinity).transaction { transaction in
@@ -328,14 +329,6 @@ struct BiliPlayerSurfaceOverlayLayer: View {
                 PlayerSeekPreviewOverlayHost(
                     seekPreviewModel: seekPreviewModel, transition: overlayTransition
                 ).zIndex(6)
-                if let formatChipInfo = state.formatChipInfo, !formatChipInfo.isEmpty, state.errorMessage == nil {
-                    PlayerFormatChip(info: formatChipInfo)
-                        .id(formatChipInfo.changeToken)
-                        .padding(.leading, max(14, state.contentInsets.leading + 16))
-                        .padding(.top, topAccessoryPadding + (state.showsActivePlaybackControls ? 48 : 0))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        .zIndex(6.5)
-                }
                 if let levelIndicator = state.activeLevelIndicator {
                     PlayerDialHUD(target: levelIndicator.target, value: levelIndicator.value)
                         .transition(overlayTransition)

@@ -1604,6 +1604,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     var onOpenDanmakuComposer: () -> Void = {}
     var onNavigateBack: (() -> Void)? = nil
     var onReturnToOrigin: (() -> Void)? = nil
+    var onMinimizeToInAppMiniPlayer: (() -> Void)? = nil
     var body: some View {
         let layout = model.layout(
             in: size, safeAreaTop: safeAreaTop, safeAreaBottom: safeAreaBottom, safeAreaLeading: safeAreaLeading,
@@ -1649,7 +1650,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
                     onDismissMoreControls: onDismissMoreControls, onRequestFullscreen: onRequestFullscreen,
                     onExitFullscreen: onExitFullscreen, onToggleDanmaku: onToggleDanmaku,
                     onShowDanmakuSettings: onShowDanmakuSettings, onOpenDanmakuComposer: onOpenDanmakuComposer,
-                    onNavigateBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin
+                    onNavigateBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin,
+                    onMinimizeToInAppMiniPlayer: onMinimizeToInAppMiniPlayer
                 ).environment(\.colorScheme, .dark).frame(
                     width: layout.playerFrame.width, height: layout.playerFrame.height
                 ).position(x: layout.playerFrame.midX, y: layout.playerFrame.midY).disablingRotationTransaction(
@@ -1750,6 +1752,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     var onOpenDanmakuComposer: () -> Void = {}
     let onNavigateBack: () -> Void
     var onReturnToOrigin: (() -> Void)? = nil
+    var onMinimizeToInAppMiniPlayer: (() -> Void)? = nil
     var body: some View {
         let effectivePageColorScheme = model.pageColorScheme ?? appContentColorScheme ?? inheritedColorScheme
         GeometryReader { proxy in
@@ -1886,7 +1889,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
                     onRequestFullscreen: onRequestFullscreen, onExitFullscreen: onExitFullscreen,
                     onToggleDanmaku: onToggleDanmaku, onShowDanmakuSettings: onShowDanmakuSettings,
                     onOpenDanmakuComposer: onOpenDanmakuComposer,
-                    onNavigateBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin
+                    onNavigateBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin,
+                    onMinimizeToInAppMiniPlayer: onMinimizeToInAppMiniPlayer
                 ).zIndex(2)
                 VideoChapterInlinePanelHost(
                     source: splitColumnOverlay, frame: chapterPanelFrame,
@@ -2412,7 +2416,11 @@ struct VideoRotationFrameReportFloatingWindow: View {
             onToggleDanmaku: onToggleDanmaku, onShowDanmakuSettings: onShowDanmakuSettings,
             onOpenDanmakuComposer: onOpenDanmakuComposer,
             onNavigateBack: { [weak self] in self?.rotationDelegate?.navigateBackFromVideoDetail() },
-            onReturnToOrigin: { [weak self] in self?.performReturnToOrigin() })
+            onReturnToOrigin: { [weak self] in self?.performReturnToOrigin() },
+            onMinimizeToInAppMiniPlayer: { [weak self] in
+                guard let self, self.viewModel.handoffToInAppMiniPlayer() else { return }
+                self.rotationDelegate?.navigateBackFromVideoDetail()
+            })
     }
     override var keyCommands: [UIKeyCommand]? {
         let specs: [(input: String, title: String, action: Selector)] = [

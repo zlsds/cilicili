@@ -492,7 +492,10 @@ extension VideoDetailViewModel {
         }
         updateVideoListenRemoteNavigationAvailability(for: playerViewModel)
     }
-    func adoptRetainedMiniPlayerSession(_ session: SystemMiniPlayerCoordinator.RetainedSession) {
+    func adoptRetainedMiniPlayerSession(
+        _ session: SystemMiniPlayerCoordinator.RetainedSession,
+        fromInAppMiniPlayer: Bool = false
+    ) {
         let playerViewModel = session.playerViewModel
         detail = session.video
         selectedCID = session.selectedCID
@@ -518,7 +521,7 @@ extension VideoDetailViewModel {
         if let variant = session.selectedPlayVariant { observePlaybackErrors(playerViewModel, variant: variant) }
         applySponsorBlockSegmentsToPlayer()
         scheduleSponsorBlockSegmentsAfterFirstFrame()
-        if !session.isRestoringUserInterface {
+        if !fromInAppMiniPlayer, !session.isRestoringUserInterface {
             Task { @MainActor [weak playerViewModel] in
                 await Task.yield()
                 playerViewModel?.stopPictureInPictureIfNeeded()
@@ -526,7 +529,8 @@ extension VideoDetailViewModel {
         }
         #if canImport(Libmpv)
             let shouldRestoreMPVAfterMiniPlayer =
-                libraryStore.playbackEnginePreference == .mpv
+                !fromInAppMiniPlayer
+                && libraryStore.playbackEnginePreference == .mpv
                 && playbackContentMode == .video
                 && !DLNACastSessionManager.shared.isAirPlayRouteActive
                 && playerViewModel.engineCanHandOffToSystemPictureInPicture
@@ -768,6 +772,40 @@ extension VideoDetailViewModel {
         }
         await load()
     }
+    @discardableResult func handoffToInAppMiniPlayer() -> Bool {
+        guard !isPlaybackInvalidatedForNavigation, !didTransferToSystemMiniPlayer,
+            playbackOptions != .performanceTest, playbackContentMode == .video,
+            let playerViewModel = stablePlayerViewModel,
+            !playerViewModel.isTerminated,
+            playerViewModel.isPlaying || playerViewModel.hasPresentedPlayback
+        else { return false }
+
+        let outgoingSnapshot = playerViewModel.makePlaybackTransitionSnapshot()
+        let session = SystemMiniPlayerCoordinator.RetainedSession(
+            video: detail, selectedCID: selectedCID, playVariants: playVariants,
+            selectedPlayVariant: selectedPlayVariant, currentPlayURLData: currentPlayURLData,
+            isDanmakuEnabled: isDanmakuEnabled, hasResolvedDetailMetadata: hasResolvedDetailMetadata,
+            stablePlayerIdentity: stablePlayerIdentity, playerViewModel: playerViewModel,
+            recordsPlaybackHistory: playbackOptions.recordsPlaybackHistory, api: api, libraryStore: libraryStore)
+        SystemMiniPlayerCoordinator.shared.stopActiveMiniPlayer()
+        playerViewModel.beginSurfaceMigrationHold()
+        guard InAppMiniPlayerCoordinator.shared.begin(with: session) else { return false }
+
+        didTransferToSystemMiniPlayer = true
+        isPlaybackInvalidatedForNavigation = true
+        isPlaybackTerminatedForNavigation = true
+        isPlaybackStopPending = false
+        clearPlaybackTransitionPlayer()
+        if let outgoingSnapshot {
+            playbackTransitionSnapshot = outgoingSnapshot
+            playbackTransitionFallbackCoverURL = playbackTransitionCoverURL()
+            playbackTransitionOpacity = 1
+        }
+        stopAndClearStablePlayer(stopsActivePlayer: false, clearsTransition: false)
+        cancelPlaybackWorkForNavigation()
+        resetPlaybackRecoveryStateForNavigation()
+        return true
+    }
     @discardableResult func handoffToSystemMiniPlayerIfEligible(
         preferredFrameInWindow: CGRect? = nil, preferredWindow: UIWindow? = nil
     ) -> Bool {
@@ -777,6 +815,14 @@ extension VideoDetailViewModel {
             libraryStore.autoPictureInPictureOnExitEnabled, playbackOptions != .performanceTest,
             playbackContentMode == .video, let playerViewModel = stablePlayerViewModel
         else { return false }
+
+        if UIApplication.shared.applicationState != .background,
+            !playerViewModel.isTerminated,
+            playerViewModel.isPlaying || playerViewModel.hasPresentedPlayback,
+            handoffToInAppMiniPlayer()
+        {
+            return true
+        }
 
         let handoffPlayerViewModel: PlayerStateViewModel
         let didCreateHybridPlayer: Bool

@@ -2,6 +2,23 @@
 
 更新于 2026-12-20（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-20 真机反馈修补与真正应用内悬浮小窗（Build 1064，分支 `feat/lilite-polish-and-core-upgrades`）
+
+- **改动范围**（基于 `f6f4aa88` Build `1063`，6 处目标同步升至 `2.2.1 (1064)`，由 Gemini Helium 实现并由独立 Gemini Helium High 交叉审查修完全部 5 个 P1）：
+  1. **播放器贴底细进度条与格式信息归位**（`BiliPlayerSurfaceOverlayLayer.swift`、`VideoDetailShellSurfaceHost.swift`、`PlayerFormatChip.swift`、`VideoDetailInfoAndActionStrip.swift`、`VideoDetailViewModel.swift`）：
+     - 为 `idleBottomProgressBar` 外层 `ZStack(alignment: .bottom)` 补上 `.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)`，彻底修复 2.5pt 细进度条浮在视频画面正中的问题。
+     - 从视频播放器画面彻底移除分辨率/编码/AAC 浮窗胶囊，改为订阅 `player.$engineDiagnostics` 并在展开简介区域（`VideoDetailResolvedInfoContent`）以轻量标签展示。
+  2. **动态页黑遮罩消除、UP 栏置顶与特定 UP 分类筛选**（`DynamicFollowingRailViews.swift`、`DynamicView.swift`、`DynamicViewModel.swift`、`BiliAPIClient+FeedSearch.swift`）：
+     - 为 `DynamicFollowingHorizontalBar` 内横向 `ScrollView` 与外层 `VStack` 补上 `.fixedSize(horizontal: false, vertical: true)`，消除占据半屏的 220pt 实心黑块，并统一接入 OLED 纯黑背景。
+     - 将关注 UP 头像横栏置顶到第一位，下方分类横滑条仅保留内容类型（`全部 | 投稿 | 番剧 | 专栏`，隐藏末尾冗余 `.up` 占位 Tab）。
+     - 选定特定 UP 后允许在 `全部 / 投稿 / 番剧 / 专栏` 间自由筛选与横滑（同时传 `host_mid` + `type`，并严格隔离全局动态磁盘快照与内存暖缓存）。
+  3. **真正的应用内悬浮小窗（MPV/AVPlayer 直迁零重载）**（新增 `InAppMiniPlayerCoordinator.swift`、`InAppMiniPlayerOverlayView.swift`，改动 `RootTabView.swift`、`VideoDetailPlayerLifecycleAndOrder.swift`、`VideoDetailViewModel.swift`、`VideoDetailShellSurfaceHost.swift`、`VideoDetailSwiftUIContainer.swift`）：
+     - 挂载于 `RootTabView` 根覆盖层，直接迁移存活的 `PlayerStateViewModel`（MPV 与 AVPlayer 均无需重建播放器、不断音），支持播放器右上角小窗按钮与开启“应用内小窗”后退页自动转入。
+     - 支持四角速度投影弹性吸附、避让 TabBar 与键盘、双侧滑出关闭、播放/暂停/重播/静音、底边 2.5pt 实时进度条、双击或点展开键无缝还原回详情页；手势严格限定在卡片自身且 `restoringPlayerID` 防止还原过渡提前 detach。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3）**：
+  - 12 组套件 **74/74 PASSED，0 失败**（含新增 `InAppMiniPlayerTests` 13/13、`RetainedPagerDeckTests` 9/9、`DynamicFollowingListTests` 17/17、`DynamicFeedCategoriesTests` 4/4、`BiliAPIClientRequestContractTests` 动态契约、`PlayerBottomProgressBarTests` 11/11、`PlayerHUDAndComposerPolishTests` 10/10，以及全部 Phase 1+2 套件）。
+- **待真机验收**：经 `sideload-resign.py --app cilicili --build --allow-dirty` 编译并双机安装 `2.2.1 (1064)` 后，在 iPhone 与 iPad 真机实测动态页无黑块/UP 置顶/单 UP 筛选投稿、贴底细进度条与简介编码标签、以及应用内悬浮小窗拖动/跨 Tab 播放/无缝还原体验。
+
 ## 2026-12-20 LiLite 深度交互、动画与核心体验升级（Phase 1 + Phase 2，Build 1063，分支 `feat/lilite-polish-and-core-upgrades`）
 
 - **分支与基线**：从 `release/installed` @ `27b18f55`（Build `1061`）新开独立分支 `feat/lilite-polish-and-core-upgrades`，6 处目标构建号推进至 `2.2.1 (1063)`。未触碰未跟踪文件 `docs/TEST_LEDGER.md`，严守零 `.toolbarVisibility(.hidden, for: .tabBar)`、零评论 IP 展示、4 个 MPV `@_silgen_name` ABI 钩子不变。

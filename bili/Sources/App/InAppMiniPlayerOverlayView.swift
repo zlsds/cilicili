@@ -1,0 +1,515 @@
+import Combine
+import SwiftUI
+import UIKit
+
+struct InAppMiniPlayerOverlayView: View {
+    @ObservedObject var coordinator: InAppMiniPlayerCoordinator
+    let isTabBarVisible: Bool
+    let onRestore: (VideoItem) -> Void
+
+    @StateObject private var keyboardObserver = InAppMiniPlayerKeyboardObserver()
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .topLeading) {
+                Color.clear
+                    .allowsHitTesting(false)
+                if let session = coordinator.activeSession {
+                    InAppMiniPlayerCardView(
+                        session: session,
+                        player: session.playerViewModel,
+                        coordinator: coordinator,
+                        containerSize: proxy.size,
+                        safeAreaInsets: proxy.safeAreaInsets,
+                        isTabBarVisible: isTabBarVisible,
+                        keyboardHeight: keyboardObserver.height,
+                        onRestore: onRestore
+                    )
+                    .id(ObjectIdentifier(session.playerViewModel))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .ignoresSafeArea()
+    }
+}
+
+private struct InAppMiniPlayerCardView: View {
+    let session: SystemMiniPlayerCoordinator.RetainedSession
+    @ObservedObject var player: PlayerStateViewModel
+    @ObservedObject var coordinator: InAppMiniPlayerCoordinator
+    let containerSize: CGSize
+    let safeAreaInsets: EdgeInsets
+    let isTabBarVisible: Bool
+    let keyboardHeight: CGFloat
+    let onRestore: (VideoItem) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    @State private var dragOffset: CGSize = .zero
+    @State private var isDragging = false
+    @State private var isDismissing = false
+    @State private var dismissOffsetX: CGFloat = 0
+    @State private var showsControls = true
+    @State private var autoHideTask: Task<Void, Never>?
+    @State private var dismissTask: Task<Void, Never>?
+
+    private var isPad: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad || horizontalSizeClass == .regular
+    }
+
+    private var resolvedAspectRatio: CGFloat? {
+        if let ratio = player.videoAspectRatio, ratio.isFinite, ratio > 0 {
+            return ratio
+        }
+        if let ratio = session.video.dimension?.aspectRatio, ratio.isFinite, ratio > 0 {
+            return CGFloat(ratio)
+        }
+        return nil
+    }
+
+    private var cardSize: CGSize {
+        InAppMiniPlayerLayoutPolicy.cardSize(
+            containerSize: containerSize,
+            videoAspectRatio: resolvedAspectRatio,
+            isPad: isPad
+        )
+    }
+
+    private var safeBounds: CGRect {
+        InAppMiniPlayerLayoutPolicy.safeBounds(
+            containerSize: containerSize,
+            safeAreaInsets: safeAreaInsets,
+            isTabBarVisible: isTabBarVisible,
+            keyboardHeight: keyboardHeight,
+            isPad: isPad
+        )
+    }
+
+    private var anchorCenter: CGPoint {
+        InAppMiniPlayerLayoutPolicy.centerPoint(
+            for: coordinator.corner,
+            cardSize: cardSize,
+            safeBounds: safeBounds
+        )
+    }
+
+    private var isPlaybackEnded: Bool {
+        player.playbackPhase == .ended
+    }
+
+    private var areControlsDisplayed: Bool {
+        showsControls || !player.isPlaying || isPlaybackEnded
+    }
+
+    private var cardShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+    }
+
+    var body: some View {
+        let size = cardSize
+        let center = anchorCenter
+        let posX = center.x + dragOffset.width + dismissOffsetX
+        let posY = center.y + dragOffset.height
+
+        ZStack {
+            InAppMiniPlayerSurfaceContainer(player: player, coordinator: coordinator)
+                .frame(width: size.width, height: size.height)
+                .allowsHitTesting(false)
+
+            if areControlsDisplayed {
+                controlsOverlay
+                    .transition(.opacity)
+            }
+
+            VStack {
+                Spacer(minLength: 0)
+                InAppMiniPlayerProgressBar(clock: player.playbackClock)
+            }
+            .allowsHitTesting(false)
+        }
+        .frame(width: size.width, height: size.height)
+        .background(Color.black)
+        .clipShape(cardShape)
+        .overlay {
+            cardShape
+                .strokeBorder(Color.white.opacity(0.20), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: Color.black.opacity(0.34), radius: 14, x: 0, y: 6)
+        .opacity(isDismissing ? 0 : 1)
+        .scaleEffect(isDragging ? 1.03 : 1.0)
+        .contentShape(cardShape)
+        .simultaneousGesture(
+            TapGesture(count: 2)
+                .onEnded {
+                    triggerRestore()
+                }
+        )
+        .onTapGesture {
+            toggleControlsVisibility()
+        }
+        .gesture(dragGesture(cardSize: size, anchor: center, bounds: safeBounds))
+        .position(x: posX, y: posY)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: areControlsDisplayed)
+        .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.85), value: isDragging)
+        .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.80), value: size)
+        .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.80), value: safeBounds)
+        .onAppear {
+            showsControls = true
+            scheduleAutoHideIfPlaying()
+        }
+        .onDisappear {
+            autoHideTask?.cancel()
+            autoHideTask = nil
+            dismissTask?.cancel()
+            dismissTask = nil
+        }
+        .onChange(of: player.isPlaying) { _, isPlaying in
+            if isPlaying {
+                scheduleAutoHideIfPlaying()
+            } else {
+                autoHideTask?.cancel()
+                showsControls = true
+            }
+        }
+        .onChange(of: player.playbackPhase) { _, phase in
+            if phase == .ended {
+                autoHideTask?.cancel()
+                showsControls = true
+            }
+        }
+        .onChange(of: containerSize) { _, _ in
+            if !isDragging && !isDismissing {
+                dragOffset = .zero
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("应用内小窗：\(session.video.title)")
+    }
+
+    private var controlsOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.32)
+                .allowsHitTesting(false)
+
+            VStack {
+                HStack {
+                    controlCircleButton(
+                        systemImage: "xmark",
+                        size: 26,
+                        iconSize: 10.5,
+                        label: "关闭小窗"
+                    ) {
+                        Haptics.light()
+                        coordinator.close(flushHistory: true)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    controlCircleButton(
+                        systemImage: "arrow.up.left.and.arrow.down.right",
+                        size: 26,
+                        iconSize: 10.5,
+                        label: "展开视频详情"
+                    ) {
+                        triggerRestore()
+                    }
+                }
+
+                Spacer(minLength: 0)
+
+                HStack {
+                    Spacer(minLength: 0)
+
+                    controlCircleButton(
+                        systemImage: player.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                        size: 26,
+                        iconSize: 10.5,
+                        label: player.isMuted ? "取消静音" : "静音"
+                    ) {
+                        Haptics.light()
+                        coordinator.toggleMute()
+                        scheduleAutoHideIfPlaying()
+                    }
+                }
+                .padding(.bottom, 4)
+            }
+            .padding(6)
+
+            Button {
+                Haptics.light()
+                if isPlaybackEnded {
+                    coordinator.replayFromStart()
+                } else {
+                    coordinator.togglePlayPause()
+                }
+                scheduleAutoHideIfPlaying()
+            } label: {
+                Image(systemName: centerIconName)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    .background(Color.black.opacity(0.45), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(centerAccessibilityLabel)
+        }
+    }
+
+    private var centerIconName: String {
+        if isPlaybackEnded { return "arrow.counterclockwise" }
+        return player.isPlaying ? "pause.fill" : "play.fill"
+    }
+
+    private var centerAccessibilityLabel: String {
+        if isPlaybackEnded { return "重新播放" }
+        return player.isPlaying ? "暂停" : "播放"
+    }
+
+    private func controlCircleButton(
+        systemImage: String,
+        size: CGFloat,
+        iconSize: CGFloat,
+        label: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: iconSize, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: size, height: size)
+                .background(Color.black.opacity(0.48), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .contentShape(Circle())
+        .accessibilityLabel(label)
+    }
+
+    private func dragGesture(cardSize: CGSize, anchor: CGPoint, bounds: CGRect) -> some Gesture {
+        DragGesture(minimumDistance: 4, coordinateSpace: .global)
+            .onChanged { value in
+                guard !isDismissing else { return }
+                if !isDragging {
+                    isDragging = true
+                }
+                dragOffset = value.translation
+            }
+            .onEnded { value in
+                guard !isDismissing else { return }
+                isDragging = false
+
+                let shouldDismiss = InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(
+                    translationX: value.translation.width,
+                    velocityX: value.velocity.width,
+                    cardWidth: cardSize.width
+                )
+
+                if shouldDismiss {
+                    Haptics.light()
+                    let direction: CGFloat = value.translation.width >= 0 ? 1 : -1
+                    let exitDelta = direction * (containerSize.width + cardSize.width)
+                    if reduceMotion {
+                        isDismissing = true
+                        dismissOffsetX = exitDelta
+                        coordinator.close(flushHistory: true)
+                    } else {
+                        withAnimation(.easeIn(duration: 0.20)) {
+                            isDismissing = true
+                            dismissOffsetX = exitDelta
+                        }
+                        let dismissingPlayer = session.playerViewModel
+                        dismissTask?.cancel()
+                        dismissTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 210_000_000)
+                            guard !Task.isCancelled,
+                                coordinator.activeSession?.playerViewModel === dismissingPlayer
+                            else { return }
+                            coordinator.close(flushHistory: true)
+                        }
+                    }
+                    return
+                }
+
+                let releasedCenter = CGPoint(
+                    x: anchor.x + value.translation.width,
+                    y: anchor.y + value.translation.height
+                )
+                let projected = InAppMiniPlayerLayoutPolicy.projectedPoint(
+                    from: releasedCenter,
+                    velocity: value.velocity
+                )
+                let targetCorner = InAppMiniPlayerLayoutPolicy.nearestCorner(
+                    forProjectedPoint: projected,
+                    safeBounds: bounds
+                )
+
+                let snapAnimation: Animation? = reduceMotion
+                    ? nil
+                    : .spring(response: 0.34, dampingFraction: 0.80)
+                withAnimation(snapAnimation) {
+                    coordinator.corner = targetCorner
+                    dragOffset = .zero
+                }
+            }
+    }
+
+    private func toggleControlsVisibility() {
+        if !player.isPlaying || isPlaybackEnded {
+            showsControls = true
+            return
+        }
+        showsControls.toggle()
+        if showsControls {
+            scheduleAutoHideIfPlaying()
+        } else {
+            autoHideTask?.cancel()
+            autoHideTask = nil
+        }
+    }
+
+    private func scheduleAutoHideIfPlaying() {
+        autoHideTask?.cancel()
+        guard player.isPlaying && !isPlaybackEnded else { return }
+        autoHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            guard !Task.isCancelled else { return }
+            if player.isPlaying && !isPlaybackEnded {
+                showsControls = false
+            }
+        }
+    }
+
+    private func triggerRestore() {
+        Haptics.light()
+        autoHideTask?.cancel()
+        coordinator.beginRestoreToDetail()
+        onRestore(session.video)
+    }
+}
+
+private struct InAppMiniPlayerProgressBar: View {
+    @ObservedObject var clock: PlayerPlaybackClock
+    @Environment(\.appThemeTintColor) private var tintColor
+
+    var body: some View {
+        let clamped = min(max(clock.displayProgress, 0), 1)
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Rectangle()
+                    .fill(Color.white.opacity(0.24))
+                Rectangle()
+                    .fill(tintColor)
+                    .frame(width: proxy.size.width * clamped)
+            }
+        }
+        .frame(height: 2.5)
+    }
+}
+
+private struct InAppMiniPlayerSurfaceContainer: UIViewRepresentable {
+    let player: PlayerStateViewModel
+    let coordinator: InAppMiniPlayerCoordinator
+
+    func makeCoordinator() -> SurfaceCoordinator {
+        SurfaceCoordinator(miniPlayerCoordinator: coordinator)
+    }
+
+    func makeUIView(context: Context) -> VideoSurfaceContainerView {
+        let surface = VideoSurfaceContainerView()
+        surface.backgroundColor = .black
+        surface.disablesImplicitLayoutAnimations = true
+        surface.isUserInteractionEnabled = false
+        surface.configureSurfaceHandoff(
+            usesLiveSurfaceDuringLayoutTransition: true,
+            isLayoutTransitioning: true
+        )
+        surface.setShowsSystemPlaybackControls(false)
+        surface.setNativePlaybackControllerEnabled(false)
+        bind(player: player, to: surface, coordinator: context.coordinator)
+        return surface
+    }
+
+    func updateUIView(_ uiView: VideoSurfaceContainerView, context: Context) {
+        context.coordinator.miniPlayerCoordinator = coordinator
+        if context.coordinator.boundPlayer !== player || !uiView.isBound(to: player) {
+            bind(player: player, to: uiView, coordinator: context.coordinator)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: VideoSurfaceContainerView, coordinator: SurfaceCoordinator) {
+        guard let player = coordinator.boundPlayer,
+            let miniCoordinator = coordinator.miniPlayerCoordinator
+        else { return }
+        if miniCoordinator.activeSession?.playerViewModel !== player, !miniCoordinator.isRestoring(player: player) {
+            player.detachSurface(uiView, preservesReadinessDuringSurfaceHandoff: true)
+            uiView.detachPlayerSurface(preservingReadinessDuringSurfaceHandoff: true)
+        }
+        coordinator.boundPlayer = nil
+    }
+
+    private func bind(
+        player: PlayerStateViewModel,
+        to surface: VideoSurfaceContainerView,
+        coordinator: SurfaceCoordinator
+    ) {
+        coordinator.boundPlayer = player
+        surface.configureBoundsRefresh(for: player, synchronously: true)
+        surface.setShowsSystemPlaybackControls(false)
+        surface.setNativePlaybackControllerEnabled(false)
+        surface.setPlayerViewModel(player, prefersNativePlaybackControls: false)
+        player.attachSurface(
+            surface,
+            prefersNativePlaybackControls: false,
+            preservesReadinessDuringSurfaceHandoff: true
+        )
+        surface.setNeedsLayout()
+        surface.invalidateVideoLayout()
+    }
+
+    @MainActor final class SurfaceCoordinator {
+        weak var boundPlayer: PlayerStateViewModel?
+        weak var miniPlayerCoordinator: InAppMiniPlayerCoordinator?
+
+        init(miniPlayerCoordinator: InAppMiniPlayerCoordinator) {
+            self.miniPlayerCoordinator = miniPlayerCoordinator
+        }
+    }
+}
+
+@MainActor private final class InAppMiniPlayerKeyboardObserver: ObservableObject {
+    @Published private(set) var height: CGFloat = 0
+    private var cancellables = Set<AnyCancellable>()
+
+    init() {
+        NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] notification in
+                self?.updateHeight(from: notification)
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.height = 0
+            }
+            .store(in: &cancellables)
+    }
+
+    private func updateHeight(from notification: Notification) {
+        guard let userInfo = notification.userInfo,
+            let endFrame = userInfo[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+        else { return }
+        let windowHeight = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)?.bounds.height
+            ?? UIScreen.main.bounds.height
+        let overlap = max(0, windowHeight - endFrame.minY)
+        if abs(height - overlap) > 0.5 {
+            height = overlap
+        }
+    }
+}

@@ -1204,7 +1204,7 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         _ = try await api.fetchDynamicFeed(offset: "up-next", kind: .up, hostMID: 12345)
         let query = Self.queryValues(for: try XCTUnwrap(recorder.request))
         XCTAssertEqual(query["host_mid"], "12345")
-        XCTAssertNil(query["type"])
+        XCTAssertEqual(query["type"], "all")
         XCTAssertEqual(query["offset"], "up-next")
         XCTAssertEqual(recorder.requests.count, 3)
         do {

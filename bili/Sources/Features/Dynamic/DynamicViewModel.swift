@@ -12,7 +12,7 @@ nonisolated struct DynamicFeedQuery: Hashable {
     let hostMID: Int?
     init(kind: DynamicFeedKind, hostMID: Int? = nil) {
         self.kind = kind
-        self.hostMID = kind == .up ? hostMID : nil
+        self.hostMID = (hostMID ?? 0) > 0 ? hostMID : nil
     }
 }
 
@@ -394,9 +394,10 @@ actor DynamicFeedDiskSnapshotStore {
         resetPagination()
         let generation = requestGeneration
         let page: DynamicFeedData
-        if feedKind == .all {
+        let hasHostMID = (hostMID ?? 0) > 0
+        if feedKind == .all, !hasHostMID {
             page = try await DynamicFeedWarmCache.shared.page(api: api, identityKey: cacheIdentityKey)
-        } else if feedKind == .up, let hostMID, hostMID > 0 {
+        } else if feedKind == .up || feedKind == .all, let hostMID, hostMID > 0 {
             let authSnapshot = api.dynamicFeedAuthSnapshot()
             guard authSnapshot.isLoggedIn, authSnapshot.identityKey == accountIdentity else {
                 throw CancellationError()
@@ -410,7 +411,7 @@ actor DynamicFeedDiskSnapshotStore {
         return try await applyBatch(first: page, appending: false, generation: generation)
     }
     func cachedInitialPage() async -> [DynamicFeedItem]? {
-        guard feedKind == .all else { return nil }
+        guard feedKind == .all, (hostMID ?? 0) <= 0 else { return nil }
         resetPagination()
         let generation = requestGeneration
         guard let page = await DynamicFeedWarmCache.shared.cachedPage(identityKey: cacheIdentityKey),
@@ -432,18 +433,19 @@ actor DynamicFeedDiskSnapshotStore {
         let authSnapshot = api.dynamicFeedAuthSnapshot()
         let identityKey = authSnapshot.identityKey
         guard authSnapshot.isLoggedIn, identityKey == accountIdentity else { throw CancellationError() }
+        let usesAuthorPrefetchCache = (feedKind == .up || feedKind == .all) && (hostMID ?? 0) > 0
         let refreshGeneration: UInt64? =
-            if feedKind == .up, let hostMID, hostMID > 0 {
+            if usesAuthorPrefetchCache, let hostMID, hostMID > 0 {
                 await DynamicAuthorFirstPagePrefetchCache.shared.beginForcedRefresh(
                     identityKey: identityKey, hostMID: hostMID)
             } else { nil }
         let page = try await api.fetchDynamicFeed(
             kind: feedKind, hostMID: hostMID, bypassCache: true,
-            expectedAccountIdentityKey: feedKind == .up ? identityKey : nil)
+            expectedAccountIdentityKey: usesAuthorPrefetchCache ? identityKey : nil)
         try validate(generation)
-        if feedKind == .all {
+        if feedKind == .all, (hostMID ?? 0) <= 0 {
             await DynamicFeedWarmCache.shared.store(page, identityKey: identityKey)
-        } else if feedKind == .up, let hostMID, hostMID > 0, let refreshGeneration {
+        } else if usesAuthorPrefetchCache, let hostMID, hostMID > 0, let refreshGeneration {
             let apiClient = api
             await DynamicAuthorFirstPagePrefetchCache.shared.completeForcedRefresh(
                 page, identityKey: identityKey, hostMID: hostMID, generation: refreshGeneration
@@ -717,7 +719,7 @@ actor DynamicFeedDiskSnapshotStore {
         if topUploaderStripItems.isEmpty, !isTopUploaderStripLoading { refreshTopUploaderStrip() }
     }
     func refreshTopUploaderStrip() {
-        guard feedKind == .all, lifecycleCoordinator.isLoggedIn else { return }
+        guard feedKind == .all, (query.hostMID ?? 0) <= 0, lifecycleCoordinator.isLoggedIn else { return }
         isTopUploaderStripLoading = true
         lifecycleCoordinator.refreshTopUploaderStripItems { [weak self] items in
             self?.topUploaderStripItems = items
@@ -734,7 +736,7 @@ actor DynamicFeedDiskSnapshotStore {
     private var snapshotRefreshTask: Task<Void, Never>?
     private var lastSnapshot: DynamicRenderSnapshot?
     private var viewModels: [DynamicFeedQuery: DynamicViewModel] = [:]
-    private var recentUPQueries: [DynamicFeedQuery] = []
+    private var recentHostMIDs: [Int] = []
     private let authorPrefetchController = DynamicAuthorFirstPagePrefetchController()
     private var activeAPI: BiliAPIClient?
     private var activeLibraryStore: LibraryStore?
@@ -781,7 +783,7 @@ actor DynamicFeedDiskSnapshotStore {
         lastSnapshot = nil
         viewModels.values.forEach { $0.invalidateAccount() }
         viewModels.removeAll()
-        recentUPQueries = []
+        recentHostMIDs = []
         if let followingListStore {
             followingListStore.reconfigure(api: api, libraryStore: libraryStore, sessionStore: sessionStore)
         } else {
@@ -811,22 +813,26 @@ actor DynamicFeedDiskSnapshotStore {
         sessionStore: SessionStore
     ) {
         let query = DynamicFeedQuery(kind: kind, hostMID: hostMID)
-        if kind == .up, let hostMID, hostMID > 0 {
-            followingListStore?.markUploaderReadOnTap(mid: hostMID)
+        if let resolvedHostMID = query.hostMID {
+            followingListStore?.markUploaderReadOnTap(mid: resolvedHostMID)
         }
-        guard kind != .up || (hostMID ?? 0) > 0, viewModel?.query != query else { return }
+        guard kind != .up || query.hostMID != nil, viewModel?.query != query else { return }
         let target: DynamicFeedSelectionTarget =
-            switch kind {
-            case .all: .all
-            case .up: .uploader(mid: hostMID ?? 0)
-            case .video, .pgc, .article: .category(kind.rawValue)
+            if let resolvedHostMID = query.hostMID {
+                .uploader(mid: resolvedHostMID)
+            } else {
+                switch kind {
+                case .all: .all
+                case .up: .uploader(mid: 0)
+                case .video, .pgc, .article: .category(kind.rawValue)
+                }
             }
         guard selectionState.select(target) != nil else { return }
         activeAPI = api
         activeLibraryStore = libraryStore
         activeSessionStore = sessionStore
         authorPrefetchController.noteSelection(
-            kind: kind, hostMID: hostMID, entries: followingListStore?.entries ?? [])
+            kind: kind, hostMID: query.hostMID, entries: followingListStore?.entries ?? [])
         viewModel?.cancelInFlightRequests()
         snapshotRefreshTask?.cancel()
         snapshotRefreshTask = nil
@@ -834,15 +840,22 @@ actor DynamicFeedDiskSnapshotStore {
         let model =
             viewModels[query]
             ?? DynamicViewModel(
-                api: api, libraryStore: libraryStore, sessionStore: sessionStore, feedKind: kind, hostMID: hostMID)
+                api: api, libraryStore: libraryStore, sessionStore: sessionStore, feedKind: kind, hostMID: query.hostMID)
         observe(model)
-        if kind == .up {
-            recentUPQueries.removeAll { $0 == query }
-            recentUPQueries.append(query)
-            if recentUPQueries.count > 3 {
-                viewModels.removeValue(forKey: recentUPQueries.removeFirst())?.invalidateAccount()
-            }
+        if let resolvedHostMID = query.hostMID {
+            recordRecentHostMID(resolvedHostMID)
             scheduleAdjacentAuthorPrefetchIfEligible(for: model)
+        }
+    }
+    private func recordRecentHostMID(_ mid: Int) {
+        recentHostMIDs.removeAll { $0 == mid }
+        recentHostMIDs.append(mid)
+        while recentHostMIDs.count > 3 {
+            let evictedMID = recentHostMIDs.removeFirst()
+            let evictedKeys = viewModels.keys.filter { $0.hostMID == evictedMID }
+            for key in evictedKeys {
+                viewModels.removeValue(forKey: key)?.invalidateAccount()
+            }
         }
     }
     func cancelAdjacentAuthorPrefetch() {
@@ -866,7 +879,8 @@ actor DynamicFeedDiskSnapshotStore {
         let accountKey = authSnapshot.identityKey
         let loadedUPMIDs = Set(
             viewModels.compactMap { query, vm -> Int? in
-                guard query.kind == .up, let mid = query.hostMID, mid > 0, vm.state == .loaded, !vm.items.isEmpty
+                guard let mid = query.hostMID, mid > 0, query.kind == .up || query.kind == .all,
+                    vm.state == .loaded, !vm.items.isEmpty
                 else { return nil }
                 return mid
             })

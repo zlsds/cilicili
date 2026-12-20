@@ -76,19 +76,21 @@ struct DynamicContentRoot: View {
         _runtimeSettings = StateObject(wrappedValue: DynamicRuntimeSettingsStore(libraryStore: libraryStore))
         _holder = StateObject(
             wrappedValue: DynamicViewModelHolder(api: api, libraryStore: libraryStore, sessionStore: sessionStore))
-        _selectedFeed = State(initialValue: libraryStore.visibleDynamicFeedKinds.first ?? .all)
+        _selectedFeed = State(
+            initialValue: DynamicFeedKind.pagerFeedKinds(from: libraryStore.visibleDynamicFeedKinds).first ?? .all)
     }
     private var visibleFeedKinds: [DynamicFeedKind] { runtimeSettings.visibleDynamicFeedKinds }
+    private var pagerFeedKinds: [DynamicFeedKind] { DynamicFeedKind.pagerFeedKinds(from: visibleFeedKinds) }
     private var visibleLayoutModes: [DynamicFeedLayoutMode] { runtimeSettings.visibleDynamicFeedLayoutModes }
     private var usesRootNavigationToolbar: Bool { isRootTabContent }
-    private var activeSelectedUP: VideoOwner? { selectedFeed == .up ? selectedUP : nil }
+    private var activeSelectedUP: VideoOwner? { selectedUP }
     private var keepsTitleFixedOnScroll: Bool {
         DynamicTitleScrollPolicy.keepsTitleFixedOnScroll(
             userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
             hasSelectedUP: activeSelectedUP != nil)
     }
     private var isAllFeedSelected: Bool { selectedFeed == .all && selectedUP == nil }
-    private var usesKindPager: Bool { visibleFeedKinds.count > 1 }
+    private var usesKindPager: Bool { pagerFeedKinds.count > 1 }
     var body: some View {
         let usesPager = usesKindPager
         Group {
@@ -184,7 +186,7 @@ struct DynamicContentRoot: View {
         ) {
             if !usesRootNavigationToolbar {
                 DynamicTopBar(
-                    titleState: titleState, kinds: visibleFeedKinds, currentKind: selectedFeed,
+                    titleState: titleState, kinds: pagerFeedKinds, currentKind: selectedFeed,
                     hasSelectedUP: activeSelectedUP != nil,
                     layoutMode: runtimeSettings.dynamicFeedLayoutMode, visibleLayoutModes: visibleLayoutModes,
                     onSelect: { selectedFeed = $0 },
@@ -205,10 +207,10 @@ struct DynamicContentRoot: View {
                         onSetModeVisible: { libraryStore.setDynamicFeedLayoutMode($0, isVisible: $1) })
                 }
             }
-            if usesRootNavigationToolbar && visibleFeedKinds.count > 1 {
+            if usesRootNavigationToolbar && pagerFeedKinds.count > 1 {
                 ToolbarItem(placement: .topBarTrailing) {
                     DynamicFeedKindMenu(
-                        kinds: visibleFeedKinds, current: selectedFeed, usesGlassCircle: false,
+                        kinds: pagerFeedKinds, current: selectedFeed, usesGlassCircle: false,
                         onSelect: { selectedFeed = $0 })
                 }
             }
@@ -218,20 +220,23 @@ struct DynamicContentRoot: View {
         }.onChange(of: activeSelectedUP?.mid) { _, _ in
             titleState.resetBaseline()
         }.onChange(of: runtimeSettings.visibleDynamicFeedKinds) { _, kinds in
-            guard !kinds.contains(selectedFeed) else { return }
-            showsUPSelector = false
-            selectedUP = nil
-            selectedFeed = kinds.first ?? .all
+            let allowedKinds = DynamicFeedKind.pagerFeedKinds(from: kinds)
+            guard !allowedKinds.contains(selectedFeed) else { return }
+            if !kinds.contains(.up) {
+                showsUPSelector = false
+                selectedUP = nil
+            }
+            selectedFeed = allowedKinds.first ?? .all
         }.onAppear {
             if keepsTitleFixedOnScroll { titleState.resetBaseline() }
-            if visibleFeedKinds.count <= 1, selectedFeed == .up, selectedUP == nil, sessionStore.isLoggedIn {
+            if pagerFeedKinds.count <= 1, selectedFeed == .up, selectedUP == nil, sessionStore.isLoggedIn {
                 showsUPSelector = true
             }
         }.task(id: DynamicFeedQuery(kind: selectedFeed, hostMID: selectedUP?.mid)) {
             await Task.yield()
             guard !Task.isCancelled, selectedFeed != .up || selectedUP != nil else { return }
             holder.selectFeed(
-                selectedFeed, hostMID: selectedFeed == .up ? selectedUP?.mid : nil, api: api,
+                selectedFeed, hostMID: selectedUP?.mid, api: api,
                 libraryStore: libraryStore, sessionStore: sessionStore)
         }.onDisappear {
             holder.cancelAdjacentAuthorPrefetch()
@@ -246,7 +251,7 @@ struct DynamicContentRoot: View {
         ) { _, _ in
             showsUPSelector = false
             selectedUP = nil
-            selectedFeed = visibleFeedKinds.first ?? .all
+            selectedFeed = pagerFeedKinds.first ?? .all
             kindMotion.reset(to: 0)
             holder.reconfigure(api: api, libraryStore: libraryStore, sessionStore: sessionStore)
         }.sheet(isPresented: $showsUPSelector) {
@@ -277,8 +282,8 @@ struct DynamicContentRoot: View {
                 if usesSidebar, let followingListStore = holder.followingListStore {
                     DynamicFollowingSidebar(
                         store: followingListStore,
-                        selectedUPMID: activeSelectedUP?.mid,
-                        isAllSelected: isAllFeedSelected,
+                        selectedUPMID: selectedUP?.mid,
+                        isAllSelected: selectedUP == nil,
                         layoutMode: layoutMode,
                         onSelectAll: clearSelectedUPFilter,
                         onSelectUP: filterFeedByUP,
@@ -288,19 +293,11 @@ struct DynamicContentRoot: View {
                     Divider()
                 }
                 VStack(spacing: 0) {
-                    DynamicKindUnderlineBar(
-                        kinds: visibleFeedKinds,
-                        selection: $selectedFeed,
-                        motion: kindMotion,
-                        horizontalInset: metrics.horizontalInset
-                    )
-                    .background(feedBackgroundColor)
-
                     if !usesSidebar, sessionStore.isLoggedIn, let followingListStore = holder.followingListStore {
                         DynamicFollowingHorizontalBar(
                             store: followingListStore,
-                            selectedUPMID: activeSelectedUP?.mid,
-                            isAllSelected: isAllFeedSelected,
+                            selectedUPMID: selectedUP?.mid,
+                            isAllSelected: selectedUP == nil,
                             layoutMode: layoutMode,
                             onSelectAll: clearSelectedUPFilter,
                             onSelectUP: filterFeedByUP
@@ -311,12 +308,20 @@ struct DynamicContentRoot: View {
                         )
                         .padding(.top, 8)
                         .frame(maxWidth: .infinity)
-                        .background(feedBackgroundColor)
+                        .oledPureBlackBackground(fallback: feedBackgroundColor)
                         .overlay(alignment: .bottom) { Divider().opacity(0.4) }
                     }
 
+                    DynamicKindUnderlineBar(
+                        kinds: pagerFeedKinds,
+                        selection: $selectedFeed,
+                        motion: kindMotion,
+                        horizontalInset: metrics.horizontalInset
+                    )
+                    .oledPureBlackBackground(fallback: feedBackgroundColor)
+
                     RetainedPagerDeck(
-                        choices: visibleFeedKinds,
+                        choices: pagerFeedKinds,
                         selection: $selectedFeed,
                         onProgress: kindMotion.update
                     ) { kind in
@@ -341,7 +346,7 @@ struct DynamicContentRoot: View {
             }
         }
         .duoCoverFullWidthContainer()
-        .background(feedBackgroundColor)
+        .oledPureBlackBackground(fallback: feedBackgroundColor)
     }
 
     @ViewBuilder
@@ -375,9 +380,9 @@ struct DynamicContentRoot: View {
             }
             .modifier(DynamicAdaptiveBottomPadding(isRegularWidth: horizontalSizeClass == .regular))
             .duoCoverFullWidthContainer()
-            .background(feedBackgroundColor)
+            .oledPureBlackBackground(fallback: feedBackgroundColor)
         } else {
-            let pageSelectedUP: VideoOwner? = kind == .up ? selectedUP : nil
+            let pageSelectedUP: VideoOwner? = selectedUP
             let pageViewModel = holder.viewModel(
                 for: kind, hostMID: pageSelectedUP?.mid, api: api, libraryStore: libraryStore,
                 sessionStore: sessionStore)
@@ -420,7 +425,7 @@ struct DynamicContentRoot: View {
                     .padding(.top, 4)
                     .padding(.bottom, 8)
                     .frame(maxWidth: .infinity)
-                    .background(feedBackgroundColor)
+                    .oledPureBlackBackground(fallback: feedBackgroundColor)
                     .overlay(alignment: .bottom) { Divider() }
                 }
             }
@@ -429,31 +434,38 @@ struct DynamicContentRoot: View {
     private func filterFeedByUP(_ owner: VideoOwner) {
         guard owner.mid > 0 else { return }
         selectedUP = owner
-        if reduceMotion {
-            selectedFeed = .up
-        } else {
-            withAnimation(.snappy(duration: 0.25)) {
-                selectedFeed = .up
+        let targetKind: DynamicFeedKind =
+            (selectedFeed == .up || !pagerFeedKinds.contains(selectedFeed))
+            ? (pagerFeedKinds.first ?? .all)
+            : selectedFeed
+        if selectedFeed != targetKind {
+            if reduceMotion {
+                selectedFeed = targetKind
+            } else {
+                withAnimation(.snappy(duration: 0.25)) {
+                    selectedFeed = targetKind
+                }
             }
         }
         titleState.resetBaseline()
         holder.followingListStore?.markUploaderReadOnTap(mid: owner.mid)
         holder.selectFeed(
-            .up, hostMID: owner.mid, api: api, libraryStore: libraryStore, sessionStore: sessionStore)
-        AccessibilityNotification.Announcement("已切换为查看 \(owner.name) 的动态").post()
+            targetKind, hostMID: owner.mid, api: api, libraryStore: libraryStore, sessionStore: sessionStore)
+        AccessibilityNotification.Announcement("已切换为查看 \(owner.name) 的\(targetKind.title)").post()
     }
     private func clearSelectedUPFilter() {
+        let targetKind = pagerFeedKinds.first ?? .all
         selectedUP = nil
         if reduceMotion {
-            selectedFeed = .all
+            selectedFeed = targetKind
         } else {
             withAnimation(.snappy(duration: 0.25)) {
-                selectedFeed = .all
+                selectedFeed = targetKind
             }
         }
         titleState.resetBaseline()
         holder.selectFeed(
-            .all, hostMID: nil, api: api, libraryStore: libraryStore, sessionStore: sessionStore)
+            targetKind, hostMID: nil, api: api, libraryStore: libraryStore, sessionStore: sessionStore)
         AccessibilityNotification.Announcement("已返回全部动态").post()
     }
 }

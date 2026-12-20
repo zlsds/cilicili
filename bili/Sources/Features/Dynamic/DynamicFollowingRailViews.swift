@@ -115,7 +115,9 @@ struct DynamicFollowingHorizontalBar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.appThemeTintFillColor) private var appTintFillColor
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.oledPureBlackEnabled) private var oledPureBlackEnabled
     @Environment(\.openVideoOwnerRouteAction) private var openVideoOwnerRoute
 
     @ObservedObject var store: DynamicFollowingListStore
@@ -126,7 +128,10 @@ struct DynamicFollowingHorizontalBar: View {
     let onSelectUP: (VideoOwner) -> Void
 
     private var dotStrokeColor: Color {
-        layoutMode == .list ? Color(.systemBackground) : Color(.systemGroupedBackground)
+        if AppOLEDBackgroundPolicy.usesPureBlack(enabled: oledPureBlackEnabled, colorScheme: colorScheme) {
+            return .black
+        }
+        return layoutMode == .list ? Color(.systemBackground) : Color(.systemGroupedBackground)
     }
 
     private var headerTitle: String {
@@ -239,8 +244,10 @@ struct DynamicFollowingHorizontalBar: View {
             }
             .scrollIndicators(.hidden)
             .scrollClipDisabled()
+            .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.bottom, 10)
+        .fixedSize(horizontal: false, vertical: true)
         .transition(barTransition)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("dynamic.following.horizontalBar")

@@ -927,6 +927,7 @@ struct VideoDetailDescriptionRenderSnapshot: Equatable {
     var shareMessage = "来自哔哩哔哩的视频"
     var isFollowing = false
     var isMutatingInteraction = false
+    var streamFormatSummary: String?
     init() {}
     init(viewModel: VideoDetailViewModel) {
         let detail = viewModel.detail
@@ -955,6 +956,14 @@ struct VideoDetailDescriptionRenderSnapshot: Equatable {
         shareMessage = trimmedTitle.isEmpty ? "来自哔哩哔哩的视频" : trimmedTitle
         isFollowing = viewModel.interactionState.isFollowing
         isMutatingInteraction = viewModel.isMutatingFollow
+        if let diagnostics = viewModel.stablePlayerViewModel?.engineDiagnostics,
+            let formatInfo = PlayerFormatChipInfo.from(diagnostics: diagnostics),
+            !formatInfo.compactInlineSummary.isEmpty
+        {
+            streamFormatSummary = formatInfo.compactInlineSummary
+        } else {
+            streamFormatSummary = nil
+        }
     }
 }
 
@@ -988,6 +997,7 @@ struct VideoDetailDescriptionRenderSnapshot: Equatable {
     var isFollowing: Bool { snapshot.isFollowing }
     var isMutatingInteraction: Bool { snapshot.isMutatingInteraction }
     var contentNoticeText: String? { snapshot.contentNoticeText }
+    var streamFormatSummary: String? { snapshot.streamFormatSummary }
     func update(_ next: VideoDetailDescriptionRenderSnapshot) {
         if let next = deferredSnapshot.submit(next, current: snapshot, isEquivalent: ==) { snapshot = next }
     }
@@ -1011,9 +1021,10 @@ struct VideoDetailInfoPresentation {
     let hasDescriptionContent: Bool
     let ownerName: String?
     let isChargingExclusive: Bool
+    let streamFormatSummary: String?
     let detailMetadataText, metadataText: String
     var hasExpandedContent: Bool {
-        hasDescriptionContent || isChargingExclusive
+        hasDescriptionContent || isChargingExclusive || streamFormatSummary != nil
     }
     static func hasSeededMetadata(
         ownerName: String?, viewCountText: String, danmakuCountText: String, publishDateText: String
@@ -1063,6 +1074,7 @@ struct VideoDetailInfoPresentation {
         let name = store.owner?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         ownerName = name.isEmpty ? nil : name
         isChargingExclusive = store.isChargingExclusive
+        streamFormatSummary = store.streamFormatSummary
         detailMetadataText = Self.seededMetadataParts(
             viewCountText: store.viewCountText, danmakuCountText: store.danmakuCountText,
             publishDateText: store.publishDateText)
@@ -1205,6 +1217,9 @@ struct VideoDetailResolvedInfoContent: View {
         VStack(alignment: .leading, spacing: 8) {
             if presentation.isChargingExclusive {
                 supplementaryChip(text: "充电专属", systemImage: "bolt.fill", tint: appTintColor)
+            }
+            if let streamFormatSummary = presentation.streamFormatSummary {
+                supplementaryChip(text: streamFormatSummary, systemImage: "film.stack")
             }
             if presentation.hasDescriptionContent {
                 BiliLinkedText(
