@@ -584,7 +584,7 @@ final class PlayerSpeedBoostPolicyTests: XCTestCase {
             isFullscreenActive: false, onRequestFullscreen: nil, onExitFullscreen: nil,
             systemValueProvider: { _ in 0.5 },
             onVerticalAdjustmentBegan: { _, _ in }, onVerticalAdjustmentChanged: { _, _ in },
-            onVerticalAdjustmentEnded: {}
+            onVerticalAdjustmentEnded: { _ in }
         )
         let coordinator = overlay.makeCoordinator()
         let view = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 220))

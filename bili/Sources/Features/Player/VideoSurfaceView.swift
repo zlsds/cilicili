@@ -1136,6 +1136,9 @@ extension UIView {
             guard let initialValue = systemValue(for: target) else {
                 panMode = .ignored
                 return }
+            if target == .volume {
+                systemControlsController.beginVolumeAdjustment()
+            }
             panMode = .adjusting(target: target, initialValue: initialValue, didApplyValue: false)
             beginCustomGestureControlsSuppressionIfNeeded()
         }
@@ -1168,10 +1171,15 @@ extension UIView {
                 viewModel?.seekAfterSliderCommit(to: currentSeekProgress)
             } else { viewModel?.cancelUserScrubInteraction() }
             viewModel?.playbackClock.clearSeekPreview()
-        } else if case .adjusting(let target, let initialValue, let didApplyValue) = panMode,
-            rollsBackVerticalAdjustment, didApplyValue
-        {
-            applySystemValue(initialValue, for: target)
+        } else if case .adjusting(let target, let initialValue, let didApplyValue) = panMode {
+            if rollsBackVerticalAdjustment, didApplyValue {
+                applySystemValue(initialValue, for: target)
+            }
+            if target == .volume {
+                systemControlsController.endVolumeAdjustment(
+                    cooldown: rollsBackVerticalAdjustment ? 0 : PlayerSystemControlsController.defaultVolumeSuppressionCooldown
+                )
+            }
         }
         panMode = .undecided
         panTouchBeganLocation = nil
@@ -1315,6 +1323,7 @@ extension UIView {
         }
     }
     private func removeHostedViews() {
+        systemControlsController.endVolumeAdjustment(cooldown: 0)
         volumeAnchorView.detachFromCoordinator()
         volumeAnchorView.removeFromSuperview()
         guard hostingController.parent != nil || hostingController.view.superview != nil else { return }

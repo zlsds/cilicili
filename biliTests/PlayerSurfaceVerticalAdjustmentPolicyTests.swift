@@ -48,20 +48,56 @@ final class PlayerSurfaceVerticalAdjustmentPolicyTests: XCTestCase {
             PlayerSurfaceVerticalAdjustmentPolicy.adjustedValue(
                 initialValue: 0.1, verticalTranslation: 100, height: 100), 0, accuracy: 0.0001)
     }
-    func testPresentsHardwareVolumeChangeOutsideVerticalGesture() {
-        XCTAssertTrue(
+    func testHardwareVolumeDefersToSystemHUD() {
+        XCTAssertFalse(
             PlayerSurfaceVerticalAdjustmentPolicy.shouldPresentHardwareVolumeIndicator(
                 previousValue: 0.4, currentValue: 0.5, isVerticalAdjusting: false))
-    }
-    func testDoesNotPresentUnchangedHardwareVolume() {
         XCTAssertFalse(
             PlayerSurfaceVerticalAdjustmentPolicy.shouldPresentHardwareVolumeIndicator(
                 previousValue: 0.5, currentValue: 0.5, isVerticalAdjusting: false))
-    }
-    func testDoesNotPresentHardwareVolumeDuringVerticalGesture() {
         XCTAssertFalse(
             PlayerSurfaceVerticalAdjustmentPolicy.shouldPresentHardwareVolumeIndicator(
                 previousValue: 0.4, currentValue: 0.5, isVerticalAdjusting: true))
+    }
+    func testDialHUDLayoutPolicyAdaptsOrientationAndMetrics() {
+        XCTAssertEqual(
+            PlayerDialHUDLayoutPolicy.orientation(for: CGSize(width: 390, height: 220)),
+            .horizontal)
+        XCTAssertEqual(
+            PlayerDialHUDLayoutPolicy.orientation(for: CGSize(width: 440, height: 279)),
+            .horizontal)
+        XCTAssertEqual(
+            PlayerDialHUDLayoutPolicy.orientation(for: CGSize(width: 440, height: 280)),
+            .vertical)
+        XCTAssertEqual(
+            PlayerDialHUDLayoutPolicy.orientation(for: CGSize(width: 844, height: 390)),
+            .vertical)
+        XCTAssertEqual(
+            PlayerDialHUDLayoutPolicy.orientation(for: CGSize(width: 1194, height: 834)),
+            .vertical)
+        XCTAssertEqual(PlayerDialHUDLayoutPolicy.verticalTrackLength(for: 0), 136)
+        XCTAssertEqual(PlayerDialHUDLayoutPolicy.verticalTrackLength(for: .nan), 136)
+        XCTAssertEqual(PlayerDialHUDLayoutPolicy.verticalTrackLength(for: 300), 112)
+        XCTAssertEqual(PlayerDialHUDLayoutPolicy.verticalTrackLength(for: 390), 133)
+        XCTAssertEqual(PlayerDialHUDLayoutPolicy.verticalTrackLength(for: 834), 168)
+        XCTAssertEqual(
+            PlayerDialHUDLayoutPolicy.horizontalEdgeInset(for: CGSize(width: 844, height: 390), safeAreaInset: 44),
+            60)
+        XCTAssertEqual(
+            PlayerDialHUDLayoutPolicy.horizontalEdgeInset(for: CGSize(width: 560, height: 320), safeAreaInset: 0),
+            20)
+        XCTAssertEqual(
+            PlayerDialHUDLayoutPolicy.effectiveHorizontalSafeAreaInset(
+                explicitInset: nil, proxyInset: 0, windowInset: 59, containerWidth: 852, windowWidth: 852),
+            59)
+        XCTAssertEqual(
+            PlayerDialHUDLayoutPolicy.effectiveHorizontalSafeAreaInset(
+                explicitInset: nil, proxyInset: 0, windowInset: 59, containerWidth: 390, windowWidth: 852),
+            0)
+        XCTAssertEqual(
+            PlayerDialHUDLayoutPolicy.effectiveHorizontalSafeAreaInset(
+                explicitInset: 48, proxyInset: 0, windowInset: 59, containerWidth: 852, windowWidth: 852),
+            48)
     }
     func testThreeZoneActionSplitsWidthIntoThirdsWhenEnabled() {
         XCTAssertEqual(
@@ -249,7 +285,7 @@ final class PlayerSurfaceVerticalAdjustmentPolicyTests: XCTestCase {
             systemValueProvider: { _ in appliedBrightness },
             onVerticalAdjustmentBegan: { _, _ in beganCount += 1 },
             onVerticalAdjustmentChanged: { _, value in appliedBrightness = value },
-            onVerticalAdjustmentEnded: { endedCount += 1 }
+            onVerticalAdjustmentEnded: { _ in endedCount += 1 }
         )
         let coordinator = overlay.makeCoordinator()
         let view = UIView(frame: CGRect(x: 0, y: 0, width: 874, height: 402))

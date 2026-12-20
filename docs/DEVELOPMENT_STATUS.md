@@ -2,6 +2,21 @@
 
 更新于 2026-12-21（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-21 首页顺序「推荐-热门-每日必看」与胶囊对比度、播放器按需音量 HUD 抑制、自适应条形 HUD 及全屏片尾顶栏优化（Build 1075，分支 `feat/lilite-polish-and-core-upgrades`）
+
+- **改动范围**（基于 `2716133a` Build `1074`，合入 `cilicili-20261221-042203.patch` 8 文件并修复 2 路独立 Gemini Helium High 审计检出的全部 P1，同步落盘首页顺序与胶囊点对比度调整，6 处目标升至 `2.2.3 (1075)`）：
+  1. **首页默认顺序与推荐下方胶囊指示器**（`HomeView.swift`、`LibraryStore.swift`、`MineSettingsViews.swift`、`PagerIndicators.swift`、`HomeFeedModeSwitchTests.swift`、`RetainedPagerDeckTests.swift`）：
+     - `HomePageOption.defaultOrder` 调整为 `[.recommend, .popular, .dailyPicks, .live, .portraitStream]`（`HomePageSelection.menuOrder` 同步），默认启动页保持 `.recommend`；`LibraryStore` 增加一次性迁移覆盖两版历史未改动默认顺序，保留用户自定义排序。
+     - `HomeChannelCapsuleIndicator` 非强调点改为 `Color.primary.opacity(0.36)` 乘 `0.75` 基线（有效不透明度约 `27%`，较原约 `10%` 更清晰且略低于系统 `UIPageControl` `30%`，不过度突出）。
+  2. **按需系统音量 HUD 抑制与自适应 `PlayerDialHUDOverlay`**（`BiliPlayerSurfaceGestureLayer.swift`、`BiliPlayerSurfaceOverlayLayer.swift`、`PlayerDialHUD.swift`、`VideoSurfaceView.swift`、`PlayerCastSheet.swift`、`PlayerVolumeHUDSuppressionTests.swift`、`PlayerSurfaceVerticalAdjustmentPolicyTests.swift`）：
+     - 硬件音量键交还系统原生 HUD，仅屏幕手势/投屏音量滑条调节期间（含 0.5s 冷却）按需启用 `MPVolumeView` 抑制；`PlayerDialHUD` 升级为横/竖自适应填充胶囊 `PlayerDialHUDOverlay`。
+     - **P1 修复**：`PlayerDialHUDOverlay` 支持显式 `safeAreaInsets`（`BiliPlayerSurfaceOverlayLayer` 透传 `state.contentInsets`）并在 `.ignoresSafeArea()` 全屏容器下回退读取前景窗口安全区，避免横屏撞入灵动岛/刘海；`NativePlayerSurfaceGestureController` 与 `PlayerCastAirPlayVolumeRow` 补齐 `beginVolumeAdjustment()` / `endVolumeAdjustment()` 配对批处理；`willResignActive` / 中断回滚改用 `cooldown: 0` 立即释放抑制，`pruneDeadWindows` 与 `hostWindow == nil` 同步复位可见态；修正 `PlayerSurfaceVerticalAdjustmentPolicyTests` 中 `390 * 0.34 = 132.6` 舍入断言（`132 -> 133`）并补安全区单测。
+  3. **全屏片尾推荐浮层顶栏交互收口**（`PlayerEndedRecommendationOverlay.swift`、`VideoDetailShellSurfaceHost.swift`、`PlayerEndedOverlayPolicyTests.swift`）：
+     - **P1 修复**：消除全屏下左上返回与右上退全屏重复调用 `requestExitFullscreen()` 且丢失 `xmark` 关闭浮层的问题——全屏下左上 `chevron.backward` 统一承担轻点退出全屏 + 长按返回首页（旁白与 `VideoDetailIPadPlayerBackButton` 一致，且统一调用 `cancelCountdown()`），右上 `xmark` 在全屏与内联态均保留用于关闭浮层；为「重播」「取消」补 `.lineLimit(1)`。
+- **独立审查（Gemini Helium High）**：2 路初审 + 终审 **PASS（0 P0 / 0 P1）**，硬红线全通过。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3，复用 `mpv_sim_stubs.o`）**：6 套关联单测（`PlayerEndedOverlayPolicyTests`、`PlayerSurfaceVerticalAdjustmentPolicyTests`、`PlayerVolumeHUDSuppressionTests`、`PlayerSpeedBoostPolicyTests`、`HomeFeedModeSwitchTests`、`RetainedPagerDeckTests`）**100% PASSED（0 失败）**。
+- **待真机验收**：即将提交、推送 `fork` 并经 `sideload-resign.py` 打包安装 `2.2.3 (1075)` 到 `Zeng’s iPhone` 与 `Duhan’s iPad`，实机验证实体音量键系统 HUD、屏幕调音量无首帧系统 HUD 闪现、横屏竖向调节条灵动岛避让、全屏片尾浮层退全屏/关浮层以及首页「推荐-热门-每日必看」与胶囊点观感。
+
 ## 2026-12-21 首页流畅度优化、详情 120Hz `CADisplayLink` 弹簧驱动与交互侧滑返回顺滑度升级（Build 1074，分支 `feat/lilite-polish-and-core-upgrades`）
 
 - **改动范围**（基于 `d56d1ca2` Build `1073`，合入 `patch/cilicili-20261221-050155.patch` 10 文件并修复 3 路独立 Gemini Helium High 审计检出的全部 P1，6 处目标同步升至 `2.2.3 (1074)`）：

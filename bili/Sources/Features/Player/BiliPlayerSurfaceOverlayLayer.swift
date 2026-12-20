@@ -415,8 +415,12 @@ struct BiliPlayerSurfaceOverlayLayer: View {
                     seekPreviewModel: seekPreviewModel, transition: overlayTransition
                 ).zIndex(6)
                 if let levelIndicator = state.activeLevelIndicator {
-                    PlayerDialHUD(target: levelIndicator.target, value: levelIndicator.value)
-                        .transition(overlayTransition)
+                    PlayerDialHUDOverlay(
+                        target: levelIndicator.target,
+                        value: levelIndicator.value,
+                        safeAreaInsets: state.contentInsets
+                    )
+                        .transition(.opacity)
                         .zIndex(8.1)
                 }
             }.allowsHitTesting(false)

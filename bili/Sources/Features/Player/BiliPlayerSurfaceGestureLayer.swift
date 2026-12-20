@@ -187,7 +187,7 @@ nonisolated enum PlayerSurfaceVerticalAdjustmentPolicy {
     }
     static func shouldPresentHardwareVolumeIndicator(
         previousValue: Float, currentValue: Float, isVerticalAdjusting: Bool) -> Bool {
-        !isVerticalAdjusting && abs(currentValue - previousValue) > 0.0001
+        false
     }
     static func systemEdgeVerticalExclusionInsets(
         containerHeight: CGFloat,
@@ -280,10 +280,14 @@ nonisolated enum PlayerSurfacePinchFullscreenPolicy {
 }
 
 @MainActor final class PlayerSystemControlsController: ObservableObject {
+    static let defaultVolumeSuppressionCooldown: TimeInterval = 0.5
+    private let suppressionOwnerID = UUID()
     private weak var volumeView: MPVolumeView?
     private weak var hostWindow: UIWindow?
     private weak var screen: UIScreen?
     private var outputVolumeCancellable: AnyCancellable?
+    private var suppressionReleaseTask: Task<Void, Never>?
+    private var isVolumeAdjustmentActive = false
     @Published private(set) var outputVolume: Float
     init() {
         let audioSession = AVAudioSession.sharedInstance()
@@ -291,8 +295,22 @@ nonisolated enum PlayerSurfacePinchFullscreenPolicy {
         outputVolumeCancellable = audioSession.publisher(for: \.outputVolume, options: [.new]).removeDuplicates()
             .receive(on: DispatchQueue.main).sink { [weak self] value in self?.outputVolume = value }
     }
+    isolated deinit {
+        suppressionReleaseTask?.cancel()
+        if let hostWindow {
+            PlayerWindowVolumeHostCoordinator.shared.setVolumeSuppressionActive(
+                false, ownerID: suppressionOwnerID, in: hostWindow)
+        }
+    }
     var displayBrightness: Float? { screen.map { Float($0.brightness) } }
     func attach(volumeView: MPVolumeView?, window: UIWindow?, screen: UIScreen?) {
+        if let previousWindow = self.hostWindow, previousWindow !== window {
+            suppressionReleaseTask?.cancel()
+            suppressionReleaseTask = nil
+            isVolumeAdjustmentActive = false
+            PlayerWindowVolumeHostCoordinator.shared.setVolumeSuppressionActive(
+                false, ownerID: suppressionOwnerID, in: previousWindow)
+        }
         self.volumeView = volumeView
         self.hostWindow = window
         self.screen = screen
@@ -300,22 +318,63 @@ nonisolated enum PlayerSurfacePinchFullscreenPolicy {
     func attach(volumeView: MPVolumeView, screen: UIScreen?) {
         attach(volumeView: volumeView, window: volumeView.window, screen: screen)
     }
+    func beginVolumeAdjustment() {
+        suppressionReleaseTask?.cancel()
+        suppressionReleaseTask = nil
+        isVolumeAdjustmentActive = true
+        prepareForVolumeAdjustment()
+    }
+    func endVolumeAdjustment(cooldown: TimeInterval = defaultVolumeSuppressionCooldown) {
+        isVolumeAdjustmentActive = false
+        suppressionReleaseTask?.cancel()
+        suppressionReleaseTask = nil
+        guard let hostWindow else {
+            if let volumeView {
+                PlayerSystemControlsHostView.configureHiddenVolumeView(volumeView, isVisibleForSuppression: false)
+            }
+            return
+        }
+        guard cooldown.isFinite, cooldown > 0 else {
+            PlayerWindowVolumeHostCoordinator.shared.setVolumeSuppressionActive(
+                false, ownerID: suppressionOwnerID, in: hostWindow)
+            return
+        }
+        let clampedCooldown = min(cooldown, 10)
+        let nanoseconds = UInt64(clampedCooldown * 1_000_000_000)
+        let ownerID = suppressionOwnerID
+        suppressionReleaseTask = Task { @MainActor [weak self, weak hostWindow] in
+            try? await Task.sleep(nanoseconds: nanoseconds)
+            guard !Task.isCancelled, let self, !self.isVolumeAdjustmentActive, let hostWindow else { return }
+            PlayerWindowVolumeHostCoordinator.shared.setVolumeSuppressionActive(
+                false, ownerID: ownerID, in: hostWindow)
+            self.suppressionReleaseTask = nil
+        }
+    }
     func prepareForVolumeAdjustment() {
         if let hostWindow,
-           let host = PlayerWindowVolumeHostCoordinator.shared.ensureMountedAndLaidOut(in: hostWindow)
+           let host = PlayerWindowVolumeHostCoordinator.shared.ensureMountedAndLaidOut(
+               in: hostWindow, suppressingSystemHUD: true, suppressionOwnerID: suppressionOwnerID)
         {
             self.volumeView = host.volumeView
         }
         if let volumeView {
-            PlayerSystemControlsHostView.configureHiddenVolumeView(volumeView)
+            PlayerSystemControlsHostView.configureHiddenVolumeView(volumeView, isVisibleForSuppression: true)
             volumeView.layoutIfNeeded()
         }
     }
     @discardableResult func setOutputVolume(_ value: Float) -> Bool {
         prepareForVolumeAdjustment()
-        guard let volumeView, let slider = Self.findVolumeSlider(in: volumeView) else { return false }
+        guard let volumeView, let slider = Self.findVolumeSlider(in: volumeView) else {
+            if !isVolumeAdjustmentActive {
+                endVolumeAdjustment(cooldown: 0)
+            }
+            return false
+        }
         slider.setValue(min(max(value, 0), 1), animated: false)
         slider.sendActions(for: .valueChanged)
+        if !isVolumeAdjustmentActive {
+            endVolumeAdjustment()
+        }
         return true
     }
     private static func findVolumeSlider(in view: UIView) -> UISlider? {
@@ -328,11 +387,14 @@ nonisolated enum PlayerSurfacePinchFullscreenPolicy {
 
 @MainActor final class PlayerWindowVolumeHostCoordinator {
     static let shared = PlayerWindowVolumeHostCoordinator()
+    private static let defaultSuppressionOwnerID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
 
     private struct Entry {
         weak var window: UIWindow?
         let hostView: PlayerSystemControlsHostView
         var ownerIDs: Set<UUID>
+        var suppressionOwnerIDs: Set<UUID>
+        var isSuppressionActive: Bool { !suppressionOwnerIDs.isEmpty }
     }
 
     private var entriesByWindowID: [ObjectIdentifier: Entry] = [:]
@@ -351,22 +413,61 @@ nonisolated enum PlayerSurfacePinchFullscreenPolicy {
         var entry = entriesByWindowID[windowID] ?? Entry(
             window: window,
             hostView: PlayerSystemControlsHostView(frame: PlayerSystemControlsHostView.hiddenVolumeViewFrame),
-            ownerIDs: []
+            ownerIDs: [],
+            suppressionOwnerIDs: []
         )
         entry.window = window
         entry.ownerIDs.insert(ownerID)
         entriesByWindowID[windowID] = entry
         windowIDByOwnerID[ownerID] = windowID
-        mountAtBack(entry.hostView, in: window)
+        mountAtBack(entry.hostView, in: window, suppressingSystemHUD: entry.isSuppressionActive)
         return entry.hostView
     }
 
-    @discardableResult func ensureMountedAndLaidOut(in window: UIWindow) -> PlayerSystemControlsHostView? {
+    @discardableResult func ensureMountedAndLaidOut(
+        in window: UIWindow,
+        suppressingSystemHUD: Bool? = nil,
+        suppressionOwnerID: UUID? = nil
+    ) -> PlayerSystemControlsHostView? {
         pruneDeadWindows()
         let windowID = ObjectIdentifier(window)
-        guard let entry = entriesByWindowID[windowID], !entry.ownerIDs.isEmpty else { return nil }
-        mountAtBack(entry.hostView, in: window)
+        guard var entry = entriesByWindowID[windowID], !entry.ownerIDs.isEmpty else { return nil }
+        if let suppressingSystemHUD {
+            let token = suppressionOwnerID ?? Self.defaultSuppressionOwnerID
+            if suppressingSystemHUD {
+                entry.suppressionOwnerIDs.insert(token)
+            } else {
+                entry.suppressionOwnerIDs.remove(token)
+            }
+            entriesByWindowID[windowID] = entry
+        }
+        mountAtBack(entry.hostView, in: window, suppressingSystemHUD: entry.isSuppressionActive)
         return entry.hostView
+    }
+
+    func setVolumeSuppressionActive(
+        _ active: Bool,
+        ownerID: UUID? = nil,
+        in window: UIWindow
+    ) {
+        pruneDeadWindows()
+        let windowID = ObjectIdentifier(window)
+        guard var entry = entriesByWindowID[windowID], !entry.ownerIDs.isEmpty else { return }
+        let token = ownerID ?? Self.defaultSuppressionOwnerID
+        if active {
+            entry.suppressionOwnerIDs.insert(token)
+        } else {
+            entry.suppressionOwnerIDs.remove(token)
+        }
+        entriesByWindowID[windowID] = entry
+        mountAtBack(entry.hostView, in: window, suppressingSystemHUD: entry.isSuppressionActive)
+    }
+
+    func isVolumeSuppressionActive(in window: UIWindow) -> Bool {
+        pruneDeadWindows()
+        let windowID = ObjectIdentifier(window)
+        guard let entry = entriesByWindowID[windowID], !entry.ownerIDs.isEmpty else { return false }
+        return entry.isSuppressionActive
     }
 
     func scheduleDeferredRelease(ownerID: UUID) {
@@ -391,6 +492,7 @@ nonisolated enum PlayerSurfacePinchFullscreenPolicy {
         entry.ownerIDs.remove(ownerID)
         if entry.ownerIDs.isEmpty {
             entriesByWindowID.removeValue(forKey: windowID)
+            entry.hostView.setVolumeSuppressionActive(false)
             entry.hostView.removeFromSuperview()
         } else {
             entriesByWindowID[windowID] = entry
@@ -404,14 +506,18 @@ nonisolated enum PlayerSurfacePinchFullscreenPolicy {
         return entry.hostView
     }
 
-    private func mountAtBack(_ hostView: PlayerSystemControlsHostView, in window: UIWindow) {
+    private func mountAtBack(
+        _ hostView: PlayerSystemControlsHostView,
+        in window: UIWindow,
+        suppressingSystemHUD: Bool
+    ) {
         if hostView.superview !== window {
             hostView.removeFromSuperview()
             window.insertSubview(hostView, at: 0)
         } else if window.subviews.first !== hostView {
             window.sendSubviewToBack(hostView)
         }
-        hostView.prepareForWindowHosting()
+        hostView.prepareForWindowHosting(suppressingSystemHUD: suppressingSystemHUD)
     }
 
     private func pruneDeadWindows() {
@@ -422,7 +528,11 @@ nonisolated enum PlayerSurfacePinchFullscreenPolicy {
         let deadSet = Set(deadWindowIDs)
         for windowID in deadWindowIDs {
             if let removed = entriesByWindowID.removeValue(forKey: windowID) {
+                removed.hostView.setVolumeSuppressionActive(false)
                 removed.hostView.removeFromSuperview()
+                for ownerID in removed.ownerIDs {
+                    deferredReleaseGenerationByOwnerID.removeValue(forKey: ownerID)
+                }
             }
         }
         windowIDByOwnerID = windowIDByOwnerID.filter { !deadSet.contains($0.value) }
@@ -501,10 +611,10 @@ struct PlayerSystemControlsHost: UIViewRepresentable {
 
 final class PlayerSystemControlsHostView: UIView {
     static let hiddenVolumeViewFrame = CGRect(x: 0, y: 0, width: 120, height: 40)
-    static func configureHiddenVolumeView(_ volumeView: MPVolumeView) {
+    static func configureHiddenVolumeView(_ volumeView: MPVolumeView, isVisibleForSuppression: Bool = true) {
         volumeView.showsVolumeSlider = true
         volumeView.isUserInteractionEnabled = false
-        volumeView.isHidden = false
+        volumeView.isHidden = !isVisibleForSuppression
         volumeView.alpha = 1.0
         volumeView.clipsToBounds = false
         volumeView.backgroundColor = .clear
@@ -521,23 +631,32 @@ final class PlayerSystemControlsHostView: UIView {
         backgroundColor = .clear
         isUserInteractionEnabled = false
         clipsToBounds = false
-        isHidden = false
+        isHidden = true
         alpha = 1.0
         isAccessibilityElement = false
         accessibilityElementsHidden = true
-        Self.configureHiddenVolumeView(volumeView)
+        Self.configureHiddenVolumeView(volumeView, isVisibleForSuppression: false)
         addSubview(volumeView)
     }
     required init?(coder: NSCoder) { nil }
-    func prepareForWindowHosting() {
+    func setVolumeSuppressionActive(_ active: Bool) {
+        isHidden = !active
+        Self.configureHiddenVolumeView(volumeView, isVisibleForSuppression: active)
+        if active {
+            volumeView.frame = bounds.isEmpty ? Self.hiddenVolumeViewFrame : bounds
+            setNeedsLayout()
+            layoutIfNeeded()
+        }
+    }
+    func prepareForWindowHosting(suppressingSystemHUD: Bool = true) {
         frame = Self.hiddenVolumeViewFrame
         clipsToBounds = false
-        isHidden = false
+        isHidden = !suppressingSystemHUD
         alpha = 1.0
         isUserInteractionEnabled = false
         isAccessibilityElement = false
         accessibilityElementsHidden = true
-        Self.configureHiddenVolumeView(volumeView)
+        Self.configureHiddenVolumeView(volumeView, isVisibleForSuppression: suppressingSystemHUD)
         volumeView.frame = bounds
         setNeedsLayout()
         layoutIfNeeded()
@@ -573,9 +692,6 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
     @State private var verticalAdjustmentTarget: PlayerSurfaceVerticalAdjustmentTarget?
     @State private var verticalAdjustmentValue: Float?
     @State private var isVerticalAdjusting = false
-    @State private var hardwareVolumeIndicatorValue: Float?
-    @State private var hardwareVolumeIndicatorDismissTask: Task<Void, Never>?
-    @State private var lastGestureRequestedVolume: Float?
     @State private var threeZoneVerticalGestureOverride: Bool?
     @State private var pinchFullscreenGestureOverride: Bool?
     private var resolvedDuration: TimeInterval { viewModel.playbackClock.duration ?? viewModel.displayDuration ?? 0 }
@@ -633,10 +749,9 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                         : systemControlsController.outputVolume
                 }, onVerticalAdjustmentBegan: { target, value in
                     if target == .volume {
-                        systemControlsController.prepareForVolumeAdjustment()
+                        systemControlsController.beginVolumeAdjustment()
                     }
                     isVerticalAdjusting = true
-                    dismissHardwareVolumeIndicator()
                     verticalAdjustmentTarget = target
                     verticalAdjustmentValue = value
                 }, onVerticalAdjustmentChanged: { target, value in
@@ -644,22 +759,26 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                     verticalAdjustmentValue = value
                     switch target {
                     case .brightness: systemControlsController.setDisplayBrightness(value)
-                    case .volume: lastGestureRequestedVolume = value
-                        systemControlsController.setOutputVolume(value)
+                    case .volume: systemControlsController.setOutputVolume(value)
                     }
-                }, onVerticalAdjustmentEnded: {
+                }, onVerticalAdjustmentEnded: { immediateRelease in
+                    let wasVolume = verticalAdjustmentTarget == .volume
                     isVerticalAdjusting = false
                     verticalAdjustmentTarget = nil
                     verticalAdjustmentValue = nil
+                    if wasVolume {
+                        systemControlsController.endVolumeAdjustment(
+                            cooldown: immediateRelease ? 0 : PlayerSystemControlsController.defaultVolumeSuppressionCooldown
+                        )
+                    }
                 }, portraitFeedPaging: portraitFeedGestures
             ).frame(maxWidth: .infinity, maxHeight: .infinity).accessibilityHidden(true)
             if isVerticalAdjusting, let verticalAdjustmentTarget, let verticalAdjustmentValue {
                 PlayerSurfaceVerticalAdjustmentIndicator(
-                    target: verticalAdjustmentTarget, value: verticalAdjustmentValue).allowsHitTesting(false)
-            } else if let hardwareVolumeIndicatorValue {
-                PlayerSurfaceVerticalAdjustmentIndicator(target: .volume, value: hardwareVolumeIndicatorValue)
-                    .allowsHitTesting(false)
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)))
+                    target: verticalAdjustmentTarget, value: verticalAdjustmentValue
+                )
+                .allowsHitTesting(false)
+                .transition(.opacity)
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
             .onReceive(dependencies.libraryStore.$playerThreeZoneVerticalGestureEnabled.removeDuplicates()) { enabled in
@@ -667,11 +786,8 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
             }
             .onReceive(dependencies.libraryStore.$playerPinchFullscreenGestureEnabled.removeDuplicates()) { enabled in
                 if pinchFullscreenGestureOverride != enabled { pinchFullscreenGestureOverride = enabled }
-            }
-            .onChange(of: systemControlsController.outputVolume) { prev, curr in
-                handleOutputVolumeChange(previousValue: prev, currentValue: curr)
             }.onDisappear {
-                dismissHardwareVolumeIndicator()
+                systemControlsController.endVolumeAdjustment(cooldown: 0)
                 seekPreviewModel.endScrub()
                 speedBoostActions.end(reason: .disappear)
             }.accessibilityElement().accessibilityLabel("播放器画面").accessibilityIdentifier("ui.player.surface")
@@ -696,37 +812,6 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
         guard !viewModel.isTerminated else { return }
         Self.routeSurfaceSingleTap(overrideAction: onSurfaceSingleTap, toggleControls: visibilityActions.toggle)
     }
-
-    private func handleOutputVolumeChange(previousValue: Float, currentValue: Float) {
-        if isVerticalAdjusting { return }
-        if let lastGestureRequestedVolume, abs(lastGestureRequestedVolume - currentValue) <= 0.0001 {
-            self.lastGestureRequestedVolume = nil
-            return }
-        lastGestureRequestedVolume = nil
-        guard PlayerSurfaceVerticalAdjustmentPolicy.shouldPresentHardwareVolumeIndicator(
-                previousValue: previousValue, currentValue: currentValue, isVerticalAdjusting: isVerticalAdjusting)
-        else { return }
-        hardwareVolumeIndicatorDismissTask?.cancel()
-        if reduceMotion {
-            hardwareVolumeIndicatorValue = currentValue
-        } else {
-            withAnimation(.easeOut(duration: 0.14)) { hardwareVolumeIndicatorValue = currentValue }
-        }
-        hardwareVolumeIndicatorDismissTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-            guard !Task.isCancelled else { return }
-            if reduceMotion {
-                hardwareVolumeIndicatorValue = nil
-            } else {
-                withAnimation(.easeIn(duration: 0.16)) { hardwareVolumeIndicatorValue = nil }
-            }
-        }
-    }
-    private func dismissHardwareVolumeIndicator() {
-        hardwareVolumeIndicatorDismissTask?.cancel()
-        hardwareVolumeIndicatorDismissTask = nil
-        hardwareVolumeIndicatorValue = nil
-    }
 }
 
 struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
@@ -748,7 +833,7 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
     let onRequestFullscreen, onExitFullscreen: (() -> Void)?
     let systemValueProvider: (PlayerSurfaceVerticalAdjustmentTarget) -> Float?
     let onVerticalAdjustmentBegan, onVerticalAdjustmentChanged: (PlayerSurfaceVerticalAdjustmentTarget, Float) -> Void
-    let onVerticalAdjustmentEnded: () -> Void
+    let onVerticalAdjustmentEnded: (Bool) -> Void
     /// Portrait player only: vertical swipes page between videos.
     var portraitFeedPaging: PlayerSurfacePortraitFeedGestures? = nil
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -868,7 +953,7 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                 if rollsBackVerticalAdjustment, didApplyValue {
                     parent.onVerticalAdjustmentChanged(target, initialValue)
                 }
-                parent.onVerticalAdjustmentEnded()
+                parent.onVerticalAdjustmentEnded(rollsBackVerticalAdjustment)
             } else if case .paging = panMode {
                 parent.portraitFeedPaging?.onPagingEnded(0, 0, true)
             }
@@ -1122,7 +1207,7 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                 if rollsBackVerticalAdjustment, didApplyValue {
                     parent.onVerticalAdjustmentChanged(target, initialValue)
                 }
-                parent.onVerticalAdjustmentEnded()
+                parent.onVerticalAdjustmentEnded(rollsBackVerticalAdjustment)
             case .paging:
                 parent.portraitFeedPaging?.onPagingEnded(
                     gesture.translation(in: nil).y, gesture.velocity(in: nil).y, rollsBackVerticalAdjustment)
@@ -1235,12 +1320,12 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                     }
                     updatePan(translation: translation, location: location, velocity: velocity, size: size)
                 case .ended:
-                    if case .adjusting = panMode { parent.onVerticalAdjustmentEnded() }
+                    if case .adjusting = panMode { parent.onVerticalAdjustmentEnded(false) }
                     resetPanState()
                 case .cancelled, .failed:
                     if case .adjusting(let target, let initialValue, let didApplyValue) = panMode {
                         if didApplyValue { parent.onVerticalAdjustmentChanged(target, initialValue) }
-                        parent.onVerticalAdjustmentEnded()
+                        parent.onVerticalAdjustmentEnded(true)
                     }
                     resetPanState()
                 default: break
@@ -1298,6 +1383,6 @@ struct PlayerSurfaceVerticalAdjustmentIndicator: View {
     let target: PlayerSurfaceVerticalAdjustmentTarget
     let value: Float
     var body: some View {
-        PlayerDialHUD(target: target, value: value)
+        PlayerDialHUDOverlay(target: target, value: value)
     }
 }

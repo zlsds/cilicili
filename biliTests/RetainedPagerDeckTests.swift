@@ -213,7 +213,9 @@ final class RetainedPagerDeckTests: XCTestCase {
 
         XCTAssertEqual(
             HomePageOption.pagerPages(from: HomePageOption.defaultOrder),
-            [.dailyPicks, .feed(.recommend), .feed(.popular)])
+            [.feed(.recommend), .feed(.popular), .dailyPicks])
+        XCTAssertEqual(PagerIndicatorLayoutPolicy.inactiveCapsuleFillOpacity, 0.36, accuracy: 0.001)
+        XCTAssertEqual(PagerIndicatorLayoutPolicy.inactiveCapsuleBaseOpacity, 0.75, accuracy: 0.001)
         XCTAssertEqual(
             HomePageOption.pagerPages(from: [.recommend, .dailyPicks, .live]),
             [.feed(.recommend), .dailyPicks])

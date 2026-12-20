@@ -407,7 +407,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let visibleRootTabsKey = "cc.bili.display.visibleRootTabs.v1"
     private static let visibleHomePageOptionsKey = "cc.bili.home.visiblePageOptions.v1"
     private static let defaultHomePageOptionKey = "cc.bili.home.defaultPageOption.v1"
-    private static let dailyPicksLeadingOrderMigrationKey = "cc.bili.home.dailyPicksLeadingOrder.migration.v1"
+    private static let recommendPopularDailyPicksOrderMigrationKey =
+        "cc.bili.home.recommendPopularDailyPicksOrder.migration.v1"
     private static let dailyPicksPerRegionCountKey = "cc.bili.dailyPicks.itemsPerRegion.v1"
     private static let dailyPicksRecommendationStyleKey = "cc.bili.dailyPicks.recommendationStyle.v1"
     private static let visibleDynamicFeedKindsKey = "cc.bili.display.visibleDynamicFeedKinds.v1"
@@ -1712,13 +1713,13 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         userDefaults.set(normalized.map(\.rawValue), forKey: Self.visibleRootTabsKey)
     }
     private static func migrateLegacyHomePageOrderIfNeeded(userDefaults: UserDefaults) {
-        guard !userDefaults.bool(forKey: Self.dailyPicksLeadingOrderMigrationKey) else { return }
+        guard !userDefaults.bool(forKey: Self.recommendPopularDailyPicksOrderMigrationKey) else { return }
         if let stored = userDefaults.stringArray(forKey: Self.visibleHomePageOptionsKey),
-            HomePageOption.normalizedVisibleOptions(stored) == HomePageOption.legacyRecommendFirstDefaultOrder
+            HomePageOption.legacyDefaultOrders.contains(HomePageOption.normalizedVisibleOptions(stored))
         {
             userDefaults.set(HomePageOption.defaultOrder.map(\.rawValue), forKey: Self.visibleHomePageOptionsKey)
         }
-        userDefaults.set(true, forKey: Self.dailyPicksLeadingOrderMigrationKey)
+        userDefaults.set(true, forKey: Self.recommendPopularDailyPicksOrderMigrationKey)
     }
     static func storedVisibleHomePageOptions(userDefaults: UserDefaults = .standard) -> [HomePageOption] {
         migrateLegacyHomePageOrderIfNeeded(userDefaults: userDefaults)

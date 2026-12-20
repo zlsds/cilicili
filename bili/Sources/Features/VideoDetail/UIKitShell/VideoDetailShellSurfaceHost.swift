@@ -3164,6 +3164,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 playerSize: layout.playerSize,
                 safeAreaInsets: layout.videoInsets,
                 isSuppressed: isEndedOverlaySuppressed,
+                isFullscreen: isFullscreenOverlayActive,
                 onReplay: {
                     detailViewModel.replayCurrentVideoFromBeginning()
                 },
@@ -3175,6 +3176,16 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 },
                 onDismiss: {
                     detailViewModel.endedOverlayController.dismiss()
+                },
+                onExitFullscreen: {
+                    detailViewModel.endedOverlayController.cancelCountdown()
+                    onExitFullscreen()
+                },
+                onReturnToOrigin: onReturnToOrigin.map { action in
+                    {
+                        detailViewModel.endedOverlayController.cancelCountdown()
+                        action()
+                    }
                 }
             )
             .onReceive(

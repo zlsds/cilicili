@@ -778,6 +778,9 @@ private struct PlayerCastAirPlayVolumeRow: View {
                         isDragging = editing
                         if editing {
                             draggingVolume = Double(systemControls.outputVolume)
+                            systemControls.beginVolumeAdjustment()
+                        } else {
+                            systemControls.endVolumeAdjustment()
                         }
                     }
                 )
@@ -786,6 +789,9 @@ private struct PlayerCastAirPlayVolumeRow: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
+            }
+            .onDisappear {
+                systemControls.endVolumeAdjustment(cooldown: 0)
             }
 
             if showsHardwareVolumeHint {

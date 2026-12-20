@@ -5,6 +5,8 @@ nonisolated enum PagerIndicatorLayoutPolicy {
     static let underlineWidth: CGFloat = 18
     static let underlineHeight: CGFloat = 3
     static let dynamicTabBarHeight: CGFloat = 44
+    static let inactiveCapsuleFillOpacity: Double = 0.36
+    static let inactiveCapsuleBaseOpacity: Double = 0.75
 
     static func interpolatedCenterX(progress: CGFloat, frames: [Int: CGRect]) -> CGFloat? {
         guard progress.isFinite, !frames.isEmpty else { return nil }
@@ -165,8 +167,15 @@ struct HomeChannelCapsuleIndicator: View {
                     let width = PagerIndicatorLayoutPolicy.capsuleWidth(
                         for: index, progress: motion.progress, inactiveWidth: 5, activeWidth: 14)
                     Capsule()
-                        .fill(proximity > 0.35 ? appTintColor : Color.secondary.opacity(0.32))
-                        .opacity(0.55 + Double(proximity) * 0.45)
+                        .fill(
+                            proximity > 0.35
+                                ? appTintColor
+                                : Color.primary.opacity(PagerIndicatorLayoutPolicy.inactiveCapsuleFillOpacity)
+                        )
+                        .opacity(
+                            PagerIndicatorLayoutPolicy.inactiveCapsuleBaseOpacity
+                                + Double(proximity) * (1 - PagerIndicatorLayoutPolicy.inactiveCapsuleBaseOpacity)
+                        )
                         .frame(width: width, height: 4)
                 }
             }

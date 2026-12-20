@@ -37,12 +37,19 @@ import XCTest
         XCTAssertTrue(window.subviews.first === host)
         XCTAssertEqual(host.frame, PlayerSystemControlsHostView.hiddenVolumeViewFrame)
         XCTAssertFalse(host.clipsToBounds)
-        XCTAssertFalse(host.isHidden)
+        XCTAssertTrue(host.isHidden)
+        XCTAssertTrue(host.volumeView.isHidden)
+        XCTAssertFalse(coordinator.isVolumeSuppressionActive(in: window))
         XCTAssertEqual(host.alpha, 1.0, accuracy: 0.001)
         XCTAssertTrue(host.volumeView.window === window)
         XCTAssertFalse(host.volumeView.clipsToBounds)
-        XCTAssertFalse(host.volumeView.isHidden)
         XCTAssertEqual(host.volumeView.alpha, 1.0, accuracy: 0.001)
+
+        // Activate suppression as during an on-screen volume gesture.
+        coordinator.setVolumeSuppressionActive(true, in: window)
+        XCTAssertFalse(host.isHidden)
+        XCTAssertFalse(host.volumeView.isHidden)
+        XCTAssertTrue(coordinator.isVolumeSuppressionActive(in: window))
 
         // Simulate landscape fullscreen stage reparenting + transition chrome fade to alpha 0 and back to 1.
         let stageView = UIView(frame: window.bounds)
@@ -65,7 +72,21 @@ import XCTest
         let ensured = coordinator.ensureMountedAndLaidOut(in: window)
         XCTAssertTrue(ensured === host)
         XCTAssertTrue(window.subviews.first === host)
+        XCTAssertFalse(host.isHidden)
         XCTAssertEqual(controller.displayBrightness ?? 0, Float(scene.screen.brightness), accuracy: 0.01)
+
+        let ownerA = UUID()
+        let ownerB = UUID()
+        coordinator.setVolumeSuppressionActive(true, ownerID: ownerA, in: window)
+        coordinator.setVolumeSuppressionActive(true, ownerID: ownerB, in: window)
+        coordinator.setVolumeSuppressionActive(false, in: window)
+        XCTAssertTrue(coordinator.isVolumeSuppressionActive(in: window))
+        coordinator.setVolumeSuppressionActive(false, ownerID: ownerA, in: window)
+        XCTAssertTrue(coordinator.isVolumeSuppressionActive(in: window))
+        coordinator.setVolumeSuppressionActive(false, ownerID: ownerB, in: window)
+        XCTAssertTrue(host.isHidden)
+        XCTAssertTrue(host.volumeView.isHidden)
+        XCTAssertFalse(coordinator.isVolumeSuppressionActive(in: window))
 
         anchor.detachFromCoordinator()
         XCTAssertNil(coordinator.activeHostView(in: window))

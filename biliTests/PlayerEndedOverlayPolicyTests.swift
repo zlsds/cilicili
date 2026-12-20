@@ -356,6 +356,37 @@ final class PlayerEndedOverlayPolicyTests: XCTestCase {
         XCTAssertEqual(frame.midX, size.width / 2, accuracy: 4, "2-card partial row should be horizontally centered")
     }
 
+    func testHeaderActionPolicySeparatesFullscreenAndEmbeddedControls() {
+        XCTAssertTrue(
+            PlayerEndedOverlayHeaderActionPolicy.showsLeadingBackButton(
+                isFullscreen: true, hasExitFullscreen: true))
+        XCTAssertFalse(
+            PlayerEndedOverlayHeaderActionPolicy.showsLeadingBackButton(
+                isFullscreen: true, hasExitFullscreen: false))
+        XCTAssertFalse(
+            PlayerEndedOverlayHeaderActionPolicy.showsLeadingBackButton(
+                isFullscreen: false, hasExitFullscreen: true))
+        XCTAssertFalse(
+            PlayerEndedOverlayHeaderActionPolicy.showsLeadingBackButton(
+                isFullscreen: false, hasExitFullscreen: false))
+        XCTAssertEqual(
+            PlayerEndedOverlayHeaderActionPolicy.trailingAction(
+                isFullscreen: true, hasExitFullscreen: true),
+            .dismiss)
+        XCTAssertEqual(
+            PlayerEndedOverlayHeaderActionPolicy.trailingAction(
+                isFullscreen: true, hasExitFullscreen: false),
+            .dismiss)
+        XCTAssertEqual(
+            PlayerEndedOverlayHeaderActionPolicy.trailingAction(
+                isFullscreen: false, hasExitFullscreen: true),
+            .dismiss)
+        XCTAssertEqual(
+            PlayerEndedOverlayHeaderActionPolicy.trailingAction(
+                isFullscreen: false, hasExitFullscreen: false),
+            .dismiss)
+    }
+
     @MainActor private func measureOverlayContentFrame(
         playerSize: CGSize,
         safeAreaInsets: EdgeInsets = EdgeInsets(),

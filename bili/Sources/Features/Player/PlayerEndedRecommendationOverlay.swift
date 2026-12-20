@@ -1,15 +1,33 @@
 import SwiftUI
 import UIKit
 
+nonisolated enum PlayerEndedOverlayTrailingActionKind: Equatable, Sendable {
+    case dismiss
+    case exitFullscreen
+}
+
+nonisolated enum PlayerEndedOverlayHeaderActionPolicy {
+    static func showsLeadingBackButton(isFullscreen: Bool, hasExitFullscreen: Bool) -> Bool {
+        isFullscreen && hasExitFullscreen
+    }
+
+    static func trailingAction(isFullscreen _: Bool, hasExitFullscreen _: Bool) -> PlayerEndedOverlayTrailingActionKind {
+        .dismiss
+    }
+}
+
 struct PlayerEndedRecommendationOverlayHost: View {
     @ObservedObject var controller: PlayerEndedOverlayController
     let playerSize: CGSize
     let safeAreaInsets: EdgeInsets
     let isSuppressed: Bool
+    var isFullscreen: Bool = false
     let onReplay: () -> Void
     let onSelectCandidate: (PlayerEndedOverlayCandidate) -> Void
     let onCancelCountdown: () -> Void
     let onDismiss: () -> Void
+    var onExitFullscreen: (() -> Void)? = nil
+    var onReturnToOrigin: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -25,10 +43,13 @@ struct PlayerEndedRecommendationOverlayHost: View {
                     isLoadingCandidates: controller.isLoadingCandidates,
                     playerSize: playerSize,
                     safeAreaInsets: safeAreaInsets,
+                    isFullscreen: isFullscreen,
                     onReplay: onReplay,
                     onSelectCandidate: onSelectCandidate,
                     onCancelCountdown: onCancelCountdown,
-                    onDismiss: onDismiss
+                    onDismiss: onDismiss,
+                    onExitFullscreen: onExitFullscreen,
+                    onReturnToOrigin: onReturnToOrigin
                 )
                 .transition(
                     reduceMotion
@@ -47,10 +68,13 @@ struct PlayerEndedRecommendationOverlay: View {
     let isLoadingCandidates: Bool
     let playerSize: CGSize
     let safeAreaInsets: EdgeInsets
+    var isFullscreen: Bool = false
     let onReplay: () -> Void
     let onSelectCandidate: (PlayerEndedOverlayCandidate) -> Void
     let onCancelCountdown: () -> Void
     let onDismiss: () -> Void
+    var onExitFullscreen: (() -> Void)? = nil
+    var onReturnToOrigin: (() -> Void)? = nil
     var onContentFrameChange: ((CGRect) -> Void)? = nil
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -166,7 +190,23 @@ struct PlayerEndedRecommendationOverlay: View {
 
     private var headerBar: some View {
         let isCompact = layoutSpec.mode == .compactSingle
+        let buttonSize: CGFloat = isCompact ? 28 : 32
+        let hitInset = max((44 - buttonSize) / 2, 0)
+        let trailingActionKind = PlayerEndedOverlayHeaderActionPolicy.trailingAction(
+            isFullscreen: isFullscreen,
+            hasExitFullscreen: onExitFullscreen != nil
+        )
         return HStack(spacing: isCompact ? 8 : 10) {
+            if PlayerEndedOverlayHeaderActionPolicy.showsLeadingBackButton(
+                isFullscreen: isFullscreen,
+                hasExitFullscreen: onExitFullscreen != nil
+            ), let onExitFullscreen {
+                leadingBackButton(
+                    diameter: buttonSize,
+                    onExitFullscreen: onExitFullscreen,
+                    onReturnToOrigin: onReturnToOrigin
+                )
+            }
             HStack(spacing: 6) {
                 Image(systemName: countdownInfo != nil ? "play.circle.fill" : "checkmark.circle.fill")
                     .font(.system(size: isCompact ? 13 : 15, weight: .semibold))
@@ -175,6 +215,7 @@ struct PlayerEndedRecommendationOverlay: View {
                     .font(.system(size: isCompact ? 13 : 15, weight: .semibold).monospacedDigit())
                     .foregroundStyle(.white)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.82)
             }
             Spacer(minLength: 6)
             Button(action: onReplay) {
@@ -183,10 +224,11 @@ struct PlayerEndedRecommendationOverlay: View {
                         .font(.system(size: isCompact ? 11.5 : 12.5, weight: .semibold))
                     Text("重播")
                         .font(.system(size: isCompact ? 12 : 13, weight: .semibold))
+                        .lineLimit(1)
                 }
                 .foregroundStyle(.white)
-                .padding(.horizontal, isCompact ? 10 : 12)
-                .frame(height: isCompact ? 28 : 32)
+                .padding(.horizontal, isCompact ? 9 : 12)
+                .frame(height: buttonSize)
             }
             .biliPlayerCompactGlassCapsule(metrics: controlMetrics)
             .hoverEffect(.highlight)
@@ -197,24 +239,90 @@ struct PlayerEndedRecommendationOverlay: View {
                     Text("取消")
                         .font(.system(size: isCompact ? 12 : 13, weight: .medium))
                         .foregroundStyle(.white.opacity(0.92))
-                        .padding(.horizontal, isCompact ? 10 : 12)
-                        .frame(height: isCompact ? 28 : 32)
+                        .lineLimit(1)
+                        .padding(.horizontal, isCompact ? 9 : 12)
+                        .frame(height: buttonSize)
                 }
                 .biliPlayerCompactGlassCapsule(metrics: controlMetrics)
                 .hoverEffect(.highlight)
                 .accessibilityLabel("取消自动连播")
             }
 
-            Button(action: onDismiss) {
-                Image(systemName: "xmark")
-                    .font(.system(size: isCompact ? 11.5 : 13, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: isCompact ? 28 : 32, height: isCompact ? 28 : 32)
+            switch trailingActionKind {
+            case .exitFullscreen:
+                if let onExitFullscreen {
+                    Button(action: onExitFullscreen) {
+                        Image(systemName: "arrow.down.right.and.arrow.up.left")
+                            .font(.system(size: isCompact ? 11.5 : 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: buttonSize, height: buttonSize)
+                    }
+                    .biliPlayerCompactGlassCircle(metrics: controlMetrics)
+                    .biliPlayerExpandedHitTarget(horizontal: hitInset, vertical: hitInset)
+                    .hoverEffect(.highlight)
+                    .accessibilityLabel("退出全屏")
+                    .accessibilityIdentifier("player.endedOverlay.exitFullscreen")
+                }
+            case .dismiss:
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: isCompact ? 11.5 : 13, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: buttonSize, height: buttonSize)
+                }
+                .biliPlayerCompactGlassCircle(metrics: controlMetrics)
+                .biliPlayerExpandedHitTarget(horizontal: hitInset, vertical: hitInset)
+                .hoverEffect(.highlight)
+                .accessibilityLabel("关闭推荐浮层")
+                .accessibilityIdentifier("player.endedOverlay.dismiss")
             }
-            .biliPlayerCompactGlassCircle(metrics: controlMetrics)
-            .hoverEffect(.highlight)
-            .accessibilityLabel("关闭推荐浮层")
         }
+    }
+
+    private func leadingBackButton(
+        diameter: CGFloat,
+        onExitFullscreen: @escaping () -> Void,
+        onReturnToOrigin: (() -> Void)?
+    ) -> some View {
+        let iconSize = min(max((diameter * 0.42).rounded(.toNearestOrEven), 12), 14)
+        let hitInset = max((44 - diameter) / 2, 0)
+        let hasReturnToOrigin = onReturnToOrigin != nil
+        let performShortTap = {
+            Haptics.light()
+            onExitFullscreen()
+        }
+        let performLongPressReturnToOrigin = {
+            Haptics.light()
+            if let onReturnToOrigin {
+                onReturnToOrigin()
+            } else {
+                onExitFullscreen()
+            }
+        }
+        return Image(systemName: "chevron.backward")
+            .font(.system(size: iconSize, weight: .semibold))
+            .foregroundStyle(Color.white)
+            .offset(x: -0.5)
+            .frame(width: diameter, height: diameter)
+            .fixedSize()
+            .contentShape(Circle())
+            .biliPlayerClearGlass(interactive: true, in: Circle())
+            .biliPlayerExpandedHitTarget(horizontal: hitInset, vertical: hitInset)
+            .hoverEffect(.highlight)
+            .gesture(
+                LongPressGesture(minimumDuration: 0.45)
+                    .onEnded { _ in performLongPressReturnToOrigin() }
+                    .exclusively(before: TapGesture().onEnded { performShortTap() })
+            )
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel("退出全屏")
+            .accessibilityHint(hasReturnToOrigin ? "轻点退出全屏，长按返回首页" : "退出全屏")
+            .accessibilityAction { performShortTap() }
+            .accessibilityAction(named: Text(hasReturnToOrigin ? "返回首页" : "退出全屏")) {
+                performLongPressReturnToOrigin()
+            }
+            .accessibilityIdentifier("player.endedOverlay.back")
     }
 
     @ViewBuilder private func contentArea(availableWidth: CGFloat) -> some View {
