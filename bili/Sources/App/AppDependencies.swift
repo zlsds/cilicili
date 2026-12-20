@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Metal
 import UIKit
 
 @MainActor final class AppDependencies: ObservableObject {
@@ -199,6 +200,9 @@ import UIKit
             if !needsImmediateWBIWarmup {
                 await api.prewarmStartupResources()
                 guard !Task.isCancelled else { return }
+            }
+            Task.detached(priority: .utility) {
+                _ = MTLCreateSystemDefaultDevice()
             }
             if shouldPrewarmDynamicFeed {
                 await DynamicFeedWarmCache.shared.prewarm(api: api, identityKey: dynamicFeedIdentityKey)

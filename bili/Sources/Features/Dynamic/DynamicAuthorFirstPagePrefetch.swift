@@ -6,21 +6,22 @@ nonisolated enum DynamicAuthorPrefetchDirection: Equatable, Sendable {
     case backward
 }
 
-/// Pure eligibility and neighbor selection policy for lightweight iPhone adjacent-author first-page JSON prefetch.
+/// Pure eligibility and neighbor selection policy for lightweight adjacent-author first-page JSON prefetch.
 nonisolated enum DynamicAuthorFirstPagePrefetchPolicy {
     static let maxAdjacentCount = 2
-    static let stabilityDelayNanoseconds: UInt64 = 350_000_000
+    static let stabilityDelayNanoseconds: UInt64 = 160_000_000
     static let prefetchNetworkPriority: Float = URLSessionTask.lowPriority
 
     static func isEligible(
-        isPhoneIdiom: Bool,
+        isPhoneIdiom: Bool = true,
         isLoggedIn: Bool,
         feedKind: DynamicFeedKind,
         hostMID: Int?,
         isCurrentFirstPageLoaded: Bool,
         isRefreshing: Bool
     ) -> Bool {
-        guard isPhoneIdiom, isLoggedIn, feedKind == .up, let hostMID, hostMID > 0 else {
+        _ = isPhoneIdiom
+        guard isLoggedIn, feedKind == .up, let hostMID, hostMID > 0 else {
             return false
         }
         return isCurrentFirstPageLoaded && !isRefreshing
@@ -109,8 +110,8 @@ actor DynamicAuthorFirstPagePrefetchCache {
     private var accountClearEpoch: [String: UInt64] = [:]
 
     init(
-        freshnessInterval: TimeInterval = 60,
-        maximumEntryCount: Int = 6,
+        freshnessInterval: TimeInterval = 90,
+        maximumEntryCount: Int = 12,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.freshnessInterval = max(freshnessInterval, 0)
@@ -484,14 +485,22 @@ actor DynamicAuthorFirstPagePrefetchCache {
             guard let self, !Task.isCancelled, isIdentityValid() else { return }
             self.debounceTask = nil
             self.activePrefetchTask = Task(priority: .utility) {
-                for mid in targetMIDs {
-                    guard !Task.isCancelled, isIdentityValid() else { return }
-                    await targetCache.prefetch(
-                        identityKey: accountIdentityKey,
-                        hostMID: mid,
-                        isIdentityValid: isIdentityValid
-                    ) {
-                        try await fetcher(mid)
+                await withTaskGroup(of: Void.self) { group in
+                    for mid in targetMIDs {
+                        guard !Task.isCancelled, isIdentityValid() else {
+                            group.cancelAll()
+                            break
+                        }
+                        group.addTask(priority: .utility) {
+                            guard !Task.isCancelled, isIdentityValid() else { return }
+                            await targetCache.prefetch(
+                                identityKey: accountIdentityKey,
+                                hostMID: mid,
+                                isIdentityValid: isIdentityValid
+                            ) {
+                                try await fetcher(mid)
+                            }
+                        }
                     }
                 }
                 await MainActor.run { [weak self] in

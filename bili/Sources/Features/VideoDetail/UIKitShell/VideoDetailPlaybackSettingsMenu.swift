@@ -60,15 +60,13 @@ nonisolated enum PlaybackSettingsLayoutPolicy {
 nonisolated enum PlaybackSettingsTierPolicy {
     static let inlineQualityMaxCount = 5
     static let landscapeDrawerWidth: CGFloat = 340
-    /// Tier 1: High-frequency 1st-screen immediate actions (2×4 grid).
+    /// Tier 1: High-frequency 1st-screen immediate actions and preferences (3×4 grid).
     static let tier1QuickActionIDs: [String] = [
         "listen", "danmakuToggle", "watchLater", "screenshot",
         "pipNow", "miniPlayerNow", "sleepTimer", "cast",
+        "backgroundPlayback", "autoMiniPlayerOnExit", "allowPictureInPicture", "mute",
     ]
-    /// Tier 2: Persistent preference switches clearly separated from immediate actions.
-    static let tier2PersistentSwitchIDs: [String] = [
-        "backgroundPlayback", "autoMiniPlayerOnExit", "allowPictureInPicture",
-    ]
+    static let tier2PersistentSwitchIDs: [String] = []
     static func showsInlineQualityPills(variantCount: Int) -> Bool {
         variantCount > 0 && variantCount <= inlineQualityMaxCount
     }
@@ -352,6 +350,36 @@ struct PlaybackSettingsQuickActionsGrid: View {
                         detailViewModel.isShowingCastSelection = true
                     }
                 }.accessibilityIdentifier("ui.player.cast")
+                quickTile(
+                    title: "后台播放",
+                    systemImage: libraryStore.backgroundPlaybackEnabled ? "play.square.stack.fill" : "play.square.stack",
+                    isActive: libraryStore.backgroundPlaybackEnabled
+                ) {
+                    let next = !libraryStore.backgroundPlaybackEnabled
+                    libraryStore.setBackgroundPlaybackEnabled(next)
+                    viewModel.setBackgroundPlaybackEnabled(next)
+                }.sensoryFeedback(.selection, trigger: libraryStore.backgroundPlaybackEnabled)
+                    .accessibilityValue(libraryStore.backgroundPlaybackEnabled ? "已开启" : "已关闭")
+                    .accessibilityIdentifier("ui.player.backgroundPlayback")
+                quickTile(
+                    title: "退出自动小窗",
+                    systemImage: libraryStore.autoPictureInPictureOnExitEnabled ? "rectangle.on.rectangle.fill" : "rectangle.on.rectangle",
+                    isActive: libraryStore.autoPictureInPictureOnExitEnabled
+                ) {
+                    libraryStore.setAutoPictureInPictureOnExitEnabled(!libraryStore.autoPictureInPictureOnExitEnabled)
+                }.sensoryFeedback(.selection, trigger: libraryStore.autoPictureInPictureOnExitEnabled)
+                    .accessibilityValue(libraryStore.autoPictureInPictureOnExitEnabled ? "已开启" : "已关闭")
+                    .accessibilityIdentifier("ui.player.autoPictureInPictureOnExit")
+                quickTile(
+                    title: "允许画中画",
+                    systemImage: libraryStore.pictureInPictureEnabled ? "pip.fill" : "pip",
+                    isActive: libraryStore.pictureInPictureEnabled
+                ) {
+                    libraryStore.setPictureInPictureEnabled(!libraryStore.pictureInPictureEnabled)
+                }.sensoryFeedback(.selection, trigger: libraryStore.pictureInPictureEnabled)
+                    .accessibilityValue(libraryStore.pictureInPictureEnabled ? "已开启" : "已关闭")
+                    .accessibilityIdentifier("ui.player.pictureInPicture")
+                PlaybackSettingsMuteTile(viewModel: viewModel, style: style)
             }
         }
     }
@@ -388,6 +416,25 @@ struct PlaybackSettingsQuickActionsGrid: View {
         PlaybackSettingsTileButton(
             title: title, systemImage: systemImage, style: style, isActive: isActive, isLoading: isLoading,
             isDisabled: isDisabled, action: action)
+    }
+}
+
+private struct PlaybackSettingsMuteTile: View {
+    @ObservedObject var viewModel: PlayerStateViewModel
+    let style: PlaybackSettingsSurfaceStyle
+
+    var body: some View {
+        PlaybackSettingsTileButton(
+            title: viewModel.isMuted ? "已静音" : "静音",
+            systemImage: viewModel.isMuted ? "speaker.slash.fill" : "speaker.wave.2",
+            style: style,
+            isActive: viewModel.isMuted
+        ) {
+            viewModel.setMuted(!viewModel.isMuted)
+        }
+        .sensoryFeedback(.selection, trigger: viewModel.isMuted)
+        .accessibilityValue(viewModel.isMuted ? "已开启" : "已关闭")
+        .accessibilityIdentifier("ui.player.mute")
     }
 }
 
@@ -1732,32 +1779,6 @@ struct SurfaceOnlyMoreControlsSheet: View {
                         }
                     }
                 }
-                // Tier 2: Persistent Preference Switches (separated from Tier 1 immediate actions)
-                if !detailViewModel.isVideoListenModeEnabled {
-                    Section("播放偏好") {
-                        Toggle(isOn: Binding(
-                            get: { libraryStore.backgroundPlaybackEnabled },
-                            set: { next in
-                                libraryStore.setBackgroundPlaybackEnabled(next)
-                                viewModel.setBackgroundPlaybackEnabled(next)
-                            }
-                        )) {
-                            PlaybackSettingsRowLabel(title: "后台播放", systemImage: "speaker.wave.2")
-                        }.accessibilityIdentifier("ui.player.backgroundPlayback")
-                        Toggle(isOn: Binding(
-                            get: { libraryStore.autoPictureInPictureOnExitEnabled },
-                            set: { libraryStore.setAutoPictureInPictureOnExitEnabled($0) }
-                        )) {
-                            PlaybackSettingsRowLabel(title: "退出自动小窗", systemImage: "rectangle.on.rectangle")
-                        }.accessibilityIdentifier("ui.player.autoPictureInPictureOnExit")
-                        Toggle(isOn: Binding(
-                            get: { libraryStore.pictureInPictureEnabled },
-                            set: { libraryStore.setPictureInPictureEnabled($0) }
-                        )) {
-                            PlaybackSettingsRowLabel(title: "允许应用外画中画", systemImage: "pip")
-                        }.accessibilityIdentifier("ui.player.pictureInPicture")
-                    }
-                }
                 // Tier 2: Diagnostics
                 Section {
                     if PlaybackDeveloperMenuPolicy.showsDebugControls(
@@ -2043,34 +2064,6 @@ struct SurfaceOnlyLandscapeMoreControlsOverlay: View {
                         ) { subpage = .danmaku }
                     }
                 }.surfaceOnlyLandscapeGlassGroup()
-                // Tier 2: Persistent Preference Switches (separated from Tier 1 immediate actions)
-                if !detailViewModel.isVideoListenModeEnabled {
-                    VStack(spacing: 0) {
-                        SurfaceOnlyLandscapeToggleRow(
-                            title: "后台播放", systemImage: "speaker.wave.2", accessory: nil,
-                            isOn: Binding(
-                                get: { libraryStore.backgroundPlaybackEnabled },
-                                set: { next in
-                                    libraryStore.setBackgroundPlaybackEnabled(next)
-                                    viewModel.setBackgroundPlaybackEnabled(next)
-                                })
-                        ).accessibilityIdentifier("ui.player.backgroundPlayback")
-                        Divider().padding(.leading, 44)
-                        SurfaceOnlyLandscapeToggleRow(
-                            title: "退出自动小窗", systemImage: "rectangle.on.rectangle", accessory: nil,
-                            isOn: Binding(
-                                get: { libraryStore.autoPictureInPictureOnExitEnabled },
-                                set: { libraryStore.setAutoPictureInPictureOnExitEnabled($0) })
-                        ).accessibilityIdentifier("ui.player.autoPictureInPictureOnExit")
-                        Divider().padding(.leading, 44)
-                        SurfaceOnlyLandscapeToggleRow(
-                            title: "允许应用外画中画", systemImage: "pip", accessory: nil,
-                            isOn: Binding(
-                                get: { libraryStore.pictureInPictureEnabled },
-                                set: { libraryStore.setPictureInPictureEnabled($0) })
-                        ).accessibilityIdentifier("ui.player.pictureInPicture")
-                    }.surfaceOnlyLandscapeGlassGroup()
-                }
                 // Tier 2: Diagnostics
                 VStack(spacing: 0) {
                     if PlaybackDeveloperMenuPolicy.showsDebugControls(

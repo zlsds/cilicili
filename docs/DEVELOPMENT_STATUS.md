@@ -2,6 +2,23 @@
 
 更新于 2026-12-21（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-21 首页冷启动加速、小窗 120Hz 自由纵轴吸附、12 格播放菜单与动态 UP 秒切（Build 1071，分支 `feat/lilite-polish-and-core-upgrades`）
+
+- **改动范围**（基于 `d71c2053` Build `1070`，合入外部补丁 `cilicili-20261221-013640.patch` 并修复 3 路独立 Gemini Helium High 审计检出的 1 个 P0 与全部 6 个 P1，6 处目标同步升至 `2.2.3 (1071)`）：
+  1. **小窗 120Hz 隔离渲染与自由纵轴左右边吸附**（`InAppMiniPlayerCoordinator.swift`、`InAppMiniPlayerOverlayView.swift`、`InAppMiniPlayerTests.swift`）：
+     - 新增 `InAppMiniPlayerHorizontalEdge` / `InAppMiniPlayerDockPosition`（带 `didSet` 有限区间 `[0, 1]` 与 `NaN -> 0.5` 钳位及与旧 `corner` 双向持久化兼容），支持左右边缘吸附 + 自由纵轴停靠与 24pt 上下边缘磁吸；拆分 `InAppMiniPlayerControlsLayer` 隔离 `@ObservedObject var player`，并将阴影移至 `.background` 避免拖动时触发 120Hz 视频层重绘。
+     - **P0/P1 修复**：修正 `player.$videoAspectRatio` 不存在的编译错误，改为订阅 `@Published player.$videoPresentationSize.removeDuplicates()`；恢复 `phoneTopClearance = 52` 与 `padTopClearance = 64` 避让导航栏及 iPad 顶部悬浮 TabBar（并补齐下限断言）；新增 `InAppMiniPlayerLayoutPolicy.mergedSafeAreaInsets(proxy:window:)` 逐边取 `max` 合并安全区，消除单边非零时 `||` 早退丢失其余边安全区的问题。
+  2. **12 格（3×4）播放设置菜单与小窗退场无黑屏/无泄漏闭环**（`VideoDetailPlaybackSettingsMenu.swift`、`PlayerStateViewModel.swift`、`VideoDetailPlayerLifecycleAndOrder.swift`、`VideoDetailSwiftUIContainer.swift`、`PlayerControlsLayoutRedesignTests.swift`）：
+     - 将“后台播放 / 退出自动小窗 / 允许画中画 / 静音”并入 Tier 1 形成均衡 3×4 网格（听视频模式保持 1×4），移除冗余重复 `.isSelected` 辅助特性；新增 `PlaybackSettingsMuteTile` 同步 AVPlayer/MPV 静音态。
+     - **P1 修复**：`PlayerStateViewModel` 新增零光栅化 `makeCachedPlaybackTransitionSnapshot()`，`handoffToInAppMiniPlayer()` 复用已有缓存帧并设置封面 fallback URL，`VideoDetailSwiftUIContainer` 在 `isMiniPlayerTransferred` 且无快照时回退显示 `VideoDetailTransitionCoverPlaceholder`（无主线程 `drawHierarchy` 卡顿且无黑屏闪烁）；恢复 `else if SystemMiniPlayerCoordinator.shared.activeSession == nil { stopActiveMiniPlayer() }` 防止 retiring 系统 PiP 与 `stagingHostView` 泄漏。
+  3. **首页冷启动提速与动态 UP 切换并发预取**（`AppDependencies.swift`、`HomeFeedPreload.swift`、`HomeFeedSnapshotStorage.swift`、`HomeViewModel.swift`、`DynamicAuthorFirstPagePrefetch.swift`、`DynamicViewModel.swift`、`DynamicAuthorFirstPagePrefetchTests.swift`）：
+     - 启动预热在 `XCTest` 隔离后追加后台 `MTLCreateSystemDefaultDevice()`；首页快照队列与封面预取提升至 `.userInitiated`、移除多余 `.prefix(8)`（沿用下游上限）、补回 `guard !Task.isCancelled else { return }`，推荐元数据补齐降至 `.utility`。
+     - 动态相邻 UP 预取开放至 iPad（`stabilityDelay` 160ms、并发 `withTaskGroup`、`freshnessInterval` 90s、缓存容量 12 条）并在 `DynamicViewModel.cachedInitialPage()` 命中时直接展示。
+     - **P1 修复**：`recentHostMIDs` 驱逐上限保持 `3`（维持内存边界与 `DynamicFeedCategoriesTests` / `RetainedPagerDeckTests` 契约）；`cachedInitialPage()` 在 `hostMID > 0` 且 `filteredItems.isEmpty` 时提前返回 `nil` 不修改分页状态，避免被过滤空的 UP 页卡死空白屏。
+- **独立审查（Gemini Helium High）**：终审 **PASS（0 P0 / 0 P1）**，硬红线全通过（零 `.toolbarVisibility(.hidden, for: .tabBar)`、零评论 IP、4 个 MPV `@_silgen_name` ABI 钩子与 `MPVDemuxerBufferPolicy` 未改、6 处 `CURRENT_PROJECT_VERSION = 1071` 同步）。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3，复用 `mpv_sim_stubs.o`）**：7 套单测 **62/62 PASSED（0 失败）**（`InAppMiniPlayerTests` 21/21、`RetainedPagerDeckTests` 14/14、`PlayerControlsLayoutRedesignTests` 8/8、`HomeColdStartLoadingOptimizationTests` 6/6、`AppleHIGPartTwoNavigationAndGlassTests` 5/5、`DynamicFeedCategoriesTests` 4/4、`DynamicAuthorFirstPagePrefetchTests` 4/4）。
+- **待真机验收**：尚未构建安装 `2.2.3 (1071)` 到物理 iPhone/iPad（待验证小窗 120Hz 自由纵轴拖动与顶部避让、退场转小窗无黑屏过渡、12 格菜单观感、首页冷启动速度与 iPad/iPhone 动态 UP 秒切）。
+
 ## 2026-12-21 首页每日必看横滑与实心高对比界面材质（Build 1070，分支 `feat/lilite-polish-and-core-upgrades`）
 
 - **改动范围**（基于 `77deb51f` Build `1069`，合入修订补丁 `cilicili-20261221-003509.patch` 并修复 2 路独立 Gemini Helium High 复审检出的全部 5 条 P1 边界遗漏，6 处目标同步升至 `2.2.3 (1070)`）：

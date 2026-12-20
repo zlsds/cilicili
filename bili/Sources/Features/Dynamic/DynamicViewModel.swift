@@ -411,15 +411,27 @@ actor DynamicFeedDiskSnapshotStore {
         return try await applyBatch(first: page, appending: false, generation: generation)
     }
     func cachedInitialPage() async -> [DynamicFeedItem]? {
-        guard feedKind == .all, (hostMID ?? 0) <= 0 else { return nil }
-        resetPagination()
         let generation = requestGeneration
-        guard let page = await DynamicFeedWarmCache.shared.cachedPage(identityKey: cacheIdentityKey),
-            (try? validate(generation)) != nil
-        else { return nil }
+        let page: DynamicFeedData?
+        if feedKind == .all, (hostMID ?? 0) <= 0 {
+            page = await DynamicFeedWarmCache.shared.cachedPage(identityKey: cacheIdentityKey)
+        } else if feedKind == .up || feedKind == .all, let hostMID, hostMID > 0 {
+            let authSnapshot = api.dynamicFeedAuthSnapshot()
+            guard authSnapshot.isLoggedIn, authSnapshot.identityKey == accountIdentity else { return nil }
+            page = await DynamicAuthorFirstPagePrefetchCache.shared.cachedPage(
+                identityKey: authSnapshot.identityKey, hostMID: hostMID)
+        } else {
+            return nil
+        }
+        guard let page, (try? validate(generation)) != nil else { return nil }
         let displayable = contentFilter.displayable(page.items)
-        rawItems = contentFilter.uniqueAppendItems(displayable, to: [])
-        let filteredItems = filteredCurrentItems()
+        let candidateRawItems = contentFilter.uniqueAppendItems(displayable, to: [])
+        let filteredItems = contentFilter.filtered(candidateRawItems.filter { feedKind.includes($0) })
+        if (hostMID ?? 0) > 0, filteredItems.isEmpty {
+            return nil
+        }
+        resetPagination()
+        rawItems = candidateRawItems
         if !filteredItems.isEmpty { StageOneBaselineMetricsStore.shared.markDynamicFirstData() }
         resourcePrefetchCoordinator.scheduleResourcePrefetch(for: filteredItems, initialDelay: 0)
         offset = page.offset ?? ""
@@ -600,7 +612,9 @@ actor DynamicFeedDiskSnapshotStore {
             guard !Task.isCancelled, requestRevision == loadRequestRevision else { return }
             items = cachedItems
             state = .loaded
-            refreshCachedInitialPage(requestRevision: requestRevision)
+            if (query.hostMID ?? 0) <= 0 {
+                refreshCachedInitialPage(requestRevision: requestRevision)
+            }
             return
         }
         guard !Task.isCancelled, requestRevision == loadRequestRevision else { return }
@@ -739,7 +753,7 @@ actor DynamicFeedDiskSnapshotStore {
     private var viewModels: [DynamicFeedQuery: DynamicViewModel] = [:]
     private var recentHostMIDs: [Int] = []
     private var recentPagerHostMIDs: [Int] = []
-    private static let maxRecentPagerHostMIDs = 6
+    private static let maxRecentPagerHostMIDs = 8
     private let authorPrefetchController = DynamicAuthorFirstPagePrefetchController()
     private var activeAPI: BiliAPIClient?
     private var activeLibraryStore: LibraryStore?

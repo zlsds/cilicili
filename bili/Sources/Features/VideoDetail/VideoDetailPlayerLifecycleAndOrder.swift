@@ -818,7 +818,7 @@ extension VideoDetailViewModel {
             playerViewModel.isPlaying || playerViewModel.hasPresentedPlayback
         else { return false }
 
-        let outgoingSnapshot = playerViewModel.makePlaybackTransitionSnapshot()
+        let outgoingSnapshot = playerViewModel.makeCachedPlaybackTransitionSnapshot()
         let session = SystemMiniPlayerCoordinator.RetainedSession(
             video: detail, selectedCID: selectedCID, playVariants: playVariants,
             selectedPlayVariant: selectedPlayVariant, currentPlayURLData: currentPlayURLData,
@@ -844,11 +844,9 @@ extension VideoDetailViewModel {
         isPlaybackTerminatedForNavigation = true
         isPlaybackStopPending = false
         clearPlaybackTransitionPlayer()
-        if let outgoingSnapshot {
-            playbackTransitionSnapshot = outgoingSnapshot
-            playbackTransitionFallbackCoverURL = playbackTransitionCoverURL()
-            playbackTransitionOpacity = 1
-        }
+        playbackTransitionSnapshot = outgoingSnapshot
+        playbackTransitionFallbackCoverURL = playbackTransitionCoverURL()
+        playbackTransitionOpacity = 1
         stopAndClearStablePlayer(stopsActivePlayer: false, clearsTransition: false)
         cancelPlaybackWorkForNavigation()
         resetPlaybackRecoveryStateForNavigation()

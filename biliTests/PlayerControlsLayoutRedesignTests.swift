@@ -198,12 +198,16 @@ final class PlayerControlsLayoutRedesignTests: XCTestCase {
 
         let tier1 = PlaybackSettingsTierPolicy.tier1QuickActionIDs
         let tier2 = PlaybackSettingsTierPolicy.tier2PersistentSwitchIDs
-        XCTAssertEqual(tier1.count, 8, "Tier 1 quick action grid must stay a balanced 2x4 grid")
+        XCTAssertEqual(tier1.count, 12, "Tier 1 quick action grid must stay a balanced 3x4 grid")
         XCTAssertEqual(
             tier1,
-            ["listen", "danmakuToggle", "watchLater", "screenshot", "pipNow", "miniPlayerNow", "sleepTimer", "cast"]
+            [
+                "listen", "danmakuToggle", "watchLater", "screenshot",
+                "pipNow", "miniPlayerNow", "sleepTimer", "cast",
+                "backgroundPlayback", "autoMiniPlayerOnExit", "allowPictureInPicture", "mute",
+            ]
         )
-        XCTAssertEqual(tier2, ["backgroundPlayback", "autoMiniPlayerOnExit", "allowPictureInPicture"])
+        XCTAssertTrue(tier2.isEmpty)
         XCTAssertTrue(Set(tier1).isDisjoint(with: Set(tier2)), "Immediate actions and persistent switches must not overlap")
     }
 }

@@ -10,6 +10,50 @@ nonisolated enum InAppMiniPlayerCorner: String, CaseIterable, Codable, Sendable 
     case bottomTrailing
 }
 
+nonisolated enum InAppMiniPlayerHorizontalEdge: String, CaseIterable, Codable, Sendable {
+    case leading
+    case trailing
+}
+
+nonisolated struct InAppMiniPlayerDockPosition: Equatable, Codable, Sendable {
+    var edge: InAppMiniPlayerHorizontalEdge
+    var verticalFraction: CGFloat {
+        didSet {
+            let clamped = Self.normalizedVerticalFraction(verticalFraction)
+            if verticalFraction != clamped {
+                verticalFraction = clamped
+            }
+        }
+    }
+
+    init(edge: InAppMiniPlayerHorizontalEdge, verticalFraction: CGFloat) {
+        self.edge = edge
+        self.verticalFraction = Self.normalizedVerticalFraction(verticalFraction)
+    }
+
+    private static func normalizedVerticalFraction(_ value: CGFloat) -> CGFloat {
+        value.isFinite ? min(max(value, 0), 1) : 0.5
+    }
+
+    var nearestCorner: InAppMiniPlayerCorner {
+        switch (edge, verticalFraction < 0.5) {
+        case (.leading, true): return .topLeading
+        case (.trailing, true): return .topTrailing
+        case (.leading, false): return .bottomLeading
+        case (.trailing, false): return .bottomTrailing
+        }
+    }
+
+    static func from(corner: InAppMiniPlayerCorner) -> InAppMiniPlayerDockPosition {
+        switch corner {
+        case .topLeading: return InAppMiniPlayerDockPosition(edge: .leading, verticalFraction: 0)
+        case .topTrailing: return InAppMiniPlayerDockPosition(edge: .trailing, verticalFraction: 0)
+        case .bottomLeading: return InAppMiniPlayerDockPosition(edge: .leading, verticalFraction: 1)
+        case .bottomTrailing: return InAppMiniPlayerDockPosition(edge: .trailing, verticalFraction: 1)
+        }
+    }
+}
+
 nonisolated enum InAppMiniPlayerLayoutPolicy {
     static let edgeMargin: CGFloat = 12
     static let tabBarClearance: CGFloat = 68
@@ -18,8 +62,8 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
     static let padBottomTabBarClearance: CGFloat = 68
     static let verticalHiddenChromeMargin: CGFloat = 16
     static let verticalRubberBandFactor: CGFloat = 0.22
-    static let snapSpringResponse: Double = 0.48
-    static let snapSpringDampingFraction: Double = 0.84
+    static let snapSpringResponse: Double = 0.34
+    static let snapSpringDampingFraction: Double = 0.86
     static let phoneDefaultWidth: CGFloat = 184
     static let padDefaultWidth: CGFloat = 260
     static let phoneMaxHeight: CGFloat = 196
@@ -27,7 +71,9 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
     static let minAspectRatio: CGFloat = 0.75
     static let maxAspectRatio: CGFloat = 2.1
     static let defaultAspectRatio: CGFloat = 16.0 / 9.0
-    static let velocityProjectionFactor: CGFloat = 0.14
+    static let velocityProjectionFactor: CGFloat = 0.16
+    static let verticalEdgeMagnetismDistance: CGFloat = 24
+    static let verticalEdgeMagnetismMaxVelocity: CGFloat = 300
     static let swipeDismissOutwardVelocityThreshold: CGFloat = 200
     static let swipeDismissOffscreenFraction: CGFloat = 0.25
 
@@ -66,6 +112,16 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
         }
 
         return CGSize(width: max(width.rounded(), 1), height: max(height.rounded(), 1))
+    }
+
+    static func mergedSafeAreaInsets(proxy: EdgeInsets, window: EdgeInsets?) -> EdgeInsets {
+        guard let window else { return proxy }
+        return EdgeInsets(
+            top: max(proxy.top, window.top),
+            leading: max(proxy.leading, window.leading),
+            bottom: max(proxy.bottom, window.bottom),
+            trailing: max(proxy.trailing, window.trailing)
+        )
     }
 
     static func safeBounds(
@@ -182,6 +238,75 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
         )
     }
 
+    static func centerPoint(
+        for dockPosition: InAppMiniPlayerDockPosition,
+        cardSize: CGSize,
+        safeBounds: CGRect
+    ) -> CGPoint {
+        let halfW = cardSize.width / 2
+        let halfH = cardSize.height / 2
+
+        let x: CGFloat
+        if cardSize.width >= safeBounds.width {
+            x = safeBounds.midX
+        } else {
+            x = dockPosition.edge == .leading
+                ? safeBounds.minX + halfW
+                : safeBounds.maxX - halfW
+        }
+
+        let y: CGFloat
+        if cardSize.height >= safeBounds.height {
+            y = safeBounds.midY
+        } else {
+            let minY = safeBounds.minY + halfH
+            let maxY = safeBounds.maxY - halfH
+            let clampedFraction = dockPosition.verticalFraction.isFinite
+                ? min(max(dockPosition.verticalFraction, 0), 1)
+                : 0.5
+            y = minY + (maxY - minY) * clampedFraction
+        }
+
+        return CGPoint(x: x, y: y)
+    }
+
+    static func dockPosition(
+        forProjectedPoint point: CGPoint,
+        velocity: CGSize,
+        cardSize: CGSize,
+        safeBounds: CGRect
+    ) -> InAppMiniPlayerDockPosition {
+        let edge: InAppMiniPlayerHorizontalEdge = point.x < safeBounds.midX ? .leading : .trailing
+        guard cardSize.height < safeBounds.height else {
+            return InAppMiniPlayerDockPosition(edge: edge, verticalFraction: 0.5)
+        }
+
+        let halfH = cardSize.height / 2
+        let minY = safeBounds.minY + halfH
+        let maxY = safeBounds.maxY - halfH
+        let span = maxY - minY
+        guard span > 0 else {
+            return InAppMiniPlayerDockPosition(edge: edge, verticalFraction: 0.5)
+        }
+
+        let rawY = point.y.isFinite ? point.y : safeBounds.midY
+        let clampedY = min(max(rawY, minY), maxY)
+        let allowsMagnetism = velocity.height.isFinite && abs(velocity.height) < verticalEdgeMagnetismMaxVelocity
+
+        let topDistance = clampedY - minY
+        let bottomDistance = maxY - clampedY
+        let fraction: CGFloat
+        if allowsMagnetism && topDistance <= verticalEdgeMagnetismDistance && topDistance <= bottomDistance {
+            fraction = 0
+        } else if allowsMagnetism && bottomDistance <= verticalEdgeMagnetismDistance {
+            fraction = 1
+        } else {
+            fraction = topDistance / span
+        }
+
+        return InAppMiniPlayerDockPosition(edge: edge, verticalFraction: fraction)
+    }
+
     static func nearestCorner(
         forProjectedPoint point: CGPoint,
         safeBounds: CGRect
@@ -224,11 +349,35 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
 @MainActor final class InAppMiniPlayerCoordinator: ObservableObject {
     static let shared = InAppMiniPlayerCoordinator()
     static let cornerDefaultsKey = "cc.bili.inAppMiniPlayer.corner"
+    static let dockEdgeDefaultsKey = "cc.bili.inAppMiniPlayer.dockEdge"
+    static let verticalFractionDefaultsKey = "cc.bili.inAppMiniPlayer.verticalFraction"
+
+    private var isSyncingPosition = false
 
     @Published private(set) var activeSession: SystemMiniPlayerCoordinator.RetainedSession?
     @Published var corner: InAppMiniPlayerCorner {
         didSet {
             userDefaults.set(corner.rawValue, forKey: Self.cornerDefaultsKey)
+            guard !isSyncingPosition else { return }
+            isSyncingPosition = true
+            defer { isSyncingPosition = false }
+            let synced = InAppMiniPlayerDockPosition.from(corner: corner)
+            if dockPosition != synced {
+                dockPosition = synced
+            }
+        }
+    }
+    @Published var dockPosition: InAppMiniPlayerDockPosition {
+        didSet {
+            userDefaults.set(dockPosition.edge.rawValue, forKey: Self.dockEdgeDefaultsKey)
+            userDefaults.set(Double(dockPosition.verticalFraction), forKey: Self.verticalFractionDefaultsKey)
+            guard !isSyncingPosition else { return }
+            isSyncingPosition = true
+            defer { isSyncingPosition = false }
+            let nearest = dockPosition.nearestCorner
+            if corner != nearest {
+                corner = nearest
+            }
         }
     }
     @Published private(set) var restoringPlayerID: ObjectIdentifier?
@@ -250,12 +399,26 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
 
     init(userDefaults: UserDefaults = .standard) {
         self.userDefaults = userDefaults
+        let storedCorner: InAppMiniPlayerCorner
         if let rawValue = userDefaults.string(forKey: Self.cornerDefaultsKey),
             let stored = InAppMiniPlayerCorner(rawValue: rawValue)
         {
-            self.corner = stored
+            storedCorner = stored
         } else {
-            self.corner = .bottomTrailing
+            storedCorner = .bottomTrailing
+        }
+
+        if let edgeRaw = userDefaults.string(forKey: Self.dockEdgeDefaultsKey),
+            let edge = InAppMiniPlayerHorizontalEdge(rawValue: edgeRaw),
+            userDefaults.object(forKey: Self.verticalFractionDefaultsKey) != nil
+        {
+            let fraction = CGFloat(userDefaults.double(forKey: Self.verticalFractionDefaultsKey))
+            let restored = InAppMiniPlayerDockPosition(edge: edge, verticalFraction: fraction)
+            self.dockPosition = restored
+            self.corner = restored.nearestCorner
+        } else {
+            self.corner = storedCorner
+            self.dockPosition = .from(corner: storedCorner)
         }
     }
 
@@ -407,8 +570,13 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
         func resetForTesting(defaultCorner: InAppMiniPlayerCorner = .bottomTrailing) {
             shouldAllowBeginForTesting = nil
             close(flushHistory: false)
+            isSyncingPosition = true
             corner = defaultCorner
+            dockPosition = .from(corner: defaultCorner)
+            isSyncingPosition = false
             userDefaults.removeObject(forKey: Self.cornerDefaultsKey)
+            userDefaults.removeObject(forKey: Self.dockEdgeDefaultsKey)
+            userDefaults.removeObject(forKey: Self.verticalFractionDefaultsKey)
         }
     #endif
 }

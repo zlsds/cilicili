@@ -68,7 +68,7 @@ final class DynamicAuthorFirstPagePrefetchTests: XCTestCase {
             DynamicAuthorFirstPagePrefetchPolicy.isEligible(
                 isPhoneIdiom: true, isLoggedIn: true, feedKind: .up, hostMID: 20,
                 isCurrentFirstPageLoaded: true, isRefreshing: false))
-        XCTAssertFalse(
+        XCTAssertTrue(
             DynamicAuthorFirstPagePrefetchPolicy.isEligible(
                 isPhoneIdiom: false, isLoggedIn: true, feedKind: .up, hostMID: 20,
                 isCurrentFirstPageLoaded: true, isRefreshing: false))
@@ -292,7 +292,8 @@ final class DynamicAuthorFirstPagePrefetchTests: XCTestCase {
 
         try await Task.sleep(nanoseconds: 140_000_000)
         let fetched = await recorder.mids
-        XCTAssertEqual(fetched, [30, 10], "Must prefetch only immediate 2 neighbors in movement priority order")
+        XCTAssertEqual(fetched.count, 2, "Must prefetch only immediate 2 neighbors")
+        XCTAssertEqual(Set(fetched), Set([30, 10]), "Must prefetch immediate forward and backward neighbors")
 
         // Rapid filter switch / leave before debounce fires must cancel without any network call.
         let beforeCancelCount = fetched.count

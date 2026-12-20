@@ -125,6 +125,14 @@ import XCTest
             isPad: false,
             isCompactWidth: true
         )
+        XCTAssertGreaterThanOrEqual(
+            InAppMiniPlayerLayoutPolicy.phoneTopClearance, 44,
+            "Phone top clearance must clear navigation bar above hardware safe area"
+        )
+        XCTAssertGreaterThanOrEqual(
+            InAppMiniPlayerLayoutPolicy.padTopClearance, 56,
+            "iPad top clearance must clear floating top TabBar above hardware safe area"
+        )
         XCTAssertEqual(withTabBar.minX, 12, accuracy: 0.5)
         XCTAssertEqual(withTabBar.minY, 59 + InAppMiniPlayerLayoutPolicy.phoneTopClearance, accuracy: 0.5)
         XCTAssertEqual(
@@ -643,6 +651,88 @@ import XCTest
             api: api,
             libraryStore: libraryStore
         )
+    }
+
+    func testDockPositionAllowsFreeVerticalYWithEdgeMagnetismAndFastFlickBypass() {
+        let safeBounds = CGRect(x: 12, y: 71, width: 366, height: 671)
+        let cardSize = CGSize(width: 184, height: 104)
+        let minY = safeBounds.minY + cardSize.height / 2
+        let maxY = safeBounds.maxY - cardSize.height / 2
+
+        let midDock = InAppMiniPlayerLayoutPolicy.dockPosition(
+            forProjectedPoint: CGPoint(x: 80, y: safeBounds.midY),
+            velocity: .zero,
+            cardSize: cardSize,
+            safeBounds: safeBounds
+        )
+        XCTAssertEqual(midDock.edge, .leading)
+        XCTAssertEqual(midDock.verticalFraction, 0.5, accuracy: 0.01)
+
+        let topMagnet = InAppMiniPlayerLayoutPolicy.dockPosition(
+            forProjectedPoint: CGPoint(x: 340, y: minY + 18),
+            velocity: CGSize(width: 0, height: 80),
+            cardSize: cardSize,
+            safeBounds: safeBounds
+        )
+        XCTAssertEqual(topMagnet.edge, .trailing)
+        XCTAssertEqual(topMagnet.verticalFraction, 0, accuracy: 0.0001)
+
+        let bottomMagnet = InAppMiniPlayerLayoutPolicy.dockPosition(
+            forProjectedPoint: CGPoint(x: 340, y: maxY - 20),
+            velocity: CGSize(width: 0, height: 120),
+            cardSize: cardSize,
+            safeBounds: safeBounds
+        )
+        XCTAssertEqual(bottomMagnet.edge, .trailing)
+        XCTAssertEqual(bottomMagnet.verticalFraction, 1, accuracy: 0.0001)
+
+        let fastFlick = InAppMiniPlayerLayoutPolicy.dockPosition(
+            forProjectedPoint: CGPoint(x: 340, y: minY + 18),
+            velocity: CGSize(width: 0, height: 420),
+            cardSize: cardSize,
+            safeBounds: safeBounds
+        )
+        XCTAssertEqual(fastFlick.edge, .trailing)
+        XCTAssertGreaterThan(fastFlick.verticalFraction, 0)
+        XCTAssertLessThan(fastFlick.verticalFraction, 0.1)
+    }
+
+    @MainActor
+    func testCoordinatorPersistsDockPositionAndSyncsWithCorner() {
+        let suiteName = "InAppMiniPlayerTests.dockPosition.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let coordinator = InAppMiniPlayerCoordinator(userDefaults: defaults)
+        coordinator.dockPosition = InAppMiniPlayerDockPosition(edge: .leading, verticalFraction: 0.35)
+        XCTAssertEqual(coordinator.corner, .topLeading)
+
+        let restored = InAppMiniPlayerCoordinator(userDefaults: defaults)
+        XCTAssertEqual(restored.dockPosition.edge, .leading)
+        XCTAssertEqual(restored.dockPosition.verticalFraction, 0.35, accuracy: 0.0001)
+        XCTAssertEqual(restored.corner, .topLeading)
+
+        restored.corner = .bottomTrailing
+        XCTAssertEqual(restored.dockPosition.edge, .trailing)
+        XCTAssertEqual(restored.dockPosition.verticalFraction, 1.0, accuracy: 0.0001)
+    }
+
+    func testMergedSafeAreaInsetsPreservesWindowEdgesWhenProxyIsPartial() {
+        let partialProxy = EdgeInsets(top: 0, leading: 59, bottom: 0, trailing: 0)
+        let windowInsets = EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 59)
+        let merged = InAppMiniPlayerLayoutPolicy.mergedSafeAreaInsets(proxy: partialProxy, window: windowInsets)
+        XCTAssertEqual(merged.top, 59, accuracy: 0.001)
+        XCTAssertEqual(merged.leading, 59, accuracy: 0.001)
+        XCTAssertEqual(merged.bottom, 34, accuracy: 0.001)
+        XCTAssertEqual(merged.trailing, 59, accuracy: 0.001)
+
+        var dock = InAppMiniPlayerDockPosition(edge: .leading, verticalFraction: 0.3)
+        dock.verticalFraction = .nan
+        XCTAssertEqual(dock.verticalFraction, 0.5, accuracy: 0.0001)
+        dock.verticalFraction = 2.4
+        XCTAssertEqual(dock.verticalFraction, 1.0, accuracy: 0.0001)
+        dock.verticalFraction = -0.3
+        XCTAssertEqual(dock.verticalFraction, 0.0, accuracy: 0.0001)
     }
 }
 

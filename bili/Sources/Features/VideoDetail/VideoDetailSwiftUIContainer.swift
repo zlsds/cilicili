@@ -1658,10 +1658,17 @@ struct VideoRotationFrameReportFloatingWindow: View {
                     suppressesRotationAnimation
                 ).zIndex(2)
             } else if isMiniPlayerTransferred {
+                let transitionCoverURL =
+                    viewModel.playbackTransitionFallbackCoverURL ?? viewModel.playbackTransitionCoverURL()
                 ZStack {
                     Color.black
                     if let snapshot = viewModel.playbackTransitionSnapshot {
                         Image(uiImage: snapshot.image).resizable().aspectRatio(contentMode: .fit)
+                    } else if viewModel.detail.pic != nil || transitionCoverURL != nil {
+                        VideoDetailTransitionCoverPlaceholder(
+                            rawCoverURL: viewModel.detail.pic, fallbackURL: transitionCoverURL,
+                            showsChromeSkeleton: false, showsProgress: false
+                        )
                     }
                 }.clipped().frame(width: layout.playerFrame.width, height: layout.playerFrame.height).position(
                     x: layout.playerFrame.midX, y: layout.playerFrame.midY

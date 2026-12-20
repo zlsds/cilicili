@@ -232,7 +232,7 @@ nonisolated final class HomeFeedSnapshotStorage: HomeFeedSnapshotStoring, @unche
         let videos: [VideoItem]
         let marker: Int?
     }
-    private let queue = DispatchQueue(label: "cc.bili.home-snapshots", qos: .utility)
+    private let queue = DispatchQueue(label: "cc.bili.home-snapshots", qos: .userInitiated)
     private let delay: TimeInterval
     private let read: @Sendable (HomeFeedSnapshotContext) -> HomeFeedSnapshotRestore?
     private let write: @Sendable ([VideoItem], HomeFeedSnapshotContext, Int?) -> Void

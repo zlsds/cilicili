@@ -1031,6 +1031,12 @@ enum PlayerScrubInteractionSource: String, Sendable {
         rememberUsablePlaybackSnapshotImage(image)
         return PlaybackTransitionSnapshot(image: image, isVideoFrame: false)
     }
+    func makeCachedPlaybackTransitionSnapshot() -> PlaybackTransitionSnapshot? {
+        guard !isTerminated, let image = lastUsablePlaybackSnapshotImage, !image.biliLooksLikeBlackFrame else {
+            return nil
+        }
+        return PlaybackTransitionSnapshot(image: image, isVideoFrame: false)
+    }
     func makeCurrentVideoFrameTransitionSnapshot() -> PlaybackTransitionSnapshot? { makePlaybackTransitionSnapshot() }
     func makeCurrentVisibleSurfaceTransitionSnapshot() -> PlaybackTransitionSnapshot? {
         guard !isTerminated else { return nil }

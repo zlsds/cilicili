@@ -143,10 +143,10 @@ private enum RecommendationUndoRecord {
                 isRefreshing = false
             }
         }
-        await ResourceLoadingForegroundPriorityGate.shared.beginFirstScreenPriorityWindow(for: .home)
-        guard revision == requestRevision, mode == requestedMode, !Task.isCancelled else { return }
+        Task { await ResourceLoadingForegroundPriorityGate.shared.beginFirstScreenPriorityWindow(for: .home) }
+        guard !Task.isCancelled else { return }
         let snapshotCoordinator = self.snapshotCoordinator
-        let snapshotTask = Task { @MainActor [weak self] () -> Bool in
+        let snapshotTask = Task(priority: .userInitiated) { @MainActor [weak self] () -> Bool in
             guard let snapshot = await snapshotCoordinator.load(mode: requestedMode),
                 let self, !Task.isCancelled, revision == self.requestRevision,
                 self.mode == requestedMode, self.videos.isEmpty
@@ -157,7 +157,7 @@ private enum RecommendationUndoRecord {
             self.updateLastSeenMarkerIndex(snapshot.lastSeenMarkerIndex)
             self.isDisplayingColdStartSnapshot = true
             self.state = .loaded
-            self.mediaPreloadCoordinator.scheduleImagePrefetch(for: Array(filteredSnapshot.prefix(8)))
+            self.mediaPreloadCoordinator.scheduleImagePrefetch(for: filteredSnapshot)
             return true
         }
         do {
@@ -379,7 +379,7 @@ private enum RecommendationUndoRecord {
         updateLastSeenMarkerIndex(snapshot.lastSeenMarkerIndex)
         state = .loaded
         Task { await ResourceLoadingForegroundPriorityGate.shared.beginFirstScreenPriorityWindow(for: .home) }
-        mediaPreloadCoordinator.scheduleImagePrefetch(for: Array(snapshot.videos.prefix(8)))
+        mediaPreloadCoordinator.scheduleImagePrefetch(for: snapshot.videos)
         scheduleRecommendMetadataHydration(for: snapshot.videos, revision: revision, reason: "restore")
     }
     func performRecommendationFeedback(
@@ -650,7 +650,7 @@ private enum RecommendationUndoRecord {
         ].joined(separator: "|")
         let api = pageCoordinator.api
         recommendMetadataHydrationTasks[taskKey]?.cancel()
-        recommendMetadataHydrationTasks[taskKey] = Task(priority: .medium) {
+        recommendMetadataHydrationTasks[taskKey] = Task(priority: .utility) {
             [weak self, api, batchCandidates, batchIDs, policy, revision, taskKey] in
             let foregroundDelay = await ResourceLoadingForegroundPriorityGate.shared.backgroundDelayNanoseconds(
                 for: .home)

@@ -162,7 +162,7 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         guard !plan.coverSources.isEmpty else { return }
         let sources = plan.coverSources
         let targetSize = plan.coverTargetPixelSize
-        imagePrefetchTask = Task(priority: .utility) {
+        imagePrefetchTask = Task(priority: .userInitiated) {
             await RemoteImageCache.shared.prefetch(
                 sources, targetPixelSize: targetSize,
                 maximumConcurrentLoads: HomeFeedImagePrefetchPolicy.maximumConcurrentLoads(
