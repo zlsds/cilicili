@@ -2,6 +2,14 @@
 
 更新于 2026-12-21（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-21 每日必看接入低阈值下拉刷新与同手势防重复换批（Build 1077，分支 `feat/lilite-polish-and-core-upgrades`）
+
+- **改动范围**（基于 `507b9fd9` Build `1076`，6 处目标同步升至 `2.2.3 (1077)`）：
+  - `DailyPicksView.swift`、`DailyPicksViewModel.swift`、`LowThresholdPullToRefreshTests.swift`：为「每日必看」接入与「推荐」「热门」完全一致的 `LowThresholdPullToRefreshBridge`（52pt 顶部回弹阈值 + 42pt 纵向下拉门槛），将下拉刷新门槛统一至全站一致水平；新增 `DailyPicksPresentationPolicy.shouldAcceptPullRefresh`（`0.8s` 同手势去重 + 在途互斥 + 本地换批 180ms 最小刷新态保持），避免本地缓存秒切批次后继续下拉二次触发原生 `.refreshable` 连续跳两批或重复震动。
+- **独立审查（Gemini Helium High）**：**PASS（0 P0 / 0 P1）**，硬红线全通过。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3，复用 `mpv_sim_stubs.o`）**：`LowThresholdPullToRefreshTests`、`DailyPicksTests` **100% PASSED（0 失败）**。
+- **待真机验收**：提交推送 `fork` 并经 `sideload-resign.py` 打包安装 `2.2.3 (1077)` 至 `Zeng’s iPhone` 与 `Duhan’s iPad`，实机验证「每日必看」下拉手感和「推荐」「热门」一致且不会单次拖拽连跳两批。
+
 ## 2026-12-21 首页默认顺序调回「推荐-每日必看-热门」并明确设置内横滑排序说明（Build 1076，分支 `feat/lilite-polish-and-core-upgrades`）
 
 - **改动范围**（基于 `e69e30bf` Build `1075`，6 处目标同步升至 `2.2.3 (1076)`）：

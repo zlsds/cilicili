@@ -910,7 +910,7 @@ nonisolated enum DailyPicksProfilePersona {
         await generateFromNetwork(forceResetShown: false, isPullRefresh: true, bypassSignalCache: bypassSignalCache)
     }
 
-    func refreshByRotatingBatch() async {
+    func refreshByRotatingBatch(playHaptic: Bool = true) async {
         if viewingArchiveDayKey != nil {
             viewingArchiveDayKey = nil
         }
@@ -922,10 +922,10 @@ nonisolated enum DailyPicksProfilePersona {
             await generateFromNetwork(forceResetShown: false, isPullRefresh: true)
             return
         }
-        await rotateBatch()
+        await rotateBatch(playHaptic: playHaptic)
     }
 
-    func rotateBatch() async {
+    func rotateBatch(playHaptic: Bool = true) async {
         let now = nowProvider()
         let dayKey = DailyPicksDayKey.string(for: now)
         let isSignedIn = sessionStore.isLoggedIn
@@ -947,7 +947,9 @@ nonisolated enum DailyPicksProfilePersona {
                 snapshot = nextSnapshot
                 diskStore.save(snapshot: nextSnapshot, poolCache: pool)
                 refreshDailyArchiveList(accountMID: accountMID, isSignedIn: isSignedIn)
-                Haptics.light()
+                if playHaptic {
+                    Haptics.light()
+                }
                 presentNotice(.info, "已换至第 \(nextSnapshot.batchIndex) 批每日推荐")
                 return
             }

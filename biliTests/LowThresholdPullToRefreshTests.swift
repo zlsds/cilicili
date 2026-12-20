@@ -100,4 +100,23 @@ final class LowThresholdPullToRefreshTests: XCTestCase {
                 horizontalTranslation: .nan,
                 isAlreadyRefreshing: false))
     }
+
+    func testDailyPicksPullRefreshPolicyUsesLowThresholdAndDeduplicatesSameDragTriggers() {
+        XCTAssertTrue(DailyPicksPresentationPolicy.usesLowThresholdPullToRefresh)
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertTrue(
+            DailyPicksPresentationPolicy.shouldAcceptPullRefresh(
+                now: base, lastAcceptedAt: nil, isInFlight: false))
+        XCTAssertFalse(
+            DailyPicksPresentationPolicy.shouldAcceptPullRefresh(
+                now: base, lastAcceptedAt: nil, isInFlight: true))
+        XCTAssertFalse(
+            DailyPicksPresentationPolicy.shouldAcceptPullRefresh(
+                now: base.addingTimeInterval(0.25), lastAcceptedAt: base, isInFlight: false))
+        XCTAssertTrue(
+            DailyPicksPresentationPolicy.shouldAcceptPullRefresh(
+                now: base.addingTimeInterval(DailyPicksPresentationPolicy.pullRefreshDeduplicationInterval + 0.001),
+                lastAcceptedAt: base,
+                isInFlight: false))
+    }
 }

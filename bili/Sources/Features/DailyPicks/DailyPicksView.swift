@@ -7,7 +7,20 @@ enum DailyPicksPresentationPolicy {
     static let settingsToolbarAccessibilityLabel = "每日必看设置"
     static let showsTopBarAvatarAlongsideSettings = true
     static let usesPullRefreshToRotateBatch = true
+    nonisolated static let usesLowThresholdPullToRefresh = true
+    nonisolated static let pullRefreshDeduplicationInterval: TimeInterval = 0.8
+    nonisolated static let pullRefreshMinimumIndicatorDurationNanoseconds: UInt64 = 180_000_000
     static let minimumTapTargetHeight: CGFloat = 44
+
+    nonisolated static func shouldAcceptPullRefresh(
+        now: Date,
+        lastAcceptedAt: Date?,
+        isInFlight: Bool
+    ) -> Bool {
+        guard !isInFlight else { return false }
+        guard let lastAcceptedAt else { return true }
+        return now.timeIntervalSince(lastAcceptedAt) >= pullRefreshDeduplicationInterval
+    }
     static let summaryBottomSpacing: CGFloat = 18
     static let headerToGridSpacing: CGFloat = 12
     static let sectionSpacing: CGFloat = 28
@@ -279,6 +292,8 @@ struct DailyPicksView: View {
     @State private var isAtTop = true
     @State private var programmaticRefreshRequestID = 0
     @State private var lastReselectionScrollToTopAt: Date?
+    @State private var isPullRefreshInFlight = false
+    @State private var lastPullRefreshAcceptedAt: Date?
 
     private var effectiveLayout: HomeFeedLayout {
         let configuredLayout = runtimeSettings.currentSnapshot(fallback: dependencies.libraryStore).homeFeedLayout
@@ -653,8 +668,16 @@ struct DailyPicksView: View {
             .background {
                 NativeFeedRefreshControlTrigger(
                     requestID: programmaticRefreshRequestID,
-                    action: { await viewModel.refreshByRotatingBatch() }
+                    action: { await performPullToRefresh(playHaptic: true) }
                 ).frame(width: 0, height: 0)
+                LowThresholdPullToRefreshBridge(
+                    isEnabled: isPagerPageActive && !viewModel.isRefreshing && !viewModel.isLoading
+                        && !isPullRefreshInFlight,
+                    action: { await performPullToRefresh(playHaptic: false) }
+                )
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
                 PagerScrollsToTopBehavior(isEnabled: isPagerPageActive)
                     .frame(width: 0, height: 0)
             }
@@ -740,7 +763,27 @@ struct DailyPicksView: View {
             await viewModel.loadIfNeeded()
         }
         .refreshable {
-            await viewModel.refreshByRotatingBatch()
+            await performPullToRefresh(playHaptic: true)
+        }
+    }
+
+    @MainActor private func performPullToRefresh(playHaptic: Bool) async {
+        let now = Date()
+        guard DailyPicksPresentationPolicy.shouldAcceptPullRefresh(
+            now: now,
+            lastAcceptedAt: lastPullRefreshAcceptedAt,
+            isInFlight: isPullRefreshInFlight)
+        else { return }
+        lastPullRefreshAcceptedAt = now
+        isPullRefreshInFlight = true
+        defer { isPullRefreshInFlight = false }
+        let startedAt = ContinuousClock.now
+        await viewModel.refreshByRotatingBatch(playHaptic: playHaptic)
+        let elapsed = startedAt.duration(to: .now)
+        let minDuration = Duration.nanoseconds(
+            Int64(DailyPicksPresentationPolicy.pullRefreshMinimumIndicatorDurationNanoseconds))
+        if elapsed < minDuration {
+            try? await Task.sleep(for: minDuration - elapsed)
         }
     }
 

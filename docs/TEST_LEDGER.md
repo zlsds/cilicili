@@ -233,4 +233,9 @@ ade203767f439200dbd3ae7bd423ed2cf1127a39923a5405b00fb21c168a977e  boost-flagoff.
 - 2026-12-21 04:40 CST · **2.2.3 (1076) 首页默认顺序调整为「推荐-每日必看-热门」并完善「首页自定义」横滑排序提示（分支 `feat/lilite-polish-and-core-upgrades`）**：
   - 改动范围（基于 `e69e30bf` Build `1075`，6 处构建号升至 `1076`）：`HomePageOption.defaultOrder` / `HomePageSelection.menuOrder` 设为 `推荐 → 每日必看 → 热门 → 直播 → 视频流`；`LibraryStore` 一次性迁移两版历史未改动默认顺序（保留用户自定义）；`MineSettingsViews` 明确拖拽排序同时控制横滑与菜单顺序。
   - **模拟器验证（`iPhone 18 Pro Max` `CA22434A-C1FF-4A1B-B773-435E08CB64CF`，iOS 27.3，复用 `mpv_sim_stubs.o`）**：`HomeFeedModeSwitchTests`、`RetainedPagerDeckTests` **100% PASSED（0 失败）**。
+  - **双机装机回执（2026-12-21 04:45 CST）**：`2.2.3 (1076)`（commit `507b9fd9`，`ipaSha256: 4d154326e88d`）已推送至 `fork` 并经 `sideload-resign.py` 装入 `Zeng’s iPhone` 与 `Duhan’s iPad`。
+
+- 2026-12-21 05:27 CST · **2.2.3 (1077) 每日必看接入低阈值下拉刷新统一全站刷新手感（分支 `feat/lilite-polish-and-core-upgrades`）**：
+  - 改动范围（基于 `507b9fd9` Build `1076`，6 处构建号升至 `1077`）：`DailyPicksView` 接入与 `HomeFeedScrollView` 相同的 `LowThresholdPullToRefreshBridge`（52pt 阈值），并增加 `0.8s` 同手势防双触发、180ms 最小刷新态保持及 `playHaptic` 去重，防止本地秒换批时触发原生 `.refreshable` 连跳两批与双次震动。
+  - **模拟器验证（`iPhone 18 Pro Max` `CA22434A-C1FF-4A1B-B773-435E08CB64CF`，iOS 27.3，复用 `mpv_sim_stubs.o`）**：`LowThresholdPullToRefreshTests`、`DailyPicksTests` **100% PASSED（0 失败）**。
   - **待真机验收**：提交推送 `fork` 并经 `sideload-resign.py` 编译安装至 `Zeng’s iPhone` 与 `Duhan’s iPad`。
