@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import SwiftUI
+import UIKit
 import XCTest
 
 @testable import bili
@@ -313,6 +314,93 @@ final class PlayerEndedOverlayPolicyTests: XCTestCase {
         controller.reset()
         XCTAssertEqual(controller.mode, .hidden)
         XCTAssertFalse(controller.isDismissedForCurrentEnd)
+    }
+
+    @MainActor func testIPadThreeCardInlineOverlayVerticallyCentered() async throws {
+        let size = CGSize(width: 800, height: 420)
+        let frame = try await measureOverlayContentFrame(
+            playerSize: size,
+            candidateCount: 3)
+        XCTAssertGreaterThan(frame.height, 80, "Expected non-zero rendered content height")
+        XCTAssertLessThan(frame.height, size.height - 40, "Expected 3-card row to fit comfortably inside 800x420")
+        XCTAssertEqual(frame.midY, size.height / 2, accuracy: 8, "3-card iPad inline overlay should be vertically centered")
+        XCTAssertGreaterThan(frame.minY, 40, "3-card iPad inline overlay must not stick to top padding")
+        XCTAssertEqual(frame.midX, size.width / 2, accuracy: 4, "3-card iPad inline overlay should be horizontally centered")
+    }
+
+    @MainActor func testIPadFullscreenThreeAndSixCardOverlayVerticallyCentered() async throws {
+        let size = CGSize(width: 1194, height: 834)
+        let threeCardFrame = try await measureOverlayContentFrame(
+            playerSize: size,
+            candidateCount: 3)
+        XCTAssertEqual(
+            threeCardFrame.midY, size.height / 2, accuracy: 8,
+            "3-card iPad fullscreen overlay should be vertically centered")
+        XCTAssertGreaterThan(threeCardFrame.minY, 150, "3-card iPad fullscreen overlay must not stick near top edge")
+
+        let sixCardFrame = try await measureOverlayContentFrame(
+            playerSize: size,
+            candidateCount: 6)
+        XCTAssertEqual(
+            sixCardFrame.midY, size.height / 2, accuracy: 8,
+            "6-card iPad fullscreen overlay should be vertically centered")
+        XCTAssertGreaterThan(sixCardFrame.minY, 60, "6-card iPad fullscreen overlay must not stick near top edge")
+    }
+
+    @MainActor func testIPadTwoCardPartialRowStaysCentered() async throws {
+        let size = CGSize(width: 800, height: 420)
+        let frame = try await measureOverlayContentFrame(
+            playerSize: size,
+            candidateCount: 2)
+        XCTAssertEqual(frame.midY, size.height / 2, accuracy: 8, "2-card partial row should be vertically centered")
+        XCTAssertEqual(frame.midX, size.width / 2, accuracy: 4, "2-card partial row should be horizontally centered")
+    }
+
+    @MainActor private func measureOverlayContentFrame(
+        playerSize: CGSize,
+        safeAreaInsets: EdgeInsets = EdgeInsets(),
+        candidateCount: Int
+    ) async throws -> CGRect {
+        let candidates = (0..<candidateCount).map { idx in
+            let video = makeVideo(bvid: "BV1END\(idx)", aid: 1000 + idx, cid: 2000 + idx)
+            return PlayerEndedOverlayCandidate(
+                id: "bvid:bv1end\(idx)",
+                title: "测试推荐视频标题 \(idx + 1)",
+                subtitle: "测试UP主",
+                durationSeconds: 180 + idx * 30,
+                viewCount: 12_345 + idx * 1000,
+                target: .relatedVideo(video))
+        }
+        var reportedFrame: CGRect = .zero
+        let overlay = PlayerEndedRecommendationOverlay(
+            mode: .recommendations(candidates: candidates, caption: "播放完成"),
+            isLoadingCandidates: false,
+            playerSize: playerSize,
+            safeAreaInsets: safeAreaInsets,
+            onReplay: {},
+            onSelectCandidate: { _ in },
+            onCancelCountdown: {},
+            onDismiss: {},
+            onContentFrameChange: { reportedFrame = $0 }
+        )
+        .frame(width: playerSize.width, height: playerSize.height)
+
+        let window = UIWindow(frame: CGRect(origin: .zero, size: playerSize))
+        let host = UIHostingController(rootView: overlay)
+        host.view.frame = CGRect(origin: .zero, size: playerSize)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while reportedFrame.height <= 1 && ContinuousClock.now < deadline {
+            host.view.layoutIfNeeded()
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        window.isHidden = true
+        window.rootViewController = nil
+        return reportedFrame
     }
 
     private func makeVideo(

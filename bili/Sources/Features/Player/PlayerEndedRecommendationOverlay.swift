@@ -51,6 +51,7 @@ struct PlayerEndedRecommendationOverlay: View {
     let onSelectCandidate: (PlayerEndedOverlayCandidate) -> Void
     let onCancelCountdown: () -> Void
     let onDismiss: () -> Void
+    var onContentFrameChange: ((CGRect) -> Void)? = nil
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -113,16 +114,31 @@ struct PlayerEndedRecommendationOverlay: View {
                 .contentShape(Rectangle())
                 .onTapGesture { }
 
-            VStack(spacing: layoutSpec.mode == .compactSingle ? 10 : 14) {
-                headerBar
-                contentArea
+            GeometryReader { viewport in
+                let safeWidth = max(0, viewport.size.width - horizontalPadding * 2)
+                let resolvedContentWidth = maxContentWidth.map { min(safeWidth, $0) } ?? safeWidth
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: layoutSpec.mode == .compactSingle ? 10 : 14) {
+                        headerBar
+                        contentArea(availableWidth: resolvedContentWidth)
+                    }
+                    .frame(width: resolvedContentWidth > 0 ? resolvedContentWidth : nil)
+                    .modifier(
+                        PlayerEndedOverlayFrameReporter(
+                            coordinateSpaceName: "PlayerEndedOverlayViewport",
+                            onChange: onContentFrameChange))
+                    .padding(.leading, horizontalPadding)
+                    .padding(.trailing, horizontalPadding)
+                    .padding(.top, topPadding)
+                    .padding(.bottom, bottomPadding)
+                    .frame(
+                        minWidth: viewport.size.width,
+                        minHeight: viewport.size.height,
+                        alignment: .center)
+                }
+                .scrollBounceBehavior(.basedOnSize)
             }
-            .frame(maxWidth: maxContentWidth)
-            .padding(.leading, horizontalPadding)
-            .padding(.trailing, horizontalPadding)
-            .padding(.top, topPadding)
-            .padding(.bottom, bottomPadding)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            .coordinateSpace(.named("PlayerEndedOverlayViewport"))
         }
         .environment(\.colorScheme, .dark)
         .onAppear {
@@ -201,12 +217,15 @@ struct PlayerEndedRecommendationOverlay: View {
         }
     }
 
-    @ViewBuilder private var contentArea: some View {
+    @ViewBuilder private func contentArea(availableWidth: CGFloat) -> some View {
         if let first = visibleCandidates.first {
             if layoutSpec.mode == .compactSingle {
                 compactSingleCard(candidate: first)
             } else {
-                candidateGrid(candidates: visibleCandidates, columns: layoutSpec.columns)
+                candidateGrid(
+                    candidates: visibleCandidates,
+                    columns: layoutSpec.columns,
+                    availableWidth: availableWidth)
             }
         } else if isLoadingCandidates {
             VStack(spacing: 8) {
@@ -216,7 +235,8 @@ struct PlayerEndedRecommendationOverlay: View {
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.75))
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
         } else {
             VStack(spacing: 6) {
                 Image(systemName: "film.stack")
@@ -226,7 +246,8 @@ struct PlayerEndedRecommendationOverlay: View {
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.7))
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
         }
     }
 
@@ -317,19 +338,46 @@ struct PlayerEndedRecommendationOverlay: View {
         .accessibilityLabel(accessibilityLabel(for: candidate, isCountdownTarget: isHighlighted))
     }
 
-    private func candidateGrid(candidates: [PlayerEndedOverlayCandidate], columns: Int) -> some View {
+    private func candidateGrid(
+        candidates: [PlayerEndedOverlayCandidate],
+        columns: Int,
+        availableWidth: CGFloat
+    ) -> some View {
+        let safeColumns = max(columns, 1)
         let spacing: CGFloat = layoutSpec.mode == .largeGrid ? 14 : 10
-        let gridColumns = Array(repeating: GridItem(.flexible(), spacing: spacing, alignment: .top), count: columns)
-        return ScrollView(.vertical, showsIndicators: false) {
-            LazyVGrid(columns: gridColumns, spacing: spacing) {
-                ForEach(Array(candidates.enumerated()), id: \.element.id) { index, candidate in
-                    let isCountdownTarget = index == 0 && countdownInfo?.target.id == candidate.id
-                    gridCard(candidate: candidate, isCountdownTarget: isCountdownTarget)
-                }
-            }
-            .frame(maxWidth: .infinity)
+        let rows: [[PlayerEndedOverlayCandidate]] = stride(from: 0, to: candidates.count, by: safeColumns).map {
+            Array(candidates[$0..<min($0 + safeColumns, candidates.count)])
         }
-        .scrollBounceBehavior(.basedOnSize)
+        let slotWidth: CGFloat? = {
+            guard availableWidth > 0 else { return nil }
+            let totalSpacing = spacing * CGFloat(max(safeColumns - 1, 0))
+            let width = (availableWidth - totalSpacing) / CGFloat(safeColumns)
+            return width > 1 ? width : nil
+        }()
+
+        return VStack(spacing: spacing) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
+                HStack(alignment: .top, spacing: spacing) {
+                    ForEach(Array(row.enumerated()), id: \.element.id) { colIndex, candidate in
+                        let flatIndex = rowIndex * safeColumns + colIndex
+                        let isCountdownTarget = flatIndex == 0 && countdownInfo?.target.id == candidate.id
+                        gridCard(candidate: candidate, isCountdownTarget: isCountdownTarget)
+                            .frame(width: slotWidth, alignment: .top)
+                            .frame(maxWidth: slotWidth == nil ? .infinity : nil, alignment: .top)
+                    }
+                    if rows.count > 1, row.count < safeColumns {
+                        ForEach(0..<(safeColumns - row.count), id: \.self) { _ in
+                            Color.clear
+                                .frame(width: slotWidth, height: 0)
+                                .frame(maxWidth: slotWidth == nil ? .infinity : nil)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .center)
+            }
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private func gridCard(candidate: PlayerEndedOverlayCandidate, isCountdownTarget: Bool) -> some View {
@@ -368,7 +416,7 @@ struct PlayerEndedRecommendationOverlay: View {
                 Text(candidate.title)
                     .font(.system(size: isCompactGrid ? 11.5 : 12.5, weight: .medium))
                     .foregroundStyle(.white)
-                    .lineLimit(2)
+                    .lineLimit(2, reservesSpace: true)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -428,6 +476,23 @@ struct PlayerEndedRecommendationOverlay: View {
         if let meta = compactMetadataLine(for: candidate) { parts.append(meta) }
         if let duration = candidate.durationText { parts.append("时长 \(duration)") }
         return parts.joined(separator: "，")
+    }
+}
+
+private struct PlayerEndedOverlayFrameReporter: ViewModifier {
+    let coordinateSpaceName: String
+    let onChange: ((CGRect) -> Void)?
+
+    func body(content: Content) -> some View {
+        if let onChange {
+            content.onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .named(coordinateSpaceName))
+            } action: { newFrame in
+                onChange(newFrame)
+            }
+        } else {
+            content
+        }
     }
 }
 

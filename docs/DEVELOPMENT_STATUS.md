@@ -2,6 +2,15 @@
 
 更新于 2026-12-20（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-20 片尾推荐浮层 iPad 居中排版修复（Build 1067，分支 `feat/lilite-polish-and-core-upgrades`）
+
+- **改动范围**（基于 `c4d9c7da` Build `1066`，6 处目标同步升至 `2.2.1 (1067)`）：
+  - **修复片尾推荐浮层在 iPad 3 卡片（及未满高网格）贴顶未居中问题**（`bili/Sources/Features/Player/PlayerEndedRecommendationOverlay.swift`）：移除 `candidateGrid` 内部占满高度且顶对齐的嵌套 `ScrollView` + `LazyVGrid`，改由外层单一 `ScrollView(.vertical)` 配合 `GeometryReader` 测得视口尺寸和 `.frame(minWidth: viewport.size.width, minHeight: viewport.size.height, alignment: .center)`，将标题栏与推荐卡片作为一个整体在安全区内垂直水平居中；多列单行不足列数（1–2 卡）水平居中且保持标准单列宽度，多行末行不足列数通过隐藏占位保持列对齐，标题使用 `.lineLimit(2, reservesSpace: true)` 统一卡片高度；内容超出视口高度时仍可平滑滚动。
+  - **单测补强**（`biliTests/PlayerEndedOverlayPolicyTests.swift`）：新增 `UIHostingController` 实测布局用例，验证 iPad 宽屏内联 `800×420` 3 卡、iPad 全屏 `1194×834` 3 卡/6 卡、以及 iPad 2 卡半行的真实垂直与水平居中坐标。
+- **独立审查（Gemini Helium High）**：**PASS（0 P0 / 0 P1）**，顺手将 `.coordinateSpace(name:)` 更新为无弃用警告的 `.coordinateSpace(.named(...))`。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3）**：`PlayerEndedOverlayPolicyTests` **11/11 PASSED，0 失败**。
+- **待真机验收**：尚未构建安装到 iPhone/iPad 真机（待用户确认装机后验证 iPad 横竖屏内联 3 卡与全屏 3/6 卡居中观感）。
+
 ## 2026-12-20 动态/小窗修复、播放器 `1B·2A·3A` 重构、`我的` 粉丝/关注、UP/个人主页横滑与离线缓存（Build 1066，分支 `feat/lilite-polish-and-core-upgrades`）
 
 - **改动范围**（基于 `87955778` Build `1065`，6 处目标同步升至 `2.2.1 (1066)`，5 路 Gemini Helium High 并行实现 + 独立 Gemini Helium High 交叉审查修复全部 2 个 P0 与 6 个 P1）：

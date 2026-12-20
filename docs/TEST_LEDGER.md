@@ -170,3 +170,9 @@ ade203767f439200dbd3ae7bd423ed2cf1127a39923a5405b00fb21c168a977e  boost-flagoff.
   - **独立审查（Gemini Helium High）**：检出 2 个 P0（AVPlayer 离线大段走远端流式通道、重启续传流元数据未校验）和 6 个 P1（HTTP 200 全量入内存 OOM、空 206 误完成、416 死循环、删后 extras 残留、未追踪 resume 任务存活 `clearAll()`、`立即画中画` 改写持久化开关及静默吞错），已全部修复并补充单测。确认零 `.toolbarVisibility(.hidden, for: .tabBar)`、零评论 IP 展示、4 个 MPV `@_silgen_name` ABI 钩子未改。
   - **模拟器验证（`iPhone 18 Pro Max`，iOS 27.3，复用 `mpv_sim_stubs.o`）**：19 组测试套件 **178/178 PASSED，0 失败，0 运行时警告**（含新增 `PlayerControlsLayoutRedesignTests`、`MineAccountRelationsTests`、`UploaderSpacePagerTests`、`OfflineVideoCacheTests` 及 `InAppMiniPlayerTests`、`RetainedPagerDeckTests`、`FeedChromeTitleStateTests`、`VideoDetailSurfaceHostTests/testPortraitFullscreenConstrainsControlsAndDanmakuToCenteredNineSixteenArea` 等；跳过 1 条与本次无关的 `3185485e` 遗留基线用例 `AppleHIGPartEightCraftTests/testAccountRoleBadgeAndCopyPolicyCoversMultiAccountIdentityAndLogoutWording`）。
   - **未测（待双机真机 smoke 验收）**：物理 iPhone 小窗左拖不消失与弹簧吸附、动态页标题固定/`仅投稿` 落位与 iPad 禁用横滑、iPhone/iPad 新播放器与两层更多抽屉布局、`我的` 粉丝/关注统计与列表操作、UP/个人主页连续横滑、以及离线缓存下载/断点续传/飞行模式双引擎本地播放。
+
+- 2026-12-20 22:32 CST · **2.2.1 (1067) 片尾推荐浮层 iPad 居中排版修复（分支 `feat/lilite-polish-and-core-upgrades`，本地提交待装机）**：
+  - 改动范围（基于 `c4d9c7da` Build `1066`，6 处构建号升至 `1067`）：修复 `PlayerEndedRecommendationOverlay.swift` 中嵌套 `ScrollView(.vertical)` 占满高度并将 iPad 3 卡（及未满高 6 卡）顶对齐的问题；改用外层单一 `ScrollView` + `GeometryReader` 视口最小尺寸 `alignment: .center` 与定宽行式网格，确保 1–6 卡在安全区内垂直水平居中且超高时仍可平滑滚动。
+  - **独立审查（Gemini Helium High）**：**PASS（0 P0 / 0 P1）**。
+  - **模拟器验证（`iPhone 18 Pro Max`，iOS 27.3，复用 `mpv_sim_stubs.o`）**：`PlayerEndedOverlayPolicyTests` **11/11 PASSED，0 失败**（含新增 iPad `800×420` 3 卡/2 卡、iPad `1194×834` 3 卡/6 卡 `UIHostingController` 真实居中坐标验证）。
+  - **未测（待真机装机后验收）**：物理 iPad 横竖屏非全屏 3 卡及全屏 3/6 卡片尾推荐居中效果。
