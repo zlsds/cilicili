@@ -3794,9 +3794,26 @@ struct LocalHLSBridge: Sendable {
     }
     private nonisolated static let maxBootstrapCombinedRangeBytes: Int64 = 256 * 1024
     private nonisolated static let maxBootstrapCombinedGapBytes: Int64 = 32 * 1024
+    nonisolated static func readLocalByteRange(_ range: HTTPByteRange, from url: URL) throws -> Data {
+        guard range.start >= 0, range.endInclusive >= range.start else {
+            throw PlayerEngineError.unsupportedMedia
+        }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        try handle.seek(toOffset: UInt64(range.start))
+        if range.endInclusive == .max {
+            return try handle.readToEnd() ?? Data()
+        }
+        let expectedLength = Int(clamping: range.length)
+        guard expectedLength > 0 else { return Data() }
+        return try handle.read(upToCount: expectedLength) ?? Data()
+    }
     fileprivate nonisolated static func fetchByteRange(_ range: HTTPByteRange, from url: URL, headers: [String: String])
         async throws -> Data {
-        try await VideoRangeCache.shared.cachedOrFetch(url: url, range: range) {
+        if url.isFileURL {
+            return try readLocalByteRange(range, from: url)
+        }
+        return try await VideoRangeCache.shared.cachedOrFetch(url: url, range: range) {
             try await fetchRemoteByteRangeWithRetry(range, from: url, headers: headers, policy: .default(for: range))
         }
     }
@@ -3817,6 +3834,14 @@ struct LocalHLSBridge: Sendable {
     ) async throws -> Data {
         let canonicalSourceURLs = urls.removingDuplicates()
         guard let primaryURL = canonicalSourceURLs.first else { throw PlayerEngineError.unsupportedMedia }
+        if let localURL = canonicalSourceURLs.first(where: \.isFileURL) {
+            let start = CACurrentMediaTime()
+            let data = try readLocalByteRange(range, from: localURL)
+            let elapsed = PlayerMetricsLog.elapsedMilliseconds(since: start)
+            await onFirstByte?(localURL, data.count, elapsed, CACurrentMediaTime())
+            await onComplete?(.cache, localURL, data.count, elapsed)
+            return data
+        }
         let networkClass = PlaybackEnvironment.current.networkClass
         let healthScope = PlaybackCDNRouteHealthScope.current(networkClass: networkClass)
         let sourceURLs = await HLSSourcePreferenceCache.shared.preferredURLs(
@@ -5911,7 +5936,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
             let fetchStart = CACurrentMediaTime()
             downloadStats.started()
             defer { downloadStats.finished(bytes: Int(clamping: fetchRange.length)) }
-            if shouldStreamRemoteRange(request: request, range: fetchRange, transform: transform) {
+            if shouldStreamRemoteRange(request: request, range: fetchRange, sourceURLs: sourceURLs, transform: transform) {
                 #if DEBUG
                     try await RecoveryRangeTaskContext.$current.withValue(recoveryTicket.map { .init(ticket: $0) }) {
                         try await streamRemoteByteRange(
@@ -6021,7 +6046,8 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         return .sequential
     }
     nonisolated private func shouldStreamRemoteRange(
-        request: HLSProxyRequest, range: HTTPByteRange, transform: HLSMediaSegmentTransform?) -> Bool {
+        request: HLSProxyRequest, range: HTTPByteRange, sourceURLs: [URL], transform: HLSMediaSegmentTransform?) -> Bool {
+        if sourceURLs.contains(where: \.isFileURL) { return false }
         if PlaybackDiagnosticsExperiment.forceNonStreamingRanges { return false }
         guard case nil = request.range else { return false }
         guard request.method == "GET" else { return false }

@@ -704,6 +704,7 @@ struct VideoDetailInlineQualityMenuControl: View {
     @ObservedObject var store: VideoDetailQualityControlRenderStore
     let metrics: PlayerNativeControlMetrics
     let isLandscape: Bool
+    var usesInlineMenu: Bool? = nil
     var usesStandaloneGlass = true
     let onPress: () -> Void
     let onMenuWillOpen: () -> Void
@@ -712,7 +713,8 @@ struct VideoDetailInlineQualityMenuControl: View {
     var body: some View {
         if store.hasQualityMenu {
             let button = VideoDetailInlineQualityMenuButton(
-                store: store, title: store.qualityInlineButtonTitle, metrics: metrics, isLandscape: isLandscape,
+                store: store, title: store.qualityInlineButtonTitle, metrics: metrics,
+                isLandscape: usesInlineMenu ?? isLandscape,
                 onPress: onPress, onMenuWillOpen: onMenuWillOpen, onMenuDidClose: onMenuDidClose,
                 selectPlayVariant: selectPlayVariant
             ).fixedSize(horizontal: true, vertical: false).frame(height: metrics.controlHeight)
@@ -819,7 +821,91 @@ private struct VideoDetailInlineQualityMenuButton: UIViewRepresentable {
     }
 }
 
-@MainActor private final class VideoDetailQualityMenuUIButton: UIButton {
+struct VideoDetailPlaybackSpeedMenuButton: UIViewRepresentable {
+    let playbackRate: BiliPlaybackRate
+    let metrics: PlayerNativeControlMetrics
+    let onMenuWillOpen: () -> Void
+    let onMenuDidClose: () -> Void
+    let onSelectRate: (BiliPlaybackRate) -> Void
+    private var displayTitle: String {
+        playbackRate == .x10 ? "倍速" : playbackRate.title
+    }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onMenuWillOpen: onMenuWillOpen, onMenuDidClose: onMenuDidClose, onSelectRate: onSelectRate)
+    }
+    func makeUIView(context: Context) -> VideoDetailQualityMenuUIButton {
+        let button = VideoDetailQualityMenuUIButton(type: .system)
+        let coordinator = context.coordinator
+        button.showsMenuAsPrimaryAction = true
+        button.onMenuWillDisplay = { [weak coordinator] in coordinator?.onMenuWillOpen() }
+        button.onMenuDidEnd = { [weak coordinator] in coordinator?.onMenuDidClose() }
+        button.accessibilityLabel = "播放倍速"
+        button.accessibilityIdentifier = "ui.player.speed.quick"
+        button.overrideUserInterfaceStyle = .dark
+        button.tintColor = .white
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return button
+    }
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: VideoDetailQualityMenuUIButton, context: Context) -> CGSize?
+    {
+        let measured = uiView.sizeThatFits(CGSize(width: .greatestFiniteMagnitude, height: metrics.controlHeight))
+        return CGSize(width: max(ceil(measured.width) + 2, metrics.controlHeight), height: metrics.controlHeight)
+    }
+    func updateUIView(_ button: VideoDetailQualityMenuUIButton, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.onMenuWillOpen = onMenuWillOpen
+        coordinator.onMenuDidClose = onMenuDidClose
+        coordinator.onSelectRate = onSelectRate
+        let fontSize = max(metrics.iconSize - 2, 12)
+        var config = UIButton.Configuration.plain()
+        config.baseForegroundColor = .white
+        config.titleLineBreakMode = .byClipping
+        config.contentInsets = NSDirectionalEdgeInsets(
+            top: 0, leading: metrics.qualityHorizontalPadding, bottom: 0, trailing: metrics.qualityHorizontalPadding)
+        config.title = displayTitle
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { [fontSize] attrs in
+            var updated = attrs
+            updated.font = .monospacedDigitSystemFont(ofSize: fontSize, weight: .semibold)
+            return updated
+        }
+        button.configuration = config
+        button.invalidateIntrinsicContentSize()
+        button.accessibilityValue = playbackRate.title
+        if coordinator.lastRate != playbackRate || button.menu == nil {
+            coordinator.lastRate = playbackRate
+            button.menu = coordinator.makeMenu(selectedRate: playbackRate)
+        }
+    }
+    @MainActor final class Coordinator {
+        var onMenuWillOpen: () -> Void
+        var onMenuDidClose: () -> Void
+        var onSelectRate: (BiliPlaybackRate) -> Void
+        var lastRate: BiliPlaybackRate?
+        init(
+            onMenuWillOpen: @escaping () -> Void, onMenuDidClose: @escaping () -> Void,
+            onSelectRate: @escaping (BiliPlaybackRate) -> Void
+        ) {
+            self.onMenuWillOpen = onMenuWillOpen
+            self.onMenuDidClose = onMenuDidClose
+            self.onSelectRate = onSelectRate
+        }
+        func makeMenu(selectedRate: BiliPlaybackRate) -> UIMenu {
+            let actions = BiliPlaybackRate.allCases.map { rate in
+                UIAction(
+                    title: rate.title,
+                    identifier: UIAction.Identifier("speed-\(rate.rawValue)"),
+                    state: rate == selectedRate ? .on : .off
+                ) { [weak self] _ in
+                    self?.onSelectRate(rate)
+                }
+            }
+            return UIMenu(title: "播放倍速", children: actions)
+        }
+    }
+}
+
+@MainActor final class VideoDetailQualityMenuUIButton: UIButton {
     var onMenuWillDisplay: (() -> Void)?
     var onMenuDidEnd: (() -> Void)?
     override func contextMenuInteraction(

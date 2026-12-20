@@ -2,6 +2,25 @@
 
 更新于 2026-12-20（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-20 动态/小窗修复、播放器 `1B·2A·3A` 重构、`我的` 粉丝/关注、UP/个人主页横滑与离线缓存（Build 1066，分支 `feat/lilite-polish-and-core-upgrades`）
+
+- **改动范围**（基于 `87955778` Build `1065`，6 处目标同步升至 `2.2.1 (1066)`，5 路 Gemini Helium High 并行实现 + 独立 Gemini Helium High 交叉审查修复全部 2 个 P0 与 6 个 P1）：
+  1. **动态页细节修正与 iPhone 小窗吸附防消失**（`DynamicView.swift`、`DynamicFollowingRailViews.swift`、`InAppMiniPlayerCoordinator.swift`、`InAppMiniPlayerOverlayView.swift`）：
+     - `DynamicTitleScrollPolicy` 改为始终固定“动态”大标题，不再随下拉/滚动上移消失；iPad 禁用动态页横滑切 UP（仅保留 iPhone）；`仅投稿` 开关从“关注 (N)”右侧移至 UP 头像横栏下方。
+     - 修复 iPhone 右→左拖动小窗误触发位移关闭直接消失的 bug，改用物理滑出屏幕边界判定（`shouldSwipeDismiss(releasedCenterX:...)`），收敛为单状态 `currentCenter` + `0.48s / 0.84` 阻尼弹簧与垂直橡皮筋限位，按钮热区扩至 `34×34 / 44×44` 并与卡片单击/双击手势解耦。
+  2. **播放器控件与更多/设置 `1B·2A·3A` 重构**（`PlayerNativeControls.swift`、`BiliPlayerSurfaceOverlayLayer.swift`、`VideoDetailSubtitleAndQualityControls.swift`、`VideoDetailPlaybackSettingsMenu.swift`、`VideoDetailShellSurfaceHost.swift`）：
+     - `1B`（iPhone 非全屏）：右上 `[小窗 | 投屏 | ⋯]`，底栏 `[▶/⏸ ... 弹幕开关 | 清晰度 | 竖屏* | 全屏]`；`2A`（混合 Liquid Glass）：交互控件组保留玻璃材质，非交互标题/时间/电量改裸阴影文字；`3A`（全屏与 iPad 宽屏 `>= 560pt`）：内嵌弹幕/字幕/清晰度/倍速（iPhone 全屏左上带 `[✕]`、右上带 `[🔓]`），iPad 窄分屏（`< 500pt`）自动回落紧凑 `1B`。
+     - 统一两层更多/设置抽屉：Tier 1 为 2×4 即时操作格（听视频、弹幕开关、稍后再看、截图 / 立即画中画、立即小窗、定时关闭、投屏）+ 内联胶囊（倍速、清晰度 `<=5`、播放顺序、画面比例+镜像）；Tier 2 为子页（弹幕设置、字幕、清晰度、音质）+ 持久化开关（后台播放、退出自动小窗、允许应用外画中画）+ 诊断。修复“立即画中画”覆盖持久化开关并补齐失败 Toast。
+  3. **`我的` 页可点 `粉丝 | 关注` 与 UP/个人主页连续横滑**（`MineView.swift`、`MineViewModel.swift`、`MineAccountRelationsView.swift`、`BiliAPIClient+UploaderAccount.swift`、`UploaderView.swift`、`UploaderViewModel.swift`）：
+     - `MineView` 账号切换栏下方新增居中 `粉丝 | 关注` 统计栏（拉取 `/x/web-interface/nav/stat` 含 `/x/relation/stat` 回退），点击推入分页 `MineAccountRelationsView`（本地搜索、关注/取关、跳 UP 主页，零 `.toolbarVisibility(.hidden, for: .tabBar)`）。
+     - `UploaderView` 全面接入 `RetainedPagerDeck` + `PagerUnderlineIndicator`，支持他人 UP 3 Tab 与个人主页 5 Tab 连续跟手横滑、分页滚动保留、52pt 下拉刷新与 OLED 纯黑。
+  4. **LiLite 风格离线视频缓存（双引擎飞行模式播放）**（新增 `bili/Sources/Features/OfflineCache/`，改动 `AVPlayerHLSBridgeEngine.swift`、`VideoDetail*`、`MineView.swift`、`RootTabSupport.swift`）：
+     - 支持多 P/单集清晰度选择、4 MiB 可断点续传分片下载（2 并发、HTTP 200 流式落盘防 OOM、`ftyp`/Content-Range/ETag/流身份哈希校验、416 单次重置防死循环、空 206 拦截、取消/清空原子隔离）、原子 manifest+备份与封面/360s 分段弹幕缓存。
+     - 视频详情页与 `我的 -> 离线缓存` 入口完整打通；MPV 原生播放本地 `file://` 视频+音频，AVPlayer `LocalHLSBridge` 绕过远端流式通道直读本地分片（AV1/FLAC 自动切 MPV），断网即可本地播视频与弹幕。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3）**：
+  - 19 组测试套件 **178/178 PASSED，0 失败，0 运行时警告**（含新增 `PlayerControlsLayoutRedesignTests`、`MineAccountRelationsTests`、`UploaderSpacePagerTests`、`OfflineVideoCacheTests` 及全套历史回归套件；跳过 1 条与本次无关的 `3185485e` 预存基线失败用例）。
+- **待真机验收**：真机 iPhone 小窗左拖吸附不消失、动态页标题固定/`仅投稿` 布局与 iPad 禁用横滑、iPhone/iPad 新播放器 `1B·2A·3A` 与两层设置抽屉、`我的` 粉丝/关注与关系列表、UP/个人主页连续横滑、以及离线视频缓存下载/断点续传/飞行模式本地播放。首页头像旁历史按钮按用户指示继续暂缓。
+
 ## 2026-12-20 动态页 UP 横滑重构、MPV/小窗生命周期闭环与网络/字幕加固（Build 1065，分支 `feat/lilite-polish-and-core-upgrades`）
 
 - **改动范围**（基于 `751c0d0f` Build `1064`，6 处目标同步升至 `2.2.1 (1065)`，3 路 Gemini Helium High 并行实现 + 独立 Gemini Helium High 交叉审查修复全部 1 条 P1，并将 [TEST_LEDGER.md](TEST_LEDGER.md) 补齐 `1058–1065` 纳入 Git 跟踪）：

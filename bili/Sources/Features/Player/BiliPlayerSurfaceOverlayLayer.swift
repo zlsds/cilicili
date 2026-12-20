@@ -59,6 +59,10 @@ extension View {
         let inset = max((44 - metrics.controlHeight) / 2, 0)
         if inset == 0 { self } else { biliPlayerExpandedHitTarget(horizontal: inset, vertical: inset) }
     }
+    func biliPlayerShadowedOverlayText(shadowOpacity: Double = 0.45) -> some View {
+        foregroundStyle(.white.opacity(0.98))
+            .shadow(color: .black.opacity(shadowOpacity), radius: 3, y: 1)
+    }
 }
 
 nonisolated enum PlayerClearGlassLegibilityPolicy {
@@ -188,7 +192,7 @@ struct BiliPlayerControlsOverlayLayer: View {
                 }
                 if presentation.showsAuxiliaryChrome, let topCenter = state.topCenterControlsAccessory {
                     topCenter.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                        .padding(.top, max(topPad, safeInsets.top)).padding(.leading, leadingPad)
+                        .padding(.top, max(topPad, topInset)).padding(.leading, leadingPad)
                         .padding(.trailing, trailingPad)
                         .offset(y: topGlideOffset).transition(topChromeTransition).zIndex(8)
                 }

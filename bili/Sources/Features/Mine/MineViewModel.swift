@@ -1,6 +1,45 @@
 import Combine
 import Foundation
 
+nonisolated enum MineAccountStatPolicy {
+    static func formattedCount(_ value: Int?) -> String {
+        guard let value else { return "-" }
+        return BiliFormatters.compactCount(max(0, value))
+    }
+
+    static func appendingUnique(
+        _ newEntries: [MineAccountRelationUser], to existingEntries: [MineAccountRelationUser]
+    ) -> [MineAccountRelationUser] {
+        var result = existingEntries
+        var seen = Set(existingEntries.map(\.mid))
+        for entry in newEntries where entry.mid > 0 && seen.insert(entry.mid).inserted {
+            result.append(entry)
+        }
+        return result
+    }
+
+    static func filtered(
+        _ entries: [MineAccountRelationUser], query: String
+    ) -> [MineAccountRelationUser] {
+        let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty else { return entries }
+        return entries.filter { user in
+            user.displayName.localizedCaseInsensitiveContains(keyword)
+                || user.sign.localizedCaseInsensitiveContains(keyword)
+                || String(user.mid).contains(keyword)
+        }
+    }
+
+    static func updatedAttribute(
+        _ current: Int?, isFollowing: Bool, isKnownFollower: Bool
+    ) -> Int {
+        if isFollowing {
+            return (isKnownFollower || current == 6) ? 6 : 2
+        }
+        return 0
+    }
+}
+
 @MainActor final class MineViewModel: ObservableObject {
     @Published var state: LoadingState = .idle
     @Published var loginMessage = ""
@@ -8,6 +47,9 @@ import Foundation
     @Published var historyState: LoadingState = .idle
     @Published var favoriteState: LoadingState = .idle
     @Published var watchLaterState: LoadingState = .idle
+    @Published private(set) var followerCount: Int?
+    @Published private(set) var followingCount: Int?
+    @Published private(set) var isLoadingAccountStats = false
     @Published private(set) var historyLoadMoreState: LoadingState = .idle { didSet { accountLibraryRevision &+= 1 } }
     @Published private(set) var historyHasMore = false { didSet { accountLibraryRevision &+= 1 } }
     @Published var accountHistory: [AccountVideoEntry] = [] { didSet { accountLibraryRevision &+= 1 } }
@@ -23,7 +65,7 @@ import Foundation
     @Published private(set) var accountLibraryRevision = 0
     @Published private(set) var favoriteFolderRevision = 0
     let libraryManagement: AccountLibraryManagementController
-    private let api: BiliAPIClient
+    let api: BiliAPIClient
     private let sessionStore: SessionStore
     private var qrLoginTask: Task<Void, Never>?
     private let accountLibraryPageSize = 20
@@ -31,22 +73,121 @@ import Foundation
     private var favoriteFolderPages: [Int: Int] = [:]
     private var managedLibraryIdentity: [BiliAccountPurpose: String] = [:]
     private var managedLibraryRevision: [String: Int] = [:]
+    private var cachedAccountStatsByMID: [Int: (follower: Int?, following: Int?)] = [:]
+    private var activeRelationStatMID: Int?
     init(api: BiliAPIClient, sessionStore: SessionStore) {
         self.libraryManagement = AccountLibraryManagementController(api: api)
         self.api = api
         self.sessionStore = sessionStore
     }
     func refreshUser() async {
-        guard sessionStore.isLoggedIn else { return }
+        guard sessionStore.isLoggedIn else {
+            clearAccountRelationStats()
+            return
+        }
+        let snapshot = api.requestSnapshot(purpose: .main)
+        let currentMID = snapshot.currentUserMID ?? sessionStore.user?.mid
+        restoreCachedAccountStatsIfNeeded(forMID: currentMID)
+        async let statsRefresh: Void = refreshAccountStats()
         do {
             let user = try await api.fetchNavUser()
             if user.isLogin == true {
                 sessionStore.updateUser(user)
+                if activeRelationStatMID == nil, let mid = user.mid, mid > 0 {
+                    activeRelationStatMID = mid
+                    if followerCount != nil || followingCount != nil {
+                        cachedAccountStatsByMID[mid] = (follower: followerCount, following: followingCount)
+                    }
+                }
             } else {
                 try? sessionStore.logout()
+                clearAccountRelationStats(clearCache: true)
                 loginMessage = "登录已失效，请重新登录"
             }
         } catch { sessionStore.updateUser(nil) }
+        await statsRefresh
+    }
+    func refreshAccountStats() async {
+        guard sessionStore.isLoggedIn else {
+            clearAccountRelationStats()
+            return
+        }
+        let snapshot = api.requestSnapshot(purpose: .main)
+        let expectedMID = snapshot.currentUserMID ?? sessionStore.user?.mid
+        let expectedVersion = snapshot.playbackCredentialVersion
+        restoreCachedAccountStatsIfNeeded(forMID: expectedMID)
+        isLoadingAccountStats = true
+        defer { isLoadingAccountStats = false }
+        do {
+            let stat = try await api.fetchMineAccountNavStat()
+            guard sessionStore.isLoggedIn else { return }
+            let latest = api.requestSnapshot(purpose: .main)
+            guard latest.playbackCredentialVersion == expectedVersion,
+                latest.currentUserMID == snapshot.currentUserMID
+            else { return }
+            applyAccountStats(
+                follower: stat.follower, following: stat.following, forMID: latest.currentUserMID ?? expectedMID)
+        } catch {
+            guard sessionStore.isLoggedIn, let fallbackMID = expectedMID, fallbackMID > 0 else { return }
+            do {
+                let stat = try await api.fetchMineAccountRelationStat(mid: fallbackMID)
+                guard sessionStore.isLoggedIn else { return }
+                let latest = api.requestSnapshot(purpose: .main)
+                guard latest.playbackCredentialVersion == expectedVersion,
+                    latest.currentUserMID == snapshot.currentUserMID
+                else { return }
+                applyAccountStats(
+                    follower: stat.follower, following: stat.following, forMID: latest.currentUserMID ?? fallbackMID)
+            } catch {
+                // Keep cached counts on transient refresh failures.
+            }
+        }
+    }
+    func updateRelationCount(kind: MineAccountRelationKind, count: Int?, expectedMID: Int? = nil) {
+        guard let count, count >= 0, sessionStore.isLoggedIn else { return }
+        let resolvedMID = sessionStore.mainAccountMID ?? sessionStore.user?.mid
+        if let expectedMID, let resolvedMID, expectedMID > 0, resolvedMID > 0, expectedMID != resolvedMID { return }
+        switch kind {
+        case .followers: followerCount = count
+        case .followings: followingCount = count
+        }
+        if let resolvedMID, resolvedMID > 0 {
+            cachedAccountStatsByMID[resolvedMID] = (follower: followerCount, following: followingCount)
+            activeRelationStatMID = resolvedMID
+        }
+    }
+    func adjustFollowingCount(by delta: Int, expectedMID: Int? = nil) {
+        guard delta != 0, let current = followingCount else { return }
+        updateRelationCount(kind: .followings, count: max(0, current + delta), expectedMID: expectedMID)
+    }
+    private func restoreCachedAccountStatsIfNeeded(forMID mid: Int?) {
+        guard activeRelationStatMID != mid else { return }
+        activeRelationStatMID = mid
+        if let mid, mid > 0, let cached = cachedAccountStatsByMID[mid] {
+            followerCount = cached.follower
+            followingCount = cached.following
+        } else {
+            followerCount = nil
+            followingCount = nil
+        }
+    }
+    private func applyAccountStats(follower: Int?, following: Int?, forMID mid: Int?) {
+        let resolvedFollower = follower.map { max(0, $0) }
+        let resolvedFollowing = following.map { max(0, $0) }
+        guard resolvedFollower != nil || resolvedFollowing != nil else { return }
+        if let resolvedFollower { followerCount = resolvedFollower }
+        if let resolvedFollowing { followingCount = resolvedFollowing }
+        activeRelationStatMID = mid
+        if let mid, mid > 0 {
+            cachedAccountStatsByMID[mid] = (follower: followerCount, following: followingCount)
+        }
+    }
+    private func clearAccountRelationStats(clearCache: Bool = false) {
+        followerCount = nil
+        followingCount = nil
+        activeRelationStatMID = nil
+        isLoadingAccountStats = false
+        if clearCache { cachedAccountStatsByMID.removeAll() }
     }
     func refreshHistory() async {
         guard sessionStore.isLoggedIn, !historyState.isLoading, !historyLoadMoreState.isLoading else { return }
@@ -225,6 +366,7 @@ import Foundation
         try? sessionStore.logout()
         BiliWebCookieStore.clearLoginCookies()
         resetAccountLibraryState()
+        clearAccountRelationStats(clearCache: true)
         loginMessage = ""
         qrLoginState = .idle
     }

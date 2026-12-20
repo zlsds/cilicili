@@ -256,6 +256,15 @@ extension VideoDetailViewModel {
     }
     func loadDanmakuSegment(cid: Int, segmentIndex: Int, generation: Int) {
         guard danmakuLoadGeneration == generation else { return }
+        if let offlineItems = OfflineVideoCacheStore.shared.loadDanmakuSegment(cid: cid, segmentIndex: segmentIndex) {
+            let sorted = Self.sortedDanmakuItems(offlineItems)
+            let selfSent = (danmakuSegmentItems[segmentIndex] ?? []).filter(\.isSelfSent)
+            danmakuSegmentItems[segmentIndex] = selfSent.isEmpty ? sorted : Self.sortedDanmakuItems(sorted + selfSent)
+            loadedDanmakuSegments.insert(segmentIndex)
+            refreshDanmakuItemsFromSegments()
+            danmakuState = .loaded
+            return
+        }
         loadingDanmakuSegments.insert(segmentIndex)
         let task = Task(priority: .utility) { [weak self] in
             guard let self else { return }

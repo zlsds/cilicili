@@ -67,21 +67,20 @@ final class FeedChromeTitleStateTests: XCTestCase {
         XCTAssertEqual(state.progress, 1)
     }
 
-    func testDynamicTitleScrollPolicyFixesTitleOnlyOnIPad() {
+    func testDynamicTitleScrollPolicyFixesTitleOnPhoneAndIPad() {
         XCTAssertTrue(DynamicTitleScrollPolicy.keepsTitleFixedOnScroll(userInterfaceIdiom: .pad))
-        XCTAssertFalse(DynamicTitleScrollPolicy.keepsTitleFixedOnScroll(userInterfaceIdiom: .phone))
+        XCTAssertTrue(DynamicTitleScrollPolicy.keepsTitleFixedOnScroll(userInterfaceIdiom: .phone))
         XCTAssertEqual(
             DynamicTitleScrollPolicy.effectiveTitleProgress(rawProgress: 0.75, userInterfaceIdiom: .pad), 0)
         XCTAssertEqual(
-            DynamicTitleScrollPolicy.effectiveTitleProgress(rawProgress: 0.75, userInterfaceIdiom: .phone), 0.75,
-            accuracy: 0.0001)
+            DynamicTitleScrollPolicy.effectiveTitleProgress(rawProgress: 0.75, userInterfaceIdiom: .phone), 0)
     }
 
     @MainActor
     func testDynamicTitleScrollPolicyKeepsTitleStateFixedAcrossIPadLayoutsAndScroll() {
         let state = FeedChromeTitleState()
         XCTAssertNil(DynamicTitleScrollPolicy.scrollDrivenTitleState(state, userInterfaceIdiom: .pad))
-        XCTAssertTrue(DynamicTitleScrollPolicy.scrollDrivenTitleState(state, userInterfaceIdiom: .phone) === state)
+        XCTAssertNil(DynamicTitleScrollPolicy.scrollDrivenTitleState(state, userInterfaceIdiom: .phone))
 
         // Wide landscape, wide portrait (sidebar), and narrow split view / Slide Over on iPad all use `.pad`.
         for (width, expectsSidebar) in [(CGFloat(1194), true), (CGFloat(834), true), (CGFloat(375), false), (CGFloat(320), false)] {
@@ -106,7 +105,7 @@ final class FeedChromeTitleStateTests: XCTestCase {
     }
 
     @MainActor
-    func testDynamicTitleScrollPolicyPreservesIPhoneScrollDrivenFade() {
+    func testDynamicTitleScrollPolicyKeepsIPhoneAllFeedTitleFixedOnScroll() {
         let state = FeedChromeTitleState()
         DynamicTitleScrollPolicy.applyScrollSample(
             to: state, scrollSum: 0, insetsTop: restingInset, isRefreshing: false, userInterfaceIdiom: .phone)
@@ -115,35 +114,39 @@ final class FeedChromeTitleStateTests: XCTestCase {
         DynamicTitleScrollPolicy.applyScrollSample(
             to: state, scrollSum: FeedChromeTitleState.fadeDistance / 2, insetsTop: restingInset, isRefreshing: false,
             userInterfaceIdiom: .phone)
-        XCTAssertEqual(state.progress, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(state.progress, 0)
 
         DynamicTitleScrollPolicy.applyScrollSample(
             to: state, scrollSum: FeedChromeTitleState.fadeDistance, insetsTop: restingInset, isRefreshing: false,
             userInterfaceIdiom: .phone)
-        XCTAssertEqual(state.progress, 1)
-        XCTAssertTrue(state.isCompactPillActive)
+        XCTAssertEqual(state.progress, 0)
+        XCTAssertFalse(state.isCompactPillActive)
     }
 
     @MainActor
-    func testDynamicTitleScrollPolicyFixesIPhoneSelectedUPAndRestoresAllFeedBehavior() {
+    func testDynamicTitleScrollPolicyFixesIPhoneTitleForSelectedUPAndAllFeed() {
         XCTAssertTrue(
             DynamicTitleScrollPolicy.keepsTitleFixedOnScroll(userInterfaceIdiom: .phone, hasSelectedUP: true))
-        XCTAssertFalse(
+        XCTAssertTrue(
             DynamicTitleScrollPolicy.keepsTitleFixedOnScroll(userInterfaceIdiom: .phone, hasSelectedUP: false))
         XCTAssertEqual(
             DynamicTitleScrollPolicy.effectiveTitleProgress(
                 rawProgress: 0.85, userInterfaceIdiom: .phone, hasSelectedUP: true),
             0)
+        XCTAssertEqual(
+            DynamicTitleScrollPolicy.effectiveTitleProgress(
+                rawProgress: 0.85, userInterfaceIdiom: .phone, hasSelectedUP: false),
+            0)
 
         let state = FeedChromeTitleState()
-        // 1. User scrolls down in 「全部动态」 so title fades out (progress == 1).
+        // 1. Scrolling down in 「全部动态」 keeps title fixed and visible (progress == 0).
         DynamicTitleScrollPolicy.applyScrollSample(
             to: state, scrollSum: FeedChromeTitleState.fadeDistance, insetsTop: restingInset, isRefreshing: false,
             userInterfaceIdiom: .phone, hasSelectedUP: false)
-        XCTAssertEqual(state.progress, 1)
-        XCTAssertTrue(state.isCompactPillActive)
+        XCTAssertEqual(state.progress, 0)
+        XCTAssertFalse(state.isCompactPillActive)
 
-        // 2. Selecting an UP on iPhone disconnects scroll input and resets stored progress/baseline.
+        // 2. Selecting an UP on iPhone keeps scroll input disconnected and title fixed.
         XCTAssertNil(
             DynamicTitleScrollPolicy.scrollDrivenTitleState(
                 state, userInterfaceIdiom: .phone, hasSelectedUP: true))
@@ -151,7 +154,6 @@ final class FeedChromeTitleStateTests: XCTestCase {
         XCTAssertEqual(state.progress, 0)
         XCTAssertFalse(state.isCompactPillActive)
 
-        // Even if a scroll sample arrives while UP is selected, title stays fixed and visible.
         let pinnedHeaderInset = restingInset + 56
         DynamicTitleScrollPolicy.applyScrollSample(
             to: state, scrollSum: 240, insetsTop: pinnedHeaderInset, isRefreshing: false,
@@ -159,23 +161,15 @@ final class FeedChromeTitleStateTests: XCTestCase {
         XCTAssertEqual(state.progress, 0)
         XCTAssertFalse(state.isCompactPillActive)
 
-        // 3. Returning to 「全部动态」 reconnects scroll input, resets baseline, and restores normal fade.
-        XCTAssertTrue(
+        // 3. Returning to 「全部动态」 also keeps scroll input disconnected and title fixed.
+        XCTAssertNil(
             DynamicTitleScrollPolicy.scrollDrivenTitleState(
-                state, userInterfaceIdiom: .phone, hasSelectedUP: false) === state)
+                state, userInterfaceIdiom: .phone, hasSelectedUP: false))
         state.resetBaseline()
-        DynamicTitleScrollPolicy.applyScrollSample(
-            to: state, scrollSum: 0, insetsTop: restingInset, isRefreshing: false,
-            userInterfaceIdiom: .phone, hasSelectedUP: false)
-        XCTAssertEqual(state.progress, 0)
-        DynamicTitleScrollPolicy.applyScrollSample(
-            to: state, scrollSum: FeedChromeTitleState.fadeDistance / 2, insetsTop: restingInset, isRefreshing: false,
-            userInterfaceIdiom: .phone, hasSelectedUP: false)
-        XCTAssertEqual(state.progress, 0.5, accuracy: 0.0001)
         DynamicTitleScrollPolicy.applyScrollSample(
             to: state, scrollSum: FeedChromeTitleState.fadeDistance, insetsTop: restingInset, isRefreshing: false,
             userInterfaceIdiom: .phone, hasSelectedUP: false)
-        XCTAssertEqual(state.progress, 1)
-        XCTAssertTrue(state.isCompactPillActive)
+        XCTAssertEqual(state.progress, 0)
+        XCTAssertFalse(state.isCompactPillActive)
     }
 }

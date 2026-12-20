@@ -57,6 +57,46 @@ nonisolated enum PlaybackSettingsLayoutPolicy {
     }
 }
 
+nonisolated enum PlaybackSettingsTierPolicy {
+    static let inlineQualityMaxCount = 5
+    static let landscapeDrawerWidth: CGFloat = 340
+    /// Tier 1: High-frequency 1st-screen immediate actions (2×4 grid).
+    static let tier1QuickActionIDs: [String] = [
+        "listen", "danmakuToggle", "watchLater", "screenshot",
+        "pipNow", "miniPlayerNow", "sleepTimer", "cast",
+    ]
+    /// Tier 2: Persistent preference switches clearly separated from immediate actions.
+    static let tier2PersistentSwitchIDs: [String] = [
+        "backgroundPlayback", "autoMiniPlayerOnExit", "allowPictureInPicture",
+    ]
+    static func showsInlineQualityPills(variantCount: Int) -> Bool {
+        variantCount > 0 && variantCount <= inlineQualityMaxCount
+    }
+    static func showsQualitySubpageRow(variantCount: Int) -> Bool {
+        variantCount > inlineQualityMaxCount
+    }
+}
+
+@MainActor enum VideoDetailMoreMenuActionBridge {
+    private final class HandlerBox {
+        let miniPlayer: @MainActor () -> Void
+        init(_ miniPlayer: @escaping @MainActor () -> Void) { self.miniPlayer = miniPlayer }
+    }
+    private static let miniPlayerHandlers = NSMapTable<VideoDetailViewModel, HandlerBox>.weakToStrongObjects()
+    static func setMiniPlayerHandler(_ handler: (@MainActor () -> Void)?, for detailViewModel: VideoDetailViewModel) {
+        if let handler {
+            miniPlayerHandlers.setObject(HandlerBox(handler), forKey: detailViewModel)
+        } else {
+            miniPlayerHandlers.removeObject(forKey: detailViewModel)
+        }
+    }
+    @discardableResult static func triggerMiniPlayer(for detailViewModel: VideoDetailViewModel) -> Bool {
+        guard let box = miniPlayerHandlers.object(forKey: detailViewModel) else { return false }
+        box.miniPlayer()
+        return true
+    }
+}
+
 struct PlaybackSettingsToastBanner: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let message: String
@@ -231,6 +271,9 @@ struct PlaybackSettingsQuickActionsGrid: View {
     let onOpenSleepTimer: () -> Void
     let onOpenQueue: () -> Void
     let onOpenAudio: () -> Void
+    var onStartPictureInPicture: (() -> Void)? = nil
+    var onMinimizeToInAppMiniPlayer: (() -> Void)? = nil
+    var onOpenCast: (() -> Void)? = nil
     let onShowToast: (String) -> Void
     @State private var isCapturingScreenshot = false
     private var columns: [GridItem] {
@@ -252,6 +295,7 @@ struct PlaybackSettingsQuickActionsGrid: View {
                     title: "音质", systemImage: "waveform", isActive: !detailViewModel.videoListenAudioVariants.isEmpty,
                     isDisabled: detailViewModel.videoListenAudioVariants.isEmpty, action: onOpenAudio)
             } else {
+                // Row 1: 听视频 · 弹幕开关 · 稍后再看 · 截图
                 let canUseListen = detailViewModel.isVideoListenModeEnabled || detailViewModel.canUseVideoListenMode
                 quickTile(
                     title: detailViewModel.isSwitchingVideoListenMode ? "切换中" : "听视频", systemImage: "headphones",
@@ -271,31 +315,43 @@ struct PlaybackSettingsQuickActionsGrid: View {
                     title: isCapturingScreenshot ? "保存中" : "截图", systemImage: "camera", isActive: false,
                     isLoading: isCapturingScreenshot, isDisabled: isCapturingScreenshot, action: captureScreenshot
                 ).accessibilityIdentifier("ui.player.screenshot")
+                // Row 2: 立即画中画 · 立即小窗 · 定时关闭 · 投屏
                 quickTile(
-                    title: "应用外画中画", systemImage: libraryStore.pictureInPictureEnabled ? "pip.fill" : "pip",
-                    isActive: libraryStore.pictureInPictureEnabled
-                ) { libraryStore.setPictureInPictureEnabled(!libraryStore.pictureInPictureEnabled) }.sensoryFeedback(
-                    .selection, trigger: libraryStore.pictureInPictureEnabled
-                ).accessibilityIdentifier("ui.player.pictureInPicture")
-                quickTile(
-                    title: "应用内小窗",
-                    systemImage: libraryStore.autoPictureInPictureOnExitEnabled
-                        ? "rectangle.inset.bottomright.filled" : "rectangle.on.rectangle",
-                    isActive: libraryStore.autoPictureInPictureOnExitEnabled
-                ) { libraryStore.setAutoPictureInPictureOnExitEnabled(!libraryStore.autoPictureInPictureOnExitEnabled) }
-                .sensoryFeedback(.selection, trigger: libraryStore.autoPictureInPictureOnExitEnabled)
-                .accessibilityIdentifier("ui.player.autoPictureInPictureOnExit")
-                quickTile(
-                    title: "后台播放",
-                    systemImage: libraryStore.backgroundPlaybackEnabled ? "speaker.wave.2.fill" : "speaker.wave.2",
-                    isActive: libraryStore.backgroundPlaybackEnabled
+                    title: "立即画中画", systemImage: "pip", isActive: false
                 ) {
-                    let next = !libraryStore.backgroundPlaybackEnabled
-                    libraryStore.setBackgroundPlaybackEnabled(next)
-                    viewModel.setBackgroundPlaybackEnabled(next)
-                }.sensoryFeedback(.selection, trigger: libraryStore.backgroundPlaybackEnabled).accessibilityIdentifier(
-                    "ui.player.backgroundPlayback")
+                    Haptics.light()
+                    if let onStartPictureInPicture {
+                        onStartPictureInPicture()
+                    } else {
+                        viewModel.startPictureInPictureForMiniPlayer {
+                            onShowToast("当前播放模式暂不支持画中画")
+                        }
+                    }
+                }.accessibilityIdentifier("ui.player.pipNow")
+                quickTile(
+                    title: "立即小窗", systemImage: "pip.enter", isActive: false
+                ) {
+                    Haptics.light()
+                    if let onMinimizeToInAppMiniPlayer {
+                        onMinimizeToInAppMiniPlayer()
+                    } else if !VideoDetailMoreMenuActionBridge.triggerMiniPlayer(for: detailViewModel) {
+                        onShowToast("当前状态暂不支持应用内小窗")
+                    }
+                }.accessibilityIdentifier("ui.player.miniPlayerNow")
                 sleepTimerTile
+                quickTile(
+                    title: "投屏", systemImage: "tv.badge.wifi",
+                    isActive: DLNACastSessionManager.shared.isAnyCastActive
+                ) {
+                    Haptics.light()
+                    if let onOpenCast {
+                        onOpenCast()
+                    } else if let onCast = detailViewModel.portraitFeedTopToolbarModel.onCast {
+                        onCast()
+                    } else {
+                        detailViewModel.isShowingCastSelection = true
+                    }
+                }.accessibilityIdentifier("ui.player.cast")
             }
         }
     }
@@ -529,10 +585,21 @@ struct PlaybackSettingsInlineSelectorsCard: View {
     @ObservedObject var detailViewModel: VideoDetailViewModel
     @ObservedObject var viewModel: PlayerStateViewModel
     @ObservedObject var libraryStore: LibraryStore
+    var qualityStore: VideoDetailQualityControlRenderStore? = nil
+    var selectPlayVariant: ((PlayVariant) -> Void)? = nil
     let style: PlaybackSettingsSurfaceStyle
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             speedSection
+            if !detailViewModel.isVideoListenModeEnabled,
+                let qualityStore,
+                qualityStore.hasQualityMenu,
+                PlaybackSettingsTierPolicy.showsInlineQualityPills(variantCount: qualityStore.qualityMenuItems.count),
+                let selectPlayVariant
+            {
+                Rectangle().fill(style.dividerColor).frame(height: 0.5)
+                inlineQualitySection(qualityStore: qualityStore, selectPlayVariant: selectPlayVariant)
+            }
             Rectangle().fill(style.dividerColor).frame(height: 0.5)
             if detailViewModel.isVideoListenModeEnabled {
                 orderSection(
@@ -544,6 +611,62 @@ struct PlaybackSettingsInlineSelectorsCard: View {
                     select: libraryStore.setVideoPlaybackOrder)
                 Rectangle().fill(style.dividerColor).frame(height: 0.5)
                 PlayerVideoDisplaySelectorsSection(viewModel: viewModel, style: style)
+            }
+        }
+    }
+    private func inlineQualitySection(
+        qualityStore: VideoDetailQualityControlRenderStore,
+        selectPlayVariant: @escaping (PlayVariant) -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("清晰度").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                Spacer()
+                Text(qualityStore.qualityAccessoryButtonTitle)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(appTintColor)
+            }
+            PlaybackSettingsWrappingFlowLayout(spacing: 7, rowSpacing: 7) {
+                ForEach(qualityStore.qualityMenuItems) { item in
+                    let isSelected = VideoDetailQualityMenuPresentationPolicy.isSelected(item)
+                    let label = item.variant.compactAccessoryTitle
+                    Button {
+                        guard !item.isDisabled else { return }
+                        Haptics.light()
+                        selectPlayVariant(item.variant)
+                    } label: {
+                        HStack(spacing: 4) {
+                            if let statusIcon = VideoDetailQualityMenuPresentationPolicy.statusSystemImage(for: item) {
+                                Image(systemName: statusIcon)
+                                    .font(.caption2.weight(.semibold))
+                                    .accessibilityHidden(true)
+                            }
+                            Text(label)
+                                .font(.caption.weight(isSelected ? .semibold : .regular))
+                                .monospacedDigit()
+                        }
+                        .foregroundStyle(isSelected ? appTintColor : Color.primary)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .frame(minHeight: PlaybackSettingsLayoutPolicy.selectorPillMinHeight)
+                        .background(
+                            isSelected ? style.activeTileBackground(tint: appTintColor) : style.pillBackground,
+                            in: Capsule()
+                        )
+                        .overlay {
+                            Capsule().strokeBorder(
+                                isSelected ? style.activeTileBorder(tint: appTintColor) : .clear,
+                                lineWidth: 0.7
+                            )
+                        }
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(item.isDisabled)
+                    .opacity(item.isDisabled ? 0.45 : 1)
+                    .accessibilityLabel(item.title)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .accessibilityIdentifier("ui.player.quality.inline.\(item.variant.quality)")
+                }
             }
         }
     }
@@ -1330,11 +1453,12 @@ private struct SurfaceOnlyDanmakuSettingsPage: View {
 }
 
 private enum SurfaceOnlySettingsSubpage: Hashable, Identifiable {
-    case quality, audio, queue, sleepTimer, danmaku, danmakuStability, diagnosticsAndInfo, recoveryTest
+    case quality, subtitle, audio, queue, sleepTimer, danmaku, danmakuStability, diagnosticsAndInfo, recoveryTest
     var id: Self { self }
     var title: String {
         switch self {
         case .quality: "清晰度"
+        case .subtitle: "字幕"
         case .audio: "音质"
         case .queue: "播放列表"
         case .sleepTimer: "定时关闭"
@@ -1343,6 +1467,43 @@ private enum SurfaceOnlySettingsSubpage: Hashable, Identifiable {
         case .diagnosticsAndInfo: "解码与播放信息"
         case .recoveryTest: "自动恢复测试"
         }
+    }
+}
+
+private struct SurfaceOnlySubtitleChoicesPage: View {
+    @ObservedObject var subtitleStore: VideoDetailSubtitleStore
+    let usesLandscapePanel: Bool
+    let closeSheet: () -> Void
+    let onSelectSubtitleTrack: (String?) -> Void
+    var body: some View {
+        let trackItems = subtitleStore.tracks.map { track in
+            PlaybackSettingsChoiceItem(
+                id: track.lan,
+                title: track.isAI ? "\(track.lanDoc)（AI）" : track.lanDoc,
+                subtitle: nil,
+                systemImage: "captions.bubble",
+                isSelected: subtitleStore.selectedLan == track.lan
+            ) {
+                onSelectSubtitleTrack(track.lan)
+                closeSheet()
+            }
+        }
+        let offItem = PlaybackSettingsChoiceItem(
+            id: "__off__",
+            title: "关闭字幕",
+            subtitle: nil,
+            systemImage: "captions.bubble",
+            isSelected: subtitleStore.selectedLan == nil
+        ) {
+            onSelectSubtitleTrack(nil)
+            closeSheet()
+        }
+        PlaybackSettingsAdaptiveMenuPage(
+            navigationTitle: "字幕",
+            switchingMessage: subtitleStore.isLoadingTracks && subtitleStore.tracks.isEmpty ? "正在加载字幕" : nil,
+            items: trackItems + [offItem],
+            usesLandscapePanel: usesLandscapePanel
+        )
     }
 }
 
@@ -1357,6 +1518,15 @@ private enum SurfaceOnlySettingsSubpage: Hashable, Identifiable {
         SurfaceOnlyQualityChoicesPage(
             qualityStore: qualityStore, usesLandscapePanel: usesLandscapePanel, closeSheet: closeSheet,
             selectPlayVariant: selectPlayVariant)
+    case .subtitle:
+        SurfaceOnlySubtitleChoicesPage(
+            subtitleStore: detailViewModel.subtitleRenderStore,
+            usesLandscapePanel: usesLandscapePanel,
+            closeSheet: closeSheet,
+            onSelectSubtitleTrack: { lan in
+                Task { await detailViewModel.selectSubtitleTrack(lan: lan) }
+            }
+        )
     case .audio:
         SurfaceOnlyAudioChoicesPage(
             detailViewModel: detailViewModel, usesLandscapePanel: usesLandscapePanel, closeSheet: closeSheet)
@@ -1395,13 +1565,20 @@ struct SurfaceOnlyMoreControlsSheet: View {
     @ObservedObject private var subtitleStore: VideoDetailSubtitleStore
     let selectPlayVariant: (PlayVariant) -> Void
     let onToggleDanmaku: () -> Void
+    let onStartPictureInPicture: (() -> Void)?
+    let onMinimizeToInAppMiniPlayer: (() -> Void)?
+    let onOpenCast: (() -> Void)?
     let closeAction: (() -> Void)?
     @State private var destination: SurfaceOnlySettingsSubpage?
     @State private var toastMessage: String?
     init(
         detailViewModel: VideoDetailViewModel, viewModel: PlayerStateViewModel,
         qualityStore: VideoDetailQualityControlRenderStore, selectPlayVariant: @escaping (PlayVariant) -> Void,
-        onToggleDanmaku: @escaping () -> Void, close: (() -> Void)? = nil
+        onToggleDanmaku: @escaping () -> Void,
+        onStartPictureInPicture: (() -> Void)? = nil,
+        onMinimizeToInAppMiniPlayer: (() -> Void)? = nil,
+        onOpenCast: (() -> Void)? = nil,
+        close: (() -> Void)? = nil
     ) {
         self.detailViewModel = detailViewModel
         self.viewModel = viewModel
@@ -1411,33 +1588,84 @@ struct SurfaceOnlyMoreControlsSheet: View {
         self._subtitleStore = ObservedObject(wrappedValue: detailViewModel.subtitleRenderStore)
         self.selectPlayVariant = selectPlayVariant
         self.onToggleDanmaku = onToggleDanmaku
+        self.onStartPictureInPicture = onStartPictureInPicture
+        self.onMinimizeToInAppMiniPlayer = onMinimizeToInAppMiniPlayer
+        self.onOpenCast = onOpenCast
         self.closeAction = close
     }
     private func closeSheet() { if let closeAction { closeAction() } else { dismiss() } }
+    private func showToast(_ message: String) {
+        if reduceMotion {
+            toastMessage = message
+        } else {
+            withAnimation(.easeInOut(duration: 0.2)) { toastMessage = message }
+        }
+    }
+    private var activeSubtitleTitle: String {
+        subtitleStore.tracks.first(where: { $0.lan == subtitleStore.selectedLan })?.lanDoc ?? "关闭"
+    }
+    private var hasSelectableSubtitles: Bool {
+        subtitleStore.selectableTracksCID == detailViewModel.selectedCID && !subtitleStore.tracks.isEmpty
+    }
     var body: some View {
         NavigationStack {
             List {
+                // Tier 1: High-Frequency Immediate Actions (2×4 Grid)
                 Section {
                     PlaybackSettingsQuickActionsGrid(
                         detailViewModel: detailViewModel, viewModel: viewModel, libraryStore: libraryStore,
                         style: .sheet, danmakuEnabled: danmakuSettingsStore.isDanmakuEnabled,
                         onToggleDanmaku: onToggleDanmaku, onOpenSleepTimer: { destination = .sleepTimer },
                         onOpenQueue: { destination = .queue }, onOpenAudio: { destination = .audio },
-                        onShowToast: { message in
-                            if reduceMotion {
-                                toastMessage = message
-                            } else {
-                                withAnimation(.easeInOut(duration: 0.2)) { toastMessage = message }
+                        onStartPictureInPicture: {
+                            closeSheet()
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 220_000_000)
+                                if let onStartPictureInPicture {
+                                    onStartPictureInPicture()
+                                } else {
+                                    viewModel.startPictureInPictureForMiniPlayer { [weak detailViewModel] in
+                                        detailViewModel?.commentActionCoordinator.showToast("当前播放模式暂不支持画中画")
+                                    }
+                                }
                             }
-                        }
+                        },
+                        onMinimizeToInAppMiniPlayer: {
+                            closeSheet()
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 220_000_000)
+                                if let onMinimizeToInAppMiniPlayer {
+                                    onMinimizeToInAppMiniPlayer()
+                                } else if !VideoDetailMoreMenuActionBridge.triggerMiniPlayer(for: detailViewModel) {
+                                    detailViewModel.commentActionCoordinator.showToast("当前状态暂不支持应用内小窗")
+                                }
+                            }
+                        },
+                        onOpenCast: {
+                            closeSheet()
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 220_000_000)
+                                if let onOpenCast {
+                                    onOpenCast()
+                                } else if let onCast = detailViewModel.portraitFeedTopToolbarModel.onCast {
+                                    onCast()
+                                } else {
+                                    detailViewModel.isShowingCastSelection = true
+                                }
+                            }
+                        },
+                        onShowToast: showToast
                     ).listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
                 }
+                // Tier 1: Inline Selectors Card (Speed · Quality <= 5 · Order · Aspect · Mirror)
                 Section {
                     PlaybackSettingsInlineSelectorsCard(
                         detailViewModel: detailViewModel, viewModel: viewModel, libraryStore: libraryStore,
+                        qualityStore: qualityStore, selectPlayVariant: selectPlayVariant,
                         style: .sheet
                     ).listRowInsets(EdgeInsets(top: 12, leading: 14, bottom: 12, trailing: 14))
                 }
+                // Tier 2: Secondary Subpages
                 Section {
                     if detailViewModel.isVideoListenModeEnabled {
                         if !detailViewModel.videoListenAudioVariants.isEmpty {
@@ -1452,58 +1680,20 @@ struct SurfaceOnlyMoreControlsSheet: View {
                             .sleepTimer, title: "定时关闭", systemImage: "timer",
                             value: detailViewModel.videoListenSleepTimerAccessoryTitle)
                     } else {
-                        Button {
-                            Haptics.light()
-                            closeSheet()
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 220_000_000)
-                                if let onCast = detailViewModel.portraitFeedTopToolbarModel.onCast {
-                                    onCast()
-                                } else {
-                                    detailViewModel.isShowingCastSelection = true
-                                }
-                            }
-                        } label: {
-                            HStack {
-                                PlaybackSettingsRowLabel(title: "投屏", systemImage: "tv.badge.wifi")
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                        }
-                        .tint(.primary)
-                        .accessibilityLabel("投屏")
-                        .accessibilityIdentifier("ui.player.cast")
-                        if qualityStore.hasQualityMenu {
+                        if qualityStore.hasQualityMenu,
+                            PlaybackSettingsTierPolicy.showsQualitySubpageRow(
+                                variantCount: qualityStore.qualityMenuItems.count)
+                        {
                             portraitRow(
                                 .quality, title: "清晰度", systemImage: qualityStore.qualityButtonSystemImage,
                                 value: qualityStore.qualityAccessoryButtonTitle
                             ).accessibilityIdentifier("ui.player.quality")
                         }
-                        if subtitleStore.selectableTracksCID == detailViewModel.selectedCID, !subtitleStore.tracks.isEmpty {
-                            let activeSubtitleTitle = subtitleStore.tracks.first(where: { $0.lan == subtitleStore.selectedLan })?.lanDoc ?? "关闭"
-                            Button {
-                                Haptics.light()
-                                closeSheet()
-                                Task { @MainActor in
-                                    try? await Task.sleep(nanoseconds: 220_000_000)
-                                    detailViewModel.isShowingSubtitleSelection = true
-                                }
-                            } label: {
-                                HStack {
-                                    PlaybackSettingsRowLabel(title: "字幕", systemImage: "captions.bubble")
-                                    Spacer()
-                                    Text(activeSubtitleTitle).font(.subheadline).foregroundStyle(.secondary)
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.tertiary)
-                                }
-                            }
-                            .tint(.primary)
-                            .accessibilityLabel("字幕")
-                            .accessibilityValue(activeSubtitleTitle)
-                            .accessibilityIdentifier("ui.player.subtitle")
+                        if hasSelectableSubtitles {
+                            portraitRow(
+                                .subtitle, title: "字幕", systemImage: "captions.bubble",
+                                value: activeSubtitleTitle
+                            ).accessibilityIdentifier("ui.player.subtitle")
                         }
                         let summary = PlaybackSettingsSummaryFormatter.danmakuSummary(store: danmakuSettingsStore)
                         NavigationLink(value: SurfaceOnlySettingsSubpage.danmaku) {
@@ -1542,6 +1732,33 @@ struct SurfaceOnlyMoreControlsSheet: View {
                         }
                     }
                 }
+                // Tier 2: Persistent Preference Switches (separated from Tier 1 immediate actions)
+                if !detailViewModel.isVideoListenModeEnabled {
+                    Section("播放偏好") {
+                        Toggle(isOn: Binding(
+                            get: { libraryStore.backgroundPlaybackEnabled },
+                            set: { next in
+                                libraryStore.setBackgroundPlaybackEnabled(next)
+                                viewModel.setBackgroundPlaybackEnabled(next)
+                            }
+                        )) {
+                            PlaybackSettingsRowLabel(title: "后台播放", systemImage: "speaker.wave.2")
+                        }.accessibilityIdentifier("ui.player.backgroundPlayback")
+                        Toggle(isOn: Binding(
+                            get: { libraryStore.autoPictureInPictureOnExitEnabled },
+                            set: { libraryStore.setAutoPictureInPictureOnExitEnabled($0) }
+                        )) {
+                            PlaybackSettingsRowLabel(title: "退出自动小窗", systemImage: "rectangle.on.rectangle")
+                        }.accessibilityIdentifier("ui.player.autoPictureInPictureOnExit")
+                        Toggle(isOn: Binding(
+                            get: { libraryStore.pictureInPictureEnabled },
+                            set: { libraryStore.setPictureInPictureEnabled($0) }
+                        )) {
+                            PlaybackSettingsRowLabel(title: "允许应用外画中画", systemImage: "pip")
+                        }.accessibilityIdentifier("ui.player.pictureInPicture")
+                    }
+                }
+                // Tier 2: Diagnostics
                 Section {
                     if PlaybackDeveloperMenuPolicy.showsDebugControls(
                         showsPlayerDebugEntries: showsPlayerDebugEntries, showsRecoveryTestEntry: showsRecoveryTestEntry
@@ -1632,28 +1849,40 @@ struct SurfaceOnlyLandscapeMoreControlsOverlay: View {
     @ObservedObject var libraryStore: LibraryStore
     @ObservedObject var qualityStore: VideoDetailQualityControlRenderStore
     @ObservedObject private var danmakuSettingsStore: VideoDetailDanmakuSettingsRenderStore
+    @ObservedObject private var subtitleStore: VideoDetailSubtitleStore
     let selectPlayVariant: (PlayVariant) -> Void
     let onToggleDanmaku: () -> Void
+    let onStartPictureInPicture: (() -> Void)?
+    let onMinimizeToInAppMiniPlayer: (() -> Void)?
+    let onOpenCast: (() -> Void)?
     let close: () -> Void
     @State private var subpage: SurfaceOnlySettingsSubpage?
     @State private var toastMessage: String?
     init(
         detailViewModel: VideoDetailViewModel, viewModel: PlayerStateViewModel, libraryStore: LibraryStore,
         qualityStore: VideoDetailQualityControlRenderStore, selectPlayVariant: @escaping (PlayVariant) -> Void,
-        onToggleDanmaku: @escaping () -> Void, close: @escaping () -> Void
+        onToggleDanmaku: @escaping () -> Void,
+        onStartPictureInPicture: (() -> Void)? = nil,
+        onMinimizeToInAppMiniPlayer: (() -> Void)? = nil,
+        onOpenCast: (() -> Void)? = nil,
+        close: @escaping () -> Void
     ) {
         self.detailViewModel = detailViewModel
         self.viewModel = viewModel
         self.libraryStore = libraryStore
         self.qualityStore = qualityStore
         self._danmakuSettingsStore = ObservedObject(wrappedValue: detailViewModel.danmakuSettingsRenderStore)
+        self._subtitleStore = ObservedObject(wrappedValue: detailViewModel.subtitleRenderStore)
         self.selectPlayVariant = selectPlayVariant
         self.onToggleDanmaku = onToggleDanmaku
+        self.onStartPictureInPicture = onStartPictureInPicture
+        self.onMinimizeToInAppMiniPlayer = onMinimizeToInAppMiniPlayer
+        self.onOpenCast = onOpenCast
         self.close = close
     }
     var body: some View {
         GeometryReader { proxy in
-            let panelWidth = min(max(proxy.size.width * 0.40, 332), 392)
+            let panelWidth = min(PlaybackSettingsTierPolicy.landscapeDrawerWidth, max(proxy.size.width - 24, 280))
             let insets = UIApplication.shared.playbackDetailForegroundKeyWindow?.safeAreaInsets ?? .zero
             ZStack(alignment: .trailing) {
                 Color.black.opacity(0.28).ignoresSafeArea().contentShape(Rectangle()).onTapGesture(perform: close)
@@ -1661,6 +1890,19 @@ struct SurfaceOnlyLandscapeMoreControlsOverlay: View {
                     .padding(.trailing, max(insets.right, 10)).transition(reduceMotion ? .opacity : .move(edge: .trailing))
             }
         }
+    }
+    private func showToast(_ message: String) {
+        if reduceMotion {
+            toastMessage = message
+        } else {
+            withAnimation(.easeInOut(duration: 0.2)) { toastMessage = message }
+        }
+    }
+    private var activeSubtitleTitle: String {
+        subtitleStore.tracks.first(where: { $0.lan == subtitleStore.selectedLan })?.lanDoc ?? "关闭"
+    }
+    private var hasSelectableSubtitles: Bool {
+        subtitleStore.selectableTracksCID == detailViewModel.selectedCID && !subtitleStore.tracks.isEmpty
     }
     private func panel(width: CGFloat) -> some View {
         let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
@@ -1716,22 +1958,46 @@ struct SurfaceOnlyLandscapeMoreControlsOverlay: View {
     private var rootPage: some View {
         ScrollView {
             VStack(spacing: 12) {
+                // Tier 1: High-Frequency Immediate Actions (2×4 Grid)
                 PlaybackSettingsQuickActionsGrid(
                     detailViewModel: detailViewModel, viewModel: viewModel, libraryStore: libraryStore,
                     style: .landscapeGlass, danmakuEnabled: danmakuSettingsStore.isDanmakuEnabled,
                     onToggleDanmaku: onToggleDanmaku, onOpenSleepTimer: { subpage = .sleepTimer },
                     onOpenQueue: { subpage = .queue }, onOpenAudio: { subpage = .audio },
-                    onShowToast: { message in
-                        if reduceMotion {
-                            toastMessage = message
+                    onStartPictureInPicture: {
+                        close()
+                        if let onStartPictureInPicture {
+                            onStartPictureInPicture()
                         } else {
-                            withAnimation(.easeInOut(duration: 0.2)) { toastMessage = message }
+                            viewModel.startPictureInPictureForMiniPlayer { [weak detailViewModel] in
+                                detailViewModel?.commentActionCoordinator.showToast("当前播放模式暂不支持画中画")
+                            }
                         }
-                    })
+                    },
+                    onMinimizeToInAppMiniPlayer: {
+                        close()
+                        if let onMinimizeToInAppMiniPlayer {
+                            onMinimizeToInAppMiniPlayer()
+                        } else if !VideoDetailMoreMenuActionBridge.triggerMiniPlayer(for: detailViewModel) {
+                            detailViewModel.commentActionCoordinator.showToast("当前状态暂不支持应用内小窗")
+                        }
+                    },
+                    onOpenCast: {
+                        close()
+                        if let onOpenCast {
+                            onOpenCast()
+                        } else {
+                            detailViewModel.isShowingCastSelection = true
+                        }
+                    },
+                    onShowToast: showToast)
+                // Tier 1: Inline Selectors Card (Speed · Quality <= 5 · Order · Aspect · Mirror)
                 PlaybackSettingsInlineSelectorsCard(
                     detailViewModel: detailViewModel, viewModel: viewModel, libraryStore: libraryStore,
+                    qualityStore: qualityStore, selectPlayVariant: selectPlayVariant,
                     style: .landscapeGlass
                 ).padding(12).surfaceOnlyLandscapeGlassGroup()
+                // Tier 2: Secondary Subpages
                 VStack(spacing: 0) {
                     if detailViewModel.isVideoListenModeEnabled {
                         if !detailViewModel.videoListenAudioVariants.isEmpty {
@@ -1751,11 +2017,23 @@ struct SurfaceOnlyLandscapeMoreControlsOverlay: View {
                             accessory: detailViewModel.videoListenSleepTimerAccessoryTitle, showsChevron: true
                         ) { subpage = .sleepTimer }
                     } else {
-                        if qualityStore.hasQualityMenu {
+                        if qualityStore.hasQualityMenu,
+                            PlaybackSettingsTierPolicy.showsQualitySubpageRow(
+                                variantCount: qualityStore.qualityMenuItems.count)
+                        {
                             SurfaceOnlyLandscapeMenuRow(
                                 title: "清晰度", systemImage: qualityStore.qualityButtonSystemImage,
                                 accessory: qualityStore.qualityAccessoryButtonTitle, showsChevron: true
                             ) { subpage = .quality }
+                            .accessibilityIdentifier("ui.player.quality")
+                            Divider().padding(.leading, 44)
+                        }
+                        if hasSelectableSubtitles {
+                            SurfaceOnlyLandscapeMenuRow(
+                                title: "字幕", systemImage: "captions.bubble",
+                                accessory: activeSubtitleTitle, showsChevron: true
+                            ) { subpage = .subtitle }
+                            .accessibilityIdentifier("ui.player.subtitle")
                             Divider().padding(.leading, 44)
                         }
                         SurfaceOnlyLandscapeMenuRow(
@@ -1765,6 +2043,35 @@ struct SurfaceOnlyLandscapeMoreControlsOverlay: View {
                         ) { subpage = .danmaku }
                     }
                 }.surfaceOnlyLandscapeGlassGroup()
+                // Tier 2: Persistent Preference Switches (separated from Tier 1 immediate actions)
+                if !detailViewModel.isVideoListenModeEnabled {
+                    VStack(spacing: 0) {
+                        SurfaceOnlyLandscapeToggleRow(
+                            title: "后台播放", systemImage: "speaker.wave.2", accessory: nil,
+                            isOn: Binding(
+                                get: { libraryStore.backgroundPlaybackEnabled },
+                                set: { next in
+                                    libraryStore.setBackgroundPlaybackEnabled(next)
+                                    viewModel.setBackgroundPlaybackEnabled(next)
+                                })
+                        ).accessibilityIdentifier("ui.player.backgroundPlayback")
+                        Divider().padding(.leading, 44)
+                        SurfaceOnlyLandscapeToggleRow(
+                            title: "退出自动小窗", systemImage: "rectangle.on.rectangle", accessory: nil,
+                            isOn: Binding(
+                                get: { libraryStore.autoPictureInPictureOnExitEnabled },
+                                set: { libraryStore.setAutoPictureInPictureOnExitEnabled($0) })
+                        ).accessibilityIdentifier("ui.player.autoPictureInPictureOnExit")
+                        Divider().padding(.leading, 44)
+                        SurfaceOnlyLandscapeToggleRow(
+                            title: "允许应用外画中画", systemImage: "pip", accessory: nil,
+                            isOn: Binding(
+                                get: { libraryStore.pictureInPictureEnabled },
+                                set: { libraryStore.setPictureInPictureEnabled($0) })
+                        ).accessibilityIdentifier("ui.player.pictureInPicture")
+                    }.surfaceOnlyLandscapeGlassGroup()
+                }
+                // Tier 2: Diagnostics
                 VStack(spacing: 0) {
                     if PlaybackDeveloperMenuPolicy.showsDebugControls(
                         showsPlayerDebugEntries: showsPlayerDebugEntries, showsRecoveryTestEntry: showsRecoveryTestEntry
@@ -1774,6 +2081,13 @@ struct SurfaceOnlyLandscapeMoreControlsOverlay: View {
                             accessory: DanmakuStabilityInspector.shared.isRunning ? "巡检中" : nil,
                             showsChevron: true
                         ) { subpage = .danmakuStability }
+                        Divider().padding(.leading, 44)
+                    }
+                    if showsRecoveryTestEntry && !detailViewModel.isVideoListenModeEnabled {
+                        SurfaceOnlyLandscapeMenuRow(
+                            title: "自动恢复测试", systemImage: "testtube.2",
+                            accessory: nil, showsChevron: true
+                        ) { subpage = .recoveryTest }
                         Divider().padding(.leading, 44)
                     }
                     SurfaceOnlyLandscapeMenuRow(

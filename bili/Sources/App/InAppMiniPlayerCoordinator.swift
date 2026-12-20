@@ -18,8 +18,8 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
     static let padBottomTabBarClearance: CGFloat = 68
     static let verticalHiddenChromeMargin: CGFloat = 16
     static let verticalRubberBandFactor: CGFloat = 0.22
-    static let snapSpringResponse: Double = 0.50
-    static let snapSpringDampingFraction: Double = 0.86
+    static let snapSpringResponse: Double = 0.48
+    static let snapSpringDampingFraction: Double = 0.84
     static let phoneDefaultWidth: CGFloat = 184
     static let padDefaultWidth: CGFloat = 260
     static let phoneMaxHeight: CGFloat = 196
@@ -27,10 +27,9 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
     static let minAspectRatio: CGFloat = 0.75
     static let maxAspectRatio: CGFloat = 2.1
     static let defaultAspectRatio: CGFloat = 16.0 / 9.0
-    static let velocityProjectionFactor: CGFloat = 0.18
-    static let swipeDismissVelocityThreshold: CGFloat = 600
-    static let swipeDismissTranslationFractionWithVelocity: CGFloat = 0.35
-    static let swipeDismissTranslationFractionForce: CGFloat = 0.65
+    static let velocityProjectionFactor: CGFloat = 0.14
+    static let swipeDismissOutwardVelocityThreshold: CGFloat = 200
+    static let swipeDismissOffscreenFraction: CGFloat = 0.25
 
     static func cardSize(
         containerSize: CGSize,
@@ -198,19 +197,27 @@ nonisolated enum InAppMiniPlayerLayoutPolicy {
     }
 
     static func shouldSwipeDismiss(
-        translationX: CGFloat,
+        releasedCenterX: CGFloat,
         velocityX: CGFloat,
+        containerWidth: CGFloat,
         cardWidth: CGFloat
     ) -> Bool {
-        guard cardWidth > 0, translationX.isFinite, velocityX.isFinite else { return false }
-        let absTranslation = abs(translationX)
-        if absTranslation > cardWidth * swipeDismissTranslationFractionForce {
+        guard containerWidth > 0, cardWidth > 0,
+              releasedCenterX.isFinite, velocityX.isFinite
+        else { return false }
+        if releasedCenterX < -cardWidth * swipeDismissOffscreenFraction {
             return true
         }
-        let isOutwardVelocity =
-            (translationX > 0 && velocityX > swipeDismissVelocityThreshold)
-            || (translationX < 0 && velocityX < -swipeDismissVelocityThreshold)
-        return absTranslation > cardWidth * swipeDismissTranslationFractionWithVelocity && isOutwardVelocity
+        if releasedCenterX > containerWidth + cardWidth * swipeDismissOffscreenFraction {
+            return true
+        }
+        if releasedCenterX < 0 && velocityX <= -swipeDismissOutwardVelocityThreshold {
+            return true
+        }
+        if releasedCenterX > containerWidth && velocityX >= swipeDismissOutwardVelocityThreshold {
+            return true
+        }
+        return false
     }
 }
 

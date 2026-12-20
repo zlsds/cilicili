@@ -208,9 +208,6 @@ struct DynamicFollowingHorizontalBar: View {
                     .lineLimit(1)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
-                if let onToggleOnlyVideo {
-                    DynamicOnlyVideoFilterToggle(isOn: onlyVideoPosts, onToggle: onToggleOnlyVideo)
-                }
             }
             .padding(.horizontal, 2)
 
@@ -310,6 +307,15 @@ struct DynamicFollowingHorizontalBar: View {
                         scrollToSelection(selectedScrollTarget, proxy: proxy)
                     }
                 }
+            }
+
+            if let onToggleOnlyVideo {
+                HStack(spacing: 8) {
+                    DynamicOnlyVideoFilterToggle(isOn: onlyVideoPosts, onToggle: onToggleOnlyVideo)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 2)
+                .padding(.top, 2)
             }
         }
         .padding(.bottom, 10)

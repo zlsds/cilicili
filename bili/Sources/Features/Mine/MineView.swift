@@ -146,6 +146,7 @@ private struct MineRenderSnapshot: Equatable {
     let loginMessage: String
     let qrLoginState: QRCodeLoginState
     let historyState, favoriteState, watchLaterState: LoadingState
+    let followerCount, followingCount: Int?
     let accountLibraryRevision: Int
     init(_ viewModel: MineViewModel) {
         state = viewModel.state
@@ -154,6 +155,8 @@ private struct MineRenderSnapshot: Equatable {
         historyState = viewModel.historyState
         favoriteState = viewModel.favoriteState
         watchLaterState = viewModel.watchLaterState
+        followerCount = viewModel.followerCount
+        followingCount = viewModel.followingCount
         accountLibraryRevision = viewModel.accountLibraryRevision
     }
 }
@@ -203,6 +206,7 @@ struct MineContentView: View {
     var isSearchFocused: FocusState<Bool>.Binding
     var titleState: FeedChromeTitleState? = nil
     @State private var isConfirmingLogout = false
+    @State private var selectedRelationKind: MineAccountRelationKind?
     var body: some View {
         Form {
             inlineSearchSection
@@ -212,7 +216,9 @@ struct MineContentView: View {
                 MineSearchResultsSection(query: searchText, onOpenRoute: onOpenRoute)
             }
         }.tint(appTintColor).formStyle(.grouped).contentMargins(.top, 0, for: .scrollContent)
-            .standardPageHorizontalContentMargins().formScrollsToTopOnRootTabReselection().onScrollGeometryChange(
+            .standardPageHorizontalContentMargins().formScrollsToTopOnRootTabReselection()
+            .oledPureBlackBackground(fallback: Color(.systemGroupedBackground))
+            .onScrollGeometryChange(
                 for: MineTitleScrollSample.self
             ) { geometry in
                 MineTitleScrollSample(
@@ -221,6 +227,16 @@ struct MineContentView: View {
                 titleState?.update(
                     scrollSum: sample.sum, insetsTop: sample.insetsTop, tracksRefreshInsetInflation: false)
             }.nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false).scrollDismissesKeyboard(.interactively)
+            .navigationDestination(item: $selectedRelationKind) { kind in
+                MineAccountRelationsView(
+                    kind: kind, api: viewModel.api, sessionStore: sessionStore, mineViewModel: viewModel
+                )
+                .id(kind)
+                .environment(\.isRootTabContent, false)
+                .toolbarVisibility(.visible, for: .navigationBar)
+                .bottomBarBackButton()
+                .navigationHistoryTitle(kind.title)
+            }
     }
     private var inlineSearchSection: some View {
         Section {
@@ -271,7 +287,9 @@ struct MineContentView: View {
         }
         MineAccountSection(
             viewModel: viewModel, sessionStore: sessionStore, onQRCodeLogin: onQRCodeLogin, onSMSLogin: onSMSLogin,
-            onWebLogin: onWebLogin, onOpenRoute: onOpenRoute, onRequestLogoutAll: { isConfirmingLogout = true })
+            onWebLogin: onWebLogin, onOpenRoute: onOpenRoute,
+            onSelectRelationKind: { selectedRelationKind = $0 },
+            onRequestLogoutAll: { isConfirmingLogout = true })
         MineAccountLibrarySection(
             accountMessageViewModel: accountMessageViewModel, isLoggedIn: sessionStore.isLoggedIn,
             onOpenRoute: onOpenRoute)
@@ -329,7 +347,7 @@ struct MineTabBottomSearchAccessory: View {
 private struct MineTitleScrollSample: Equatable { let sum, insetsTop: CGFloat }
 
 enum MineOverlayRoute: Hashable {
-    case accountMessages, accountManagement, history, favorites, watchLater
+    case accountMessages, accountManagement, history, favorites, watchLater, offlineCaches
     case interfaceSettings, homeAndSearchSettings, detailAndCommentSettings, playbackSettings
     case cacheSettings, settingsBackup, developerDiagnostics, contentFilterSettings, privacySettings
     var navigationDisplayTitle: String {
@@ -339,6 +357,7 @@ enum MineOverlayRoute: Hashable {
         case .history: AccountLibraryKind.history.title
         case .favorites: AccountLibraryKind.favorites.title
         case .watchLater: AccountLibraryKind.watchLater.title
+        case .offlineCaches: "离线缓存"
         case .interfaceSettings: "外观与显示"
         case .homeAndSearchSettings: "首页、动态与搜索"
         case .detailAndCommentSettings: "详情与评论"
@@ -352,7 +371,7 @@ enum MineOverlayRoute: Hashable {
     }
     var isSettingsRoute: Bool {
         switch self {
-        case .accountMessages, .history, .favorites, .watchLater: false
+        case .accountMessages, .history, .favorites, .watchLater, .offlineCaches: false
         default: true
         }
     }
@@ -384,12 +403,19 @@ struct MineAccountSection: View {
     let onSMSLogin: () -> Void
     let onWebLogin: () -> Void
     let onOpenRoute: (MineOverlayRoute) -> Void
+    var onSelectRelationKind: (MineAccountRelationKind) -> Void = { _ in }
     let onRequestLogoutAll: () -> Void
     var body: some View {
         Section {
             if sessionStore.isLoggedIn {
                 MineAccountSwitcherMenu(
                     sessionStore: sessionStore, onOpenRoute: onOpenRoute, onLogoutAll: onRequestLogoutAll)
+                MineAccountStatsBar(
+                    followerCount: viewModel.followerCount,
+                    followingCount: viewModel.followingCount,
+                    onSelect: onSelectRelationKind
+                )
+                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                 MineOverlayNavigationButton {
                     onOpenRoute(.accountManagement)
                 } label: {
@@ -404,6 +430,65 @@ struct MineAccountSection: View {
                     onWebLogin: onWebLogin)
             }
         }
+    }
+}
+
+private struct MineAccountStatButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.6 : 1)
+            .background(configuration.isPressed ? Color(.tertiarySystemFill).opacity(0.6) : Color.clear)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+private struct MineAccountStatsBar: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let followerCount: Int?
+    let followingCount: Int?
+    let onSelect: (MineAccountRelationKind) -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            statColumn(kind: .followers, count: followerCount)
+            Rectangle()
+                .fill(Color(uiColor: .separator).opacity(0.35))
+                .frame(width: 0.5, height: 28)
+                .accessibilityHidden(true)
+            statColumn(kind: .followings, count: followingCount)
+        }
+    }
+
+    private func statColumn(kind: MineAccountRelationKind, count: Int?) -> some View {
+        let formatted = MineAccountStatPolicy.formattedCount(count)
+        return Button {
+            Haptics.light()
+            onSelect(kind)
+        } label: {
+            VStack(spacing: 2) {
+                Text(formatted)
+                    .font(.title2.weight(.bold))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.22), value: count)
+                Text(kind.statLabel)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, minHeight: 56)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(MineAccountStatButtonStyle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(kind.statLabel) \(formatted)")
+        .accessibilityHint("轻点查看\(kind.title)")
+        .accessibilityAddTraits(.isLink)
+        .accessibilityIdentifier("mine.account.stat.\(kind.rawValue)")
     }
 }
 
@@ -674,6 +759,7 @@ private struct MineAccountLibrarySection: View {
             row(.history, title: "观看记录", icon: "clock.arrow.circlepath", color: .teal)
             row(.favorites, title: "账号收藏", icon: "star.fill", color: .orange)
             row(.watchLater, title: "稍后再看", icon: "clock.badge.checkmark", color: .indigo)
+            row(.offlineCaches, title: "离线缓存", icon: "arrow.down.circle.fill", color: .purple)
         }
     }
     private func row(_ route: MineOverlayRoute, title: String, icon: String, badge: String? = nil, color: Color)
@@ -1069,6 +1155,9 @@ enum MineSearchCatalog {
         MineSearchItem(
             id: "watch-later", title: "稍后再看", subtitle: "查看暂存的视频", systemImage: "clock.badge.checkmark",
             section: .account, route: .watchLater, keywords: ["稍后", "待看"]),
+        MineSearchItem(
+            id: "offline-caches", title: "离线缓存", subtitle: "管理已缓存的视频与离线播放", systemImage: "arrow.down.circle.fill",
+            section: .account, route: .offlineCaches, keywords: ["离线", "下载", "缓存视频"]),
         MineSearchItem(
             id: "interface-settings", title: "外观与显示", subtitle: "外观、字号、主题色和导航显示", systemImage: "paintpalette",
             section: .settings, route: .interfaceSettings,

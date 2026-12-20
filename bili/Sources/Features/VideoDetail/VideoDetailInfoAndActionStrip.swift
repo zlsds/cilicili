@@ -317,6 +317,7 @@ struct VideoDetailMoreMenu: View {
     var onErrorNotice: ((String) -> Void)? = nil
     var waitForInitialWatchLaterLoad: (@MainActor () async -> Bool)? = nil
     @StateObject private var watchLaterRevisionObserver = WatchLaterRevisionObserver()
+    @ObservedObject private var offlineCacheStore = OfflineVideoCacheStore.shared
     @State private var isAdded: Bool?
     @State private var isBusy = false
     @State private var isLoading = false
@@ -324,8 +325,33 @@ struct VideoDetailMoreMenu: View {
     @State private var loadedIdentity: String?
     @State private var loadedRevision: Int?
     @State private var completedMessage: String?
+    @State private var offlineCacheSheetContext: OfflineCacheSheetSnapshot?
+    private struct OfflineCacheSheetSnapshot: Identifiable {
+        let id = UUID()
+        let video: VideoItem
+        let currentCID: Int?
+        let playVariants: [PlayVariant]
+        let currentVariant: PlayVariant?
+        let currentPlayURLData: PlayURLData?
+    }
     private var copyableBVID: String? {
         VideoDetailOverviewMetadataPolicy.copyableBVIDText(from: bvid ?? "")
+    }
+    private var isCurrentVideoCached: Bool {
+        guard let bvid = copyableBVID else { return false }
+        return offlineCacheStore.completedEntry(for: bvid) != nil
+    }
+    private func makeOfflineCacheSnapshot() -> OfflineCacheSheetSnapshot? {
+        guard let bvid = copyableBVID,
+              let vm = VideoDetailPlaybackLocator.currentViewModel,
+              vm.detail.bvid == bvid
+        else { return nil }
+        return OfflineCacheSheetSnapshot(
+            video: vm.detail,
+            currentCID: vm.selectedCID ?? vm.detail.cid,
+            playVariants: vm.playVariants,
+            currentVariant: vm.selectedPlayVariant,
+            currentPlayURLData: vm.currentPlayURLData)
     }
     var body: some View {
         Menu {
@@ -339,6 +365,15 @@ struct VideoDetailMoreMenu: View {
                         Label(VideoDetailTripleActionPolicy.actionTitle, systemImage: "sparkles")
                     }.disabled(aid == nil).accessibilityIdentifier("video.detail.more.triple")
                 }
+                Button {
+                    offlineCacheSheetContext = makeOfflineCacheSnapshot()
+                } label: {
+                    Label(
+                        isCurrentVideoCached ? "已离线缓存" : "离线缓存",
+                        systemImage: isCurrentVideoCached ? "checkmark.circle.fill" : "arrow.down.circle")
+                }
+                .disabled(copyableBVID == nil)
+                .accessibilityIdentifier("video.detail.more.offlineCache")
             }
             Section {
                 Button {
@@ -432,6 +467,18 @@ struct VideoDetailMoreMenu: View {
                 AccessibilityNotification.Announcement(completedMessage).post()
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
                 self.completedMessage = nil
+            }
+            .sheet(item: $offlineCacheSheetContext) { snapshot in
+                OfflineCacheSelectionSheet(
+                    video: snapshot.video,
+                    currentCID: snapshot.currentCID,
+                    playVariants: snapshot.playVariants,
+                    currentVariant: snapshot.currentVariant,
+                    currentPlayURLData: snapshot.currentPlayURLData,
+                    api: api,
+                    onStarted: { count in
+                        completedMessage = count > 1 ? "已加入 \(count) 个缓存任务" : "已加入离线缓存"
+                    })
             }
     }
     private func reportWatchLaterError(_ message: String) {

@@ -313,6 +313,7 @@ struct RootMineNavigationDestination: View {
         case .history: accountLibraryPage(kind: .history)
         case .favorites: accountLibraryPage(kind: .favorites)
         case .watchLater: accountLibraryPage(kind: .watchLater)
+        case .offlineCaches: OfflineCacheManagementView()
         case .interfaceSettings: MineInterfaceSettingsView(libraryStore: libraryStore)
         case .homeAndSearchSettings: MineHomeAndSearchSettingsView(libraryStore: libraryStore)
         case .detailAndCommentSettings: MineDetailAndCommentSettingsView(libraryStore: libraryStore)

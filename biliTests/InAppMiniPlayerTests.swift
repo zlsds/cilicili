@@ -282,15 +282,86 @@ import XCTest
         )
     }
 
-    func testShouldSwipeDismissThresholds() {
-        let width: CGFloat = 184
+    func testShouldSwipeDismissUsesPhysicalScreenEdgeNotTranslation() {
+        let containerWidth: CGFloat = 393
+        let cardWidth: CGFloat = 184
 
-        XCTAssertFalse(InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(translationX: 40, velocityX: 100, cardWidth: width))
-        XCTAssertTrue(InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(translationX: 70, velocityX: 700, cardWidth: width))
-        XCTAssertTrue(InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(translationX: -70, velocityX: -700, cardWidth: width))
-        XCTAssertFalse(InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(translationX: 70, velocityX: -700, cardWidth: width))
-        XCTAssertTrue(InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(translationX: 125, velocityX: 0, cardWidth: width))
-        XCTAssertTrue(InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(translationX: -125, velocityX: 0, cardWidth: width))
+        // Moving from right corner (x≈289) to left corner (x≈104) or vice versa must NEVER dismiss,
+        // even with a strong flick velocity.
+        XCTAssertFalse(
+            InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(
+                releasedCenterX: 104, velocityX: -1500, containerWidth: containerWidth, cardWidth: cardWidth
+            )
+        )
+        XCTAssertFalse(
+            InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(
+                releasedCenterX: 289, velocityX: 1500, containerWidth: containerWidth, cardWidth: cardWidth
+            )
+        )
+        XCTAssertFalse(
+            InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(
+                releasedCenterX: 10, velocityX: -500, containerWidth: containerWidth, cardWidth: cardWidth
+            )
+        )
+
+        // Slightly past edge without outward velocity springs back.
+        XCTAssertFalse(
+            InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(
+                releasedCenterX: -10, velocityX: -100, containerWidth: containerWidth, cardWidth: cardWidth
+            )
+        )
+        XCTAssertFalse(
+            InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(
+                releasedCenterX: containerWidth + 10, velocityX: 100, containerWidth: containerWidth, cardWidth: cardWidth
+            )
+        )
+        // Past edge with inward recovery flick springs back.
+        XCTAssertFalse(
+            InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(
+                releasedCenterX: -10, velocityX: 300, containerWidth: containerWidth, cardWidth: cardWidth
+            )
+        )
+        XCTAssertFalse(
+            InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(
+                releasedCenterX: containerWidth + 10, velocityX: -300, containerWidth: containerWidth, cardWidth: cardWidth
+            )
+        )
+
+        // Past edge with outward velocity >= 200 dismisses.
+        XCTAssertTrue(
+            InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(
+                releasedCenterX: -1, velocityX: -200, containerWidth: containerWidth, cardWidth: cardWidth
+            )
+        )
+        XCTAssertTrue(
+            InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(
+                releasedCenterX: containerWidth + 1, velocityX: 200, containerWidth: containerWidth, cardWidth: cardWidth
+            )
+        )
+
+        // Pushed well past screen edge dismisses even at zero velocity.
+        XCTAssertTrue(
+            InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(
+                releasedCenterX: -cardWidth * 0.25 - 1, velocityX: 0, containerWidth: containerWidth, cardWidth: cardWidth
+            )
+        )
+        XCTAssertTrue(
+            InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(
+                releasedCenterX: containerWidth + cardWidth * 0.25 + 1, velocityX: 0, containerWidth: containerWidth, cardWidth: cardWidth
+            )
+        )
+
+        // Invalid dimensions or non-finite inputs never dismiss.
+        XCTAssertFalse(
+            InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(
+                releasedCenterX: -100, velocityX: -500, containerWidth: 0, cardWidth: cardWidth
+            )
+        )
+        XCTAssertFalse(
+            InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(
+                releasedCenterX: .nan, velocityX: -500, containerWidth: containerWidth, cardWidth: cardWidth
+            )
+        )
     }
 
     // MARK: - Coordinator Lifecycle & Matching

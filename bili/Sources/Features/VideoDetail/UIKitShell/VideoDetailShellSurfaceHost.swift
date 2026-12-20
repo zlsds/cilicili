@@ -378,8 +378,8 @@ struct VideoDetailFullscreenClockStatus: View {
     var body: some View {
         TimelineView(.everyMinute) { context in
             let formattedTime = context.date.formatted(date: .omitted, time: .shortened)
-            Text(formattedTime).font(.system(size: 13, weight: .semibold, design: .rounded)).monospacedDigit()
-                .foregroundStyle(.white.opacity(0.98)).shadow(color: .black.opacity(0.45), radius: 2, y: 1)
+            Text(formattedTime).font(.caption.monospacedDigit().weight(.semibold))
+                .biliPlayerShadowedOverlayText(shadowOpacity: 0.45)
                 .accessibilityLabel("时间，\(formattedTime)").accessibilityIdentifier("video.fullscreen.status.time")
         }
     }
@@ -408,10 +408,10 @@ struct VideoDetailFullscreenBatteryStatus: View {
         return battery.isCharging ? "\(levelText)，正在充电" : levelText
     }
     var body: some View {
-        HStack(spacing: 5) {
-            Text(percentageText).font(.system(size: 13, weight: .semibold, design: .rounded)).monospacedDigit()
+        HStack(spacing: 4) {
+            Text(percentageText).font(.caption.monospacedDigit().weight(.semibold))
                 .foregroundStyle(batteryTint.opacity(0.98))
-            Image(systemName: batterySymbol).font(.system(size: 16, weight: .medium)).foregroundStyle(
+            Image(systemName: batterySymbol).font(.system(size: 14, weight: .medium)).foregroundStyle(
                 batteryTint.opacity(0.98)
             ).overlay(alignment: .bottomTrailing) {
                 if battery.isCharging {
@@ -419,7 +419,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
                         .offset(x: 3, y: 3)
                 }
             }
-        }.shadow(color: .black.opacity(0.45), radius: 2, y: 1).accessibilityElement(children: .ignore)
+        }.shadow(color: .black.opacity(0.45), radius: 3, y: 1).accessibilityElement(children: .ignore)
             .accessibilityLabel(accessibilitySummary).accessibilityIdentifier("video.fullscreen.status.battery")
     }
 }
@@ -2995,10 +2995,15 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 for: layout.playerSize, horizontalSizeClass: horizontalSizeClass, verticalSizeClass: verticalSizeClass,
                 isFullscreen: fullscreenMode != nil || render.context.configuration.isFullscreenActive,
                 isLandscapeFullscreen: fullscreenMode?.isLandscape == true, isLive: false)
+        let chromeContentInsets: EdgeInsets = (isPortraitFullscreen && !isPortraitFeedChromeActive)
+            ? EdgeInsets(
+                top: layout.videoInsets.top, leading: 0, bottom: layout.videoInsets.bottom,
+                trailing: portraitFeedControlsTrailingInset(for: layout.playerSize))
+            : EdgeInsets(
+                top: 0, leading: 0, bottom: 0, trailing: portraitFeedControlsTrailingInset(for: layout.playerSize))
         let chromeState = surfaceChromeState(
             context: render.context, renderState: render.state,
-            contentInsets: EdgeInsets(
-                top: 0, leading: 0, bottom: 0, trailing: portraitFeedControlsTrailingInset(for: layout.playerSize)),
+            contentInsets: chromeContentInsets,
             containerSize: layout.playerSize)
         return ZStack {
             if isAudioOnlyPlayback {
@@ -3189,6 +3194,14 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                     qualityStore: detailViewModel.playbackRenderStore.qualityControlStore,
                     selectPlayVariant: { detailViewModel.selectPlayVariant($0) },
                     onToggleDanmaku: onToggleDanmaku,
+                    onStartPictureInPicture: startSystemPictureInPictureNow,
+                    onMinimizeToInAppMiniPlayer: onMinimizeToInAppMiniPlayer.map { handler in
+                        {
+                            resetFullscreenScreenLockIfNeeded(force: true)
+                            handler()
+                        }
+                    },
+                    onOpenCast: presentCast,
                     close: {
                         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.28)) {
                             isMoreControlsPresented = false
@@ -3209,8 +3222,31 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             EdgeInsets(top: layout.fullscreenInsets.top, leading: layout.fullscreenInsets.left,
                 bottom: layout.fullscreenInsets.bottom, trailing: 0)
         }
+        let layoutSpec = controlBarLayoutSpec(for: layout.playerSize)
+        var resolvedConfig = renderContext.configuration
+        if !isAudioOnlyPlayback {
+            resolvedConfig.controlsLeadingAccessory = nil
+            resolvedConfig.controlsAccessory = AnyView(trailingVODControlsAccessory(layoutSpec: layoutSpec))
+        }
+        let resolvedContext = BiliPlayerViewRenderContext(
+            viewModel: renderContext.viewModel,
+            surfaceState: renderContext.surfaceState,
+            playbackControlsVisibility: renderContext.playbackControlsVisibility,
+            rotationTransitionSnapshotModel: renderContext.rotationTransitionSnapshotModel,
+            seekTransitionSnapshotModel: renderContext.seekTransitionSnapshotModel,
+            appBackgroundRecoverySnapshotModel: renderContext.appBackgroundRecoverySnapshotModel,
+            rotationFallbackCoverURL: renderContext.rotationFallbackCoverURL,
+            speedBoostModel: renderContext.speedBoostModel,
+            seekPreviewModel: renderContext.seekPreviewModel,
+            seekPreviewAPI: renderContext.seekPreviewAPI,
+            seekPreviewContext: renderContext.seekPreviewContext,
+            configuration: resolvedConfig,
+            isPictureInPictureEnabled: renderContext.isPictureInPictureEnabled,
+            holdCurrentFrameForSeek: renderContext.holdCurrentFrameForSeek,
+            prepareUserSeekWarmup: renderContext.prepareUserSeekWarmup,
+            resetPreparedScrubProgress: renderContext.resetPreparedScrubProgress)
         let nativeControls = BiliPlayerNativeControlsHost(
-            context: renderContext, renderState: render.state, actions: render.nativeActions,
+            context: resolvedContext, renderState: render.state, actions: render.nativeActions,
             progressStyle: resolvedProgressStyle, isFullscreenActiveOverride: isPortraitFullscreen ? true : nil,
             usesEnvironmentControlMetrics: true)
         let resolvedDuration = surfaceState.snapshot.clockDuration ?? viewModel.playbackClock.duration ?? 0
@@ -3357,8 +3393,10 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             isPictureInPictureEnabled: effectivePictureInPictureEnabled, actions: context.lifecycleActions
         ).onAppear {
             if !isAudioOnlyPlayback { detailViewModel.scheduleDanmakuLoadIfNeeded() }
+            VideoDetailMoreMenuActionBridge.setMiniPlayerHandler(onMinimizeToInAppMiniPlayer, for: detailViewModel)
             syncPortraitFeedTopToolbar(portraitFeedTopToolbarSyncState)
         }.onDisappear {
+            VideoDetailMoreMenuActionBridge.setMiniPlayerHandler(nil, for: detailViewModel)
             _ = state.applyChapterVideoPresentation?(nil, nil)
             closeChapterPicker()
             setQualitySelectionPresented(false)
@@ -3758,9 +3796,9 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         BiliPlayerViewOptions(
             presentation: isLandscape ? .fullScreen : .embedded, showsNavigationChrome: false,
             showsPlaybackControls: keepsChromeMounted && !isScreenLocked, showsStartupLoadingIndicator: false, pausesOnDisappear: false,
-            controlsLeadingAccessory: isAudioOnlyPlayback ? nil : AnyView(leadingQualityAndSubtitleControlsAccessory),
+            controlsLeadingAccessory: nil,
             controlsAccessory: isAudioOnlyPlayback
-                ? AnyView(videoListenQuickControls) : AnyView(trailingDanmakuAndMoreControlsAccessory),
+                ? AnyView(videoListenQuickControls) : nil,
             isDanmakuEnabled: keepsChromeMounted && overlaySnapshot.isDanmakuEnabled && !isAudioOnlyPlayback,
             onToggleDanmaku: isAudioOnlyPlayback ? nil : onToggleDanmaku,
             onShowDanmakuSettings: isAudioOnlyPlayback ? nil : onShowDanmakuSettings,
@@ -3841,25 +3879,58 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 "定时关闭，\(detailViewModel.videoListenSleepTimerAccessoryTitle)")
         }
     }
-    private var leadingQualityAndSubtitleControlsAccessory: some View {
-        VideoDetailLeadingMediaControlsGroup(
+    private func controlBarLayoutSpec(for containerSize: CGSize) -> PlayerControlBarLayoutSpec {
+        let resolvedWidth = containerSize.width > 0
+            ? containerSize.width
+            : (UIApplication.shared.playbackDetailForegroundKeyWindow?.bounds.width ?? 0)
+        return PlayerControlBarLayoutPolicy.resolve(
+            containerWidth: resolvedWidth,
+            isFullscreen: isFullscreenOverlayActive,
+            isLandscapeFullscreen: fullscreenMode?.isLandscape == true || isLandscape,
+            isAudioOnly: isAudioOnlyPlayback,
+            isPortraitFeed: isPortraitFeedChromeActive,
+            isPad: UIDevice.current.userInterfaceIdiom == .pad,
+            canUseListenMode: detailViewModel.isVideoListenModeEnabled || detailViewModel.canUseVideoListenMode,
+            hasMiniPlayerAction: onMinimizeToInAppMiniPlayer != nil)
+    }
+    private func startSystemPictureInPictureNow() {
+        playbackControlsVisibility.cancelAutoHide()
+        viewModel.startPictureInPictureForMiniPlayer { [weak detailViewModel] in
+            detailViewModel?.commentActionCoordinator.showToast("当前播放模式暂不支持画中画")
+        }
+    }
+    private func trailingVODControlsAccessory(layoutSpec: PlayerControlBarLayoutSpec) -> some View {
+        let usesInlineMenus = layoutSpec.mode != .compactInline
+        return VideoDetailTrailingVODControlsGroup(
+            layoutSpec: layoutSpec,
+            viewModel: viewModel,
             qualityStore: detailViewModel.playbackRenderStore.qualityControlStore,
             subtitleStore: detailViewModel.subtitleRenderStore,
-            hasSelectableSubtitleTracks: hasSelectableSubtitleTracks, isLandscape: isLandscape,
+            isDanmakuEnabled: overlaySnapshot.isDanmakuEnabled,
+            hasSelectableSubtitleTracks: hasSelectableSubtitleTracks,
+            usesInlineMenus: usesInlineMenus,
+            onToggleDanmaku: {
+                playbackControlsVisibility.markInteraction(
+                    keepsVisible: false, showsPlaybackControls: keepsChromeMounted,
+                    isLayoutTransitioning: isBareSurfaceTransitionActive)
+                onToggleDanmaku()
+            },
+            onOpenDanmakuComposer: onOpenDanmakuComposer,
             onQualityPress: {
-                guard !isLandscape else { return }
+                guard !usesInlineMenus else { return }
                 playbackControlsVisibility.cancelAutoHide()
                 setQualitySelectionPresented(true)
             },
             onMenuWillOpen: {
-                guard isLandscape else { return }
+                guard usesInlineMenus else { return }
                 playbackControlsVisibility.cancelAutoHide()
             },
             onMenuDidClose: {
-                guard isLandscape else { return }
+                guard usesInlineMenus else { return }
                 playbackControlsVisibility.showAndSchedule(
                     showsPlaybackControls: keepsChromeMounted, isLayoutTransitioning: isBareSurfaceTransitionActive)
-            }, selectPlayVariant: { detailViewModel.selectPlayVariant($0) },
+            },
+            selectPlayVariant: { detailViewModel.selectPlayVariant($0) },
             onSelectSubtitleTrack: { lan in
                 Task { await detailViewModel.selectSubtitleTrack(lan: lan) }
                 playbackControlsVisibility.showAndSchedule(
@@ -3868,6 +3939,11 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             onShowPortraitSubtitleSheet: {
                 playbackControlsVisibility.cancelAutoHide()
                 detailViewModel.isShowingSubtitleSelection = true
+            },
+            onSelectPlaybackRate: { rate in
+                viewModel.setPlaybackRate(rate)
+                playbackControlsVisibility.showAndSchedule(
+                    showsPlaybackControls: keepsChromeMounted, isLayoutTransitioning: isBareSurfaceTransitionActive)
             })
     }
     private func handleMorePressBegan() {
@@ -3892,13 +3968,6 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 portraitMoreControlsRequestID = nil
             }
         }
-    }
-    private var trailingDanmakuAndMoreControlsAccessory: some View {
-        VideoDetailTrailingDanmakuAndMoreControlsGroup(
-            usesFullscreenStatusChrome: usesFullscreenStatusChrome,
-            onOpenDanmakuComposer: onOpenDanmakuComposer,
-            onMorePressBegan: handleMorePressBegan, onMorePressEnded: handleMorePressEnded,
-            onMoreAction: presentMoreControls)
     }
     private var subtitleControlAvailabilityPublisher: AnyPublisher<Bool, Never> {
         let store = detailViewModel.subtitleRenderStore
@@ -4059,7 +4128,87 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         context: BiliPlayerViewRenderContext, renderState: BiliPlayerViewRenderState, contentInsets: EdgeInsets,
         containerSize: CGSize = .zero
     ) -> BiliPlayerSurfaceChromeState {
-        BiliPlayerSurfaceChromeState(
+        let layoutSpec = controlBarLayoutSpec(for: containerSize)
+        let topLeadingAccessory: AnyView?
+        let topCenterAccessory: AnyView?
+        let topTrailingAccessory: AnyView?
+        if isPortraitFeedChromeActive || isAudioOnlyPlayback {
+            topLeadingAccessory = nil
+            topCenterAccessory = nil
+            topTrailingAccessory = nil
+        } else {
+            let toggleListenAction: () -> Void = {
+                playbackControlsVisibility.markInteraction(
+                    keepsVisible: false, showsPlaybackControls: keepsChromeMounted,
+                    isLayoutTransitioning: isBareSurfaceTransitionActive)
+                detailViewModel.setVideoListenModeEnabled(!detailViewModel.isVideoListenModeEnabled)
+            }
+            switch layoutSpec.mode {
+            case .landscapeFullscreen:
+                topLeadingAccessory = nil
+                topCenterAccessory = AnyView(
+                    VideoDetailFullscreenStatusBarView(
+                        title: overlaySnapshot.historyVideo.title,
+                        showsListenButton: layoutSpec.showsTopTrailingListenButton,
+                        isSwitchingListenMode: overlaySnapshot.isSwitchingVideoListenMode,
+                        onToggleListen: toggleListenAction,
+                        onOpenCast: presentCast,
+                        onMorePressBegan: handleMorePressBegan,
+                        onMorePressEnded: handleMorePressEnded,
+                        onMoreAction: presentMoreControls,
+                        onNavigateBack: onNavigateBack,
+                        onExitFullscreen: onExitFullscreen,
+                        onReturnToOrigin: onReturnToOrigin))
+                topTrailingAccessory = nil
+            case .wideEmbedded:
+                topLeadingAccessory = nil
+                topCenterAccessory = AnyView(
+                    VideoDetailWideEmbeddedTopBarView(
+                        title: overlaySnapshot.historyVideo.title,
+                        showsListenButton: layoutSpec.showsTopTrailingListenButton,
+                        isSwitchingListenMode: overlaySnapshot.isSwitchingVideoListenMode,
+                        onToggleListen: toggleListenAction,
+                        onMinimizeToInAppMiniPlayer: layoutSpec.showsTopTrailingMiniPlayerButton
+                            ? onMinimizeToInAppMiniPlayer : nil,
+                        onOpenCast: presentCast,
+                        onMorePressBegan: handleMorePressBegan,
+                        onMorePressEnded: handleMorePressEnded,
+                        onMoreAction: presentMoreControls,
+                        onNavigateBack: onNavigateBack,
+                        onExitFullscreen: onExitFullscreen,
+                        onReturnToOrigin: onReturnToOrigin))
+                topTrailingAccessory = nil
+            case .compactInline:
+                topLeadingAccessory = VideoDetailIPadPlayerBackButtonPolicy.showsEmbeddedTopLeadingBackButton(
+                    userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
+                    isPortraitFeedChromeActive: isPortraitFeedChromeActive,
+                    showsFullscreenStatusControls: false,
+                    hasBackAction: onNavigateBack != nil
+                )
+                    ? AnyView(
+                        VideoDetailIPadPlayerBackButton(
+                            isFullscreenActive: context.configuration.isFullscreenActive,
+                            onBack: onNavigateBack ?? {},
+                            onExitFullscreen: onExitFullscreen,
+                            onReturnToOrigin: onReturnToOrigin))
+                    : context.configuration.topLeadingControlsAccessory
+                topCenterAccessory = nil
+                let onCastAction: (() -> Void)? = layoutSpec.showsTopTrailingCastButton ? { presentCast() } : nil
+                let onMoreAction: (() -> Void)? = layoutSpec.showsTopTrailingMoreButton ? { presentMoreControls() } : nil
+                topTrailingAccessory = AnyView(
+                    VideoDetailTopTrailingActionCluster(
+                        showsListenButton: false,
+                        isSwitchingListenMode: overlaySnapshot.isSwitchingVideoListenMode,
+                        onToggleListen: toggleListenAction,
+                        onMinimizeToInAppMiniPlayer: layoutSpec.showsTopTrailingMiniPlayerButton
+                            ? onMinimizeToInAppMiniPlayer : nil,
+                        onOpenCast: onCastAction,
+                        onMorePressBegan: handleMorePressBegan,
+                        onMorePressEnded: handleMorePressEnded,
+                        onMoreAction: onMoreAction))
+            }
+        }
+        return BiliPlayerSurfaceChromeState(
             presentation: context.configuration.presentation, surfaceOverlay: context.configuration.surfaceOverlay,
             rotationSnapshot: nil, seekSnapshot: seekTransitionSnapshotModel.snapshot,
             appBackgroundRecoverySnapshot: appBackgroundRecoverySnapshotModel.snapshot, rotationFallbackCoverURL: nil,
@@ -4074,40 +4223,9 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             showsActivePlaybackControls: renderState.showsActivePlaybackControls,
             playbackControlsOpacity: playbackControlsVisibility.opacity,
             playbackControlsAllowsHitTesting: playbackControlsVisibility.acceptsHitTesting,
-            topLeadingControlsAccessory: VideoDetailIPadPlayerBackButtonPolicy.showsEmbeddedTopLeadingBackButton(
-                userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
-                isPortraitFeedChromeActive: isPortraitFeedChromeActive,
-                showsFullscreenStatusControls: showsFullscreenStatusControls,
-                hasBackAction: onNavigateBack != nil
-            )
-                ? AnyView(
-                    VideoDetailIPadPlayerBackButton(
-                        isFullscreenActive: context.configuration.isFullscreenActive,
-                        onBack: onNavigateBack ?? {},
-                        onExitFullscreen: onExitFullscreen,
-                        onReturnToOrigin: onReturnToOrigin
-                    ))
-                : (isPortraitFeedChromeActive ? nil : context.configuration.topLeadingControlsAccessory),
-            topCenterControlsAccessory: showsFullscreenStatusControls
-                ? AnyView(
-                    VideoDetailFullscreenStatusBarView(
-                        title: overlaySnapshot.historyVideo.title,
-                        onOpenCast: presentCast,
-                        onNavigateBack: onNavigateBack,
-                        onExitFullscreen: onExitFullscreen,
-                        onReturnToOrigin: onReturnToOrigin
-                    ))
-                : nil,
-            topTrailingControlsAccessory: (!isPortraitFeedChromeActive && !showsFullscreenStatusControls
-                && !isAudioOnlyPlayback)
-                ? AnyView(
-                    HStack(spacing: 8) {
-                        if !configuration.isFullscreenActive, let onMinimizeToInAppMiniPlayer {
-                            InAppMiniPlayerMinimizeButton(action: onMinimizeToInAppMiniPlayer)
-                        }
-                        PlayerCastOverlayButton(action: presentCast)
-                    }
-                ) : nil,
+            topLeadingControlsAccessory: topLeadingAccessory,
+            topCenterControlsAccessory: topCenterAccessory,
+            topTrailingControlsAccessory: topTrailingAccessory,
             isFullscreenActive: context.configuration.isFullscreenActive,
             controlsBottomLift: isPortraitSwipeFeedActive
                 ? PortraitFeedChromePolicy.swipeFeedBottomClearance(
@@ -4376,49 +4494,130 @@ private struct SurfaceOnlyUIKitMoreControlsButton: UIViewRepresentable {
     }
 }
 
-private struct VideoDetailLeadingMediaControlsGroup: View {
+private struct VideoDetailDanmakuToggleButton: View {
+    @Environment(\.appThemeTintColor) private var appTintColor
+    let isEnabled: Bool
+    let metrics: PlayerNativeControlMetrics
+    var diameter: CGFloat? = nil
+    let action: () -> Void
+    private var resolvedDiameter: CGFloat { diameter ?? metrics.controlHeight }
+    var body: some View {
+        let iconSize = min(max((resolvedDiameter * 0.42).rounded(.toNearestOrEven), 13), metrics.iconSize)
+        Button {
+            Haptics.light()
+            action()
+        } label: {
+            ZStack {
+                if isEnabled {
+                    Circle()
+                        .fill(appTintColor.opacity(0.28))
+                        .frame(width: max(resolvedDiameter - 6, 22), height: max(resolvedDiameter - 6, 22))
+                }
+                Image(systemName: isEnabled ? "text.bubble.fill" : "text.bubble")
+                    .font(.system(size: iconSize, weight: .semibold))
+                    .foregroundStyle(isEnabled ? Color.white : Color.white.opacity(0.76))
+                if !isEnabled {
+                    Capsule()
+                        .fill(Color.white.opacity(0.92))
+                        .frame(width: iconSize + 5, height: 1.7)
+                        .shadow(color: .black.opacity(0.55), radius: 1, y: 0.5)
+                        .rotationEffect(.degrees(-42))
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(width: resolvedDiameter, height: resolvedDiameter)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isEnabled ? "关闭弹幕" : "开启弹幕")
+        .accessibilityValue(isEnabled ? "已开启" : "已关闭")
+        .accessibilityIdentifier("ui.player.danmaku.toggle")
+    }
+}
+
+private struct VideoDetailTrailingVODControlsGroup: View {
     @Environment(\.playerNativeControlMetrics) private var metrics
+    let layoutSpec: PlayerControlBarLayoutSpec
+    @ObservedObject var viewModel: PlayerStateViewModel
     @ObservedObject var qualityStore: VideoDetailQualityControlRenderStore
     @ObservedObject var subtitleStore: VideoDetailSubtitleStore
+    let isDanmakuEnabled: Bool
     let hasSelectableSubtitleTracks: Bool
-    let isLandscape: Bool
+    let usesInlineMenus: Bool
+    let onToggleDanmaku: () -> Void
+    let onOpenDanmakuComposer: () -> Void
     let onQualityPress: () -> Void
     let onMenuWillOpen: () -> Void
     let onMenuDidClose: () -> Void
     let selectPlayVariant: (PlayVariant) -> Void
     let onSelectSubtitleTrack: (String?) -> Void
     let onShowPortraitSubtitleSheet: () -> Void
+    let onSelectPlaybackRate: (BiliPlaybackRate) -> Void
     var body: some View {
-        let showsQuality = qualityStore.hasQualityMenu
-        let showsSubtitle = hasSelectableSubtitleTracks
-        if showsQuality && showsSubtitle {
-            HStack(spacing: 4) {
-                VideoDetailInlineQualityMenuControl(
-                    store: qualityStore, metrics: metrics, isLandscape: isLandscape, usesStandaloneGlass: false,
-                    onPress: onQualityPress, onMenuWillOpen: onMenuWillOpen, onMenuDidClose: onMenuDidClose,
-                    selectPlayVariant: selectPlayVariant)
-                Color.white.opacity(0.28).frame(width: 0.5, height: metrics.controlHeight * 0.44)
-                subtitleButton.frame(width: metrics.controlHeight, height: metrics.controlHeight)
-            }.padding(.horizontal, 4).biliPlayerClearGlass(interactive: true, in: Capsule())
+        let spacing = PlayerPortraitFeedEntryLayoutPolicy.rowSpacing(
+            controlSpacing: metrics.controlSpacing, showsEntry: layoutSpec.mode == .compactInline)
+        HStack(spacing: spacing) {
+            if layoutSpec.showsDanmakuToggle && layoutSpec.showsDanmakuCompose {
+                HStack(spacing: 4) {
+                    VideoDetailDanmakuToggleButton(
+                        isEnabled: isDanmakuEnabled, metrics: metrics, action: onToggleDanmaku)
+                    Color.white.opacity(0.28).frame(width: 0.5, height: metrics.controlHeight * 0.44)
+                    SurfaceOnlyUIKitSendDanmakuButton(metrics: metrics, action: onOpenDanmakuComposer)
+                        .frame(width: metrics.controlHeight, height: metrics.controlHeight)
+                }
+                .padding(.horizontal, 4)
+                .biliPlayerClearGlass(interactive: true, in: Capsule())
                 .biliPlayerExpandedHitTarget(metrics: metrics)
-        } else {
-            HStack(spacing: metrics.controlSpacing) {
-                if showsQuality {
+            } else if layoutSpec.showsDanmakuToggle {
+                VideoDetailDanmakuToggleButton(
+                    isEnabled: isDanmakuEnabled, metrics: metrics, action: onToggleDanmaku)
+                    .biliPlayerClearGlass(interactive: true, in: Circle())
+                    .biliPlayerExpandedHitTarget(metrics: metrics)
+            }
+            if layoutSpec.showsInlineSubtitleButton && hasSelectableSubtitleTracks {
+                subtitleButton
+                    .frame(width: metrics.controlHeight, height: metrics.controlHeight)
+                    .biliPlayerClearGlass(interactive: true, in: Circle())
+                    .biliPlayerExpandedHitTarget(metrics: metrics)
+            }
+            if layoutSpec.showsInlineSpeed && layoutSpec.showsInlineQualityOnTrailing && qualityStore.hasQualityMenu {
+                HStack(spacing: 2) {
                     VideoDetailInlineQualityMenuControl(
-                        store: qualityStore, metrics: metrics, isLandscape: isLandscape, usesStandaloneGlass: true,
+                        store: qualityStore, metrics: metrics, isLandscape: usesInlineMenus,
+                        usesInlineMenu: usesInlineMenus, usesStandaloneGlass: false,
                         onPress: onQualityPress, onMenuWillOpen: onMenuWillOpen, onMenuDidClose: onMenuDidClose,
                         selectPlayVariant: selectPlayVariant)
+                    Color.white.opacity(0.28).frame(width: 0.5, height: metrics.controlHeight * 0.44)
+                    VideoDetailPlaybackSpeedMenuButton(
+                        playbackRate: viewModel.playbackRate, metrics: metrics,
+                        onMenuWillOpen: onMenuWillOpen, onMenuDidClose: onMenuDidClose,
+                        onSelectRate: onSelectPlaybackRate
+                    ).fixedSize(horizontal: true, vertical: false).frame(height: metrics.controlHeight)
                 }
-                if showsSubtitle {
-                    subtitleButton.frame(width: metrics.controlHeight, height: metrics.controlHeight)
-                        .biliPlayerClearGlass(interactive: true, in: Circle()).biliPlayerExpandedHitTarget(
-                            metrics: metrics)
-                }
+                .padding(.horizontal, 4)
+                .biliPlayerClearGlass(interactive: true, in: Capsule())
+                .biliPlayerExpandedHitTarget(metrics: metrics)
+            } else if layoutSpec.showsInlineSpeed {
+                VideoDetailPlaybackSpeedMenuButton(
+                    playbackRate: viewModel.playbackRate, metrics: metrics,
+                    onMenuWillOpen: onMenuWillOpen, onMenuDidClose: onMenuDidClose,
+                    onSelectRate: onSelectPlaybackRate
+                )
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(height: metrics.controlHeight)
+                .biliPlayerClearGlass(interactive: true, in: Capsule())
+                .biliPlayerExpandedHitTarget(metrics: metrics)
+            } else if layoutSpec.showsInlineQualityOnTrailing && qualityStore.hasQualityMenu {
+                VideoDetailInlineQualityMenuControl(
+                    store: qualityStore, metrics: metrics, isLandscape: usesInlineMenus,
+                    usesInlineMenu: usesInlineMenus, usesStandaloneGlass: true,
+                    onPress: onQualityPress, onMenuWillOpen: onMenuWillOpen, onMenuDidClose: onMenuDidClose,
+                    selectPlayVariant: selectPlayVariant)
             }
         }
     }
     @ViewBuilder private var subtitleButton: some View {
-        if isLandscape {
+        if usesInlineMenus {
             VideoDetailSubtitleMenuButton(
                 store: subtitleStore, metrics: metrics, onMenuWillOpen: onMenuWillOpen, onSelect: onSelectSubtitleTrack)
         } else {
@@ -4428,30 +4627,219 @@ private struct VideoDetailLeadingMediaControlsGroup: View {
     }
 }
 
-private struct VideoDetailTrailingDanmakuAndMoreControlsGroup: View {
+private struct VideoDetailClusterCastButton: View {
+    @Environment(\.appThemeTintColor) private var appTintColor
+    @ObservedObject private var castManager = DLNACastSessionManager.shared
+    let diameter: CGFloat
+    let iconSize: CGFloat
+    let action: () -> Void
+    var body: some View {
+        let isActive = castManager.isAnyCastActive
+        Button {
+            Haptics.light()
+            action()
+        } label: {
+            ZStack {
+                if isActive {
+                    Circle()
+                        .fill(appTintColor.opacity(0.36))
+                        .frame(width: max(diameter - 4, 22), height: max(diameter - 4, 22))
+                        .overlay {
+                            Circle().strokeBorder(Color.white.opacity(0.55), lineWidth: 0.8)
+                        }
+                }
+                Image(systemName: "tv.badge.wifi")
+                    .font(.system(size: iconSize, weight: .semibold))
+                    .foregroundStyle(Color.white)
+                    .offset(y: -0.25)
+            }
+            .frame(width: diameter, height: diameter)
+            .overlay(alignment: .topTrailing) {
+                if isActive {
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 6.5, height: 6.5)
+                        .overlay {
+                            Circle().strokeBorder(Color.black.opacity(0.55), lineWidth: 0.9)
+                        }
+                        .offset(x: -2, y: 2)
+                        .accessibilityHidden(true)
+                }
+            }
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isActive ? "投屏中" : "投屏")
+        .accessibilityHint("轻点打开投屏控台，支持隔空播放与局域网设备")
+        .accessibilityValue(isActive ? "已连接" : "未连接")
+        .accessibilityIdentifier("ui.player.cast.button")
+    }
+}
+
+private struct VideoDetailTopTrailingActionCluster: View {
     @Environment(\.playerNativeControlMetrics) private var metrics
-    let usesFullscreenStatusChrome: Bool
-    let onOpenDanmakuComposer: () -> Void
+    var diameter: CGFloat? = nil
+    let showsListenButton: Bool
+    let isSwitchingListenMode: Bool
+    let onToggleListen: () -> Void
+    let onMinimizeToInAppMiniPlayer: (() -> Void)?
+    let onOpenCast: (() -> Void)?
+    let onMorePressBegan: () -> Void
+    let onMorePressEnded: () -> Void
+    let onMoreAction: (() -> Void)?
+    private var resolvedDiameter: CGFloat { diameter ?? metrics.controlHeight }
+    private var iconSize: CGFloat {
+        min(max((resolvedDiameter * 0.41).rounded(.toNearestOrEven), 13), max(metrics.iconSize, 14))
+    }
+    private var divider: some View {
+        Color.white.opacity(0.24).frame(width: 0.5, height: resolvedDiameter * 0.44)
+    }
+    var body: some View {
+        let showsMini = onMinimizeToInAppMiniPlayer != nil
+        let showsCast = onOpenCast != nil
+        let showsMore = onMoreAction != nil
+        let itemCount = (showsListenButton ? 1 : 0) + (showsMini ? 1 : 0) + (showsCast ? 1 : 0) + (showsMore ? 1 : 0)
+        if itemCount > 0 {
+            let hitInset = max((44 - resolvedDiameter) / 2, 0)
+            HStack(spacing: 2) {
+                if showsListenButton {
+                    Button {
+                        guard !isSwitchingListenMode else { return }
+                        Haptics.light()
+                        onToggleListen()
+                    } label: {
+                        Group {
+                            if isSwitchingListenMode {
+                                ProgressView().controlSize(.mini).tint(.white)
+                            } else {
+                                Image(systemName: "headphones")
+                                    .font(.system(size: iconSize, weight: .semibold))
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                        .frame(width: resolvedDiameter, height: resolvedDiameter)
+                        .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isSwitchingListenMode)
+                    .accessibilityLabel("听视频")
+                    .accessibilityIdentifier("ui.player.listen.top")
+                    if showsMini || showsCast || showsMore { divider }
+                }
+                if let onMinimizeToInAppMiniPlayer {
+                    Button {
+                        Haptics.light()
+                        onMinimizeToInAppMiniPlayer()
+                    } label: {
+                        Image(systemName: "pip.enter")
+                            .font(.system(size: iconSize, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: resolvedDiameter, height: resolvedDiameter)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("应用内小窗")
+                    .accessibilityHint("轻点将当前视频收起为应用内悬浮小窗")
+                    .accessibilityIdentifier("ui.player.inAppMiniPlayer.button")
+                    if showsCast || showsMore { divider }
+                }
+                if let onOpenCast {
+                    VideoDetailClusterCastButton(diameter: resolvedDiameter, iconSize: iconSize, action: onOpenCast)
+                    if showsMore { divider }
+                }
+                if let onMoreAction {
+                    SurfaceOnlyUIKitMoreControlsButton(
+                        metrics: metrics.sized(controlHeight: resolvedDiameter, iconSize: max(iconSize - 2, 11)),
+                        systemImageName: "ellipsis",
+                        onPressBegan: onMorePressBegan,
+                        onPressEnded: onMorePressEnded,
+                        action: onMoreAction
+                    )
+                    .frame(width: resolvedDiameter, height: resolvedDiameter)
+                }
+            }
+            .padding(.horizontal, itemCount > 1 ? 4 : 0)
+            .frame(height: resolvedDiameter)
+            .biliPlayerClearGlass(interactive: true, in: Capsule())
+            .biliPlayerExpandedHitTarget(horizontal: hitInset, vertical: hitInset)
+        }
+    }
+}
+
+private struct VideoDetailWideEmbeddedTopBarView: View {
+    @Environment(\.playerNativeControlMetrics) private var metrics
+    let title: String
+    let showsListenButton: Bool
+    let isSwitchingListenMode: Bool
+    let onToggleListen: () -> Void
+    let onMinimizeToInAppMiniPlayer: (() -> Void)?
+    let onOpenCast: () -> Void
     let onMorePressBegan: () -> Void
     let onMorePressEnded: () -> Void
     let onMoreAction: () -> Void
+    var onNavigateBack: (() -> Void)? = nil
+    var onExitFullscreen: (() -> Void)? = nil
+    var onReturnToOrigin: (() -> Void)? = nil
     var body: some View {
-        if usesFullscreenStatusChrome {
-            HStack(spacing: 4) {
-                SurfaceOnlyUIKitSendDanmakuButton(metrics: metrics, action: onOpenDanmakuComposer).frame(
-                    width: metrics.controlHeight, height: metrics.controlHeight)
-                Color.white.opacity(0.28).frame(width: 0.5, height: metrics.controlHeight * 0.44)
-                SurfaceOnlyUIKitMoreControlsButton(
-                    metrics: metrics, systemImageName: "gear", onPressBegan: onMorePressBegan,
-                    onPressEnded: onMorePressEnded, action: onMoreAction
-                ).frame(width: metrics.controlHeight, height: metrics.controlHeight).accessibilityLabel("更多播放设置")
-            }.padding(.horizontal, 4).biliPlayerClearGlass(interactive: true, in: Capsule())
-                .biliPlayerExpandedHitTarget(metrics: metrics)
-        } else {
-            SurfaceOnlyUIKitSendDanmakuButton(metrics: metrics, action: onOpenDanmakuComposer).frame(
-                width: metrics.controlHeight, height: metrics.controlHeight
-            ).biliPlayerClearGlass(interactive: true, in: Circle()).biliPlayerExpandedHitTarget(metrics: metrics)
+        let controlHeight = max(metrics.controlHeight - 4, 32)
+        HStack(spacing: 10) {
+            if let onNavigateBack {
+                VideoDetailIPadPlayerBackButton(
+                    diameter: controlHeight,
+                    isFullscreenActive: false,
+                    onBack: onNavigateBack,
+                    onExitFullscreen: onExitFullscreen ?? onNavigateBack,
+                    onReturnToOrigin: onReturnToOrigin)
+            }
+            if !title.isEmpty {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .biliPlayerShadowedOverlayText(shadowOpacity: 0.45)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .allowsHitTesting(false)
+            }
+            Spacer(minLength: 8)
+            VideoDetailTopTrailingActionCluster(
+                diameter: controlHeight,
+                showsListenButton: showsListenButton,
+                isSwitchingListenMode: isSwitchingListenMode,
+                onToggleListen: onToggleListen,
+                onMinimizeToInAppMiniPlayer: onMinimizeToInAppMiniPlayer,
+                onOpenCast: onOpenCast,
+                onMorePressBegan: onMorePressBegan,
+                onMorePressEnded: onMorePressEnded,
+                onMoreAction: onMoreAction)
         }
+        .frame(maxWidth: metrics.maxChromeWidth ?? .infinity)
+        .frame(maxWidth: .infinity, alignment: .center)
+        .biliLiquidGlassForeground(shadowOpacity: 0.20)
+    }
+}
+
+private struct VideoDetailFullscreenCloseButton: View {
+    let diameter: CGFloat
+    let action: () -> Void
+    var body: some View {
+        let iconSize = min(max((diameter * 0.40).rounded(.toNearestOrEven), 13), 16)
+        let hitInset = max((44 - diameter) / 2, 0)
+        Button {
+            Haptics.light()
+            action()
+        } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: iconSize, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: diameter, height: diameter)
+                .contentShape(Circle())
+        }
+        .frame(width: diameter, height: diameter)
+        .fixedSize()
+        .buttonStyle(.plain)
+        .biliPlayerClearGlass(interactive: true, in: Circle())
+        .biliPlayerExpandedHitTarget(horizontal: hitInset, vertical: hitInset)
+        .accessibilityLabel("退出全屏")
+        .accessibilityIdentifier("ui.player.fullscreen.close")
     }
 }
 
@@ -4543,82 +4931,63 @@ struct VideoDetailIPadPlayerBackButton: View {
     }
 }
 
-private struct InAppMiniPlayerMinimizeButton: View {
-    @Environment(\.playerNativeControlMetrics) private var metrics
-    var diameter: CGFloat? = nil
-    let action: () -> Void
-
-    private var resolvedDiameter: CGFloat {
-        diameter ?? metrics.controlHeight
-    }
-
-    private var iconSize: CGFloat {
-        min(max((resolvedDiameter * 0.40).rounded(.toNearestOrEven), 13), max(metrics.iconSize - 1, 13))
-    }
-
-    var body: some View {
-        let hitInset = max((44 - resolvedDiameter) / 2, 0)
-        Button {
-            Haptics.light()
-            action()
-        } label: {
-            Image(systemName: "pip.enter")
-                .font(.system(size: iconSize, weight: .semibold))
-                .foregroundStyle(Color.white)
-                .frame(width: resolvedDiameter, height: resolvedDiameter)
-        }
-        .frame(width: resolvedDiameter, height: resolvedDiameter)
-        .fixedSize()
-        .buttonStyle(.plain)
-        .contentShape(Circle())
-        .biliPlayerClearGlass(interactive: true, in: Circle())
-        .biliPlayerExpandedHitTarget(horizontal: hitInset, vertical: hitInset)
-        .accessibilityLabel("应用内小窗")
-        .accessibilityHint("轻点将当前视频收起为应用内悬浮小窗")
-        .accessibilityIdentifier("ui.player.inAppMiniPlayer.button")
-    }
-}
-
 private struct VideoDetailFullscreenStatusBarView: View {
     @Environment(\.playerNativeControlMetrics) private var metrics
     let title: String
+    var showsListenButton = false
+    var isSwitchingListenMode = false
+    var onToggleListen: () -> Void = {}
     let onOpenCast: () -> Void
+    var onMorePressBegan: () -> Void = {}
+    var onMorePressEnded: () -> Void = {}
+    var onMoreAction: (() -> Void)? = nil
     var onNavigateBack: (() -> Void)? = nil
     var onExitFullscreen: (() -> Void)? = nil
     var onReturnToOrigin: (() -> Void)? = nil
     var body: some View {
-        let capsuleHeight = max(metrics.controlHeight - 6, 30)
+        let controlHeight = max(metrics.controlHeight - 6, 30)
         HStack(spacing: 10) {
             if VideoDetailIPadPlayerBackButtonPolicy.showsFullscreenStatusBarBackButton(
                 userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
                 hasBackAction: onNavigateBack != nil
             ) {
                 VideoDetailIPadPlayerBackButton(
-                    diameter: capsuleHeight,
+                    diameter: controlHeight,
                     isFullscreenActive: true,
                     onBack: onNavigateBack ?? {},
                     onExitFullscreen: onExitFullscreen ?? onNavigateBack ?? {},
-                    onReturnToOrigin: onReturnToOrigin
-                )
+                    onReturnToOrigin: onReturnToOrigin)
+            } else if let onExitFullscreen {
+                VideoDetailFullscreenCloseButton(diameter: controlHeight, action: onExitFullscreen)
             }
             if !title.isEmpty {
-                Text(title).font(.system(size: metrics.controlHeight >= 40 ? 14 : 13, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.98)).lineLimit(1).truncationMode(.tail).shadow(
-                        color: .black.opacity(0.40), radius: 2, y: 1
-                    ).padding(.horizontal, 12).frame(height: capsuleHeight).biliPlayerClearGlass(
-                        interactive: false, in: Capsule()
-                    ).allowsHitTesting(false)
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .biliPlayerShadowedOverlayText(shadowOpacity: 0.45)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .allowsHitTesting(false)
             }
             Spacer(minLength: 8)
-            HStack(spacing: 10) {
-                PlayerCastOverlayButton(diameter: capsuleHeight, action: onOpenCast)
-                HStack(spacing: 8) {
+            HStack(spacing: 12) {
+                VideoDetailTopTrailingActionCluster(
+                    diameter: controlHeight,
+                    showsListenButton: showsListenButton,
+                    isSwitchingListenMode: isSwitchingListenMode,
+                    onToggleListen: onToggleListen,
+                    onMinimizeToInAppMiniPlayer: nil,
+                    onOpenCast: onOpenCast,
+                    onMorePressBegan: onMorePressBegan,
+                    onMorePressEnded: onMorePressEnded,
+                    onMoreAction: onMoreAction)
+                HStack(spacing: 6) {
                     VideoDetailFullscreenClockStatus()
-                    Text("·").font(.system(size: 13, weight: .bold)).foregroundStyle(.white.opacity(0.55))
+                    Text("·")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
                     VideoDetailFullscreenBatteryStatus()
-                }.padding(.horizontal, 12).frame(height: capsuleHeight).biliPlayerClearGlass(
-                    interactive: false, in: Capsule()
-                ).allowsHitTesting(false)
+                }.allowsHitTesting(false)
             }
         }.frame(maxWidth: metrics.maxChromeWidth ?? .infinity).frame(maxWidth: .infinity, alignment: .center)
             .biliLiquidGlassForeground(shadowOpacity: 0.20)

@@ -143,6 +143,27 @@ extension VideoDetailViewModel {
             signpostMessage = "bvid=\(detail.bvid) missing cid"
             return
         }
+        if !didSelectPlayVariantManually,
+           let offlineEntry = OfflineVideoCacheStore.shared.completedEntry(bvid: detail.bvid, cid: cid),
+           let offlineVariant = OfflineVideoCacheStore.shared.resolveOfflinePlayVariant(for: offlineEntry)
+        {
+            currentPlayURLData = nil
+            clearVideoListenAudioVariants()
+            playVariants = [offlineVariant]
+            selectedPlayVariant = offlineVariant
+            lastPlayURLSource = "offline"
+            playURLElapsedMilliseconds = elapsedMilliseconds(since: playURLLoadStartTime) ?? 0
+            failedPlayVariantIDs.removeAll()
+            let resumeTime = consumePendingPlaybackHistoryResumeTime(for: cid)
+                ?? (offlineEntry.lastPlaybackPosition > 0.25 ? offlineEntry.lastPlaybackPosition : nil)
+            updateStablePlayerViewModelIfNeeded(resumeTimeOverride: resumeTime)
+            playURLState = .loaded
+            PlayerMetricsLog.record(
+                .playURLLoaded, metricsID: detail.bvid, title: detail.title,
+                message: "source=offline q=\(offlineVariant.quality)")
+            signpostMessage = "bvid=\(detail.bvid) offline"
+            return
+        }
         let pageNumber = selectedPageNumber
         #if DEBUG
             var relatedPrefetchState: String?

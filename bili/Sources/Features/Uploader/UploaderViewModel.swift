@@ -1,4 +1,5 @@
 import Combine
+import CoreGraphics
 import Foundation
 
 enum UploaderVideoOrder: String, CaseIterable, Identifiable, Sendable {
@@ -10,6 +11,37 @@ enum UploaderVideoOrder: String, CaseIterable, Identifiable, Sendable {
 enum UploaderSpaceLibraryKind: String, Hashable {
     case favorites, bangumi
     var title: String { self == .favorites ? "收藏" : "追番" }
+}
+
+nonisolated enum UploaderSpacePagerPolicy {
+    static let otherSpaceSections: [UploaderSpaceSection] = [.home, .dynamics, .videos]
+    static let ownSpaceSections: [UploaderSpaceSection] = UploaderSpaceSection.allCases
+
+    static func sections(isOwnSpace: Bool) -> [UploaderSpaceSection] {
+        isOwnSpace ? ownSpaceSections : otherSpaceSections
+    }
+
+    static func resolvedSelection(
+        current: UploaderSpaceSection,
+        available: [UploaderSpaceSection]
+    ) -> UploaderSpaceSection {
+        if available.contains(current) { return current }
+        return available.first ?? .home
+    }
+
+    static func index(of section: UploaderSpaceSection, in available: [UploaderSpaceSection]) -> Int {
+        available.firstIndex(of: section) ?? 0
+    }
+
+    static func clampedProgress(_ progress: CGFloat, pageCount: Int) -> CGFloat {
+        guard progress.isFinite, pageCount > 1 else { return 0 }
+        return min(max(progress, 0), CGFloat(pageCount - 1))
+    }
+
+    static func clampedIndex(for progress: CGFloat, pageCount: Int) -> Int {
+        guard pageCount > 1 else { return 0 }
+        return Int(clampedProgress(progress, pageCount: pageCount).rounded())
+    }
 }
 
 @MainActor final class UploaderViewModel: ObservableObject {
@@ -61,7 +93,7 @@ enum UploaderSpaceLibraryKind: String, Hashable {
         viewerIdentity = UploaderSpaceRequestIdentity(viewerSnapshot)
     }
     var spaceSections: [UploaderSpaceSection] {
-        isOwnSpace ? UploaderSpaceSection.allCases : [.home, .dynamics, .videos]
+        UploaderSpacePagerPolicy.sections(isOwnSpace: isOwnSpace)
     }
     var favoritePreview: UploaderSpaceFavoriteGroup? {
         if let group = spaceOverview?.favorites, group.items.contains(where: { $0.folder.id > 0 }) { return group }

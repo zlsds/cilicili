@@ -554,14 +554,16 @@ import XCTest
             host.layoutIfNeeded()
             if let moreButton = findView(withIdentifier: "ui.player.more", in: host) {
                 let converted = moreButton.convert(moreButton.bounds, to: window)
-                if converted.height > 1, converted.maxY <= nineSixteenMaxY { moreButtonFrameInWindow = converted }
+                if converted.height > 1, converted.minY >= nineSixteenMinY, converted.maxY <= nineSixteenMaxY {
+                    moreButtonFrameInWindow = converted
+                }
             }
             if let danmakuHost = findDanmakuHost(in: host) {
                 if let syncView = danmakuHost.subviews.first as? DanmakuSynchronizedLayerView,
                     let contentFrame = syncView.debugContentFrame, contentFrame.height > 1
                 {
                     let converted = syncView.convert(contentFrame, to: window)
-                    if converted.minY >= nineSixteenMinY, converted.maxY <= nineSixteenMaxY {
+                    if converted.minY >= nineSixteenMinY + 7.5, converted.maxY <= nineSixteenMaxY - 83.5 {
                         danmakuContentFrameInWindow = converted
                     }
                 }

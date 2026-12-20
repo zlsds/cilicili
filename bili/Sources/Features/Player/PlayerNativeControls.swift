@@ -379,6 +379,123 @@ nonisolated enum PlayerPortraitFeedEntryLayoutPolicy {
     }
 }
 
+nonisolated enum PlayerControlBarLayoutMode: Equatable, Sendable {
+    case compactInline
+    case wideEmbedded
+    case landscapeFullscreen
+}
+
+nonisolated struct PlayerControlBarLayoutSpec: Equatable, Sendable {
+    let mode: PlayerControlBarLayoutMode
+    let showsInlineSpeed: Bool
+    let showsDanmakuCompose: Bool
+    let showsDanmakuToggle: Bool
+    let showsTopLeadingFullscreenClose: Bool
+    let showsInlineQualityOnTrailing: Bool
+    let showsInlineSubtitleButton: Bool
+    let showsTopTrailingMoreButton: Bool
+    let showsTopTrailingListenButton: Bool
+    let showsTopTrailingMiniPlayerButton: Bool
+    let showsTopTrailingCastButton: Bool
+    let usesGlassForNonInteractiveStatus: Bool
+}
+
+nonisolated enum PlayerControlBarLayoutPolicy {
+    /// Width threshold separating compact inline iPhone / iPad Slide Over from wide embedded iPad chrome.
+    static let wideEmbeddedMinWidth: CGFloat = 560
+    /// Below this width on iPad (Slide Over / narrow split), always fall back to compact inline 1B layout.
+    static let slideOverCompactMaxWidth: CGFloat = 500
+
+    static func resolveMode(
+        containerWidth: CGFloat,
+        isFullscreen: Bool,
+        isLandscapeFullscreen: Bool = false,
+        isAudioOnly: Bool = false,
+        isPortraitFeed: Bool = false
+    ) -> PlayerControlBarLayoutMode {
+        if isAudioOnly || isPortraitFeed {
+            return .compactInline
+        }
+        if isLandscapeFullscreen || (isFullscreen && containerWidth >= wideEmbeddedMinWidth) {
+            return .landscapeFullscreen
+        }
+        if isFullscreen {
+            return .compactInline
+        }
+        if containerWidth >= wideEmbeddedMinWidth {
+            return .wideEmbedded
+        }
+        return .compactInline
+    }
+
+    static func resolve(
+        containerWidth: CGFloat,
+        isFullscreen: Bool,
+        isLandscapeFullscreen: Bool = false,
+        isAudioOnly: Bool = false,
+        isPortraitFeed: Bool = false,
+        isPad: Bool = false,
+        canUseListenMode: Bool = false,
+        hasMiniPlayerAction: Bool = false
+    ) -> PlayerControlBarLayoutSpec {
+        let mode = resolveMode(
+            containerWidth: containerWidth,
+            isFullscreen: isFullscreen,
+            isLandscapeFullscreen: isLandscapeFullscreen,
+            isAudioOnly: isAudioOnly,
+            isPortraitFeed: isPortraitFeed
+        )
+        let showsInteractiveVideoChrome = !isAudioOnly && !isPortraitFeed
+        switch mode {
+        case .compactInline:
+            return PlayerControlBarLayoutSpec(
+                mode: .compactInline,
+                showsInlineSpeed: false,
+                showsDanmakuCompose: false,
+                showsDanmakuToggle: showsInteractiveVideoChrome,
+                showsTopLeadingFullscreenClose: false,
+                showsInlineQualityOnTrailing: showsInteractiveVideoChrome,
+                showsInlineSubtitleButton: false,
+                showsTopTrailingMoreButton: showsInteractiveVideoChrome,
+                showsTopTrailingListenButton: false,
+                showsTopTrailingMiniPlayerButton: showsInteractiveVideoChrome && !isFullscreen && hasMiniPlayerAction,
+                showsTopTrailingCastButton: showsInteractiveVideoChrome,
+                usesGlassForNonInteractiveStatus: false
+            )
+        case .wideEmbedded:
+            return PlayerControlBarLayoutSpec(
+                mode: .wideEmbedded,
+                showsInlineSpeed: true,
+                showsDanmakuCompose: true,
+                showsDanmakuToggle: true,
+                showsTopLeadingFullscreenClose: false,
+                showsInlineQualityOnTrailing: true,
+                showsInlineSubtitleButton: true,
+                showsTopTrailingMoreButton: true,
+                showsTopTrailingListenButton: isPad && canUseListenMode,
+                showsTopTrailingMiniPlayerButton: hasMiniPlayerAction,
+                showsTopTrailingCastButton: true,
+                usesGlassForNonInteractiveStatus: false
+            )
+        case .landscapeFullscreen:
+            return PlayerControlBarLayoutSpec(
+                mode: .landscapeFullscreen,
+                showsInlineSpeed: true,
+                showsDanmakuCompose: true,
+                showsDanmakuToggle: true,
+                showsTopLeadingFullscreenClose: !isPad,
+                showsInlineQualityOnTrailing: true,
+                showsInlineSubtitleButton: true,
+                showsTopTrailingMoreButton: true,
+                showsTopTrailingListenButton: isPad && canUseListenMode,
+                showsTopTrailingMiniPlayerButton: false,
+                showsTopTrailingCastButton: true,
+                usesGlassForNonInteractiveStatus: false
+            )
+        }
+    }
+}
+
 struct PlayerNativeControlButtonRow: View {
     @Environment(\.playerFullscreenToggleOverride) private var fullscreenToggleOverride
     @Environment(\.playerPortraitFeedEntry) private var portraitFeedEntry

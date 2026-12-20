@@ -47,12 +47,10 @@ private struct InAppMiniPlayerCardView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
-    @State private var animatedCenter: CGPoint?
+    @State private var currentCenter: CGPoint?
     @State private var dragStartCenter: CGPoint?
-    @State private var dragTranslation: CGSize = .zero
     @State private var isDragging = false
     @State private var isDismissing = false
-    @State private var dismissOffsetX: CGFloat = 0
     @State private var showsControls = true
     @State private var autoHideTask: Task<Void, Never>?
     @State private var dismissTask: Task<Void, Never>?
@@ -126,14 +124,29 @@ private struct InAppMiniPlayerCardView: View {
     var body: some View {
         let size = cardSize
         let bounds = safeBounds
-        let restingCenter = animatedCenter ?? anchorCenter
-        let posX = restingCenter.x + dragTranslation.width + dismissOffsetX
-        let posY = restingCenter.y + dragTranslation.height
+        let resolvedCenter = currentCenter ?? anchorCenter
 
         ZStack {
             InAppMiniPlayerSurfaceContainer(player: player, coordinator: coordinator)
                 .frame(width: size.width, height: size.height)
                 .allowsHitTesting(false)
+
+            // Keep tap recognition strictly below interactive control buttons so
+            // button taps fire immediately without fighting single/double tap.
+            Color.clear
+                .contentShape(cardShape)
+                .gesture(
+                    TapGesture(count: 2)
+                        .onEnded {
+                            triggerRestore()
+                        }
+                        .exclusively(
+                            before: TapGesture(count: 1)
+                                .onEnded {
+                                    toggleControlsVisibility()
+                                }
+                        )
+                )
 
             if areControlsDisplayed {
                 controlsOverlay
@@ -160,19 +173,12 @@ private struct InAppMiniPlayerCardView: View {
         .scaleEffect(isDragging ? 1.03 : 1.0)
         .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85), value: isDragging)
         .contentShape(cardShape)
-        .simultaneousGesture(
-            TapGesture(count: 2)
-                .onEnded {
-                    triggerRestore()
-                }
-        )
-        .onTapGesture {
-            toggleControlsVisibility()
-        }
-        .gesture(dragGesture(cardSize: size, anchor: restingCenter, bounds: bounds))
-        .offset(x: posX - size.width / 2, y: posY - size.height / 2)
+        .gesture(dragGesture(cardSize: size, anchor: resolvedCenter, bounds: bounds))
+        .offset(x: resolvedCenter.x - size.width / 2, y: resolvedCenter.y - size.height / 2)
         .onAppear {
-            animatedCenter = anchorCenter
+            if containerSize.width > 0 && containerSize.height > 0 {
+                setCurrentCenterWithoutAnimation(anchorCenter)
+            }
             showsControls = true
             scheduleAutoHideIfPlaying()
         }
@@ -197,9 +203,14 @@ private struct InAppMiniPlayerCardView: View {
             }
         }
         .onChange(of: anchorCenter) { _, newCenter in
-            guard !isDragging, !isDismissing, animatedCenter != newCenter else { return }
+            guard !isDragging, !isDismissing, containerSize.width > 0, containerSize.height > 0 else { return }
+            guard currentCenter != nil else {
+                setCurrentCenterWithoutAnimation(newCenter)
+                return
+            }
+            guard currentCenter != newCenter else { return }
             withAnimation(snapAnimation) {
-                animatedCenter = newCenter
+                currentCenter = newCenter
             }
         }
         .accessibilityElement(children: .contain)
@@ -216,10 +227,13 @@ private struct InAppMiniPlayerCardView: View {
                     controlCircleButton(
                         systemImage: "xmark",
                         size: 26,
+                        hitSize: 34,
                         iconSize: 10.5,
                         label: "关闭小窗"
                     ) {
                         Haptics.light()
+                        autoHideTask?.cancel()
+                        autoHideTask = nil
                         coordinator.close(flushHistory: true)
                     }
 
@@ -228,6 +242,7 @@ private struct InAppMiniPlayerCardView: View {
                     controlCircleButton(
                         systemImage: "arrow.up.left.and.arrow.down.right",
                         size: 26,
+                        hitSize: 34,
                         iconSize: 10.5,
                         label: "展开视频详情"
                     ) {
@@ -243,6 +258,7 @@ private struct InAppMiniPlayerCardView: View {
                     controlCircleButton(
                         systemImage: player.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
                         size: 26,
+                        hitSize: 34,
                         iconSize: 10.5,
                         label: player.isMuted ? "取消静音" : "静音"
                     ) {
@@ -251,9 +267,9 @@ private struct InAppMiniPlayerCardView: View {
                         scheduleAutoHideIfPlaying()
                     }
                 }
-                .padding(.bottom, 4)
+                .padding(.bottom, 2)
             }
-            .padding(6)
+            .padding(2)
 
             Button {
                 Haptics.light()
@@ -269,6 +285,8 @@ private struct InAppMiniPlayerCardView: View {
                     .foregroundStyle(.white)
                     .frame(width: 40, height: 40)
                     .background(Color.black.opacity(0.45), in: Circle())
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(centerAccessibilityLabel)
@@ -288,6 +306,7 @@ private struct InAppMiniPlayerCardView: View {
     private func controlCircleButton(
         systemImage: String,
         size: CGFloat,
+        hitSize: CGFloat,
         iconSize: CGFloat,
         label: String,
         action: @escaping () -> Void
@@ -298,63 +317,80 @@ private struct InAppMiniPlayerCardView: View {
                 .foregroundStyle(.white)
                 .frame(width: size, height: size)
                 .background(Color.black.opacity(0.48), in: Circle())
+                .frame(width: hitSize, height: hitSize)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .contentShape(Circle())
         .accessibilityLabel(label)
     }
 
+    private func setCurrentCenterWithoutAnimation(_ point: CGPoint) {
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            currentCenter = point
+        }
+    }
+
     private func dragGesture(cardSize: CGSize, anchor: CGPoint, bounds: CGRect) -> some Gesture {
-        DragGesture(minimumDistance: 4, coordinateSpace: .global)
+        DragGesture(minimumDistance: 6, coordinateSpace: .global)
             .onChanged { value in
                 guard !isDismissing else { return }
                 let start: CGPoint
                 if let existing = dragStartCenter {
                     start = existing
                 } else {
-                    start = animatedCenter ?? anchor
+                    start = currentCenter ?? anchor
                     dragStartCenter = start
                     isDragging = true
-                    if animatedCenter == nil {
-                        animatedCenter = start
-                    }
+                    autoHideTask?.cancel()
+                    autoHideTask = nil
                 }
-                let rawY = start.y + value.translation.height
+                let rawX = start.x + value.translation.width
                 let clampedY = InAppMiniPlayerLayoutPolicy.clampedDragCenterY(
-                    rawCenterY: rawY,
+                    rawCenterY: start.y + value.translation.height,
                     cardHeight: cardSize.height,
                     safeBounds: bounds
                 )
-                dragTranslation = CGSize(
-                    width: value.translation.width,
-                    height: clampedY - start.y
-                )
+                setCurrentCenterWithoutAnimation(CGPoint(x: rawX, y: clampedY))
             }
             .onEnded { value in
                 guard !isDismissing else { return }
-                let start = dragStartCenter ?? animatedCenter ?? anchor
-                let releasedTranslation = dragTranslation
+                let start = dragStartCenter ?? currentCenter ?? anchor
                 dragStartCenter = nil
                 isDragging = false
 
+                let rawX = start.x + value.translation.width
+                let clampedY = InAppMiniPlayerLayoutPolicy.clampedDragCenterY(
+                    rawCenterY: start.y + value.translation.height,
+                    cardHeight: cardSize.height,
+                    safeBounds: bounds
+                )
+                let releasedCenter = CGPoint(x: rawX, y: clampedY)
+
                 let shouldDismiss = InAppMiniPlayerLayoutPolicy.shouldSwipeDismiss(
-                    translationX: value.translation.width,
+                    releasedCenterX: releasedCenter.x,
                     velocityX: value.velocity.width,
+                    containerWidth: containerSize.width,
                     cardWidth: cardSize.width
                 )
 
                 if shouldDismiss {
                     Haptics.light()
-                    let direction: CGFloat = value.translation.width >= 0 ? 1 : -1
-                    let exitDelta = direction * (containerSize.width + cardSize.width)
+                    autoHideTask?.cancel()
+                    autoHideTask = nil
+                    let exitX = releasedCenter.x < containerSize.width / 2
+                        ? -cardSize.width
+                        : containerSize.width + cardSize.width
+                    let exitPoint = CGPoint(x: exitX, y: releasedCenter.y)
                     if reduceMotion {
                         isDismissing = true
-                        dismissOffsetX = exitDelta
+                        setCurrentCenterWithoutAnimation(exitPoint)
                         coordinator.close(flushHistory: true)
                     } else {
                         withAnimation(.easeIn(duration: 0.20)) {
                             isDismissing = true
-                            dismissOffsetX = exitDelta
+                            currentCenter = exitPoint
                         }
                         let dismissingPlayer = session.playerViewModel
                         dismissTask?.cancel()
@@ -369,10 +405,6 @@ private struct InAppMiniPlayerCardView: View {
                     return
                 }
 
-                let releasedCenter = CGPoint(
-                    x: start.x + releasedTranslation.width,
-                    y: start.y + releasedTranslation.height
-                )
                 let projected = InAppMiniPlayerLayoutPolicy.projectedPoint(
                     from: releasedCenter,
                     velocity: value.velocity
@@ -389,8 +421,10 @@ private struct InAppMiniPlayerCardView: View {
 
                 coordinator.corner = targetCorner
                 withAnimation(snapAnimation) {
-                    animatedCenter = targetCenter
-                    dragTranslation = .zero
+                    currentCenter = targetCenter
+                }
+                if showsControls {
+                    scheduleAutoHideIfPlaying()
                 }
             }
     }
@@ -413,7 +447,7 @@ private struct InAppMiniPlayerCardView: View {
         autoHideTask?.cancel()
         guard player.isPlaying && !isPlaybackEnded else { return }
         autoHideTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
             guard !Task.isCancelled else { return }
             if player.isPlaying && !isPlaybackEnded {
                 showsControls = false

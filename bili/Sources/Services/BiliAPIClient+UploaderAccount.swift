@@ -20,6 +20,148 @@ nonisolated struct LibraryManagementContext: Sendable {
     let snapshot: BiliAPIClient.RequestSnapshot
 }
 
+nonisolated enum MineAccountRelationKind: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case followers
+    case followings
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .followers: "我的粉丝"
+        case .followings: "我的关注"
+        }
+    }
+    var statLabel: String {
+        switch self {
+        case .followers: "粉丝"
+        case .followings: "关注"
+        }
+    }
+    var emptyTitle: String {
+        switch self {
+        case .followers: "还没有粉丝"
+        case .followings: "还没有关注"
+        }
+    }
+    var emptyMessage: String {
+        switch self {
+        case .followers: "下拉刷新试试，或稍后再来看看。"
+        case .followings: "去关注感兴趣的 UP 主吧。"
+        }
+    }
+    var emptySystemImage: String {
+        switch self {
+        case .followers: "person.2"
+        case .followings: "person.badge.plus"
+        }
+    }
+    var endpointPath: String {
+        switch self {
+        case .followers: "/x/relation/followers"
+        case .followings: "/x/relation/followings"
+        }
+    }
+}
+
+nonisolated struct MineAccountNavStat: Decodable, Equatable, Sendable {
+    let following: Int?
+    let follower: Int?
+    let dynamicCount: Int?
+
+    init(following: Int?, follower: Int?, dynamicCount: Int? = nil) {
+        self.following = following
+        self.follower = follower
+        self.dynamicCount = dynamicCount
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case following, follower
+        case dynamicCount = "dynamic_count"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        following = c.lossyInt(.following)
+        follower = c.lossyInt(.follower)
+        dynamicCount = c.lossyInt(.dynamicCount)
+    }
+}
+
+nonisolated struct MineAccountRelationUser: Identifiable, Hashable, Decodable, Sendable {
+    let mid: Int
+    let uname: String
+    let face: String?
+    let sign: String
+    let attribute: Int?
+    let mtime: Int?
+
+    var id: Int { mid }
+    var displayName: String {
+        let trimmed = uname.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "UID \(mid)" : trimmed
+    }
+    var normalizedFace: String? {
+        guard let raw = face?.trimmedNil else { return nil }
+        let normalized = raw.normalizedBiliURL()
+        return normalized.isEmpty ? nil : normalized
+    }
+    var isFollowing: Bool {
+        guard let attribute else { return false }
+        return attribute == 2 || attribute == 6
+    }
+    var isMutualFollow: Bool { attribute == 6 }
+    var owner: VideoOwner { VideoOwner(mid: mid, name: displayName, face: normalizedFace) }
+
+    init(mid: Int, uname: String, face: String?, sign: String = "", attribute: Int? = nil, mtime: Int? = nil) {
+        self.mid = mid
+        self.uname = uname
+        self.face = face
+        self.sign = sign
+        self.attribute = attribute
+        self.mtime = mtime
+    }
+
+    enum CodingKeys: String, CodingKey { case mid, uname, name, face, sign, attribute, mtime }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mid = c.lossyInt(.mid) ?? 0
+        uname = (c.lossyStr(.uname, .name) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        face = c.lossyStr(.face)?.trimmedNil?.normalizedBiliURL()
+        sign = (c.lossyStr(.sign) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        attribute = c.lossyInt(.attribute)
+        mtime = c.lossyInt(.mtime)
+    }
+}
+
+nonisolated struct MineAccountRelationPage: Decodable, Equatable, Sendable {
+    let list: [MineAccountRelationUser]
+    let total: Int?
+
+    init(list: [MineAccountRelationUser], total: Int?) {
+        self.list = list
+        self.total = total
+    }
+
+    enum CodingKeys: String, CodingKey { case list, total }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawList = try c.decodeIfPresent([MineAccountRelationUser].self, forKey: .list) ?? []
+        list = rawList.filter { $0.mid > 0 }
+        total = c.lossyInt(.total)
+    }
+
+    func hasMore(loadedCount: Int, page: Int, pageSize: Int) -> Bool {
+        guard !list.isEmpty else { return false }
+        let effectivePageSize = max(pageSize, 1)
+        if let total, total >= 0 {
+            return loadedCount < total && max(page, 1) * effectivePageSize < total
+        }
+        return list.count >= effectivePageSize
+    }
+}
+
 extension BiliAPIClient {
     // MARK: - Uploader Content & Profile
     func fetchUploaderVideoPage(mid: Int, page: Int = 1, cursor: UploaderVideoPageCursor? = nil,
@@ -627,6 +769,46 @@ extension BiliAPIClient {
         try response.checkCode()
         guard let info = response.payload, info.isLogin == true else { throw BiliAPIError.missingSESSDATA }
         return info
+    }
+    func fetchMineAccountNavStat() async throws -> MineAccountNavStat {
+        let snapshot = requestSnapshot(purpose: .main)
+        guard snapshot.isLoggedIn else { throw BiliAPIError.missingSESSDATA }
+        return try await getPayload(
+            path: "/x/web-interface/nav/stat", query: [:],
+            referer: "https://www.bilibili.com", userAgent: Self.webUserAgent,
+            cookieHeader: snapshot.cookieHeader, cachePolicy: .reloadIgnoringLocalCacheData)
+    }
+    func fetchMineAccountRelationStat(mid: Int) async throws -> UploaderRelationStat {
+        guard mid > 0 else { throw BiliAPIError.api(code: -1, message: "用户 UID 无效") }
+        return try await fetchUploaderRelationStat(mid: mid)
+    }
+    func fetchMineAccountRelations(
+        kind: MineAccountRelationKind, mid: Int, page: Int = 1, pageSize: Int = 20
+    ) async throws -> MineAccountRelationPage {
+        let snapshot = requestSnapshot(purpose: .main)
+        let targetMID = mid > 0 ? mid : (snapshot.currentUserMID ?? 0)
+        guard targetMID > 0 else { throw BiliAPIError.missingSESSDATA }
+        guard snapshot.isLoggedIn || snapshot.appAccessKey?.isEmpty == false else {
+            throw BiliAPIError.missingSESSDATA
+        }
+        var query: [String: String] = [
+            "vmid": String(targetMID),
+            "pn": String(max(1, page)),
+            "ps": String(max(1, pageSize)),
+            "order": "desc",
+        ]
+        if kind == .followings {
+            query["order_type"] = "attention"
+        }
+        if !snapshot.isLoggedIn, let accessKey = snapshot.appAccessKey, !accessKey.isEmpty {
+            query["access_key"] = accessKey
+        }
+        let refererSuffix = kind == .followers ? "fans" : "follow"
+        return try await getPayload(
+            path: kind.endpointPath, query: query,
+            referer: "https://space.bilibili.com/\(targetMID)/fans/\(refererSuffix)",
+            userAgent: Self.webUserAgent, cookieHeader: snapshot.cookieHeader,
+            cachePolicy: .reloadIgnoringLocalCacheData)
     }
     private func postSignedAppForm<T: Decodable & Sendable>(
         path: String, fields: [String: String], profile: BiliAppSigner.Profile, cookieHeader: String,

@@ -86,10 +86,8 @@ nonisolated enum UploaderHeaderCopyPolicy {
 
 struct UploaderSpaceContentView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.oledPureBlackEnabled) private var oledPureBlackEnabled
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.usesDuoVerticalBar) private var usesDuoVerticalBar
-    @Environment(\.isDuoUnfoldedInnerDisplay) private var isDuoUnfoldedInnerDisplay
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.videoCoverAspectRatio) private var videoCoverAspectRatio
@@ -100,11 +98,17 @@ struct UploaderSpaceContentView: View {
     var horizontalInset: CGFloat = 20
     var isPresentedInSheet = false
     @State private var selectedSection: UploaderSpaceSection = .home
+    @State private var tabMotion = PagerIndicatorMotion()
     @State private var containerSize: CGSize = .zero
     @State private var trailingChromeClearance: CGFloat = 0
-    @State private var showsScrolledTitle = false
     @State private var actionNotice: SearchActionFeedbackNotice?
-    private let visibleBannerHeight: CGFloat = 120
+    private var availableSections: [UploaderSpaceSection] {
+        UploaderSpacePagerPolicy.sections(isOwnSpace: viewModel.isOwnSpace)
+    }
+    private var surfaceBackgroundColor: Color {
+        AppOLEDBackgroundPolicy.usesPureBlack(enabled: oledPureBlackEnabled, colorScheme: colorScheme)
+            ? .black : Color(.systemBackground)
+    }
     private var contentWidth: CGFloat { containerSize.width }
     private var viewportHeight: CGFloat { containerSize.height > 0 ? containerSize.height : 900 }
     private var effectiveHorizontalInset: CGFloat {
@@ -130,73 +134,98 @@ struct UploaderSpaceContentView: View {
         return source.flatMap { URL(string: $0.biliImageThumbnailURL(maxSide: 960)) }
     }
     var body: some View {
+        let sections = availableSections
         GeometryReader { geometry in
-            Group {
-                if allowsPullToRefresh {
-                    baseScrollContent.refreshable { await refreshSelectedSection() }
-                } else {
-                    baseScrollContent
+            VStack(spacing: 0) {
+                UploaderSpacePinnedHeaderView(
+                    owner: owner,
+                    viewModel: viewModel,
+                    backgroundURL: backgroundURL,
+                    surfaceBackgroundColor: surfaceBackgroundColor,
+                    topSafeAreaInset: geometry.safeAreaInsets.top,
+                    horizontalInset: effectiveHorizontalInset,
+                    trailingChromeClearance: trailingChromeClearance,
+                    isRegularWidth: horizontalSizeClass == .regular
+                )
+                .fixedSize(horizontal: false, vertical: true)
+                .zIndex(1)
+
+                UploaderSpaceUnderlineTabBar(
+                    sections: sections,
+                    selection: $selectedSection,
+                    motion: tabMotion,
+                    horizontalInset: effectiveHorizontalInset,
+                    trailingChromeClearance: trailingChromeClearance
+                )
+                .fixedSize(horizontal: false, vertical: true)
+                .oledPureBlackBackground(fallback: Color(.systemBackground))
+                .zIndex(1)
+
+                RetainedPagerDeck(
+                    choices: sections,
+                    selection: $selectedSection,
+                    onProgress: tabMotion.update
+                ) { section in
+                    UploaderSpacePagerPage(
+                        section: section,
+                        allowsPullToRefresh: allowsPullToRefresh,
+                        trailingChromeClearance: trailingChromeClearance,
+                        onLoadIfNeeded: { await loadSectionIfNeeded(section) },
+                        shouldRetryIdleEmpty: { shouldRetryIdleEmptySection(section) },
+                        onRefresh: { await refreshSection(section) }
+                    ) { isPrepared in
+                        pageContent(for: section, isPrepared: isPrepared)
+                    }
                 }
-            }.background(alignment: .top) {
-                if let backgroundURL {
-                    CachedRemoteImage(url: backgroundURL, targetPixelSize: 960) { image in
-                        image.resizable().scaledToFill()
-                    } placeholder: {
-                        Rectangle().fill(.quaternary)
-                    }.overlay(alignment: .top) {
-                        LinearGradient(
-                            colors: [Color.black.opacity(0.38), Color.black.opacity(0.14), .clear],
-                            startPoint: .top, endPoint: .bottom
-                        ).frame(height: geometry.safeAreaInsets.top + 56)
-                    }.frame(width: geometry.size.width, height: visibleBannerHeight + geometry.safeAreaInsets.top)
-                        .clipped().offset(y: -geometry.safeAreaInsets.top).allowsHitTesting(false).accessibilityHidden(
-                            true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .onGeometryChange(for: UploaderViewportGeometry.self) { proxy in
+                UploaderViewportGeometry(
+                    safeSize: AdaptiveLayoutPolicy.safeContentSize(for: proxy),
+                    trailingChromeClearance: AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: proxy))
+            } action: { viewport in
+                let rounded = CGSize(width: viewport.safeSize.width, height: viewport.safeSize.height.rounded(.down))
+                if abs(rounded.width - containerSize.width) > 0.5 || abs(rounded.height - containerSize.height) > 0.5 {
+                    containerSize = rounded
+                }
+                if abs(trailingChromeClearance - viewport.trailingChromeClearance) > 0.5 {
+                    trailingChromeClearance = viewport.trailingChromeClearance
                 }
             }
-        }.background(.background).navigationTitle(
-            showsScrolledTitle ? (viewModel.profile?.card?.name ?? owner.name) : ""
-        ).nativeTopNavigationChrome().bottomBarBackButton(
-            isEnabled: !isPresentedInSheet, showsToolbar: false
-        ).task {
+        }
+        .oledPureBlackBackground(fallback: Color(.systemBackground))
+        .navigationTitle("")
+        .nativeTopNavigationChrome()
+        .bottomBarBackButton(isEnabled: !isPresentedInSheet, showsToolbar: false)
+        .task {
             await viewModel.loadInitial()
-        }.task(id: selectedSection) {
-            switch selectedSection {
-            case .home: break
-            case .videos: await viewModel.loadVideosIfNeeded()
-            case .dynamics: await viewModel.loadDynamicsIfNeeded()
-            case .favorites: await viewModel.loadOwnSpaceFavorites(requiresCompleteList: true)
-            case .bangumi: await viewModel.loadOwnBangumiList()
+        }
+        .onChange(of: owner.mid) { _, _ in
+            selectedSection = .home
+            tabMotion.reset(to: 0)
+        }
+        .onChange(of: availableSections) { _, nextSections in
+            let resolved = UploaderSpacePagerPolicy.resolvedSelection(
+                current: selectedSection, available: nextSections)
+            if resolved != selectedSection {
+                selectedSection = resolved
             }
-        }.toolbar {
-            if isPresentedInSheet {
-                ToolbarItem(placement: .principal) {
-                    Picker("空间内容", selection: $selectedSection) {
-                        ForEach(viewModel.spaceSections) { section in Text(section.title).tag(section) }
-                    }.pickerStyle(.segmented).frame(width: contentWidth > 0 ? min(240, max(contentWidth - 136, 1)) : 200)
-                        .accessibilityIdentifier("uploader.space.sections")
-                }
-            } else {
+            tabMotion.reset(to: UploaderSpacePagerPolicy.index(of: resolved, in: nextSections))
+        }
+        .toolbar {
+            if !isPresentedInSheet {
                 ToolbarItem(placement: .bottomBar) { BottomBarBackButton() }
-                if !usesDuoVerticalBar {
-                    ToolbarSpacer(.flexible, placement: .bottomBar)
-                    ToolbarItem(placement: .bottomBar) {
-                        Picker("空间内容", selection: $selectedSection) {
-                            ForEach(viewModel.spaceSections) { section in Text(section.title).tag(section) }
-                        }.pickerStyle(.segmented).frame(
-                            width: contentWidth > 0 ? min(308, max(contentWidth - 88, 1)) : 264
-                        ).accessibilityIdentifier("uploader.space.sections")
-                    }.sharedBackgroundVisibility(.hidden)
-                    ToolbarSpacer(.flexible, placement: .bottomBar)
-                }
             }
             ToolbarItem(placement: .topBarTrailing) {
                 ShareLink(item: URL(string: "https://space.bilibili.com/\(owner.mid)")!) {
                     Label("分享个人空间", systemImage: "square.and.arrow.up")
                 }.labelStyle(.iconOnly).tint(.primary).foregroundStyle(.primary).accessibilityLabel("分享个人空间")
             }
-        }.toolbarBackground(.automatic, for: .bottomBar).toolbarVisibility(
-            isPresentedInSheet ? .hidden : .visible, for: .bottomBar
-        ).overlay(alignment: .top) {
+        }
+        .toolbarBackground(.automatic, for: .bottomBar)
+        .toolbarVisibility(isPresentedInSheet ? .hidden : .visible, for: .bottomBar)
+        .overlay(alignment: .top) {
             if let notice = actionNotice {
                 Button {
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { actionNotice = nil }
@@ -233,63 +262,20 @@ struct UploaderSpaceContentView: View {
             actionNotice = SearchActionFeedbackNotice(isSuccess: isSuccess, message: message)
         }
     }
-    private var baseScrollContent: some View {
-        ScrollView {
-            VStack(spacing: 0) {
-                if backgroundURL != nil { Color.clear.frame(height: visibleBannerHeight).accessibilityHidden(true) }
-                LazyVStack(alignment: .leading, spacing: 18) {
-                    UploaderSpaceHeaderView(
-                        owner: owner, viewModel: viewModel, horizontalInset: effectiveHorizontalInset
-                    ).padding(.top, backgroundURL == nil ? 12 : 14).adaptiveReadableWidth(
-                        maxWidth: AdaptiveLayoutPolicy.multiColumnFeedMaxWidth)
-                    if usesDuoVerticalBar && !isPresentedInSheet {
-                        Picker("空间内容", selection: $selectedSection) {
-                            ForEach(viewModel.spaceSections) { section in Text(section.title).tag(section) }
-                        }.pickerStyle(.segmented).padding(.horizontal, effectiveHorizontalInset)
-                            .adaptiveReadableWidth(maxWidth: AdaptiveLayoutPolicy.multiColumnFeedMaxWidth)
-                            .accessibilityIdentifier("uploader.space.sections")
-                    }
-                    selectedContent
-                }.padding(.trailing, trailingChromeClearance).padding(.bottom, 24).background(.background)
-            }.background {
-                if allowsPullToRefresh {
-                    LowThresholdPullToRefreshBridge(isEnabled: true) {
-                        await refreshSelectedSection()
-                    }.frame(width: 0, height: 0)
-                }
-            }
-        }.onScrollGeometryChange(for: CGFloat.self) { geometry in
-            geometry.contentOffset.y + geometry.contentInsets.top
-        } action: { _, offset in
-            let next = UploaderSpaceLayoutPolicy.showsScrolledNavigationTitle(
-                scrollOffset: offset, hasBanner: backgroundURL != nil)
-            if next != showsScrolledTitle { showsScrolledTitle = next }
-        }.duoCoverFullWidthContainer().nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false).onGeometryChange(
-            for: UploaderViewportGeometry.self
-        ) { proxy in
-            UploaderViewportGeometry(
-                safeSize: AdaptiveLayoutPolicy.safeContentSize(for: proxy),
-                trailingChromeClearance: AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: proxy))
-        } action: { geometry in
-            let rounded = CGSize(width: geometry.safeSize.width, height: geometry.safeSize.height.rounded(.down))
-            if abs(rounded.width - containerSize.width) > 0.5 || abs(rounded.height - containerSize.height) > 0.5 {
-                containerSize = rounded
-            }
-            if abs(trailingChromeClearance - geometry.trailingChromeClearance) > 0.5 {
-                trailingChromeClearance = geometry.trailingChromeClearance
-            }
-        }
-    }
-    @ViewBuilder private var selectedContent: some View {
-        switch selectedSection {
+    @ViewBuilder private func pageContent(for section: UploaderSpaceSection, isPrepared: Bool) -> some View {
+        switch section {
         case .home:
-            UploaderSpaceOverviewContent(
-                viewModel: viewModel, metrics: metrics, containerWidth: contentWidth,
-                onActionFeedback: { isSuccess, message in
-                    presentActionFeedback(isSuccess: isSuccess, message: message)
+            VStack(alignment: .leading, spacing: 18) {
+                UploaderSpaceProfileDetailsSection(
+                    owner: owner, viewModel: viewModel, horizontalInset: effectiveHorizontalInset)
+                UploaderSpaceOverviewContent(
+                    viewModel: viewModel, metrics: metrics, containerWidth: contentWidth,
+                    onActionFeedback: { isSuccess, message in
+                        presentActionFeedback(isSuccess: isSuccess, message: message)
+                    }
+                ) {
+                    selectedSection = $0
                 }
-            ) {
-                selectedSection = $0
             }.adaptiveReadableWidth(maxWidth: AdaptiveLayoutPolicy.multiColumnFeedMaxWidth)
         case .videos:
             UploaderVideosSection(
@@ -304,12 +290,33 @@ struct UploaderSpaceContentView: View {
                 horizontalInset: effectiveHorizontalInset
             ).adaptiveReadableWidth()
         case .favorites:
-            ownFavoritesContent.adaptiveReadableWidth(maxWidth: AdaptiveLayoutPolicy.multiColumnFeedMaxWidth)
-        case .bangumi: ownBangumiContent.adaptiveReadableWidth(maxWidth: AdaptiveLayoutPolicy.multiColumnFeedMaxWidth)
+            ownFavoritesContent(isPrepared: isPrepared).adaptiveReadableWidth(
+                maxWidth: AdaptiveLayoutPolicy.multiColumnFeedMaxWidth)
+        case .bangumi:
+            ownBangumiContent.adaptiveReadableWidth(maxWidth: AdaptiveLayoutPolicy.multiColumnFeedMaxWidth)
         }
     }
-    private func refreshSelectedSection() async {
-        switch selectedSection {
+    private func loadSectionIfNeeded(_ section: UploaderSpaceSection) async {
+        switch section {
+        case .home: await viewModel.loadInitial()
+        case .videos: await viewModel.loadVideosIfNeeded()
+        case .dynamics: await viewModel.loadDynamicsIfNeeded()
+        case .favorites: await viewModel.loadOwnSpaceFavorites(requiresCompleteList: true)
+        case .bangumi: await viewModel.loadOwnBangumiList()
+        }
+    }
+    private func shouldRetryIdleEmptySection(_ section: UploaderSpaceSection) -> Bool {
+        switch section {
+        case .home: viewModel.spaceOverviewState == .idle && viewModel.spaceOverview == nil
+        case .videos: viewModel.state == .idle && viewModel.videos.isEmpty
+        case .dynamics: viewModel.dynamicState == .idle && viewModel.dynamicItems.isEmpty
+        case .favorites:
+            viewModel.ownSpaceFavoritesState == .idle && (viewModel.ownSpaceFavorites?.items.isEmpty ?? true)
+        case .bangumi: viewModel.ownBangumiListState == .idle && viewModel.ownBangumiItems.isEmpty
+        }
+    }
+    private func refreshSection(_ section: UploaderSpaceSection) async {
+        switch section {
         case .home:
             await viewModel.loadSpaceOverview(force: true)
             await viewModel.loadFavoriteFolderPreviews(
@@ -323,7 +330,7 @@ struct UploaderSpaceContentView: View {
         case .bangumi: await viewModel.loadOwnBangumiList(force: true)
         }
     }
-    private var ownFavoritesContent: some View {
+    private func ownFavoritesContent(isPrepared: Bool) -> some View {
         let items = viewModel.ownSpaceFavorites?.items ?? []
         return LazyVStack(alignment: .leading, spacing: 12) {
             ForEach(items, id: \.folder.id) { item in
@@ -332,7 +339,10 @@ struct UploaderSpaceContentView: View {
             ownLibraryStatus("收藏", state: viewModel.ownSpaceFavoritesState, isEmpty: items.isEmpty) {
                 await viewModel.loadOwnSpaceFavorites(force: true, requiresCompleteList: true)
             }
-        }.padding(.horizontal, effectiveHorizontalInset).task(id: items.map(\.folder.id)) {
+        }.padding(.horizontal, effectiveHorizontalInset).task(
+            id: UploaderFavoritePreviewsTaskKey(folderIDs: items.map(\.folder.id), isPrepared: isPrepared)
+        ) {
+            guard isPrepared, !items.isEmpty else { return }
             await viewModel.loadFavoriteFolderPreviews(folderIDs: items.map(\.folder.id))
         }
     }
@@ -374,6 +384,443 @@ struct UploaderSpaceContentView: View {
                 title: "暂无\(title)", systemImage: title == "收藏" ? "folder" : "play.rectangle", message: "下拉刷新后再试。"
             ).frame(maxWidth: .infinity)
         }
+    }
+}
+
+private nonisolated struct UploaderSpacePageLoadKey: Equatable, Sendable {
+    let section: UploaderSpaceSection
+    let isPrepared: Bool
+}
+
+private nonisolated struct UploaderFavoritePreviewsTaskKey: Equatable, Sendable {
+    let folderIDs: [Int]
+    let isPrepared: Bool
+}
+
+private struct UploaderSpacePagerPage<Content: View>: View {
+    @Environment(\.isPagerPageActive) private var isPagerPageActive
+    @Environment(\.isPagerPagePrepared) private var isPagerPagePrepared
+    let section: UploaderSpaceSection
+    let allowsPullToRefresh: Bool
+    let trailingChromeClearance: CGFloat
+    let onLoadIfNeeded: () async -> Void
+    let shouldRetryIdleEmpty: () -> Bool
+    let onRefresh: @MainActor () async -> Void
+    @ViewBuilder let content: (Bool) -> Content
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                content(isPagerPagePrepared)
+            }
+            .padding(.top, 14)
+            .padding(.trailing, trailingChromeClearance)
+            .padding(.bottom, 24)
+            .background {
+                PagerScrollsToTopBehavior(isEnabled: isPagerPageActive)
+                    .frame(width: 0, height: 0)
+            }
+            .background {
+                LowThresholdPullToRefreshBridge(
+                    isEnabled: allowsPullToRefresh && isPagerPageActive,
+                    action: onRefresh
+                )
+                .frame(width: 0, height: 0)
+            }
+        }
+        .modifier(OptionalRefreshableModifier(isEnabled: allowsPullToRefresh, action: onRefresh))
+        .scrollBounceBehavior(.always, axes: .vertical)
+        .duoCoverFullWidthContainer()
+        .oledPureBlackBackground(fallback: Color(.systemBackground))
+        .nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false)
+        .task(id: UploaderSpacePageLoadKey(section: section, isPrepared: isPagerPagePrepared)) {
+            guard isPagerPagePrepared else { return }
+            await onLoadIfNeeded()
+        }
+        .onChange(of: isPagerPageActive) { _, isActive in
+            guard isActive, isPagerPagePrepared, shouldRetryIdleEmpty() else { return }
+            Task { @MainActor in
+                await onLoadIfNeeded()
+            }
+        }
+    }
+}
+
+private struct OptionalRefreshableModifier: ViewModifier {
+    let isEnabled: Bool
+    let action: @MainActor () async -> Void
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if isEnabled {
+            content.refreshable { await action() }
+        } else {
+            content
+        }
+    }
+}
+
+private struct UploaderSpacePinnedHeaderView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.appThemeTintColor) private var appTintColor
+    let owner: VideoOwner
+    @ObservedObject var viewModel: UploaderViewModel
+    let backgroundURL: URL?
+    let surfaceBackgroundColor: Color
+    let topSafeAreaInset: CGFloat
+    let horizontalInset: CGFloat
+    let trailingChromeClearance: CGFloat
+    let isRegularWidth: Bool
+
+    private var card: UploaderCard? { viewModel.profile?.card }
+    private var overview: UploaderSpaceOverview? { viewModel.spaceOverview }
+    private var avatarSize: CGFloat { isRegularWidth ? 56 : 50 }
+    private var subtitleText: String {
+        if viewModel.isOwnSpace { return "我的个人空间" }
+        var parts: [String] = []
+        if let fans = viewModel.followerCount ?? card?.fans {
+            parts.append("粉丝 \(BiliFormatters.compactCount(fans))")
+        }
+        if let archives = viewModel.archiveCount ?? (viewModel.videos.isEmpty ? nil : viewModel.videos.count) {
+            parts.append("投稿 \(BiliFormatters.compactCount(archives))")
+        }
+        return parts.isEmpty ? "UID: \(owner.mid)" : parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            AvatarRemoteImage(urlString: card?.face ?? owner.face, pixelSize: 180) {
+                Image(systemName: "person.crop.circle.fill").resizable().foregroundStyle(.secondary)
+            }
+            .frame(width: avatarSize, height: avatarSize)
+            .clipShape(Circle())
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(card?.name ?? owner.name)
+                        .font(.title3.weight(.bold))
+                        .lineLimit(1)
+                        .accessibilityAddTraits(.isHeader)
+                    if let level = overview?.level {
+                        Text("LV\(level)")
+                            .font(.caption2.weight(.semibold)).monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Color(.tertiarySystemFill), in: Capsule())
+                    }
+                }
+                Text(subtitleText)
+                    .font(.caption.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(minWidth: 0, alignment: .leading)
+
+            Spacer(minLength: 4)
+
+            if !viewModel.isOwnSpace {
+                if viewModel.profile?.following == nil, viewModel.canChangeRelation {
+                    Button {
+                        Haptics.light()
+                        Task { await viewModel.loadViewerRelation(force: true) }
+                    } label: {
+                        if viewModel.viewerRelationState.isLoading {
+                            ProgressView().controlSize(.small)
+                                .frame(minHeight: UploaderSpaceLayoutPolicy.minimumInteractiveHeight)
+                        } else {
+                            Text("重试关注").font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: UploaderSpaceLayoutPolicy.minimumInteractiveHeight)
+                                .contentShape(Rectangle())
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                    .tint(appTintColor)
+                    .disabled(viewModel.viewerRelationState.isLoading)
+                    .accessibilityLabel("重新获取关注状态")
+                } else {
+                    UploaderFollowButton(owner: owner, viewModel: viewModel)
+                        .disabled(
+                            !viewModel.canChangeRelation || viewModel.profile?.following == nil
+                                || viewModel.profileState.isLoading)
+                }
+            }
+        }
+        .padding(.horizontal, horizontalInset)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
+        .adaptiveReadableWidth(maxWidth: AdaptiveLayoutPolicy.multiColumnFeedMaxWidth)
+        .padding(.trailing, trailingChromeClearance)
+        .background {
+            if let backgroundURL {
+                GeometryReader { headerGeo in
+                    CachedRemoteImage(url: backgroundURL, targetPixelSize: 960) { image in
+                        image.resizable().scaledToFill()
+                    } placeholder: {
+                        Rectangle().fill(.quaternary)
+                    }
+                    .frame(width: headerGeo.size.width, height: headerGeo.size.height + topSafeAreaInset)
+                    .clipped()
+                    .overlay {
+                        LinearGradient(
+                            colors: [
+                                surfaceBackgroundColor.opacity(colorScheme == .dark ? 0.48 : 0.72),
+                                surfaceBackgroundColor.opacity(0.84),
+                                surfaceBackgroundColor,
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom)
+                    }
+                    .offset(y: -topSafeAreaInset)
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            } else {
+                surfaceBackgroundColor
+            }
+        }
+    }
+}
+
+/// 44pt space section tab bar driven continuously by `motion.progress`.
+private struct UploaderSpaceUnderlineTabBar: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let sections: [UploaderSpaceSection]
+    @Binding var selection: UploaderSpaceSection
+    let motion: PagerIndicatorMotion
+    var horizontalInset: CGFloat = 16
+    var trailingChromeClearance: CGFloat = 0
+
+    @State private var itemFrames: [Int: CGRect] = [:]
+    private static let coordinateSpaceName = "uploader-space-underline-bar"
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                ZStack(alignment: .bottomLeading) {
+                    HStack(spacing: 4) {
+                        ForEach(Array(sections.enumerated()), id: \.element) { index, section in
+                            UploaderSpaceTabButton(
+                                section: section,
+                                index: index,
+                                motion: motion,
+                                isSelected: selection == section
+                            ) {
+                                guard selection != section else { return }
+                                Haptics.light()
+                                selection = section
+                            }
+                            .id(section)
+                            .onGeometryChange(for: CGRect.self) { geo in
+                                geo.frame(in: .named(Self.coordinateSpaceName))
+                            } action: { frame in
+                                if itemFrames[index] != frame {
+                                    itemFrames[index] = frame
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, horizontalInset)
+                    .frame(height: PagerIndicatorLayoutPolicy.dynamicTabBarHeight)
+
+                    PagerUnderlineIndicator(motion: motion, frames: itemFrames)
+                        .frame(height: PagerIndicatorLayoutPolicy.underlineHeight)
+                        .padding(.bottom, 5)
+                }
+                .coordinateSpace(name: Self.coordinateSpaceName)
+            }
+            .scrollIndicators(.hidden)
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .frame(height: PagerIndicatorLayoutPolicy.dynamicTabBarHeight)
+            .adaptiveReadableWidth(maxWidth: AdaptiveLayoutPolicy.multiColumnFeedMaxWidth)
+            .padding(.trailing, trailingChromeClearance)
+            .frame(maxWidth: .infinity)
+            .overlay(alignment: .bottom) {
+                Divider().opacity(0.5)
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("uploader.space.sections")
+            .onChange(of: selection) { _, next in
+                if reduceMotion {
+                    proxy.scrollTo(next, anchor: .center)
+                } else {
+                    withAnimation(.snappy(duration: 0.25)) {
+                        proxy.scrollTo(next, anchor: .center)
+                    }
+                }
+            }
+            .onChange(of: sections) { _, next in
+                itemFrames = itemFrames.filter { $0.key < next.count }
+                if next.contains(selection) {
+                    proxy.scrollTo(selection, anchor: .center)
+                }
+            }
+            .onAppear {
+                proxy.scrollTo(selection, anchor: .center)
+            }
+        }
+    }
+}
+
+private struct UploaderSpaceTabButton: View {
+    let section: UploaderSpaceSection
+    let index: Int
+    let motion: PagerIndicatorMotion
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        let isNearest = motion.nearestIndex == index
+        let proximity = max(0, 1 - abs(motion.progress - CGFloat(index)))
+        Button(action: action) {
+            Text(section.title)
+                .font(.system(size: 15, weight: isNearest ? .semibold : .medium))
+                .foregroundStyle(isNearest ? Color.primary : Color.secondary)
+                .opacity(0.68 + Double(proximity) * 0.32)
+                .padding(.horizontal, 12)
+                .frame(minHeight: PagerIndicatorLayoutPolicy.dynamicTabBarHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityIdentifier("uploader.space.section.\(section.rawValue)")
+    }
+}
+
+private struct UploaderSpaceProfileDetailsSection: View {
+    @Environment(\.appThemeTintColor) private var appTintColor
+    @Environment(\.appThemeSoftBadgeTextColor) private var softBadgeTextColor
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let owner: VideoOwner
+    @ObservedObject var viewModel: UploaderViewModel
+    var horizontalInset: CGFloat = 20
+    @State private var isUIDCopied = false
+    @State private var uidCopyResetTask: Task<Void, Never>?
+    private var card: UploaderCard? { viewModel.profile?.card }
+    private var overview: UploaderSpaceOverview? { viewModel.spaceOverview }
+    private var statColumnCount: Int {
+        UploaderSpaceLayoutPolicy.statGridColumnCount(isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
+                if (overview?.vipLabel?.isEmpty == false) || (overview?.location?.isEmpty == false) {
+                    PlaybackSettingsWrappingFlowLayout(spacing: 6, rowSpacing: 6) {
+                        if let vip = overview?.vipLabel, !vip.isEmpty {
+                            Text(vip)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(softBadgeTextColor)
+                                .padding(.horizontal, 8).padding(.vertical, 3.5)
+                                .background(appTintColor.opacity(0.12), in: Capsule())
+                        }
+                        if let location = overview?.location, !location.isEmpty {
+                            Label(location, systemImage: "mappin.and.ellipse")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 8).padding(.vertical, 3.5)
+                                .background(Color(.tertiarySystemFill), in: Capsule())
+                        }
+                    }
+                }
+                Button(action: copyUID) {
+                    HStack(spacing: 6) {
+                        Text(UploaderHeaderCopyPolicy.uidDisplayText(mid: owner.mid, isCopied: isUIDCopied))
+                            .monospacedDigit()
+                        Image(systemName: isUIDCopied ? "checkmark" : "doc.on.doc")
+                            .font(.caption2.weight(.semibold))
+                            .accessibilityHidden(true)
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(isUIDCopied ? Color.green : Color.secondary)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(
+                        isUIDCopied ? Color.green.opacity(0.12) : Color(.secondarySystemFill),
+                        in: Capsule()
+                    )
+                    .frame(minHeight: UploaderSpaceLayoutPolicy.minimumInteractiveHeight, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(UploaderHeaderCopyPolicy.uidAccessibilityLabel(mid: owner.mid, isCopied: isUIDCopied))
+                .contextMenu {
+                    Button("复制 UID", systemImage: "doc.on.doc", action: copyUID)
+                }
+                if let sign = card?.sign, !sign.isEmpty {
+                    Text(sign).font(.subheadline).foregroundStyle(.secondary).fixedSize(
+                        horizontal: false, vertical: true)
+                }
+                if let verification = overview?.verification, !verification.isEmpty {
+                    Label(verification, systemImage: "checkmark.seal").font(.caption).foregroundStyle(.secondary)
+                }
+            }.padding(.horizontal, horizontalInset)
+            LazyVGrid(
+                columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: statColumnCount),
+                spacing: 10
+            ) {
+                statItem("粉丝", value: viewModel.followerCount ?? card?.fans)
+                statItem("关注", value: viewModel.followingCount ?? card?.attention)
+                statItem("获赞", value: viewModel.likeCount)
+                statItem(
+                    "投稿", value: viewModel.archiveCount ?? (viewModel.videos.isEmpty ? nil : viewModel.videos.count))
+            }.padding(.horizontal, horizontalInset)
+            if let message = viewModel.followMessage, !message.isEmpty {
+                Label(message, systemImage: viewModel.isFollowing ? "checkmark.circle.fill" : "info.circle.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(viewModel.isFollowing ? appTintColor : Color.secondary)
+                    .padding(.horizontal, horizontalInset)
+            }
+            if case .failed(let message) = viewModel.profileState {
+                HStack(spacing: 10) {
+                    Label(message, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                    Spacer(minLength: 8)
+                    Button {
+                        Haptics.light()
+                        Task { await viewModel.loadInitial() }
+                    } label: {
+                        Text("重试").font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: UploaderSpaceLayoutPolicy.minimumInteractiveHeight)
+                    }.buttonStyle(.bordered).buttonBorderShape(.capsule).tint(appTintColor)
+                }.padding(.horizontal, horizontalInset)
+            }
+            Divider().padding(.horizontal, horizontalInset)
+        }
+        .onChange(of: viewModel.followMessage) { _, message in
+            if let message, !message.isEmpty {
+                AccessibilityNotification.Announcement(message).post()
+            }
+        }
+        .onDisappear { uidCopyResetTask?.cancel() }
+    }
+    private func copyUID() {
+        UIPasteboard.general.string = String(owner.mid)
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        AccessibilityNotification.Announcement("已复制 UID \(owner.mid)").post()
+        uidCopyResetTask?.cancel()
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+            isUIDCopied = true
+        }
+        uidCopyResetTask = Task {
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : .easeIn(duration: 0.18)) {
+                isUIDCopied = false
+            }
+        }
+    }
+    private func statItem(_ title: String, value: Int?) -> some View {
+        let countText = BiliFormatters.compactCount(value)
+        return VStack(alignment: .center, spacing: 4) {
+            Text(countText).font(.subheadline.weight(.bold)).monospacedDigit()
+            Text(title).font(.caption2).foregroundStyle(.secondary)
+        }.frame(maxWidth: .infinity, alignment: .center).accessibilityElement(children: .combine).accessibilityLabel(
+            value == nil ? "\(title) 暂无数据" : "\(title) \(countText)")
     }
 }
 

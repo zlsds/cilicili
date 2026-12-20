@@ -309,6 +309,21 @@ final class RetainedPagerDeckTests: XCTestCase {
         XCTAssertEqual(globalAfterUP, sentinelBody, "Specific UP requests must not overwrite global disk snapshot")
     }
 
+    func testDynamicUPPagerPolicyDisablesHorizontalSwipeOnIPad() {
+        XCTAssertTrue(
+            DynamicUPPagerPolicy.enablesHorizontalUPPager(
+                userInterfaceIdiom: .phone, isLoggedIn: true, choiceCount: 3))
+        XCTAssertFalse(
+            DynamicUPPagerPolicy.enablesHorizontalUPPager(
+                userInterfaceIdiom: .pad, isLoggedIn: true, choiceCount: 3))
+        XCTAssertFalse(
+            DynamicUPPagerPolicy.enablesHorizontalUPPager(
+                userInterfaceIdiom: .phone, isLoggedIn: false, choiceCount: 3))
+        XCTAssertFalse(
+            DynamicUPPagerPolicy.enablesHorizontalUPPager(
+                userInterfaceIdiom: .phone, isLoggedIn: true, choiceCount: 1))
+    }
+
     func testDynamicUPPagerPolicyOrdersDeduplicatesAndInsertsSearchedUPAtIndexOne() {
         let entries = [
             DynamicFollowingEntry(mid: 101, name: "UP1", face: nil, hasUnreadUpdate: true),
@@ -397,7 +412,7 @@ final class RetainedPagerDeckTests: XCTestCase {
         XCTAssertTrue(
             DynamicTitleScrollPolicy.keepsTitleFixedOnScroll(
                 userInterfaceIdiom: .pad, hasSelectedUP: false))
-        XCTAssertFalse(
+        XCTAssertTrue(
             DynamicTitleScrollPolicy.keepsTitleFixedOnScroll(
                 userInterfaceIdiom: .phone, hasSelectedUP: false))
     }

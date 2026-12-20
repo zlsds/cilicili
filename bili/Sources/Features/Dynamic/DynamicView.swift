@@ -7,7 +7,7 @@ nonisolated enum DynamicTitleScrollPolicy {
         userInterfaceIdiom: UIUserInterfaceIdiom,
         hasSelectedUP: Bool = false
     ) -> Bool {
-        userInterfaceIdiom == .pad || hasSelectedUP
+        true
     }
 
     static func effectiveTitleProgress(
@@ -58,6 +58,14 @@ nonisolated enum DynamicUPPagerChoice: Hashable, Sendable {
 }
 
 nonisolated enum DynamicUPPagerPolicy {
+    static func enablesHorizontalUPPager(
+        userInterfaceIdiom: UIUserInterfaceIdiom,
+        isLoggedIn: Bool,
+        choiceCount: Int
+    ) -> Bool {
+        userInterfaceIdiom != .pad && isLoggedIn && choiceCount > 1
+    }
+
     static func choices(
         entries: [DynamicFollowingEntry],
         selectedUP: VideoOwner?
@@ -142,7 +150,10 @@ struct DynamicContentRoot: View {
         let layoutMode = runtimeSettings.dynamicFeedLayoutMode
         let feedBackgroundColor = layoutMode == .list ? Color(.systemBackground) : Color(.systemGroupedBackground)
         let choices = upChoices
-        let usesUPPager = sessionStore.isLoggedIn && choices.count > 1
+        let usesUPPager = DynamicUPPagerPolicy.enablesHorizontalUPPager(
+            userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
+            isLoggedIn: sessionStore.isLoggedIn,
+            choiceCount: choices.count)
 
         GeometryReader { proxy in
             let safeSize = AdaptiveLayoutPolicy.safeContentSize(for: proxy)

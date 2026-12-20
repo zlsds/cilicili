@@ -706,6 +706,12 @@ extension UIApplication {
             await startPlaybackAfterFastStartActivation()
             return
         }
+        if hydrateDetailFromOfflineManifestIfAvailable() {
+            if activateCurrentDetailForFastStart(source: "offline") {
+                await startPlaybackAfterFastStartActivation()
+                return
+            }
+        }
         scheduleDetailAndPlaybackPreloadIfMissingCID(priority: .userInitiated)
         if playbackOptions.usesStartupCaches, !detail.isPGCEpisode,
             let cached = await VideoPreloadCenter.shared.cachedDetail(for: detail.bvid)
@@ -888,10 +894,35 @@ extension UIApplication {
             }
             if isCurrentDetailTask { detailLoadingTask = nil }
             detailLoadElapsedMilliseconds = elapsedMilliseconds(since: detailLoadStartTime)
+            if state != .loaded, hydrateDetailFromOfflineManifestIfAvailable() {
+                state = .loaded
+                detailLoadElapsedMilliseconds = elapsedMilliseconds(since: detailLoadStartTime) ?? 0
+                recordDetailLoadedIfNeeded(source: "offline")
+                schedulePlayURLLoadIfNeeded()
+                signpostMessage = "bvid=\(detail.bvid) offline-fallback"
+                return
+            }
             if state != .loaded { state = .failed(error.localizedDescription) }
             hasResolvedDetailMetadata = true
             signpostMessage = "\(detailIdentity.metricsMessage) failed \(error.localizedDescription)"
         }
+    }
+    @discardableResult func hydrateDetailFromOfflineManifestIfAvailable() -> Bool {
+        let store = OfflineVideoCacheStore.shared
+        let candidateCID = selectedCID ?? detail.cid ?? 0
+        guard let offlineEntry = store.completedEntry(bvid: detail.bvid, cid: candidateCID)
+            ?? store.completedEntry(for: detail.bvid)
+        else { return false }
+        let coverURL = store.localCoverURL(for: offlineEntry)
+        let siblings = store.siblingPages(for: offlineEntry.bvid)
+        let hydrated = offlineEntry.toVideoItem(
+            coverFileURL: coverURL,
+            siblingPages: siblings.isEmpty ? nil : siblings)
+        detail = detail.mergingFilledValues(from: hydrated)
+        selectedCID = selectedCID ?? offlineEntry.cid
+        hasResolvedDetailMetadata = true
+        syncCommentsRenderStore()
+        return true
     }
     func isCurrentVideoContext(aid: Int? = nil, bvid: String? = nil, ownerMID: Int? = nil) -> Bool {
         guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation else { return false }

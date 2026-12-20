@@ -384,6 +384,12 @@ extension VideoDetailViewModel {
     ) -> PlayerStateViewModel {
         let isAudioOnly = playbackContentMode == .audioOnly
         let listenAudioVariant = isAudioOnly ? resolvedVideoListenAudioVariant : nil
+        let isOffline = variant.videoURL?.isFileURL == true || variant.audioURL?.isFileURL == true
+        let offlineCoverURL: URL? = isOffline
+            ? OfflineVideoCacheStore.shared
+                .completedEntry(bvid: detail.bvid, cid: selectedCID ?? detail.cid ?? 0)
+                .flatMap { OfflineVideoCacheStore.shared.localCoverURL(for: $0) }
+            : nil
         let playbackTitle: String = {
             guard isAudioOnly, (detail.pages?.count ?? 0) > 1,
                 let part = selectedPage?.part?.trimmingCharacters(in: .whitespacesAndNewlines), !part.isEmpty
@@ -396,21 +402,49 @@ extension VideoDetailViewModel {
         #else
             let fixtureEngine: PlayerRenderingEngine? = nil
         #endif
-        let resolvedEngine = forcedEngine ?? fixtureEngine
+        var resolvedEngine = forcedEngine ?? fixtureEngine
+        #if canImport(Libmpv)
+            if resolvedEngine == nil, isOffline {
+                let candidateSource = PlayerStreamSource(
+                    metricsID: detail.bvid,
+                    videoURL: isAudioOnly ? nil : variant.videoURL,
+                    audioURL: listenAudioVariant?.url ?? variant.audioURL,
+                    videoStream: isAudioOnly ? nil : variant.videoStream,
+                    audioStream: listenAudioVariant?.stream ?? variant.audioStream,
+                    alternateVideoRenditions: [],
+                    referer: "",
+                    httpHeaders: [:],
+                    title: playbackTitle,
+                    durationHint: resumeDurationHint(for: selectedCID),
+                    isLiveStream: false,
+                    isLiveHLS: false,
+                    liveHLSFormat: nil,
+                    resumeTime: resumeTime,
+                    dynamicRange: isAudioOnly ? .sdr : variant.dynamicRange,
+                    cdnPreference: libraryStore.effectivePlaybackCDNPreference,
+                    playbackContentMode: playbackContentMode,
+                    advertisedAudio: [])
+                if !AVPlayerHLSBridgeEngine.canPrepareStreamSource(candidateSource) {
+                    resolvedEngine = MPVPlayerRenderingEngine()
+                }
+            }
+        #endif
         return PlayerStateViewModel(
             videoURL: isAudioOnly ? nil : variant.videoURL, audioURL: listenAudioVariant?.url ?? variant.audioURL,
             videoStream: isAudioOnly ? nil : variant.videoStream,
             audioStream: listenAudioVariant?.stream ?? variant.audioStream,
-            advertisedAudio: isAudioOnly ? [] : currentPlayURLData?.dash?.audio ?? [],
-            alternateVideoRenditions: isAudioOnly ? [] : alternateVideoRenditions, title: playbackTitle,
-            authorName: detail.owner?.name, referer: "https://www.bilibili.com/video/\(detail.bvid)",
+            advertisedAudio: (isAudioOnly || isOffline) ? [] : currentPlayURLData?.dash?.audio ?? [],
+            alternateVideoRenditions: (isAudioOnly || isOffline) ? [] : alternateVideoRenditions, title: playbackTitle,
+            authorName: detail.owner?.name,
+            referer: isOffline ? "" : "https://www.bilibili.com/video/\(detail.bvid)",
             durationHint: resumeDurationHint(for: selectedCID), resumeTime: resumeTime,
             startupResumePolicy: resumeTime > 0.25 ? .immediate : .deferred,
             dynamicRange: isAudioOnly ? .sdr : variant.dynamicRange,
             cdnPreference: libraryStore.effectivePlaybackCDNPreference, metricsID: detail.bvid,
-            httpHeaders: BiliHLSManifestBuilder.httpHeaders(
+            httpHeaders: isOffline ? [:] : BiliHLSManifestBuilder.httpHeaders(
                 referer: "https://www.bilibili.com/video/\(detail.bvid)", cookieHeader: sessionStore.cookieHeader()),
-            artworkURL: playbackTransitionCoverURL(), playbackContentMode: playbackContentMode, engine: resolvedEngine)
+            artworkURL: isOffline ? offlineCoverURL : playbackTransitionCoverURL(),
+            playbackContentMode: playbackContentMode, engine: resolvedEngine)
     }
     func configureStablePlayerStartupCallbacks(_ playerViewModel: PlayerStateViewModel) {
         playerViewModel.setBackgroundPlaybackEnabled(libraryStore.backgroundPlaybackEnabled)
