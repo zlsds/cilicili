@@ -233,14 +233,32 @@ nonisolated enum BiliReplyMainListCodec {
         case missingAccessKey
         case httpStatus(Int)
         case grpcStatus(header: String, code: Int)
+        static let commentsClosedStatusCode = 12002
+        var isCommentsClosed: Bool {
+            if case .grpcStatus(_, let code) = self, code == Self.commentsClosedStatusCode { return true }
+            return false
+        }
         var errorDescription: String? {
             switch self {
             case .invalidResponse: return "评论 gRPC 接口返回了无法识别的数据"
             case .missingAccessKey: return "评论 gRPC 接口缺少有效登录凭证"
             case .httpStatus(let code): return "评论 gRPC 接口返回 HTTP \(code)"
-            case .grpcStatus(let header, let code): return "评论 gRPC 接口返回 \(header)=\(code)"
+            case .grpcStatus(let header, let code):
+                switch code {
+                case Self.commentsClosedStatusCode: return "UP主已关闭评论区"
+                case -101: return "请先登录账号后再查看评论"
+                case -412: return "请求被风控拦截，请稍后重试"
+                default: return "评论 gRPC 接口返回 \(header)=\(code)"
+                }
             }
         }
+    }
+    static func closedCommentPage(message: String = "UP主已关闭评论区") -> CommentPage {
+        CommentPage(
+            replies: [], topReplies: [], root: nil,
+            cursor: CommentCursor(next: nil, nextOffset: nil, isEnd: true), page: nil,
+            subjectControl: CommentSubjectControl(
+                upMid: nil, inputDisable: true, rootText: message, title: nil, count: 0))
     }
     static func encodeRequest(oid: Int, type: Int, sort: CommentSort, offset: String?, rpid: Int? = nil) -> Data {
         var request = BiliProtoWriter()
@@ -251,7 +269,7 @@ nonisolated enum BiliReplyMainListCodec {
         request.appendFeedPagination(field: 10, size: pageSize, offset: offset)
         return request.data
     }
-    static func decodePage(_ data: Data) throws -> CommentPage {
+    static func decodePage(_ data: Data, requestOffset: String = "") throws -> CommentPage {
         try BiliProtoReader.withPinnedData(data) { reader in
             var replies: [Comment] = []
             replies.reserveCapacity(pageSize)
@@ -278,7 +296,11 @@ nonisolated enum BiliReplyMainListCodec {
                 default: try reader.skipField(wire: key.wire)
                 }
             }
-            let cursor = CommentCursor(next: cursorNext, nextOffset: nextOffset, isEnd: cursorIsEnd)
+            let trimmedNextOffset = nextOffset.trimmedNil ?? ""
+            let normalizedRequestOffset = requestOffset.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedIsEnd = cursorIsEnd || trimmedNextOffset.isEmpty
+                || (!normalizedRequestOffset.isEmpty && trimmedNextOffset == normalizedRequestOffset)
+            let cursor = CommentCursor(next: cursorNext, nextOffset: trimmedNextOffset, isEnd: resolvedIsEnd)
             let pagination = subjectControl?.count.flatMap {
                 $0 >= 0 ? CommentReplyPagination(num: nil, size: nil, count: $0) : nil
             }
@@ -356,11 +378,13 @@ nonisolated enum BiliReplyMainListCodec {
         var reader = initialReader
         var upMid, count: Int?
         var inputDisable = false
+        var readOnly = false
         var rootText, title: String?
         while !reader.isAtEnd {
             let key = try reader.readKey()
             switch (key.field, key.wire) {
             case (1, .varint): upMid = try reader.readPositiveInt() ?? upMid
+            case (3, .varint): readOnly = try reader.readVarint() != 0
             case (13, .varint): inputDisable = try reader.readVarint() != 0
             case (14, .lengthDelimited): rootText = try reader.readTrimmedNonEmpty() ?? rootText
             case (16, .varint):
@@ -371,7 +395,7 @@ nonisolated enum BiliReplyMainListCodec {
             }
         }
         return CommentSubjectControl(
-            upMid: upMid, inputDisable: inputDisable, rootText: rootText, title: title, count: count)
+            upMid: upMid, inputDisable: inputDisable || readOnly, rootText: rootText, title: title, count: count)
     }
     static func decodeReply(_ initialReader: BiliProtoReader, forcedPinned: Bool) throws -> Comment {
         var reader = initialReader
@@ -851,7 +875,7 @@ nonisolated enum BiliReplyFoldListCodec {
         }
         return request.data
     }
-    static func decodePage(_ data: Data) throws -> CommentPage {
+    static func decodePage(_ data: Data, requestOffset: String = "") throws -> CommentPage {
         try BiliProtoReader.withPinnedData(data) { reader in
             var replies: [Comment] = []
             var nextOffset = ""
@@ -874,8 +898,12 @@ nonisolated enum BiliReplyFoldListCodec {
             let resolvedControl: CommentSubjectControl? = (title != nil && subjectControl?.title == nil)
                 ? CommentSubjectControl(upMid: subjectControl?.upMid, inputDisable: subjectControl?.inputDisable ?? false,
                     rootText: subjectControl?.rootText, title: title, count: subjectControl?.count) : subjectControl
+            let trimmedNextOffset = nextOffset.trimmedNil ?? ""
+            let normalizedRequestOffset = requestOffset.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isEnd = trimmedNextOffset.isEmpty
+                || (!normalizedRequestOffset.isEmpty && trimmedNextOffset == normalizedRequestOffset)
             return CommentPage(replies: replies, topReplies: [], root: nil,
-                cursor: CommentCursor(next: "", nextOffset: nextOffset, isEnd: nextOffset.isEmpty), page: nil,
+                cursor: CommentCursor(next: "", nextOffset: trimmedNextOffset, isEnd: isEnd), page: nil,
                 subjectControl: resolvedControl)
         }
     }
@@ -974,7 +1002,9 @@ extension BiliAPIClient {
             path: BiliReplyMainListCodec.endpointPath,
             message: BiliReplyMainListCodec.encodeRequest(oid: oid, type: type, sort: sort, offset: cursor, rpid: rpid),
             priority: URLSessionTask.highPriority, retryPolicy: retryPolicy)
-        return try await Self.unframeAndDecodeGrpcPayload(framedData) { try BiliReplyMainListCodec.decodePage($0) }
+        return try await Self.unframeAndDecodeGrpcPayload(framedData) {
+            try BiliReplyMainListCodec.decodePage($0, requestOffset: cursor)
+        }
     }
     func fetchCommentRepliesViaGrpc(oid: Int, type: Int, root: Int, rpid: Int? = nil, sort: CommentSort? = nil,
         offset: String? = nil) async throws -> CommentPage {
@@ -997,7 +1027,10 @@ extension BiliAPIClient {
             path: BiliReplyFoldListCodec.endpointPath,
             message: BiliReplyFoldListCodec.encodeRequest(oid: oid, type: type, foldCard: foldCard),
             priority: URLSessionTask.defaultPriority)
-        return try await Self.unframeAndDecodeGrpcPayload(framedData) { try BiliReplyFoldListCodec.decodePage($0) }
+        let requestOffset = foldCard.offset
+        return try await Self.unframeAndDecodeGrpcPayload(framedData) {
+            try BiliReplyFoldListCodec.decodePage($0, requestOffset: requestOffset)
+        }
     }
     func translateCommentsViaGrpc(oid: Int, type: Int, rpids: [Int]) async throws -> [Int: CommentContent] {
         let framedData = try await performCommentsGrpcRequest(
@@ -1041,8 +1074,13 @@ extension BiliAPIClient {
             throw BiliReplyMainListCodec.CodecError.httpStatus(httpResponse.statusCode)
         }
         for header in ["bili-status-code", "grpc-status"] {
-            if let status = httpResponse.value(forHTTPHeaderField: header), (Int(status) ?? 1) != 0 {
-                throw BiliReplyMainListCodec.CodecError.grpcStatus(header: header, code: Int(status) ?? 1)
+            if let status = httpResponse.value(forHTTPHeaderField: header)?.trimmingCharacters(
+                in: .whitespacesAndNewlines), !status.isEmpty
+            {
+                let code = Int(status) ?? 1
+                if code != 0 {
+                    throw BiliReplyMainListCodec.CodecError.grpcStatus(header: header, code: code)
+                }
             }
         }
         return data
@@ -1208,6 +1246,12 @@ extension BiliAPIClient {
                     Self.logCommentChannel(
                         oid: oid,
                         message: "commentSource=grpcFailed attempt=\(attempt + 1) reason=\(reason) cursor=\(cursor.isEmpty ? "-" : "set")")
+                    if let codecError = error as? BiliReplyMainListCodec.CodecError, codecError.isCommentsClosed {
+                        Self.logCommentChannel(
+                            oid: oid,
+                            message: "commentSource=grpcClosed code=\(BiliReplyMainListCodec.CodecError.commentsClosedStatusCode) ms=\(Int((CACurrentMediaTime() - startedAt) * 1000))")
+                        return BiliReplyMainListCodec.closedCommentPage()
+                    }
                     if attempt == 0 {
                         guard Self.shouldRetryCommentsGrpcError(error) else { break }
                         try? await Task.sleep(nanoseconds: 300_000_000)
@@ -1229,6 +1273,13 @@ extension BiliAPIClient {
             ], cookieHeader: resolvedCookieHeader, cachePolicy: .reloadIgnoringLocalCacheData,
             priority: isPagination ? URLSessionTask.defaultPriority : URLSessionTask.highPriority)
         if response.code != 0 {
+            if response.code == BiliReplyMainListCodec.CodecError.commentsClosedStatusCode {
+                Self.logCommentChannel(
+                    oid: oid,
+                    message: "commentSource=webClosed code=\(response.code) ms=\(Int((CACurrentMediaTime() - startedAt) * 1000))")
+                return BiliReplyMainListCodec.closedCommentPage(
+                    message: response.displayMessage?.trimmedNil ?? "UP主已关闭评论区")
+            }
             Self.logCommentChannel(
                 oid: oid,
                 message: "commentSource=webFailed code=\(response.code) ms=\(Int((CACurrentMediaTime() - startedAt) * 1000))")
@@ -1259,6 +1310,9 @@ extension BiliAPIClient {
                     oid: oidNumber, type: type, root: root, rpid: rpid, sort: sort, offset: normalizedOffset)
             } catch {
                 if Task.isCancelled { throw CancellationError() }
+                if let codecError = error as? BiliReplyMainListCodec.CodecError, codecError.isCommentsClosed {
+                    return BiliReplyMainListCodec.closedCommentPage()
+                }
                 if usesOffsetPagination { throw error }
             }
         }
@@ -1268,6 +1322,10 @@ extension BiliAPIClient {
             base: baseURL, path: "/x/v2/reply/reply", query: query,
             cookieHeader: await resolvedCommentCookieHeader(cookieHeader), cachePolicy: .reloadIgnoringLocalCacheData,
             priority: URLSessionTask.defaultPriority)
+        if response.code == BiliReplyMainListCodec.CodecError.commentsClosedStatusCode {
+            return BiliReplyMainListCodec.closedCommentPage(
+                message: response.displayMessage?.trimmedNil ?? "UP主已关闭评论区")
+        }
         try response.checkCode()
         return response.payload ?? CommentPage(replies: [], topReplies: [], cursor: nil)
     }
@@ -1287,19 +1345,42 @@ extension BiliAPIClient {
                     oid: oidNumber, type: type, root: root, dialog: dialog, size: size, offset: normalizedOffset)
             } catch {
                 if Task.isCancelled { throw CancellationError() }
+                if let codecError = error as? BiliReplyMainListCodec.CodecError, codecError.isCommentsClosed {
+                    return BiliReplyMainListCodec.closedCommentPage()
+                }
                 if usesOffsetPagination { throw error }
             }
         }
+        var query = [
+            "oid": oid, "type": String(type), "root": String(root), "dialog": String(dialog), "size": String(size),
+        ]
+        if let normalizedOffset, !normalizedOffset.isEmpty {
+            if Int(normalizedOffset) != nil {
+                query["min_floor"] = normalizedOffset
+            } else {
+                query["pagination_str"] = String(
+                    decoding: try JSONEncoder.bili.encode(CommentPaginationRequest(offset: normalizedOffset)),
+                    as: UTF8.self)
+            }
+        }
         let response: BiliResponse<CommentPage> = try await get(
-            base: baseURL, path: "/x/v2/reply/dialog/cursor", query: [
-                "oid": oid, "type": String(type), "root": String(root), "dialog": String(dialog), "size": String(size),
-            ], cookieHeader: await resolvedCommentCookieHeader(cookieHeader),
+            base: baseURL, path: "/x/v2/reply/dialog/cursor", query: query,
+            cookieHeader: await resolvedCommentCookieHeader(cookieHeader),
             cachePolicy: .reloadIgnoringLocalCacheData, priority: URLSessionTask.defaultPriority)
+        if response.code == BiliReplyMainListCodec.CodecError.commentsClosedStatusCode {
+            return BiliReplyMainListCodec.closedCommentPage(
+                message: response.displayMessage?.trimmedNil ?? "UP主已关闭评论区")
+        }
         try response.checkCode()
         return response.payload ?? CommentPage(replies: [], topReplies: [], cursor: nil)
     }
     func fetchFoldedComments(oid: String, type: Int, foldCard: CommentFoldCard) async throws -> CommentPage {
         guard let oidNumber = Int(oid), oidNumber > 0 else { throw BiliAPIError.missingPayload }
+        guard !Self.skipsCommentsGrpcChannel, await canUseCommentsGrpcChannel() else {
+            return CommentPage(
+                replies: [], topReplies: [], root: nil,
+                cursor: CommentCursor(next: nil, nextOffset: nil, isEnd: true), page: nil, subjectControl: nil)
+        }
         return try await fetchFoldedCommentsViaGrpc(oid: oidNumber, type: type, foldCard: foldCard)
     }
     private func resolvedCommentCookieHeader(_ cookieHeader: String?) async -> String {

@@ -3,21 +3,21 @@ import XCTest
 @testable import bili
 
 final class DashStreamDispatcherTests: XCTestCase {
-    func testDefaultPreferenceOrdersAV1ThenHEVCThenH264WhenAV1IsSupported() {
+    func testDefaultPreferenceOrdersHEVCThenH264ThenAV1WhenAV1IsSupported() {
         let preference = VideoCodecPreference.defaultPreference(supportsAV1Decode: true)
-        XCTAssertEqual(preference.codecOrder, [.av1, .hevc, .h264])
+        XCTAssertEqual(preference.codecOrder, [.hevc, .h264, .av1])
         let h264 = stream(codecs: "avc1.64002a", bandwidth: 8_000)
         let hevc = stream(codecs: "hev1.1.6.L120.90", bandwidth: 12_000)
         let av1 = stream(codecs: "av01.0.08M.08", bandwidth: 6_000)
         let best = CoreVideoPlayerManager.selectBestStream(
             from: [h264, hevc, av1], preference: preference, supportsAV1HardwareDecode: true)
-        XCTAssertEqual(best?.codecs, av1.codecs)
-        let withoutAV1 = CoreVideoPlayerManager.selectBestStream(
-            from: [h264, hevc], preference: preference, supportsAV1HardwareDecode: true)
-        XCTAssertEqual(withoutAV1?.codecs, hevc.codecs)
-        let onlyH264 = CoreVideoPlayerManager.selectBestStream(
-            from: [h264], preference: preference, supportsAV1HardwareDecode: true)
-        XCTAssertEqual(onlyH264?.codecs, h264.codecs)
+        XCTAssertEqual(best?.codecs, hevc.codecs)
+        let withoutHEVC = CoreVideoPlayerManager.selectBestStream(
+            from: [h264, av1], preference: preference, supportsAV1HardwareDecode: true)
+        XCTAssertEqual(withoutHEVC?.codecs, h264.codecs)
+        let onlyAV1 = CoreVideoPlayerManager.selectBestStream(
+            from: [av1], preference: preference, supportsAV1HardwareDecode: true)
+        XCTAssertEqual(onlyAV1?.codecs, av1.codecs)
     }
     func testDefaultPreferenceDisablesAV1WhenDeviceDoesNotSupportAV1Decode() {
         let preference = VideoCodecPreference.defaultPreference(supportsAV1Decode: false)
@@ -35,9 +35,9 @@ final class DashStreamDispatcherTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
-        // Unset defaults to AV1 -> HEVC -> H.264 on AV1-capable devices, HEVC -> H.264 otherwise, without writing.
+        // Unset defaults to HEVC -> H.264 -> AV1 on AV1-capable devices, HEVC -> H.264 otherwise, without writing.
         XCTAssertEqual(
-            VideoCodecPreference.stored(in: defaults, supportsAV1Decode: true).codecOrder, [.av1, .hevc, .h264])
+            VideoCodecPreference.stored(in: defaults, supportsAV1Decode: true).codecOrder, [.hevc, .h264, .av1])
         XCTAssertEqual(VideoCodecPreference.stored(in: defaults, supportsAV1Decode: false).codecOrder, [.hevc, .h264])
         XCTAssertNil(defaults.object(forKey: VideoCodecPreference.storageKey))
         // Stored AV1-only or AV1-first preference turns off AV1 when unsupported.
@@ -49,8 +49,8 @@ final class DashStreamDispatcherTests: XCTestCase {
         XCTAssertEqual(defaults.string(forKey: VideoCodecPreference.storageKey), "hevc,h264")
         defaults.set("auto", forKey: VideoCodecPreference.storageKey)
         XCTAssertEqual(
-            VideoCodecPreference.stored(in: defaults, supportsAV1Decode: true).codecOrder, [.av1, .hevc, .h264])
-        XCTAssertEqual(defaults.string(forKey: VideoCodecPreference.storageKey), "av1,hevc,h264")
+            VideoCodecPreference.stored(in: defaults, supportsAV1Decode: true).codecOrder, [.hevc, .h264, .av1])
+        XCTAssertEqual(defaults.string(forKey: VideoCodecPreference.storageKey), "hevc,h264,av1")
     }
     func testAutoPrefersHEVCOverH264AndAV1WhenAV1Unavailable() {
         let h264 = stream(codecs: "avc1.64002a", bandwidth: 8_000)

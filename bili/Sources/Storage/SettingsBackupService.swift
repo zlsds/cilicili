@@ -272,6 +272,7 @@ struct VideoDetailRuntimeSettingsSnapshot: Equatable {
     var defaultPlaybackRate = 1.0
     var showsNetworkDiagnosticsButton = false
     var showsPinnedProgressBar = false
+    var bottomProgressBarMode: PlayerBottomProgressBarMode = .inlineOnly
     var portraitFeedControlsPinned = LibraryStore.defaultPortraitFeedControlsPinned
     var preferredVideoQuality: Int? = LibraryStore.defaultPreferredVideoQuality
     var effectivePlaybackCDNPreference: PlaybackCDNPreference = .automatic
@@ -303,6 +304,7 @@ struct VideoDetailRuntimeSettingsSnapshot: Equatable {
                 appTintColorHex: store.appTintColorHex, defaultPlaybackRate: store.defaultPlaybackRate,
                 showsNetworkDiagnosticsButton: store.showsVideoDetailNetworkDiagnosticsButton,
                 showsPinnedProgressBar: store.showsVideoDetailPinnedProgressBar,
+                bottomProgressBarMode: store.bottomProgressBarMode,
                 portraitFeedControlsPinned: store.portraitFeedControlsPinned,
                 preferredVideoQuality: store.effectivePreferredVideoQuality,
                 effectivePlaybackCDNPreference: store.effectivePlaybackCDNPreference,
@@ -472,6 +474,13 @@ nonisolated enum SettingsBackupService {
             appliedCount += 1
         }
         guard appliedCount > 0 else { throw SettingsBackupServiceError.emptyBackup }
+        if archive.entries[LibraryStore.bottomProgressBarModeKey] == nil,
+            case .bool(let legacyPinned)? = archive.entries[LibraryStore.showsVideoDetailPinnedProgressBarKey]
+        {
+            userDefaults.set(
+                (legacyPinned ? PlayerBottomProgressBarMode.always : .never).rawValue,
+                forKey: LibraryStore.bottomProgressBarModeKey)
+        }
         return appliedCount
     }
     static func defaultExportFilename(date: Date = Date()) -> String {

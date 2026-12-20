@@ -123,6 +123,8 @@ struct DynamicFeedScreenContent: View {
 struct DynamicFeedScrollContent: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.isPagerPageActive) private var isPagerPageActive
+    @Environment(\.isPagerPagePrepared) private var isPagerPagePrepared
     @State private var refreshRequestID = 0
     let api: BiliAPIClient
     @ObservedObject var viewModel: DynamicViewModel
@@ -139,6 +141,7 @@ struct DynamicFeedScrollContent: View {
     var onFilterByUP: ((VideoOwner) -> Void)? = nil
     var onClearSelectedUP: (() -> Void)? = nil
     var showsInlineSelectedUPHeader = true
+    var enablesLegacyAuthorSwipe = true
     var titleState: FeedChromeTitleState?
     var body: some View {
         ScrollView {
@@ -159,18 +162,21 @@ struct DynamicFeedScrollContent: View {
                     width: 0, height: 0)
             }.background {
                 LowThresholdPullToRefreshBridge(
-                    isEnabled: isLoggedIn && !viewModel.isRefreshing,
+                    isEnabled: isPagerPageActive && isLoggedIn && !viewModel.isRefreshing,
                     action: refreshFromNativePull
                 ).frame(width: 0, height: 0)
             }.background {
-                if let authorSwipeConfiguration = DynamicFollowingHorizontalSwipeConfiguration.makeIfSupported(
-                    viewModel: viewModel,
-                    followingListStore: followingListStore,
-                    isLoggedIn: isLoggedIn,
-                    isAllFeedSelected: isAllFeedSelected,
-                    selectedUP: selectedUP,
-                    onFilterByUP: onFilterByUP,
-                    onClearSelectedUP: onClearSelectedUP)
+                PagerScrollsToTopBehavior(isEnabled: isPagerPageActive).frame(width: 0, height: 0)
+            }.background {
+                if enablesLegacyAuthorSwipe,
+                    let authorSwipeConfiguration = DynamicFollowingHorizontalSwipeConfiguration.makeIfSupported(
+                        viewModel: viewModel,
+                        followingListStore: followingListStore,
+                        isLoggedIn: isLoggedIn,
+                        isAllFeedSelected: isAllFeedSelected,
+                        selectedUP: selectedUP,
+                        onFilterByUP: onFilterByUP,
+                        onClearSelectedUP: onClearSelectedUP)
                 {
                     DynamicFollowingHorizontalSwipeBridge(configuration: authorSwipeConfiguration)
                         .frame(width: 0, height: 0)
@@ -182,18 +188,30 @@ struct DynamicFeedScrollContent: View {
             DynamicFeedScrollRestoration(
                 viewModel: viewModel, canRefresh: isLoggedIn && !viewModel.isRefreshing,
                 isRefreshing: viewModel.isRefreshing, titleState: titleState,
-                hasSelectedUP: selectedUP != nil, refresh: { refreshRequestID &+= 1 })
+                hasSelectedUP: selectedUP != nil, isActive: isPagerPageActive, refresh: { refreshRequestID &+= 1 })
         ).contentMargins(.top, 0, for: .scrollContent).scrollBounceBehavior(.always, axes: .vertical)
             .duoCoverFullWidthContainer().defersRemoteImageLoadsDuringFastScroll().background(
                 layoutMode == .list ? Color(.systemBackground) : Color(.systemGroupedBackground)
             ).nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false).task(
-                id: DynamicFeedLoadIdentity(model: ObjectIdentifier(viewModel), isLoggedIn: isLoggedIn)
+                id: DynamicFeedLoadIdentity(
+                    model: ObjectIdentifier(viewModel), isLoggedIn: isLoggedIn, isPrepared: isPagerPagePrepared)
             ) {
+                guard isPagerPagePrepared else { return }
                 if isLoggedIn { followingListStore?.triggerLoadInitialIfNeeded() }
                 await viewModel.loadInitial()
                 if isLoggedIn {
                     followingListStore?.observeDynamicItems(
                         viewModel.items, forHostMID: viewModel.query.hostMID, reordersIfUnreadChanged: false)
+                }
+            }.onChange(of: isPagerPageActive) { _, isActive in
+                guard isActive, isPagerPagePrepared, viewModel.state == .idle, viewModel.items.isEmpty else { return }
+                Task { @MainActor in
+                    if isLoggedIn { followingListStore?.triggerLoadInitialIfNeeded() }
+                    await viewModel.loadInitial()
+                    if isLoggedIn {
+                        followingListStore?.observeDynamicItems(
+                            viewModel.items, forHostMID: viewModel.query.hostMID, reordersIfUnreadChanged: false)
+                    }
                 }
             }.onChange(of: viewModel.itemsRevision) { _, _ in
                 guard isLoggedIn, !viewModel.isRefreshing else { return }
@@ -227,7 +245,7 @@ struct DynamicFeedScrollContent: View {
     }
 }
 
-private struct DynamicSelectedUPHeaderBar: View {
+struct DynamicSelectedUPHeaderBar: View {
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.appThemeSoftBadgeTextColor) private var softBadgeTextColor
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
@@ -364,6 +382,7 @@ private struct DynamicFeedBodyContent: View {
 private struct DynamicFeedLoadIdentity: Hashable {
     let model: ObjectIdentifier
     let isLoggedIn: Bool
+    let isPrepared: Bool
 }
 
 struct DynamicAdaptiveBottomPadding: ViewModifier {
@@ -381,6 +400,7 @@ struct DynamicFeedScrollRestoration: ViewModifier {
     var isRefreshing = false
     var titleState: FeedChromeTitleState?
     var hasSelectedUP = false
+    var isActive = true
     let refresh: () -> Void
     @Environment(\.rootTabScrollRequest) private var rootTabScrollRequest
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -392,12 +412,14 @@ struct DynamicFeedScrollRestoration: ViewModifier {
             return DynamicTitleScrollSample.quantized(sum: rawSum, insetsTop: geometry.contentInsets.top)
         } action: { _, sample in
             samples.update(max(0, sample.sum), for: viewModel)
-            DynamicTitleScrollPolicy.applyScrollSample(
-                to: titleState, scrollSum: sample.sum, insetsTop: sample.insetsTop, isRefreshing: isRefreshing,
-                userInterfaceIdiom: UIDevice.current.userInterfaceIdiom, hasSelectedUP: hasSelectedUP)
+            if isActive {
+                DynamicTitleScrollPolicy.applyScrollSample(
+                    to: titleState, scrollSum: sample.sum, insetsTop: sample.insetsTop, isRefreshing: isRefreshing,
+                    userInterfaceIdiom: UIDevice.current.userInterfaceIdiom, hasSelectedUP: hasSelectedUP)
+            }
         }.onChange(of: ObjectIdentifier(viewModel)) { _, _ in restorePosition() }.onAppear { restorePosition() }
             .onDisappear { samples.save() }.onChange(of: rootTabScrollRequest) { _, request in
-                guard request != nil else { return }
+                guard request != nil, isActive else { return }
                 if samples.isAtTop(of: viewModel) {
                     if canRefresh { refresh() }
                 } else {

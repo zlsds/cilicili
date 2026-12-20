@@ -193,6 +193,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var playerControlEdgeScrimEnabled = true
     @Published private(set) var showsVideoDetailNetworkDiagnosticsButton = false
     @Published private(set) var showsVideoDetailPinnedProgressBar = false
+    @Published private(set) var bottomProgressBarMode: PlayerBottomProgressBarMode = .inlineOnly
     @Published private(set) var portraitFeedControlsPinned = defaultPortraitFeedControlsPinned
     @Published private(set) var portraitFeedAutoAdvanceEnabled = defaultPortraitFeedAutoAdvanceEnabled
     @Published private(set) var portraitFeedVerticalOnlyEnabled = defaultPortraitFeedVerticalOnlyEnabled
@@ -348,7 +349,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let videoDetailNavigationLatencyDiagnosticsEnabledKey = "cc.bili.videoDetail.navigationLatencyDiagnosticsEnabled.v1"
     nonisolated static let playerControlEdgeScrimEnabledKey = "cc.bili.playback.controlEdgeScrimEnabled.v1"
     private static let showsVideoDetailNetworkDiagnosticsButtonKey = "cc.bili.videoDetail.showsNetworkDiagnosticsButton.v1"
-    private static let showsVideoDetailPinnedProgressBarKey = "cc.bili.videoDetail.showsPinnedProgressBar.v1"
+    nonisolated static let showsVideoDetailPinnedProgressBarKey = "cc.bili.videoDetail.showsPinnedProgressBar.v1"
+    nonisolated static let bottomProgressBarModeKey = "cc.bili.videoDetail.bottomProgressBarMode.v1"
     private static let portraitFeedControlsPinnedKey = "cc.bili.videoDetail.portraitFeedControlsPinned.v1"
     private static let legacyShowsPortraitInteractionCountsKey = "cc.bili.videoDetail.showsPortraitInteractionCounts.v1"
     private static let portraitFeedAutoAdvanceEnabledKey = "cc.bili.videoDetail.portraitFeedAutoAdvanceEnabled.v1"
@@ -767,6 +769,17 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         showsVideoDetailNetworkDiagnosticsButton = readBool(
             Self.showsVideoDetailNetworkDiagnosticsButtonKey, default: false)
         showsVideoDetailPinnedProgressBar = readBool(Self.showsVideoDetailPinnedProgressBarKey, default: false)
+        if let rawMode = userDefaults.string(forKey: Self.bottomProgressBarModeKey),
+            let parsedMode = PlayerBottomProgressBarMode(rawValue: rawMode)
+        {
+            bottomProgressBarMode = parsedMode
+        } else if let legacyPinned = Self.boolValue(
+            forKey: Self.showsVideoDetailPinnedProgressBarKey, in: userDefaults)
+        {
+            bottomProgressBarMode = legacyPinned ? .always : .never
+        } else {
+            bottomProgressBarMode = .inlineOnly
+        }
         portraitFeedControlsPinned = readBool(
             Self.portraitFeedControlsPinnedKey, default: Self.defaultPortraitFeedControlsPinned)
         portraitFeedAutoAdvanceEnabled = readBool(
@@ -1343,6 +1356,14 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     }
     func setShowsVideoDetailPinnedProgressBar(_ isEnabled: Bool) {
         store(\.showsVideoDetailPinnedProgressBar, isEnabled, key: Self.showsVideoDetailPinnedProgressBarKey)
+        storeRaw(
+            \.bottomProgressBarMode, isEnabled ? .always : .never, key: Self.bottomProgressBarModeKey)
+    }
+    func setBottomProgressBarMode(_ mode: PlayerBottomProgressBarMode) {
+        storeRaw(\.bottomProgressBarMode, mode, key: Self.bottomProgressBarModeKey)
+        store(
+            \.showsVideoDetailPinnedProgressBar, mode == .always,
+            key: Self.showsVideoDetailPinnedProgressBarKey)
     }
     static func storedPortraitFeedControlsPinned(userDefaults: UserDefaults = .standard) -> Bool {
         guard userDefaults.object(forKey: Self.portraitFeedControlsPinnedKey) != nil else {

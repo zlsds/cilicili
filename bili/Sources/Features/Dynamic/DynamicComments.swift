@@ -424,7 +424,7 @@ struct DynamicCommentsListContent: View {
             EmptyStateView(title: "暂不支持评论", systemImage: "bubble.left", message: "该动态暂未开放评论。").padding(
                 .horizontal, contentHorizontalPadding
             ).padding(.vertical, 16)
-        } else if viewModel.comments.isEmpty && viewModel.state.isLoading {
+        } else if viewModel.comments.isEmpty && (viewModel.state.isLoading || viewModel.state == .idle) {
             CommentLoadingSkeletonList().padding(.horizontal, contentHorizontalPadding).padding(.vertical, 6)
         } else if viewModel.comments.isEmpty, case .failed(let message) = viewModel.state {
             DynamicCommentErrorView(message: message) { Task { await viewModel.reload() } }.padding(
@@ -970,6 +970,10 @@ struct DynamicCommentRepliesContent: View {
                         maxWidth: .infinity, alignment: .leading
                     ).padding(.vertical, 8)
                 }.buttonStyle(.plain).foregroundStyle(CommentPalette.replyAction)
+            } else if let foldError = snapshot.foldError {
+                DynamicCommentErrorView(message: foldError) {
+                    Task { await replyStore.loadFoldedReplies(for: rootComment) }
+                }
             } else if let foldCard = snapshot.foldCard {
                 if snapshot.isLoadingFoldedReplies {
                     InlineLoadingStateView(title: "正在展开折叠回复")

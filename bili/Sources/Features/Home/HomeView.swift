@@ -73,6 +73,16 @@ nonisolated enum HomePageOption: String, CaseIterable, Hashable, Identifiable, C
         return allowsPortraitStream ? normalized : normalized.filter { $0 != .portraitStream }
     }
 
+    static func pagerFeedModes(from visibleOptions: [Self]) -> [HomeFeedMode] {
+        visibleOptions.compactMap { option in
+            switch option {
+            case .recommend: .recommend
+            case .popular: .popular
+            case .live, .portraitStream: nil
+            }
+        }
+    }
+
     init(pageSelection: HomePageSelection) {
         switch pageSelection {
         case .feed(.recommend): self = .recommend
@@ -283,62 +293,154 @@ struct HomeFeedLaunchConfiguration {
 }
 
 struct HomeView: View {
+    @EnvironmentObject private var dependencies: AppDependencies
     @Environment(\.homeTopBarActions) private var topBarActions
     @Environment(\.visibleRootTabs) private var visibleRootTabs
     @Environment(\.hiddenRootMenuPages) private var hiddenRootMenuPages
     @Environment(\.visibleHomePageOptions) private var visibleHomePageOptions
     @Environment(\.defaultHomePageOption) private var defaultHomePageOption
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.usesDuoVerticalBar) private var usesDuoVerticalBar
     let launchConfiguration: HomeFeedLaunchConfiguration
     let actionStore: HomeFeedScreenActionStore
     @ObservedObject private var viewModel: HomeViewModel
     @Binding var detailPath: NavigationPath
     @Binding var showsLiveFeed: Bool
+    private let externalSelectedMode: Binding<HomeFeedMode>?
+    @State private var internalSelectedMode: HomeFeedMode
     @StateObject private var titleState = FeedChromeTitleState()
+    @StateObject private var secondaryTitleState = FeedChromeTitleState()
     @StateObject private var liveFeedHolder = LiveViewModelHolder()
+    @State private var secondaryActionStore = HomeFeedScreenActionStore()
+    @State private var channelMotion = PagerIndicatorMotion()
     init(
         viewModel: HomeViewModel, detailPath: Binding<NavigationPath>, showsLiveFeed: Binding<Bool>,
+        selectedMode: Binding<HomeFeedMode>? = nil,
         actionStore: HomeFeedScreenActionStore, launchConfiguration: HomeFeedLaunchConfiguration
     ) {
         self.viewModel = viewModel
         _detailPath = detailPath
         _showsLiveFeed = showsLiveFeed
+        self.externalSelectedMode = selectedMode
+        _internalSelectedMode = State(initialValue: selectedMode?.wrappedValue ?? viewModel.mode)
         self.actionStore = actionStore
         self.launchConfiguration = launchConfiguration
     }
+    private var feedModes: [HomeFeedMode] {
+        HomePageOption.pagerFeedModes(from: visibleHomePageOptions)
+    }
+    private var selectedModeValue: HomeFeedMode {
+        externalSelectedMode?.wrappedValue ?? internalSelectedMode
+    }
+    private var resolvedActiveMode: HomeFeedMode {
+        if feedModes.contains(selectedModeValue) { return selectedModeValue }
+        return feedModes.first ?? viewModel.mode
+    }
+    private var activeModeBinding: Binding<HomeFeedMode> {
+        Binding(
+            get: { resolvedActiveMode },
+            set: { next in
+                if let externalSelectedMode {
+                    externalSelectedMode.wrappedValue = next
+                } else {
+                    internalSelectedMode = next
+                }
+            })
+    }
+    private func feedViewModel(for mode: HomeFeedMode) -> HomeViewModel {
+        if mode == viewModel.mode { return viewModel }
+        return dependencies.resolveHomeViewModel(for: mode)
+    }
+    private func screenActionStore(for mode: HomeFeedMode) -> HomeFeedScreenActionStore {
+        mode == viewModel.mode ? actionStore : secondaryActionStore
+    }
+    private func chromeTitleState(for mode: HomeFeedMode) -> FeedChromeTitleState {
+        mode == viewModel.mode ? titleState : secondaryTitleState
+    }
     var body: some View {
-        let activeSelection: HomePageSelection = showsLiveFeed ? .live : .feed(viewModel.mode)
+        let modes = feedModes
+        let usesPager = !showsLiveFeed && modes.count > 1
+        let activeMode = resolvedActiveMode
+        let activeSelection: HomePageSelection = showsLiveFeed ? .live : .feed(usesPager ? activeMode : viewModel.mode)
+        let activeTitleState = showsLiveFeed ? titleState : chromeTitleState(for: usesPager ? activeMode : viewModel.mode)
+        let activeViewModel = feedViewModel(for: usesPager ? activeMode : viewModel.mode)
+        let activeActionStore = screenActionStore(for: usesPager ? activeMode : viewModel.mode)
         let hiddenTabs = hiddenRootMenuPages ?? AppTab.hiddenDefaultRootPages(visibleTabs: visibleRootTabs)
+        let idiom = UIDevice.current.userInterfaceIdiom
         Group {
             if showsLiveFeed {
                 LiveFeedScreenContent(holder: liveFeedHolder)
+                    .environment(\.feedChromeTitleState, titleState)
+            } else if usesPager {
+                RetainedPagerDeck(
+                    choices: modes,
+                    selection: activeModeBinding,
+                    onProgress: channelMotion.update
+                ) { mode in
+                    HomeFeedScreenContent(
+                        viewModel: feedViewModel(for: mode),
+                        detailPath: $detailPath,
+                        actionStore: screenActionStore(for: mode),
+                        launchConfiguration: launchConfiguration,
+                        onSelectPage: nil,
+                        isAtHomeRoot: { !showsLiveFeed && detailPath.isEmpty && resolvedActiveMode == mode },
+                        showsFloatingRefreshButton: false
+                    )
+                    .environment(\.feedChromeTitleState, chromeTitleState(for: mode))
+                }
+                .background {
+                    TabBarContentScrollViewBinder()
+                        .frame(width: 0, height: 0)
+                        .allowsHitTesting(false)
+                }
             } else {
                 HomeFeedScreenContent(
-                    viewModel: viewModel, detailPath: $detailPath, actionStore: actionStore,
+                    viewModel: activeViewModel, detailPath: $detailPath, actionStore: activeActionStore,
                     launchConfiguration: launchConfiguration, onSelectPage: selectPage,
-                    isAtHomeRoot: { !showsLiveFeed && detailPath.isEmpty })
+                    isAtHomeRoot: { !showsLiveFeed && detailPath.isEmpty },
+                    showsFloatingRefreshButton: false
+                )
+                .environment(\.feedChromeTitleState, activeTitleState)
             }
-        }.environment(\.feedChromeTitleState, titleState).contentMargins(.top, 12, for: .scrollContent)
+        }.contentMargins(.top, 12, for: .scrollContent)
             .safeAreaPadding(.top, usesDuoVerticalBar ? RootFloatingFeedTitleLayout.inlineTopSafeAreaPadding : 0)
+            .overlay(alignment: .bottomTrailing) {
+                if !showsLiveFeed && HomeFloatingRefreshPolicy.showsFloatingRefreshButton(userInterfaceIdiom: idiom) {
+                    let isCompactWidth = horizontalSizeClass == .compact
+                    HomeFloatingRefreshButton(
+                        isRefreshing: activeViewModel.isRefreshing || activeViewModel.isUserRefreshing,
+                        accessibilityLabel: activeViewModel.mode == .popular ? "刷新热门" : "刷新推荐"
+                    ) {
+                        activeActionStore.scroll.requestScrollToTop(animated: true)
+                        Task { await activeViewModel.refreshFromUserPull() }
+                    }
+                    .padding(.trailing, isCompactWidth ? 16 : 24)
+                    .padding(.bottom, isCompactWidth ? 16 : 24)
+                }
+            }
             .overlay(alignment: .topLeading) {
                 if usesDuoVerticalBar {
                     HomeTitleSwitcherMenu(
-                        selection: activeSelection, titleState: titleState, hiddenTabs: hiddenTabs,
+                        selection: activeSelection, titleState: activeTitleState, hiddenTabs: hiddenTabs,
                         visibleOptions: visibleHomePageOptions,
                         onSelect: selectPage, onOpenPortraitStream: launchConfiguration.onOpenPortraitStream,
-                        onOpenRootPage: topBarActions.onOpenRootPage
+                        onOpenRootPage: topBarActions.onOpenRootPage,
+                        channelMotion: usesPager ? channelMotion : nil, feedModes: usesPager ? modes : []
                     )
                     .padding(.leading, 20)
                 }
             }.toolbar {
                 HomeTopBar(
-                    selection: activeSelection, titleState: titleState,
+                    selection: activeSelection, titleState: activeTitleState,
                     hiddenTabs: hiddenTabs, visibleOptions: visibleHomePageOptions,
                     actions: topBarActions, liveViewModel: showsLiveFeed ? liveFeedHolder.viewModel : nil,
                     usesDuoVerticalBar: usesDuoVerticalBar,
                     onRefreshLive: { Task { await liveFeedHolder.refresh() } }, onSelect: selectPage,
-                    onOpenPortraitStream: launchConfiguration.onOpenPortraitStream)
-            }.toolbarVisibility(.visible, for: .navigationBar).onChange(of: showsLiveFeed) { _, _ in titleState.reset()
+                    onOpenPortraitStream: launchConfiguration.onOpenPortraitStream,
+                    channelMotion: usesPager ? channelMotion : nil, feedModes: usesPager ? modes : [])
+            }.toolbarVisibility(.visible, for: .navigationBar).onChange(of: showsLiveFeed) { _, _ in
+                titleState.reset()
+                secondaryTitleState.reset()
             }.onChange(of: visibleHomePageOptions) { _, nextOptions in
                 let allowedSelections = nextOptions.compactMap(\.asPageSelection)
                 if !allowedSelections.contains(activeSelection) {
@@ -352,8 +454,12 @@ struct HomeView: View {
             return
         }
         showsLiveFeed = false
+        if feedModes.count > 1, feedModes.contains(mode) {
+            activeModeBinding.wrappedValue = mode
+            return
+        }
         actionStore.mode.switchMode(
-            mode, viewModel: viewModel, scrollActions: actionStore.scroll,
+            mode, viewModel: feedViewModel(for: mode), scrollActions: actionStore.scroll,
             nativeRefreshActionStore: actionStore.nativeRefresh)
     }
 }
@@ -365,6 +471,8 @@ struct HomeFeedScreenContent: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.isPagerPageActive) private var isPagerPageActive
+    @Environment(\.isPagerPagePrepared) private var isPagerPagePrepared
     @Environment(\.openVideoOwnerRouteAction) private var openVideoOwnerRoute
     @Environment(\.restrictsHomeFeedLayoutToAdaptiveGrid) private var restrictsHomeFeedLayoutToAdaptiveGrid
     @Environment(\.videoCoverAspectRatio) private var videoCoverAspectRatio
@@ -376,6 +484,7 @@ struct HomeFeedScreenContent: View {
     let launchConfiguration: HomeFeedLaunchConfiguration
     var onSelectPage: ((HomePageSelection) -> Void)? = nil
     var isAtHomeRoot: () -> Bool = { true }
+    var showsFloatingRefreshButton = true
     @State private var viewportState = HomeFeedViewportState()
     private var effectiveLayout: HomeFeedLayout {
         let base = AdaptiveLayoutPolicy.effectiveHomeFeedLayout(
@@ -476,7 +585,9 @@ struct HomeFeedScreenContent: View {
             viewModel.updateImagePrefetchProfile(prefetchProfile)
         }.background(layout.homeFeedBackground).overlay(alignment: .top) { topBannerOverlay }
             .overlay(alignment: .bottomTrailing) {
-                if HomeFloatingRefreshPolicy.showsFloatingRefreshButton(userInterfaceIdiom: idiom) {
+                if showsFloatingRefreshButton
+                    && HomeFloatingRefreshPolicy.showsFloatingRefreshButton(userInterfaceIdiom: idiom)
+                {
                     let isCompactWidth = horizontalSizeClass == .compact
                     HomeFloatingRefreshButton(
                         isRefreshing: viewModel.isRefreshing || viewModel.isUserRefreshing,
@@ -488,19 +599,29 @@ struct HomeFeedScreenContent: View {
                     .padding(.trailing, isCompactWidth ? 16 : 24)
                     .padding(.bottom, isCompactWidth ? 16 : 24)
                 }
-            }.task {
-            runtimeSettings.bind(dependencies.libraryStore)
-            await viewModel.loadInitial()
-            actionStore.mode.openFirstDetailIfNeeded(
-                launch: launchConfiguration, detailPathIsEmpty: detailPath.isEmpty, videos: viewModel.videos,
-                appendDetailPath: { detailPath.append($0) })
-        }.onChange(of: viewModel.videos.first?.id) { _, _ in
-            actionStore.mode.openFirstDetailIfNeeded(
-                launch: launchConfiguration, detailPathIsEmpty: detailPath.isEmpty, videos: viewModel.videos,
-                appendDetailPath: { detailPath.append($0) })
-        }.navigationBarTitleDisplayMode(.inline).onAppear {
-            StageOneBaselineMetricsStore.shared.markHomeFirstInteractive()
-        }
+            }.task(id: isPagerPagePrepared) {
+                guard isPagerPagePrepared else { return }
+                runtimeSettings.bind(dependencies.libraryStore)
+                await viewModel.loadInitial()
+                if isPagerPageActive {
+                    actionStore.mode.openFirstDetailIfNeeded(
+                        launch: launchConfiguration, detailPathIsEmpty: detailPath.isEmpty, videos: viewModel.videos,
+                        appendDetailPath: { detailPath.append($0) })
+                }
+            }.onChange(of: viewModel.videos.first?.id) { _, _ in
+                guard isPagerPageActive else { return }
+                actionStore.mode.openFirstDetailIfNeeded(
+                    launch: launchConfiguration, detailPathIsEmpty: detailPath.isEmpty, videos: viewModel.videos,
+                    appendDetailPath: { detailPath.append($0) })
+            }.navigationBarTitleDisplayMode(.inline).onAppear {
+                if isPagerPageActive {
+                    StageOneBaselineMetricsStore.shared.markHomeFirstInteractive()
+                }
+            }.onChange(of: isPagerPageActive) { _, isActive in
+                if isActive {
+                    StageOneBaselineMetricsStore.shared.markHomeFirstInteractive()
+                }
+            }
     }
     private var topBannerOverlay: some View {
         let bannerTransition: AnyTransition =

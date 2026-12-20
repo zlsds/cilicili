@@ -110,7 +110,9 @@ nonisolated struct PlayerControlsOverlayPresentation: Equatable {
     static func resolve(
         showsActivePlaybackControls: Bool, playbackControlsOpacity: Double, playbackControlsAllowsHitTesting: Bool,
         activeScrubSource: PlayerScrubInteractionSource?, allowsProgressOnlyOverlay: Bool) -> Self {
-        let isProgressOnlyScrubbing = allowsProgressOnlyOverlay && activeScrubSource != nil
+        let isProgressOnlyScrubbing = allowsProgressOnlyOverlay
+            && activeScrubSource != nil
+            && activeScrubSource != .pinnedProgress
         let showsAuxiliaryChrome = showsActivePlaybackControls && !isProgressOnlyScrubbing
         return Self(isProgressOnlyScrubbing: isProgressOnlyScrubbing, showsAuxiliaryChrome: showsAuxiliaryChrome,
             auxiliaryChromeOpacity: isProgressOnlyScrubbing ? 0 : playbackControlsOpacity,
@@ -130,14 +132,19 @@ struct BiliPlayerControlsOverlayLayer: View {
     @ObservedObject private var scrubState: PlayerScrubChromeState
     let state: BiliPlayerSurfaceChromeState
     let playbackControls: AnyView
+    let idleBottomProgressBar: AnyView?
+    let showsIdleBottomProgressBar: Bool
     let usesFullscreenSafeArea, usesEdgeToEdgeBottomProgress, allowsProgressOnlyOverlay: Bool
     let fullscreenSafeAreaOverride: EdgeInsets?
     private static let idleScrubState = PlayerScrubChromeState()
     init(state: BiliPlayerSurfaceChromeState, playbackControls: AnyView, usesFullscreenSafeArea: Bool = false,
         usesEdgeToEdgeBottomProgress: Bool = false, scrubState: PlayerScrubChromeState? = nil,
-        allowsProgressOnlyOverlay: Bool = true, fullscreenSafeAreaOverride: EdgeInsets? = nil) {
+        allowsProgressOnlyOverlay: Bool = true, fullscreenSafeAreaOverride: EdgeInsets? = nil,
+        idleBottomProgressBar: AnyView? = nil, showsIdleBottomProgressBar: Bool = false) {
         self.state = state
         self.playbackControls = playbackControls
+        self.idleBottomProgressBar = idleBottomProgressBar
+        self.showsIdleBottomProgressBar = showsIdleBottomProgressBar
         self.usesFullscreenSafeArea = usesFullscreenSafeArea
         self.usesEdgeToEdgeBottomProgress = usesEdgeToEdgeBottomProgress
         self._scrubState = ObservedObject(wrappedValue: scrubState ?? Self.idleScrubState)
@@ -211,6 +218,19 @@ struct BiliPlayerControlsOverlayLayer: View {
                     .allowsHitTesting(presentation.playbackControlsContainerAllowsHitTesting)
                     .transition(bottomControlsTransition).zIndex(7)
             }
+            ZStack(alignment: .bottom) {
+                if showsIdleBottomProgressBar, let idleBottomProgressBar,
+                    !presentation.showsPlaybackControlsContainer
+                {
+                    idleBottomProgressBar
+                        .frame(maxWidth: .infinity, alignment: .bottom)
+                        .padding(.horizontal, 0)
+                        .padding(.bottom, usesFullscreenChromeSpacing ? bottomInset : 0)
+                        .transition(.opacity)
+                }
+            }
+            .animation(reduceMotion ? nil : .smooth(duration: 0.22), value: showsIdleBottomProgressBar)
+            .zIndex(7.5)
         }.frame(maxWidth: .infinity, maxHeight: .infinity).transaction { transaction in
             if reduceMotion { transaction.animation = nil }
         }
@@ -537,7 +557,7 @@ extension View {
             if isPresented {
                 GeometryReader { proxy in
                     let bottomPadding = progressBounds.map { max(8, proxy.size.height - proxy[$0].minY + 8) }
-                        ?? (bottomInset + VideoDetailPinnedProgressBar.height + 8)
+                        ?? (bottomInset + PlayerBottomEdgeIdleProgressBar.idleTrackHeight + 10)
                     PlayerOfflineNoticeOverlay(isBuffering: isBuffering, bottomPadding: bottomPadding)
                 }.allowsHitTesting(false)
             }

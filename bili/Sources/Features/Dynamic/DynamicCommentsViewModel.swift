@@ -88,7 +88,20 @@ struct DynamicCommentRepliesSnapshot: Equatable {
     let hasMoreReplies: Bool
     let foldCard: CommentFoldCard?
     let isLoadingFoldedReplies: Bool
+    let foldError: String?
     var hasLoadedReplies: Bool { !replies.isEmpty }
+    init(
+        state: LoadingState, replies: [Comment], replyItems: [DynamicCommentReplyItem], hasMoreReplies: Bool,
+        foldCard: CommentFoldCard?, isLoadingFoldedReplies: Bool, foldError: String? = nil
+    ) {
+        self.state = state
+        self.replies = replies
+        self.replyItems = replyItems
+        self.hasMoreReplies = hasMoreReplies
+        self.foldCard = foldCard
+        self.isLoadingFoldedReplies = isLoadingFoldedReplies
+        self.foldError = foldError
+    }
 }
 
 struct DynamicCommentDialogSnapshot: Equatable {
@@ -105,6 +118,7 @@ struct DynamicCommentReplyStoreSnapshot {
     var replyHasMore: [Int: Bool] = [:]
     var replySorts: [Int: CommentSort] = [:]
     var replyFoldCards: [Int: CommentFoldCard] = [:]
+    var replyFoldErrors: [Int: String] = [:]
     var replyLoadingFoldIDs: Set<Int> = []
     var dialogThreads: [String: [Comment]] = [:]
     var dialogStates: [String: LoadingState] = [:]
@@ -114,7 +128,7 @@ struct DynamicCommentReplyStoreSnapshot {
         DynamicCommentReplyStoreChangeSignature(
             replyThreadSignatures: replyThreads.mapValues(DynamicCommentListSignature.init), replyStates: replyStates,
             replyPages: replyPages, replyHasMore: replyHasMore, replySorts: replySorts, replyFoldCards: replyFoldCards,
-            replyLoadingFoldIDs: replyLoadingFoldIDs,
+            replyFoldErrors: replyFoldErrors, replyLoadingFoldIDs: replyLoadingFoldIDs,
             dialogThreadSignatures: dialogThreads.mapValues(DynamicCommentListSignature.init),
             dialogStates: dialogStates, dialogHasMore: dialogHasMore)
     }
@@ -127,6 +141,7 @@ nonisolated struct DynamicCommentReplyStoreChangeSignature: Equatable {
     let replyHasMore: [Int: Bool]
     let replySorts: [Int: CommentSort]
     let replyFoldCards: [Int: CommentFoldCard]
+    let replyFoldErrors: [Int: String]
     let replyLoadingFoldIDs: Set<Int>
     let dialogThreadSignatures: [String: DynamicCommentListSignature]
     let dialogStates: [String: LoadingState]
@@ -202,6 +217,7 @@ extension Array where Element == Comment {
     private var dialogItemCache:
         [String: (signature: DynamicCommentReplyItemSignature, items: [DynamicCommentDialogItem])] = [:]
     private var replyLoadGenerations: [Int: Int] = [:]
+    private var replyFoldLoadGenerations: [Int: Int] = [:]
     private var dialogLoadGenerations: [String: Int] = [:]
     private let commentOID: String?
     private let commentType: Int?
@@ -247,6 +263,7 @@ extension Array where Element == Comment {
         guard filterPolicy != policy else { return }
         filterPolicy = policy
         replyLoadGenerations = replyLoadGenerations.mapValues { $0 &+ 1 }
+        replyFoldLoadGenerations = replyFoldLoadGenerations.mapValues { $0 &+ 1 }
         dialogLoadGenerations = dialogLoadGenerations.mapValues { $0 &+ 1 }
         let empty = DynamicCommentReplyStoreSnapshot()
         if empty.changeSignature != snapshot.changeSignature { snapshot = empty }
@@ -287,7 +304,8 @@ extension Array where Element == Comment {
             replyItems: replyItems(for: comment, replies: replies),
             hasMoreReplies: hasMoreReplies(for: comment, loadedCount: replies.count),
             foldCard: snapshot.replyFoldCards[comment.id],
-            isLoadingFoldedReplies: snapshot.replyLoadingFoldIDs.contains(comment.id))
+            isLoadingFoldedReplies: snapshot.replyLoadingFoldIDs.contains(comment.id),
+            foldError: snapshot.replyFoldErrors[comment.id])
     }
     func replyItems(for comment: Comment) -> [DynamicCommentReplyItem] {
         replyItems(for: comment, replies: replies(for: comment))
@@ -311,6 +329,7 @@ extension Array where Element == Comment {
         snapshot.replySorts[comment.id] ?? api.libraryStore.defaultCommentReplySort
     }
     func loadReplies(for comment: Comment, focusReplyID: Int? = nil) async {
+        guard !(snapshot.replyStates[comment.id]?.isLoading ?? false) else { return }
         if let existing = snapshot.replyThreads[comment.id],
             focusReplyID == nil || existing.contains(where: { $0.id == focusReplyID })
         {
@@ -352,19 +371,23 @@ extension Array where Element == Comment {
     }
     func reloadReplies(for comment: Comment) async {
         let generation = nextReplyLoadGeneration(for: comment.id)
+        replyFoldLoadGenerations[comment.id] = (replyFoldLoadGenerations[comment.id] ?? 0) &+ 1
         updateSnapshot {
             $0.replyPages[comment.id] = 0
             $0.replyHasMore[comment.id] = true
+            $0.replyFoldErrors[comment.id] = nil
         }
         _ = await loadReplyPage(for: comment, reset: true, generation: generation)
     }
     func selectReplySort(_ sort: CommentSort, for comment: Comment) async {
         guard replySort(for: comment) != sort else { return }
         let generation = nextReplyLoadGeneration(for: comment.id)
+        replyFoldLoadGenerations[comment.id] = (replyFoldLoadGenerations[comment.id] ?? 0) &+ 1
         updateSnapshot {
             $0.replySorts[comment.id] = sort
             $0.replyPages[comment.id] = 0
             $0.replyHasMore[comment.id] = true
+            $0.replyFoldErrors[comment.id] = nil
         }
         _ = await loadReplyPage(for: comment, reset: true, sort: sort, generation: generation)
     }
@@ -428,9 +451,15 @@ extension Array where Element == Comment {
             }
             let rootPrefix = "\(rootID)-"
             for (key, dialogReplies) in state.dialogThreads where key.hasPrefix(rootPrefix) {
-                let matchesDialogID = submitted.dialogID.map { $0 > 0 && key == "\(rootID)-\($0)" } ?? false
-                let matchesParent = parentID.map { id in dialogReplies.contains(where: { $0.id == id }) } ?? false
-                if matchesDialogID || matchesParent, !dialogReplies.contains(where: { $0.id == submitted.id }) {
+                let matches: Bool
+                if let submittedDialog = submitted.dialogID, submittedDialog > 0 {
+                    matches = key == "\(rootID)-\(submittedDialog)"
+                } else if let parentID, parentID != rootID {
+                    matches = dialogReplies.contains(where: { $0.id == parentID })
+                } else {
+                    matches = false
+                }
+                if matches, !dialogReplies.contains(where: { $0.id == submitted.id }) {
                     state.dialogThreads[key] = dialogReplies + [submitted]
                 }
             }
@@ -512,20 +541,34 @@ extension Array where Element == Comment {
         guard let oid = commentOID, let type = commentType, let foldCard = snapshot.replyFoldCards[comment.id],
             !snapshot.replyLoadingFoldIDs.contains(comment.id)
         else { return }
-        let generation = replyLoadGenerations[comment.id] ?? nextReplyLoadGeneration(for: comment.id)
-        updateSnapshot { _ = $0.replyLoadingFoldIDs.insert(comment.id) }
+        let generation = (replyFoldLoadGenerations[comment.id] ?? 0) &+ 1
+        replyFoldLoadGenerations[comment.id] = generation
+        updateSnapshot {
+            $0.replyLoadingFoldIDs.insert(comment.id)
+            $0.replyFoldErrors[comment.id] = nil
+        }
         defer { updateSnapshot { _ = $0.replyLoadingFoldIDs.remove(comment.id) } }
         do {
             let page = try await api.fetchFoldedComments(oid: oid, type: type, foldCard: foldCard)
-            guard generation == replyLoadGenerations[comment.id], !Task.isCancelled else { return }
+            guard generation == replyFoldLoadGenerations[comment.id], !Task.isCancelled else { return }
+            let newReplies = filterPolicy.filter(page.replies ?? [])
             let existing = filterPolicy.filter(snapshot.replyThreads[comment.id] ?? comment.replies ?? [])
-            let merged = (existing + filterPolicy.filter(page.replies ?? [])).uniqueByCommentID()
+            let merged = (existing + newReplies).uniqueByCommentID()
+            let nextFoldOffset = page.cursor?.nextOffset?.trimmedNil ?? ""
             updateSnapshot {
                 $0.replyThreads[comment.id] = merged
-                $0.replyFoldCards[comment.id] = nil
+                $0.replyFoldErrors[comment.id] = nil
+                if page.cursor?.isEnd == false, !nextFoldOffset.isEmpty, !newReplies.isEmpty {
+                    $0.replyFoldCards[comment.id] = CommentFoldCard(
+                        bottomText: foldCard.bottomText, pageSize: foldCard.pageSize, offset: nextFoldOffset)
+                } else {
+                    $0.replyFoldCards[comment.id] = nil
+                }
             }
         } catch {
-            if !Task.isCancelled { updateSnapshot { $0.replyStates[comment.id] = .failed(error.localizedDescription) } }
+            if !Task.isCancelled, generation == replyFoldLoadGenerations[comment.id] {
+                updateSnapshot { $0.replyFoldErrors[comment.id] = error.localizedDescription }
+            }
         }
     }
     private func loadDialogPage(for root: Comment, reply: Comment, reset: Bool = true, generation: Int) async {
@@ -765,6 +808,7 @@ nonisolated enum DynamicCommentRefreshOutcome: Equatable, Sendable { case refres
     func selectSort(_ sort: CommentSort) async {
         guard selectedSort != sort else { return }
         selectedSort = sort
+        comments = []
         await reload()
     }
     func loadMore() async {
@@ -847,8 +891,9 @@ nonisolated enum DynamicCommentRefreshOutcome: Equatable, Sendable { case refres
                     schedulePinnedLotteryDynamicVerificationIfNeeded(for: filteredPageComments, generation: generation)
                 }
                 if let pageFoldCard = page.foldCard { foldCard = pageFoldCard } else if isInitialPage { foldCard = nil }
-                cursor = page.cursor?.effectiveNext ?? ""
-                commentsEnd = page.cursor?.isEnd ?? ((page.replies ?? []).isEmpty && cursor.isEmpty)
+                let nextCursor = page.cursor?.nextOffset?.trimmedNil ?? page.cursor?.next?.trimmedNil ?? ""
+                commentsEnd = page.cursor?.isEnd ?? ((page.replies ?? []).isEmpty && nextCursor.isEmpty)
+                cursor = commentsEnd ? "" : nextCursor
                 state = .loaded
                 loadMoreState = .idle
                 let didAppendComments =

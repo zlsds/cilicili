@@ -952,6 +952,8 @@ extension VideoDetailViewModel {
         stablePlayerIdentity = nil
         stablePlayerErrorCancellable = nil
         stablePlayerFirstFrameCancellable = nil
+        stablePlayerEndedResetCancellables.removeAll()
+        endedOverlayController.reset()
         syncPlayerIdentityRenderStore()
     }
     private func cancelPlaybackWorkForNavigation() {
@@ -1003,9 +1005,12 @@ extension VideoDetailViewModel {
         guard playbackContentMode == .video, !isPlaybackInvalidatedForNavigation, !isPlaybackTerminatedForNavigation
         else { return }
         recordAutoPlayVisitedKey(for: detail)
+        let cachedSeason =
+            (detail.isPGCEpisode && videoListenPgcSeasonID == detail.pgcSeasonID) ? videoListenPgcSeasonInfo : nil
         if videoListenSleepTimerOption == .endOfCurrent {
             cancelVideoListenSleepTimer()
             stablePlayerViewModel?.pause()
+            showEndedRecommendations(caption: "已按定时关闭暂停", pgcSeasonInfo: cachedSeason)
             PlayerMetricsLog.record(
                 .playbackRecovery, metricsID: detail.bvid, title: detail.title,
                 message: "sleepTimer action=pauseAtEndOfCurrent mode=video")
@@ -1015,15 +1020,15 @@ extension VideoDetailViewModel {
         if handlePortraitFeedPlaybackEndIfNeeded() { return }
         let order = libraryStore.videoPlaybackOrder
         switch order {
-        case .pause: return
+        case .pause:
+            showEndedRecommendations(caption: nil, pgcSeasonInfo: cachedSeason)
+            return
         case .singleCycle:
             replayCurrentVideoFromBeginning()
             return
         case .listOrder, .listCycle, .autoPlayRelated: break
         }
         let (sourceBVID, sourceCID) = (detail.bvid, selectedCID)
-        let cachedSeason =
-            (detail.isPGCEpisode && videoListenPgcSeasonID == detail.pgcSeasonID) ? videoListenPgcSeasonInfo : nil
         let needsPgcSeasonLoad = detail.isPGCEpisode && cachedSeason == nil
         let currentAction = VideoPlaybackCompletionResolver.resolve(
             order: order, detail: detail, selectedCID: selectedCID, pgcSeasonInfo: cachedSeason,
@@ -1033,7 +1038,7 @@ extension VideoDetailViewModel {
             order == .autoPlayRelated && !detail.isPGCEpisode && currentAction == .pause && related.isEmpty
             && relatedState == .idle
         if !needsPgcSeasonLoad && !needsRelatedLoad {
-            performStandardPlaybackCompletionAction(currentAction)
+            performStandardPlaybackCompletionAction(currentAction, pgcSeasonInfo: cachedSeason)
             return
         }
         playbackCompletionTask?.cancel()
@@ -1053,18 +1058,20 @@ extension VideoDetailViewModel {
                 !self.isPlaybackInvalidatedForNavigation, !self.isPlaybackTerminatedForNavigation,
                 self.isCurrentPlaybackContext(bvid: sourceBVID, cid: sourceCID)
             else { return }
+            let resolvedAction = VideoPlaybackCompletionResolver.resolve(
+                order: self.libraryStore.videoPlaybackOrder, detail: self.detail, selectedCID: self.selectedCID,
+                pgcSeasonInfo: pgcSeason, relatedVideos: self.playbackRelatedRecommendations,
+                visitedRelatedKeys: self.autoPlayRelatedVisitedKeys)
             self.performStandardPlaybackCompletionAction(
-                VideoPlaybackCompletionResolver.resolve(
-                    order: self.libraryStore.videoPlaybackOrder, detail: self.detail, selectedCID: self.selectedCID,
-                    pgcSeasonInfo: pgcSeason, relatedVideos: self.playbackRelatedRecommendations,
-                    visitedRelatedKeys: self.autoPlayRelatedVisitedKeys))
+                resolvedAction, pgcSeasonInfo: pgcSeason, alreadyAttemptedDataLoad: true)
         }
     }
     private func recordAutoPlayVisitedKey(for video: VideoItem) {
         let key = VideoListenQueueBuilder.contentKey(for: video)
         if !key.isEmpty { autoPlayRelatedVisitedKeys.insert(key) }
     }
-    private func replayCurrentVideoFromBeginning() {
+    func replayCurrentVideoFromBeginning() {
+        endedOverlayController.reset()
         isAwaitingInitialManualPlayback = false
         isAwaitingRelatedVideoReturnPlayback = false
         stablePlayerViewModel?.seek(to: 0)
@@ -1073,10 +1080,95 @@ extension VideoDetailViewModel {
             .playbackRecovery, metricsID: detail.bvid, title: detail.title,
             message: "playbackOrder action=replayCurrent order=\(libraryStore.videoPlaybackOrder.rawValue)")
     }
-    private func performStandardPlaybackCompletionAction(_ action: VideoPlaybackCompletionAction) {
+    func performEndedOverlayCandidate(_ candidate: PlayerEndedOverlayCandidate) {
+        endedOverlayController.reset()
+        switch candidate.target {
+        case .page(let cid, let pageNumber, let part, let duration):
+            let targetPage = detail.pages?.first(where: { $0.cid == cid })
+                ?? VideoPage(cid: cid, page: pageNumber, part: part, duration: duration, dimension: nil)
+            prepareAutomaticCompletionAdvance(
+                logAction: "endedOverlay.selectPage target=p\(targetPage.page ?? 0)", visitedVideo: nil)
+            selectPage(targetPage, cancelsCompletionTask: true)
+        case .ugcSeasonEpisode(let video):
+            prepareAutomaticCompletionAdvance(
+                logAction: "endedOverlay.selectUgcSeason target=\(video.bvid)", visitedVideo: video)
+            selectUgcSeasonEpisode(video, startsFromBeginning: true)
+        case .pgcEpisode(let video):
+            prepareAutomaticCompletionAdvance(
+                logAction: "endedOverlay.selectPgcEpisode target=ep\(video.pgcEpisodeID ?? 0)", visitedVideo: video)
+            selectPgcEpisode(video, startsFromBeginning: true)
+        case .relatedVideo(let video):
+            selectRelatedVideoInPlace(video)
+        }
+    }
+    func refreshEndedOverlayCandidatesIfVisible(pgcSeasonInfo: PgcSeasonInfo? = nil, isLoading: Bool = false) {
+        guard endedOverlayController.mode.isVisible else { return }
+        let resolvedSeason = pgcSeasonInfo
+            ?? ((detail.isPGCEpisode && videoListenPgcSeasonID == detail.pgcSeasonID) ? videoListenPgcSeasonInfo : nil)
+        let nextAction: VideoPlaybackCompletionAction? = {
+            if case .autoAdvanceCountdown(let target, _, _, _) = endedOverlayController.mode {
+                switch target.target {
+                case .relatedVideo(let video): return .selectRelatedVideo(video)
+                case .ugcSeasonEpisode(let video): return .selectUgcSeasonEpisode(video)
+                case .pgcEpisode(let video): return .selectPgcEpisode(video)
+                case .page(let cid, let pageNumber, let part, let duration):
+                    let page = detail.pages?.first(where: { $0.cid == cid })
+                        ?? VideoPage(cid: cid, page: pageNumber, part: part, duration: duration, dimension: nil)
+                    return .selectPage(page)
+                }
+            }
+            return nil
+        }()
+        let candidates = PlayerEndedOverlayCandidateBuilder.build(
+            detail: detail,
+            selectedCID: selectedCID,
+            pgcSeasonInfo: resolvedSeason,
+            relatedVideos: playbackRelatedRecommendations,
+            visitedKeys: autoPlayRelatedVisitedKeys,
+            nextAction: nextAction)
+        endedOverlayController.updateCandidates(candidates, isLoading: isLoading)
+    }
+    private func showEndedRecommendations(
+        caption: String?,
+        pgcSeasonInfo: PgcSeasonInfo?,
+        alreadyAttemptedDataLoad: Bool = false
+    ) {
+        let needsRelatedLoad = !alreadyAttemptedDataLoad && !detail.isPGCEpisode && related.isEmpty && relatedState == .idle
+        let needsPgcSeasonLoad = !alreadyAttemptedDataLoad && detail.isPGCEpisode && pgcSeasonInfo == nil
+        let initialCandidates = PlayerEndedOverlayCandidateBuilder.build(
+            detail: detail,
+            selectedCID: selectedCID,
+            pgcSeasonInfo: pgcSeasonInfo,
+            relatedVideos: playbackRelatedRecommendations,
+            visitedKeys: autoPlayRelatedVisitedKeys,
+            nextAction: nil)
+        endedOverlayController.showRecommendations(
+            candidates: initialCandidates,
+            caption: caption,
+            isLoading: needsRelatedLoad || needsPgcSeasonLoad)
+        guard needsRelatedLoad || needsPgcSeasonLoad else { return }
+        let (sourceBVID, sourceCID) = (detail.bvid, selectedCID)
+        Task(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            let loadedSeason = needsPgcSeasonLoad ? await self.resolvedPgcSeasonInfoIfNeeded() : pgcSeasonInfo
+            if needsRelatedLoad { await self.loadRelated(forceRefresh: false) }
+            guard !Task.isCancelled, self.playbackContentMode == .video,
+                !self.isPlaybackInvalidatedForNavigation, !self.isPlaybackTerminatedForNavigation,
+                self.isCurrentPlaybackContext(bvid: sourceBVID, cid: sourceCID)
+            else { return }
+            self.refreshEndedOverlayCandidatesIfVisible(pgcSeasonInfo: loadedSeason, isLoading: false)
+        }
+    }
+    private func performStandardPlaybackCompletionAction(
+        _ action: VideoPlaybackCompletionAction,
+        pgcSeasonInfo: PgcSeasonInfo? = nil,
+        alreadyAttemptedDataLoad: Bool = false
+    ) {
         let orderRaw = libraryStore.videoPlaybackOrder.rawValue
         switch action {
-        case .pause: return
+        case .pause:
+            showEndedRecommendations(
+                caption: nil, pgcSeasonInfo: pgcSeasonInfo, alreadyAttemptedDataLoad: alreadyAttemptedDataLoad)
         case .replayCurrent: replayCurrentVideoFromBeginning()
         case .selectPage(let page):
             prepareAutomaticCompletionAdvance(
@@ -1091,7 +1183,30 @@ extension VideoDetailViewModel {
                 logAction: "selectPgcEpisode target=ep\(video.pgcEpisodeID ?? 0) order=\(orderRaw)", visitedVideo: video
             )
             selectPgcEpisode(video, startsFromBeginning: true)
-        case .selectRelatedVideo(let video): selectRelatedVideoInPlace(video)
+        case .selectRelatedVideo(let video):
+            let candidates = PlayerEndedOverlayCandidateBuilder.build(
+                detail: detail,
+                selectedCID: selectedCID,
+                pgcSeasonInfo: pgcSeasonInfo,
+                relatedVideos: playbackRelatedRecommendations,
+                visitedKeys: autoPlayRelatedVisitedKeys,
+                nextAction: .selectRelatedVideo(video))
+            if let target = candidates.first(where: {
+                if case .relatedVideo(let candidateVideo) = $0.target {
+                    return VideoListenQueueBuilder.representsSameVideo(candidateVideo, video)
+                }
+                return false
+            }) ?? PlayerEndedOverlayCandidateBuilder.candidate(for: .selectRelatedVideo(video), detail: detail) {
+                endedOverlayController.startCountdown(
+                    target: target,
+                    candidates: candidates,
+                    totalSeconds: PlayerEndedOverlayPolicy.defaultCountdownSeconds
+                ) { [weak self] in
+                    self?.selectRelatedVideoInPlace(video)
+                }
+            } else {
+                selectRelatedVideoInPlace(video)
+            }
         }
     }
     private func prepareAutomaticCompletionAdvance(logAction: String, visitedVideo: VideoItem?) {
@@ -1142,6 +1257,12 @@ extension VideoDetailViewModel {
         saveCurrentPlaybackProgressBeforeContentSwitch()
         isPlaybackInvalidatedForNavigation = false
         cancelBackgroundTasks()
+        cancelCommentsLoadingTask()
+        detailLoadingTask?.cancel()
+        detailLoadingTask = nil
+        detailLoadingToken = nil
+        cancelUploaderInteractionTask()
+        uploaderInteractionLoadIdentity = nil
         recordAutoPlayVisitedKey(for: video)
         if playbackOptions.recordsPlaybackHistory { libraryStore.recordSessionWatchedVideo(bvid: video.bvid) }
         detail = video

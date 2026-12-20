@@ -258,9 +258,14 @@ struct MinePlaybackSettingsView: View {
                     title: "空降助手",
                     subtitle: libraryStore.sponsorBlockEnabled ? libraryStore.sponsorBlockDataSourceMode.title : "已关闭")
             }.accessibilityIdentifier("mine.playback.sponsorBlock")
-            MineSettingsToggle(
-                "视频窗口底部进度条", get: { libraryStore.showsVideoDetailPinnedProgressBar },
-                set: { libraryStore.setShowsVideoDetailPinnedProgressBar($0) })
+            MineSettingsMenuPicker(
+                "底部细进度条", get: { libraryStore.bottomProgressBarMode },
+                set: { libraryStore.setBottomProgressBarMode($0) }
+            ) {
+                ForEach(PlayerBottomProgressBarMode.allCases) { mode in
+                    MineSettingsLabel(mode.title).tag(mode)
+                }
+            }
             MineSettingsMenuPicker(
                 "听视频列表排序", get: { libraryStore.videoListenPlaylistSortOrder },
                 set: { libraryStore.setVideoListenPlaylistSortOrder($0) }

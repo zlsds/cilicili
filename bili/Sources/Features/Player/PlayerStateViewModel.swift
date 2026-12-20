@@ -298,6 +298,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @Published private(set) var currentTime: TimeInterval = 0
     @Published private(set) var duration: TimeInterval?
     @Published private(set) var seekPreviewProgress: Double?
+    @Published private(set) var bufferedRanges: [PlayerBufferedRange] = []
+    private static let bufferedRangePublishThreshold: TimeInterval = 0.5
+    private static let bufferedRangeMergeEpsilon: TimeInterval = 0.05
     private let explicitSeekSubject = PassthroughSubject<TimeInterval, Never>()
     var explicitSeekPublisher: AnyPublisher<TimeInterval, Never> { explicitSeekSubject.eraseToAnyPublisher() }
     private(set) var isDeliveringExplicitSeekUpdate = false
@@ -334,6 +337,49 @@ enum PlayerScrubInteractionSource: String, Sendable {
         currentTime = 0
         duration = nil
         seekPreviewProgress = nil
+        if !bufferedRanges.isEmpty { bufferedRanges = [] }
+    }
+    func updateBufferedRanges(_ ranges: [PlayerBufferedRange]) {
+        let normalized = Self.normalizedBufferedRanges(ranges)
+        guard Self.shouldPublishBufferedRanges(current: bufferedRanges, next: normalized) else { return }
+        bufferedRanges = normalized
+    }
+    nonisolated static func normalizedBufferedRanges(_ ranges: [PlayerBufferedRange]) -> [PlayerBufferedRange] {
+        let valid = ranges.compactMap { range -> PlayerBufferedRange? in
+            guard range.start.isFinite, range.end.isFinite else { return nil }
+            let start = max(range.start, 0)
+            let end = max(range.end, 0)
+            guard end > start else { return nil }
+            return PlayerBufferedRange(start: start, end: end)
+        }.sorted { lhs, rhs in
+            if lhs.start == rhs.start { return lhs.end < rhs.end }
+            return lhs.start < rhs.start
+        }
+        guard !valid.isEmpty else { return [] }
+        var merged = [PlayerBufferedRange]()
+        merged.reserveCapacity(valid.count)
+        for range in valid {
+            if let last = merged.last, range.start <= last.end + bufferedRangeMergeEpsilon {
+                merged[merged.count - 1] = PlayerBufferedRange(start: last.start, end: max(last.end, range.end))
+            } else {
+                merged.append(range)
+            }
+        }
+        return merged
+    }
+    nonisolated private static func shouldPublishBufferedRanges(
+        current: [PlayerBufferedRange], next: [PlayerBufferedRange]
+    ) -> Bool {
+        if current.isEmpty != next.isEmpty { return true }
+        if current.count != next.count { return true }
+        for (lhs, rhs) in zip(current, next) {
+            if abs(lhs.start - rhs.start) >= bufferedRangePublishThreshold
+                || abs(lhs.end - rhs.end) >= bufferedRangePublishThreshold
+            {
+                return true
+            }
+        }
+        return false
     }
     func updateSeekPreview(progress: Double, force: Bool = false) {
         let clamped = min(max(progress, 0), 1)
@@ -4584,6 +4630,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
             standbyPiPPendingResumeTime = nil
         }
         if snapshot.isPlaying { recordManualResumeTransportPlaying(at: CACurrentMediaTime()) }
+        if snapshot.bufferObservationAvailable {
+            playbackClock.updateBufferedRanges(snapshot.bufferedRanges)
+        }
         updateSeekBufferProgressIfNeeded(snapshot)
         var acceptedSnapshotTime: TimeInterval?
         if let snapshotTime = snapshot.currentTime, updatePlaybackTime(snapshotTime) {
@@ -5694,7 +5743,11 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private func handleEngineLoadingProgress(_ progress: Double) {
         let normalizedProgress = min(max(progress, 0), 0.98)
         guard !isTerminated else { return }
-        updateSeekBufferProgressIfNeeded(engine.snapshot(durationHint: durationHint))
+        let snapshot = engine.snapshot(durationHint: durationHint)
+        if snapshot.bufferObservationAvailable {
+            playbackClock.updateBufferedRanges(snapshot.bufferedRanges)
+        }
+        updateSeekBufferProgressIfNeeded(snapshot)
         guard isPreparing || isBuffering || isUserSeeking || playbackPhase == .seeking || playbackPhase == .buffering
                 || playbackPhase == .recovering || !isPlaybackSurfaceReady else { return }
         guard normalizedProgress > loadingProgress + 0.01 else { return }

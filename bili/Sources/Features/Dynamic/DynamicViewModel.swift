@@ -793,6 +793,19 @@ actor DynamicFeedDiskSnapshotStore {
                 for: .dynamicFeed, multiAccountEnabled: libraryStore.multiAccountEnabled))
         observe(DynamicViewModel(api: api, libraryStore: libraryStore, sessionStore: sessionStore))
     }
+    /// Non-destructive lookup/creation for pager pages so mounting or preparing a neighbor kind
+    /// does not cancel in-flight requests on the currently active page.
+    func viewModel(
+        for kind: DynamicFeedKind, hostMID: Int? = nil, api: BiliAPIClient, libraryStore: LibraryStore,
+        sessionStore: SessionStore
+    ) -> DynamicViewModel {
+        let query = DynamicFeedQuery(kind: kind, hostMID: hostMID)
+        if let existing = viewModels[query] { return existing }
+        let model = DynamicViewModel(
+            api: api, libraryStore: libraryStore, sessionStore: sessionStore, feedKind: kind, hostMID: hostMID)
+        viewModels[query] = model
+        return model
+    }
     func selectFeed(
         _ kind: DynamicFeedKind, hostMID: Int? = nil, api: BiliAPIClient, libraryStore: LibraryStore,
         sessionStore: SessionStore

@@ -2607,6 +2607,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
     @StateObject private var screenLockModel = PlayerFullscreenScreenLockModel()
     @State private var isScreenLocked = false
     @State private var isUserProgressScrubbing = false
+    @State private var isIdleBottomBarDragging = false
+    @State private var isEndedOverlayVisible = false
     @State private var portraitFeedDuoBarAxis: DuoBarAxisPreference
     @State private var portraitFeedVerticalRailTrailingInset: CGFloat = 0
     private var viewModel: PlayerStateViewModel { state.playerViewModel }
@@ -3132,6 +3134,36 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 playbackControlsAllowsHitTesting: playbackControlsVisibility.acceptsHitTesting,
                 onToggleLock: toggleFullscreenScreenLock
             ).environment(\.playerNativeControlMetrics, dynamicMetrics).zIndex(4.5)
+            PlayerEndedRecommendationOverlayHost(
+                controller: detailViewModel.endedOverlayController,
+                playerSize: layout.playerSize,
+                safeAreaInsets: layout.videoInsets,
+                isSuppressed: isEndedOverlaySuppressed,
+                onReplay: {
+                    detailViewModel.replayCurrentVideoFromBeginning()
+                },
+                onSelectCandidate: { candidate in
+                    detailViewModel.performEndedOverlayCandidate(candidate)
+                },
+                onCancelCountdown: {
+                    detailViewModel.endedOverlayController.cancelCountdown()
+                },
+                onDismiss: {
+                    detailViewModel.endedOverlayController.dismiss()
+                }
+            )
+            .onReceive(
+                detailViewModel.endedOverlayController.$mode
+                    .map(\.isVisible)
+                    .removeDuplicates()
+                    .combineLatest(detailViewModel.endedOverlayController.$isDismissedForCurrentEnd.removeDuplicates())
+            ) { modeVisible, dismissed in
+                let nextVisible = modeVisible && !dismissed
+                if isEndedOverlayVisible != nextVisible {
+                    isEndedOverlayVisible = nextVisible
+                }
+            }
+            .zIndex(6.2)
             if isAudioOnlyPlayback { persistentMoreControlsButton(contentInsets: layout.videoInsets) }
             if runtimeSettings.playerPerformanceOverlayEnabled {
                 performanceOverlay(contentInsets: layout.videoInsets, in: layout.containerSize).zIndex(8)
@@ -3173,13 +3205,75 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             context: renderContext, renderState: render.state, actions: render.nativeActions,
             progressStyle: resolvedProgressStyle, isFullscreenActiveOverride: isPortraitFullscreen ? true : nil,
             usesEnvironmentControlMetrics: true)
+        let resolvedDuration = surfaceState.snapshot.clockDuration ?? viewModel.playbackClock.duration ?? 0
+        let hasDuration = resolvedDuration.isFinite && resolvedDuration > 0
+        let activeScrubSource = renderContext.seekPreviewModel.scrubState.activeSource
+        let isControlsContainerVisible = render.state.showsActivePlaybackControls
+            || (renderContext.configuration.showsPlaybackControls
+                && activeScrubSource != nil && activeScrubSource != .pinnedProgress)
+        let isFullscreenForIdleBar = isFullscreenOverlayActive || isPortraitFullscreen
+        let modeShowsIdleBottomBar = runtimeSettings.bottomProgressBarMode.showsIdleHairline(
+            isFullscreen: isFullscreenForIdleBar,
+            isControlsContainerVisible: isControlsContainerVisible,
+            isLive: viewModel.isLiveStream,
+            isAudioOnly: isAudioOnlyPlayback,
+            isScreenLocked: isScreenLocked,
+            isCollapsedChrome: isCollapsedChromeActive,
+            isLayoutTransitioning: isBareSurfaceTransitionActive || rotationCoordinator.isTransitioning,
+            isPictureInPicture: surfaceState.isPictureInPictureActive,
+            hasDuration: hasDuration)
+        let showsIdleBottomProgressBar = renderContext.configuration.showsPlaybackControls
+            && (isIdleBottomBarDragging || (modeShowsIdleBottomBar && !isEndedOverlayActive))
+        let idleProgressBar = PlayerBottomEdgeIdleProgressBar(
+            clock: viewModel.playbackClock,
+            canSeek: surfaceState.canSeek && hasDuration,
+            isFullscreen: isFullscreenForIdleBar,
+            onScrubStart: { progress in
+                guard !viewModel.isTerminated else { return }
+                let duration = viewModel.playbackClock.duration ?? viewModel.displayDuration ?? 0
+                renderContext.seekPreviewModel.beginScrub(
+                    api: renderContext.seekPreviewAPI, context: renderContext.seekPreviewContext,
+                    source: .pinnedProgress, progress: progress, duration: duration)
+                prepareUserSeekWarmupIfNeeded(progress, force: true)
+                viewModel.beginUserScrubInteraction(source: .pinnedProgress)
+            },
+            onScrubChanged: { progress in
+                guard !viewModel.isTerminated else { return }
+                let duration = viewModel.playbackClock.duration ?? viewModel.displayDuration ?? 0
+                renderContext.seekPreviewModel.updateScrub(progress: progress, duration: duration)
+                prepareUserSeekWarmupIfNeeded(progress, force: false)
+                viewModel.updateLiveScrubPreview(toProgress: progress)
+            },
+            onScrubEnded: { progress in
+                renderContext.seekPreviewModel.endScrub()
+                guard !viewModel.isTerminated else {
+                    lastPreparedScrubProgress = -1
+                    return
+                }
+                prepareUserSeekWarmupIfNeeded(progress, force: true)
+                holdCurrentFrameForSeek()
+                viewModel.seekAfterSliderCommit(to: progress)
+                lastPreparedScrubProgress = -1
+            },
+            onScrubCancelled: {
+                renderContext.seekPreviewModel.endScrub()
+                viewModel.cancelUserScrubInteraction()
+            },
+            onFineScrubScaleChanged: { scale in
+                renderContext.seekPreviewModel.updateFineScrubScale(scale)
+            },
+            onDraggingChanged: { dragging in
+                isIdleBottomBarDragging = dragging
+            })
         return BiliPlayerControlsOverlayLayer(
             state: chromeState,
             playbackControls: AnyView(nativeControls), usesFullscreenSafeArea: isPortraitFullscreen,
             usesEdgeToEdgeBottomProgress: usesUnifiedBottomProgressBar,
             scrubState: renderContext.seekPreviewModel.scrubState,
             allowsProgressOnlyOverlay: renderContext.configuration.showsPlaybackControls,
-            fullscreenSafeAreaOverride: fullscreenSafeAreaOverride
+            fullscreenSafeAreaOverride: fullscreenSafeAreaOverride,
+            idleBottomProgressBar: AnyView(idleProgressBar),
+            showsIdleBottomProgressBar: showsIdleBottomProgressBar
         ).environment(\.playerNativeControlMetrics, dynamicMetrics)
             .environment(\.playerFullscreenToggleOverride, portraitFeedFullscreenToggleOverride)
             .environment(\.playerPortraitFeedEntry, portraitFeedEntry)
@@ -3585,8 +3679,28 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
     private var keepsChromeMounted: Bool {
         usesCustomControlsOverlay && (!isBareSurfaceTransitionActive || retainsChromeDuringBareSurfaceTransition)
     }
+    private var isEndedOverlaySuppressed: Bool {
+        !PlayerEndedOverlayPolicy.shouldShow(
+            isPlaybackEnded: surfaceState.snapshot.isPlaybackEnded
+                || isEndedOverlayVisible
+                || detailViewModel.endedOverlayController.mode.isVisible,
+            isDismissedForCurrentEnd: false,
+            isAudioOnly: isAudioOnlyPlayback,
+            isPortraitFeedPagingActive: isPortraitSwipeFeedActive,
+            hasError: surfaceState.errorMessage != nil,
+            isPictureInPictureActive: surfaceState.isPictureInPictureActive,
+            isExternalPlaybackActive: surfaceState.snapshot.isExternalPlaybackActive,
+            isScreenLocked: isScreenLocked,
+            isBareSurfaceTransitionActive: isBareSurfaceTransitionActive,
+            isCollapsedChromeActive: isCollapsedChromeActive,
+            isUserSeeking: surfaceState.isUserSeeking)
+    }
+    private var isEndedOverlayActive: Bool {
+        !isEndedOverlaySuppressed && isEndedOverlayVisible
+    }
     private var showsCenterPlaybackControl: Bool {
         keepsChromeMounted && !isScreenLocked && !isCollapsedChromeActive && !isBareSurfaceTransitionActive
+            && !isEndedOverlayActive
             && surfaceState.showsExplicitPlaybackStartControl && surfaceState.errorMessage == nil
     }
     private func toggleFullscreenScreenLock() {

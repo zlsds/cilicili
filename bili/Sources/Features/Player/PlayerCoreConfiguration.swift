@@ -6,12 +6,14 @@ typealias DashStream = DASHStream
 struct VideoCodecPreference: Identifiable, Codable, Equatable, Sendable {
     nonisolated static let storageKey = "cc.bili.playback.videoCodecPreference.v1"
     nonisolated static let preferAV1 = VideoCodecPreference(codecOrder: [.av1, .hevc, .h264])
+    nonisolated static let preferHEVC = VideoCodecPreference(codecOrder: [.hevc, .h264, .av1])
     nonisolated static let fallbackWithoutAV1 = VideoCodecPreference(codecOrder: [.hevc, .h264])
     nonisolated static let forceHEVC = VideoCodecPreference(codecOrder: [.hevc])
     nonisolated static let forceH264 = VideoCodecPreference(codecOrder: [.h264])
     private nonisolated static let fallbackCodecOrder: [VideoCodecFamily] = [.hevc, .h264]
     nonisolated static func defaultPreference(supportsAV1Decode: Bool) -> VideoCodecPreference {
-        supportsAV1Decode ? preferAV1 : fallbackWithoutAV1
+        // Default to HEVC-first (keeps 10-bit HDR/EDR and 4K60 3x at 90 fps); AV1 remains opt-in.
+        supportsAV1Decode ? preferHEVC : fallbackWithoutAV1
     }
     nonisolated static var defaultValue: VideoCodecPreference {
         defaultPreference(supportsAV1Decode: PlaybackCodecPolicy.canDecodeAV1)

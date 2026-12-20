@@ -606,10 +606,7 @@ final class BiliInteractiveAttributedLabel: UILabel {
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(handleTap(_:))))
     }
     @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
-        guard recognizer.state == .ended else {
-            onNonLinkTap?()
-            return
-        }
+        guard recognizer.state == .ended else { return }
         handleTap(at: recognizer.location(in: self))
     }
     func handleTap(at point: CGPoint) {

@@ -3,6 +3,18 @@ import Foundation
 import QuartzCore
 import UIKit
 
+@MainActor private final class ReplyThreadFoldTokenBox {
+    var tokens: [Int: UUID] = [:]
+}
+@MainActor private let replyThreadFoldTokenBoxes = NSMapTable<VideoDetailViewModel, ReplyThreadFoldTokenBox>
+    .weakToStrongObjects()
+@MainActor private func replyThreadFoldTokenBox(for viewModel: VideoDetailViewModel) -> ReplyThreadFoldTokenBox {
+    if let existing = replyThreadFoldTokenBoxes.object(forKey: viewModel) { return existing }
+    let box = ReplyThreadFoldTokenBox()
+    replyThreadFoldTokenBoxes.setObject(box, forKey: viewModel)
+    return box
+}
+
 nonisolated enum VideoDetailCommentDeepLinkResolution {
     static let repliesPerPage = 20
     static let maximumTargetSearchPages = 8
@@ -123,7 +135,6 @@ struct VideoDetailCommentsRenderSnapshot: Equatable {
     private(set) var commentsSignature: VideoDetailCommentListSignature
     var shouldShowEmptyCommentsState: Bool {
         guard didCompleteInitialLoad, comments.isEmpty, state == .loaded else { return false }
-        if let replyCount = detail?.stat?.reply { return replyCount == 0 && !hasMoreComments }
         return !hasMoreComments
     }
     var shouldShowCommentReloadPrompt: Bool {
@@ -640,12 +651,17 @@ extension VideoDetailViewModel {
         deepLinkCommentThreadAnchor = anchor
         commentListState.needsThreadReload = true
         let generation = commentPageLoadGeneration
-        let reloadTask = Task { @MainActor [weak self] in
-            guard let self, !self.isPlaybackInvalidatedForNavigation, self.commentPageLoadGeneration == generation
+        let token = UUID()
+        commentsLoadingToken = token
+        let reloadTask = Task(priority: .userInitiated) { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.clearCommentsLoadingTaskIfCurrent(token) }
+            guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation,
+                self.commentPageLoadGeneration == generation
             else { return }
             await self.loadInitialComments()
         }
-        trackBackgroundTask(reloadTask)
+        commentsLoadingTask = reloadTask
     }
     func dialogKey(root: Comment, reply: Comment) -> String {
         VideoDetailCommentThreadResolver.dialogKey(root: root, reply: reply)
@@ -818,26 +834,48 @@ extension VideoDetailViewModel {
         get { commentListState.lastPageLoadStartedAt }
         set { commentListState.lastPageLoadStartedAt = newValue }
     }
-    func loadMoreComments() async {
-        guard !commentState.isLoading, !commentLoadMoreState.isLoading, !commentsEnd else { return }
+    @discardableResult func loadMoreComments() async -> Bool {
+        guard !commentState.isLoading, !commentLoadMoreState.isLoading, !commentsEnd else { return false }
         let now = CACurrentMediaTime()
-        guard now - lastCommentPageLoadStartedAt >= 0.8 else { return }
-        if let totalReplyCount = detail.stat?.reply, totalReplyCount > 0, comments.count >= totalReplyCount {
-            commentsEnd = true
-            return
-        }
+        guard now - lastCommentPageLoadStartedAt >= 0.8 else { return false }
         lastCommentPageLoadStartedAt = now
         await loadCommentsPage(presentsErrors: false, emptyPageSkipLimit: 2)
+        return true
+    }
+    private func runDirectCommentLoadTask(
+        priority: TaskPriority = .userInitiated,
+        _ operation: @escaping @MainActor () async -> Void
+    ) async {
+        cancelCommentsLoadingTask()
+        let token = UUID()
+        commentsLoadingToken = token
+        let task = Task(priority: priority) { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.clearCommentsLoadingTaskIfCurrent(token) }
+            await operation()
+        }
+        commentsLoadingTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                if self?.commentsLoadingToken == token {
+                    task.cancel()
+                }
+            }
+        }
     }
     func retryComments() async {
-        cancelCommentsLoadingTask()
-        await loadInitialComments(bypassCache: true)
+        await runDirectCommentLoadTask { [weak self] in
+            await self?.loadInitialComments(bypassCache: true)
+        }
     }
     func selectCommentSort(_ sort: CommentSort) async {
         guard selectedCommentSort != sort else { return }
         selectedCommentSort = sort
-        cancelCommentsLoadingTask()
-        await loadInitialComments()
+        await runDirectCommentLoadTask { [weak self] in
+            await self?.loadInitialComments()
+        }
     }
     func resetCommentStateAfterCancellation(isInitialPage: Bool, wasLoadingMore: Bool) {
         if comments.isEmpty, isInitialPage, !didCompleteInitialCommentLoad {
@@ -915,11 +953,11 @@ extension VideoDetailViewModel {
                     return
                 }
                 applyLoadedCommentPage(page, isInitialPage: isInitialPage)
-                if isInitialPage {
+                let pageComments = (page.topReplies ?? []) + (page.replies ?? [])
+                if isInitialPage, !pageComments.isEmpty || page.cursor?.isEnd == true {
                     BiliCommentFirstPageCache.shared.store(
                         page, oid: target.oid, type: target.type, sort: sort, accountIdentity: accountIdentity)
                 }
-                let pageComments = (page.topReplies ?? []) + (page.replies ?? [])
                 scheduleCommentMediaPrefetch(for: pageComments)
                 let pageImageCount = pageComments.reduce(0) { $0 + ($1.content?.pictures.count ?? 0) }
                 PlayerMetricsLog.record(
@@ -1042,8 +1080,10 @@ extension VideoDetailViewModel {
         } else if isInitialPage {
             commentListState.foldCard = nil
         }
-        commentListState.cursor = page.cursor?.effectiveNext ?? ""
-        commentListState.end = page.cursor?.isEnd ?? ((page.replies ?? []).isEmpty && commentListState.cursor.isEmpty)
+        let nextCursor = page.cursor?.nextOffset?.trimmedNil ?? page.cursor?.next?.trimmedNil ?? ""
+        let resolvedEnd = page.cursor?.isEnd ?? ((page.replies ?? []).isEmpty && nextCursor.isEmpty)
+        commentListState.end = resolvedEnd
+        commentListState.cursor = resolvedEnd ? "" : nextCursor
         if isInitialPage { commentListState.didCompleteInitialLoad = true }
         commentListState.state = .loaded
         commentListState.loadMoreState = .idle
@@ -1093,12 +1133,16 @@ extension VideoDetailViewModel {
                     key.hasPrefix("dialog-\(rootID)-") || key.hasPrefix("parent-\(rootID)-")
                     || key.hasPrefix("reply-\(rootID)-")
                 guard belongsToRoot, let existing = dialogThreads[key] else { return false }
-                if let submittedDialog = submitted.dialogID, submittedDialog > 0,
-                    key == "dialog-\(rootID)-\(submittedDialog)"
-                {
+                if let submittedDialog = submitted.dialogID, submittedDialog > 0 {
+                    if key == "dialog-\(rootID)-\(submittedDialog)" { return true }
+                    if let parentID = target.parentID, parentID != rootID {
+                        return key == "parent-\(rootID)-\(parentID)" || key == "reply-\(rootID)-\(parentID)"
+                    }
+                    return false
+                }
+                if let parentID = target.parentID, parentID != rootID, existing.contains(where: { $0.id == parentID }) {
                     return true
                 }
-                if let parentID = target.parentID, existing.contains(where: { $0.id == parentID }) { return true }
                 return false
             }
             if !matchingKeys.isEmpty {
@@ -1208,18 +1252,27 @@ extension VideoDetailViewModel {
         guard let target = commentTarget, let foldCard = replyThreadFoldCards[comment.id],
             !replyThreadLoadingFoldIDs.contains(comment.id)
         else { return }
-        let token = beginReplyThreadLoad(for: comment.id)
+        let token = beginReplyThreadFoldLoad(for: comment.id)
         replyThreadLoadingFoldIDs.insert(comment.id)
         defer {
             replyThreadLoadingFoldIDs.remove(comment.id)
-            clearReplyThreadLoadIfCurrent(commentID: comment.id, token: token)
+            clearReplyThreadFoldLoadIfCurrent(commentID: comment.id, token: token)
         }
         do {
             let page = try await api.fetchFoldedComments(oid: target.oid, type: target.type, foldCard: foldCard)
-            guard isCurrentReplyThreadLoad(commentID: comment.id, token: token, target: target) else { return }
+            guard isCurrentReplyThreadFoldLoad(commentID: comment.id, token: token, target: target),
+                !Task.isCancelled
+            else { return }
+            let replies = filteredComments(page.replies ?? [])
             let existing = filteredComments(replyThreads[comment.id] ?? comment.replies ?? [])
-            replyThreads[comment.id] = uniqueComments(existing + filteredComments(page.replies ?? []))
-            replyThreadFoldCards[comment.id] = nil
+            replyThreads[comment.id] = uniqueComments(existing + replies)
+            let nextFoldOffset = page.cursor?.nextOffset?.trimmedNil ?? ""
+            if page.cursor?.isEnd == false, !nextFoldOffset.isEmpty, !replies.isEmpty {
+                replyThreadFoldCards[comment.id] = CommentFoldCard(
+                    bottomText: foldCard.bottomText, pageSize: foldCard.pageSize, offset: nextFoldOffset)
+            } else {
+                replyThreadFoldCards[comment.id] = nil
+            }
             if let title = page.subjectControl?.title, !title.isEmpty {
                 transientFeedbackToast = VideoDetailTransientToast(message: title)
             }
@@ -1327,6 +1380,7 @@ extension VideoDetailViewModel {
     }
     func clearCommentThreadLoads() {
         replyThreadLoadTokens.removeAll()
+        clearAllReplyThreadFoldLoadTokens()
         dialogThreadLoadTokens.removeAll()
     }
     func clearCommentThreadCaches(preservingRootID: Int? = nil) {
@@ -1339,6 +1393,9 @@ extension VideoDetailViewModel {
             replyThreadHasMore = keep(replyThreadHasMore)
             replyThreadFoldCards = keep(replyThreadFoldCards)
             replyThreadLoadingFoldIDs = replyThreadLoadingFoldIDs.contains(id) ? [id] : []
+            if let box = replyThreadFoldTokenBoxes.object(forKey: self) {
+                box.tokens = box.tokens[id].map { [id: $0] } ?? [:]
+            }
         } else {
             replyThreads = [:]
             replyThreadStates = [:]
@@ -1347,6 +1404,7 @@ extension VideoDetailViewModel {
             replyThreadHasMore = [:]
             replyThreadFoldCards = [:]
             replyThreadLoadingFoldIDs = []
+            clearAllReplyThreadFoldLoadTokens()
             deepLinkCommentThreadAnchor = nil
         }
         dialogThreads = [:]
@@ -1376,6 +1434,24 @@ extension VideoDetailViewModel {
     func clearReplyThreadLoadIfCurrent(commentID: Int, token: UUID) {
         guard replyThreadLoadTokens[commentID] == token else { return }
         replyThreadLoadTokens[commentID] = nil
+    }
+    @discardableResult private func beginReplyThreadFoldLoad(for commentID: Int) -> UUID {
+        let token = UUID()
+        let box = replyThreadFoldTokenBox(for: self)
+        box.tokens[commentID] = token
+        return token
+    }
+    private func isCurrentReplyThreadFoldLoad(commentID: Int, token: UUID, target: VideoDetailCommentTarget) -> Bool {
+        replyThreadFoldTokenBoxes.object(forKey: self)?.tokens[commentID] == token
+            && (comments.contains { $0.id == commentID } || replyThreadStates[commentID] != nil)
+            && isCurrentCommentTarget(target)
+    }
+    private func clearReplyThreadFoldLoadIfCurrent(commentID: Int, token: UUID) {
+        guard let box = replyThreadFoldTokenBoxes.object(forKey: self), box.tokens[commentID] == token else { return }
+        box.tokens[commentID] = nil
+    }
+    private func clearAllReplyThreadFoldLoadTokens() {
+        replyThreadFoldTokenBoxes.object(forKey: self)?.tokens.removeAll()
     }
     @discardableResult func beginDialogThreadLoad(for key: String) -> UUID {
         let token = UUID()
@@ -1552,6 +1628,7 @@ extension VideoDetailViewModel {
             if comments.isEmpty, !commentState.isLoading { commentState = .idle }
             return
         }
+        if let activeTask = commentsLoadingTask, !activeTask.isCancelled { return }
         if commentState.isLoading, commentsLoadingTask == nil { commentState = comments.isEmpty ? .idle : .loaded }
         guard comments.isEmpty, !commentState.isLoading else { return }
         if applyCachedInitialCommentPageIfAvailable(for: target, sort: selectedCommentSort) { return }
@@ -1569,9 +1646,8 @@ extension VideoDetailViewModel {
             guard let self else { return }
             defer { self.clearCommentsLoadingTaskIfCurrent(token) }
             if waitsForPlaybackStart {
-                guard await self.waitForPlaybackStartupRelease(acceptsFailure: true) != nil, !Task.isCancelled,
-                    !self.isPlaybackInvalidatedForNavigation
-                else { return }
+                _ = await self.waitForPlaybackStartupRelease(acceptsFailure: true)
+                guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation else { return }
             }
             await self.loadInitialComments()
         }
@@ -1585,7 +1661,7 @@ extension VideoDetailViewModel {
             BiliCommentFirstPageCache.shared.invalidate(oid: target.oid, type: target.type)
         }
         resetCommentStateForInitialLoad()
-        await loadCommentsPage(presentsErrors: true, bypassInitialCache: bypassCache)
+        await loadCommentsPage(presentsErrors: true, emptyPageSkipLimit: 2, bypassInitialCache: bypassCache)
     }
     func scheduleCommentMediaPrefetch(for incomingComments: [Comment]) {
         guard !incomingComments.isEmpty, !isPlaybackInvalidatedForNavigation else { return }

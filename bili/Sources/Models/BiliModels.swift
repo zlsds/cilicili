@@ -1835,6 +1835,7 @@ nonisolated struct CommentCursor: Decodable, Sendable {
     let next, nextOffset: String?
     let isEnd: Bool?
     var effectiveNext: String? { nextOffset?.trimmedNil ?? next?.trimmedNil }
+    var grpcNextOffset: String? { nextOffset?.trimmedNil }
     enum CodingKeys: String, CodingKey {
         case next, nextOffset = "next_offset", isEnd = "is_end", paginationReply = "pagination_reply"
     }
@@ -1981,7 +1982,7 @@ nonisolated struct Comment: Identifiable, Decodable, Hashable, Sendable {
     var canTranslate: Bool { translationSwitch == .showTranslation }
     var hasUpLikedCardLabel: Bool { cardLabels.contains { $0.textContent.trimmedNil == "UP主觉得很赞" } }
     var containsGoodsPromotion: Bool {
-        content?.containsGoodsPromotion == true || replies?.contains(where: \.containsGoodsPromotion) == true
+        content?.containsGoodsPromotion == true
     }
     var pinnedDynamicLinkTargets: PinnedDynamicLinkTargets {
         guard isPinned else { return PinnedDynamicLinkTargets(dynamicIDs: [], shortURLs: []) }

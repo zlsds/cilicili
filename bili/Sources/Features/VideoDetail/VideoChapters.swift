@@ -71,6 +71,7 @@ extension EnvironmentValues {
 /// Overlays only; the original continuous slider owns every gesture and all scrub math.
 struct PlayerChapterMarks: View {
     let stops: [Double]
+    var isHairline = false
     var body: some View {
         if !stops.isEmpty {
             GeometryReader { proxy in
@@ -84,8 +85,12 @@ struct PlayerChapterMarks: View {
                         previous = x
                     }
                 }
-                lines.stroke(.white.opacity(0.55), lineWidth: 3)
-                lines.stroke(.black.opacity(0.84), lineWidth: 2)
+                if isHairline {
+                    lines.stroke(.white.opacity(0.85), lineWidth: 1.5)
+                } else {
+                    lines.stroke(.white.opacity(0.55), lineWidth: 3)
+                    lines.stroke(.black.opacity(0.84), lineWidth: 2)
+                }
             }.allowsHitTesting(false).accessibilityHidden(true)
         }
     }

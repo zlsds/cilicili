@@ -62,9 +62,29 @@ nonisolated struct MPVDemuxerBufferConfiguration: Equatable, Sendable {
     let maxBytes: Int
     let maxBackBytes: Int
     let cacheSecs: Int
+    let hysteresisSecs: Int
+
+    init(maxBytes: Int, maxBackBytes: Int, cacheSecs: Int, hysteresisSecs: Int? = nil) {
+        self.maxBytes = maxBytes
+        self.maxBackBytes = maxBackBytes
+        self.cacheSecs = cacheSecs
+        self.hysteresisSecs = hysteresisSecs ?? MPVDemuxerBufferPolicy.hysteresisSecs(cacheSecs: cacheSecs)
+    }
 }
 
 nonisolated enum MPVDemuxerBufferPolicy {
+    static func cacheSecs(baseSecs: Int, playbackRate: Double, prefersConservativePlayback: Bool) -> Int {
+        let clampedBase = max(1, baseSecs)
+        let effectiveRate = playbackRate.isFinite ? max(1.0, playbackRate) : 1.0
+        let scaled = Int((Double(clampedBase) * effectiveRate).rounded())
+        let cap = prefersConservativePlayback ? 30 : 60
+        return min(cap, max(clampedBase, scaled))
+    }
+
+    static func hysteresisSecs(cacheSecs: Int) -> Int {
+        max(4, Int((Double(cacheSecs) / 1.5).rounded()))
+    }
+
     static func configuration(prefersConservativePlayback: Bool) -> MPVDemuxerBufferConfiguration {
         if prefersConservativePlayback {
             return MPVDemuxerBufferConfiguration(
@@ -77,6 +97,20 @@ nonisolated enum MPVDemuxerBufferPolicy {
             maxBackBytes: 16_777_216,
             cacheSecs: 20)
     }
+}
+
+nonisolated enum MPVGPUNextEfficiencyPolicy {
+    /// Lightweight `vo=gpu-next` scaling/post-processing options to cut GPU/thermal load
+    /// during 4K-to-phone downscaling at 90-120 fps while keeping native MoltenVK HDR/EDR intact.
+    static let startupOptions: [(String, String)] = [
+        ("scale", "bilinear"),
+        ("dscale", "bilinear"),
+        ("cscale", "bilinear"),
+        ("dither", "no"),
+        ("deband", "no"),
+        ("correct-downscaling", "no"),
+        ("sigmoid-upscaling", "no"),
+    ]
 }
 
 nonisolated enum MPVDisplaySyncPolicy {
@@ -522,6 +556,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var speedGeneration = MPVSpeedGenerationState()
         private var lastRequestedSpeed: Double = 1.0
         private var lastSpeedStatus: Int32 = 0
+        private var lastAppliedCacheSecs: Int = 0
+        private var lastAppliedHysteresisSecs: Int = 0
         private var isShutDown = false
         private var pacing: MPVPacingDiagnostics?
         private var pacingTimer: DispatchSourceTimer?
@@ -570,6 +606,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     Self.setOptionString(handle, "vo", "gpu-next")
                     Self.setOptionString(handle, "gpu-api", "vulkan")
                     Self.setOptionString(handle, "gpu-context", "moltenvk")
+                    for (option, value) in MPVGPUNextEfficiencyPolicy.startupOptions {
+                        Self.setOptionString(handle, option, value)
+                    }
                     Self.setOptionString(handle, "video-sync", MPVDisplaySyncPolicy.videoSync)
                     Self.setOptionString(handle, "display-fps-override", displayFPSOverride)
                     Self.setOptionString(handle, "hwdec", forceHardwareDecode ? "videotoolbox" : "auto")
@@ -594,6 +633,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     Self.setOptionString(handle, "demuxer-max-bytes", String(demuxerBuffer.maxBytes))
                     Self.setOptionString(handle, "demuxer-max-back-bytes", String(demuxerBuffer.maxBackBytes))
                     Self.setOptionString(handle, "cache-secs", String(demuxerBuffer.cacheSecs))
+                    Self.setOptionString(handle, "demuxer-hysteresis-secs", String(demuxerBuffer.hysteresisSecs))
+                    self.lastAppliedCacheSecs = demuxerBuffer.cacheSecs
+                    self.lastAppliedHysteresisSecs = demuxerBuffer.hysteresisSecs
                     Self.setOptionString(handle, "hr-seek", "yes")
                     Self.setOptionString(handle, "hr-seek-framedrop", "yes")
 
@@ -864,6 +906,23 @@ nonisolated private struct MPVLoadRequest: Sendable {
             if let mode = MPVFrameDropPolicy.mode(for: rate, speedStatus: status) {
                 Self.setPropertyString(handle, "framedrop", mode)
             }
+            if status >= 0 {
+                let prefersConservative = PlaybackEnvironment.current.shouldPreferConservativePlayback
+                let baseConfig = MPVDemuxerBufferPolicy.configuration(prefersConservativePlayback: prefersConservative)
+                let scaledCacheSecs = MPVDemuxerBufferPolicy.cacheSecs(
+                    baseSecs: baseConfig.cacheSecs,
+                    playbackRate: rate,
+                    prefersConservativePlayback: prefersConservative)
+                let scaledHysteresisSecs = MPVDemuxerBufferPolicy.hysteresisSecs(cacheSecs: scaledCacheSecs)
+                if scaledCacheSecs != self.lastAppliedCacheSecs {
+                    Self.setDoubleProperty(handle, "cache-secs", Double(scaledCacheSecs))
+                    self.lastAppliedCacheSecs = scaledCacheSecs
+                }
+                if scaledHysteresisSecs != self.lastAppliedHysteresisSecs {
+                    Self.setDoubleProperty(handle, "demuxer-hysteresis-secs", Double(scaledHysteresisSecs))
+                    self.lastAppliedHysteresisSecs = scaledHysteresisSecs
+                }
+            }
             return status
         }
 
@@ -996,6 +1055,56 @@ nonisolated private struct MPVLoadRequest: Sendable {
             return String(cString: ptr)
         }
 
+        private static func doubleProperty(_ handle: OpaquePointer, _ key: String) -> Double? {
+            var value: Double = 0
+            return mpv_get_property(handle, key, MPV_FORMAT_DOUBLE, &value) >= 0 ? value : nil
+        }
+
+        private static func flagProperty(_ handle: OpaquePointer, _ key: String) -> Bool? {
+            var value: Int32 = 0
+            return mpv_get_property(handle, key, MPV_FORMAT_FLAG, &value) >= 0 ? value != 0 : nil
+        }
+
+        private static func int64Property(_ handle: OpaquePointer, _ key: String) -> Int64? {
+            var value: Int64 = 0
+            return mpv_get_property(handle, key, MPV_FORMAT_INT64, &value) >= 0 ? value : nil
+        }
+
+        /// Proactively seed core state on `MPV_EVENT_FILE_LOADED` in case mpv coalesced
+        /// property-change notifications across consecutive identically-dimensioned videos.
+        /// Emitted before `.fileLoaded` so resumed `time-pos` never triggers first-frame early.
+        private static func seedCoreProperties(from handle: OpaquePointer, into batch: inout [MPVRuntimeEvent]) {
+            if let duration = doubleProperty(handle, MPVObservedProperty.duration.name),
+               duration.isFinite, duration > 0
+            {
+                batch.append(.duration(duration))
+            }
+            if let timePos = doubleProperty(handle, MPVObservedProperty.timePos.name),
+               timePos.isFinite, timePos >= 0
+            {
+                batch.append(.timePos(timePos))
+            }
+            if let cacheTime = doubleProperty(handle, MPVObservedProperty.demuxerCacheTime.name),
+               cacheTime.isFinite, cacheTime >= 0
+            {
+                batch.append(.demuxerCacheTime(cacheTime))
+            }
+            if let paused = flagProperty(handle, MPVObservedProperty.pause.name) {
+                batch.append(.pause(paused))
+            }
+            if let pausedForCache = flagProperty(handle, MPVObservedProperty.pausedForCache.name) {
+                batch.append(.pausedForCache(pausedForCache))
+            }
+            let width = int64Property(handle, MPVObservedProperty.videoWidth.name)
+                .flatMap { $0 > 0 ? Int($0) : nil }
+                ?? int64Property(handle, "dwidth").flatMap { $0 > 0 ? Int($0) : nil }
+            let height = int64Property(handle, MPVObservedProperty.videoHeight.name)
+                .flatMap { $0 > 0 ? Int($0) : nil }
+                ?? int64Property(handle, "dheight").flatMap { $0 > 0 ? Int($0) : nil }
+            if let width { batch.append(.videoWidth(width)) }
+            if let height { batch.append(.videoHeight(height)) }
+        }
+
         // mpv publishes FILE_LOADED after opening the external demuxer, not after
         // decoding audio. A selected track plus its decoded input format is the
         // signal; neither a track entry nor audible output is required by itself.
@@ -1099,6 +1208,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     }
                     return
                 case MPV_EVENT_FILE_LOADED:
+                    Self.seedCoreProperties(from: handle, into: &batch)
                     batch.append(.fileLoaded)
                     if audioRecoveryURL != nil, audioRecoveryDeadline == nil {
                         let now = DispatchTime.now()

@@ -945,9 +945,14 @@ extension VideoDetailViewModel {
         comments = []
         commentCursor = ""
         commentsEnd = false
+        commentFoldCard = nil
+        isLoadingFoldedComments = false
+        commentListState.subjectControl = nil
+        commentListState.lastPageLoadStartedAt = 0
         commentState = .idle
         commentLoadMoreState = .idle
         didCompleteInitialCommentLoad = false
+        replyPreviewHydrator.reset()
         resetCommentThreadStateForNewComments()
         cancelRelatedLoadingTask()
         cancelRelatedRefreshTask()

@@ -184,6 +184,7 @@ struct HomeFeedScrollView<FeedContent: View>: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.rootTabScrollRequest) private var rootTabScrollRequest
     @Environment(\.feedChromeTitleState) private var chromeTitleState
+    @Environment(\.isPagerPageActive) private var isPagerPageActive
     @State private var isAtTop = false
     @State private var trailingChromeClearance: CGFloat = 0
     @ObservedObject var viewModel: HomeViewModel
@@ -206,11 +207,11 @@ struct HomeFeedScrollView<FeedContent: View>: View {
                     ).frame(width: 0, height: 0)
                 }.background {
                     LowThresholdPullToRefreshBridge(
-                        isEnabled: !viewModel.isRefreshing && !viewModel.isUserRefreshing,
+                        isEnabled: isPagerPageActive && !viewModel.isRefreshing && !viewModel.isUserRefreshing,
                         action: viewModel.refreshFromUserPull
                     ).frame(width: 0, height: 0)
                 }.background { HomeNativeRefreshActionReader(store: nativeRefreshActionStore) }.background {
-                    HomeScrollsToTopBehavior(isEnabled: true).frame(width: 0, height: 0)
+                    HomeScrollsToTopBehavior(isEnabled: isPagerPageActive).frame(width: 0, height: 0)
                 }.background {
                     if let horizontalSwipeConfiguration {
                         HomeFeedHorizontalSwipeBridge(configuration: horizontalSwipeConfiguration)
@@ -238,12 +239,14 @@ struct HomeFeedScrollView<FeedContent: View>: View {
                 return HomeTitleScrollSample.quantized(sum: sum, insetsTop: geometry.contentInsets.top)
             } action: { _, sample in
                 if isAtTop != sample.isAtTop { isAtTop = sample.isAtTop }
-                if sample.sum > 24 { viewModel.markColdStartScrollInteractionIfNeeded() }
-                chromeTitleState?.update(
-                    scrollSum: sample.sum, insetsTop: sample.insetsTop,
-                    isRefreshing: viewModel.isRefreshing || viewModel.isUserRefreshing)
+                if isPagerPageActive, sample.sum > 24 { viewModel.markColdStartScrollInteractionIfNeeded() }
+                if isPagerPageActive {
+                    chromeTitleState?.update(
+                        scrollSum: sample.sum, insetsTop: sample.insetsTop,
+                        isRefreshing: viewModel.isRefreshing || viewModel.isUserRefreshing)
+                }
             }.onChange(of: rootTabScrollRequest) { _, request in
-                guard request != nil else { return }
+                guard request != nil, isPagerPageActive else { return }
                 if isAtTop {
                     if !viewModel.isRefreshing, !viewModel.isUserRefreshing {
                         scrollActions.requestProgrammaticRefresh()

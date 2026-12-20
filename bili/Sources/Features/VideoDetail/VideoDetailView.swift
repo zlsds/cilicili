@@ -225,7 +225,7 @@ private struct VideoDetailInitialContent: View {
                                 showsProgress: false)
                         }
                     }.overlay(alignment: .bottom) {
-                        if runtimeSettings.showsPinnedProgressBar {
+                        if runtimeSettings.bottomProgressBarMode != .never {
                             VideoDetailPinnedStaticProgressTrack(progress: 0).accessibilityHidden(true).frame(
                                 width: width, height: VideoDetailPinnedProgressBar.height)
                         }

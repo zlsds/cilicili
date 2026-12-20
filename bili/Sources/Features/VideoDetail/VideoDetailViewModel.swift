@@ -195,6 +195,7 @@ extension UIApplication {
             if oldValue.bvid != detail.bvid {
                 subtitleRenderStore.invalidateTrackLoad()
                 chapterStore.reset()
+                endedOverlayController.reset()
                 portraitFeed?.synchronizeCurrentVideo(detail)
             }
             if let subject = portraitComments.subject,
@@ -236,6 +237,9 @@ extension UIApplication {
         didSet {
             relatedRenderStore.updateRelated(related)
             portraitFeed?.appendRelatedVideosIfNeeded(playbackRelatedRecommendations, for: detail.bvid)
+            if endedOverlayController.mode.isVisible {
+                refreshEndedOverlayCandidatesIfVisible()
+            }
         }
     }
     var playbackRelatedRecommendations: [VideoItem] { Self.playbackQueueRelated(from: related) }
@@ -275,6 +279,7 @@ extension UIApplication {
             if oldValue != selectedCID {
                 subtitleRenderStore.invalidateTrackLoad()
                 chapterStore.reset()
+                endedOverlayController.reset()
             }
             scheduleRenderStoreSync(.playback)
         }
@@ -293,7 +298,10 @@ extension UIApplication {
     @Published var isSwitchingPlayQuality = false { didSet { scheduleRenderStoreSync(.playback) } }
     @Published var pendingPlayVariantID: String? { didSet { scheduleRenderStoreSync(.playback) } }
     @Published var playbackContentMode: PlayerPlaybackContentMode = .video {
-        didSet { scheduleRenderStoreSync([.playback, .networkDiagnostics, .danmaku]) }
+        didSet {
+            if playbackContentMode == .audioOnly { endedOverlayController.reset() }
+            scheduleRenderStoreSync([.playback, .networkDiagnostics, .danmaku])
+        }
     }
     @Published var isSwitchingVideoListenMode = false { didSet { scheduleRenderStoreSync(.playback) } }
     @Published var isShowingSubtitleSelection = false
@@ -351,11 +359,35 @@ extension UIApplication {
     @Published var favoriteFolders: [FavoriteFolder] = [] { didSet { scheduleRenderStoreSync(.favoriteFolder) } }
     @Published var favoriteFolderState: LoadingState = .idle { didSet { scheduleRenderStoreSync(.favoriteFolder) } }
     let playbackSession = PlaybackSession()
+    let endedOverlayController = PlayerEndedOverlayController()
     var stablePlayerIdentity: String?
     var stablePlayerErrorCancellable, stablePlayerFirstFrameCancellable: AnyCancellable?
+    var stablePlayerEndedResetCancellables: Set<AnyCancellable> = []
     @Published var stablePlayerViewModel: PlayerStateViewModel? {
         didSet {
             playbackSession.replaceActivePlayer(with: stablePlayerViewModel)
+            stablePlayerEndedResetCancellables.removeAll()
+            if let player = stablePlayerViewModel {
+                player.$isPlaying
+                    .removeDuplicates()
+                    .filter { $0 }
+                    .sink { [weak self] _ in
+                        self?.endedOverlayController.reset()
+                    }
+                    .store(in: &stablePlayerEndedResetCancellables)
+                player.$isUserSeeking
+                    .removeDuplicates()
+                    .filter { $0 }
+                    .sink { [weak self] _ in
+                        self?.endedOverlayController.reset()
+                    }
+                    .store(in: &stablePlayerEndedResetCancellables)
+                player.playbackClock.explicitSeekPublisher
+                    .sink { [weak self] _ in
+                        self?.endedOverlayController.reset()
+                    }
+                    .store(in: &stablePlayerEndedResetCancellables)
+            }
             cleanupStablePlaybackBeforeDeinit = stablePlayerViewModel.map { player in
                 { Task { @MainActor [player] in player.stop(reason: .deallocated) } }
             }
@@ -901,6 +933,7 @@ extension UIApplication {
         return startupPlayURLGeneration
     }
     func cancelBackgroundTasks() {
+        endedOverlayController.reset()
         backgroundTasks.values.forEach { $0.cancel() }
         backgroundTasks.removeAll()
         danmakuPrefetchTask?.cancel()

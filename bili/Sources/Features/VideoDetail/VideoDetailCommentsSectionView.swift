@@ -267,6 +267,7 @@ struct VideoDetailCommentsSectionActions {
     let selectCommentSort: (CommentSort) async -> Void
     let retryComments: () async -> Void
     let loadMoreComments: () async -> Void
+    var loadMoreCommentsDidStart: (() async -> Bool)? = nil
     var loadFoldedComments: () async -> Void = {}
     let showReplies: (Comment) -> Void
     var showReplyInThread: ((Comment, Comment) -> Void)? = nil
@@ -286,7 +287,8 @@ struct VideoDetailCommentsSectionActions {
             },
             selectCommentSort: { [weak viewModel] sort in await viewModel?.selectCommentSort(sort) },
             retryComments: { [weak viewModel] in await viewModel?.retryComments() },
-            loadMoreComments: { [weak viewModel] in await viewModel?.loadMoreComments() },
+            loadMoreComments: { [weak viewModel] in _ = await viewModel?.loadMoreComments() },
+            loadMoreCommentsDidStart: { [weak viewModel] in await viewModel?.loadMoreComments() ?? false },
             loadFoldedComments: { [weak viewModel] in await viewModel?.loadFoldedComments() }, showReplies: onReply,
             showReplyInThread: onReplyInThread, replyToComment: onComposeReply,
             openCommentComposer: onOpenCommentComposer, showAllComments: nil,
@@ -298,6 +300,18 @@ struct VideoDetailCommentsSectionActions {
     @MainActor func selectCommentSortAction(_ sort: CommentSort) { Task { await selectCommentSort(sort) } }
     @MainActor func retryCommentsAction() { Task { await retryComments() } }
     @MainActor func loadMoreCommentsAction() { Task { await loadMoreComments() } }
+    @MainActor func loadMoreCommentsAction(onDeclined: @escaping @MainActor () -> Void) {
+        Task {
+            let started: Bool
+            if let loadMoreCommentsDidStart {
+                started = await loadMoreCommentsDidStart()
+            } else {
+                await loadMoreComments()
+                started = true
+            }
+            if !started { onDeclined() }
+        }
+    }
     @MainActor func loadFoldedCommentsAction() { Task { await loadFoldedComments() } }
 }
 
@@ -412,7 +426,9 @@ private struct CommentsSectionView: View {
     var body: some View {
         let pad = standardHorizontalInset
         let likeButtonTrailingPad = max((commentsTrailingInset ?? pad) - pad, 0)
-        let shouldShowLoading = store.state.isLoading || store.state == .idle
+        let hasCommentTarget = store.detail.map { VideoDetailCommentTarget(detail: $0) != nil } ?? true
+        let shouldShowLoading =
+            store.state.isLoading || (store.state == .idle && !store.didCompleteInitialLoad && hasCommentTarget)
         let state = CommentsSectionContentState(store: store, shouldShowLoadingPlaceholder: shouldShowLoading)
         VStack(alignment: .leading, spacing: 10) {
             CommentHeaderBar(

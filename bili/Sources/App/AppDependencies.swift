@@ -10,7 +10,8 @@ import UIKit
     let accountMessageService: AccountMessageService
     let sponsorBlockService: SponsorBlockService
     let appUpdateStore: AppUpdateStore
-    private var initialHomeViewModel: HomeViewModel?
+    private var primaryHomeMode: HomeFeedMode?
+    private var homeViewModelsByMode: [HomeFeedMode: HomeViewModel] = [:]
     private let networkMetricsRecorder: BiliNetworkMetricsRecorder
     private var sessionCancellables = Set<AnyCancellable>()
     private var hasScheduledStartupWork = false
@@ -154,10 +155,17 @@ import UIKit
         return !(feedSource == .web && guestModeEnabled)
     }
     func resolveHomeViewModel(initialMode: HomeFeedMode) -> HomeViewModel {
-        if let existing = initialHomeViewModel { return existing }
+        if let primaryHomeMode, let existing = homeViewModelsByMode[primaryHomeMode] { return existing }
+        let model = resolveHomeViewModel(for: initialMode)
+        primaryHomeMode = initialMode
+        return model
+    }
+    func resolveHomeViewModel(for mode: HomeFeedMode) -> HomeViewModel {
+        if let existing = homeViewModelsByMode[mode] { return existing }
         let model = HomeViewModel(
-            api: api, libraryStore: libraryStore, sessionStore: sessionStore, initialMode: initialMode)
-        initialHomeViewModel = model
+            api: api, libraryStore: libraryStore, sessionStore: sessionStore, initialMode: mode)
+        homeViewModelsByMode[mode] = model
+        if primaryHomeMode == nil { primaryHomeMode = mode }
         return model
     }
     func refreshPlaybackCDNProbeOnAppActivationIfNeeded() {

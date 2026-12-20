@@ -112,6 +112,8 @@ struct RootTabView: View {
     @State var selectedTab = Self.initialTab == .live ? .home : Self.initialTab.appTab
     @State var showsHomeLiveFeed =
         Self.initialTab == .live || (Self.initialTab.appTab == .home && Self.initialBaseHomeSelection() == .live)
+    @State var selectedHomeFeedMode: HomeFeedMode =
+        Self.initialBaseHomeSelection() == .feed(.popular) ? .popular : .recommend
     @State var rootTabScrollRequests: [AppTab: RootTabScrollRequest] = [:]
     @State var homeNavigationPath = NavigationPath()
     @State var searchNavigationPath = NavigationPath()
@@ -635,10 +637,10 @@ struct RootTabView: View {
         case .home:
             let viewModel =
                 homeViewModelHolder.viewModel
-                ?? dependencies.resolveHomeViewModel(
-                    initialMode: Self.initialBaseHomeSelection() == .feed(.popular) ? .popular : .recommend)
+                ?? dependencies.resolveHomeViewModel(for: .recommend)
             HomeView(
                 viewModel: viewModel, detailPath: detailPath, showsLiveFeed: $showsHomeLiveFeed,
+                selectedMode: $selectedHomeFeedMode,
                 actionStore: homeActionStore,
                 launchConfiguration: HomeFeedLaunchConfiguration(
                     autoOpenDetail: shouldAutoOpenDetail, startVideo: startBVID.map(Self.seedVideo),
@@ -828,18 +830,9 @@ struct RootTabView: View {
         switch selection {
         case .feed(let mode):
             showsHomeLiveFeed = false
-            if let viewModel = homeViewModelHolder.viewModel {
-                homeActionStore.mode.switchMode(
-                    mode, viewModel: viewModel, scrollActions: homeActionStore.scroll,
-                    nativeRefreshActionStore: homeActionStore.nativeRefresh)
-            } else {
-                let viewModel = dependencies.resolveHomeViewModel(initialMode: mode)
-                homeViewModelHolder.viewModel = viewModel
-                if viewModel.mode != mode {
-                    homeActionStore.mode.switchMode(
-                        mode, viewModel: viewModel, scrollActions: homeActionStore.scroll,
-                        nativeRefreshActionStore: homeActionStore.nativeRefresh)
-                }
+            selectedHomeFeedMode = mode
+            if homeViewModelHolder.viewModel == nil {
+                homeViewModelHolder.viewModel = dependencies.resolveHomeViewModel(for: .recommend)
             }
         case .live:
             showsHomeLiveFeed = true

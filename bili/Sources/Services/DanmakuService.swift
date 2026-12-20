@@ -1496,14 +1496,14 @@ nonisolated enum BiliListenerPlaylistCodec {
         let profile = BiliAppSigner.Profile.androidHD
         let sessionID = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
         let build = UInt64(profile.build) ?? 2_001_100
-        let resolvedBuvid = buvid.isEmpty ? "11111111111111111111111111111111" : buvid
+        let resolvedBuvid = buvid.trimmingCharacters(in: .whitespacesAndNewlines)
         var device = BiliProtoWriter()
         device.appendVarint(field: 1, value: 5)
         device.appendVarint(field: 2, value: build)
-        for (f, v) in [(3, resolvedBuvid), (4, profile.mobiApp), (5, profile.platform), (6, "android"),
-            (7, profile.channel), (8, "android"), (9, "android"), (10, "15"), (13, profile.appVersion)] {
-            device.appendString(field: f, value: v)
-        }
+        var deviceStrings: [(Int, String)] = [(4, profile.mobiApp), (5, profile.platform), (6, "android"),
+            (7, profile.channel), (8, "android"), (9, "android"), (10, "15"), (13, profile.appVersion)]
+        if !resolvedBuvid.isEmpty { deviceStrings.insert((3, resolvedBuvid), at: 0) }
+        for (f, v) in deviceStrings { device.appendString(field: f, value: v) }
         var network = BiliProtoWriter()
         network.appendVarint(field: 1,
             value: networkClass == .wifi ? 1 : ((networkClass == .cellular || networkClass == .constrained) ? 2 : 0))
@@ -1525,17 +1525,18 @@ nonisolated enum BiliListenerPlaylistCodec {
         metadata.appendString(field: 3, value: "android")
         metadata.appendVarint(field: 4, value: build)
         metadata.appendString(field: 5, value: profile.channel)
-        metadata.appendString(field: 6, value: resolvedBuvid)
+        if !resolvedBuvid.isEmpty { metadata.appendString(field: 6, value: resolvedBuvid) }
         metadata.appendString(field: 7, value: profile.platform)
         var headers: [String: String] = ["Accept": "application/grpc", "Content-Type": "application/grpc",
-            "grpc-encoding": "gzip", "grpc-accept-encoding": "gzip,identity", "gzip-accept-encoding": "gzip,identity",
-            "grpc-timeout": "15S", "buvid": resolvedBuvid, "bili-http-engine": "cronet", "x-bili-gaia-vtoken": "",
+            "grpc-accept-encoding": "gzip,identity",
+            "grpc-timeout": "15S", "bili-http-engine": "cronet", "x-bili-gaia-vtoken": "",
             "x-bili-aurora-zone": "", "x-bili-trace-id": traceID, "x-bili-exps-bin": "",
             "x-bili-device-bin": device.data.base64EncodedString(),
             "x-bili-network-bin": network.data.base64EncodedString(),
             "x-bili-locale-bin": locale.data.base64EncodedString(),
             "x-bili-fawkes-req-bin": fawkes.data.base64EncodedString(),
             "x-bili-metadata-bin": metadata.data.base64EncodedString()]
+        if !resolvedBuvid.isEmpty { headers["buvid"] = resolvedBuvid }
         if !accessKey.isEmpty { headers["authorization"] = "identify_v1 \(accessKey)" }
         return headers
     }

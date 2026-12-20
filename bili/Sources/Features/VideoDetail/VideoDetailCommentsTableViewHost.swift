@@ -693,7 +693,7 @@ private struct VideoDetailCommentRowHostView: View {
             snapshot.appendSections([SectionID.main])
             snapshot.appendItems(items)
             if sortChanged {
-                pendingVirtualOffset = max(0, (tableView?.contentOffset.y ?? 0) + (tableView?.contentInset.top ?? 0))
+                pendingVirtualOffset = 0
             }
             if reloadData || sortChanged {
                 dataSource.applySnapshotUsingReloadData(snapshot)
@@ -728,8 +728,9 @@ private struct VideoDetailCommentRowHostView: View {
             -> [Item]
         {
             var items: [Item] = props.showsInlineHeader ? [.header] : []
+            let hasCommentTarget = store.detail.map { VideoDetailCommentTarget(detail: $0) != nil } ?? true
             let shouldShowLoadingPlaceholder =
-                store.state.isLoading || (store.state == .idle && !store.didCompleteInitialLoad)
+                store.state.isLoading || (store.state == .idle && !store.didCompleteInitialLoad && hasCommentTarget)
             let contentState = CommentsSectionContentState(
                 store: store, shouldShowLoadingPlaceholder: shouldShowLoadingPlaceholder)
             switch contentState {
@@ -892,7 +893,11 @@ private struct VideoDetailCommentRowHostView: View {
             let items = makeItems(store: props.store, itemsByID: itemsByID)
             seedMissingItems(
                 items: items, width: width, forceEvenIfInactive: props.tabSwipeDriver?.isTransitionActive == true)
-            tableView.reloadData()
+            if let dataSource {
+                dataSource.applySnapshotUsingReloadData(dataSource.snapshot())
+            } else {
+                tableView.reloadData()
+            }
         }
         private func handleEmptyStateHeightChangeIfAny(in tableView: UITableView) {
             let targetHeight = emptyStateMinimumHeight
@@ -990,7 +995,11 @@ private struct VideoDetailCommentRowHostView: View {
             guard requestedLoadMoreToken != token else { return }
             requestedLoadMoreToken = token
             if Self.logsHeightDebug { NSLog("CILICILI-HEIGHT loadMoreRequest count=%d", token) }
-            props.actions.loadMoreCommentsAction()
+            props.actions.loadMoreCommentsAction { [weak self] in
+                if self?.requestedLoadMoreToken == token {
+                    self?.requestedLoadMoreToken = nil
+                }
+            }
         }
         func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
             guard let item = dataSource?.itemIdentifier(for: indexPath) else { return UITableView.automaticDimension }

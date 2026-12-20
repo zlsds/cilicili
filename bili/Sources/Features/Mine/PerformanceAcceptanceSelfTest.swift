@@ -1029,7 +1029,7 @@ nonisolated enum PerformanceAcceptancePlayerLogAnalyzer {
         let deviceSupportsAV1 = PlaybackCodecPolicy.canDecodeAV1
         let activeOrder = libraryStore.videoCodecPreference.codecOrder
         let policyValid =
-            av1SupportedOrder == [.av1, .hevc, .h264] && av1UnsupportedOrder == [.hevc, .h264]
+            av1SupportedOrder == [.hevc, .h264, .av1] && av1UnsupportedOrder == [.hevc, .h264]
             && strippedStoredOrder == [.hevc, .h264] && (deviceSupportsAV1 || !activeOrder.contains(.av1))
         let activeOrderText = activeOrder.map(\.title).joined(separator: "→")
         let defaultOrderText = VideoCodecPreference.defaultValue.codecOrder.map(\.title).joined(separator: "→")

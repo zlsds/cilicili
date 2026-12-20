@@ -181,6 +181,8 @@ struct HomeTopBar: ToolbarContent {
     let onRefreshLive: () -> Void
     let onSelect: (HomePageSelection) -> Void
     var onOpenPortraitStream: (() -> Void)? = nil
+    var channelMotion: PagerIndicatorMotion? = nil
+    var feedModes: [HomeFeedMode] = []
     var body: some ToolbarContent {
         if !usesDuoVerticalBar {
             let usesSystemGlass = titleState.isCompactPillActive
@@ -191,7 +193,8 @@ struct HomeTopBar: ToolbarContent {
                     usesToolbarOpticalLeadingInset: !usesSystemGlass,
                     usesSystemGlassCompactPill: usesSystemGlass, onSelect: onSelect,
                     onOpenPortraitStream: onOpenPortraitStream,
-                    onOpenRootPage: actions.onOpenRootPage)
+                    onOpenRootPage: actions.onOpenRootPage,
+                    channelMotion: channelMotion, feedModes: feedModes)
             }
             .sharedBackgroundVisibility(usesSystemGlass ? .automatic : .hidden)
         }
@@ -219,15 +222,22 @@ struct RootTitleSwitcherLabel: View {
     @ObservedObject var state: FeedChromeTitleState
     var usesToolbarOpticalLeadingInset = false
     var usesSystemGlassCompactPill = false
+    var channelMotion: PagerIndicatorMotion? = nil
+    var feedModes: [HomeFeedMode] = []
+    private var usesContinuousChannelTitle: Bool { channelMotion != nil && feedModes.count > 1 }
     var body: some View {
         let progress = state.progress
         if usesSystemGlassCompactPill {
             HStack(spacing: 4) {
-                Text(title)
-                    .font(.system(size: 16.5, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                if let channelMotion, usesContinuousChannelTitle {
+                    HomePagerCompactTitleText(feedModes: feedModes, motion: channelMotion)
+                } else {
+                    Text(title)
+                        .font(.system(size: 16.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
                 Image(systemName: "chevron.down")
                     .font(.system(size: RootTitleSwitcherPolicy.compactChevronPointSize, weight: .bold))
                     .foregroundStyle(.secondary)
@@ -240,17 +250,27 @@ struct RootTitleSwitcherLabel: View {
             let leadingOpticalOffsetX: CGFloat =
                 usesToolbarOpticalLeadingInset ? RootTitleSwitcherPolicy.toolbarOpticalLeadingOffsetX : 0
             ZStack(alignment: .leading) {
-                HStack(spacing: 5) {
-                    Text(title)
-                        .appTypography(.pageTitle, fallback: .largeTitle.bold())
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                        .fixedSize(horizontal: true, vertical: false)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: RootTitleSwitcherPolicy.restingChevronPointSize, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        if let channelMotion, usesContinuousChannelTitle {
+                            HomePagerRestingTitleText(feedModes: feedModes, motion: channelMotion)
+                        } else {
+                            Text(title)
+                                .appTypography(.pageTitle, fallback: .largeTitle.bold())
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: RootTitleSwitcherPolicy.restingChevronPointSize, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 2)
+                    }
+                    if let channelMotion, usesContinuousChannelTitle {
+                        HomeChannelCapsuleIndicator(count: feedModes.count, motion: channelMotion)
+                            .padding(.leading, 1)
+                    }
                 }
                 .offset(
                     x: leadingOpticalOffsetX,
@@ -260,11 +280,15 @@ struct RootTitleSwitcherLabel: View {
 
                 if compactOpacity > 0.01 {
                     HStack(spacing: 5) {
-                        Text(title)
-                            .font(.system(size: 16.5, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                        if let channelMotion, usesContinuousChannelTitle {
+                            HomePagerCompactTitleText(feedModes: feedModes, motion: channelMotion)
+                        } else {
+                            Text(title)
+                                .font(.system(size: 16.5, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                         Image(systemName: "chevron.down")
                             .font(.system(size: RootTitleSwitcherPolicy.compactChevronPointSize, weight: .bold))
                             .foregroundStyle(.secondary)
@@ -282,6 +306,51 @@ struct RootTitleSwitcherLabel: View {
     }
 }
 
+private struct HomePagerRestingTitleText: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let feedModes: [HomeFeedMode]
+    let motion: PagerIndicatorMotion
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            ForEach(Array(feedModes.enumerated()), id: \.element) { index, mode in
+                let distance = motion.progress - CGFloat(index)
+                let opacity = max(0, 1 - abs(distance) * 1.45)
+                Text(mode.title)
+                    .appTypography(.pageTitle, fallback: .largeTitle.bold())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .offset(x: reduceMotion ? 0 : -distance * 18)
+                    .opacity(Double(opacity))
+            }
+        }
+    }
+}
+
+private struct HomePagerCompactTitleText: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let feedModes: [HomeFeedMode]
+    let motion: PagerIndicatorMotion
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            ForEach(Array(feedModes.enumerated()), id: \.element) { index, mode in
+                let distance = motion.progress - CGFloat(index)
+                let opacity = max(0, 1 - abs(distance) * 1.45)
+                Text(mode.title)
+                    .font(.system(size: 16.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .offset(x: reduceMotion ? 0 : -distance * 10)
+                    .opacity(Double(opacity))
+            }
+        }
+    }
+}
+
 struct HomeTitleSwitcherMenu: View {
     let selection: HomePageSelection
     @ObservedObject var titleState: FeedChromeTitleState
@@ -292,6 +361,8 @@ struct HomeTitleSwitcherMenu: View {
     let onSelect: (HomePageSelection) -> Void
     var onOpenPortraitStream: (() -> Void)? = nil
     let onOpenRootPage: (AppTab) -> Void
+    var channelMotion: PagerIndicatorMotion? = nil
+    var feedModes: [HomeFeedMode] = []
     var body: some View {
         let menuOptions = HomePageOption.homeMenuOptions(
             from: visibleOptions, allowsPortraitStream: onOpenPortraitStream != nil)
@@ -337,7 +408,8 @@ struct HomeTitleSwitcherMenu: View {
                 RootTitleSwitcherLabel(
                     title: selection.title, state: titleState,
                     usesToolbarOpticalLeadingInset: usesToolbarOpticalLeadingInset,
-                    usesSystemGlassCompactPill: usesSystemGlassCompactPill)
+                    usesSystemGlassCompactPill: usesSystemGlassCompactPill,
+                    channelMotion: channelMotion, feedModes: feedModes)
             }
             .menuIndicator(.hidden)
             .tint(.primary)
