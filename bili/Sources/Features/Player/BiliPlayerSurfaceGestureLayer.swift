@@ -688,10 +688,14 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
     var onExitFullscreen: (() -> Void)? = nil
     var portraitFeedGestures: PlayerSurfacePortraitFeedGestures? = nil
     var onSurfaceSingleTap: (() -> Void)? = nil
+    var isDanmakuEnabled = true
+    var onToggleDanmaku: (() -> Void)? = nil
     @StateObject private var systemControlsController = PlayerSystemControlsController()
     @State private var verticalAdjustmentTarget: PlayerSurfaceVerticalAdjustmentTarget?
     @State private var verticalAdjustmentValue: Float?
     @State private var isVerticalAdjusting = false
+    @State private var danmakuToggleFeedbackEnabled: Bool?
+    @State private var danmakuToggleFeedbackDismissTask: Task<Void, Never>?
     @State private var threeZoneVerticalGestureOverride: Bool?
     @State private var pinchFullscreenGestureOverride: Bool?
     private var resolvedDuration: TimeInterval { viewModel.playbackClock.duration ?? viewModel.displayDuration ?? 0 }
@@ -707,7 +711,8 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                     guard !viewModel.isTerminated else { return }
                     viewModel.togglePlayback()
                     visibilityActions.showAndSchedule()
-                }, onBeginSpeedBoost: { speedBoostActions.beginIfNeeded() }, onUpdateSpeedBoost: { h, v in
+                }, onTwoFingerDoubleTap: onToggleDanmaku == nil ? nil : { handleTwoFingerDoubleTap() },
+                onBeginSpeedBoost: { speedBoostActions.beginIfNeeded() }, onUpdateSpeedBoost: { h, v in
                     speedBoostActions.updateGestureOffset(horizontalOffset: h, verticalOffset: v)
                 }, onEndSpeedBoost: { reason in speedBoostActions.end(reason: reason) },
                 onHorizontalSeekStart: { progress in
@@ -748,6 +753,7 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                     target == .brightness ? systemControlsController.displayBrightness
                         : systemControlsController.outputVolume
                 }, onVerticalAdjustmentBegan: { target, value in
+                    dismissDanmakuToggleFeedback()
                     if target == .volume {
                         systemControlsController.beginVolumeAdjustment()
                     }
@@ -779,6 +785,10 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                 )
                 .allowsHitTesting(false)
                 .transition(.opacity)
+            } else if let danmakuToggleFeedbackEnabled {
+                PlayerSurfaceDanmakuToggleIndicator(isEnabled: danmakuToggleFeedbackEnabled)
+                    .allowsHitTesting(false)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)))
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
             .onReceive(dependencies.libraryStore.$playerThreeZoneVerticalGestureEnabled.removeDuplicates()) { enabled in
@@ -788,6 +798,7 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                 if pinchFullscreenGestureOverride != enabled { pinchFullscreenGestureOverride = enabled }
             }.onDisappear {
                 systemControlsController.endVolumeAdjustment(cooldown: 0)
+                dismissDanmakuToggleFeedback()
                 seekPreviewModel.endScrub()
                 speedBoostActions.end(reason: .disappear)
             }.accessibilityElement().accessibilityLabel("播放器画面").accessibilityIdentifier("ui.player.surface")
@@ -798,6 +809,9 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                     handleSurfaceSingleTap()
                 }
             }.accessibilityActions {
+                if !isScreenLocked, onToggleDanmaku != nil {
+                    Button(isDanmakuEnabled ? "关闭弹幕" : "开启弹幕") { handleTwoFingerDoubleTap() }
+                }
                 if let portraitFeedGestures, !isScreenLocked {
                     Button("下一个视频") { portraitFeedGestures.onAccessibilityPage(.next) }
                     Button("上一个视频") { portraitFeedGestures.onAccessibilityPage(.previous) }
@@ -812,6 +826,39 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
         guard !viewModel.isTerminated else { return }
         Self.routeSurfaceSingleTap(overrideAction: onSurfaceSingleTap, toggleControls: visibilityActions.toggle)
     }
+
+    private func handleTwoFingerDoubleTap() {
+        guard !viewModel.isTerminated, !isScreenLocked, let onToggleDanmaku else { return }
+        let nextEnabled = !isDanmakuEnabled
+        Haptics.light()
+        onToggleDanmaku()
+        presentDanmakuToggleFeedback(isEnabled: nextEnabled)
+        AccessibilityNotification.Announcement(nextEnabled ? "弹幕已开启" : "弹幕已关闭").post()
+    }
+
+    private func presentDanmakuToggleFeedback(isEnabled: Bool) {
+        danmakuToggleFeedbackDismissTask?.cancel()
+        if reduceMotion {
+            danmakuToggleFeedbackEnabled = isEnabled
+        } else {
+            withAnimation(.easeOut(duration: 0.14)) { danmakuToggleFeedbackEnabled = isEnabled }
+        }
+        danmakuToggleFeedbackDismissTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            if reduceMotion {
+                danmakuToggleFeedbackEnabled = nil
+            } else {
+                withAnimation(.easeIn(duration: 0.16)) { danmakuToggleFeedbackEnabled = nil }
+            }
+        }
+    }
+
+    private func dismissDanmakuToggleFeedback() {
+        danmakuToggleFeedbackDismissTask?.cancel()
+        danmakuToggleFeedbackDismissTask = nil
+        danmakuToggleFeedbackEnabled = nil
+    }
 }
 
 struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
@@ -819,6 +866,7 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
     let durationHint: TimeInterval?
     let canSeek, allowsDoubleTapPlaybackToggle: Bool
     let onSingleTap, onDoubleTap: () -> Void
+    var onTwoFingerDoubleTap: (() -> Void)? = nil
     let onBeginSpeedBoost: () -> Bool
     let onUpdateSpeedBoost: (CGFloat, CGFloat) -> Void
     let onEndSpeedBoost: (PlayerSpeedBoostEndReason) -> Void
@@ -860,6 +908,8 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
         private var parent: BiliPlayerUIKitSurfaceGestureOverlay
         private lazy var singleTapGesture = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap(_:)))
         private lazy var doubleTapGesture = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+        private lazy var twoFingerDoubleTapGesture = UITapGestureRecognizer(
+            target: self, action: #selector(handleTwoFingerDoubleTap(_:)))
         private lazy var panGesture = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         private lazy var longPressGesture = UILongPressGestureRecognizer(
             target: self, action: #selector(handleLongPress(_:)))
@@ -878,6 +928,7 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
         private var didTriggerPinchFullscreen = false
         private var wasScreenLocked = false
         private var hasRequiredDoubleTapFailure = false
+        private var hasRequiredTwoFingerDoubleTapFailure = false
         private var resignActiveCancellable: AnyCancellable?
         init(parent: BiliPlayerUIKitSurfaceGestureOverlay) {
             self.parent = parent
@@ -894,13 +945,15 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
             }
         }
         func install(on view: UIView) {
-            for tap in [singleTapGesture, doubleTapGesture] {
+            for tap in [singleTapGesture, doubleTapGesture, twoFingerDoubleTapGesture] {
                 tap.cancelsTouchesInView = false
                 tap.delaysTouchesBegan = false
                 tap.delegate = self
             }
             singleTapGesture.numberOfTapsRequired = 1
             doubleTapGesture.numberOfTapsRequired = 2
+            twoFingerDoubleTapGesture.numberOfTouchesRequired = 2
+            twoFingerDoubleTapGesture.numberOfTapsRequired = 2
             panGesture.maximumNumberOfTouches = 1
             panGesture.cancelsTouchesInView = true
             panGesture.delaysTouchesBegan = false
@@ -915,7 +968,10 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
             pinchGesture.cancelsTouchesInView = true
             pinchGesture.delaysTouchesBegan = false
             pinchGesture.delegate = self
-            for g in [singleTapGesture, doubleTapGesture, panGesture, longPressGesture, pinchGesture] {
+            for g in [
+                singleTapGesture, doubleTapGesture, twoFingerDoubleTapGesture, panGesture, longPressGesture,
+                pinchGesture,
+            ] {
                 view.addGestureRecognizer(g)
             }
             syncGestureConfig()
@@ -936,6 +992,14 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
             if parent.allowsDoubleTapPlaybackToggle, !hasRequiredDoubleTapFailure {
                 singleTapGesture.require(toFail: doubleTapGesture)
                 hasRequiredDoubleTapFailure = true
+            }
+            let twoFingerDoubleTapEnabled = allowsGestures && parent.onTwoFingerDoubleTap != nil
+            if twoFingerDoubleTapGesture.isEnabled != twoFingerDoubleTapEnabled {
+                twoFingerDoubleTapGesture.isEnabled = twoFingerDoubleTapEnabled
+            }
+            if parent.onTwoFingerDoubleTap != nil, !hasRequiredTwoFingerDoubleTapFailure {
+                singleTapGesture.require(toFail: twoFingerDoubleTapGesture)
+                hasRequiredTwoFingerDoubleTapFailure = true
             }
             if panGesture.isEnabled != allowsGestures { panGesture.isEnabled = allowsGestures }
             if longPressGesture.isEnabled != allowsGestures { longPressGesture.isEnabled = allowsGestures }
@@ -981,6 +1045,15 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
             if PlayerDoubleTapGesturePolicy.shouldTogglePlayback(locationX: location.x, width: view.bounds.width) {
                 parent.onDoubleTap()
             } else { parent.onSingleTap() }
+        }
+        @objc private func handleTwoFingerDoubleTap(_ gesture: UITapGestureRecognizer) {
+            guard gesture.state == .ended else { return }
+            triggerTwoFingerDoubleTapIfAllowed()
+        }
+        private func triggerTwoFingerDoubleTapIfAllowed() {
+            guard !parent.isScreenLocked, !isSpeedBoostActive, !isPanInteractionActive, !isPinchInteractionActive
+            else { return }
+            parent.onTwoFingerDoubleTap?()
         }
         @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
             switch gesture.state {
@@ -1269,6 +1342,10 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
         }
         #if DEBUG
             var debugLongPressGesture: UILongPressGestureRecognizer { longPressGesture }
+            var debugTwoFingerDoubleTapGesture: UITapGestureRecognizer { twoFingerDoubleTapGesture }
+            func debugTriggerTwoFingerDoubleTap() {
+                triggerTwoFingerDoubleTapIfAllowed()
+            }
             func debugRecordPanTouchBegan(at location: CGPoint) {
                 panTouchBeganLocation = location
             }
@@ -1334,6 +1411,10 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
         #endif
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             if parent.isScreenLocked, gestureRecognizer !== singleTapGesture { return false }
+            if gestureRecognizer === twoFingerDoubleTapGesture {
+                return parent.onTwoFingerDoubleTap != nil && !isSpeedBoostActive && !isPanInteractionActive
+                    && !isPinchInteractionActive
+            }
             if gestureRecognizer === panGesture, let view = gestureRecognizer.view {
                 let velocity = panGesture.velocity(in: view)
                 let startLocation = panTouchBeganLocation ?? panGesture.location(in: view)
@@ -1384,5 +1465,17 @@ struct PlayerSurfaceVerticalAdjustmentIndicator: View {
     let value: Float
     var body: some View {
         PlayerDialHUDOverlay(target: target, value: value)
+    }
+}
+
+struct PlayerSurfaceDanmakuToggleIndicator: View {
+    let isEnabled: Bool
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(isEnabled ? "DanmakuOn" : "DanmakuOff").font(.callout.weight(.semibold))
+            Text(isEnabled ? "弹幕已开" : "弹幕已关").font(.subheadline.weight(.semibold))
+        }.biliLiquidGlassForeground(shadowOpacity: 0.24).padding(.horizontal, 14).padding(.vertical, 10)
+            .biliPlayerLegibleClearGlass(interactive: false, in: Capsule())
+            .accessibilityElement(children: .ignore).accessibilityLabel(isEnabled ? "弹幕已开启" : "弹幕已关闭")
     }
 }

@@ -1,6 +1,19 @@
 # 开发接续状态
 
-更新于 2026-12-21（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+更新于 2026-12-22（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+
+## 2026-12-22 播放器双指双击开关弹幕与自定义弹幕 SF Symbol 统一接入（Build 1079，分支 `feat/lilite-polish-and-core-upgrades`）
+
+- **改动范围**（基于 `2e028e6e` Build `1078`，合入 `cilicili-20261222-012327.patch` 14 文件，手动三方合并 `BiliPlayerSurfaceGestureLayer.swift` 完整保留 Build 1075 按需音量 HUD 抑制与 `PlayerDialHUDOverlay`，并修复 2 路独立 Gemini Helium High 审计及编译检查发现的问题，6 处目标同步升至 `2.2.3 (1079)`）：
+  1. **播放器双指双击开关弹幕与胶囊反馈**（`BiliPlayerSurfaceGestureLayer.swift`、`VideoDetailShellSurfaceHost.swift`、`LiveRoomSurfaceCoordinatorView.swift`、`BiliPlayerView.swift`、`PlayerDoubleTapGesturePolicyTests.swift`）：
+     - 在 `BiliPlayerUIKitSurfaceGestureOverlay` 新增 `twoFingerDoubleTapGesture`（双指双击，`singleTapGesture.require(toFail:)` 仅在存在回调时建立，锁屏/听视频/听直播/手势进行中严格门控），配套 `PlayerSurfaceDanmakuToggleIndicator` 液态玻璃胶囊反馈、轻触觉与 VoiceOver 动作/播报。
+     - **审查与编译修复**：在 `onVerticalAdjustmentBegan` 同步调用 `dismissDanmakuToggleFeedback()` 防止短暂调亮度/音量后残留弹幕提示回闪；同步更新 `PlayerDoubleTapGesturePolicyTests` 适配 Build 1075 的 `onVerticalAdjustmentEnded: (Bool) -> Void`；修复 `LiveRoomSurfaceCoordinatorView.swift` 中 `.background(Color.clear)` SwiftUI 类型推断歧义并改为显式闭包 `{ viewModel.toggleDanmaku() }`。
+  2. **自定义弹幕开关 SF Symbol（`DanmakuOn.symbolset` / `DanmakuOff.symbolset`）全端替换**（`Assets.xcassets/DanmakuOn.symbolset`、`Assets.xcassets/DanmakuOff.symbolset`、`LivePlayerAccessory.swift`、`LiveRoomShellContentView.swift`、`PlayerNativeControls.swift`、`BiliPlayerView.swift`、`VideoDetailPlaybackSettingsMenu.swift`、`VideoDetailShellSurfaceHost.swift`、`VideoDanmakuSendingTests.swift`）：
+     - 新增符合 Template v3.0 规范（全 27 档字重×缩放层）的 `DanmakuOn`/`DanmakuOff` 自定义符号资产，替换点播与直播工具栏、设置菜单、快捷磁贴与长按菜单中的旧 `text.bubble`/`captions.bubble`。
+     - **P1 修复**：补齐 `VideoDetailShellSurfaceHost.swift` 中主播放器点播弹幕开关按钮 `VideoDetailDanmakuToggleButton` 的遗漏替换，移除旧 `text.bubble` + 手绘斜线 `Capsule`，与紧邻的 `DanmakuCompose` 图标保持视觉统一。
+- **独立审查（Gemini Helium High）**：2 路初审 + 独立终审 **PASS（0 P0 / 0 P1）**，硬红线全通过。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3，复用 `mpv_sim_stubs.o`）**：全量编译通过（含 `actool` 编译 `.symbolset`），7 组关联单测（`PlayerDoubleTapGesturePolicyTests`、`VideoDanmakuSendingTests` 含 `testDanmakuToggleCustomSymbolsLoadAsSymbolImages`、`PlayerControlsLayoutRedesignTests`、`PlayerVolumeHUDSuppressionTests`、`PlayerSurfaceVerticalAdjustmentPolicyTests`、`PlayerSpeedBoostPolicyTests`、`PlayerHUDAndComposerPolishTests`）**100% PASSED（0 失败）**。
+- **待真机验收**：即将提交、推送 `fork` 并经 `sideload-resign.py` 编译安装 `2.2.3 (1079)` 至 `Zeng’s iPhone` 与 `Duhan’s iPad`，实机验证点播/直播双指双击开关弹幕手势、提示胶囊避让音量/亮度调节以及全端 `DanmakuOn`/`DanmakuOff` 图标观感。
 
 ## 2026-12-21 首页零冷启闪刷 + 下次启动双缓冲预备缓存 + 首帧布局零闪变与 HLS 编译收口（Build 1078，分支 `feat/lilite-polish-and-core-upgrades`）
 

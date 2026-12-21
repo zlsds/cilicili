@@ -245,7 +245,7 @@ private struct LiveRoomPlainDanmakuTimeline: View {
         ZStack(alignment: .bottomTrailing) {
             if !isDanmakuEnabled || !renderState.snapshot.isEnabled {
                 ContentUnavailableView {
-                    Label("弹幕已关闭", systemImage: "text.bubble")
+                    Label("弹幕已关闭", image: "DanmakuOff")
                 } actions: {
                     Button("开启弹幕", action: onEnableDanmaku).buttonStyle(.bordered).controlSize(.large)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -883,7 +883,7 @@ struct LiveRoomPortraitPlaybackSettings: View {
                             Label {
                                 Text("弹幕设置").foregroundStyle(.primary)
                             } icon: {
-                                Image(systemName: "text.bubble").foregroundStyle(.secondary)
+                                Image("DanmakuOn").foregroundStyle(.secondary)
                             }
                             Spacer()
                             Text(danmakuSummary).font(.subheadline).foregroundStyle(.secondary)
@@ -939,7 +939,7 @@ private struct LiveRoomQuickActionsGrid: View {
     var body: some View {
         LazyVGrid(columns: columns, spacing: 8) {
             quickTile(title: viewModel.isDanmakuEnabled ? "弹幕已开" : "弹幕已关",
-                systemImage: viewModel.isDanmakuEnabled ? "text.bubble.fill" : "text.bubble",
+                systemImage: "", assetImage: viewModel.isDanmakuEnabled ? "DanmakuOn" : "DanmakuOff",
                 isActive: viewModel.isDanmakuEnabled, isToggle: true, action: viewModel.toggleDanmaku
             ).sensoryFeedback(.selection, trigger: viewModel.isDanmakuEnabled)
             quickTile(title: isCapturingScreenshot ? "保存中" : "截图", systemImage: "camera", isActive: false,
@@ -974,8 +974,8 @@ private struct LiveRoomQuickActionsGrid: View {
         }
     }
     private func quickTile(
-        title: String, systemImage: String, isActive: Bool, isToggle: Bool = false, isLoading: Bool = false,
-        isDisabled: Bool = false, action: @escaping () -> Void
+        title: String, systemImage: String, assetImage: String? = nil, isActive: Bool, isToggle: Bool = false,
+        isLoading: Bool = false, isDisabled: Bool = false, action: @escaping () -> Void
     ) -> some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         return Button(action: action) {
@@ -983,7 +983,8 @@ private struct LiveRoomQuickActionsGrid: View {
                 if isLoading {
                     ProgressView().controlSize(.small).frame(height: 18)
                 } else {
-                    Image(systemName: systemImage).font(.system(size: 18, weight: .medium)).frame(height: 18)
+                    (assetImage.map { Image($0) } ?? Image(systemName: systemImage))
+                        .font(.system(size: 18, weight: .medium)).frame(height: 18)
                         .accessibilityHidden(true)
                 }
                 Text(title).font(.caption2.weight(.medium)).monospacedDigit()
@@ -1232,7 +1233,7 @@ struct LiveRoomPlaybackSettingsPanel: View {
                     }.font(.subheadline)
                 }.tint(appTintColor).padding(.horizontal, 14).padding(.vertical, 10)
                 Divider().overlay(style.dividerColor)
-                actionRow(title: "弹幕设置", systemImage: "text.bubble",
+                actionRow(title: "弹幕设置", systemImage: "", assetImage: "DanmakuOn",
                     value: viewModel.isDanmakuEnabled ? "\(viewModel.danmakuSettings.danmakuKit.displayArea.title) 区域" : "已关闭",
                     action: onOpenDanmakuStyle)
                 Divider().overlay(style.dividerColor)
@@ -1267,14 +1268,14 @@ struct LiveRoomPlaybackSettingsPanel: View {
                 }.contentShape(Capsule())
         }.buttonStyle(.plain).accessibilityAddTraits(isSelected ? .isSelected : [])
     }
-    private func actionRow(title: String, systemImage: String, value: String?,
+    private func actionRow(title: String, systemImage: String, assetImage: String? = nil, value: String?,
         action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Label {
                     Text(title).foregroundStyle(.primary)
                 } icon: {
-                    Image(systemName: systemImage).foregroundStyle(.secondary)
+                    (assetImage.map { Image($0) } ?? Image(systemName: systemImage)).foregroundStyle(.secondary)
                 }.font(.subheadline)
                 Spacer(minLength: 8)
                 if let value, !value.isEmpty { Text(value).font(.caption).foregroundStyle(.secondary) }

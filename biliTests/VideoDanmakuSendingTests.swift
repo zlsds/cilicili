@@ -135,6 +135,16 @@ final class VideoDanmakuSendingTests: XCTestCase {
         XCTAssertGreaterThan(image?.size.width ?? 0, 10)
         XCTAssertGreaterThan(image?.size.height ?? 0, 10)
     }
+    @MainActor func testDanmakuToggleCustomSymbolsLoadAsSymbolImages() {
+        let symbolConfig = UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+        for name in ["DanmakuOn", "DanmakuOff"] {
+            let image = UIImage(named: name, in: .main, with: symbolConfig)
+            XCTAssertNotNil(image, "\(name) custom symbol must be compiled into app asset catalog")
+            XCTAssertTrue(image?.isSymbolImage == true, "\(name) must load as an SF Symbol template")
+            XCTAssertGreaterThan(image?.size.width ?? 0, 10)
+            XCTAssertGreaterThan(image?.size.height ?? 0, 10)
+        }
+    }
     @MainActor func testDanmakuComposerTextViewAutoGrowsAndClampsByOrientationMaxLines() {
         let textView = DanmakuComposerTextView(frame: CGRect(x: 0, y: 0, width: 220, height: 38))
         textView.placeholderLabel.text = "发条弹幕见证当下……"

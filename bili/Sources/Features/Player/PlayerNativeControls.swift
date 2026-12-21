@@ -241,12 +241,13 @@ struct BiliPlayerNativeControlsHost: View {
 struct PlayerNativeGlassIconButton: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let systemName, accessibilityLabel: String
+    var assetImageName: String? = nil
     var accessibilityIdentifier: String? = nil
     var usesSymbolReplaceTransition = false
     let metrics: PlayerNativeControlMetrics
     let action: () -> Void
     @ViewBuilder var body: some View {
-        let icon = Image(systemName: systemName)
+        let icon = (assetImageName.map { Image($0) } ?? Image(systemName: systemName))
             .font(.system(size: metrics.iconSize, weight: .semibold))
             .frame(width: metrics.controlHeight, height: metrics.controlHeight)
         let btn = Button(action: action) {
@@ -536,8 +537,9 @@ struct PlayerNativeControlButtonRow: View {
                 if !layout.isLive, let controlsAccessory { controlsAccessory.frame(height: metrics.controlHeight) }
                 if showsDanmakuButton {
                     PlayerNativeGlassIconButton(
-                        systemName: layout.isLive ? "gear" : (isDanmakuEnabled ? "text.bubble.fill" : "text.bubble"),
+                        systemName: "gear",
                         accessibilityLabel: layout.isLive ? "直播播放设置" : "弹幕设置",
+                        assetImageName: layout.isLive ? nil : (isDanmakuEnabled ? "DanmakuOn" : "DanmakuOff"),
                         accessibilityIdentifier: "ui.player.danmaku.toggle", metrics: metrics,
                         action: actions.onToggleDanmaku)
                 }

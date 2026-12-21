@@ -1839,7 +1839,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
         let isDanmakuEnabled = detailViewModel.danmakuRenderStore.isDanmakuEnabled
         items.append(
             UIMenu(
-                title: "弹幕", image: UIImage(systemName: isDanmakuEnabled ? "captions.bubble.fill" : "captions.bubble"),
+                title: "弹幕", image: UIImage(named: isDanmakuEnabled ? "DanmakuOn" : "DanmakuOff"),
                 children: [
                     UIAction(
                         title: isDanmakuEnabled ? "关闭弹幕" : "开启弹幕",
@@ -3395,7 +3395,9 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             onRequestFullscreen: renderContext.configuration.onRequestFullscreen,
             onExitFullscreen: renderContext.configuration.onExitFullscreen,
             portraitFeedGestures: portraitFeedGestures,
-            onSurfaceSingleTap: onSurfaceSingleTap
+            onSurfaceSingleTap: onSurfaceSingleTap,
+            isDanmakuEnabled: overlaySnapshot.isDanmakuEnabled,
+            onToggleDanmaku: isAudioOnlyPlayback ? nil : onToggleDanmaku
         )
     }
 
@@ -4538,17 +4540,9 @@ private struct VideoDetailDanmakuToggleButton: View {
                         .fill(appTintColor.opacity(0.28))
                         .frame(width: max(resolvedDiameter - 6, 22), height: max(resolvedDiameter - 6, 22))
                 }
-                Image(systemName: isEnabled ? "text.bubble.fill" : "text.bubble")
+                Image(isEnabled ? "DanmakuOn" : "DanmakuOff")
                     .font(.system(size: iconSize, weight: .semibold))
                     .foregroundStyle(isEnabled ? Color.white : Color.white.opacity(0.76))
-                if !isEnabled {
-                    Capsule()
-                        .fill(Color.white.opacity(0.92))
-                        .frame(width: iconSize + 5, height: 1.7)
-                        .shadow(color: .black.opacity(0.55), radius: 1, y: 0.5)
-                        .rotationEffect(.degrees(-42))
-                        .accessibilityHidden(true)
-                }
             }
             .frame(width: resolvedDiameter, height: resolvedDiameter)
             .contentShape(Circle())

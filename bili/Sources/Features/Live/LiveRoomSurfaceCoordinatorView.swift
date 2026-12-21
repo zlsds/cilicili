@@ -324,7 +324,10 @@ private struct LiveRoomSurfaceOnlyOverlay: View {
                             resetPreparedScrubProgress: { lastPreparedScrubProgress = -1 },
                             isFullscreenActive: fullscreenMode != nil,
                             isScreenLocked: isScreenLocked,
-                            onLockedSingleTap: { screenLockModel.toggleUnlockButtonVisibility() }).zIndex(1)
+                            onLockedSingleTap: { screenLockModel.toggleUnlockButtonVisibility() },
+                            isDanmakuEnabled: viewModel.isDanmakuEnabled,
+                            onToggleDanmaku: viewModel.isLiveListenModeEnabled ? nil : { viewModel.toggleDanmaku() }
+                        ).zIndex(1)
                         BiliPlayerSurfaceOverlayLayer(
                             state: chromeState, speedBoostModel: renderContext.speedBoostModel,
                             seekPreviewModel: renderContext.seekPreviewModel).zIndex(2)
@@ -370,7 +373,7 @@ private struct LiveRoomSurfaceOnlyOverlay: View {
                     }
                 ).zIndex(6.5)
             }
-        }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.clear).background {
+        }.frame(maxWidth: .infinity, maxHeight: .infinity).background { Color.clear }.background {
             PlaybackDetailPlayerReadinessProbe(
                 playerViewModel: playerViewModel, context: .live(roomID: viewModel.roomID, title: viewModel.title))
         }.environmentObject(dependencies).environmentObject(libraryStore)

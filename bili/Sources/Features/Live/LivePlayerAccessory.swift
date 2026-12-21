@@ -105,7 +105,7 @@ struct LiveRoomToolbarQuickActions: ToolbarContent {
             } label: {
                 Label(
                     viewModel.isDanmakuEnabled ? "关闭弹幕" : "开启弹幕",
-                    systemImage: viewModel.isDanmakuEnabled ? "text.bubble.fill" : "text.bubble")
+                    image: viewModel.isDanmakuEnabled ? "DanmakuOn" : "DanmakuOff")
             }
             .tint(.primary)
             .accessibilityLabel(viewModel.isDanmakuEnabled ? "关闭弹幕" : "开启弹幕")
@@ -230,15 +230,15 @@ struct LiveRoomTrailingControlsGroup: View {
     private var capsuleDivider: some View {
         Color.white.opacity(0.28).frame(width: 0.5, height: metrics.controlHeight * 0.44)
     }
-    private func iconSlot(_ systemImage: String) -> some View {
-        Image(systemName: systemImage).font(.system(size: metrics.iconSize, weight: .semibold)).foregroundStyle(.white)
+    private func assetIconSlot(_ assetName: String) -> some View {
+        Image(assetName).font(.system(size: metrics.iconSize, weight: .semibold)).foregroundStyle(.white)
             .frame(width: metrics.controlHeight, height: metrics.controlHeight).contentShape(Rectangle())
     }
     var body: some View {
         HStack(spacing: 2) {
             if isFullscreen {
                 Button(action: viewModel.toggleDanmaku) {
-                    iconSlot(viewModel.isDanmakuEnabled ? "text.bubble.fill" : "text.bubble")
+                    assetIconSlot(viewModel.isDanmakuEnabled ? "DanmakuOn" : "DanmakuOff")
                 }.buttonStyle(.plain).tint(.primary).accessibilityLabel(viewModel.isDanmakuEnabled ? "关闭弹幕" : "开启弹幕")
                 capsuleDivider
             }

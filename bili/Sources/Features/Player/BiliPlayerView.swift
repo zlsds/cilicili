@@ -315,7 +315,9 @@ private struct BiliPlayerViewContent: View {
             resetPreparedScrubProgress: context.resetPreparedScrubProgress,
             isFullscreenActive: cfg.isFullscreenActive,
             isScreenLocked: isScreenLocked,
-            onLockedSingleTap: { screenLockModel.toggleUnlockButtonVisibility() })
+            onLockedSingleTap: { screenLockModel.toggleUnlockButtonVisibility() },
+            isDanmakuEnabled: cfg.isDanmakuEnabled,
+            onToggleDanmaku: cfg.onToggleDanmaku)
     }
     private func toggleFullscreenScreenLock() {
         Haptics.light()
@@ -433,7 +435,8 @@ private struct BiliPlayerMoreControlsSheet: View {
                             Label {
                                 Text("弹幕设置").foregroundStyle(.primary)
                             } icon: {
-                                Image(systemName: "text.bubble").foregroundStyle(.secondary)
+                                Image(configuration.isDanmakuEnabled ? "DanmakuOn" : "DanmakuOff")
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }

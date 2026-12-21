@@ -208,6 +208,7 @@ private struct PlaybackSettingsTileButton: View {
     @Environment(\.appThemeTintColor) private var appTintColor
     let title: String
     let systemImage: String
+    var assetImage: String? = nil
     let style: PlaybackSettingsSurfaceStyle
     let isActive: Bool
     var isLoading = false
@@ -221,7 +222,8 @@ private struct PlaybackSettingsTileButton: View {
                 if isLoading {
                     ProgressView().controlSize(.small).frame(height: 18)
                 } else {
-                    Image(systemName: systemImage).font(.system(size: 18, weight: .medium)).frame(height: 18)
+                    (assetImage.map { Image($0) } ?? Image(systemName: systemImage))
+                        .font(.system(size: 18, weight: .medium)).frame(height: 18)
                         .accessibilityHidden(true)
                 }
                 Text(title).font(.caption2.weight(.medium)).monospacedDigit().multilineTextAlignment(.center)
@@ -242,6 +244,7 @@ private struct PlaybackSettingsRowLabel: View {
     let title: String
     var subtitle: String? = nil
     let systemImage: String
+    var assetImage: String? = nil
     var body: some View {
         Label {
             if let subtitle, !subtitle.isEmpty {
@@ -253,7 +256,7 @@ private struct PlaybackSettingsRowLabel: View {
                 Text(title).foregroundStyle(.primary)
             }
         } icon: {
-            Image(systemName: systemImage).foregroundStyle(.secondary)
+            (assetImage.map { Image($0) } ?? Image(systemName: systemImage)).foregroundStyle(.secondary)
         }
     }
 }
@@ -302,8 +305,8 @@ struct PlaybackSettingsQuickActionsGrid: View {
                 ) { detailViewModel.setVideoListenModeEnabled(true) }
                 quickTile(
                     title: danmakuEnabled ? "弹幕已开" : "弹幕已关",
-                    systemImage: danmakuEnabled ? "text.bubble.fill" : "text.bubble", isActive: danmakuEnabled,
-                    action: onToggleDanmaku
+                    systemImage: "", assetImage: danmakuEnabled ? "DanmakuOn" : "DanmakuOff",
+                    isActive: danmakuEnabled, action: onToggleDanmaku
                 ).sensoryFeedback(.selection, trigger: danmakuEnabled)
                     .accessibilityIdentifier("ui.player.danmakuToggle")
                 PlaybackSettingsWatchLaterTile(
@@ -410,12 +413,12 @@ struct PlaybackSettingsQuickActionsGrid: View {
         }
     }
     private func quickTile(
-        title: String, systemImage: String, isActive: Bool, isLoading: Bool = false, isDisabled: Bool = false,
-        action: @escaping () -> Void
+        title: String, systemImage: String, assetImage: String? = nil, isActive: Bool, isLoading: Bool = false,
+        isDisabled: Bool = false, action: @escaping () -> Void
     ) -> some View {
         PlaybackSettingsTileButton(
-            title: title, systemImage: systemImage, style: style, isActive: isActive, isLoading: isLoading,
-            isDisabled: isDisabled, action: action)
+            title: title, systemImage: systemImage, assetImage: assetImage, style: style, isActive: isActive,
+            isLoading: isLoading, isDisabled: isDisabled, action: action)
     }
 }
 
@@ -1040,17 +1043,19 @@ struct SurfaceOnlyLandscapeMenuRow: View {
     let title: String
     let subtitle: String?
     let systemImage: String?
+    let assetImage: String?
     let accessory: String?
     let showsChevron: Bool
     let isSelected: Bool
     let action: () -> Void
     init(
-        title: String, subtitle: String? = nil, systemImage: String?, accessory: String?, showsChevron: Bool,
-        isSelected: Bool = false, action: @escaping () -> Void
+        title: String, subtitle: String? = nil, systemImage: String?, assetImage: String? = nil, accessory: String?,
+        showsChevron: Bool, isSelected: Bool = false, action: @escaping () -> Void
     ) {
         self.title = title
         self.subtitle = subtitle
         self.systemImage = systemImage
+        self.assetImage = assetImage
         self.accessory = accessory
         self.showsChevron = showsChevron
         self.isSelected = isSelected
@@ -1059,7 +1064,10 @@ struct SurfaceOnlyLandscapeMenuRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                if let systemImage {
+                if let assetImage {
+                    Image(assetImage).font(.system(size: 16, weight: .semibold)).foregroundStyle(.secondary)
+                        .frame(width: 22)
+                } else if let systemImage {
                     Image(systemName: systemImage).font(.system(size: 16, weight: .semibold)).foregroundStyle(.secondary)
                         .frame(width: 22)
                 }
@@ -1745,7 +1753,7 @@ struct SurfaceOnlyMoreControlsSheet: View {
                         let summary = PlaybackSettingsSummaryFormatter.danmakuSummary(store: danmakuSettingsStore)
                         NavigationLink(value: SurfaceOnlySettingsSubpage.danmaku) {
                             HStack {
-                                PlaybackSettingsRowLabel(title: "弹幕设置", systemImage: "text.bubble")
+                                PlaybackSettingsRowLabel(title: "弹幕设置", systemImage: "", assetImage: "DanmakuOn")
                                 Spacer()
                                 Text(summary).font(.subheadline).foregroundStyle(.secondary)
                             }
@@ -2058,7 +2066,7 @@ struct SurfaceOnlyLandscapeMoreControlsOverlay: View {
                             Divider().padding(.leading, 44)
                         }
                         SurfaceOnlyLandscapeMenuRow(
-                            title: "弹幕设置", systemImage: "text.bubble",
+                            title: "弹幕设置", systemImage: nil, assetImage: "DanmakuOn",
                             accessory: PlaybackSettingsSummaryFormatter.danmakuSummary(store: danmakuSettingsStore),
                             showsChevron: true
                         ) { subpage = .danmaku }
