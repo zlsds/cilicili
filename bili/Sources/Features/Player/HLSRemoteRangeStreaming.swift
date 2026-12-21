@@ -2095,14 +2095,10 @@ nonisolated private final class HLSRemoteRangeStreamHandler: @unchecked Sendable
         lock.lock()
         defer { lock.unlock() }
         if let cachedChunks { return cachedChunks }
-        let stream = AsyncThrowingStream<Data, Error>(
-            unfolding: { [weak self] in
-                guard let self else { return nil }
-                return try await self.consumeNextChunk()
-            },
-            onCancel: { [weak self] in
-                self?.cancelStream()
-            })
+        let stream = AsyncThrowingStream<Data, Error> { [weak self] in
+            guard let self else { return nil }
+            return try await self.consumeNextChunk()
+        }
         cachedChunks = stream
         return stream
     }

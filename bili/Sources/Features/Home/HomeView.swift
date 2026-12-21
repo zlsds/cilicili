@@ -596,8 +596,9 @@ struct HomeFeedScreenContent: View {
     var showsFloatingRefreshButton = true
     @State private var viewportState = HomeFeedViewportState()
     private var effectiveLayout: HomeFeedLayout {
+        let configuredLayout = runtimeSettings.currentSnapshot(fallback: dependencies.libraryStore).homeFeedLayout
         let base = AdaptiveLayoutPolicy.effectiveHomeFeedLayout(
-            runtimeSettings.homeFeedLayout, restrictsToAdaptiveGrid: restrictsHomeFeedLayoutToAdaptiveGrid)
+            configuredLayout, restrictsToAdaptiveGrid: restrictsHomeFeedLayoutToAdaptiveGrid)
         guard dynamicTypeSize.isAccessibilitySize else { return base }
         switch base {
         case .doubleColumn, .borderedDoubleColumn: return .singleColumn
@@ -745,6 +746,7 @@ struct HomeFeedScreenContent: View {
                 ).transition(bannerTransition).accessibilityIdentifier(
                     "home.recommendation.feedbackMessage")
             } else if viewModel.pendingColdStartFreshCount > 0 {
+                let freshLabel = viewModel.mode == .popular ? "新热门" : "新推荐"
                 Button {
                     Haptics.light()
                     viewModel.applyPendingColdStartFreshVideos()
@@ -753,7 +755,7 @@ struct HomeFeedScreenContent: View {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.up").font(.caption.weight(.bold)).foregroundStyle(.primary)
                             .accessibilityHidden(true)
-                        Text("有 \(viewModel.pendingColdStartFreshCount) 条新推荐")
+                        Text("有 \(viewModel.pendingColdStartFreshCount) 条\(freshLabel)")
                             .font(.subheadline.weight(.semibold)).monospacedDigit()
                     }.foregroundStyle(.primary).padding(.horizontal, 16)
                         .frame(minHeight: HomeTopBannerPresentationPolicy.minimumHitHeight)
@@ -766,7 +768,8 @@ struct HomeFeedScreenContent: View {
             .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: viewModel.pendingColdStartFreshCount > 0)
             .onChange(of: viewModel.pendingColdStartFreshCount) { oldCount, newCount in
                 if oldCount == 0, newCount > 0 {
-                    AccessibilityNotification.Announcement("有 \(newCount) 条新推荐，可轻点查看").post()
+                    let freshLabel = viewModel.mode == .popular ? "新热门" : "新推荐"
+                    AccessibilityNotification.Announcement("有 \(newCount) 条\(freshLabel)，可轻点查看").post()
                 }
             }
             .task(id: viewModel.recommendationFeedbackNotice) {

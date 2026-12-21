@@ -125,7 +125,7 @@ final class HomeColdStartLoadingOptimizationTests: XCTestCase {
         XCTAssertTrue(voteLottery.containsLotteryMetadata)
     }
 
-    @MainActor func testHomeViewModelColdStartRestoresSnapshotThenUpgradesAndSupportsOfflineFallback() async throws {
+    @MainActor func testHomeViewModelColdStartRestoresSnapshotStagesBannerAndCachesNextLaunchStandby() async throws {
         let cached = try JSONDecoder.bili.decode(
             VideoItem.self, from: Data(#"{"id":1,"bvid":"BV1Cached","title":"缓存推荐"}"#.utf8))
         let fresh = try JSONDecoder.bili.decode(
@@ -142,7 +142,8 @@ final class HomeColdStartLoadingOptimizationTests: XCTestCase {
 
         let (api, model) = try makeColdStartModel(storage: storage)
 
-        // 1. Snapshot restores immediately while network request is in flight, then upgrades smoothly.
+        // 1. Cold start displays snapshot immediately and stages fresh network batch in capsule + next-launch standby
+        //    WITHOUT abruptly replacing the visible feed (zero cold-start flash).
         gate.setNextBody(
             #"{"code":0,"data":{"item":[{"id":2,"bvid":"BV1Fresh","title":"新鲜推荐","goto":"av","idx":20}]}}"#)
         let firstLoad = Task { await model.loadInitial() }
@@ -154,38 +155,57 @@ final class HomeColdStartLoadingOptimizationTests: XCTestCase {
         XCTAssertTrue(model.isBackgroundColdStartRefreshing)
         gate.release()
         await firstLoad.value
-        XCTAssertEqual(model.videos.map(\.bvid), [fresh.bvid])
+        XCTAssertEqual(model.videos.map(\.bvid), ["BV1Cached"])
+        XCTAssertEqual(model.pendingColdStartFreshVideos.map(\.bvid), [fresh.bvid])
         XCTAssertEqual(model.state, .loaded)
-        XCTAssertFalse(model.isDisplayingColdStartSnapshot)
         XCTAssertFalse(model.isBackgroundColdStartRefreshing)
+        let savedStandby = await storage.currentStandby()
+        XCTAssertEqual(savedStandby?.videos.map(\.bvid), [fresh.bvid])
 
-        // 2. If user scrolls while cold-start snapshot is visible, fresh videos stage behind banner.
-        let scrollGate = ColdStartNetworkGate()
+        // 2. Next launch when user ignored the capsule directly consumes next-launch standby (brand new, zero flash!),
+        //    promotes it to regular snapshot, and stages the following batch for the launch after that.
+        let nextGate = ColdStartNetworkGate()
         ColdStartMockURLProtocol.install { request in
-            scrollGate.markEnteredAndWait()
-            return try scrollGate.nextResponse(for: request)
+            nextGate.markEnteredAndWait()
+            return try nextGate.nextResponse(for: request)
         }
-        scrollGate.setNextBody(
-            #"{"code":0,"data":{"item":[{"id":3,"bvid":"BV1Banner","title":"横幅推荐","goto":"av","idx":30}]}}"#)
-        let (_, scrollModel) = try makeColdStartModel(storage: storage, libraryDefaults: api.libraryStore)
-        let scrollLoad = Task { await scrollModel.loadInitial() }
-        await scrollGate.waitUntilEntered()
+        nextGate.setNextBody(
+            #"{"code":0,"data":{"item":[{"id":3,"bvid":"BV1NextBatch","title":"下下批推荐","goto":"av","idx":30}]}}"#)
+        let (_, secondModel) = try makeColdStartModel(storage: storage, libraryDefaults: api.libraryStore)
+        let secondLoad = Task { await secondModel.loadInitial() }
+        await nextGate.waitUntilEntered()
         try? await Task.sleep(nanoseconds: 50_000_000)
-        XCTAssertEqual(scrollModel.videos.map(\.bvid), ["BV1Cached"])
-        scrollModel.markColdStartScrollInteractionIfNeeded()
-        scrollGate.release()
-        await scrollLoad.value
-        XCTAssertEqual(scrollModel.videos.map(\.bvid), ["BV1Cached"])
-        XCTAssertEqual(scrollModel.pendingColdStartFreshVideos.map(\.bvid), ["BV1Banner"])
+        XCTAssertEqual(secondModel.videos.map(\.bvid), [fresh.bvid])
+        let standbyAfterConsume = await storage.currentStandby()
+        XCTAssertNil(standbyAfterConsume)
+        let promotedRegular = await storage.currentRegular()
+        XCTAssertEqual(promotedRegular?.videos.map(\.bvid), [fresh.bvid])
+        nextGate.release()
+        await secondLoad.value
+        XCTAssertEqual(secondModel.videos.map(\.bvid), [fresh.bvid])
+        XCTAssertEqual(secondModel.pendingColdStartFreshVideos.map(\.bvid), ["BV1NextBatch"])
+        let nextStandby = await storage.currentStandby()
+        XCTAssertEqual(nextStandby?.videos.map(\.bvid), ["BV1NextBatch"])
 
-        // 3. Offline cold start retains restored snapshot instead of replacing it with an error state.
+        // 3. Tapping the capsule applies the pending batch immediately (preserving previous items below the divider)
+        //    and clears next-launch standby so next launch won't repeat the already-consumed batch.
+        secondModel.applyPendingColdStartFreshVideos()
+        XCTAssertEqual(secondModel.videos.map(\.bvid), ["BV1NextBatch", "BV1Fresh"])
+        XCTAssertEqual(secondModel.lastSeenMarkerIndex, 1)
+        XCTAssertTrue(secondModel.pendingColdStartFreshVideos.isEmpty)
+        let standbyAfterTap = await storage.currentStandby()
+        XCTAssertNil(standbyAfterTap)
+
+        // 4. Offline cold start retains restored snapshot instead of replacing it with an error state.
+        let offlineStorage = TestColdStartSnapshotStorage(
+            initial: HomeFeedSnapshotRestore(videos: [cached], lastSeenMarkerIndex: nil))
         let offlineGate = ColdStartNetworkGate(blocksOnlyFirstRequest: true)
         offlineGate.failNext(URLError(.notConnectedToInternet))
         ColdStartMockURLProtocol.install { request in
             offlineGate.markEnteredAndWait()
             return try offlineGate.nextResponse(for: request)
         }
-        let (_, offlineModel) = try makeColdStartModel(storage: storage)
+        let (_, offlineModel) = try makeColdStartModel(storage: offlineStorage)
         let offlineLoad = Task { await offlineModel.loadInitial() }
         await offlineGate.waitUntilEntered()
         offlineGate.release()
@@ -193,6 +213,19 @@ final class HomeColdStartLoadingOptimizationTests: XCTestCase {
         XCTAssertEqual(offlineModel.videos.map(\.bvid), ["BV1Cached"])
         XCTAssertEqual(offlineModel.state, .loaded)
         XCTAssertFalse(offlineModel.isDisplayingColdStartSnapshot)
+    }
+
+    @MainActor func testHomeRuntimeSettingsStoreReadsSavedLayoutBeforeBind() {
+        let suiteName = "HomeRuntimeSettingsFallbackTest.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let library = LibraryStore(userDefaults: defaults)
+        library.setHomeFeedLayout(.singleColumn)
+
+        let store = HomeRuntimeSettingsStore()
+        XCTAssertEqual(store.currentSnapshot(fallback: library).homeFeedLayout, .singleColumn)
+        store.bind(library)
+        XCTAssertEqual(store.currentSnapshot(fallback: library).homeFeedLayout, .singleColumn)
     }
 
     func testCommentContentFastPathPreservesDecodingParity() throws {
@@ -277,11 +310,41 @@ private final class RetiredKeyTrackingUserDefaults: UserDefaults {
     }
 }
 
-private actor TestColdStartSnapshotStorage: HomeFeedSnapshotStoring {
+private final class TestColdStartSnapshotStorage: HomeFeedSnapshotStoring, @unchecked Sendable {
+    private let lock = NSLock()
     private var stored: HomeFeedSnapshotRestore?
-    init(initial: HomeFeedSnapshotRestore?) { self.stored = initial }
-    nonisolated func save(videos: [VideoItem], context: HomeFeedSnapshotContext, lastSeenMarkerIndex: Int?) {}
-    func load(context: HomeFeedSnapshotContext) async -> HomeFeedSnapshotRestore? { stored }
+    private var standby: HomeFeedSnapshotRestore?
+    init(initial: HomeFeedSnapshotRestore?, standby: HomeFeedSnapshotRestore? = nil) {
+        self.stored = initial
+        self.standby = standby
+    }
+    func currentRegular() async -> HomeFeedSnapshotRestore? { lock.withLock { stored } }
+    func currentStandby() async -> HomeFeedSnapshotRestore? { lock.withLock { standby } }
+    func save(videos: [VideoItem], context _: HomeFeedSnapshotContext, lastSeenMarkerIndex: Int?) {
+        lock.withLock {
+            stored = HomeFeedSnapshotRestore(videos: videos, lastSeenMarkerIndex: lastSeenMarkerIndex)
+        }
+    }
+    func load(context _: HomeFeedSnapshotContext) async -> HomeFeedSnapshotRestore? {
+        lock.withLock { stored }
+    }
+    func loadForColdStart(context _: HomeFeedSnapshotContext) async -> HomeFeedColdStartRestore? {
+        lock.withLock {
+            if let standby, !standby.videos.isEmpty {
+                return HomeFeedColdStartRestore(restore: standby, isFromNextLaunchStandby: true)
+            }
+            guard let stored, !stored.videos.isEmpty else { return nil }
+            return HomeFeedColdStartRestore(restore: stored, isFromNextLaunchStandby: false)
+        }
+    }
+    func saveNextLaunchStandby(videos: [VideoItem], context _: HomeFeedSnapshotContext) {
+        lock.withLock {
+            standby = videos.isEmpty ? nil : HomeFeedSnapshotRestore(videos: videos, lastSeenMarkerIndex: nil)
+        }
+    }
+    func clearNextLaunchStandby(context _: HomeFeedSnapshotContext) {
+        lock.withLock { standby = nil }
+    }
 }
 
 private final class ColdStartNetworkGate: @unchecked Sendable {

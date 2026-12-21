@@ -2,6 +2,20 @@
 
 更新于 2026-12-21（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-21 首页零冷启闪刷 + 下次启动双缓冲预备缓存 + 首帧布局零闪变与 HLS 编译收口（Build 1078，分支 `feat/lilite-polish-and-core-upgrades`）
+
+- **改动范围**（基于 `331eeb37`，6 处目标同步升至 `2.2.3 (1078)`）：
+  1. **零冷启闪刷 + 下次启动预备缓存**（`HomeFeedSnapshotStorage.swift`、`HomeViewModel.swift`、`HomeView.swift`、`HomeColdStartLoadingOptimizationTests.swift`、`BiliAPIClientRequestContractTests.swift`）：
+     - `HomeFeedSnapshotCache` / `HomeFeedSnapshotStorage` / `HomeFeedSnapshotCoordinator` 新增与主快照同维度隔离（`mode`/`recommendSource`/`guestModeEnabled`/`accountIdentityKey`，同享 8h TTL 与目录自动清理）的 `nextLaunchStandby` 预备槽（`next-*.json`，无防抖直写）。
+     - `HomeViewModel.loadInitial()` 冷启动优先消费 `nextLaunchStandby`（秒开上次预存好的全新推荐并晋升为主快照、清空预备槽、按需补齐 `pubdate`），无预备槽时退回常规快照；当后台新推荐返回且屏幕已展示内容时，不再无动画硬换当前列表，而是统一挂入顶部胶囊提示（「有 N 条新推荐 / 新热门」）并同步写入 `nextLaunchStandby` + 预取前 8 张封面，供当次点胶囊秒切或下次冷启秒开直接消费；点击胶囊、下拉刷新成功、反馈/拉黑过滤同步维护或清空预备槽。
+  2. **首页非默认双列布局首帧零闪变**（`HomeView.swift`）：
+     - `HomeFeedScreenContent.effectiveLayout` 改读 `runtimeSettings.currentSnapshot(fallback: dependencies.libraryStore).homeFeedLayout`，与 `DailyPicksView` 对齐，消除第一帧先画 `.doubleColumn` 再变形的问题。
+  3. **`HLSRemoteRangeStreaming.swift` 编译修复**：
+     - 修正 `331eeb37` 中 `AsyncThrowingStream(unfolding:onCancel:)` 多余 `onCancel:` 参数（取消已由 `consumeNextChunk()` 内 `withTaskCancellationHandler` 覆盖）。
+- **独立审查（Gemini Helium High）**：生产代码 **PASS（0 P0 / 0 P1）**，同步更新并验证旧冷启合同单测。
+- **已验证（`iPhone 18 Pro Max` 模拟器，iOS 27.3，复用 `mpv_sim_stubs.o`）**：全量编译通过，7 组关联单测（`HomeColdStartLoadingOptimizationTests`、`HomeFeedSnapshotStorageTests`、`HomeFeedModeSwitchTests`、`PlaybackSnapshotSelectionTests`、`SearchViewModelProgressiveLoadingTests`、`LiveDanmakuRenderStoreTests`、`BiliAPIClientRequestContractTests` 4 条冷启合同用例）**100% PASSED（0 失败）**（同时验证 `331eeb37` 全量编过与单测通过）。
+- **待真机验收**：即将提交、推送 `fork` 并经 `sideload-resign.py` 编译安装 `2.2.3 (1078)` 至 `Zeng’s iPhone` 与 `Duhan’s iPad`，实机验证冷启动无 0.x 秒闪刷、点胶囊秒换推荐、忽略胶囊二次冷启直接进全新缓存推荐及非双列布局首帧无变形。
+
 ## 2026-12-21 播放器 `@Observable` 迁移、HLS 流控背压、会话预计算与多模块性能/健壮性补丁合入（仅推仓，暂未编译安装，分支 `feat/lilite-polish-and-core-upgrades`）
 
 - **改动范围**（基于 `733b1e17` Build `1077`，未递增 `CURRENT_PROJECT_VERSION`；合入 `cilicili-20261221-100010.patch` 46 文件并修复 4 路独立 Gemini Helium High 审计 + 终审检出的全部 2 P0 与 6 P1）：

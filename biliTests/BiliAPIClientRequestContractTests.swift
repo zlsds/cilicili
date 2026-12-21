@@ -4449,10 +4449,17 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
             cookieHeader: "SESSDATA=test; DedeUserID=\(Int.random(in: 100_000_000...999_999_999))",
             accessKey: "app-access-key", recommendSource: .app)
         let model = HomeViewModel(api: api, libraryStore: api.libraryStore, sessionStore: api.sessionStore)
+        let accountIdentity = api.sessionStore.recommendCacheIdentityKey(guestModeEnabled: false)
         let snapshotURL = HomeFeedSnapshotCache.snapshotURL(
             mode: .recommend, guestModeEnabled: false, recommendSource: .app,
-            accountIdentityKey: api.sessionStore.recommendCacheIdentityKey(guestModeEnabled: false))
-        defer { try? FileManager.default.removeItem(at: snapshotURL) }
+            accountIdentityKey: accountIdentity)
+        let standbyURL = HomeFeedSnapshotCache.nextLaunchStandbyURL(
+            mode: .recommend, guestModeEnabled: false, recommendSource: .app,
+            accountIdentityKey: accountIdentity)
+        defer {
+            try? FileManager.default.removeItem(at: snapshotURL)
+            try? FileManager.default.removeItem(at: standbyURL)
+        }
         model.snapshotCoordinator.save(videos: [try HomeFeedbackTestData.video()], mode: .recommend)
         let restored = await model.snapshotCoordinator.load(mode: .recommend)
         XCTAssertFalse(try XCTUnwrap(restored).videos.isEmpty)
@@ -4467,12 +4474,26 @@ final class BiliAPIClientRequestContractTests: H264PlaybackTestCase {
         XCTAssertTrue(model.isBackgroundColdStartRefreshing)
         release.signal()
         await load.value
-        XCTAssertEqual(model.videos.map(\.bvid), ["BV1HomeFresh"])
-        XCTAssertEqual(model.pendingColdStartFreshCount, 0)
+        XCTAssertEqual(model.videos.map(\.bvid), ["BV1"])
+        XCTAssertEqual(model.pendingColdStartFreshCount, 1)
+        XCTAssertEqual(model.pendingColdStartFreshVideos.map(\.bvid), ["BV1HomeFresh"])
         XCTAssertEqual(model.state, .loaded)
         XCTAssertFalse(model.isBackgroundColdStartRefreshing)
+        await HomeFeedSnapshotStorage.shared.waitForPendingOperations()
+        let savedStandby = HomeFeedSnapshotCache.loadNextLaunchStandby(
+            mode: .recommend, guestModeEnabled: false, recommendSource: .app,
+            accountIdentityKey: accountIdentity)
+        XCTAssertEqual(savedStandby?.videos.map(\.bvid), ["BV1HomeFresh"])
+        model.applyPendingColdStartFreshVideos()
+        XCTAssertEqual(model.videos.map(\.bvid), ["BV1HomeFresh", "BV1"])
+        XCTAssertEqual(model.pendingColdStartFreshCount, 0)
+        await HomeFeedSnapshotStorage.shared.waitForPendingOperations()
+        XCTAssertNil(
+            HomeFeedSnapshotCache.loadNextLaunchStandby(
+                mode: .recommend, guestModeEnabled: false, recommendSource: .app,
+                accountIdentityKey: accountIdentity))
         await model.loadInitial()  // Returning from another page reuses the current model.
-        XCTAssertEqual(model.videos.map(\.bvid), ["BV1HomeFresh"])
+        XCTAssertEqual(model.videos.map(\.bvid), ["BV1HomeFresh", "BV1"])
         XCTAssertEqual(recorder.requests.count, 1)
     }
     @MainActor func testHomeColdStartStagesFreshRecommendationsBehindBannerAfterUserScrolls() async throws {

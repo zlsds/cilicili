@@ -87,6 +87,14 @@ private enum RecommendationUndoRecord {
             if !self.pendingColdStartFreshVideos.isEmpty {
                 self.pendingColdStartFreshVideos = HomeRecommendationFeedbackPolicy.filtered(
                     self.pendingColdStartFreshVideos, blockedMIDs: blocked)
+                if self.mode == .recommend {
+                    if self.pendingColdStartFreshVideos.isEmpty {
+                        self.snapshotCoordinator.clearNextLaunchStandby(mode: .recommend)
+                    } else {
+                        self.snapshotCoordinator.saveNextLaunchStandby(
+                            videos: self.pendingColdStartFreshVideos, mode: .recommend)
+                    }
+                }
             }
             if self.mode == .recommend {
                 self.pruneRecommendationFeed {
@@ -152,17 +160,46 @@ private enum RecommendationUndoRecord {
         guard !Task.isCancelled else { return }
         let snapshotCoordinator = self.snapshotCoordinator
         let snapshotTask = Task(priority: .userInitiated) { @MainActor [weak self] () -> Bool in
-            guard let snapshot = await snapshotCoordinator.load(mode: requestedMode),
-                let self, !Task.isCancelled, revision == self.requestRevision,
+            guard let self else { return false }
+            let coldStart = await snapshotCoordinator.loadForColdStart(mode: requestedMode)
+            guard !Task.isCancelled, revision == self.requestRevision,
                 self.mode == requestedMode, self.videos.isEmpty
             else { return false }
-            let filteredSnapshot = self.filteredIncomingVideos(snapshot.videos, for: requestedMode)
-            guard !filteredSnapshot.isEmpty else { return false }
-            self.updateFeed(filteredSnapshot)
-            self.updateLastSeenMarkerIndex(snapshot.lastSeenMarkerIndex)
+            var resolvedRestore: HomeFeedSnapshotRestore?
+            var consumedStandby = false
+            if let coldStart {
+                let filtered = self.filteredIncomingVideos(coldStart.restore.videos, for: requestedMode)
+                if !filtered.isEmpty {
+                    resolvedRestore = HomeFeedSnapshotRestore(
+                        videos: filtered, lastSeenMarkerIndex: coldStart.restore.lastSeenMarkerIndex)
+                    consumedStandby = coldStart.isFromNextLaunchStandby
+                } else if coldStart.isFromNextLaunchStandby {
+                    snapshotCoordinator.clearNextLaunchStandby(mode: requestedMode)
+                    if let fallback = await snapshotCoordinator.load(mode: requestedMode),
+                        !Task.isCancelled, revision == self.requestRevision,
+                        self.mode == requestedMode, self.videos.isEmpty
+                    {
+                        let filteredFallback = self.filteredIncomingVideos(fallback.videos, for: requestedMode)
+                        if !filteredFallback.isEmpty {
+                            resolvedRestore = HomeFeedSnapshotRestore(
+                                videos: filteredFallback, lastSeenMarkerIndex: fallback.lastSeenMarkerIndex)
+                        }
+                    }
+                }
+            }
+            guard let resolvedRestore, !resolvedRestore.videos.isEmpty else { return false }
+            self.updateFeed(resolvedRestore.videos)
+            self.updateLastSeenMarkerIndex(resolvedRestore.lastSeenMarkerIndex)
             self.isDisplayingColdStartSnapshot = true
             self.state = .loaded
-            self.mediaPreloadCoordinator.scheduleImagePrefetch(for: filteredSnapshot)
+            if consumedStandby {
+                snapshotCoordinator.clearNextLaunchStandby(mode: requestedMode)
+                snapshotCoordinator.save(
+                    videos: self.videos, mode: requestedMode, lastSeenMarkerIndex: self.lastSeenMarkerIndex)
+                self.scheduleRecommendMetadataHydration(
+                    for: self.videos, revision: revision, reason: "standbyColdStart")
+            }
+            self.mediaPreloadCoordinator.scheduleImagePrefetch(for: self.videos)
             return true
         }
         do {
@@ -176,12 +213,22 @@ private enum RecommendationUndoRecord {
                 state = videos.isEmpty ? .failed("暂无内容") : .loaded
                 return
             }
-            if isDisplayingColdStartSnapshot, hasUserScrolledDuringColdStartRefresh {
-                stagePendingColdStartFreshVideos(filteredFresh)
+            if isDisplayingColdStartSnapshot, !videos.isEmpty {
+                let currentIDs = Set(videos.map(\.id))
+                let hasNovelFreshContent = filteredFresh.contains { !currentIDs.contains($0.id) }
+                if hasNovelFreshContent {
+                    stagePendingColdStartFreshVideos(filteredFresh)
+                    snapshotCoordinator.saveNextLaunchStandby(videos: filteredFresh, mode: requestedMode)
+                    mediaPreloadCoordinator.scheduleImagePrefetch(for: Array(filteredFresh.prefix(8)))
+                } else {
+                    isDisplayingColdStartSnapshot = false
+                    snapshotCoordinator.clearNextLaunchStandby(mode: requestedMode)
+                }
                 state = .loaded
                 return
             }
             clearColdStartPendingState()
+            snapshotCoordinator.clearNextLaunchStandby(mode: requestedMode)
             replaceVideos(filteredFresh, previousVideos: [], preservingExistingRecommendations: false)
             snapshotCoordinator.save(videos: videos, mode: requestedMode, lastSeenMarkerIndex: lastSeenMarkerIndex)
             state = .loaded
@@ -228,6 +275,7 @@ private enum RecommendationUndoRecord {
             }
             replaceVideos(
                 refreshed, previousVideos: previousVideos, preservingExistingRecommendations: preservesExisting)
+            snapshotCoordinator.clearNextLaunchStandby(mode: mode)
             snapshotCoordinator.save(videos: videos, mode: mode, lastSeenMarkerIndex: lastSeenMarkerIndex)
             if state != .loaded { state = .loaded }
         } catch {
@@ -409,7 +457,17 @@ private enum RecommendationUndoRecord {
                     == sessionStore.recommendCacheIdentityKey(guestModeEnabled: libraryStore.guestModeEnabled)
             else { return }
             hiddenRecommendationIDs.insert(video.id)
-            if !pendingColdStartFreshVideos.isEmpty { pendingColdStartFreshVideos.removeAll { $0.id == video.id } }
+            if !pendingColdStartFreshVideos.isEmpty {
+                pendingColdStartFreshVideos.removeAll { $0.id == video.id }
+                if mode == .recommend {
+                    if pendingColdStartFreshVideos.isEmpty {
+                        snapshotCoordinator.clearNextLaunchStandby(mode: .recommend)
+                    } else {
+                        snapshotCoordinator.saveNextLaunchStandby(
+                            videos: pendingColdStartFreshVideos, mode: .recommend)
+                    }
+                }
+            }
             retainedRecommendLastSeenMarkerIndex = retainedRecommendLastSeenMarkerIndex.map { index in
                 retainedRecommendVideos.prefix(index).filter { $0.id != video.id }.count
             }
@@ -591,6 +649,7 @@ private enum RecommendationUndoRecord {
     func applyPendingColdStartFreshVideos() {
         let fresh = filteredIncomingVideos(pendingColdStartFreshVideos, for: mode)
         clearColdStartPendingState()
+        snapshotCoordinator.clearNextLaunchStandby(mode: mode)
         guard !fresh.isEmpty else { return }
         let previousVideos = videos
         replaceVideos(fresh, previousVideos: previousVideos, preservingExistingRecommendations: mode == .recommend)
