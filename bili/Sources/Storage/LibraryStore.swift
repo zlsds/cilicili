@@ -318,6 +318,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let prefersBackupAudioURLKey = PlaybackAudioURLPolicy.storageKey
     private static let playbackCDNProbeSnapshotKey = "cc.bili.playback.cdnProbeSnapshot.v1"
     private static let playbackCDNProbeSnapshotsByContextKey = "cc.bili.playback.cdnProbeSnapshotsByContext.v1"
+    private static let cdnProbePersistenceQueue = DispatchQueue(
+        label: "cc.bili.cdn-probe-persistence", qos: .utility)
     private static let playbackProgressByBVIDKey = "cc.bili.playback.progressByBVID.v1"
     private static let pgcIdentityByBVIDKey = "cc.bili.playback.pgcIdentityByBVID.v1"
     private static let blocksAdDynamicsKey = "cc.bili.content.blocksAdDynamics.v1"
@@ -1184,13 +1186,24 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             : snapshot
         playbackCDNProbeSnapshot = stabilized
         playbackCDNProbeSnapshotsByContext[contextKey] = stabilized
-        if let stabilized, let data = try? JSONEncoder.bili.encode(stabilized) {
-            userDefaults.set(data, forKey: Self.playbackCDNProbeSnapshotKey)
-        } else if stabilized == nil { userDefaults.removeObject(forKey: Self.playbackCDNProbeSnapshotKey) }
-        if !playbackCDNProbeSnapshotsByContext.isEmpty,
-            let data = try? JSONEncoder.bili.encode(playbackCDNProbeSnapshotsByContext) {
-            userDefaults.set(data, forKey: Self.playbackCDNProbeSnapshotsByContextKey)
-        } else { userDefaults.removeObject(forKey: Self.playbackCDNProbeSnapshotsByContextKey) }
+        let snapshotToPersist = stabilized
+        let snapshotsByContextToPersist = playbackCDNProbeSnapshotsByContext
+        nonisolated(unsafe) let defaults = userDefaults
+        let snapshotKey = Self.playbackCDNProbeSnapshotKey
+        let snapshotsByContextKey = Self.playbackCDNProbeSnapshotsByContextKey
+        Self.cdnProbePersistenceQueue.async {
+            if let snapshotToPersist, let data = try? JSONEncoder.bili.encode(snapshotToPersist) {
+                defaults.set(data, forKey: snapshotKey)
+            } else if snapshotToPersist == nil {
+                defaults.removeObject(forKey: snapshotKey)
+            }
+            if !snapshotsByContextToPersist.isEmpty,
+                let data = try? JSONEncoder.bili.encode(snapshotsByContextToPersist) {
+                defaults.set(data, forKey: snapshotsByContextKey)
+            } else {
+                defaults.removeObject(forKey: snapshotsByContextKey)
+            }
+        }
         return true
     }
     func syncPlaybackCDNProbeSnapshotForCurrentContext() {
@@ -1211,8 +1224,13 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         playbackCDNProbeEpochGate.noteNetworkContextChange()
         playbackCDNProbeSnapshot = nil
         playbackCDNProbeSnapshotsByContext.removeAll()
-        userDefaults.removeObject(forKey: Self.playbackCDNProbeSnapshotKey)
-        userDefaults.removeObject(forKey: Self.playbackCDNProbeSnapshotsByContextKey)
+        nonisolated(unsafe) let defaults = userDefaults
+        let snapshotKey = Self.playbackCDNProbeSnapshotKey
+        let snapshotsByContextKey = Self.playbackCDNProbeSnapshotsByContextKey
+        Self.cdnProbePersistenceQueue.async {
+            defaults.removeObject(forKey: snapshotKey)
+            defaults.removeObject(forKey: snapshotsByContextKey)
+        }
     }
     private func persistPlaybackProgress() {
         if playbackProgressByBVID.count > Self.maxStoredPlaybackProgressCount {

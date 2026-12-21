@@ -25,6 +25,12 @@ nonisolated struct CloudHistoryReadRequest: Sendable {
     let cookieHeader: String
 }
 
+nonisolated struct StartupPlayURLCacheLookup: Sendable {
+    let pendingOrCached: PlayURLData?
+    let playable: PlayURLData?
+    let stored: PlayURLData?
+}
+
 actor VideoPreloadCenter {
     static let shared = VideoPreloadCenter()
     private let maxConcurrentPreloads = 4
@@ -653,6 +659,20 @@ actor VideoPreloadCenter {
         }
         _ = await task.value
         return cachedPlayURL(for: bvid, cid: cid, page: page, preferredQuality: preferredQuality)
+    }
+    func startupPlayURLCacheLookup(
+        for bvid: String, cid: Int, page: Int?, preferredQuality: Int? = nil,
+        maximumPendingWait: UInt64? = nil
+    ) async -> StartupPlayURLCacheLookup {
+        let pendingOrCached = await cachedOrPendingPlayURL(
+            for: bvid, cid: cid, page: page, waitsForPending: true,
+            preferredQuality: preferredQuality, maximumPendingWait: maximumPendingWait)
+        let playable = cachedPlayablePlayURL(
+            for: bvid, cid: cid, page: page, preferredQuality: preferredQuality)
+        let stored = cachedPlayURL(
+            for: bvid, cid: cid, page: page, preferredQuality: preferredQuality)
+        return StartupPlayURLCacheLookup(
+            pendingOrCached: pendingOrCached, playable: playable, stored: stored)
     }
     func pendingPlayURL(for bvid: String, cid: Int, page: Int?, preferredQuality: Int? = nil,
         maximumPendingWait: UInt64) async -> PlayURLData? {
@@ -3070,34 +3090,87 @@ nonisolated enum RemoteImageDecodePool {
         }
         return next
     }
+    private final class LockedDecodeBox: Sendable {
+        private struct State: @unchecked Sendable {
+            var cancelled = false
+            var operation: BlockOperation?
+            var continuation: CheckedContinuation<(image: UIImage, sourcePixelSize: CGSize?)?, Never>?
+        }
+        private let state = OSAllocatedUnfairLock(initialState: State())
+        var isCancelled: Bool { state.withLock(\.cancelled) }
+        func install(
+            operation: BlockOperation,
+            continuation: CheckedContinuation<(image: UIImage, sourcePixelSize: CGSize?)?, Never>
+        ) -> Bool {
+            let shouldResumeNil = state.withLock { box -> Bool in
+                if box.cancelled { return true }
+                box.operation = operation
+                box.continuation = continuation
+                return false
+            }
+            if shouldResumeNil {
+                operation.cancel()
+                continuation.resume(returning: nil)
+                return false
+            }
+            return true
+        }
+        func finish(with result: (image: UIImage, sourcePixelSize: CGSize?)?) {
+            let continuation = state.withLock { box -> CheckedContinuation<(image: UIImage, sourcePixelSize: CGSize?)?, Never>? in
+                box.operation = nil
+                let cont = box.continuation
+                box.continuation = nil
+                return cont
+            }
+            continuation?.resume(returning: result)
+        }
+        func cancel() {
+            let (operation, continuation) = state.withLock {
+                box -> (BlockOperation?, CheckedContinuation<(image: UIImage, sourcePixelSize: CGSize?)?, Never>?) in
+                box.cancelled = true
+                let op = box.operation
+                box.operation = nil
+                let cont = box.continuation
+                box.continuation = nil
+                return (op, cont)
+            }
+            operation?.cancel()
+            continuation?.resume(returning: nil)
+        }
+    }
     static func decode(
         data: Data, scale: CGFloat, targetPixelSize: Int?, priority: RemoteImageLoadPriority
     ) async -> (image: UIImage, sourcePixelSize: CGSize?)? {
         guard !Task.isCancelled else { return nil }
         let profile = currentProfile
-        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let box = LockedDecodeBox()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 let operation = BlockOperation {
-                    guard !cancelled.withLock({ $0 }),
+                    guard !box.isCancelled,
                         let decodedResult = UIImage.downsampledImageWithSourcePixelSize(
                             data: data, scale: scale, targetPixelSize: targetPixelSize)
                     else {
-                        continuation.resume(returning: nil)
+                        box.finish(with: nil)
+                        return
+                    }
+                    guard !box.isCancelled else {
+                        box.finish(with: nil)
                         return
                     }
                     let decoded = decodedResult.image
                     let displayImage = (decodedResult.didDecodeImmediately || decoded.hasAlphaChannel)
                         ? decoded : (decoded.preparingForDisplay() ?? decoded)
-                    continuation.resume(returning: (displayImage, decodedResult.sourcePixelSize))
+                    box.finish(with: (displayImage, decodedResult.sourcePixelSize))
                 }
                 operation.queuePriority = priority == .visible ? .veryHigh : .normal
                 operation.qualityOfService =
                     priority == .visible ? profile.visibleQualityOfService : profile.prefetchQualityOfService
+                guard box.install(operation: operation, continuation: continuation) else { return }
                 queue.addOperation(operation)
             }
         } onCancel: {
-            cancelled.withLock { $0 = true }
+            box.cancel()
         }
     }
     static func readAndDecodeFromDisk(
@@ -3105,30 +3178,35 @@ nonisolated enum RemoteImageDecodePool {
     ) async -> (image: UIImage, sourcePixelSize: CGSize?)? {
         guard !Task.isCancelled else { return nil }
         let profile = currentProfile
-        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let box = LockedDecodeBox()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 let operation = BlockOperation {
-                    guard !cancelled.withLock({ $0 }),
+                    guard !box.isCancelled,
                         let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe), !data.isEmpty,
                         let decodedResult = UIImage.downsampledImageWithSourcePixelSize(
                             data: data, scale: scale, targetPixelSize: targetPixelSize)
                     else {
-                        continuation.resume(returning: nil)
+                        box.finish(with: nil)
+                        return
+                    }
+                    guard !box.isCancelled else {
+                        box.finish(with: nil)
                         return
                     }
                     let decoded = decodedResult.image
                     let displayImage = (decodedResult.didDecodeImmediately || decoded.hasAlphaChannel)
                         ? decoded : (decoded.preparingForDisplay() ?? decoded)
-                    continuation.resume(returning: (displayImage, decodedResult.sourcePixelSize))
+                    box.finish(with: (displayImage, decodedResult.sourcePixelSize))
                 }
                 operation.queuePriority = priority == .visible ? .veryHigh : .normal
                 operation.qualityOfService =
                     priority == .visible ? profile.visibleQualityOfService : profile.prefetchQualityOfService
+                guard box.install(operation: operation, continuation: continuation) else { return }
                 queue.addOperation(operation)
             }
         } onCancel: {
-            cancelled.withLock { $0 = true }
+            box.cancel()
         }
     }
 }
@@ -4818,21 +4896,29 @@ actor RemoteImageLoadSuppressionGate {
 private struct FastScrollImageLoadSuppressionModifier: ViewModifier {
     @State private var phase: ScrollPhase = .idle
     @State private var scopeID = UUID()
+    @State private var isDisappeared = false
     func body(content: Content) -> some View {
-        content.onScrollPhaseChange { _, newPhase in phase = newPhase }.task(id: suppressesNetworkLoads ? 1 : 2) {
+        content.onAppear {
+            isDisappeared = false
+        }.onScrollPhaseChange { _, newPhase in phase = newPhase }.task(id: suppressesNetworkLoads ? 1 : 2) {
             await updateGate()
         }.onDisappear {
+            isDisappeared = true
+            phase = .idle
             let scopeID = scopeID
             Task { await RemoteImageLoadSuppressionGate.shared.setSuppressed(false, for: scopeID) }
         }
     }
     private var suppressesNetworkLoads: Bool {
-        FastScrollImageLoadSuppressionPolicy.suppressesNetworkLoads(phase: phase)
+        !isDisappeared && FastScrollImageLoadSuppressionPolicy.suppressesNetworkLoads(phase: phase)
     }
     private func updateGate() async {
         if suppressesNetworkLoads {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !isDisappeared else { return }
             await RemoteImageLoadSuppressionGate.shared.setSuppressed(true, for: scopeID)
+            if isDisappeared {
+                await RemoteImageLoadSuppressionGate.shared.setSuppressed(false, for: scopeID)
+            }
             return
         }
         do { try await Task.sleep(nanoseconds: FastScrollImageLoadSuppression.resumeDelayNanoseconds) } catch { return }

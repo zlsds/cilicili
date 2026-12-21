@@ -498,11 +498,17 @@ struct DynamicAttributedTextLabel: UIViewRepresentable {
             return renderResult
         }
         func loadMissingImages(_ urls: [URL], into label: DynamicTextKitAttributedLabel) {
+            let needed = Set(urls)
+            for (url, task) in imageTasks where !needed.contains(url) {
+                task.cancel()
+                imageTasks[url] = nil
+            }
             for url in urls where imageTasks[url] == nil {
                 imageTasks[url] = Task { [weak self, weak label] in
                     _ = await BiliEmoteImageStore.shared.image(for: url)
+                    guard !Task.isCancelled else { return }
                     await MainActor.run {
-                        guard let self else { return }
+                        guard !Task.isCancelled, let self else { return }
                         self.imageTasks[url] = nil
                         guard let label, let currentInput = self.currentInput else { return }
                         self.cachedInputKey = nil

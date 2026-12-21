@@ -1015,7 +1015,7 @@ enum PlaybackRecoveryTestSettings {
 }
 
 struct PlaybackRecoveryTestView: View {
-    @ObservedObject private var player: PlayerStateViewModel
+    private var player: PlayerStateViewModel
     @ObservedObject private var runner: PlaybackRecoveryTestRunner
     @StateObject private var reports = PlaybackRecoveryTestReportStore.shared
     init(player: PlayerStateViewModel) {

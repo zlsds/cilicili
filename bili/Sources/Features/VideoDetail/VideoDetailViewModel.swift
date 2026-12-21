@@ -415,14 +415,14 @@ extension UIApplication {
             playbackSession.replaceActivePlayer(with: stablePlayerViewModel)
             stablePlayerEndedResetCancellables.removeAll()
             if let player = stablePlayerViewModel {
-                player.$isPlaying
+                player.isPlayingPublisher
                     .removeDuplicates()
                     .filter { $0 }
                     .sink { [weak self] _ in
                         self?.endedOverlayController.reset()
                     }
                     .store(in: &stablePlayerEndedResetCancellables)
-                player.$isUserSeeking
+                player.isUserSeekingPublisher
                     .removeDuplicates()
                     .filter { $0 }
                     .sink { [weak self] _ in
@@ -434,7 +434,7 @@ extension UIApplication {
                         self?.endedOverlayController.reset()
                     }
                     .store(in: &stablePlayerEndedResetCancellables)
-                player.$engineDiagnostics
+                player.engineDiagnosticsPublisher
                     .removeDuplicates()
                     .sink { [weak self] _ in
                         self?.scheduleRenderStoreSync(.description)

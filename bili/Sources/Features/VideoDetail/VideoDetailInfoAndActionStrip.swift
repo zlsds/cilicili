@@ -1550,7 +1550,7 @@ struct VideoDetailPinnedProgressBar: View {
                     }
                 }.allowsHitTesting(canSeek).disabled(!canSeek)
         }.frame(height: Self.height)
-        .onReceive(playerViewModel.$isSeekable.removeDuplicates()) { _ in
+        .onReceive(playerViewModel.isSeekablePublisher.removeDuplicates()) { _ in
             let nextSeekable = playerViewModel.canSeek
             if isPlayerSeekable != nextSeekable { isPlayerSeekable = nextSeekable }
         }

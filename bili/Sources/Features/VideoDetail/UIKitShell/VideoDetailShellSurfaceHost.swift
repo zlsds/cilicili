@@ -317,7 +317,7 @@ extension UIView {
         let playerID = ObjectIdentifier(playerViewModel)
         guard rotationChromePrewarmedPlayerID != playerID else { return }
         rotationChromePrewarmedPlayerID = playerID
-        rotationChromePrewarmCancellable = playerViewModel.$hasPresentedPlayback.removeDuplicates().filter { $0 }
+        rotationChromePrewarmCancellable = playerViewModel.hasPresentedPlaybackPublisher.removeDuplicates().filter { $0 }
             .prefix(1).receive(on: RunLoop.main).sink { [weak self, weak playerViewModel] _ in
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                     guard let self, let playerViewModel, self.activePlayerID == ObjectIdentifier(playerViewModel),
@@ -529,7 +529,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
             playerCancellable = nil
             observedPlayer = playerViewModel
             isPrewarmScheduled = false
-            playerCancellable = playerViewModel.$hasPresentedPlayback.removeDuplicates().filter { $0 }.prefix(1).sink {
+            playerCancellable = playerViewModel.hasPresentedPlaybackPublisher.removeDuplicates().filter { $0 }.prefix(1).sink {
                 [weak self] _ in
                 guard let self, let host = self.host else { return }
                 self.schedulePrewarm(for: playerViewModel, on: host)
@@ -919,7 +919,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
         if let portraitFeed = detailViewModel.portraitFeed { installPortraitFeedPaging(for: portraitFeed) }
     }
     private func bindNativeFullScreenPresentation(for playerViewModel: PlayerStateViewModel) {
-        nativeFullScreenPresentationCancellable = playerViewModel.$isNativeFullScreenPresented.removeDuplicates()
+        nativeFullScreenPresentationCancellable = playerViewModel.isNativeFullScreenPresentedPublisher.removeDuplicates()
             .receive(on: RunLoop.main).sink { [weak self] isFullScreen in
                 guard let self, self.canMutateBoundPlayer else { return }
                 self.syncNativeFullScreenOverlays(isFullScreen: isFullScreen)
@@ -3448,7 +3448,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         }.onChange(of: isPortraitFeedChromeActive) { _, isActive in
             // A lock set in landscape fullscreen must not carry into the portrait player, which has no unlock.
             if isActive { resetFullscreenScreenLockIfNeeded(force: true) }
-        }.onReceive(viewModel.$isFullscreenScreenLocked.removeDuplicates()) { locked in
+        }.onReceive(viewModel.isFullscreenScreenLockedPublisher.removeDuplicates()) { locked in
             if isScreenLocked != locked { isScreenLocked = locked }
             if !locked { screenLockModel.reset() }
         }.onReceive(detailViewModel.portraitComments.$subject.map { $0 != nil }.removeDuplicates()) { isShowing in
@@ -3462,7 +3462,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         content.onReceive(chapterBlockingCastRoutePublisher) { isActive in
             hasChapterBlockingCastRoute = isActive
             if isActive { closeChapterPicker() }
-        }.onReceive(viewModel.$isNativeFullScreenPresented.removeDuplicates()) { isPresented in
+        }.onReceive(viewModel.isNativeFullScreenPresentedPublisher.removeDuplicates()) { isPresented in
             if isPresented { closeChapterPicker() }
         }.onReceive(detailViewModel.$isShowingSubtitleSelection.removeDuplicates()) { isShowing in
             isSubtitleSelectionPresented = isShowing
@@ -4563,7 +4563,7 @@ private struct VideoDetailDanmakuToggleButton: View {
 private struct VideoDetailTrailingVODControlsGroup: View {
     @Environment(\.playerNativeControlMetrics) private var metrics
     let layoutSpec: PlayerControlBarLayoutSpec
-    @ObservedObject var viewModel: PlayerStateViewModel
+    var viewModel: PlayerStateViewModel
     @ObservedObject var qualityStore: VideoDetailQualityControlRenderStore
     @ObservedObject var subtitleStore: VideoDetailSubtitleStore
     let isDanmakuEnabled: Bool
@@ -5265,7 +5265,7 @@ extension VideoDetailShellSurfaceHost: PortraitFeedPagingPresenting {
                 }
             }
             .store(in: &observers)
-        promotedPlayer.$errorMessage
+        promotedPlayer.errorMessagePublisher
             .sink { [weak self, weak promotedPlayer] errorMessage in
                 guard let promotedPlayer else {
                     self?.withdrawPromotedLiveStandbyHandoffIfCurrent(
@@ -5278,7 +5278,7 @@ extension VideoDetailShellSurfaceHost: PortraitFeedPagingPresenting {
                 }
             }
             .store(in: &observers)
-        promotedPlayer.$playbackPhase
+        promotedPlayer.playbackPhasePublisher
             .sink { [weak self, weak promotedPlayer, weak livePlayer] phase in
                 guard let promotedPlayer, let livePlayer else {
                     self?.withdrawPromotedLiveStandbyHandoffIfCurrent(
@@ -5299,7 +5299,7 @@ extension VideoDetailShellSurfaceHost: PortraitFeedPagingPresenting {
                 }
             }
             .store(in: &observers)
-        promotedPlayer.$engineBindingRevision
+        promotedPlayer.engineBindingRevisionPublisher
             .sink { [weak self, weak promotedPlayer, weak livePlayer] revision in
                 guard let promotedPlayer, let livePlayer,
                     revision == initialEngineBindingRevision,
@@ -5311,7 +5311,7 @@ extension VideoDetailShellSurfaceHost: PortraitFeedPagingPresenting {
                 }
             }
             .store(in: &observers)
-        promotedPlayer.$isExternalPlaybackActivePublished
+        promotedPlayer.isExternalPlaybackActivePublishedPublisher
             .sink { [weak self, weak promotedPlayer] isExternalActive in
                 guard let promotedPlayer else {
                     self?.withdrawPromotedLiveStandbyHandoffIfCurrent(

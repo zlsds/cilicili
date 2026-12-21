@@ -208,7 +208,7 @@ private struct InAppMiniPlayerCardView: View {
         .contentShape(cardShape)
         .gesture(dragGesture(cardSize: size, anchor: resolvedCenter, bounds: bounds))
         .offset(x: resolvedCenter.x - size.width / 2, y: resolvedCenter.y - size.height / 2)
-        .onReceive(player.$videoPresentationSize.removeDuplicates()) { size in
+        .onReceive(player.videoPresentationSizePublisher.removeDuplicates()) { size in
             observedAspectRatio = (size.width > 0 && size.height > 0) ? size.width / size.height : nil
         }
         .onAppear {
@@ -355,7 +355,7 @@ private struct InAppMiniPlayerCardView: View {
 }
 
 private struct InAppMiniPlayerControlsLayer: View {
-    @ObservedObject var player: PlayerStateViewModel
+    var player: PlayerStateViewModel
     let coordinator: InAppMiniPlayerCoordinator
     @Binding var showsControls: Bool
     let isDragging: Bool

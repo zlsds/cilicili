@@ -440,9 +440,17 @@ nonisolated extension DynamicPortalData {
         if entries != engine.entries {
             entries = engine.entries
         }
-        hasMore = engine.hasMore
-        hasLoadedInitialPage = engine.hasLoadedInitialPage
-        isIncompleteTermination = engine.isIncompleteTermination
-        totalCount = engine.totalReported
+        if hasMore != engine.hasMore {
+            hasMore = engine.hasMore
+        }
+        if hasLoadedInitialPage != engine.hasLoadedInitialPage {
+            hasLoadedInitialPage = engine.hasLoadedInitialPage
+        }
+        if isIncompleteTermination != engine.isIncompleteTermination {
+            isIncompleteTermination = engine.isIncompleteTermination
+        }
+        if totalCount != engine.totalReported {
+            totalCount = engine.totalReported
+        }
     }
 }

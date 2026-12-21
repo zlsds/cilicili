@@ -5697,12 +5697,25 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         let recoveryScope = RecoveryRangeScope()
     #endif
     nonisolated private static let maxStreamingCacheBytes: Int64 = 24 * 1024 * 1024
-    nonisolated(unsafe) private var headers: [String: String]
-    nonisolated(unsafe) private var metricsID: String?
+    private struct ConfigState: Sendable {
+        var headers: [String: String]
+        var metricsID: String?
+        var remoteFailureHandler: HLSRemoteFailureHandler?
+    }
+    private let configState: OSAllocatedUnfairLock<ConfigState>
+    private var headers: [String: String] { configState.withLock(\.headers) }
+    private var metricsID: String? { configState.withLock(\.metricsID) }
+    private var remoteFailureHandler: HLSRemoteFailureHandler? { configState.withLock(\.remoteFailureHandler) }
     private let listener: NWListener
     private let queue: DispatchQueue
     private let failureStore = HLSProxyFailureStore()
-    nonisolated(unsafe) private var remoteFailureHandler: HLSRemoteFailureHandler?
+    private struct RemoteTasksState: Sendable {
+        var isStopped = false
+        var openConnections: Set<ObjectIdentifier> = []
+        var active: [ObjectIdentifier: [UUID: Task<Void, Never>]] = [:]
+        var finishedBeforeRegister: Set<UUID> = []
+    }
+    private let activeRemoteTasksLock = OSAllocatedUnfairLock(initialState: RemoteTasksState())
     nonisolated(unsafe) private var routes: [String: HLSProxyRoute] = [:]
     nonisolated(unsafe) private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     nonisolated(unsafe) private var isStarted = false
@@ -5744,17 +5757,66 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
     }
     nonisolated private init(headers: [String: String], metricsID: String?, onRemoteFailure: HLSRemoteFailureHandler?)
         throws {
-        self.headers = headers
-        self.metricsID = metricsID
-        self.remoteFailureHandler = onRemoteFailure
+        self.configState = OSAllocatedUnfairLock(
+            initialState: ConfigState(headers: headers, metricsID: metricsID, remoteFailureHandler: onRemoteFailure))
         self.listener = try NWListener(using: HLSLoopbackEndpointPolicy.tcpListenerParameters(), on: .any)
         self.queue = DispatchQueue(label: "cc.bili.local-hls", qos: .userInitiated)
     }
     deinit {
+        cancelAllRemoteTasks()
         listener.cancel()
-        activeConnections.values.forEach { $0.cancel() }
+        activeConnections.values.forEach {
+            $0.stateUpdateHandler = nil
+            $0.cancel()
+        }
+    }
+    nonisolated private func registerRemoteTask(
+        _ task: Task<Void, Never>, id: UUID, for connectionID: ObjectIdentifier
+    ) {
+        let shouldCancel = activeRemoteTasksLock.withLock { state -> Bool in
+            if state.finishedBeforeRegister.remove(id) != nil { return false }
+            if state.isStopped || !state.openConnections.contains(connectionID) { return true }
+            state.active[connectionID, default: [:]][id] = task
+            return false
+        }
+        if shouldCancel { task.cancel() }
+    }
+    nonisolated private func unregisterRemoteTask(id: UUID, for connectionID: ObjectIdentifier) {
+        activeRemoteTasksLock.withLock { state in
+            if state.active[connectionID]?.removeValue(forKey: id) != nil {
+                if state.active[connectionID]?.isEmpty == true { state.active[connectionID] = nil }
+            } else if !state.isStopped, state.openConnections.contains(connectionID) {
+                state.finishedBeforeRegister.insert(id)
+            }
+        }
+    }
+    nonisolated private func markConnectionOpened(_ connectionID: ObjectIdentifier) {
+        activeRemoteTasksLock.withLock { state in
+            guard !state.isStopped else { return }
+            state.openConnections.insert(connectionID)
+        }
+    }
+    nonisolated private func cancelRemoteTasks(for connectionID: ObjectIdentifier) {
+        let tasks = activeRemoteTasksLock.withLock { state -> [Task<Void, Never>] in
+            state.openConnections.remove(connectionID)
+            let removed = state.active.removeValue(forKey: connectionID)
+            return removed.map { Array($0.values) } ?? []
+        }
+        tasks.forEach { $0.cancel() }
+    }
+    nonisolated private func cancelAllRemoteTasks() {
+        let tasks = activeRemoteTasksLock.withLock { state -> [Task<Void, Never>] in
+            state.isStopped = true
+            state.openConnections.removeAll(keepingCapacity: false)
+            state.finishedBeforeRegister.removeAll(keepingCapacity: false)
+            let all = state.active.values.flatMap(\.values)
+            state.active.removeAll(keepingCapacity: false)
+            return Array(all)
+        }
+        tasks.forEach { $0.cancel() }
     }
     nonisolated func stop() {
+        cancelAllRemoteTasks()
         queue.async { [weak self] in
             guard let self else { return }
             if !self.isClosed, self.isStarted {
@@ -5767,7 +5829,11 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
             self.listenerAliveState.withLock { $0 = false }
             self.routes.removeAll(keepingCapacity: false)
             self.listener.cancel()
-            self.activeConnections.values.forEach { $0.cancel() }
+            self.cancelAllRemoteTasks()
+            self.activeConnections.values.forEach {
+                $0.stateUpdateHandler = nil
+                $0.cancel()
+            }
             self.activeConnections.removeAll(keepingCapacity: false)
         }
     }
@@ -5777,21 +5843,21 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         try LocalHLSProxyServer(headers: headers, metricsID: metricsID, onRemoteFailure: onRemoteFailure)
     }
     nonisolated func updateMetricsID(_ metricsID: String?) {
-        queue.async { [weak self] in self?.metricsID = metricsID }
+        configState.withLock { $0.metricsID = metricsID }
     }
     nonisolated func requestCountSnapshot() -> (total: Int, manifests: Int) {
         queue.sync { (totalRequestCount, manifestRequestCount) }
     }
     nonisolated func updateHeaders(_ headers: [String: String]) {
-        queue.async { [weak self] in self?.headers = headers }
+        configState.withLock { $0.headers = headers }
     }
     nonisolated func updateRemoteFailureHandler(_ handler: HLSRemoteFailureHandler?) {
-        queue.async { [weak self] in self?.remoteFailureHandler = handler }
+        configState.withLock { $0.remoteFailureHandler = handler }
     }
     nonisolated func recentRemoteFailureReason() -> HLSBridgeFailureReason? { failureStore.recentReason() }
     nonisolated private func notifyRemoteFailure(_ reason: HLSBridgeFailureReason) {
-        guard let remoteFailureHandler else { return }
-        Task { @MainActor in remoteFailureHandler(reason) }
+        guard let handler = remoteFailureHandler else { return }
+        Task { @MainActor in handler(reason) }
     }
     nonisolated func start(renderPlaylists: @escaping @Sendable (URL) -> HLSBridgeRenderedPlaylists) async throws
         -> HLSBridgeRenderedPlaylists {
@@ -5800,7 +5866,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                 guard let self else {
                     continuation.resume(throwing: PlayerEngineError.unsupportedMedia)
                     return }
-                guard !self.isStarted else {
+                guard !self.isStarted, !self.isClosed else {
                     continuation.resume(throwing: PlayerEngineError.unsupportedMedia)
                     return }
                 self.isStarted = true
@@ -5844,14 +5910,26 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
             connection.cancel()
             return }
         let identifier = ObjectIdentifier(connection)
+        let closedOnce = OSAllocatedUnfairLock(initialState: false)
+        markConnectionOpened(identifier)
         activeConnections[identifier] = connection
-        connection.stateUpdateHandler = { [weak self] state in
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
             switch state {
             case .cancelled, .failed:
+                guard closedOnce.withLock({ closed in
+                    guard !closed else { return false }
+                    closed = true
+                    return true
+                }) else { return }
+                connection?.stateUpdateHandler = nil
                 #if DEBUG
                     self?.recoveryScope.connectionClosed(identifier)
                 #endif
-                self?.queue.async { [weak self] in self?.activeConnections[identifier] = nil }
+                self?.cancelRemoteTasks(for: identifier)
+                self?.queue.async { [weak self, weak connection] in
+                    guard let self, let connection, self.activeConnections[identifier] === connection else { return }
+                    self.activeConnections[identifier] = nil
+                }
             default: break
             }
         }
@@ -5923,12 +6001,17 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
             }
         case .remoteByteRange(let url, let fallbackURLs, let sourceRange, let contentType, let transform,
             let bandwidth):
-            Task.detached(priority: .userInitiated) { [headers] in
+            let taskID = UUID()
+            let currentHeaders = self.headers
+            let task = Task.detached(priority: .userInitiated) { [weak self] in
+                defer { self?.unregisterRemoteTask(id: taskID, for: connectionID) }
+                guard let self else { return }
                 await self.serveRemoteByteRange(
                     url: url, fallbackURLs: fallbackURLs, sourceRange: sourceRange, contentType: contentType,
-                    transform: transform, trackBitrateBps: bandwidth, request: request, headers: headers,
+                    transform: transform, trackBitrateBps: bandwidth, request: request, headers: currentHeaders,
                     connectionID: connectionID, to: connection, trailingData: trailingData)
             }
+            registerRemoteTask(task, id: taskID, for: connectionID)
         }
     }
     nonisolated private func enqueueSendData(
@@ -6121,11 +6204,13 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
             #endif
             let proxyFailure = HLSBridgeRemoteFailure.proxyHTTPStatus(for: error)
             let failureReason = HLSBridgeRemoteFailure.reason(for: error)
-            failureStore.record(failureReason)
-            notifyRemoteFailure(failureReason)
-            PlayerMetricsLog.logger.error(
-                "hlsProxyRemoteFetchFailed path=\(request.path, privacy: .public) range=\(fetchRange.start, privacy: .public)-\(fetchRange.endInclusive, privacy: .public) status=\(proxyFailure.statusCode, privacy: .public) url=\(url.absoluteString, privacy: .private) error=\(error.localizedDescription, privacy: .public)"
-            )
+            if failureReason.category != .cancelled {
+                failureStore.record(failureReason)
+                notifyRemoteFailure(failureReason)
+                PlayerMetricsLog.logger.error(
+                    "hlsProxyRemoteFetchFailed path=\(request.path, privacy: .public) range=\(fetchRange.start, privacy: .public)-\(fetchRange.endInclusive, privacy: .public) status=\(proxyFailure.statusCode, privacy: .public) url=\(url.absoluteString, privacy: .private) error=\(error.localizedDescription, privacy: .public)"
+                )
+            }
             queue.async {
                 guard self.isConnectionActive(connectionID) else { return }
                 self.sendError(proxyFailure.statusCode, reason: proxyFailure.reason, to: connection)

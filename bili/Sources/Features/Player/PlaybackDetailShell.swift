@@ -955,7 +955,7 @@ struct PlaybackDetailPlayerReadinessProbe: View {
         Color.clear.frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true).onAppear {
             PlaybackDetailPerformanceMonitor.shared.mark(.playerAttached, context: context)
             markFirstFrameIfNeeded(playerViewModel.hasPresentedPlayback)
-        }.onReceive(playerViewModel.$hasPresentedPlayback.removeDuplicates()) { hasPresentedPlayback in
+        }.onReceive(playerViewModel.hasPresentedPlaybackPublisher.removeDuplicates()) { hasPresentedPlayback in
             markFirstFrameIfNeeded(hasPresentedPlayback)
         }
     }

@@ -729,6 +729,7 @@ nonisolated private final class HLSRemoteRangeSessionTransportStream: HLSRemoteR
             return true
         }
         guard shouldCancel else { return }
+        handler.cancelStream()
         task.cancel()
         HLSRemoteRangeStreamingSession.shared.finish(task: task)
     }
@@ -884,7 +885,7 @@ enum HLSRemoteRangeStreamer {
         onFirstChunkSent: (@Sendable (Int) async -> Void)? = nil) async throws -> StreamResult {
         let allURLs = ([url] + fallbackURLs).removingDuplicates()
         let cacheCollector = VideoRangeStreamCacheCollector(range: range, cacheLimit: cacheLimit)
-        let chunkSize = min(max(startupChunkSize, 24 * 1024), 96 * 1024)
+        let chunkSize = HLSRemoteRangeStreamer.clampedStartupChunkSize(startupChunkSize)
         let overallStart = CACurrentMediaTime()
 
         var didStartResponse = false
@@ -1953,33 +1954,44 @@ nonisolated private final class HLSRemoteRangePreparedCandidate: @unchecked Send
         var chunk = Data()
         chunk.reserveCapacity(self.startupChunkSize)
         var didNotifyFirstByte = false
-        while let data = try await iterator.next() {
-            try Task.checkCancellation()
-            if !data.isEmpty {
-                receivedByteCount += data.count
-                if !didNotifyFirstByte {
-                    didNotifyFirstByte = true
-                    firstByteCount = data.count
-                    firstByteAt = CACurrentMediaTime()
-                    firstByteElapsedMilliseconds = max((firstByteAt - startedAt) * 1_000, 0)
+        let task = self.task
+        try await withTaskCancellationHandler {
+            while let data = try await iterator.next() {
+                try Task.checkCancellation()
+                if !data.isEmpty {
+                    receivedByteCount += data.count
+                    if !didNotifyFirstByte {
+                        didNotifyFirstByte = true
+                        firstByteCount = data.count
+                        firstByteAt = CACurrentMediaTime()
+                        firstByteElapsedMilliseconds = max((firstByteAt - startedAt) * 1_000, 0)
+                    }
                 }
+                try cacheCollector?.append(data)
+                chunk.append(data)
+                guard chunk.count >= self.startupChunkSize, let outbound = HLSRemoteRangeStreamer.resolveOutboundChunk(
+                        chunk, transform: transform, didApplyTransform: &didApplyTransform, allowIncomplete: false)
+                else { continue }
+                firstOutboundChunk = outbound
+                firstChunkElapsedMilliseconds = PlayerMetricsLog.elapsedMilliseconds(since: startedAt)
+                return
             }
-            try cacheCollector?.append(data)
-            chunk.append(data)
-            guard chunk.count >= self.startupChunkSize, let outbound = HLSRemoteRangeStreamer.resolveOutboundChunk(
-                    chunk, transform: transform, didApplyTransform: &didApplyTransform, allowIncomplete: false)
-            else { continue }
+            guard !chunk.isEmpty, let outbound = HLSRemoteRangeStreamer.resolveOutboundChunk(
+                    chunk, transform: transform, didApplyTransform: &didApplyTransform, allowIncomplete: true)
+            else { throw HLSBridgeRemoteFailure.emptyResponse(url: sourceURL, range: range) }
             firstOutboundChunk = outbound
             firstChunkElapsedMilliseconds = PlayerMetricsLog.elapsedMilliseconds(since: startedAt)
-            return }
-        guard !chunk.isEmpty, let outbound = HLSRemoteRangeStreamer.resolveOutboundChunk(
-                chunk, transform: transform, didApplyTransform: &didApplyTransform, allowIncomplete: true)
-        else { throw HLSBridgeRemoteFailure.emptyResponse(url: sourceURL, range: range) }
-        firstOutboundChunk = outbound
-        firstChunkElapsedMilliseconds = PlayerMetricsLog.elapsedMilliseconds(since: startedAt)
+        } onCancel: {
+            task.cancel()
+        }
     }
     func nextChunk() async throws -> Data? {
-        let data = try await iterator.next()
+        let task = self.task
+        let data = try await withTaskCancellationHandler {
+            try await iterator.next()
+        } onCancel: {
+            task.cancel()
+        }
         receivedByteCount += data?.count ?? 0
         return data
     }
@@ -2013,9 +2025,9 @@ nonisolated private final class HLSRemoteRangeStreamingSession: NSObject, URLSes
             delegateQueue: delegateQueue)
     }
     func start(request: URLRequest) -> (task: URLSessionDataTask, handler: HLSRemoteRangeStreamHandler) {
-        let handler = HLSRemoteRangeStreamHandler()
         lock.lock()
         let task = session!.dataTask(with: request)
+        let handler = HLSRemoteRangeStreamHandler(task: task)
         handlers[ObjectIdentifier(task)] = handler
         lock.unlock()
         task.resume()
@@ -2023,8 +2035,9 @@ nonisolated private final class HLSRemoteRangeStreamingSession: NSObject, URLSes
     }
     func finish(task: URLSessionTask) {
         lock.lock()
-        handlers[ObjectIdentifier(task)] = nil
+        let removed = handlers.removeValue(forKey: ObjectIdentifier(task))
         lock.unlock()
+        removed?.cancelStream()
     }
     func refreshForNetworkPathChange() {
         lock.lock()
@@ -2046,8 +2059,10 @@ nonisolated private final class HLSRemoteRangeStreamingSession: NSObject, URLSes
         handler(for: dataTask)?.receive(data: data)
     }
     func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        handler(for: task)?.complete(error: error)
-        finish(task: task)
+        lock.lock()
+        let removed = handlers.removeValue(forKey: ObjectIdentifier(task))
+        lock.unlock()
+        removed?.complete(error: error)
     }
     private func handler(for task: URLSessionTask) -> HLSRemoteRangeStreamHandler? {
         lock.lock()
@@ -2057,36 +2072,216 @@ nonisolated private final class HLSRemoteRangeStreamingSession: NSObject, URLSes
 }
 
 nonisolated private final class HLSRemoteRangeStreamHandler: @unchecked Sendable {
-    let chunks: AsyncThrowingStream<Data, Error>
+    private static let highWaterMarkBytes = 2 * 1024 * 1024
+    private static let lowWaterMarkBytes = 512 * 1024
     private let lock = NSLock()
-    private let chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation
+    private weak var dataTask: URLSessionDataTask?
     private var responseContinuation: CheckedContinuation<URLResponse, Error>?
     private var responseResult: Result<URLResponse, Error>?
-    init() {
-        var continuation: AsyncThrowingStream<Data, Error>.Continuation?
-        self.chunks = AsyncThrowingStream(Data.self, bufferingPolicy: .unbounded) { continuation = $0 }
-        self.chunkContinuation = continuation!
+    private var cachedChunks: AsyncThrowingStream<Data, Error>?
+    private var bufferedChunks: [Data] = []
+    private var bufferHeadIndex = 0
+    private var queuedBytes = 0
+    private var desiredSuspended = false
+    private var appliedSuspended = false
+    private var isAdjustingSuspension = false
+    private var isFinished = false
+    private var terminalError: Error?
+    private var consumerContinuation: CheckedContinuation<Data?, Error>?
+    init(task: URLSessionDataTask) {
+        self.dataTask = task
+    }
+    var chunks: AsyncThrowingStream<Data, Error> {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cachedChunks { return cachedChunks }
+        let stream = AsyncThrowingStream<Data, Error>(
+            unfolding: { [weak self] in
+                guard let self else { return nil }
+                return try await self.consumeNextChunk()
+            },
+            onCancel: { [weak self] in
+                self?.cancelStream()
+            })
+        cachedChunks = stream
+        return stream
     }
     func response() async throws -> URLResponse {
-        try await withCheckedThrowingContinuation { continuation in
-            lock.lock()
-            if let responseResult {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                if let responseResult {
+                    lock.unlock()
+                    continuation.resume(with: responseResult)
+                    return }
+                responseContinuation = continuation
                 lock.unlock()
-                continuation.resume(with: responseResult)
-                return }
-            responseContinuation = continuation
-            lock.unlock()
+            }
+        } onCancel: {
+            self.cancelStream()
         }
     }
     func receive(response: URLResponse) { completeResponse(.success(response)) }
-    func receive(data: Data) { chunkContinuation.yield(data) }
+    func receive(data: Data) {
+        guard !data.isEmpty else { return }
+        var continuationToResume: CheckedContinuation<Data?, Error>?
+        var shouldSyncSuspension = false
+        lock.lock()
+        if isFinished {
+            lock.unlock()
+            return
+        }
+        if let consumer = consumerContinuation {
+            consumerContinuation = nil
+            continuationToResume = consumer
+        } else {
+            bufferedChunks.append(data)
+            queuedBytes += data.count
+            if !desiredSuspended, queuedBytes >= Self.highWaterMarkBytes {
+                desiredSuspended = true
+                shouldSyncSuspension = true
+            }
+        }
+        lock.unlock()
+        if shouldSyncSuspension {
+            syncTaskSuspensionIfNeeded()
+        }
+        continuationToResume?.resume(returning: data)
+    }
     func complete(error: Error?) {
         if let error {
             completeResponse(.failure(error))
-            chunkContinuation.finish(throwing: error)
         } else {
             completeResponse(.failure(PlayerEngineError.unsupportedMedia))
-            chunkContinuation.finish()
+        }
+        var consumerToResume: CheckedContinuation<Data?, Error>?
+        var shouldSyncSuspension = false
+        lock.lock()
+        if desiredSuspended || appliedSuspended {
+            desiredSuspended = false
+            shouldSyncSuspension = true
+        }
+        if !isFinished {
+            isFinished = true
+            terminalError = error
+            consumerToResume = consumerContinuation
+            consumerContinuation = nil
+        }
+        lock.unlock()
+        if shouldSyncSuspension {
+            syncTaskSuspensionIfNeeded()
+        }
+        if let consumerToResume {
+            if let error {
+                consumerToResume.resume(throwing: error)
+            } else {
+                consumerToResume.resume(returning: nil)
+            }
+        }
+    }
+    private func consumeNextChunk() async throws -> Data? {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                var immediateResult: Result<Data?, Error>?
+                var shouldSyncSuspension = false
+                lock.lock()
+                if bufferHeadIndex < bufferedChunks.count {
+                    let chunk = bufferedChunks[bufferHeadIndex]
+                    bufferedChunks[bufferHeadIndex] = Data()
+                    bufferHeadIndex += 1
+                    if bufferHeadIndex >= bufferedChunks.count {
+                        bufferedChunks.removeAll(keepingCapacity: true)
+                        bufferHeadIndex = 0
+                    } else if bufferHeadIndex >= 32, bufferHeadIndex * 2 >= bufferedChunks.count {
+                        bufferedChunks.removeFirst(bufferHeadIndex)
+                        bufferHeadIndex = 0
+                    }
+                    queuedBytes = max(0, queuedBytes - chunk.count)
+                    if desiredSuspended, !isFinished, queuedBytes <= Self.lowWaterMarkBytes {
+                        desiredSuspended = false
+                        shouldSyncSuspension = true
+                    }
+                    immediateResult = .success(chunk)
+                } else if isFinished {
+                    if let terminalError {
+                        immediateResult = .failure(terminalError)
+                    } else {
+                        immediateResult = .success(nil)
+                    }
+                } else if consumerContinuation != nil {
+                    immediateResult = .failure(CancellationError())
+                } else {
+                    consumerContinuation = continuation
+                }
+                lock.unlock()
+                if shouldSyncSuspension {
+                    syncTaskSuspensionIfNeeded()
+                }
+                if let immediateResult {
+                    continuation.resume(with: immediateResult)
+                }
+            }
+        } onCancel: {
+            self.cancelStream()
+        }
+    }
+    func cancelStream() {
+        completeResponse(.failure(CancellationError()))
+        var consumerToResume: CheckedContinuation<Data?, Error>?
+        var taskToCancel: URLSessionDataTask?
+        var shouldSyncSuspension = false
+        lock.lock()
+        if !isFinished {
+            isFinished = true
+            terminalError = CancellationError()
+        }
+        bufferedChunks.removeAll(keepingCapacity: false)
+        bufferHeadIndex = 0
+        queuedBytes = 0
+        if desiredSuspended || appliedSuspended {
+            desiredSuspended = false
+            shouldSyncSuspension = true
+        }
+        consumerToResume = consumerContinuation
+        consumerContinuation = nil
+        taskToCancel = dataTask
+        lock.unlock()
+        if shouldSyncSuspension {
+            syncTaskSuspensionIfNeeded()
+        }
+        taskToCancel?.cancel()
+        consumerToResume?.resume(throwing: CancellationError())
+    }
+    private func syncTaskSuspensionIfNeeded() {
+        while true {
+            var transition: (task: URLSessionDataTask, suspend: Bool)?
+            lock.lock()
+            if isAdjustingSuspension {
+                lock.unlock()
+                return
+            }
+            if desiredSuspended != appliedSuspended, let task = dataTask {
+                isAdjustingSuspension = true
+                let nextSuspended = desiredSuspended
+                appliedSuspended = nextSuspended
+                transition = (task, nextSuspended)
+            } else {
+                lock.unlock()
+                return
+            }
+            lock.unlock()
+            if let transition {
+                if transition.suspend {
+                    transition.task.suspend()
+                } else {
+                    transition.task.resume()
+                }
+            }
+            lock.lock()
+            isAdjustingSuspension = false
+            let needsAnotherPass = desiredSuspended != appliedSuspended && dataTask != nil
+            lock.unlock()
+            if !needsAnotherPass { return }
         }
     }
     private func completeResponse(_ result: Result<URLResponse, Error>) {

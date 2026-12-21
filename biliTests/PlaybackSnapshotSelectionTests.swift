@@ -1,3 +1,5 @@
+import Observation
+import os
 import Combine
 import CoreVideo
 import UIKit
@@ -86,13 +88,15 @@ import XCTest
         let engine = PlayerLifecycleEngineSpy(isPlaying: false)
         let player = makePlayer(engine: engine)
         defer { player.stop() }
-        var changes = 0
-        let cancellable = player.objectWillChange.sink { _ in changes += 1 }
-        defer { cancellable.cancel() }
         player.setSponsorBlockSegments([], isEnabled: true)
-        let afterFirst = changes
+        let changes = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = player.activeSponsorBlockSegment
+        } onChange: {
+            changes.withLock { $0 += 1 }
+        }
         player.setSponsorBlockEnabled(true)
-        XCTAssertEqual(changes, afterFirst, "No active segment change should avoid redundant objectWillChange")
+        XCTAssertEqual(changes.withLock { $0 }, 0, "No active segment change should avoid redundant observation updates")
     }
     private func makePixelBuffer(
         width: Int, height: Int, pixelFormat: OSType, lumaByte: UInt8 = 16,

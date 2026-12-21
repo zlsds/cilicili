@@ -466,6 +466,9 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
         playbackStallWatchdogTask = nil
         liveDanmakuFallbackTask?.cancel()
         liveDanmakuFallbackTask = nil
+        liveListenModeSwitchTask?.cancel()
+        liveListenModeSwitchTask = nil
+        isSwitchingLiveListenMode = false
         isRefreshingLiveEdge = false
     }
     private func stopCurrentLoadAndPlayback() {

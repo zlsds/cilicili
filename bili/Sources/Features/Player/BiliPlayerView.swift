@@ -277,7 +277,7 @@ private struct BiliPlayerViewContent: View {
                 onToggleLock: toggleFullscreenScreenLock
             ).zIndex(9)
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center).background(.black)
-            .onReceive(context.viewModel.$isFullscreenScreenLocked.removeDuplicates()) { locked in
+            .onReceive(context.viewModel.isFullscreenScreenLockedPublisher.removeDuplicates()) { locked in
                 if isScreenLocked != locked { isScreenLocked = locked }
                 if !locked { screenLockModel.reset() }
             }
@@ -395,7 +395,7 @@ private struct BiliPlayerMoreControlsSheet: View {
     @EnvironmentObject private var libraryStore: LibraryStore
     @AppStorage(PlaybackRecoveryTestSettings.showsPlayerMenuEntryKey) private var showsRecoveryTestEntry = false
     @AppStorage(PlaybackDeveloperMenuPolicy.showsPlayerDebugEntriesKey) private var showsPlayerDebugEntries = false
-    @ObservedObject var viewModel: PlayerStateViewModel
+    var viewModel: PlayerStateViewModel
     let configuration: BiliPlayerViewConfiguration
     @Binding var showsRateChoices: Bool
     var body: some View {

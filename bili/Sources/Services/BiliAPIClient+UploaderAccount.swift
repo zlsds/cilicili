@@ -419,7 +419,7 @@ extension BiliAPIClient {
     func fetchUploaderProfile(mid: Int) async throws -> UploaderProfile {
         guard mid > 0 else { throw BiliAPIError.api(code: -1, message: "UP 主 UID 无效") }
         if let task = await uploaderProfileTask(for: mid) { return try await task.value }
-        let task = Task<UploaderProfile, Error>(priority: .utility) { @MainActor [self] in
+        let task = Task<UploaderProfile, Error>(priority: .utility) { [self] in
             async let cardProfile = uploaderProfileResult("card") { try await fetchUploaderCardProfile(mid: mid) }
             async let appSpaceProfile = uploaderProfileResult("appSpace") {
                 try await fetchUploaderAppSpaceProfile(mid: mid)
@@ -459,7 +459,7 @@ extension BiliAPIClient {
             throw error
         }
     }
-    @MainActor func fetchUploaderStatsProfile(mid: Int) async throws -> UploaderProfile {
+    func fetchUploaderStatsProfile(mid: Int) async throws -> UploaderProfile {
         guard mid > 0 else { throw BiliAPIError.api(code: -1, message: "UP 主 UID 无效") }
         async let appSpaceProfile = uploaderProfileResult("statsAppSpace") {
             try await fetchUploaderAppSpaceProfile(mid: mid)

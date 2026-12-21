@@ -420,7 +420,7 @@ struct PlaybackSettingsQuickActionsGrid: View {
 }
 
 private struct PlaybackSettingsMuteTile: View {
-    @ObservedObject var viewModel: PlayerStateViewModel
+    var viewModel: PlayerStateViewModel
     let style: PlaybackSettingsSurfaceStyle
 
     var body: some View {
@@ -630,7 +630,7 @@ struct PlaybackSettingsInlineSelectorsCard: View {
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var detailViewModel: VideoDetailViewModel
-    @ObservedObject var viewModel: PlayerStateViewModel
+    var viewModel: PlayerStateViewModel
     @ObservedObject var libraryStore: LibraryStore
     var qualityStore: VideoDetailQualityControlRenderStore? = nil
     var selectPlayVariant: ((PlayVariant) -> Void)? = nil
@@ -890,7 +890,7 @@ struct SurfaceOnlyPlaybackDiagnosticsAndInfoPage: View {
     @AppStorage(PlaybackDeveloperMenuPolicy.showsPlayerDebugEntriesKey) private var showsPlayerDebugEntries = false
     @AppStorage(PlaybackRecoveryTestSettings.showsPlayerMenuEntryKey) private var showsRecoveryTestEntry = false
     @ObservedObject var detailViewModel: VideoDetailViewModel
-    @ObservedObject var viewModel: PlayerStateViewModel
+    var viewModel: PlayerStateViewModel
     @ObservedObject var libraryStore: LibraryStore
     let usesLandscapePanel: Bool
     private var showsDebugControls: Bool {
@@ -1605,7 +1605,7 @@ struct SurfaceOnlyMoreControlsSheet: View {
     @AppStorage(PlaybackRecoveryTestSettings.showsPlayerMenuEntryKey) private var showsRecoveryTestEntry = false
     @AppStorage(PlaybackDeveloperMenuPolicy.showsPlayerDebugEntriesKey) private var showsPlayerDebugEntries = false
     @ObservedObject var detailViewModel: VideoDetailViewModel
-    @ObservedObject var viewModel: PlayerStateViewModel
+    var viewModel: PlayerStateViewModel
     @ObservedObject private var libraryStore: LibraryStore
     @ObservedObject var qualityStore: VideoDetailQualityControlRenderStore
     @ObservedObject private var danmakuSettingsStore: VideoDetailDanmakuSettingsRenderStore
@@ -1866,7 +1866,7 @@ struct SurfaceOnlyLandscapeMoreControlsOverlay: View {
     @AppStorage(PlaybackRecoveryTestSettings.showsPlayerMenuEntryKey) private var showsRecoveryTestEntry = false
     @AppStorage(PlaybackDeveloperMenuPolicy.showsPlayerDebugEntriesKey) private var showsPlayerDebugEntries = false
     @ObservedObject var detailViewModel: VideoDetailViewModel
-    @ObservedObject var viewModel: PlayerStateViewModel
+    var viewModel: PlayerStateViewModel
     @ObservedObject var libraryStore: LibraryStore
     @ObservedObject var qualityStore: VideoDetailQualityControlRenderStore
     @ObservedObject private var danmakuSettingsStore: VideoDetailDanmakuSettingsRenderStore

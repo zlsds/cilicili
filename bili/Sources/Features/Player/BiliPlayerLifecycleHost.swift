@@ -109,28 +109,28 @@ struct PlayerSurfaceSnapshot: Equatable {
         cancellables.removeAll()
         self.viewModel = viewModel
         refreshSnapshot(from: viewModel)
-        func observe<T: Equatable>(_ pub: Published<T>.Publisher) {
+        func observe<P: Publisher>(_ pub: P) where P.Output: Equatable, P.Failure == Never {
             pub.removeDuplicates().sink { [weak self] _ in self?.scheduleSnapshotRefresh() }.store(in: &cancellables)
         }
-        observe(viewModel.$isPlaying)
-        observe(viewModel.$isSeekable)
-        observe(viewModel.$duration)
-        observe(viewModel.$isAwaitingInitialManualPlayback)
-        observe(viewModel.$isAwaitingRelatedVideoReturnPlayback)
-        observe(viewModel.$isPreparing)
-        observe(viewModel.$isBuffering)
-        observe(viewModel.$isUserSeeking)
-        observe(viewModel.$errorMessage)
-        observe(viewModel.$hasPresentedPlayback)
-        observe(viewModel.$isCurrentPlaybackSurfaceReadyForDisplay)
-        observe(viewModel.$isPictureInPictureActive)
-        observe(viewModel.$isPictureInPictureEnabled)
-        observe(viewModel.$isExternalPlaybackActivePublished)
+        observe(viewModel.isPlayingPublisher)
+        observe(viewModel.isSeekablePublisher)
+        observe(viewModel.durationPublisher)
+        observe(viewModel.isAwaitingInitialManualPlaybackPublisher)
+        observe(viewModel.isAwaitingRelatedVideoReturnPlaybackPublisher)
+        observe(viewModel.isPreparingPublisher)
+        observe(viewModel.isBufferingPublisher)
+        observe(viewModel.isUserSeekingPublisher)
+        observe(viewModel.errorMessagePublisher)
+        observe(viewModel.hasPresentedPlaybackPublisher)
+        observe(viewModel.isCurrentPlaybackSurfaceReadyForDisplayPublisher)
+        observe(viewModel.isPictureInPictureActivePublisher)
+        observe(viewModel.isPictureInPictureEnabledPublisher)
+        observe(viewModel.isExternalPlaybackActivePublishedPublisher)
         observe(viewModel.playbackClock.$duration)
-        viewModel.$playbackPhase.map { $0 == .ended }.removeDuplicates()
+        viewModel.playbackPhasePublisher.map { $0 == .ended }.removeDuplicates()
             .sink { [weak self] _ in self?.scheduleSnapshotRefresh() }.store(in: &cancellables)
-        observe(viewModel.$recentSponsorBlockSkipNotice)
-        viewModel.$loadingProgress.removeDuplicates { abs($0 - $1) < 0.01 }
+        observe(viewModel.recentSponsorBlockSkipNoticePublisher)
+        viewModel.loadingProgressPublisher.removeDuplicates { abs($0 - $1) < 0.01 }
             .sink { [weak self] _ in self?.scheduleSnapshotRefresh() }.store(in: &cancellables)
     }
     private func scheduleSnapshotRefresh() {

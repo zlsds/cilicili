@@ -378,7 +378,7 @@ import UIKit
         activePlayerPresentationSizeCancellable = nil
         applyLiveVideoPresentationSize(.zero)
         guard let playerViewModel else { return }
-        activePlayerPresentationSizeCancellable = playerViewModel.$videoPresentationSize.receive(on: RunLoop.main).sink
+        activePlayerPresentationSizeCancellable = playerViewModel.videoPresentationSizePublisher.receive(on: RunLoop.main).sink
         { [weak self] size in self?.applyLiveVideoPresentationSize(size) }
     }
     private func applyLiveVideoPresentationSize(_ size: CGSize) {

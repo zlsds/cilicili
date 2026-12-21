@@ -308,7 +308,7 @@ extension BiliAPIClient {
         let response: BiliResponse<RecommendFeedData>
         do {
             response = try await get(base: baseURL, path: "/x/web-interface/wbi/index/top/feed/rcmd", query: signed,
-                cookieHeader: await homeRecommendGuestModeCookieHeader(), cachePolicy: .reloadIgnoringLocalCacheData,
+                cookieHeader: cookieHeader, cachePolicy: .reloadIgnoringLocalCacheData,
                 responseCachePolicy: nil, priority: URLSessionTask.highPriority)
         } catch {
             recordRecommendFailure(error.localizedDescription, requestID: diagnosticsRequestID)
@@ -579,7 +579,7 @@ extension BiliAPIClient {
         let concurrencyLimit = max(1, effectivePolicy.concurrencyLimit)
         guard candidateLimit > 0 else { return videos }
         let hydrationCandidates = Array(
-            videos.enumerated().filter { $0.element.aid != nil && $0.element.pubdate == nil }.prefix(candidateLimit))
+            videos.enumerated().filter { $0.element.aid != nil && ($0.element.pubdate ?? 0) <= 0 }.prefix(candidateLimit))
         guard !hydrationCandidates.isEmpty else { return videos }
         let hydratedPairs = await withTaskGroup(of: (Int, VideoItem)?.self) { group in
             var nextIndex = 0

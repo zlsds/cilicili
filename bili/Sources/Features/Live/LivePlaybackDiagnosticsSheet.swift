@@ -125,7 +125,7 @@ private func livePresentationSizeText(_ size: CGSize) -> String {
 }
 
 private struct LivePlaybackDiagnosticsPlayerRows: View {
-    @ObservedObject var playerViewModel: PlayerStateViewModel
+    var playerViewModel: PlayerStateViewModel
     var body: some View {
         let diagnostics = playerViewModel.engineDiagnostics
         let spec = [diagnostics.codec, diagnostics.resolution, diagnostics.frameRate.map { "\($0) fps" },

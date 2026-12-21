@@ -244,11 +244,11 @@ struct VideoDetailDanmakuOverlaySnapshot: Equatable {
             }.store(in: &cancellables)
     }
     private func bindPlaybackFlags(playerViewModel: PlayerStateViewModel) {
-        playerViewModel.$isPlaying.removeDuplicates().sink { [weak self, weak playerViewModel] isPlaying in
+        playerViewModel.isPlayingPublisher.removeDuplicates().sink { [weak self, weak playerViewModel] isPlaying in
             guard playerViewModel?.isTerminated != true else { return }
             self?.updateSnapshot { $0.isPlaying = isPlaying }
         }.store(in: &cancellables)
-        playerViewModel.$isPictureInPictureActive.removeDuplicates().sink {
+        playerViewModel.isPictureInPictureActivePublisher.removeDuplicates().sink {
             [weak self, weak playerViewModel] isPiPActive in
             guard let self, let playerViewModel, !playerViewModel.isTerminated else { return }
             let wasVisible = self.isEffectivelyVisible
@@ -261,18 +261,18 @@ struct VideoDetailDanmakuOverlaySnapshot: Equatable {
                 self.updateWindow(around: playerViewModel.playbackClock.currentTime, force: true)
             }
         }.store(in: &cancellables)
-        playerViewModel.$engineBindingRevision.removeDuplicates().sink { [weak self, weak playerViewModel] revision in
+        playerViewModel.engineBindingRevisionPublisher.removeDuplicates().sink { [weak self, weak playerViewModel] revision in
             guard playerViewModel?.isTerminated != true else { return }
             self?.updateSnapshot { $0.engineBindingRevision = revision }
         }.store(in: &cancellables)
     }
     private func bindLoadSheddingState(playerViewModel: PlayerStateViewModel) {
-        playerViewModel.$playbackRate.removeDuplicates().sink { [weak self, weak playerViewModel] rate in
+        playerViewModel.playbackRatePublisher.removeDuplicates().sink { [weak self, weak playerViewModel] rate in
             guard let self, playerViewModel?.isTerminated != true else { return }
             self.updateSnapshot { $0.playbackRate = rate.rawValue }
         }.store(in: &cancellables)
         Publishers.CombineLatest(
-            playerViewModel.$hasPresentedPlayback, playerViewModel.$isCurrentPlaybackSurfaceReadyForDisplay
+            playerViewModel.hasPresentedPlaybackPublisher, playerViewModel.isCurrentPlaybackSurfaceReadyForDisplayPublisher
         ).removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 }.sink {
             [weak self, weak playerViewModel] hasPresented, ready in
             guard let self else { return }
@@ -284,7 +284,7 @@ struct VideoDetailDanmakuOverlaySnapshot: Equatable {
                 $0.hasPresentedPlayback = hasPresented && ready && !self.snapshot.isPictureInPictureActive
             }
         }.store(in: &cancellables)
-        Publishers.CombineLatest(playerViewModel.$isBuffering, playerViewModel.$isUserSeeking).removeDuplicates {
+        Publishers.CombineLatest(playerViewModel.isBufferingPublisher, playerViewModel.isUserSeekingPublisher).removeDuplicates {
             $0.0 == $1.0 && $0.1 == $1.1
         }.sink { [weak self, weak playerViewModel] isBuffering, isUserSeeking in
             guard let self, let playerViewModel, !playerViewModel.isTerminated else { return }
@@ -651,7 +651,7 @@ nonisolated enum VideoDetailNativeDanmakuLayoutPolicy {
             self.reportPlaybackTime(time, force: true)
         }
         engineBindingCancellable?.cancel()
-        engineBindingCancellable = playerViewModel.$engineBindingRevision.dropFirst().sink {
+        engineBindingCancellable = playerViewModel.engineBindingRevisionPublisher.dropFirst().sink {
             [weak self, weak playerViewModel] _ in
             guard let self, let playerViewModel, !playerViewModel.isTerminated else { return }
             self.synchronizeClockBinding(for: playerViewModel)

@@ -3,6 +3,7 @@ import AVFoundation
 import Combine
 import MediaPlayer
 import OSLog
+import Observation
 import SwiftUI
 import UIKit
 
@@ -389,31 +390,31 @@ enum PlayerScrubInteractionSource: String, Sendable {
     func clearSeekPreview() { seekPreviewProgress = nil }
 }
 
-@MainActor final class PlayerStateViewModel: NSObject, ObservableObject {
+@MainActor @Observable final class PlayerStateViewModel: NSObject {
     let title: String
     let authorName: String?
     let artworkURL: URL?
-    var onPlaybackFailure: ((String?) -> Void)?
-    var onPlaybackFailureWithReason: ((String?, HLSBridgeFailureReason?) -> Void)?
-    private var failurePlaybackIntentSnapshot: (intent: Bool, engineCallbackGeneration: Int)?
-    private(set) var explicitPauseGeneration = 0
-    var onBufferingPressure: ((Int) -> Void)?
-    var onFirstFramePresented: (@MainActor () -> Void)?
-    var onExplicitPlaybackStartRequested: (@MainActor () -> Void)?
-    var onPlaybackEnded: (@MainActor () -> Void)?
-    var onNextTrackRequested: (@MainActor () -> Void)?
-    var onPreviousTrackRequested: (@MainActor () -> Void)?
-    var restoreUserInterfaceForPictureInPictureStop: (() async -> Bool)?
-    var onPictureInPictureDidStart: (@MainActor () -> Void)?
-    var onPictureInPictureDidStop: (@MainActor () -> Void)?
-    var onPictureInPictureFailedToStart: (@MainActor () -> Void)?
-    var resolveAirPlayDirectStream: ((_ preferredQuality: Int?) async throws -> BiliAPIClient.CastResolvedMedia)?
+    @ObservationIgnored var onPlaybackFailure: ((String?) -> Void)?
+    @ObservationIgnored var onPlaybackFailureWithReason: ((String?, HLSBridgeFailureReason?) -> Void)?
+    @ObservationIgnored private var failurePlaybackIntentSnapshot: (intent: Bool, engineCallbackGeneration: Int)?
+    @ObservationIgnored private(set) var explicitPauseGeneration = 0
+    @ObservationIgnored var onBufferingPressure: ((Int) -> Void)?
+    @ObservationIgnored var onFirstFramePresented: (@MainActor () -> Void)?
+    @ObservationIgnored var onExplicitPlaybackStartRequested: (@MainActor () -> Void)?
+    @ObservationIgnored var onPlaybackEnded: (@MainActor () -> Void)?
+    @ObservationIgnored var onNextTrackRequested: (@MainActor () -> Void)?
+    @ObservationIgnored var onPreviousTrackRequested: (@MainActor () -> Void)?
+    @ObservationIgnored var restoreUserInterfaceForPictureInPictureStop: (() async -> Bool)?
+    @ObservationIgnored var onPictureInPictureDidStart: (@MainActor () -> Void)?
+    @ObservationIgnored var onPictureInPictureDidStop: (@MainActor () -> Void)?
+    @ObservationIgnored var onPictureInPictureFailedToStart: (@MainActor () -> Void)?
+    @ObservationIgnored var resolveAirPlayDirectStream: ((_ preferredQuality: Int?) async throws -> BiliAPIClient.CastResolvedMedia)?
     /// 弹幕同步层后端的媒体时钟宿主；引擎不支持（直播/测试桩）时为 nil。
     var danmakuSyncPlayer: AVPlayer? { engine.danmakuSyncPlayer }
     #if DEBUG
-        var onVideoDetailPlaybackDiagnosticSurfaceEvent:
+        @ObservationIgnored var onVideoDetailPlaybackDiagnosticSurfaceEvent:
             (@MainActor (VideoDetailPlaybackDiagnosticSurfaceEvent) -> Void)?
-        var onVideoDetailPlaybackDiagnosticLayoutEvent: (@MainActor (VideoDetailPlaybackDiagnosticLayoutEvent) -> Void)?
+        @ObservationIgnored var onVideoDetailPlaybackDiagnosticLayoutEvent: (@MainActor (VideoDetailPlaybackDiagnosticLayoutEvent) -> Void)?
         var debugPlayerIdentity: ObjectIdentifier { ObjectIdentifier(self) }
         var debugAVPlayerIdentity: ObjectIdentifier? { engine.debugPlayerIdentity }
         var debugAVPlayerItemIdentity: ObjectIdentifier? { engine.debugPlayerItemIdentity }
@@ -422,75 +423,171 @@ enum PlayerScrubInteractionSource: String, Sendable {
             return !image.biliLooksLikeBlackFrame
         }
     #endif
-    private(set) var currentTime: TimeInterval = 0
-    @Published var duration: TimeInterval?
-    @Published var isPlaying = false
-    @Published var isSeekable = false
-    @Published var playbackRate: BiliPlaybackRate = .x10
-    @Published var isPreparing = true
-    @Published var isBuffering = false
-    @Published var errorMessage: String?
-    @Published var isPictureInPictureActive = false {
-        didSet { if isPictureInPictureActive != oldValue { updateDisplayWakeIfActive() } }
+    @ObservationIgnored private(set) var currentTime: TimeInterval = 0
+    var duration: TimeInterval? {
+        didSet { durationSubject.send(duration) }
     }
-    @Published private(set) var isPictureInPictureEnabled = false
-    @Published var volume: Float = 1
-    @Published var isMuted = false
-    @Published private(set) var loadingProgress = 0.08
-    @Published private(set) var hasPresentedPlayback = false {
-        didSet { if hasPresentedPlayback != oldValue { updateDisplayWakeIfActive() } }
+    var isPlaying = false {
+        didSet { isPlayingSubject.send(isPlaying) }
     }
-    @Published private(set) var isPlaybackSurfaceReady = false
-    @Published private(set) var isCurrentPlaybackSurfaceReadyForDisplay = false
-    @Published private(set) var isAwaitingAppBackgroundSurfaceRecovery = false
-    @Published private(set) var activeSponsorBlockSegment: SponsorBlockSegment?
-    @Published private(set) var recentSponsorBlockSkipNotice: SponsorBlockSkipNotice?
-    @Published private(set) var prepareElapsedMilliseconds: Int?
-    @Published private(set) var firstFrameElapsedMilliseconds: Int?
-    @Published private(set) var bufferingCount = 0
-    @Published private(set) var lastBufferingElapsedMilliseconds: Int?
-    @Published private(set) var playbackPhase: PlayerPlaybackPhase = .idle {
-        didSet { if playbackPhase != oldValue { updateDisplayWakeIfActive() } }
+    var isSeekable = false {
+        didSet { isSeekableSubject.send(isSeekable) }
+    }
+    var playbackRate: BiliPlaybackRate = .x10 {
+        didSet { playbackRateSubject.send(playbackRate) }
+    }
+    var isPreparing = true {
+        didSet { isPreparingSubject.send(isPreparing) }
+    }
+    var isBuffering = false {
+        didSet { isBufferingSubject.send(isBuffering) }
+    }
+    var errorMessage: String? {
+        didSet { errorMessageSubject.send(errorMessage) }
+    }
+    var isPictureInPictureActive = false {
+        didSet {
+            if isPictureInPictureActive != oldValue { updateDisplayWakeIfActive() }
+            isPictureInPictureActiveSubject.send(isPictureInPictureActive)
+        }
+    }
+    private(set) var isPictureInPictureEnabled = false {
+        didSet { isPictureInPictureEnabledSubject.send(isPictureInPictureEnabled) }
+    }
+    var volume: Float = 1
+    var isMuted = false
+    private(set) var loadingProgress = 0.08 {
+        didSet { loadingProgressSubject.send(loadingProgress) }
+    }
+    private(set) var hasPresentedPlayback = false {
+        didSet {
+            if hasPresentedPlayback != oldValue { updateDisplayWakeIfActive() }
+            hasPresentedPlaybackSubject.send(hasPresentedPlayback)
+        }
+    }
+    private(set) var isPlaybackSurfaceReady = false
+    private(set) var isCurrentPlaybackSurfaceReadyForDisplay = false {
+        didSet { isCurrentPlaybackSurfaceReadyForDisplaySubject.send(isCurrentPlaybackSurfaceReadyForDisplay) }
+    }
+    private(set) var isAwaitingAppBackgroundSurfaceRecovery = false
+    private(set) var activeSponsorBlockSegment: SponsorBlockSegment?
+    private(set) var recentSponsorBlockSkipNotice: SponsorBlockSkipNotice? {
+        didSet { recentSponsorBlockSkipNoticeSubject.send(recentSponsorBlockSkipNotice) }
+    }
+    private(set) var prepareElapsedMilliseconds: Int?
+    private(set) var firstFrameElapsedMilliseconds: Int? {
+        didSet { firstFrameElapsedMillisecondsSubject.send(firstFrameElapsedMilliseconds) }
+    }
+    private(set) var bufferingCount = 0
+    private(set) var lastBufferingElapsedMilliseconds: Int?
+    private(set) var playbackPhase: PlayerPlaybackPhase = .idle {
+        didSet {
+            if playbackPhase != oldValue { updateDisplayWakeIfActive() }
+            playbackPhaseSubject.send(playbackPhase)
+        }
     }
     private(set) var isBackgroundPlaybackEnabled = false
     private(set) var canRequestNextTrack = false
     private(set) var canRequestPreviousTrack = false
-    @Published private(set) var recoveryAttemptCount = 0
-    @Published private(set) var engineDiagnostics: PlayerEngineDiagnostics = .empty
-    @Published private(set) var videoPresentationSize: CGSize = .zero
-    @Published private(set) var lastFailureReason: HLSBridgeFailureReason?
-    @Published private(set) var isUserSeeking = false
-    @Published private(set) var isAwaitingInitialManualPlayback = false
-    @Published private(set) var isAwaitingRelatedVideoReturnPlayback = false
-    @Published private(set) var videoAspectMode: PlayerVideoAspectMode = .fit
-    @Published private(set) var videoMirrorTransform: PlayerVideoMirrorTransform = .identity
-    @Published private(set) var isFullscreenScreenLocked = false
-    @Published private(set) var isSwitchingAirPlayDirectStream = false
-    @Published private(set) var isUsingAirPlayDirectStream = false
-    @Published private(set) var airPlayDirectStreamErrorMessage: String?
-    @Published private(set) var airPlayDirectStreamQuality: Int?
-    @Published private(set) var airPlayDirectStreamQualityTitle: String?
-    @Published private(set) var airPlayAvailableQualities: [CastQualityOption] = []
-    @Published private(set) var isExternalPlaybackActivePublished = false {
-        didSet { if isExternalPlaybackActivePublished != oldValue { updateDisplayWakeIfActive() } }
+    private(set) var recoveryAttemptCount = 0
+    private(set) var engineDiagnostics: PlayerEngineDiagnostics = .empty {
+        didSet { engineDiagnosticsSubject.send(engineDiagnostics) }
     }
-    @Published private(set) var suppressesAutomaticAirPlayExternalPlayback = false
-    private(set) var surfaceLayoutGeneration = 0
+    private(set) var videoPresentationSize: CGSize = .zero {
+        didSet { videoPresentationSizeSubject.send(videoPresentationSize) }
+    }
+    private(set) var lastFailureReason: HLSBridgeFailureReason?
+    private(set) var isUserSeeking = false {
+        didSet { isUserSeekingSubject.send(isUserSeeking) }
+    }
+    private(set) var isAwaitingInitialManualPlayback = false {
+        didSet { isAwaitingInitialManualPlaybackSubject.send(isAwaitingInitialManualPlayback) }
+    }
+    private(set) var isAwaitingRelatedVideoReturnPlayback = false {
+        didSet { isAwaitingRelatedVideoReturnPlaybackSubject.send(isAwaitingRelatedVideoReturnPlayback) }
+    }
+    private(set) var videoAspectMode: PlayerVideoAspectMode = .fit
+    private(set) var videoMirrorTransform: PlayerVideoMirrorTransform = .identity
+    private(set) var isFullscreenScreenLocked = false {
+        didSet { isFullscreenScreenLockedSubject.send(isFullscreenScreenLocked) }
+    }
+    private(set) var isSwitchingAirPlayDirectStream = false
+    private(set) var isUsingAirPlayDirectStream = false
+    private(set) var airPlayDirectStreamErrorMessage: String?
+    private(set) var airPlayDirectStreamQuality: Int?
+    private(set) var airPlayDirectStreamQualityTitle: String?
+    private(set) var airPlayAvailableQualities: [CastQualityOption] = []
+    private(set) var isExternalPlaybackActivePublished = false {
+        didSet {
+            if isExternalPlaybackActivePublished != oldValue { updateDisplayWakeIfActive() }
+            isExternalPlaybackActivePublishedSubject.send(isExternalPlaybackActivePublished)
+        }
+    }
+    private(set) var suppressesAutomaticAirPlayExternalPlayback = false
+    @ObservationIgnored private let durationSubject = CurrentValueSubject<TimeInterval?, Never>(nil)
+    @ObservationIgnored private let isPlayingSubject = CurrentValueSubject<Bool, Never>(false)
+    @ObservationIgnored private let isSeekableSubject = CurrentValueSubject<Bool, Never>(false)
+    @ObservationIgnored private let playbackRateSubject = CurrentValueSubject<BiliPlaybackRate, Never>(.x10)
+    @ObservationIgnored private let isPreparingSubject = CurrentValueSubject<Bool, Never>(true)
+    @ObservationIgnored private let isBufferingSubject = CurrentValueSubject<Bool, Never>(false)
+    @ObservationIgnored private let errorMessageSubject = CurrentValueSubject<String?, Never>(nil)
+    @ObservationIgnored private let isPictureInPictureActiveSubject = CurrentValueSubject<Bool, Never>(false)
+    @ObservationIgnored private let isPictureInPictureEnabledSubject = CurrentValueSubject<Bool, Never>(false)
+    @ObservationIgnored private let loadingProgressSubject = CurrentValueSubject<Double, Never>(0.08)
+    @ObservationIgnored private let hasPresentedPlaybackSubject = CurrentValueSubject<Bool, Never>(false)
+    @ObservationIgnored private let isCurrentPlaybackSurfaceReadyForDisplaySubject = CurrentValueSubject<Bool, Never>(false)
+    @ObservationIgnored private let recentSponsorBlockSkipNoticeSubject = CurrentValueSubject<SponsorBlockSkipNotice?, Never>(nil)
+    @ObservationIgnored private let firstFrameElapsedMillisecondsSubject = CurrentValueSubject<Int?, Never>(nil)
+    @ObservationIgnored private let playbackPhaseSubject = CurrentValueSubject<PlayerPlaybackPhase, Never>(.idle)
+    @ObservationIgnored private let engineDiagnosticsSubject = CurrentValueSubject<PlayerEngineDiagnostics, Never>(.empty)
+    @ObservationIgnored private let videoPresentationSizeSubject = CurrentValueSubject<CGSize, Never>(.zero)
+    @ObservationIgnored private let isUserSeekingSubject = CurrentValueSubject<Bool, Never>(false)
+    @ObservationIgnored private let isAwaitingInitialManualPlaybackSubject = CurrentValueSubject<Bool, Never>(false)
+    @ObservationIgnored private let isAwaitingRelatedVideoReturnPlaybackSubject = CurrentValueSubject<Bool, Never>(false)
+    @ObservationIgnored private let isFullscreenScreenLockedSubject = CurrentValueSubject<Bool, Never>(false)
+    @ObservationIgnored private let isExternalPlaybackActivePublishedSubject = CurrentValueSubject<Bool, Never>(false)
+    @ObservationIgnored private let isNativeFullScreenPresentedSubject = CurrentValueSubject<Bool, Never>(false)
+    @ObservationIgnored private let engineBindingRevisionSubject = CurrentValueSubject<Int, Never>(0)
+    var durationPublisher: AnyPublisher<TimeInterval?, Never> { durationSubject.eraseToAnyPublisher() }
+    var isPlayingPublisher: AnyPublisher<Bool, Never> { isPlayingSubject.eraseToAnyPublisher() }
+    var isSeekablePublisher: AnyPublisher<Bool, Never> { isSeekableSubject.eraseToAnyPublisher() }
+    var playbackRatePublisher: AnyPublisher<BiliPlaybackRate, Never> { playbackRateSubject.eraseToAnyPublisher() }
+    var isPreparingPublisher: AnyPublisher<Bool, Never> { isPreparingSubject.eraseToAnyPublisher() }
+    var isBufferingPublisher: AnyPublisher<Bool, Never> { isBufferingSubject.eraseToAnyPublisher() }
+    var errorMessagePublisher: AnyPublisher<String?, Never> { errorMessageSubject.eraseToAnyPublisher() }
+    var isPictureInPictureActivePublisher: AnyPublisher<Bool, Never> { isPictureInPictureActiveSubject.eraseToAnyPublisher() }
+    var isPictureInPictureEnabledPublisher: AnyPublisher<Bool, Never> { isPictureInPictureEnabledSubject.eraseToAnyPublisher() }
+    var loadingProgressPublisher: AnyPublisher<Double, Never> { loadingProgressSubject.eraseToAnyPublisher() }
+    var hasPresentedPlaybackPublisher: AnyPublisher<Bool, Never> { hasPresentedPlaybackSubject.eraseToAnyPublisher() }
+    var isCurrentPlaybackSurfaceReadyForDisplayPublisher: AnyPublisher<Bool, Never> { isCurrentPlaybackSurfaceReadyForDisplaySubject.eraseToAnyPublisher() }
+    var recentSponsorBlockSkipNoticePublisher: AnyPublisher<SponsorBlockSkipNotice?, Never> { recentSponsorBlockSkipNoticeSubject.eraseToAnyPublisher() }
+    var firstFrameElapsedMillisecondsPublisher: AnyPublisher<Int?, Never> { firstFrameElapsedMillisecondsSubject.eraseToAnyPublisher() }
+    var playbackPhasePublisher: AnyPublisher<PlayerPlaybackPhase, Never> { playbackPhaseSubject.eraseToAnyPublisher() }
+    var engineDiagnosticsPublisher: AnyPublisher<PlayerEngineDiagnostics, Never> { engineDiagnosticsSubject.eraseToAnyPublisher() }
+    var videoPresentationSizePublisher: AnyPublisher<CGSize, Never> { videoPresentationSizeSubject.eraseToAnyPublisher() }
+    var isUserSeekingPublisher: AnyPublisher<Bool, Never> { isUserSeekingSubject.eraseToAnyPublisher() }
+    var isAwaitingInitialManualPlaybackPublisher: AnyPublisher<Bool, Never> { isAwaitingInitialManualPlaybackSubject.eraseToAnyPublisher() }
+    var isAwaitingRelatedVideoReturnPlaybackPublisher: AnyPublisher<Bool, Never> { isAwaitingRelatedVideoReturnPlaybackSubject.eraseToAnyPublisher() }
+    var isFullscreenScreenLockedPublisher: AnyPublisher<Bool, Never> { isFullscreenScreenLockedSubject.eraseToAnyPublisher() }
+    var isExternalPlaybackActivePublishedPublisher: AnyPublisher<Bool, Never> { isExternalPlaybackActivePublishedSubject.eraseToAnyPublisher() }
+    var isNativeFullScreenPresentedPublisher: AnyPublisher<Bool, Never> { isNativeFullScreenPresentedSubject.eraseToAnyPublisher() }
+    var engineBindingRevisionPublisher: AnyPublisher<Int, Never> { engineBindingRevisionSubject.eraseToAnyPublisher() }
+    @ObservationIgnored private(set) var surfaceLayoutGeneration = 0
     var isCurrentPlaybackSurfaceReady: Bool { isCurrentPlaybackSurfaceReadyForDisplay }
     var videoAspectRatio: CGFloat? {
         guard videoPresentationSize.width > 0, videoPresentationSize.height > 0 else { return nil }
         return videoPresentationSize.width / videoPresentationSize.height
     }
     var requestedAudioStream: DASHStream? { streamSource.audioStream }
-    private(set) var lastUserSeekAt: Date?
+    @ObservationIgnored private(set) var lastUserSeekAt: Date?
     let playbackClock = PlayerPlaybackClock()
     let speedBoostModel = PlayerSpeedBoostModel()
-    private var hasAppliedInitialDefaultPlaybackRate = false
+    @ObservationIgnored private var hasAppliedInitialDefaultPlaybackRate = false
     private(set) var wantsAutoplay = true {
         didSet { if wantsAutoplay != oldValue { updateDisplayWakeIfActive() } }
     }
     #if DEBUG
-        private var debugManualPauseStartedAt: Double?
+        @ObservationIgnored private var debugManualPauseStartedAt: Double?
     #endif
     let metricsID: String
     private let metricsStartTime = CACurrentMediaTime()
@@ -499,27 +596,30 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private let durationHint: TimeInterval?
     private let resumeTime: TimeInterval
     private let startupResumePolicy: PlayerStartupResumePolicy
-    private var engine: PlayerRenderingEngine
-    private var engineCallbackGeneration = 0
-    private var currentVideoGravity: AVLayerVideoGravity = .resizeAspect
-    private weak var surfaceView: VideoSurfaceContainerView?
-    private var surfaceAttachmentGeneration = 0
-    private weak var nativePlaybackController: AVPlayerViewController?
-    private var prefersNativePlaybackControls = true
-    private var timeObserver: Timer?
-    private var didApplyResumeTime = false
-    private var mediaPreparationTask: Task<Void, Never>?
-    private var mediaPreparationGeneration = 0
-    private var startupMediaWarmupTask, scrubSeekTask: Task<Void, Never>?
-    private var scrubSeekGeneration = 0
-    private var liveScrubPreviewTask: Task<Void, Never>?
-    private var liveScrubPreviewGeneration = 0
-    private var lastLiveScrubDispatchedAt: CFTimeInterval = 0
-    private var deferredStartupResumeTask, startupResumeRetryTask: Task<Void, Never>?
-    private var startupResumeRetryGeneration = 0
-    private var resumeRecoveryWatchdogTask, manualResumeFrameObservationTask: Task<Void, Never>?
-    private var recoveryTestRunnerStorage: PlaybackRecoveryTestRunner?
-    private var manualResumeRecoveryTiming: ManualResumeRecoveryTiming? {
+    @ObservationIgnored private var engine: PlayerRenderingEngine
+    @ObservationIgnored private var engineCallbackGeneration = 0
+    @ObservationIgnored private var currentVideoGravity: AVLayerVideoGravity = .resizeAspect
+    @ObservationIgnored private weak var surfaceView: VideoSurfaceContainerView?
+    @ObservationIgnored private var surfaceAttachmentGeneration = 0
+    @ObservationIgnored private weak var nativePlaybackController: AVPlayerViewController?
+    @ObservationIgnored private var prefersNativePlaybackControls = true
+    @ObservationIgnored private var timeObserver: Timer?
+    @ObservationIgnored private var didApplyResumeTime = false
+    @ObservationIgnored private var mediaPreparationTask: Task<Void, Never>?
+    @ObservationIgnored private var mediaPreparationGeneration = 0
+    @ObservationIgnored private var startupMediaWarmupTask: Task<Void, Never>?
+    @ObservationIgnored private var scrubSeekTask: Task<Void, Never>?
+    @ObservationIgnored private var scrubSeekGeneration = 0
+    @ObservationIgnored private var liveScrubPreviewTask: Task<Void, Never>?
+    @ObservationIgnored private var liveScrubPreviewGeneration = 0
+    @ObservationIgnored private var lastLiveScrubDispatchedAt: CFTimeInterval = 0
+    @ObservationIgnored private var deferredStartupResumeTask: Task<Void, Never>?
+    @ObservationIgnored private var startupResumeRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var startupResumeRetryGeneration = 0
+    @ObservationIgnored private var resumeRecoveryWatchdogTask: Task<Void, Never>?
+    @ObservationIgnored private var manualResumeFrameObservationTask: Task<Void, Never>?
+    @ObservationIgnored private var recoveryTestRunnerStorage: PlaybackRecoveryTestRunner?
+    @ObservationIgnored private var manualResumeRecoveryTiming: ManualResumeRecoveryTiming? {
         didSet {
             if manualResumeRecoveryTiming?.playRequestedAt == nil {
                 manualResumeFrameObservationTask?.cancel()
@@ -527,87 +627,97 @@ enum PlayerScrubInteractionSource: String, Sendable {
             }
         }
     }
-    private var deferredBufferingIndicatorTask, playbackRecoveryWatchdogTask: Task<Void, Never>?
-    private var appBackgroundResumeRecoveryTask: Task<Void, Never>?
-    private var appBackgroundResumeRecoveryGeneration = 0
-    private var seekRecoveryWatchdogTask, surfaceReadinessResetTask: Task<Void, Never>?
-    private var shouldResumePlaybackAfterAppBackground = false
-    private var isPlaybackStoppedForAppBackground = false
-    private var didPrepareStoppedAppBackgroundPlayback = false
-    private var appBackgroundPlaybackRestoreTime, appBackgroundSurfaceRecoveryBaselineTime: TimeInterval?
-    private var appBackgroundSurfaceRecoveryLastRenderedTime: TimeInterval?
-    private var appBackgroundSurfaceRecoveryStableSampleCount = 0
-    private var shouldResumePlaybackAfterUserScrub = false
-    private var surfaceReadinessConfirmationTask, surfaceLayoutStabilizationTask: Task<Void, Never>?
-    private var surfaceMigrationTask: Task<Void, Never>?
-    private var isSurfaceMigrating = false
-    private var isNativePictureInPictureActive = false
-    @Published private(set) var isNativeFullScreenPresented = false
-    @Published private(set) var engineBindingRevision = 0
-    private var allowsAutomaticPictureInPictureFromInline = true
-    private var shouldPausePlaybackAfterPictureInPictureStops = false
-    private var pictureInPictureStartRetryTask, pictureInPictureInlineRecoveryTask: Task<Void, Never>?
-    private var pictureInPictureStartRetryGeneration = 0
-    private var pictureInPicturePossibleObservation: NSKeyValueObservation?
-    private var pictureInPictureMiniPlayerStartTimeoutTask: Task<Void, Never>?
-    private var pictureInPictureMiniPlayerFailureHandler: (@MainActor () -> Void)?
-    private var isTrackingMiniPlayerPictureInPictureStart = false
-    private var didReceiveMiniPlayerPictureInPictureWillStart = false
-    private var miniPlayerPictureInPictureIssueCount = 0
-    private var audioSessionCancellables = Set<AnyCancellable>()
-    private var appLifecycleCancellables = Set<AnyCancellable>()
-    private var isAppInBackgroundForNowPlaying = false
-    private var hasPublishedNowPlayingInCurrentBackgroundSession = false
-    private var airPlayRouteCancellable: AnyCancellable?
-    private var airPlayDirectSwitchTask: Task<String?, Never>?
-    private var airPlayDirectStreamURL: URL?
-    private var audioInterruptionState = VideoListenAudioInterruptionState()
-    private var audioInterruptionIntent = PlaybackInterruptionIntent<String>()
+    @ObservationIgnored private var deferredBufferingIndicatorTask: Task<Void, Never>?
+    @ObservationIgnored private var playbackRecoveryWatchdogTask: Task<Void, Never>?
+    @ObservationIgnored private var appBackgroundResumeRecoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var appBackgroundResumeRecoveryGeneration = 0
+    @ObservationIgnored private var seekRecoveryWatchdogTask: Task<Void, Never>?
+    @ObservationIgnored private var surfaceReadinessResetTask: Task<Void, Never>?
+    @ObservationIgnored private var shouldResumePlaybackAfterAppBackground = false
+    @ObservationIgnored private var isPlaybackStoppedForAppBackground = false
+    @ObservationIgnored private var didPrepareStoppedAppBackgroundPlayback = false
+    @ObservationIgnored private var appBackgroundPlaybackRestoreTime: TimeInterval?
+    @ObservationIgnored private var appBackgroundSurfaceRecoveryBaselineTime: TimeInterval?
+    @ObservationIgnored private var appBackgroundSurfaceRecoveryLastRenderedTime: TimeInterval?
+    @ObservationIgnored private var appBackgroundSurfaceRecoveryStableSampleCount = 0
+    @ObservationIgnored private var shouldResumePlaybackAfterUserScrub = false
+    @ObservationIgnored private var surfaceReadinessConfirmationTask: Task<Void, Never>?
+    @ObservationIgnored private var surfaceLayoutStabilizationTask: Task<Void, Never>?
+    @ObservationIgnored private var surfaceMigrationTask: Task<Void, Never>?
+    @ObservationIgnored private var isSurfaceMigrating = false
+    @ObservationIgnored private var isNativePictureInPictureActive = false
+    private(set) var isNativeFullScreenPresented = false {
+        didSet { isNativeFullScreenPresentedSubject.send(isNativeFullScreenPresented) }
+    }
+    private(set) var engineBindingRevision = 0 {
+        didSet { engineBindingRevisionSubject.send(engineBindingRevision) }
+    }
+    @ObservationIgnored private var allowsAutomaticPictureInPictureFromInline = true
+    @ObservationIgnored private var shouldPausePlaybackAfterPictureInPictureStops = false
+    @ObservationIgnored private var pictureInPictureStartRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var pictureInPictureInlineRecoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var pictureInPictureStartRetryGeneration = 0
+    @ObservationIgnored private var pictureInPicturePossibleObservation: NSKeyValueObservation?
+    @ObservationIgnored private var pictureInPictureMiniPlayerStartTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var pictureInPictureMiniPlayerFailureHandler: (@MainActor () -> Void)?
+    @ObservationIgnored private var isTrackingMiniPlayerPictureInPictureStart = false
+    @ObservationIgnored private var didReceiveMiniPlayerPictureInPictureWillStart = false
+    @ObservationIgnored private var miniPlayerPictureInPictureIssueCount = 0
+    @ObservationIgnored private var audioSessionCancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var appLifecycleCancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var isAppInBackgroundForNowPlaying = false
+    @ObservationIgnored private var hasPublishedNowPlayingInCurrentBackgroundSession = false
+    @ObservationIgnored private var airPlayRouteCancellable: AnyCancellable?
+    @ObservationIgnored private var airPlayDirectSwitchTask: Task<String?, Never>?
+    @ObservationIgnored private var airPlayDirectStreamURL: URL?
+    @ObservationIgnored private var audioInterruptionState = VideoListenAudioInterruptionState()
+    @ObservationIgnored private var audioInterruptionIntent = PlaybackInterruptionIntent<String>()
     private var audioInterruptionItemKey: String {
         metricsID.isEmpty ? "\(title)|\(mediaPreparationGeneration)" : "\(metricsID)|\(mediaPreparationGeneration)"
     }
-    private var sponsorBlockSkipReportTasks: [UUID: Task<Void, Never>] = [:]
-    private var sponsorBlockNoticeDismissTask: Task<Void, Never>?
-    private var pictureInPictureController: AVPictureInPictureController?
-    private var configuredPictureInPictureLayerID: ObjectIdentifier?
-    private var didConfigurePictureInPicture = false
-    private var isCustomPictureInPictureStarting = false
-    private var isSwappedToAVPlayerForMPVBackgroundPiP = false
-    private var needsRestoreMPVOnForeground = false
-    private var didFailStandbyPiPHandoff = false
-    private var standbyPiPPendingResumeTime: TimeInterval?
-    private var standbyPiPAnchor: MPVStandbyPictureInPictureAnchor?
-    private var standbyPiPHandoffTask: Task<Void, Never>?
-    private var standbyPiPReturnToMPVTask: Task<Void, Never>?
-    private var standbyPiPBackgroundGraceTask: Task<Void, Never>?
-    private var standbyPiPBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
-    private(set) var isHybridMiniPlayerHandoffTarget = false
-    private var lastBackgroundPlaybackNowPlayingSyncAt: CFTimeInterval = 0
-    private var sponsorBlockSegments: [SponsorBlockSegment] = []
-    private var sponsorBlockSearchIndex = 0
-    private var skippedSponsorBlockIDs = Set<String>()
-    private var sponsorBlockReportedIDs = Set<String>()
-    private var ignoredStartupPlaybackTimeOutliers = 0
-    private var didRecordFirstFrameEvent = false
-    private var pendingEngineFirstFrameTime: TimeInterval?
-    private var forcedPlaybackTimeGuard: ForcedPlaybackTimeGuard?
-    private var pendingStartupResume: PendingStartupResume?
-    private var pendingResumeRecoveryMetric: PendingStartupResumeRecoveryMetric?
-    private var pendingSeekRecoveryMetric, pendingPausedSeekRecoveryMetric: PendingSeekRecoveryMetric?
-    private var lastSeekBufferReadyMetricID: UUID?
-    private var activeUserScrubSource: PlayerScrubInteractionSource?
-    private var activeUserScrubStartedAt: CFTimeInterval?
-    private var pendingUserSeekRevealTargetTime: TimeInterval?
-    private var pendingUserSeekRevealSettling = UserSeekRevealSettling()
-    private var pendingUserSeekRevealStartedAt: CFTimeInterval?
-    private var userSeekRevealDeadlineTask: Task<Void, Never>?
-    private var pendingUserSeekRevealDeadline: UserSeekRevealDeadline?
+    @ObservationIgnored private var sponsorBlockSkipReportTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var sponsorBlockNoticeDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var pictureInPictureController: AVPictureInPictureController?
+    @ObservationIgnored private var configuredPictureInPictureLayerID: ObjectIdentifier?
+    @ObservationIgnored private var didConfigurePictureInPicture = false
+    @ObservationIgnored private var isCustomPictureInPictureStarting = false
+    @ObservationIgnored private var isSwappedToAVPlayerForMPVBackgroundPiP = false
+    @ObservationIgnored private var needsRestoreMPVOnForeground = false
+    @ObservationIgnored private var didFailStandbyPiPHandoff = false
+    @ObservationIgnored private var standbyPiPPendingResumeTime: TimeInterval?
+    @ObservationIgnored private var standbyPiPAnchor: MPVStandbyPictureInPictureAnchor?
+    @ObservationIgnored private var standbyPiPHandoffTask: Task<Void, Never>?
+    @ObservationIgnored private var standbyPiPReturnToMPVTask: Task<Void, Never>?
+    @ObservationIgnored private var standbyPiPBackgroundGraceTask: Task<Void, Never>?
+    @ObservationIgnored private var standbyPiPBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private(set) var isHybridMiniPlayerHandoffTarget = false
+    @ObservationIgnored private var lastBackgroundPlaybackNowPlayingSyncAt: CFTimeInterval = 0
+    @ObservationIgnored private var sponsorBlockSegments: [SponsorBlockSegment] = []
+    @ObservationIgnored private var sponsorBlockSearchIndex = 0
+    @ObservationIgnored private var skippedSponsorBlockIDs = Set<String>()
+    @ObservationIgnored private var sponsorBlockReportedIDs = Set<String>()
+    @ObservationIgnored private var ignoredStartupPlaybackTimeOutliers = 0
+    @ObservationIgnored private var didRecordFirstFrameEvent = false
+    @ObservationIgnored private var pendingEngineFirstFrameTime: TimeInterval?
+    @ObservationIgnored private var forcedPlaybackTimeGuard: ForcedPlaybackTimeGuard?
+    @ObservationIgnored private var pendingStartupResume: PendingStartupResume?
+    @ObservationIgnored private var pendingResumeRecoveryMetric: PendingStartupResumeRecoveryMetric?
+    @ObservationIgnored private var pendingSeekRecoveryMetric: PendingSeekRecoveryMetric?
+    @ObservationIgnored private var pendingPausedSeekRecoveryMetric: PendingSeekRecoveryMetric?
+    @ObservationIgnored private var lastSeekBufferReadyMetricID: UUID?
+    @ObservationIgnored private var activeUserScrubSource: PlayerScrubInteractionSource?
+    @ObservationIgnored private var activeUserScrubStartedAt: CFTimeInterval?
+    @ObservationIgnored private var pendingUserSeekRevealTargetTime: TimeInterval?
+    @ObservationIgnored private var pendingUserSeekRevealSettling = UserSeekRevealSettling()
+    @ObservationIgnored private var pendingUserSeekRevealStartedAt: CFTimeInterval?
+    @ObservationIgnored private var userSeekRevealDeadlineTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingUserSeekRevealDeadline: UserSeekRevealDeadline?
     #if DEBUG
-        private var debugSeekRevealState = RecoveryRevealDiagnosticState()
-        private var debugSeekRevealFields: [String: String] = [:]
-        private var debugSeekRevealTiming = RecoveryRevealTiming()
-        var debugPlaybackRecoveryWatchdogDelayOverride: UInt64?
-        var debugApplicationStateOverride: UIApplication.State?
+        @ObservationIgnored private var debugSeekRevealState = RecoveryRevealDiagnosticState()
+        @ObservationIgnored private var debugSeekRevealFields: [String: String] = [:]
+        @ObservationIgnored private var debugSeekRevealTiming = RecoveryRevealTiming()
+        @ObservationIgnored var debugPlaybackRecoveryWatchdogDelayOverride: UInt64?
+        @ObservationIgnored var debugApplicationStateOverride: UIApplication.State?
         var debugHasPendingUserSeekRevealDeadline: Bool { userSeekRevealDeadlineTask != nil }
         func debugSuspendPeriodicPlaybackRefresh() {
             timeObserver?.invalidate()
@@ -618,22 +728,22 @@ enum PlayerScrubInteractionSource: String, Sendable {
             surfaceLayoutStabilizationTask = nil
         }
     #endif
-    private var baselinePlaybackRate: BiliPlaybackRate = .x10
-    private var navigationAudioSuspension: NavigationAudioSuspension?
-    private var isSuppressingAudioForStartupFirstFrame = false
-    private weak var seamlessPlaybackHandoffSource: PlayerStateViewModel?
-    private(set) var isStandbyPrewarm = false
-    private(set) var isStandbyReady = false
-    private(set) var didFailStandbyPrewarm = false
-    private var lastUsablePlaybackSnapshotImage: UIImage?
-    private var currentSurfaceRevealHoldUntilNanoseconds: UInt64 = 0
-    private var sponsorBlockEnabled = false
-    private var onSponsorBlockSegmentSkipped: (@Sendable (SponsorBlockSkipEvent) async -> Void)?
-    private(set) var isTerminated = false
-    private var isStopping = false
-    private var lastBufferingPressureNotificationCount = 0
-    private var lastPeriodicEngineDiagnosticsSyncTime: CFTimeInterval = 0
-    private var playbackStateRefreshInterval: TimeInterval = 1.0
+    @ObservationIgnored private var baselinePlaybackRate: BiliPlaybackRate = .x10
+    @ObservationIgnored private var navigationAudioSuspension: NavigationAudioSuspension?
+    @ObservationIgnored private var isSuppressingAudioForStartupFirstFrame = false
+    @ObservationIgnored private weak var seamlessPlaybackHandoffSource: PlayerStateViewModel?
+    @ObservationIgnored private(set) var isStandbyPrewarm = false
+    @ObservationIgnored private(set) var isStandbyReady = false
+    @ObservationIgnored private(set) var didFailStandbyPrewarm = false
+    @ObservationIgnored private var lastUsablePlaybackSnapshotImage: UIImage?
+    @ObservationIgnored private var currentSurfaceRevealHoldUntilNanoseconds: UInt64 = 0
+    @ObservationIgnored private var sponsorBlockEnabled = false
+    @ObservationIgnored private var onSponsorBlockSegmentSkipped: (@Sendable (SponsorBlockSkipEvent) async -> Void)?
+    @ObservationIgnored private(set) var isTerminated = false
+    @ObservationIgnored private var isStopping = false
+    @ObservationIgnored private var lastBufferingPressureNotificationCount = 0
+    @ObservationIgnored private var lastPeriodicEngineDiagnosticsSyncTime: CFTimeInterval = 0
+    @ObservationIgnored private var playbackStateRefreshInterval: TimeInterval = 1.0
     private let sponsorBlockPrerollTolerance: TimeInterval = 0.35
     private let sponsorBlockTailTolerance: TimeInterval = 0.12
     private let forcedPlaybackTimeGuardDuration: TimeInterval = 3.5
@@ -694,6 +804,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             prefersAirPlay: DLNACastSessionManager.shared.isAirPlayRouteActive && playbackContentMode == .video)
         self.isAppInBackgroundForNowPlaying = UIApplication.shared.applicationState == .background
         super.init()
+        durationSubject.send(durationHint)
         bindEngine(self.engine, restoreVolumeState: false)
         configureAudioSessionNotificationsIfNeeded()
         configureAppLifecycleNowPlayingNotifications()
@@ -1474,8 +1585,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
         let preservesReadiness = shouldPreservePlaybackReadinessDuringSurfaceHandoff(
             preservesReadinessDuringSurfaceHandoff)
         isCurrentPlaybackSurfaceReadyForDisplay = preservesReadiness
-        scheduleSurfaceReadinessResetIfNeeded(generation: surfaceAttachmentGeneration,
-            delayNanoseconds: preservesReadiness ? Self.surfaceHandoffReadinessResetDelayNanoseconds : 180_000_000)
+        if !isTerminated {
+            scheduleSurfaceReadinessResetIfNeeded(generation: surfaceAttachmentGeneration,
+                delayNanoseconds: preservesReadiness ? Self.surfaceHandoffReadinessResetDelayNanoseconds : 180_000_000)
+        }
         playbackRecoveryWatchdogTask?.cancel()
         playbackRecoveryWatchdogTask = nil
         if !isTerminated {
@@ -3323,6 +3436,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
         engine.onExternalPlaybackActiveChange = nil
         engine.stop()
         engine.setViewModel(nil)
+        surfaceView?.detachPlayerSurface()
+        surfaceReadinessResetTask?.cancel()
+        surfaceReadinessResetTask = nil
         ActivePlaybackCoordinator.shared.unregister(self)
         isStandbyPrewarm = false
         isStandbyReady = false

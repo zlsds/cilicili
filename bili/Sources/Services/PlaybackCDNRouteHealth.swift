@@ -451,15 +451,20 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
     }
 
     private func loadStoreIfNeeded() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !hasLoadedStore else { return }
+        guard !lock.withLock({ hasLoadedStore }) else { return }
+        let loadedModel: PlaybackCDNRouteHealthModel?
         if let data = try? Data(contentsOf: storeURL),
             let loaded = try? JSONDecoder().decode(PlaybackCDNRouteHealthModel.self, from: data)
         {
-            model = loaded
+            loadedModel = loaded
+        } else {
+            loadedModel = nil
         }
-        hasLoadedStore = true
+        lock.withLock {
+            guard !hasLoadedStore else { return }
+            if let loadedModel { model = loadedModel }
+            hasLoadedStore = true
+        }
     }
 
     private func schedulePersist() {

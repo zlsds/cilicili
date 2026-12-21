@@ -1121,7 +1121,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         aspectRatioCancellables.removeAll()
         guard let player else { return }
         applyPlayerAspectRatioIfNeeded(player.videoAspectRatio)
-        player.$videoPresentationSize.receive(on: RunLoop.main).sink { [weak self, weak player] _ in
+        player.videoPresentationSizePublisher.receive(on: RunLoop.main).sink { [weak self, weak player] _ in
             guard let self, let player else { return }
             self.applyPlayerAspectRatioIfNeeded(player.videoAspectRatio)
         }.store(in: &aspectRatioCancellables)
@@ -1244,7 +1244,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             self?.updatePlaybackActivity(isPlaying || isUserSeeking)
         }
         updatePlaybackState(player.isPlaying, player.isUserSeeking)
-        player.$isPlaying.combineLatest(player.$isUserSeeking).removeDuplicates { lhs, rhs in lhs == rhs }.sink {
+        player.isPlayingPublisher.combineLatest(player.isUserSeekingPublisher).removeDuplicates { lhs, rhs in lhs == rhs }.sink {
             isPlaying, isUserSeeking in updatePlaybackState(isPlaying, isUserSeeking)
         }.store(in: &playbackStateCancellables)
     }

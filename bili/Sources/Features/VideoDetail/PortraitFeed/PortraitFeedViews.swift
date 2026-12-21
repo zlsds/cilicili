@@ -2143,7 +2143,7 @@ struct PortraitFeedColdLaunchCurtain: View {
         let readyPlayers = players
             .compactMap { $0 }
             .filter { expectedBVID == nil || $0.metricsID == expectedBVID }
-            .map { player in player.$hasPresentedPlayback.filter { $0 }.map { _ in player }.eraseToAnyPublisher() }
+            .map { player in player.hasPresentedPlaybackPublisher.filter { $0 }.map { _ in player }.eraseToAnyPublisher() }
             .switchToLatest()
             .eraseToAnyPublisher()
         hidePlaceholderOnFirstFrameSignal(readyPlayers, expectedBVID: expectedBVID, onBeforeReveal: onBeforeReveal)

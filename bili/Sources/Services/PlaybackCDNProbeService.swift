@@ -426,7 +426,7 @@ nonisolated enum PlaybackCDNProbeService {
         let defaultMode: PlaybackCDNProbeMode = playbackURLs.isEmpty ? .bareHostFallback : .realPlaybackURL
         if let requiredFamily = addressFamilyPreference.requiredFamily {
             do {
-                guard try resolvedAddressFamilies(for: host).contains(requiredFamily) else {
+                guard try await resolvedAddressFamilies(for: host).contains(requiredFamily) else {
                     return PlaybackCDNProbeResult(preference: preference, elapsedMilliseconds: nil, didSucceed: false,
                         errorDescription: "未解析到 \(requiredFamily.title) 地址", addressFamily: nil,
                         probeMode: defaultMode, probedHost: host)
@@ -455,12 +455,14 @@ nonisolated enum PlaybackCDNProbeService {
         request.setValue("bytes=0-\(effectiveRangeBytes - 1)", forHTTPHeaderField: "Range")
         request.setValue("https://www.bilibili.com", forHTTPHeaderField: "Referer")
         request.setValue(BiliURLSessionFactory.mobileUserAgent, forHTTPHeaderField: "User-Agent")
-        let start = Date()
+        let start = ContinuousClock.now
         do {
             let (data, response) = try await BiliNetworkRetry.data(
                 sessionProvider: { BiliPlaybackNetworkSessionPool.shared.playbackProbeSessionLease() },
                 request: request, policy: .playbackProbe)
-            let elapsedSeconds = Date().timeIntervalSince(start)
+            let elapsedDuration = ContinuousClock.now - start
+            let elapsedSeconds = Double(elapsedDuration.components.seconds)
+                + Double(elapsedDuration.components.attoseconds) / 1e18
             let elapsed = Int(elapsedSeconds * 1000)
             let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
             let didSucceed = statusCode == 206
@@ -478,8 +480,11 @@ nonisolated enum PlaybackCDNProbeService {
                 probePathDescription: pathDescription(for: url), measuredBytes: didSucceed ? data.count : nil,
                 downloadKilobytesPerSecond: throughputKBps)
         } catch {
+            let elapsedDuration = ContinuousClock.now - start
+            let elapsedSeconds = Double(elapsedDuration.components.seconds)
+                + Double(elapsedDuration.components.attoseconds) / 1e18
             return PlaybackCDNProbeResult(
-                preference: preference, elapsedMilliseconds: Int(Date().timeIntervalSince(start) * 1000),
+                preference: preference, elapsedMilliseconds: Int(elapsedSeconds * 1000),
                 didSucceed: false, errorDescription: networkFailureDescription(error),
                 addressFamily: addressFamilyPreference.requiredFamily, probeMode: target.mode,
                 hostWasRewritten: target.hostWasRewritten, isWeakReference: target.isWeakReference,
@@ -554,21 +559,30 @@ nonisolated enum PlaybackCDNProbeService {
         if URL.isMCDNResourcePath(path) { return "MCDN resource" }
         return url.pathExtension.isEmpty ? "媒体路径" : "\(url.pathExtension.lowercased()) 媒体路径"
     }
-    private static func resolvedAddressFamilies(for host: String) throws -> Set<PlaybackNetworkAddressFamily> {
-        var hints = addrinfo(ai_flags: 0, ai_family: AF_UNSPEC, ai_socktype: 0, ai_protocol: 0, ai_addrlen: 0,
-            ai_canonname: nil, ai_addr: nil, ai_next: nil)
-        var result: UnsafeMutablePointer<addrinfo>?
-        let status = getaddrinfo(host, nil, &hints, &result)
-        guard status == 0 else { throw DNSResolutionError(code: status) }
-        defer { if let result { freeaddrinfo(result) } }
-        var families = Set<PlaybackNetworkAddressFamily>()
-        var pointer = result
-        while let current = pointer {
-            if current.pointee.ai_family == AF_INET { families.insert(.ipv4) }
-            else if current.pointee.ai_family == AF_INET6 { families.insert(.ipv6) }
-            pointer = current.pointee.ai_next
+    private static let dnsResolutionQueue = DispatchQueue(
+        label: "cc.bili.cdn-probe-dns", qos: .utility, attributes: .concurrent)
+    private static func resolvedAddressFamilies(for host: String) async throws -> Set<PlaybackNetworkAddressFamily> {
+        try await withCheckedThrowingContinuation { continuation in
+            dnsResolutionQueue.async {
+                var hints = addrinfo(ai_flags: 0, ai_family: AF_UNSPEC, ai_socktype: 0, ai_protocol: 0, ai_addrlen: 0,
+                    ai_canonname: nil, ai_addr: nil, ai_next: nil)
+                var result: UnsafeMutablePointer<addrinfo>?
+                let status = getaddrinfo(host, nil, &hints, &result)
+                guard status == 0 else {
+                    continuation.resume(throwing: DNSResolutionError(code: status))
+                    return
+                }
+                defer { if let result { freeaddrinfo(result) } }
+                var families = Set<PlaybackNetworkAddressFamily>()
+                var pointer = result
+                while let current = pointer {
+                    if current.pointee.ai_family == AF_INET { families.insert(.ipv4) }
+                    else if current.pointee.ai_family == AF_INET6 { families.insert(.ipv6) }
+                    pointer = current.pointee.ai_next
+                }
+                continuation.resume(returning: families)
+            }
         }
-        return families
     }
 }
 

@@ -164,7 +164,11 @@ extension BiliAPIClient: SearchAPIProviding {}
                 hotSearchesRevision &+= 1
             }
             hotSearchState = .loaded
-        } catch { hotSearchState = Task.isCancelled ? .idle : .failed(error.localizedDescription) }
+        } catch is CancellationError {
+            hotSearchState = .idle
+        } catch {
+            hotSearchState = Task.isCancelled ? .idle : .failed(error.localizedDescription)
+        }
     }
     func restoreDiscoveryState(loadHotSearches: Bool = true) async {
         guard showsDiscovery, loadHotSearches, hotSearches.isEmpty, hotSearchState != .loaded else { return }
@@ -260,14 +264,18 @@ extension BiliAPIClient: SearchAPIProviding {}
         do {
             let more = try await fetchResults(keyword: keyword, page: nextPage, scope: scope, order: order)
             guard generation == searchGeneration else { return }
-            if more.isEmpty { hasMore = false }
             let existing = Set(results.map(\.id))
             let unique = more.filter { !existing.contains($0.id) }
+            if more.isEmpty || unique.isEmpty { hasMore = false }
             if !unique.isEmpty {
                 results.append(contentsOf: unique)
                 resultsRevision &+= 1
+                scheduleCoverPrefetch(for: unique)
             }
-            scheduleCoverPrefetch(for: more)
+            state = .loaded
+        } catch is CancellationError {
+            guard generation == searchGeneration else { return }
+            page = max(1, page - 1)
             state = .loaded
         } catch {
             guard generation == searchGeneration else { return }
@@ -302,8 +310,11 @@ extension BiliAPIClient: SearchAPIProviding {}
         }
     }
     private func loadSuggestions(term: String) async {
+        let generation = searchGeneration
         let fetched = try? await api.fetchSearchSuggest(term: term)
-        guard query.trimmingCharacters(in: .whitespacesAndNewlines) == term else { return }
+        guard generation == searchGeneration, lastKeyword.isEmpty,
+            query.trimmingCharacters(in: .whitespacesAndNewlines) == term
+        else { return }
         updateSuggestions(fetched ?? [])
     }
     private func recordSearchHistory(_ keyword: String) {

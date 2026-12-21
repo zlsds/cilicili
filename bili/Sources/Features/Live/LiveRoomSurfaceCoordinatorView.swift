@@ -408,7 +408,7 @@ private struct LiveRoomSurfaceOnlyOverlay: View {
                     viewModel.isShowingPortraitCast = false
                     resetFullscreenScreenLockIfNeeded(force: true)
                 }
-            }.onReceive(playerViewModel.$isFullscreenScreenLocked.removeDuplicates()) { locked in
+            }.onReceive(playerViewModel.isFullscreenScreenLockedPublisher.removeDuplicates()) { locked in
                 if isScreenLocked != locked { isScreenLocked = locked }
                 if !locked { screenLockModel.reset() }
             }.onDisappear {

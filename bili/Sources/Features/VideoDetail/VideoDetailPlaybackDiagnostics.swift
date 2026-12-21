@@ -71,26 +71,26 @@ struct VideoDetailRotationDiagnosticRecord: Codable, Equatable, Sendable {
             player.onVideoDetailPlaybackDiagnosticLayoutEvent = { [weak self] in self?.recordLayoutEvent($0) }
             sampleIdentities(from: player)
             record("videoDetail.playerObserved viewModel=\(identifier(ObjectIdentifier(player)))")
-            bind(player.$isPlaying, on: player) { diag, p, isPlaying in
+            bind(player.isPlayingPublisher, on: player) { diag, p, isPlaying in
                 if isPlaying { diag.markFirstPlaybackIfNeeded() }
                 diag.record(
                     "videoDetail.playbackState isPlaying=\(isPlaying) viewModel=\(diag.identifier(p.debugPlayerIdentity))"
                 )
             }
-            bind(player.$playbackPhase, on: player) { diag, p, phase in
+            bind(player.playbackPhasePublisher, on: player) { diag, p, phase in
                 diag.record(
                     "videoDetail.playbackPhase=\(String(describing: phase)) viewModel=\(diag.identifier(p.debugPlayerIdentity))"
                 )
             }
-            bind(player.$isBuffering, on: player) { diag, p, isBuffering in
+            bind(player.isBufferingPublisher, on: player) { diag, p, isBuffering in
                 diag.record("videoDetail.buffering=\(isBuffering) viewModel=\(diag.identifier(p.debugPlayerIdentity))")
             }
-            bind(player.$hasPresentedPlayback, on: player) { diag, p, presented in
+            bind(player.hasPresentedPlaybackPublisher, on: player) { diag, p, presented in
                 if presented { diag.markFirstFrameIfNeeded() }
                 diag.record(
                     "videoDetail.firstFramePresented=\(presented) viewModel=\(diag.identifier(p.debugPlayerIdentity))")
             }
-            bind(player.$isCurrentPlaybackSurfaceReadyForDisplay, on: player) { diag, p, isReady in
+            bind(player.isCurrentPlaybackSurfaceReadyForDisplayPublisher, on: player) { diag, p, isReady in
                 diag.record("videoDetail.surfaceReady=\(isReady) viewModel=\(diag.identifier(p.debugPlayerIdentity))")
                 if isReady { diag.finishBlackFrameProbeIfPossible(for: p) }
             }

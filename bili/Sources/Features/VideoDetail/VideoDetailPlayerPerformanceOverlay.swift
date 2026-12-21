@@ -516,7 +516,7 @@ extension View {
 
 private struct PlayerPerformanceOverlayObservedLiveDiagnosticsSection: View {
     @ObservedObject var diagnosticsStore: VideoDetailNetworkDiagnosticsRenderStore
-    @ObservedObject var playerViewModel: PlayerStateViewModel
+    var playerViewModel: PlayerStateViewModel
     var body: some View {
         liveDiagnosticsCardView(
             rows: buildLiveDiagnosticRows(diagnosticsStore: diagnosticsStore, playerViewModel: playerViewModel),

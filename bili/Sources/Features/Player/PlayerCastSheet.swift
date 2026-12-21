@@ -1654,7 +1654,7 @@ private struct AppPlayerCastVideoSheetModifier<SheetContent: View>: ViewModifier
 // MARK: - 16:9 In-Player Active Cast Placeholder Overlay (Video Detail & Live Room)
 
 private struct PlayerCastExternalPlaybackStateBridge<Content: View>: View {
-    @ObservedObject var player: PlayerStateViewModel
+    var player: PlayerStateViewModel
     let content: (Bool) -> Content
 
     var body: some View {
@@ -1957,7 +1957,7 @@ private struct PlayerCastCoverArtwork: View {
 // MARK: - Isolated Local Player Observers (Prevents 1Hz Full-Sheet Redraws)
 
 private struct PlayerCastLocalTransportBridge<Content: View>: View {
-    @ObservedObject var player: PlayerStateViewModel
+    var player: PlayerStateViewModel
     let content: (Bool) -> Content
 
     var body: some View {
@@ -2314,7 +2314,7 @@ struct PlayerCastSheet: View {
             executeUnifiedExitSideEffects()
         }
         .onReceive(
-            (request.localPlayer?.$isExternalPlaybackActivePublished.eraseToAnyPublisher())
+            (request.localPlayer?.isExternalPlaybackActivePublishedPublisher.eraseToAnyPublisher())
                 ?? Empty<Bool, Never>().eraseToAnyPublisher()
         ) { _ in
             syncNavigationBridge()

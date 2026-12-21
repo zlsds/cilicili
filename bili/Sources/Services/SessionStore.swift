@@ -101,18 +101,27 @@ nonisolated struct StoredBiliAccountCredentials: Codable, Equatable, Sendable {
     private let buvidKey = "buvid3"
     private var loginCookieHeader: String?
     private var credentialsByMID: [Int: StoredBiliAccountCredentials]
+    private var cachedBuvid3: String?
+    private struct PrecomputedCredential: Sendable {
+        let cookieHeader: String
+        let anonymousCookieHeader: String
+        let accessKey: String?
+        let credentialKind: LoginCredentialKind
+        let isLoggedIn: Bool
+        let csrfToken: String?
+    }
     private struct ThreadSafeState: Sendable {
-        var credentialsByMID: [Int: StoredBiliAccountCredentials] = [:]
+        var precomputedByMID: [Int: PrecomputedCredential] = [:]
         var mainAccountMID, playbackAccountMID, dynamicFeedAccountMID, interactionAccountMID: Int?
         var historyAccountPolicy: WatchHistoryAccountPolicy = .main
-        var loginCookieHeader, sessdata: String?
-        var loginCredentialKind: LoginCredentialKind = .unknown
         var playbackCredentialVersion = 0
         var playbackAccountCredentialVersion = 0
         var dynamicFeedAccountCredentialVersion = 0
         var interactionAccountCredentialVersion = 0
         var historyAccountCredentialVersion = 0
         var fallbackBuvid3: String = ""
+        var fallbackAnonymousCookieHeader: String = ""
+        var recommendCacheIdentityKeyLoggedIn: String = ""
     }
     private let threadSafeState = OSAllocatedUnfairLock(initialState: ThreadSafeState())
     init(keychain: KeychainStore? = nil) {
@@ -238,7 +247,7 @@ nonisolated struct StoredBiliAccountCredentials: Codable, Equatable, Sendable {
     {
         let s = threadSafeState.withLock { $0 }
         let effectivePurpose: BiliAccountPurpose = multiAccountEnabled ? purpose : .main
-        let valid: (Int?) -> Int? = { mid in (mid != nil && s.credentialsByMID[mid!] != nil) ? mid : nil }
+        let valid: (Int?) -> Int? = { mid in (mid != nil && s.precomputedByMID[mid!] != nil) ? mid : nil }
         let resolution: (mid: Int?, version: Int, isEnabled: Bool)
         switch effectivePurpose {
         case .main: resolution = (s.mainAccountMID, s.playbackCredentialVersion, true)
@@ -261,49 +270,61 @@ nonisolated struct StoredBiliAccountCredentials: Codable, Equatable, Sendable {
                     s.historyAccountCredentialVersion, true)
             }
         }
-        guard resolution.isEnabled, let mid = resolution.mid, let credentials = s.credentialsByMID[mid] else {
-            let mainHeader = Self.resolvedCookieHeader(
-                from: s.loginCookieHeader, fallbackSESSDATA: s.sessdata, fallbackBuvid3: s.fallbackBuvid3)
-            let buvid = Self.cookieValues(in: mainHeader)["buvid3"] ?? s.fallbackBuvid3
-            let anon = "buvid3=\(buvid)"
+        guard resolution.isEnabled, let mid = resolution.mid, let precomputed = s.precomputedByMID[mid] else {
+            let anon = s.fallbackAnonymousCookieHeader
             return BiliAccountCredentialSnapshot(accountMID: nil, cookieHeader: anon, anonymousCookieHeader: anon,
                 accessKey: nil, credentialKind: .unknown, isLoggedIn: false, csrfToken: nil,
                 version: resolution.version, isPurposeEnabled: false)
         }
-        let header = Self.resolvedCookieHeader(
-            from: credentials.cookieHeader,
-            fallbackSESSDATA: Self.cookieValue(named: "SESSDATA", in: credentials.cookieHeader),
-            fallbackBuvid3: s.fallbackBuvid3)
-        let buvid = Self.cookieValue(named: "buvid3", in: header) ?? s.fallbackBuvid3
         return BiliAccountCredentialSnapshot(
-            accountMID: mid, cookieHeader: header, anonymousCookieHeader: "buvid3=\(buvid)",
-            accessKey: credentials.accessKey?.trimmedNil, credentialKind: credentials.credentialKind,
-            isLoggedIn: Self.cookieValue(named: "SESSDATA", in: header)?.isEmpty == false,
-            csrfToken: Self.cookieValue(named: "bili_jct", in: header), version: resolution.version,
-            isPurposeEnabled: true)
+            accountMID: mid, cookieHeader: precomputed.cookieHeader,
+            anonymousCookieHeader: precomputed.anonymousCookieHeader,
+            accessKey: precomputed.accessKey, credentialKind: precomputed.credentialKind,
+            isLoggedIn: precomputed.isLoggedIn, csrfToken: precomputed.csrfToken,
+            version: resolution.version, isPurposeEnabled: true)
     }
     nonisolated func threadSafeRecommendCacheIdentityKey(guestModeEnabled: Bool) -> String {
         let s = threadSafeState.withLock { $0 }
-        if guestModeEnabled { return "guest-\(s.fallbackBuvid3)" }
-        let credentialSuffix = "login-\(s.loginCredentialKind.rawValue)"
-        let header = Self.resolvedCookieHeader(
-            from: s.loginCookieHeader, fallbackSESSDATA: s.sessdata, fallbackBuvid3: s.fallbackBuvid3)
-        if let mid = Self.cookieValue(named: "DedeUserID", in: header) {
-            return "mid-\(mid)|\(credentialSuffix)"
-        }
-        return (s.sessdata?.isEmpty == false) ? "auth-cookie|\(credentialSuffix)" : "anon-\(s.fallbackBuvid3)"
+        return guestModeEnabled ? "guest-\(s.fallbackBuvid3)" : s.recommendCacheIdentityKeyLoggedIn
     }
     private func syncThreadSafeSnapshot() {
         let fallbackBuvid = buvid3()
+        var precomputedByMID: [Int: PrecomputedCredential] = [:]
+        precomputedByMID.reserveCapacity(credentialsByMID.count)
+        for (mid, credentials) in credentialsByMID {
+            let header = Self.resolvedCookieHeader(
+                from: credentials.cookieHeader,
+                fallbackSESSDATA: Self.cookieValue(named: "SESSDATA", in: credentials.cookieHeader),
+                fallbackBuvid3: fallbackBuvid)
+            let parsed = Self.cookieValues(in: header)
+            let buvid = parsed["buvid3"] ?? fallbackBuvid
+            precomputedByMID[mid] = PrecomputedCredential(
+                cookieHeader: header, anonymousCookieHeader: "buvid3=\(buvid)",
+                accessKey: credentials.accessKey?.trimmedNil, credentialKind: credentials.credentialKind,
+                isLoggedIn: parsed["SESSDATA"]?.isEmpty == false, csrfToken: parsed["bili_jct"])
+        }
+        let mainHeader = Self.resolvedCookieHeader(
+            from: loginCookieHeader, fallbackSESSDATA: sessdata, fallbackBuvid3: fallbackBuvid)
+        let mainParsed = Self.cookieValues(in: mainHeader)
+        let mainBuvid = mainParsed["buvid3"] ?? fallbackBuvid
+        let fallbackAnon = "buvid3=\(mainBuvid)"
+        let credentialSuffix = "login-\(loginCredentialKind.rawValue)"
+        let loggedInIdentityKey: String
+        if let mid = mainParsed["DedeUserID"] {
+            loggedInIdentityKey = "mid-\(mid)|\(credentialSuffix)"
+        } else {
+            loggedInIdentityKey = (sessdata?.isEmpty == false)
+                ? "auth-cookie|\(credentialSuffix)" : "anon-\(fallbackBuvid)"
+        }
         let next = ThreadSafeState(
-            credentialsByMID: credentialsByMID, mainAccountMID: mainAccountMID, playbackAccountMID: playbackAccountMID,
+            precomputedByMID: precomputedByMID, mainAccountMID: mainAccountMID, playbackAccountMID: playbackAccountMID,
             dynamicFeedAccountMID: dynamicFeedAccountMID, interactionAccountMID: interactionAccountMID,
-            historyAccountPolicy: historyAccountPolicy, loginCookieHeader: loginCookieHeader, sessdata: sessdata,
-            loginCredentialKind: loginCredentialKind, playbackCredentialVersion: playbackCredentialVersion,
+            historyAccountPolicy: historyAccountPolicy, playbackCredentialVersion: playbackCredentialVersion,
             playbackAccountCredentialVersion: playbackAccountCredentialVersion,
             dynamicFeedAccountCredentialVersion: dynamicFeedAccountCredentialVersion,
             interactionAccountCredentialVersion: interactionAccountCredentialVersion,
-            historyAccountCredentialVersion: historyAccountCredentialVersion, fallbackBuvid3: fallbackBuvid)
+            historyAccountCredentialVersion: historyAccountCredentialVersion, fallbackBuvid3: fallbackBuvid,
+            fallbackAnonymousCookieHeader: fallbackAnon, recommendCacheIdentityKeyLoggedIn: loggedInIdentityKey)
         threadSafeState.withLock { $0 = next }
     }
     func credentialSnapshot(for purpose: BiliAccountPurpose, multiAccountEnabled: Bool) -> BiliAccountCredentialSnapshot
@@ -359,12 +380,23 @@ nonisolated struct StoredBiliAccountCredentials: Codable, Equatable, Sendable {
     }
     func updateAccountUser(mid: Int, user: NavUserInfo?) {
         guard let index = accounts.firstIndex(where: { $0.mid == mid }) else { return }
+        let previous = accounts[index]
         if let user {
             accounts[index].name = user.uname
             accounts[index].face = user.face
             if let vipStatus = user.vipStatus { accounts[index].isVIP = vipStatus == 1 }
         }
-        if mainAccountMID == mid { self.user = user ?? Self.navUserInfo(from: accounts[index]) }
+        if mainAccountMID == mid {
+            let nextUser = user ?? Self.navUserInfo(from: accounts[index])
+            if self.user?.mid != nextUser.mid || self.user?.uname != nextUser.uname
+                || self.user?.face != nextUser.face || self.user?.vipStatus != nextUser.vipStatus
+                || self.user?.isLogin != nextUser.isLogin {
+                self.user = nextUser
+            }
+        }
+        let accountChanged = accounts[index].name != previous.name || accounts[index].face != previous.face
+            || accounts[index].isVIP != previous.isVIP
+        guard accountChanged else { return }
         accountConfigurationVersion &+= 1
         try? persistRegistry()
     }
@@ -485,9 +517,14 @@ nonisolated struct StoredBiliAccountCredentials: Codable, Equatable, Sendable {
         syncThreadSafeSnapshot()
     }
     func buvid3() -> String {
-        if let existing = UserDefaults.standard.string(forKey: buvidKey), !existing.isEmpty { return existing }
+        if let cachedBuvid3, !cachedBuvid3.isEmpty { return cachedBuvid3 }
+        if let existing = UserDefaults.standard.string(forKey: buvidKey), !existing.isEmpty {
+            cachedBuvid3 = existing
+            return existing
+        }
         let newValue = Self.generatedBuvid3()
         UserDefaults.standard.set(newValue, forKey: buvidKey)
+        cachedBuvid3 = newValue
         return newValue
     }
     private func upsertAccount(cookies: [String: String], credentialKind: LoginCredentialKind, makeMain: Bool) throws

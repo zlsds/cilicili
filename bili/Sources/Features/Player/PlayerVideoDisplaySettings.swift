@@ -163,7 +163,7 @@ nonisolated enum PlayerFullscreenScreenLockPolicy {
 struct PlayerVideoDisplaySelectorsSection: View {
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ObservedObject var viewModel: PlayerStateViewModel
+    var viewModel: PlayerStateViewModel
     let style: PlaybackSettingsSurfaceStyle
 
     var body: some View {

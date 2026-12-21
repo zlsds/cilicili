@@ -11,8 +11,7 @@ nonisolated struct VideoCardDisplayModel: Identifiable, Equatable {
         authorName = video.owner?.name ?? "Unknown"
         viewText = BiliFormatters.compactCount(video.stat?.view)
         durationText = BiliFormatters.duration(video.duration)
-        let formattedPublishTime = BiliFormatters.relativeTime(video.pubdate)
-        publishTimeText = formattedPublishTime.isEmpty ? "投稿" : formattedPublishTime
+        publishTimeText = BiliFormatters.relativeTime(video.pubdate)
         recommendReasonText = video.recommendReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         metadataSummaryText = [
             recommendReasonText, authorName, viewText.isEmpty ? "" : "\(viewText)次观看", publishTimeText,
@@ -72,7 +71,7 @@ struct VideoCardTextStack: View {
                                     .foregroundStyle(CommentPalette.authorName).lineLimit(2)
                             }
                         }
-                        if showsPublishTimeInAuthorRow {
+                        if showsPublishTimeInAuthorRow, !display.publishTimeText.isEmpty {
                             Text(display.publishTimeText).appTypography(.homeCardMeta, fallback: .caption)
                                 .monospacedDigit().foregroundStyle(CommentPalette.secondaryMeta).lineLimit(1)
                         }
@@ -84,7 +83,7 @@ struct VideoCardTextStack: View {
                             Text(display.authorName).appTypography(.homeCardAuthor, fallback: .caption.weight(.medium))
                                 .foregroundStyle(CommentPalette.authorName).lineLimit(1)
                         }
-                        if showsPublishTimeInAuthorRow {
+                        if showsPublishTimeInAuthorRow, !display.publishTimeText.isEmpty {
                             if showsAuthorIdentity { Spacer(minLength: 6) }
                             Text(display.publishTimeText).appTypography(.homeCardMeta, fallback: .caption)
                                 .monospacedDigit().foregroundStyle(CommentPalette.secondaryMeta).lineLimit(1)

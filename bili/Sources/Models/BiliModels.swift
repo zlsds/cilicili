@@ -131,7 +131,7 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
         pic = try c.opt(.pic)
         desc = try c.opt(.desc)
         duration = try c.opt(.duration)
-        pubdate = try c.opt(.pubdate)
+        pubdate = (try c.opt(.pubdate) as Int?).flatMap { $0 > 0 ? $0 : nil }
         owner = try c.opt(.owner)
         stat = try c.opt(.stat)
         cid = try c.opt(.cid)
@@ -230,7 +230,8 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
             : (desc?.trimmedNil != nil ? desc : (fullDetail.desc ?? desc))
         return VideoItem(bvid: fullDetail.bvid.isEmpty ? bvid : fullDetail.bvid, aid: fullDetail.aid ?? aid,
             title: fullDetail.title.isEmpty ? title : fullDetail.title, pic: fullDetail.pic ?? pic,
-            desc: mergedDescription, duration: fullDetail.duration ?? duration, pubdate: fullDetail.pubdate ?? pubdate,
+            desc: mergedDescription, duration: fullDetail.duration ?? duration,
+            pubdate: fullDetail.pubdate.flatMap { $0 > 0 ? $0 : nil } ?? pubdate.flatMap { $0 > 0 ? $0 : nil },
             owner: mergedOwner, stat: fullDetail.stat ?? stat, cid: cid ?? fullDetail.cid,
             pages: fullDetail.pages ?? pages, dimension: fullDetail.dimension ?? dimension,
             historyResumeTime: historyResumeTime ?? fullDetail.historyResumeTime,
@@ -920,7 +921,7 @@ nonisolated struct RecommendFeedItem: Identifiable, Decodable, Hashable, Sendabl
         idx = c.lossyInt(.idx)
         duration = c.lossyInt(.duration) ?? pa?.lossyInt(.duration)
             ?? parseColonDurationSeconds(c.lossyStr(.coverRightText))
-        pubdate = c.lossyInt(.pubdate, .pubDate, .publishTime, .ctime)
+        pubdate = c.lossyInt(.pubdate, .pubDate, .publishTime, .ctime).flatMap { $0 > 0 ? $0 : nil }
         owner = try c.opt(.owner)
         ownerInfo = try c.opt(.ownerInfo)
         args = try c.opt(.args)
@@ -1026,7 +1027,8 @@ nonisolated struct StoryFeedItem: Decodable, Hashable, Sendable {
     let isChargingExclusive: Bool
 
     enum CodingKeys: String, CodingKey {
-        case bvid, param, goto, title, cover, desc, duration, pubdate, idx, owner, stat, dimension
+        case bvid, param, goto, title, cover, desc, duration, pubdate, ctime, idx, owner, stat, dimension
+        case pubDate = "pub_date", publishTime = "publish_time"
         case cardGoto = "card_goto", displayID = "display_id", playerArgs = "player_args", adInfo = "ad_info"
         case isUpowerExclusive = "is_upower_exclusive", isUpowerPlay = "is_upower_play"
         case isUpowerPreview = "is_upower_preview", isChargeVideo = "is_charge_video"
@@ -1043,7 +1045,7 @@ nonisolated struct StoryFeedItem: Decodable, Hashable, Sendable {
         cover = c.lossyStr(.cover)
         desc = c.lossyStr(.desc)
         duration = c.lossyInt(.duration)
-        pubdate = c.lossyInt(.pubdate)
+        pubdate = c.lossyInt(.pubdate, .pubDate, .publishTime, .ctime).flatMap { $0 > 0 ? $0 : nil }
         idx = c.lossyInt(.idx)
         displayID = c.lossyInt(.displayID)
         owner = try c.opt(.owner)

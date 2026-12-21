@@ -242,7 +242,7 @@ private func diagnosticMultilineRow(_ title: String, _ value: String) -> some Vi
 }
 
 private struct ObservedNetworkPlayerSection: View {
-    @ObservedObject var playerViewModel: PlayerStateViewModel
+    var playerViewModel: PlayerStateViewModel
     let fallbackMessage: String?
     var body: some View {
         Section("播放器") {

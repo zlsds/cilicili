@@ -7,7 +7,7 @@ import SwiftUI
 import UIKit
 
 struct VideoSurfaceView: UIViewRepresentable {
-    @ObservedObject var viewModel: PlayerStateViewModel
+    var viewModel: PlayerStateViewModel
     let prefersNativePlaybackControls: Bool
     let isPictureInPictureEnabled: Bool
     var showsNativePlaybackControls, showsNativePlaybackSpeeds, enablesNativeSurfaceGestures: Bool?

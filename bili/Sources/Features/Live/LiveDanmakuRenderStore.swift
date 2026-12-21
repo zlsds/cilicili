@@ -80,7 +80,9 @@ import SwiftUI
     }
     func appendItems(_ newItems: [DanmakuItem], retainingLimit limit: Int) {
         guard !newItems.isEmpty else { return }
-        if isEnabled { DanmakuSharedTextGlyphCache.prewarmPlainLiveItems(newItems, settings: settings) }
+        if isEnabled, !defersRenderedUpdates {
+            DanmakuSharedTextGlyphCache.prewarmPlainLiveItems(newItems, settings: settings)
+        }
         let limit = max(0, limit)
         pendingLiveItemsRetainingLimit = limit
         pendingLiveItems.append(contentsOf: newItems.suffix(limit))
@@ -176,10 +178,16 @@ struct LiveDanmakuOverlaySnapshot: Equatable {
         settings = store.settings
     }
     static func == (lhs: LiveDanmakuOverlaySnapshot, rhs: LiveDanmakuOverlaySnapshot) -> Bool {
-        lhs.itemsRevision == rhs.itemsRevision && lhs.isEnabled == rhs.isEnabled
+        let sameTimeBucket: Bool
+        if lhs.playbackTime.isFinite, rhs.playbackTime.isFinite {
+            sameTimeBucket = floor(lhs.playbackTime / 1.5) == floor(rhs.playbackTime / 1.5)
+        } else {
+            sameTimeBucket = lhs.playbackTime == rhs.playbackTime
+        }
+        return lhs.itemsRevision == rhs.itemsRevision && lhs.isEnabled == rhs.isEnabled
             && lhs.settings == rhs.settings
             && (lhs.playbackTime == 0) == (rhs.playbackTime == 0)
-            && abs(lhs.playbackTime - rhs.playbackTime) < 1.5
+            && sameTimeBucket
     }
 }
 

@@ -315,6 +315,9 @@ private struct HomeFeedSingleColumnCard: View, Equatable {
         lhs.metrics == rhs.metrics && lhs.cell == rhs.cell && lhs.isFirstCell == rhs.isFirstCell
             && (lhs.cell.id == lhs.loadMoreTriggerCellID) == (rhs.cell.id == rhs.loadMoreTriggerCellID)
             && lhs.actions.cardMenuActions?.canAddWatchLater == rhs.actions.cardMenuActions?.canAddWatchLater
+            && lhs.actions.recommendationFeedback?.canSubmit == rhs.actions.recommendationFeedback?.canSubmit
+            && lhs.actions.recommendationFeedback?.canSynchronizeBlock
+                == rhs.actions.recommendationFeedback?.canSynchronizeBlock
             && lhs.actions.recommendationFeedback?.isBusy == rhs.actions.recommendationFeedback?.isBusy
     }
     var body: some View {
@@ -335,6 +338,9 @@ private struct HomeFeedDoubleColumnCard: View, Equatable {
         lhs.metrics == rhs.metrics && lhs.cell == rhs.cell
             && (lhs.cell.id == lhs.loadMoreTriggerCellID) == (rhs.cell.id == rhs.loadMoreTriggerCellID)
             && lhs.actions.cardMenuActions?.canAddWatchLater == rhs.actions.cardMenuActions?.canAddWatchLater
+            && lhs.actions.recommendationFeedback?.canSubmit == rhs.actions.recommendationFeedback?.canSubmit
+            && lhs.actions.recommendationFeedback?.canSynchronizeBlock
+                == rhs.actions.recommendationFeedback?.canSynchronizeBlock
             && lhs.actions.recommendationFeedback?.isBusy == rhs.actions.recommendationFeedback?.isBusy
     }
     var body: some View {

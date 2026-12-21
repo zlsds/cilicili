@@ -2,6 +2,21 @@
 
 更新于 2026-12-21（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-21 播放器 `@Observable` 迁移、HLS 流控背压、会话预计算与多模块性能/健壮性补丁合入（仅推仓，暂未编译安装，分支 `feat/lilite-polish-and-core-upgrades`）
+
+- **改动范围**（基于 `733b1e17` Build `1077`，未递增 `CURRENT_PROJECT_VERSION`；合入 `cilicili-20261221-100010.patch` 46 文件并修复 4 路独立 Gemini Helium High 审计 + 终审检出的全部 2 P0 与 6 P1）：
+  1. **`PlayerStateViewModel` `@Observable` 迁移与 23+ 调用方解耦**（`PlayerStateViewModel.swift` 及播放/直播/详情/小窗/投屏相关视图与 `PlaybackSnapshotSelectionTests.swift`）：
+     - 将 `PlayerStateViewModel` 迁至 `@MainActor @Observable`，保留 24 个显式 `CurrentValueSubject` publisher 供 Combine/UIKit 订阅，消除大量 SwiftUI 子视图不必要的全量重绘。
+     - **P0/P1 修复**：拆行并为全部 9 处多变量声明、3 处 `weak var` 及 80+ 内部运行态字段补全 `@ObservationIgnored`，满足 Swift `@Observable` 宏约束并避免内部任务/计时器走 `ObservationRegistrar`；在 `stop()` 中显式调用 `surfaceView?.detachPlayerSurface()` 并清理 `surfaceReadinessResetTask`（`detachSurface` 在 `isTerminated` 时跳过重设倒计时），补齐移除 `VideoSurfaceView` `@ObservedObject` 后的终止解绑路径。
+  2. **HLS 本地代理任务管理与远端 Range 流背压控制**（`AVPlayerHLSBridgeEngine.swift`、`HLSRemoteRangeStreaming.swift`）：
+     - `LocalHLSProxyServer` 补齐配置锁与连接级远端任务取消；`HLSRemoteRangeStreamHandler` 引入 2 MB / 512 KB 高低水位背压与 `withTaskCancellationHandler`。
+     - **P0/P1 修复**：`HLSRemoteRangeStreamingSession.finish(task:)` 原子摘除 `handler` 后统一调用 `cancelStream()`（`didCompleteWithError` 原子摘除后调用 `complete(error:)`），并为 `handler.response()` 补齐 `withTaskCancellationHandler`，消除 `cancel()` 与 watchdog 超时下的 `CheckedContinuation` 永久挂起/泄漏；新增 `desiredSuspended`/`appliedSuspended`/`isAdjustingSuspension` 锁外有序状态机将 `URLSessionDataTask.suspend()/resume()` 移出 `NSLock`；缓存单实例 `chunks` 并在 `consumeNextChunk()` 增加 `consumerContinuation != nil` 单消费者守卫；`LocalHLSProxyServer` 用 `openConnections` 替代无限增长的 `closedConnections`，增加 `closedOnce` 与 `[weak self, weak connection]` + 清理 `stateUpdateHandler = nil` 消除 `NWConnection` 强引用环，并在 `start()` 增加 `!self.isClosed` 保护、`serveRemoteByteRange` 忽略 `.cancelled` 写入 `failureStore`。
+  3. **网络/缓存/会话/存储与信息流/动态/直播/搜索细节加固**（`BiliAPIClient*.swift`、`PlaybackCDNProbeService.swift`、`PlaybackCDNRouteHealth.swift`、`SessionStore.swift`、`LibraryStore.swift`、`PerformanceServices.swift`、`VideoDetailPlayURLActions.swift`、`VideoDetailPlaybackRecoveryAndResume.swift`、`BiliModels.swift`、`VideoCardView.swift`、`HomeFeedCards.swift`、`HomeViewModel.swift`、`DynamicAttributedText.swift`、`DynamicFollowingListStore.swift`、`LiveDanmakuRenderStore.swift`、`LiveRoomViewModel.swift`、`SearchViewModel.swift`）：
+     - 每次按需创建 `JSONDecoder.bili`/`JSONEncoder.bili` 消除共享可变实例竞态；DNS 探测移至独立队列并改用 `ContinuousClock`；`PlaybackCDNRouteHealthStore.loadStoreIfNeeded` 移出锁外读盘；`SessionStore` 预计算凭证快照并缓存 `buvid3`；`LibraryStore` 异步持久化 CDN 探测快照；`RemoteImageDecodePool` 引入 `LockedDecodeBox` 精确取消；`BiliModels`/`VideoCardView` 归一化 `pubdate <= 0` 为 `nil` 并隐藏空发布时间；`DynamicAttributedText` 取消过期表情加载任务、`LiveDanmakuOverlaySnapshot` 改为可传递的 1.5s 时间桶比较、`SearchViewModel` 补齐 `CancellationError` 与建议词竞态保护。
+     - **P1/P2 修复**：为 `prepareHistoryResumeBeforeApplyingPlayURL` 新增 `allowsCIDRedirect: Bool = true`（`VideoDetailPlayURLActions.swift` 递归加载传 `allowsCIDRedirect: !skipsHistoryRedirect`），防历史分 P 无限循环的同时保留续播时间戳解析；`FastScrollImageLoadSuppressionModifier.onDisappear` 同步复位 `phase = .idle`。
+- **独立审查（Gemini Helium High）**：4 路分模块审计 + 独立终审，全部 P0/P1 已修复闭环。
+- **验证状态（按用户指令「仅本次 push 且暂不编译安装」）**：**未执行 `xcodebuild` 编译 / 模拟器单测 / 真机打包安装**（构建号保持 `1077`，物理设备仍运行 `2.2.3 (1077)` `733b1e17`）。待下一轮实际编译前按规则递增构建号至 `1078` 并补跑关联单测与真机装机。
+
 ## 2026-12-21 每日必看接入低阈值下拉刷新与同手势防重复换批（Build 1077，分支 `feat/lilite-polish-and-core-upgrades`）
 
 - **改动范围**（基于 `507b9fd9` Build `1076`，6 处目标同步升至 `2.2.3 (1077)`）：

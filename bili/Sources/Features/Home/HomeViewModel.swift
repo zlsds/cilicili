@@ -653,7 +653,7 @@ private enum RecommendationUndoRecord {
         var batchCandidates = [VideoItem]()
         batchCandidates.reserveCapacity(min(candidates.count, policy.candidateLimit))
         for video in candidates {
-            guard video.aid != nil, video.pubdate == nil else { continue }
+            guard video.aid != nil, (video.pubdate ?? 0) <= 0 else { continue }
             guard seenIDs.insert(video.id).inserted else { continue }
             guard !recommendMetadataHydratingIDs.contains(video.id) else { continue }
             guard (recommendMetadataHydrationAttemptCounts[video.id] ?? 0) < Self.maxMetadataHydrationAttemptsPerVideo

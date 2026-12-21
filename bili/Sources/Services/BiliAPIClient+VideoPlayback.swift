@@ -641,7 +641,9 @@ extension BiliAPIClient {
             ResourceCacheAutoTrim.schedule()
             return data
         }
-        let cues = try JSONDecoder.bili.decode(VideoSubtitleCueList.self, from: data).body ?? []
+        let cues = try await Self.decode(
+            VideoSubtitleCueList.self, from: data, priority: URLSessionTask.lowPriority
+        ).body ?? []
         cache.store(cues, for: normalizedURL)
         return cues
     }

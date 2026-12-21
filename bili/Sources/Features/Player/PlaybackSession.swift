@@ -174,9 +174,9 @@ struct PlaybackSessionSnapshot: Equatable {
                 hasPresentedPlayback: player.hasPresentedPlayback,
                 isPictureInPictureActive: player.isPictureInPictureActive))
         stateCancellable = Publishers.CombineLatest4(
-            player.$isPreparing, player.$isPlaying, player.$isBuffering, player.$errorMessage).combineLatest(
+            player.isPreparingPublisher, player.isPlayingPublisher, player.isBufferingPublisher, player.errorMessagePublisher).combineLatest(
             Publishers.CombineLatest3(
-                player.$isSeekable, player.$hasPresentedPlayback, player.$isPictureInPictureActive)
+                player.isSeekablePublisher, player.hasPresentedPlaybackPublisher, player.isPictureInPictureActivePublisher)
         ).map { playback, presentation in
             Self.makeSnapshot(player: player, isPreparing: playback.0, isPlaying: playback.1, isBuffering: playback.2,
                 errorMessage: playback.3, isSeekable: presentation.0, hasPresentedPlayback: presentation.1,

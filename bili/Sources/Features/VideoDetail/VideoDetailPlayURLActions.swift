@@ -102,7 +102,7 @@ extension VideoDetailViewModel {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "-" : String(trimmed.map { $0.isWhitespace || $0 == "|" ? "_" : $0 })
     }
-    func loadPlayURL(mode: VideoDetailPlayURLLoadMode = .normal) async {
+    func loadPlayURL(mode: VideoDetailPlayURLLoadMode = .normal, skipsHistoryRedirect: Bool = false) async {
         #if DEBUG
             let relatedClickContext = PlayerMetricsLog.takeRelatedCandidateClickContext(
                 bvid: detail.bvid, cid: selectedCID)
@@ -111,11 +111,14 @@ extension VideoDetailViewModel {
             let startupTraceID = ""
             let relatedClickContext: PlayerMetricsLog.RelatedCandidateClickContext? = nil
         #endif
-        await loadPlayURL(mode: mode, startupTraceID: startupTraceID, relatedClickContext: relatedClickContext)
+        await loadPlayURL(
+            mode: mode, startupTraceID: startupTraceID, relatedClickContext: relatedClickContext,
+            skipsHistoryRedirect: skipsHistoryRedirect)
     }
     private func loadPlayURL(
         mode: VideoDetailPlayURLLoadMode, startupTraceID: String,
-        relatedClickContext: PlayerMetricsLog.RelatedCandidateClickContext? = nil
+        relatedClickContext: PlayerMetricsLog.RelatedCandidateClickContext? = nil,
+        skipsHistoryRedirect: Bool = false
     ) async {
         guard !isPlaybackInvalidatedForNavigation else { return }
         let traceSuffix = startupTraceID.isEmpty ? "" : " traceID=\(startupTraceID)"
@@ -223,9 +226,13 @@ extension VideoDetailViewModel {
             #endif
             let data = try await startupPlayURLForDefaultQuality(bvid: detail.bvid, cid: cid, page: pageNumber)
             guard isPlayablePlayURLData(data) else { throw BiliAPIError.emptyPlayURL }
-            if await prepareHistoryResumeBeforeApplyingPlayURL(data, cid: cid) {
+            if await prepareHistoryResumeBeforeApplyingPlayURL(
+                data, cid: cid, allowsCIDRedirect: !skipsHistoryRedirect)
+            {
                 signpostMessage = "bvid=\(detail.bvid) history cid"
-                await loadPlayURL(mode: mode, startupTraceID: startupTraceID, relatedClickContext: relatedClickContext)
+                await loadPlayURL(
+                    mode: mode, startupTraceID: startupTraceID, relatedClickContext: relatedClickContext,
+                    skipsHistoryRedirect: true)
                 return
             }
             signpostMessage = await applyNetworkPlayURLData(data, cid: cid, page: pageNumber)
@@ -245,9 +252,10 @@ extension VideoDetailViewModel {
         guard playbackOptions.usesStartupCaches, mode.allowsStartupCache else { return nil }
         let bvid = detail.bvid
         let quality = adaptiveStartupPreferredQuality
-        if let pendingData = await VideoPreloadCenter.shared.cachedOrPendingPlayURL(
-            for: bvid, cid: cid, page: page, waitsForPending: true, preferredQuality: quality,
-            maximumPendingWait: PlaybackEnvironment.current.preferredPlayURLStartupGrace),
+        let lookup = await VideoPreloadCenter.shared.startupPlayURLCacheLookup(
+            for: bvid, cid: cid, page: page, preferredQuality: quality,
+            maximumPendingWait: PlaybackEnvironment.current.preferredPlayURLStartupGrace)
+        if let pendingData = lookup.pendingOrCached,
             let msg = await resolveStartupCachedPlayURLCandidate(
                 pendingData, cid: cid, page: page, mode: mode, cacheKind: "PendingCache",
                 fallbackSource: "pendingCacheFallbackAfterNetworkFailure", loadedSource: "pendingCache",
@@ -255,8 +263,7 @@ extension VideoDetailViewModel {
         {
             return msg
         }
-        if let playableData = await VideoPreloadCenter.shared.cachedPlayablePlayURL(
-            for: bvid, cid: cid, page: page, preferredQuality: quality),
+        if let playableData = lookup.playable,
             let msg = await resolveStartupCachedPlayURLCandidate(
                 playableData, cid: cid, page: page, mode: mode, cacheKind: "PlayableCache",
                 fallbackSource: "playableCacheFallbackAfterNetworkFailure", loadedSource: "playableCache",
@@ -264,8 +271,7 @@ extension VideoDetailViewModel {
         {
             return msg
         }
-        if let storedData = await VideoPreloadCenter.shared.cachedOrPendingPlayURL(
-            for: bvid, cid: cid, page: page, waitsForPending: false, preferredQuality: quality),
+        if let storedData = lookup.stored,
             let msg = await resolveStartupCachedPlayURLCandidate(
                 storedData, cid: cid, page: page, mode: mode, cacheKind: "Cache",
                 fallbackSource: "cacheFallbackAfterNetworkFailure", loadedSource: "cache",
