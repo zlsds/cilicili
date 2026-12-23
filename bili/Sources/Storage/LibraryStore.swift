@@ -1214,8 +1214,11 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         guard let snapshot = playbackCDNProbeSnapshotForCurrentContext,
             allowExpired || !snapshot.isExpired(freshnessInterval: playbackCDNProbeRefreshInterval)
         else { return nil }
-        let all = ([snapshot.recommendedPreference] + snapshot.actionableResults.map(\.preference)).compactMap { $0 }
-        return all.first { snapshot.result(for: $0)?.isActionableForPlaybackRecommendation == true }
+        let fresh = snapshot.freshActionableResults(at: Date())
+        if let recommended = snapshot.recommendedPreference, fresh.contains(where: { $0.preference == recommended }) {
+            return recommended
+        }
+        return fresh.first?.preference
     }
     var currentPlaybackCDNProbeContextKey: String {
         "\(PlaybackEnvironment.current.networkClass.rawValue)|\(playbackNetworkAddressFamilyPreference.rawValue)"

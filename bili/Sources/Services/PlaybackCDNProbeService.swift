@@ -32,10 +32,12 @@ nonisolated struct PlaybackCDNProbeResult: Identifiable, Codable, Equatable, Sen
     let probedHost, probePathDescription: String?
     let measuredBytes: Int?
     let downloadKilobytesPerSecond: Double?
+    // Persist only on carried evidence; a fresh sample inherits its own snapshot time.
+    var verifiedAt: Date? = nil
     private enum CodingKeys: String, CodingKey {
         case preference, elapsedMilliseconds, didSucceed, errorDescription, addressFamily, probeMode, httpStatusCode
         case hostWasRewritten, isWeakReference, isCandidateCompatible, probedHost, probePathDescription, measuredBytes
-        case downloadKilobytesPerSecond
+        case downloadKilobytesPerSecond, verifiedAt
     }
     init(preference: PlaybackCDNPreference, elapsedMilliseconds: Int?, didSucceed: Bool, errorDescription: String?,
         addressFamily: PlaybackNetworkAddressFamily? = nil, probeMode: PlaybackCDNProbeMode = .bareHostFallback,
@@ -73,6 +75,7 @@ nonisolated struct PlaybackCDNProbeResult: Identifiable, Codable, Equatable, Sen
         probePathDescription = try c.opt(.probePathDescription)
         measuredBytes = try c.opt(.measuredBytes)
         downloadKilobytesPerSecond = try c.opt(.downloadKilobytesPerSecond)
+        verifiedAt = try c.opt(.verifiedAt)
     }
     var id: PlaybackCDNPreference { preference }
     var isActionableForPlaybackRecommendation: Bool { didSucceed && !isWeakReference && elapsedMilliseconds != nil }
@@ -121,6 +124,12 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
     let recommendedPreference: PlaybackCDNPreference?
     let results: [PlaybackCDNProbeResult]
     var actionableResults: [PlaybackCDNProbeResult] { results.filter(\.isActionableForPlaybackRecommendation) }
+    func freshActionableResults(at now: Date) -> [PlaybackCDNProbeResult] {
+        actionableResults.filter {
+            let age = now.timeIntervalSince($0.verifiedAt ?? probedAt)
+            return age >= -120 && age < Self.defaultFreshnessInterval
+        }
+    }
     var isWeakReferenceOnly: Bool { !results.isEmpty && results.allSatisfy(\.isWeakReference) }
     func result(for preference: PlaybackCDNPreference) -> PlaybackCDNProbeResult? {
         results.first { $0.preference == preference }
@@ -132,7 +141,7 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
         -> PlaybackCDNProbeSnapshot {
         guard let previous,
             let currentPreference = previous.recommendedPreference ?? previous.actionableResults.first?.preference,
-            previous.result(for: currentPreference)?.isActionableForPlaybackRecommendation == true
+            previous.freshActionableResults(at: probedAt).contains(where: { $0.preference == currentPreference })
         else { return self }
         if !keepsCurrentRecommendation {
             return actionableResults.isEmpty ? preservingActionableResults(from: previous) : self
@@ -162,7 +171,8 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
     }
     private func preservingActionableResults(from previous: PlaybackCDNProbeSnapshot) -> PlaybackCDNProbeSnapshot {
         var mergedResults = results
-        for previousResult in previous.actionableResults {
+        for var previousResult in previous.freshActionableResults(at: probedAt) {
+            previousResult.verifiedAt = previousResult.verifiedAt ?? previous.probedAt
             if let index = mergedResults.firstIndex(where: { $0.preference == previousResult.preference }) {
                 if !mergedResults[index].isActionableForPlaybackRecommendation { mergedResults[index] = previousResult }
             } else { mergedResults.append(previousResult) }
