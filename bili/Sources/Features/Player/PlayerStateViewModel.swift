@@ -824,7 +824,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         referer: String, durationHint: TimeInterval? = nil, isLiveStream: Bool = false, isLiveHLS: Bool = false,
         liveHLSFormat: String? = nil, resumeTime: TimeInterval = 0,
         startupResumePolicy: PlayerStartupResumePolicy = .deferred, dynamicRange: BiliVideoDynamicRange = .sdr,
-        cdnPreference: PlaybackCDNPreference = .automatic, metricsID: String? = nil,
+        cdnPreference: PlaybackCDNPreference = .automatic, requestedCDNPreference: PlaybackCDNPreference? = nil, metricsID: String? = nil,
         httpHeaders: [String: String]? = nil, artworkURL: URL? = nil,
         playbackContentMode: PlayerPlaybackContentMode = .video, liveFallbackURLs: [URL] = [],
         liveWarmStartup: LiveHLSWarmStartupPayload? = nil, engine: PlayerRenderingEngine? = nil) {
@@ -838,7 +838,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             audioStream: audioStream, alternateVideoRenditions: alternateVideoRenditions, referer: referer,
             httpHeaders: httpHeaders ?? BiliHLSManifestBuilder.httpHeaders(referer: referer), title: title,
             durationHint: durationHint, isLiveStream: isLiveStream, isLiveHLS: isLiveHLS, liveHLSFormat: liveHLSFormat,
-            resumeTime: resumeTime, dynamicRange: dynamicRange, cdnPreference: cdnPreference,
+            resumeTime: resumeTime, dynamicRange: dynamicRange, cdnPreference: cdnPreference, requestedCDNPreference: requestedCDNPreference,
             playbackContentMode: playbackContentMode, advertisedAudio: advertisedAudio,
             liveFallbackURLs: liveFallbackURLs, liveWarmStartup: liveWarmStartup)
         self.durationHint = durationHint

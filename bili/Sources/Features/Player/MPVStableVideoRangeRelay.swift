@@ -48,6 +48,10 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
     let approvedURLs: [URL]
     var isAutomaticSelection: Bool = false
 
+    enum Rejection: String, Error {
+        case disabled, notVideo, live, noRepresentation, selectedURLDisallowed, selectedNotAdvertised
+    }
+
     @MainActor
     static func make(
         source: PlayerStreamSource,
@@ -55,31 +59,59 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
         sessionID: String = UUID().uuidString,
         accountScope: String? = nil
     ) -> MPVStableVideoRangeRelayScope? {
-        guard source.playbackContentMode == .video,
-              !source.isLiveStream,
-              let stream = source.videoStream,
-              DASHAudioRecovery.accepts(selectedVideoURL)
-        else { return nil }
+        try? resolve(source: source, selectedVideoURL: selectedVideoURL, sessionID: sessionID, accountScope: accountScope).get()
+    }
+
+    @MainActor
+    static func resolve(
+        source: PlayerStreamSource, selectedVideoURL: URL, sessionID: String, accountScope: String? = nil
+    ) -> Result<Self, Rejection> {
+        guard source.playbackContentMode == .video else { return .failure(.notVideo) }
+        guard !source.isLiveStream else { return .failure(.live) }
+        guard let stream = source.videoStream else { return .failure(.noRepresentation) }
+        guard DASHAudioRecovery.accepts(selectedVideoURL) else { return .failure(.selectedURLDisallowed) }
 
         let advertised = ([URL(string: stream.baseURL)].compactMap { $0 } + stream.backupPlayURLs)
-        guard advertised.contains(selectedVideoURL) else { return nil }
+        // Prefer an exact declaration. If the chooser synthesized a URL before encountering
+        // the genuine same-origin alternate, use ONLY that server-declared URL, query intact.
+        // Never manufacture a relay origin or move a working selection to a different CDN.
+        let anchor: URL
+        if advertised.contains(selectedVideoURL) {
+            anchor = selectedVideoURL
+        } else {
+            guard let selected = URLComponents(url: selectedVideoURL, resolvingAgainstBaseURL: false),
+                  let preferredHost = source.cdnPreference.host?.lowercased(),
+                  preferredHost == selectedVideoURL.host?.lowercased(),
+                  let declared = advertised.first(where: { candidate in
+                    guard DASHAudioRecovery.accepts(candidate),
+                          let item = URLComponents(url: candidate, resolvingAgainstBaseURL: false)
+                    else { return false }
+                    return item.host?.lowercased() == preferredHost
+                        && (item.port ?? 443) == (selected.port ?? 443)
+                        && item.percentEncodedPath == selected.percentEncodedPath
+                  })
+            else { return .failure(.selectedNotAdvertised) }
+            anchor = declared
+        }
 
         let advertisedSet = Set(advertised)
         let preferredOrder = stream.playbackURLCandidates(cdnPreference: source.cdnPreference)
             .filter { advertisedSet.contains($0) }
+        let restoredManualAnchor = anchor != selectedVideoURL && !source.usesAutomaticCDNSelection
         var seen = Set<URL>()
-        let approved = ([selectedVideoURL] + preferredOrder + advertised).filter {
-            DASHAudioRecovery.accepts($0) && seen.insert($0).inserted
+        let approved = ([anchor] + preferredOrder + advertised).filter {
+            DASHAudioRecovery.accepts($0)
+                && (!restoredManualAnchor || ($0.host?.lowercased() == anchor.host?.lowercased() && ($0.port ?? 443) == (anchor.port ?? 443)))
+                && seen.insert($0).inserted
         }
-        guard !approved.isEmpty else { return nil }
 
         let repID = "id=\(stream.id.map(String.init) ?? "-");codecs=\(stream.codecs ?? "-");bw=\(stream.bandwidth.map(String.init) ?? "-")"
-        return MPVStableVideoRangeRelayScope(
+        return .success(MPVStableVideoRangeRelayScope(
             sessionID: sessionID,
             accountScope: accountScope,
             representationID: repID,
             approvedURLs: approved,
-            isAutomaticSelection: source.cdnPreference == .automatic)
+            isAutomaticSelection: source.usesAutomaticCDNSelection))
     }
 }
 

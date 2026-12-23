@@ -440,7 +440,7 @@ extension VideoDetailViewModel {
             durationHint: resumeDurationHint(for: selectedCID), resumeTime: resumeTime,
             startupResumePolicy: resumeTime > 0.25 ? .immediate : .deferred,
             dynamicRange: isAudioOnly ? .sdr : variant.dynamicRange,
-            cdnPreference: libraryStore.effectivePlaybackCDNPreference, metricsID: detail.bvid,
+            cdnPreference: libraryStore.effectivePlaybackCDNPreference, requestedCDNPreference: libraryStore.playbackCDNPreference, metricsID: detail.bvid,
             httpHeaders: isOffline ? [:] : BiliHLSManifestBuilder.httpHeaders(
                 referer: "https://www.bilibili.com/video/\(detail.bvid)", cookieHeader: sessionStore.cookieHeader()),
             artworkURL: isOffline ? offlineCoverURL : playbackTransitionCoverURL(),

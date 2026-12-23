@@ -2107,15 +2107,17 @@ nonisolated struct MPVStartupMilestones {
             guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
 
             var resolvedPrimaryURLString = primaryURL.absoluteString
-            if !MPVStableVideoRangeRelayPolicy.stored() {
-                PlayerMetricsLog.record(
-                    .manifestStage, metricsID: source.metricsID,
-                    message: "relayStart state=directFallback reason=disabled primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=none auto=\(source.cdnPreference == .automatic ? 1 : 0) backup=none")
-            } else if let relayScope = MPVStableVideoRangeRelayScope.make(
-                source: source,
-                selectedVideoURL: primaryURL,
-                sessionID: "\(source.metricsID)-\(generation)")
-            {
+            let relayScopeResult: Result<MPVStableVideoRangeRelayScope, MPVStableVideoRangeRelayScope.Rejection> =
+                MPVStableVideoRangeRelayPolicy.stored()
+                ? MPVStableVideoRangeRelayScope.resolve(source: source, selectedVideoURL: primaryURL,
+                                                       sessionID: "\(source.metricsID)-\(generation)")
+                : .failure(.disabled)
+            switch relayScopeResult {
+            case .success(let relayScope):
+                if relayScope.approvedURLs.first != primaryURL {
+                    PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID,
+                        message: "relayScope state=declaredAnchorRestored selected=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) auto=\(source.usesAutomaticCDNSelection ? 1 : 0)")
+                }
                 let relay = try? MPVStableVideoRangeRelay(
                     scope: relayScope, httpHeaders: source.httpHeaders, metricsID: source.metricsID)
                 if let relay {
@@ -2136,12 +2138,12 @@ nonisolated struct MPVStartupMilestones {
                 } else {
                     PlayerMetricsLog.record(
                         .manifestStage, metricsID: source.metricsID,
-                        message: "relayStart state=directFallback reason=initFailed primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=none auto=\(source.cdnPreference == .automatic ? 1 : 0) backup=none")
+                        message: "relayStart state=directFallback reason=initFailed primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=none auto=\(source.usesAutomaticCDNSelection ? 1 : 0) backup=none")
                 }
-            } else {
+            case .failure(let reason):
                 PlayerMetricsLog.record(
                     .manifestStage, metricsID: source.metricsID,
-                    message: "relayStart state=directFallback reason=scopeRejected primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=none auto=\(source.cdnPreference == .automatic ? 1 : 0) backup=none")
+                    message: "relayStart state=directFallback reason=\(reason.rawValue) effective=\(source.cdnPreference.rawValue) primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=none auto=\(source.usesAutomaticCDNSelection ? 1 : 0) backup=none")
             }
 
             guard !Task.isCancelled, isCurrentGeneration(generation) else {
