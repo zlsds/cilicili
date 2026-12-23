@@ -131,8 +131,9 @@ import SwiftUI
         appendHistoryItems(newItems, retainingLimit: limit)
     }
     private func appendHistoryItems(_ newItems: [DanmakuItem], retainingLimit limit: Int) {
-        let existingIDs = Set(chatItems.map(\.id))
-        let uniqueItems = newItems.filter { !existingIDs.contains($0.id) }
+        let limit = max(0, limit)
+        var seenIDs = Set(chatItems.map(\.id))
+        let uniqueItems = newItems.filter { seenIDs.insert($0.id).inserted }
         guard !uniqueItems.isEmpty else { return }
         chatItems.insert(contentsOf: uniqueItems, at: 0)
         if chatItems.count > limit { chatItems.removeLast(chatItems.count - limit) }

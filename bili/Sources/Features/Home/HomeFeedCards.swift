@@ -781,7 +781,7 @@ struct HomeRecommendationFeedbackMenu: ViewModifier {
             VStack(spacing: 0) {
                 shape.fill(Color.primary.opacity(0.05)).overlay {
                     shape.strokeBorder(Color(.label).opacity(0.16), lineWidth: 1)
-                }.aspectRatio(16 / 9, contentMode: .fit)
+                }.aspectRatio(metrics.coverAspectRatio.ratio, contentMode: .fit)
                 Spacer(minLength: 0)
             }
         }

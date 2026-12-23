@@ -607,7 +607,7 @@ struct PlayerNativePlaybackControls: View {
             .allowsHitTesting(false)
         Group {
             if progressStyle.usesEdgeToEdgeBottomAlignment {
-                VStack(spacing: 2) {
+                VStack(spacing: 8) {
                     if let topAccessory, !isScrubProgressOnlyActive {
                         topAccessory.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 8)
                     }
@@ -720,6 +720,7 @@ struct PlayerNativeProgressGestureCaptureLayer: View {
     }
     let isEnabled: Bool
     var verticalHitPadding: CGFloat = -8
+    var bottomHitPaddingOverride: CGFloat? = nil
     var usesFineScrubbing = false
     let onScrubChanged: (Double) -> Void
     let onScrubEnded: (Double) -> Void
@@ -737,7 +738,7 @@ struct PlayerNativeProgressGestureCaptureLayer: View {
                         onFineScrubScaleChanged?(1.0)
                     }
                 }).allowsHitTesting(isEnabled)
-        }.padding(.vertical, verticalHitPadding)
+        }.padding(.top, verticalHitPadding).padding(.bottom, bottomHitPaddingOverride ?? verticalHitPadding)
             .onChange(of: isEnabled) { _, enabled in
                 if !enabled {
                     activeFineScrubSession = nil
@@ -1228,7 +1229,8 @@ struct PlayerNativeProgressSlider: View {
                 }
                 PlayerNativeProgressGestureCaptureLayer(isEnabled: effectiveCanSeek,
                     verticalHitPadding: style.usesEdgeToEdgeBottomAlignment
-                        ? -max((Self.bottomEdgeHitHeight - Self.bottomEdgeLayoutHeight) / 2, 0) : -8,
+                        ? -max(Self.bottomEdgeHitHeight - Self.bottomEdgeLayoutHeight - 2, 0) : -8,
+                    bottomHitPaddingOverride: style.usesEdgeToEdgeBottomAlignment ? -2 : nil,
                     usesFineScrubbing: true,
                     onScrubChanged: { updateScrub(at: $0) }, onScrubEnded: { finishScrub(at: $0) },
                     onFineScrubScaleChanged: onFineScrubScaleChanged)

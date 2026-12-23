@@ -349,6 +349,7 @@ struct VideoDetailSummaryCard: View {
                     guard let viewModel else { return false }
                     return await viewModel.waitForWatchLaterLoadRelease()
                 })
+            VideoDetailStaffStripView(store: viewModel.descriptionRenderStore)
             if showsNetworkDiagnosticsButton { VideoDetailNetworkDiagnosticsButton(action: onShowNetworkDiagnostics) }
             VideoDetailInteractionNotice(store: viewModel.interactionRenderStore)
             VideoDetailPlayURLNotice(

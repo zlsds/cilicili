@@ -3708,7 +3708,7 @@ private struct CachedRemoteImageAsyncLoaderView<Content: View, Placeholder: View
 }
 
 nonisolated enum AvatarRemoteImageURLCache {
-    private struct CacheKey: Hashable {
+    private struct CacheKey: Hashable, Sendable {
         let rawURL: String
         let pixelSize: Int
         let clarityPreset: RemoteImageClarityPreset
@@ -3718,7 +3718,7 @@ nonisolated enum AvatarRemoteImageURLCache {
         let sourceURL: URL?
     }
     private struct State {
-        var entries: [CacheKey: ResolvedPair] = [:]
+        var entries = BoundedLRUDictionary<CacheKey, ResolvedPair>(maxCount: AvatarRemoteImageURLCache.maximumEntries)
         var missCount = 0
     }
     private static let maximumEntries = 512
@@ -3728,14 +3728,13 @@ nonisolated enum AvatarRemoteImageURLCache {
     ) -> ResolvedPair {
         guard let urlString, !urlString.isEmpty else { return ResolvedPair(thumbnailURL: nil, sourceURL: nil) }
         let key = CacheKey(rawURL: urlString, pixelSize: pixelSize, clarityPreset: clarityPreset)
-        if let cached = lock.withLock({ $0.entries[key] }) { return cached }
+        if let cached = lock.withLock({ $0.entries.value(forKey: key) }) { return cached }
         let normalized = urlString.normalizedBiliURL()
         let pair = ResolvedPair(
             thumbnailURL: URL(string: normalized.biliAvatarThumbnailURL(size: pixelSize)),
             sourceURL: URL(string: normalized))
         lock.withLock { state in
-            if state.entries.count >= maximumEntries { state.entries.removeAll(keepingCapacity: true) }
-            state.entries[key] = pair
+            state.entries.setValue(pair, forKey: key)
             state.missCount += 1
         }
         return pair
@@ -3776,8 +3775,13 @@ struct AvatarRemoteImage<Placeholder: View>: View {
 }
 
 @MainActor final class CachedRemoteImageLoader: ObservableObject {
-    @Published private(set) var image: UIImage?
-    @Published private(set) var phase: RemoteImageLoadingPhase = .idle
+    private struct RenderState {
+        var image: UIImage?
+        var phase: RemoteImageLoadingPhase = .idle
+    }
+    @Published private var renderState = RenderState()
+    var image: UIImage? { renderState.image }
+    var phase: RemoteImageLoadingPhase { renderState.phase }
     private var task: Task<Void, Never>?
     private var loadIdentity, imageIdentity: String?
     func cachedImage(for identity: String) -> UIImage? { imageIdentity == identity ? image : nil }
@@ -3799,7 +3803,7 @@ struct AvatarRemoteImage<Placeholder: View>: View {
             return
         }
         if loadIdentity == identity, imageIdentity == identity, image != nil {
-            if phase != .loaded { phase = .loaded }
+            if renderState.phase != .loaded { renderState.phase = .loaded }
             return
         }
         if loadIdentity == identity, let task {
@@ -3808,10 +3812,8 @@ struct AvatarRemoteImage<Placeholder: View>: View {
         }
         task?.cancel()
         loadIdentity = identity
-        if imageIdentity != identity {
-            if image != nil { image = nil }
-            imageIdentity = nil
-        }
+        let needsClearImage = imageIdentity != identity
+        if needsClearImage { imageIdentity = nil }
         if cachePolicy == .standard, displayCachePolicy.retainsImage,
             let cachedImage = RemoteImageDisplayMemoryCache.shared.imageForLoad(for: identity) {
             assignLoaded(cachedImage, identity: identity, storeInDisplayCache: false)
@@ -3827,7 +3829,9 @@ struct AvatarRemoteImage<Placeholder: View>: View {
                 }
             }
         }
-        if phase != .loading { phase = .loading }
+        if (needsClearImage && renderState.image != nil) || renderState.phase != .loading {
+            renderState = RenderState(image: needsClearImage ? nil : renderState.image, phase: .loading)
+        }
         if clearsFailedMarkers {
             for candidateURL in urls {
                 await RemoteImageCache.shared.clearFailure(
@@ -3850,18 +3854,17 @@ struct AvatarRemoteImage<Placeholder: View>: View {
                 return
             }
             await MainActor.run {
-                guard self?.loadIdentity == identity else { return }
-                self?.phase = .failed
-                self?.task = nil
+                guard let self, self.loadIdentity == identity else { return }
+                if self.renderState.phase != .failed { self.renderState.phase = .failed }
+                self.task = nil
             }
         }
         await task?.value
     }
     private func assignLoaded(_ loadedImage: UIImage, identity: String, storeInDisplayCache: Bool) {
-        image = loadedImage
         imageIdentity = identity
         if storeInDisplayCache { RemoteImageDisplayMemoryCache.shared.store(loadedImage, for: identity) }
-        phase = .loaded
+        renderState = RenderState(image: loadedImage, phase: .loaded)
         task = nil
     }
     func cancel() {
@@ -3872,8 +3875,9 @@ struct AvatarRemoteImage<Placeholder: View>: View {
         cancel()
         loadIdentity = nil
         imageIdentity = nil
-        if image != nil { image = nil }
-        if phase != .idle { phase = .idle }
+        if renderState.image != nil || renderState.phase != .idle {
+            renderState = RenderState(image: nil, phase: .idle)
+        }
     }
 }
 

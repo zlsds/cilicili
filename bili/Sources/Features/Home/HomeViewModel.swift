@@ -39,6 +39,7 @@ private enum RecommendationUndoRecord {
     let libraryStore: LibraryStore
     let sessionStore: SessionStore
     var requestRevision = 0
+    private var userRefreshRevision = 0
     var lastUserRefreshDate: Date?
     var modeSwitchRefreshPending = false
     var retainedRecommendVideos = [VideoItem]()
@@ -243,8 +244,9 @@ private enum RecommendationUndoRecord {
         resetCursor shouldResetCursor: Bool = false,
         preservingExistingRecommendations shouldPreserveExistingRecommendations: Bool = false
     ) async {
-        let usesNativeAppRecommend = pageCoordinator.usesNativeAppRecommendSource(for: mode)
-        let preservesExisting = shouldPreserveExistingRecommendations && mode == .recommend
+        let requestedMode = mode
+        let usesNativeAppRecommend = pageCoordinator.usesNativeAppRecommendSource(for: requestedMode)
+        let preservesExisting = shouldPreserveExistingRecommendations && requestedMode == .recommend
         let previousVideos = videos
         let previousMarker = lastSeenMarkerIndex
         let previousIDs = previousVideos.map(\.id)
@@ -257,29 +259,29 @@ private enum RecommendationUndoRecord {
         if videos.isEmpty { state = .loading }
         defer { if revision == requestRevision { isRefreshing = false } }
         if shouldResetCursor {
-            pageCoordinator.resetCursor(for: mode)
+            pageCoordinator.resetCursor(for: requestedMode)
         } else {
-            pageCoordinator.advanceRefreshCursor(for: mode)
+            pageCoordinator.advanceRefreshCursor(for: requestedMode)
         }
         do {
             let refreshLimit = preservesExisting ? Self.userRefreshRecommendationCount : nil
             let refreshed = try await pageCoordinator.fetchFreshPage(
-                for: mode, replacing: previousIDs, minimumFreshCount: refreshLimit, maximumFreshCount: refreshLimit)
-            guard revision == requestRevision else { return }
+                for: requestedMode, replacing: previousIDs, minimumFreshCount: refreshLimit, maximumFreshCount: refreshLimit)
+            guard revision == requestRevision, mode == requestedMode else { return }
             guard !refreshed.isEmpty else {
                 if previousVideos.isEmpty { await restoreCachedVideosIfAvailable() }
-                guard revision == requestRevision, !Task.isCancelled else { return }
+                guard revision == requestRevision, mode == requestedMode, !Task.isCancelled else { return }
                 let nextState: LoadingState = videos.isEmpty ? .failed("暂无内容") : .loaded
                 if state != nextState { state = nextState }
                 return
             }
             replaceVideos(
                 refreshed, previousVideos: previousVideos, preservingExistingRecommendations: preservesExisting)
-            snapshotCoordinator.clearNextLaunchStandby(mode: mode)
-            snapshotCoordinator.save(videos: videos, mode: mode, lastSeenMarkerIndex: lastSeenMarkerIndex)
+            snapshotCoordinator.clearNextLaunchStandby(mode: requestedMode)
+            snapshotCoordinator.save(videos: videos, mode: requestedMode, lastSeenMarkerIndex: lastSeenMarkerIndex)
             if state != .loaded { state = .loaded }
         } catch {
-            guard revision == requestRevision else { return }
+            guard revision == requestRevision, mode == requestedMode else { return }
             if preservesExisting, !previousVideos.isEmpty {
                 updateFeed(previousVideos)
                 updateLastSeenMarkerIndex(previousMarker)
@@ -287,7 +289,7 @@ private enum RecommendationUndoRecord {
                 return
             }
             if videos.isEmpty { await restoreCachedVideosIfAvailable() }
-            guard revision == requestRevision, !Task.isCancelled else { return }
+            guard revision == requestRevision, mode == requestedMode, !Task.isCancelled else { return }
             let nextState: LoadingState = videos.isEmpty ? .failed(error.localizedDescription) : .loaded
             if state != nextState { state = nextState }
         }
@@ -301,8 +303,10 @@ private enum RecommendationUndoRecord {
             if let lastUserRefreshDate, now.timeIntervalSince(lastUserRefreshDate) < 0.35 { return }
             lastUserRefreshDate = now
         }
+        userRefreshRevision &+= 1
+        let pullRevision = userRefreshRevision
         isUserRefreshing = true
-        defer { isUserRefreshing = false }
+        defer { if pullRevision == userRefreshRevision { isUserRefreshing = false } }
         if isModeSwitch {
             await refresh(resetCursor: true)
         } else {

@@ -596,8 +596,8 @@ struct VideoDetailCompactSelectionSheet: View {
                     .padding(.vertical, 40)
                 } else if usesTwoColumnGrid {
                     let columns = [
-                        GridItem(.flexible(minimum: 180), spacing: 8, alignment: .top),
-                        GridItem(.flexible(minimum: 180), spacing: 8, alignment: .top),
+                        GridItem(.flexible(minimum: 140), spacing: 8, alignment: .top),
+                        GridItem(.flexible(minimum: 140), spacing: 8, alignment: .top),
                     ]
                     LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
                         ForEach(displayedItems) { item in
@@ -1333,13 +1333,19 @@ struct VideoDetailPgcResolutionPlaceholder: View {
                             HStack(spacing: 6) {
                                 if isBusy { ProgressView().controlSize(.small).tint(.white) }
                                 Text(isBusy ? "重试中…" : "重试")
+                                    .font(.subheadline.weight(.medium))
                             }
-                            .padding(.horizontal, 6)
-                            .frame(minHeight: 32)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .background(
+                                appTintFillColor,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
-                        .buttonStyle(.borderedProminent)
-                        .buttonBorderShape(.roundedRectangle(radius: 10))
-                        .tint(appTintFillColor)
+                        .buttonStyle(.plain)
+                        .opacity(isBusy ? 0.65 : 1)
                         .disabled(isBusy)
                         .accessibilityIdentifier("pgc.detail.retry")
                         if let url = URL(string: "https://www.bilibili.com/bangumi/play/ep\(episodeID)") {

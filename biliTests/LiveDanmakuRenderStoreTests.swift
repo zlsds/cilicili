@@ -263,6 +263,18 @@ import XCTest
         XCTAssertEqual(portraitInsets.top, 8)
         XCTAssertEqual(portraitInsets.bottom, 54)
     }
+    func testIncrementalChatIDTrackingDeduplicatesAndReallowsEvictedIDs() {
+        let store = makeStore()
+        store.appendItems([makeItem(id: "a"), makeItem(id: "b")], retainingLimit: 2)
+        store.flushPendingLiveItems()
+        store.prependHistoryItems([makeItem(id: "b"), makeItem(id: "h1"), makeItem(id: "h1")], retainingLimit: 3)
+        XCTAssertEqual(store.chatItems.map(\.id), ["h1", "a", "b"])
+        store.appendItems([makeItem(id: "c"), makeItem(id: "d")], retainingLimit: 2)
+        store.flushPendingLiveItems()
+        XCTAssertEqual(store.chatItems.map(\.id), ["c", "d"])
+        store.prependHistoryItems([makeItem(id: "h1")], retainingLimit: 3)
+        XCTAssertEqual(store.chatItems.map(\.id), ["h1", "c", "d"])
+    }
     private func makeStore() -> LiveDanmakuRenderStore {
         LiveDanmakuRenderStore(
             isEnabled: true, settings: .default, diagnostics: LiveDanmakuDiagnosticSnapshot(roomID: 1))

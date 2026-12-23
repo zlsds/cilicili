@@ -576,15 +576,24 @@ nonisolated enum MemoryPressureEvictionCoordinator {
     }
 }
 
+@MainActor private final class WeakDisplayLinkProxy: NSObject {
+    private let onFire: @MainActor (CADisplayLink) -> Void
+    init(onFire: @escaping @MainActor (CADisplayLink) -> Void) {
+        self.onFire = onFire
+        super.init()
+    }
+    @objc func handleTick(_ link: CADisplayLink) { onFire(link) }
+}
+
 @MainActor final class RefreshRateManager: NSObject {
     static let shared = RefreshRateManager()
     static let isEnabledKey = "cc.bili.display.force120HzScrollingEnabled.v1"
     static let displayLinkRunLoopMode: RunLoop.Mode = .tracking
-    private nonisolated(unsafe) var displayLink: CADisplayLink?
+    private var displayLink: CADisplayLink?
     private(set) var isForce120HzEnabled = false
     private(set) var isPausedForAppLifecycle = false
     private(set) var isPausedForPowerOrThermalConstraint = false
-    private nonisolated(unsafe) var lifecycleObservers: [NSObjectProtocol] = []
+    private var lifecycleObservers: [NSObjectProtocol] = []
     private var shouldPauseDisplayLink: Bool { isPausedForAppLifecycle || isPausedForPowerOrThermalConstraint }
     var isDisplayLinkActive: Bool { displayLink.map { !$0.isPaused } ?? false }
     init(observesApplicationLifecycle: Bool = true) {
@@ -612,7 +621,7 @@ nonisolated enum MemoryPressureEvictionCoordinator {
             },
         ]
     }
-    deinit {
+    isolated deinit {
         displayLink?.invalidate()
         lifecycleObservers.forEach { NotificationCenter.default.removeObserver($0) }
     }
@@ -635,7 +644,8 @@ nonisolated enum MemoryPressureEvictionCoordinator {
             displayLink.isPaused = shouldPauseDisplayLink
             return
         }
-        let link = CADisplayLink(target: self, selector: #selector(displayLinkDidFire(_:)))
+        let proxy = WeakDisplayLinkProxy { [weak self] link in self?.displayLinkDidFire(link) }
+        let link = CADisplayLink(target: proxy, selector: #selector(WeakDisplayLinkProxy.handleTick(_:)))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: Self.displayLinkRunLoopMode)
         link.isPaused = shouldPauseDisplayLink
@@ -671,7 +681,7 @@ nonisolated enum MemoryPressureEvictionCoordinator {
             enableForce120Hz()
         }
     }
-    @objc private func displayLinkDidFire(_: CADisplayLink) {}
+    private func displayLinkDidFire(_: CADisplayLink) {}
 }
 
 @MainActor final class TaskDebouncer {
@@ -1466,6 +1476,10 @@ struct VideoRotationFrameReport: Identifiable, Equatable {
     private var samples = [Sample]()
     private var events = [ProbeEvent]()
     private var isRecording: Bool { displayLink != nil }
+    isolated deinit {
+        finishTask?.cancel()
+        displayLink?.invalidate()
+    }
     func start(metricsID: String, title: String?, mode: String, generation: Int, toLandscape: Bool,
         coordinatorSummary: String, maximumFrameRate: Int) {
         finishTask?.cancel()
@@ -1480,7 +1494,8 @@ struct VideoRotationFrameReport: Identifiable, Equatable {
         samples.removeAll(keepingCapacity: true)
         events.removeAll(keepingCapacity: true)
         mark("开始 mode=\(mode) generation=\(generation) to=\(toLandscape ? "横屏" : "竖屏") \(coordinatorSummary)")
-        let link = CADisplayLink(target: self, selector: #selector(displayLinkDidFire(_:)))
+        let proxy = WeakDisplayLinkProxy { [weak self] link in self?.displayLinkDidFire(link) }
+        let link = CADisplayLink(target: proxy, selector: #selector(WeakDisplayLinkProxy.handleTick(_:)))
         let maxFPS = Float(max(maximumFrameRate, 60))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: maxFPS, preferred: maxFPS)
         link.add(to: .main, forMode: .common)
@@ -1506,7 +1521,7 @@ struct VideoRotationFrameReport: Identifiable, Equatable {
         stopDisplayLink()
         reset()
     }
-    @objc private func displayLinkDidFire(_ link: CADisplayLink) {
+    private func displayLinkDidFire(_ link: CADisplayLink) {
         defer { previousFrameTimestamp = link.timestamp }
         guard let previousFrameTimestamp else { return }
         samples.append(

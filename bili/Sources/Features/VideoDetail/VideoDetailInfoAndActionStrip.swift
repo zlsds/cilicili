@@ -117,6 +117,7 @@ struct VideoDetailActionCapsuleStripLayout: Equatable {
 
 struct VideoDetailActionStripModel: Equatable {
     let owner: VideoOwner?
+    var staff: [VideoStaffMember] = []
     var aid: Int? = nil
     var bvid: String? = nil
     let canFavorite: Bool
@@ -658,7 +659,7 @@ struct VideoDetailActionStrip: View, Equatable {
                 foregroundStyle: iconForegroundStyle(model.isCoined, usesPlain: usesPlain),
                 tint: iconTint(model.isCoined, usesPlain: usesPlain),
                 disabled: model.isMutatingCoin,
-                usesPlain: usesPlain, blocksTouches: model.coinCount >= 2,
+                usesPlain: usesPlain,
                 accessibilityValue: VideoDetailCoinAccessibilityPolicy.coinAccessibilityValue(
                     badgeText: coinBadge, userCoinCount: model.coinCount),
                 interItemSpacing: layout.actionSpacing,
@@ -785,6 +786,8 @@ struct VideoDetailActionStrip: View, Equatable {
     }
     private func ownerMenu(owner: VideoOwner, side: CGFloat) -> some View {
         let isFollowing = model.isFollowing
+        let staffMembers = model.staff
+        let isJointSubmission = staffMembers.count > 1
         return Menu {
             VideoOwnerRouteLink(owner: owner) { Label("个人空间", systemImage: "person.crop.rectangle") }
                 .accessibilityIdentifier("video.detail.ownerMenu.space")
@@ -792,6 +795,21 @@ struct VideoDetailActionStrip: View, Equatable {
                 Label(isFollowing ? "已关注" : "关注", systemImage: isFollowing ? "checkmark" : "person.badge.plus")
             }.disabled(model.isMutatingFollow).accessibilityHint(isFollowing ? "取消关注这位 UP 主" : "关注这位 UP 主")
                 .accessibilityIdentifier("video.detail.ownerMenu.follow")
+            if isJointSubmission {
+                Section("联合投稿（\(staffMembers.count)）") {
+                    ForEach(Array(staffMembers.enumerated()), id: \.offset) { _, member in
+                        if member.mid > 0 {
+                            VideoOwnerRouteLink(owner: member.owner) {
+                                Label("\(member.name) · \(member.displayRole)", systemImage: "person.2")
+                            }
+                            .accessibilityIdentifier("video.detail.ownerMenu.staff.\(member.mid)")
+                        } else {
+                            Label("\(member.name) · \(member.displayRole)", systemImage: "person.2")
+                                .disabled(true)
+                        }
+                    }
+                }
+            }
         } label: {
             PlaybackDetailOwnerAvatarImage(
                 urlString: owner.face?.normalizedBiliURL(), side: side, pixelSize: Metrics.avatarPixelSize,
@@ -807,7 +825,8 @@ struct VideoDetailActionStrip: View, Equatable {
                     .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isFollowing).accessibilityHidden(true)
                     .offset(x: 2, y: 2)
             }
-        }.buttonStyle(.plain).menuIndicator(.hidden).contentShape(Circle()).accessibilityLabel("\(owner.name)，UP 主菜单")
+        }.buttonStyle(.plain).menuIndicator(.hidden).contentShape(Circle())
+            .accessibilityLabel(isJointSubmission ? "\(owner.name) 等 \(staffMembers.count) 人联合投稿，UP 主菜单" : "\(owner.name)，UP 主菜单")
             .accessibilityValue(isFollowing ? "已关注" : "未关注").accessibilityHint("查看个人空间或更改关注状态").accessibilityIdentifier(
                 "video.detail.ownerMenu")
     }
@@ -933,7 +952,8 @@ struct VideoDetailActionStripContainer: View {
         let owner = descriptionStore.owner.flatMap { $0.mid > 0 ? $0 : nil }
         let mutating = store.isMutatingInteraction
         let model = VideoDetailActionStripModel(
-            owner: owner, aid: aid, bvid: descriptionStore.bvidText, canFavorite: descriptionStore.canFavorite,
+            owner: owner, staff: descriptionStore.staff, aid: aid, bvid: descriptionStore.bvidText,
+            canFavorite: descriptionStore.canFavorite,
             shareURL: descriptionStore.shareURL, shareSubject: descriptionStore.shareSubject,
             shareMessage: descriptionStore.shareMessage, contentWidth: contentWidth,
             isFollowing: interaction.isFollowing, isLiked: interaction.isLiked,
@@ -956,6 +976,7 @@ struct VideoDetailDescriptionRenderSnapshot: Equatable {
     var bvidText = ""
     var titleText = ""
     var owner: VideoOwner?
+    var staff: [VideoStaffMember] = []
     var viewCountText = "-"
     var danmakuCountText = "-"
     var likeCount: Int?
@@ -984,6 +1005,7 @@ struct VideoDetailDescriptionRenderSnapshot: Equatable {
         bvidText = VideoDetailOverviewMetadataPolicy.copyableBVIDText(from: bvid) ?? ""
         titleText = detail.title
         owner = detail.owner
+        staff = detail.effectiveStaffMembers
         viewCountText = BiliFormatters.compactCount(detail.stat?.view)
         danmakuCountText = BiliFormatters.compactCount(detail.stat?.danmaku)
         likeCount = detail.stat?.like
@@ -1021,6 +1043,8 @@ struct VideoDetailDescriptionRenderSnapshot: Equatable {
     var bvidText: String { snapshot.bvidText }
     var titleText: String { snapshot.titleText }
     var owner: VideoOwner? { snapshot.owner }
+    var staff: [VideoStaffMember] { snapshot.staff }
+    var isJointSubmission: Bool { snapshot.staff.count > 1 }
     var viewCountText: String { snapshot.viewCountText }
     var danmakuCountText: String { snapshot.danmakuCountText }
     var likeCount: Int? { snapshot.likeCount }
@@ -1063,13 +1087,116 @@ nonisolated enum VideoDetailOverviewMetadataPolicy {
     }
 }
 
+struct VideoDetailStaffStripView: View {
+    @ObservedObject var store: VideoDetailDescriptionRenderStore
+    @Environment(\.appThemeTintColor) private var appTintColor
+
+    var body: some View {
+        let members = store.staff
+        if members.count > 1 {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "person.2.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(appTintColor)
+                        .accessibilityHidden(true)
+                    Text("联合投稿 · \(members.count) 位创作者")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 8) {
+                        ForEach(Array(members.enumerated()), id: \.offset) { _, member in
+                            staffCard(member: member)
+                        }
+                    }
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("video.detail.staffStrip")
+        }
+    }
+
+    @ViewBuilder private func staffCard(member: VideoStaffMember) -> some View {
+        let isPrimaryRole = member.displayRole == "UP主"
+        let followerText: String? = {
+            guard let follower = member.follower, follower > 0 else { return nil }
+            return "\(BiliFormatters.compactCount(follower))粉丝"
+        }()
+        let labelText = [member.name, member.displayRole, followerText].compactMap { $0 }.joined(separator: "，")
+        let cardContent = HStack(spacing: 8) {
+            PlaybackDetailOwnerAvatarImage(
+                urlString: member.normalizedFaceURL,
+                side: 32,
+                pixelSize: 96,
+                showsShadow: false,
+                showsBorder: false
+            )
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(member.name)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(member.displayRole)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(isPrimaryRole ? appTintColor : .secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            (isPrimaryRole ? appTintColor.opacity(0.14) : Color(uiColor: .tertiarySystemFill)),
+                            in: Capsule()
+                        )
+                        .lineLimit(1)
+                }
+                if let followerText {
+                    Text(followerText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(minHeight: 44, alignment: .leading)
+        .background(
+            Color(uiColor: .secondarySystemFill).opacity(0.62),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+        if member.mid > 0 {
+            VideoOwnerRouteLink(owner: member.owner) {
+                cardContent
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(labelText)
+            .accessibilityHint("查看创作者个人空间")
+            .accessibilityIdentifier("video.detail.staff.\(member.mid)")
+        } else {
+            cardContent
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(labelText)
+        }
+    }
+}
+
 struct VideoDetailInfoPresentation {
     let titleText, descriptionText: String
     let hasDescriptionContent: Bool
     let ownerName: String?
+    let staffCount: Int
     let isChargingExclusive: Bool
     let streamFormatSummary: String?
     let detailMetadataText, metadataText: String
+    var ownerSummaryText: String? {
+        guard let ownerName, !ownerName.isEmpty else { return nil }
+        return staffCount > 1 ? "\(ownerName) 等\(staffCount)人" : ownerName
+    }
     var hasExpandedContent: Bool {
         hasDescriptionContent || isChargingExclusive || streamFormatSummary != nil
     }
@@ -1120,12 +1247,15 @@ struct VideoDetailInfoPresentation {
             && !trimmed.unicodeScalars.allSatisfy { placeholders.contains($0) }
         let name = store.owner?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         ownerName = name.isEmpty ? nil : name
+        let resolvedStaffCount = store.staff.count
+        staffCount = resolvedStaffCount
         isChargingExclusive = store.isChargingExclusive
         streamFormatSummary = store.streamFormatSummary
         detailMetadataText = Self.seededMetadataParts(
             viewCountText: store.viewCountText, danmakuCountText: store.danmakuCountText,
             publishDateText: store.publishDateText)
-        let components = [ownerName, detailMetadataText].compactMap { ($0?.isEmpty == false) ? $0 : nil }
+        let resolvedOwnerSummary = ownerName.map { resolvedStaffCount > 1 ? "\($0) 等\(resolvedStaffCount)人" : $0 }
+        let components = [resolvedOwnerSummary, detailMetadataText].compactMap { ($0?.isEmpty == false) ? $0 : nil }
         metadataText = components.isEmpty ? "视频详情" : components.joined(separator: " · ")
     }
 }
@@ -1297,8 +1427,8 @@ struct VideoDetailResolvedInfoContent: View {
         .background((tint?.opacity(0.12) ?? Color(uiColor: .secondarySystemFill).opacity(0.65)), in: Capsule())
     }
     private func metadataText(presentation: VideoDetailInfoPresentation) -> Text {
-        if let ownerName = presentation.ownerName, !ownerName.isEmpty {
-            let prefix = Text(ownerName).font(.system(.footnote, weight: .semibold)).foregroundStyle(
+        if let ownerSummary = presentation.ownerSummaryText, !ownerSummary.isEmpty {
+            let prefix = Text(ownerSummary).font(.system(.footnote, weight: .semibold)).foregroundStyle(
                 CommentPalette.authorName)
             guard !presentation.detailMetadataText.isEmpty else { return prefix }
             return prefix
@@ -1377,7 +1507,7 @@ struct VideoDetailHistoryBackMenu: View {
         returnToOriginAction()
     }
     private var iconLabel: some View {
-        let side = circularControlSize ?? 38
+        let side = circularControlSize ?? 44
         let image = Image(systemName: systemImage)
         return Group { if circularControlSize != nil { image.font(.system(size: 17, weight: .medium)) } else { image } }
             .frame(width: side, height: side).contentShape(Circle())

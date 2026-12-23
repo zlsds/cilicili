@@ -272,7 +272,8 @@ struct MineContentView: View {
                             ).contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityIdentifier("mine.search.cancel")
                 }
-            }.listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 6)).listRowBackground(
+            }.frame(minHeight: MinePresentationPolicy.minimumInteractiveHitHeight)
+                .listRowInsets(EdgeInsets(top: 4, leading: 14, bottom: 4, trailing: 6)).listRowBackground(
                 Color(.tertiarySystemFill)
             ).listRowSeparator(.hidden)
         }
@@ -929,21 +930,33 @@ private struct MineAboutSectionContent: View {
                 .tint(appTintColor)
                 .accessibilityIdentifier("mine.about.autoCheckUpdate")
             }
-            HStack(spacing: 6) {
-                rowLeading(.projectAddress)
-                Spacer(minLength: 12)
-                if copiedProjectAddress {
-                    Label("已复制", systemImage: "checkmark.circle.fill").font(.subheadline.weight(.semibold))
-                        .foregroundStyle(appTintColor).lineLimit(1)
-                } else {
-                    Text("Rone89/cilicili").foregroundStyle(.secondary).lineLimit(1)
-                    Image(systemName: "arrow.up.right").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
+            Button {
+                openURL(Self.projectURL)
+            } label: {
+                HStack(spacing: 6) {
+                    rowLeading(.projectAddress)
+                    Spacer(minLength: 12)
+                    if copiedProjectAddress {
+                        Label("已复制", systemImage: "checkmark.circle.fill").font(.subheadline.weight(.semibold))
+                            .foregroundStyle(appTintColor).lineLimit(1)
+                    } else {
+                        Text("Rone89/cilicili").foregroundStyle(.secondary).lineLimit(1)
+                        Image(systemName: "arrow.up.right").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
                 }
-            }.contentShape(Rectangle()).gesture(
-                LongPressGesture(minimumDuration: 0.45).onEnded { _ in copyProjectAddress() }.exclusively(
-                    before: TapGesture().onEnded { openURL(Self.projectURL) })
-            ).accessibilityElement(children: .combine)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                Button {
+                    copyProjectAddress()
+                } label: {
+                    Label("复制项目地址", systemImage: "doc.on.doc")
+                }
+            }
+            .accessibilityElement(children: .combine)
                 .accessibilityLabel(MineAboutRowIconSpec.projectAddress.title)
                 .accessibilityValue(copiedProjectAddress ? "已复制" : "Rone89/cilicili")
                 .accessibilityAddTraits(.isButton).accessibilityHint("轻点打开项目地址，长按复制")

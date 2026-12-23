@@ -410,4 +410,27 @@ final class MPVPlayerRenderingEngineTests: XCTestCase {
                 useAlternateCrop: true),
             "")
     }
+
+    func testMediaHTTPHeaderConfigurationStripsCredentialsForPrimaryAndFallbackHosts() {
+        let syntheticHeaders = [
+            "User-Agent": "SyntheticAgent/1.0",
+            "Accept": "*/*",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Cookie": "SESSDATA=synthetic_secret_token; bili_jct=synthetic_csrf",
+            "Authorization": "Bearer synthetic-bearer-token",
+            "X-Custom-Auth": "should-not-forward",
+        ]
+        let config = MPVPlayerRenderingEngine.mediaHTTPHeaderConfiguration(
+            referer: "https://www.bilibili.com/video/BV1synthetic",
+            httpHeaders: syntheticHeaders)
+        XCTAssertEqual(config.referrer, "https://www.bilibili.com/video/BV1synthetic")
+        XCTAssertEqual(config.userAgent, "SyntheticAgent/1.0")
+        let lowered = config.headerFields.map { $0.lowercased() }
+        XCTAssertFalse(lowered.contains { $0.hasPrefix("cookie:") })
+        XCTAssertFalse(lowered.contains { $0.hasPrefix("authorization:") })
+        XCTAssertFalse(lowered.contains { $0.hasPrefix("x-custom-auth:") })
+        XCTAssertTrue(lowered.contains { $0.hasPrefix("accept:") })
+        XCTAssertTrue(lowered.contains { $0.hasPrefix("accept-language:") })
+        XCTAssertTrue(lowered.contains { $0.hasPrefix("origin:") })
+    }
 }

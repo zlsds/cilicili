@@ -450,9 +450,9 @@ struct LivePlayerFailurePlaceholder: View {
                 retainedSession.playerViewModel, isRestoringUserInterface: retainedSession.isRestoringUserInterface)
         }
         self.viewModel = viewModel
-        cleanupPlayback = { [weak self, viewModel] in
-            Task { @MainActor [weak self, viewModel] in
-                guard self?.transferredToMiniPlayer != true else { return }
+        cleanupPlayback = { [viewModel] in
+            Task { @MainActor [viewModel] in
+                guard !viewModel.didTransferToSystemMiniPlayer else { return }
                 viewModel.stopPlaybackForNavigation()
             }
         }

@@ -112,4 +112,57 @@ final class PlaybackCDNRoutingAndThroughputTests: XCTestCase {
             PlaybackCDNPreference.quickProbeCandidates.count < PlaybackCDNPreference.manualProbeCandidates.count)
         XCTAssertTrue(PlaybackCDNPreference.domesticProbeCandidates.allSatisfy { !$0.isOverseas })
     }
+    private func makeMediaURL(
+        scheme: String = "https", hostLabels: [String], port: Int? = nil, path: String, percentEncodedQuery: String? = nil
+    ) -> URL {
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = hostLabels.joined(separator: ".")
+        components.port = port
+        components.path = path
+        components.percentEncodedQuery = percentEncodedQuery
+        return components.url!
+    }
+    func testExpandedPCDNAndBadMirrorBlocklistDemotesAndRescues() {
+        let ppio = makeMediaURL(
+            scheme: "http", hostLabels: ["upos-sz-302ppio", "bilivideo", "com"], port: 8443,
+            path: "/upgcxcode/01/video.m4s", percentEncodedQuery: "os=upos&sig=a%2Bb")
+        let kodo = makeMediaURL(
+            hostLabels: ["upos-sz-302kodo", "bilivideo", "com"], path: "/upgcxcode/01/video.m4s", percentEncodedQuery: "os=upos")
+        let generic302 = makeMediaURL(
+            hostLabels: ["upos-sz-302bstar", "bilivideo", "com"], path: "/upgcxcode/01/video.m4s", percentEncodedQuery: "os=upos")
+        let mirror14b = makeMediaURL(
+            hostLabels: ["upos-sz-mirror14b", "bilivideo", "com"], path: "/upgcxcode/01/video.m4s", percentEncodedQuery: "os=upos")
+        let nexus = makeMediaURL(hostLabels: ["edge1", "nexusedgeio", "com"], path: "/v1/resource/video.m4s")
+        let ahdoh = makeMediaURL(hostLabels: ["node2", "ahdohpiechei", "com"], path: "/v1/resource/video.m4s")
+
+        for bad in [ppio, kodo, generic302, mirror14b, nexus, ahdoh] {
+            let auto = PlaybackCDNPreference.automatic.preferredURLs(primary: bad, backups: [hwMirror])
+            XCTAssertEqual(auto.primary, hwMirror, "Expected \(bad.absoluteString) to be demoted behind clean mirror")
+            let backup = PlaybackCDNPreference.backupURL.preferredURLs(primary: bad, backups: [hwMirror])
+            XCTAssertEqual(backup.primary, hwMirror, "Expected backupURL to skip \(bad.absoluteString)")
+        }
+
+        let rescuedWithPort = PlaybackCDNPreference.automatic.preferredURLs(primary: ppio, backups: [])
+        XCTAssertEqual(rescuedWithPort.primary?.scheme, "https")
+        XCTAssertEqual(rescuedWithPort.primary?.host, ["upos-sz-mirrorali", "bilivideo", "com"].joined(separator: "."))
+        XCTAssertNil(rescuedWithPort.primary?.port)
+        XCTAssertEqual(
+            rescuedWithPort.primary?.absoluteString,
+            makeMediaURL(
+                hostLabels: ["upos-sz-mirrorali", "bilivideo", "com"],
+                path: "/upgcxcode/01/video.m4s",
+                percentEncodedQuery: "os=upos&sig=a%2Bb").absoluteString)
+
+        let manualFromPort = PlaybackCDNPreference.cos.preferredURLs(primary: ppio, backups: [])
+        XCTAssertEqual(manualFromPort.primary?.scheme, "https")
+        XCTAssertEqual(manualFromPort.primary?.host, ["upos-sz-mirrorcos", "bilivideo", "com"].joined(separator: "."))
+        XCTAssertNil(manualFromPort.primary?.port)
+
+        let unrelated302 = makeMediaURL(
+            hostLabels: ["custom-302ppio", "example", "com"], path: "/upgcxcode/01/video.m4s")
+        XCTAssertEqual(
+            PlaybackCDNPreference.automatic.preferredURLs(primary: unrelated302, backups: [hwMirror]).primary,
+            unrelated302)
+    }
 }

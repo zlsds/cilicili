@@ -99,4 +99,82 @@ import XCTest
         XCTAssertEqual(runtime.commentBodyCollapseLineLimit, library.commentBodyCollapseLineLimit)
         XCTAssertEqual(runtime.commentInlineReplyExpandThreshold, library.commentInlineReplyExpandThreshold)
     }
+
+    func testJointSubmissionStaffDecodingMergingAndPresentation() throws {
+        let json = """
+        {
+            "aid": 123456,
+            "bvid": "BV1xx411c7mD",
+            "title": "联合创作测试视频",
+            "owner": { "mid": 1001, "name": "主创UP" },
+            "staff": [
+                { "mid": 1001, "title": "UP主", "name": "主创UP", "follower": 250000, "label_style": 0 },
+                { "mid": 1002, "title": "剪辑", "name": "协作者B", "follower": 42000, "label_style": 0 },
+                { "mid": 0, "title": "无效", "name": "" }
+            ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(VideoItem.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.effectiveStaffMembers.count, 2)
+        XCTAssertTrue(decoded.isJointSubmission)
+        XCTAssertEqual(decoded.effectiveStaffMembers[0].displayRole, "UP主")
+        XCTAssertEqual(decoded.effectiveStaffMembers[1].displayRole, "剪辑")
+        XCTAssertEqual(decoded.effectiveStaffMembers[1].owner.mid, 1002)
+
+        let seed = VideoItem(
+            bvid: "BV1xx411c7mD", aid: 123456, title: "联合创作测试视频",
+            pic: nil, desc: nil, duration: nil, pubdate: nil,
+            owner: nil, stat: nil, cid: nil, pages: nil, dimension: nil)
+        let merged = seed.mergingFilledValues(from: decoded)
+        XCTAssertEqual(merged.effectiveStaffMembers.count, 2)
+        let statUpdated = merged.updatingStat(VideoStat(view: 1000, danmaku: 50, reply: 10, favorite: 20, coin: 30, share: 5, like: 80))
+        XCTAssertEqual(statUpdated.effectiveStaffMembers.count, 2)
+
+        let store = VideoDetailDescriptionRenderStore()
+        var snapshot = VideoDetailDescriptionRenderSnapshot()
+        snapshot.titleText = decoded.title
+        snapshot.owner = decoded.owner
+        snapshot.staff = decoded.effectiveStaffMembers
+        snapshot.viewCountText = "1000"
+        snapshot.publishDateText = "12-22"
+        store.update(snapshot)
+        let presentation = VideoDetailInfoPresentation(store: store, isExpanded: false)
+        XCTAssertEqual(presentation.ownerName, "主创UP")
+        XCTAssertEqual(presentation.ownerSummaryText, "主创UP 等2人")
+        XCTAssertEqual(presentation.metadataText, "主创UP 等2人 · 1000观看 · 12-22")
+
+        let invalidLeadingJSON = """
+        {
+            "aid": 123457,
+            "bvid": "BV1xx411c7mE",
+            "title": "前导空对象联合投稿",
+            "owner": { "mid": 1, "name": "A" },
+            "staff": [
+                {},
+                { "mid": 1, "name": "A" },
+                "bad-entry",
+                { "mid": 2, "title": "后期", "name": "B" }
+            ]
+        }
+        """
+        let leadingDecoded = try JSONDecoder().decode(VideoItem.self, from: Data(invalidLeadingJSON.utf8))
+        XCTAssertEqual(leadingDecoded.effectiveStaffMembers.map(\.mid), [1, 2])
+        XCTAssertEqual(leadingDecoded.effectiveStaffMembers.map(\.name), ["A", "B"])
+
+        let twoElementJSON = """
+        {
+            "aid": 123458,
+            "bvid": "BV1xx411c7mF",
+            "title": "最小空对象复现",
+            "staff": [
+                {},
+                { "mid": 1, "name": "A" }
+            ]
+        }
+        """
+        let twoElementDecoded = try JSONDecoder().decode(VideoItem.self, from: Data(twoElementJSON.utf8))
+        XCTAssertEqual(twoElementDecoded.staff?.map(\.mid), [1])
+        XCTAssertEqual(twoElementDecoded.staff?.map(\.name), ["A"])
+        XCTAssertFalse(twoElementDecoded.isJointSubmission)
+    }
 }

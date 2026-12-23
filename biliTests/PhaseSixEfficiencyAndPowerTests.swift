@@ -274,4 +274,16 @@ final class PhaseSixEfficiencyAndPowerTests: XCTestCase {
                 for: URL(string: "https://www.bilibili.com/video/BV1xx411c7mD/")!),
             "BV1xx411c7mD")
     }
+
+    @MainActor
+    func testRefreshRateManagerDeallocatesCleanlyWhenDisplayLinkActive() {
+        weak var weakManager: RefreshRateManager?
+        do {
+            let manager = RefreshRateManager(observesApplicationLifecycle: false)
+            manager.enableForce120Hz()
+            XCTAssertTrue(manager.isDisplayLinkActive)
+            weakManager = manager
+        }
+        XCTAssertNil(weakManager)
+    }
 }

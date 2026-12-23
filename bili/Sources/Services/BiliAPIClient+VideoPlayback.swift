@@ -1176,8 +1176,8 @@ extension BiliAPIClient {
         streamSource: PlaybackStreamSourcePreference, priority: Float,
         codecPreferences: [PlayURLCodecPreference]? = nil, allowsCodecFallbackAfterAnyError: Bool = false
     ) async throws -> PlayURLData {
-        let ordered = codecPreferences?.isEmpty == false
-            ? codecPreferences! : PlayURLCodecPreference.extendedPlaybackOrder(requestedQuality: requestedQuality)
+        let ordered = codecPreferences.flatMap { $0.isEmpty ? nil : $0 }
+            ?? PlayURLCodecPreference.extendedPlaybackOrder(requestedQuality: requestedQuality)
         var lastError: Error?
         var bestFallbackData: PlayURLData?
         for codecPreference in ordered {
@@ -1214,8 +1214,8 @@ extension BiliAPIClient {
         streamSource: PlaybackStreamSourcePreference, priority: Float,
         codecPreferences: [PlayURLCodecPreference]? = nil, requiresRequestedQuality: Bool = true, tryLook: Bool = true,
         allowsCodecFallbackAfterAnyError: Bool = false) async throws -> PlayURLData {
-        let ordered = codecPreferences?.isEmpty == false
-            ? codecPreferences! : PlayURLCodecPreference.extendedPlaybackOrder(requestedQuality: requestedQuality)
+        let ordered = codecPreferences.flatMap { $0.isEmpty ? nil : $0 }
+            ?? PlayURLCodecPreference.extendedPlaybackOrder(requestedQuality: requestedQuality)
         var lastError: Error?
         var bestFallbackData: PlayURLData?
         for codecPreference in ordered {

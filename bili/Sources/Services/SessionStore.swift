@@ -247,7 +247,7 @@ nonisolated struct StoredBiliAccountCredentials: Codable, Equatable, Sendable {
     {
         let s = threadSafeState.withLock { $0 }
         let effectivePurpose: BiliAccountPurpose = multiAccountEnabled ? purpose : .main
-        let valid: (Int?) -> Int? = { mid in (mid != nil && s.precomputedByMID[mid!] != nil) ? mid : nil }
+        let valid: (Int?) -> Int? = { mid in mid.flatMap { s.precomputedByMID[$0] != nil ? $0 : nil } }
         let resolution: (mid: Int?, version: Int, isEnabled: Bool)
         switch effectivePurpose {
         case .main: resolution = (s.mainAccountMID, s.playbackCredentialVersion, true)
@@ -572,10 +572,10 @@ nonisolated struct StoredBiliAccountCredentials: Codable, Equatable, Sendable {
         syncThreadSafeSnapshot()
         try persistCredentialsBundle()
         try persistRegistry()
-        return accountSummary(mid: mid)!
+        return accountSummary(mid: mid) ?? BiliAccountSummary(mid: mid, name: nil, face: nil, credentialKind: credentialKind)
     }
     private func accountResolution(for purpose: BiliAccountPurpose) -> (mid: Int?, version: Int, isEnabled: Bool) {
-        let valid = { (m: Int?) -> Int? in (m != nil && self.credentialsByMID[m!] != nil) ? m : nil }
+        let valid = { (m: Int?) -> Int? in m.flatMap { self.credentialsByMID[$0] != nil ? $0 : nil } }
         switch purpose {
         case .main: return (mainAccountMID, playbackCredentialVersion, true)
         case .playback: return (valid(playbackAccountMID) ?? mainAccountMID, playbackAccountCredentialVersion, true)

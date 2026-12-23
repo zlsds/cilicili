@@ -22,13 +22,13 @@ import UIKit
     private let player: AVPlayer
     private let audioSession: PlaybackAudioSession
     private weak var viewModel: PlayerStateViewModel?
-    nonisolated(unsafe) private var itemNotificationObservers: [NSObjectProtocol] = []
+    private var itemNotificationObservers: [NSObjectProtocol] = []
     private var itemReadinessTimeoutTask, firstFrameWatchdogTask: Task<Void, Never>?
     private var firstFrameWatchdogGeneration = 0
     private var playerObservers: [NSKeyValueObservation] = []
     private var itemObservers: [NSKeyValueObservation] = []
     private var layerReadyForDisplayObserver, controllerReadyForDisplayObserver: NSKeyValueObservation?
-    nonisolated(unsafe) private var periodicTimeObserver: Any?
+    private var periodicTimeObserver: Any?
     nonisolated private static let sharedVideoFrameContext = CIContext(options: [.cacheIntermediates: false])
     private final class SendablePixelBufferBox: @unchecked Sendable {
         let buffer: CVPixelBuffer
@@ -249,7 +249,7 @@ import UIKit
         if adoptedPlayer == nil { self.player.preventsDisplaySleepDuringVideoPlayback = false }
         observePlayerState()
     }
-    deinit {
+    isolated deinit {
         #if DEBUG
             debugRecoveryFrameTask?.cancel()
             RecoveryTraceStore.shared.event(debugRecoveryTraceID, "sessionEnded", fields: ["reason": "engineDeinit"])
@@ -266,7 +266,9 @@ import UIKit
         terminalStallTask?.cancel()
         itemReadinessTimeoutTask?.cancel()
         firstFrameWatchdogTask?.cancel()
+        asyncFirstFrameSeedTask?.cancel()
         recoveryFrameCacheTask?.cancel()
+        idleVideoOutputDetachTask?.cancel()
         liveHLSProxy?.stop()
     }
     func attachSurface(_ surface: UIView) {

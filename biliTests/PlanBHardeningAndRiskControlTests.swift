@@ -5,7 +5,20 @@ import XCTest
 
 final class PlanBHardeningAndRiskControlTests: XCTestCase {
     func testMPVWeakNetworkSocketTimeoutPreservesDynamicDemuxerPolicy() {
-        XCTAssertEqual(MPVPlayerRenderingEngine.weakNetworkStreamLavfOptions, "rw_timeout=10000000")
+        XCTAssertEqual(MPVPlayerRenderingEngine.networkTimeoutOption, "15")
+        let vodOptions = Dictionary(
+            uniqueKeysWithValues: MPVPlayerRenderingEngine.weakNetworkStreamLavfOptionPairs())
+        XCTAssertEqual(vodOptions["reconnect"], "1")
+        XCTAssertEqual(vodOptions["reconnect_streamed"], "1")
+        XCTAssertEqual(vodOptions["reconnect_on_network_error"], "1")
+        XCTAssertEqual(vodOptions["reconnect_on_http_error"], "408,5xx")
+        XCTAssertEqual(vodOptions["reconnect_delay_max"], "5")
+        XCTAssertEqual(vodOptions["rw_timeout"], "6000000")
+        XCTAssertEqual(vodOptions["tcp_nodelay"], "1")
+        XCTAssertEqual(vodOptions["http_persistent"], "1")
+        XCTAssertFalse(vodOptions["reconnect_on_http_error"]?.contains("403") == true)
+        XCTAssertFalse(vodOptions["reconnect_on_http_error"]?.contains("429") == true)
+
         let normal = MPVDemuxerBufferPolicy.configuration(prefersConservativePlayback: false)
         let conservative = MPVDemuxerBufferPolicy.configuration(prefersConservativePlayback: true)
         XCTAssertEqual(normal.cacheSecs, 20)

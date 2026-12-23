@@ -114,9 +114,10 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
     /// The platform's notice under the title, such as 含AI生成内容 (`argue_info.argue_msg` of the view API).
     let contentNotice: String?
     let prefersPGCPlaceholder: Bool
+    let staff: [VideoStaffMember]?
     enum CodingKeys: String, CodingKey {
         case bvid, aid, title, pic, desc, duration, pubdate, owner, stat, cid, pages, dimension, historyResumeTime
-        case argueInfo = "argue_info"
+        case argueInfo = "argue_info", staff
         case historyCID, recommendReason, recommendationFeedback, pgcSeasonID, pgcEpisodeID, ugcSeason = "ugc_season"
         case redirectURL = "redirect_url", snakeSeasonID = "season_id", snakeEpisodeID = "ep_id", epid
         case isChargingExclusive, isUpowerExclusive = "is_upower_exclusive", isUpowerPlay = "is_upower_play"
@@ -168,15 +169,31 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
             || Self.isChargingBadgeText(recommendReason)
         contentNotice = (try? c.decodeIfPresent(VideoArgueInfo.self, forKey: .argueInfo))?.message?.trimmedNil
         prefersPGCPlaceholder = false
+        var validStaff: [VideoStaffMember] = []
+        if var staffContainer = try? c.nestedUnkeyedContainer(forKey: .staff) {
+            while !staffContainer.isAtEnd {
+                let beforeIndex = staffContainer.currentIndex
+                if let memberDecoder = try? staffContainer.superDecoder() {
+                    if let member = try? VideoStaffMember(from: memberDecoder), member.isValid {
+                        validStaff.append(member)
+                    }
+                }
+                if staffContainer.currentIndex == beforeIndex {
+                    break
+                }
+            }
+        }
+        staff = validStaff.isEmpty ? nil : validStaff
     }
     init(bvid: String, aid: Int?, title: String, pic: String?, desc: String?, duration: Int?, pubdate: Int?,
         owner: VideoOwner?, stat: VideoStat?, cid: Int?, pages: [VideoPage]?, dimension: VideoDimension?,
         historyResumeTime: TimeInterval? = nil, historyCID: Int? = nil, recommendReason: String? = nil,
         recommendationFeedback: HomeRecommendationFeedbackMetadata? = nil, pgcSeasonID: Int? = nil,
         pgcEpisodeID: Int? = nil, ugcSeason: UgcSeason? = nil, isChargingExclusive: Bool = false,
-        contentNotice: String? = nil, prefersPGCPlaceholder: Bool = false) {
+        contentNotice: String? = nil, prefersPGCPlaceholder: Bool = false, staff: [VideoStaffMember]? = nil) {
         self.contentNotice = contentNotice
         self.prefersPGCPlaceholder = prefersPGCPlaceholder
+        self.staff = (staff?.isEmpty == false) ? staff : nil
         self.bvid = bvid
         self.aid = aid
         self.title = title
@@ -198,6 +215,11 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
         self.ugcSeason = ugcSeason
         self.isChargingExclusive = isChargingExclusive
     }
+    nonisolated var effectiveStaffMembers: [VideoStaffMember] {
+        guard let staff, staff.count > 1 else { return [] }
+        return staff
+    }
+    nonisolated var isJointSubmission: Bool { effectiveStaffMembers.count > 1 }
     nonisolated static func pgcRouteID(from redirectURL: String?, prefix: String) -> Int? {
         guard let raw = redirectURL?.trimmedNil else { return nil }
         let lowered = raw.lowercased()
@@ -228,6 +250,7 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
         let mergedOwner = fullDetail.owner.map { owner?.mergingFilledValues(from: $0) ?? $0 } ?? owner
         let mergedDescription = fullDetail.desc?.trimmedNil != nil ? fullDetail.desc
             : (desc?.trimmedNil != nil ? desc : (fullDetail.desc ?? desc))
+        let mergedStaff = (fullDetail.staff?.isEmpty == false) ? fullDetail.staff : staff
         return VideoItem(bvid: fullDetail.bvid.isEmpty ? bvid : fullDetail.bvid, aid: fullDetail.aid ?? aid,
             title: fullDetail.title.isEmpty ? title : fullDetail.title, pic: fullDetail.pic ?? pic,
             desc: mergedDescription, duration: fullDetail.duration ?? duration,
@@ -242,7 +265,8 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
             ugcSeason: fullDetail.ugcSeason ?? ugcSeason,
             isChargingExclusive: isChargingExclusive || fullDetail.isChargingExclusive,
             contentNotice: fullDetail.contentNotice ?? contentNotice,
-            prefersPGCPlaceholder: fullDetail.prefersPGCPlaceholder)
+            prefersPGCPlaceholder: fullDetail.prefersPGCPlaceholder,
+            staff: mergedStaff)
     }
     nonisolated var isPGCEpisode: Bool {
         if (pgcEpisodeID ?? 0) > 0 || (pgcSeasonID ?? 0) > 0 { return true }
@@ -279,7 +303,49 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
             historyResumeTime: historyResumeTime, historyCID: historyCID, recommendReason: recommendReason,
             recommendationFeedback: recommendationFeedback, pgcSeasonID: pgcSeasonID, pgcEpisodeID: pgcEpisodeID,
             ugcSeason: ugcSeason, isChargingExclusive: isChargingExclusive, contentNotice: contentNotice,
-            prefersPGCPlaceholder: prefersPGCPlaceholder)
+            prefersPGCPlaceholder: prefersPGCPlaceholder, staff: staff)
+    }
+}
+
+/// Co-creator entry in `/x/web-interface/view`'s `staff` array for joint submissions (联合投稿).
+nonisolated struct VideoStaffMember: Identifiable, Hashable, Sendable {
+    let mid: Int
+    let title: String
+    let name: String
+    let face: String?
+    let follower: Int?
+    let labelStyle: Int?
+    nonisolated var id: String { mid > 0 ? "mid-\(mid)" : "\(title)|\(name)" }
+    nonisolated var isValid: Bool { mid > 0 || !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    nonisolated var displayRole: String { title.trimmedNil ?? "联合创作" }
+    nonisolated var normalizedFaceURL: String? { face?.trimmedNil?.normalizedBiliURL() }
+    nonisolated var owner: VideoOwner {
+        VideoOwner(mid: mid, name: name.trimmedNil ?? "UP主", face: normalizedFaceURL)
+    }
+    nonisolated init(
+        mid: Int, title: String, name: String, face: String? = nil, follower: Int? = nil, labelStyle: Int? = nil
+    ) {
+        self.mid = mid
+        self.title = title
+        self.name = name
+        self.face = face
+        self.follower = follower
+        self.labelStyle = labelStyle
+    }
+}
+
+nonisolated extension VideoStaffMember: Decodable {
+    enum CodingKeys: String, CodingKey {
+        case mid, title, name, face, follower, labelStyle = "label_style"
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mid = c.lossyInt(.mid) ?? 0
+        title = c.lossyStr(.title)?.trimmedNil ?? ""
+        name = c.lossyStr(.name)?.trimmedNil ?? ""
+        face = c.lossyStr(.face)?.trimmedNil
+        follower = c.lossyInt(.follower)
+        labelStyle = c.lossyInt(.labelStyle)
     }
 }
 

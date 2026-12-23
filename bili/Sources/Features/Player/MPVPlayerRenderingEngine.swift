@@ -649,7 +649,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 queue.async { [weak self] in
                     guard let self, !self.isShutDown else {
-                        continuation.resume(returning: ())
+                        continuation.resume(throwing: CancellationError())
                         return
                     }
                     self.currentGeneration = generation
@@ -701,7 +701,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     Self.setOptionString(handle, "demuxer-max-back-bytes", String(demuxerBuffer.maxBackBytes))
                     Self.setOptionString(handle, "cache-secs", String(demuxerBuffer.cacheSecs))
                     Self.setOptionString(handle, "demuxer-hysteresis-secs", String(demuxerBuffer.hysteresisSecs))
-                    Self.setOptionString(handle, "stream-lavf-o", MPVPlayerRenderingEngine.weakNetworkStreamLavfOptions)
+                    Self.setOptionString(handle, "network-timeout", MPVPlayerRenderingEngine.networkTimeoutOption)
+                    Self.setStringMap(
+                        handle,
+                        name: "stream-lavf-o",
+                        entries: MPVPlayerRenderingEngine.weakNetworkStreamLavfOptionPairs(),
+                        asOption: true)
                     self.lastAppliedCacheSecs = demuxerBuffer.cacheSecs
                     self.lastAppliedHysteresisSecs = demuxerBuffer.hysteresisSecs
                     Self.setOptionString(handle, "hr-seek", "yes")
@@ -846,6 +851,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 Self.setPropertyString(handle, "hwdec", request.forceHardwareDecode ? "videotoolbox" : "auto")
                 Self.setPropertyString(handle, "vid", request.isVideoEnabled ? "auto" : "no")
 
+                Self.setStringMap(
+                    handle,
+                    name: "stream-lavf-o",
+                    entries: MPVPlayerRenderingEngine.weakNetworkStreamLavfOptionPairs())
                 Self.setPropertyString(handle, "referrer", request.headers.referrer ?? "")
                 if let userAgent = request.headers.userAgent {
                     Self.setPropertyString(handle, "user-agent", userAgent)
@@ -1439,6 +1448,47 @@ nonisolated private struct MPVLoadRequest: Sendable {
         }
 
         @discardableResult
+        private static func setStringMap(
+            _ mpv: OpaquePointer,
+            name: String,
+            entries: [(String, String)],
+            asOption: Bool = false
+        ) -> Int32 {
+            var cKeys: [UnsafeMutablePointer<CChar>?] = entries.map { strdup($0.0) }
+            var cValues: [UnsafeMutablePointer<CChar>?] = entries.map { strdup($0.1) }
+            defer {
+                for pointer in cKeys where pointer != nil { free(pointer) }
+                for pointer in cValues where pointer != nil { free(pointer) }
+            }
+            guard !cKeys.contains(where: { $0 == nil }), !cValues.contains(where: { $0 == nil }) else {
+                return Int32(MPV_ERROR_NOMEM.rawValue)
+            }
+            var childNodes: [mpv_node] = cValues.map { pointer in
+                var node = mpv_node()
+                node.format = MPV_FORMAT_STRING
+                node.u.string = pointer
+                return node
+            }
+            return cKeys.withUnsafeMutableBufferPointer { keyBuffer in
+                childNodes.withUnsafeMutableBufferPointer { valueBuffer in
+                    var list = mpv_node_list()
+                    list.num = Int32(valueBuffer.count)
+                    list.values = valueBuffer.baseAddress
+                    list.keys = keyBuffer.baseAddress
+                    return withUnsafeMutablePointer(to: &list) { listPointer in
+                        var rootNode = mpv_node()
+                        rootNode.format = MPV_FORMAT_NODE_MAP
+                        rootNode.u.list = listPointer
+                        if asOption {
+                            return mpv_set_option(mpv, name, MPV_FORMAT_NODE, &rootNode)
+                        }
+                        return mpv_set_property(mpv, name, MPV_FORMAT_NODE, &rootNode)
+                    }
+                }
+            }
+        }
+
+        @discardableResult
         private static func runCommand(_ mpv: OpaquePointer, _ args: [String], asyncID: UInt64? = nil) -> Int32 {
             var cStrings: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
             defer {
@@ -1504,7 +1554,20 @@ nonisolated struct MPVStartupMilestones {
     private static let logger = Logger(subsystem: "cc.bili", category: "MPVPlayerRenderingEngine")
     nonisolated static let audioFilterOption = "scaletempo2=max-speed=4.0"
     nonisolated static let initialTargetColorspaceHintOption = "yes"
-    nonisolated static let weakNetworkStreamLavfOptions = "rw_timeout=10000000"
+    nonisolated static let networkTimeoutOption = "15"
+
+    nonisolated static func weakNetworkStreamLavfOptionPairs() -> [(String, String)] {
+        [
+            ("reconnect", "1"),
+            ("reconnect_streamed", "1"),
+            ("reconnect_on_network_error", "1"),
+            ("reconnect_on_http_error", "408,5xx"),
+            ("reconnect_delay_max", "5"),
+            ("rw_timeout", "6000000"),
+            ("tcp_nodelay", "1"),
+            ("http_persistent", "1"),
+        ]
+    }
 
     private let audioSession: PlaybackAudioSession
     private(set) var hostView: MPVMetalHostView
@@ -1657,6 +1720,15 @@ nonisolated struct MPVStartupMilestones {
         isAudioOnly: Bool = false
     ) -> Bool {
         !isAudioOnly && sigPeak.isFinite && sigPeak > 1.0
+    }
+
+    nonisolated static func mediaHTTPHeaderConfiguration(
+        referer: String,
+        httpHeaders: [String: String]
+    ) -> MPVHTTPHeaderConfiguration {
+        buildHTTPHeaderConfiguration(
+            referer: referer,
+            httpHeaders: DASHAudioRecovery.mediaHeaders(httpHeaders))
     }
 
     nonisolated static func buildHTTPHeaderConfiguration(
@@ -2013,7 +2085,7 @@ nonisolated struct MPVStartupMilestones {
                         maximumFramesPerSecond: screen.maximumFramesPerSecond),
                     generation: generation)
             } catch {
-                guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
+                guard !(error is CancellationError), !Task.isCancelled, isCurrentGeneration(generation) else { return }
                 hasFailedCurrentMedia = true
                 lastErrorMessage = error.localizedDescription
                 lastPlaybackFailureReason = HLSBridgeFailureReason(
@@ -2029,7 +2101,7 @@ nonisolated struct MPVStartupMilestones {
 
             guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
 
-            let headers = Self.buildHTTPHeaderConfiguration(
+            let headers = Self.mediaHTTPHeaderConfiguration(
                 referer: source.referer,
                 httpHeaders: source.httpHeaders)
             let effectiveAudio = resolvedMPVAudioState()

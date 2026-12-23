@@ -150,4 +150,26 @@ import XCTest
             }
         }
     }
+
+    func testAvatarRemoteImageURLCacheUsesLRUEvictionWithoutFullFlush() {
+        AvatarRemoteImageURLCache.clear()
+        defer { AvatarRemoteImageURLCache.clear() }
+        for index in 0..<512 {
+            _ = AvatarRemoteImageURLCache.resolve(
+                urlString: "face/avatar_\(index).jpg", pixelSize: 96, clarityPreset: .standard)
+        }
+        XCTAssertEqual(AvatarRemoteImageURLCache.missCountForTesting, 512)
+        _ = AvatarRemoteImageURLCache.resolve(
+            urlString: "face/avatar_0.jpg", pixelSize: 96, clarityPreset: .standard)
+        XCTAssertEqual(AvatarRemoteImageURLCache.missCountForTesting, 512)
+        _ = AvatarRemoteImageURLCache.resolve(
+            urlString: "face/avatar_512.jpg", pixelSize: 96, clarityPreset: .standard)
+        XCTAssertEqual(AvatarRemoteImageURLCache.missCountForTesting, 513)
+        _ = AvatarRemoteImageURLCache.resolve(
+            urlString: "face/avatar_0.jpg", pixelSize: 96, clarityPreset: .standard)
+        XCTAssertEqual(AvatarRemoteImageURLCache.missCountForTesting, 513)
+        _ = AvatarRemoteImageURLCache.resolve(
+            urlString: "face/avatar_1.jpg", pixelSize: 96, clarityPreset: .standard)
+        XCTAssertEqual(AvatarRemoteImageURLCache.missCountForTesting, 514)
+    }
 }

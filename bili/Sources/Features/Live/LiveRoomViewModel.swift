@@ -372,6 +372,7 @@ nonisolated enum LivePlaybackStallWatchdogDecision: Equatable, Sendable {
         startLoading()
     }
     func stopPlaybackForNavigation() {
+        guard !didTransferToSystemMiniPlayer else { return }
         cancelLiveListenModeResetOnNavigation()
         stopCurrentLoadAndPlayback()
         resetStreamSelectionState()

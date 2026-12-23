@@ -307,14 +307,31 @@ extension URL {
         guard let host = host?.lowercased() else { return false }
         return host.contains(".mcdn.bilivideo.") || Self.isIPv4LiteralHost(host)
     }
+    fileprivate nonisolated var isBadMirrorOr302Host: Bool {
+        guard let rawHost = host?.lowercased(), !rawHost.isEmpty else { return false }
+        let normalizedHost = rawHost.hasSuffix(".") ? String(rawHost.dropLast()) : rawHost
+        guard normalizedHost.hasSuffix(".bilivideo.com") || normalizedHost.hasSuffix(".bilivideo.cn") else {
+            return false
+        }
+        if normalizedHost == "upos-sz-mirror14b.bilivideo.com" { return true }
+        if normalizedHost.contains("302ppio") || normalizedHost.contains("302kodo") { return true }
+        let firstLabel = normalizedHost.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+        return firstLabel.contains("302")
+    }
     fileprivate nonisolated var isMCDNHost: Bool {
-        isIPorMCDNHost || host?.lowercased().hasSuffix(".edge.mountaintoys.cn") == true
+        guard let host = host?.lowercased() else { return false }
+        return isIPorMCDNHost
+            || host.hasSuffix(".edge.mountaintoys.cn")
+            || host.hasSuffix(".nexusedgeio.com")
+            || host.hasSuffix(".ahdohpiechei.com")
+            || isBadMirrorOr302Host
     }
     fileprivate nonisolated var isPCDNOrMCDNURL: Bool { isMCDNResourceURL || isMCDNHost || hasMCDNQuery || isSZBDYDURL }
     fileprivate nonisolated var isRewritableBiliMirrorURL: Bool {
-        guard isUPGCXCodeURL, let host = host?.lowercased(), host.isKnownBiliMediaCDNHost else { return false }
-        return (host.hasPrefix("upos-") && !host.contains("-302."))
-            || host.hasPrefix("upos-tf-") || host.hasPrefix("proxy-tf-")
+        guard isUPGCXCodeURL, let host = host?.lowercased(), host.isKnownBiliMediaCDNHost, !isBadMirrorOr302Host else {
+            return false
+        }
+        return host.hasPrefix("upos-") || host.hasPrefix("upos-tf-") || host.hasPrefix("proxy-tf-")
     }
     fileprivate nonisolated var isMCDNResourceURL: Bool {
         isIPorMCDNHost && Self.isMCDNResourcePath(path)
@@ -431,16 +448,17 @@ extension URL {
         if Self.isCleanHostToken(host) {
             let raw = absoluteString
             if let schemeSep = raw.range(of: "://") {
+                let rawScheme = raw[..<schemeSep.lowerBound]
+                let isHTTP = Self.asciiCaseInsensitiveEquals(rawScheme, "http")
+                    || Self.asciiCaseInsensitiveEquals(rawScheme, "https")
                 let authorityStart = schemeSep.upperBound
                 let authorityEnd = raw[authorityStart...].firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" })
                     ?? raw.endIndex
                 let existingAuthority = raw[authorityStart..<authorityEnd]
-                if !existingAuthority.isEmpty,
-                    !existingAuthority.utf8.contains(where: { $0 == 0x40 || $0 == 0x3A }) // no '@' or ':'
-                {
+                if isHTTP, !existingAuthority.isEmpty, !existingAuthority.utf8.contains(0x40) {
                     var rebuilt = String()
-                    rebuilt.reserveCapacity(raw.utf8.count - existingAuthority.utf8.count + host.utf8.count)
-                    rebuilt.append(contentsOf: raw[..<authorityStart])
+                    rebuilt.reserveCapacity(8 + host.utf8.count + raw[authorityEnd...].utf8.count)
+                    rebuilt.append("https://")
                     rebuilt.append(host)
                     rebuilt.append(contentsOf: raw[authorityEnd...])
                     if let url = URL(string: rebuilt) { return url }
@@ -448,6 +466,12 @@ extension URL {
             }
         }
         guard var components = URLComponents(url: self, resolvingAgainstBaseURL: false) else { return nil }
+        if let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+            components.scheme = "https"
+            components.port = nil
+            components.user = nil
+            components.password = nil
+        }
         components.host = host
         return components.url
     }

@@ -56,8 +56,13 @@ extension View {
             .padding(.horizontal, -horizontal).padding(.vertical, -vertical)
     }
     @ViewBuilder func biliPlayerExpandedHitTarget(metrics: PlayerNativeControlMetrics) -> some View {
-        let inset = max((44 - metrics.controlHeight) / 2, 0)
-        if inset == 0 { self } else { biliPlayerExpandedHitTarget(horizontal: inset, vertical: inset) }
+        let verticalInset = max((44 - metrics.controlHeight) / 2, 0)
+        let horizontalInset = min(verticalInset, max(metrics.controlSpacing / 2, 0))
+        if verticalInset == 0 && horizontalInset == 0 {
+            self
+        } else {
+            biliPlayerExpandedHitTarget(horizontal: horizontalInset, vertical: verticalInset)
+        }
     }
     func biliPlayerShadowedOverlayText(shadowOpacity: Double = 0.45) -> some View {
         foregroundStyle(.white.opacity(0.98))
@@ -264,7 +269,7 @@ struct BiliPlayerControlsOverlayLayer: View {
                 }
                 if presentation.showsAuxiliaryChrome, let topCenter = state.topCenterControlsAccessory {
                     topCenter.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                        .padding(.top, max(topPad, topInset)).padding(.leading, leadingPad)
+                        .padding(.top, topPad + topInset).padding(.leading, leadingPad)
                         .padding(.trailing, trailingPad)
                         .offset(y: topGlideOffset).transition(topChromeTransition).zIndex(8)
                 }
@@ -384,7 +389,7 @@ struct BiliPlayerSurfaceOverlayLayer: View {
             reduceMotion ? .opacity : Self.overlayScaleTransition
         let sponsorBottomClearance: CGFloat =
             max(0, state.contentInsets.bottom) + state.controlsBottomLift
-            + (state.showsActivePlaybackControls ? 68 : 20)
+            + (state.showsActivePlaybackControls ? 100 : 20)
         ZStack {
             Group {
                 if let surfaceOverlay = state.surfaceOverlay {
@@ -555,10 +560,11 @@ private struct PlayerSponsorBlockSkipNoticeOverlay: View {
                     Text(notice.undoActionTitle)
                         .font(.caption.weight(.bold))
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
+                        .padding(.vertical, 6)
                         .background(Color.white.opacity(0.20), in: Capsule())
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
+                        .padding(.vertical, -2)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("撤回跳过\(notice.categoryTitle)")
@@ -568,7 +574,7 @@ private struct PlayerSponsorBlockSkipNoticeOverlay: View {
         .foregroundStyle(.white)
         .padding(.leading, 12)
         .padding(.trailing, onUndo != nil ? 6 : 12)
-        .frame(height: 36)
+        .frame(minHeight: 40)
         .biliPlayerLegibleClearGlass(interactive: onUndo != nil, in: Capsule())
         .frame(minHeight: 44)
         .accessibilityElement(children: .contain)

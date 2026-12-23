@@ -345,10 +345,12 @@ struct DetailToolbarFollowButton: View {
         Button(action: action) {
             Text(isFollowing ? "已关注" : "关注").font(.caption.weight(.semibold)).lineLimit(1)
                 .padding(.horizontal, isFollowing ? 10 : 12).frame(minWidth: 58, minHeight: 30)
+                .foregroundStyle(isFollowing ? Color.secondary : badgeTextColor)
+                .background { Capsule(style: .continuous).fill(fill) }
+                .overlay { Capsule(style: .continuous).stroke(stroke, lineWidth: 0.7) }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(!canFollow || isLoading).opacity((canFollow && !isLoading) ? 1 : 0.58)
-            .foregroundStyle(isFollowing ? Color.secondary : badgeTextColor).background {
-                Capsule(style: .continuous).fill(fill)
-            }.overlay { Capsule(style: .continuous).stroke(stroke, lineWidth: 0.7) }.contentShape(Capsule())
             .accessibilityLabel(isFollowing ? "已关注" : "关注")
     }
 }

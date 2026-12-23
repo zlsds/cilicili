@@ -57,7 +57,7 @@ struct SearchView: View {
         ).toolbar {
             if isRootTabContent, let viewModel = holder.viewModel {
                 ToolbarItem(placement: .topBarTrailing) {
-                    SearchFilterToolbarMenu(viewModel: viewModel, iconPointSize: 18)
+                    SearchFilterToolbarMenu(viewModel: viewModel)
                 }
             }
         }.toolbarVisibility(.visible, for: .navigationBar).toolbarTitleDisplayMode(.inline).onAppear {
@@ -175,6 +175,12 @@ private struct SearchFilterCapsule: View {
     var body: some View {
         HStack(spacing: usesKeyboardControls ? 12 : 0) {
             styledMenu(scopeMenu)
+            if !usesKeyboardControls {
+                Rectangle()
+                    .fill(Color(uiColor: .separator).opacity(0.45))
+                    .frame(width: 0.5, height: 18)
+                    .accessibilityHidden(true)
+            }
             styledMenu(orderMenu)
         }.buttonBorderShape(.capsule).font(.subheadline.weight(.medium)).lineLimit(1).frame(
             maxWidth: .infinity, minHeight: SearchFilterAndRoutePolicy.minimumControlHeight
@@ -228,7 +234,7 @@ private struct SearchFilterCapsule: View {
                 }
             }
         } label: {
-            filterLabel(title: viewModel.selectedOrder.title)
+            filterLabel(title: viewModel.selectedOrder.title, showsChevron: viewModel.selectedScope.supportsOrder)
         }.frame(maxWidth: .infinity, minHeight: SearchFilterAndRoutePolicy.minimumControlHeight)
             .contentShape(Rectangle()).disabled(
                 !viewModel.selectedScope.supportsOrder
@@ -238,10 +244,12 @@ private struct SearchFilterCapsule: View {
                     supportsOrder: viewModel.selectedScope.supportsOrder,
                     selectedOrderTitle: viewModel.selectedOrder.title))
     }
-    private func filterLabel(title: String) -> some View {
+    private func filterLabel(title: String, showsChevron: Bool = true) -> some View {
         HStack(spacing: 4) {
             Text(title)
-            Image(systemName: "chevron.down").font(.caption2.weight(.bold)).accessibilityHidden(true)
+            if showsChevron {
+                Image(systemName: "chevron.down").font(.caption2.weight(.bold)).accessibilityHidden(true)
+            }
         }.fixedSize(horizontal: true, vertical: false)
             .frame(maxWidth: .infinity, minHeight: SearchFilterAndRoutePolicy.minimumControlHeight)
             .contentShape(Rectangle())

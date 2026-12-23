@@ -39,7 +39,7 @@ nonisolated struct VideoCardDisplayModel: Identifiable, Equatable {
         var parts = [title]
         if !authorName.isEmpty, authorName != "Unknown" { parts.append("UP 主 \(authorName)") }
         if !viewText.isEmpty, !viewText.hasPrefix("-") { parts.append("播放量 \(viewText)") }
-        if !durationText.isEmpty { parts.append("时长 \(durationText)") }
+        if !durationText.isEmpty, durationText != "--:--" { parts.append("时长 \(durationText)") }
         if !publishTimeText.isEmpty { parts.append(publishTimeText) }
         return parts.joined(separator: "，")
     }
