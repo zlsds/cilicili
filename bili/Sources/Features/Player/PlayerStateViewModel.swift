@@ -992,6 +992,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
     func setAppInBackgroundForNowPlaying(_ isInBackground: Bool) {
         guard !isTerminated else { return }
+        let didChange = isAppInBackgroundForNowPlaying != isInBackground
+        isAppInBackgroundForNowPlaying = isInBackground
         if isInBackground {
             if !hasPresentedPlayback { didSuspendDuringStartup = true }
             cancelStartupStallTimers(preservesPressureRemaining: true)
@@ -1002,8 +1004,6 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 scheduleStartupStallTimerIfNeeded()
             }
         }
-        let didChange = isAppInBackgroundForNowPlaying != isInBackground
-        isAppInBackgroundForNowPlaying = isInBackground
         if didChange || !isInBackground {
             syncRemotePlaybackControls(forceNowPlayingTimeUpdate: isInBackground)
         }
@@ -4715,6 +4715,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
         refreshPlaybackState()
         invalidatePictureInPicturePlaybackState()
         schedulePlaybackRecoveryWatchdog(reason: hasPresentedPlayback ? .stall : .firstFrame)
+        if !hasPresentedPlayback, startupStallCount > 0, !didTriggerStartupStallPressure, playbackPhase != .paused {
+            scheduleStartupStallTimerIfNeeded()
+        }
     }
     private func performTrackedStartupResumeSeek(
         seekTarget: TimeInterval, reportedTarget: TimeInterval, reason: String, logsInfo: Bool) -> String? {
@@ -5469,6 +5472,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 loadingProgress = max(loadingProgress, 0.86)
                 playbackPhase = .waitingForFirstFrame
                 schedulePlaybackRecoveryWatchdog(reason: .firstFrame)
+                if wantsAutoplay, startupStallCount > 0, !didTriggerStartupStallPressure {
+                    scheduleStartupStallTimerIfNeeded()
+                }
             }
         case .paused: guard !isSurfaceMigrating else {
                 isPreparing = false
