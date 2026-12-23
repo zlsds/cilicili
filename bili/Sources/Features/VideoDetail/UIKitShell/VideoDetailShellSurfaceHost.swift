@@ -4210,6 +4210,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                     userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
                     isPortraitFeedChromeActive: isPortraitFeedChromeActive,
                     showsFullscreenStatusControls: false,
+                    isFullscreenActive: context.configuration.isFullscreenActive || isFullscreenOverlayActive,
                     hasBackAction: onNavigateBack != nil
                 )
                     ? AnyView(
@@ -4872,9 +4873,13 @@ nonisolated enum VideoDetailIPadPlayerBackButtonPolicy {
         userInterfaceIdiom: UIUserInterfaceIdiom,
         isPortraitFeedChromeActive: Bool,
         showsFullscreenStatusControls: Bool,
+        isFullscreenActive: Bool = false,
         hasBackAction: Bool
     ) -> Bool {
-        userInterfaceIdiom == .pad && !isPortraitFeedChromeActive && !showsFullscreenStatusControls && hasBackAction
+        guard !isPortraitFeedChromeActive, !showsFullscreenStatusControls, hasBackAction else {
+            return false
+        }
+        return userInterfaceIdiom == .pad || !isFullscreenActive
     }
 
     static func showsFullscreenStatusBarBackButton(
