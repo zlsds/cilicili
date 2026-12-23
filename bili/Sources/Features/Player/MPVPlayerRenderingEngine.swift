@@ -2115,18 +2115,27 @@ nonisolated struct MPVStartupMilestones {
             {
                 let relay = try? MPVStableVideoRangeRelay(scope: relayScope, httpHeaders: source.httpHeaders)
                 if let relay {
+                    self.videoRangeRelay = relay
                     do {
                         let localRelayURL = try await relay.start()
                         guard !Task.isCancelled, isCurrentGeneration(generation) else {
                             relay.stop()
+                            if self.videoRangeRelay === relay { self.videoRangeRelay = nil }
                             return
                         }
-                        self.videoRangeRelay = relay
                         resolvedPrimaryURLString = localRelayURL.absoluteString
                     } catch {
                         relay.stop()
+                        if self.videoRangeRelay === relay { self.videoRangeRelay = nil }
+                        guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
                     }
                 }
+            }
+
+            guard !Task.isCancelled, isCurrentGeneration(generation) else {
+                videoRangeRelay?.stop()
+                videoRangeRelay = nil
+                return
             }
 
             let headers = Self.mediaHTTPHeaderConfiguration(
@@ -2163,6 +2172,11 @@ nonisolated struct MPVStartupMilestones {
                 isAudioOnly: isAudioOnly, isLiveStream: source.isLiveStream)
             {
                 startupMilestones = MPVStartupMilestones(loadSubmittedAt: CACurrentMediaTime())
+            }
+            guard !Task.isCancelled, isCurrentGeneration(generation) else {
+                videoRangeRelay?.stop()
+                videoRangeRelay = nil
+                return
             }
             bridge.loadMedia(request)
             onLoadingProgressChange?(0.55)

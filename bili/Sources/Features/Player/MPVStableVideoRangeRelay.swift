@@ -9,6 +9,13 @@ nonisolated enum MPVStableVideoRangeRelayPolicy {
     static let defaultIsEnabled = false
     static let maxActiveConnections = 4
     static let maxHeaderBytes = 64 * 1024
+    static let maxTotalSessionResumes = 6
+    static let maxRedirects = 5
+    static let preflightTimeoutNanoseconds: UInt64 = 2_500_000_000
+    static let remoteStallTimeoutSeconds: TimeInterval = 10.0
+    /// Streaming resource timeout (7 days): prevents URLSession's shared 18s absolute cap
+    /// from aborting healthy long-lived buffered/backpressured MPV video downloads.
+    static let streamingResourceTimeoutSeconds: TimeInterval = 604_800
 
     static func stored(in userDefaults: UserDefaults = .standard) -> Bool {
         userDefaults.object(forKey: storageKey) as? Bool ?? defaultIsEnabled
@@ -61,15 +68,26 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     private let listener: NWListener
     private let queue: DispatchQueue
     private let transport: any HLSRemoteRangeTransport
+    private let ownedTransport: MPVRelayRangeTransport?
+
+    /// Immutable identity pinned once from the approved anchor URL before exposing the local relay URL.
+    nonisolated struct PinnedObjectDescriptor: Equatable, Sendable {
+        let anchorURL: URL
+        let totalLength: Int64
+        let strongETag: String
+        let contentType: String?
+    }
 
     private struct State: Sendable {
         var isClosed = false
+        var isStarted = false
         var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
         var activeConnections: [ObjectIdentifier: NWConnection] = [:]
-        var pinnedTotalLength: Int64?
-        var pinnedStrongETag: String?
-        var pinnedContentType: String?
+        var pinnedDescriptor: PinnedObjectDescriptor?
+        var stickyURL: URL?
+        var totalSessionResumes = 0
     }
+    private let localPaceMeter = HLSTransferPaceMeter()
     private let stateLock = OSAllocatedUnfairLock(initialState: State())
 
     private struct NWOutputSink: HLSRangeOutputSink {
@@ -88,20 +106,66 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     init(
         scope: MPVStableVideoRangeRelayScope,
         httpHeaders: [String: String],
-        transport: any HLSRemoteRangeTransport = HLSRemoteRangeSystemTransport.shared
+        transport: (any HLSRemoteRangeTransport)? = nil
     ) throws {
         self.scope = scope
         self.routePath = "/mpv-video/\(Self.generateToken()).mp4"
         self.upstreamHeaders = DASHAudioRecovery.mediaHeaders(httpHeaders)
         self.listener = try NWListener(using: HLSLoopbackEndpointPolicy.tcpListenerParameters(), on: .any)
         self.queue = DispatchQueue(label: "cc.bili.mpv-range-relay", qos: .userInitiated)
-        self.transport = transport
+        if let transport {
+            self.transport = transport
+            self.ownedTransport = nil
+        } else {
+            let relayTransport = MPVRelayRangeTransport()
+            self.transport = relayTransport
+            self.ownedTransport = relayTransport
+        }
     }
 
     deinit { stop() }
 
     func start() async throws -> URL {
-        try await withCheckedThrowingContinuation { continuation in
+        let claimedStart = stateLock.withLock { state -> Bool in
+            guard !state.isClosed, !state.isStarted else { return false }
+            state.isStarted = true
+            return true
+        }
+        guard claimedStart else {
+            throw CancellationError()
+        }
+        // Probe the approved anchor URL once with a strict short total deadline before opening
+        // the loopback listener. If it fails or lacks a strong quoted ETag + valid total, fail
+        // closed so MPV falls back to the unchanged direct path (for the current generation only).
+        var descriptor: PinnedObjectDescriptor?
+        do {
+            let timed = try await withTaskCancellationHandler {
+                try await PendingTaskDeadline.value(within: MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds) {
+                    await self.probeAnchor()
+                }
+            } onCancel: {
+                self.stop()
+            }
+            if let outer = timed, let resolved = outer {
+                descriptor = resolved
+            }
+        } catch {
+            descriptor = nil
+        }
+        guard let descriptor else {
+            stop()
+            throw PlayerEngineError.unsupportedMedia
+        }
+        let canStart = stateLock.withLock { state -> Bool in
+            guard !state.isClosed, state.pinnedDescriptor == nil else { return false }
+            state.pinnedDescriptor = descriptor
+            state.stickyURL = descriptor.anchorURL
+            return true
+        }
+        guard canStart else {
+            throw CancellationError()
+        }
+        return try await withCheckedThrowingContinuation { continuation in
             let resumed = OSAllocatedUnfairLock(initialState: false)
             func resumeOnce(_ result: Result<URL, Error>) {
                 guard resumed.withLock({ guard !$0 else { return false }; $0 = true; return true }) else { return }
@@ -111,10 +175,12 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 guard let self else { return resumeOnce(.failure(PlayerEngineError.unsupportedMedia)) }
                 switch state {
                 case .ready:
-                    guard let port = self.listener.port,
+                    let isClosed = self.stateLock.withLock { $0.isClosed }
+                    guard !isClosed,
+                          let port = self.listener.port,
                           let url = URL(string: "http://127.0.0.1:\(port.rawValue)\(self.routePath)") else {
                         self.stop()
-                        return resumeOnce(.failure(PlayerEngineError.unsupportedMedia))
+                        return resumeOnce(.failure(CancellationError()))
                     }
                     resumeOnce(.success(url))
                 case .failed(let error):
@@ -144,6 +210,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         listener.stateUpdateHandler = nil
         listener.newConnectionHandler = nil
         listener.cancel()
+        ownedTransport?.invalidate()
     }
 
     private func handleConnection(_ connection: NWConnection) {
@@ -211,25 +278,24 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         guard !Self.hasInvalidRawRangeHeader(rawRequest) else {
             return await sendError(416, reason: "Range Not Satisfiable", to: connection)
         }
-        guard let meta = await ensurePinnedMetadata() else {
+        let snapshot = stateLock.withLock { ($0.pinnedDescriptor, $0.stickyURL, $0.totalSessionResumes) }
+        guard let descriptor = snapshot.0 else {
             return await sendError(502, reason: "Bad Gateway", to: connection)
         }
-        guard let resolved = Self.resolveRange(request.range, totalLength: meta.totalLength) else {
+        guard let resolved = Self.resolveRange(request.range, totalLength: descriptor.totalLength) else {
             return await sendError(416, reason: "Range Not Satisfiable", to: connection)
         }
 
         let response = HLSProxyHTTPResponseBuilder.dataResponse(
-            contentType: meta.contentType ?? "video/mp4",
+            contentType: descriptor.contentType ?? "video/mp4",
             request: request,
             responseLength: resolved.length,
-            totalLength: request.range == nil ? nil : meta.totalLength,
+            totalLength: request.range == nil ? nil : descriptor.totalLength,
             servedRange: request.range == nil ? nil : resolved,
             closesConnection: true)
         var headerData = response.headerData
-        if let etag = meta.strongETag,
-           let rangeEnd = headerData.range(of: Data("\r\n\r\n".utf8))
-        {
-            headerData.insert(contentsOf: "\r\nETag: \(etag)".utf8, at: rangeEnd.lowerBound)
+        if let rangeEnd = headerData.range(of: Data("\r\n\r\n".utf8)) {
+            headerData.insert(contentsOf: "\r\nETag: \(descriptor.strongETag)".utf8, at: rangeEnd.lowerBound)
         }
 
         let sink = NWOutputSink(connection: connection)
@@ -239,27 +305,41 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             return
         }
 
-        guard let primaryURL = scope.approvedURLs.first else {
-            return await sendError(502, reason: "Bad Gateway", to: connection)
-        }
+        let preferredPrimary = snapshot.1.flatMap { scope.approvedURLs.contains($0) ? $0 : nil } ?? descriptor.anchorURL
+        let fallbackURLs = scope.approvedURLs.filter { $0 != preferredPrimary }
+        let remainingSessionResumes = max(0, MPVStableVideoRangeRelayPolicy.maxTotalSessionResumes - snapshot.2)
         let policy = HLSRemoteIdentityPolicy(
-            expectedTotalLength: meta.totalLength,
-            expectedStrongETag: meta.strongETag,
+            expectedTotalLength: descriptor.totalLength,
+            expectedStrongETag: descriptor.strongETag,
             requireStrongETagForResume: true,
-            requireStrict206: true)
+            requireStrict206: true,
+            recoveryBudgetSeconds: HLSMidStreamResumePolicy.totalResumeBudgetSeconds,
+            disableProgressSlowdown: true,
+            recordGlobalPaceMetrics: false,
+            maxResumes: min(HLSMidStreamResumePolicy.maxMidStreamResumes, remainingSessionResumes),
+            stallTimeoutSeconds: MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds)
         do {
             // Cache intentionally omitted (cacheLimit: 0): VideoRangeCache.shared keys by URL path only.
-            _ = try await HLSRemoteRangeStreamer.streamResilient(
+            let result = try await HLSRemoteRangeStreamer.streamResilient(
                 range: resolved,
-                from: primaryURL,
-                fallbackURLs: Array(scope.approvedURLs.dropFirst()),
+                from: preferredPrimary,
+                fallbackURLs: fallbackURLs,
                 headers: upstreamHeaders,
                 responseHeader: headerData,
                 sink: sink,
                 cacheLimit: 0,
                 closesConnection: true,
+                paceMeter: localPaceMeter,
                 transport: transport,
                 identityPolicy: policy)
+            stateLock.withLock { state in
+                state.totalSessionResumes = min(
+                    MPVStableVideoRangeRelayPolicy.maxTotalSessionResumes,
+                    state.totalSessionResumes + result.resumedCount)
+                if scope.approvedURLs.contains(result.finalSourceURL) {
+                    state.stickyURL = result.finalSourceURL
+                }
+            }
         } catch HLSRangeStreamError.responseAlreadyStarted {
             sink.close()
         } catch is CancellationError {
@@ -269,30 +349,22 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         }
     }
 
-    private func ensurePinnedMetadata() async -> (totalLength: Int64, strongETag: String?, contentType: String?)? {
-        let current = stateLock.withLock { ($0.pinnedTotalLength, $0.pinnedStrongETag, $0.pinnedContentType) }
-        if let total = current.0, total > 0 { return (total, current.1, current.2) }
+    private func probeAnchor() async -> PinnedObjectDescriptor? {
+        guard !Task.isCancelled, let anchorURL = scope.approvedURLs.first else { return nil }
         let probeRange = HTTPByteRange(start: 0, endInclusive: 0)
-        for url in scope.approvedURLs {
-            guard !Task.isCancelled else { return nil }
-            let req = HLSRemoteRangeStreamer.makeRangeRequest(
-                url: url, range: probeRange, headers: upstreamHeaders, forceIdentityEncoding: true)
-            let leg = transport.start(request: req)
-            defer { leg.cancel() }
-            guard let response = try? await leg.response(),
-                  let validated = try? HLSRemoteObjectIdentityValidator.validateStrict(
-                      response, requestedRange: probeRange, expectedTotalLength: nil,
-                      expectedStrongETag: nil, requireStrongETag: false, requireStrict206: true),
-                  let total = validated.totalLength, total > 0
-            else { continue }
-            stateLock.withLock { state in
-                if state.pinnedTotalLength == nil { state.pinnedTotalLength = total }
-                if state.pinnedStrongETag == nil { state.pinnedStrongETag = validated.strongETag }
-                if state.pinnedContentType == nil { state.pinnedContentType = validated.contentType }
-            }
-            return (total, validated.strongETag, validated.contentType)
-        }
-        return nil
+        let req = HLSRemoteRangeStreamer.makeRangeRequest(
+            url: anchorURL, range: probeRange, headers: upstreamHeaders, forceIdentityEncoding: true)
+        let leg = transport.start(request: req)
+        defer { leg.cancel() }
+        guard let response = try? await leg.response(),
+              let validated = try? HLSRemoteObjectIdentityValidator.validateStrict(
+                  response, requestedRange: probeRange, expectedTotalLength: nil,
+                  expectedStrongETag: nil, requireStrongETag: true, requireStrict206: true),
+              let strongETag = validated.strongETag,
+              let total = validated.totalLength, total > 0
+        else { return nil }
+        return PinnedObjectDescriptor(
+            anchorURL: anchorURL, totalLength: total, strongETag: strongETag, contentType: validated.contentType)
     }
 
     /// Resolves `HTTPByteRange` strictly against `totalLength`, returning `nil` (416) instead of clamping out-of-bounds starts.
@@ -347,5 +419,146 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         var diff: UInt8 = 0
         for i in 0..<a.count { diff |= a[i] ^ b[i] }
         return diff == 0
+    }
+}
+
+/// MPV-only streaming `HLSRemoteRangeTransport` reusing `HLSRemoteRangeStreamHandler`.
+/// Removes the shared 18s absolute `timeoutIntervalForResource` cap for healthy long-lived
+/// buffered downloads and enforces an explicit HTTPS/host allowlist on redirects without
+/// altering `HLSRemoteRangeSystemTransport.shared` (AVPlayer HLS).
+nonisolated private final class MPVRelayRangeTransport: NSObject, URLSessionDataDelegate, HLSRemoteRangeTransport, @unchecked Sendable {
+    private struct Registry {
+        var isInvalidated = false
+        var handlers: [ObjectIdentifier: HLSRemoteRangeStreamHandler] = [:]
+        var redirectCounts: [ObjectIdentifier: Int] = [:]
+    }
+    private let registry = OSAllocatedUnfairLock(initialState: Registry())
+    private let delegateQueue: OperationQueue
+    private var activeSession: URLSession!
+
+    override init() {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 2
+        queue.qualityOfService = .userInitiated
+        self.delegateQueue = queue
+        super.init()
+        let config = BiliURLSessionFactory.makePlaybackStreamingConfiguration()
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.httpCookieStorage = nil
+        config.timeoutIntervalForRequest = MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds
+        config.timeoutIntervalForResource = MPVStableVideoRangeRelayPolicy.streamingResourceTimeoutSeconds
+        self.activeSession = URLSession(configuration: config, delegate: self, delegateQueue: queue)
+    }
+
+    private final class StreamHandle: HLSRemoteRangeTransportStream, @unchecked Sendable {
+        let task: URLSessionDataTask
+        let handler: HLSRemoteRangeStreamHandler
+        weak var owner: MPVRelayRangeTransport?
+        private let cancelled = OSAllocatedUnfairLock(initialState: false)
+        init(task: URLSessionDataTask, handler: HLSRemoteRangeStreamHandler, owner: MPVRelayRangeTransport) {
+            self.task = task
+            self.handler = handler
+            self.owner = owner
+        }
+        var chunks: AsyncThrowingStream<Data, Error> { handler.chunks }
+        func response() async throws -> URLResponse {
+            try await withTaskCancellationHandler {
+                try await handler.response()
+            } onCancel: {
+                cancel()
+            }
+        }
+        func cancel() {
+            guard cancelled.withLock({ guard !$0 else { return false }; $0 = true; return true }) else { return }
+            handler.cancelStream()
+            task.cancel()
+            owner?.finish(task: task)
+        }
+        deinit { cancel() }
+    }
+
+    func start(request: URLRequest) -> any HLSRemoteRangeTransportStream {
+        let task = activeSession.dataTask(with: request)
+        let handler = HLSRemoteRangeStreamHandler(task: task)
+        let rejected = registry.withLock { state -> Bool in
+            guard !state.isInvalidated else { return true }
+            let key = ObjectIdentifier(task)
+            state.handlers[key] = handler
+            state.redirectCounts[key] = 0
+            return false
+        }
+        if rejected {
+            handler.cancelStream()
+            task.cancel()
+        } else {
+            task.resume()
+        }
+        return StreamHandle(task: task, handler: handler, owner: self)
+    }
+
+    func finish(task: URLSessionTask) {
+        let removed = registry.withLock { state -> HLSRemoteRangeStreamHandler? in
+            let key = ObjectIdentifier(task)
+            state.redirectCounts.removeValue(forKey: key)
+            return state.handlers.removeValue(forKey: key)
+        }
+        removed?.cancelStream()
+    }
+
+    func invalidate() {
+        let all = registry.withLock { state -> [HLSRemoteRangeStreamHandler] in
+            state.isInvalidated = true
+            let values = Array(state.handlers.values)
+            state.handlers.removeAll(keepingCapacity: false)
+            state.redirectCounts.removeAll(keepingCapacity: false)
+            return values
+        }
+        all.forEach { $0.cancelStream() }
+        activeSession.invalidateAndCancel()
+    }
+
+    func urlSession(
+        _: URLSession, task: URLSessionTask, willPerformHTTPRedirection _: HTTPURLResponse,
+        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let targetURL = request.url, DASHAudioRecovery.accepts(targetURL) else {
+            return completionHandler(nil)
+        }
+        let allowed = registry.withLock { state -> Bool in
+            let key = ObjectIdentifier(task)
+            let next = (state.redirectCounts[key] ?? 0) + 1
+            guard next <= MPVStableVideoRangeRelayPolicy.maxRedirects else { return false }
+            state.redirectCounts[key] = next
+            return true
+        }
+        guard allowed else { return completionHandler(nil) }
+        var sanitized = request
+        sanitized.httpShouldHandleCookies = false
+        completionHandler(sanitized)
+    }
+
+    func urlSession(
+        _: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let handler = registry.withLock({ $0.handlers[ObjectIdentifier(dataTask)] }) else {
+            return completionHandler(.cancel)
+        }
+        handler.receive(response: response)
+        completionHandler(.allow)
+    }
+
+    func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        registry.withLock({ $0.handlers[ObjectIdentifier(dataTask)] })?.receive(data: data)
+    }
+
+    func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let removed = registry.withLock { state -> HLSRemoteRangeStreamHandler? in
+            let key = ObjectIdentifier(task)
+            state.redirectCounts.removeValue(forKey: key)
+            return state.handlers.removeValue(forKey: key)
+        }
+        removed?.complete(error: error)
     }
 }
