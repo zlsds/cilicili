@@ -4148,9 +4148,28 @@ nonisolated struct DynamicFeedData: Decodable, Hashable {
     enum CodingKeys: String, CodingKey { case items, offset, hasMore = "has_more" }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        items = try c.opt(.items)
+        items = try Self.decodeItems(from: c)
         hasMore = c.lossyBool(.hasMore)
         offset = c.lossyStr(.offset)
+    }
+    private static func decodeItems(from container: KeyedDecodingContainer<CodingKeys>) throws -> [DynamicFeedItem]? {
+        // Keep the normal homogeneous-page decoder on its existing fast path.
+        do { return try container.opt(.items) }
+        catch let original as DecodingError {
+            var entries = try container.nestedUnkeyedContainer(forKey: .items)
+            var retained: [DynamicFeedItem] = []
+            while !entries.isAtEnd {
+                // Advance before decoding: malformed items must not stall the cursor.
+                let beforeIndex = entries.currentIndex
+                let decoder = try entries.superDecoder()
+                guard entries.currentIndex > beforeIndex else { throw original }
+                do { retained.append(try DynamicFeedItem(from: decoder)) }
+                catch is DecodingError { continue }
+            }
+            // An unexpected page schema is not a successful, empty feed.
+            guard !retained.isEmpty else { throw original }
+            return retained
+        }
     }
 }
 

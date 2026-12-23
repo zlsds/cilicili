@@ -76,21 +76,50 @@ actor DynamicFeedWarmCache {
     private var warmTask: Task<DynamicFeedData, Error>?
     private var warmTaskIdentityKey: String?
     private var warmTaskToken: UUID?
-    func page(api: BiliAPIClient, identityKey: String) async throws -> DynamicFeedData {
-        if let cachedPage = cachedPage(identityKey: identityKey) { return cachedPage }
-        if let warmTask, warmTaskIdentityKey == identityKey { return try await warmTask.value }
+    private var clearEpoch: UInt64 = 0
+    func page(
+        api: BiliAPIClient,
+        identityKey: String,
+        isIdentityValid: (@Sendable () -> Bool)? = nil
+    ) async throws -> DynamicFeedData {
+        let validateIdentity: @Sendable () -> Bool = isIdentityValid ?? {
+            let snapshot = api.dynamicFeedAuthSnapshot()
+            return snapshot.isLoggedIn && snapshot.identityKey == identityKey
+        }
+        guard validateIdentity() else { throw CancellationError() }
+        if let cachedPage = cachedPage(identityKey: identityKey) {
+            guard validateIdentity() else { throw CancellationError() }
+            return cachedPage
+        }
+        if let warmTask, warmTaskIdentityKey == identityKey, !warmTask.isCancelled {
+            let startEpoch = clearEpoch
+            let page = try await warmTask.value
+            try Task.checkCancellation()
+            guard clearEpoch == startEpoch, validateIdentity() else { throw CancellationError() }
+            return page
+        }
         warmTask?.cancel()
         let token = UUID()
-        let task = Task(priority: .utility) { try await api.fetchDynamicFeed() }
+        let startEpoch = clearEpoch
+        let task = Task(priority: .utility) {
+            guard validateIdentity() else { throw CancellationError() }
+            return try await api.fetchDynamicFeed(expectedAccountIdentityKey: identityKey)
+        }
         warmTask = task
         warmTaskIdentityKey = identityKey
         warmTaskToken = token
         do {
             let page = try await task.value
+            let canCommit =
+                warmTaskToken == token
+                && clearEpoch == startEpoch
+                && validateIdentity()
             if warmTaskToken == token {
-                store(page, identityKey: identityKey)
                 clearWarmTask()
             }
+            guard canCommit else { throw CancellationError() }
+            store(page, identityKey: identityKey)
+            try Task.checkCancellation()
             return page
         } catch {
             if warmTaskToken == token { clearWarmTask() }
@@ -112,7 +141,24 @@ actor DynamicFeedWarmCache {
         cachedAt = Date()
         cachedIdentityKey = identityKey
     }
+    func clear(forIdentityKey identityKey: String) {
+        guard !identityKey.isEmpty else { return }
+        let affectsTask = warmTaskIdentityKey == identityKey
+        let affectsCache = cachedIdentityKey == identityKey
+        guard affectsTask || affectsCache else { return }
+        clearEpoch &+= 1
+        if affectsTask {
+            warmTask?.cancel()
+            clearWarmTask()
+        }
+        if affectsCache {
+            cachedPage = nil
+            cachedAt = nil
+            cachedIdentityKey = nil
+        }
+    }
     func clear() {
+        clearEpoch &+= 1
         warmTask?.cancel()
         clearWarmTask()
         cachedPage = nil
@@ -396,7 +442,11 @@ actor DynamicFeedDiskSnapshotStore {
         let page: DynamicFeedData
         let hasHostMID = (hostMID ?? 0) > 0
         if feedKind == .all, !hasHostMID {
-            page = try await DynamicFeedWarmCache.shared.page(api: api, identityKey: cacheIdentityKey)
+            let authSnapshot = api.dynamicFeedAuthSnapshot()
+            guard authSnapshot.isLoggedIn, authSnapshot.identityKey == accountIdentity else {
+                throw CancellationError()
+            }
+            page = try await DynamicFeedWarmCache.shared.page(api: api, identityKey: authSnapshot.identityKey)
         } else if feedKind == .up || feedKind == .all, let hostMID, hostMID > 0 {
             let authSnapshot = api.dynamicFeedAuthSnapshot()
             guard authSnapshot.isLoggedIn, authSnapshot.identityKey == accountIdentity else {
@@ -414,7 +464,9 @@ actor DynamicFeedDiskSnapshotStore {
         let generation = requestGeneration
         let page: DynamicFeedData?
         if feedKind == .all, (hostMID ?? 0) <= 0 {
-            page = await DynamicFeedWarmCache.shared.cachedPage(identityKey: cacheIdentityKey)
+            let authSnapshot = api.dynamicFeedAuthSnapshot()
+            guard authSnapshot.isLoggedIn, authSnapshot.identityKey == accountIdentity else { return nil }
+            page = await DynamicFeedWarmCache.shared.cachedPage(identityKey: authSnapshot.identityKey)
         } else if feedKind == .up || feedKind == .all, let hostMID, hostMID > 0 {
             let authSnapshot = api.dynamicFeedAuthSnapshot()
             guard authSnapshot.isLoggedIn, authSnapshot.identityKey == accountIdentity else { return nil }
@@ -453,10 +505,13 @@ actor DynamicFeedDiskSnapshotStore {
             } else { nil }
         let page = try await api.fetchDynamicFeed(
             kind: feedKind, hostMID: hostMID, bypassCache: true,
-            expectedAccountIdentityKey: usesAuthorPrefetchCache ? identityKey : nil)
+            expectedAccountIdentityKey: identityKey)
         try validate(generation)
         if feedKind == .all, (hostMID ?? 0) <= 0 {
-            await DynamicFeedWarmCache.shared.store(page, identityKey: identityKey)
+            let post = api.dynamicFeedAuthSnapshot()
+            if post.isLoggedIn, post.identityKey == identityKey {
+                await DynamicFeedWarmCache.shared.store(page, identityKey: identityKey)
+            }
         } else if usesAuthorPrefetchCache, let hostMID, hostMID > 0, let refreshGeneration {
             let apiClient = api
             await DynamicAuthorFirstPagePrefetchCache.shared.completeForcedRefresh(
@@ -470,7 +525,11 @@ actor DynamicFeedDiskSnapshotStore {
     }
     func loadMorePage() async throws -> [DynamicFeedItem] {
         let generation = requestGeneration
-        let page = try await api.fetchDynamicFeed(offset: offset, kind: feedKind, hostMID: hostMID)
+        let authSnapshot = api.dynamicFeedAuthSnapshot()
+        guard authSnapshot.isLoggedIn, authSnapshot.identityKey == accountIdentity else { throw CancellationError() }
+        let page = try await api.fetchDynamicFeed(
+            offset: offset, kind: feedKind, hostMID: hostMID,
+            expectedAccountIdentityKey: authSnapshot.identityKey)
         try validate(generation)
         return try await applyBatch(first: page, appending: true, generation: generation)
     }
@@ -478,12 +537,16 @@ actor DynamicFeedDiskSnapshotStore {
         contentFilter.filtered(rawItems.filter { feedKind.includes($0) })
     }
     func refreshTopUploaderStripItems(setItems: @escaping ([DynamicTopUploaderStripItem]) -> Void) {
+        let generation = requestGeneration
         topUploaderStripTask?.cancel()
-        topUploaderStripTask = Task { [api] in
+        topUploaderStripTask = Task { [weak self, api] in
             let portal = try? await api.fetchDynamicPortal()
             guard !Task.isCancelled else { return }
             let items = Self.makeTopUploaderStripItems(portal: portal, limit: 10)
-            await MainActor.run { setItems(items) }
+            await MainActor.run {
+                guard let self, !Task.isCancelled, (try? self.validate(generation)) != nil else { return }
+                setItems(items)
+            }
         }
     }
     private func resetPagination() {
@@ -577,6 +640,14 @@ actor DynamicFeedDiskSnapshotStore {
     private let lifecycleCoordinator: DynamicFeedLifecycleCoordinator
     private var filterCancellable: AnyCancellable?
     private var loadRequestRevision = 0
+    // Keep a prepared page's first request owned by its model across view remounts.
+    private var activeInitialTask: Task<Void, Never>?
+    private var transientInitialFailure = false
+    var shouldResumeInitialLoadOnActivation: Bool {
+        guard items.isEmpty else { return false }
+        if case .failed = state { return transientInitialFailure }
+        return state == .idle
+    }
     private var cachedInitialRefreshTask, activeRefreshTask: Task<Void, Never>?
     var hasMoreItems: Bool { lifecycleCoordinator.hasMoreItems }
     init(
@@ -597,10 +668,16 @@ actor DynamicFeedDiskSnapshotStore {
         }.dropFirst().sink { [weak self] _ in self?.items = self?.lifecycleCoordinator.filteredCurrentItems() ?? [] }
     }
     deinit {
+        activeInitialTask?.cancel()
         cachedInitialRefreshTask?.cancel()
         activeRefreshTask?.cancel()
     }
     func loadInitial() async {
+        guard !Task.isCancelled else { return }
+        if let existing = activeInitialTask {
+            await existing.value
+            return
+        }
         guard items.isEmpty, !state.isLoading, state != .loaded else { return }
         guard lifecycleCoordinator.isLoggedIn else {
             prepareLoggedOutState()
@@ -608,6 +685,27 @@ actor DynamicFeedDiskSnapshotStore {
         }
         loadRequestRevision &+= 1
         let requestRevision = loadRequestRevision
+        transientInitialFailure = false
+        state = .loading
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if let self, requestRevision == self.loadRequestRevision {
+                    self.activeInitialTask = nil
+                    if self.state.isLoading && self.items.isEmpty {
+                        self.state = .idle
+                    }
+                }
+            }
+            guard let self, !Task.isCancelled, requestRevision == self.loadRequestRevision else { return }
+            await self.performInitialLoad(requestRevision: requestRevision)
+        }
+        activeInitialTask = task
+        await task.value
+    }
+    private static func isCancellation(_ error: Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled
+    }
+    private func performInitialLoad(requestRevision: Int) async {
         if let cachedItems = await lifecycleCoordinator.cachedInitialPage() {
             guard !Task.isCancelled, requestRevision == loadRequestRevision else { return }
             items = cachedItems
@@ -618,15 +716,29 @@ actor DynamicFeedDiskSnapshotStore {
             return
         }
         guard !Task.isCancelled, requestRevision == loadRequestRevision else { return }
-        state = .loading
         do {
             let loadedItems = try await lifecycleCoordinator.loadInitialPage()
             guard requestRevision == loadRequestRevision else { return }
             items = loadedItems
             state = .loaded
-        } catch is CancellationError { if requestRevision == loadRequestRevision { state = .idle } } catch {
-            if requestRevision == loadRequestRevision { state = .failed(error.localizedDescription) }
+        } catch where Self.isCancellation(error) {
+            if requestRevision == loadRequestRevision {
+                transientInitialFailure = false
+                state = .idle
+            }
+        } catch {
+            guard requestRevision == loadRequestRevision else { return }
+            if let code = (error as? URLError)?.code {
+                transientInitialFailure = [.timedOut, .networkConnectionLost, .notConnectedToInternet,
+                    .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed].contains(code)
+            }
+            state = .failed(error.localizedDescription)
         }
+    }
+    private func cancelActiveInitialLoad() {
+        activeInitialTask?.cancel()
+        activeInitialTask = nil
+        transientInitialFailure = false
     }
     func refresh() async {
         guard lifecycleCoordinator.isLoggedIn else {
@@ -639,6 +751,7 @@ actor DynamicFeedDiskSnapshotStore {
         }
         loadRequestRevision &+= 1
         let requestRevision = loadRequestRevision
+        cancelActiveInitialLoad()
         cachedInitialRefreshTask?.cancel()
         cachedInitialRefreshTask = nil
         isRefreshing = true
@@ -657,7 +770,7 @@ actor DynamicFeedDiskSnapshotStore {
                 self.cellStore.invalidate()
                 self.items = refreshedItems
                 self.state = .loaded
-            } catch is CancellationError {
+            } catch where Self.isCancellation(error) {
                 if requestRevision == self.loadRequestRevision { self.state = self.items.isEmpty ? .idle : .loaded }
             } catch {
                 if requestRevision == self.loadRequestRevision {
@@ -686,12 +799,13 @@ actor DynamicFeedDiskSnapshotStore {
             guard requestRevision == loadRequestRevision else { return }
             items = loadedItems
             state = .loaded
-        } catch is CancellationError {
+        } catch where Self.isCancellation(error) {
             if requestRevision == loadRequestRevision { state = items.isEmpty ? .idle : .loaded }
         } catch { if requestRevision == loadRequestRevision { state = .failed(error.localizedDescription) } }
     }
     func cancelInFlightRequests() {
         loadRequestRevision &+= 1
+        cancelActiveInitialLoad()
         cachedInitialRefreshTask?.cancel()
         cachedInitialRefreshTask = nil
         activeRefreshTask?.cancel()
@@ -702,6 +816,7 @@ actor DynamicFeedDiskSnapshotStore {
     }
     private func prepareLoggedOutState() {
         loadRequestRevision &+= 1
+        cancelActiveInitialLoad()
         cachedInitialRefreshTask?.cancel()
         cachedInitialRefreshTask = nil
         activeRefreshTask?.cancel()
@@ -793,7 +908,12 @@ actor DynamicFeedDiskSnapshotStore {
     }
     func reconfigure(api: BiliAPIClient, libraryStore: LibraryStore, sessionStore: SessionStore) {
         let previousAccountKey = selectionState.accountIdentityKey
+        let nextAccountKey = sessionStore.accountCacheIdentityKey(
+            for: .dynamicFeed, multiAccountEnabled: libraryStore.multiAccountEnabled)
         authorPrefetchController.resetForAccountChange(previousAccountIdentityKey: previousAccountKey)
+        if !previousAccountKey.isEmpty, previousAccountKey != nextAccountKey {
+            Task { await DynamicFeedWarmCache.shared.clear(forIdentityKey: previousAccountKey) }
+        }
         activeAPI = api
         activeLibraryStore = libraryStore
         activeSessionStore = sessionStore

@@ -165,9 +165,11 @@ actor DynamicAuthorFirstPagePrefetchCache {
         if var existing = inFlight[key], !existing.task.isCancelled {
             existing.isBackgroundPrefetch = false
             inFlight[key] = existing
+            let joinedGeneration = existing.generation
             let page = try await existing.task.value
             try Task.checkCancellation()
             guard isIdentityValid(),
+                keyGeneration[key, default: 0] == joinedGeneration,
                 clearEpoch == startClearEpoch,
                 accountClearEpoch[identityKey, default: 0] == startAccountEpoch
             else {

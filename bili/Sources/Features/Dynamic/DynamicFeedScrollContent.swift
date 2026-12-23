@@ -184,19 +184,20 @@ struct DynamicFeedScrollContent: View {
                 guard isPagerPagePrepared else { return }
                 if isLoggedIn { followingListStore?.triggerLoadInitialIfNeeded() }
                 await viewModel.loadInitial()
+                guard !Task.isCancelled else { return }
                 if isLoggedIn {
                     followingListStore?.observeDynamicItems(
                         viewModel.items, forHostMID: viewModel.query.hostMID, reordersIfUnreadChanged: false)
                 }
             }.onChange(of: isPagerPageActive) { _, isActive in
-                guard isActive, isPagerPagePrepared, viewModel.state == .idle, viewModel.items.isEmpty else { return }
+                guard isActive, isPagerPagePrepared, viewModel.shouldResumeInitialLoadOnActivation else { return }
                 Task { @MainActor in
+                    guard !Task.isCancelled else { return }
                     if isLoggedIn { followingListStore?.triggerLoadInitialIfNeeded() }
                     await viewModel.loadInitial()
-                    if isLoggedIn {
-                        followingListStore?.observeDynamicItems(
-                            viewModel.items, forHostMID: viewModel.query.hostMID, reordersIfUnreadChanged: false)
-                    }
+                    guard !Task.isCancelled, isLoggedIn else { return }
+                    followingListStore?.observeDynamicItems(
+                        viewModel.items, forHostMID: viewModel.query.hostMID, reordersIfUnreadChanged: false)
                 }
             }.onChange(of: viewModel.itemsRevision) { _, _ in
                 guard isLoggedIn, !viewModel.isRefreshing else { return }
