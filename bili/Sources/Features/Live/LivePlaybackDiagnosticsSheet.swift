@@ -682,6 +682,8 @@ nonisolated final class LiveStreamStartupHealthMemory: @unchecked Sendable {
         self.nowProvider = nowProvider
     }
 
+    var currentNetworkEpoch: LiveStreamNetworkEpoch { networkEpochProvider() }
+
     func orderedStartupCandidates(_ candidates: [LiveStreamURLCandidate]) -> [LiveStreamURLCandidate] {
         guard candidates.count > 1 else { return candidates }
         let now = nowProvider()
@@ -703,11 +705,12 @@ nonisolated final class LiveStreamStartupHealthMemory: @unchecked Sendable {
             return ordered
         }
     }
-    func recordStartupFailure(for candidate: LiveStreamURLCandidate) {
+    func recordStartupFailure(for candidate: LiveStreamURLCandidate, expectedEpoch: LiveStreamNetworkEpoch? = nil) {
         guard let key = routeKey(for: candidate) else { return }
         let now = nowProvider()
-        let currentEpoch = networkEpochProvider()
         lock.withLock {
+            let currentEpoch = networkEpochProvider()
+            guard expectedEpoch == nil || expectedEpoch == currentEpoch else { return }
             purgeExpiredHealthLocked(now: now, currentEpoch: currentEpoch)
             let existing = healthByRoute[key]
             healthByRoute[key] = HostHealth(
@@ -736,11 +739,12 @@ nonisolated final class LiveStreamStartupHealthMemory: @unchecked Sendable {
             healthByRoute[key] = health
         }
     }
-    func recordProbeSuccess(for candidate: LiveStreamURLCandidate) {
+    func recordProbeSuccess(for candidate: LiveStreamURLCandidate, expectedEpoch: LiveStreamNetworkEpoch? = nil) {
         guard let key = routeKey(for: candidate) else { return }
         let now = nowProvider()
-        let currentEpoch = networkEpochProvider()
         lock.withLock {
+            let currentEpoch = networkEpochProvider()
+            guard expectedEpoch == nil || expectedEpoch == currentEpoch else { return }
             purgeExpiredHealthLocked(now: now, currentEpoch: currentEpoch)
             var health = healthByRoute[key]
                 ?? HostHealth(
@@ -1221,13 +1225,22 @@ nonisolated enum LiveStreamCandidateFastProber {
         raceCandidates: @escaping @Sendable ([LiveStreamURLCandidate]) async -> LiveStreamFastProbeOutcome
     ) async -> CachedWinnerVerificationOutcome {
         let startedAt = CACurrentMediaTime()
+        let expectedEpoch = healthMemory.currentNetworkEpoch
+        func inconclusive(_ count: Int) -> CachedWinnerVerificationOutcome {
+            let elapsed = max(0, Int(PlayerMetricsLog.elapsedMilliseconds(since: startedAt).rounded()))
+            return CachedWinnerVerificationOutcome(probeOutcome: LiveStreamFastProbeOutcome(
+                candidates: candidates, winnerHost: nil, probedCount: count, elapsedMilliseconds: elapsed,
+                failedCandidates: []), usedCachedWinnerFastPath: false, cachedWinnerVerificationStatus: nil,
+                demotedCachedWinner: nil)
+        }
         guard let preferred = candidates.first,
               LiveRoomPreloadCenter.canBypassBlockingProbe(for: candidates, healthMemory: healthMemory)
         else {
             let outcome = await raceCandidates(candidates)
-            if !Task.isCancelled {
-                applyProbeOutcome(outcome, to: healthMemory)
+            guard !Task.isCancelled, healthMemory.currentNetworkEpoch == expectedEpoch else {
+                return inconclusive(outcome.probedCount)
             }
+            applyProbeOutcome(outcome, to: healthMemory, expectedEpoch: expectedEpoch)
             return CachedWinnerVerificationOutcome(
                 probeOutcome: outcome,
                 usedCachedWinnerFastPath: false,
@@ -1236,20 +1249,13 @@ nonisolated enum LiveStreamCandidateFastProber {
         }
 
         let verificationStatus = await verifyCandidate(preferred, verificationBudgetNanoseconds)
-        if Task.isCancelled {
-            let elapsedMs = max(0, Int(PlayerMetricsLog.elapsedMilliseconds(since: startedAt).rounded()))
-            return CachedWinnerVerificationOutcome(
-                probeOutcome: LiveStreamFastProbeOutcome(
-                    candidates: candidates, winnerHost: nil, probedCount: 1,
-                    elapsedMilliseconds: elapsedMs, failedCandidates: []),
-                usedCachedWinnerFastPath: false,
-                cachedWinnerVerificationStatus: nil,
-                demotedCachedWinner: nil)
+        guard !Task.isCancelled, healthMemory.currentNetworkEpoch == expectedEpoch else {
+            return inconclusive(1)
         }
 
         if verificationStatus == .healthy {
             let elapsedMs = max(0, Int(PlayerMetricsLog.elapsedMilliseconds(since: startedAt).rounded()))
-            healthMemory.recordProbeSuccess(for: preferred)
+            healthMemory.recordProbeSuccess(for: preferred, expectedEpoch: expectedEpoch)
             let outcome = LiveStreamFastProbeOutcome(
                 candidates: candidates,
                 winnerHost: preferred.normalizedStartupHost,
@@ -1265,12 +1271,15 @@ nonisolated enum LiveStreamCandidateFastProber {
 
         // Cached winner failed or exceeded the short verification budget: demote it immediately
         // and probe the remaining candidates without blindly returning the degraded route.
-        healthMemory.recordStartupFailure(for: preferred)
+        if verificationStatus == .failed {
+            healthMemory.recordStartupFailure(for: preferred, expectedEpoch: expectedEpoch)
+        }
         let remaining = Array(candidates.dropFirst())
         let fallbackOutcome = await raceCandidates(remaining)
-        if !Task.isCancelled {
-            applyProbeOutcome(fallbackOutcome, to: healthMemory)
+        guard !Task.isCancelled, healthMemory.currentNetworkEpoch == expectedEpoch else {
+            return inconclusive(1 + fallbackOutcome.probedCount)
         }
+        applyProbeOutcome(fallbackOutcome, to: healthMemory, expectedEpoch: expectedEpoch)
 
         let profile = LiveStreamStartupProfile(preferred)
         var finalCandidates = fallbackOutcome.candidates
@@ -1288,7 +1297,7 @@ nonisolated enum LiveStreamCandidateFastProber {
             winnerHost: fallbackOutcome.winnerHost,
             probedCount: 1 + fallbackOutcome.probedCount,
             elapsedMilliseconds: totalElapsedMs,
-            failedCandidates: [preferred] + fallbackOutcome.failedCandidates,
+            failedCandidates: (verificationStatus == .failed ? [preferred] : []) + fallbackOutcome.failedCandidates,
             winnerPlaylist: fallbackOutcome.winnerPlaylist)
         return CachedWinnerVerificationOutcome(
             probeOutcome: combinedOutcome,
@@ -1357,15 +1366,15 @@ nonisolated enum LiveStreamCandidateFastProber {
 
     static func applyProbeOutcome(
         _ probeOutcome: LiveStreamFastProbeOutcome,
-        to healthMemory: LiveStreamStartupHealthMemory
+        to healthMemory: LiveStreamStartupHealthMemory, expectedEpoch: LiveStreamNetworkEpoch? = nil
     ) {
         for failed in probeOutcome.failedCandidates {
-            healthMemory.recordStartupFailure(for: failed)
+            healthMemory.recordStartupFailure(for: failed, expectedEpoch: expectedEpoch)
         }
         if let winnerHost = probeOutcome.winnerHost,
            let winner = probeOutcome.candidates.first(where: { $0.normalizedStartupHost == winnerHost })
         {
-            healthMemory.recordProbeSuccess(for: winner)
+            healthMemory.recordProbeSuccess(for: winner, expectedEpoch: expectedEpoch)
         }
     }
 
