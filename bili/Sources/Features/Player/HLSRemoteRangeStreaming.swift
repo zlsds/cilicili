@@ -1123,6 +1123,8 @@ enum HLSRemoteRangeStreamer {
         var lastFailureAt: CFTimeInterval?
         var episodeResumeCount = 0
         var sameOriginRetriedURLs: Set<URL> = []
+        var pendingResumeCharge = false
+        var pendingResumeError: Error?
         let flushImmediately = (identityPolicy?.flushEachValidatedChunk ?? false) && transform == nil
         let maxAllowedResumes = identityPolicy?.maxResumes.map {
             min(max($0, 0), HLSMidStreamResumePolicy.maxMidStreamResumes)
@@ -1179,6 +1181,22 @@ enum HLSRemoteRangeStreamer {
                 ifRangeStrongETag: identityPolicy != nil ? pinnedStrongETag : nil,
                 forceIdentityEncoding: identityPolicy != nil,
                 requestTimeoutInterval: effectiveRequestTimeout)
+            // Charge scheduled MPV retry immediately before transport.start (after cancel, eligibility, and deadline checks).
+            if pendingResumeCharge {
+                pendingResumeCharge = false
+                let chargeError = pendingResumeError
+                pendingResumeError = nil
+                if let identityPolicy, !(identityPolicy.onBeforeResumeAttempt?(legEpoch) ?? true) {
+                    cacheCollector?.cancel()
+                    let err = chargeError ?? HLSBridgeRemoteFailure.midStreamStall(
+                        url: currentURL, range: legRange, stallSeconds: silentBudget ?? 0)
+                    if didStartResponse {
+                        sink.close()
+                        throw HLSRangeStreamError.responseAlreadyStarted(err)
+                    }
+                    throw err
+                }
+            }
             let legStream = transport.start(request: request)
             let watchdogState = LegWatchdogState(startedAt: legStart, lastDownstreamByteAt: lastDownstreamByteAt)
             let baseStallTimeout = identityPolicy?.stallTimeoutSeconds
@@ -1443,15 +1461,16 @@ enum HLSRemoteRangeStreamer {
                     let remaining = identityPolicy.map {
                         max(0, max($0.downstreamSilentDeadlineSeconds, 0.25) - (CACurrentMediaTime() - lastDownstreamByteAt))
                     } ?? 0
-                    if let identityPolicy,
+                    if identityPolicy != nil,
                        hasEligibleAlternate(legEpoch),
                        episodeResumeCount < maxAllowedResumes,
-                       remaining > 0.15,
-                       identityPolicy.onBeforeResumeAttempt?(legEpoch) ?? true
+                       remaining > 0.15
                     {
                         stalledURLs.append(currentURL)
                         resumeCount += 1
                         episodeResumeCount += 1
+                        pendingResumeCharge = true
+                        pendingResumeError = deterministicError.underlying
                         activeURLIndex = (activeURLIndex + 1) % allURLs.count
                         continue
                     }
@@ -1464,12 +1483,13 @@ enum HLSRemoteRangeStreamer {
                    pinnedStrongETag != nil,
                    hasEligibleAlternate(legEpoch),
                    episodeResumeCount < maxAllowedResumes,
-                   (max(identityPolicy.downstreamSilentDeadlineSeconds, 0.25) - (CACurrentMediaTime() - lastDownstreamByteAt)) > 0.15,
-                   identityPolicy.onBeforeResumeAttempt?(legEpoch) ?? true
+                   (max(identityPolicy.downstreamSilentDeadlineSeconds, 0.25) - (CACurrentMediaTime() - lastDownstreamByteAt)) > 0.15
                 {
                     stalledURLs.append(currentURL)
                     resumeCount += 1
                     episodeResumeCount += 1
+                    pendingResumeCharge = true
+                    pendingResumeError = deterministicError.underlying
                     activeURLIndex = (activeURLIndex + 1) % allURLs.count
                     continue
                 }
@@ -1491,12 +1511,12 @@ enum HLSRemoteRangeStreamer {
                     bytesSinceLastFailure = 0
                     let budget = max(identityPolicy.downstreamSilentDeadlineSeconds, 0.25)
                     let remaining = max(0, budget - (now - lastDownstreamByteAt))
-                    if remaining > 0.15,
-                       identityPolicy.onBeforeResumeAttempt?(legEpoch) ?? true
-                    {
+                    if remaining > 0.15 {
                         stalledURLs.append(currentURL)
                         resumeCount += 1
                         episodeResumeCount += 1
+                        pendingResumeCharge = true
+                        pendingResumeError = surfacedLegError
                         activeURLIndex = (activeURLIndex + 1) % allURLs.count
                         continue
                     }
@@ -1539,7 +1559,7 @@ enum HLSRemoteRangeStreamer {
                 && !sameOriginRetriedURLs.contains(currentURL)
                 && HLSRemoteObjectIdentityValidator.shouldRetrySameOriginOnce(
                     error: legError, didDeliverVerifiedBytes: didNotifyVerifiedLeg, sameEpoch: sameEpochForResume)
-            let hasAnyEligibleNext = canRetrySameOrigin || hasEligibleAlternate(latestEpochForResume)
+            let hasAnyEligibleNext = identityPolicy == nil || canRetrySameOrigin || hasEligibleAlternate(latestEpochForResume)
 
             let canResume = withinIdentityBudget && hasAnyEligibleNext && HLSMidStreamResumePolicy.canResumeMidStream(
                 didStartResponse: didStartResponse,
@@ -1553,7 +1573,7 @@ enum HLSRemoteRangeStreamer {
                 isLocalConnectionError: false,
                 error: surfacedLegError)
 
-            guard canResume, identityPolicy?.onBeforeResumeAttempt?(latestEpochForResume) ?? true else {
+            guard canResume else {
                 cacheCollector?.cancel()
                 sink.close()
                 throw HLSRangeStreamError.responseAlreadyStarted(surfacedLegError)
@@ -1562,6 +1582,10 @@ enum HLSRemoteRangeStreamer {
             stalledURLs.append(currentURL)
             resumeCount += 1
             episodeResumeCount += 1
+            if identityPolicy != nil {
+                pendingResumeCharge = true
+                pendingResumeError = surfacedLegError
+            }
             let nextIndex: Int
             if canRetrySameOrigin {
                 sameOriginRetriedURLs.insert(currentURL)

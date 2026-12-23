@@ -194,8 +194,14 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                     state.startContinuation = continuation
                     state.startDeadlineTask = Task { [weak self] in
                         try? await Task.sleep(nanoseconds: remainingNanoseconds)
-                        guard !Task.isCancelled else { return }
-                        self?.stop()
+                        guard !Task.isCancelled, let self else { return }
+                        // Claim pending start continuation under lock so a late timer after `.ready` is a no-op.
+                        let shouldStop = self.stateLock.withLock { state -> Bool in
+                            guard !state.isClosed, state.startContinuation != nil else { return false }
+                            state.startDeadlineTask = nil
+                            return true
+                        }
+                        if shouldStop { self.stop() }
                     }
                     return true
                 }
@@ -273,8 +279,12 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             state.activeConnections[id] = connection
             state.headerTimeouts[id] = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(MPVStableVideoRangeRelayPolicy.headerReadTimeoutNanoseconds))
-                guard !Task.isCancelled else { return }
-                self?.releaseConnection(id)
+                guard !Task.isCancelled, let self else { return }
+                // Atomically claim the still-awaiting-header token; if headers already completed, no-op.
+                let claimed = self.stateLock.withLock { state -> Bool in
+                    state.headerTimeouts.removeValue(forKey: id) != nil
+                }
+                if claimed { self.releaseConnection(id) }
             }
             return id
         }
@@ -403,16 +413,18 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         }
         let preferredPrimary = snapshot.1.flatMap { eligibleURLs.contains($0) ? $0 : nil } ?? eligibleURLs[0]
         let fallbackURLs = eligibleURLs.filter { $0 != preferredPrimary }
-        let chargeResume: @Sendable (UInt64) -> Bool = { [weak self] attemptEpoch in
+        let chargeResume: @Sendable (UInt64) -> Bool = { [weak self] _ in
             guard let self else { return false }
             let now = CACurrentMediaTime()
+            let liveEpoch = NetworkPathSnapshot.shared.networkGeneration
             return self.stateLock.withLock { state in
                 guard !state.isClosed else { return false }
-                if attemptEpoch != state.budgetEpoch,
+                // Only advance budgetEpoch strictly forward against the live network generation.
+                if liveEpoch > state.budgetEpoch,
                    state.newEpochRescuesUsed < MPVStableVideoRangeRelayPolicy.maxNewEpochRescues,
                    now - state.lastEpochResetAt >= MPVStableVideoRangeRelayPolicy.budgetReplenishCooldownSeconds
                 {
-                    state.budgetEpoch = attemptEpoch
+                    state.budgetEpoch = liveEpoch
                     state.newEpochRescuesUsed += 1
                     state.lastEpochResetAt = now
                     state.totalSessionResumes = max(0, state.totalSessionResumes - 2)
@@ -440,8 +452,10 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         }
         let markCandidateRejected: @Sendable (URL, UInt64) -> Void = { [weak self] rejectedURL, legEpoch in
             guard let self, approvedSet.contains(rejectedURL) else { return }
+            let latestEpoch = NetworkPathSnapshot.shared.networkGeneration
             self.stateLock.withLock { state in
-                guard !state.isClosed else { return }
+                guard !state.isClosed, legEpoch >= latestEpoch else { return }
+                if let existing = state.invalidCandidateEpochs[rejectedURL], legEpoch < existing { return }
                 state.invalidCandidateEpochs[rejectedURL] = legEpoch
                 if state.stickyURL == rejectedURL && state.stickyEpoch == legEpoch {
                     state.stickyURL = nil
