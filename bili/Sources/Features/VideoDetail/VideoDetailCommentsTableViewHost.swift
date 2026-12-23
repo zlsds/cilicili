@@ -291,6 +291,13 @@ private struct VideoDetailCommentRowHostView: View {
         private var lastHeaderSignature: HeaderSignature?
         private var lastFooterSignature: FooterSignature?
         private var lastSelectedSort: CommentSort?
+        private var lastLoggedCommentsRefreshSignature: CommentsRefreshLogSignature?
+        private struct CommentsRefreshLogSignature: Equatable {
+            let sort: String
+            let itemCount: Int
+            let hasError: Bool
+            let isAnomaly: Bool
+        }
         private var appliedTopInset: CGFloat = 0
         private var lastAdjustmentToken: Int?
         private var pendingScrollAdjustment: VideoDetailScrollAdjustment?
@@ -601,14 +608,35 @@ private struct VideoDetailCommentRowHostView: View {
             let previousItemsByID = itemsByID
             itemsByID = newItemsByID
             let items = makeItems(store: store, itemsByID: newItemsByID)
-            PlayerMetricsLog.record(
-                .manifestStage, metricsID: props.diagnosticsMetricsID,
-                message: "commentsRefresh sort=\(store.selectedSort.rawValue)" + " items=\(items.count)"
-                    + " offset=\(Int(tableView?.contentOffset.y ?? 0))"
-                    + " size=\(Int(tableView?.contentSize.height ?? 0))"
-                    + " bounds=\(Int(tableView?.bounds.height ?? 0))"
-                    + " insetTop=\(Int(tableView?.contentInset.top ?? 0))"
-                    + " width=\(Int(tableView?.bounds.width ?? 0))")
+            let contentOffsetY = Int(tableView?.contentOffset.y ?? 0)
+            let contentHeight = Int(tableView?.contentSize.height ?? 0)
+            let boundsHeight = Int(tableView?.bounds.height ?? 0)
+            let insetTop = Int(tableView?.contentInset.top ?? 0)
+            let boundsWidth = Int(tableView?.bounds.width ?? 0)
+            let hasErrorItem = items.contains {
+                if case .error = $0 { return true }
+                return false
+            }
+            let isLayoutAnomaly =
+                (boundsWidth > 0 && contentHeight == 0 && !items.isEmpty)
+                || (contentOffsetY < -insetTop - 200)
+            let refreshLogSignature = CommentsRefreshLogSignature(
+                sort: store.selectedSort.rawValue,
+                itemCount: items.count,
+                hasError: hasErrorItem,
+                isAnomaly: isLayoutAnomaly)
+            if refreshLogSignature != lastLoggedCommentsRefreshSignature {
+                lastLoggedCommentsRefreshSignature = refreshLogSignature
+                PlayerMetricsLog.record(
+                    .manifestStage, metricsID: props.diagnosticsMetricsID,
+                    message: "commentsRefresh sort=\(store.selectedSort.rawValue)" + " items=\(items.count)"
+                        + " offset=\(contentOffsetY)"
+                        + " size=\(contentHeight)"
+                        + " bounds=\(boundsHeight)"
+                        + " insetTop=\(insetTop)"
+                        + " width=\(boundsWidth)"
+                        + (isLayoutAnomaly ? " anomaly=1" : ""))
+            }
             let sortChanged = lastSelectedSort != nil && lastSelectedSort != store.selectedSort
             let headerSignature = HeaderSignature(
                 replyCountText: store.replyCountText, selectedSort: store.selectedSort,
