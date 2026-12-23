@@ -1313,13 +1313,19 @@ import UIKit
                 debugStartRecoveryFrameObservation()
             }
         #endif
-        if LiveHLSFastStartPolicy.usesImmediatePlayback(
-            isDirectLiveHLS: isDirectLiveHLS, isLiveStream: source?.isLiveStream == true,
-            isStartupFastStartActive: isStartupFastStartActive) {
+        player.defaultRate = currentRate
+        let startsImmediately = isDirectLiveHLS
+            ? LiveHLSFastStartPolicy.usesImmediatePlayback(
+                isDirectLiveHLS: true, isLiveStream: source?.isLiveStream == true,
+                isStartupFastStartActive: isStartupFastStartActive)
+            : isStartupFastStartActive
+        if startsImmediately {
             player.playImmediately(atRate: currentRate)
-        } else if isDirectLiveHLS {
+        } else if player.rate > 0 {
+            if abs(player.rate - currentRate) > 0.001 { player.rate = currentRate }
+        } else {
             player.play()
-        } else { player.playImmediately(atRate: currentRate) }
+        }
         #if DEBUG
             debugObserveRecoveryStatus(
                 player.timeControlStatus, reason: player.reasonForWaitingToPlay?.rawValue, at: CACurrentMediaTime())
@@ -2246,7 +2252,7 @@ import UIKit
     }
 
     private func observeLayerReadyForDisplay(_ layer: AVPlayerLayer) {
-        layerReadyForDisplayObserver = layer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
+        layerReadyForDisplayObserver = layer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
             guard layer.isReadyForDisplay else { return }
             let layerIdentity = ObjectIdentifier(layer)
             Task { @MainActor [weak self] in
@@ -2258,7 +2264,7 @@ import UIKit
     }
     private func observeControllerReadyForDisplay(_ controller: AVPlayerViewController) {
         guard controllerReadyForDisplayObserver == nil else { return }
-        controllerReadyForDisplayObserver = controller.observe(\.isReadyForDisplay, options: [.new]) {
+        controllerReadyForDisplayObserver = controller.observe(\.isReadyForDisplay, options: [.initial, .new]) {
             [weak self] controller, _ in
             let controllerIdentity = ObjectIdentifier(controller)
             Task { @MainActor [weak self, weak controller] in
