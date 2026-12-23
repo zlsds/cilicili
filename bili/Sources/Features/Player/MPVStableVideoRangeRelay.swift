@@ -418,7 +418,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             return await sendError(502, reason: "Bad Gateway", to: connection)
         }
         let preferredPrimary = snapshot.1.flatMap { eligibleURLs.contains($0) ? $0 : nil } ?? eligibleURLs[0]
-        let fallbackURLs = eligibleURLs.filter { $0 != preferredPrimary }
+        // Keep full declared approvedURLs so a live epoch advance mid-GET can re-include
+        // candidates that were only excluded in an earlier epoch.
+        let fallbackURLs = scope.approvedURLs.filter { $0 != preferredPrimary }
         let chargeResume: @Sendable (UInt64) -> Bool = { [weak self] _ in
             guard let self else { return false }
             let now = CACurrentMediaTime()

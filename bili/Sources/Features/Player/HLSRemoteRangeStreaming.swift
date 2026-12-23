@@ -1331,6 +1331,7 @@ enum HLSRemoteRangeStreamer {
                             {
                                 episodeResumeCount = 0
                                 lastFailureAt = nil
+                                sameOriginRetriedURLs.removeAll(keepingCapacity: false)
                             }
                             if !didNotifyVerifiedLeg {
                                 didNotifyVerifiedLeg = true
@@ -1370,6 +1371,7 @@ enum HLSRemoteRangeStreamer {
                         {
                             episodeResumeCount = 0
                             lastFailureAt = nil
+                            sameOriginRetriedURLs.removeAll(keepingCapacity: false)
                         }
                         if !didNotifyVerifiedLeg {
                             didNotifyVerifiedLeg = true
@@ -1457,12 +1459,13 @@ enum HLSRemoteRangeStreamer {
 
             if let deterministicError = legError as? HLSRemoteDeterministicIdentityError {
                 identityPolicy?.onDeterministicIdentityFailure?(currentURL, legEpoch)
+                let latestEpochForNext = identityPolicy?.currentNetworkGeneration?() ?? legEpoch
                 if !didStartResponse {
                     let remaining = identityPolicy.map {
                         max(0, max($0.downstreamSilentDeadlineSeconds, 0.25) - (CACurrentMediaTime() - lastDownstreamByteAt))
                     } ?? 0
                     if identityPolicy != nil,
-                       hasEligibleAlternate(legEpoch),
+                       hasEligibleAlternate(latestEpochForNext),
                        episodeResumeCount < maxAllowedResumes,
                        remaining > 0.15
                     {
@@ -1481,7 +1484,7 @@ enum HLSRemoteRangeStreamer {
                 // only continue via an eligible verified alternate if strong identity is pinned.
                 if let identityPolicy,
                    pinnedStrongETag != nil,
-                   hasEligibleAlternate(legEpoch),
+                   hasEligibleAlternate(latestEpochForNext),
                    episodeResumeCount < maxAllowedResumes,
                    (max(identityPolicy.downstreamSilentDeadlineSeconds, 0.25) - (CACurrentMediaTime() - lastDownstreamByteAt)) > 0.15
                 {
@@ -1501,8 +1504,9 @@ enum HLSRemoteRangeStreamer {
             let surfacedLegError: Error = (legError as? HLSRemoteCleanTransportResetError)?.underlying ?? legError
 
             if !didStartResponse {
+                let latestEpochForNext = identityPolicy?.currentNetworkGeneration?() ?? legEpoch
                 if let identityPolicy,
-                   hasEligibleAlternate(legEpoch),
+                   hasEligibleAlternate(latestEpochForNext),
                    episodeResumeCount < maxAllowedResumes,
                    HLSBridgeRemoteFailure.reason(for: surfacedLegError).category != .cancelled
                 {
