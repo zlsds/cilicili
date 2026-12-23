@@ -901,9 +901,29 @@ extension BiliAPIClient {
                 })
             else { return false }
             return data.hasPlayableMediaQuality(fallbackQuality)
+                || hasPlayableAdvertisedHFRFallback(in: data, quality: fallbackQuality)
         }
         guard let fallbackQuality = nextLowerVideoQuality(after: requestedQuality) else { return true }
         return data.hasPlayableMediaQuality(fallbackQuality)
+    }
+    // Called only for the highest lower rung when the server explicitly excludes the target.
+    // A QN identifies this rendition; its source FPS is not a claim that it satisfies an exact HFR request.
+    nonisolated private static func hasPlayableAdvertisedHFRFallback(in data: PlayURLData, quality: Int,
+        codecFamily: VideoCodecFamily? = nil) -> Bool {
+        guard quality == 116 || quality == 74 else { return false }
+        func isRemoteURL(_ url: URL?) -> Bool {
+            guard let url, let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+                return false
+            }
+            return url.host?.isEmpty == false
+        }
+        return data.playVariants.contains { variant in
+            guard variant.quality == quality, variant.isHardwareDecodingCompatible, isRemoteURL(variant.videoURL),
+                let video = variant.videoStream, video.id == quality,
+                variant.audioStream != nil, isRemoteURL(variant.audioURL)
+            else { return false }
+            return codecFamily == nil || video.videoCodecFamily == codecFamily
+        }
     }
     nonisolated static func canUsePiliPlusCompatibilityResponse(_ data: PlayURLData, requestedQuality: Int) -> Bool {
         data.hasPlayableMediaQuality(requestedQuality) || canUseUnavailablePreferredStartupFallback(
@@ -988,6 +1008,7 @@ extension BiliAPIClient {
             })
         else { return true }
         return !hasPlayableDASHMedia(in: data, quality: fallbackQuality, codecFamily: requestedCodecFamily)
+            && !hasPlayableAdvertisedHFRFallback(in: data, quality: fallbackQuality, codecFamily: requestedCodecFamily)
     }
     nonisolated static func startupCandidateQuality(in data: PlayURLData, requestedQuality: Int) -> Int? {
         data.playVariants.filter { variant in
