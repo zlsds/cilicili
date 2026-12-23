@@ -757,6 +757,22 @@ nonisolated final class LiveStreamStartupHealthMemory: @unchecked Sendable {
             healthByRoute[key] = health
         }
     }
+    func clearProbeSuccess(for candidate: LiveStreamURLCandidate, expectedEpoch: LiveStreamNetworkEpoch? = nil) {
+        guard let key = routeKey(for: candidate) else { return }
+        let now = nowProvider()
+        lock.withLock {
+            let currentEpoch = networkEpochProvider()
+            guard expectedEpoch == nil || expectedEpoch == currentEpoch else { return }
+            purgeExpiredHealthLocked(now: now, currentEpoch: currentEpoch)
+            guard var health = healthByRoute[key], health.networkEpoch == currentEpoch else { return }
+            health.lastSuccess = nil
+            if health.consecutiveFailures == 0, health.slowStartCount == 0 {
+                healthByRoute[key] = nil
+            } else {
+                healthByRoute[key] = health
+            }
+        }
+    }
     func recordStartupResult(for candidate: LiveStreamURLCandidate, firstFrameMilliseconds: Int) {
         guard firstFrameMilliseconds >= 0, let key = routeKey(for: candidate) else { return }
         let now = nowProvider()
@@ -1273,6 +1289,8 @@ nonisolated enum LiveStreamCandidateFastProber {
         // and probe the remaining candidates without blindly returning the degraded route.
         if verificationStatus == .failed {
             healthMemory.recordStartupFailure(for: preferred, expectedEpoch: expectedEpoch)
+        } else {
+            healthMemory.clearProbeSuccess(for: preferred, expectedEpoch: expectedEpoch)
         }
         let remaining = Array(candidates.dropFirst())
         let fallbackOutcome = await raceCandidates(remaining)
