@@ -21,6 +21,9 @@ nonisolated enum MPVStableVideoRangeRelayPolicy {
     static let remoteStallTimeoutSeconds: TimeInterval = 1.6
     /// Hard total silence deadline from last verified downstream byte (`1.2s` margin below MPV `rw_timeout=6s`).
     static let downstreamSilentDeadlineSeconds: TimeInterval = 4.8
+    /// Decoupled CFNetwork safety fallback (NOT clamped to 1.6/4.8s) so local sink backpressure
+    /// never triggers a premature URLSession timeout; watchdog enforces 1.6/4.8s separately.
+    static let transportSafetyTimeoutSeconds: TimeInterval = 20.0
     static let stableProgressResetBytes: Int64 = 256 * 1024
     static let stableProgressResetSeconds: TimeInterval = 3.0
     /// Streaming resource timeout (7 days): prevents URLSession's shared 18s absolute cap
@@ -94,10 +97,10 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         var isStarted = false
         var nextConnectionID: UInt64 = 1
         var startContinuation: CheckedContinuation<URL, Error>?
-        var startDeadlineWorkItem: DispatchWorkItem?
+        var startDeadlineTask: Task<Void, Never>?
         var activeTasks: [UInt64: Task<Void, Never>] = [:]
         var activeConnections: [UInt64: NWConnection] = [:]
-        var headerTimeouts: [UInt64: DispatchWorkItem] = [:]
+        var headerTimeouts: [UInt64: Task<Void, Never>] = [:]
         var pinnedDescriptor: PinnedObjectDescriptor?
         var stickyURL: URL?
         var stickyEpoch: UInt64 = 0
@@ -136,12 +139,12 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     deinit { stop() }
 
     private func finishStart(_ result: Result<URL, Error>) {
-        let claimed = stateLock.withLock { state -> (CheckedContinuation<URL, Error>?, DispatchWorkItem?) in
+        let claimed = stateLock.withLock { state -> (CheckedContinuation<URL, Error>?, Task<Void, Never>?) in
             let cont = state.startContinuation
             state.startContinuation = nil
-            let item = state.startDeadlineWorkItem
-            state.startDeadlineWorkItem = nil
-            return (cont, item)
+            let task = state.startDeadlineTask
+            state.startDeadlineTask = nil
+            return (cont, task)
         }
         claimed.1?.cancel()
         claimed.0?.resume(with: result)
@@ -189,11 +192,11 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                     state.stickyEpoch = NetworkPathSnapshot.shared.networkGeneration
                     state.budgetEpoch = state.stickyEpoch
                     state.startContinuation = continuation
-                    let deadlineItem = DispatchWorkItem { [weak self] in
+                    state.startDeadlineTask = Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: remainingNanoseconds)
+                        guard !Task.isCancelled else { return }
                         self?.stop()
                     }
-                    state.startDeadlineWorkItem = deadlineItem
-                    queue.asyncAfter(deadline: .now() + .nanoseconds(Int(clamping: remainingNanoseconds)), execute: deadlineItem)
                     return true
                 }
                 guard shouldStart else {
@@ -233,7 +236,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
 
     func stop() {
         let toCancel = stateLock.withLock { state -> (
-            [Task<Void, Never>], [NWConnection], CheckedContinuation<URL, Error>?, DispatchWorkItem?, [DispatchWorkItem]
+            [Task<Void, Never>], [NWConnection], CheckedContinuation<URL, Error>?, Task<Void, Never>?, [Task<Void, Never>]
         ) in
             guard !state.isClosed else { return ([], [], nil, nil, []) }
             state.isClosed = true
@@ -245,9 +248,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             state.headerTimeouts.removeAll(keepingCapacity: false)
             let cont = state.startContinuation
             state.startContinuation = nil
-            let item = state.startDeadlineWorkItem
-            state.startDeadlineWorkItem = nil
-            return (tasks, conns, cont, item, hdrTimers)
+            let deadlineTask = state.startDeadlineTask
+            state.startDeadlineTask = nil
+            return (tasks, conns, cont, deadlineTask, hdrTimers)
         }
         toCancel.3?.cancel()
         toCancel.4.forEach { $0.cancel() }
@@ -268,9 +271,11 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             let id = state.nextConnectionID
             state.nextConnectionID &+= 1
             state.activeConnections[id] = connection
-            let timer = DispatchWorkItem { [weak self] in self?.releaseConnection(id) }
-            state.headerTimeouts[id] = timer
-            queue.asyncAfter(deadline: .now() + .nanoseconds(MPVStableVideoRangeRelayPolicy.headerReadTimeoutNanoseconds), execute: timer)
+            state.headerTimeouts[id] = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(MPVStableVideoRangeRelayPolicy.headerReadTimeoutNanoseconds))
+                guard !Task.isCancelled else { return }
+                self?.releaseConnection(id)
+            }
             return id
         }
         guard let id = acceptedID else { return connection.cancel() }
@@ -478,7 +483,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             stableProgressResetBytes: MPVStableVideoRangeRelayPolicy.stableProgressResetBytes,
             stableProgressResetSeconds: MPVStableVideoRangeRelayPolicy.stableProgressResetSeconds,
             stallTimeoutSeconds: MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds,
-            requestTimeoutSeconds: MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds,
+            requestTimeoutSeconds: MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds,
             currentNetworkGeneration: { NetworkPathSnapshot.shared.networkGeneration },
             nextAttemptSequence: nextSequence,
             isCandidateRejectedInEpoch: isCandidateRejected,
@@ -513,7 +518,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         guard !Task.isCancelled, let anchorURL = scope.approvedURLs.first else { return nil }
         let probeRange = HTTPByteRange(start: 0, endInclusive: 0)
         let req = HLSRemoteRangeStreamer.makeRangeRequest(
-            url: anchorURL, range: probeRange, headers: upstreamHeaders, forceIdentityEncoding: true)
+            url: anchorURL, range: probeRange, headers: upstreamHeaders, forceIdentityEncoding: true,
+            requestTimeoutInterval: Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds) / 1_000_000_000)
         let leg = transport.start(request: req)
         defer { leg.cancel() }
         guard let response = try? await leg.response(),
@@ -616,7 +622,7 @@ nonisolated private final class MPVRelayRangeTransport: NSObject, URLSessionData
         config.httpCookieAcceptPolicy = .never
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
-        config.timeoutIntervalForRequest = MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds
+        config.timeoutIntervalForRequest = MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds
         config.timeoutIntervalForResource = MPVStableVideoRangeRelayPolicy.streamingResourceTimeoutSeconds
         self.activeSession = URLSession(configuration: config, delegate: self, delegateQueue: queue)
     }
