@@ -89,6 +89,7 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
 /// and `DASHAudioRecovery` (no duplicated URLSession delegate, parser, or cache; `cacheLimit: 0`).
 nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     let scope: MPVStableVideoRangeRelayScope
+    private let metricsID: String?
     private let routePath: String
     private let upstreamHeaders: [String: String]
     private let listener: NWListener
@@ -104,9 +105,37 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         let contentType: String?
     }
 
+    /// Immutable non-sensitive aggregated telemetry snapshot for `relayStart`/`relayStop` logs.
+    nonisolated struct TelemetrySnapshot: Equatable, Sendable {
+        var startOutcome: String = "pending"
+        var fallbackReason: String = "none"
+        var backupState: String = "none"
+        var primaryCDN: String = "unknown"
+        var selectedCDN: String = "none"
+        var startElapsedMs: Int = 0
+        var getCount: Int = 0
+        var headCount: Int = 0
+        var errorCount: Int = 0
+        var resumes: Int = 0
+        var budgetDenied: Int = 0
+        var newEpochCount: Int = 0
+        var validatorRejects: Int = 0
+        var stickySwitches: Int = 0
+        var replenishes: Int = 0
+        func startLogMessage(isAutomatic: Bool) -> String {
+            "relayStart state=\(startOutcome) reason=\(fallbackReason) ms=\(startElapsedMs) primary=\(primaryCDN) selected=\(selectedCDN) auto=\(isAutomatic ? 1 : 0) backup=\(backupState)"
+        }
+        var stopLogMessage: String {
+            "relayStop state=\(startOutcome) reason=\(fallbackReason) get=\(getCount) head=\(headCount) err=\(errorCount) resumes=\(resumes) budgetDenied=\(budgetDenied) newEpoch=\(newEpochCount) validatorReject=\(validatorRejects) stickySwitch=\(stickySwitches) replenish=\(replenishes) selected=\(selectedCDN)"
+        }
+    }
+
     private struct State: Sendable {
         var isClosed = false
         var isStarted = false
+        var didLogStart = false
+        var didLogStop = false
+        var telemetry = TelemetrySnapshot()
         var nextConnectionID: UInt64 = 1
         var startContinuation: CheckedContinuation<URL, Error>?
         var startDeadlineTask: Task<Void, Never>?
@@ -131,9 +160,11 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     init(
         scope: MPVStableVideoRangeRelayScope,
         httpHeaders: [String: String],
-        transport: (any HLSRemoteRangeTransport)? = nil
+        transport: (any HLSRemoteRangeTransport)? = nil,
+        metricsID: String? = nil
     ) throws {
         self.scope = scope
+        self.metricsID = metricsID
         self.routePath = "/mpv-video/\(try Self.generateToken()).mp4"
         self.upstreamHeaders = DASHAudioRecovery.mediaHeaders(httpHeaders)
         self.listener = try NWListener(using: HLSLoopbackEndpointPolicy.tcpListenerParameters(), on: .any)
@@ -146,6 +177,55 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             self.transport = relayTransport
             self.ownedTransport = relayTransport
         }
+        let primaryCDN = RelatedPrefetchDiagnostics.cdnHostLabel(scope.approvedURLs.first?.host)
+        stateLock.withLock { $0.telemetry.primaryCDN = primaryCDN }
+    }
+
+    var telemetrySnapshot: TelemetrySnapshot {
+        stateLock.withLock { $0.telemetry }
+    }
+
+    private static func emitLog(metricsID: String?, message: String) {
+        guard let metricsID, !metricsID.isEmpty else { return }
+        Task { @MainActor in
+            PlayerMetricsLog.record(.manifestStage, metricsID: metricsID, message: message)
+        }
+    }
+
+    static func fallbackReasonCategory(for error: Error?) -> String {
+        guard let error else { return "preflightEmpty" }
+        if error is CancellationError { return "cancelled" }
+        if error is HLSRemoteDeterministicIdentityError { return "deterministicIdentity" }
+        if let failure = error as? HLSBridgeRemoteFailure {
+            switch failure.category {
+            case .rangeUnsupported: return "rangeUnsupported"
+            case .invalidResponse: return "invalidResponse"
+            case .serverUnavailable: return "serverUnavailable"
+            default: return "networkError"
+            }
+        }
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain {
+            if ns.code == URLError.cancelled.rawValue { return "cancelled" }
+            if ns.code == URLError.timedOut.rawValue { return "timeout" }
+            return "networkError"
+        }
+        return "networkError"
+    }
+
+    private func recordStartSummaryIfNeeded(
+        outcome: String, reason: String, selectedURL: URL?, elapsedMs: Int
+    ) {
+        let logLine: String? = stateLock.withLock { state in
+            guard !state.didLogStart else { return nil }
+            state.didLogStart = true
+            state.telemetry.startOutcome = outcome
+            state.telemetry.fallbackReason = reason
+            state.telemetry.startElapsedMs = max(0, elapsedMs)
+            state.telemetry.selectedCDN = selectedURL.map { RelatedPrefetchDiagnostics.cdnHostLabel($0.host) } ?? "none"
+            return state.telemetry.startLogMessage(isAutomatic: scope.isAutomaticSelection)
+        }
+        if let logLine { Self.emitLog(metricsID: metricsID, message: logLine) }
     }
 
     deinit { stop() }
@@ -168,6 +248,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     private struct ProbeResult: Sendable {
         var descriptor: PinnedObjectDescriptor?
         var rejectedPrimaryURL: URL?
+        var failureCategory: String = "none"
+        var backupState: String = "none"
     }
 
     private enum SingleProbeOutcome: Sendable {
@@ -184,7 +266,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         guard claimedStart else {
             throw CancellationError()
         }
-        let wholeStartDeadlineAt = CACurrentMediaTime() + (Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds) / 1_000_000_000)
+        let startClock = CACurrentMediaTime()
+        let wholeStartDeadlineAt = startClock + (Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds) / 1_000_000_000)
         // Probe the app-selected URL first under the fixed 2.5s total startup deadline.
         // In automatic mode only, a prompt terminal route/identity failure may try at most
         // one distinct declared backup candidate sequentially within the remaining budget.
@@ -199,11 +282,20 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             }
             if let outer = timed {
                 probeResult = outer
+            } else {
+                probeResult.failureCategory = "timeout"
             }
         } catch {
-            probeResult = ProbeResult()
+            probeResult = ProbeResult(failureCategory: Self.fallbackReasonCategory(for: error))
         }
+        stateLock.withLock { $0.telemetry.backupState = probeResult.backupState }
         guard let descriptor = probeResult.descriptor else {
+            let elapsedMs = Int(((CACurrentMediaTime() - startClock) * 1_000).rounded())
+            let isCancelled = probeResult.failureCategory == "cancelled" || Task.isCancelled
+            recordStartSummaryIfNeeded(
+                outcome: isCancelled ? "cancelled" : "directFallback",
+                reason: isCancelled ? "cancelled" : (probeResult.failureCategory == "none" ? "preflightEmpty" : probeResult.failureCategory),
+                selectedURL: nil, elapsedMs: elapsedMs)
             stop()
             throw PlayerEngineError.unsupportedMedia
         }
@@ -226,11 +318,17 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                         guard !Task.isCancelled, let self else { return }
                         // Atomically claim & nil startContinuation via finishStart; if `.ready` already won, no-op.
                         guard self.finishStart(.failure(CancellationError())) else { return }
+                        self.recordStartSummaryIfNeeded(
+                            outcome: "directFallback", reason: "timeout", selectedURL: nil,
+                            elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
                         self.stop()
                     }
                     return true
                 }
                 guard shouldStart else {
+                    self.recordStartSummaryIfNeeded(
+                        outcome: "cancelled", reason: "cancelled", selectedURL: nil,
+                        elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
                     continuation.resume(throwing: CancellationError())
                     return
                 }
@@ -242,18 +340,38 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                         guard !isClosed,
                               let port = self.listener.port,
                               let url = URL(string: "http://127.0.0.1:\(port.rawValue)\(self.routePath)") else {
+                            self.recordStartSummaryIfNeeded(
+                                outcome: "directFallback", reason: "listenerError", selectedURL: nil,
+                                elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
                             self.stop()
                             return
                         }
-                        self.finishStart(.success(url))
+                        if self.finishStart(.success(url)) {
+                            let startState = probeResult.backupState == "ok" ? "backupProbe" : "on"
+                            self.recordStartSummaryIfNeeded(
+                                outcome: startState, reason: "none", selectedURL: descriptor.anchorURL,
+                                elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
+                        }
                     case .failed(let error):
-                        self.finishStart(.failure(error))
+                        if self.finishStart(.failure(error)) {
+                            self.recordStartSummaryIfNeeded(
+                                outcome: "directFallback", reason: "listenerError", selectedURL: nil,
+                                elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
+                        }
                         self.stop()
                     case .waiting(let error):
-                        self.finishStart(.failure(error))
+                        if self.finishStart(.failure(error)) {
+                            self.recordStartSummaryIfNeeded(
+                                outcome: "directFallback", reason: "listenerError", selectedURL: nil,
+                                elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
+                        }
                         self.stop()
                     case .cancelled:
-                        self.finishStart(.failure(CancellationError()))
+                        if self.finishStart(.failure(CancellationError())) {
+                            self.recordStartSummaryIfNeeded(
+                                outcome: "cancelled", reason: "cancelled", selectedURL: nil,
+                                elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
+                        }
                     default: break
                     }
                 }
@@ -261,16 +379,26 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 listener.start(queue: queue)
             }
         } onCancel: {
+            self.recordStartSummaryIfNeeded(
+                outcome: "cancelled", reason: "cancelled", selectedURL: nil,
+                elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
             self.stop()
         }
     }
 
     func stop() {
         let toCancel = stateLock.withLock { state -> (
-            [Task<Void, Never>], [NWConnection], CheckedContinuation<URL, Error>?, Task<Void, Never>?, [Task<Void, Never>]
+            [Task<Void, Never>], [NWConnection], CheckedContinuation<URL, Error>?, Task<Void, Never>?, [Task<Void, Never>], String?
         ) in
-            guard !state.isClosed else { return ([], [], nil, nil, []) }
+            guard !state.isClosed else { return ([], [], nil, nil, [], nil) }
             state.isClosed = true
+            let stopLog: String?
+            if state.isStarted && !state.didLogStop {
+                state.didLogStop = true
+                stopLog = state.telemetry.stopLogMessage
+            } else {
+                stopLog = nil
+            }
             let tasks = Array(state.activeTasks.values)
             let conns = Array(state.activeConnections.values)
             let hdrTimers = Array(state.headerTimeouts.values)
@@ -281,7 +409,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             state.startContinuation = nil
             let deadlineTask = state.startDeadlineTask
             state.startDeadlineTask = nil
-            return (tasks, conns, cont, deadlineTask, hdrTimers)
+            return (tasks, conns, cont, deadlineTask, hdrTimers, stopLog)
         }
         toCancel.3?.cancel()
         toCancel.4.forEach { $0.cancel() }
@@ -292,6 +420,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         listener.newConnectionHandler = nil
         listener.cancel()
         ownedTransport?.invalidate()
+        if let stopLog = toCancel.5 { Self.emitLog(metricsID: metricsID, message: stopLog) }
     }
 
     private func handleConnection(_ connection: NWConnection) {
@@ -433,10 +562,12 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
 
         let sink = NWConnectionRangeSink(connection: connection)
         if request.method == "HEAD" {
+            stateLock.withLock { $0.telemetry.headCount += 1 }
             try? await sink.write(headerData)
             sink.close()
             return
         }
+        stateLock.withLock { $0.telemetry.getCount += 1 }
 
         let approvedSet = Set(scope.approvedURLs)
         let eligibleURLs = scope.approvedURLs.filter { snapshot.2[$0] != currentEpoch }
@@ -462,11 +593,14 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                     state.newEpochRescuesUsed += 1
                     state.lastEpochResetAt = now
                     state.totalSessionResumes = max(0, state.totalSessionResumes - 2)
+                    state.telemetry.newEpochCount += 1
                 }
                 guard state.totalSessionResumes < MPVStableVideoRangeRelayPolicy.maxTotalSessionResumes else {
+                    state.telemetry.budgetDenied += 1
                     return false
                 }
                 state.totalSessionResumes += 1
+                state.telemetry.resumes += 1
                 return true
             }
         }
@@ -479,9 +613,13 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                       legSequence >= state.stickySequence,
                       state.invalidCandidateEpochs[verifiedURL] != legEpoch
                 else { return }
+                if let previous = state.stickyURL, previous != verifiedURL {
+                    state.telemetry.stickySwitches += 1
+                }
                 state.stickyURL = verifiedURL
                 state.stickyEpoch = legEpoch
                 state.stickySequence = legSequence
+                state.telemetry.selectedCDN = RelatedPrefetchDiagnostics.cdnHostLabel(verifiedURL.host)
             }
         }
         let markCandidateRejected: @Sendable (URL, UInt64) -> Void = { [weak self] rejectedURL, legEpoch in
@@ -491,6 +629,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 guard !state.isClosed, legEpoch >= latestEpoch else { return }
                 if let existing = state.invalidCandidateEpochs[rejectedURL], legEpoch < existing { return }
                 state.invalidCandidateEpochs[rejectedURL] = legEpoch
+                state.telemetry.validatorRejects += 1
                 if state.stickyURL == rejectedURL && state.stickyEpoch == legEpoch {
                     state.stickyURL = nil
                 }
@@ -516,6 +655,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 else { return }
                 state.totalSessionResumes -= 1
                 state.lastReplenishAt = now
+                state.telemetry.replenishes += 1
             }
         }
         let policy = HLSRemoteIdentityPolicy(
@@ -565,34 +705,40 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     private func probeAnchor(deadlineAt: CFTimeInterval) async -> ProbeResult {
         guard !Task.isCancelled, !stateLock.withLock({ $0.isClosed }),
               let primaryURL = scope.approvedURLs.first
-        else { return ProbeResult() }
+        else { return ProbeResult(failureCategory: "preflightEmpty") }
 
         let primaryBudget = deadlineAt - CACurrentMediaTime()
-        guard primaryBudget > 0.05 else { return ProbeResult() }
+        guard primaryBudget > 0.05 else { return ProbeResult(failureCategory: "timeout") }
         let primaryOutcome = await probeSingle(url: primaryURL, timeoutSeconds: primaryBudget)
         switch primaryOutcome {
         case .success(let descriptor):
-            return ProbeResult(descriptor: descriptor, rejectedPrimaryURL: nil)
+            return ProbeResult(descriptor: descriptor, rejectedPrimaryURL: nil, failureCategory: "none", backupState: "none")
         case .failure(let error, let isDeterministicIdentity):
+            if isDeterministicIdentity {
+                stateLock.withLock { $0.telemetry.validatorRejects += 1 }
+            }
+            let primaryCategory = isDeterministicIdentity ? "deterministicIdentity" : Self.fallbackReasonCategory(for: error)
             let isClosed = stateLock.withLock { $0.isClosed }
             guard scope.isAutomaticSelection,
                   !Task.isCancelled,
                   !isClosed,
                   Self.canProbeBackupAfterPrimaryFailure(error: error, isCancelled: Task.isCancelled || isClosed),
                   let backupURL = scope.approvedURLs.dropFirst().first(where: { $0 != primaryURL && DASHAudioRecovery.accepts($0) })
-            else { return ProbeResult() }
+            else { return ProbeResult(failureCategory: primaryCategory) }
 
             let remaining = deadlineAt - CACurrentMediaTime()
             guard remaining >= MPVStableVideoRangeRelayPolicy.minimumBackupProbeRemainingSeconds else {
-                return ProbeResult()
+                return ProbeResult(failureCategory: primaryCategory)
             }
             let backupOutcome = await probeSingle(url: backupURL, timeoutSeconds: remaining)
             guard case .success(let backupDescriptor) = backupOutcome else {
-                return ProbeResult()
+                return ProbeResult(failureCategory: primaryCategory, backupState: "fail")
             }
             return ProbeResult(
                 descriptor: backupDescriptor,
-                rejectedPrimaryURL: isDeterministicIdentity ? primaryURL : nil)
+                rejectedPrimaryURL: isDeterministicIdentity ? primaryURL : nil,
+                failureCategory: "none",
+                backupState: "ok")
         }
     }
 
@@ -708,6 +854,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     private func sendError(
         _ statusCode: Int, reason: String, extraHeaders: [String: String] = [:], to connection: NWConnection
     ) async {
+        stateLock.withLock { $0.telemetry.errorCount += 1 }
         let built = HLSProxyHTTPResponseBuilder.errorResponse(statusCode: statusCode, reason: reason)
         var headerData = built.response.headerData
         if !extraHeaders.isEmpty, let end = headerData.range(of: Data("\r\n\r\n".utf8)) {

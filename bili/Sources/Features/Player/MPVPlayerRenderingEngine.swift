@@ -2107,13 +2107,17 @@ nonisolated struct MPVStartupMilestones {
             guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
 
             var resolvedPrimaryURLString = primaryURL.absoluteString
-            if MPVStableVideoRangeRelayPolicy.stored(),
-               let relayScope = MPVStableVideoRangeRelayScope.make(
-                   source: source,
-                   selectedVideoURL: primaryURL,
-                   sessionID: "\(source.metricsID)-\(generation)")
+            if !MPVStableVideoRangeRelayPolicy.stored() {
+                PlayerMetricsLog.record(
+                    .manifestStage, metricsID: source.metricsID,
+                    message: "relayStart state=directFallback reason=disabled primary=\(RelatedPrefetchDiagnostics.cdnHostLabel(primaryURL.host)) selected=none auto=\(source.cdnPreference == .automatic ? 1 : 0) backup=none")
+            } else if let relayScope = MPVStableVideoRangeRelayScope.make(
+                source: source,
+                selectedVideoURL: primaryURL,
+                sessionID: "\(source.metricsID)-\(generation)")
             {
-                let relay = try? MPVStableVideoRangeRelay(scope: relayScope, httpHeaders: source.httpHeaders)
+                let relay = try? MPVStableVideoRangeRelay(
+                    scope: relayScope, httpHeaders: source.httpHeaders, metricsID: source.metricsID)
                 if let relay {
                     self.videoRangeRelay = relay
                     do {
@@ -2129,7 +2133,15 @@ nonisolated struct MPVStartupMilestones {
                         if self.videoRangeRelay === relay { self.videoRangeRelay = nil }
                         guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
                     }
+                } else {
+                    PlayerMetricsLog.record(
+                        .manifestStage, metricsID: source.metricsID,
+                        message: "relayStart state=directFallback reason=initFailed primary=\(RelatedPrefetchDiagnostics.cdnHostLabel(primaryURL.host)) selected=none auto=\(source.cdnPreference == .automatic ? 1 : 0) backup=none")
                 }
+            } else {
+                PlayerMetricsLog.record(
+                    .manifestStage, metricsID: source.metricsID,
+                    message: "relayStart state=directFallback reason=scopeRejected primary=\(RelatedPrefetchDiagnostics.cdnHostLabel(primaryURL.host)) selected=none auto=\(source.cdnPreference == .automatic ? 1 : 0) backup=none")
             }
 
             guard !Task.isCancelled, isCurrentGeneration(generation) else {
