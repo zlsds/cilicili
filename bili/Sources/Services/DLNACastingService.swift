@@ -4,6 +4,7 @@ import Darwin
 import Foundation
 import Network
 import OSLog
+import os
 
 // MARK: - DLNA Models
 
@@ -1185,7 +1186,17 @@ private nonisolated final class DLNASSDPDiscoveryEngine: @unchecked Sendable {
     @Published private(set) var isCastLive = false
     @Published var usesLocalProxy = false
 
-    @Published private(set) var airPlayRouteName: String?
+    private nonisolated static let airPlayRouteActiveLock = OSAllocatedUnfairLock(initialState: false)
+    nonisolated static var isAirPlayRouteActiveSnapshot: Bool {
+        airPlayRouteActiveLock.withLock { $0 }
+    }
+
+    @Published private(set) var airPlayRouteName: String? {
+        didSet {
+            let isActive = airPlayRouteName != nil
+            Self.airPlayRouteActiveLock.withLock { $0 = isActive }
+        }
+    }
     var isAirPlayRouteActive: Bool { airPlayRouteName != nil }
     var isAnyCastActive: Bool { activeDevice != nil || isAirPlayRouteActive }
 

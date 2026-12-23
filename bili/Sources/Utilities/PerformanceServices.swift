@@ -16,6 +16,31 @@ enum VideoStartupPackageWarmupWaitResult: String, Sendable {
     case ready, timeout, missing, deferred
 }
 
+nonisolated enum StartupMediaWarmupGatePolicy {
+    static var hasLibmpv: Bool {
+        #if canImport(Libmpv)
+            true
+        #else
+            false
+        #endif
+    }
+    static func shouldSkipLocalHLSWarmup(
+        enginePreference: PlaybackEnginePreference,
+        hasLibmpv: Bool = Self.hasLibmpv,
+        isAirPlayRouteActive: Bool,
+        isHDRorDolby: Bool,
+        isLiveStream: Bool = false,
+        isAudioOnly: Bool = false,
+        requiresLocalHLS: Bool = false
+    ) -> Bool {
+        guard hasLibmpv, enginePreference == .mpv else { return false }
+        guard !requiresLocalHLS, !isAirPlayRouteActive, !isHDRorDolby, !isLiveStream, !isAudioOnly else {
+            return false
+        }
+        return true
+    }
+}
+
 nonisolated struct CloudHistoryReadIdentity: Hashable, Sendable {
     let accountMID, credentialVersion, privacyGeneration: Int
     let multiAccountEnabled: Bool
@@ -1138,6 +1163,24 @@ actor VideoPreloadCenter {
     private func scheduleStartupPackageWarmup(_ data: PlayURLData, bvid: String, cid: Int, preferredQuality: Int?,
         targetPreferredQuality: Int?, page: Int?, cdnPreference: PlaybackCDNPreference,
         mediaWarmupMode: VideoPreloadMediaWarmupMode, delay: TimeInterval = 0) {
+        let enginePreference = PlaybackEnginePreference.stored()
+        if enginePreference == .mpv {
+            let selectedVariant = Self.preferredPlayableVariant(
+                in: data.playVariants(cdnPreference: cdnPreference), preferredQuality: preferredQuality)
+            let isHDRorDolby = selectedVariant.map {
+                $0.dynamicRange.isHDR || $0.videoStream?.isDolbyVisionVideoCodec == true
+            } ?? false
+            if StartupMediaWarmupGatePolicy.shouldSkipLocalHLSWarmup(
+                enginePreference: enginePreference,
+                isAirPlayRouteActive: DLNACastSessionManager.isAirPlayRouteActiveSnapshot,
+                isHDRorDolby: isHDRorDolby)
+            {
+                PlayerMetricsLog.logger.info(
+                    "playInfoStartupWarmupSkipped reason=mpvEngine bvid=\(bvid, privacy: .public) preferred=\(preferredQuality ?? 0, privacy: .public)"
+                )
+                return
+            }
+        }
         let routePlanOnly =
             mediaWarmupMode.isRoutePlanOnly || shouldUseRoutePlanOnlyStartupWarmup(for: bvid, delay: delay)
             || shouldDowngradeStartupWarmupToRoutePlan(bvid: bvid)
