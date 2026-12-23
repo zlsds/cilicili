@@ -281,6 +281,7 @@ struct DailyPicksView: View {
     @Environment(\.restrictsHomeFeedLayoutToAdaptiveGrid) private var restrictsHomeFeedLayoutToAdaptiveGrid
     @Environment(\.rootTabScrollRequest) private var rootTabScrollRequest
     @Environment(\.videoCoverAspectRatio) private var videoCoverAspectRatio
+    @Environment(\.padGridColumnDensity) private var padGridColumnDensity
     @StateObject private var runtimeSettings = HomeRuntimeSettingsStore()
     @ObservedObject var viewModel: DailyPicksViewModel
     @Binding var detailPath: NavigationPath
@@ -310,7 +311,9 @@ struct DailyPicksView: View {
         viewportState.layoutMetrics(
             for: effectiveLayout,
             horizontalSizeClass: horizontalSizeClass,
-            coverAspectRatio: videoCoverAspectRatio)
+            coverAspectRatio: videoCoverAspectRatio,
+            padGridColumnDensity: padGridColumnDensity,
+            userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
     }
 
     private var preloadContext: HomeFeedPreloadContext {
@@ -683,10 +686,10 @@ struct DailyPicksView: View {
             }
         }
         .onGeometryChange(for: DailyPicksViewportGeometry.self) { geometry in
-            let safeSize = AdaptiveLayoutPolicy.safeContentSize(for: geometry)
+            let viewportSize = AdaptiveLayoutPolicy.gridViewportSize(for: geometry)
             return DailyPicksViewportGeometry(
-                safeWidth: safeSize.width,
-                viewportHeight: safeSize.height,
+                safeWidth: viewportSize.width,
+                viewportHeight: viewportSize.height,
                 trailingChromeClearance: AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: geometry))
         } action: { _, geometry in
             viewportState.updateFeedContainerWidth(geometry.safeWidth)
@@ -1282,6 +1285,7 @@ private struct DailyPicksVideoGroupGrid: View {
                     cardView(for: cell)
                 }
             }
+            .id(metrics.feedColumns.count)
             .adaptiveCenteredFeedContainer(
                 maxWidth: metrics.maxContentWidth,
                 horizontalInset: metrics.feedHorizontalPadding,

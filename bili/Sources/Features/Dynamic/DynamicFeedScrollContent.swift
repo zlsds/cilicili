@@ -7,19 +7,22 @@ nonisolated enum DynamicFeedLayoutGeometry {
         let columnCount: Int
     }
     static func resolve(
-        containerSize: CGSize, horizontalSizeClass: UserInterfaceSizeClass?, layoutMode: DynamicFeedLayoutMode
+        containerSize: CGSize, horizontalSizeClass: UserInterfaceSizeClass?, layoutMode: DynamicFeedLayoutMode,
+        padGridColumnDensity: PadGridColumnDensity = .defaultValue,
+        userInterfaceIdiom: UIUserInterfaceIdiom = .unspecified
     ) -> Metrics {
         let baseHorizontalInset = AdaptiveLayoutPolicy.horizontalInset(
             for: containerSize.width, horizontalSizeClass: horizontalSizeClass, containerHeight: containerSize.height,
             adaptiveEnabled: true)
         let usesRegularMultiColumn = layoutMode.usesMultiColumnFeed && horizontalSizeClass == .regular
+        let isPadGrid = usesRegularMultiColumn && userInterfaceIdiom == .pad
         let horizontalInset =
             usesRegularMultiColumn
             ? max(baseHorizontalInset, min(max(containerSize.width * 0.06, 28), 56))
             : baseHorizontalInset
         let maxWidth =
             layoutMode.usesMultiColumnFeed
-            ? (usesRegularMultiColumn
+            ? (usesRegularMultiColumn && !isPadGrid
                 ? min(AdaptiveLayoutPolicy.multiColumnFeedMaxWidth, 920)
                 : AdaptiveLayoutPolicy.multiColumnFeedMaxWidth)
             : AdaptiveLayoutPolicy.readingColumnMaxWidth
@@ -27,8 +30,13 @@ nonisolated enum DynamicFeedLayoutGeometry {
             containerWidth: containerSize.width, maxContentWidth: maxWidth, horizontalInset: horizontalInset)
         let rawColumnCount = AdaptiveLayoutPolicy.dynamicWaterfallColumnCount(
             containerWidth: containerSize.width, containerHeight: containerSize.height,
-            horizontalSizeClass: horizontalSizeClass, horizontalInset: horizontalInset, columnSpacing: 12)
-        let columnCount = usesRegularMultiColumn ? min(rawColumnCount, 2) : rawColumnCount
+            horizontalSizeClass: horizontalSizeClass, horizontalInset: horizontalInset, columnSpacing: 12,
+            padGridColumnDensity: padGridColumnDensity, userInterfaceIdiom: userInterfaceIdiom)
+        // Count only the actual feed width after the sidebar and content margins.
+        // Text-heavy cards need more space than video thumbnails to remain readable.
+        let readableCap = max(2, Int((contentWidth + 12) / 202))
+        let columnCount = isPadGrid ? min(rawColumnCount, readableCap)
+            : (usesRegularMultiColumn ? min(rawColumnCount, 2) : rawColumnCount)
         return Metrics(horizontalInset: horizontalInset, contentWidth: contentWidth, columnCount: columnCount)
     }
 }
@@ -47,6 +55,7 @@ struct DynamicInitialFeedContent: View {
 struct DynamicFeedScreenContent: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.padGridColumnDensity) private var padGridColumnDensity
     let api: BiliAPIClient
     let viewModel: DynamicViewModel
     let followingListStore: DynamicFollowingListStore?
@@ -60,7 +69,7 @@ struct DynamicFeedScreenContent: View {
     var titleState: FeedChromeTitleState?
     var body: some View {
         GeometryReader { proxy in
-            let safeSize = AdaptiveLayoutPolicy.safeContentSize(for: proxy)
+            let safeSize = AdaptiveLayoutPolicy.gridViewportSize(for: proxy)
             let trailingChromeClearance = AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: proxy)
             let usesSidebar =
                 isLoggedIn && followingListStore != nil
@@ -73,7 +82,8 @@ struct DynamicFeedScreenContent: View {
             let feedSize = DynamicFollowingRailLayoutPolicy.feedContainerSize(
                 totalSize: safeSize, usesSidebar: usesSidebar, sidebarWidth: sidebarWidth)
             let metrics = DynamicFeedLayoutGeometry.resolve(
-                containerSize: feedSize, horizontalSizeClass: horizontalSizeClass, layoutMode: layoutMode)
+                containerSize: feedSize, horizontalSizeClass: horizontalSizeClass, layoutMode: layoutMode,
+                padGridColumnDensity: padGridColumnDensity, userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
             HStack(spacing: 0) {
                 if usesSidebar, let followingListStore {
                     DynamicFollowingSidebar(
@@ -549,13 +559,15 @@ struct DynamicFeedFooter: View {
 
 struct DynamicFeedSkeletonScrollContent: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.padGridColumnDensity) private var padGridColumnDensity
     var layoutMode: DynamicFeedLayoutMode = LibraryStore.defaultDynamicFeedLayoutMode
     var body: some View {
         GeometryReader { proxy in
-            let safeSize = AdaptiveLayoutPolicy.safeContentSize(for: proxy)
+            let viewportSize = AdaptiveLayoutPolicy.gridViewportSize(for: proxy)
             let trailingChromeClearance = AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: proxy)
             let metrics = DynamicFeedLayoutGeometry.resolve(
-                containerSize: safeSize, horizontalSizeClass: horizontalSizeClass, layoutMode: layoutMode)
+                containerSize: viewportSize, horizontalSizeClass: horizontalSizeClass, layoutMode: layoutMode,
+                padGridColumnDensity: padGridColumnDensity, userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
             ScrollView {
                 DynamicFeedSkeletonContent(
                     layoutMode: layoutMode, contentWidth: metrics.contentWidth, columnCount: metrics.columnCount

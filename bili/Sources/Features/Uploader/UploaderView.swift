@@ -194,6 +194,7 @@ struct UploaderSpaceContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.videoCoverAspectRatio) private var videoCoverAspectRatio
+    @Environment(\.padGridColumnDensity) private var padGridColumnDensity
     @EnvironmentObject private var dependencies: AppDependencies
     let owner: VideoOwner
     @ObservedObject var viewModel: UploaderViewModel
@@ -223,7 +224,8 @@ struct UploaderSpaceContentView: View {
     private var metrics: HomeFeedLayoutMetrics {
         HomeFeedLayoutMetrics(
             mode: .doubleColumn, containerWidth: contentWidth, viewportHeight: viewportHeight,
-            horizontalSizeClass: horizontalSizeClass, coverAspectRatio: videoCoverAspectRatio)
+            horizontalSizeClass: horizontalSizeClass, coverAspectRatio: videoCoverAspectRatio,
+            padGridColumnDensity: padGridColumnDensity, userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
     }
     private var dynamicsContentWidth: CGFloat {
         AdaptiveLayoutPolicy.centeredContentWidth(
@@ -285,7 +287,7 @@ struct UploaderSpaceContentView: View {
             .frame(width: geometry.size.width, height: geometry.size.height)
             .onGeometryChange(for: UploaderViewportGeometry.self) { proxy in
                 UploaderViewportGeometry(
-                    safeSize: AdaptiveLayoutPolicy.safeContentSize(for: proxy),
+                    safeSize: AdaptiveLayoutPolicy.gridViewportSize(for: proxy),
                     trailingChromeClearance: AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: proxy))
             } action: { viewport in
                 let rounded = CGSize(width: viewport.safeSize.width, height: viewport.safeSize.height.rounded(.down))
@@ -984,7 +986,7 @@ private struct UploaderSpaceOverviewContent: View {
                             showsWatchLaterAction: true,
                             onActionFeedback: onActionFeedback)
                     }
-                }
+                }.id(metrics.feedColumns.count)
             }.padding(.horizontal, metrics.feedHorizontalPadding)
         }
     }

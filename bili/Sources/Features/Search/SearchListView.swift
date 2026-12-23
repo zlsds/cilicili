@@ -62,6 +62,7 @@ struct SearchListView: View {
     @Environment(\.rootTabScrollRequest) private var rootTabScrollRequest
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.padGridColumnDensity) private var padGridColumnDensity
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.appThemeTintFillColor) private var appTintFillColor
@@ -92,7 +93,9 @@ struct SearchListView: View {
             containerSize.width > 0
             ? AdaptiveLayoutPolicy.searchDiscoveryColumnCount(
                 containerWidth: containerSize.width, containerHeight: containerSize.height,
-                horizontalSizeClass: horizontalSizeClass, adaptiveEnabled: true) : 2
+                horizontalSizeClass: horizontalSizeClass, adaptiveEnabled: true,
+                padGridColumnDensity: padGridColumnDensity,
+                userInterfaceIdiom: UIDevice.current.userInterfaceIdiom) : 2
         return SearchPresentationPolicy.effectiveColumnCount(
             baseColumnCount: base, isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
     }
@@ -101,7 +104,8 @@ struct SearchListView: View {
             containerSize.width > 0
             ? AdaptiveLayoutPolicy.listCardColumnCount(
                 containerWidth: containerSize.width, containerHeight: containerSize.height,
-                horizontalSizeClass: horizontalSizeClass, adaptiveEnabled: true) : 1
+                horizontalSizeClass: horizontalSizeClass, adaptiveEnabled: true,
+                userInterfaceIdiom: UIDevice.current.userInterfaceIdiom) : 1
         return SearchPresentationPolicy.effectiveColumnCount(
             baseColumnCount: base, isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
     }
@@ -133,7 +137,7 @@ struct SearchListView: View {
             ).padding(.bottom, 18)
         }.onGeometryChange(for: SearchListViewportGeometry.self) { geometry in
             SearchListViewportGeometry(
-                safeSize: AdaptiveLayoutPolicy.safeContentSize(for: geometry),
+                safeSize: AdaptiveLayoutPolicy.gridViewportSize(for: geometry),
                 trailingChromeClearance: AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: geometry))
         } action: { _, geometry in
             let rounded = CGSize(width: geometry.safeSize.width, height: geometry.safeSize.height.rounded(.down))
@@ -322,7 +326,7 @@ struct SearchListView: View {
                             }.buttonStyle(SearchCardPressButtonStyle())
                                 .accessibilityLabel("热门搜索第 \(rank) 名，\(item.showName ?? item.keyword)")
                         }
-                    }
+                    }.id(discoveryColumns.count)
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -523,7 +527,7 @@ struct SearchLoadingList: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     var body: some View {
         GeometryReader { proxy in
-            let safeSize = AdaptiveLayoutPolicy.safeContentSize(for: proxy)
+            let safeSize = AdaptiveLayoutPolicy.gridViewportSize(for: proxy)
             let trailingChromeClearance = AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: proxy)
             let horizontalInset =
                 safeSize.width > 0
@@ -534,7 +538,8 @@ struct SearchLoadingList: View {
                 safeSize.width > 0
                 ? AdaptiveLayoutPolicy.listCardColumnCount(
                     containerWidth: safeSize.width, containerHeight: safeSize.height,
-                    horizontalSizeClass: horizontalSizeClass, adaptiveEnabled: true) : 1
+                    horizontalSizeClass: horizontalSizeClass, adaptiveEnabled: true,
+                    userInterfaceIdiom: UIDevice.current.userInterfaceIdiom) : 1
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     SearchLoadingContent(scope: .video, columnCount: columnCount)

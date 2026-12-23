@@ -166,6 +166,7 @@ struct RootRuntimeSettingsSnapshot: Equatable {
     var showsVideoCoverDurationBadges: Bool = VideoCoverDurationBadgeSettings.defaultIsEnabled
     var showsVideoCoverStats = false
     var videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
+    var padGridColumnDensity: PadGridColumnDensity = .defaultValue
     var oledPureBlackEnabled = false
     var liquidGlassStylePreference: AppLiquidGlassStylePreference = .defaultValue
     var darkModeCoverDimmingEnabled = false
@@ -193,6 +194,7 @@ extension RootRuntimeSettingsSnapshot {
             showsVideoCoverDurationBadges: libraryStore.showsVideoCoverDurationBadges,
             showsVideoCoverStats: libraryStore.showsVideoCoverStats,
             videoCoverAspectRatio: libraryStore.videoCoverAspectRatio,
+            padGridColumnDensity: libraryStore.padGridColumnDensity,
             oledPureBlackEnabled: libraryStore.oledPureBlackEnabled,
             liquidGlassStylePreference: libraryStore.liquidGlassStylePreference,
             darkModeCoverDimmingEnabled: libraryStore.darkModeCoverDimmingEnabled,

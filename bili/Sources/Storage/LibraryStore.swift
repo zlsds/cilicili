@@ -254,6 +254,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var showsVideoCoverDurationBadges = VideoCoverDurationBadgeSettings.defaultIsEnabled
     @Published private(set) var showsVideoCoverStats = false
     @Published private(set) var videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
+    @Published private(set) var padGridColumnDensity: PadGridColumnDensity = .defaultValue
     @Published private(set) var oledPureBlackEnabled = false
     @Published private(set) var darkModeCoverDimmingEnabled = false
     @Published private(set) var remoteImageDiagnosticsEnabled = RemoteImageDiagnosticsSettings.defaultIsEnabled
@@ -880,6 +881,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         showsVideoCoverStats = userDefaults.bool(forKey: VideoCoverStatsSettings.storageKey)
         videoCoverAspectRatio = VideoCoverAspectRatio.normalized(
             userDefaults.string(forKey: VideoCoverAspectRatio.storageKey))
+        padGridColumnDensity = PadGridColumnDensity.normalized(userDefaults.string(forKey: PadGridColumnDensity.storageKey))
         oledPureBlackEnabled = readBool(Self.oledPureBlackEnabledKey, default: false)
         darkModeCoverDimmingEnabled = readBool(Self.darkModeCoverDimmingEnabledKey, default: false)
         remoteImageDiagnosticsEnabled = readBool(
@@ -1670,6 +1672,9 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     }
     func setVideoCoverAspectRatio(_ aspectRatio: VideoCoverAspectRatio) {
         storeRaw(\.videoCoverAspectRatio, aspectRatio, key: VideoCoverAspectRatio.storageKey)
+    }
+    func setPadGridColumnDensity(_ density: PadGridColumnDensity) {
+        storeRaw(\.padGridColumnDensity, density, key: PadGridColumnDensity.storageKey)
     }
     func setOledPureBlackEnabled(_ isEnabled: Bool) {
         store(\.oledPureBlackEnabled, isEnabled, key: Self.oledPureBlackEnabledKey)

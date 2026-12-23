@@ -585,6 +585,7 @@ struct HomeFeedScreenContent: View {
     @Environment(\.openVideoOwnerRouteAction) private var openVideoOwnerRoute
     @Environment(\.restrictsHomeFeedLayoutToAdaptiveGrid) private var restrictsHomeFeedLayoutToAdaptiveGrid
     @Environment(\.videoCoverAspectRatio) private var videoCoverAspectRatio
+    @Environment(\.padGridColumnDensity) private var padGridColumnDensity
     @Environment(\.visibleHomePageOptions) private var visibleHomePageOptions
     @StateObject private var runtimeSettings = HomeRuntimeSettingsStore()
     @ObservedObject var viewModel: HomeViewModel
@@ -658,7 +659,8 @@ struct HomeFeedScreenContent: View {
     var body: some View {
         let layout = effectiveLayout
         let metrics = viewportState.layoutMetrics(
-            for: layout, horizontalSizeClass: horizontalSizeClass, coverAspectRatio: videoCoverAspectRatio)
+            for: layout, horizontalSizeClass: horizontalSizeClass, coverAspectRatio: videoCoverAspectRatio,
+            padGridColumnDensity: padGridColumnDensity, userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
         let prefetchProfile = HomeFeedCoverPrefetchProfile.make(
             layout: layout, metrics: metrics, displayScale: displayScale)
         let idiom = UIDevice.current.userInterfaceIdiom

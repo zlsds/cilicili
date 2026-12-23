@@ -95,6 +95,7 @@ struct DynamicView: View {
 struct DynamicContentRoot: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.padGridColumnDensity) private var padGridColumnDensity
     @Environment(\.isRootTabContent) private var isRootTabContent
     let api: BiliAPIClient
     let libraryStore: LibraryStore
@@ -156,7 +157,7 @@ struct DynamicContentRoot: View {
             choiceCount: choices.count)
 
         GeometryReader { proxy in
-            let safeSize = AdaptiveLayoutPolicy.safeContentSize(for: proxy)
+            let safeSize = AdaptiveLayoutPolicy.gridViewportSize(for: proxy)
             let trailingChromeClearance = AdaptiveLayoutPolicy.duoFoldedTrailingChromeClearance(for: proxy)
             let usesSidebar =
                 sessionStore.isLoggedIn && holder.followingListStore != nil
@@ -169,7 +170,8 @@ struct DynamicContentRoot: View {
             let feedSize = DynamicFollowingRailLayoutPolicy.feedContainerSize(
                 totalSize: safeSize, usesSidebar: usesSidebar, sidebarWidth: sidebarWidth)
             let metrics = DynamicFeedLayoutGeometry.resolve(
-                containerSize: feedSize, horizontalSizeClass: horizontalSizeClass, layoutMode: layoutMode)
+                containerSize: feedSize, horizontalSizeClass: horizontalSizeClass, layoutMode: layoutMode,
+                padGridColumnDensity: padGridColumnDensity, userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
 
             HStack(spacing: 0) {
                 if usesSidebar, let followingListStore = holder.followingListStore {
