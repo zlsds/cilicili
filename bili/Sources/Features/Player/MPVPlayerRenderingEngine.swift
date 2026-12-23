@@ -1579,6 +1579,7 @@ nonisolated struct MPVStartupMilestones {
     #if canImport(Libmpv)
         private nonisolated(unsafe) var runtime: MPVRuntimeBridge?
     #endif
+    private nonisolated(unsafe) var videoRangeRelay: MPVStableVideoRangeRelay?
 
     private var source: PlayerStreamSource?
     private var playbackGeneration = 0
@@ -1702,6 +1703,8 @@ nonisolated struct MPVStartupMilestones {
         if let audioRouteObserver {
             NotificationCenter.default.removeObserver(audioRouteObserver)
         }
+        videoRangeRelay?.stop()
+        videoRangeRelay = nil
         #if canImport(Libmpv)
             if let activeRuntime = runtime {
                 runtime = nil
@@ -2024,6 +2027,8 @@ nonisolated struct MPVStartupMilestones {
         let recoveryTracks = source.audioRecoveryTracks
         playbackGeneration &+= 1
         let generation = playbackGeneration
+        videoRangeRelay?.stop()
+        videoRangeRelay = nil
         registerAppLifecycleObserversIfNeeded()
 
         isStopped = false
@@ -2101,12 +2106,35 @@ nonisolated struct MPVStartupMilestones {
 
             guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
 
+            var resolvedPrimaryURLString = primaryURL.absoluteString
+            if MPVStableVideoRangeRelayPolicy.stored(),
+               let relayScope = MPVStableVideoRangeRelayScope.make(
+                   source: source,
+                   selectedVideoURL: primaryURL,
+                   sessionID: "\(source.metricsID)-\(generation)")
+            {
+                let relay = try? MPVStableVideoRangeRelay(scope: relayScope, httpHeaders: source.httpHeaders)
+                if let relay {
+                    do {
+                        let localRelayURL = try await relay.start()
+                        guard !Task.isCancelled, isCurrentGeneration(generation) else {
+                            relay.stop()
+                            return
+                        }
+                        self.videoRangeRelay = relay
+                        resolvedPrimaryURLString = localRelayURL.absoluteString
+                    } catch {
+                        relay.stop()
+                    }
+                }
+            }
+
             let headers = Self.mediaHTTPHeaderConfiguration(
                 referer: source.referer,
                 httpHeaders: source.httpHeaders)
             let effectiveAudio = resolvedMPVAudioState()
             let request = MPVLoadRequest(
-                primaryURL: primaryURL.absoluteString,
+                primaryURL: resolvedPrimaryURLString,
                 audioFiles: audioFiles,
                 fallbackAudio: recoveryTracks.isEmpty ? nil :
                     Array(recoveryTracks.flatMap(\.urls).dropFirst().map(\.absoluteString)),
@@ -2210,6 +2238,8 @@ nonisolated struct MPVStartupMilestones {
         removeAppLifecycleObservers()
         playbackGeneration &+= 1
         let stopGeneration = playbackGeneration
+        videoRangeRelay?.stop()
+        videoRangeRelay = nil
         isStopped = true
         hasLoadedOrLoadingMedia = false
         hasFileLoaded = false

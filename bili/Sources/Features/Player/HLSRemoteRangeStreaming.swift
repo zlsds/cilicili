@@ -649,6 +649,116 @@ enum HLSLoopbackEndpointPolicy {
     }
 }
 
+nonisolated struct HLSRemoteIdentityPolicy: Equatable, Sendable {
+    var expectedTotalLength: Int64?
+    var expectedStrongETag: String?
+    var requireStrongETagForResume = true
+    var requireStrict206 = true
+}
+
+nonisolated enum HLSRemoteObjectIdentityValidator {
+    struct ValidatedHeaders: Equatable, Sendable {
+        let statusCode: Int
+        let strongETag: String?
+        let totalLength: Int64?
+        let contentType: String?
+    }
+    static func strongQuotedETag(_ rawETag: String?) -> String? {
+        guard let candidate = OfflineVideoDownloadManager.normalizedStrongIfRangeETag(rawETag) else { return nil }
+        let bytes = Array(candidate.utf8)
+        guard bytes.count >= 3, bytes.first == 0x22, bytes.last == 0x22 else { return nil }
+        for b in bytes[1..<(bytes.count - 1)] {
+            guard b == 0x21 || (b >= 0x23 && b <= 0x7E) || b >= 0x80 else { return nil }
+        }
+        return candidate
+    }
+    static func strictContentRange(_ raw: String?) -> (range: HTTPByteRange, totalLength: Int64)? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              trimmed.utf8.count > 6,
+              trimmed.prefix(6).lowercased() == "bytes "
+        else { return nil }
+        let parts = trimmed.dropFirst(6).split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, let total = parseStrictUInt64(parts[1]), total > 0 else { return nil }
+        let bounds = parts[0].split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard bounds.count == 2,
+              let start = parseStrictUInt64(bounds[0]),
+              let end = parseStrictUInt64(bounds[1]),
+              start <= end, end < total
+        else { return nil }
+        return (HTTPByteRange(start: start, endInclusive: end), total)
+    }
+    private static func parseStrictUInt64<S: StringProtocol>(_ value: S) -> Int64? {
+        guard !value.isEmpty, value.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else { return nil }
+        return Int64(value)
+    }
+    static func isIdentityContentEncoding(_ raw: String?) -> Bool {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !trimmed.isEmpty else {
+            return true
+        }
+        return trimmed == "identity"
+    }
+    static func validateStrict(
+        _ response: URLResponse, requestedRange: HTTPByteRange, expectedTotalLength: Int64?,
+        expectedStrongETag: String?, requireStrongETag: Bool, requireStrict206: Bool = true
+    ) throws -> ValidatedHeaders {
+        guard let http = response as? HTTPURLResponse else {
+            throw HLSBridgeRemoteFailure.invalidRangeResponse(statusCode: 0, url: response.url, range: requestedRange)
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw HLSBridgeRemoteFailure.httpStatus(http.statusCode, url: http.url, range: requestedRange)
+        }
+        guard isIdentityContentEncoding(http.value(forHTTPHeaderField: "Content-Encoding")) else {
+            throw HLSBridgeRemoteFailure.invalidRangeResponse(
+                statusCode: http.statusCode, url: http.url, range: requestedRange)
+        }
+        let strongETag = strongQuotedETag(http.value(forHTTPHeaderField: "ETag"))
+        if let expectedStrongETag {
+            guard strongETag == expectedStrongETag else {
+                throw HLSBridgeRemoteFailure.invalidRangeResponse(
+                    statusCode: http.statusCode, url: http.url, range: requestedRange)
+            }
+        } else if requireStrongETag && strongETag == nil {
+            throw HLSBridgeRemoteFailure.invalidRangeResponse(
+                statusCode: http.statusCode, url: http.url, range: requestedRange)
+        }
+        let rawCL = http.value(forHTTPHeaderField: "Content-Length")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if http.statusCode == 206 {
+            guard let parsed = strictContentRange(http.value(forHTTPHeaderField: "Content-Range")),
+                  parsed.range == requestedRange,
+                  expectedTotalLength == nil || parsed.totalLength == expectedTotalLength
+            else {
+                throw HLSBridgeRemoteFailure.invalidRangeResponse(
+                    statusCode: 206, url: http.url, range: requestedRange)
+            }
+            if let rawCL, !rawCL.isEmpty, parseStrictUInt64(rawCL) != parsed.range.length {
+                throw HLSBridgeRemoteFailure.invalidRangeResponse(
+                    statusCode: 206, url: http.url, range: requestedRange)
+            }
+            return ValidatedHeaders(
+                statusCode: 206, strongETag: strongETag, totalLength: parsed.totalLength,
+                contentType: http.value(forHTTPHeaderField: "Content-Type"))
+        }
+        if http.statusCode == 200 && !requireStrict206 && requestedRange.start == 0 {
+            if let rawCL, !rawCL.isEmpty {
+                guard let len = parseStrictUInt64(rawCL), len == requestedRange.length,
+                      expectedTotalLength == nil || len == expectedTotalLength
+                else {
+                    throw HLSBridgeRemoteFailure.invalidRangeResponse(
+                        statusCode: 200, url: http.url, range: requestedRange)
+                }
+                return ValidatedHeaders(
+                    statusCode: 200, strongETag: strongETag, totalLength: len,
+                    contentType: http.value(forHTTPHeaderField: "Content-Type"))
+            }
+            return ValidatedHeaders(
+                statusCode: 200, strongETag: strongETag, totalLength: expectedTotalLength,
+                contentType: http.value(forHTTPHeaderField: "Content-Type"))
+        }
+        throw HLSBridgeRemoteFailure.invalidRangeResponse(
+            statusCode: http.statusCode, url: http.url, range: requestedRange)
+    }
+}
+
 enum HLSRemoteRangeResponseValidator {
     nonisolated static func validate(_ response: URLResponse, requestedRange: HTTPByteRange, url _: URL? = nil) throws {
         guard let httpResponse = response as? HTTPURLResponse else { return }
@@ -830,12 +940,21 @@ enum HLSRemoteRangeStreamer {
             throw HLSRangeLocalConnectionError(underlying: error)
         }
     }
-    private nonisolated static func makeRangeRequest(url: URL, range: HTTPByteRange, headers: [String: String]
+    nonisolated static func makeRangeRequest(
+        url: URL, range: HTTPByteRange, headers: [String: String],
+        ifRangeStrongETag: String? = nil, forceIdentityEncoding: Bool = false
     ) -> URLRequest {
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.timeoutInterval = range.length > 1_500_000 ? 3.2 : 2.0
         headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
+        if forceIdentityEncoding {
+            request.httpShouldHandleCookies = false
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        }
+        if let etag = ifRangeStrongETag, HLSRemoteObjectIdentityValidator.strongQuotedETag(etag) != nil {
+            request.setValue(etag, forHTTPHeaderField: "If-Range")
+        }
         request.setValue("bytes=\(range.start)-\(range.endInclusive)", forHTTPHeaderField: "Range")
         return request
     }
@@ -881,10 +1000,11 @@ enum HLSRemoteRangeStreamer {
         transport: any HLSRemoteRangeTransport = HLSRemoteRangeSystemTransport.shared,
         stallCheckIntervalNanoseconds: UInt64 = 200_000_000,
         stallTimeoutOverrideSeconds: TimeInterval? = nil,
+        identityPolicy: HLSRemoteIdentityPolicy? = nil,
         onFirstByteReceived: (@Sendable (URL, Int, Double, CFTimeInterval) -> Void)? = nil,
         onFirstChunkSent: (@Sendable (Int) async -> Void)? = nil) async throws -> StreamResult {
         let allURLs = ([url] + fallbackURLs).removingDuplicates()
-        let cacheCollector = VideoRangeStreamCacheCollector(range: range, cacheLimit: cacheLimit)
+        let cacheCollector = cacheLimit > 0 ? VideoRangeStreamCacheCollector(range: range, cacheLimit: cacheLimit) : nil
         let chunkSize = HLSRemoteRangeStreamer.clampedStartupChunkSize(startupChunkSize)
         let overallStart = CACurrentMediaTime()
 
@@ -897,6 +1017,8 @@ enum HLSRemoteRangeStreamer {
         var stalledURLs: [URL] = []
         var lastLegBytes: Int64 = 0
         var lastResponderURL: URL?
+        var pinnedStrongETag = identityPolicy?.expectedStrongETag
+        var pinnedTotalLength = identityPolicy?.expectedTotalLength
 
         while true {
             try Task.checkCancellation()
@@ -908,7 +1030,10 @@ enum HLSRemoteRangeStreamer {
             let currentURL = allURLs[activeURLIndex]
             let hasAlternateSource = allURLs.count > 1
             let legStart = CACurrentMediaTime()
-            let request = makeRangeRequest(url: currentURL, range: legRange, headers: headers)
+            let request = makeRangeRequest(
+                url: currentURL, range: legRange, headers: headers,
+                ifRangeStrongETag: identityPolicy != nil ? pinnedStrongETag : nil,
+                forceIdentityEncoding: identityPolicy != nil)
             let legStream = transport.start(request: request)
             let watchdogState = LegWatchdogState(startedAt: legStart)
             let stallTimeout = stallTimeoutOverrideSeconds
@@ -970,7 +1095,20 @@ enum HLSRemoteRangeStreamer {
                         }
                         throw error
                     }
-                    try HLSRemoteRangeResponseValidator.validate(response, requestedRange: legRange, url: currentURL)
+                    if let identityPolicy {
+                        let isContinuation = totalBodyBytesSent > 0
+                        let validated = try HLSRemoteObjectIdentityValidator.validateStrict(
+                            response,
+                            requestedRange: legRange,
+                            expectedTotalLength: pinnedTotalLength,
+                            expectedStrongETag: pinnedStrongETag,
+                            requireStrongETag: isContinuation && identityPolicy.requireStrongETagForResume,
+                            requireStrict206: identityPolicy.requireStrict206 || isContinuation)
+                        if pinnedStrongETag == nil { pinnedStrongETag = validated.strongETag }
+                        if pinnedTotalLength == nil { pinnedTotalLength = validated.totalLength }
+                    } else {
+                        try HLSRemoteRangeResponseValidator.validate(response, requestedRange: legRange, url: currentURL)
+                    }
                     lastResponderURL = response.url
                     watchdogState.recordBytes(0, at: CACurrentMediaTime())
 
@@ -1084,8 +1222,22 @@ enum HLSRemoteRangeStreamer {
             }
 
             if !didStartResponse {
+                if identityPolicy != nil, hasAlternateSource, resumeCount < HLSMidStreamResumePolicy.maxMidStreamResumes,
+                   HLSBridgeRemoteFailure.reason(for: legError).category != .cancelled
+                {
+                    stalledURLs.append(currentURL)
+                    resumeCount += 1
+                    activeURLIndex = (activeURLIndex + 1) % allURLs.count
+                    continue
+                }
                 cacheCollector?.cancel()
                 throw legError
+            }
+
+            if let identityPolicy, identityPolicy.requireStrongETagForResume, pinnedStrongETag == nil {
+                cacheCollector?.cancel()
+                sink.close()
+                throw HLSRangeStreamError.responseAlreadyStarted(legError)
             }
 
             let canResume = HLSMidStreamResumePolicy.canResumeMidStream(
