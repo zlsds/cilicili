@@ -1,5 +1,7 @@
 import Foundation
 import Network
+import os
+import QuartzCore
 import Security
 
 /// Feature gate for the opt-in MPV video-only stable HTTP Range relay.
@@ -12,7 +14,10 @@ nonisolated enum MPVStableVideoRangeRelayPolicy {
     static let maxTotalSessionResumes = 6
     static let maxRedirects = 5
     static let preflightTimeoutNanoseconds: UInt64 = 2_500_000_000
-    static let remoteStallTimeoutSeconds: TimeInterval = 10.0
+    /// Strictly below downstream MPV `stream-lavf-o` `rw_timeout=6s` (shared audio/video, untouched).
+    static let remoteStallTimeoutSeconds: TimeInterval = 2.2
+    /// Total fault-relative recovery budget leaving margin before downstream MPV `rw_timeout=6s`.
+    static let recoveryBudgetSeconds: TimeInterval = 4.2
     /// Streaming resource timeout (7 days): prevents URLSession's shared 18s absolute cap
     /// from aborting healthy long-lived buffered/backpressured MPV video downloads.
     static let streamingResourceTimeoutSeconds: TimeInterval = 604_800
@@ -81,6 +86,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     private struct State: Sendable {
         var isClosed = false
         var isStarted = false
+        var startContinuation: CheckedContinuation<URL, Error>?
+        var startDeadlineWorkItem: DispatchWorkItem?
         var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
         var activeConnections: [ObjectIdentifier: NWConnection] = [:]
         var pinnedDescriptor: PinnedObjectDescriptor?
@@ -125,6 +132,18 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
 
     deinit { stop() }
 
+    private func finishStart(_ result: Result<URL, Error>) {
+        let claimed = stateLock.withLock { state -> (CheckedContinuation<URL, Error>?, DispatchWorkItem?) in
+            let cont = state.startContinuation
+            state.startContinuation = nil
+            let item = state.startDeadlineWorkItem
+            state.startDeadlineWorkItem = nil
+            return (cont, item)
+        }
+        claimed.1?.cancel()
+        claimed.0?.resume(with: result)
+    }
+
     func start() async throws -> URL {
         let claimedStart = stateLock.withLock { state -> Bool in
             guard !state.isClosed, !state.isStarted else { return false }
@@ -134,6 +153,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         guard claimedStart else {
             throw CancellationError()
         }
+        let wholeStartDeadlineAt = CACurrentMediaTime() + (Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds) / 1_000_000_000)
         // Probe the approved anchor URL once with a strict short total deadline before opening
         // the loopback listener. If it fails or lacks a strong quoted ETag + valid total, fail
         // closed so MPV falls back to the unchanged direct path (for the current generation only).
@@ -156,55 +176,74 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             stop()
             throw PlayerEngineError.unsupportedMedia
         }
-        let canStart = stateLock.withLock { state -> Bool in
-            guard !state.isClosed, state.pinnedDescriptor == nil else { return false }
-            state.pinnedDescriptor = descriptor
-            state.stickyURL = descriptor.anchorURL
-            return true
-        }
-        guard canStart else {
-            throw CancellationError()
-        }
-        return try await withCheckedThrowingContinuation { continuation in
-            let resumed = OSAllocatedUnfairLock(initialState: false)
-            func resumeOnce(_ result: Result<URL, Error>) {
-                guard resumed.withLock({ guard !$0 else { return false }; $0 = true; return true }) else { return }
-                continuation.resume(with: result)
-            }
-            listener.stateUpdateHandler = { [weak self] state in
-                guard let self else { return resumeOnce(.failure(PlayerEngineError.unsupportedMedia)) }
-                switch state {
-                case .ready:
-                    let isClosed = self.stateLock.withLock { $0.isClosed }
-                    guard !isClosed,
-                          let port = self.listener.port,
-                          let url = URL(string: "http://127.0.0.1:\(port.rawValue)\(self.routePath)") else {
-                        self.stop()
-                        return resumeOnce(.failure(CancellationError()))
+        let remainingNanoseconds = UInt64(max(0.05, wholeStartDeadlineAt - CACurrentMediaTime()) * 1_000_000_000)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let shouldStart = stateLock.withLock { state -> Bool in
+                    guard !state.isClosed, !Task.isCancelled, state.pinnedDescriptor == nil else { return false }
+                    state.pinnedDescriptor = descriptor
+                    state.stickyURL = descriptor.anchorURL
+                    state.startContinuation = continuation
+                    let deadlineItem = DispatchWorkItem { [weak self] in
+                        self?.stop()
                     }
-                    resumeOnce(.success(url))
-                case .failed(let error):
-                    self.stop()
-                    resumeOnce(.failure(error))
-                case .cancelled:
-                    resumeOnce(.failure(CancellationError()))
-                default: break
+                    state.startDeadlineWorkItem = deadlineItem
+                    queue.asyncAfter(deadline: .now() + .nanoseconds(Int(clamping: remainingNanoseconds)), execute: deadlineItem)
+                    return true
                 }
+                guard shouldStart else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                listener.stateUpdateHandler = { [weak self] state in
+                    guard let self else { return }
+                    switch state {
+                    case .ready:
+                        let isClosed = self.stateLock.withLock { $0.isClosed }
+                        guard !isClosed,
+                              let port = self.listener.port,
+                              let url = URL(string: "http://127.0.0.1:\(port.rawValue)\(self.routePath)") else {
+                            self.stop()
+                            return
+                        }
+                        self.finishStart(.success(url))
+                    case .failed(let error):
+                        self.finishStart(.failure(error))
+                        self.stop()
+                    case .waiting(let error):
+                        self.finishStart(.failure(error))
+                        self.stop()
+                    case .cancelled:
+                        self.finishStart(.failure(CancellationError()))
+                    default: break
+                    }
+                }
+                listener.newConnectionHandler = { [weak self] in self?.handleConnection($0) }
+                listener.start(queue: queue)
             }
-            listener.newConnectionHandler = { [weak self] in self?.handleConnection($0) }
-            listener.start(queue: queue)
+        } onCancel: {
+            self.stop()
         }
     }
 
     func stop() {
-        let toCancel = stateLock.withLock { state -> ([Task<Void, Never>], [NWConnection]) in
-            guard !state.isClosed else { return ([], []) }
+        let toCancel = stateLock.withLock { state -> (
+            [Task<Void, Never>], [NWConnection], CheckedContinuation<URL, Error>?, DispatchWorkItem?
+        ) in
+            guard !state.isClosed else { return ([], [], nil, nil) }
             state.isClosed = true
-            let pair = (Array(state.activeTasks.values), Array(state.activeConnections.values))
+            let tasks = Array(state.activeTasks.values)
+            let conns = Array(state.activeConnections.values)
             state.activeTasks.removeAll(keepingCapacity: false)
             state.activeConnections.removeAll(keepingCapacity: false)
-            return pair
+            let cont = state.startContinuation
+            state.startContinuation = nil
+            let item = state.startDeadlineWorkItem
+            state.startDeadlineWorkItem = nil
+            return (tasks, conns, cont, item)
         }
+        toCancel.3?.cancel()
+        toCancel.2?.resume(throwing: CancellationError())
         toCancel.0.forEach { $0.cancel() }
         toCancel.1.forEach { $0.stateUpdateHandler = nil; $0.cancel() }
         listener.stateUpdateHandler = nil
@@ -307,20 +346,38 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
 
         let preferredPrimary = snapshot.1.flatMap { scope.approvedURLs.contains($0) ? $0 : nil } ?? descriptor.anchorURL
         let fallbackURLs = scope.approvedURLs.filter { $0 != preferredPrimary }
-        let remainingSessionResumes = max(0, MPVStableVideoRangeRelayPolicy.maxTotalSessionResumes - snapshot.2)
+        let approvedSet = Set(scope.approvedURLs)
+        let chargeResume: @Sendable () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return self.stateLock.withLock { state in
+                guard !state.isClosed, state.totalSessionResumes < MPVStableVideoRangeRelayPolicy.maxTotalSessionResumes
+                else { return false }
+                state.totalSessionResumes += 1
+                return true
+            }
+        }
+        let markSticky: @Sendable (URL) -> Void = { [weak self] verifiedURL in
+            guard let self, approvedSet.contains(verifiedURL) else { return }
+            self.stateLock.withLock { state in
+                if !state.isClosed { state.stickyURL = verifiedURL }
+            }
+        }
         let policy = HLSRemoteIdentityPolicy(
             expectedTotalLength: descriptor.totalLength,
             expectedStrongETag: descriptor.strongETag,
             requireStrongETagForResume: true,
             requireStrict206: true,
-            recoveryBudgetSeconds: HLSMidStreamResumePolicy.totalResumeBudgetSeconds,
+            recoveryBudgetSeconds: MPVStableVideoRangeRelayPolicy.recoveryBudgetSeconds,
             disableProgressSlowdown: true,
             recordGlobalPaceMetrics: false,
-            maxResumes: min(HLSMidStreamResumePolicy.maxMidStreamResumes, remainingSessionResumes),
-            stallTimeoutSeconds: MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds)
+            maxResumes: HLSMidStreamResumePolicy.maxMidStreamResumes,
+            stallTimeoutSeconds: MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds,
+            requestTimeoutSeconds: MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds,
+            onBeforeResumeAttempt: chargeResume,
+            onVerifiedLegDelivered: markSticky)
         do {
             // Cache intentionally omitted (cacheLimit: 0): VideoRangeCache.shared keys by URL path only.
-            let result = try await HLSRemoteRangeStreamer.streamResilient(
+            _ = try await HLSRemoteRangeStreamer.streamResilient(
                 range: resolved,
                 from: preferredPrimary,
                 fallbackURLs: fallbackURLs,
@@ -332,14 +389,6 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 paceMeter: localPaceMeter,
                 transport: transport,
                 identityPolicy: policy)
-            stateLock.withLock { state in
-                state.totalSessionResumes = min(
-                    MPVStableVideoRangeRelayPolicy.maxTotalSessionResumes,
-                    state.totalSessionResumes + result.resumedCount)
-                if scope.approvedURLs.contains(result.finalSourceURL) {
-                    state.stickyURL = result.finalSourceURL
-                }
-            }
         } catch HLSRangeStreamError.responseAlreadyStarted {
             sink.close()
         } catch is CancellationError {
