@@ -1274,6 +1274,23 @@ extension BiliAPIClient {
                 credentialVersion: snapshot.playbackCredentialVersion, cookieHeader: snapshot.cookieHeader)
         }
     }
+    /// Removes a single entry from cloud Watch History without bumping Watch Later's revision counter.
+    nonisolated func deleteHistoryItem(kid: String, context: LibraryManagementContext) async throws {
+        guard context.purpose == .historyRead, context.snapshot.currentUserMID != nil,
+            context.snapshot.csrfToken?.isEmpty == false,
+            let trimmedKID = AccountHistoryDeleteKey.resolve(historyRawKID: kid) else {
+            throw BiliAPIError.missingPayload
+        }
+        guard await isCurrentLibraryContext(context) else { throw CancellationError() }
+        var body = ["kid": trimmedKID]
+        body["csrf"] = context.snapshot.csrfToken
+        try await postFormOK(
+            path: "/x/v2/history/delete",
+            body: body,
+            referer: "https://www.bilibili.com/account/history",
+            cookieHeader: context.snapshot.cookieHeader)
+        guard await isCurrentLibraryContext(context) else { throw CancellationError() }
+    }
     nonisolated func fetchManagedFavoriteFolder(id: Int, context: LibraryManagementContext) async throws
         -> FavoriteFolder {
         guard await isCurrentLibraryContext(context) else { throw CancellationError() }

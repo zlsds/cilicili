@@ -79,6 +79,10 @@ nonisolated enum MineAccountStatPolicy {
             loggedIn = snapshot.isLoggedIn
         }
     }
+    // A row must authorize against the identity that displayed it, never a new current account.
+    private(set) var historyDisplayToken = UUID()
+    @Published private(set) var deletingHistoryID: String?
+    private var lastHistoryValidation: ContinuousClock.Instant?
     private var historyReadID: AccountReadID?
     private var historyReadGeneration = 0
     var visibleAccountHistory: [AccountVideoEntry] {
@@ -87,6 +91,7 @@ nonisolated enum MineAccountStatPolicy {
     private func synchronizeHistoryIdentity(_ identity: AccountReadID) {
         guard historyReadID != identity else { return }
         historyReadID = identity
+        invalidateHistoryDisplay()
         historyReadGeneration &+= 1
         accountHistory = []
         historyCursor = nil
@@ -218,6 +223,44 @@ nonisolated enum MineAccountStatPolicy {
         isLoadingAccountStats = false
         if clearCache { cachedAccountStatsByMID.removeAll() }
     }
+    private func invalidateHistoryDisplay() {
+        historyDisplayToken = UUID()
+        deletingHistoryID = nil
+        lastHistoryValidation = nil
+    }
+    func refreshHistoryOnEntry() async {
+        let identity = AccountReadID(api.requestSnapshot(purpose: .historyRead))
+        if historyReadID == identity, historyState == .loaded,
+            let lastHistoryValidation, lastHistoryValidation.duration(to: .now) < .seconds(30) {
+            return
+        }
+        await refreshHistory()
+    }
+    func deleteHistoryEntry(_ entry: AccountVideoEntry, displayToken: UUID) async -> Result<Void, Error> {
+        let snapshot = api.requestSnapshot(purpose: .historyRead)
+        let identity = AccountReadID(snapshot)
+        guard displayToken == historyDisplayToken, historyReadID == identity,
+            snapshot.isLoggedIn, snapshot.currentUserMID != nil, snapshot.csrfToken?.isEmpty == false,
+            deletingHistoryID == nil, let kid = entry.historyDeleteKID,
+            accountHistory.contains(where: { $0.id == entry.id && $0.historyDeleteKID == kid })
+        else { return .failure(CancellationError()) }
+        deletingHistoryID = entry.id
+        defer { if displayToken == historyDisplayToken { deletingHistoryID = nil } }
+        do {
+            let context = LibraryManagementContext(purpose: .historyRead, snapshot: snapshot)
+            try await api.deleteHistoryItem(kid: kid, context: context)
+            guard displayToken == historyDisplayToken, historyReadID == identity,
+                AccountReadID(api.requestSnapshot(purpose: .historyRead)) == identity
+            else { throw CancellationError() }
+            // Do not let an older GET/pagination put the deleted row back.
+            historyReadGeneration &+= 1
+            accountHistory.removeAll { $0.historyDeleteKID == kid }
+            historyState = .loaded
+            historyLoadMoreState = .idle
+            lastHistoryValidation = nil
+            return .success(())
+        } catch { return .failure(error) }
+    }
     func refreshHistory() async {
         let snapshot = api.requestSnapshot(purpose: .historyRead)
         let identity = AccountReadID(snapshot)
@@ -231,6 +274,7 @@ nonisolated enum MineAccountStatPolicy {
             let page = try await api.fetchAccountHistoryPage(pageSize: accountLibraryPageSize, identity: snapshot)
             try Task.checkCancellation()
             guard currentHistoryRead(identity, generation: generation) else { return }
+            lastHistoryValidation = .now
             accountHistory = Self.uniqued(page.entries)
             historyCursor = page.nextHistoryCursor
             historyHasMore = page.hasMore
@@ -581,6 +625,7 @@ nonisolated enum MineAccountStatPolicy {
     private func resetAccountLibraryState() {
         historyReadGeneration &+= 1
         historyReadID = nil
+        invalidateHistoryDisplay()
         accountHistory = []
         accountWatchLater = []
         historyLoadMoreState = .idle
