@@ -13,6 +13,8 @@ nonisolated enum MPVStableVideoRangeRelayPolicy {
     static let maxHeaderBytes = 64 * 1024
     static let headerReadTimeoutNanoseconds: Int = 3_000_000_000
     static let maxTotalSessionResumes = 8
+    static let maxNewEpochRescues = 2
+    static let budgetReplenishCooldownSeconds: TimeInterval = 10.0
     static let maxRedirects = 5
     static let preflightTimeoutNanoseconds: UInt64 = 2_500_000_000
     /// Per-leg idle stall timeout (leaves 3.2s failover headroom inside `downstreamSilentDeadlineSeconds`).
@@ -98,7 +100,15 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         var headerTimeouts: [UInt64: DispatchWorkItem] = [:]
         var pinnedDescriptor: PinnedObjectDescriptor?
         var stickyURL: URL?
+        var stickyEpoch: UInt64 = 0
+        var stickySequence: UInt64 = 0
+        var nextAttemptSequence: UInt64 = 0
+        var budgetEpoch: UInt64 = 0
         var totalSessionResumes = 0
+        var lastReplenishAt: CFTimeInterval = 0
+        var lastEpochResetAt: CFTimeInterval = 0
+        var newEpochRescuesUsed = 0
+        var invalidCandidateEpochs: [URL: UInt64] = [:]
     }
     private let localPaceMeter = HLSTransferPaceMeter()
     private let stateLock = OSAllocatedUnfairLock(initialState: State())
@@ -176,6 +186,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                     guard !state.isClosed, !Task.isCancelled, state.pinnedDescriptor == nil else { return false }
                     state.pinnedDescriptor = descriptor
                     state.stickyURL = descriptor.anchorURL
+                    state.stickyEpoch = NetworkPathSnapshot.shared.networkGeneration
+                    state.budgetEpoch = state.stickyEpoch
                     state.startContinuation = continuation
                     let deadlineItem = DispatchWorkItem { [weak self] in
                         self?.stop()
@@ -317,11 +329,13 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     }
 
     private func watchClientDisconnect(_ connection: NWConnection, id: UInt64) {
+        // Legal HTTP clients may half-close (shutdown(SHUT_WR) -> isComplete == true) while
+        // continuing to read the response; only cancel on actual socket errors/RST.
         connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] _, _, isComplete, error in
             guard let self else { return }
-            if isComplete || error != nil {
+            if error != nil {
                 self.releaseConnection(id)
-            } else {
+            } else if !isComplete {
                 self.watchClientDisconnect(connection, id: id)
             }
         }
@@ -337,7 +351,14 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         guard request.method == "GET" || request.method == "HEAD" else {
             return await sendError(405, reason: "Method Not Allowed", to: connection)
         }
-        let snapshot = stateLock.withLock { ($0.pinnedDescriptor, $0.stickyURL, $0.totalSessionResumes) }
+        let currentEpoch = NetworkPathSnapshot.shared.networkGeneration
+        let snapshot = stateLock.withLock { state in
+            (
+                state.pinnedDescriptor,
+                state.stickyEpoch == currentEpoch ? state.stickyURL : nil,
+                state.invalidCandidateEpochs
+            )
+        }
         guard !Self.hasInvalidRawRangeHeader(rawRequest) else {
             let crHeaders = snapshot.0.map { ["Content-Range": "bytes */\($0.totalLength)"] } ?? [:]
             return await sendError(416, reason: "Range Not Satisfiable", extraHeaders: crHeaders, to: connection)
@@ -370,22 +391,78 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             return
         }
 
-        let preferredPrimary = snapshot.1.flatMap { scope.approvedURLs.contains($0) ? $0 : nil } ?? descriptor.anchorURL
-        let fallbackURLs = scope.approvedURLs.filter { $0 != preferredPrimary }
         let approvedSet = Set(scope.approvedURLs)
-        let chargeResume: @Sendable () -> Bool = { [weak self] in
+        let eligibleURLs = scope.approvedURLs.filter { snapshot.2[$0] != currentEpoch }
+        guard !eligibleURLs.isEmpty else {
+            return await sendError(502, reason: "Bad Gateway", to: connection)
+        }
+        let preferredPrimary = snapshot.1.flatMap { eligibleURLs.contains($0) ? $0 : nil } ?? eligibleURLs[0]
+        let fallbackURLs = eligibleURLs.filter { $0 != preferredPrimary }
+        let chargeResume: @Sendable (UInt64) -> Bool = { [weak self] attemptEpoch in
             guard let self else { return false }
+            let now = CACurrentMediaTime()
             return self.stateLock.withLock { state in
-                guard !state.isClosed, state.totalSessionResumes < MPVStableVideoRangeRelayPolicy.maxTotalSessionResumes
-                else { return false }
+                guard !state.isClosed else { return false }
+                if attemptEpoch != state.budgetEpoch,
+                   state.newEpochRescuesUsed < MPVStableVideoRangeRelayPolicy.maxNewEpochRescues,
+                   now - state.lastEpochResetAt >= MPVStableVideoRangeRelayPolicy.budgetReplenishCooldownSeconds
+                {
+                    state.budgetEpoch = attemptEpoch
+                    state.newEpochRescuesUsed += 1
+                    state.lastEpochResetAt = now
+                    state.totalSessionResumes = max(0, state.totalSessionResumes - 2)
+                }
+                guard state.totalSessionResumes < MPVStableVideoRangeRelayPolicy.maxTotalSessionResumes else {
+                    return false
+                }
                 state.totalSessionResumes += 1
                 return true
             }
         }
-        let markSticky: @Sendable (URL) -> Void = { [weak self] verifiedURL in
+        let markSticky: @Sendable (URL, UInt64, UInt64) -> Void = { [weak self] verifiedURL, legEpoch, legSequence in
             guard let self, approvedSet.contains(verifiedURL) else { return }
+            let latestEpoch = NetworkPathSnapshot.shared.networkGeneration
             self.stateLock.withLock { state in
-                if !state.isClosed { state.stickyURL = verifiedURL }
+                guard !state.isClosed,
+                      legEpoch == latestEpoch,
+                      legSequence >= state.stickySequence,
+                      state.invalidCandidateEpochs[verifiedURL] != legEpoch
+                else { return }
+                state.stickyURL = verifiedURL
+                state.stickyEpoch = legEpoch
+                state.stickySequence = legSequence
+            }
+        }
+        let markCandidateRejected: @Sendable (URL, UInt64) -> Void = { [weak self] rejectedURL, legEpoch in
+            guard let self, approvedSet.contains(rejectedURL) else { return }
+            self.stateLock.withLock { state in
+                guard !state.isClosed else { return }
+                state.invalidCandidateEpochs[rejectedURL] = legEpoch
+                if state.stickyURL == rejectedURL && state.stickyEpoch == legEpoch {
+                    state.stickyURL = nil
+                }
+            }
+        }
+        let isCandidateRejected: @Sendable (URL, UInt64) -> Bool = { [weak self] url, legEpoch in
+            guard let self else { return false }
+            return self.stateLock.withLock { $0.invalidCandidateEpochs[url] == legEpoch }
+        }
+        let nextSequence: @Sendable () -> UInt64 = { [weak self] in
+            guard let self else { return 0 }
+            return self.stateLock.withLock { state in
+                state.nextAttemptSequence &+= 1
+                return state.nextAttemptSequence
+            }
+        }
+        let recordSustained: @Sendable (Int64) -> Void = { [weak self] bytes in
+            guard let self, bytes >= MPVStableVideoRangeRelayPolicy.stableProgressResetBytes else { return }
+            let now = CACurrentMediaTime()
+            self.stateLock.withLock { state in
+                guard !state.isClosed, state.totalSessionResumes > 0,
+                      now - state.lastReplenishAt >= MPVStableVideoRangeRelayPolicy.budgetReplenishCooldownSeconds
+                else { return }
+                state.totalSessionResumes -= 1
+                state.lastReplenishAt = now
             }
         }
         let policy = HLSRemoteIdentityPolicy(
@@ -396,13 +473,19 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             downstreamSilentDeadlineSeconds: MPVStableVideoRangeRelayPolicy.downstreamSilentDeadlineSeconds,
             disableProgressSlowdown: true,
             recordGlobalPaceMetrics: false,
+            flushEachValidatedChunk: true,
             maxResumes: HLSMidStreamResumePolicy.maxMidStreamResumes,
             stableProgressResetBytes: MPVStableVideoRangeRelayPolicy.stableProgressResetBytes,
             stableProgressResetSeconds: MPVStableVideoRangeRelayPolicy.stableProgressResetSeconds,
             stallTimeoutSeconds: MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds,
             requestTimeoutSeconds: MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds,
+            currentNetworkGeneration: { NetworkPathSnapshot.shared.networkGeneration },
+            nextAttemptSequence: nextSequence,
+            isCandidateRejectedInEpoch: isCandidateRejected,
+            onDeterministicIdentityFailure: markCandidateRejected,
             onBeforeResumeAttempt: chargeResume,
-            onVerifiedLegDelivered: markSticky)
+            onVerifiedLegDelivered: markSticky,
+            onSustainedVerifiedDelivery: recordSustained)
         do {
             // Cache intentionally omitted (cacheLimit: 0): VideoRangeCache.shared keys by URL path only.
             _ = try await HLSRemoteRangeStreamer.streamResilient(

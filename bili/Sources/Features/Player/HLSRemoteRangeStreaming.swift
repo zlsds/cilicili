@@ -649,6 +649,10 @@ enum HLSLoopbackEndpointPolicy {
     }
 }
 
+nonisolated struct HLSRemoteDeterministicIdentityError: Error, Sendable {
+    let underlying: HLSBridgeRemoteFailure
+}
+
 nonisolated struct HLSRemoteIdentityPolicy: Sendable {
     var expectedTotalLength: Int64?
     var expectedStrongETag: String?
@@ -661,6 +665,8 @@ nonisolated struct HLSRemoteIdentityPolicy: Sendable {
     var disableProgressSlowdown = true
     /// Do not record transfer throughput into the global `HLSTransferPaceMeter` singleton.
     var recordGlobalPaceMetrics = false
+    /// Flush each untransformed validated upstream chunk immediately (avoids 32 KiB coalescing stalls).
+    var flushEachValidatedChunk = true
     /// Optional explicit upper bound on resumes per recovery episode (clamped to `maxMidStreamResumes`).
     var maxResumes: Int? = nil
     /// Minimum verified bytes delivered since the last failure before resetting the episode retry counter.
@@ -671,10 +677,20 @@ nonisolated struct HLSRemoteIdentityPolicy: Sendable {
     var stallTimeoutSeconds: TimeInterval? = 1.6
     /// Optional per-request URLRequest timeout (overrides hardcoded 2.0/3.2s when provided).
     var requestTimeoutSeconds: TimeInterval? = nil
+    /// Captures the current network path generation per actual upstream leg attempt.
+    var currentNetworkGeneration: (@Sendable () -> UInt64)? = nil
+    /// Returns a monotonic attempt sequence per actual upstream leg.
+    var nextAttemptSequence: (@Sendable () -> UInt64)? = nil
+    /// Returns whether a candidate URL is already deterministically rejected in the given epoch.
+    var isCandidateRejectedInEpoch: (@Sendable (URL, UInt64) -> Bool)? = nil
+    /// Records deterministic validator mismatch strictly for this pinned object and epoch.
+    var onDeterministicIdentityFailure: (@Sendable (URL, UInt64) -> Void)? = nil
     /// Atomically charges one recovery attempt before opening an alternate leg (returns false to stop).
-    var onBeforeResumeAttempt: (@Sendable () -> Bool)? = nil
+    var onBeforeResumeAttempt: (@Sendable (UInt64) -> Bool)? = nil
     /// Invoked once a leg passes strict validation and delivers verified bytes downstream (not only at EOF).
-    var onVerifiedLegDelivered: (@Sendable (URL) -> Void)? = nil
+    var onVerifiedLegDelivered: (@Sendable (URL, UInt64, UInt64) -> Void)? = nil
+    /// Reports sustained verified output for bounded rolling budget replenishment (with cooldown).
+    var onSustainedVerifiedDelivery: (@Sendable (Int64) -> Void)? = nil
 }
 
 nonisolated enum HLSRemoteObjectIdentityValidator {
@@ -729,18 +745,21 @@ nonisolated enum HLSRemoteObjectIdentityValidator {
             throw HLSBridgeRemoteFailure.httpStatus(http.statusCode, url: http.url, range: requestedRange)
         }
         guard isIdentityContentEncoding(http.value(forHTTPHeaderField: "Content-Encoding")) else {
-            throw HLSBridgeRemoteFailure.invalidRangeResponse(
-                statusCode: http.statusCode, url: http.url, range: requestedRange)
+            throw HLSRemoteDeterministicIdentityError(
+                underlying: HLSBridgeRemoteFailure.invalidRangeResponse(
+                    statusCode: http.statusCode, url: http.url, range: requestedRange))
         }
         let strongETag = strongQuotedETag(http.value(forHTTPHeaderField: "ETag"))
         if let expectedStrongETag {
             guard strongETag == expectedStrongETag else {
-                throw HLSBridgeRemoteFailure.invalidRangeResponse(
-                    statusCode: http.statusCode, url: http.url, range: requestedRange)
+                throw HLSRemoteDeterministicIdentityError(
+                    underlying: HLSBridgeRemoteFailure.invalidRangeResponse(
+                        statusCode: http.statusCode, url: http.url, range: requestedRange))
             }
         } else if requireStrongETag && strongETag == nil {
-            throw HLSBridgeRemoteFailure.invalidRangeResponse(
-                statusCode: http.statusCode, url: http.url, range: requestedRange)
+            throw HLSRemoteDeterministicIdentityError(
+                underlying: HLSBridgeRemoteFailure.invalidRangeResponse(
+                    statusCode: http.statusCode, url: http.url, range: requestedRange))
         }
         let rawCL = http.value(forHTTPHeaderField: "Content-Length")?.trimmingCharacters(in: .whitespacesAndNewlines)
         if http.statusCode == 206 {
@@ -748,12 +767,14 @@ nonisolated enum HLSRemoteObjectIdentityValidator {
                   parsed.range == requestedRange,
                   expectedTotalLength == nil || parsed.totalLength == expectedTotalLength
             else {
-                throw HLSBridgeRemoteFailure.invalidRangeResponse(
-                    statusCode: 206, url: http.url, range: requestedRange)
+                throw HLSRemoteDeterministicIdentityError(
+                    underlying: HLSBridgeRemoteFailure.invalidRangeResponse(
+                        statusCode: 206, url: http.url, range: requestedRange))
             }
             if let rawCL, !rawCL.isEmpty, parseStrictUInt64(rawCL) != parsed.range.length {
-                throw HLSBridgeRemoteFailure.invalidRangeResponse(
-                    statusCode: 206, url: http.url, range: requestedRange)
+                throw HLSRemoteDeterministicIdentityError(
+                    underlying: HLSBridgeRemoteFailure.invalidRangeResponse(
+                        statusCode: 206, url: http.url, range: requestedRange))
             }
             return ValidatedHeaders(
                 statusCode: 206, strongETag: strongETag, totalLength: parsed.totalLength,
@@ -764,8 +785,9 @@ nonisolated enum HLSRemoteObjectIdentityValidator {
                 guard let len = parseStrictUInt64(rawCL), len == requestedRange.length,
                       expectedTotalLength == nil || len == expectedTotalLength
                 else {
-                    throw HLSBridgeRemoteFailure.invalidRangeResponse(
-                        statusCode: 200, url: http.url, range: requestedRange)
+                    throw HLSRemoteDeterministicIdentityError(
+                        underlying: HLSBridgeRemoteFailure.invalidRangeResponse(
+                            statusCode: 200, url: http.url, range: requestedRange))
                 }
                 return ValidatedHeaders(
                     statusCode: 200, strongETag: strongETag, totalLength: len,
@@ -775,8 +797,33 @@ nonisolated enum HLSRemoteObjectIdentityValidator {
                 statusCode: 200, strongETag: strongETag, totalLength: expectedTotalLength,
                 contentType: http.value(forHTTPHeaderField: "Content-Type"))
         }
-        throw HLSBridgeRemoteFailure.invalidRangeResponse(
-            statusCode: http.statusCode, url: http.url, range: requestedRange)
+        throw HLSRemoteDeterministicIdentityError(
+            underlying: HLSBridgeRemoteFailure.invalidRangeResponse(
+                statusCode: http.statusCode, url: http.url, range: requestedRange))
+    }
+    /// Permits a single same-origin reconnect only after positively identified clean transport loss
+    /// or premature EOF following validated byte delivery. Never for timeouts, identity/TLS/401/403/429/cancel.
+    static func shouldRetrySameOriginOnce(error: Error, didDeliverVerifiedBytes: Bool) -> Bool {
+        guard didDeliverVerifiedBytes else { return false }
+        if error is HLSRemoteDeterministicIdentityError || error is CancellationError { return false }
+        if let failure = error as? HLSBridgeRemoteFailure {
+            if failure.category == .network,
+               let desc = failure.underlyingDescription?.lowercased(),
+               desc.contains("truncated")
+            { return true }
+            return false
+        }
+        if let urlError = error as? URLError {
+            return urlError.code == .networkConnectionLost
+        }
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain {
+            return ns.code == URLError.Code.networkConnectionLost.rawValue
+        }
+        if ns.domain == NSPOSIXErrorDomain {
+            return ns.code == Int(ECONNRESET) || ns.code == Int(EPIPE)
+        }
+        return false
     }
 }
 
@@ -1062,6 +1109,8 @@ enum HLSRemoteRangeStreamer {
         var bytesSinceLastFailure: Int64 = 0
         var lastFailureAt: CFTimeInterval?
         var episodeResumeCount = 0
+        var sameOriginRetriedURLs: Set<URL> = []
+        let flushImmediately = (identityPolicy?.flushEachValidatedChunk ?? false) && transform == nil
         let maxAllowedResumes = identityPolicy?.maxResumes.map {
             min(max($0, 0), HLSMidStreamResumePolicy.maxMidStreamResumes)
         } ?? HLSMidStreamResumePolicy.maxMidStreamResumes
@@ -1073,7 +1122,26 @@ enum HLSRemoteRangeStreamer {
                 : HLSMidStreamResumePolicy.remainingRange(originalRange: range, sentBytes: totalBodyBytesSent)
             else { break }
 
+            let legEpoch = identityPolicy?.currentNetworkGeneration?() ?? 0
+            if let isRejected = identityPolicy?.isCandidateRejectedInEpoch {
+                if let nextValidIdx = (0..<allURLs.count).first(where: { offset in
+                    let candidateIdx = (activeURLIndex + offset) % allURLs.count
+                    return !isRejected(allURLs[candidateIdx], legEpoch)
+                }) {
+                    activeURLIndex = (activeURLIndex + nextValidIdx) % allURLs.count
+                } else {
+                    cacheCollector?.cancel()
+                    let fail = HLSBridgeRemoteFailure.invalidRangeResponse(
+                        statusCode: 0, url: allURLs[activeURLIndex], range: legRange)
+                    if didStartResponse {
+                        sink.close()
+                        throw HLSRangeStreamError.responseAlreadyStarted(fail)
+                    }
+                    throw fail
+                }
+            }
             let currentURL = allURLs[activeURLIndex]
+            let legSequence = identityPolicy?.nextAttemptSequence?() ?? 0
             let hasAlternateSource = allURLs.count > 1
             let legStart = CACurrentMediaTime()
             let silentBudget: TimeInterval? = identityPolicy.map { max($0.downstreamSilentDeadlineSeconds, 0.25) }
@@ -1201,10 +1269,10 @@ enum HLSRemoteRangeStreamer {
                                 currentURL, data.count, max((now - legStart) * 1_000, 0), now)
                         }
                         pendingChunk.append(data)
-                        if pendingChunk.count >= chunkSize,
+                        if (flushImmediately || pendingChunk.count >= chunkSize),
                             let outboundChunk = resolveOutboundChunk(
                                 pendingChunk, transform: transform, didApplyTransform: &didApplyTransform,
-                                allowIncomplete: false)
+                                allowIncomplete: flushImmediately)
                         {
                             if identityPolicy != nil { watchdogState.setWritingLocalSink(true, at: CACurrentMediaTime()) }
                             defer {
@@ -1219,6 +1287,7 @@ enum HLSRemoteRangeStreamer {
                             lastDownstreamByteAt = wroteAt
                             watchdogState.recordDownstreamByte(at: wroteAt)
                             bytesSinceLastFailure += Int64(outboundChunk.count)
+                            identityPolicy?.onSustainedVerifiedDelivery?(bytesSinceLastFailure)
                             if let identityPolicy, episodeResumeCount > 0,
                                bytesSinceLastFailure >= identityPolicy.stableProgressResetBytes
                                || (bytesSinceLastFailure >= 32 * 1024 && (lastFailureAt.map { wroteAt - $0 >= identityPolicy.stableProgressResetSeconds } ?? false))
@@ -1228,7 +1297,7 @@ enum HLSRemoteRangeStreamer {
                             }
                             if !didNotifyVerifiedLeg {
                                 didNotifyVerifiedLeg = true
-                                identityPolicy?.onVerifiedLegDelivered?(currentURL)
+                                identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence)
                             }
                             try cacheCollector?.append(pendingChunk)
                             totalBodyBytesSent += Int64(outboundChunk.count)
@@ -1267,7 +1336,7 @@ enum HLSRemoteRangeStreamer {
                         }
                         if !didNotifyVerifiedLeg {
                             didNotifyVerifiedLeg = true
-                            identityPolicy?.onVerifiedLegDelivered?(currentURL)
+                            identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence)
                         }
                         try cacheCollector?.append(pendingChunk)
                         totalBodyBytesSent += Int64(outboundChunk.count)
@@ -1327,7 +1396,7 @@ enum HLSRemoteRangeStreamer {
                     lastDownstreamByteAt = wroteAt
                     if !didNotifyVerifiedLeg {
                         didNotifyVerifiedLeg = true
-                        identityPolicy?.onVerifiedLegDelivered?(currentURL)
+                        identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence)
                     }
                     try cacheCollector?.append(pendingChunk)
                     totalBodyBytesSent += Int64(pendingChunk.count)
@@ -1343,6 +1412,25 @@ enum HLSRemoteRangeStreamer {
                 }
             }
 
+            if let deterministicError = legError as? HLSRemoteDeterministicIdentityError {
+                identityPolicy?.onDeterministicIdentityFailure?(currentURL, legEpoch)
+                if !didStartResponse {
+                    if let identityPolicy, hasAlternateSource,
+                       episodeResumeCount < maxAllowedResumes,
+                       (CACurrentMediaTime() - lastDownstreamByteAt) < max(identityPolicy.downstreamSilentDeadlineSeconds, 0.25),
+                       identityPolicy.onBeforeResumeAttempt?(legEpoch) ?? true
+                    {
+                        stalledURLs.append(currentURL)
+                        resumeCount += 1
+                        episodeResumeCount += 1
+                        activeURLIndex = (activeURLIndex + 1) % allURLs.count
+                        continue
+                    }
+                    cacheCollector?.cancel()
+                    throw deterministicError.underlying
+                }
+            }
+
             if !didStartResponse {
                 if let identityPolicy, hasAlternateSource,
                    episodeResumeCount < maxAllowedResumes,
@@ -1354,7 +1442,7 @@ enum HLSRemoteRangeStreamer {
                     let budget = max(identityPolicy.downstreamSilentDeadlineSeconds, 0.25)
                     let silentElapsed = now - lastDownstreamByteAt
                     if silentElapsed < budget,
-                       identityPolicy.onBeforeResumeAttempt?() ?? true
+                       identityPolicy.onBeforeResumeAttempt?(legEpoch) ?? true
                     {
                         stalledURLs.append(currentURL)
                         resumeCount += 1
@@ -1401,16 +1489,33 @@ enum HLSRemoteRangeStreamer {
                 isLocalConnectionError: false,
                 error: legError)
 
-            guard canResume, identityPolicy?.onBeforeResumeAttempt?() ?? true else {
+            guard canResume, identityPolicy?.onBeforeResumeAttempt?(legEpoch) ?? true else {
                 cacheCollector?.cancel()
                 sink.close()
                 throw HLSRangeStreamError.responseAlreadyStarted(legError)
             }
 
+            let remainingForSameOrigin = identityPolicy.map {
+                max(0, max($0.downstreamSilentDeadlineSeconds, 0.25) - (CACurrentMediaTime() - lastDownstreamByteAt))
+            } ?? 0
+            let preserveAlternateChance = !hasAlternateSource
+                || remainingForSameOrigin > (identityPolicy?.stallTimeoutSeconds ?? 1.6) + 0.5
+            let retrySameOrigin = identityPolicy != nil
+                && preserveAlternateChance
+                && !sameOriginRetriedURLs.contains(currentURL)
+                && HLSRemoteObjectIdentityValidator.shouldRetrySameOriginOnce(
+                    error: legError, didDeliverVerifiedBytes: didNotifyVerifiedLeg)
+
             stalledURLs.append(currentURL)
             resumeCount += 1
             episodeResumeCount += 1
-            let nextIndex = hasAlternateSource ? (activeURLIndex + 1) % allURLs.count : activeURLIndex
+            let nextIndex: Int
+            if retrySameOrigin {
+                sameOriginRetriedURLs.insert(currentURL)
+                nextIndex = activeURLIndex
+            } else {
+                nextIndex = hasAlternateSource ? (activeURLIndex + 1) % allURLs.count : activeURLIndex
+            }
             let switchedSource = nextIndex != activeURLIndex
             activeURLIndex = nextIndex
             PlayerMetricsLog.logger.info(
