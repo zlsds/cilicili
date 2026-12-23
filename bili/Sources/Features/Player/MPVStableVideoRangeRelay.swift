@@ -17,6 +17,9 @@ nonisolated enum MPVStableVideoRangeRelayPolicy {
     static let budgetReplenishCooldownSeconds: TimeInterval = 10.0
     static let maxRedirects = 5
     static let preflightTimeoutNanoseconds: UInt64 = 2_500_000_000
+    /// Minimum remaining budget inside the fixed 2.5s startup deadline before attempting
+    /// a single sequential backup anchor probe (leaves headroom for backup probe + listener bind).
+    static let minimumBackupProbeRemainingSeconds: TimeInterval = 0.6
     /// Per-leg idle stall timeout (leaves 3.2s failover headroom inside `downstreamSilentDeadlineSeconds`).
     static let remoteStallTimeoutSeconds: TimeInterval = 1.6
     /// Hard total silence deadline from last verified downstream byte (`1.2s` margin below MPV `rw_timeout=6s`).
@@ -42,6 +45,7 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
     let accountScope: String?
     let representationID: String
     let approvedURLs: [URL]
+    var isAutomaticSelection: Bool = false
 
     @MainActor
     static func make(
@@ -59,15 +63,22 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
         let advertised = ([URL(string: stream.baseURL)].compactMap { $0 } + stream.backupPlayURLs)
         guard advertised.contains(selectedVideoURL) else { return nil }
 
+        let advertisedSet = Set(advertised)
+        let preferredOrder = stream.playbackURLCandidates(cdnPreference: source.cdnPreference)
+            .filter { advertisedSet.contains($0) }
         var seen = Set<URL>()
-        let approved = ([selectedVideoURL] + advertised).filter {
+        let approved = ([selectedVideoURL] + preferredOrder + advertised).filter {
             DASHAudioRecovery.accepts($0) && seen.insert($0).inserted
         }
         guard !approved.isEmpty else { return nil }
 
         let repID = "id=\(stream.id.map(String.init) ?? "-");codecs=\(stream.codecs ?? "-");bw=\(stream.bandwidth.map(String.init) ?? "-")"
         return MPVStableVideoRangeRelayScope(
-            sessionID: sessionID, accountScope: accountScope, representationID: repID, approvedURLs: approved)
+            sessionID: sessionID,
+            accountScope: accountScope,
+            representationID: repID,
+            approvedURLs: approved,
+            isAutomaticSelection: source.cdnPreference == .automatic)
     }
 }
 
@@ -153,6 +164,16 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         return true
     }
 
+    private struct ProbeResult: Sendable {
+        var descriptor: PinnedObjectDescriptor?
+        var rejectedPrimaryURL: URL?
+    }
+
+    private enum SingleProbeOutcome: Sendable {
+        case success(PinnedObjectDescriptor)
+        case failure(error: Error, isDeterministicIdentity: Bool)
+    }
+
     func start() async throws -> URL {
         let claimedStart = stateLock.withLock { state -> Bool in
             guard !state.isClosed, !state.isStarted else { return false }
@@ -163,28 +184,29 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             throw CancellationError()
         }
         let wholeStartDeadlineAt = CACurrentMediaTime() + (Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds) / 1_000_000_000)
-        // Probe the approved anchor URL once with a strict short total deadline before opening
-        // the loopback listener. If it fails or lacks a strong quoted ETag + valid total, fail
-        // closed so MPV falls back to the unchanged direct path (for the current generation only).
-        var descriptor: PinnedObjectDescriptor?
+        // Probe the app-selected URL first under the fixed 2.5s total startup deadline.
+        // In automatic mode only, a prompt terminal route/identity failure may try at most
+        // one distinct declared backup candidate sequentially within the remaining budget.
+        var probeResult = ProbeResult()
         do {
             let timed = try await withTaskCancellationHandler {
                 try await PendingTaskDeadline.value(within: MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds) {
-                    await self.probeAnchor()
+                    await self.probeAnchor(deadlineAt: wholeStartDeadlineAt)
                 }
             } onCancel: {
                 self.stop()
             }
-            if let outer = timed, let resolved = outer {
-                descriptor = resolved
+            if let outer = timed {
+                probeResult = outer
             }
         } catch {
-            descriptor = nil
+            probeResult = ProbeResult()
         }
-        guard let descriptor else {
+        guard let descriptor = probeResult.descriptor else {
             stop()
             throw PlayerEngineError.unsupportedMedia
         }
+        let rejectedPrimaryURL = probeResult.rejectedPrimaryURL
         let remainingNanoseconds = UInt64(max(0.05, wholeStartDeadlineAt - CACurrentMediaTime()) * 1_000_000_000)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -194,6 +216,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                     state.stickyURL = descriptor.anchorURL
                     state.stickyEpoch = NetworkPathSnapshot.shared.networkGeneration
                     state.budgetEpoch = state.stickyEpoch
+                    if let rejectedPrimaryURL, rejectedPrimaryURL != descriptor.anchorURL {
+                        state.invalidCandidateEpochs[rejectedPrimaryURL] = state.stickyEpoch
+                    }
                     state.startContinuation = continuation
                     state.startDeadlineTask = Task { [weak self] in
                         try? await Task.sleep(nanoseconds: remainingNanoseconds)
@@ -536,23 +561,114 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         }
     }
 
-    private func probeAnchor() async -> PinnedObjectDescriptor? {
-        guard !Task.isCancelled, let anchorURL = scope.approvedURLs.first else { return nil }
+    private func probeAnchor(deadlineAt: CFTimeInterval) async -> ProbeResult {
+        guard !Task.isCancelled, !stateLock.withLock({ $0.isClosed }),
+              let primaryURL = scope.approvedURLs.first
+        else { return ProbeResult() }
+
+        let primaryBudget = deadlineAt - CACurrentMediaTime()
+        guard primaryBudget > 0.05 else { return ProbeResult() }
+        let primaryOutcome = await probeSingle(url: primaryURL, timeoutSeconds: primaryBudget)
+        switch primaryOutcome {
+        case .success(let descriptor):
+            return ProbeResult(descriptor: descriptor, rejectedPrimaryURL: nil)
+        case .failure(let error, let isDeterministicIdentity):
+            let isClosed = stateLock.withLock { $0.isClosed }
+            guard scope.isAutomaticSelection,
+                  !Task.isCancelled,
+                  !isClosed,
+                  Self.canProbeBackupAfterPrimaryFailure(error: error, isCancelled: Task.isCancelled || isClosed),
+                  let backupURL = scope.approvedURLs.dropFirst().first(where: { $0 != primaryURL && DASHAudioRecovery.accepts($0) })
+            else { return ProbeResult() }
+
+            let remaining = deadlineAt - CACurrentMediaTime()
+            guard remaining >= MPVStableVideoRangeRelayPolicy.minimumBackupProbeRemainingSeconds else {
+                return ProbeResult()
+            }
+            let backupOutcome = await probeSingle(url: backupURL, timeoutSeconds: remaining)
+            guard case .success(let backupDescriptor) = backupOutcome else {
+                return ProbeResult()
+            }
+            return ProbeResult(
+                descriptor: backupDescriptor,
+                rejectedPrimaryURL: isDeterministicIdentity ? primaryURL : nil)
+        }
+    }
+
+    private func probeSingle(url: URL, timeoutSeconds: TimeInterval) async -> SingleProbeOutcome {
         let probeRange = HTTPByteRange(start: 0, endInclusive: 0)
         let req = HLSRemoteRangeStreamer.makeRangeRequest(
-            url: anchorURL, range: probeRange, headers: upstreamHeaders, forceIdentityEncoding: true,
-            requestTimeoutInterval: Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds) / 1_000_000_000)
+            url: url, range: probeRange, headers: upstreamHeaders, forceIdentityEncoding: true,
+            requestTimeoutInterval: max(0.05, timeoutSeconds))
         let leg = transport.start(request: req)
         defer { leg.cancel() }
-        guard let response = try? await leg.response(),
-              let validated = try? HLSRemoteObjectIdentityValidator.validateStrict(
-                  response, requestedRange: probeRange, expectedTotalLength: nil,
-                  expectedStrongETag: nil, requireStrongETag: true, requireStrict206: true),
-              let strongETag = validated.strongETag,
-              let total = validated.totalLength, total > 0
-        else { return nil }
-        return PinnedObjectDescriptor(
-            anchorURL: anchorURL, totalLength: total, strongETag: strongETag, contentType: validated.contentType)
+        do {
+            let response = try await leg.response()
+            let validated = try HLSRemoteObjectIdentityValidator.validateStrict(
+                response, requestedRange: probeRange, expectedTotalLength: nil,
+                expectedStrongETag: nil, requireStrongETag: true, requireStrict206: true)
+            guard let strongETag = validated.strongETag, let total = validated.totalLength, total > 0 else {
+                return .failure(
+                    error: HLSRemoteDeterministicIdentityError(
+                        underlying: .invalidRangeResponse(statusCode: validated.statusCode, url: response.url ?? url, range: probeRange)),
+                    isDeterministicIdentity: true)
+            }
+            return .success(
+                PinnedObjectDescriptor(
+                    anchorURL: url, totalLength: total, strongETag: strongETag, contentType: validated.contentType))
+        } catch let deterministic as HLSRemoteDeterministicIdentityError {
+            return .failure(error: deterministic, isDeterministicIdentity: true)
+        } catch {
+            return .failure(error: error, isDeterministicIdentity: false)
+        }
+    }
+
+    /// Permits one sequential backup anchor probe only after a prompt terminal route failure
+    /// or unqualified object identity. Never on cancellation, auth/rate-limit (401/403/429),
+    /// timeouts, or TLS/certificate failures.
+    static func canProbeBackupAfterPrimaryFailure(error: Error, isCancelled: Bool) -> Bool {
+        if isCancelled || error is CancellationError { return false }
+        if error is HLSRemoteDeterministicIdentityError { return true }
+        if let failure = error as? HLSBridgeRemoteFailure {
+            if let code = failure.statusCode, [401, 403, 407, 429].contains(code) {
+                return false
+            }
+            switch failure.category {
+            case .rangeUnsupported, .invalidResponse, .serverUnavailable:
+                return true
+            default:
+                return false
+            }
+        }
+        let ns = error as NSError
+        guard ns.domain == NSURLErrorDomain else { return false }
+        guard let code = URLError.Code(rawValue: ns.code) as URLError.Code? else { return false }
+        switch code {
+        case .cancelled,
+             .timedOut,
+             .secureConnectionFailed,
+             .serverCertificateHasBadDate,
+             .serverCertificateUntrusted,
+             .serverCertificateHasUnknownRoot,
+             .serverCertificateNotYetValid,
+             .clientCertificateRejected,
+             .clientCertificateRequired:
+            return false
+        case .cannotFindHost,
+             .cannotConnectToHost,
+             .networkConnectionLost,
+             .dnsLookupFailed,
+             .notConnectedToInternet,
+             .resourceUnavailable,
+             .dataNotAllowed,
+             .internationalRoamingOff,
+             .badServerResponse,
+             .cannotLoadFromNetwork,
+             .unsupportedURL:
+            return true
+        default:
+            return false
+        }
     }
 
     /// Resolves `HTTPByteRange` strictly against `totalLength`, returning `nil` (416) instead of clamping out-of-bounds starts.
