@@ -802,7 +802,7 @@ extension VideoDetailViewModel {
         isAwaitingRelatedVideoReturnPlayback = false
         if let player = stablePlayerViewModel {
             player.setRelatedVideoReturnPlaybackPrompt(false)
-            _ = player.restoreAudioAfterCancelledNavigation()
+            _ = player.restoreAudioAfterCancelledNavigation(deferUntilSurfaceAttach: true)
             shouldResumePlaybackAfterCancelledNavigation = false
             pendingNavigationResumeTime = nil
             hasPendingNavigationInterruption = false

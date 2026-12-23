@@ -109,10 +109,12 @@ nonisolated enum PlaybackBufferingAccountingPolicy {
 }
 
 private struct NavigationAudioSuspension {
-    let volume: Float
-    let isMuted: Bool
+    var volume: Float
+    var isMuted: Bool
+    let engineID: ObjectIdentifier
     let resumeTime: TimeInterval
-    let shouldResumePlayback: Bool
+    var shouldResumePlayback: Bool
+    var restoreRequested = false
 }
 
 private struct PlayerNowPlayingMetadataFingerprint: Equatable {
@@ -1363,7 +1365,11 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if isNewSurface || shouldAttachDirectSurface {
             scheduleCurrentSurfaceReadinessConfirmationIfNeeded(generation: surfaceAttachmentGeneration)
             schedulePendingEngineFirstFrameConsumptionIfNeeded(generation: surfaceAttachmentGeneration)
-            schedulePlaybackActivationAfterSurfaceAttachIfNeeded(generation: surfaceAttachmentGeneration)
+            // Only a return explicitly claimed by the route may complete on attach.
+            let restored = completeDeferredNavigationReturnIfPossible()
+            if !restored || !engine.hasMedia {
+                schedulePlaybackActivationAfterSurfaceAttachIfNeeded(generation: surfaceAttachmentGeneration)
+            }
             stabilizeSurfaceLayoutAfterGeometryChange()
         }
     }
@@ -1909,11 +1915,16 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
 
     var expectsForegroundLocalVideoDisplay: Bool {
+        expectsForegroundLocalVideoDisplay(ignoringTemporaryApplicationState: false)
+    }
+
+    private func expectsForegroundLocalVideoDisplay(ignoringTemporaryApplicationState: Bool) -> Bool {
         Self.expectsForegroundLocalVideoDisplay(
             playbackContentMode: playbackContentMode,
-            isAppInBackgroundForNowPlaying: isAppInBackgroundForNowPlaying,
-            isVideoSurfaceSuspendedForBackgroundPlayback: engine.isVideoSurfaceSuspendedForBackgroundPlayback,
-            applicationState: currentApplicationState,
+            isAppInBackgroundForNowPlaying: !ignoringTemporaryApplicationState && isAppInBackgroundForNowPlaying,
+            isVideoSurfaceSuspendedForBackgroundPlayback:
+                !ignoringTemporaryApplicationState && engine.isVideoSurfaceSuspendedForBackgroundPlayback,
+            applicationState: ignoringTemporaryApplicationState ? .active : currentApplicationState,
             isPictureInPictureActive: isPictureInPictureActive || engine.isPictureInPictureActive,
             isExternalPlaybackActive: isExternalPlaybackActive,
             hasPendingSeamlessPlaybackHandoff: hasPendingSeamlessPlaybackHandoff,
@@ -1958,6 +1969,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             refreshSurfaceLayout()
         }
         guard errorMessage == nil else { return }
+        let restored = completeDeferredNavigationReturnIfPossible()
         if engine.needsMediaRecovery {
             rebuildMediaAfterPlaybackInterruption(allowsDetachedSurface: allowsPlaybackRecoveryWithDetachedSurface)
             return
@@ -1966,7 +1978,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             if wantsAutoplay { prepareMediaAndPlay() }
             return
         }
-        if wantsAutoplay, !isPlaying {
+        if !restored, wantsAutoplay, !isPlaying {
             startPreparedPlayback()
         }
     }
@@ -2009,6 +2021,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         invalidatePictureInPicturePlaybackState()
         schedulePlaybackRecoveryWatchdog(reason: hasPresentedPlayback ? .stall : .firstFrame)
         guard errorMessage == nil else { return }
+        let restored = completeDeferredNavigationReturnIfPossible()
         if engine.needsMediaRecovery {
             rebuildMediaAfterPlaybackInterruption(allowsDetachedSurface: allowsPlaybackRecoveryWithDetachedSurface)
             return }
@@ -2016,7 +2029,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             if wantsAutoplay { prepareMediaAndPlay() }
             return }
         if wantsAutoplay {
-            startPreparedPlayback()
+            if !restored { startPreparedPlayback() }
             if needsActiveSurfaceRecovery {
                 scheduleAppBackgroundResumeRecovery(from: currentTime)
             }
@@ -2171,9 +2184,13 @@ enum PlayerScrubInteractionSource: String, Sendable {
             scheduleReturnFromStandbyPiPToMPV(immediate: true)
             return
         }
-        guard continuesPlaybackInBackground || hadPendingStandbyPiPGrace else { return }
-        engine.restoreVideoSurfaceAfterBackgroundPlayback()
-        if surfaceView != nil { refreshSurfaceLayout() }
+        if continuesPlaybackInBackground || hadPendingStandbyPiPGrace {
+            engine.restoreVideoSurfaceAfterBackgroundPlayback()
+            if surfaceView != nil { refreshSurfaceLayout() }
+        }
+        if completeDeferredNavigationReturnIfPossible(), !engine.hasMedia, wantsAutoplay {
+            prepareMediaAndPlay()
+        }
     }
     @discardableResult func prepareStoppedPlaybackAfterAppBackgroundIfNeeded() -> Bool {
         guard isPlaybackStoppedForAppBackground else { return false }
@@ -2925,7 +2942,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             isAwaitingRelatedVideoReturnPlayback = false
             onExplicitPlaybackStartRequested?()
         }
-        restoreAudioAfterCancelledNavigation()
+        restoreAudioAfterCancelledNavigation(callerStartsPlayback: true)
         ActivePlaybackCoordinator.shared.activate(self)
         wantsAutoplay = true
         errorMessage = nil
@@ -3089,7 +3106,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         engine.setStandbyPrewarmMode(false)
         setPlaybackRate(playbackRate)
         setPlaybackIntent(shouldAutoplay)
-        restoreAudioAfterCancelledNavigation()
+        restoreAudioAfterCancelledNavigation(callerStartsPlayback: true)
         ActivePlaybackCoordinator.shared.activate(self)
         errorMessage = nil
         lastFailureReason = nil
@@ -3366,6 +3383,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         preservesAppBackgroundSurfaceRecovery: Bool = false) {
         guard !isTerminated else { return }
         if !retainingAppBackgroundResumeIntent {
+            navigationAudioSuspension?.shouldResumePlayback = false
             explicitPauseGeneration &+= 1
             failurePlaybackIntentSnapshot = nil
             shouldResumePlaybackAfterAppBackground = false
@@ -3451,21 +3469,55 @@ enum PlayerScrubInteractionSource: String, Sendable {
         invalidatePictureInPicturePlaybackState()
         rescheduleTimeObserverIfNeeded()
     }
-    @discardableResult func restoreAudioAfterCancelledNavigation() -> Bool {
-        guard !isTerminated, let navigationAudioSuspension else { return false }
-        self.navigationAudioSuspension = nil
-        guard surfaceView != nil else { return false }
-        ActivePlaybackCoordinator.shared.activate(self)
-        engine.setVolume(navigationAudioSuspension.volume)
-        engine.setMuted(navigationAudioSuspension.isMuted)
-        if navigationAudioSuspension.resumeTime > 0.25 {
-            applyStartupResumeTime(navigationAudioSuspension.resumeTime, reason: "cancelledNavigation")
+    @discardableResult func restoreAudioAfterCancelledNavigation(
+        deferUntilSurfaceAttach: Bool = false, callerStartsPlayback: Bool = false
+    ) -> Bool {
+        guard !isTerminated, let suspension = navigationAudioSuspension else { return false }
+        guard suspension.engineID == ObjectIdentifier(engine) else {
+            navigationAudioSuspension = nil
+            return false
         }
-        if navigationAudioSuspension.shouldResumePlayback {
-            wantsAutoplay = true
-            if engine.hasMedia, canActivatePlayback() { resumePreparedPlaybackAfterSeek() }
+        // The visible route can claim its own pending return even during a transient inactive
+        // scene phase. The claim is not permission to start playback until actually foreground.
+        if deferUntilSurfaceAttach, expectsForegroundLocalVideoDisplay(ignoringTemporaryApplicationState: true),
+            !isPlaybackStoppedForAppBackground {
+            if !ActivePlaybackCoordinator.shared.isActive(self) { ActivePlaybackCoordinator.shared.activate(self) }
+            navigationAudioSuspension?.restoreRequested = true
+        }
+        guard surfaceView != nil else { return false }
+        let mayResume = !audioInterruptionState.isActive && !isPlaybackStoppedForAppBackground
+            && allowsPlaybackInCurrentApplicationState
+        guard navigationAudioSuspension?.restoreRequested != true || (mayResume && expectsForegroundLocalVideoDisplay
+            && ActivePlaybackCoordinator.shared.isActive(self)) else { return false }
+        navigationAudioSuspension = nil
+        if !ActivePlaybackCoordinator.shared.isActive(self) { ActivePlaybackCoordinator.shared.activate(self) }
+        // Restore target controls for engines with destructive suppression, then release the
+        // separate temporary gate used by MPV/AVPlayer, without disturbing other owners.
+        engine.setVolume(suspension.volume)
+        engine.setMuted(suspension.isMuted)
+        if !isSuppressingAudioForStartupFirstFrame, !isStandbyPrewarm,
+            !isUserSeeking, pendingUserSeekRevealTargetTime == nil, !hasPendingSeamlessPlaybackHandoff {
+            engine.setTemporaryAudioSuppressed(false)
+        }
+        let snapshot = engine.snapshot(durationHint: durationHint)
+        let alreadyPlaying = wantsAutoplay && snapshot.isPlaying
+        let shouldStart = suspension.shouldResumePlayback && mayResume && !callerStartsPlayback
+        if shouldStart { wantsAutoplay = true }
+        let current = max(snapshot.currentTime ?? 0, currentTime)
+        if !alreadyPlaying, suspension.resumeTime > 0.25,
+            suspension.resumeTime > current + forcedPlaybackTimeGuardTolerance {
+            // A successful seek already resumes a player with autoplay intent.
+            if applyStartupResumeTime(suspension.resumeTime, reason: "cancelledNavigation") { return true }
+        }
+        if shouldStart, !alreadyPlaying, engine.hasMedia, canActivatePlayback() {
+            resumePreparedPlaybackAfterSeek()
         }
         return true
+    }
+    @discardableResult private func completeDeferredNavigationReturnIfPossible() -> Bool {
+        guard navigationAudioSuspension?.restoreRequested == true,
+            ActivePlaybackCoordinator.shared.isActive(self) else { return false }
+        return restoreAudioAfterCancelledNavigation()
     }
     func setPlaybackIntent(_ shouldAutoplay: Bool) {
         guard !isTerminated else { return }
@@ -3476,6 +3528,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         }
         wantsAutoplay = shouldAutoplay
         if !shouldAutoplay {
+            navigationAudioSuspension?.shouldResumePlayback = false
             cancelScrubSeekTasks(resetUserSeeking: true)
             cancelActivePlaybackTracking()
             isPlaying = false
@@ -3731,7 +3784,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             play()
             return false
         }
-        restoreAudioAfterCancelledNavigation()
+        restoreAudioAfterCancelledNavigation(callerStartsPlayback: true)
         ActivePlaybackCoordinator.shared.activate(self)
         wantsAutoplay = true
         errorMessage = nil
@@ -4142,19 +4195,24 @@ enum PlayerScrubInteractionSource: String, Sendable {
             isMuted = false
             engine.setMuted(false)
         }
+        navigationAudioSuspension?.volume = volume
+        navigationAudioSuspension?.isMuted = isMuted
         invalidatePictureInPicturePlaybackState()
     }
     func setMuted(_ muted: Bool) {
         guard !isTerminated else { return }
         isMuted = muted
         engine.setMuted(muted)
+        navigationAudioSuspension?.isMuted = muted
         invalidatePictureInPicturePlaybackState()
     }
     private func silenceAudioForNavigationIfNeeded() {
-        if navigationAudioSuspension == nil {
+        navigationAudioSuspension?.restoreRequested = false
+        if navigationAudioSuspension == nil || navigationAudioSuspension?.engineID != ObjectIdentifier(engine) {
             let snapshot = engine.snapshot(durationHint: durationHint)
             let resumeTime = max(snapshot.currentTime ?? 0, currentTime)
             navigationAudioSuspension = NavigationAudioSuspension(volume: engine.volume, isMuted: engine.isMuted,
+                engineID: ObjectIdentifier(engine),
                 resumeTime: resumeTime.isFinite ? max(resumeTime, 0) : 0,
                 shouldResumePlayback: wantsAutoplay || isPlaying || snapshot.isPlaying)
         }
