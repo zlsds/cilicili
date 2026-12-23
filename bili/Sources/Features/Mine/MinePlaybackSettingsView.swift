@@ -731,12 +731,20 @@ struct MinePlaybackSettingsView: View {
         -> PlaybackCDNProbeSnapshot
     {
         guard let existing else { return fresh }
-        var byPreference = Dictionary(uniqueKeysWithValues: existing.results.map { ($0.preference, $0) })
+        var byPreference = Dictionary(uniqueKeysWithValues: existing.results.map { result in
+            var carried = result
+            carried.verifiedAt = carried.verifiedAt ?? existing.probedAt
+            return (carried.preference, carried)
+        })
         for result in fresh.results { byPreference[result.preference] = result }
         let sorted = PlaybackCDNProbeService.sortedResults(Array(byPreference.values))
+        let candidate = PlaybackCDNProbeSnapshot(
+            probedAt: fresh.probedAt,
+            recommendedPreference: nil,
+            results: sorted)
         return PlaybackCDNProbeSnapshot(
             probedAt: fresh.probedAt,
-            recommendedPreference: sorted.first(where: \.isActionableForPlaybackRecommendation)?.preference,
+            recommendedPreference: candidate.freshActionableResults(at: fresh.probedAt).first?.preference,
             results: sorted)
     }
 }

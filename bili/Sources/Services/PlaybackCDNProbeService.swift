@@ -139,9 +139,10 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
     }
     func stabilizedRecommendation(previous: PlaybackCDNProbeSnapshot?, keepsCurrentRecommendation: Bool = true)
         -> PlaybackCDNProbeSnapshot {
-        guard let previous,
-            let currentPreference = previous.recommendedPreference ?? previous.actionableResults.first?.preference,
-            previous.freshActionableResults(at: probedAt).contains(where: { $0.preference == currentPreference })
+        guard let previous else { return self }
+        let freshPrevious = previous.freshActionableResults(at: probedAt)
+        guard let currentPreference = previous.recommendedPreference ?? freshPrevious.first?.preference,
+            freshPrevious.contains(where: { $0.preference == currentPreference })
         else { return self }
         if !keepsCurrentRecommendation {
             return actionableResults.isEmpty ? preservingActionableResults(from: previous) : self
@@ -170,16 +171,18 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
         return self
     }
     private func preservingActionableResults(from previous: PlaybackCDNProbeSnapshot) -> PlaybackCDNProbeSnapshot {
+        let freshPrevious = previous.freshActionableResults(at: probedAt)
         var mergedResults = results
-        for var previousResult in previous.freshActionableResults(at: probedAt) {
+        for var previousResult in freshPrevious {
             previousResult.verifiedAt = previousResult.verifiedAt ?? previous.probedAt
             if let index = mergedResults.firstIndex(where: { $0.preference == previousResult.preference }) {
                 if !mergedResults[index].isActionableForPlaybackRecommendation { mergedResults[index] = previousResult }
             } else { mergedResults.append(previousResult) }
         }
-        return PlaybackCDNProbeSnapshot(probedAt: probedAt,
-            recommendedPreference: previous.recommendedPreference ?? previous.actionableResults.first?.preference,
-            results: mergedResults)
+        let recommended = previous.recommendedPreference.flatMap { pref in
+            freshPrevious.contains(where: { $0.preference == pref }) ? pref : nil
+        } ?? freshPrevious.first?.preference
+        return PlaybackCDNProbeSnapshot(probedAt: probedAt, recommendedPreference: recommended, results: mergedResults)
     }
 }
 
@@ -233,7 +236,7 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
         let playbackURLs = playbackURLs.removingDuplicates()
         guard libraryStore.playbackCDNPreference == .automatic, !playbackURLs.isEmpty else { return }
         let snapshot = libraryStore.playbackCDNProbeSnapshotForCurrentContext
-        let hasVerified = snapshot?.actionableResults.isEmpty == false
+        let hasVerified = snapshot?.freshActionableResults(at: Date()).isEmpty == false
         let sticky = snapshot?.recommendedPreference
         let isStickyAvoided = sticky != nil && sticky != libraryStore.automaticPlaybackCDNRecommendation
         guard !hasVerified || isStickyAvoided || shouldRefresh(libraryStore: libraryStore) else { return }
