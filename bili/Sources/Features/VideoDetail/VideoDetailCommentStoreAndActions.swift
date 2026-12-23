@@ -1283,15 +1283,7 @@ extension VideoDetailViewModel {
         }
     }
     static func isCommentLoadCancellation(_ error: Error) -> Bool {
-        if Task.isCancelled || error is CancellationError { return true }
-        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
-        let nsError = error as NSError
-        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return true }
-        if nsError.domain == "Swift.CancellationError" { return true }
-        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
-            return isCommentLoadCancellation(underlying)
-        }
-        return false
+        BiliAPIClient.isCommentRequestCancellation(error)
     }
     func hydrateReplyPreviewsIfNeeded(for comment: Comment) {
         guard let target = commentTarget else { return }

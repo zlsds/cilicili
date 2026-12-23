@@ -38,7 +38,10 @@ nonisolated struct HomeFeedCoverPrefetchProfile: Equatable {
         String.biliThumbnailMaxPixelSide(fitting: size, scale: displayScale, maximumPixelLength: maximumPixelLength)
     }
     var cacheIdentity: String {
-        "\(style.rawValue)|\(Int(size.width.rounded()))x\(Int(size.height.rounded()))|\(displayScale)|\(maximumPixelLength)"
+        // Key the prefetch task by the actual download and decode sizes. Capped crops
+        // preserve their aspect ratio on this fork, even within the same point bucket.
+        let pixels = String.biliProportionalThumbnailPixelSize(fitting: size, scale: displayScale, maximum: maximumPixelLength)
+        return "\(style.rawValue)|\(pixels.width)x\(pixels.height)|\(targetPixelSize)|\(displayScale)|\(maximumPixelLength)"
     }
     static func make(layout: HomeFeedLayout, metrics: HomeFeedLayoutMetrics, displayScale: CGFloat)
         -> HomeFeedCoverPrefetchProfile

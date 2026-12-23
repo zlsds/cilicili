@@ -5848,7 +5848,10 @@ nonisolated extension String {
         let safePoints = (points.isFinite && points > 0) ? Swift.max(points, 1) : 1
         let safeScale = (scale.isFinite && scale > 0) ? Swift.max(scale, 1) : 1
         let maxBound = Swift.max(maximum, minimum)
-        let product = safePoints * safeScale
+        // Bucket in points before scaling so small layout jitters share remote thumbnails.
+        let pointQuantum: CGFloat = 16
+        let bucketedPoints = (safePoints / pointQuantum).rounded(.up) * pointQuantum
+        let product = bucketedPoints * safeScale
         guard product.isFinite else {
             return Swift.min(Swift.max(maxBound, minimum), maximum)
         }

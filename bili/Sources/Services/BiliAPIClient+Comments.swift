@@ -1195,6 +1195,20 @@ extension BiliAPIClient {
     func fetchComments(aid: Int, cursor: String = "", sort: CommentSort = .hot, cookieHeader: String? = nil)
         async throws -> CommentPage
     { try await fetchComments(oid: String(aid), type: 1, cursor: cursor, sort: sort, cookieHeader: cookieHeader) }
+    nonisolated static func isCommentRequestCancellation(_ error: Error) -> Bool {
+        if Task.isCancelled { return true }
+        var current: Error? = error
+        var visited = Set<ObjectIdentifier>()
+        while let candidate = current {
+            if candidate is CancellationError { return true }
+            let nsError = candidate as NSError
+            guard visited.insert(ObjectIdentifier(nsError)).inserted else { break }
+            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return true }
+            if nsError.domain == "Swift.CancellationError" { return true }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? Error
+        }
+        return false
+    }
     nonisolated static func shouldRetryCommentsGrpcError(_ error: Error) -> Bool {
         if error is CancellationError { return false }
         if let codecError = error as? BiliReplyMainListCodec.CodecError {
@@ -1236,7 +1250,7 @@ extension BiliAPIClient {
                         message: "commentSource=grpc items=\(page.replies?.count ?? 0) cursor=\(cursor.isEmpty ? "-" : "set") attempt=\(attempt + 1) ms=\(Int((CACurrentMediaTime() - startedAt) * 1000))")
                     return page
                 } catch {
-                    if Task.isCancelled { throw CancellationError() }
+                    if Self.isCommentRequestCancellation(error) { throw CancellationError() }
                     lastGrpcError = error
                     let reason = String(error.localizedDescription.replacingOccurrences(of: " ", with: "_").prefix(60))
                     Self.logCommentChannel(
@@ -1305,7 +1319,7 @@ extension BiliAPIClient {
                 return try await fetchCommentRepliesViaGrpc(
                     oid: oidNumber, type: type, root: root, rpid: rpid, sort: sort, offset: normalizedOffset)
             } catch {
-                if Task.isCancelled { throw CancellationError() }
+                if Self.isCommentRequestCancellation(error) { throw CancellationError() }
                 if let codecError = error as? BiliReplyMainListCodec.CodecError, codecError.isCommentsClosed {
                     return BiliReplyMainListCodec.closedCommentPage()
                 }
@@ -1340,7 +1354,7 @@ extension BiliAPIClient {
                 return try await fetchCommentDialogViaGrpc(
                     oid: oidNumber, type: type, root: root, dialog: dialog, size: size, offset: normalizedOffset)
             } catch {
-                if Task.isCancelled { throw CancellationError() }
+                if Self.isCommentRequestCancellation(error) { throw CancellationError() }
                 if let codecError = error as? BiliReplyMainListCodec.CodecError, codecError.isCommentsClosed {
                     return BiliReplyMainListCodec.closedCommentPage()
                 }
