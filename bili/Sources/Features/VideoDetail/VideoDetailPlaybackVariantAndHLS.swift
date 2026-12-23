@@ -242,15 +242,20 @@ extension VideoDetailViewModel {
         let unique = qualities.filter { seen.insert($0).inserted }
         return unique.isEmpty ? "-" : unique.map { "q\($0)" }.joined(separator: "/")
     }
-    func handleBufferingPressure(_ count: Int) {
-        guard !isPlaybackInvalidatedForNavigation, count >= 2, count != lastBufferingCDNRefreshCount else { return }
+    func handleBufferingPressure(_ count: Int, reason: String? = nil) {
+        let resolvedReason = reason ?? stablePlayerViewModel?.lastBufferingPressureReason ?? "rebuffer"
+        guard !isPlaybackInvalidatedForNavigation,
+            PlaybackBufferingAccountingPolicy.shouldTriggerPressure(
+                count: count, reason: resolvedReason, isAppInBackground: false),
+            count != lastBufferingCDNRefreshCount
+        else { return }
         lastBufferingCDNRefreshCount = count
         let (bvid, cid, page, title) = (detail.bvid, selectedCID, selectedPageNumber, detail.title)
         let previousPreference = libraryStore.effectivePlaybackCDNPreference
         guard libraryStore.playbackCDNPreference == .automatic else { return }
         PlayerMetricsLog.record(
             .network, metricsID: bvid, title: title,
-            message: "bufferingPressure count=\(count) cdnRefresh=requested cdnAvoid=unattributed")
+            message: "bufferingPressure count=\(count) reason=\(resolvedReason) cdnRefresh=requested cdnAvoid=unattributed")
         PlaybackCDNProbeCoordinator.shared.refreshForPlaybackPressure(libraryStore: libraryStore)
         cancelBufferingCDNRefreshTask(advancesGeneration: false)
         bufferingCDNRefreshGeneration += 1

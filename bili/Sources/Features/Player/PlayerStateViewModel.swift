@@ -72,6 +72,42 @@ enum PlaybackRecoveryWatchdogReason: Sendable, Equatable {
     }
 }
 
+nonisolated enum PlaybackBufferingAccountingPolicy {
+    static func startupStallThresholdNanoseconds(for dynamicRange: BiliVideoDynamicRange) -> UInt64 {
+        dynamicRange.isHDR ? 3_000_000_000 : 1_500_000_000
+    }
+    static func startupStallPressureThresholdNanoseconds(for dynamicRange: BiliVideoDynamicRange) -> UInt64 {
+        dynamicRange.isHDR ? 5_000_000_000 : 2_400_000_000
+    }
+    static func shouldTriggerPressure(count: Int, reason: String, isAppInBackground: Bool) -> Bool {
+        guard !isAppInBackground else { return false }
+        return reason == "startupStall" ? count >= 1 : count >= 2
+    }
+    static func startupQualityStatus(
+        playURLElapsedMs: Int,
+        prepareElapsedMs: Int,
+        firstFrameElapsedMs: Int,
+        startupStallCount: Int,
+        didSuspendDuringStartup: Bool
+    ) -> (status: String, reason: String, shouldRefreshCDN: Bool) {
+        if didSuspendDuringStartup {
+            return ("suspended", "appBackgrounded", false)
+        }
+        let hasStartupStall = startupStallCount > 0
+        if prepareElapsedMs >= 2_400 {
+            return ("poor", "slowPrepare", true)
+        } else if firstFrameElapsedMs >= 3_400, hasStartupStall || prepareElapsedMs >= 1_800 {
+            return ("poor", "slowFirstFrame", true)
+        } else if playURLElapsedMs >= 1_500 {
+            return ("slow", "slowPlayURL", false)
+        } else if firstFrameElapsedMs >= 2_600 || prepareElapsedMs >= 1_800 || hasStartupStall {
+            return ("slow", hasStartupStall ? "startupBuffering" : "startupLatency", false)
+        } else {
+            return ("healthy", "startupOK", false)
+        }
+    }
+}
+
 private struct NavigationAudioSuspension {
     let volume: Float
     let isMuted: Bool
@@ -479,6 +515,11 @@ enum PlayerScrubInteractionSource: String, Sendable {
         didSet { firstFrameElapsedMillisecondsSubject.send(firstFrameElapsedMilliseconds) }
     }
     private(set) var bufferingCount = 0
+    private(set) var startupBufferCount = 0
+    private(set) var startupStallCount = 0
+    private(set) var rebufferCount = 0
+    private(set) var didSuspendDuringStartup = false
+    @ObservationIgnored private(set) var lastBufferingPressureReason = "rebuffer"
     private(set) var lastBufferingElapsedMilliseconds: Int?
     private(set) var playbackPhase: PlayerPlaybackPhase = .idle {
         didSet {
@@ -742,6 +783,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored private(set) var isTerminated = false
     @ObservationIgnored private var isStopping = false
     @ObservationIgnored private var lastBufferingPressureNotificationCount = 0
+    @ObservationIgnored private var startupStallTask: Task<Void, Never>?
+    @ObservationIgnored private var startupStallPressureTask: Task<Void, Never>?
+    @ObservationIgnored private var didTriggerStartupStallPressure = false
     @ObservationIgnored private var lastPeriodicEngineDiagnosticsSyncTime: CFTimeInterval = 0
     @ObservationIgnored private var playbackStateRefreshInterval: TimeInterval = 1.0
     private let sponsorBlockPrerollTolerance: TimeInterval = 0.35
@@ -944,7 +988,11 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
     func setAppInBackgroundForNowPlaying(_ isInBackground: Bool) {
         guard !isTerminated else { return }
-        if !isInBackground {
+        if isInBackground {
+            if !hasPresentedPlayback { didSuspendDuringStartup = true }
+            cancelStartupStallTimers()
+            cancelDeferredBufferingIndicator()
+        } else {
             hasPublishedNowPlayingInCurrentBackgroundSession = false
         }
         let didChange = isAppInBackgroundForNowPlaying != isInBackground
@@ -2618,7 +2666,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
             guard let self else { return }
             try? await Task.sleep(nanoseconds: self.deferredBufferingIndicatorDelayNanoseconds)
             guard !Task.isCancelled, !self.isTerminated, self.hasPresentedPlayback, self.wantsAutoplay,
-                self.engine.hasMedia, self.recoveryAttemptCount == baselineAttempt,
+                self.engine.hasMedia, !self.isAppInBackgroundForNowPlaying,
+                self.recoveryAttemptCount == baselineAttempt,
                 self.mediaPreparationGeneration == baselineMediaPreparationGeneration,
                 (self.allowsPlaybackRecoveryWithDetachedSurface
                     || self.hasCurrentSurface(generation: baselineSurfaceGeneration)) else {
@@ -2631,15 +2680,17 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 self.deferredBufferingIndicatorTask = nil
                 return }
             if !self.isBuffering {
+                self.rebufferCount += 1
                 self.bufferingCount += 1
                 self.lastBufferingElapsedMilliseconds = self.elapsedMilliseconds()
-                self.notifyBufferingPressureIfNeeded()
+                self.notifyBufferingPressureIfNeeded(reason: "rebuffer")
             }
             self.isPreparing = false
             self.isBuffering = true
             self.playbackPhase = .buffering
             PlayerMetricsLog.record(
-                .buffering, metricsID: self.metricsID, title: self.title, message: self.elapsedMessage())
+                .buffering, metricsID: self.metricsID, title: self.title,
+                message: "\(self.elapsedMessage()) phase=rebuffer count=\(self.rebufferCount)")
             self.schedulePlaybackRecoveryWatchdog(reason: .stall)
             self.deferredBufferingIndicatorTask = nil
         }
@@ -2647,6 +2698,55 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private func cancelDeferredBufferingIndicator() {
         deferredBufferingIndicatorTask?.cancel()
         deferredBufferingIndicatorTask = nil
+    }
+    private func scheduleStartupStallTimerIfNeeded() {
+        guard !isTerminated, !hasPresentedPlayback, wantsAutoplay, engine.hasMedia,
+            !isAppInBackgroundForNowPlaying, !isUserSeeking, startupStallTask == nil, startupStallCount == 0
+        else { return }
+        let baselineMediaPreparationGeneration = mediaPreparationGeneration
+        let baselineSurfaceGeneration = surfaceAttachmentGeneration
+        let stallDelay = PlaybackBufferingAccountingPolicy.startupStallThresholdNanoseconds(
+            for: streamSource.dynamicRange)
+        let pressureDelay = PlaybackBufferingAccountingPolicy.startupStallPressureThresholdNanoseconds(
+            for: streamSource.dynamicRange)
+        let extraPressureDelay = pressureDelay > stallDelay ? pressureDelay - stallDelay : 0
+        startupStallTask = Task { @MainActor [weak self] in
+            defer { self?.startupStallTask = nil }
+            try? await Task.sleep(nanoseconds: stallDelay)
+            guard let self, !Task.isCancelled, !self.isTerminated, !self.hasPresentedPlayback,
+                self.wantsAutoplay, self.engine.hasMedia, !self.isAppInBackgroundForNowPlaying,
+                !self.isUserSeeking,
+                self.mediaPreparationGeneration == baselineMediaPreparationGeneration,
+                (self.allowsPlaybackRecoveryWithDetachedSurface
+                    || self.hasCurrentSurface(generation: baselineSurfaceGeneration))
+            else { return }
+            self.startupStallCount += 1
+            self.bufferingCount += 1
+            self.lastBufferingElapsedMilliseconds = self.elapsedMilliseconds()
+            PlayerMetricsLog.record(
+                .buffering, metricsID: self.metricsID, title: self.title,
+                message: "\(self.elapsedMessage()) phase=startupStall count=\(self.startupStallCount) rawStartup=\(self.startupBufferCount)")
+            guard !self.didTriggerStartupStallPressure else { return }
+            self.startupStallPressureTask = Task { @MainActor [weak self] in
+                defer { self?.startupStallPressureTask = nil }
+                if extraPressureDelay > 0 { try? await Task.sleep(nanoseconds: extraPressureDelay) }
+                guard let self, !Task.isCancelled, !self.isTerminated, !self.hasPresentedPlayback,
+                    self.wantsAutoplay, self.engine.hasMedia, !self.isAppInBackgroundForNowPlaying,
+                    !self.isUserSeeking,
+                    self.mediaPreparationGeneration == baselineMediaPreparationGeneration,
+                    (self.allowsPlaybackRecoveryWithDetachedSurface
+                        || self.hasCurrentSurface(generation: baselineSurfaceGeneration))
+                else { return }
+                self.didTriggerStartupStallPressure = true
+                self.notifyBufferingPressureIfNeeded(reason: "startupStall")
+            }
+        }
+    }
+    private func cancelStartupStallTimers() {
+        startupStallTask?.cancel()
+        startupStallTask = nil
+        startupStallPressureTask?.cancel()
+        startupStallPressureTask = nil
     }
     private func clearMediaPreparationTaskIfCurrent(_ generation: Int) {
         guard generation == mediaPreparationGeneration else { return }
@@ -3455,7 +3555,15 @@ enum PlayerScrubInteractionSource: String, Sendable {
         playbackPhase = .idle
         PlayerRemoteControlSession.shared.clearIfCurrent(self)
         recoveryAttemptCount = 0
+        bufferingCount = 0
+        startupBufferCount = 0
+        startupStallCount = 0
+        rebufferCount = 0
+        didSuspendDuringStartup = false
+        didTriggerStartupStallPressure = false
+        lastBufferingPressureReason = "rebuffer"
         lastBufferingPressureNotificationCount = 0
+        cancelStartupStallTimers()
         forcedPlaybackTimeGuard = nil
         lastSeekBufferReadyMetricID = nil
         clearPendingUserSeekRevealTarget()
@@ -5099,6 +5207,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         let shouldNotifyFirstFrame = !hasPresentedPlayback
         let wasAwaitingAppBackgroundSurfaceRecovery = isAwaitingAppBackgroundSurfaceRecovery
         cancelDeferredBufferingIndicator()
+        cancelStartupStallTimers()
         playbackRecoveryWatchdogTask?.cancel()
         playbackRecoveryWatchdogTask = nil
         recoveryAttemptCount = 0
@@ -5207,6 +5316,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         syncEngineDiagnostics()
         switch state {
         case .idle: cancelDeferredBufferingIndicator()
+            cancelStartupStallTimers()
             isBuffering = false
             playbackPhase = .idle
         case .preparing: cancelDeferredBufferingIndicator()
@@ -5246,14 +5356,18 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 }
             } else {
                 if !isBuffering {
-                    bufferingCount += 1
+                    startupBufferCount += 1
                     lastBufferingElapsedMilliseconds = elapsedMilliseconds()
-                    notifyBufferingPressureIfNeeded()
+                    PlayerMetricsLog.record(
+                        .buffering, metricsID: metricsID, title: title,
+                        message: "\(elapsedMessage()) phase=startupBuffer count=\(startupBufferCount)")
                 }
                 isBuffering = true
                 playbackPhase = .waitingForFirstFrame
-                PlayerMetricsLog.record(.buffering, metricsID: metricsID, title: title, message: elapsedMessage())
-                schedulePlaybackRecoveryWatchdog(reason: .firstFrame)
+                if wantsAutoplay {
+                    scheduleStartupStallTimerIfNeeded()
+                    schedulePlaybackRecoveryWatchdog(reason: .firstFrame)
+                }
             }
         case .playing: recordManualResumeTransportPlaying(at: CACurrentMediaTime())
             if isUserSeeking {
@@ -5305,16 +5419,19 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 playbackPhase = wantsAutoplay ? .playing : .paused
                 return }
             cancelDeferredBufferingIndicator()
+            cancelStartupStallTimers()
             isPlaying = false
             isBuffering = isUserSeeking
             playbackPhase = isUserSeeking ? .seeking : .paused
         case .ended: cancelDeferredBufferingIndicator()
+            cancelStartupStallTimers()
             isPreparing = false
             isBuffering = false
             isPlaying = false
             wantsAutoplay = false
             playbackPhase = .ended
         case .failed(let message): cancelDeferredBufferingIndicator()
+            cancelStartupStallTimers()
             let intentBeforeFailure = wantsAutoplay || isPlaying
             failurePlaybackIntentSnapshot = (
                 intent: intentBeforeFailure, engineCallbackGeneration: engineCallbackGeneration)
@@ -5351,9 +5468,13 @@ enum PlayerScrubInteractionSource: String, Sendable {
             }
         }
     }
-    private func notifyBufferingPressureIfNeeded() {
-        guard bufferingCount >= 2, bufferingCount != lastBufferingPressureNotificationCount else { return }
+    private func notifyBufferingPressureIfNeeded(reason: String = "rebuffer") {
+        guard PlaybackBufferingAccountingPolicy.shouldTriggerPressure(
+            count: bufferingCount, reason: reason, isAppInBackground: isAppInBackgroundForNowPlaying),
+            bufferingCount != lastBufferingPressureNotificationCount
+        else { return }
         lastBufferingPressureNotificationCount = bufferingCount
+        lastBufferingPressureReason = reason
         onBufferingPressure?(bufferingCount)
     }
     private func handleEnginePlaybackIntentChange(_ wantsPlayback: Bool) {

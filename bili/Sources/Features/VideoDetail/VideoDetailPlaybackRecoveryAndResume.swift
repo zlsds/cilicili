@@ -781,20 +781,14 @@ extension VideoDetailViewModel {
         PlayerMetricsLog.logger.info(
             "startupBreakdown bvid=\(self.detail.bvid, privacy: .public) \(summary, privacy: .public)")
         PlayerMetricsLog.record(.startupBreakdown, metricsID: detail.bvid, title: detail.title, message: summary)
-        let (playURL, prepare, bufferingCount) = (
-            playURLElapsed ?? 0, prepareElapsed ?? 0, playerViewModel.bufferingCount
+        let (playURL, prepare, bufferingCount, startupBufferCount, startupStallCount, rebufferCount) = (
+            playURLElapsed ?? 0, prepareElapsed ?? 0, playerViewModel.bufferingCount,
+            playerViewModel.startupBufferCount, playerViewModel.startupStallCount, playerViewModel.rebufferCount
         )
-        let hasStartupBuffering = bufferingCount > 0
-        let (status, reason, shouldRefreshCDN): (String, String, Bool) =
-            if prepare >= 2_400 {
-                ("poor", "slowPrepare", true)
-            } else if playbackElapsed >= 3_400, hasStartupBuffering || prepare >= 1_800 {
-                ("poor", "slowFirstFrame", true)
-            } else if playURL >= 1_500 {
-                ("slow", "slowPlayURL", false)
-            } else if playbackElapsed >= 2_600 || prepare >= 1_800 || hasStartupBuffering {
-                ("slow", hasStartupBuffering ? "startupBuffering" : "startupLatency", false)
-            } else { ("healthy", "startupOK", false) }
+        let didSuspendDuringStartup = playerViewModel.didSuspendDuringStartup
+        let (status, reason, shouldRefreshCDN) = PlaybackBufferingAccountingPolicy.startupQualityStatus(
+            playURLElapsedMs: playURL, prepareElapsedMs: prepare, firstFrameElapsedMs: playbackElapsed,
+            startupStallCount: startupStallCount, didSuspendDuringStartup: didSuspendDuringStartup)
         // Prepare/first-frame time and encoded bitrate are not measurements of a
         // remote host's transfer latency/throughput. Keep them diagnostic only.
         PlayerMetricsLog.record(
@@ -808,7 +802,9 @@ extension VideoDetailViewModel {
                 "audioHost=\(diagnosticToken(variant.audioURL?.host ?? "-"))",
                 "playurl=\(playURLElapsed.map { "\($0)ms" } ?? "-")",
                 "prepare=\(prepareElapsed.map { "\($0)ms" } ?? "-")", "firstFrame=\(playbackElapsed)ms",
-                "buffering=\(bufferingCount)",
+                "buffering=\(bufferingCount)", "startupBuffer=\(startupBufferCount)",
+                "startupStall=\(startupStallCount)", "rebuffer=\(rebufferCount)",
+                "bgSuspended=\(didSuspendDuringStartup ? 1 : 0)",
             ].joined(separator: " "))
         guard shouldRefreshCDN, libraryStore.playbackCDNPreference == .automatic else { return }
         PlaybackCDNProbeCoordinator.shared.refreshForPlaybackPressure(libraryStore: libraryStore)
