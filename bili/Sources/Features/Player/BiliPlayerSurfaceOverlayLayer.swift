@@ -422,8 +422,7 @@ struct BiliPlayerSurfaceOverlayLayer: View {
                 if let levelIndicator = state.activeLevelIndicator {
                     PlayerDialHUDOverlay(
                         target: levelIndicator.target,
-                        value: levelIndicator.value,
-                        safeAreaInsets: state.contentInsets
+                        value: levelIndicator.value
                     )
                         .transition(.opacity)
                         .zIndex(8.1)
