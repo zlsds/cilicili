@@ -2110,7 +2110,7 @@ nonisolated struct MPVStartupMilestones {
             if !MPVStableVideoRangeRelayPolicy.stored() {
                 PlayerMetricsLog.record(
                     .manifestStage, metricsID: source.metricsID,
-                    message: "relayStart state=directFallback reason=disabled primary=\(RelatedPrefetchDiagnostics.cdnHostLabel(primaryURL.host)) selected=none auto=\(source.cdnPreference == .automatic ? 1 : 0) backup=none")
+                    message: "relayStart state=directFallback reason=disabled primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=none auto=\(source.cdnPreference == .automatic ? 1 : 0) backup=none")
             } else if let relayScope = MPVStableVideoRangeRelayScope.make(
                 source: source,
                 selectedVideoURL: primaryURL,
@@ -2136,12 +2136,12 @@ nonisolated struct MPVStartupMilestones {
                 } else {
                     PlayerMetricsLog.record(
                         .manifestStage, metricsID: source.metricsID,
-                        message: "relayStart state=directFallback reason=initFailed primary=\(RelatedPrefetchDiagnostics.cdnHostLabel(primaryURL.host)) selected=none auto=\(source.cdnPreference == .automatic ? 1 : 0) backup=none")
+                        message: "relayStart state=directFallback reason=initFailed primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=none auto=\(source.cdnPreference == .automatic ? 1 : 0) backup=none")
                 }
             } else {
                 PlayerMetricsLog.record(
                     .manifestStage, metricsID: source.metricsID,
-                    message: "relayStart state=directFallback reason=scopeRejected primary=\(RelatedPrefetchDiagnostics.cdnHostLabel(primaryURL.host)) selected=none auto=\(source.cdnPreference == .automatic ? 1 : 0) backup=none")
+                    message: "relayStart state=directFallback reason=scopeRejected primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=none auto=\(source.cdnPreference == .automatic ? 1 : 0) backup=none")
             }
 
             guard !Task.isCancelled, isCurrentGeneration(generation) else {

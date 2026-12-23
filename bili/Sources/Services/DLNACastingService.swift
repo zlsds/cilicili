@@ -1186,9 +1186,15 @@ private nonisolated final class DLNASSDPDiscoveryEngine: @unchecked Sendable {
     @Published private(set) var isCastLive = false
     @Published var usesLocalProxy = false
 
-    private nonisolated static let airPlayRouteActiveLock = OSAllocatedUnfairLock(initialState: false)
+    private nonisolated static let airPlayRouteActiveLock = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+    /// Returns cached AirPlay route state when initialized; on cold launch before singleton init,
+    /// queries `AVAudioSession.sharedInstance().currentRoute.outputs` directly and fails open (`true`)
+    /// when route outputs are empty/unknown so HLS warmup is never falsely skipped.
     nonisolated static var isAirPlayRouteActiveSnapshot: Bool {
-        airPlayRouteActiveLock.withLock { $0 }
+        if let known = airPlayRouteActiveLock.withLock({ $0 }) { return known }
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        guard !outputs.isEmpty else { return true }
+        return outputs.contains(where: { $0.portType == .airPlay })
     }
 
     @Published private(set) var airPlayRouteName: String? {

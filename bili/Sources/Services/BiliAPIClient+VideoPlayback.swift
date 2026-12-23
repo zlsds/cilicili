@@ -8,11 +8,11 @@ nonisolated final class StartupPlayURLAppSuspensionTracker: @unchecked Sendable 
     static let shared = StartupPlayURLAppSuspensionTracker()
     struct Snapshot: Equatable, Sendable {
         let transitionCount: UInt64
-        let isInBackground: Bool
+        let isInBackground: Bool?
     }
     private struct State: Sendable {
         var transitionCount: UInt64 = 0
-        var isInBackground = false
+        var isInBackground: Bool? = nil
     }
     private let stateLock = OSAllocatedUnfairLock(initialState: State())
     private var tokens: [NSObjectProtocol] = []
@@ -30,7 +30,7 @@ nonisolated final class StartupPlayURLAppSuspensionTracker: @unchecked Sendable 
     }
     func recordBackgroundTransition(isInBackground: Bool) {
         stateLock.withLock { state in
-            if isInBackground && !state.isInBackground {
+            if isInBackground && state.isInBackground != true {
                 state.transitionCount &+= 1
             }
             state.isInBackground = isInBackground
@@ -39,9 +39,15 @@ nonisolated final class StartupPlayURLAppSuspensionTracker: @unchecked Sendable 
     func capture() -> Snapshot {
         stateLock.withLock { Snapshot(transitionCount: $0.transitionCount, isInBackground: $0.isInBackground) }
     }
-    func didSuspend(since start: Snapshot) -> Bool {
+    func backgroundOverlap(since start: Snapshot) -> String {
         let current = capture()
-        return start.isInBackground || current.isInBackground || current.transitionCount != start.transitionCount
+        if start.isInBackground == true || current.isInBackground == true || current.transitionCount != start.transitionCount {
+            return "1"
+        }
+        if start.isInBackground == nil || current.isInBackground == nil {
+            return "unknown"
+        }
+        return "0"
     }
 }
 
@@ -2009,11 +2015,18 @@ extension BiliAPIClient {
         let webpageHedge = routingPlan.startsWebpageHedge ? makePiliPlusWebpageHedge(bvid: bvid, page: page,
                 delayNanoseconds: PiliPlusStylePlayURLSelectionExperiment.webpageHedgeDelayNanoseconds,
                 requestedQuality: requestedQuality) : nil
-        func emitHedgeCancelDiagnosticIfReady(reason: String) {
+        let didEmitHedgeDiagnostic = OSAllocatedUnfairLock(initialState: false)
+        func emitHedgeDiagnosticIfReady(outcome: String, phase: String) {
             guard let ready = webpageHedge?.readyState else { return }
-            let bgSuspended = StartupPlayURLAppSuspensionTracker.shared.didSuspend(since: raceSuspensionStart)
+            let claimed = didEmitHedgeDiagnostic.withLock { already -> Bool in
+                guard !already else { return false }
+                already = true
+                return true
+            }
+            guard claimed else { return }
+            let overlap = StartupPlayURLAppSuspensionTracker.shared.backgroundOverlap(since: raceSuspensionStart)
             let qText = ready.selectedQuality.map(String.init) ?? "-"
-            let message = "startupRaceHedgeDiagnostic reason=\(reason) source=\(requestSource.rawValue) target=\(requestedQuality) hedgeReady=1 hedgeElapsed=\(ready.elapsedMilliseconds)ms hedgeQ=\(qText) hasTarget=\(ready.hasTarget ? 1 : 0) wbiStage=\(wbiStageTracker.current) bgSuspended=\(bgSuspended ? 1 : 0)"
+            let message = "startupRaceHedgeDiagnostic outcome=\(outcome) phase=\(phase) source=\(requestSource.rawValue) target=\(requestedQuality) hedgeReady=1 hedgeReadyAt=\(ready.elapsedMilliseconds)ms hedgeQ=\(qText) hasTarget=\(ready.hasTarget ? 1 : 0) wbiStage=\(wbiStageTracker.current) backgroundOverlap=\(overlap)"
             Task(priority: .utility) { [self] in await recordStartupSchedulerMessage(message, bvid: bvid) }
         }
         defer { webpageHedge?.task.cancel() }
@@ -2068,7 +2081,7 @@ extension BiliAPIClient {
             }
             while let attempt = await raceQueue.next() {
                 guard !Task.isCancelled else {
-                    emitHedgeCancelDiagnosticIfReady(reason: "cancelled")
+                    emitHedgeDiagnosticIfReady(outcome: "externalCancel", phase: "raceLoop")
                     raceQueue.finishAndCancelRemaining()
                     return nil
                 }
@@ -2095,6 +2108,9 @@ extension BiliAPIClient {
                         bestStartupResult, result, requestedQuality: requestedQuality)
                     if acceptsRequestedQuality {
                         if routingPlan.defersWebpageFallbackUntilWBIFailure, attempt.route == .wbi {
+                            emitHedgeDiagnosticIfReady(
+                                outcome: "wbiWon",
+                                phase: hasRequestedMedia ? "target" : "verifiedFallback")
                             await fallbackTracker?.markNotNeeded()
                             webpageHedge?.task.cancel()
                         }
@@ -2162,7 +2178,7 @@ extension BiliAPIClient {
             }
             return bestStartupResult
         } onCancel: {
-            emitHedgeCancelDiagnosticIfReady(reason: "taskCancelled")
+            emitHedgeDiagnosticIfReady(outcome: "externalCancel", phase: "onCancel")
             raceQueue.finishAndCancelRemaining()
         }
     }
@@ -2284,7 +2300,7 @@ extension BiliAPIClient {
         func recordDiagnostic(result: String, selectedQuality: Int?, availabilityData: PlayURLData?,
             error: Error? = nil)
         {
-            let bgSuspended = StartupPlayURLAppSuspensionTracker.shared.didSuspend(since: suspensionStart)
+            let overlap = StartupPlayURLAppSuspensionTracker.shared.backgroundOverlap(since: suspensionStart)
             var message = Self.piliPlusStylePlayURLDiagnosticMessage(
                 result: result, requestedQuality: requestedQuality, queryQuality: queryQuality,
                 selectedQuality: selectedQuality, requests: rescueAttempt == nil ? 1 : 2,
@@ -2295,8 +2311,8 @@ extension BiliAPIClient {
                 rescueQueryQuality: rescueAttempt?.queryQuality,
                 rescueRequestElapsedMilliseconds: rescueAttempt?.elapsedMilliseconds,
                 rescueResponseDiagnostic: rescueAttempt?.responseDiagnostic, error: error)
-            if result != "success" || bgSuspended {
-                message += " wbiStage=\(stageTracker.current) bgSuspended=\(bgSuspended ? 1 : 0)"
+            if result != "success" || overlap != "0" {
+                message += " wbiStage=\(stageTracker.current) backgroundOverlap=\(overlap)"
             }
             Task { @MainActor in PlayerMetricsLog.record(.startupScheduler, metricsID: bvid, message: message) }
         }

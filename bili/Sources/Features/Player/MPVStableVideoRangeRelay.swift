@@ -115,7 +115,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         var startElapsedMs: Int = 0
         var getCount: Int = 0
         var headCount: Int = 0
-        var errorCount: Int = 0
+        var httpErrorCount: Int = 0
+        var streamAbortCount: Int = 0
         var resumes: Int = 0
         var budgetDenied: Int = 0
         var newEpochCount: Int = 0
@@ -126,7 +127,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             "relayStart state=\(startOutcome) reason=\(fallbackReason) ms=\(startElapsedMs) primary=\(primaryCDN) selected=\(selectedCDN) auto=\(isAutomatic ? 1 : 0) backup=\(backupState)"
         }
         var stopLogMessage: String {
-            "relayStop state=\(startOutcome) reason=\(fallbackReason) get=\(getCount) head=\(headCount) err=\(errorCount) resumes=\(resumes) budgetDenied=\(budgetDenied) newEpoch=\(newEpochCount) validatorReject=\(validatorRejects) stickySwitch=\(stickySwitches) replenish=\(replenishes) selected=\(selectedCDN)"
+            "relayStop state=\(startOutcome) reason=\(fallbackReason) get=\(getCount) head=\(headCount) httpErr=\(httpErrorCount) streamAbort=\(streamAbortCount) resumes=\(resumes) budgetDenied=\(budgetDenied) newEpoch=\(newEpochCount) validatorReject=\(validatorRejects) stickySwitch=\(stickySwitches) replenish=\(replenishes) selected=\(selectedCDN)"
         }
     }
 
@@ -177,8 +178,22 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             self.transport = relayTransport
             self.ownedTransport = relayTransport
         }
-        let primaryCDN = RelatedPrefetchDiagnostics.cdnHostLabel(scope.approvedURLs.first?.host)
+        let primaryCDN = Self.strictCDNHostLabel(for: scope.approvedURLs.first?.host)
         stateLock.withLock { $0.telemetry.primaryCDN = primaryCDN }
+    }
+
+    private static let allowedCDNSuffixes = [
+        ".bilivideo.com", ".bilivideo.cn", ".bilivideo.net",
+        ".biliapi.net", ".hdslb.com", ".acgvideo.com",
+    ]
+    static func strictCDNHostLabel(for host: String?) -> String {
+        guard let raw = host?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return "unknown"
+        }
+        guard allowedCDNSuffixes.contains(where: { raw.hasSuffix($0) }) else {
+            return "other"
+        }
+        return RelatedPrefetchDiagnostics.cdnHostLabel(raw)
     }
 
     var telemetrySnapshot: TelemetrySnapshot {
@@ -222,7 +237,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             state.telemetry.startOutcome = outcome
             state.telemetry.fallbackReason = reason
             state.telemetry.startElapsedMs = max(0, elapsedMs)
-            state.telemetry.selectedCDN = selectedURL.map { RelatedPrefetchDiagnostics.cdnHostLabel($0.host) } ?? "none"
+            state.telemetry.selectedCDN = selectedURL.map { Self.strictCDNHostLabel(for: $0.host) } ?? "none"
             return state.telemetry.startLogMessage(isAutomatic: scope.isAutomaticSelection)
         }
         if let logLine { Self.emitLog(metricsID: metricsID, message: logLine) }
@@ -392,6 +407,13 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         ) in
             guard !state.isClosed else { return ([], [], nil, nil, [], nil) }
             state.isClosed = true
+            // Atomically finalize pending start state before building relayStop and closing/resuming.
+            if state.isStarted && state.telemetry.startOutcome == "pending" {
+                state.telemetry.startOutcome = "cancelled"
+                if state.telemetry.fallbackReason == "none" {
+                    state.telemetry.fallbackReason = "cancelled"
+                }
+            }
             let stopLog: String?
             if state.isStarted && !state.didLogStop {
                 state.didLogStop = true
@@ -619,7 +641,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 state.stickyURL = verifiedURL
                 state.stickyEpoch = legEpoch
                 state.stickySequence = legSequence
-                state.telemetry.selectedCDN = RelatedPrefetchDiagnostics.cdnHostLabel(verifiedURL.host)
+                state.telemetry.selectedCDN = Self.strictCDNHostLabel(for: verifiedURL.host)
             }
         }
         let markCandidateRejected: @Sendable (URL, UInt64) -> Void = { [weak self] rejectedURL, legEpoch in
@@ -694,8 +716,10 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 transport: transport,
                 identityPolicy: policy)
         } catch HLSRangeStreamError.responseAlreadyStarted {
+            stateLock.withLock { $0.telemetry.streamAbortCount += 1 }
             sink.close()
         } catch is CancellationError {
+            stateLock.withLock { $0.telemetry.streamAbortCount += 1 }
             sink.close()
         } catch {
             await sendError(502, reason: "Bad Gateway", to: connection)
@@ -854,7 +878,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     private func sendError(
         _ statusCode: Int, reason: String, extraHeaders: [String: String] = [:], to connection: NWConnection
     ) async {
-        stateLock.withLock { $0.telemetry.errorCount += 1 }
+        stateLock.withLock { $0.telemetry.httpErrorCount += 1 }
         let built = HLSProxyHTTPResponseBuilder.errorResponse(statusCode: statusCode, reason: reason)
         var headerData = built.response.headerData
         if !extraHeaders.isEmpty, let end = headerData.range(of: Data("\r\n\r\n".utf8)) {

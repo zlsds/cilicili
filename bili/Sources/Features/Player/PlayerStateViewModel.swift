@@ -784,7 +784,11 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored private var isStopping = false
     @ObservationIgnored private var lastBufferingPressureNotificationCount = 0
     @ObservationIgnored private var startupStallTask: Task<Void, Never>?
+    @ObservationIgnored private var startupStallTaskGeneration: UInt64 = 0
     @ObservationIgnored private var startupStallPressureTask: Task<Void, Never>?
+    @ObservationIgnored private var startupStallPressureTaskGeneration: UInt64 = 0
+    @ObservationIgnored private var startupStallPressureRemainingNanoseconds: UInt64?
+    @ObservationIgnored private var startupStallPressureStartedAt: CFTimeInterval?
     @ObservationIgnored private var didTriggerStartupStallPressure = false
     @ObservationIgnored private var lastPeriodicEngineDiagnosticsSyncTime: CFTimeInterval = 0
     @ObservationIgnored private var playbackStateRefreshInterval: TimeInterval = 1.0
@@ -990,10 +994,13 @@ enum PlayerScrubInteractionSource: String, Sendable {
         guard !isTerminated else { return }
         if isInBackground {
             if !hasPresentedPlayback { didSuspendDuringStartup = true }
-            cancelStartupStallTimers()
+            cancelStartupStallTimers(preservesPressureRemaining: true)
             cancelDeferredBufferingIndicator()
         } else {
             hasPublishedNowPlayingInCurrentBackgroundSession = false
+            if !hasPresentedPlayback, wantsAutoplay, isBuffering, playbackPhase != .paused {
+                scheduleStartupStallTimerIfNeeded()
+            }
         }
         let didChange = isAppInBackgroundForNowPlaying != isInBackground
         isAppInBackgroundForNowPlaying = isInBackground
@@ -2701,7 +2708,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
     private func scheduleStartupStallTimerIfNeeded() {
         guard !isTerminated, !hasPresentedPlayback, wantsAutoplay, engine.hasMedia,
-            !isAppInBackgroundForNowPlaying, !isUserSeeking, startupStallTask == nil, startupStallCount == 0
+            !isAppInBackgroundForNowPlaying, !isUserSeeking, !didTriggerStartupStallPressure,
+            playbackPhase != .paused
         else { return }
         let baselineMediaPreparationGeneration = mediaPreparationGeneration
         let baselineSurfaceGeneration = surfaceAttachmentGeneration
@@ -2710,12 +2718,26 @@ enum PlayerScrubInteractionSource: String, Sendable {
         let pressureDelay = PlaybackBufferingAccountingPolicy.startupStallPressureThresholdNanoseconds(
             for: streamSource.dynamicRange)
         let extraPressureDelay = pressureDelay > stallDelay ? pressureDelay - stallDelay : 0
+        if startupStallCount > 0 {
+            let remaining = startupStallPressureRemainingNanoseconds ?? extraPressureDelay
+            scheduleStartupStallPressureTimerIfNeeded(
+                delayNanoseconds: remaining,
+                mediaPreparationGeneration: baselineMediaPreparationGeneration,
+                surfaceGeneration: baselineSurfaceGeneration)
+            return
+        }
+        guard startupStallTask == nil else { return }
+        startupStallTaskGeneration &+= 1
+        let token = startupStallTaskGeneration
         startupStallTask = Task { @MainActor [weak self] in
-            defer { self?.startupStallTask = nil }
+            defer {
+                if self?.startupStallTaskGeneration == token { self?.startupStallTask = nil }
+            }
             try? await Task.sleep(nanoseconds: stallDelay)
-            guard let self, !Task.isCancelled, !self.isTerminated, !self.hasPresentedPlayback,
+            guard let self, !Task.isCancelled, self.startupStallTaskGeneration == token,
+                !self.isTerminated, !self.hasPresentedPlayback,
                 self.wantsAutoplay, self.engine.hasMedia, !self.isAppInBackgroundForNowPlaying,
-                !self.isUserSeeking,
+                !self.isUserSeeking, self.playbackPhase != .paused,
                 self.mediaPreparationGeneration == baselineMediaPreparationGeneration,
                 (self.allowsPlaybackRecoveryWithDetachedSurface
                     || self.hasCurrentSurface(generation: baselineSurfaceGeneration))
@@ -2726,25 +2748,61 @@ enum PlayerScrubInteractionSource: String, Sendable {
             PlayerMetricsLog.record(
                 .buffering, metricsID: self.metricsID, title: self.title,
                 message: "\(self.elapsedMessage()) phase=startupStall count=\(self.startupStallCount) rawStartup=\(self.startupBufferCount)")
-            guard !self.didTriggerStartupStallPressure else { return }
-            self.startupStallPressureTask = Task { @MainActor [weak self] in
-                defer { self?.startupStallPressureTask = nil }
-                if extraPressureDelay > 0 { try? await Task.sleep(nanoseconds: extraPressureDelay) }
-                guard let self, !Task.isCancelled, !self.isTerminated, !self.hasPresentedPlayback,
-                    self.wantsAutoplay, self.engine.hasMedia, !self.isAppInBackgroundForNowPlaying,
-                    !self.isUserSeeking,
-                    self.mediaPreparationGeneration == baselineMediaPreparationGeneration,
-                    (self.allowsPlaybackRecoveryWithDetachedSurface
-                        || self.hasCurrentSurface(generation: baselineSurfaceGeneration))
-                else { return }
-                self.didTriggerStartupStallPressure = true
-                self.notifyBufferingPressureIfNeeded(reason: "startupStall")
-            }
+            self.startupStallPressureRemainingNanoseconds = extraPressureDelay
+            self.scheduleStartupStallPressureTimerIfNeeded(
+                delayNanoseconds: extraPressureDelay,
+                mediaPreparationGeneration: baselineMediaPreparationGeneration,
+                surfaceGeneration: baselineSurfaceGeneration)
         }
     }
-    private func cancelStartupStallTimers() {
+    private func scheduleStartupStallPressureTimerIfNeeded(
+        delayNanoseconds: UInt64,
+        mediaPreparationGeneration baselineMediaPreparationGeneration: Int,
+        surfaceGeneration baselineSurfaceGeneration: Int
+    ) {
+        guard !didTriggerStartupStallPressure, startupStallPressureTask == nil,
+            !isTerminated, !hasPresentedPlayback, wantsAutoplay, engine.hasMedia,
+            !isAppInBackgroundForNowPlaying, !isUserSeeking, playbackPhase != .paused
+        else { return }
+        startupStallPressureRemainingNanoseconds = delayNanoseconds
+        startupStallPressureStartedAt = CACurrentMediaTime()
+        startupStallPressureTaskGeneration &+= 1
+        let pressureToken = startupStallPressureTaskGeneration
+        startupStallPressureTask = Task { @MainActor [weak self] in
+            defer {
+                if self?.startupStallPressureTaskGeneration == pressureToken {
+                    self?.startupStallPressureTask = nil
+                    self?.startupStallPressureStartedAt = nil
+                }
+            }
+            if delayNanoseconds > 0 { try? await Task.sleep(nanoseconds: delayNanoseconds) }
+            guard let self, !Task.isCancelled, self.startupStallPressureTaskGeneration == pressureToken,
+                !self.isTerminated, !self.hasPresentedPlayback,
+                self.wantsAutoplay, self.engine.hasMedia, !self.isAppInBackgroundForNowPlaying,
+                !self.isUserSeeking, self.playbackPhase != .paused,
+                self.mediaPreparationGeneration == baselineMediaPreparationGeneration,
+                (self.allowsPlaybackRecoveryWithDetachedSurface
+                    || self.hasCurrentSurface(generation: baselineSurfaceGeneration))
+            else { return }
+            self.startupStallPressureRemainingNanoseconds = 0
+            self.didTriggerStartupStallPressure = true
+            self.notifyBufferingPressureIfNeeded(reason: "startupStall")
+        }
+    }
+    private func cancelStartupStallTimers(preservesPressureRemaining: Bool = false) {
+        startupStallTaskGeneration &+= 1
         startupStallTask?.cancel()
         startupStallTask = nil
+        if preservesPressureRemaining, let startedAt = startupStallPressureStartedAt,
+            let remaining = startupStallPressureRemainingNanoseconds
+        {
+            let elapsedNs = UInt64(max(0, (CACurrentMediaTime() - startedAt) * 1_000_000_000))
+            startupStallPressureRemainingNanoseconds = remaining > elapsedNs ? remaining - elapsedNs : 0
+        } else if !preservesPressureRemaining {
+            startupStallPressureRemainingNanoseconds = nil
+        }
+        startupStallPressureStartedAt = nil
+        startupStallPressureTaskGeneration &+= 1
         startupStallPressureTask?.cancel()
         startupStallPressureTask = nil
     }
@@ -5419,7 +5477,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 playbackPhase = wantsAutoplay ? .playing : .paused
                 return }
             cancelDeferredBufferingIndicator()
-            cancelStartupStallTimers()
+            cancelStartupStallTimers(preservesPressureRemaining: true)
             isPlaying = false
             isBuffering = isUserSeeking
             playbackPhase = isUserSeeking ? .seeking : .paused

@@ -862,7 +862,7 @@ nonisolated enum RelatedPlaybackStartupPackageWarmupPolicy {
 }
 
 nonisolated enum RelatedPlaybackStartupPackageWarmupDisposition: String, Sendable {
-    case cacheHit, joined, started, missingPlayURL, budgetSkipped
+    case cacheHit, joined, started, missingPlayURL, budgetSkipped, notApplicable
 }
 
 nonisolated struct RelatedPlaybackStartupPackageWarmupTrace: Sendable {

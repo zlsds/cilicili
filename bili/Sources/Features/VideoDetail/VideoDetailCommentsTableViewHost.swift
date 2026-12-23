@@ -293,6 +293,7 @@ private struct VideoDetailCommentRowHostView: View {
         private var lastSelectedSort: CommentSort?
         private var lastLoggedCommentsRefreshSignature: CommentsRefreshLogSignature?
         private struct CommentsRefreshLogSignature: Equatable {
+            let metricsID: String
             let sort: String
             let itemCount: Int
             let hasError: Bool
@@ -441,6 +442,7 @@ private struct VideoDetailCommentRowHostView: View {
             let previousDriver = self.props.tabSwipeDriver
             let previousGrabberPadding = self.props.sheetDriver?.configuration.isCompactStacked == true
             let storeChanged = props.store !== self.props.store
+            let metricsIDChanged = props.diagnosticsMetricsID != self.props.diagnosticsMetricsID
             self.props = props
             let currentGrabberPadding = props.sheetDriver?.configuration.isCompactStacked == true
             container.sheetChrome.setActiveTab(props.isActive)
@@ -472,13 +474,17 @@ private struct VideoDetailCommentRowHostView: View {
                 lastSelectedSort = props.store.selectedSort
                 lastHeaderSignature = nil
                 lastFooterSignature = nil
+                lastLoggedCommentsRefreshSignature = nil
                 refreshSnapshot(reloadData: true)
             } else if showsInlineHeaderChanged {
                 cachedRowHeights[.header] = nil
                 seededHeights[.header] = nil
                 lastHeaderSignature = nil
+                if metricsIDChanged { lastLoggedCommentsRefreshSignature = nil }
                 if !props.isActive { needsRelayoutOnActivation = true }
                 refreshSnapshot(reloadData: true)
+            } else if metricsIDChanged {
+                lastLoggedCommentsRefreshSignature = nil
             }
             if layoutChanged || headerPaddingChanged {
                 if collapseLineLimitChanged || paddingChanged {
@@ -621,6 +627,7 @@ private struct VideoDetailCommentRowHostView: View {
                 (boundsWidth > 0 && contentHeight == 0 && !items.isEmpty)
                 || (contentOffsetY < -insetTop - 200)
             let refreshLogSignature = CommentsRefreshLogSignature(
+                metricsID: props.diagnosticsMetricsID,
                 sort: store.selectedSort.rawValue,
                 itemCount: items.count,
                 hasError: hasErrorItem,

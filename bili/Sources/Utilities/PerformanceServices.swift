@@ -239,6 +239,13 @@ actor VideoPreloadCenter {
         } else if let existingMatch = startupPackageWarmupTask(candidateKeys: candidateKeys, bvid: video.bvid) {
             disposition = .joined
             warmupMatch = existingMatch
+        } else if shouldSkipStartupPackageWarmupForMPV(
+            data, preferredQuality: effectivePreferredQuality, cdnPreference: cdnPreference)
+        {
+            PlayerMetricsLog.logger.info(
+                "playInfoStartupWarmupSkipped reason=skippedDirectMPV bvid=\(video.bvid, privacy: .public) preferred=\(effectivePreferredQuality ?? 0, privacy: .public)"
+            )
+            return .notApplicable
         } else {
             scheduleStartupPackageWarmup(data, bvid: video.bvid, cid: cid, preferredQuality: effectivePreferredQuality,
                 targetPreferredQuality: effectiveTargetPreferredQuality, page: nil, cdnPreference: cdnPreference,
@@ -1160,26 +1167,29 @@ actor VideoPreloadCenter {
         var seen = Set<String>()
         return keys.filter { seen.insert($0).inserted }
     }
+    private func shouldSkipStartupPackageWarmupForMPV(
+        _ data: PlayURLData, preferredQuality: Int?, cdnPreference: PlaybackCDNPreference
+    ) -> Bool {
+        let enginePreference = PlaybackEnginePreference.stored()
+        guard enginePreference == .mpv else { return false }
+        let selectedVariant = Self.preferredPlayableVariant(
+            in: data.playVariants(cdnPreference: cdnPreference), preferredQuality: preferredQuality)
+        let isHDRorDolby = selectedVariant.map {
+            $0.dynamicRange.isHDR || $0.videoStream?.isDolbyVisionVideoCodec == true
+        } ?? false
+        return StartupMediaWarmupGatePolicy.shouldSkipLocalHLSWarmup(
+            enginePreference: enginePreference,
+            isAirPlayRouteActive: DLNACastSessionManager.isAirPlayRouteActiveSnapshot,
+            isHDRorDolby: isHDRorDolby)
+    }
     private func scheduleStartupPackageWarmup(_ data: PlayURLData, bvid: String, cid: Int, preferredQuality: Int?,
         targetPreferredQuality: Int?, page: Int?, cdnPreference: PlaybackCDNPreference,
         mediaWarmupMode: VideoPreloadMediaWarmupMode, delay: TimeInterval = 0) {
-        let enginePreference = PlaybackEnginePreference.stored()
-        if enginePreference == .mpv {
-            let selectedVariant = Self.preferredPlayableVariant(
-                in: data.playVariants(cdnPreference: cdnPreference), preferredQuality: preferredQuality)
-            let isHDRorDolby = selectedVariant.map {
-                $0.dynamicRange.isHDR || $0.videoStream?.isDolbyVisionVideoCodec == true
-            } ?? false
-            if StartupMediaWarmupGatePolicy.shouldSkipLocalHLSWarmup(
-                enginePreference: enginePreference,
-                isAirPlayRouteActive: DLNACastSessionManager.isAirPlayRouteActiveSnapshot,
-                isHDRorDolby: isHDRorDolby)
-            {
-                PlayerMetricsLog.logger.info(
-                    "playInfoStartupWarmupSkipped reason=mpvEngine bvid=\(bvid, privacy: .public) preferred=\(preferredQuality ?? 0, privacy: .public)"
-                )
-                return
-            }
+        if shouldSkipStartupPackageWarmupForMPV(data, preferredQuality: preferredQuality, cdnPreference: cdnPreference) {
+            PlayerMetricsLog.logger.info(
+                "playInfoStartupWarmupSkipped reason=skippedDirectMPV bvid=\(bvid, privacy: .public) preferred=\(preferredQuality ?? 0, privacy: .public)"
+            )
+            return
         }
         let routePlanOnly =
             mediaWarmupMode.isRoutePlanOnly || shouldUseRoutePlanOnlyStartupWarmup(for: bvid, delay: delay)
