@@ -138,7 +138,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
 
     deinit { stop() }
 
-    private func finishStart(_ result: Result<URL, Error>) {
+    @discardableResult
+    private func finishStart(_ result: Result<URL, Error>) -> Bool {
         let claimed = stateLock.withLock { state -> (CheckedContinuation<URL, Error>?, Task<Void, Never>?) in
             let cont = state.startContinuation
             state.startContinuation = nil
@@ -147,7 +148,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             return (cont, task)
         }
         claimed.1?.cancel()
-        claimed.0?.resume(with: result)
+        guard let continuation = claimed.0 else { return false }
+        continuation.resume(with: result)
+        return true
     }
 
     func start() async throws -> URL {
@@ -195,13 +198,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                     state.startDeadlineTask = Task { [weak self] in
                         try? await Task.sleep(nanoseconds: remainingNanoseconds)
                         guard !Task.isCancelled, let self else { return }
-                        // Claim pending start continuation under lock so a late timer after `.ready` is a no-op.
-                        let shouldStop = self.stateLock.withLock { state -> Bool in
-                            guard !state.isClosed, state.startContinuation != nil else { return false }
-                            state.startDeadlineTask = nil
-                            return true
-                        }
-                        if shouldStop { self.stop() }
+                        // Atomically claim & nil startContinuation via finishStart; if `.ready` already won, no-op.
+                        guard self.finishStart(.failure(CancellationError())) else { return }
+                        self.stop()
                     }
                     return true
                 }
@@ -317,8 +316,15 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             if let data { acc.append(data) }
             if let end = acc.range(of: Data("\r\n\r\n".utf8)) {
                 let raw = Data(acc[..<end.upperBound])
-                self.stateLock.withLock { $0.headerTimeouts.removeValue(forKey: id)?.cancel() }
-                // Watch for client FIN (rapid seek/scrub) so active slot and upstream leg cancel immediately.
+                // Atomically claim the still-awaiting-header token; if header timeout already won, abort without serving.
+                let headerClaim = self.stateLock.withLock { state -> (claimed: Bool, timer: Task<Void, Never>?) in
+                    guard !state.isClosed, state.activeConnections[id] != nil else { return (false, nil) }
+                    guard let timer = state.headerTimeouts.removeValue(forKey: id) else { return (false, nil) }
+                    return (true, timer)
+                }
+                headerClaim.timer?.cancel()
+                guard headerClaim.claimed else { return }
+                // Watch for client RST/error (never kill on legal SHUT_WR half-close).
                 self.watchClientDisconnect(connection, id: id)
                 let task = Task(priority: .userInitiated) { [weak self] in
                     guard let self else { return }
