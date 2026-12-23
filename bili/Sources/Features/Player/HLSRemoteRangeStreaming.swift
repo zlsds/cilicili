@@ -654,17 +654,21 @@ nonisolated struct HLSRemoteIdentityPolicy: Sendable {
     var expectedStrongETag: String?
     var requireStrongETagForResume = true
     var requireStrict206 = true
-    /// Recovery budget measured from the first confirmed failure (never reset per candidate).
-    /// Unused when `identityPolicy == nil`, leaving default HLS behavior unchanged.
-    var recoveryBudgetSeconds: TimeInterval = HLSMidStreamResumePolicy.totalResumeBudgetSeconds
+    /// Total downstream silence budget measured from the last verified byte written to the local sink
+    /// (paused during local sink writes so MPV backpressure never consumes remote recovery budget).
+    var downstreamSilentDeadlineSeconds: TimeInterval = 4.8
     /// Disable still-making-progress slowdown switching so buffered/backpressured MPV streams never churn.
     var disableProgressSlowdown = true
     /// Do not record transfer throughput into the global `HLSTransferPaceMeter` singleton.
     var recordGlobalPaceMetrics = false
-    /// Optional explicit upper bound on resumes for this request (clamped to `maxMidStreamResumes`).
+    /// Optional explicit upper bound on resumes per recovery episode (clamped to `maxMidStreamResumes`).
     var maxResumes: Int? = nil
+    /// Minimum verified bytes delivered since the last failure before resetting the episode retry counter.
+    var stableProgressResetBytes: Int64 = 256 * 1024
+    /// Minimum continuous verified seconds delivered since the last failure before resetting the episode retry counter.
+    var stableProgressResetSeconds: TimeInterval = 3.0
     /// Optional remote-only stall timeout (bypasses `.startupDefault` 1.4s urgency).
-    var stallTimeoutSeconds: TimeInterval? = 2.2
+    var stallTimeoutSeconds: TimeInterval? = 1.6
     /// Optional per-request URLRequest timeout (overrides hardcoded 2.0/3.2s when provided).
     var requestTimeoutSeconds: TimeInterval? = nil
     /// Atomically charges one recovery attempt before opening an alternate leg (returns false to stop).
@@ -816,7 +820,7 @@ nonisolated private struct HLSRangeLocalConnectionError: Error {
     let underlying: Error
 }
 
-nonisolated private struct NWConnectionRangeSink: HLSRangeOutputSink {
+nonisolated struct NWConnectionRangeSink: HLSRangeOutputSink {
     let connection: NWConnection
     func write(_ data: Data) async throws {
         guard !data.isEmpty else { return }
@@ -924,13 +928,16 @@ enum HLSRemoteRangeStreamer {
     private final class LegWatchdogState: @unchecked Sendable {
         struct Snapshot {
             var lastActivityAt: CFTimeInterval
+            var lastDownstreamByteAt: CFTimeInterval
             var legBytesReceived: Int64 = 0
             var isWritingLocalSink = false
             var trigger: WatchdogTrigger?
         }
         private let lock: OSAllocatedUnfairLock<Snapshot>
-        init(startedAt: CFTimeInterval) {
-            self.lock = OSAllocatedUnfairLock(initialState: Snapshot(lastActivityAt: startedAt))
+        init(startedAt: CFTimeInterval, lastDownstreamByteAt: CFTimeInterval? = nil) {
+            self.lock = OSAllocatedUnfairLock(initialState: Snapshot(
+                lastActivityAt: startedAt,
+                lastDownstreamByteAt: lastDownstreamByteAt ?? startedAt))
         }
         func recordBytes(_ count: Int, at now: CFTimeInterval) {
             lock.withLock {
@@ -938,10 +945,17 @@ enum HLSRemoteRangeStreamer {
                 $0.legBytesReceived += Int64(count)
             }
         }
+        func recordDownstreamByte(at now: CFTimeInterval) {
+            lock.withLock {
+                $0.lastActivityAt = now
+                $0.lastDownstreamByteAt = now
+            }
+        }
         func setWritingLocalSink(_ writing: Bool, at now: CFTimeInterval) {
             lock.withLock {
                 $0.isWritingLocalSink = writing
                 $0.lastActivityAt = now
+                if !writing { $0.lastDownstreamByteAt = now }
             }
         }
         func snapshot() -> Snapshot { lock.withLock { $0 } }
@@ -1044,7 +1058,10 @@ enum HLSRemoteRangeStreamer {
         var lastResponderURL: URL?
         var pinnedStrongETag = identityPolicy?.expectedStrongETag
         var pinnedTotalLength = identityPolicy?.expectedTotalLength
-        var firstFailureAt: CFTimeInterval?
+        var lastDownstreamByteAt = overallStart
+        var bytesSinceLastFailure: Int64 = 0
+        var lastFailureAt: CFTimeInterval?
+        var episodeResumeCount = 0
         let maxAllowedResumes = identityPolicy?.maxResumes.map {
             min(max($0, 0), HLSMidStreamResumePolicy.maxMidStreamResumes)
         } ?? HLSMidStreamResumePolicy.maxMidStreamResumes
@@ -1059,14 +1076,14 @@ enum HLSRemoteRangeStreamer {
             let currentURL = allURLs[activeURLIndex]
             let hasAlternateSource = allURLs.count > 1
             let legStart = CACurrentMediaTime()
-            let remainingBudget: TimeInterval? = identityPolicy.flatMap { policy in
-                guard let firstFailureAt else { return nil }
-                return max(0, max(policy.recoveryBudgetSeconds, 0) - (legStart - firstFailureAt))
+            let silentBudget: TimeInterval? = identityPolicy.map { max($0.downstreamSilentDeadlineSeconds, 0.25) }
+            let remainingSilence: TimeInterval? = silentBudget.map { budget in
+                max(0, budget - (legStart - lastDownstreamByteAt))
             }
-            if let remainingBudget, remainingBudget <= 0 {
+            if let remainingSilence, remainingSilence <= 0.15 {
                 cacheCollector?.cancel()
                 let timeoutErr = HLSBridgeRemoteFailure.midStreamStall(
-                    url: currentURL, range: legRange, stallSeconds: max(identityPolicy?.recoveryBudgetSeconds ?? 0, 0))
+                    url: currentURL, range: legRange, stallSeconds: silentBudget ?? 0)
                 if didStartResponse {
                     sink.close()
                     throw HLSRangeStreamError.responseAlreadyStarted(timeoutErr)
@@ -1074,7 +1091,7 @@ enum HLSRemoteRangeStreamer {
                 throw timeoutErr
             }
             let effectiveRequestTimeout = identityPolicy?.requestTimeoutSeconds.map { configured in
-                remainingBudget.map { min(configured, max(0.25, $0)) } ?? configured
+                remainingSilence.map { min(configured, max(0.25, $0)) } ?? configured
             }
             let request = makeRangeRequest(
                 url: currentURL, range: legRange, headers: headers,
@@ -1082,13 +1099,13 @@ enum HLSRemoteRangeStreamer {
                 forceIdentityEncoding: identityPolicy != nil,
                 requestTimeoutInterval: effectiveRequestTimeout)
             let legStream = transport.start(request: request)
-            let watchdogState = LegWatchdogState(startedAt: legStart)
+            let watchdogState = LegWatchdogState(startedAt: legStart, lastDownstreamByteAt: lastDownstreamByteAt)
             let baseStallTimeout = identityPolicy?.stallTimeoutSeconds
                 ?? stallTimeoutOverrideSeconds
                 ?? paceMeter.midStreamStallTimeoutSeconds(
                     rangeLength: legRange.length, hasAlternateSource: hasAlternateSource,
                     snapshot: transferSnapshot, environment: environment)
-            let stallTimeout = remainingBudget.map { min(baseStallTimeout, max(0.25, $0)) } ?? baseStallTimeout
+            let stallTimeout = remainingSilence.map { min(baseStallTimeout, max(0.25, $0)) } ?? baseStallTimeout
             let disablesProgressSlowdown = identityPolicy?.disableProgressSlowdown ?? false
 
             let watchdogTask = Task(priority: .utility) {
@@ -1099,8 +1116,10 @@ enum HLSRemoteRangeStreamer {
                     let state = watchdogState.snapshot()
                     // Local loopback sink backpressure must never be misclassified as a remote stall.
                     if state.isWritingLocalSink { continue }
-                    if now - state.lastActivityAt >= stallTimeout {
-                        if watchdogState.triggerIfUnset(.stall(stallTimeout)) {
+                    let hitSilentDeadline = silentBudget.map { now - state.lastDownstreamByteAt >= $0 } ?? false
+                    if hitSilentDeadline || (now - state.lastActivityAt >= stallTimeout) {
+                        let reportedTimeout = hitSilentDeadline ? (silentBudget ?? stallTimeout) : stallTimeout
+                        if watchdogState.triggerIfUnset(.stall(reportedTimeout)) {
                             legStream.cancel()
                         }
                         return
@@ -1196,6 +1215,17 @@ enum HLSRemoteRangeStreamer {
                                 didStartResponse = true
                             }
                             try await writeToSink(outboundChunk, sink: sink)
+                            let wroteAt = CACurrentMediaTime()
+                            lastDownstreamByteAt = wroteAt
+                            watchdogState.recordDownstreamByte(at: wroteAt)
+                            bytesSinceLastFailure += Int64(outboundChunk.count)
+                            if let identityPolicy, episodeResumeCount > 0,
+                               bytesSinceLastFailure >= identityPolicy.stableProgressResetBytes
+                               || (bytesSinceLastFailure >= 32 * 1024 && (lastFailureAt.map { wroteAt - $0 >= identityPolicy.stableProgressResetSeconds } ?? false))
+                            {
+                                episodeResumeCount = 0
+                                lastFailureAt = nil
+                            }
                             if !didNotifyVerifiedLeg {
                                 didNotifyVerifiedLeg = true
                                 identityPolicy?.onVerifiedLegDelivered?(currentURL)
@@ -1224,6 +1254,17 @@ enum HLSRemoteRangeStreamer {
                             didStartResponse = true
                         }
                         try await writeToSink(outboundChunk, sink: sink)
+                        let wroteAt = CACurrentMediaTime()
+                        lastDownstreamByteAt = wroteAt
+                        watchdogState.recordDownstreamByte(at: wroteAt)
+                        bytesSinceLastFailure += Int64(outboundChunk.count)
+                        if let identityPolicy, episodeResumeCount > 0,
+                           bytesSinceLastFailure >= identityPolicy.stableProgressResetBytes
+                           || (bytesSinceLastFailure >= 32 * 1024 && (lastFailureAt.map { wroteAt - $0 >= identityPolicy.stableProgressResetSeconds } ?? false))
+                        {
+                            episodeResumeCount = 0
+                            lastFailureAt = nil
+                        }
                         if !didNotifyVerifiedLeg {
                             didNotifyVerifiedLeg = true
                             identityPolicy?.onVerifiedLegDelivered?(currentURL)
@@ -1277,7 +1318,17 @@ enum HLSRemoteRangeStreamer {
             // on an already-started stream so the continuation offset is 100% exact.
             if didStartResponse && !pendingChunk.isEmpty && (transform == nil || didApplyTransform) {
                 do {
+                    if identityPolicy != nil { watchdogState.setWritingLocalSink(true, at: CACurrentMediaTime()) }
+                    defer {
+                        if identityPolicy != nil { watchdogState.setWritingLocalSink(false, at: CACurrentMediaTime()) }
+                    }
                     try await writeToSink(pendingChunk, sink: sink)
+                    let wroteAt = CACurrentMediaTime()
+                    lastDownstreamByteAt = wroteAt
+                    if !didNotifyVerifiedLeg {
+                        didNotifyVerifiedLeg = true
+                        identityPolicy?.onVerifiedLegDelivered?(currentURL)
+                    }
                     try cacheCollector?.append(pendingChunk)
                     totalBodyBytesSent += Int64(pendingChunk.count)
                     pendingChunk.removeAll(keepingCapacity: true)
@@ -1294,18 +1345,20 @@ enum HLSRemoteRangeStreamer {
 
             if !didStartResponse {
                 if let identityPolicy, hasAlternateSource,
-                   resumeCount < maxAllowedResumes,
+                   episodeResumeCount < maxAllowedResumes,
                    HLSBridgeRemoteFailure.reason(for: legError).category != .cancelled
                 {
                     let now = CACurrentMediaTime()
-                    if firstFailureAt == nil { firstFailureAt = now }
-                    let budget = max(identityPolicy.recoveryBudgetSeconds, 0)
-                    let elapsedSinceFirstFailure = now - (firstFailureAt ?? now)
-                    if elapsedSinceFirstFailure < budget,
+                    lastFailureAt = now
+                    bytesSinceLastFailure = 0
+                    let budget = max(identityPolicy.downstreamSilentDeadlineSeconds, 0.25)
+                    let silentElapsed = now - lastDownstreamByteAt
+                    if silentElapsed < budget,
                        identityPolicy.onBeforeResumeAttempt?() ?? true
                     {
                         stalledURLs.append(currentURL)
                         resumeCount += 1
+                        episodeResumeCount += 1
                         activeURLIndex = (activeURLIndex + 1) % allURLs.count
                         continue
                     }
@@ -1324,11 +1377,12 @@ enum HLSRemoteRangeStreamer {
             let withinIdentityBudget: Bool
             if let identityPolicy {
                 let now = CACurrentMediaTime()
-                if firstFailureAt == nil { firstFailureAt = now }
-                let budget = max(identityPolicy.recoveryBudgetSeconds, 0)
-                let elapsedSinceFirstFailure = now - (firstFailureAt ?? now)
-                withinIdentityBudget = elapsedSinceFirstFailure < budget && resumeCount < maxAllowedResumes
-                // Budget already enforced against firstFailureAt; keep HLSMidStreamResumePolicy invariants intact.
+                lastFailureAt = now
+                bytesSinceLastFailure = 0
+                let budget = max(identityPolicy.downstreamSilentDeadlineSeconds, 0.25)
+                let silentElapsed = now - lastDownstreamByteAt
+                withinIdentityBudget = silentElapsed < budget && episodeResumeCount < maxAllowedResumes
+                // Silence deadline enforced directly against lastDownstreamByteAt; keep HLSMidStreamResumePolicy invariants intact.
                 elapsedForResume = 0
             } else {
                 withinIdentityBudget = true
@@ -1341,7 +1395,7 @@ enum HLSRemoteRangeStreamer {
                 expectedLength: range.length,
                 transform: transform,
                 didApplyTransform: didApplyTransform,
-                resumeCount: resumeCount,
+                resumeCount: identityPolicy != nil ? episodeResumeCount : resumeCount,
                 elapsedSinceStart: elapsedForResume,
                 hasAlternateSource: hasAlternateSource,
                 isLocalConnectionError: false,
@@ -1355,6 +1409,7 @@ enum HLSRemoteRangeStreamer {
 
             stalledURLs.append(currentURL)
             resumeCount += 1
+            episodeResumeCount += 1
             let nextIndex = hasAlternateSource ? (activeURLIndex + 1) % allURLs.count : activeURLIndex
             let switchedSource = nextIndex != activeURLIndex
             activeURLIndex = nextIndex

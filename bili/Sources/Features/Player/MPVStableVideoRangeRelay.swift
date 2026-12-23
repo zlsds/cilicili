@@ -11,13 +11,16 @@ nonisolated enum MPVStableVideoRangeRelayPolicy {
     static let defaultIsEnabled = false
     static let maxActiveConnections = 4
     static let maxHeaderBytes = 64 * 1024
-    static let maxTotalSessionResumes = 6
+    static let headerReadTimeoutNanoseconds: Int = 3_000_000_000
+    static let maxTotalSessionResumes = 8
     static let maxRedirects = 5
     static let preflightTimeoutNanoseconds: UInt64 = 2_500_000_000
-    /// Strictly below downstream MPV `stream-lavf-o` `rw_timeout=6s` (shared audio/video, untouched).
-    static let remoteStallTimeoutSeconds: TimeInterval = 2.2
-    /// Total fault-relative recovery budget leaving margin before downstream MPV `rw_timeout=6s`.
-    static let recoveryBudgetSeconds: TimeInterval = 4.2
+    /// Per-leg idle stall timeout (leaves 3.2s failover headroom inside `downstreamSilentDeadlineSeconds`).
+    static let remoteStallTimeoutSeconds: TimeInterval = 1.6
+    /// Hard total silence deadline from last verified downstream byte (`1.2s` margin below MPV `rw_timeout=6s`).
+    static let downstreamSilentDeadlineSeconds: TimeInterval = 4.8
+    static let stableProgressResetBytes: Int64 = 256 * 1024
+    static let stableProgressResetSeconds: TimeInterval = 3.0
     /// Streaming resource timeout (7 days): prevents URLSession's shared 18s absolute cap
     /// from aborting healthy long-lived buffered/backpressured MPV video downloads.
     static let streamingResourceTimeoutSeconds: TimeInterval = 604_800
@@ -35,6 +38,7 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
     let representationID: String
     let approvedURLs: [URL]
 
+    @MainActor
     static func make(
         source: PlayerStreamSource,
         selectedVideoURL: URL,
@@ -86,10 +90,12 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     private struct State: Sendable {
         var isClosed = false
         var isStarted = false
+        var nextConnectionID: UInt64 = 1
         var startContinuation: CheckedContinuation<URL, Error>?
         var startDeadlineWorkItem: DispatchWorkItem?
-        var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
-        var activeConnections: [ObjectIdentifier: NWConnection] = [:]
+        var activeTasks: [UInt64: Task<Void, Never>] = [:]
+        var activeConnections: [UInt64: NWConnection] = [:]
+        var headerTimeouts: [UInt64: DispatchWorkItem] = [:]
         var pinnedDescriptor: PinnedObjectDescriptor?
         var stickyURL: URL?
         var totalSessionResumes = 0
@@ -97,26 +103,13 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     private let localPaceMeter = HLSTransferPaceMeter()
     private let stateLock = OSAllocatedUnfairLock(initialState: State())
 
-    private struct NWOutputSink: HLSRangeOutputSink {
-        let connection: NWConnection
-        func write(_ data: Data) async throws {
-            guard !data.isEmpty else { return }
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                connection.send(content: data, completion: .contentProcessed { error in
-                    if let error { cont.resume(throwing: error) } else { cont.resume() }
-                })
-            }
-        }
-        func close() { connection.cancel() }
-    }
-
     init(
         scope: MPVStableVideoRangeRelayScope,
         httpHeaders: [String: String],
         transport: (any HLSRemoteRangeTransport)? = nil
     ) throws {
         self.scope = scope
-        self.routePath = "/mpv-video/\(Self.generateToken()).mp4"
+        self.routePath = "/mpv-video/\(try Self.generateToken()).mp4"
         self.upstreamHeaders = DASHAudioRecovery.mediaHeaders(httpHeaders)
         self.listener = try NWListener(using: HLSLoopbackEndpointPolicy.tcpListenerParameters(), on: .any)
         self.queue = DispatchQueue(label: "cc.bili.mpv-range-relay", qos: .userInitiated)
@@ -228,21 +221,24 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
 
     func stop() {
         let toCancel = stateLock.withLock { state -> (
-            [Task<Void, Never>], [NWConnection], CheckedContinuation<URL, Error>?, DispatchWorkItem?
+            [Task<Void, Never>], [NWConnection], CheckedContinuation<URL, Error>?, DispatchWorkItem?, [DispatchWorkItem]
         ) in
-            guard !state.isClosed else { return ([], [], nil, nil) }
+            guard !state.isClosed else { return ([], [], nil, nil, []) }
             state.isClosed = true
             let tasks = Array(state.activeTasks.values)
             let conns = Array(state.activeConnections.values)
+            let hdrTimers = Array(state.headerTimeouts.values)
             state.activeTasks.removeAll(keepingCapacity: false)
             state.activeConnections.removeAll(keepingCapacity: false)
+            state.headerTimeouts.removeAll(keepingCapacity: false)
             let cont = state.startContinuation
             state.startContinuation = nil
             let item = state.startDeadlineWorkItem
             state.startDeadlineWorkItem = nil
-            return (tasks, conns, cont, item)
+            return (tasks, conns, cont, item, hdrTimers)
         }
         toCancel.3?.cancel()
+        toCancel.4.forEach { $0.cancel() }
         toCancel.2?.resume(throwing: CancellationError())
         toCancel.0.forEach { $0.cancel() }
         toCancel.1.forEach { $0.stateUpdateHandler = nil; $0.cancel() }
@@ -254,14 +250,18 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
 
     private func handleConnection(_ connection: NWConnection) {
         guard HLSLoopbackEndpointPolicy.allows(connection.endpoint) else { return connection.cancel() }
-        let id = ObjectIdentifier(connection)
-        let accepted = stateLock.withLock { state -> Bool in
+        let acceptedID: UInt64? = stateLock.withLock { state in
             guard !state.isClosed, state.activeConnections.count < MPVStableVideoRangeRelayPolicy.maxActiveConnections
-            else { return false }
+            else { return nil }
+            let id = state.nextConnectionID
+            state.nextConnectionID &+= 1
             state.activeConnections[id] = connection
-            return true
+            let timer = DispatchWorkItem { [weak self] in self?.releaseConnection(id) }
+            state.headerTimeouts[id] = timer
+            queue.asyncAfter(deadline: .now() + .nanoseconds(MPVStableVideoRangeRelayPolicy.headerReadTimeoutNanoseconds), execute: timer)
+            return id
         }
-        guard accepted else { return connection.cancel() }
+        guard let id = acceptedID else { return connection.cancel() }
         connection.stateUpdateHandler = { [weak self, weak connection] state in
             if case .cancelled = state { connection?.stateUpdateHandler = nil; self?.releaseConnection(id) }
             else if case .failed = state { connection?.stateUpdateHandler = nil; self?.releaseConnection(id) }
@@ -270,14 +270,19 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         receiveHeaders(from: connection, id: id, buffer: Data())
     }
 
-    private func releaseConnection(_ id: ObjectIdentifier) {
-        let removed = stateLock.withLock { ( $0.activeTasks.removeValue(forKey: id), $0.activeConnections.removeValue(forKey: id) ) }
+    private func releaseConnection(_ id: UInt64) {
+        let removed = stateLock.withLock {
+            ( $0.activeTasks.removeValue(forKey: id),
+              $0.activeConnections.removeValue(forKey: id),
+              $0.headerTimeouts.removeValue(forKey: id) )
+        }
+        removed.2?.cancel()
         removed.0?.cancel()
         removed.1?.stateUpdateHandler = nil
         removed.1?.cancel()
     }
 
-    private func receiveHeaders(from connection: NWConnection, id: ObjectIdentifier, buffer: Data) {
+    private func receiveHeaders(from connection: NWConnection, id: UInt64, buffer: Data) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, isComplete, error in
             guard let self else { return connection.cancel() }
             if error != nil { return self.releaseConnection(id) }
@@ -285,6 +290,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             if let data { acc.append(data) }
             if let end = acc.range(of: Data("\r\n\r\n".utf8)) {
                 let raw = Data(acc[..<end.upperBound])
+                self.stateLock.withLock { $0.headerTimeouts.removeValue(forKey: id)?.cancel() }
+                // Watch for client FIN (rapid seek/scrub) so active slot and upstream leg cancel immediately.
+                self.watchClientDisconnect(connection, id: id)
                 let task = Task(priority: .userInitiated) { [weak self] in
                     guard let self else { return }
                     await self.serve(rawRequest: raw, connection: connection)
@@ -297,9 +305,24 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 }
                 if cancelNow { task.cancel() }
             } else if isComplete || acc.count > MPVStableVideoRangeRelayPolicy.maxHeaderBytes {
-                Task { await self.sendError(400, reason: "Bad Request", to: connection); self.releaseConnection(id) }
+                Task { [weak self] in
+                    guard let self else { return }
+                    await self.sendError(400, reason: "Bad Request", to: connection)
+                    self.releaseConnection(id)
+                }
             } else {
                 self.receiveHeaders(from: connection, id: id, buffer: acc)
+            }
+        }
+    }
+
+    private func watchClientDisconnect(_ connection: NWConnection, id: UInt64) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] _, _, isComplete, error in
+            guard let self else { return }
+            if isComplete || error != nil {
+                self.releaseConnection(id)
+            } else {
+                self.watchClientDisconnect(connection, id: id)
             }
         }
     }
@@ -314,15 +337,18 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         guard request.method == "GET" || request.method == "HEAD" else {
             return await sendError(405, reason: "Method Not Allowed", to: connection)
         }
-        guard !Self.hasInvalidRawRangeHeader(rawRequest) else {
-            return await sendError(416, reason: "Range Not Satisfiable", to: connection)
-        }
         let snapshot = stateLock.withLock { ($0.pinnedDescriptor, $0.stickyURL, $0.totalSessionResumes) }
+        guard !Self.hasInvalidRawRangeHeader(rawRequest) else {
+            let crHeaders = snapshot.0.map { ["Content-Range": "bytes */\($0.totalLength)"] } ?? [:]
+            return await sendError(416, reason: "Range Not Satisfiable", extraHeaders: crHeaders, to: connection)
+        }
         guard let descriptor = snapshot.0 else {
             return await sendError(502, reason: "Bad Gateway", to: connection)
         }
         guard let resolved = Self.resolveRange(request.range, totalLength: descriptor.totalLength) else {
-            return await sendError(416, reason: "Range Not Satisfiable", to: connection)
+            return await sendError(
+                416, reason: "Range Not Satisfiable",
+                extraHeaders: ["Content-Range": "bytes */\(descriptor.totalLength)"], to: connection)
         }
 
         let response = HLSProxyHTTPResponseBuilder.dataResponse(
@@ -337,7 +363,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             headerData.insert(contentsOf: "\r\nETag: \(descriptor.strongETag)".utf8, at: rangeEnd.lowerBound)
         }
 
-        let sink = NWOutputSink(connection: connection)
+        let sink = NWConnectionRangeSink(connection: connection)
         if request.method == "HEAD" {
             try? await sink.write(headerData)
             sink.close()
@@ -367,10 +393,12 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             expectedStrongETag: descriptor.strongETag,
             requireStrongETagForResume: true,
             requireStrict206: true,
-            recoveryBudgetSeconds: MPVStableVideoRangeRelayPolicy.recoveryBudgetSeconds,
+            downstreamSilentDeadlineSeconds: MPVStableVideoRangeRelayPolicy.downstreamSilentDeadlineSeconds,
             disableProgressSlowdown: true,
             recordGlobalPaceMetrics: false,
             maxResumes: HLSMidStreamResumePolicy.maxMidStreamResumes,
+            stableProgressResetBytes: MPVStableVideoRangeRelayPolicy.stableProgressResetBytes,
+            stableProgressResetSeconds: MPVStableVideoRangeRelayPolicy.stableProgressResetSeconds,
             stallTimeoutSeconds: MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds,
             requestTimeoutSeconds: MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds,
             onBeforeResumeAttempt: chargeResume,
@@ -431,7 +459,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     private static func hasInvalidRawRangeHeader(_ rawRequest: Data) -> Bool {
         guard let text = String(data: rawRequest, encoding: .utf8) else { return true }
         var rangeValues: [String] = []
-        for line in text.components(separatedBy: "\r\n").dropFirst() {
+        let lines = text.split(whereSeparator: { $0 == "\r\n" || $0 == "\n" || $0 == "\r" })
+        for line in lines.dropFirst() {
             guard !line.isEmpty, let colon = line.firstIndex(of: ":") else { continue }
             if line[..<colon].trimmingCharacters(in: .whitespaces).lowercased() == "range" {
                 rangeValues.append(line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces))
@@ -448,17 +477,25 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         return HTTPByteRange(httpHeaderValue: value) == nil
     }
 
-    private func sendError(_ statusCode: Int, reason: String, to connection: NWConnection) async {
+    private func sendError(
+        _ statusCode: Int, reason: String, extraHeaders: [String: String] = [:], to connection: NWConnection
+    ) async {
         let built = HLSProxyHTTPResponseBuilder.errorResponse(statusCode: statusCode, reason: reason)
-        var packet = built.response.headerData
-        packet.append(built.body)
-        try? await NWOutputSink(connection: connection).write(packet)
+        var headerData = built.response.headerData
+        if !extraHeaders.isEmpty, let end = headerData.range(of: Data("\r\n\r\n".utf8)) {
+            let extra = extraHeaders.sorted(by: { $0.key < $1.key }).map { "\r\n\($0.key): \($0.value)" }.joined()
+            headerData.insert(contentsOf: extra.utf8, at: end.lowerBound)
+        }
+        headerData.append(built.body)
+        try? await NWConnectionRangeSink(connection: connection).write(headerData)
         connection.cancel()
     }
 
-    private static func generateToken() -> String {
+    private static func generateToken() throws -> String {
         var bytes = [UInt8](repeating: 0, count: 16)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            throw PlayerEngineError.unsupportedMedia
+        }
         return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
@@ -495,6 +532,7 @@ nonisolated private final class MPVRelayRangeTransport: NSObject, URLSessionData
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
         config.timeoutIntervalForRequest = MPVStableVideoRangeRelayPolicy.remoteStallTimeoutSeconds
         config.timeoutIntervalForResource = MPVStableVideoRangeRelayPolicy.streamingResourceTimeoutSeconds
         self.activeSession = URLSession(configuration: config, delegate: self, delegateQueue: queue)
@@ -576,6 +614,7 @@ nonisolated private final class MPVRelayRangeTransport: NSObject, URLSessionData
         }
         let allowed = registry.withLock { state -> Bool in
             let key = ObjectIdentifier(task)
+            guard !state.isInvalidated, state.handlers[key] != nil else { return false }
             let next = (state.redirectCounts[key] ?? 0) + 1
             guard next <= MPVStableVideoRangeRelayPolicy.maxRedirects else { return false }
             state.redirectCounts[key] = next
@@ -584,6 +623,9 @@ nonisolated private final class MPVRelayRangeTransport: NSObject, URLSessionData
         guard allowed else { return completionHandler(nil) }
         var sanitized = request
         sanitized.httpShouldHandleCookies = false
+        sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+        sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+        sanitized.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
         completionHandler(sanitized)
     }
 
