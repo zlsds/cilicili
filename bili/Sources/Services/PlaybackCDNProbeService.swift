@@ -455,29 +455,28 @@ nonisolated enum PlaybackCDNProbeService {
         request.setValue("bytes=0-\(effectiveRangeBytes - 1)", forHTTPHeaderField: "Range")
         request.setValue("https://www.bilibili.com", forHTTPHeaderField: "Referer")
         request.setValue(BiliURLSessionFactory.mobileUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         let start = ContinuousClock.now
         do {
-            let (data, response) = try await BiliNetworkRetry.data(
-                sessionProvider: { BiliPlaybackNetworkSessionPool.shared.playbackProbeSessionLease() },
-                request: request, policy: .playbackProbe)
+            let sample = try await PlaybackBoundedPrefixProbe.read(request, limit: effectiveRangeBytes,
+                smallBareHostLimit: target.mode == .bareHostFallback ? acceptedSmallBodyLimit : 0)
+            try Task.checkCancellation()
             let elapsedDuration = ContinuousClock.now - start
             let elapsedSeconds = Double(elapsedDuration.components.seconds)
                 + Double(elapsedDuration.components.attoseconds) / 1e18
             let elapsed = Int(elapsedSeconds * 1000)
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-            let didSucceed = statusCode == 206
-                || (statusCode == 200 && data.count <= max(acceptedSmallBodyLimit, effectiveRangeBytes * 2))
-                || (target.mode == .realPlaybackURL && (300..<400).contains(statusCode))
+            let statusCode = sample.response.statusCode
+            let didSucceed = sample.count > 0
             let throughputKBps = (didSucceed && target.mode == .realPlaybackURL
                     && effectiveRangeBytes >= minimumBytesForThroughputEstimate
-                    && data.count >= minimumBytesForThroughputEstimate)
-                ? (Double(data.count) / 1024.0) / max(elapsedSeconds, 0.005) : nil
+                    && sample.count >= minimumBytesForThroughputEstimate)
+                ? (Double(sample.count) / 1024.0) / max(elapsedSeconds, 0.005) : nil
             return PlaybackCDNProbeResult(preference: preference, elapsedMilliseconds: elapsed, didSucceed: didSucceed,
-                errorDescription: didSucceed ? nil : httpFailureDescription(statusCode: statusCode, mode: target.mode),
+                errorDescription: didSucceed ? nil : ((200...299).contains(statusCode) ? "未收到可验证的范围数据" : httpFailureDescription(statusCode: statusCode, mode: target.mode)),
                 addressFamily: addressFamilyPreference.requiredFamily, probeMode: target.mode,
                 httpStatusCode: statusCode, hostWasRewritten: target.hostWasRewritten,
                 isWeakReference: target.isWeakReference, probedHost: url.host,
-                probePathDescription: pathDescription(for: url), measuredBytes: didSucceed ? data.count : nil,
+                probePathDescription: pathDescription(for: url), measuredBytes: didSucceed ? sample.count : nil,
                 downloadKilobytesPerSecond: throughputKBps)
         } catch {
             let elapsedDuration = ContinuousClock.now - start

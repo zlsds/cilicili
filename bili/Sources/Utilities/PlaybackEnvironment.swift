@@ -905,63 +905,110 @@ nonisolated struct RelatedPlaybackEarlyPlayURLPrefetchTrace: Sendable {
     }
 }
 
+// Probes count a bounded prefix; never accumulate the response body. The playback data path is unchanged.
+nonisolated enum PlaybackBoundedPrefixProbe {
+    static func read(_ request: URLRequest, limit: Int, smallBareHostLimit: Int = 0) async throws
+        -> (response: HTTPURLResponse, count: Int) {
+        try Task.checkCancellation()
+        let lease = BiliPlaybackNetworkSessionPool.shared.playbackProbeSessionLease()
+        defer { withExtendedLifetime(lease) {} }
+        let (bytes, response) = try await lease.session.bytes(for: request)
+        let task = bytes.task
+        defer { task.cancel() }
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        let expected: Int
+        if http.statusCode == 206,
+           let value = http.value(forHTTPHeaderField: "Content-Range")?.lowercased(),
+           value.hasPrefix("bytes ") {
+            let parts = value.dropFirst(6).split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 2 else { return (http, 0) }
+            let bounds = parts[0].split(separator: "-", omittingEmptySubsequences: false)
+            guard bounds.count == 2, bounds[0] == "0", let end = Int(bounds[1]),
+                  end >= 0, end < limit else { return (http, 0) }
+            expected = end + 1
+            if parts[1] == "*" {
+                guard expected == limit else { return (http, 0) }
+            } else {
+                guard let total = Int(parts[1]), total > end, expected == min(total, limit) else { return (http, 0) }
+            }
+            if http.expectedContentLength >= 0, http.expectedContentLength != Int64(expected) { return (http, 0) }
+        } else if http.statusCode == 200, smallBareHostLimit > 0,
+                  http.expectedContentLength > 0, http.expectedContentLength <= Int64(smallBareHostLimit) {
+            expected = Int(http.expectedContentLength)
+        } else { return (http, 0) }
+        return try await withTaskCancellationHandler {
+            var count = 0
+            for try await _ in bytes {
+                count += 1
+                if count == expected { break }
+                if count % 4096 == 0 { try Task.checkCancellation() }
+            }
+            try Task.checkCancellation()
+            return (http, count == expected ? count : 0)
+        } onCancel: { task.cancel() }
+    }
+}
+
 enum PlaybackStartupURLProbeService {
     private static let throughputCandidateLimit = 4
     static func rankVariantCandidates(for variant: PlayVariant, cdnPreference: PlaybackCDNPreference,
         headers: [String: String]) async {
         let environment = PlaybackEnvironment.current
         guard !environment.shouldPreferConservativePlayback else { return }
+        let scope = PlaybackCDNRouteHealthScope.current(networkClass: environment.networkClass)
         await rankURLs(
             candidateURLs(
                 primary: variant.videoURL,
                 backups: variant.videoStream?.backupPlayURLs(cdnPreference: cdnPreference) ?? []),
-            headers: headers, byteLimit: environment.networkClass == .wifi ? 512 * 1024 : 256 * 1024, timeout: 1.8)
+            headers: headers, byteLimit: environment.networkClass == .wifi ? 512 * 1024 : 256 * 1024, timeout: 1.8,
+            scope: scope, networkClass: environment.networkClass)
         if variant.audioURL != nil {
             await rankURLs(
                 candidateURLs(
                     primary: variant.audioURL,
                     backups: variant.audioStream?.backupPlayURLs(cdnPreference: cdnPreference) ?? []),
-                headers: headers, byteLimit: 128 * 1024, timeout: 1.4)
+                headers: headers, byteLimit: 128 * 1024, timeout: 1.4,
+                scope: scope, networkClass: environment.networkClass)
         }
     }
     private static func candidateURLs(primary: URL?, backups: [URL]) -> [URL] {
         Array(([primary].compactMap { $0 } + backups).removingDuplicates().prefix(throughputCandidateLimit))
     }
-    private static func rankURLs(_ urls: [URL], headers: [String: String], byteLimit: Int, timeout: TimeInterval) async
-    {
+    private static func rankURLs(_ urls: [URL], headers: [String: String], byteLimit: Int, timeout: TimeInterval,
+        scope: PlaybackCDNRouteHealthScope, networkClass: PlaybackEnvironment.NetworkClass) async {
         guard urls.count > 1 else { return }
         for url in urls {
-            guard !Task.isCancelled else { return }
-            if let (elapsed, bytes) = await throughputProbe(
-                url: url, headers: headers, byteLimit: byteLimit, timeout: timeout) {
-                PlaybackURLPreferenceStore.shared.record(
-                    url: url, elapsedMilliseconds: Double(elapsed), bytes: bytes, succeeded: true)
-            } else {
-                PlaybackURLPreferenceStore.shared.record(
-                    url: url, elapsedMilliseconds: timeout * 1000, bytes: 0, succeeded: false)
+            guard !Task.isCancelled, scope.isCurrent() else { return }
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            request.timeoutInterval = timeout
+            request.networkServiceType = .background
+            for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+            request.setValue("bytes=0-\(byteLimit - 1)", forHTTPHeaderField: "Range")
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            let started = ContinuousClock.now
+            do {
+                let sample = try await PlaybackBoundedPrefixProbe.read(request, limit: byteLimit)
+                guard !Task.isCancelled, scope.isCurrent() else { return }
+                if sample.count >= 8192, let responder = sample.response.url {
+                    let elapsed = ContinuousClock.now - started
+                    let ms = Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
+                    PlaybackURLPreferenceStore.shared.record(url: responder, elapsedMilliseconds: max(1, ms),
+                        bytes: Int64(sample.count), succeeded: true, networkClass: networkClass)
+                }
+            } catch {
+                guard !Task.isCancelled, scope.isCurrent() else { return }
+                // Only penalize a positively identified failing request, not cancellation or an HTTP policy response.
+                if let cause = error as? URLError,
+                   [.cannotConnectToHost, .timedOut, .networkConnectionLost].contains(cause.code),
+                   let failed = cause.failingURL, failed.host?.lowercased() == url.host?.lowercased() {
+                    PlaybackURLPreferenceStore.shared.record(url: failed, elapsedMilliseconds: timeout * 1000,
+                        bytes: 0, succeeded: false, networkClass: networkClass)
+                }
             }
             try? await Task.sleep(nanoseconds: 120_000_000)
         }
-    }
-    private static func throughputProbe(url: URL, headers: [String: String], byteLimit: Int, timeout: TimeInterval)
-        async -> (Int, Int64)? {
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        request.timeoutInterval = timeout
-        request.networkServiceType = .responsiveData
-        request.setValue("bytes=0-\(max(byteLimit - 1, 0))", forHTTPHeaderField: "Range")
-        for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
-        let start = Date()
-        do {
-            let (data, response) = try await BiliNetworkRetry.data(
-                sessionProvider: { BiliPlaybackNetworkSessionPool.shared.playbackProbeSessionLease() },
-                request: request, policy: .playbackProbe)
-            guard !Task.isCancelled, let statusCode = (response as? HTTPURLResponse)?.statusCode,
-                (200..<400).contains(statusCode)
-            else { return nil }
-            return (max(Int(Date().timeIntervalSince(start) * 1000), 1), Int64(min(data.count, byteLimit)))
-        } catch { return nil }
     }
 }
 
