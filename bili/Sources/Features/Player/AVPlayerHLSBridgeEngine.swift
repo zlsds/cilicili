@@ -2160,7 +2160,6 @@ import UIKit
         let recoveryGeneration = playbackGeneration
         guard source.audioURL != nil || hlsBridge != nil else { return false }
         guard shouldAttemptSameSourceRecovery(item: item, errorMessage: errorMessage) else {
-            await recordPlaybackFailureAvoidance(source: source, reason: reason, errorMessage: errorMessage)
             guard isCurrentPlayerItem(item), recoveryGeneration == playbackGeneration else { return true }
             PlayerMetricsLog.record(.network, metricsID: source.metricsID, title: source.title,
                 message: "hlsRecover=skip reason=\(reason) error=\(errorMessage ?? "-")")
@@ -2180,7 +2179,6 @@ import UIKit
         let restoreRate = currentRate
         publishPlaybackState(.buffering)
         onLoadingProgressChange?(0.16)
-        await recordPlaybackFailureAvoidance(source: source, reason: reason, errorMessage: errorMessage)
         guard isCurrentPlayerItem(item), recoveryGeneration == playbackGeneration else { return true }
         let shouldResumeBeforePrepare =
             shouldResume && playbackIntentResetGeneration == initialPlaybackIntentResetGeneration
@@ -2224,25 +2222,6 @@ import UIKit
             return false
         }
     }
-    private func recordPlaybackFailureAvoidance(source: PlayerStreamSource, reason: String, errorMessage: String?) async
-    {
-        let networkClass = PlaybackEnvironment.current.networkClass
-        var seenHosts = Set<String>()
-        var hosts = [String]()
-        for url in [source.videoURL, source.audioURL] {
-            guard let url, let rawHost = URLComponents(url: url, resolvingAgainstBaseURL: false)?.host else { continue }
-            let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !host.isEmpty, seenHosts.insert(host).inserted else { continue }
-            hosts.append(host)
-        }
-        let messageReason = ["player-\(reason)", errorMessage?.isEmpty == false ? "error" : nil].compactMap { $0 }
-            .joined(separator: "-")
-        for host in hosts {
-            await HLSSourcePreferenceCache.shared.recordSessionAvoidance(
-                host: host, reason: messageReason, metricsID: source.metricsID, title: source.title,
-                networkClass: networkClass)
-        }
-    }
     private func playbackFailureRecoveryKey(for source: PlayerStreamSource) -> String {
         [source.metricsID, source.videoURL?.absoluteString ?? "-", source.audioURL?.absoluteString ?? "-"].joined(
             separator: "|")
@@ -2256,47 +2235,16 @@ import UIKit
         let server = event.serverAddress ?? "-"
         let stallDelta = max(event.numberOfStalls - lastRecordedAccessLogStallCount, 0)
         lastRecordedAccessLogStallCount = max(lastRecordedAccessLogStallCount, event.numberOfStalls)
-        let feedbackHost = recordPlaybackURLFeedback(
-            source: source, observedKilobitsPerSecond: observedKbps, transferMilliseconds: transferMilliseconds,
-            bytes: event.numberOfBytesTransferred, stallDelta: stallDelta)
+        // AVPlayer reports an item-level access event, not a track or an observed upstream host.
+        // Source health is owned by the remote range handlers; this event stays diagnostic.
         let message = ["observedKbps=\(max(observedKbps, 0))", "indicatedKbps=\(max(indicatedKbps, 0))",
             "stalls=\(event.numberOfStalls)", "stallDelta=\(stallDelta)", "transfer=\(max(transferMilliseconds, 0))ms",
             "startup=\(max(startupMilliseconds, 0))ms", "bytes=\(event.numberOfBytesTransferred)",
-            "requests=\(event.numberOfMediaRequests)", "host=\(feedbackHost ?? "-")", "server=\(server)",
+            "requests=\(event.numberOfMediaRequests)", "attribution=session", "server=\(server)",
         ].joined(separator: " ")
         PlayerMetricsLog.record(.accessLog, metricsID: source.metricsID, title: source.title, message: message)
     }
-    private func recordPlaybackURLFeedback(
-        source: PlayerStreamSource, observedKilobitsPerSecond: Int, transferMilliseconds: Int, bytes: Int64,
-        stallDelta: Int) -> String? {
-        let networkClass = PlaybackEnvironment.current.networkClass
-        guard observedKilobitsPerSecond > 0 || bytes > 0 || stallDelta > 0 else { return nil }
-        guard let videoURL = source.videoURL ?? source.audioURL else { return nil }
-        PlaybackURLPreferenceStore.shared.recordPlaybackFeedback(
-            url: videoURL, observedKilobitsPerSecond: max(observedKilobitsPerSecond, 0),
-            transferMilliseconds: max(transferMilliseconds, 0), bytes: max(bytes, 0), stallCount: stallDelta,
-            networkClass: networkClass)
-        if stallDelta > 0, let audioURL = source.audioURL, audioURL.host?.lowercased() != videoURL.host?.lowercased() {
-            PlaybackURLPreferenceStore.shared.recordPlaybackFeedback(
-                url: audioURL, observedKilobitsPerSecond: 0, transferMilliseconds: max(transferMilliseconds, 0),
-                bytes: 0, stallCount: stallDelta, networkClass: networkClass)
-        }
-        if stallDelta > 0 {
-            let videoHost = videoURL.host
-            let audioHost = source.audioURL?.host
-            Task {
-                await HLSSourcePreferenceCache.shared.recordSessionAvoidance(
-                    host: videoHost, reason: "accesslog-stall-\(stallDelta)", metricsID: source.metricsID,
-                    title: source.title, networkClass: networkClass)
-                if audioHost?.lowercased() != videoHost?.lowercased() {
-                    await HLSSourcePreferenceCache.shared.recordSessionAvoidance(
-                        host: audioHost, reason: "accesslog-stall-\(stallDelta)", metricsID: source.metricsID,
-                        title: source.title, networkClass: networkClass)
-                }
-            }
-        }
-        return videoURL.host
-    }
+
     private func observeLayerReadyForDisplay(_ layer: AVPlayerLayer) {
         layerReadyForDisplayObserver = layer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
             guard layer.isReadyForDisplay else { return }
