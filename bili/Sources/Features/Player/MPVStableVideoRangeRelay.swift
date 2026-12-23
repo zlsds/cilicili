@@ -4,11 +4,12 @@ import os
 import QuartzCore
 import Security
 
-/// Feature gate for the opt-in MPV video-only stable HTTP Range relay.
-/// Default is OFF so direct MPV playback remains unchanged unless explicitly enabled.
+/// Feature gate for the MPV video-only stable HTTP Range relay.
+/// Default is ON; can be disabled via UserDefaults key `storageKey`.
+/// Strictly fails closed to direct MPV playback whenever preflight or identity checks fail.
 nonisolated enum MPVStableVideoRangeRelayPolicy {
     static let storageKey = "cc.bili.playback.mpvStableVideoRangeRelayEnabled.v1"
-    static let defaultIsEnabled = false
+    static let defaultIsEnabled = true
     static let maxActiveConnections = 4
     static let maxHeaderBytes = 64 * 1024
     static let headerReadTimeoutNanoseconds: Int = 3_000_000_000
