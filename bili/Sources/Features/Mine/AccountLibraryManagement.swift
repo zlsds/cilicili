@@ -1191,7 +1191,7 @@ struct AccountLibraryListPage: View {
     }
     private var items: [AccountVideoEntry] {
         switch kind {
-        case .history: viewModel.accountHistory
+        case .history: viewModel.visibleAccountHistory
         case .favorites: viewModel.accountFavorites
         case .watchLater: viewModel.accountWatchLater
         }

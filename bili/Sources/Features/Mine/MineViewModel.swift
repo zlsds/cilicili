@@ -69,6 +69,35 @@ nonisolated enum MineAccountStatPolicy {
     private let sessionStore: SessionStore
     private var qrLoginTask: Task<Void, Never>?
     private let accountLibraryPageSize = 20
+    private struct AccountReadID: Equatable {
+        let mid: Int?
+        let version: Int
+        let loggedIn: Bool
+        init(_ snapshot: BiliAPIClient.RequestSnapshot) {
+            mid = snapshot.currentUserMID
+            version = snapshot.playbackCredentialVersion
+            loggedIn = snapshot.isLoggedIn
+        }
+    }
+    private var historyReadID: AccountReadID?
+    private var historyReadGeneration = 0
+    var visibleAccountHistory: [AccountVideoEntry] {
+        historyReadID == AccountReadID(api.requestSnapshot(purpose: .historyRead)) ? accountHistory : []
+    }
+    private func synchronizeHistoryIdentity(_ identity: AccountReadID) {
+        guard historyReadID != identity else { return }
+        historyReadID = identity
+        historyReadGeneration &+= 1
+        accountHistory = []
+        historyCursor = nil
+        historyHasMore = false
+        historyState = .idle
+        historyLoadMoreState = .idle
+    }
+    private func currentHistoryRead(_ identity: AccountReadID, generation: Int) -> Bool {
+        historyReadGeneration == generation && historyReadID == identity
+            && AccountReadID(api.requestSnapshot(purpose: .historyRead)) == identity
+    }
     private var historyCursor: AccountHistoryCursor?
     private var favoriteFolderPages: [Int: Int] = [:]
     private var managedLibraryIdentity: [BiliAccountPurpose: String] = [:]
@@ -89,22 +118,22 @@ nonisolated enum MineAccountStatPolicy {
         let currentMID = snapshot.currentUserMID ?? sessionStore.user?.mid
         restoreCachedAccountStatsIfNeeded(forMID: currentMID)
         async let statsRefresh: Void = refreshAccountStats()
+        let expectedID = AccountReadID(snapshot)
+        func isCurrent() -> Bool {
+            !Task.isCancelled && AccountReadID(api.requestSnapshot(purpose: .main)) == expectedID
+        }
         do {
-            let user = try await api.fetchNavUser()
-            if user.isLogin == true {
-                sessionStore.updateUser(user)
-                if activeRelationStatMID == nil, let mid = user.mid, mid > 0 {
-                    activeRelationStatMID = mid
-                    if followerCount != nil || followingCount != nil {
-                        cachedAccountStatsByMID[mid] = (follower: followerCount, following: followingCount)
-                    }
-                }
-            } else {
-                try? sessionStore.logout()
-                clearAccountRelationStats(clearCache: true)
-                loginMessage = "登录已失效，请重新登录"
+            let user = try await api.fetchNavUser(cookieHeader: snapshot.cookieHeader)
+            if isCurrent(), let mid = snapshot.currentUserMID, user.mid == mid {
+                sessionStore.updateAccountUser(mid: mid, user: user)
             }
-        } catch { sessionStore.updateUser(nil) }
+        } catch BiliAPIError.missingSESSDATA {
+            if isCurrent() { loginMessage = "登录已失效，请重新登录" }
+        } catch BiliAPIError.api(code: -101, message: _) {
+            if isCurrent() { loginMessage = "登录已失效，请重新登录" }
+        } catch {
+            // A cancelled or transient profile read must never invalidate stored accounts.
+        }
         await statsRefresh
     }
     func refreshAccountStats() async {
@@ -190,18 +219,28 @@ nonisolated enum MineAccountStatPolicy {
         if clearCache { cachedAccountStatsByMID.removeAll() }
     }
     func refreshHistory() async {
-        guard sessionStore.isLoggedIn, !historyState.isLoading, !historyLoadMoreState.isLoading else { return }
+        let snapshot = api.requestSnapshot(purpose: .historyRead)
+        let identity = AccountReadID(snapshot)
+        synchronizeHistoryIdentity(identity)
+        guard snapshot.isLoggedIn, !historyState.isLoading, !historyLoadMoreState.isLoading else { return }
+        historyReadGeneration &+= 1
+        let generation = historyReadGeneration
         historyState = .loading
         historyLoadMoreState = .idle
-        historyCursor = nil
-        historyHasMore = false
         do {
-            let page = try await api.fetchAccountHistoryPage(pageSize: accountLibraryPageSize)
+            let page = try await api.fetchAccountHistoryPage(pageSize: accountLibraryPageSize, identity: snapshot)
+            try Task.checkCancellation()
+            guard currentHistoryRead(identity, generation: generation) else { return }
             accountHistory = Self.uniqued(page.entries)
             historyCursor = page.nextHistoryCursor
             historyHasMore = page.hasMore
             historyState = .loaded
-        } catch { historyState = .failed(error.localizedDescription) }
+        } catch {
+            guard currentHistoryRead(identity, generation: generation) else { return }
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                historyState = accountHistory.isEmpty ? .idle : .loaded
+            } else { historyState = .failed(error.localizedDescription) }
+        }
     }
     func refreshFavorites() async {
         let revision = api.libraryStore.accountFavoriteChangeRevision
@@ -308,18 +347,30 @@ nonisolated enum MineAccountStatPolicy {
         await loadMoreHistory()
     }
     func loadMoreHistory() async {
-        guard sessionStore.isLoggedIn, historyHasMore, !historyState.isLoading, !historyLoadMoreState.isLoading else {
+        let snapshot = api.requestSnapshot(purpose: .historyRead)
+        let identity = AccountReadID(snapshot)
+        guard historyReadID == identity, snapshot.isLoggedIn, historyHasMore,
+            !historyState.isLoading, !historyLoadMoreState.isLoading else {
             return
         }
+        let generation = historyReadGeneration
         historyLoadMoreState = .loading
         do {
-            let page = try await api.fetchAccountHistoryPage(cursor: historyCursor, pageSize: accountLibraryPageSize)
+            let page = try await api.fetchAccountHistoryPage(
+                cursor: historyCursor, pageSize: accountLibraryPageSize, identity: snapshot)
+            try Task.checkCancellation()
+            guard currentHistoryRead(identity, generation: generation) else { return }
             let previousCount = accountHistory.count
             accountHistory = Self.appendingUnique(page.entries, to: accountHistory)
             historyCursor = page.nextHistoryCursor
             historyHasMore = page.hasMore && accountHistory.count > previousCount
             historyLoadMoreState = .idle
-        } catch { historyLoadMoreState = .failed(error.localizedDescription) }
+        } catch {
+            guard currentHistoryRead(identity, generation: generation) else { return }
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                historyLoadMoreState = .idle
+            } else { historyLoadMoreState = .failed(error.localizedDescription) }
+        }
     }
     func loadMoreFavoriteFolderIfNeeded(_ folder: FavoriteFolder, current item: AccountVideoEntry?) async {
         guard let item, favoriteFolderEntries[folder.id]?.last?.id == item.id else { return }
@@ -474,7 +525,10 @@ nonisolated enum MineAccountStatPolicy {
         }
     }
     func synchronizeManagedLibrary(kind: AccountLibraryKind, folder: FavoriteFolder? = nil) async {
-        guard kind != .history else { return }
+        if kind == .history {
+            synchronizeHistoryIdentity(AccountReadID(api.requestSnapshot(purpose: .historyRead)))
+            return
+        }
         let purpose: BiliAccountPurpose = kind == .watchLater ? .historyRead : .interaction
         let snapshot = api.requestSnapshot(purpose: purpose)
         let key = "\(snapshot.currentUserMID ?? 0)-\(snapshot.playbackCredentialVersion)-\(snapshot.isLoggedIn)"
@@ -525,6 +579,8 @@ nonisolated enum MineAccountStatPolicy {
         favoriteState = .idle
     }
     private func resetAccountLibraryState() {
+        historyReadGeneration &+= 1
+        historyReadID = nil
         accountHistory = []
         accountWatchLater = []
         historyLoadMoreState = .idle

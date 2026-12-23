@@ -1039,9 +1039,10 @@ extension BiliAPIClient {
         }
         return entries
     }
-    func fetchAccountHistoryPage(cursor: AccountHistoryCursor? = nil, pageSize: Int = 20) async throws
-        -> AccountVideoEntryPage {
-        let context = await accountLibraryRequestContext(purpose: .historyRead)
+    func fetchAccountHistoryPage(cursor: AccountHistoryCursor? = nil, pageSize: Int = 20,
+        identity: RequestSnapshot? = nil
+    ) async throws -> AccountVideoEntryPage {
+        let context = identity ?? requestSnapshot(purpose: .historyRead)
         guard context.isLoggedIn else { throw BiliAPIError.missingSESSDATA }
         let response: BiliResponse<DynamicJSONValue> = try await get(
             base: baseURL, path: "/x/web-interface/history/cursor", query: [
