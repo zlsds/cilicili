@@ -2506,7 +2506,8 @@ nonisolated private final class HLSRemoteRangeStreamingSession: NSObject, URLSes
     private var handlers: [ObjectIdentifier: HLSRemoteRangeStreamHandler] = [:]
     private override init() {
         delegateQueue = OperationQueue()
-        delegateQueue.maxConcurrentOperationCount = 2
+        // Serialize URLSession delegate delivery, not the transfers themselves.
+        delegateQueue.maxConcurrentOperationCount = 1
         delegateQueue.qualityOfService = .userInitiated
         super.init()
         session = URLSession(configuration: BiliURLSessionFactory.makePlaybackStreamingConfiguration(), delegate: self,
