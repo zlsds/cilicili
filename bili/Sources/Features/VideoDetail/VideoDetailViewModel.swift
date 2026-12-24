@@ -244,6 +244,7 @@ extension UIApplication {
                 endedOverlayController.reset()
                 portraitFeed?.synchronizeCurrentVideo(detail)
             }
+            handleCommentSubjectChangeIfNeeded(from: oldValue, to: detail)
             if let subject = portraitComments.subject,
                 oldValue.bvid != detail.bvid || !portraitComments.matches(subject, target: commentTarget)
             {
@@ -1015,13 +1016,22 @@ extension UIApplication {
         guard commentsLoadingToken == token else { return }
         commentsLoadingTask = nil
         commentsLoadingToken = nil
+        commentListState.activeLoad = nil
+        if commentState.isLoading {
+            commentState = comments.isEmpty ? .idle : .loaded
+        }
     }
     @discardableResult func advanceCommentPageLoadGeneration() -> Int {
         commentPageLoadGeneration += 1
         return commentPageLoadGeneration
     }
-    func isCurrentCommentPageLoad(target: VideoDetailCommentTarget, sort: CommentSort, generation: Int) -> Bool {
-        commentPageLoadGeneration == generation && selectedCommentSort == sort && isCurrentCommentTarget(target)
+    func isCurrentCommentPageLoad(
+        target: VideoDetailCommentTarget, sort: CommentSort, accountIdentity: String, generation: Int
+    ) -> Bool {
+        commentPageLoadGeneration == generation
+            && selectedCommentSort == sort
+            && commentFirstPageCacheAccountIdentity == accountIdentity
+            && isCurrentCommentTarget(target)
     }
     func clearDanmakuStartupLoadTaskIfCurrent(_ token: UUID) {
         guard danmakuStartupLoadToken == token else { return }

@@ -104,6 +104,14 @@ nonisolated struct VideoDetailCommentListSignature: Equatable {
     }
 }
 
+struct VideoDetailActiveCommentsLoad: Equatable {
+    let token: UUID
+    let target: VideoDetailCommentTarget
+    let sort: CommentSort
+    let accountIdentity: String
+    var isWaitingForPlaybackStart: Bool
+}
+
 struct VideoDetailCommentListState {
     var comments: [Comment] = []
     var state: LoadingState = .idle
@@ -118,6 +126,7 @@ struct VideoDetailCommentListState {
     var needsThreadReload = false
     var subjectControl: CommentSubjectControl?
     var lastPageLoadStartedAt: CFTimeInterval = 0
+    var activeLoad: VideoDetailActiveCommentsLoad?
 }
 
 struct VideoDetailCommentsRenderSnapshot: Equatable {
@@ -329,6 +338,12 @@ nonisolated struct VideoDetailCommentTarget: Hashable {
             bvid, detail.cid.map(String.init) ?? "cid-", detail.pgcSeasonID.map { "ss\($0)" } ?? "ss-",
             detail.pgcEpisodeID.map { "ep\($0)" } ?? "ep-", "oid\(oid)", "type\(type)",
         ].joined(separator: "|")
+    }
+    var subjectKey: String {
+        [bvid, "oid\(oid)", "type\(type)"].joined(separator: "|")
+    }
+    func matchesSubject(_ other: VideoDetailCommentTarget) -> Bool {
+        bvid == other.bvid && oid == other.oid && type == other.type
     }
 }
 
@@ -653,6 +668,12 @@ extension VideoDetailViewModel {
         let generation = commentPageLoadGeneration
         let token = UUID()
         commentsLoadingToken = token
+        if let target = commentTarget {
+            commentListState.activeLoad = VideoDetailActiveCommentsLoad(
+                token: token, target: target, sort: selectedCommentSort,
+                accountIdentity: commentFirstPageCacheAccountIdentity,
+                isWaitingForPlaybackStart: false)
+        }
         let reloadTask = Task(priority: .userInitiated) { @MainActor [weak self] in
             guard let self else { return }
             defer { self.clearCommentsLoadingTaskIfCurrent(token) }
@@ -849,6 +870,12 @@ extension VideoDetailViewModel {
         cancelCommentsLoadingTask()
         let token = UUID()
         commentsLoadingToken = token
+        if let target = commentTarget {
+            commentListState.activeLoad = VideoDetailActiveCommentsLoad(
+                token: token, target: target, sort: selectedCommentSort,
+                accountIdentity: commentFirstPageCacheAccountIdentity,
+                isWaitingForPlaybackStart: false)
+        }
         let task = Task(priority: priority) { @MainActor [weak self] in
             guard let self else { return }
             defer { self.clearCommentsLoadingTaskIfCurrent(token) }
@@ -935,18 +962,34 @@ extension VideoDetailViewModel {
         var didResolveLoadingState = false
         beginCommentPageLoad(isLoadingMore: isLoadingMore)
         defer {
-            if !didResolveLoadingState, isCurrentCommentPageLoad(target: target, sort: sort, generation: generation) {
-                resetCommentStateAfterCancellation(isInitialPage: isInitialPage, wasLoadingMore: isLoadingMore)
+            if !didResolveLoadingState {
+                if isCurrentCommentPageLoad(
+                    target: target, sort: sort, accountIdentity: accountIdentity, generation: generation)
+                {
+                    resetCommentStateAfterCancellation(isInitialPage: isInitialPage, wasLoadingMore: isLoadingMore)
+                } else if commentPageLoadGeneration == generation {
+                    if !isLoadingMore, commentState.isLoading {
+                        resetCommentStateAfterCancellation(isInitialPage: true, wasLoadingMore: false)
+                    } else if isLoadingMore, commentLoadMoreState.isLoading {
+                        resetCommentStateAfterCancellation(isInitialPage: false, wasLoadingMore: true)
+                    }
+                }
             }
         }
         while true {
-            guard isCurrentCommentPageLoad(target: target, sort: sort, generation: generation) else { return }
+            guard
+                isCurrentCommentPageLoad(
+                    target: target, sort: sort, accountIdentity: accountIdentity, generation: generation)
+            else { return }
             let previousCount = comments.count
             let previousCursor = commentCursor
             do {
                 let page = try await fetchCommentsWithTimeout(
                     target: target, cursor: commentCursor, sort: sort, timeout: isInitialPage ? 15 : nil)
-                guard isCurrentCommentPageLoad(target: target, sort: sort, generation: generation) else { return }
+                guard
+                    isCurrentCommentPageLoad(
+                        target: target, sort: sort, accountIdentity: accountIdentity, generation: generation)
+                else { return }
                 guard !Task.isCancelled else {
                     didResolveLoadingState = true
                     resetCommentStateAfterCancellation(isInitialPage: isInitialPage, wasLoadingMore: isLoadingMore)
@@ -976,12 +1019,18 @@ extension VideoDetailViewModel {
                 remainingEmptyPageSkips -= 1
                 continueCommentPageLoadAfterEmptySkip(isLoadingMore: isLoadingMore)
             } catch is CancellationError {
-                guard isCurrentCommentPageLoad(target: target, sort: sort, generation: generation) else { return }
+                guard
+                    isCurrentCommentPageLoad(
+                        target: target, sort: sort, accountIdentity: accountIdentity, generation: generation)
+                else { return }
                 didResolveLoadingState = true
                 resetCommentStateAfterCancellation(isInitialPage: isInitialPage, wasLoadingMore: isLoadingMore)
                 return
             } catch {
-                guard isCurrentCommentPageLoad(target: target, sort: sort, generation: generation) else { return }
+                guard
+                    isCurrentCommentPageLoad(
+                        target: target, sort: sort, accountIdentity: accountIdentity, generation: generation)
+                else { return }
                 guard !Task.isCancelled else {
                     didResolveLoadingState = true
                     resetCommentStateAfterCancellation(isInitialPage: isInitialPage, wasLoadingMore: isLoadingMore)
@@ -996,12 +1045,17 @@ extension VideoDetailViewModel {
     func loadFoldedComments() async {
         guard let target = commentTarget, let foldCard = commentFoldCard, !isLoadingFoldedComments else { return }
         let sort = selectedCommentSort
+        let accountIdentity = commentFirstPageCacheAccountIdentity
         let generation = commentPageLoadGeneration
         isLoadingFoldedComments = true
         defer { isLoadingFoldedComments = false }
         do {
             let page = try await api.fetchFoldedComments(oid: target.oid, type: target.type, foldCard: foldCard)
-            guard isCurrentCommentPageLoad(target: target, sort: sort, generation: generation), !Task.isCancelled else {
+            guard
+                isCurrentCommentPageLoad(
+                    target: target, sort: sort, accountIdentity: accountIdentity, generation: generation),
+                !Task.isCancelled
+            else {
                 return
             }
             let replies = filteredComments(page.replies ?? [])
@@ -1362,12 +1416,13 @@ extension VideoDetailViewModel {
     var commentTarget: VideoDetailCommentTarget? { VideoDetailCommentTarget(detail: detail) }
     func isCurrentCommentTarget(_ target: VideoDetailCommentTarget) -> Bool {
         guard let current = commentTarget else { return false }
-        return current == target && isCurrentVideoContext(bvid: target.bvid)
+        return current.matchesSubject(target) && isCurrentVideoContext(bvid: target.bvid)
     }
     func cancelCommentsLoadingTask(advancesGeneration: Bool = true) {
         commentsLoadingTask?.cancel()
         commentsLoadingTask = nil
         commentsLoadingToken = nil
+        commentListState.activeLoad = nil
         if advancesGeneration { advanceCommentPageLoadGeneration() }
     }
     func clearCommentThreadLoads() {
@@ -1406,7 +1461,7 @@ extension VideoDetailViewModel {
     }
     func resetCommentThreadStateForNewComments() {
         clearCommentThreadLoads()
-        guard let anchor = deepLinkCommentThreadAnchor, anchor.contextKey == commentTarget?.contextKey else {
+        guard let anchor = deepLinkCommentThreadAnchor, anchor.contextKey == commentTarget?.subjectKey else {
             clearCommentThreadCaches()
             return
         }
@@ -1516,7 +1571,7 @@ extension VideoDetailViewModel {
         foldCard: CommentFoldCard?, reachedEmptyPage: Bool, target: VideoDetailCommentTarget
     ) {
         deepLinkCommentThreadAnchor = VideoDetailCommentThreadAnchor(
-            contextKey: target.contextKey, rootID: rootComment.id)
+            contextKey: target.subjectKey, rootID: rootComment.id)
         replyThreads[rootComment.id] = replies
         replyThreadPages[rootComment.id] = lastLoadedPage
         if let offset = cursor?.effectiveNext {
@@ -1615,17 +1670,61 @@ extension VideoDetailViewModel {
         finishCommentPageLoadWithoutSkip(previousCount: 0, previousCursor: "")
         return true
     }
+    func handleCommentSubjectChangeIfNeeded(from oldDetail: VideoItem, to newDetail: VideoItem) {
+        guard let oldTarget = VideoDetailCommentTarget(detail: oldDetail) else { return }
+        if let newTarget = VideoDetailCommentTarget(detail: newDetail), oldTarget.matchesSubject(newTarget) {
+            return
+        }
+        cancelCommentsLoadingTask()
+        resetCommentStateForInitialLoad()
+        commentListState.subjectControl = nil
+        commentListState.lastPageLoadStartedAt = 0
+        commentState = .idle
+    }
+    func markCommentsLoadFinishedWaitingIfCurrent(_ token: UUID) {
+        guard commentListState.activeLoad?.token == token else { return }
+        commentListState.activeLoad?.isWaitingForPlaybackStart = false
+    }
     func beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: Bool = true) {
+        beginInitialCommentsLoadIfNeeded(
+            waitForPlaybackStart: waitForPlaybackStart,
+            shouldPreferConservativePlayback: PlaybackEnvironment.current.shouldPreferConservativePlayback)
+    }
+    func beginInitialCommentsLoadIfNeeded(
+        waitForPlaybackStart: Bool,
+        shouldPreferConservativePlayback: Bool
+    ) {
         guard let target = commentTarget else {
             if comments.isEmpty, !commentState.isLoading { commentState = .idle }
             return
         }
-        if let activeTask = commentsLoadingTask, !activeTask.isCancelled { return }
+        let sort = selectedCommentSort
+        let accountIdentity = commentFirstPageCacheAccountIdentity
+        if let activeTask = commentsLoadingTask, !activeTask.isCancelled {
+            if let activeLoad = commentListState.activeLoad,
+                activeLoad.target.matchesSubject(target),
+                activeLoad.sort == sort,
+                activeLoad.accountIdentity == accountIdentity
+            {
+                if waitForPlaybackStart || !activeLoad.isWaitingForPlaybackStart {
+                    return
+                }
+            } else if commentListState.activeLoad == nil {
+                return
+            }
+            let didChangeSubjectOrAccount = commentListState.activeLoad.map {
+                !$0.target.matchesSubject(target) || $0.accountIdentity != accountIdentity
+            } ?? false
+            cancelCommentsLoadingTask()
+            if didChangeSubjectOrAccount {
+                resetCommentStateForInitialLoad()
+                commentState = .idle
+            }
+        }
         if commentState.isLoading, commentsLoadingTask == nil { commentState = comments.isEmpty ? .idle : .loaded }
         guard comments.isEmpty, !commentState.isLoading else { return }
-        if applyCachedInitialCommentPageIfAvailable(for: target, sort: selectedCommentSort) { return }
+        if applyCachedInitialCommentPageIfAvailable(for: target, sort: sort) { return }
         cancelCommentsLoadingTask()
-        let shouldPreferConservativePlayback = PlaybackEnvironment.current.shouldPreferConservativePlayback
         let waitsForPlaybackStart = Self.shouldWaitForPlaybackStartBeforeInitialComments(
             waitForPlaybackStart: waitForPlaybackStart,
             isAwaitingInitialManualPlayback: isAwaitingInitialManualPlayback,
@@ -1634,13 +1733,22 @@ extension VideoDetailViewModel {
         let taskPriority: TaskPriority = waitForPlaybackStart ? .utility : .userInitiated
         let token = UUID()
         commentsLoadingToken = token
+        commentListState.activeLoad = VideoDetailActiveCommentsLoad(
+            token: token, target: target, sort: sort, accountIdentity: accountIdentity,
+            isWaitingForPlaybackStart: waitsForPlaybackStart)
         commentsLoadingTask = Task(priority: taskPriority) { [weak self] in
             guard let self else { return }
             defer { self.clearCommentsLoadingTaskIfCurrent(token) }
             if waitsForPlaybackStart {
                 _ = await self.waitForPlaybackStartupRelease(acceptsFailure: true)
-                guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation else { return }
+                guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation,
+                    self.commentsLoadingToken == token
+                else { return }
+                self.markCommentsLoadFinishedWaitingIfCurrent(token)
             }
+            guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation,
+                self.commentsLoadingToken == token
+            else { return }
             await self.loadInitialComments()
         }
     }
