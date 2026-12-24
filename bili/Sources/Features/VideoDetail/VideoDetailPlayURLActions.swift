@@ -225,8 +225,9 @@ extension VideoDetailViewModel {
                         "candidateTraceSource": relatedClickContext?.source ?? "other",
                     ])
             #endif
-            let requestContextScope = currentPlaybackSourceContextScope()
-            let data = try await startupPlayURLForDefaultQuality(bvid: detail.bvid, cid: cid, page: pageNumber)
+            let resolved = try await startupPlayURLForDefaultQualityWithOwnerScope(
+                bvid: detail.bvid, cid: cid, page: pageNumber)
+            let data = resolved.data
             guard isPlayablePlayURLData(data) else { throw BiliAPIError.emptyPlayURL }
             if await prepareHistoryResumeBeforeApplyingPlayURL(
                 data, cid: cid, allowsCIDRedirect: !skipsHistoryRedirect)
@@ -238,7 +239,7 @@ extension VideoDetailViewModel {
                 return
             }
             signpostMessage = await applyNetworkPlayURLData(
-                data, cid: cid, page: pageNumber, capturedContextScope: requestContextScope)
+                data, cid: cid, page: pageNumber, capturedContextScope: resolved.ownerScope)
         } catch {
             signpostMessage = await handlePlayURLLoadingError(
                 error, cid: cid, page: pageNumber, mode: mode, deferredPlayableFallback: deferredPlayableFallback)
@@ -688,10 +689,12 @@ extension VideoDetailViewModel {
         guard !isPlaybackInvalidatedForNavigation, selectedCID == cid else { return false }
         do {
             let startupData: PlayURLData
-            let startupScope = currentPlaybackSourceContextScope()
+            var startupOwnerScope: PlaybackSourceContextScope?
             do {
                 startupData = try await fetchPlayURLWithTimeout(timeout: playURLRecoveryTimeoutNanoseconds) { [self] in
-                    try await startupPlayURL(bvid: detail.bvid, cid: cid, page: page)
+                    let resolved = try await startupPlayURLWithOwnerScope(bvid: detail.bvid, cid: cid, page: page)
+                    startupOwnerScope = resolved.ownerScope
+                    return resolved.data
                 }
             } catch {
                 if let timeoutError = error as? VideoDetailLoadTimeoutError, case .playURL = timeoutError {
@@ -700,7 +703,8 @@ extension VideoDetailViewModel {
                 throw error
             }
             if await applyRecoveredPlayURLData(
-                startupData, cid: cid, page: page, source: "startupRecovery", capturedContextScope: startupScope)
+                startupData, cid: cid, page: page, source: "startupRecovery",
+                capturedContextScope: startupOwnerScope)
             {
                 return true
             }
@@ -760,10 +764,19 @@ extension VideoDetailViewModel {
         return selectedPlayVariant?.isPlayable == true || playURLState == .loaded
     }
     func startupPlayURLForDefaultQuality(bvid: String, cid: Int, page: Int?) async throws -> PlayURLData {
+        try await startupPlayURLForDefaultQualityWithOwnerScope(bvid: bvid, cid: cid, page: page).data
+    }
+    func startupPlayURLForDefaultQualityWithOwnerScope(bvid: String, cid: Int, page: Int?)
+        async throws -> (data: PlayURLData, ownerScope: PlaybackSourceContextScope?)
+    {
         do {
-            return try await fetchPlayURLWithTimeout(timeout: playURLLoadTimeoutNanoseconds) { [self] in
-                try await startupPlayURL(bvid: bvid, cid: cid, page: page)
+            var ownerScope: PlaybackSourceContextScope?
+            let data = try await fetchPlayURLWithTimeout(timeout: playURLLoadTimeoutNanoseconds) { [self] in
+                let resolved = try await startupPlayURLWithOwnerScope(bvid: bvid, cid: cid, page: page)
+                ownerScope = resolved.ownerScope
+                return resolved.data
             }
+            return (data, ownerScope)
         } catch {
             if let timeoutError = error as? VideoDetailLoadTimeoutError, case .playURL = timeoutError {
                 cancelStartupPlayURLTask()
@@ -811,25 +824,42 @@ extension VideoDetailViewModel {
         startupPlayURLTask?.cancel()
         startupPlayURLTask = nil
         startupPlayURLTaskKey = nil
+        startupPlayURLTaskOwnerScope = nil
         startupPlayURLRequestLease = nil
         advanceStartupPlayURLGeneration()
     }
     func startupPlayURL(bvid: String, cid: Int, page: Int?) async throws -> PlayURLData {
-        let key = [
-            bvid, String(cid), page.map(String.init) ?? "-", "q\(adaptiveStartupPreferredQuality ?? 0)",
-            libraryStore.playbackStreamSourcePreference.cachePlatform,
-        ].joined(separator: "|")
-        if startupPlayURLTaskKey == key, let startupPlayURLTask {
+        try await startupPlayURLWithOwnerScope(bvid: bvid, cid: cid, page: page).data
+    }
+    func startupPlayURLWithOwnerScope(bvid: String, cid: Int, page: Int?)
+        async throws -> (data: PlayURLData, ownerScope: PlaybackSourceContextScope?)
+    {
+        let requestedScope = currentPlaybackSourceContextScope()
+        let key = StartupPlayURLScopePolicy.taskKey(
+            bvid: bvid,
+            cid: cid,
+            page: page,
+            preferredQuality: adaptiveStartupPreferredQuality,
+            cachePlatform: libraryStore.playbackStreamSourcePreference.cachePlatform,
+            scope: requestedScope)
+        if startupPlayURLTaskKey == key, let startupPlayURLTask,
+           let provenOwner = StartupPlayURLScopePolicy.provenJoinOwnerScope(
+               existingTaskKey: startupPlayURLTaskKey,
+               existingOwnerScope: startupPlayURLTaskOwnerScope,
+               requestedKey: key,
+               requestedScope: requestedScope)
+        {
             let data = try await waitForStartupPlayURLTask(startupPlayURLTask, requestLease: startupPlayURLRequestLease)
             guard isCurrentPlaybackContext(bvid: bvid, cid: cid, page: page),
                 StartupPlayURLFeedbackEligibility.allows(startupPlayURLRequestLease)
             else { throw CancellationError() }
-            return data
+            return (data, provenOwner)
         }
         startupPlayURLRequestLease?.invalidate()
         startupPlayURLTask?.cancel()
         let startupGeneration = advanceStartupPlayURLGeneration()
         let requestLease = StartupPlayURLRequestLease()
+        let ownerScope = requestedScope
         let task = Task(priority: .userInitiated) { [weak self] in
             guard let self, self.isCurrentPlaybackContext(bvid: bvid, cid: cid, page: page),
                 self.startupPlayURLGeneration == startupGeneration, requestLease.isActive
@@ -843,11 +873,13 @@ extension VideoDetailViewModel {
         }
         startupPlayURLTask = task
         startupPlayURLTaskKey = key
+        startupPlayURLTaskOwnerScope = ownerScope
         startupPlayURLRequestLease = requestLease
         defer {
             if startupPlayURLTaskKey == key, startupPlayURLGeneration == startupGeneration {
                 startupPlayURLTask = nil
                 startupPlayURLTaskKey = nil
+                startupPlayURLTaskOwnerScope = nil
                 startupPlayURLRequestLease = nil
             }
         }
@@ -855,7 +887,7 @@ extension VideoDetailViewModel {
         guard isCurrentPlaybackContext(bvid: bvid, cid: cid, page: page), startupPlayURLGeneration == startupGeneration,
             requestLease.isActive
         else { throw CancellationError() }
-        return data
+        return (data, ownerScope)
     }
     private func waitForStartupPlayURLTask(_ task: Task<PlayURLData, Error>, requestLease: StartupPlayURLRequestLease?)
         async throws -> PlayURLData

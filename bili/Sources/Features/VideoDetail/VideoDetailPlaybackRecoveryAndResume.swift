@@ -129,6 +129,34 @@ nonisolated struct PlaybackSourceContextScope: Equatable, Hashable, Sendable {
     let networkGeneration: UInt64
 }
 
+nonisolated enum StartupPlayURLScopePolicy {
+    static func taskKey(
+        bvid: String,
+        cid: Int,
+        page: Int?,
+        preferredQuality: Int?,
+        cachePlatform: String,
+        scope: PlaybackSourceContextScope
+    ) -> String {
+        [
+            bvid, String(cid), page.map(String.init) ?? "-", "q\(preferredQuality ?? 0)",
+            cachePlatform, scope.accountScope, "net\(scope.networkGeneration)",
+        ].joined(separator: "|")
+    }
+
+    static func provenJoinOwnerScope(
+        existingTaskKey: String?,
+        existingOwnerScope: PlaybackSourceContextScope?,
+        requestedKey: String,
+        requestedScope: PlaybackSourceContextScope
+    ) -> PlaybackSourceContextScope? {
+        guard existingTaskKey == requestedKey, let existingOwnerScope, existingOwnerScope == requestedScope else {
+            return nil
+        }
+        return existingOwnerScope
+    }
+}
+
 nonisolated struct SameRepresentationRouteRetryBudget: Sendable, Equatable {
     struct Key: Hashable, Sendable {
         let videoID: String

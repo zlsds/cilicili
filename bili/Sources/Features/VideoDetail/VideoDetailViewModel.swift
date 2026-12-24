@@ -481,7 +481,9 @@ extension UIApplication {
     @Published var playURLElapsedMilliseconds: Int? { didSet { scheduleRenderStoreSync(.networkDiagnostics) } }
     @Published var relatedElapsedMilliseconds: Int? { didSet { scheduleRenderStoreSync(.networkDiagnostics) } }
     @Published var lastPlayURLSource: String? { didSet { scheduleRenderStoreSync(.networkDiagnostics) } }
-    var currentPlayURLData: PlayURLData?
+    var currentPlayURLData: PlayURLData? {
+        didSet { currentPlayURLContextScope = nil }
+    }
     @Published var resumeDiagnostics: PlaybackResumeDiagnostics = .none {
         didSet { scheduleRenderStoreSync(.networkDiagnostics) }
     }
@@ -495,6 +497,7 @@ extension UIApplication {
     var pageLoadingToken, detailLoadingToken, commentsLoadingToken, playVariantSwitchToken: UUID?
     var startupPlayURLTask: Task<PlayURLData, Error>?
     var startupPlayURLTaskKey: String?
+    var startupPlayURLTaskOwnerScope: PlaybackSourceContextScope?
     var startupPlayURLRequestLease: StartupPlayURLRequestLease?
     var startupPlayURLGeneration = 0
     nonisolated struct CloudHistoryResumeFetch: Sendable {
