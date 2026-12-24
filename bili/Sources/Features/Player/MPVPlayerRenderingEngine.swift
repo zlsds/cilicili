@@ -1127,6 +1127,15 @@ nonisolated private struct MPVLoadRequest: Sendable {
             recoveryHeaders = nil
         }
 
+        func cancelPendingAudioRecovery() {
+            queue.async { [weak self] in
+                guard let self, !self.isShutDown, let handle = self.mpv else { return }
+                self.exhaustedAudioRecovery = false
+                Self.setFlagProperty(handle, "pause", true)
+                self.cancelAudioRecovery(handle)
+            }
+        }
+
         private static func stringProperty(_ handle: OpaquePointer, _ key: String) -> String? {
             guard let ptr = mpv_get_property_string(handle, key) else { return nil }
             defer { mpv_free(ptr) }
@@ -1719,6 +1728,9 @@ nonisolated struct MPVStartupMilestones {
 
     var startupWaitState: PlayerStartupWaitState {
         guard !isStopped, !hasFailedCurrentMedia else { return .none }
+        if !hasFileLoaded {
+            return PlayerStartupWaitState(reason: .preFileLoad, deadlineAt: nil)
+        }
         if isWaitingForExternalAudio {
             return PlayerStartupWaitState(reason: .externalAudio, deadlineAt: externalAudioWaitDeadline)
         }
@@ -1726,6 +1738,27 @@ nonisolated struct MPVStartupMilestones {
             return PlayerStartupWaitState(reason: .pausedForCache, deadlineAt: nil)
         }
         return .none
+    }
+
+    func cancelPendingStartupRecovery() {
+        guard !isStopped else { return }
+        playbackGeneration &+= 1
+        wantsPlayback = false
+        hasFailedCurrentMedia = true
+        isWaitingForExternalAudio = false
+        externalAudioWaitDeadline = nil
+        isMPVPaused = true
+        invalidateAudioSessionActivation()
+        emitAndClearStartupMilestones(
+            outcome: .cancelled,
+            at: CACurrentMediaTime(),
+            sawPlaybackRestart: hasObservedPlaybackRestart,
+            failureType: "vmCancelled",
+            recoveryAction: "none")
+        #if canImport(Libmpv)
+            runtime?.cancelPendingAudioRecovery()
+        #endif
+        deactivateAudioSessionIfPossible()
     }
 
     var presentationSize: CGSize {

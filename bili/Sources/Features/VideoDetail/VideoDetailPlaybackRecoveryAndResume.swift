@@ -357,9 +357,15 @@ extension VideoDetailViewModel {
     ) -> [String] {
         var parts = [
             "stage=\(stage)", "status=\(status)", "attempt=\(attempt)", "q=\(failedVariant.quality)",
-            "variant=\(diagnosticToken(failedVariant.id))", "codec=\(diagnosticToken(failedVariant.codec ?? "-"))",
+            "variant=\(PlayerPerformanceCopyTextFormatter.redactedVariantToken(failedVariant.id))",
+            "codec=\(diagnosticToken(failedVariant.codec ?? "-"))",
             "range=\(failedVariant.dynamicRange.rawValue)",
         ]
+        if let variantHost = PlayerPerformanceCopyTextFormatter.redactedURLHost(from: failedVariant.id)
+            ?? failedVariant.videoURL?.host?.lowercased()
+        {
+            parts.append("variantHost=\(diagnosticToken(variantHost))")
+        }
         if let source { parts.append("source=\(source.rawValue)") }
         if let reason {
             parts.append("reason=\(reason.category.rawValue)")

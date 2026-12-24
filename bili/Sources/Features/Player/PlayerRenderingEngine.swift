@@ -187,6 +187,7 @@ struct PlayerEngineDiagnostics: Equatable, Sendable {
 
 nonisolated enum PlayerStartupWaitReason: String, Equatable, Sendable {
     case none
+    case preFileLoad
     case externalAudio
     case pausedForCache
 }
@@ -311,6 +312,7 @@ struct PlayerQualityControlItem: Identifiable {
     func setBackgroundPlaybackEnabled(_ isEnabled: Bool)
     func suspendVideoSurfaceForBackgroundPlayback()
     func restoreVideoSurfaceAfterBackgroundPlayback()
+    func cancelPendingStartupRecovery()
     func seek(toTime time: TimeInterval) -> TimeInterval?
     func seekToLiveEdge() -> TimeInterval?
     func seek(toProgress progress: Double, duration: TimeInterval?) -> TimeInterval?
@@ -339,6 +341,7 @@ extension PlayerRenderingEngine {
     var isVideoSurfaceSuspendedForBackgroundPlayback: Bool { false }
     var isCurrentVideoSurfaceHealthyForDisplay: Bool { true }
     var startupWaitState: PlayerStartupWaitState { .none }
+    func cancelPendingStartupRecovery() {}
     func recoveryBufferSnapshot() -> PlayerPlaybackSnapshot? { nil }
     var danmakuSyncPlayer: AVPlayer? { nil }
     #if DEBUG
@@ -720,10 +723,13 @@ enum PlayerMetricsLog {
         #else
             let enrichedMessage = message
         #endif
-        PlayerPerformanceStore.shared.record(event, metricsID: metricsID, title: title, message: enrichedMessage)
+        let safeEnrichedMessage = enrichedMessage.map {
+            PlayerPerformanceCopyTextFormatter.redactedDiagnosticText($0)
+        }
+        PlayerPerformanceStore.shared.record(event, metricsID: metricsID, title: title, message: safeEnrichedMessage)
         var diagnosticFields = [
             "event=\(event.title)", "metricsID=\(metricsID)", title.map { "title=\(shortTitle($0))" },
-            enrichedMessage.map { "message=\($0)" }, ]
+            safeEnrichedMessage.map { "message=\($0)" }, ]
         #if DEBUG
             diagnosticFields.insert(traceField, at: 2)
             if event == .firstFrame {
@@ -734,7 +740,8 @@ enum PlayerMetricsLog {
         diagnostic(diagnosticFields.compactMap { $0 }.joined(separator: " "))
     }
     nonisolated static func diagnostic(_ message: String) {
-        let line = "\(PlayerDiagnosticsTimestampFormatter.iso8601UTCString()) \(message)"
+        let safeMessage = PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message)
+        let line = "\(PlayerDiagnosticsTimestampFormatter.iso8601UTCString()) \(safeMessage)"
         Task.detached(priority: .utility) { await PlayerDiagnosticsFileWriter.shared.enqueue(line) }
     }
     nonisolated static func elapsedMilliseconds(since start: CFTimeInterval) -> Double {
@@ -1367,6 +1374,33 @@ enum PlayerPerformanceCopyTextFormatter {
             redacted.replaceSubrange(trimmedRange, with: replacement)
         }
         return redacted
+    }
+    /// Projects a raw internal variant key (which may embed signed URLs) into a stable
+    /// opaque diagnostic token without altering the real `PlayVariant.id` identity.
+    static func redactedVariantToken(_ rawVariantID: String) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in rawVariantID.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        let hex = String(format: "%012llx", hash & 0xffff_ffff_ffff)
+        return "v_\(hex)"
+    }
+    /// Extracts only the lowercased host from a raw string that may contain a URL.
+    static func redactedURLHost(from raw: String) -> String? {
+        guard raw.contains("://"), let expression = diagnosticRedactionURLRegex else { return nil }
+        guard let match = expression.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+              let fullRange = Range(match.range, in: raw)
+        else { return nil }
+        var slice = raw[fullRange]
+        while let last = slice.unicodeScalars.last,
+              diagnosticRedactionTrailingPunctuation.contains(last)
+        {
+            slice = slice.dropLast()
+        }
+        let urlString = String(slice)
+        return (URLComponents(string: urlString)?.host ?? URL(string: urlString)?.host)
+            .flatMap { $0.isEmpty ? nil : $0.lowercased() }
     }
     private static func startupSampleSummaries(from samples: [PlayerStartupPerformanceSample]) -> [SampleMetricSummary]
     {
