@@ -526,6 +526,7 @@ extension UIApplication {
     var didSelectPlayVariantManually = false
     var manuallySelectedPlayVariantQuality: Int?
     var failedPlayVariantIDs = Set<String>()
+    var currentPlayURLContextScope: PlaybackSourceContextScope?
     var sameRepresentationRouteRetryBudget = SameRepresentationRouteRetryBudget()
     var playbackRecoveryAttemptCount = 0
     var playbackRecoveryCoordinator = VideoDetailPlaybackRecoveryCoordinator()

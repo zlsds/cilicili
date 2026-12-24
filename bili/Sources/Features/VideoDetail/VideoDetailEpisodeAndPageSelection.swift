@@ -1418,6 +1418,7 @@ extension VideoDetailViewModel {
     func resetPlaybackStateForSelectedPage() {
         resetDanmakuLoad(clearItems: true, clearMask: true)
         currentPlayURLData = nil
+        currentPlayURLContextScope = nil
         clearVideoListenAudioVariants()
         playVariants = []
         selectedPlayVariant = nil

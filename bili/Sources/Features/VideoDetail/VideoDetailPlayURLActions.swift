@@ -151,6 +151,7 @@ extension VideoDetailViewModel {
            let offlineVariant = OfflineVideoCacheStore.shared.resolveOfflinePlayVariant(for: offlineEntry)
         {
             currentPlayURLData = nil
+            currentPlayURLContextScope = nil
             clearVideoListenAudioVariants()
             playVariants = [offlineVariant]
             selectedPlayVariant = offlineVariant
@@ -224,6 +225,7 @@ extension VideoDetailViewModel {
                         "candidateTraceSource": relatedClickContext?.source ?? "other",
                     ])
             #endif
+            let requestContextScope = currentPlaybackSourceContextScope()
             let data = try await startupPlayURLForDefaultQuality(bvid: detail.bvid, cid: cid, page: pageNumber)
             guard isPlayablePlayURLData(data) else { throw BiliAPIError.emptyPlayURL }
             if await prepareHistoryResumeBeforeApplyingPlayURL(
@@ -235,7 +237,8 @@ extension VideoDetailViewModel {
                     skipsHistoryRedirect: true)
                 return
             }
-            signpostMessage = await applyNetworkPlayURLData(data, cid: cid, page: pageNumber)
+            signpostMessage = await applyNetworkPlayURLData(
+                data, cid: cid, page: pageNumber, capturedContextScope: requestContextScope)
         } catch {
             signpostMessage = await handlePlayURLLoadingError(
                 error, cid: cid, page: pageNumber, mode: mode, deferredPlayableFallback: deferredPlayableFallback)
@@ -330,7 +333,9 @@ extension VideoDetailViewModel {
         }
         return loadedSignpost
     }
-    private func applyNetworkPlayURLData(_ data: PlayURLData, cid: Int, page: Int?) async -> String {
+    private func applyNetworkPlayURLData(
+        _ data: PlayURLData, cid: Int, page: Int?, capturedContextScope: PlaybackSourceContextScope? = nil
+    ) async -> String {
         let bvid = detail.bvid
         guard !Task.isCancelled else { return "bvid=\(bvid) cancelled" }
         guard isCurrentPlaybackContext(bvid: bvid, cid: cid, page: page) else { return "bvid=\(bvid) invalidated" }
@@ -350,11 +355,14 @@ extension VideoDetailViewModel {
                     "q": String(adaptiveStartupPreferredQuality ?? 0),
                 ])
         #endif
-        await applyPlayURLData(data, cid: cid, page: page, source: "network", skipsHistoryResumeCheck: true)
+        await applyPlayURLData(
+            data, cid: cid, page: page, source: "network", skipsHistoryResumeCheck: true,
+            capturedContextScope: capturedContextScope)
         return "bvid=\(bvid) network"
     }
     func applyPlayURLData(
-        _ data: PlayURLData, cid: Int?, page: Int?, source: String = "unknown", skipsHistoryResumeCheck: Bool = false
+        _ data: PlayURLData, cid: Int?, page: Int?, source: String = "unknown", skipsHistoryResumeCheck: Bool = false,
+        capturedContextScope: PlaybackSourceContextScope? = nil
     ) async {
         let bvid = detail.bvid
         guard isCurrentPlaybackContext(bvid: bvid, cid: cid, page: page) else { return }
@@ -365,6 +373,7 @@ extension VideoDetailViewModel {
         }
         let afterHistoryGate = CACurrentMediaTime()
         currentPlayURLData = data
+        currentPlayURLContextScope = capturedContextScope
         applyVideoListenAudioVariants(from: data)
         let variants = sortedPlayVariants(playVariants(from: data))
         lastPlayURLSource = source
@@ -372,6 +381,7 @@ extension VideoDetailViewModel {
         failedPlayVariantIDs.removeAll()
         guard !variants.isEmpty else {
             currentPlayURLData = nil
+            currentPlayURLContextScope = nil
             clearVideoListenAudioVariants()
             playVariants = []
             selectedPlayVariant = nil
@@ -590,6 +600,7 @@ extension VideoDetailViewModel {
     private func resetPlayURLStateForFailure(_ message: String) {
         pendingVideoListenPlaybackIntent = nil
         currentPlayURLData = nil
+        currentPlayURLContextScope = nil
         clearVideoListenAudioVariants()
         playVariants = []
         selectedPlayVariant = nil
@@ -677,6 +688,7 @@ extension VideoDetailViewModel {
         guard !isPlaybackInvalidatedForNavigation, selectedCID == cid else { return false }
         do {
             let startupData: PlayURLData
+            let startupScope = currentPlaybackSourceContextScope()
             do {
                 startupData = try await fetchPlayURLWithTimeout(timeout: playURLRecoveryTimeoutNanoseconds) { [self] in
                     try await startupPlayURL(bvid: detail.bvid, cid: cid, page: page)
@@ -687,7 +699,9 @@ extension VideoDetailViewModel {
                 }
                 throw error
             }
-            if await applyRecoveredPlayURLData(startupData, cid: cid, page: page, source: "startupRecovery") {
+            if await applyRecoveredPlayURLData(
+                startupData, cid: cid, page: page, source: "startupRecovery", capturedContextScope: startupScope)
+            {
                 return true
             }
         } catch {
@@ -700,6 +714,7 @@ extension VideoDetailViewModel {
         await api.clearCachedPlayURLFailures(bvid: detail.bvid)
         cancelStartupPlayURLTask()
         do {
+            let fullScope = currentPlaybackSourceContextScope()
             let fullData = try await fetchPlayURLWithTimeout(timeout: playURLFullRecoveryTimeoutNanoseconds) { [self] in
                 if detail.isPGCEpisode {
                     do {
@@ -711,7 +726,9 @@ extension VideoDetailViewModel {
                 return try await api.fetchPlayURL(
                     bvid: detail.bvid, cid: cid, page: page, preferredQuality: adaptiveStartupPreferredQuality)
             }
-            if await applyRecoveredPlayURLData(fullData, cid: cid, page: page, source: "networkRecovery") {
+            if await applyRecoveredPlayURLData(
+                fullData, cid: cid, page: page, source: "networkRecovery", capturedContextScope: fullScope)
+            {
                 return true
             }
             throw BiliAPIError.emptyPlayURL
@@ -723,7 +740,10 @@ extension VideoDetailViewModel {
             return false
         }
     }
-    private func applyRecoveredPlayURLData(_ data: PlayURLData, cid: Int, page: Int?, source: String) async -> Bool {
+    private func applyRecoveredPlayURLData(
+        _ data: PlayURLData, cid: Int, page: Int?, source: String,
+        capturedContextScope: PlaybackSourceContextScope? = nil
+    ) async -> Bool {
         guard isPlayablePlayURLData(data), isCurrentPlaybackContext(bvid: detail.bvid, cid: cid, page: page) else {
             return false
         }
@@ -735,7 +755,8 @@ extension VideoDetailViewModel {
         PlayerMetricsLog.record(
             .playURLLoaded, metricsID: detail.bvid, title: detail.title,
             message: playURLLoadedMessage(source: source, data: data, note: "recovered"))
-        await applyPlayURLData(data, cid: cid, page: page, source: source)
+        await applyPlayURLData(
+            data, cid: cid, page: page, source: source, capturedContextScope: capturedContextScope)
         return selectedPlayVariant?.isPlayable == true || playURLState == .loaded
     }
     func startupPlayURLForDefaultQuality(bvid: String, cid: Int, page: Int?) async throws -> PlayURLData {

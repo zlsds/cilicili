@@ -1702,16 +1702,23 @@ nonisolated struct MPVStartupMilestones {
         didReportFirstFrame: Bool
     ) -> HLSBridgeFailureReason {
         let phase = didReportFirstFrame ? "postFirstFrame" : (hasFileLoaded ? "postFileLoad" : "preFileLoad")
-        let detail = "mpvError=\(code) phase=\(phase) \(message)"
         switch code {
-        case MPVEndFileErrorCode.aoInitFailed, MPVEndFileErrorCode.voInitFailed, MPVEndFileErrorCode.unsupported:
+        case MPVEndFileErrorCode.aoInitFailed, MPVEndFileErrorCode.voInitFailed:
             return HLSBridgeFailureReason(
                 layer: .local,
-                category: .decoderFailed,
+                category: .unknown,
                 statusCode: nil,
                 urlHost: nil,
                 rangeDescription: nil,
-                underlyingDescription: detail)
+                underlyingDescription: "mpvError=\(code) kind=outputInit phase=\(phase) \(message)")
+        case MPVEndFileErrorCode.unsupported:
+            return HLSBridgeFailureReason(
+                layer: .local,
+                category: .unknown,
+                statusCode: nil,
+                urlHost: nil,
+                rangeDescription: nil,
+                underlyingDescription: "mpvError=\(code) kind=unsupported phase=\(phase) \(message)")
         case MPVEndFileErrorCode.loadingFailed where !hasFileLoaded && !didReportFirstFrame:
             return HLSBridgeFailureReason(
                 layer: .stream,
@@ -1719,7 +1726,7 @@ nonisolated struct MPVStartupMilestones {
                 statusCode: nil,
                 urlHost: nil,
                 rangeDescription: nil,
-                underlyingDescription: detail)
+                underlyingDescription: "mpvError=\(code) phase=preFileLoad \(message)")
         default:
             return HLSBridgeFailureReason(
                 layer: .stream,
@@ -1727,7 +1734,7 @@ nonisolated struct MPVStartupMilestones {
                 statusCode: nil,
                 urlHost: nil,
                 rangeDescription: nil,
-                underlyingDescription: detail)
+                underlyingDescription: "mpvError=\(code) phase=\(phase) \(message)")
         }
     }
 
@@ -2942,11 +2949,20 @@ nonisolated struct MPVStartupMilestones {
                     externalAudioWaitDeadline = nil
                     wantsPlayback = false
                     let redactedMessage = PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message)
-                    let reason = Self.classifyEndFileError(
+                    let classified = Self.classifyEndFileError(
                         code: code,
                         message: redactedMessage,
                         hasFileLoaded: hasFileLoaded,
                         didReportFirstFrame: didReportFirstFrame)
+                    let reason: HLSBridgeFailureReason = (classified.layer == .stream && classified.category == .unknown)
+                        ? HLSBridgeFailureReason(
+                            layer: .local,
+                            category: .unknown,
+                            statusCode: nil,
+                            urlHost: nil,
+                            rangeDescription: nil,
+                            underlyingDescription: classified.underlyingDescription)
+                        : classified
                     lastErrorMessage = redactedMessage
                     lastPlaybackFailureReason = reason
                     emitAndClearStartupMilestones(

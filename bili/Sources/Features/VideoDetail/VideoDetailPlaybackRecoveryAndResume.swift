@@ -124,6 +124,11 @@ struct VideoDetailPlaybackRecoveryDecision: Sendable, Equatable {
     }
 }
 
+nonisolated struct PlaybackSourceContextScope: Equatable, Hashable, Sendable {
+    let accountScope: String
+    let networkGeneration: UInt64
+}
+
 nonisolated struct SameRepresentationRouteRetryBudget: Sendable, Equatable {
     struct Key: Hashable, Sendable {
         let videoID: String
@@ -270,17 +275,33 @@ struct VideoDetailPlaybackRecoveryCoordinator: Sendable, Equatable {
         default: true
         }
     }
+    static func canReuseDeclaredRouteForContext(
+        capturedScope: PlaybackSourceContextScope?,
+        currentScope: PlaybackSourceContextScope
+    ) -> Bool {
+        guard let capturedScope else { return false }
+        return capturedScope == currentScope
+    }
     static func allowsSameRepresentationRouteRetry(
         reason: HLSBridgeFailureReason?,
         hasAttemptedBefore: Bool,
-        usesAutomaticCDNSelection: Bool
+        usesAutomaticCDNSelection: Bool,
+        isVideoMode: Bool,
+        isOffline: Bool,
+        isLiveStream: Bool,
+        isMPVEngine: Bool,
+        hasPresentedPlayback: Bool
     ) -> Bool {
-        guard usesAutomaticCDNSelection, !hasAttemptedBefore, let reason else { return false }
-        guard reason.layer != .local, reason.layer != .avPlayerItem else { return false }
-        return switch reason.category {
-        case .openFailureUnknownTrack, .timeout, .network, .serverUnavailable, .invalidResponse: true
-        default: false
-        }
+        guard usesAutomaticCDNSelection,
+              !hasAttemptedBefore,
+              isVideoMode,
+              !isOffline,
+              !isLiveStream,
+              isMPVEngine,
+              !hasPresentedPlayback,
+              let reason
+        else { return false }
+        return reason.layer == .stream && reason.category == .openFailureUnknownTrack
     }
     static func prefersPlayURLReload(message: String, reason: HLSBridgeFailureReason?) -> Bool {
         if let category = reason?.category, category == .authDenied || category == .urlExpired { return true }
@@ -310,6 +331,11 @@ struct VideoDetailPlaybackRecoveryCoordinator: Sendable, Equatable {
 }
 
 extension VideoDetailViewModel {
+    func currentPlaybackSourceContextScope() -> PlaybackSourceContextScope {
+        PlaybackSourceContextScope(
+            accountScope: "\(libraryStore.guestModeEnabled ? "guest" : "acct")-\(sessionStore.playbackCredentialVersion)-\(sessionStore.accountConfigurationVersion)",
+            networkGeneration: NetworkPathSnapshot.shared.networkGeneration)
+    }
     func playbackFallbackVariant(excluding failedVariant: PlayVariant) -> PlayVariant? {
         if let progressive = HLSVideoRenditionPlanner.progressiveFallbackVariant(
             startupVariant: failedVariant, playURLData: currentPlayURLData,
@@ -375,52 +401,97 @@ extension VideoDetailViewModel {
                 maxRecoveryReloadAttempts: Self.playbackRecoveryReloadAttemptLimit,
                 isPlaybackInvalidatedForNavigation: isPlaybackInvalidatedForNavigation,
                 hasPendingNavigationInterruption: hasPendingNavigationInterruption))
+        guard decision.shouldHandleFailure else {
+            recordPlaybackRecoveryDecision(
+                decision, source: source, message: message, reason: reason, failedVariant: failedVariant,
+                fallbackVariant: fallbackVariant)
+            return
+        }
+        let liveScope = currentPlaybackSourceContextScope()
+        let capturedScope = currentPlayURLContextScope
+        let usesAutomaticCDN = libraryStore.playbackCDNPreference == .automatic
+        let isOfflineVariant = failedVariant.videoURL?.isFileURL == true || failedVariant.audioURL?.isFileURL == true
+        let isLiveStream = stablePlayerViewModel?.isLiveStream ?? false
+        let isMPVEngine = stablePlayerViewModel?.isUsingMPVEngine ?? false
+        let hasPresentedPlayback = stablePlayerViewModel?.hasPresentedPlayback ?? false
+        if VideoDetailPlaybackRecoveryCoordinator.allowsSameRepresentationRouteRetry(
+            reason: reason,
+            hasAttemptedBefore: false,
+            usesAutomaticCDNSelection: usesAutomaticCDN,
+            isVideoMode: playbackContentMode == .video,
+            isOffline: isOfflineVariant,
+            isLiveStream: isLiveStream,
+            isMPVEngine: isMPVEngine,
+            hasPresentedPlayback: hasPresentedPlayback)
+        {
+            guard let capturedScope,
+                  VideoDetailPlaybackRecoveryCoordinator.canReuseDeclaredRouteForContext(
+                    capturedScope: capturedScope, currentScope: liveScope)
+            else {
+                // Scope missing or changed (account/credential/config/guest/network):
+                // never replay old signed declared URLs or spend the new context's budget.
+                let didScheduleReload = schedulePlaybackRecoveryReload(
+                    after: message, failedVariant: failedVariant, reason: reason,
+                    preservedPlaybackIntent: preservedPlaybackIntent)
+                recordPlaybackRecoveryStage(
+                    "sameRepRouteScopeMismatch",
+                    status: didScheduleReload ? "reloadScheduled" : "skipped",
+                    attempt: playbackRecoveryAttemptCount,
+                    failedVariant: failedVariant,
+                    reason: reason,
+                    extraParts: [
+                        "source=\(source.rawValue)",
+                        "hasCapturedScope=\(capturedScope != nil)",
+                    ])
+                if didScheduleReload { return }
+                recordPlaybackRecoveryDecision(
+                    decision, source: source, message: message, reason: reason, failedVariant: failedVariant,
+                    fallbackVariant: fallbackVariant)
+                return
+            }
+            let routeRetryKey = SameRepresentationRouteRetryBudget.Key(
+                videoID: detail.bvid.isEmpty ? "aid:\(detail.aid ?? 0)" : detail.bvid,
+                cid: selectedCID ?? 0,
+                accountScope: capturedScope.accountScope,
+                networkGeneration: capturedScope.networkGeneration)
+            if !sameRepresentationRouteRetryBudget.hasSpent(for: routeRetryKey),
+               let alternateVariant = SameRepresentationRouteCandidateSelector.selectAlternateVariant(
+                    for: failedVariant,
+                    usesAutomaticCDNSelection: usesAutomaticCDN,
+                    rankCandidates: { candidates in
+                        let scope = PlaybackCDNRouteHealthScope.current()
+                        return SameRepresentationRouteCandidateSelector.rankByReadOnlyHealth(candidates) { host in
+                            PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope)
+                        }
+                    })
+            {
+                sameRepresentationRouteRetryBudget.markSpent(for: routeRetryKey)
+                failedPlayVariantIDs.insert(failedVariant.id)
+                let resumeTime = currentPlaybackResumeTime()
+                let shouldResumePlayback = preservedPlaybackIntent ?? currentPlaybackIntent()
+                let playbackRate = stablePlayerViewModel?.playbackRate ?? .x10
+                let fromHost = PlayerPerformanceCopyTextFormatter.redactedURLHost(from: failedVariant.videoURL?.absoluteString ?? "") ?? "-"
+                let toHost = PlayerPerformanceCopyTextFormatter.redactedURLHost(from: alternateVariant.videoURL?.absoluteString ?? "") ?? "-"
+                recordPlaybackRecoveryStage(
+                    "sameRepRouteRetry", status: "done", attempt: playbackRecoveryAttemptCount,
+                    failedVariant: failedVariant, reason: reason,
+                    extraParts: [
+                        "source=\(source.rawValue)",
+                        "fromHost=\(diagnosticToken(fromHost))",
+                        "toHost=\(diagnosticToken(toHost))",
+                        "resume=\(String(format: "%.2fs", resumeTime))",
+                        "autoplay=\(shouldResumePlayback)",
+                    ])
+                selectedPlayVariant = alternateVariant
+                updateStablePlayerViewModelIfNeeded(
+                    resumeTimeOverride: resumeTime, shouldResumePlayback: shouldResumePlayback,
+                    playbackRateOverride: playbackRate, preservesPreviousPlayerUntilFirstFrame: true)
+                return
+            }
+        }
         recordPlaybackRecoveryDecision(
             decision, source: source, message: message, reason: reason, failedVariant: failedVariant,
             fallbackVariant: fallbackVariant)
-        guard decision.shouldHandleFailure else { return }
-        let routeRetryKey = SameRepresentationRouteRetryBudget.Key(
-            videoID: detail.bvid.isEmpty ? "aid:\(detail.aid ?? 0)" : detail.bvid,
-            cid: selectedCID ?? 0,
-            accountScope: "\(libraryStore.guestModeEnabled ? "guest" : "acct")-\(sessionStore.playbackCredentialVersion)-\(sessionStore.accountConfigurationVersion)",
-            networkGeneration: NetworkPathSnapshot.shared.networkGeneration)
-        let usesAutomaticCDN = libraryStore.playbackCDNPreference == .automatic
-        if VideoDetailPlaybackRecoveryCoordinator.allowsSameRepresentationRouteRetry(
-            reason: reason,
-            hasAttemptedBefore: sameRepresentationRouteRetryBudget.hasSpent(for: routeRetryKey),
-            usesAutomaticCDNSelection: usesAutomaticCDN),
-           let alternateVariant = SameRepresentationRouteCandidateSelector.selectAlternateVariant(
-                for: failedVariant,
-                usesAutomaticCDNSelection: usesAutomaticCDN,
-                rankCandidates: { candidates in
-                    let scope = PlaybackCDNRouteHealthScope.current()
-                    return SameRepresentationRouteCandidateSelector.rankByReadOnlyHealth(candidates) { host in
-                        PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope)
-                    }
-                })
-        {
-            sameRepresentationRouteRetryBudget.markSpent(for: routeRetryKey)
-            failedPlayVariantIDs.insert(failedVariant.id)
-            let resumeTime = currentPlaybackResumeTime()
-            let shouldResumePlayback = preservedPlaybackIntent ?? currentPlaybackIntent()
-            let playbackRate = stablePlayerViewModel?.playbackRate ?? .x10
-            let fromHost = PlayerPerformanceCopyTextFormatter.redactedURLHost(from: failedVariant.videoURL?.absoluteString ?? "") ?? "-"
-            let toHost = PlayerPerformanceCopyTextFormatter.redactedURLHost(from: alternateVariant.videoURL?.absoluteString ?? "") ?? "-"
-            recordPlaybackRecoveryStage(
-                "sameRepRouteRetry", status: "done", attempt: playbackRecoveryAttemptCount,
-                failedVariant: failedVariant, reason: reason,
-                extraParts: [
-                    "fromHost=\(diagnosticToken(fromHost))",
-                    "toHost=\(diagnosticToken(toHost))",
-                    "resume=\(String(format: "%.2fs", resumeTime))",
-                    "autoplay=\(shouldResumePlayback)",
-                ])
-            selectedPlayVariant = alternateVariant
-            updateStablePlayerViewModelIfNeeded(
-                resumeTimeOverride: resumeTime, shouldResumePlayback: shouldResumePlayback,
-                playbackRateOverride: playbackRate, preservesPreviousPlayerUntilFirstFrame: true)
-            return
-        }
         if decision.shouldMarkFailedVariant { failedPlayVariantIDs.insert(failedVariant.id) }
         if decision.shouldRefreshCDN {
             // Recover this playback, but keep the app-wide recommendation measurement-driven.

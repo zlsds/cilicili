@@ -1014,6 +1014,7 @@ extension VideoDetailViewModel {
         hasCompletedNavigationExitTransition = false
         cancelPlaybackWorkForNavigation()
         currentPlayURLData = nil
+        currentPlayURLContextScope = nil
         clearVideoListenAudioVariants()
         selectedPlayVariant = nil
         if state.isLoading { state = .idle }

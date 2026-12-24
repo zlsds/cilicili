@@ -1231,6 +1231,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     var usesNativePlaybackSurfaceController: Bool { nativePlaybackController != nil }
     var displayDuration: TimeInterval? { duration ?? durationHint }
     var isLiveStream: Bool { streamSource.isLiveStream }
+    var isUsingMPVEngine: Bool { engine is MPVPlayerRenderingEngine }
     var videoStreamURL: URL? { streamSource.videoURL }
     var audioStreamURL: URL? { streamSource.audioURL }
     var liveHLSStreamFormat: String? { streamSource.liveHLSFormat }
