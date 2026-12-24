@@ -1078,6 +1078,7 @@ extension VideoDetailViewModel {
         playbackFallbackMessage = nil
         clearManualPlayVariantSelection()
         failedPlayVariantIDs.removeAll()
+        sameRepresentationRouteRetryBudget.resetForExplicitUserChange()
         playbackRecoveryAttemptCount = 0
         playbackRecoveryCoordinator.reset()
         lastBufferingCDNRefreshCount = 0

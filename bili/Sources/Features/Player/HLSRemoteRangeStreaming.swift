@@ -6,7 +6,8 @@ import os
 
 nonisolated enum HLSBridgeRemoteFailureCategory: String, Sendable {
     case authDenied, urlExpired, rangeUnsupported, rateLimited, serverUnavailable, timeout, network
-    case invalidResponse, codecUnsupported, hardwareDecodeRejected, decoderFailed, terminalStall, cancelled, unknown
+    case invalidResponse, codecUnsupported, hardwareDecodeRejected, decoderFailed, terminalStall, cancelled
+    case openFailureUnknownTrack, unknown
 }
 
 nonisolated struct HLSBridgeFailureReason: Sendable, Equatable {
@@ -21,7 +22,9 @@ nonisolated struct HLSBridgeFailureReason: Sendable, Equatable {
         case .authDenied, .urlExpired, .rangeUnsupported, .rateLimited, .codecUnsupported, .hardwareDecodeRejected,
             .decoderFailed, .cancelled:
             false
-        case .serverUnavailable, .timeout, .network, .invalidResponse, .terminalStall, .unknown: true
+        case .serverUnavailable, .timeout, .network, .invalidResponse, .terminalStall, .openFailureUnknownTrack,
+            .unknown:
+            true
         }
     }
     var shouldFailPlaybackImmediately: Bool { category != .cancelled && !allowsSameSourceRecovery }
@@ -33,7 +36,9 @@ nonisolated struct HLSBridgeFailureReason: Sendable, Equatable {
     }
     var shouldRecordSourceFailure: Bool {
         switch layer {
-        case .remoteRange, .proxy, .stream: category != .cancelled
+        case .remoteRange, .proxy, .stream:
+            category != .cancelled && category != .openFailureUnknownTrack
+                && !(layer == .stream && category == .unknown)
         case .avPlayerItem, .local: false
         }
     }
@@ -42,7 +47,7 @@ nonisolated struct HLSBridgeFailureReason: Sendable, Equatable {
         switch category {
         case .authDenied, .urlExpired, .rateLimited: 3
         case .rangeUnsupported, .serverUnavailable: 2
-        case .cancelled: 0
+        case .cancelled, .openFailureUnknownTrack: 0
         default: 1
         }
     }
@@ -218,6 +223,7 @@ nonisolated struct HLSBridgeRemoteFailure: LocalizedError, Sendable {
         case .codecUnsupported, .hardwareDecodeRejected, .decoderFailed: "当前视频流暂不支持 AVPlayer 解码，正在切换兼容格式"
         case .terminalStall: "播放长时间无进展，正在切换播放器"
         case .cancelled: "播放请求已取消"
+        case .openFailureUnknownTrack: "当前线路打开失败，正在尝试备用线路"
         case .unknown: PlayerEngineError.unsupportedMedia.localizedDescription
         }
     }

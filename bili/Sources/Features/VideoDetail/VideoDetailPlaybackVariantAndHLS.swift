@@ -568,6 +568,7 @@ extension VideoDetailViewModel {
         didSelectPlayVariantManually = true
         manuallySelectedPlayVariantQuality = variant.quality
         failedPlayVariantIDs.removeAll()
+        sameRepresentationRouteRetryBudget.resetForExplicitUserChange()
         playbackRecoveryAttemptCount = 0
         playbackRecoveryCoordinator.reset()
         lastBufferingCDNRefreshCount = 0

@@ -124,6 +124,99 @@ struct VideoDetailPlaybackRecoveryDecision: Sendable, Equatable {
     }
 }
 
+nonisolated struct SameRepresentationRouteRetryBudget: Sendable, Equatable {
+    struct Key: Hashable, Sendable {
+        let videoID: String
+        let cid: Int
+        let accountScope: String
+        let networkGeneration: UInt64
+    }
+
+    private static let maxEntries = 64
+    private var insertionOrder: [Key] = []
+    private var spentKeys = Set<Key>()
+
+    func hasSpent(for key: Key) -> Bool {
+        spentKeys.contains(key)
+    }
+
+    mutating func markSpent(for key: Key) {
+        guard spentKeys.insert(key).inserted else { return }
+        insertionOrder.append(key)
+        if insertionOrder.count > Self.maxEntries {
+            let evicted = insertionOrder.removeFirst()
+            spentKeys.remove(evicted)
+        }
+    }
+
+    mutating func resetForExplicitUserChange() {
+        spentKeys.removeAll()
+        insertionOrder.removeAll()
+    }
+}
+
+nonisolated enum SameRepresentationRouteCandidateSelector {
+    static func selectAlternateVariant(
+        for failedVariant: PlayVariant,
+        usesAutomaticCDNSelection: Bool,
+        rankCandidates: ([URL]) -> [URL] = { $0 }
+    ) -> PlayVariant? {
+        guard usesAutomaticCDNSelection,
+              !failedVariant.isProgressiveFastStart,
+              let videoStream = failedVariant.videoStream,
+              let failedURL = failedVariant.videoURL
+        else { return nil }
+
+        let declared = ([URL(string: videoStream.baseURL)].compactMap { $0 } + videoStream.backupPlayURLs)
+            .removingDuplicates()
+        let eligible = declared.filter { candidate in
+            candidate != failedURL && DASHAudioRecovery.accepts(candidate)
+        }
+        guard !eligible.isEmpty else { return nil }
+
+        let ranked = rankCandidates(eligible).filter { eligible.contains($0) }.removingDuplicates()
+        let ordered = ranked.isEmpty ? eligible : (ranked + eligible).removingDuplicates()
+        let failedHost = failedURL.host?.lowercased()
+        guard let chosenURL = ordered.first(where: { $0.host?.lowercased() != failedHost }) ?? ordered.first else {
+            return nil
+        }
+
+        return PlayVariant(
+            quality: failedVariant.quality,
+            title: failedVariant.title,
+            videoURL: chosenURL,
+            audioURL: failedVariant.audioURL,
+            videoStream: videoStream,
+            audioStream: failedVariant.audioStream,
+            codec: failedVariant.codec,
+            resolution: failedVariant.resolution,
+            frameRate: failedVariant.frameRate,
+            bandwidth: failedVariant.bandwidth,
+            isHDR: failedVariant.isHDR,
+            badge: failedVariant.badge,
+            dynamicRangeOverride: failedVariant.dynamicRangeOverride)
+    }
+
+    static func rankByReadOnlyHealth(
+        _ candidates: [URL],
+        healthSummary: (String?) -> PlaybackCDNRouteHealthSummary
+    ) -> [URL] {
+        guard candidates.count > 1 else { return candidates }
+        let indexed = candidates.enumerated().map { (offset: $0.offset, url: $0.element, summary: healthSummary($0.element.host)) }
+        let hasTrusted = indexed.contains { $0.summary.isTrustedCandidate && !$0.summary.isDegraded }
+        guard hasTrusted else { return candidates }
+        return indexed.sorted { lhs, rhs in
+            let lhsTrusted = lhs.summary.isTrustedCandidate && !lhs.summary.isDegraded
+            let rhsTrusted = rhs.summary.isTrustedCandidate && !rhs.summary.isDegraded
+            if lhsTrusted != rhsTrusted { return lhsTrusted }
+            if lhsTrusted && rhsTrusted, abs(lhs.summary.score - rhs.summary.score) > 0.01 {
+                return lhs.summary.score < rhs.summary.score
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.url)
+    }
+}
+
 struct VideoDetailPlaybackRecoveryCoordinator: Sendable, Equatable {
     private struct FailureSignature: Hashable, Sendable {
         let selectedVariantID: String?
@@ -173,8 +266,20 @@ struct VideoDetailPlaybackRecoveryCoordinator: Sendable, Equatable {
         guard let reason else { return true }
         guard reason.layer != .local, reason.layer != .avPlayerItem else { return false }
         return switch reason.category {
-        case .cancelled, .authDenied, .urlExpired: false
+        case .cancelled, .authDenied, .urlExpired, .openFailureUnknownTrack: false
         default: true
+        }
+    }
+    static func allowsSameRepresentationRouteRetry(
+        reason: HLSBridgeFailureReason?,
+        hasAttemptedBefore: Bool,
+        usesAutomaticCDNSelection: Bool
+    ) -> Bool {
+        guard usesAutomaticCDNSelection, !hasAttemptedBefore, let reason else { return false }
+        guard reason.layer != .local, reason.layer != .avPlayerItem else { return false }
+        return switch reason.category {
+        case .openFailureUnknownTrack, .timeout, .network, .serverUnavailable, .invalidResponse: true
+        default: false
         }
     }
     static func prefersPlayURLReload(message: String, reason: HLSBridgeFailureReason?) -> Bool {
@@ -274,6 +379,48 @@ extension VideoDetailViewModel {
             decision, source: source, message: message, reason: reason, failedVariant: failedVariant,
             fallbackVariant: fallbackVariant)
         guard decision.shouldHandleFailure else { return }
+        let routeRetryKey = SameRepresentationRouteRetryBudget.Key(
+            videoID: detail.bvid.isEmpty ? "aid:\(detail.aid ?? 0)" : detail.bvid,
+            cid: selectedCID ?? 0,
+            accountScope: "\(libraryStore.guestModeEnabled ? "guest" : "acct")-\(sessionStore.playbackCredentialVersion)-\(sessionStore.accountConfigurationVersion)",
+            networkGeneration: NetworkPathSnapshot.shared.networkGeneration)
+        let usesAutomaticCDN = libraryStore.playbackCDNPreference == .automatic
+        if VideoDetailPlaybackRecoveryCoordinator.allowsSameRepresentationRouteRetry(
+            reason: reason,
+            hasAttemptedBefore: sameRepresentationRouteRetryBudget.hasSpent(for: routeRetryKey),
+            usesAutomaticCDNSelection: usesAutomaticCDN),
+           let alternateVariant = SameRepresentationRouteCandidateSelector.selectAlternateVariant(
+                for: failedVariant,
+                usesAutomaticCDNSelection: usesAutomaticCDN,
+                rankCandidates: { candidates in
+                    let scope = PlaybackCDNRouteHealthScope.current()
+                    return SameRepresentationRouteCandidateSelector.rankByReadOnlyHealth(candidates) { host in
+                        PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope)
+                    }
+                })
+        {
+            sameRepresentationRouteRetryBudget.markSpent(for: routeRetryKey)
+            failedPlayVariantIDs.insert(failedVariant.id)
+            let resumeTime = currentPlaybackResumeTime()
+            let shouldResumePlayback = preservedPlaybackIntent ?? currentPlaybackIntent()
+            let playbackRate = stablePlayerViewModel?.playbackRate ?? .x10
+            let fromHost = PlayerPerformanceCopyTextFormatter.redactedURLHost(from: failedVariant.videoURL?.absoluteString ?? "") ?? "-"
+            let toHost = PlayerPerformanceCopyTextFormatter.redactedURLHost(from: alternateVariant.videoURL?.absoluteString ?? "") ?? "-"
+            recordPlaybackRecoveryStage(
+                "sameRepRouteRetry", status: "done", attempt: playbackRecoveryAttemptCount,
+                failedVariant: failedVariant, reason: reason,
+                extraParts: [
+                    "fromHost=\(diagnosticToken(fromHost))",
+                    "toHost=\(diagnosticToken(toHost))",
+                    "resume=\(String(format: "%.2fs", resumeTime))",
+                    "autoplay=\(shouldResumePlayback)",
+                ])
+            selectedPlayVariant = alternateVariant
+            updateStablePlayerViewModelIfNeeded(
+                resumeTimeOverride: resumeTime, shouldResumePlayback: shouldResumePlayback,
+                playbackRateOverride: playbackRate, preservesPreviousPlayerUntilFirstFrame: true)
+            return
+        }
         if decision.shouldMarkFailedVariant { failedPlayVariantIDs.insert(failedVariant.id) }
         if decision.shouldRefreshCDN {
             // Recover this playback, but keep the app-wide recommendation measurement-driven.

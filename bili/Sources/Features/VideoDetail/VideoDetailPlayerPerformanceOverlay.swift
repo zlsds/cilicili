@@ -338,6 +338,7 @@ enum PlayerPerformanceOverlayFormatting {
         case .codecUnsupported, .hardwareDecodeRejected, .decoderFailed: "解码或格式不兼容，优先切同清晰度 H.264/SDR。"
         case .terminalStall: "AVPlayer 卡在终态缓冲，优先重建 item 或切换备用流。"
         case .cancelled: "播放请求已取消，通常由切页、返回或新播放请求触发。"
+        case .openFailureUnknownTrack: "文件加载前打开失败（无法区分音视频轨或重定向节点），优先尝试同编码备用线路且不处罚节点。"
         case .unknown: "未知失败，优先结合 timeline、accessLog 和 proxy 日志定位。"
         }
     }

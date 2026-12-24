@@ -500,7 +500,8 @@ nonisolated private enum MPVRuntimeEvent: Sendable {
     case videoReconfig
     case playbackRestart
     case endFileEOF
-    case endFileError(String)
+    case endFileError(code: Int32, message: String)
+    case loadCommandResult(code: Int32, message: String, submittedAt: CFTimeInterval)
     case timePos(Double)
     case duration(Double)
     case pause(Bool)
@@ -884,7 +885,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 Self.setDoubleProperty(handle, "panscan", request.aspect.panscan)
                 Self.setPropertyString(handle, "video-crop", "")
 
-                _ = Self.runCommand(handle, ["loadfile", request.primaryURL, "replace"])
+                let loadSubmittedAt = CACurrentMediaTime()
+                let loadStatus = Self.runCommand(handle, ["loadfile", request.primaryURL, "replace"])
+                let loadEvent: MPVRuntimeEvent = loadStatus < 0
+                    ? .loadCommandResult(code: loadStatus, message: Self.errorString(loadStatus), submittedAt: loadSubmittedAt)
+                    : .loadCommandResult(code: 0, message: "accepted", submittedAt: loadSubmittedAt)
+                self.eventHandler(request.generation, [loadEvent])
                 if let pacing = self.pacing, Self.pacingEnabled, let layer = self.retainedLayerBox?.layer {
                     PlayerMetricsLog.diagnostic(pacing.header(drawable: layer.drawableSize,
                         property: { Self.stringProperty(handle, $0) }))
@@ -1327,7 +1333,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         case MPV_END_FILE_REASON_EOF:
                             batch.append(.endFileEOF)
                         case MPV_END_FILE_REASON_ERROR:
-                            batch.append(.endFileError(Self.errorString(endFile.error)))
+                            batch.append(.endFileError(code: endFile.error, message: Self.errorString(endFile.error)))
                         default:
                             break
                         }
@@ -1523,11 +1529,23 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
 // MARK: - MPVPlayerRenderingEngine
 
+nonisolated enum MPVEndFileErrorCode {
+    static let nomem: Int32 = -2
+    static let loadingFailed: Int32 = -13
+    static let aoInitFailed: Int32 = -14
+    static let voInitFailed: Int32 = -15
+    static let nothingToPlay: Int32 = -16
+    static let unknownFormat: Int32 = -17
+    static let unsupported: Int32 = -18
+    static let generic: Int32 = -20
+}
+
 // Timings use monotonic CACurrentMediaTime() on event delivery; fileLoaded includes
 // demuxer work, not just network. Unobservable stages emit "unknown" explicitly and
 // engine markers (playbackRestart/timePos) are never reported as display presentation.
 nonisolated struct MPVStartupMilestones {
     enum Milestone: String {
+        case loadCommandAccepted = "loadToCommandAcceptedMs"
         case fileLoaded = "loadToFileLoadedMs"
         case audioReady = "loadToAudioReadyMs"
         case videoReconfigured = "loadToVideoReconfiguredMs"
@@ -1541,22 +1559,44 @@ nonisolated struct MPVStartupMilestones {
         case paused
     }
 
+    private static let attemptSequence = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+
+    static func makeOpaqueAttemptID() -> String {
+        let seq = attemptSequence.withLock { value -> UInt64 in
+            value &+= 1
+            return value
+        }
+        return "mpv-\(seq)-\(UUID().uuidString.prefix(8).lowercased())"
+    }
+
     let loadSubmittedAt: CFTimeInterval
     let attemptID: String
+    let logicalSessionID: String
     let generation: Int
     let expectsExternalAudio: Bool
+    var prepareDrainMs: Double?
+    var prepareInitMs: Double?
+    var prepareRelayPreflightMs: Double?
     private var milestones: [Milestone: CFTimeInterval] = [:]
 
     init(
         loadSubmittedAt: CFTimeInterval,
-        attemptID: String = "unknown",
+        attemptID: String = MPVStartupMilestones.makeOpaqueAttemptID(),
+        logicalSessionID: String = "unknown",
         generation: Int = 0,
-        expectsExternalAudio: Bool = false
+        expectsExternalAudio: Bool = false,
+        prepareDrainMs: Double? = nil,
+        prepareInitMs: Double? = nil,
+        prepareRelayPreflightMs: Double? = nil
     ) {
         self.loadSubmittedAt = loadSubmittedAt
         self.attemptID = attemptID
+        self.logicalSessionID = logicalSessionID
         self.generation = generation
         self.expectsExternalAudio = expectsExternalAudio
+        self.prepareDrainMs = prepareDrainMs
+        self.prepareInitMs = prepareInitMs
+        self.prepareRelayPreflightMs = prepareRelayPreflightMs
     }
 
     static func shouldCapture(diagnosticsEnabled: Bool, isAudioOnly: Bool, isLiveStream: Bool) -> Bool {
@@ -1577,6 +1617,7 @@ nonisolated struct MPVStartupMilestones {
     ) -> [String: String] {
         var fields: [String: String] = [
             "attemptID": attemptID,
+            "logicalSession": logicalSessionID,
             "generation": String(generation),
             "outcome": outcome.rawValue,
             "networkInput": "unknown",
@@ -1584,6 +1625,15 @@ nonisolated struct MPVStartupMilestones {
             "presented": "unknown",
             "loadToEndMs": milliseconds(endedAt),
         ]
+        if let prepareDrainMs, prepareDrainMs.isFinite {
+            fields["drainMs"] = String(format: "%.1f", max(0, prepareDrainMs))
+        }
+        if let prepareInitMs, prepareInitMs.isFinite {
+            fields["initMs"] = String(format: "%.1f", max(0, prepareInitMs))
+        }
+        if let prepareRelayPreflightMs, prepareRelayPreflightMs.isFinite {
+            fields["relayPreflightMs"] = String(format: "%.1f", max(0, prepareRelayPreflightMs))
+        }
         if outcome == .engineMarker {
             fields["loadToEngineMarkerMs"] = milliseconds(endedAt)
             fields["engineMarker"] = sawPlaybackRestart ? "playbackRestart" : "timePos"
@@ -1595,6 +1645,22 @@ nonisolated struct MPVStartupMilestones {
         }
         for (milestone, time) in milestones where time <= endedAt {
             fields[milestone.rawValue] = milliseconds(time)
+        }
+        if let fileLoadedAt = milestones[.fileLoaded], fileLoadedAt <= endedAt {
+            if let audioReadyAt = milestones[.audioReady], audioReadyAt <= endedAt, audioReadyAt >= fileLoadedAt {
+                fields["fileLoadedToAudioReadyMs"] = String(format: "%.1f", (audioReadyAt - fileLoadedAt) * 1_000)
+            }
+            if let unpauseAt = milestones[.unpauseRequested], unpauseAt <= endedAt, unpauseAt >= fileLoadedAt {
+                fields["fileLoadedToUnpauseMs"] = String(format: "%.1f", (unpauseAt - fileLoadedAt) * 1_000)
+            }
+        }
+        if let audioReadyAt = milestones[.audioReady], let unpauseAt = milestones[.unpauseRequested],
+           audioReadyAt <= endedAt, unpauseAt <= endedAt, unpauseAt >= audioReadyAt {
+            fields["audioReadyToUnpauseMs"] = String(format: "%.1f", (unpauseAt - audioReadyAt) * 1_000)
+        }
+        if outcome == .engineMarker, let unpauseAt = milestones[.unpauseRequested],
+           unpauseAt <= endedAt, endedAt >= unpauseAt {
+            fields["unpauseToEngineMarkerMs"] = String(format: "%.1f", (endedAt - unpauseAt) * 1_000)
         }
         if let failureType, !failureType.isEmpty {
             fields["failureType"] = failureType
@@ -1627,6 +1693,42 @@ nonisolated struct MPVStartupMilestones {
             ("tcp_nodelay", "1"),
             ("http_persistent", "1"),
         ]
+    }
+
+    nonisolated static func classifyEndFileError(
+        code: Int32,
+        message: String,
+        hasFileLoaded: Bool,
+        didReportFirstFrame: Bool
+    ) -> HLSBridgeFailureReason {
+        let phase = didReportFirstFrame ? "postFirstFrame" : (hasFileLoaded ? "postFileLoad" : "preFileLoad")
+        let detail = "mpvError=\(code) phase=\(phase) \(message)"
+        switch code {
+        case MPVEndFileErrorCode.aoInitFailed, MPVEndFileErrorCode.voInitFailed, MPVEndFileErrorCode.unsupported:
+            return HLSBridgeFailureReason(
+                layer: .local,
+                category: .decoderFailed,
+                statusCode: nil,
+                urlHost: nil,
+                rangeDescription: nil,
+                underlyingDescription: detail)
+        case MPVEndFileErrorCode.loadingFailed where !hasFileLoaded && !didReportFirstFrame:
+            return HLSBridgeFailureReason(
+                layer: .stream,
+                category: .openFailureUnknownTrack,
+                statusCode: nil,
+                urlHost: nil,
+                rangeDescription: nil,
+                underlyingDescription: detail)
+        default:
+            return HLSBridgeFailureReason(
+                layer: .stream,
+                category: .unknown,
+                statusCode: nil,
+                urlHost: nil,
+                rangeDescription: nil,
+                underlyingDescription: detail)
+        }
     }
 
     private let audioSession: PlaybackAudioSession
@@ -2167,8 +2269,11 @@ nonisolated struct MPVStartupMilestones {
         publishPlaybackState(.preparing)
 
         #if canImport(Libmpv)
+            var prepareDrainMs: Double?
             if MPVRuntimeDrainCoordinator.shared.activeDrainCount > 0 {
+                let drainStart = CACurrentMediaTime()
                 await MPVRuntimeDrainCoordinator.shared.waitForAllDrains()
+                prepareDrainMs = (CACurrentMediaTime() - drainStart) * 1_000
                 guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
             }
             let forceHardwareDecode = PlayerSettings.shared.forceHardwareDecodeEnabled
@@ -2177,6 +2282,8 @@ nonisolated struct MPVStartupMilestones {
             let layerBox = RetainedMPVLayerBox(metalLayer)
             let widValue = Int64(Int(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque()))
 
+            let initStart = CACurrentMediaTime()
+            let prepareInitMs: Double
             do {
                 let screen = hostView.window?.windowScene?.screen ?? UIScreen.main
                 try await bridge.initializeIfNeeded(
@@ -2186,6 +2293,7 @@ nonisolated struct MPVStartupMilestones {
                     displayFPSOverride: MPVDisplaySyncPolicy.displayFPSOverride(
                         maximumFramesPerSecond: screen.maximumFramesPerSecond),
                     generation: generation)
+                prepareInitMs = (CACurrentMediaTime() - initStart) * 1_000
             } catch {
                 guard !(error is CancellationError), !Task.isCancelled, isCurrentGeneration(generation) else { return }
                 hasFailedCurrentMedia = true
@@ -2204,6 +2312,7 @@ nonisolated struct MPVStartupMilestones {
             guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
 
             var resolvedPrimaryURLString = primaryURL.absoluteString
+            var prepareRelayPreflightMs: Double?
             let relayScopeResult: Result<MPVStableVideoRangeRelayScope, MPVStableVideoRangeRelayScope.Rejection> =
                 MPVStableVideoRangeRelayPolicy.stored()
                 ? MPVStableVideoRangeRelayScope.resolve(source: source, selectedVideoURL: primaryURL,
@@ -2219,8 +2328,10 @@ nonisolated struct MPVStartupMilestones {
                     scope: relayScope, httpHeaders: source.httpHeaders, metricsID: source.metricsID)
                 if let relay {
                     self.videoRangeRelay = relay
+                    let preflightStart = CACurrentMediaTime()
                     do {
                         let localRelayURL = try await relay.start()
+                        prepareRelayPreflightMs = (CACurrentMediaTime() - preflightStart) * 1_000
                         guard !Task.isCancelled, isCurrentGeneration(generation) else {
                             relay.stop()
                             if self.videoRangeRelay === relay { self.videoRangeRelay = nil }
@@ -2228,6 +2339,7 @@ nonisolated struct MPVStartupMilestones {
                         }
                         resolvedPrimaryURLString = localRelayURL.absoluteString
                     } catch {
+                        prepareRelayPreflightMs = (CACurrentMediaTime() - preflightStart) * 1_000
                         relay.stop()
                         if self.videoRangeRelay === relay { self.videoRangeRelay = nil }
                         guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
@@ -2284,9 +2396,13 @@ nonisolated struct MPVStartupMilestones {
             {
                 startupMilestones = MPVStartupMilestones(
                     loadSubmittedAt: CACurrentMediaTime(),
-                    attemptID: "\(source.metricsID)-g\(generation)",
+                    attemptID: MPVStartupMilestones.makeOpaqueAttemptID(),
+                    logicalSessionID: source.metricsID,
                     generation: generation,
-                    expectsExternalAudio: !recoveryTracks.isEmpty)
+                    expectsExternalAudio: !recoveryTracks.isEmpty,
+                    prepareDrainMs: prepareDrainMs,
+                    prepareInitMs: prepareInitMs,
+                    prepareRelayPreflightMs: prepareRelayPreflightMs)
             }
             guard !Task.isCancelled, isCurrentGeneration(generation) else {
                 videoRangeRelay?.stop()
@@ -2296,6 +2412,8 @@ nonisolated struct MPVStartupMilestones {
             bridge.loadMedia(request)
             onLoadingProgressChange?(0.55)
 
+            let drainLabel = prepareDrainMs.map { String(format: "%.1f", $0) } ?? "0.0"
+            let relayLabel = prepareRelayPreflightMs.map { String(format: "%.1f", $0) } ?? "none"
             PlayerMetricsLog.record(
                 .manifestStage,
                 metricsID: source.metricsID,
@@ -2305,7 +2423,10 @@ nonisolated struct MPVStartupMilestones {
                     + " audio=\(source.audioStream?.codecs ?? "-")"
                     + " dash=\(source.audioURL != nil)"
                     + " range=\(source.dynamicRange.rawValue)"
-                    + " hwdec=\(forceHardwareDecode ? "videotoolbox" : "auto")")
+                    + " hwdec=\(forceHardwareDecode ? "videotoolbox" : "auto")"
+                    + " drainMs=\(drainLabel)"
+                    + " initMs=\(String(format: "%.1f", prepareInitMs))"
+                    + " relayPreflightMs=\(relayLabel)")
         #else
             hasFailedCurrentMedia = true
             lastErrorMessage = PlayerEngineError.unsupportedMedia.localizedDescription
@@ -2814,27 +2935,52 @@ nonisolated struct MPVStartupMilestones {
                 wantsPlayback = false
                 publishPlaybackState(.ended)
 
-            case let .endFileError(message):
+            case let .loadCommandResult(code, message, submittedAt):
+                if code < 0 {
+                    hasFailedCurrentMedia = true
+                    isWaitingForExternalAudio = false
+                    externalAudioWaitDeadline = nil
+                    wantsPlayback = false
+                    let redactedMessage = PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message)
+                    let reason = Self.classifyEndFileError(
+                        code: code,
+                        message: redactedMessage,
+                        hasFileLoaded: hasFileLoaded,
+                        didReportFirstFrame: didReportFirstFrame)
+                    lastErrorMessage = redactedMessage
+                    lastPlaybackFailureReason = reason
+                    emitAndClearStartupMilestones(
+                        outcome: .failed,
+                        at: submittedAt,
+                        sawPlaybackRestart: hasObservedPlaybackRestart,
+                        failureType: "loadCommandFailed(\(code))",
+                        recoveryAction: "none")
+                    Self.logger.error("mpv loadfile failed code=\(code, privacy: .public) gen=\(generation, privacy: .public) error=\(redactedMessage, privacy: .public)")
+                    publishPlaybackState(.failed(redactedMessage))
+                } else {
+                    startupMilestones?.record(.loadCommandAccepted, at: submittedAt)
+                }
+
+            case let .endFileError(code, message):
                 hasFailedCurrentMedia = true
                 isWaitingForExternalAudio = false
                 externalAudioWaitDeadline = nil
                 wantsPlayback = false
                 let redactedMessage = PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message)
+                let classifiedReason = Self.classifyEndFileError(
+                    code: code,
+                    message: redactedMessage,
+                    hasFileLoaded: hasFileLoaded,
+                    didReportFirstFrame: didReportFirstFrame)
                 lastErrorMessage = redactedMessage
-                lastPlaybackFailureReason = HLSBridgeFailureReason(
-                    layer: .stream,
-                    category: .unknown,
-                    statusCode: nil,
-                    urlHost: source?.videoURL?.host ?? source?.audioURL?.host,
-                    rangeDescription: nil,
-                    underlyingDescription: redactedMessage)
+                lastPlaybackFailureReason = classifiedReason
                 emitAndClearStartupMilestones(
                     outcome: .failed,
                     at: CACurrentMediaTime(),
                     sawPlaybackRestart: hasObservedPlaybackRestart,
-                    failureType: "endFileError",
+                    failureType: "endFileError(\(code),\(classifiedReason.category.rawValue))",
                     recoveryAction: "none")
-                Self.logger.error("mpv playback error: \(redactedMessage, privacy: .public)")
+                Self.logger.error("mpv playback error code=\(code, privacy: .public) category=\(classifiedReason.category.rawValue, privacy: .public) error=\(redactedMessage, privacy: .public)")
                 publishPlaybackState(.failed(redactedMessage))
 
             case let .timePos(seconds):

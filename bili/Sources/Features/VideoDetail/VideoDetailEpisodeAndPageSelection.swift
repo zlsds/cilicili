@@ -1425,6 +1425,7 @@ extension VideoDetailViewModel {
         lastPlayURLSource = nil
         clearManualPlayVariantSelection()
         failedPlayVariantIDs.removeAll()
+        sameRepresentationRouteRetryBudget.resetForExplicitUserChange()
         playbackRecoveryAttemptCount = 0
         playbackRecoveryCoordinator.reset()
         lastBufferingCDNRefreshCount = 0
