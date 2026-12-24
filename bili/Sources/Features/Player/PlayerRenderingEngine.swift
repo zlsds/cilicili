@@ -185,6 +185,19 @@ struct PlayerEngineDiagnostics: Equatable, Sendable {
     }
 }
 
+nonisolated enum PlayerStartupWaitReason: String, Equatable, Sendable {
+    case none
+    case externalAudio
+    case pausedForCache
+}
+
+nonisolated struct PlayerStartupWaitState: Equatable, Sendable {
+    static let none = PlayerStartupWaitState(reason: .none, deadlineAt: nil)
+    let reason: PlayerStartupWaitReason
+    /// Monotonic `CACurrentMediaTime()` deadline when bounded by the engine.
+    let deadlineAt: CFTimeInterval?
+}
+
 enum PlayerEnginePlaybackState: Equatable, Sendable {
     case idle, preparing, ready, buffering, playing, paused, ended
     case failed(String?)
@@ -260,6 +273,7 @@ struct PlayerQualityControlItem: Identifiable {
     #endif
     var isVideoSurfaceSuspendedForBackgroundPlayback: Bool { get }
     var isCurrentVideoSurfaceHealthyForDisplay: Bool { get }
+    var startupWaitState: PlayerStartupWaitState { get }
     func attachSurface(_ surface: UIView)
     func detachSurface(_ surface: UIView)
     func refreshSurfaceLayout()
@@ -324,6 +338,7 @@ extension PlayerRenderingEngine {
     var prefersLocalHLSWarmup: Bool { false }
     var isVideoSurfaceSuspendedForBackgroundPlayback: Bool { false }
     var isCurrentVideoSurfaceHealthyForDisplay: Bool { true }
+    var startupWaitState: PlayerStartupWaitState { .none }
     func recoveryBufferSnapshot() -> PlayerPlaybackSnapshot? { nil }
     var danmakuSyncPlayer: AVPlayer? { nil }
     #if DEBUG
@@ -1322,17 +1337,36 @@ enum PlayerPerformanceCopyTextFormatter {
         lines.append("\(title):")
         for line in message.components(separatedBy: .newlines) { lines.append("  \(line)") }
     }
-    private static let diagnosticRedactionURLRegex = try? NSRegularExpression(pattern: #"https?://[^\s]+"#)
+    private static let diagnosticRedactionURLRegex = try? NSRegularExpression(
+        pattern: #"(?:https?|rtmps?|wss?)://[^\s"'<>`]+"#,
+        options: [.caseInsensitive])
+    private static let diagnosticRedactionTrailingPunctuation = CharacterSet(charactersIn: ".,;:!?)]}")
     static func redactedDiagnosticText(_ text: String) -> String {
         guard text.contains("://"), let expression = diagnosticRedactionURLRegex else { return text }
         let matches = expression.matches(in: text, range: NSRange(text.startIndex..., in: text))
-        return matches.reversed().reduce(text) { result, match in
-            guard let range = Range(match.range, in: result) else { return result }
-            let replacement = URL(string: String(result[range]))?.host.map { "URL[host=\($0)]" } ?? "URL[redacted]"
-            var redacted = result
-            redacted.replaceSubrange(range, with: replacement)
-            return redacted
+        var redacted = text
+        for match in matches.reversed() {
+            guard let fullRange = Range(match.range, in: redacted) else { continue }
+            var raw = redacted[fullRange]
+            while let last = raw.unicodeScalars.last,
+                  diagnosticRedactionTrailingPunctuation.contains(last)
+            {
+                raw = raw.dropLast()
+            }
+            guard !raw.isEmpty else { continue }
+            let trimmedRange = raw.startIndex..<raw.endIndex
+            let urlString = String(raw)
+            let parsedHost = URLComponents(string: urlString)?.host
+                ?? URL(string: urlString)?.host
+            let replacement: String
+            if let host = parsedHost, !host.isEmpty {
+                replacement = "URL[host=\(host.lowercased())]"
+            } else {
+                replacement = "URL[redacted]"
+            }
+            redacted.replaceSubrange(trimmedRange, with: replacement)
         }
+        return redacted
     }
     private static func startupSampleSummaries(from samples: [PlayerStartupPerformanceSample]) -> [SampleMetricSummary]
     {

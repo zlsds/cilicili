@@ -91,7 +91,7 @@ nonisolated struct PerformanceAcceptanceReport: Equatable, Sendable {
         } else {
             lines.append("- 尚未生成 player-diagnostics.log")
         }
-        return lines.joined(separator: "\n")
+        return PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(lines.joined(separator: "\n"))
     }
     static func formatMs(_ ms: Double) -> String {
         if ms >= 1_000 { return String(format: "%.2fs", ms / 1_000) }

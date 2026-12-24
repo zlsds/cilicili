@@ -314,7 +314,8 @@ enum PlayerPerformanceOverlayFormatting {
                 (["最近播放时间线"] + session.timeline.suffix(16).map { "  \($0.compactDescription)" }).joined(separator: "\n")
             )
         }
-        return sections.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: "\n\n")
+        return PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(
+            sections.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: "\n\n"))
     }
     static func redactedHost(_ host: String?) -> String {
         guard let host, !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "-" }

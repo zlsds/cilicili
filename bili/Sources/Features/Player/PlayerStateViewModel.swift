@@ -55,7 +55,7 @@ nonisolated enum PlayerSponsorBlockSkipFeedbackPolicy {
     case immediate
 }
 
-enum PlaybackRecoveryWatchdogReason: Sendable, Equatable {
+nonisolated enum PlaybackRecoveryWatchdogReason: Sendable, Equatable {
     case firstFrame
     case stall
     func delay(for dynamicRange: BiliVideoDynamicRange) -> UInt64 {
@@ -68,6 +68,85 @@ enum PlaybackRecoveryWatchdogReason: Sendable, Equatable {
         switch self {
         case .firstFrame: return "first-frame"
         case .stall: return "stall"
+        }
+    }
+}
+
+nonisolated enum PlaybackRecoveryWatchdogDecision: Equatable, Sendable {
+    case proceed
+    case skip(reason: String)
+    case deferCheck(nanoseconds: UInt64, reason: String)
+}
+
+nonisolated enum PlaybackRecoveryWatchdogPolicy {
+    /// Grace past an engine's explicit external-audio gate deadline before failing closed
+    /// if the engine stops emitting `.audioRecovery(.exhausted)`.
+    static let externalAudioSafetyMarginSeconds: TimeInterval = 0.5
+    /// Bounded fallback cap when external audio wait is active without an explicit deadline.
+    static let externalAudioDefaultCapSeconds: TimeInterval = 7.0
+    /// Bounded deferral cap for `pausedForCache` within a single preparation generation.
+    static let maxPausedForCacheDeferralSeconds: TimeInterval = 6.5
+
+    static func decision(
+        reason: PlaybackRecoveryWatchdogReason,
+        wantsAutoplay: Bool,
+        hasPresentedPlayback: Bool,
+        waitState: PlayerStartupWaitState,
+        isSurfaceHealthy: Bool,
+        now: CFTimeInterval,
+        externalAudioWaitStartedAt: CFTimeInterval?,
+        pausedForCacheDeferralStartedAt: CFTimeInterval?,
+        maxPollSeconds: TimeInterval = 0.25
+    ) -> PlaybackRecoveryWatchdogDecision {
+        guard wantsAutoplay else {
+            return .skip(reason: "manualPause")
+        }
+        if reason == .firstFrame, hasPresentedPlayback {
+            return .skip(reason: "alreadyPresented")
+        }
+        switch waitState.reason {
+        case .none:
+            return .proceed
+        case .externalAudio:
+            let start = externalAudioWaitStartedAt ?? now
+            let hardDeadline: CFTimeInterval
+            if let engineDeadline = waitState.deadlineAt, engineDeadline.isFinite {
+                hardDeadline = engineDeadline + externalAudioSafetyMarginSeconds
+            } else {
+                hardDeadline = start + externalAudioDefaultCapSeconds
+            }
+            let remaining = hardDeadline - now
+            if remaining > 0.01 {
+                let pollSeconds = min(max(remaining, 0.05), maxPollSeconds)
+                return .deferCheck(
+                    nanoseconds: UInt64((pollSeconds * 1_000_000_000).rounded(.up)),
+                    reason: "externalAudioWait")
+            }
+            return .proceed
+        case .pausedForCache:
+            if !isSurfaceHealthy {
+                return .proceed
+            }
+            let start = pausedForCacheDeferralStartedAt ?? now
+            let remaining = (start + maxPausedForCacheDeferralSeconds) - now
+            if remaining > 0.01 {
+                let pollSeconds = min(max(remaining, 0.05), maxPollSeconds)
+                return .deferCheck(
+                    nanoseconds: UInt64((pollSeconds * 1_000_000_000).rounded(.up)),
+                    reason: "pausedForCache")
+            }
+            return .proceed
+        }
+    }
+
+    static func failureType(
+        for reason: PlaybackRecoveryWatchdogReason,
+        waitState: PlayerStartupWaitState
+    ) -> String {
+        switch waitState.reason {
+        case .externalAudio: return "externalAudioTimeout"
+        case .pausedForCache: return "pausedForCacheTimeout"
+        case .none: return reason == .firstFrame ? "firstFrameTimeout" : "stallTimeout"
         }
     }
 }
@@ -672,6 +751,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
     }
     @ObservationIgnored private var deferredBufferingIndicatorTask: Task<Void, Never>?
     @ObservationIgnored private var playbackRecoveryWatchdogTask: Task<Void, Never>?
+    @ObservationIgnored private var externalAudioWaitStartedAt: CFTimeInterval?
+    @ObservationIgnored private var pausedForCacheDeferralStartedAt: CFTimeInterval?
+    @ObservationIgnored private var lastDeferredWatchdogLogReason: String?
     @ObservationIgnored private var appBackgroundResumeRecoveryTask: Task<Void, Never>?
     @ObservationIgnored private var appBackgroundResumeRecoveryGeneration = 0
     @ObservationIgnored private var seekRecoveryWatchdogTask: Task<Void, Never>?
@@ -2348,7 +2430,12 @@ enum PlayerScrubInteractionSource: String, Sendable {
         appBackgroundSurfaceRecoveryLastRenderedTime = nil
         appBackgroundSurfaceRecoveryStableSampleCount = 0
     }
-    private func schedulePlaybackRecoveryWatchdog(reason: PlaybackRecoveryWatchdogReason) {
+    private func resetPlaybackRecoveryWaitTracking() {
+        externalAudioWaitStartedAt = nil
+        pausedForCacheDeferralStartedAt = nil
+        lastDeferredWatchdogLogReason = nil
+    }
+    private func schedulePlaybackRecoveryWatchdog(reason: PlaybackRecoveryWatchdogReason, overrideDelay: UInt64? = nil) {
         guard !isTerminated, wantsAutoplay, engine.hasMedia, errorMessage == nil,
             ActivePlaybackCoordinator.shared.isActive(self) else { return }
         if reason == .firstFrame, hasPresentedPlayback { return }
@@ -2361,9 +2448,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
             (reason == .firstFrame && !expectsForegroundLocalVideoDisplay) ? .stall : reason
         #if DEBUG
             let delay =
-                debugPlaybackRecoveryWatchdogDelayOverride ?? initialWatchdogReason.delay(for: streamSource.dynamicRange)
+                overrideDelay ?? debugPlaybackRecoveryWatchdogDelayOverride
+                ?? initialWatchdogReason.delay(for: streamSource.dynamicRange)
         #else
-            let delay = initialWatchdogReason.delay(for: streamSource.dynamicRange)
+            let delay = overrideDelay ?? initialWatchdogReason.delay(for: streamSource.dynamicRange)
         #endif
         playbackRecoveryWatchdogTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: delay)
@@ -2398,6 +2486,44 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 resolvedReason = .stall
             }
             guard self.recoveryAttemptCount == baselineAttempt else { return }
+            let waitState = self.engine.startupWaitState
+            let now = CACurrentMediaTime()
+            if waitState.reason == .externalAudio, self.externalAudioWaitStartedAt == nil {
+                self.externalAudioWaitStartedAt = now
+            } else if waitState.reason == .pausedForCache, self.pausedForCacheDeferralStartedAt == nil {
+                self.pausedForCacheDeferralStartedAt = now
+            }
+            let isSurfaceHealthy =
+                !self.expectsForegroundLocalVideoDisplay || self.engine.isCurrentVideoSurfaceHealthyForDisplay
+            if !self.engine.needsMediaRecovery {
+                switch PlaybackRecoveryWatchdogPolicy.decision(
+                    reason: resolvedReason,
+                    wantsAutoplay: self.wantsAutoplay,
+                    hasPresentedPlayback: self.hasPresentedPlayback,
+                    waitState: waitState,
+                    isSurfaceHealthy: isSurfaceHealthy,
+                    now: now,
+                    externalAudioWaitStartedAt: self.externalAudioWaitStartedAt,
+                    pausedForCacheDeferralStartedAt: self.pausedForCacheDeferralStartedAt
+                ) {
+                case .skip:
+                    self.playbackRecoveryWatchdogTask = nil
+                    return
+                case let .deferCheck(nextDelay, deferReason):
+                    if self.lastDeferredWatchdogLogReason != deferReason {
+                        self.lastDeferredWatchdogLogReason = deferReason
+                        PlayerMetricsLog.record(
+                            .playbackRecovery,
+                            metricsID: self.metricsID,
+                            title: self.title,
+                            message: "stage=watchdogDeferred reason=\(deferReason) recoveryAction=none attempt=\(self.recoveryAttemptCount) generation=\(baselineMediaPreparationGeneration)")
+                    }
+                    self.schedulePlaybackRecoveryWatchdog(reason: resolvedReason, overrideDelay: nextDelay)
+                    return
+                case .proceed:
+                    self.lastDeferredWatchdogLogReason = nil
+                }
+            }
             self.performPlaybackRecovery(
                 reason: resolvedReason, baselineTime: baselineTime, surfaceGeneration: baselineSurfaceGeneration)
         }
@@ -2600,9 +2726,17 @@ enum PlayerScrubInteractionSource: String, Sendable {
         guard canActivatePlayback(generation: surfaceGeneration, allowsDetachedSurface: allowsDetachedSurface) else {
             playbackRecoveryWatchdogTask = nil
             return }
+        let waitState = engine.startupWaitState
+        if waitState.reason == .externalAudio, !engine.needsMediaRecovery {
+            // An expired external-audio wait cannot be healed by `recoverSurface()`.
+            // Fail closed with explicit failureType separated from recoveryAction.
+            playbackRecoveryWatchdogTask = nil
+            failPlaybackRecovery(reason: resolvedReason, waitState: waitState)
+            return
+        }
         guard recoveryAttemptCount < maximumPlaybackRecoveryAttempts else {
             playbackRecoveryWatchdogTask = nil
-            failPlaybackRecovery(reason: resolvedReason)
+            failPlaybackRecovery(reason: resolvedReason, waitState: waitState)
             return }
         recoveryAttemptCount += 1
         playbackPhase = .recovering
@@ -2648,15 +2782,45 @@ enum PlayerScrubInteractionSource: String, Sendable {
             invalidatePictureInPicturePlaybackState()
         }
     }
-    private func failPlaybackRecovery(reason: PlaybackRecoveryWatchdogReason) {
-        let message = reason == .firstFrame ? "播放首帧长时间无响应" : "播放长时间无进展"
-        let failureReason = HLSBridgeFailureReason(layer: .local, category: .terminalStall, statusCode: nil,
-            urlHost: streamSource.videoURL?.host?.lowercased(), rangeDescription: nil, underlyingDescription: message)
+    private func failPlaybackRecovery(
+        reason: PlaybackRecoveryWatchdogReason,
+        waitState: PlayerStartupWaitState = .none
+    ) {
+        let failureType = PlaybackRecoveryWatchdogPolicy.failureType(for: reason, waitState: waitState)
+        let message: String
+        let category: HLSBridgeRemoteFailureCategory
+        switch waitState.reason {
+        case .externalAudio:
+            message = DASHAudioRecovery.exhausted
+            category = .timeout
+        case .pausedForCache:
+            message = reason == .firstFrame ? "播放首帧缓冲超时" : "播放缓冲长时间无进展"
+            category = .timeout
+        case .none:
+            message = reason == .firstFrame ? "播放首帧长时间无响应" : "播放长时间无进展"
+            category = .terminalStall
+        }
+        // Keep layer=.local so local watchdog/external-audio timeouts are never
+        // misrecorded as CDN/source failures when actual network input is unknown.
+        let failureReason = HLSBridgeFailureReason(
+            layer: .local,
+            category: category,
+            statusCode: nil,
+            urlHost: streamSource.videoURL?.host?.lowercased(),
+            rangeDescription: nil,
+            underlyingDescription: PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(
+                "\(failureType): \(message)"))
         PlayerMetricsLog.logger.error(
-            "playbackRecoveryFailed id=\(self.metricsID, privacy: .public) reason=\(reason.logTitle, privacy: .public) attempts=\(self.recoveryAttemptCount, privacy: .public)"
+            "playbackRecoveryFailed id=\(self.metricsID, privacy: .public) failureType=\(failureType, privacy: .public) recoveryAction=none reason=\(reason.logTitle, privacy: .public) attempts=\(self.recoveryAttemptCount, privacy: .public)"
         )
+        PlayerMetricsLog.record(
+            .playbackRecovery,
+            metricsID: metricsID,
+            title: title,
+            message: "stage=failed failureType=\(failureType) recoveryAction=none reason=\(reason.logTitle) attempts=\(recoveryAttemptCount)")
         recordPlaybackFailure(message: message, reason: failureReason)
         cancelDeferredBufferingIndicator()
+        resetPlaybackRecoveryWaitTracking()
         isPreparing = false
         isBuffering = false
         isPlaying = false
@@ -3055,6 +3219,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         loadingProgress = max(loadingProgress, 0.12)
         playbackPhase = .preparing
         recoveryAttemptCount = 0
+        resetPlaybackRecoveryWaitTracking()
         errorMessage = nil
         lastFailureReason = nil
         isSuppressingAudioForStartupFirstFrame = true
@@ -4599,6 +4764,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         loadingProgress = max(loadingProgress, 0.12)
         playbackPhase = .preparing
         recoveryAttemptCount = 0
+        resetPlaybackRecoveryWaitTracking()
         PlayerMetricsLog.logger.info(
             "prepareRequested id=\(self.metricsID, privacy: .public) elapsedMs=\(PlayerMetricsLog.elapsedMilliseconds(since: self.metricsStartTime), format: .fixed(precision: 1), privacy: .public)"
         )
@@ -5330,6 +5496,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         playbackRecoveryWatchdogTask?.cancel()
         playbackRecoveryWatchdogTask = nil
         recoveryAttemptCount = 0
+        resetPlaybackRecoveryWaitTracking()
         isPlaybackSurfaceReady = true
         isCurrentPlaybackSurfaceReadyForDisplay = surfaceView != nil
         surfaceReadinessConfirmationTask?.cancel()

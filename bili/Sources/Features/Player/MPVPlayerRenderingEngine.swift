@@ -495,6 +495,7 @@ nonisolated private enum MPVAudioRecoveryEvent: String, Sendable {
 
 nonisolated private enum MPVRuntimeEvent: Sendable {
     case fileLoaded
+    case externalAudioWaitDeadline(CFTimeInterval)
     case audioRecovery(MPVAudioRecoveryEvent)
     case videoReconfig
     case playbackRestart
@@ -1290,6 +1291,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     if audioRecoveryURL != nil, audioRecoveryDeadline == nil {
                         let now = DispatchTime.now()
                         audioRecoveryDeadline = now + 6.5
+                        batch.append(.externalAudioWaitDeadline(CACurrentMediaTime() + 6.5))
                         // No selected track is a definitive failure after opening
                         // the demuxer. An open track gets a short decode grace.
                         if Self.stringProperty(handle, "current-tracks/audio/selected") == "yes" {
@@ -1512,18 +1514,41 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
 // MARK: - MPVPlayerRenderingEngine
 
-// Timings use main-actor event delivery; fileLoaded includes demuxer work, not just network.
+// Timings use monotonic CACurrentMediaTime() on event delivery; fileLoaded includes
+// demuxer work, not just network. Unobservable stages emit "unknown" explicitly and
+// engine markers (playbackRestart/timePos) are never reported as display presentation.
 nonisolated struct MPVStartupMilestones {
     enum Milestone: String {
         case fileLoaded = "loadToFileLoadedMs"
+        case audioReady = "loadToAudioReadyMs"
         case videoReconfigured = "loadToVideoReconfiguredMs"
         case unpauseRequested = "loadToUnpauseRequestedMs"
     }
 
+    enum Outcome: String, Sendable {
+        case engineMarker
+        case failed
+        case cancelled
+        case paused
+    }
+
     let loadSubmittedAt: CFTimeInterval
+    let attemptID: String
+    let generation: Int
+    let expectsExternalAudio: Bool
     private var milestones: [Milestone: CFTimeInterval] = [:]
 
-    init(loadSubmittedAt: CFTimeInterval) { self.loadSubmittedAt = loadSubmittedAt }
+    init(
+        loadSubmittedAt: CFTimeInterval,
+        attemptID: String = "unknown",
+        generation: Int = 0,
+        expectsExternalAudio: Bool = false
+    ) {
+        self.loadSubmittedAt = loadSubmittedAt
+        self.attemptID = attemptID
+        self.generation = generation
+        self.expectsExternalAudio = expectsExternalAudio
+    }
 
     static func shouldCapture(diagnosticsEnabled: Bool, isAudioOnly: Bool, isLiveStream: Bool) -> Bool {
         diagnosticsEnabled && !isAudioOnly && !isLiveStream
@@ -1534,13 +1559,39 @@ nonisolated struct MPVStartupMilestones {
         milestones[milestone] = time
     }
 
-    func fields(frameAt: CFTimeInterval, sawPlaybackRestart: Bool) -> [String: String] {
-        var fields = [
-            "loadToFrameSignalMs": milliseconds(frameAt),
-            "frameSignal": sawPlaybackRestart ? "playbackRestart" : "timePos",
+    func fields(
+        outcome: Outcome = .engineMarker,
+        endedAt: CFTimeInterval,
+        sawPlaybackRestart: Bool,
+        failureType: String? = nil,
+        recoveryAction: String? = nil
+    ) -> [String: String] {
+        var fields: [String: String] = [
+            "attemptID": attemptID,
+            "generation": String(generation),
+            "outcome": outcome.rawValue,
+            "networkInput": "unknown",
+            "decoded": "unknown",
+            "presented": "unknown",
+            "loadToEndMs": milliseconds(endedAt),
         ]
-        for (milestone, time) in milestones where time <= frameAt {
+        if outcome == .engineMarker {
+            fields["loadToEngineMarkerMs"] = milliseconds(endedAt)
+            fields["engineMarker"] = sawPlaybackRestart ? "playbackRestart" : "timePos"
+        }
+        if let audioReadyAt = milestones[.audioReady], audioReadyAt <= endedAt {
+            fields["audioReady"] = milliseconds(audioReadyAt)
+        } else {
+            fields["audioReady"] = expectsExternalAudio ? "unknown" : "notApplicable"
+        }
+        for (milestone, time) in milestones where time <= endedAt {
             fields[milestone.rawValue] = milliseconds(time)
+        }
+        if let failureType, !failureType.isEmpty {
+            fields["failureType"] = failureType
+        }
+        if let recoveryAction, !recoveryAction.isEmpty {
+            fields["recoveryAction"] = recoveryAction
         }
         return fields
     }
@@ -1591,6 +1642,7 @@ nonisolated struct MPVStartupMilestones {
     private var hasLoadedOrLoadingMedia = false
     private var hasFileLoaded = false
     private var isWaitingForExternalAudio = false
+    private var externalAudioWaitDeadline: CFTimeInterval?
     private var hasObservedPlaybackRestart = false
     private var didReportFirstFrame = false
     private var hasFailedCurrentMedia = false
@@ -1663,6 +1715,17 @@ nonisolated struct MPVStartupMilestones {
             return hostView.superview === surfaceView
         }
         return true
+    }
+
+    var startupWaitState: PlayerStartupWaitState {
+        guard !isStopped, !hasFailedCurrentMedia else { return .none }
+        if isWaitingForExternalAudio {
+            return PlayerStartupWaitState(reason: .externalAudio, deadlineAt: externalAudioWaitDeadline)
+        }
+        if isPausedForCache {
+            return PlayerStartupWaitState(reason: .pausedForCache, deadlineAt: nil)
+        }
+        return .none
     }
 
     var presentationSize: CGSize {
@@ -2036,6 +2099,7 @@ nonisolated struct MPVStartupMilestones {
         hasLoadedOrLoadingMedia = true
         hasFileLoaded = false
         isWaitingForExternalAudio = !recoveryTracks.isEmpty
+        externalAudioWaitDeadline = nil
         hasObservedPlaybackRestart = false
         didReportFirstFrame = false
         startupMilestones = nil
@@ -2185,7 +2249,11 @@ nonisolated struct MPVStartupMilestones {
                 diagnosticsEnabled: UserDefaults.standard.bool(forKey: LibraryStore.playerPerformanceOverlayEnabledKey),
                 isAudioOnly: isAudioOnly, isLiveStream: source.isLiveStream)
             {
-                startupMilestones = MPVStartupMilestones(loadSubmittedAt: CACurrentMediaTime())
+                startupMilestones = MPVStartupMilestones(
+                    loadSubmittedAt: CACurrentMediaTime(),
+                    attemptID: "\(source.metricsID)-g\(generation)",
+                    generation: generation,
+                    expectsExternalAudio: !recoveryTracks.isEmpty)
             }
             guard !Task.isCancelled, isCurrentGeneration(generation) else {
                 videoRangeRelay?.stop()
@@ -2271,9 +2339,11 @@ nonisolated struct MPVStartupMilestones {
         isStopped = true
         hasLoadedOrLoadingMedia = false
         hasFileLoaded = false
+        isWaitingForExternalAudio = false
+        externalAudioWaitDeadline = nil
         hasObservedPlaybackRestart = false
         didReportFirstFrame = false
-        startupMilestones = nil
+        emitAndClearStartupMilestones(outcome: .cancelled, at: CACurrentMediaTime(), sawPlaybackRestart: false)
         hasFailedCurrentMedia = false
         lastErrorMessage = nil
         lastPlaybackFailureReason = nil
@@ -2620,20 +2690,27 @@ nonisolated struct MPVStartupMilestones {
         var shouldRefreshHostFrame = false
         for event in events {
             switch event {
+            case let .externalAudioWaitDeadline(deadlineAt):
+                if isWaitingForExternalAudio, deadlineAt.isFinite {
+                    externalAudioWaitDeadline = deadlineAt
+                }
             case let .audioRecovery(status):
                 if let source {
                     PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID, title: source.title,
-                        message: "mpvAudioRecovery=" + status.rawValue)
+                        message: "mpvAudioRecovery=\(status.rawValue) generation=\(generation)")
                 }
                 switch status {
                 case .trying: break
                 case .primaryReady, .attached:
                     guard !hasFailedCurrentMedia else { continue }
+                    startupMilestones?.record(.audioReady, at: CACurrentMediaTime())
                     isWaitingForExternalAudio = false
+                    externalAudioWaitDeadline = nil
                     if wantsPlayback { startMPVPlaybackNow() }
                     else { publishPlaybackState(.ready) }
                 case .exhausted:
                     isWaitingForExternalAudio = false
+                    externalAudioWaitDeadline = nil
                     hasFailedCurrentMedia = true
                     isMPVPaused = true
                     wantsPlayback = false
@@ -2641,6 +2718,21 @@ nonisolated struct MPVStartupMilestones {
                     deactivateAudioSessionIfPossible()
                     onPlaybackIntentChange?(false)
                     lastErrorMessage = DASHAudioRecovery.exhausted
+                    // Keep layer=.local so an unobservable external audio wait timeout
+                    // is never misattributed as a CDN/source failure.
+                    lastPlaybackFailureReason = HLSBridgeFailureReason(
+                        layer: .local,
+                        category: .timeout,
+                        statusCode: nil,
+                        urlHost: source?.videoURL?.host ?? source?.audioURL?.host,
+                        rangeDescription: nil,
+                        underlyingDescription: "externalAudioWaitTimeout")
+                    emitAndClearStartupMilestones(
+                        outcome: .failed,
+                        at: CACurrentMediaTime(),
+                        sawPlaybackRestart: hasObservedPlaybackRestart,
+                        failureType: "externalAudioTimeout",
+                        recoveryAction: "none")
                     publishPlaybackState(.failed(DASHAudioRecovery.exhausted))
                 }
             case .fileLoaded:
@@ -2691,17 +2783,26 @@ nonisolated struct MPVStartupMilestones {
 
             case let .endFileError(message):
                 hasFailedCurrentMedia = true
+                isWaitingForExternalAudio = false
+                externalAudioWaitDeadline = nil
                 wantsPlayback = false
-                lastErrorMessage = message
+                let redactedMessage = PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message)
+                lastErrorMessage = redactedMessage
                 lastPlaybackFailureReason = HLSBridgeFailureReason(
                     layer: .stream,
                     category: .unknown,
                     statusCode: nil,
                     urlHost: source?.videoURL?.host ?? source?.audioURL?.host,
                     rangeDescription: nil,
-                    underlyingDescription: message)
-                Self.logger.error("mpv playback error: \(message, privacy: .public)")
-                publishPlaybackState(.failed(message))
+                    underlyingDescription: redactedMessage)
+                emitAndClearStartupMilestones(
+                    outcome: .failed,
+                    at: CACurrentMediaTime(),
+                    sawPlaybackRestart: hasObservedPlaybackRestart,
+                    failureType: "endFileError",
+                    recoveryAction: "none")
+                Self.logger.error("mpv playback error: \(redactedMessage, privacy: .public)")
+                publishPlaybackState(.failed(redactedMessage))
 
             case let .timePos(seconds):
                 guard seconds.isFinite, seconds >= 0 else { continue }
@@ -2955,27 +3056,45 @@ nonisolated struct MPVStartupMilestones {
         }
     }
 
+    private func emitAndClearStartupMilestones(
+        outcome: MPVStartupMilestones.Outcome,
+        at endedAt: CFTimeInterval,
+        sawPlaybackRestart: Bool,
+        failureType: String? = nil,
+        recoveryAction: String? = nil
+    ) {
+        guard let milestones = startupMilestones else { return }
+        startupMilestones = nil
+        guard let source else { return }
+        let shouldEmit = outcome == .failed
+            || UserDefaults.standard.bool(forKey: LibraryStore.playerPerformanceOverlayEnabledKey)
+        guard shouldEmit else { return }
+        let fields = milestones.fields(
+            outcome: outcome,
+            endedAt: endedAt,
+            sawPlaybackRestart: sawPlaybackRestart,
+            failureType: failureType,
+            recoveryAction: recoveryAction)
+        let summary = fields.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+        PlayerMetricsLog.record(
+            .manifestStage,
+            metricsID: source.metricsID,
+            message: PlayerPerformanceCopyTextFormatter.redactedDiagnosticText("mpvStartupMilestones \(summary)"))
+    }
+
     private func reportFirstFrameIfNeeded(at time: TimeInterval) {
         guard !didReportFirstFrame, !isStopped else { return }
         didReportFirstFrame = true
-        let startupTrace = startupMilestones.flatMap { milestones in
-            source.map { (metricsID: $0.metricsID, milestones: milestones,
-                frameAt: CACurrentMediaTime(), sawPlaybackRestart: hasObservedPlaybackRestart) }
-        }
-        startupMilestones = nil
+        let frameAt = CACurrentMediaTime()
+        let sawPlaybackRestart = hasObservedPlaybackRestart
         let safeTime = time.isFinite && time >= 0 ? time : 0
         cachedRenderedVideoTime = safeTime
         onLoadingProgressChange?(1.0)
         onFirstFrame?(safeTime)
-        if let startupTrace,
-           UserDefaults.standard.bool(forKey: LibraryStore.playerPerformanceOverlayEnabledKey)
-        {
-            let fields = startupTrace.milestones.fields(
-                frameAt: startupTrace.frameAt, sawPlaybackRestart: startupTrace.sawPlaybackRestart)
-            let summary = fields.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }.joined(separator: " ")
-            PlayerMetricsLog.record(.manifestStage, metricsID: startupTrace.metricsID,
-                message: "mpvStartupMilestones \(summary)")
-        }
+        emitAndClearStartupMilestones(
+            outcome: .engineMarker,
+            at: frameAt,
+            sawPlaybackRestart: sawPlaybackRestart)
     }
 
     private func startMPVPlaybackNow() {

@@ -270,7 +270,7 @@ private struct LivePlaybackDiagnosticsRow: View {
         lines += ["",
             PlayerPerformanceCopyTextFormatter.performanceCopyText(metricsID: metricsID, session: performanceSession),
             "", "隐私: 不包含播放 URL、签名参数、Cookie 或账号信息。", ]
-        return lines.joined(separator: "\n")
+        return PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(lines.joined(separator: "\n"))
     }
     private func sanitized(_ value: String) -> String { value.replacingOccurrences(of: "\n", with: " ") }
     private static let dateFormatter: DateFormatter = {

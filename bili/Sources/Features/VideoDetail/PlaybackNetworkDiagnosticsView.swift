@@ -788,7 +788,7 @@ struct PlaybackNetworkDiagnosticsSheet: View {
         }
         addOpt("播放器错误", player?.errorMessage)
         addOpt("降级信息", diagnosticsStore.playbackFallbackMessage)
-        return lines.joined(separator: "\n")
+        return PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(lines.joined(separator: "\n"))
     }
     private func copyDiagnostics() {
         UIPasteboard.general.string = diagnosticsText
