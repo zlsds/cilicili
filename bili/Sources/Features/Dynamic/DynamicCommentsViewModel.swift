@@ -685,9 +685,11 @@ nonisolated enum DynamicCommentRefreshOutcome: Equatable, Sendable { case refres
     private var commentsEnd = false
     private var commentItemsSignature = DynamicCommentListSignature([])
     private let replyPreviewHydrator = CommentReplyPreviewHydrator()
+    private var commentMediaPrefetchTask: Task<Void, Never>?
     private var loadGeneration = 0
     var canLoadComments: Bool { commentOID != nil && commentType != nil }
     var hasMoreComments: Bool { !commentsEnd }
+    private var commentFirstPageCacheAccountIdentity: String { api.commentsAccountIdentityKey() }
     init(commentOID: String?, commentType: Int?, replyCount: Int?, api: BiliAPIClient) {
         self.commentOID = commentOID
         self.commentType = commentType
@@ -699,6 +701,7 @@ nonisolated enum DynamicCommentRefreshOutcome: Equatable, Sendable { case refres
         self.replyStore = DynamicCommentReplyStore(
             commentOID: commentOID, commentType: commentType, api: api, filterPolicy: policy)
     }
+    deinit { commentMediaPrefetchTask?.cancel() }
     convenience init(item: DynamicFeedItem, api: BiliAPIClient) {
         self.init(commentOID: item.commentOID, commentType: item.commentType, replyCount: item.replyCount, api: api)
     }
@@ -714,9 +717,12 @@ nonisolated enum DynamicCommentRefreshOutcome: Equatable, Sendable { case refres
     func setFilterPolicy(_ policy: BiliCommentFilterPolicy) {
         guard filterPolicy != policy else { return }
         replyPreviewHydrator.reset()
+        commentMediaPrefetchTask?.cancel()
+        commentMediaPrefetchTask = nil
         filterPolicy = policy
         replyStore.setFilterPolicy(policy)
         comments = applyCommentFilter(comments, policy: policy)
+        guard !(comments.isEmpty && state == .idle) else { return }
         loadGeneration &+= 1
         let generation = loadGeneration
         Task { @MainActor [weak self] in
@@ -785,9 +791,11 @@ nonisolated enum DynamicCommentRefreshOutcome: Equatable, Sendable { case refres
             }, onBlockAuthorLocal: { [weak self] mid in self?.removeCommentsByAuthorLocally(mid: mid) },
             onToast: onToast)
     }
-    func loadInitial() async { if comments.isEmpty, state != .loading { await reload() } }
-    func reload() async {
+    func loadInitial() async { if comments.isEmpty, state != .loading { await reload(bypassCache: false) } }
+    func reload(bypassCache: Bool = true) async {
         replyPreviewHydrator.reset()
+        commentMediaPrefetchTask?.cancel()
+        commentMediaPrefetchTask = nil
         loadGeneration &+= 1
         let generation = loadGeneration
         let previousCursor = cursor
@@ -798,7 +806,8 @@ nonisolated enum DynamicCommentRefreshOutcome: Equatable, Sendable { case refres
         isLoadingFoldedComments = false
         loadMoreState = .idle
         let outcome = await loadPage(
-            emptyPageSkipLimit: 2, generation: generation, cookieHeader: nil, replacesExistingComments: true)
+            emptyPageSkipLimit: 2, generation: generation, cookieHeader: nil, replacesExistingComments: true,
+            bypassCache: bypassCache)
         if outcome == .failed, generation == loadGeneration, !comments.isEmpty {
             cursor = previousCursor
             commentsEnd = previousCommentsEnd
@@ -809,7 +818,7 @@ nonisolated enum DynamicCommentRefreshOutcome: Equatable, Sendable { case refres
         guard selectedSort != sort else { return }
         selectedSort = sort
         comments = []
-        await reload()
+        await reload(bypassCache: false)
     }
     func loadMore() async {
         guard !state.isLoading, !loadMoreState.isLoading, !commentsEnd else { return }
@@ -854,7 +863,8 @@ nonisolated enum DynamicCommentRefreshOutcome: Equatable, Sendable { case refres
         }
     }
     private func loadPage(
-        emptyPageSkipLimit: Int = 0, generation: Int, cookieHeader: String? = nil, replacesExistingComments: Bool
+        emptyPageSkipLimit: Int = 0, generation: Int, cookieHeader: String? = nil, replacesExistingComments: Bool,
+        bypassCache: Bool = false
     ) async -> DynamicCommentRefreshOutcome {
         guard generation == loadGeneration else { return .superseded }
         guard let oid = commentOID, let type = commentType else {
@@ -863,6 +873,30 @@ nonisolated enum DynamicCommentRefreshOutcome: Equatable, Sendable { case refres
             return .failed
         }
         let isInitialPage = replacesExistingComments && cursor.isEmpty
+        let sort = selectedSort
+        let accountIdentity = commentFirstPageCacheAccountIdentity
+        if isInitialPage, !bypassCache, cookieHeader == nil,
+            let cachedPage = BiliCommentFirstPageCache.shared.page(
+                oid: oid, type: type, sort: sort, accountIdentity: accountIdentity)
+        {
+            let pageComments = (cachedPage.topReplies ?? []) + (cachedPage.replies ?? [])
+            let filteredPageComments = applyCommentFilter(pageComments, policy: filterPolicy)
+            if !filteredPageComments.isEmpty || comments.isEmpty {
+                comments = filteredPageComments.uniqueByCommentID()
+            }
+            schedulePinnedLotteryDynamicVerificationIfNeeded(for: filteredPageComments, generation: generation)
+            scheduleCommentMediaPrefetch(for: filteredPageComments)
+            foldCard = cachedPage.foldCard
+            let nextCursor = cachedPage.cursor?.nextOffset?.trimmedNil ?? cachedPage.cursor?.next?.trimmedNil ?? ""
+            commentsEnd = cachedPage.cursor?.isEnd ?? ((cachedPage.replies ?? []).isEmpty && nextCursor.isEmpty)
+            cursor = commentsEnd ? "" : nextCursor
+            state = .loaded
+            loadMoreState = .idle
+            if !commentsEnd, cursor.isEmpty || filteredPageComments.isEmpty {
+                loadMoreState = .failed("暂未加载到更多评论，轻点继续")
+            }
+            return .refreshed
+        }
         var remainingEmptyPageSkips = emptyPageSkipLimit
         if isInitialPage {
             state = .loading
@@ -875,10 +909,14 @@ nonisolated enum DynamicCommentRefreshOutcome: Equatable, Sendable { case refres
             let previousCursor = cursor
             do {
                 let page = try await fetchCommentsWithTimeout(
-                    oid: oid, type: type, cursor: cursor, sort: selectedSort, cookieHeader: cookieHeader)
+                    oid: oid, type: type, cursor: cursor, sort: sort, cookieHeader: cookieHeader)
                 guard generation == loadGeneration else { return .superseded }
                 try Task.checkCancellation()
                 let pageComments = isInitialPage ? (page.topReplies ?? []) + (page.replies ?? []) : (page.replies ?? [])
+                if isInitialPage, cookieHeader == nil, !pageComments.isEmpty || page.cursor?.isEnd == true {
+                    BiliCommentFirstPageCache.shared.store(
+                        page, oid: oid, type: type, sort: sort, accountIdentity: accountIdentity)
+                }
                 let filteredPageComments = applyCommentFilter(pageComments, policy: filterPolicy)
                 if replacesExistingComments {
                     if !filteredPageComments.isEmpty || comments.isEmpty {
@@ -889,6 +927,7 @@ nonisolated enum DynamicCommentRefreshOutcome: Equatable, Sendable { case refres
                 }
                 if isInitialPage {
                     schedulePinnedLotteryDynamicVerificationIfNeeded(for: filteredPageComments, generation: generation)
+                    scheduleCommentMediaPrefetch(for: filteredPageComments)
                 }
                 if let pageFoldCard = page.foldCard { foldCard = pageFoldCard } else if isInitialPage { foldCard = nil }
                 let nextCursor = page.cursor?.nextOffset?.trimmedNil ?? page.cursor?.next?.trimmedNil ?? ""
@@ -926,6 +965,55 @@ nonisolated enum DynamicCommentRefreshOutcome: Equatable, Sendable { case refres
                 }
                 return .failed
             }
+        }
+    }
+    private func scheduleCommentMediaPrefetch(for incomingComments: [Comment]) {
+        guard !incomingComments.isEmpty else { return }
+        let conservative = PlaybackEnvironment.current.shouldPreferConservativePlayback
+        let avatarPixelSize = CommentMediaThumbnailSizing.avatarPixelSize
+        let commentLimit = 6
+        let emoteLimit = conservative ? 6 : 10
+        var seenAvatars = Set<String>()
+        var avatarSources: [RemoteImageSource] = []
+        var seenEmotes = Set<String>()
+        var emoteURLs: [URL] = []
+        func collect(from comment: Comment) {
+            if avatarSources.count < commentLimit,
+                let rawAvatar = comment.member?.avatar?.normalizedBiliURL(),
+                seenAvatars.insert(rawAvatar).inserted,
+                let source = CommentMediaThumbnailSizing.avatarSource(from: rawAvatar)
+            {
+                avatarSources.append(source)
+            }
+            if emoteURLs.count < emoteLimit, let emotes = comment.content?.emotes {
+                for emote in emotes.values {
+                    guard emoteURLs.count < emoteLimit,
+                        let rawURL = emote.displayURL,
+                        seenEmotes.insert(rawURL).inserted,
+                        let url = URL(string: rawURL)
+                    else { continue }
+                    emoteURLs.append(url)
+                }
+            }
+        }
+        for comment in incomingComments.prefix(commentLimit) {
+            collect(from: comment)
+            for preview in (comment.replies ?? []).prefix(2) { collect(from: preview) }
+        }
+        guard !avatarSources.isEmpty || !emoteURLs.isEmpty else { return }
+        let concurrency = conservative ? 2 : 3
+        commentMediaPrefetchTask?.cancel()
+        commentMediaPrefetchTask = Task(priority: .utility) {
+            async let avatarsTask: Void = {
+                guard !avatarSources.isEmpty else { return }
+                await RemoteImageCache.shared.prefetch(
+                    avatarSources, targetPixelSize: avatarPixelSize, maximumConcurrentLoads: concurrency)
+            }()
+            async let emotesTask: Void = {
+                guard !emoteURLs.isEmpty else { return }
+                await BiliEmoteImageStore.shared.prefetch(emoteURLs, maximumConcurrentLoads: concurrency)
+            }()
+            _ = await (avatarsTask, emotesTask)
         }
     }
     private func appendUniqueComments(_ more: [Comment]) {

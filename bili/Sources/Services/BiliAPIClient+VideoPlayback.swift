@@ -1826,7 +1826,7 @@ extension BiliAPIClient {
         let raceStart = CACurrentMediaTime()
         let racedStartupResult: StartupPlayURLRaceResult?
         func recordPipeline(fullFallbackStart: CFTimeInterval?, fullFallbackStatus: String, selectedData: PlayURLData?,
-            outcome: String, racedData: PlayURLData?) {
+            outcome: String, racedData: PlayURLData?, effectiveDeadline: UInt64? = nil) {
             let now = CACurrentMediaTime()
             let ms = { (s: CFTimeInterval, e: CFTimeInterval) in Int(((e - s) * 1_000).rounded()) }
             let raceMs = ms(raceStart, fullFallbackStart ?? now)
@@ -1837,9 +1837,9 @@ extension BiliAPIClient {
             let selectedQ =
                 selectedData.flatMap { Self.startupCandidateQuality(in: $0, requestedQuality: requestedQuality) }
                 .map(String.init) ?? "-"
-            let budget = PlayableFallbackDeadlineExperiment.fullFallbackGraceNanoseconds / 1_000_000
+            let budget = (effectiveDeadline ?? PlayableFallbackDeadlineExperiment.fullFallbackGraceNanoseconds) / 1_000_000
             let msg =
-                "playURLPipeline cid=\(cid) source=\(requestSource.rawValue) target=\(requestedQuality) race=\(raceMs)ms raceQ=\(raceQ) fullFallback=\(fallbackMs) fullFallbackResult=\(fullFallbackStatus) selected=\(selectedQ) outcome=\(outcome) fallbackDeadline=\(fallbackDeadlineExperimentEnabled ? "on" : "off") fallbackDeadlineBudget=\(budget)ms total=\(ms(requestStart, now))ms"
+                "playURLPipeline cid=\(cid) source=\(requestSource.rawValue) target=\(requestedQuality) race=\(raceMs)ms raceQ=\(raceQ) fullFallback=\(fallbackMs) fullFallbackResult=\(fullFallbackStatus) selected=\(selectedQ) outcome=\(outcome) fallbackDeadline=\(effectiveDeadline != nil ? "on" : "off") fallbackDeadlineBudget=\(budget)ms total=\(ms(requestStart, now))ms"
             Task(priority: .utility) { [self] in await recordStartupSchedulerMessage(msg, bvid: bvid) }
         }
         do {
@@ -1869,6 +1869,8 @@ extension BiliAPIClient {
                 bestStartupData, racedStartupData, requestedQuality: requestedQuality)
         }
         let fullFallbackStart = CACurrentMediaTime()
+        let effectiveDeadline = PlayableFallbackDeadlineExperiment.effectiveFullFallbackDeadlineNanoseconds(
+            isEnabled: fallbackDeadlineExperimentEnabled, hasPlayableFallback: bestStartupData != nil)
         var fullFallbackStatus = "empty"
         do {
             let fullFallbackOperation: @Sendable () async throws -> PlayURLData = { [self] in
@@ -1876,17 +1878,17 @@ extension BiliAPIClient {
                     bvid: bvid, cid: cid, qn: requestedQuality, page: page, preferredQuality: requestedQuality)
             }
             let data: PlayURLData
-            if PlayableFallbackDeadlineExperiment.allowsEarlyReturn(
-                isEnabled: fallbackDeadlineExperimentEnabled, hasPlayableFallback: bestStartupData != nil) {
+            if let deadlineNanoseconds = effectiveDeadline {
                 guard
                     let completedData = try await PendingTaskDeadline.value(
-                        within: PlayableFallbackDeadlineExperiment.fullFallbackGraceNanoseconds,
+                        within: deadlineNanoseconds,
                         operation: fullFallbackOperation)
                 else {
                     guard let bestStartupData else { throw BiliAPIError.emptyPlayURL }
                     recordPipeline(
                         fullFallbackStart: fullFallbackStart, fullFallbackStatus: "deadline",
-                        selectedData: bestStartupData, outcome: "deadlineFallback", racedData: racedStartupResult?.data)
+                        selectedData: bestStartupData, outcome: "deadlineFallback", racedData: racedStartupResult?.data,
+                        effectiveDeadline: effectiveDeadline)
                     return bestStartupData
                 }
                 data = completedData
@@ -1894,7 +1896,8 @@ extension BiliAPIClient {
             fullFallbackStatus = "success"
             if data.hasPlayableMediaQuality(requestedQuality) {
                 recordPipeline(fullFallbackStart: fullFallbackStart, fullFallbackStatus: fullFallbackStatus,
-                    selectedData: data, outcome: "fullFallbackTarget", racedData: racedStartupResult?.data)
+                    selectedData: data, outcome: "fullFallbackTarget", racedData: racedStartupResult?.data,
+                    effectiveDeadline: effectiveDeadline)
                 return data
             }
             bestStartupData = preferredStartupCandidate(bestStartupData, data, requestedQuality: requestedQuality)
@@ -1904,7 +1907,7 @@ extension BiliAPIClient {
             guard !Task.isCancelled else {
                 recordPipeline(fullFallbackStart: fullFallbackStart, fullFallbackStatus: "cancelled",
                     selectedData: bestStartupData, outcome: "fullFallbackCancelled",
-                    racedData: racedStartupResult?.data)
+                    racedData: racedStartupResult?.data, effectiveDeadline: effectiveDeadline)
                 throw error
             }
             fullFallbackStatus = "failure"
@@ -1912,11 +1915,13 @@ extension BiliAPIClient {
         }
         guard let bestStartupData else {
             recordPipeline(fullFallbackStart: fullFallbackStart, fullFallbackStatus: fullFallbackStatus,
-                selectedData: nil, outcome: "empty", racedData: racedStartupResult?.data)
+                selectedData: nil, outcome: "empty", racedData: racedStartupResult?.data,
+                effectiveDeadline: effectiveDeadline)
             throw BiliAPIError.emptyPlayURL
         }
         recordPipeline(fullFallbackStart: fullFallbackStart, fullFallbackStatus: fullFallbackStatus,
-            selectedData: bestStartupData, outcome: "bestFallback", racedData: racedStartupResult?.data)
+            selectedData: bestStartupData, outcome: "bestFallback", racedData: racedStartupResult?.data,
+            effectiveDeadline: effectiveDeadline)
         return bestStartupData
     }
     nonisolated static func startupWBIHealthFailureReason(for error: Error) -> String? {
@@ -1996,6 +2001,7 @@ extension BiliAPIClient {
         StartupWBIRouteHintKey(bvid: bvid, cid: cid, requestedQuality: requestedQuality, accountMID: accountMID,
             credentialVersion: credentialVersion)
     }
+    nonisolated static let webpageHedgePromotionGraceNanoseconds: UInt64 = 220_000_000
     func fetchRacedStartupPlayURL(bvid: String, cid: Int, page: Int?, requestedQuality: Int,
         requestLease: StartupPlayURLRequestLease?, requestSource: StartupPlayURLRequestSource
     ) async throws -> StartupPlayURLRaceResult? {
@@ -2004,14 +2010,19 @@ extension BiliAPIClient {
         let wbiStageTracker = StartupPlayURLWBIStageTracker()
         let suppressionStatus = await startupWBISuppressionStatus()
         let piliPlusStyleEnabled = PiliPlusStylePlayURLSelectionExperiment.stored()
+        let prefetchedContext: PlaybackAPIRequestContext?
         let routeHint: StartupWBIRouteHint?
         if piliPlusStyleEnabled {
             let context = await playbackAPIRequestContext()
+            prefetchedContext = context
             routeHint = await state.startupWBIRouteHint(
                 for: Self.startupWBIRouteHintKey(
                     bvid: bvid, cid: cid, requestedQuality: requestedQuality, accountMID: context.currentUserMID,
                     credentialVersion: context.playbackCredentialVersion))
-        } else { routeHint = nil }
+        } else {
+            prefetchedContext = nil
+            routeHint = nil
+        }
         let shouldRaceWBI = suppressionStatus == nil && routeHint != .webpageOnly
         let playbackEnvironment = PlaybackEnvironment.current
         let startupGrace = playbackEnvironment.preferredPlayURLStartupGrace
@@ -2051,6 +2062,8 @@ extension BiliAPIClient {
             Task(priority: .utility) { [self] in await recordStartupSchedulerMessage(message, bvid: bvid) }
         }
         defer { webpageHedge?.task.cancel() }
+        let didStartDeferredWebpageFallback = OSAllocatedUnfairLock(initialState: false)
+        let webpageHedgeGraceNanoseconds = Self.webpageHedgePromotionGraceNanoseconds
         let raceQueue = NonBlockingAsyncRaceQueue<StartupPlayURLAttempt>()
         defer { raceQueue.finishAndCancelRemaining() }
         return await withTaskCancellationHandler {
@@ -2059,7 +2072,35 @@ extension BiliAPIClient {
                 raceQueue.spawn(priority: .userInitiated) {
                     await self.startupPlayURLAttempt(
                         route: primaryRoute, bvid: bvid, cid: cid, page: page, requestedQuality: requestedQuality,
-                        wbiStageTracker: wbiStageTracker)
+                        wbiStageTracker: wbiStageTracker,
+                        prefetchedContext: prefetchedContext,
+                        prefetchedRouteHint: routeHint,
+                        hasPrefetchedRouteHint: piliPlusStyleEnabled)
+                }
+                if let webpageHedge, routingPlan.defersWebpageFallbackUntilWBIFailure {
+                    raceQueue.spawn(priority: .utility) {
+                        do {
+                            let hedgeData = try await webpageHedge.task.value
+                            let hedgeElapsedMilliseconds = max(
+                                Int(PlayerMetricsLog.elapsedMilliseconds(since: webpageHedge.scheduledAt).rounded()),
+                                1)
+                            if webpageHedgeGraceNanoseconds > 0 {
+                                try await Task.sleep(nanoseconds: webpageHedgeGraceNanoseconds)
+                            }
+                            guard !Task.isCancelled, !didStartDeferredWebpageFallback.withLock({ $0 }) else {
+                                return StartupPlayURLAttempt(stage: "startupFallbackCancelled", route: nil,
+                                    elapsedMilliseconds: nil, data: nil, error: nil,
+                                    isAuthoritativePlayURLSource: false)
+                            }
+                            return StartupPlayURLAttempt(stage: "startupWebpageHedge", route: .webpage,
+                                elapsedMilliseconds: hedgeElapsedMilliseconds,
+                                data: hedgeData, error: nil, isAuthoritativePlayURLSource: true)
+                        } catch {
+                            return StartupPlayURLAttempt(stage: "startupFallbackCancelled", route: nil,
+                                elapsedMilliseconds: nil, data: nil, error: nil,
+                                isAuthoritativePlayURLSource: false)
+                        }
+                    }
                 }
                 if !routingPlan.defersWebpageFallbackUntilWBIFailure {
                     raceQueue.spawn(priority: .utility) {
@@ -2096,7 +2137,10 @@ extension BiliAPIClient {
                 if routingPlan.shouldRaceWBI {
                     raceQueue.spawn(priority: .userInitiated) {
                         await self.startupPlayURLAttempt(
-                            route: .wbi, bvid: bvid, cid: cid, page: page, requestedQuality: requestedQuality)
+                            route: .wbi, bvid: bvid, cid: cid, page: page, requestedQuality: requestedQuality,
+                            prefetchedContext: prefetchedContext,
+                            prefetchedRouteHint: routeHint,
+                            hasPrefetchedRouteHint: piliPlusStyleEnabled)
                     }
                 }
             }
@@ -2111,6 +2155,9 @@ extension BiliAPIClient {
                     continue
                 }
                 if attempt.stage == "startupFallbackCancelled" { continue }
+                if attempt.stage == "startupWebpageHedge", didStartDeferredWebpageFallback.withLock({ $0 }) {
+                    continue
+                }
                 var shouldStartDeferredWebpageFallback = false
                 if let data = attempt.data {
                     let result = StartupPlayURLRaceResult(
@@ -2128,17 +2175,35 @@ extension BiliAPIClient {
                     bestStartupResult = preferredStartupRaceCandidate(
                         bestStartupResult, result, requestedQuality: requestedQuality)
                     if acceptsRequestedQuality {
-                        if routingPlan.defersWebpageFallbackUntilWBIFailure, attempt.route == .wbi {
-                            emitHedgeDiagnosticIfReady(
-                                outcome: "wbiWon",
-                                phase: hasRequestedMedia ? "target" : "verifiedFallback")
-                            await fallbackTracker?.markNotNeeded()
-                            webpageHedge?.task.cancel()
+                        if routingPlan.defersWebpageFallbackUntilWBIFailure {
+                            if attempt.route == .wbi {
+                                emitHedgeDiagnosticIfReady(
+                                    outcome: "wbiWon",
+                                    phase: hasRequestedMedia ? "target" : "verifiedFallback")
+                                await fallbackTracker?.markNotNeeded()
+                                webpageHedge?.task.cancel()
+                            } else if attempt.stage == "startupWebpageHedge" {
+                                emitHedgeDiagnosticIfReady(
+                                    outcome: "hedgeWon",
+                                    phase: hasRequestedMedia ? "target" : "verifiedFallback")
+                                if let webpageHedge {
+                                    await recordStartupSchedulerMessage(
+                                        Self.piliPlusWebpageHedgeDiagnosticMessage(
+                                            event: "webpageHedgeWon",
+                                            delayMilliseconds: Double(webpageHedge.delayNanoseconds) / 1_000_000,
+                                            elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(
+                                                since: webpageHedge.scheduledAt)),
+                                        bvid: bvid)
+                                }
+                            }
                         }
                         raceQueue.finishAndCancelRemaining()
                         if recordsFeedback {
-                            let fallbackStatus = await startupFallbackStatus(
-                                tracker: fallbackTracker, route: schedulingDecision.fallbackRoute)
+                            let fallbackStatus =
+                                attempt.stage == "startupWebpageHedge"
+                                ? "webpage:hedgePromoted"
+                                : await startupFallbackStatus(
+                                    tracker: fallbackTracker, route: schedulingDecision.fallbackRoute)
                             await recordStartupSchedulerResult(
                                 attempt, result: hasRequestedMedia ? "winner" : "unavailablePreferred",
                                 requestedQuality: requestedQuality, bvid: bvid, fallbackStatus: fallbackStatus)
@@ -2177,6 +2242,7 @@ extension BiliAPIClient {
                 }
                 if shouldStartDeferredWebpageFallback,
                     let fallbackRoute = routingPlan.deferredFallbackRoute(forUnacceptableResultFrom: attempt.route) {
+                    didStartDeferredWebpageFallback.withLock { $0 = true }
                     await fallbackTracker?.markStartedAfterWBIFailure()
                     raceQueue.spawn(priority: .userInitiated) {
                         await self.startupPlayURLAttempt(route: fallbackRoute, bvid: bvid, cid: cid, page: page,
@@ -2205,7 +2271,10 @@ extension BiliAPIClient {
     }
     private func startupPlayURLAttempt(route: StartupPlayURLRoute, bvid: String, cid: Int, page: Int?,
         requestedQuality: Int, webpageHedge: PiliPlusWebpageHedge? = nil,
-        wbiStageTracker: StartupPlayURLWBIStageTracker? = nil) async -> StartupPlayURLAttempt {
+        wbiStageTracker: StartupPlayURLWBIStageTracker? = nil,
+        prefetchedContext: PlaybackAPIRequestContext? = nil,
+        prefetchedRouteHint: StartupWBIRouteHint? = nil,
+        hasPrefetchedRouteHint: Bool = false) async -> StartupPlayURLAttempt {
         let start = CACurrentMediaTime()
         let stage = route == .wbi ? "startupWBI" : "startupWebpage"
         do {
@@ -2220,7 +2289,10 @@ extension BiliAPIClient {
             case .wbi:
                 if PiliPlusStylePlayURLSelectionExperiment.stored() {
                     data = try await fetchPiliPlusStyleStartupPlayURL(
-                        bvid: bvid, cid: cid, requestedQuality: requestedQuality, wbiStageTracker: wbiStageTracker)
+                        bvid: bvid, cid: cid, requestedQuality: requestedQuality, wbiStageTracker: wbiStageTracker,
+                        prefetchedContext: prefetchedContext,
+                        prefetchedRouteHint: prefetchedRouteHint,
+                        hasPrefetchedRouteHint: hasPrefetchedRouteHint)
                 } else {
                     let keys = try await fetchWBIKeys(priority: URLSessionTask.highPriority)
                     data = try await fetchWBIStartupPlayURL(
@@ -2306,14 +2378,27 @@ extension BiliAPIClient {
     }
     // MARK: - PiliPlus Selection
     func fetchPiliPlusStyleStartupPlayURL(bvid: String, cid: Int, requestedQuality: Int,
-        wbiStageTracker: StartupPlayURLWBIStageTracker? = nil) async throws -> PlayURLData {
+        wbiStageTracker: StartupPlayURLWBIStageTracker? = nil,
+        prefetchedContext: PlaybackAPIRequestContext? = nil,
+        prefetchedRouteHint: StartupWBIRouteHint? = nil,
+        hasPrefetchedRouteHint: Bool = false) async throws -> PlayURLData {
         let suspensionStart = StartupPlayURLAppSuspensionTracker.shared.capture()
         let stageTracker = wbiStageTracker ?? StartupPlayURLWBIStageTracker()
         stageTracker.set("context")
-        let context = await playbackAPIRequestContext()
+        let context: PlaybackAPIRequestContext
+        if let prefetchedContext {
+            context = prefetchedContext
+        } else {
+            context = await playbackAPIRequestContext()
+        }
         let routeHintKey = Self.startupWBIRouteHintKey(bvid: bvid, cid: cid, requestedQuality: requestedQuality,
             accountMID: context.currentUserMID, credentialVersion: context.playbackCredentialVersion)
-        let routeHint = await state.startupWBIRouteHint(for: routeHintKey)
+        let routeHint: StartupWBIRouteHint?
+        if hasPrefetchedRouteHint {
+            routeHint = prefetchedRouteHint
+        } else {
+            routeHint = await state.startupWBIRouteHint(for: routeHintKey)
+        }
         let queryQuality = Self.piliPlusPrimaryProbeQuality(requestedQuality: requestedQuality)
         let stageStart = CACurrentMediaTime()
         var keysElapsed: Double?

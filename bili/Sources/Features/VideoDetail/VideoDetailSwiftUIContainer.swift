@@ -505,7 +505,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
         self.rotationCoordinator = rotationCoordinator
         contentUpdateGate = VideoDetailContentUpdateGate()
         let isTransferred = viewModel.didTransferToSystemMiniPlayer
-        let initialPlayerViewModel = isTransferred ? nil : viewModel.playbackSession.activePlayer
+        let suppressesSurfaceBinding = viewModel.isSurfaceBindingSuppressedForExit
+        let initialPlayerViewModel = suppressesSurfaceBinding ? nil : viewModel.playbackSession.activePlayer
         videoAspectRatio =
             VideoDetailInitialVideoGeometry.metadataAspectRatio(for: initialVideo)
             ?? VideoDetailInitialVideoGeometry.metadataAspectRatio(for: viewModel.detail) ?? initialPlayerViewModel?
@@ -1102,20 +1103,47 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 self.contentUpdateGate.receiveUpdate()
             }
         }.store(in: &cancellables)
-        viewModel.playbackSession.$activePlayer.receive(on: RunLoop.main).sink { [weak self] player in
-            guard let self else { return }
-            self.activePlayerViewModel = player
-            if let player, !self.viewModel.didTransferToSystemMiniPlayer {
-                self.surfacePlayerViewModel = player
-                self.isTransferredToSystemMiniPlayer = false
-            } else if self.viewModel.didTransferToSystemMiniPlayer {
-                self.surfacePlayerViewModel = nil
-                self.isTransferredToSystemMiniPlayer = true
-            }
-            self.bindVideoAspectRatio(to: player)
-            self.bindPlaybackState(
-                to: player ?? (self.isTransferredToSystemMiniPlayer ? nil : self.surfacePlayerViewModel))
+        viewModel.playbackSession.$activePlayer.receive(on: RunLoop.main).sink { [weak self] _ in
+            self?.syncSurfacePlayerBindingIfNeeded(forceRebind: true)
         }.store(in: &cancellables)
+        NotificationCenter.default.publisher(
+            for: VideoDetailViewModel.surfaceBindingEligibilityDidChangeNotification, object: viewModel
+        ).receive(on: RunLoop.main).sink { [weak self] _ in
+            self?.syncSurfacePlayerBindingIfNeeded()
+        }.store(in: &cancellables)
+    }
+    func syncSurfacePlayerBindingIfNeeded(forceRebind: Bool = false) {
+        let player = viewModel.playbackSession.activePlayer
+        let suppressesSurfaceBinding = viewModel.isSurfaceBindingSuppressedForExit
+        let activeChanged = activePlayerViewModel !== player
+        if activeChanged || forceRebind {
+            activePlayerViewModel = player
+        }
+        var surfaceOrTransferChanged = false
+        if let player, !suppressesSurfaceBinding {
+            if surfacePlayerViewModel !== player {
+                surfacePlayerViewModel = player
+                surfaceOrTransferChanged = true
+            }
+            if isTransferredToSystemMiniPlayer {
+                isTransferredToSystemMiniPlayer = false
+                surfaceOrTransferChanged = true
+            }
+        } else if suppressesSurfaceBinding {
+            if surfacePlayerViewModel != nil {
+                surfacePlayerViewModel = nil
+                surfaceOrTransferChanged = true
+            }
+            let transferred = viewModel.didTransferToSystemMiniPlayer
+            if isTransferredToSystemMiniPlayer != transferred {
+                isTransferredToSystemMiniPlayer = transferred
+                surfaceOrTransferChanged = true
+            }
+        }
+        guard forceRebind || activeChanged || surfaceOrTransferChanged else { return }
+        bindVideoAspectRatio(to: player)
+        bindPlaybackState(
+            to: player ?? ((isTransferredToSystemMiniPlayer || suppressesSurfaceBinding) ? nil : surfacePlayerViewModel))
     }
     private func bindVideoAspectRatio(to player: PlayerStateViewModel?) {
         aspectRatioCancellables.removeAll()
@@ -1584,14 +1612,13 @@ struct VideoRotationFrameReportFloatingWindow: View {
 }
 
 @MainActor private struct VideoDetailInteractivePlayerLayer: View {
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.appContentColorScheme) private var appContentColorScheme
     @Environment(\.colorScheme) private var inheritedColorScheme
     @ObservedObject var model: VideoDetailSwiftUIContainerModel
     @ObservedObject var rotationCoordinator: PlaybackRotationCoordinator
     let viewModel: VideoDetailViewModel
+    let layout: VideoDetailShellLayout
     let size: CGSize
-    let safeAreaTop, safeAreaBottom, safeAreaLeading, safeAreaTrailing: CGFloat
     let allowsInlineChapters: Bool
     let dependencies: AppDependencies
     let runtimeSettings: VideoDetailRuntimeSettingsStore
@@ -1606,22 +1633,19 @@ struct VideoRotationFrameReportFloatingWindow: View {
     var onReturnToOrigin: (() -> Void)? = nil
     var onMinimizeToInAppMiniPlayer: (() -> Void)? = nil
     var body: some View {
-        let layout = model.layout(
-            in: size, safeAreaTop: safeAreaTop, safeAreaBottom: safeAreaBottom, safeAreaLeading: safeAreaLeading,
-            safeAreaTrailing: safeAreaTrailing, horizontalSizeClass: horizontalSizeClass,
-            rotationCoordinator: rotationCoordinator)
         let suppressesRotationAnimation = rotationCoordinator.isTransitioning || layout.usesFullscreenLayout
         let isMiniPlayerTransferred = model.isTransferredToSystemMiniPlayer || viewModel.didTransferToSystemMiniPlayer
+        let suppressesSurfaceBinding = isMiniPlayerTransferred || viewModel.isSurfaceBindingSuppressedForExit
         let isCompactInlineSurface =
             layout.adaptiveMode == .compactStacked && !layout.usesFullscreenLayout
-            && model.surfacePlayerViewModel != nil && !isMiniPlayerTransferred
+            && model.surfacePlayerViewModel != nil && !suppressesSurfaceBinding
         ZStack(alignment: .topLeading) {
             if !isCompactInlineSurface {
                 Color.black.frame(width: layout.playerStageFrame.width, height: layout.playerStageFrame.height)
                     .position(x: layout.playerStageFrame.midX, y: layout.playerStageFrame.midY).allowsHitTesting(false)
                     .disablingRotationTransaction(suppressesRotationAnimation).zIndex(1)
             }
-            if let playerViewModel = model.surfacePlayerViewModel, !isMiniPlayerTransferred {
+            if let playerViewModel = model.surfacePlayerViewModel, !suppressesSurfaceBinding {
                 let pageColorScheme = appContentColorScheme ?? inheritedColorScheme
                 VideoDetailShellSurfaceRepresentable(
                     playerViewModel: playerViewModel, detailViewModel: viewModel, dependencies: dependencies,
@@ -1657,7 +1681,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 ).position(x: layout.playerFrame.midX, y: layout.playerFrame.midY).disablingRotationTransaction(
                     suppressesRotationAnimation
                 ).zIndex(2)
-            } else if isMiniPlayerTransferred {
+            } else if suppressesSurfaceBinding {
                 let transitionCoverURL =
                     viewModel.playbackTransitionFallbackCoverURL ?? viewModel.playbackTransitionCoverURL()
                 ZStack {
@@ -1696,7 +1720,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 ).disablingRotationTransaction(suppressesRotationAnimation).zIndex(2)
             }
             if let session = viewModel.portraitFeed, viewModel.isPortraitFeedPresentationActive,
-                !isMiniPlayerTransferred, !rotationCoordinator.layoutLandscape
+                !suppressesSurfaceBinding, !rotationCoordinator.layoutLandscape
             {
                 PortraitFeedRecoveryOverlay(
                     store: viewModel.playbackRenderStore.placeholderStore, session: session,
@@ -1888,10 +1912,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
                         .zIndex(1)
                 }
                 VideoDetailInteractivePlayerLayer(
-                    model: model, rotationCoordinator: rotationCoordinator, viewModel: viewModel, size: proxy.size,
-                    safeAreaTop: model.rootSafeAreaInsets.top, safeAreaBottom: model.rootSafeAreaInsets.bottom,
-                    safeAreaLeading: model.rootSafeAreaInsets.left, safeAreaTrailing: model.rootSafeAreaInsets.right,
-                    allowsInlineChapters: allowsInlineChapters, dependencies: dependencies, runtimeSettings: runtimeSettings,
+                    model: model, rotationCoordinator: rotationCoordinator, viewModel: viewModel, layout: layout,
+                    size: proxy.size, allowsInlineChapters: allowsInlineChapters, dependencies: dependencies,
+                    runtimeSettings: runtimeSettings,
                     onShowMoreControls: onShowMoreControls, onDismissMoreControls: onDismissMoreControls,
                     onRequestFullscreen: onRequestFullscreen, onExitFullscreen: onExitFullscreen,
                     onToggleDanmaku: onToggleDanmaku, onShowDanmakuSettings: onShowDanmakuSettings,
@@ -3011,6 +3034,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         }
         didRegisterNavigationStopCompletion = false
         contentController.viewModel.clearExitingVideoDetailRoute()
+        contentController.contentModel.syncSurfacePlayerBindingIfNeeded()
         reassertPortraitFeedPresentationIfNeeded()
         rotationCoordinator.activate(
             isLandscape: resolvedLandscapeForRecovery, isPortraitFullscreen: rotationCoordinator.isPortraitFullscreen)
@@ -3197,6 +3221,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 if context.isCancelled {
                     self?.didRegisterNavigationStopCompletion = false
                     self?.contentController.viewModel.clearExitingVideoDetailRoute()
+                    self?.contentController.contentModel.syncSurfacePlayerBindingIfNeeded()
                 }
             }
         } else {
@@ -3206,6 +3231,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             guard !context.isCancelled else {
                 self?.didRegisterNavigationStopCompletion = false
                 self?.contentController.viewModel.clearExitingVideoDetailRoute()
+                self?.contentController.contentModel.syncSurfacePlayerBindingIfNeeded()
                 return
             }
             finish()

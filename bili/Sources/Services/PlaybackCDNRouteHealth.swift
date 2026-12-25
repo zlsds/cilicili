@@ -1,4 +1,35 @@
 import Foundation
+import os
+#if canImport(UIKit)
+    import UIKit
+#endif
+
+private nonisolated final class PlaybackNetworkAddressFamilyPreferenceCache: @unchecked Sendable {
+    static let shared = PlaybackNetworkAddressFamilyPreferenceCache()
+    private static let storageKey = "cc.bili.playback.networkAddressFamilyPreference.v1"
+    private struct CacheState {
+        var version: UInt64 = 0
+        var preference: PlaybackNetworkAddressFamilyPreference?
+    }
+    private let state = OSAllocatedUnfairLock(initialState: CacheState())
+    func current() -> PlaybackNetworkAddressFamilyPreference {
+        let version = BiliStandardUserDefaultsVersion.shared.current
+        if let cached = state.withLock({ $0.version == version ? $0.preference : nil }) {
+            return cached
+        }
+        let resolved =
+            UserDefaults.standard.string(forKey: Self.storageKey)
+            .flatMap(PlaybackNetworkAddressFamilyPreference.init(rawValue:)) ?? .automatic
+        state.withLock {
+            $0.version = version
+            $0.preference = resolved
+        }
+        return resolved
+    }
+    func invalidate() {
+        state.withLock { $0.preference = nil }
+    }
+}
 
 nonisolated struct PlaybackCDNRouteHealthSample: Codable, Equatable, Sendable {
     let host: String
@@ -27,13 +58,15 @@ nonisolated struct PlaybackCDNRouteHealthScope: Equatable, Sendable {
     }
 
     static func current(networkClass: PlaybackEnvironment.NetworkClass) -> PlaybackCDNRouteHealthScope {
-        let family =
-            UserDefaults.standard.string(forKey: "cc.bili.playback.networkAddressFamilyPreference.v1")
-            .flatMap(PlaybackNetworkAddressFamilyPreference.init(rawValue:)) ?? .automatic
+        let family = PlaybackNetworkAddressFamilyPreferenceCache.shared.current()
         return PlaybackCDNRouteHealthScope(
             networkClass: networkClass.rawValue,
             protocolFamily: family.rawValue,
             networkGeneration: NetworkPathSnapshot.shared.networkGeneration)
+    }
+
+    static func invalidateAddressFamilyCache() {
+        PlaybackNetworkAddressFamilyPreferenceCache.shared.invalidate()
     }
 
     static func forNetworkClass(_ networkClass: PlaybackEnvironment.NetworkClass) -> PlaybackCDNRouteHealthScope {
@@ -328,16 +361,34 @@ nonisolated enum PlaybackCDNStartupEvidencePolicy {
 
 nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
     static let shared = PlaybackCDNRouteHealthStore()
+    private static let persistDebounceNanoseconds: UInt64 = 5_000_000_000
     private let lock = NSLock()
     private let storeURL: URL
     private var model = PlaybackCDNRouteHealthModel()
     private var hasLoadedStore = false
     private var persistTask: Task<Void, Never>?
     private var persistDirty = false
+    private var backgroundObserver: NSObjectProtocol?
 
     init(directory: URL? = nil) {
         let defaultDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         storeURL = (directory ?? defaultDirectory).appendingPathComponent("PlaybackCDNRouteHealth-v3.json")
+        #if canImport(UIKit)
+            if directory == nil {
+                backgroundObserver = NotificationCenter.default.addObserver(
+                    forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil
+                ) { [weak self] _ in
+                    self?.flushPendingPersistAsync()
+                }
+            }
+        #endif
+    }
+
+    deinit {
+        if let backgroundObserver {
+            NotificationCenter.default.removeObserver(backgroundObserver)
+        }
+        persistTask?.cancel()
     }
 
     func preload() {
@@ -467,22 +518,49 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
         }
     }
 
+    func flushPendingPersist() {
+        let pendingTask = lock.withLock { () -> Task<Void, Never>? in
+            let task = persistTask
+            persistTask = nil
+            return task
+        }
+        pendingTask?.cancel()
+        persistDirtySnapshotIfNeeded()
+    }
+
+    private func flushPendingPersistAsync() {
+        let shouldFlush = lock.withLock { () -> Bool in
+            guard persistDirty else { return false }
+            persistTask?.cancel()
+            persistTask = nil
+            return true
+        }
+        guard shouldFlush else { return }
+        let store = self
+        Task.detached(priority: .utility) {
+            store.persistDirtySnapshotIfNeeded()
+        }
+    }
+
+    private func persistDirtySnapshotIfNeeded() {
+        let snapshot = lock.withLock { () -> PlaybackCDNRouteHealthModel? in
+            guard persistDirty else { return nil }
+            persistDirty = false
+            return model
+        }
+        guard let snapshot else { return }
+        try? FileManager.default.createDirectory(
+            at: storeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? JSONEncoder().encode(snapshot).write(to: storeURL, options: .atomic)
+    }
+
     private func schedulePersist() {
         guard lock.withLock({ persistTask == nil }) else { return }
         let store = self
-        let storeURL = storeURL
         let task = Task.detached(priority: .utility) {
-            try? await Task.sleep(nanoseconds: 700_000_000)
-            let snapshot = store.lock.withLock { () -> PlaybackCDNRouteHealthModel? in
-                guard store.persistDirty else { return nil }
-                store.persistDirty = false
-                return store.model
-            }
-            if let snapshot {
-                try? FileManager.default.createDirectory(
-                    at: storeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? JSONEncoder().encode(snapshot).write(to: storeURL, options: .atomic)
-            }
+            try? await Task.sleep(nanoseconds: Self.persistDebounceNanoseconds)
+            guard !Task.isCancelled else { return }
+            store.persistDirtySnapshotIfNeeded()
             let reschedule = store.lock.withLock { () -> Bool in
                 store.persistTask = nil
                 return store.persistDirty

@@ -1542,7 +1542,9 @@ struct VideoDetailShellRepresentable: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> VideoDetailRotationBridgeViewController {
         let libraryStore = dependencies.libraryStore
         let settingsStore = runtimeSettings
-        DispatchQueue.main.async { settingsStore.bind(libraryStore) }
+        if !settingsStore.isBound {
+            DispatchQueue.main.async { settingsStore.bind(libraryStore) }
+        }
         let systemChromeVisibility = $hidesSystemChrome
         let inlineOverlayBottomToolbarHidden = $hidesBottomToolbarForInlineOverlay
         let adaptiveStatusBarStyle = $usesAdaptiveStatusBarStyle
@@ -1645,16 +1647,36 @@ struct VideoDetailVerticalToolbarTabButton: View {
 }
 
 @MainActor private struct VideoDetailSplitVerticalScrollHost<Content: View>: UIViewRepresentable {
-    let contentIdentity: String
+    struct ContentConfiguration: Equatable {
+        let contentIdentity: String
+        let layoutWidth: CGFloat
+        let bottomInset: CGFloat
+        let standardHorizontalInset: CGFloat
+        let contentRevision: Int
+        let mountsSecondaryContent: Bool
+        let runtimeSettingsSnapshot: VideoDetailRuntimeSettingsSnapshot
+        let colorScheme: ColorScheme
+        let appContentColorScheme: ColorScheme?
+        let appThemeTintColor: Color
+        let coverAspectRatio: VideoCoverAspectRatio
+        let actionButtonStyle: VideoDetailActionButtonStyle
+        let showsActionCounts: Bool
+        let suppressesInteractiveContentActions: Bool
+    }
+    let contentConfiguration: ContentConfiguration
     let onNearBottom: (() -> Void)?
     let content: Content
-    init(contentIdentity: String = "", onNearBottom: (() -> Void)? = nil, @ViewBuilder content: () -> Content) {
-        self.contentIdentity = contentIdentity
+    init(
+        contentConfiguration: ContentConfiguration,
+        onNearBottom: (() -> Void)? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.contentConfiguration = contentConfiguration
         self.onNearBottom = onNearBottom
         self.content = content()
     }
     func makeCoordinator() -> Coordinator {
-        Coordinator(rootView: content, contentIdentity: contentIdentity, onNearBottom: onNearBottom)
+        Coordinator(rootView: content, contentConfiguration: contentConfiguration, onNearBottom: onNearBottom)
     }
     func makeUIView(context: Context) -> VideoDetailEdgeEffectScrollView {
         let scrollView = VideoDetailEdgeEffectScrollView(frame: .zero)
@@ -1681,7 +1703,8 @@ struct VideoDetailVerticalToolbarTabButton: View {
         return scrollView
     }
     func updateUIView(_ scrollView: VideoDetailEdgeEffectScrollView, context: Context) {
-        context.coordinator.update(contentIdentity: contentIdentity, onNearBottom: onNearBottom, rootView: content)
+        context.coordinator.update(
+            contentConfiguration: contentConfiguration, onNearBottom: onNearBottom, rootView: content)
     }
     static func dismantleUIView(_ scrollView: VideoDetailEdgeEffectScrollView, coordinator: Coordinator) {
         scrollView.delegate = nil
@@ -1691,29 +1714,34 @@ struct VideoDetailVerticalToolbarTabButton: View {
     @MainActor final class Coordinator: NSObject, UIScrollViewDelegate {
         let hostingController: UIHostingController<Content>
         var onNearBottom: (() -> Void)?
-        private var contentIdentity: String
+        private var contentConfiguration: ContentConfiguration
         private var hasUserScrolled = false
         private var isUpdatingView = false
         private var lastNearBottomTriggerContentHeight: CGFloat?
-        init(rootView: Content, contentIdentity: String, onNearBottom: (() -> Void)?) {
+        init(rootView: Content, contentConfiguration: ContentConfiguration, onNearBottom: (() -> Void)?) {
             let controller = UIHostingController(rootView: rootView)
             controller.sizingOptions = [.intrinsicContentSize]
             controller.safeAreaRegions = []
             controller.view.backgroundColor = .clear
             self.hostingController = controller
-            self.contentIdentity = contentIdentity
+            self.contentConfiguration = contentConfiguration
             self.onNearBottom = onNearBottom
             super.init()
         }
-        func update(contentIdentity: String, onNearBottom: (() -> Void)?, rootView: Content) {
+        func update(
+            contentConfiguration: ContentConfiguration,
+            onNearBottom: (() -> Void)?,
+            rootView: Content
+        ) {
             isUpdatingView = true
             defer { isUpdatingView = false }
             self.onNearBottom = onNearBottom
-            if self.contentIdentity != contentIdentity {
-                self.contentIdentity = contentIdentity
+            guard self.contentConfiguration != contentConfiguration else { return }
+            if self.contentConfiguration.contentIdentity != contentConfiguration.contentIdentity {
                 hasUserScrolled = false
                 lastNearBottomTriggerContentHeight = nil
             }
+            self.contentConfiguration = contentConfiguration
             hostingController.rootView = rootView
             hostingController.view.invalidateIntrinsicContentSize()
         }
@@ -1769,14 +1797,29 @@ struct VideoDetailSplitDetailPane: View {
         !state.suppressesInteractiveContentActions && state.contentTapGuard.shouldAllowContentTap()
     }
     var body: some View {
-        let _ = updateGate.revision
+        let contentRevision = updateGate.revision
         let mountsSecondaryContent =
             !runtimeSettings.defersVideoDetailSecondaryContent || state.mountsSecondaryContent
-        VideoDetailSplitVerticalScrollHost(
+        let contentConfiguration = VideoDetailSplitVerticalScrollHost<AnyView>.ContentConfiguration(
             contentIdentity: viewModel.detail.bvid,
+            layoutWidth: layoutWidth,
+            bottomInset: bottomInset,
+            standardHorizontalInset: standardHorizontalInset,
+            contentRevision: contentRevision,
+            mountsSecondaryContent: mountsSecondaryContent,
+            runtimeSettingsSnapshot: runtimeSettings.snapshot,
+            colorScheme: appContentColorScheme ?? colorScheme,
+            appContentColorScheme: appContentColorScheme,
+            appThemeTintColor: appThemeTintColor,
+            coverAspectRatio: dependencies.libraryStore.videoCoverAspectRatio,
+            actionButtonStyle: actionButtonStyle,
+            showsActionCounts: showsActionCounts,
+            suppressesInteractiveContentActions: state.suppressesInteractiveContentActions)
+        VideoDetailSplitVerticalScrollHost(
+            contentConfiguration: contentConfiguration,
             onNearBottom: { [weak viewModel] in viewModel?.loadMoreRelatedIfNeeded() }
         ) {
-            VStack(alignment: .leading, spacing: PlaybackDetailContentMetrics.spacing) {
+            AnyView(VStack(alignment: .leading, spacing: PlaybackDetailContentMetrics.spacing) {
                 VideoDetailLoadedDetailContentPage(
                     viewModel: viewModel, detail: viewModel.detail, layoutWidth: layoutWidth,
                     mountsSecondaryContent: mountsSecondaryContent, runtimeSettings: runtimeSettings.snapshot,
@@ -1801,7 +1844,7 @@ struct VideoDetailSplitDetailPane: View {
             .environment(\.videoCoverAspectRatio, dependencies.libraryStore.videoCoverAspectRatio)
             .environment(\.shouldAllowVideoRouteTap, { allowsContentTap })
             .environment(\.openVideoOwnerRouteAction, openVideoOwnerRoute)
-            .environment(\.commentContentOwnerMID, viewModel.detail.owner?.mid)
+            .environment(\.commentContentOwnerMID, viewModel.detail.owner?.mid))
         }
         .background(VideoDetailTheme.background)
         .allowsHitTesting(!state.suppressesInteractiveContentActions)

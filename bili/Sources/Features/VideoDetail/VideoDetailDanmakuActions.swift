@@ -44,6 +44,7 @@ extension VideoDetailViewModel {
             self.scheduleDanmakuSegments(cid: cid, around: currentPlaybackTime, force: false, generation: generation)
         }
     }
+    private static let danmakuCachedStartupReleaseCapNanoseconds: UInt64 = 650_000_000
     private func prefetchInitialDanmakuSegmentIfEligible(cid: Int, around playbackTime: TimeInterval, generation: Int) {
         danmakuPrefetchTask?.cancel()
         let initialSegment = danmakuSegmentIndex(for: playbackTime)
@@ -56,7 +57,14 @@ extension VideoDetailViewModel {
                 guard let self, !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation,
                     self.selectedCID == cid, self.isDanmakuEnabled, self.danmakuLoadGeneration == generation
                 else { return }
-                self.scheduleDanmakuSegments(cid: cid, around: playbackTime, force: false, generation: generation)
+                let release = await self.waitForPlaybackStartupReleaseBounded(
+                    acceptsFailure: false, timeoutNanoseconds: Self.danmakuCachedStartupReleaseCapNanoseconds)
+                guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation,
+                    self.selectedCID == cid, self.isDanmakuEnabled, self.danmakuLoadGeneration == generation,
+                    release == .firstFrame || self.stablePlayerViewModel?.hasPresentedPlayback == true
+                else { return }
+                let currentPlaybackTime = self.stablePlayerViewModel?.currentTime ?? playbackTime
+                self.scheduleDanmakuSegments(cid: cid, around: currentPlaybackTime, force: false, generation: generation)
                 return
             }
             guard !conservative else { return }

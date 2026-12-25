@@ -1016,19 +1016,28 @@ extension VideoDetailViewModel {
         variant: PlayVariant, resumeCandidate: PlaybackResumeCandidate, playerViewModel: PlayerStateViewModel,
         firstFrameElapsedMilliseconds: Int
     ) {
-        let detailElapsed = elapsedMilliseconds(since: detailLoadStartTime)
+        let totalElapsed = elapsedMilliseconds(since: detailLoadStartTime)
+        let detailElapsed = detailLoadElapsedMilliseconds ?? totalElapsed
+        let historyGateElapsed = Self.takeStartupHistoryGateElapsed(for: self)
         let playURLElapsed = playURLElapsedMilliseconds ?? elapsedMilliseconds(since: playURLLoadStartTime)
         let prepareElapsed = playerViewModel.prepareElapsedMilliseconds
         let playbackElapsed = playerViewModel.firstFrameElapsedMilliseconds ?? firstFrameElapsedMilliseconds
         let cdnPreference = libraryStore.effectivePlaybackCDNPreference
         let resumeText = resumeCandidate.time > 0.25 ? String(format: "%.2fs", resumeCandidate.time) : "none"
-        let summary = [
+        var summaryParts = [
             "detail=\(formattedMilliseconds(detailElapsed))", "playurl=\(formattedMilliseconds(playURLElapsed))",
             "prepare=\(formattedMilliseconds(prepareElapsed))", "firstFrame=\(formatMilliseconds(playbackElapsed))",
+        ]
+        if let totalElapsed { summaryParts.append("total=\(formatMilliseconds(totalElapsed))") }
+        if let historyGateElapsed, historyGateElapsed > 0 {
+            summaryParts.append("historyGateMs=\(historyGateElapsed)")
+        }
+        summaryParts.append(contentsOf: [
             "resume=\(resumeText)", "cid=\(selectedCID ?? 0)", "source=\(lastPlayURLSource ?? "-")",
             "q=\(variant.quality)", "targetQ=\(targetPlaybackPreferredQuality ?? 0)", "cdn=\(cdnPreference.rawValue)",
             "network=\(PlaybackEnvironment.current.networkClass.performanceSampleKey)",
-        ].joined(separator: " ")
+        ])
+        let summary = summaryParts.joined(separator: " ")
         PlayerMetricsLog.signpostEvent("VideoDetailStartupBreakdown", message: summary)
         PlayerMetricsLog.logger.info(
             "startupBreakdown bvid=\(self.detail.bvid, privacy: .public) \(summary, privacy: .public)")
@@ -1131,6 +1140,26 @@ extension VideoDetailViewModel {
                     waiter.continuation.resume(returning: nil)
                 }
             }
+        }
+    }
+    func waitForPlaybackStartupReleaseBounded(
+        acceptsFailure: Bool, timeoutNanoseconds: UInt64
+    ) async -> VideoDetailPlaybackStartupRelease? {
+        guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation else { return nil }
+        if let release = immediatePlaybackStartupRelease(acceptsFailure: acceptsFailure) { return release }
+        guard timeoutNanoseconds > 0 else { return nil }
+        return await withTaskGroup(of: VideoDetailPlaybackStartupRelease?.self) { group in
+            group.addTask { [weak self] in
+                guard let self else { return nil }
+                return await self.waitForPlaybackStartupRelease(acceptsFailure: acceptsFailure)
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
         }
     }
     func waitForWatchLaterLoadRelease() async -> Bool {

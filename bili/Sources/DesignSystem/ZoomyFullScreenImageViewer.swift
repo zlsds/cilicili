@@ -1323,9 +1323,9 @@ struct ZoomyAnimatedImageDecodeBudget: Equatable {
 
 nonisolated enum ZoomyTemporaryMediaMaintenance {
     static let temporaryDirectoryName = "ZoomyMedia"
-    static let maximumTemporaryFileAge: TimeInterval = 24 * 60 * 60
+    static let maximumTemporaryFileAge: TimeInterval = 6 * 60 * 60
     static let maximumTemporaryFileCount = 48
-    static let maximumTemporaryFileBytes = 160 * 1_024 * 1_024
+    static let maximumTemporaryFileBytes = 48 * 1_024 * 1_024
     static func defaultDirectory() -> URL {
         URL.temporaryDirectory.appending(path: temporaryDirectoryName, directoryHint: .isDirectory)
     }

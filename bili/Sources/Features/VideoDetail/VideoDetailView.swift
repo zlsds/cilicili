@@ -1137,7 +1137,19 @@ private struct VideoDetailViewContentResolver: View {
             onNavigateBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin
         ).ignoresSafeArea().onChange(of: commentComposerRequestID) { _, _ in openCommentComposer(for: nil) }.onChange(
             of: danmakuComposerRequestID
-        ) { _, _ in openDanmakuComposer() }.onReceive(
+        ) { _, _ in openDanmakuComposer() }.onChange(of: selectedContentTab) { _, tab in
+            let isVisible = tab == .comments || splitColumnOverlay.isSplitColumnMode
+            viewModel.setCommentsVisibility(isVisible)
+            if isVisible {
+                viewModel.beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: false)
+            }
+        }.onChange(of: splitColumnOverlay.isSplitColumnMode) { _, isSplit in
+            let isVisible = selectedContentTab == .comments || isSplit
+            viewModel.setCommentsVisibility(isVisible)
+            if isVisible {
+                viewModel.beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: false)
+            }
+        }.onReceive(
             viewModel.$transientFeedbackToast.removeDuplicates()
         ) { toast in if let toast { showDanmakuToast(toast.message) } }.modifier(
             PortraitCommentsModifier(presentation: viewModel.portraitComments, viewModel: viewModel)
@@ -1592,6 +1604,16 @@ struct VideoDetailView: View {
             .environment(\.navigationHistoryBackAction, popOneVideoLevel).environment(
                 \.navigationHistoryReturnToOriginAction, returnToVideoOrigin)
     }
+    private static func isInitialTwoColumnSplit(isPortraitFeed: Bool) -> Bool {
+        guard !isPortraitFeed, let window = UIApplication.shared.videoDetailKeyWindow else { return false }
+        let horizontalSizeClass: UserInterfaceSizeClass? =
+            window.traitCollection.horizontalSizeClass == .compact ? .compact : .regular
+        return AdaptiveLayoutPolicy.videoDetailMode(
+            containerSize: window.bounds.size,
+            horizontalSizeClass: horizontalSizeClass,
+            isFullscreenActive: false,
+            adaptiveEnabled: true) == .twoColumnSplit
+    }
     private func configureInitial() {
         runtimeSettings.bind(dependencies.libraryStore)
         if !hasAppliedInitialDefaultTab {
@@ -1610,7 +1632,10 @@ struct VideoDetailView: View {
             returnsToPortraitSwipeFeedOnPop: returnsToPortraitSwipeFeedOnPop,
             initialPortraitDetailResumeTime: initialPortraitDetailResumeTime)
         if let viewModel = holder.viewModel {
-            if presentationState.selectedContentTab == .comments {
+            let isTwoColumnSplit = Self.isInitialTwoColumnSplit(isPortraitFeed: portraitFeed != nil)
+            let isCommentsVisible = presentationState.selectedContentTab == .comments || isTwoColumnSplit
+            viewModel.setCommentsVisibility(isCommentsVisible)
+            if isCommentsVisible {
                 viewModel.beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: false)
             }
             viewModel.beginInitialLoadIfNeeded()

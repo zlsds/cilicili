@@ -1270,6 +1270,7 @@ struct VideoDetailNativeContentTabView<Content: View>: View {
     let slideView = UIView()
     let scrollView: VideoDetailEdgeEffectScrollView
     let touchTravelObserver: VideoDetailTouchTravelObserverGestureRecognizer
+    var onRemovedFromWindow: (() -> Void)?
     init(scrollView: VideoDetailEdgeEffectScrollView, contentTapGuard: VideoDetailContentTapGuard?) {
         self.scrollView = scrollView
         self.touchTravelObserver = VideoDetailTouchTravelObserverGestureRecognizer(tapGuard: contentTapGuard)
@@ -1289,6 +1290,12 @@ struct VideoDetailNativeContentTabView<Content: View>: View {
         ])
     }
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            onRemovedFromWindow?()
+        }
+    }
     override func layoutSubviews() {
         super.layoutSubviews()
         sheetChrome.layoutDidChange(bounds: bounds)
@@ -1350,6 +1357,9 @@ struct VideoDetailNativeContentTabView<Content: View>: View {
         coordinator.hostingController = hostingController
         coordinator.sheetChrome = container.sheetChrome
         coordinator.tabSwipeDriver = tabSwipeDriver
+        container.onRemovedFromWindow = { [weak coordinator] in
+            coordinator?.releaseImageLoadSuppression()
+        }
         registerDetailViewsIfNeeded(container: container, scrollView: scrollView, coordinator: coordinator)
         coordinator.update(
             scrollView: scrollView, tab: tab, scrollAdjustment: scrollAdjustment,
@@ -1411,6 +1421,7 @@ struct VideoDetailNativeContentTabView<Content: View>: View {
         }
     }
     static func dismantleUIView(_ container: VideoDetailInteractiveScrollContainerView, coordinator: Coordinator) {
+        container.onRemovedFromWindow = nil
         container.touchTravelObserver.tapGuard = nil
         container.slideView.removeGestureRecognizer(container.touchTravelObserver)
         container.sheetChrome.configureBottomEdgeEffect(enabled: false, isActiveContent: false)
@@ -1418,6 +1429,7 @@ struct VideoDetailNativeContentTabView<Content: View>: View {
         coordinator.sheetChrome = nil
         coordinator.tabSwipeDriver?.unregisterDetailViews(slideView: container.slideView)
         coordinator.tabSwipeDriver = nil
+        coordinator.releaseImageLoadSuppression()
         container.scrollView.delegate = nil
         coordinator.hostingController?.view.removeFromSuperview()
         coordinator.hostingController = nil
@@ -1471,6 +1483,49 @@ struct VideoDetailNativeContentTabView<Content: View>: View {
         private var isReportScheduled = false
         private var hasUserScrolled = false
         private var isUpdatingView = false
+        private let suppressionScopeID = UUID()
+        private var lastPhase: ScrollPhase = .idle
+        private var isImageLoadSuppressed = false
+        private var suppressionUpdateTask: Task<Void, Never>?
+        private var pendingSuppressedState: Bool?
+        isolated deinit {
+            let scope = suppressionScopeID
+            let previousTask = suppressionUpdateTask
+            Task {
+                await previousTask?.value
+                await RemoteImageLoadSuppressionGate.shared.setSuppressed(false, for: scope)
+            }
+        }
+        private func enqueueImageLoadSuppression(_ isSuppressed: Bool) {
+            pendingSuppressedState = isSuppressed
+            guard suppressionUpdateTask == nil else { return }
+            let scope = suppressionScopeID
+            suppressionUpdateTask = Task { @MainActor [weak self] in
+                while let next = self?.consumePendingSuppressedState() {
+                    await RemoteImageLoadSuppressionGate.shared.setSuppressed(next, for: scope)
+                }
+                self?.suppressionUpdateTask = nil
+            }
+        }
+        private func consumePendingSuppressedState() -> Bool? {
+            let next = pendingSuppressedState
+            pendingSuppressedState = nil
+            return next
+        }
+        func releaseImageLoadSuppression() {
+            lastPhase = .idle
+            isImageLoadSuppressed = false
+            enqueueImageLoadSuppression(false)
+        }
+        private func reportPhase(_ phase: ScrollPhase) {
+            guard phase != lastPhase || phase == .interacting else { return }
+            lastPhase = phase
+            if let tab { onScrollPhaseChange?(tab, phase) }
+            let shouldSuppress = FastScrollImageLoadSuppressionPolicy.suppressesNetworkLoads(phase: phase)
+            guard shouldSuppress != isImageLoadSuppressed else { return }
+            isImageLoadSuppressed = shouldSuppress
+            enqueueImageLoadSuppression(shouldSuppress)
+        }
         fileprivate func update(
             scrollView: UIScrollView, tab: VideoDetailContentTab, scrollAdjustment: VideoDetailScrollAdjustment?,
             onScrollOffsetChange: ((VideoDetailContentTab, CGFloat) -> Void)?,
@@ -1481,6 +1536,7 @@ struct VideoDetailNativeContentTabView<Content: View>: View {
             isUpdatingView = true
             defer { isUpdatingView = false }
             let tabChanged = self.tab != tab
+            let wasActiveContent = self.isActiveContent
             let contentRevisionChanged = self.contentConfiguration?.contentRevision != contentConfiguration.contentRevision
             self.tab = tab
             self.onScrollOffsetChange = onScrollOffsetChange
@@ -1488,6 +1544,11 @@ struct VideoDetailNativeContentTabView<Content: View>: View {
             self.onNearBottom = onNearBottom
             self.isActiveContent = isActiveContent
             self.contentConfiguration = contentConfiguration
+            if (!isActiveContent && (wasActiveContent || isImageLoadSuppressed || lastPhase != .idle || suppressionUpdateTask != nil))
+                || (!scrollView.isTracking && !scrollView.isDecelerating && isImageLoadSuppressed)
+            {
+                releaseImageLoadSuppression()
+            }
             if tabChanged || contentRevisionChanged {
                 lastNearBottomTriggerContentHeight = nil
             }
@@ -1510,10 +1571,10 @@ struct VideoDetailNativeContentTabView<Content: View>: View {
             applyVirtualScrollOffset(scrollAdjustment.offset, to: scrollView)
         }
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-            guard let tab else { return }
+            guard tab != nil else { return }
             hasUserScrolled = true
             sheetChrome?.handleInnerWillBeginDragging(scrollView)
-            onScrollPhaseChange?(tab, .tracking)
+            reportPhase(.interacting)
         }
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard !isApplyingScrollAdjustment, let tab else { return }
@@ -1559,9 +1620,9 @@ struct VideoDetailNativeContentTabView<Content: View>: View {
             onNearBottom()
         }
         func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
-            guard let tab else { return }
+            guard tab != nil else { return }
             if !decelerate { sheetChrome?.handleInnerDidEndScroll() }
-            onScrollPhaseChange?(tab, decelerate ? .decelerating : .idle)
+            reportPhase(decelerate ? .decelerating : .idle)
         }
         func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
             guard let tab else { return }
@@ -1572,9 +1633,26 @@ struct VideoDetailNativeContentTabView<Content: View>: View {
             let clampedOffsetY = min(max(minY, scrollView.contentOffset.y), maxOffsetY)
             applyVirtualScrollOffset(max(0, clampedOffsetY - minY), to: scrollView)
             if hasUserScrolled { reportScrollOffset(tab: tab, offset: virtualScrollOffset, immediately: true) }
-            onScrollPhaseChange?(tab, .idle)
+            reportPhase(.idle)
+        }
+        func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+            guard tab != nil else { return }
+            sheetChrome?.handleInnerDidEndScroll()
+            reportPhase(.idle)
+        }
+        func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
+            guard let tab else { return }
+            sheetChrome?.handleInnerDidEndScroll()
+            let minY = -scrollView.contentInset.top
+            let maxOffsetY = max(
+                minY, scrollView.contentSize.height + scrollView.contentInset.bottom - scrollView.bounds.height)
+            let clampedOffsetY = min(max(minY, scrollView.contentOffset.y), maxOffsetY)
+            applyVirtualScrollOffset(max(0, clampedOffsetY - minY), to: scrollView)
+            if hasUserScrolled { reportScrollOffset(tab: tab, offset: virtualScrollOffset, immediately: true) }
+            reportPhase(.idle)
         }
         func alignVirtualScrollOffsetForSwipe(_ offset: CGFloat, in scrollView: UIScrollView) {
+            releaseImageLoadSuppression()
             applyVirtualScrollOffset(offset, to: scrollView)
         }
         private func applyVirtualScrollOffset(_ offset: CGFloat, to scrollView: UIScrollView) {

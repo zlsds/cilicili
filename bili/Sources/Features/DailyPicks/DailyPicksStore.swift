@@ -89,6 +89,9 @@ nonisolated final class DailyPicksDiskStore: @unchecked Sendable {
     static let historyArchiveRetentionSeconds: TimeInterval = 90 * 86_400
     static let minimumSampleSpacingSeconds: TimeInterval = 30 * 60
 
+    static let globalPlaybackWriteDebounceSeconds: TimeInterval = 15.0
+    static let defaultWriteDebounceSeconds: TimeInterval = 0.15
+
     private let directoryURL: URL
     private let fileName = "daily-picks-state-v1.json"
     private let writesSynchronously: Bool
@@ -98,7 +101,8 @@ nonisolated final class DailyPicksDiskStore: @unchecked Sendable {
     private var cachedState: DailyPicksPersistedState?
     private var hasLoadedFromDisk = false
     private var pendingDiskPayload: DailyPicksPersistedState?
-    private var isFlushScheduled = false
+    private var flushWorkItem: DispatchWorkItem?
+    private var scheduledFlushDeadline: DispatchTime?
     private var stateRevision: UInt64 = 0
     private var _diskDecodeCount = 0
     private var lifecycleObserverTokens: [NSObjectProtocol] = []
@@ -155,6 +159,19 @@ nonisolated final class DailyPicksDiskStore: @unchecked Sendable {
     func flushPendingWrites() {
         writeQueue.sync {
             drainPendingDiskWrite()
+        }
+    }
+
+    func prewarmIfNeeded() {
+        lock.lock()
+        let alreadyLoaded = hasLoadedFromDisk
+        lock.unlock()
+        guard !alreadyLoaded else { return }
+        writeQueue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            _ = self.loadStateUnlocked()
+            self.lock.unlock()
         }
     }
 
@@ -295,7 +312,8 @@ nonisolated final class DailyPicksDiskStore: @unchecked Sendable {
             completionRatio: completionRatio,
             kind: .history)
         _ = mergeHistoryAndReconcileWeeklyReports(
-            incomingSignals: [entry], accountMID: accountMID, calendar: calendar, now: now)
+            incomingSignals: [entry], accountMID: accountMID, calendar: calendar, now: now,
+            writeDebounceInterval: Self.globalPlaybackWriteDebounceSeconds)
     }
 
     func loadWeeklyReports(accountMID: Int?) -> [DailyPicksWeeklyReport] {
@@ -330,7 +348,8 @@ nonisolated final class DailyPicksDiskStore: @unchecked Sendable {
         incomingSignals: [DailyPicksSignalEntry],
         accountMID: Int?,
         calendar: Calendar = .current,
-        now: Date = Date()
+        now: Date = Date(),
+        writeDebounceInterval: TimeInterval = DailyPicksDiskStore.defaultWriteDebounceSeconds
     ) -> [DailyPicksWeeklyReport] {
         lock.lock()
         defer { lock.unlock() }
@@ -350,7 +369,7 @@ nonisolated final class DailyPicksDiskStore: @unchecked Sendable {
             calendar: calendar,
             now: now)
         state.weeklyReports = reconciled
-        writeStateUnlocked(state)
+        writeStateUnlocked(state, debounceInterval: writeDebounceInterval)
         return reconciled
             .filter { !$0.isInProgressPreview && $0.accountMID == accountMID }
             .sorted { $0.startDate > $1.startDate }
@@ -627,6 +646,9 @@ nonisolated final class DailyPicksDiskStore: @unchecked Sendable {
         cachedState = DailyPicksPersistedState()
         hasLoadedFromDisk = true
         pendingDiskPayload = nil
+        flushWorkItem?.cancel()
+        flushWorkItem = nil
+        scheduledFlushDeadline = nil
         stateRevision &+= 1
         let revisionAtClear = stateRevision
         let url = stateFileURL
@@ -731,29 +753,42 @@ nonisolated final class DailyPicksDiskStore: @unchecked Sendable {
         return decoded
     }
 
-    private func writeStateUnlocked(_ payload: DailyPicksPersistedState) {
+    private func writeStateUnlocked(
+        _ payload: DailyPicksPersistedState,
+        debounceInterval: TimeInterval = DailyPicksDiskStore.defaultWriteDebounceSeconds
+    ) {
         cachedState = payload
         hasLoadedFromDisk = true
         stateRevision &+= 1
         if writesSynchronously {
             pendingDiskPayload = nil
+            flushWorkItem?.cancel()
+            flushWorkItem = nil
+            scheduledFlushDeadline = nil
             persistPayloadToDisk(payload)
             return
         }
         pendingDiskPayload = payload
-        if !isFlushScheduled {
-            isFlushScheduled = true
-            writeQueue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                self?.drainPendingDiskWrite()
-            }
+        let targetDeadline = DispatchTime.now() + max(debounceInterval, 0)
+        if let existingDeadline = scheduledFlushDeadline, existingDeadline <= targetDeadline {
+            return
         }
+        flushWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.drainPendingDiskWrite()
+        }
+        flushWorkItem = workItem
+        scheduledFlushDeadline = targetDeadline
+        writeQueue.asyncAfter(deadline: targetDeadline, execute: workItem)
     }
 
     private func drainPendingDiskWrite() {
         lock.lock()
         let payload = pendingDiskPayload
         pendingDiskPayload = nil
-        isFlushScheduled = false
+        flushWorkItem?.cancel()
+        flushWorkItem = nil
+        scheduledFlushDeadline = nil
         lock.unlock()
         if let payload {
             persistPayloadToDisk(payload)

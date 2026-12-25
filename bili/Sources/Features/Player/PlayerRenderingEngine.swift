@@ -727,8 +727,13 @@ enum PlayerMetricsLog {
             PlayerPerformanceCopyTextFormatter.redactedDiagnosticText($0)
         }
         PlayerPerformanceStore.shared.record(event, metricsID: metricsID, title: title, message: safeEnrichedMessage)
+        let safeTitle = title.map {
+            PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(shortTitle($0))
+        }
+        let safeMetricsID = metricsID.contains("://")
+            ? PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(metricsID) : metricsID
         var diagnosticFields = [
-            "event=\(event.title)", "metricsID=\(metricsID)", title.map { "title=\(shortTitle($0))" },
+            "event=\(event.title)", "metricsID=\(safeMetricsID)", safeTitle.map { "title=\($0)" },
             safeEnrichedMessage.map { "message=\($0)" }, ]
         #if DEBUG
             diagnosticFields.insert(traceField, at: 2)
@@ -737,11 +742,13 @@ enum PlayerMetricsLog {
                 startupTraceOrder.removeAll { $0 == metricsID }
             }
         #endif
-        diagnostic(diagnosticFields.compactMap { $0 }.joined(separator: " "))
+        diagnosticRedacted(diagnosticFields.compactMap { $0 }.joined(separator: " "))
     }
     nonisolated static func diagnostic(_ message: String) {
-        let safeMessage = PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message)
-        let line = "\(PlayerDiagnosticsTimestampFormatter.iso8601UTCString()) \(safeMessage)"
+        diagnosticRedacted(PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message))
+    }
+    nonisolated private static func diagnosticRedacted(_ alreadyRedactedMessage: String) {
+        let line = "\(PlayerDiagnosticsTimestampFormatter.iso8601UTCString()) \(alreadyRedactedMessage)"
         Task.detached(priority: .utility) { await PlayerDiagnosticsFileWriter.shared.enqueue(line) }
     }
     nonisolated static func elapsedMilliseconds(since start: CFTimeInterval) -> Double {

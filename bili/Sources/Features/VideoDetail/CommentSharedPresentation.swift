@@ -8,6 +8,7 @@ typealias CommentRowDisplayModel = VideoDetailCommentDisplayModel
 extension EnvironmentValues {
     @Entry var commentContentOwnerMID: Int? = nil
     @Entry var commentLikeTarget: CommentLikeTarget? = nil
+    @Entry var commentInteractionAccountScope: String? = nil
     @Entry var commentModerationContext: CommentModerationContext? = nil
     @Entry var commentActionCoordinator: CommentActionCoordinator? = nil
     @Entry var commentReplyChainProvider: (@MainActor (Comment) -> [Comment])? = nil
@@ -291,6 +292,7 @@ struct CommentLikeButton: View {
         let like: Int?
     }
     @Environment(\.commentLikeTarget) private var target
+    @Environment(\.commentInteractionAccountScope) private var injectedAccountScope
     @Environment(\.commentModerationContext) private var moderationContext
     @Environment(\.commentActionCoordinator) private var coordinator
     @Environment(\.appThemeTintColor) private var appTintColor
@@ -384,6 +386,7 @@ struct CommentLikeButton: View {
         }
     }
     private var interactionAccountScope: String {
+        if let injectedAccountScope { return injectedAccountScope }
         let account = dependencies.sessionStore.credentialSnapshot(
             for: .interaction, multiAccountEnabled: dependencies.libraryStore.multiAccountEnabled)
         return account.accountMID.map(String.init) ?? "guest"
@@ -629,6 +632,9 @@ enum CommentActionModalRoute: Identifiable {
     @Published var blockTarget: CommentModerationTargetPayload?
     @Published var toastMessage: String?
     private var toastTask: Task<Void, Never>?
+    lazy var emoteTapHandler: (BiliEmotePreviewItem) -> Void = { [weak self] item in
+        self?.presentEmotePreview(item)
+    }
     func presentFreeCopy(text: String) { activeModal = .freeCopy(CommentFreeCopyPayload(text: text)) }
     func presentEmotePreview(_ item: BiliEmotePreviewItem) { activeModal = .emotePreview(item) }
     func presentShareCard(_ payload: CommentShareCardPayload) { activeModal = .shareCard(payload) }
@@ -670,9 +676,9 @@ private struct CommentActionModalsModifier: ViewModifier {
             appContentColorScheme: appContentColorScheme,
             inheritedColorScheme: inheritedColorScheme
         )
-        content.environment(\.commentActionCoordinator, coordinator).environment(\.commentEmoteTapHandler) { item in
-            coordinator.presentEmotePreview(item)
-        }.sheet(item: $coordinator.activeModal) { route in
+        content.environment(\.commentActionCoordinator, coordinator).environment(
+            \.commentEmoteTapHandler, coordinator.emoteTapHandler
+        ).sheet(item: $coordinator.activeModal) { route in
             Group {
                 switch route {
                 case .freeCopy(let payload):

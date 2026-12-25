@@ -316,11 +316,10 @@ struct VideoDetailCommentsSectionActions {
 }
 
 private struct ReplyPreviewRow: View {
-    @AppStorage(CommentInteractionSettings.longPressActionsEnabledKey) private var longPressCommentActionsEnabled =
-        false
     @Environment(\.commentContentOwnerMID) private var contentOwnerMID
     let reply: Comment
     var isFullyExpandedInline = false
+    var longPressActionsEnabled = false
     let replyToComment: ((Comment) -> Void)?
     let showReplies: () -> Void
     var body: some View {
@@ -332,18 +331,17 @@ private struct ReplyPreviewRow: View {
             showsLeadingUPBadge: isOwner, showsLinkButtons: false, typographyRole: .metadata,
             leadingNameTypographyRole: .commentPreviewAuthor, onNonLinkTap: showReplies
         ).lineLimit(isFullyExpandedInline ? nil : 2).fixedSize(horizontal: false, vertical: true).commentActionsMenu(
-            longPressEnabled: longPressCommentActionsEnabled, text: reply.content?.message, copyTitle: "复制评论",
+            longPressEnabled: longPressActionsEnabled, text: reply.content?.message, copyTitle: "复制评论",
             replyAction: replyAction, comment: reply)
     }
 }
 
 struct CommentRow: View, Equatable {
-    @AppStorage(CommentInteractionSettings.longPressActionsEnabledKey) private var longPressCommentActionsEnabled =
-        false
     @Environment(\.commentInlineReplyExpandThreshold) private var inlineReplyExpandThreshold
     let item: VideoDetailCommentDisplayItem
     let style: CommentSectionStyle
     var likeButtonTrailingPadding: CGFloat = 0
+    var longPressActionsEnabled = false
     let showReplies: () -> Void
     var showReplyInThread: ((Comment) -> Void)? = nil
     var replyToComment: ((Comment) -> Void)? = nil
@@ -353,14 +351,14 @@ struct CommentRow: View, Equatable {
     static func == (lhs: CommentRow, rhs: CommentRow) -> Bool {
         lhs.item == rhs.item && lhs.style == rhs.style
             && lhs.likeButtonTrailingPadding == rhs.likeButtonTrailingPadding
-            && lhs.longPressCommentActionsEnabled == rhs.longPressCommentActionsEnabled
+            && lhs.longPressActionsEnabled == rhs.longPressActionsEnabled
             && (lhs.showReplyInThread != nil) == (rhs.showReplyInThread != nil)
             && (lhs.replyToComment != nil) == (rhs.replyToComment != nil)
             && (lhs.onExpandText != nil) == (rhs.onExpandText != nil)
     }
     var body: some View {
         let replyAction = replyToComment.map { action in { action(comment) } }
-        let commentTapAction = longPressCommentActionsEnabled ? nil : replyAction
+        let commentTapAction = longPressActionsEnabled ? nil : replyAction
         CommentRowLayout(
             fullRowReplyAction: commentTapAction, fullRowReplyAccessibilityLabel: "回复 \(display.authorName) 的评论"
         ) {
@@ -403,6 +401,7 @@ struct CommentRow: View, Equatable {
                     ForEach(resolution.visibleReplies) { reply in
                         ReplyPreviewRow(
                             reply: reply, isFullyExpandedInline: resolution.isFullyExpandedInline,
+                            longPressActionsEnabled: longPressActionsEnabled,
                             replyToComment: replyToComment,
                             showReplies: {
                                 if let showReplyInThread { showReplyInThread(reply) } else { showReplies() }
@@ -411,12 +410,14 @@ struct CommentRow: View, Equatable {
                 }.disabled(!style.showsReplyPreviewContainer)
             }
         }.commentActionsMenu(
-            longPressEnabled: longPressCommentActionsEnabled, text: comment.content?.message, copyTitle: "复制评论",
+            longPressEnabled: longPressActionsEnabled, text: comment.content?.message, copyTitle: "复制评论",
             replyAction: replyAction, comment: comment)
     }
 }
 
 private struct CommentsSectionView: View {
+    @AppStorage(CommentInteractionSettings.longPressActionsEnabledKey) private var longPressCommentActionsEnabled =
+        false
     @Environment(\.videoDetailStandardHorizontalInset) private var standardHorizontalInset
     @Environment(\.videoDetailCommentsTrailingInset) private var commentsTrailingInset
     @Environment(\.videoDetailCommentsEmptyStateMinimumHeight) private var emptyStateMinimumHeight
@@ -462,6 +463,7 @@ private struct CommentsSectionView: View {
                     ForEach(store.commentItems) { item in
                         CommentRow(
                             item: item, style: style, likeButtonTrailingPadding: likeButtonTrailingPad,
+                            longPressActionsEnabled: longPressCommentActionsEnabled,
                             showReplies: { actions.showReplies(item.comment) },
                             showReplyInThread: { actions.showReply(item.comment, targetReply: $0) },
                             replyToComment: actions.replyToComment
@@ -570,6 +572,8 @@ struct VideoDetailLoadedCommentsContentPage: View {
 }
 
 @MainActor struct VideoDetailCommentsUIKitPage: View {
+    @AppStorage(CommentInteractionSettings.longPressActionsEnabledKey) private var longPressCommentActionsEnabled =
+        false
     @EnvironmentObject private var dependencies: AppDependencies
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.commentBodyCollapseLineLimit) private var commentBodyCollapseLineLimit
@@ -590,6 +594,9 @@ struct VideoDetailLoadedCommentsContentPage: View {
         let actions = VideoDetailCommentsSectionActions.embedded(
             viewModel: viewModel, onReply: onReply, onReplyInThread: onReplyInThread, onComposeReply: onComposeReply,
             onOpenCommentComposer: onOpenCommentComposer, waitForPlaybackStart: !context.isActive)
+        let interactionAccount = dependencies.sessionStore.credentialSnapshot(
+            for: .interaction, multiAccountEnabled: dependencies.libraryStore.multiAccountEnabled)
+        let interactionAccountScope = interactionAccount.accountMID.map(String.init) ?? "guest"
         VideoDetailCommentsTableViewHost(
             store: store, actions: actions, style: .plain, horizontalPadding: context.standardHorizontalInset,
             trailingPadding: context.effectiveTrailingHorizontalInset,
@@ -600,7 +607,10 @@ struct VideoDetailLoadedCommentsContentPage: View {
                 commentInlineReplyExpandThreshold: commentInlineReplyExpandThreshold,
                 commentLikeTarget: commentLikeTarget, commentTimestampJumpContext: commentTimestampJumpContext,
                 commentModerationContext: commentModerationContext, commentActionCoordinator: commentActionCoordinator,
-                openAppURL: openAppURL), context: context
+                openAppURL: openAppURL,
+                longPressCommentActionsEnabled: longPressCommentActionsEnabled,
+                interactionAccountScope: interactionAccountScope,
+                emoteTapHandler: commentActionCoordinator?.emoteTapHandler), context: context
         ).background {
             Color.clear.allowsHitTesting(false).accessibilityHidden(true).task(
                 id: store.commentsLoadTaskID(autoLoads: true)

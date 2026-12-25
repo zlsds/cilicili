@@ -772,6 +772,10 @@ nonisolated enum PlayableFallbackDeadlineExperiment {
     static func allowsEarlyReturn(isEnabled: Bool, hasPlayableFallback: Bool) -> Bool {
         isEnabled && hasPlayableFallback
     }
+    static func effectiveFullFallbackDeadlineNanoseconds(isEnabled: Bool, hasPlayableFallback: Bool) -> UInt64? {
+        guard hasPlayableFallback else { return nil }
+        return fullFallbackGraceNanoseconds
+    }
 }
 
 nonisolated struct HLSStartupPacketWarmupResult: Equatable, Sendable {

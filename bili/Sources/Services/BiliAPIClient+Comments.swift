@@ -961,6 +961,100 @@ nonisolated enum BiliReplyTranslateCodec {
     }
 }
 
+// MARK: - Comments In-Flight Coalescer
+
+private nonisolated struct BiliCommentsInFlightKey: Hashable, Sendable {
+    let clientID: ObjectIdentifier
+    let oid: String
+    let type: Int
+    let sort: CommentSort
+    let cursor: String
+    let accountIdentity: String
+    let cookieHeaderOverride: String?
+}
+
+private actor BiliCommentsInFlightCoalescer {
+    static let shared = BiliCommentsInFlightCoalescer()
+
+    private struct Entry {
+        let id: UUID
+        let task: Task<CommentPage, Error>
+        var waiters: Set<UUID>
+    }
+
+    private var inFlight: [BiliCommentsInFlightKey: Entry] = [:]
+
+    nonisolated func run(
+        key: BiliCommentsInFlightKey,
+        operation: @escaping @Sendable () async throws -> CommentPage
+    ) async throws -> CommentPage {
+        try Task.checkCancellation()
+        let (entryID, waiterID, task) = await acquire(key: key, operation: operation)
+        return try await withTaskCancellationHandler {
+            do {
+                let page = try await BiliAPIClient.awaitSharedTask(task)
+                await finishWaiter(key: key, entryID: entryID, waiterID: waiterID)
+                return page
+            } catch {
+                if Task.isCancelled {
+                    await cancelWaiter(key: key, entryID: entryID, waiterID: waiterID)
+                } else {
+                    await finishWaiter(key: key, entryID: entryID, waiterID: waiterID)
+                }
+                throw error
+            }
+        } onCancel: {
+            Task(priority: .utility) {
+                await self.cancelWaiter(key: key, entryID: entryID, waiterID: waiterID)
+            }
+        }
+    }
+
+    private func acquire(
+        key: BiliCommentsInFlightKey,
+        operation: @escaping @Sendable () async throws -> CommentPage
+    ) -> (UUID, UUID, Task<CommentPage, Error>) {
+        let waiterID = UUID()
+        if var existing = inFlight[key], !existing.task.isCancelled {
+            existing.waiters.insert(waiterID)
+            inFlight[key] = existing
+            return (existing.id, waiterID, existing.task)
+        }
+        let newID = UUID()
+        let newTask = Task<CommentPage, Error>(priority: .userInitiated) {
+            try await operation()
+        }
+        inFlight[key] = Entry(id: newID, task: newTask, waiters: [waiterID])
+        Task(priority: .utility) { [weak self] in
+            _ = await newTask.result
+            await self?.clearIfCurrent(key: key, entryID: newID)
+        }
+        return (newID, waiterID, newTask)
+    }
+
+    private func clearIfCurrent(key: BiliCommentsInFlightKey, entryID: UUID) {
+        guard inFlight[key]?.id == entryID else { return }
+        inFlight.removeValue(forKey: key)
+    }
+
+    private func finishWaiter(key: BiliCommentsInFlightKey, entryID: UUID, waiterID: UUID) {
+        guard var entry = inFlight[key], entry.id == entryID else { return }
+        entry.waiters.remove(waiterID)
+        inFlight[key] = entry
+    }
+
+    private func cancelWaiter(key: BiliCommentsInFlightKey, entryID: UUID, waiterID: UUID) {
+        guard var entry = inFlight[key], entry.id == entryID else { return }
+        entry.waiters.remove(waiterID)
+        if entry.waiters.isEmpty {
+            inFlight.removeValue(forKey: key)
+            entry.task.cancel()
+        } else {
+            inFlight[key] = entry
+        }
+    }
+}
+
 // MARK: - BiliAPIClient Comments, Danmaku & Interactions
 
 extension BiliAPIClient {
@@ -971,8 +1065,36 @@ extension BiliAPIClient {
             return false
         #endif
     }
+    nonisolated static func commentsAccountIdentityKey(
+        libraryStore: LibraryStore, sessionStore: SessionStore
+    ) -> String {
+        let settings = libraryStore.threadSafeRequestSettings()
+        let interactionAccount = sessionStore.threadSafeCredentialSnapshot(
+            for: settings.multiAccountEnabled ? .interaction : .main,
+            multiAccountEnabled: settings.multiAccountEnabled)
+        if settings.guestModeEnabled {
+            return "guest-mode|\(interactionAccount.anonymousCookieHeader)"
+        }
+        if settings.multiAccountEnabled {
+            let playbackAccount = sessionStore.threadSafeCredentialSnapshot(
+                for: .playback, multiAccountEnabled: true)
+            let interactionKey =
+                "\(interactionAccount.accountMID.map(String.init) ?? "guest|\(interactionAccount.anonymousCookieHeader)")|v\(interactionAccount.version)"
+            let playbackKey =
+                "\(playbackAccount.accountMID.map(String.init) ?? "guest|\(playbackAccount.anonymousCookieHeader)")|v\(playbackAccount.version)"
+            return "multi:i=\(interactionKey):p=\(playbackKey)"
+        }
+        let midComponent =
+            interactionAccount.accountMID.map(String.init) ?? "guest|\(interactionAccount.anonymousCookieHeader)"
+        return "\(midComponent)|m0|v\(interactionAccount.version)"
+    }
+    nonisolated func commentsAccountIdentityKey() -> String {
+        Self.commentsAccountIdentityKey(libraryStore: libraryStore, sessionStore: sessionStore)
+    }
     func canUseCommentsGrpcChannel() async -> Bool {
-        let context = await videoListenPlaylistRequestContext()
+        Self.canUseCommentsGrpcChannel(context: await videoListenPlaylistRequestContext())
+    }
+    private static func canUseCommentsGrpcChannel(context: VideoListenPlaylistRequestContext) -> Bool {
         let accessKey = Self.commentsGrpcAccessKey(from: context)
         if !accessKey.isEmpty { return true }
         return context.guestModeEnabled || !Self.hasWebSessionCookie(in: context)
@@ -996,12 +1118,13 @@ extension BiliAPIClient {
     }
     func fetchCommentsViaGrpc(
         oid: Int, type: Int, cursor: String, sort: CommentSort, rpid: Int? = nil,
-        retryPolicy: BiliNetworkRetryPolicy = .api
+        retryPolicy: BiliNetworkRetryPolicy = .api,
+        requestContext: VideoListenPlaylistRequestContext? = nil
     ) async throws -> CommentPage {
         let framedData = try await performCommentsGrpcRequest(
             path: BiliReplyMainListCodec.endpointPath,
             message: BiliReplyMainListCodec.encodeRequest(oid: oid, type: type, sort: sort, offset: cursor, rpid: rpid),
-            priority: URLSessionTask.highPriority, retryPolicy: retryPolicy)
+            priority: URLSessionTask.highPriority, retryPolicy: retryPolicy, requestContext: requestContext)
         return try await Self.unframeAndDecodeGrpcPayload(framedData) {
             try BiliReplyMainListCodec.decodePage($0, requestOffset: cursor)
         }
@@ -1042,8 +1165,14 @@ extension BiliAPIClient {
         }
     }
     private func performCommentsGrpcRequest(path: String, message: Data, priority: Float,
-        requiresAuthentication: Bool = false, retryPolicy: BiliNetworkRetryPolicy = .api) async throws -> Data {
-        let context = await videoListenPlaylistRequestContext()
+        requiresAuthentication: Bool = false, retryPolicy: BiliNetworkRetryPolicy = .api,
+        requestContext: VideoListenPlaylistRequestContext? = nil) async throws -> Data {
+        let context: VideoListenPlaylistRequestContext
+        if let requestContext {
+            context = requestContext
+        } else {
+            context = await videoListenPlaylistRequestContext()
+        }
         let effectiveAccessKey = Self.commentsGrpcAccessKey(from: context)
         if requiresAuthentication {
             guard !effectiveAccessKey.isEmpty else { throw BiliReplyMainListCodec.CodecError.missingAccessKey }
@@ -1235,41 +1364,55 @@ extension BiliAPIClient {
     }
     func fetchComments(oid: String, type: Int, cursor: String = "", sort: CommentSort = .hot,
         cookieHeader: String? = nil) async throws -> CommentPage {
+        let normalizedCursor = cursor.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = BiliCommentsInFlightKey(
+            clientID: ObjectIdentifier(self), oid: oid, type: type, sort: sort, cursor: normalizedCursor,
+            accountIdentity: commentsAccountIdentityKey(), cookieHeaderOverride: cookieHeader)
+        return try await BiliCommentsInFlightCoalescer.shared.run(key: key) { [self] in
+            try await self.performFetchComments(
+                oid: oid, type: type, cursor: cursor, sort: sort, cookieHeader: cookieHeader)
+        }
+    }
+    private func performFetchComments(oid: String, type: Int, cursor: String, sort: CommentSort,
+        cookieHeader: String?) async throws -> CommentPage {
         let startedAt = CACurrentMediaTime()
         let isPagination = !cursor.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if !Self.skipsCommentsGrpcChannel, cookieHeader == nil, let oidNumber = Int(oid), oidNumber > 0,
-            await canUseCommentsGrpcChannel() {
-            var lastGrpcError: Error?
-            for attempt in 0..<2 {
-                do {
-                    let page = try await fetchCommentsViaGrpc(
-                        oid: oidNumber, type: type, cursor: cursor, sort: sort,
-                        retryPolicy: Self.commentsGrpcRetryPolicy)
-                    Self.logCommentChannel(
-                        oid: oid,
-                        message: "commentSource=grpc items=\(page.replies?.count ?? 0) cursor=\(cursor.isEmpty ? "-" : "set") attempt=\(attempt + 1) ms=\(Int((CACurrentMediaTime() - startedAt) * 1000))")
-                    return page
-                } catch {
-                    if Self.isCommentRequestCancellation(error) { throw CancellationError() }
-                    lastGrpcError = error
-                    let reason = String(error.localizedDescription.replacingOccurrences(of: " ", with: "_").prefix(60))
-                    Self.logCommentChannel(
-                        oid: oid,
-                        message: "commentSource=grpcFailed attempt=\(attempt + 1) reason=\(reason) cursor=\(cursor.isEmpty ? "-" : "set")")
-                    if let codecError = error as? BiliReplyMainListCodec.CodecError, codecError.isCommentsClosed {
+        if !Self.skipsCommentsGrpcChannel, cookieHeader == nil, let oidNumber = Int(oid), oidNumber > 0 {
+            let grpcContext = await videoListenPlaylistRequestContext()
+            if Self.canUseCommentsGrpcChannel(context: grpcContext) {
+                var lastGrpcError: Error?
+                let maxAttempts = 2
+                for attempt in 0..<maxAttempts {
+                    do {
+                        let page = try await fetchCommentsViaGrpc(
+                            oid: oidNumber, type: type, cursor: cursor, sort: sort,
+                            retryPolicy: Self.commentsGrpcRetryPolicy, requestContext: grpcContext)
                         Self.logCommentChannel(
                             oid: oid,
-                            message: "commentSource=grpcClosed code=\(BiliReplyMainListCodec.CodecError.commentsClosedStatusCode) ms=\(Int((CACurrentMediaTime() - startedAt) * 1000))")
-                        return BiliReplyMainListCodec.closedCommentPage()
-                    }
-                    if attempt == 0 {
-                        guard Self.shouldRetryCommentsGrpcError(error) else { break }
-                        try? await Task.sleep(nanoseconds: 300_000_000)
-                        if Task.isCancelled { throw CancellationError() }
+                            message: "commentSource=grpc items=\(page.replies?.count ?? 0) cursor=\(cursor.isEmpty ? "-" : "set") attempt=\(attempt + 1) ms=\(Int((CACurrentMediaTime() - startedAt) * 1000))")
+                        return page
+                    } catch {
+                        if Self.isCommentRequestCancellation(error) { throw CancellationError() }
+                        lastGrpcError = error
+                        let reason = String(error.localizedDescription.replacingOccurrences(of: " ", with: "_").prefix(60))
+                        Self.logCommentChannel(
+                            oid: oid,
+                            message: "commentSource=grpcFailed attempt=\(attempt + 1) reason=\(reason) cursor=\(cursor.isEmpty ? "-" : "set")")
+                        if let codecError = error as? BiliReplyMainListCodec.CodecError, codecError.isCommentsClosed {
+                            Self.logCommentChannel(
+                                oid: oid,
+                                message: "commentSource=grpcClosed code=\(BiliReplyMainListCodec.CodecError.commentsClosedStatusCode) ms=\(Int((CACurrentMediaTime() - startedAt) * 1000))")
+                            return BiliReplyMainListCodec.closedCommentPage()
+                        }
+                        if attempt + 1 < maxAttempts {
+                            guard Self.shouldRetryCommentsGrpcError(error) else { break }
+                            try? await Task.sleep(nanoseconds: isPagination ? 300_000_000 : 60_000_000)
+                            if Task.isCancelled { throw CancellationError() }
+                        }
                     }
                 }
+                if isPagination, let lastGrpcError { throw lastGrpcError }
             }
-            if isPagination, let lastGrpcError { throw lastGrpcError }
         }
         let pagination =
             cursor.isEmpty
@@ -1409,7 +1552,7 @@ extension BiliAPIClient {
     { try await parseDanmakuSegmentResult(data, context: context).items }
     nonisolated static func parseDanmakuSegmentResult(_ data: Data, context: DanmakuSegmentParseContext) async throws
         -> DanmakuSegmentParseResult {
-        try await Task.detached(priority: .userInitiated) {
+        try await Task.detached(priority: .utility) {
             try DanmakuSegmentProtobufParser(cid: context.cid, segmentIndex: context.segmentIndex,
                 maxItems: context.maxItems).parseResult(data: data)
         }.value

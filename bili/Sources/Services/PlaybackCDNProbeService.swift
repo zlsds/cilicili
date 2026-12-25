@@ -221,7 +221,7 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
         guard refreshTask == nil, libraryStore.playbackCDNPreference == .automatic else { return }
         PlayerMetricsLog.signpostEvent("PlaybackCDNRefresh",
             message: "trigger=\(trigger) preference=\(libraryStore.playbackCDNPreference.rawValue)")
-        startRefresh(libraryStore: libraryStore)
+        startRefresh(libraryStore: libraryStore, isManual: trigger == "manual")
     }
     func refreshForPlaybackPressure(libraryStore: LibraryStore) {
         guard refreshTask == nil, libraryStore.playbackCDNPreference == .automatic else { return }
@@ -257,13 +257,14 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
             || (snapshot.recommendedPreference == nil
                 && snapshot.isExpired(freshnessInterval: failedProbeRetryInterval))
     }
-    private func startRefresh(libraryStore: LibraryStore, playbackURLs: [URL] = []) {
+    private func startRefresh(libraryStore: LibraryStore, playbackURLs: [URL] = [], isManual: Bool = false) {
         let token = UUID()
         refreshToken = token
         refreshUsesPlaybackURLs = !playbackURLs.isEmpty
         let mode = playbackURLs.isEmpty ? "host" : "realURL"
         let probeContext = libraryStore.beginPlaybackCDNProbe()
         let addressFamilyPreference = libraryStore.playbackNetworkAddressFamilyPreference
+        let serviceType: NSURLRequest.NetworkServiceType = isManual ? .responsiveData : .background
         refreshTask = Task(priority: .utility) { [weak self, weak libraryStore] in
             guard let libraryStore else { return nil }
             let signpostState = PlayerMetricsLog.beginSignpostedInterval(
@@ -274,7 +275,8 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
                 PlayerMetricsLog.endSignpostedInterval("PlaybackCDNRefresh", signpostState, message: signpostMessage)
             }
             let snapshot = await PlaybackCDNProbeService.recommendedSnapshot(
-                addressFamilyPreference: addressFamilyPreference, playbackURLs: playbackURLs)
+                addressFamilyPreference: addressFamilyPreference, playbackURLs: playbackURLs,
+                networkServiceType: serviceType)
             await MainActor.run {
                 guard let self else { return }
                 guard self.refreshToken == token else { return }
@@ -306,6 +308,7 @@ nonisolated enum PlaybackCDNProbeService {
     static func probeAll(addressFamilyPreference: PlaybackNetworkAddressFamilyPreference = .automatic,
         playbackURLs: [URL] = [], scope: PlaybackCDNProbeScope = .all,
         depth: PlaybackCDNProbeDepth = .adaptiveThroughput,
+        networkServiceType: NSURLRequest.NetworkServiceType = .responsiveData,
         onProgress: (@Sendable (PlaybackCDNProbeResult) async -> Void)? = nil) async -> [PlaybackCDNProbeResult] {
         let candidates = scope.candidates
         let hasRealPlaybackURLs = !playbackURLs.isEmpty
@@ -316,7 +319,7 @@ nonisolated enum PlaybackCDNProbeService {
                     candidates: candidates, maxConcurrency: latencyProbeMaxConcurrency,
                     operation: {
                         await probe($0, addressFamilyPreference: addressFamilyPreference, playbackURLs: playbackURLs,
-                            rangeByteLength: 1, timeout: timeout)
+                            rangeByteLength: 1, timeout: timeout, networkServiceType: networkServiceType)
                     }, onProgress: onProgress))
         case .adaptiveThroughput:
             let rankedStage1 = sortedResults(
@@ -324,7 +327,7 @@ nonisolated enum PlaybackCDNProbeService {
                     candidates: candidates, maxConcurrency: latencyProbeMaxConcurrency,
                     operation: {
                         await probe($0, addressFamilyPreference: addressFamilyPreference, playbackURLs: playbackURLs,
-                            rangeByteLength: 1, timeout: timeout)
+                            rangeByteLength: 1, timeout: timeout, networkServiceType: networkServiceType)
                     }, onProgress: onProgress))
             guard hasRealPlaybackURLs, !Task.isCancelled else { return rankedStage1 }
             let topCandidates = Array(
@@ -337,7 +340,8 @@ nonisolated enum PlaybackCDNProbeService {
                 operation: { candidate in
                     let measured = await probe(
                         candidate, addressFamilyPreference: addressFamilyPreference, playbackURLs: playbackURLs,
-                        rangeByteLength: adaptiveThroughputByteLength, timeout: throughputTimeout)
+                        rangeByteLength: adaptiveThroughputByteLength, timeout: throughputTimeout,
+                        networkServiceType: networkServiceType)
                     guard measured.didSucceed, let stage1 = stage1ByPreference[candidate] else { return measured }
                     return PlaybackCDNProbeResult(preference: measured.preference,
                         elapsedMilliseconds: stage1.elapsedMilliseconds ?? measured.elapsedMilliseconds,
@@ -360,25 +364,29 @@ nonisolated enum PlaybackCDNProbeService {
                     maxConcurrency: hasRealPlaybackURLs ? throughputProbeMaxConcurrency : latencyProbeMaxConcurrency,
                     operation: {
                         await probe($0, addressFamilyPreference: addressFamilyPreference, playbackURLs: playbackURLs,
-                            rangeByteLength: chunkBytes, timeout: hasRealPlaybackURLs ? throughputTimeout : timeout)
+                            rangeByteLength: chunkBytes, timeout: hasRealPlaybackURLs ? throughputTimeout : timeout,
+                            networkServiceType: networkServiceType)
                     }, onProgress: onProgress))
         }
     }
     static func recommendedPreference(
         addressFamilyPreference: PlaybackNetworkAddressFamilyPreference = .automatic, playbackURLs: [URL] = [],
         scope: PlaybackCDNProbeScope = .all, depth: PlaybackCDNProbeDepth = .adaptiveThroughput,
+        networkServiceType: NSURLRequest.NetworkServiceType = .responsiveData,
         onProgress: (@Sendable (PlaybackCDNProbeResult) async -> Void)? = nil
     ) async -> (preference: PlaybackCDNPreference?, results: [PlaybackCDNProbeResult]) {
         let results = await probeAll(addressFamilyPreference: addressFamilyPreference, playbackURLs: playbackURLs,
-            scope: scope, depth: depth, onProgress: onProgress)
+            scope: scope, depth: depth, networkServiceType: networkServiceType, onProgress: onProgress)
         return (results.first(where: \.isActionableForPlaybackRecommendation)?.preference, results)
     }
     static func recommendedSnapshot(addressFamilyPreference: PlaybackNetworkAddressFamilyPreference = .automatic,
         playbackURLs: [URL] = [], scope: PlaybackCDNProbeScope = .all,
         depth: PlaybackCDNProbeDepth = .adaptiveThroughput,
+        networkServiceType: NSURLRequest.NetworkServiceType = .responsiveData,
         onProgress: (@Sendable (PlaybackCDNProbeResult) async -> Void)? = nil) async -> PlaybackCDNProbeSnapshot {
         let r = await recommendedPreference(addressFamilyPreference: addressFamilyPreference,
-            playbackURLs: playbackURLs, scope: scope, depth: depth, onProgress: onProgress)
+            playbackURLs: playbackURLs, scope: scope, depth: depth, networkServiceType: networkServiceType,
+            onProgress: onProgress)
         return PlaybackCDNProbeSnapshot(probedAt: Date(), recommendedPreference: r.preference, results: r.results)
     }
     static func sortedResults(_ results: [PlaybackCDNProbeResult]) -> [PlaybackCDNProbeResult] {
@@ -431,7 +439,8 @@ nonisolated enum PlaybackCDNProbeService {
     }
     private static func probe(_ preference: PlaybackCDNPreference,
         addressFamilyPreference: PlaybackNetworkAddressFamilyPreference, playbackURLs: [URL], rangeByteLength: Int = 1,
-        timeout: TimeInterval = 2.2) async -> PlaybackCDNProbeResult {
+        timeout: TimeInterval = 2.2, networkServiceType: NSURLRequest.NetworkServiceType = .responsiveData
+    ) async -> PlaybackCDNProbeResult {
         guard let host = preference.host else {
             return PlaybackCDNProbeResult(preference: preference, elapsedMilliseconds: nil, didSucceed: false,
                 errorDescription: "没有可测速 Host", probeMode: .bareHostFallback)
@@ -464,7 +473,7 @@ nonisolated enum PlaybackCDNProbeService {
         request.httpMethod = "GET"
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.timeoutInterval = timeout
-        request.networkServiceType = .responsiveData
+        request.networkServiceType = networkServiceType
         request.setValue("bytes=0-\(effectiveRangeBytes - 1)", forHTTPHeaderField: "Range")
         request.setValue("https://www.bilibili.com", forHTTPHeaderField: "Referer")
         request.setValue(BiliURLSessionFactory.mobileUserAgent, forHTTPHeaderField: "User-Agent")

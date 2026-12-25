@@ -5292,7 +5292,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         if !hasPresentedPlayback, snapshot.isPlaying, hasCurrentSurface(generation: baselineSurfaceGeneration),
             acceptFirstFramePresentationFallback(currentTime: snapshot.currentTime, source: "snapshot")
         { acceptedSnapshotTime = snapshot.currentTime ?? currentTime }
-        if wantsAutoplay, engine.hasMedia, !snapshot.isPlaying, errorMessage == nil,
+        if wantsAutoplay, !isPreparing, mediaPreparationTask == nil, engine.hasMedia, !snapshot.isPlaying, errorMessage == nil,
             canActivatePlayback(generation: baselineSurfaceGeneration) {
             engine.play()
             engine.setPlaybackRate(playbackRate.rawValue)
@@ -5497,7 +5497,6 @@ enum PlayerScrubInteractionSource: String, Sendable {
             return
         }
         Task { @MainActor [weak self] in
-            await Task.yield()
             guard let self, !self.isTerminated, self.hasCurrentSurface(generation: generation), self.wantsAutoplay,
                 self.errorMessage == nil, ActivePlaybackCoordinator.shared.isActive(self) else { return }
             if self.engine.hasMedia { self.startPreparedPlayback() } else { self.prepareMediaAndPlay() }

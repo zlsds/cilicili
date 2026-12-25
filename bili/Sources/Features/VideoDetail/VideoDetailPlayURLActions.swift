@@ -97,6 +97,19 @@ extension VideoDetailViewModel {
         guard !isPlaybackInvalidatedForNavigation, selectedPlayVariant == nil, !playURLState.isLoading else { return }
         trackBackgroundTask(Task(priority: .userInitiated) { [weak self] in await self?.loadPlayURLIfNeeded() })
     }
+    @MainActor private static let startupHistoryGateElapsedMap =
+        NSMapTable<VideoDetailViewModel, NSNumber>.weakToStrongObjects()
+    @MainActor static func recordStartupHistoryGateElapsed(_ milliseconds: Int, for viewModel: VideoDetailViewModel) {
+        startupHistoryGateElapsedMap.setObject(NSNumber(value: milliseconds), forKey: viewModel)
+    }
+    @MainActor static func takeStartupHistoryGateElapsed(for viewModel: VideoDetailViewModel) -> Int? {
+        guard let value = startupHistoryGateElapsedMap.object(forKey: viewModel)?.intValue else { return nil }
+        startupHistoryGateElapsedMap.removeObject(forKey: viewModel)
+        return value
+    }
+    @MainActor static func clearStartupHistoryGateElapsed(for viewModel: VideoDetailViewModel) {
+        startupHistoryGateElapsedMap.removeObject(forKey: viewModel)
+    }
     func isPlayablePlayURLData(_ data: PlayURLData) -> Bool { playVariants(from: data).contains(where: \.isPlayable) }
     func diagnosticToken(_ value: String) -> String {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -127,8 +140,14 @@ extension VideoDetailViewModel {
         var signpostMessage = "bvid=\(detail.bvid) loading\(traceSuffix)"
         defer { PlayerMetricsLog.endSignpostedInterval("VideoDetailPlayURL", signpostState, message: signpostMessage) }
         playURLState = .loading
-        playURLLoadStartTime = CACurrentMediaTime()
+        let now = CACurrentMediaTime()
+        if !skipsHistoryRedirect && (playURLLoadStartTime != nil || playbackStartupRelease == .firstFrame) {
+            detailLoadStartTime = now
+            detailLoadElapsedMilliseconds = nil
+        }
+        playURLLoadStartTime = now
         playURLElapsedMilliseconds = nil
+        Self.clearStartupHistoryGateElapsed(for: self)
         lastPlayURLSource = nil
         #if DEBUG
             PlayerMetricsLog.beginStartupTrace(metricsID: detail.bvid, traceID: startupTraceID)
@@ -229,14 +248,20 @@ extension VideoDetailViewModel {
                 bvid: detail.bvid, cid: cid, page: pageNumber)
             let data = resolved.data
             guard isPlayablePlayURLData(data) else { throw BiliAPIError.emptyPlayURL }
-            if await prepareHistoryResumeBeforeApplyingPlayURL(
+            playURLElapsedMilliseconds = elapsedMilliseconds(since: playURLLoadStartTime)
+            let historyGateStart = CACurrentMediaTime()
+            let redirected = await prepareHistoryResumeBeforeApplyingPlayURL(
                 data, cid: cid, allowsCIDRedirect: !skipsHistoryRedirect)
-            {
+            let historyGateElapsedMs = max(0, Int(((CACurrentMediaTime() - historyGateStart) * 1_000).rounded()))
+            if redirected {
                 signpostMessage = "bvid=\(detail.bvid) history cid"
                 await loadPlayURL(
                     mode: mode, startupTraceID: startupTraceID, relatedClickContext: relatedClickContext,
                     skipsHistoryRedirect: true)
                 return
+            }
+            if historyGateElapsedMs > 0 {
+                Self.recordStartupHistoryGateElapsed(historyGateElapsedMs, for: self)
             }
             signpostMessage = await applyNetworkPlayURLData(
                 data, cid: cid, page: pageNumber, capturedContextScope: resolved.ownerScope)
@@ -367,10 +392,19 @@ extension VideoDetailViewModel {
     ) async {
         let bvid = detail.bvid
         guard isCurrentPlaybackContext(bvid: bvid, cid: cid, page: page) else { return }
+        let cachedPlayURLElapsed = elapsedMilliseconds(since: playURLLoadStartTime)
         let applyStageStart = CACurrentMediaTime()
-        if !skipsHistoryResumeCheck, let cid, await prepareHistoryResumeBeforeApplyingPlayURL(data, cid: cid) {
-            await loadPlayURL()
-            return
+        if !skipsHistoryResumeCheck, let cid {
+            playURLElapsedMilliseconds = cachedPlayURLElapsed
+            let redirected = await prepareHistoryResumeBeforeApplyingPlayURL(data, cid: cid)
+            let historyGateElapsedMs = max(0, Int(((CACurrentMediaTime() - applyStageStart) * 1_000).rounded()))
+            if redirected {
+                await loadPlayURL()
+                return
+            }
+            if historyGateElapsedMs > 0 {
+                Self.recordStartupHistoryGateElapsed(historyGateElapsedMs, for: self)
+            }
         }
         let afterHistoryGate = CACurrentMediaTime()
         currentPlayURLData = data
@@ -378,7 +412,9 @@ extension VideoDetailViewModel {
         applyVideoListenAudioVariants(from: data)
         let variants = sortedPlayVariants(playVariants(from: data))
         lastPlayURLSource = source
-        playURLElapsedMilliseconds = elapsedMilliseconds(since: playURLLoadStartTime)
+        if playURLElapsedMilliseconds == nil {
+            playURLElapsedMilliseconds = cachedPlayURLElapsed ?? elapsedMilliseconds(since: playURLLoadStartTime)
+        }
         failedPlayVariantIDs.removeAll()
         guard !variants.isEmpty else {
             currentPlayURLData = nil

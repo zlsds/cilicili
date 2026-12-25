@@ -2,12 +2,108 @@ import Foundation
 import UIKit
 
 nonisolated enum VideoDetailTransitionCoverResolver {
+    private struct CandidateCacheKey: Hashable {
+        let normalizedURL: String
+        let prefersConservativePlayback: Bool
+        let displayScaleMilli: Int
+    }
+    private struct CachedHitKey: Hashable {
+        let storeID: ObjectIdentifier
+        let normalizedURL: String
+        let prefersConservativePlayback: Bool
+        let displayScaleMilli: Int
+    }
+    private struct CachedHitEntry {
+        let url: URL
+        let pixelSize: Int
+    }
+    private final class MemoCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private let maxEntries = 64
+        private var candidateURLs: [CandidateCacheKey: [URL]] = [:]
+        private var candidateOrder: [CandidateCacheKey] = []
+        private var hitHints: [CachedHitKey: CachedHitEntry] = [:]
+        private var hitOrder: [CachedHitKey] = []
+
+        func candidates(for key: CandidateCacheKey) -> [URL]? {
+            lock.lock()
+            defer { lock.unlock() }
+            return candidateURLs[key]
+        }
+        func storeCandidates(_ urls: [URL], for key: CandidateCacheKey) {
+            lock.lock()
+            candidateURLs[key] = urls
+            candidateOrder.removeAll { $0 == key }
+            candidateOrder.append(key)
+            while candidateOrder.count > maxEntries {
+                let evicted = candidateOrder.removeFirst()
+                candidateURLs.removeValue(forKey: evicted)
+            }
+            lock.unlock()
+        }
+        func hitHint(for key: CachedHitKey) -> CachedHitEntry? {
+            lock.lock()
+            defer { lock.unlock() }
+            return hitHints[key]
+        }
+        func storeHitHint(_ entry: CachedHitEntry, for key: CachedHitKey) {
+            lock.lock()
+            hitHints[key] = entry
+            hitOrder.removeAll { $0 == key }
+            hitOrder.append(key)
+            while hitOrder.count > maxEntries {
+                let evicted = hitOrder.removeFirst()
+                hitHints.removeValue(forKey: evicted)
+            }
+            lock.unlock()
+        }
+        func removeHitHint(for key: CachedHitKey) {
+            lock.lock()
+            hitHints.removeValue(forKey: key)
+            hitOrder.removeAll { $0 == key }
+            lock.unlock()
+        }
+    }
+    private static let memoCache = MemoCache()
+
+    private static func memoizedCandidateCoverURLs(
+        normalized: String,
+        prefersConservativePlayback: Bool,
+        displayScale: CGFloat
+    ) -> [URL] {
+        let scaleKey = Int((max(displayScale, 1) * 1000).rounded())
+        let key = CandidateCacheKey(
+            normalizedURL: normalized,
+            prefersConservativePlayback: prefersConservativePlayback,
+            displayScaleMilli: scaleKey)
+        if let existing = memoCache.candidates(for: key) {
+            return existing
+        }
+        let built = buildCandidateCoverURLs(
+            normalized: normalized,
+            prefersConservativePlayback: prefersConservativePlayback,
+            displayScale: displayScale)
+        memoCache.storeCandidates(built, for: key)
+        return built
+    }
+
     static func candidateCoverURLs(
         for rawPic: String?,
         prefersConservativePlayback: Bool = PlaybackEnvironment.current.shouldPreferConservativePlayback,
         displayScale: CGFloat = 3
     ) -> [URL] {
         guard let normalized = rawPic?.normalizedBiliURL(), !normalized.isEmpty else { return [] }
+        return memoizedCandidateCoverURLs(
+            normalized: normalized,
+            prefersConservativePlayback: prefersConservativePlayback,
+            displayScale: displayScale)
+    }
+
+    private static func buildCandidateCoverURLs(
+        normalized: String,
+        prefersConservativePlayback: Bool,
+        displayScale: CGFloat
+    ) -> [URL] {
         let primaryWidth = prefersConservativePlayback ? 480 : 720
         let primaryHeight = Int((Double(primaryWidth) * 9.0 / 16.0).rounded())
         let scale = max(displayScale, 1)
@@ -67,16 +163,35 @@ nonisolated enum VideoDetailTransitionCoverResolver {
         prefersConservativePlayback: Bool = PlaybackEnvironment.current.shouldPreferConservativePlayback,
         displayScale: CGFloat = 3
     ) -> (image: UIImage, url: URL)? {
-        let candidates = candidateCoverURLs(
-            for: rawPic, prefersConservativePlayback: prefersConservativePlayback, displayScale: displayScale)
+        guard let normalized = rawPic?.normalizedBiliURL(), !normalized.isEmpty else { return nil }
+        let scaleKey = Int((max(displayScale, 1) * 1000).rounded())
+        let hitKey = CachedHitKey(
+            storeID: ObjectIdentifier(memoryStore),
+            normalizedURL: normalized,
+            prefersConservativePlayback: prefersConservativePlayback,
+            displayScaleMilli: scaleKey)
+        let hint = memoCache.hitHint(for: hitKey)
+        if let hint,
+            let image = memoryStore.image(for: hint.url, scale: displayScale, targetPixelSize: hint.pixelSize)
+        {
+            return (image, hint.url)
+        }
+        let candidates = memoizedCandidateCoverURLs(
+            normalized: normalized,
+            prefersConservativePlayback: prefersConservativePlayback,
+            displayScale: displayScale)
         guard !candidates.isEmpty else { return nil }
         let probePixelSizes: [Int] = prefersConservativePlayback ? [480, 360, 720] : [720, 480, 360]
         for candidate in candidates {
             for pixelSize in probePixelSizes {
                 if let image = memoryStore.image(for: candidate, scale: displayScale, targetPixelSize: pixelSize) {
+                    memoCache.storeHitHint(CachedHitEntry(url: candidate, pixelSize: pixelSize), for: hitKey)
                     return (image, candidate)
                 }
             }
+        }
+        if hint != nil {
+            memoCache.removeHitHint(for: hitKey)
         }
         return nil
     }
@@ -786,11 +901,18 @@ extension VideoDetailViewModel {
     var canActivatePlaybackAfterNavigation: Bool {
         !isPlaybackTerminatedForNavigation && !isPlaybackInvalidatedForNavigation
     }
+    static let surfaceBindingEligibilityDidChangeNotification = Notification.Name(
+        "VideoDetailViewModel.surfaceBindingEligibilityDidChange")
+    var isSurfaceBindingSuppressedForExit: Bool {
+        didTransferToSystemMiniPlayer || isPlaybackStopPending
+            || (isPlaybackTerminatedForNavigation && !isAwaitingRelatedVideoReturnPlayback)
+    }
     func markRelatedVideoNavigation() { isAwaitingRelatedVideoReturnPlayback = true }
     func markExitingVideoDetailRoute() { isExitingVideoDetailRoute = true }
     func clearExitingVideoDetailRoute() {
         isExitingVideoDetailRoute = false
         hasCompletedNavigationExitTransition = false
+        NotificationCenter.default.post(name: Self.surfaceBindingEligibilityDidChangeNotification, object: self)
     }
     func resumePlaybackAfterCoveredNavigationIfNeeded() async {
         guard isPlaybackInvalidatedForNavigation || isPlaybackTerminatedForNavigation else { return }
@@ -800,6 +922,7 @@ extension VideoDetailViewModel {
         isPlaybackInvalidatedForNavigation = false
         isPlaybackTerminatedForNavigation = false
         isAwaitingRelatedVideoReturnPlayback = false
+        NotificationCenter.default.post(name: Self.surfaceBindingEligibilityDidChangeNotification, object: self)
         if let player = stablePlayerViewModel {
             player.setRelatedVideoReturnPlaybackPrompt(false)
             _ = player.restoreAudioAfterCancelledNavigation(deferUntilSurfaceAttach: true)

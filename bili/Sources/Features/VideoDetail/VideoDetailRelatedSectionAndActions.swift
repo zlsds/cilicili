@@ -786,6 +786,7 @@ extension VideoDetailViewModel {
         prefersConservativePlayback ? 4 : 6
     }
     nonisolated static let relatedArtworkPrefetchDelayNanoseconds: UInt64 = 0
+    nonisolated static let relatedArtworkStartupReleaseCapNanoseconds: UInt64 = 650_000_000
     static func relatedArtworkPrefetchSpec(
         layoutWidth: CGFloat, displayScale: CGFloat, prefersConservativePlayback: Bool,
         coverAspectRatio: VideoCoverAspectRatio = .defaultValue,
@@ -854,6 +855,16 @@ extension VideoDetailViewModel {
             guard let self, !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation, self.detail.bvid == bvid,
                 self.relatedArtworkPrefetchGeneration == prefetchGeneration
             else { return }
+            if self.libraryStore.videoDetailAutoplayEnabled,
+                self.stablePlayerViewModel?.hasPresentedPlayback != true,
+                self.playbackStartupRelease != .firstFrame
+            {
+                _ = await self.waitForPlaybackStartupReleaseBounded(
+                    acceptsFailure: true, timeoutNanoseconds: Self.relatedArtworkStartupReleaseCapNanoseconds)
+                guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation, self.detail.bvid == bvid,
+                    self.relatedArtworkPrefetchGeneration == prefetchGeneration
+                else { return }
+            }
             await RemoteImageCache.shared.prefetch(
                 sources, targetPixelSize: spec.targetPixelSize,
                 maximumConcurrentLoads: prefersConservativePlayback ? 2 : 4)
@@ -1001,7 +1012,10 @@ extension VideoDetailViewModel {
         let waitsForFirstFrame = Self.shouldWaitForFirstFrameForRelated(
             autoplayEnabled: libraryStore.videoDetailAutoplayEnabled,
             shouldPreferConservativePlayback: shouldPreferConservativePlayback)
-        let taskPriority: TaskPriority = shouldPreferConservativePlayback ? .utility : .userInitiated
+        let hasReachedFirstFrame =
+            stablePlayerViewModel?.hasPresentedPlayback == true || playbackStartupRelease == .firstFrame
+        let taskPriority: TaskPriority =
+            (shouldPreferConservativePlayback || !hasReachedFirstFrame) ? .utility : .userInitiated
         relatedLoadingTask = Task(priority: taskPriority) { [weak self] in
             guard let self else { return }
             defer { self.clearRelatedLoadingTaskIfCurrent(generation: loadGeneration) }

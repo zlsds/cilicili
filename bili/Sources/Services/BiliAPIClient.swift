@@ -628,7 +628,10 @@ nonisolated extension BiliAPIClient {
             : [BiliURLSessionFactory.preconnectAPIURL]
     }
     func preconnectCoreHosts(feedSource: HomeRecommendFeedSourcePreference, force: Bool = false) async {
-        let targets = Self.preconnectTargetURLs(feedSource: feedSource, force: force)
+        var targets = Self.preconnectTargetURLs(feedSource: feedSource, force: force)
+        if !targets.contains(BiliURLSessionFactory.preconnectAppAPIURL) {
+            targets.append(BiliURLSessionFactory.preconnectAppAPIURL)
+        }
         _ = await BiliNetworkPreconnectCoordinator.shared.preconnect(
             urls: targets, using: session, assumesHTTP3: true, force: force)
     }
@@ -829,6 +832,12 @@ nonisolated extension BiliAPIClient {
             : (priority <= URLSessionTask.lowPriority ? .background : .default)
         if let timeoutInterval { request.timeoutInterval = timeoutInterval }
         let bypassesLocalCache = cachePolicy == .reloadIgnoringLocalCacheData
+        let hasVolatileWBIQuery = query["w_rid"] != nil || query["wts"] != nil
+        if cachePolicy == .useProtocolCachePolicy,
+            hasVolatileWBIQuery || responseCachePolicy.map(BiliAPIResponseDiskCache.shouldPersist(policy:)) == true
+        {
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+        }
         let responseCacheKey = responseCachePolicy.flatMap { _ in Self.responseCacheKey(for: request) }
         if let responseCachePolicy, !bypassesLocalCache, let responseCacheKey {
             if let freshObject = BiliAPIDecodedObjectCache.shared.freshValue(for: responseCacheKey, as: T.self) {
@@ -850,45 +859,56 @@ nonisolated extension BiliAPIClient {
                 }
                 return freshObject
             }
-            if let cachedData = await BiliAPIResponseMemoryCache.shared.freshData(for: responseCacheKey) {
-                guard !cachedData.isEmpty else { throw BiliAPIError.emptyData }
-                let decoded: T = try await Self.decode(cachedData, priority: priority)
-                BiliAPIDecodedObjectCache.shared.store(decoded, for: responseCacheKey, policy: responseCachePolicy)
-                Self.notifyUnwrappedDataIfEligible(decoded: decoded, data: cachedData, onUnwrappedData: onUnwrappedData)
-                return decoded
-            }
-        }
-        if let responseCachePolicy, responseCachePolicy.staleTTL > responseCachePolicy.freshTTL,
-            !bypassesLocalCache, let responseCacheKey {
-            if let staleObject = BiliAPIDecodedObjectCache.shared.staleValue(for: responseCacheKey, as: T.self) {
-                refreshResponseCacheInBackground(request, responseType: T.self, cacheKey: responseCacheKey,
-                    policy: responseCachePolicy, priority: priority, responseDataObserver: responseDataObserver,
-                    onUnwrappedData: onUnwrappedData)
-                return staleObject
-            }
-            if let staleData = await BiliAPIResponseMemoryCache.shared.staleData(for: responseCacheKey),
-                let decoded: T = try? await Self.decode(staleData, priority: priority) {
-                refreshResponseCacheInBackground(request, responseType: T.self, cacheKey: responseCacheKey,
-                    policy: responseCachePolicy, priority: priority, responseDataObserver: responseDataObserver,
-                    onUnwrappedData: onUnwrappedData)
-                return decoded
-            }
-            if usesPersistentDiskCache, BiliAPIResponseDiskCache.shouldPersist(policy: responseCachePolicy),
-                let diskEntry = await BiliAPIResponseDiskCache.shared.loadAsync(
-                    for: responseCacheKey, allowingStale: true),
-                let decoded: T = try? await Self.decode(diskEntry.data, priority: priority) {
-                if diskEntry.isFresh {
-                    await BiliAPIResponseMemoryCache.shared.store(
-                        diskEntry.data, for: responseCacheKey, policy: responseCachePolicy)
+            let allowsStale = responseCachePolicy.staleTTL > responseCachePolicy.freshTTL
+            if let memoryEntry = await BiliAPIResponseMemoryCache.shared.lookup(
+                for: responseCacheKey, allowingStale: allowsStale)
+            {
+                if memoryEntry.isFresh {
+                    guard !memoryEntry.data.isEmpty else { throw BiliAPIError.emptyData }
+                    let decoded: T = try await Self.decode(memoryEntry.data, priority: priority)
                     BiliAPIDecodedObjectCache.shared.store(decoded, for: responseCacheKey, policy: responseCachePolicy)
                     Self.notifyUnwrappedDataIfEligible(
-                        decoded: decoded, data: diskEntry.data, onUnwrappedData: onUnwrappedData)
-                } else {
+                        decoded: decoded, data: memoryEntry.data, onUnwrappedData: onUnwrappedData)
+                    return decoded
+                }
+                if let staleObject = BiliAPIDecodedObjectCache.shared.staleValue(for: responseCacheKey, as: T.self) {
                     refreshResponseCacheInBackground(request, responseType: T.self, cacheKey: responseCacheKey,
                         policy: responseCachePolicy, priority: priority, responseDataObserver: responseDataObserver,
                         onUnwrappedData: onUnwrappedData)
+                    return staleObject
                 }
-                return decoded
+                if let decoded: T = try? await Self.decode(memoryEntry.data, priority: priority) {
+                    refreshResponseCacheInBackground(request, responseType: T.self, cacheKey: responseCacheKey,
+                        policy: responseCachePolicy, priority: priority, responseDataObserver: responseDataObserver,
+                        onUnwrappedData: onUnwrappedData)
+                    return decoded
+                }
+            } else if allowsStale {
+                if let staleObject = BiliAPIDecodedObjectCache.shared.staleValue(for: responseCacheKey, as: T.self) {
+                    refreshResponseCacheInBackground(request, responseType: T.self, cacheKey: responseCacheKey,
+                        policy: responseCachePolicy, priority: priority, responseDataObserver: responseDataObserver,
+                        onUnwrappedData: onUnwrappedData)
+                    return staleObject
+                }
+                if usesPersistentDiskCache, BiliAPIResponseDiskCache.shouldPersist(policy: responseCachePolicy),
+                    let diskEntry = await BiliAPIResponseDiskCache.shared.loadAsync(
+                        for: responseCacheKey, allowingStale: true),
+                    let decoded: T = try? await Self.decode(diskEntry.data, priority: priority)
+                {
+                    if diskEntry.isFresh {
+                        await BiliAPIResponseMemoryCache.shared.store(
+                            diskEntry.data, for: responseCacheKey, policy: responseCachePolicy)
+                        BiliAPIDecodedObjectCache.shared.store(
+                            decoded, for: responseCacheKey, policy: responseCachePolicy)
+                        Self.notifyUnwrappedDataIfEligible(
+                            decoded: decoded, data: diskEntry.data, onUnwrappedData: onUnwrappedData)
+                    } else {
+                        refreshResponseCacheInBackground(request, responseType: T.self, cacheKey: responseCacheKey,
+                            policy: responseCachePolicy, priority: priority, responseDataObserver: responseDataObserver,
+                            onUnwrappedData: onUnwrappedData)
+                    }
+                    return decoded
+                }
             }
         }
         do {
@@ -1066,8 +1086,7 @@ nonisolated extension BiliAPIClient {
         priorityHandle: BiliNetworkTaskPriorityHandle?,
         retryPolicy: BiliNetworkRetryPolicy
     ) async throws -> (Data, URLResponse) {
-        let requestEpoch = await riskControl.currentEpoch
-        let cooldown = await riskControl.checkCooldown(for: request)
+        let (cooldown, requestEpoch) = await riskControl.checkCooldownAndEpoch(for: request)
         if cooldown.isCoolingDown {
             let rawSeconds = cooldown.retryAfterSeconds
             let safeSeconds = rawSeconds.isFinite
@@ -1190,6 +1209,9 @@ nonisolated extension BiliAPIClient {
     }
     static func decode<T: Decodable & Sendable>(_ type: T.Type = T.self, from data: Data, priority: Float)
         async throws -> T {
+        if data.count < 8_192 {
+            return try JSONDecoder.bili.decode(T.self, from: data)
+        }
         let taskPriority: TaskPriority = priority >= URLSessionTask.highPriority
             ? .userInitiated : (priority <= URLSessionTask.lowPriority ? .background : .utility)
         return try await Task.detached(priority: taskPriority) { try JSONDecoder.bili.decode(T.self, from: data) }.value

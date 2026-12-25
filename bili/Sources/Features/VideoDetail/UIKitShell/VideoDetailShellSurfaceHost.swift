@@ -33,6 +33,7 @@ extension UIView {
     private var showsNativePlaybackControls, showsNativePlaybackSpeeds, enablesNativeSurfaceGestures: Bool
     private var nativeAllowsPictureInPicturePlayback: Bool?
     private let surfaceView = VideoSurfaceContainerView()
+    private var hasBoundSurface = false
     private var isTornDown = false
     var nativePlayerViewController: NativeFullScreenPlayerViewController { surfaceView.nativePlayerViewController }
     init(
@@ -65,6 +66,10 @@ extension UIView {
         if bindsSurfaceImmediately { bindSurface(to: viewModel, startsPlayback: false) }
     }
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    func bindInitialSurfaceIfNeeded() {
+        guard !isTornDown, !hasBoundSurface else { return }
+        bindSurface(to: viewModel, startsPlayback: false)
+    }
     func setPlayerViewModel(_ playerViewModel: PlayerStateViewModel) {
         guard !isTornDown, viewModel !== playerViewModel else { return }
         viewModel.detachSurface(surfaceView, preservesReadinessDuringSurfaceHandoff: viewModel.hasPresentedPlayback)
@@ -143,6 +148,7 @@ extension UIView {
             prefersNative && showsNativePlaybackControls && showsNativePlaybackSpeeds)
     }
     private func bindSurface(to playerViewModel: PlayerStateViewModel, startsPlayback: Bool) {
+        hasBoundSurface = true
         let prefersNativeControls = prefersNativePlaybackSurface
         surfaceView.configureBoundsRefresh(for: playerViewModel, synchronously: true)
         surfaceView.setAutomaticPictureInPictureFromInlineAllowed(allowsAutomaticPictureInPictureFromInline)
@@ -461,7 +467,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
             onMinimizeToInAppMiniPlayer: onMinimizeToInAppMiniPlayer)
         host.setPageColorScheme(pageColorScheme)
         host.bindChapterInlineHost(chapterInlineHost, isAllowed: allowsInlineChapters)
-        guard !detailViewModel.didTransferToSystemMiniPlayer else { return host }
+        guard !detailViewModel.isSurfaceBindingSuppressedForExit else { return host }
         host.attachSheetDriver(sheetDriver)
         host.setDanmakuCanvasSize(danmakuCanvasSize)
         context.coordinator.configure(host: host, playerViewModel: playerViewModel)
@@ -473,11 +479,12 @@ struct VideoDetailFullscreenBatteryStatus: View {
         uiView.setPageColorScheme(pageColorScheme)
         uiView.bindChapterInlineHost(chapterInlineHost, isAllowed: allowsInlineChapters)
         onSurfaceHostChanged?(uiView)
-        guard !uiView.isTornDown, !detailViewModel.didTransferToSystemMiniPlayer else {
+        guard !uiView.isTornDown, !detailViewModel.isSurfaceBindingSuppressedForExit else {
             uiView.attachSheetDriver(nil)
             context.coordinator.dismantle()
             return
         }
+        uiView.ensurePlayerSurfaceBoundIfAllowed()
         uiView.attachSheetDriver(sheetDriver)
         let coordinator = context.coordinator
         coordinator.configure(host: uiView, playerViewModel: playerViewModel)
@@ -510,7 +517,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
         private var isPrewarmScheduled = false
         private var isConfigurationUpdateScheduled = false
         func configure(host: VideoDetailShellSurfaceHost, playerViewModel: PlayerStateViewModel) {
-            guard !host.isTransferredToSystemMiniPlayer else {
+            guard !host.isSurfaceBindingSuppressedForExit else {
                 dismantle()
                 return
             }
@@ -567,7 +574,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
             isConfigurationUpdateScheduled = true
             DispatchQueue.main.async { [weak self] in
                 guard let self, let host = self.host, let playerViewModel = self.configuredPlayer, !host.isTornDown,
-                    !host.isTransferredToSystemMiniPlayer
+                    !host.isSurfaceBindingSuppressedForExit
                 else {
                     self?.isConfigurationUpdateScheduled = false
                     return
@@ -587,7 +594,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
             }
         }
         func attachIfPossible(to host: VideoDetailShellSurfaceHost) {
-            guard !isAttached, !host.isTransferredToSystemMiniPlayer else { return }
+            guard !isAttached, !host.isSurfaceBindingSuppressedForExit else { return }
             guard let parent = nearestViewController(from: host) else {
                 scheduleAttachmentRetry(for: host)
                 return
@@ -621,7 +628,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
             prewarmGeneration &+= 1
             let generation = prewarmGeneration
             let workItem = DispatchWorkItem { [weak self, weak host, weak playerViewModel] in
-                guard let self, let host, let playerViewModel, !host.isTransferredToSystemMiniPlayer,
+                guard let self, let host, let playerViewModel, !host.isSurfaceBindingSuppressedForExit,
                     self.prewarmGeneration == generation, self.host === host, self.observedPlayer === playerViewModel
                 else { return }
                 self.prewarmWorkItem = nil
@@ -641,7 +648,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
                 for _ in 0..<8 {
                     guard !Task.isCancelled else { return }
                     try? await Task.sleep(for: .milliseconds(16))
-                    guard let self, let host, !Task.isCancelled, !host.isTransferredToSystemMiniPlayer else { return }
+                    guard let self, let host, !Task.isCancelled, !host.isSurfaceBindingSuppressedForExit else { return }
                     if self.nearestViewController(from: host) != nil {
                         self.attachmentRetry = nil
                         self.attachIfPossible(to: host)
@@ -738,6 +745,9 @@ struct VideoDetailFullscreenBatteryStatus: View {
     private weak var cachedNativeBottomProgressBar: UIView?
     private weak var cachedNativeBottomProgressBarPlayerVC: AVPlayerViewController?
     private weak var cachedNativeBottomProgressBarWindow: UIWindow?
+    private weak var cachedNativeFullscreenButton: UIView?
+    private weak var cachedNativeFullscreenButtonPlayerVC: AVPlayerViewController?
+    private weak var cachedNativeFullscreenButtonWindow: UIWindow?
     private var lastNativeOptionsLayoutKey: NativeOptionsLayoutCacheKey?
     private var nativeControlsVisibilitySynchronizer: NativeControlsVisibilitySynchronizer?
     private var playbackTransitionIsVideoFrame = true
@@ -750,6 +760,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
     private let overlayHostingController: UIHostingController<AnyView>
     private let nativeDanmakuController = VideoDetailNativeDanmakuController()
     private var overlayOriginalParent: UIViewController?
+    private var didBindPlayerSurface = false
     private var didInstallNativeSystemControlsAccessories = false
     private var nativeFullScreenPresentationCancellable: AnyCancellable?
     private var cancellables = Set<AnyCancellable>()
@@ -774,7 +785,8 @@ struct VideoDetailFullscreenBatteryStatus: View {
     private var committingPortraitFeedLiveStandbyVideo: VideoItem?
     private var liveStandbyHandoffCancellables = Set<AnyCancellable>()
     var isTransferredToSystemMiniPlayer: Bool { detailViewModel?.didTransferToSystemMiniPlayer == true }
-    private var canMutateBoundPlayer: Bool { !isTornDown && !isTransferredToSystemMiniPlayer }
+    var isSurfaceBindingSuppressedForExit: Bool { detailViewModel?.isSurfaceBindingSuppressedForExit == true }
+    private var canMutateBoundPlayer: Bool { !isTornDown && !isSurfaceBindingSuppressedForExit }
     #if DEBUG
         private var lastReportedDiagnosticOverlayBounds = CGRect.null
         var portraitFeedPagingViewsForTesting: PortraitFeedSurfacePagingViews? { portraitFeedPagingViews }
@@ -803,7 +815,8 @@ struct VideoDetailFullscreenBatteryStatus: View {
         self.overlayState = overlayState
         self.experimentState = experimentState
         self.libraryStore = dependencies.libraryStore
-        let bindsPlayerSurface = !detailViewModel.didTransferToSystemMiniPlayer
+        let bindsPlayerSurface = !detailViewModel.isSurfaceBindingSuppressedForExit
+        self.didBindPlayerSurface = bindsPlayerSurface
         if bindsPlayerSurface {
             playerViewModel.setBackgroundPlaybackEnabled(dependencies.libraryStore.backgroundPlaybackEnabled)
             playerViewModel.setAutomaticPictureInPictureFromInlineAllowed(
@@ -928,7 +941,9 @@ struct VideoDetailFullscreenBatteryStatus: View {
     private func installNativeSystemControlsAccessoriesIfNeeded() {
         guard !didInstallNativeSystemControlsAccessories, !isTornDown else { return }
         didInstallNativeSystemControlsAccessories = true
-        let group = Self.makeNativeControlsGlassGroup { [weak self] in self?.onOpenDanmakuComposer() }
+        let group = Self.makeNativeControlsGlassGroup(libraryStore: libraryStore) { [weak self] in
+            self?.onOpenDanmakuComposer()
+        }
         self.nativeControlsGlassGroup = group
         self.nativeOptionsContainerView = group.containerView
         self.nativeQualityButton = group.qualityButton
@@ -1102,7 +1117,23 @@ struct VideoDetailFullscreenBatteryStatus: View {
             return
         }
         let playerVC = surfaceHostView.nativePlayerViewController
-        let nativeFSButton = Self.findNativeFullscreenButton(in: playerVC)
+        let rootView = playerVC.viewIfLoaded
+        let currentWindow = rootView?.window
+        let hasValidFSCache =
+            cachedNativeFullscreenButtonPlayerVC === playerVC
+            && cachedNativeFullscreenButtonWindow === currentWindow
+            && currentWindow != nil
+            && rootView.map { cachedNativeFullscreenButton?.isDescendant(of: $0) == true } == true
+        let nativeFSButton: UIView?
+        if hasValidFSCache, let cached = cachedNativeFullscreenButton {
+            nativeFSButton = cached
+        } else {
+            let found = Self.findNativeFullscreenButton(in: playerVC)
+            cachedNativeFullscreenButton = found
+            cachedNativeFullscreenButtonPlayerVC = found == nil ? nil : playerVC
+            cachedNativeFullscreenButtonWindow = found == nil ? nil : currentWindow
+            nativeFSButton = found
+        }
         if suppressedNativeFullscreenButton !== nativeFSButton {
             restoreSuppressedNativeFullscreenButtonIfNeeded()
             suppressedNativeFullscreenButton = nativeFSButton
@@ -1354,9 +1385,10 @@ struct VideoDetailFullscreenBatteryStatus: View {
         }
         return (result, anchorView)
     }
-    private static func makeNativeControlsGlassGroup(onOpenDanmakuComposer: @escaping () -> Void)
-        -> NativeControlsGlassGroup
-    {
+    private static func makeNativeControlsGlassGroup(
+        libraryStore: LibraryStore,
+        onOpenDanmakuComposer: @escaping () -> Void
+    ) -> NativeControlsGlassGroup {
         let containerEffect = UIGlassContainerEffect()
         containerEffect.spacing = 8
         let containerView = UIVisualEffectView(effect: containerEffect)
@@ -1364,18 +1396,18 @@ struct VideoDetailFullscreenBatteryStatus: View {
         containerView.overrideUserInterfaceStyle = .dark
         containerView.accessibilityIdentifier = "ui.player.nativeControlsGroup"
         let qualityButton = makeNativeQualityButton()
-        let qualityGlassView = wrapInNativeMediaGlass(qualityButton)
+        let qualityGlassView = wrapInNativeMediaGlass(qualityButton, libraryStore: libraryStore)
         let sendDanmakuButton = makeNativeGlassControl(
             image: UIImage(
                 named: "DanmakuCompose", in: .main, with: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)),
             accessibilityLabel: "发弹幕", accessibilityIdentifier: "ui.player.nativeSendDanmakuButton")
         sendDanmakuButton.addAction(UIAction { _ in onOpenDanmakuComposer() }, for: .primaryActionTriggered)
-        let sendDanmakuGlassView = wrapInNativeMediaGlass(sendDanmakuButton)
+        let sendDanmakuGlassView = wrapInNativeMediaGlass(sendDanmakuButton, libraryStore: libraryStore)
         let optionsButton = makeNativeGlassControl(
             systemImage: "gear", accessibilityLabel: "播放设置与清晰度",
             accessibilityIdentifier: "ui.player.nativeOptionsButton")
         optionsButton.showsMenuAsPrimaryAction = true
-        let optionsGlassView = wrapInNativeMediaGlass(optionsButton)
+        let optionsGlassView = wrapInNativeMediaGlass(optionsButton, libraryStore: libraryStore)
         let stackView = UIStackView(arrangedSubviews: [qualityGlassView, sendDanmakuGlassView, optionsGlassView])
         stackView.axis = .horizontal
         stackView.alignment = .center
@@ -1402,38 +1434,42 @@ struct VideoDetailFullscreenBatteryStatus: View {
     }
     private final class AdaptiveNativeMediaGlassView: UIVisualEffectView {
         private var observers: [NSObjectProtocol] = []
+        private var preferenceCancellable: AnyCancellable?
         private var lastAppliedOpaqueState: Bool?
-        init() {
+        init(libraryStore: LibraryStore) {
             super.init(effect: nil)
             translatesAutoresizingMaskIntoConstraints = false
             overrideUserInterfaceStyle = .dark
             cornerConfiguration = .capsule()
             clipsToBounds = true
-            applyAdaptiveAppearance()
+            applyAdaptiveAppearance(preference: libraryStore.liquidGlassStylePreference)
             let center = NotificationCenter.default
             for name in [
                 UIAccessibility.reduceTransparencyStatusDidChangeNotification,
                 UIAccessibility.darkerSystemColorsStatusDidChangeNotification,
             ] {
                 observers.append(
-                    center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                        Task { @MainActor in self?.applyAdaptiveAppearance() }
+                    center.addObserver(forName: name, object: nil, queue: .main) { [weak self, weak libraryStore] _ in
+                        Task { @MainActor in
+                            self?.applyAdaptiveAppearance(
+                                preference: libraryStore?.liquidGlassStylePreference ?? .current)
+                        }
                     })
             }
-            observers.append(
-                center.addObserver(forName: UserDefaults.didChangeNotification, object: UserDefaults.standard, queue: .main) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.applyAdaptiveAppearance() }
-                })
+            preferenceCancellable = libraryStore.$liquidGlassStylePreference
+                .removeDuplicates()
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] preference in
+                    self?.applyAdaptiveAppearance(preference: preference)
+                }
         }
         @available(*, unavailable) required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
         deinit {
             let center = NotificationCenter.default
             observers.forEach { center.removeObserver($0) }
         }
-        private func applyAdaptiveAppearance() {
-            let prefersOpaque = AppLiquidGlassStylePreference(
-                storedRawValue: UserDefaults.standard.string(forKey: AppLiquidGlassStylePreference.storageKey)
-            ) == .opaqueHighContrast
+        private func applyAdaptiveAppearance(preference: AppLiquidGlassStylePreference) {
+            let prefersOpaque = preference == .opaqueHighContrast
             let shouldBeOpaque =
                 prefersOpaque || UIAccessibility.isReduceTransparencyEnabled || UIAccessibility.isDarkerSystemColorsEnabled
             guard lastAppliedOpaqueState != shouldBeOpaque else { return }
@@ -1454,8 +1490,8 @@ struct VideoDetailFullscreenBatteryStatus: View {
             }
         }
     }
-    private static func wrapInNativeMediaGlass(_ child: UIView) -> UIVisualEffectView {
-        let glassView = AdaptiveNativeMediaGlassView()
+    private static func wrapInNativeMediaGlass(_ child: UIView, libraryStore: LibraryStore) -> UIVisualEffectView {
+        let glassView = AdaptiveNativeMediaGlassView(libraryStore: libraryStore)
         glassView.contentView.addSubview(child)
         child.pinEdges(to: glassView.contentView)
         return glassView
@@ -2050,7 +2086,7 @@ struct VideoDetailFullscreenBatteryStatus: View {
             + " gravity=\(rendered?.contentsGravity.rawValue ?? "-")"
     }
     func loanContentContainerForFullscreenStage() -> UIView? {
-        guard !isTornDown, !isTransferredToSystemMiniPlayer else { return nil }
+        guard !isTornDown, !isSurfaceBindingSuppressedForExit else { return nil }
         isContentLoanedToFullscreenStage = true
         if !state.isFullscreenStageLoaned { state.isFullscreenStageLoaned = true }
         cancelLiveStandbyHandoffInvalidationObservation()
@@ -2330,8 +2366,19 @@ struct VideoDetailFullscreenBatteryStatus: View {
             state.setBareSurfaceTransitionActive(false, retainsChromeTree: true)
         }
     }
+    func ensurePlayerSurfaceBoundIfAllowed() {
+        guard canMutateBoundPlayer, !didBindPlayerSurface else { return }
+        didBindPlayerSurface = true
+        let playerViewModel = state.playerViewModel
+        playerViewModel.setBackgroundPlaybackEnabled(libraryStore.backgroundPlaybackEnabled)
+        playerViewModel.setAutomaticPictureInPictureFromInlineAllowed(libraryStore.pictureInPictureEnabled)
+        surfaceHostView.bindInitialSurfaceIfNeeded()
+        bindNativeFullScreenPresentation(for: playerViewModel)
+        if libraryStore.usesSystemNativePlaybackControlsUI { installNativeSystemControlsAccessoriesIfNeeded() }
+    }
     func setPlayerViewModel(_ playerViewModel: PlayerStateViewModel) {
         guard canMutateBoundPlayer, state.playerViewModel !== playerViewModel else { return }
+        didBindPlayerSurface = true
         setChapterVideoPresentation(nil)
         state.playerViewModel = playerViewModel
         if let detailViewModel {

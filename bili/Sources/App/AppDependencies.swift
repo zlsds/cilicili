@@ -214,7 +214,13 @@ import UIKit
             guard !Task.isCancelled, let self else { return }
             await RemoteImageCache.shared.applyAdaptiveBudget()
             await ResourceCacheCenter.enforceConfiguredLimit()
-            _ = await Task.detached(priority: .utility) { ZoomyTemporaryMediaMaintenance.cleanupTemporaryFiles() }.value
+            DailyPicksDiskStore.shared.prewarmIfNeeded()
+            _ = await Task.detached(priority: .utility) {
+                PlaybackCDNRouteHealthStore.shared.preload()
+                let zoomyRemoved = ZoomyTemporaryMediaMaintenance.cleanupTemporaryFiles()
+                let rangeRemoved = VideoRangeStreamCacheMaintenance.cleanupOrphanedFiles(olderThan: 3600)
+                return zoomyRemoved + rangeRemoved
+            }.value
             await PlayerDiagnosticsFileWriter.shared.performStartupMaintenance()
             guard !Task.isCancelled else { return }
             self.refreshPlaybackCDNProbeOnAppActivationIfNeeded()

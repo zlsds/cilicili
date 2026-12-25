@@ -5660,6 +5660,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         let recoveryScope = RecoveryRangeScope()
     #endif
     nonisolated private static let maxStreamingCacheBytes: Int64 = 24 * 1024 * 1024
+    nonisolated private static let headerTerminator = Data("\r\n\r\n".utf8)
     private struct ConfigState: Sendable {
         var headers: [String: String]
         var metricsID: String?
@@ -5910,7 +5911,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                 return }
             var requestData = accumulatedData
             if let data { requestData.append(data) }
-            if let headerEndRange = requestData.range(of: Data("\r\n\r\n".utf8)) {
+            if let headerEndRange = requestData.range(of: Self.headerTerminator) {
                 let singleRequestData = Data(requestData[..<headerEndRange.upperBound])
                 let trailingData = Data(requestData[headerEndRange.upperBound...])
                 self.respond(to: connection, requestData: singleRequestData, trailingData: trailingData)
@@ -5925,7 +5926,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         guard isConnectionActive(ObjectIdentifier(connection)) else {
             connection.cancel()
             return }
-        if let headerEndRange = bufferedData.range(of: Data("\r\n\r\n".utf8)) {
+        if let headerEndRange = bufferedData.range(of: Self.headerTerminator) {
             let singleRequestData = Data(bufferedData[..<headerEndRange.upperBound])
             let remainingData = Data(bufferedData[headerEndRange.upperBound...])
             respond(to: connection, requestData: singleRequestData, trailingData: remainingData)
@@ -5997,9 +5998,10 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
             self.continueReceiving(from: connection, bufferedData: trailingData)
         }
     }
-    nonisolated private func recordProxyRangeMetrics(
-        path: String, cacheSource: String, startupSource: String?, bytes: Int, elapsedMilliseconds: Double,
-        traceSource: String? = nil, traceBytes: Int? = nil, cdnHost: String? = nil, includesTraceElapsed: Bool = true
+    nonisolated private static func recordProxyRangeMetrics(
+        metricsID: String?, path: String, cacheSource: String, startupSource: String?, bytes: Int,
+        elapsedMilliseconds: Double, traceSource: String? = nil, traceBytes: Int? = nil, cdnHost: String? = nil,
+        includesTraceElapsed: Bool = true
     ) async {
         await HLSProxyCacheMetrics.shared.record(metricsID: metricsID, path: path, source: cacheSource, bytes: bytes,
             elapsedMilliseconds: elapsedMilliseconds)
@@ -6019,6 +6021,15 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                     metricsID: metricsID, event: "\(media)RangeComplete", fields: fields, kind: .manifestStage)
             }
         #endif
+    }
+    nonisolated private func recordProxyRangeMetrics(
+        path: String, cacheSource: String, startupSource: String?, bytes: Int, elapsedMilliseconds: Double,
+        traceSource: String? = nil, traceBytes: Int? = nil, cdnHost: String? = nil, includesTraceElapsed: Bool = true
+    ) async {
+        await Self.recordProxyRangeMetrics(
+            metricsID: metricsID, path: path, cacheSource: cacheSource, startupSource: startupSource, bytes: bytes,
+            elapsedMilliseconds: elapsedMilliseconds, traceSource: traceSource, traceBytes: traceBytes,
+            cdnHost: cdnHost, includesTraceElapsed: includesTraceElapsed)
     }
     nonisolated private func serveRemoteByteRange(
         url: URL, fallbackURLs: [URL], sourceRange: HTTPByteRange, contentType: String,
@@ -6316,7 +6327,7 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
             }
         }
     #endif
-    nonisolated private func persistUnreservedStreamCachePayload(
+    nonisolated private static func persistUnreservedStreamCachePayload(
         _ cacheData: VideoRangeStreamCachePayload?, url: URL, primaryURL: URL, range: HTTPByteRange, path: String,
         isHedge: Bool) async {
         guard let cacheData else { return }
@@ -6423,38 +6434,52 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         let elapsedMilliseconds = PlayerMetricsLog.elapsedMilliseconds(since: streamStart)
         let streamedBytes = result.cachePayload?.byteCount ?? Int(range.length)
         let selectedURL = result.sourceURL
-        for stalledURL in result.stalledURLs.removingDuplicates() where stalledURL != selectedURL {
-            await HLSSourcePreferenceCache.shared.recordSessionAvoidance(
-                host: stalledURL.host, reason: "midstream-stall", metricsID: metricsID, networkClass: networkClass, scope: healthScope)
+        let stalledURLs = result.stalledURLs.removingDuplicates()
+        let cachePayload = result.cachePayload
+        let resumedCount = result.resumedCount
+        let finalLegBytes = result.finalLegBytes
+        let sourceIndex = result.sourceIndex
+        let firstChunkElapsedMilliseconds = result.firstChunkElapsedMilliseconds
+        let requestPath = request.path
+        let metricsID = self.metricsID
+        Task.detached(priority: .utility) {
+            for stalledURL in stalledURLs where stalledURL != selectedURL {
+                await HLSSourcePreferenceCache.shared.recordSessionAvoidance(
+                    host: stalledURL.host, reason: "midstream-stall", metricsID: metricsID, networkClass: networkClass,
+                    scope: healthScope)
+            }
+            let shouldAvoidSlowStartupHost = Self.shouldSessionAvoidSlowStartupHost(
+                path: requestPath, elapsedMilliseconds: elapsedMilliseconds, bytes: streamedBytes,
+                sourceURLCount: canonicalURLs.count, environment: environment)
+            let allowsSpeedSample =
+                resumedCount == 0 || finalLegBytes >= HLSMidStreamResumePolicy.minimumSpeedSampleBytes
+            if allowsSpeedSample {
+                await HLSSourcePreferenceCache.shared.recordResult(
+                    url: selectedURL, for: canonicalURLs, elapsedMilliseconds: elapsedMilliseconds,
+                    bytes: Int64(streamedBytes), succeeded: true, metricsID: metricsID, networkClass: networkClass,
+                    scope: healthScope)
+            }
+            if shouldAvoidSlowStartupHost {
+                let reason = Self.slowStartupAvoidanceReason(
+                    path: requestPath, elapsedMilliseconds: elapsedMilliseconds)
+                await HLSSourcePreferenceCache.shared.recordSessionAvoidance(
+                    host: selectedURL.host, reason: reason, metricsID: metricsID, networkClass: networkClass,
+                    scope: healthScope)
+            } else {
+                await HLSSourcePreferenceCache.shared.recordPreferredURL(
+                    selectedURL, for: canonicalURLs, networkClass: networkClass, scope: healthScope)
+            }
+            await Self.recordProxyRangeMetrics(
+                metricsID: metricsID, path: requestPath, cacheSource: "startupHedge", startupSource: "startupHedge",
+                bytes: streamedBytes, elapsedMilliseconds: elapsedMilliseconds, traceSource: "startupHedge",
+                traceBytes: receivedBytesForDiagnostics, cdnHost: selectedURL.host)
+            await Self.persistUnreservedStreamCachePayload(
+                cachePayload, url: selectedURL, primaryURL: primaryURL, range: range, path: requestPath,
+                isHedge: true)
+            await PlayerMetricsLog.record(.network, metricsID: metricsID ?? requestPath, message:
+                    "deadlineHedge winner=\(selectedURL.host ?? "-") index=\(sourceIndex) delay=\(Int(adaptiveHedgeDelay / 1_000_000))ms first=\(Int(firstChunkElapsedMilliseconds.rounded()))ms total=\(Int(elapsedMilliseconds.rounded()))ms resumes=\(resumedCount)"
+            )
         }
-        let shouldAvoidSlowStartupHost = Self.shouldSessionAvoidSlowStartupHost(
-            path: request.path, elapsedMilliseconds: elapsedMilliseconds, bytes: streamedBytes,
-            sourceURLCount: canonicalURLs.count, environment: environment)
-        let allowsSpeedSample =
-            result.resumedCount == 0 || result.finalLegBytes >= HLSMidStreamResumePolicy.minimumSpeedSampleBytes
-        if allowsSpeedSample {
-            await HLSSourcePreferenceCache.shared.recordResult(
-                url: selectedURL, for: canonicalURLs, elapsedMilliseconds: elapsedMilliseconds, bytes: Int64(streamedBytes),
-                succeeded: true, metricsID: metricsID, networkClass: networkClass, scope: healthScope)
-        }
-        if shouldAvoidSlowStartupHost {
-            let reason = Self.slowStartupAvoidanceReason(path: request.path, elapsedMilliseconds: elapsedMilliseconds)
-            await HLSSourcePreferenceCache.shared.recordSessionAvoidance(
-                host: selectedURL.host, reason: reason, metricsID: metricsID, networkClass: networkClass, scope: healthScope)
-        } else {
-            await HLSSourcePreferenceCache.shared.recordPreferredURL(
-                selectedURL, for: canonicalURLs, networkClass: networkClass, scope: healthScope)
-        }
-        await recordProxyRangeMetrics(
-            path: request.path, cacheSource: "startupHedge", startupSource: "startupHedge", bytes: streamedBytes,
-            elapsedMilliseconds: elapsedMilliseconds, traceSource: "startupHedge",
-            traceBytes: receivedBytesForDiagnostics, cdnHost: selectedURL.host)
-        await persistUnreservedStreamCachePayload(
-            result.cachePayload, url: selectedURL, primaryURL: primaryURL, range: range, path: request.path,
-            isHedge: true)
-        await PlayerMetricsLog.record(.network, metricsID: metricsID ?? request.path, message:
-                "deadlineHedge winner=\(selectedURL.host ?? "-") index=\(result.sourceIndex) delay=\(Int(adaptiveHedgeDelay / 1_000_000))ms first=\(Int(result.firstChunkElapsedMilliseconds.rounded()))ms total=\(Int(elapsedMilliseconds.rounded()))ms resumes=\(result.resumedCount)"
-        )
     }
     nonisolated private func streamParallelRange(
         _ range: HTTPByteRange, plan: HLSParallelChunkPlan, canonicalURLs: [URL], sourceURLs: [URL],
@@ -6500,24 +6525,34 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
         let elapsedMilliseconds = PlayerMetricsLog.elapsedMilliseconds(since: streamStart)
         let streamedBytes = result.cachePayload?.byteCount ?? Int(range.length)
         let resolvedURL = result.finalSourceURL
-        for stalledURL in result.stalledURLs.removingDuplicates() where stalledURL != resolvedURL {
-            await HLSSourcePreferenceCache.shared.recordSessionAvoidance(
-                host: stalledURL.host, reason: "parallel-piece-stall", metricsID: metricsID, networkClass: networkClass, scope: healthScope)
+        let stalledURLs = result.stalledURLs.removingDuplicates()
+        let cachePayload = result.cachePayload
+        let resumedCount = result.resumedCount
+        let pieceCount = plan.pieces.count
+        let maxConcurrency = plan.maxConcurrency
+        let requestPath = request.path
+        let metricsID = self.metricsID
+        Task.detached(priority: .utility) {
+            for stalledURL in stalledURLs where stalledURL != resolvedURL {
+                await HLSSourcePreferenceCache.shared.recordSessionAvoidance(
+                    host: stalledURL.host, reason: "parallel-piece-stall", metricsID: metricsID,
+                    networkClass: networkClass, scope: healthScope)
+            }
+            await HLSSourcePreferenceCache.shared.recordPreferredURL(
+                resolvedURL, for: canonicalURLs, networkClass: networkClass, scope: healthScope)
+            await Self.recordProxyRangeMetrics(
+                metricsID: metricsID, path: requestPath, cacheSource: "parallelRange", startupSource: "parallelRange",
+                bytes: streamedBytes, elapsedMilliseconds: elapsedMilliseconds, traceSource: "parallelRange",
+                traceBytes: receivedBytesForDiagnostics, cdnHost: resolvedURL.host)
+            await Self.persistUnreservedStreamCachePayload(
+                cachePayload, url: resolvedURL, primaryURL: primaryURL, range: range, path: requestPath,
+                isHedge: false)
+            await PlayerMetricsLog.record(
+                .network, metricsID: metricsID ?? requestPath,
+                message:
+                    "parallelRange pieces=\(pieceCount) conc=\(maxConcurrency) retries=\(resumedCount) bytes=\(streamedBytes / 1024)KB total=\(Int(elapsedMilliseconds.rounded()))ms"
+            )
         }
-        await HLSSourcePreferenceCache.shared.recordPreferredURL(
-            resolvedURL, for: canonicalURLs, networkClass: networkClass, scope: healthScope)
-        await recordProxyRangeMetrics(
-            path: request.path, cacheSource: "parallelRange", startupSource: "parallelRange", bytes: streamedBytes,
-            elapsedMilliseconds: elapsedMilliseconds, traceSource: "parallelRange",
-            traceBytes: receivedBytesForDiagnostics, cdnHost: resolvedURL.host)
-        await persistUnreservedStreamCachePayload(
-            result.cachePayload, url: resolvedURL, primaryURL: primaryURL, range: range, path: request.path,
-            isHedge: false)
-        await PlayerMetricsLog.record(
-            .network, metricsID: metricsID ?? request.path,
-            message:
-                "parallelRange pieces=\(plan.pieces.count) conc=\(plan.maxConcurrency) retries=\(result.resumedCount) bytes=\(streamedBytes / 1024)KB total=\(Int(elapsedMilliseconds.rounded()))ms"
-        )
     }
     nonisolated private func streamRemoteByteRange(
         _ range: HTTPByteRange, from urls: [URL], primaryURL: URL, contentType: String,
@@ -6666,84 +6701,97 @@ nonisolated private final class LocalHLSProxyServer: @unchecked Sendable {
                 #else
                     let receivedBytesForDiagnostics: Int? = nil
                 #endif
-                for stalledURL in streamResult.stalledURLs.removingDuplicates() where stalledURL != resolvedURL {
-                    await HLSSourcePreferenceCache.shared.recordSessionAvoidance(
-                        host: stalledURL.host, reason: "midstream-resume", metricsID: metricsID,
-                        networkClass: networkClass, scope: healthScope)
-                }
-                if streamResult.resumedCount > 0 {
-                    await PlayerMetricsLog.record(
-                        .network, metricsID: metricsID ?? request.path,
-                        message:
-                            "midStreamResume resumes=\(streamResult.resumedCount) from=\(url.host ?? "-") to=\(resolvedURL.host ?? "-") bytes=\(streamedBytes / 1024)KB total=\(Int(streamElapsed.rounded()))ms"
-                    )
-                }
-                let shouldAvoidSlowStartupHost = Self.shouldSessionAvoidSlowStartupHost(
-                    path: request.path, elapsedMilliseconds: streamElapsed, bytes: streamedBytes,
-                    sourceURLCount: canonicalURLs.count, environment: environment)
-                let startupRange = Self.isStartupCriticalMediaPath(request.path)
-                let slowStartup = Self.isSlowStartupRange(
-                    path: request.path, elapsedMilliseconds: streamElapsed, bytes: streamedBytes)
-                let buffered = slowStartup
-                    || Self.isSlowMediaRange(
-                        path: request.path, elapsedMilliseconds: streamElapsed, bytes: streamedBytes)
-                if healthScope.isCurrent() {
-                    let healthHost = PlaybackCDNStartupEvidencePolicy.attributionHost(
-                        requestedURL: resolvedURL, responderHost: streamResult.responderURL?.host)
-                    PlaybackCDNRouteHealthStore.shared.record(
-                        host: healthHost, scope: healthScope, succeeded: true, isStartup: startupRange,
-                        slowStartup: slowStartup, buffered: buffered,
-                        startupMilliseconds: startupRange ? Int(streamElapsed.rounded()) : nil)
-                }
-                let allowsSpeedSample =
-                    streamResult.resumedCount == 0
-                    || streamResult.finalLegBytes >= HLSMidStreamResumePolicy.minimumSpeedSampleBytes
-                if allowsSpeedSample {
-                    await HLSSourcePreferenceCache.shared.recordResult(
-                        url: resolvedURL, for: canonicalURLs, elapsedMilliseconds: streamElapsed,
-                        bytes: Int64(streamedBytes), succeeded: true, metricsID: metricsID, networkClass: networkClass, scope: healthScope)
-                }
-                if shouldAvoidSlowStartupHost {
-                    let reason = Self.slowStartupAvoidanceReason(path: request.path, elapsedMilliseconds: streamElapsed)
-                    await HLSSourcePreferenceCache.shared.recordSessionAvoidance(
-                        host: resolvedURL.host, reason: reason, metricsID: metricsID, networkClass: networkClass, scope: healthScope)
-                    await PlayerMetricsLog.record(.network, metricsID: metricsID ?? request.path,
-                        message: "startupAvoid host=\(resolvedURL.host ?? "-") reason=\(reason) bytes=\(streamedBytes / 1024)KB"
-                    )
-                }
-                if request.path.contains("/segment-0.m4s") || request.path.contains("/init.mp4") {
-                    await PlayerMetricsLog.record(.network, metricsID: metricsID ?? request.path,
-                        message: "host=\(resolvedURL.host ?? "-") \(Int(streamElapsed.rounded()))ms \(streamedBytes / 1024)KB")
-                }
-                await recordProxyRangeMetrics(
-                    path: request.path, cacheSource: "stream", startupSource: nil, bytes: streamedBytes,
-                    elapsedMilliseconds: streamElapsed, traceSource: "network", traceBytes: receivedBytesForDiagnostics)
-                if !shouldAvoidSlowStartupHost {
-                    await HLSSourcePreferenceCache.shared.recordPreferredURL(
-                        resolvedURL, for: canonicalURLs, networkClass: networkClass, scope: healthScope)
-                }
-                if case .reserved(let token) = reservation {
-                    if let cacheData {
-                        do {
-                            let data = try cacheData.loadData()
-                            await VideoRangeCache.shared.finishExternalFetch(token, data: data)
-                            if resolvedURL != url {
-                                await VideoRangeCache.shared.store(data, url: resolvedURL, range: range)
-                            }
-                        } catch { await VideoRangeCache.shared.failExternalFetch(token, error: error) }
+                let stalledURLs = streamResult.stalledURLs.removingDuplicates()
+                let resumedCount = streamResult.resumedCount
+                let finalLegBytes = streamResult.finalLegBytes
+                let responderHost = streamResult.responderURL?.host
+                let requestPath = request.path
+                let metricsID = self.metricsID
+                let fallbackIndex = index
+                Task.detached(priority: .utility) {
+                    if case .reserved(let token) = reservation {
+                        if let cacheData {
+                            do {
+                                let data = try cacheData.loadData()
+                                await VideoRangeCache.shared.finishExternalFetch(token, data: data)
+                                if resolvedURL != url {
+                                    await VideoRangeCache.shared.store(data, url: resolvedURL, range: range)
+                                }
+                            } catch { await VideoRangeCache.shared.failExternalFetch(token, error: error) }
+                        } else {
+                            await VideoRangeCache.shared.failExternalFetch(token, error: HLSRangeStreamError.notCacheable)
+                        }
+                        cacheData?.cleanup()
                     } else {
-                        await VideoRangeCache.shared.failExternalFetch(token, error: HLSRangeStreamError.notCacheable)
+                        await Self.persistUnreservedStreamCachePayload(
+                            cacheData, url: resolvedURL, primaryURL: primaryURL, range: range, path: requestPath,
+                            isHedge: false)
                     }
-                    cacheData?.cleanup()
-                } else {
-                    await persistUnreservedStreamCachePayload(
-                        cacheData, url: resolvedURL, primaryURL: primaryURL, range: range, path: request.path,
-                        isHedge: false)
-                }
-                if index > 0 {
-                    PlayerMetricsLog.logger.info(
-                        "hlsProxyRangeStreamFallbackSuccess fallbackIndex=\(index, privacy: .public) path=\(request.path, privacy: .public)"
-                    )
+                    for stalledURL in stalledURLs where stalledURL != resolvedURL {
+                        await HLSSourcePreferenceCache.shared.recordSessionAvoidance(
+                            host: stalledURL.host, reason: "midstream-resume", metricsID: metricsID,
+                            networkClass: networkClass, scope: healthScope)
+                    }
+                    if resumedCount > 0 {
+                        await PlayerMetricsLog.record(
+                            .network, metricsID: metricsID ?? requestPath,
+                            message:
+                                "midStreamResume resumes=\(resumedCount) from=\(url.host ?? "-") to=\(resolvedURL.host ?? "-") bytes=\(streamedBytes / 1024)KB total=\(Int(streamElapsed.rounded()))ms"
+                        )
+                    }
+                    let shouldAvoidSlowStartupHost = Self.shouldSessionAvoidSlowStartupHost(
+                        path: requestPath, elapsedMilliseconds: streamElapsed, bytes: streamedBytes,
+                        sourceURLCount: canonicalURLs.count, environment: environment)
+                    let startupRange = Self.isStartupCriticalMediaPath(requestPath)
+                    let slowStartup = Self.isSlowStartupRange(
+                        path: requestPath, elapsedMilliseconds: streamElapsed, bytes: streamedBytes)
+                    let buffered = slowStartup
+                        || Self.isSlowMediaRange(
+                            path: requestPath, elapsedMilliseconds: streamElapsed, bytes: streamedBytes)
+                    if healthScope.isCurrent() {
+                        let healthHost = PlaybackCDNStartupEvidencePolicy.attributionHost(
+                            requestedURL: resolvedURL, responderHost: responderHost)
+                        PlaybackCDNRouteHealthStore.shared.record(
+                            host: healthHost, scope: healthScope, succeeded: true, isStartup: startupRange,
+                            slowStartup: slowStartup, buffered: buffered,
+                            startupMilliseconds: startupRange ? Int(streamElapsed.rounded()) : nil)
+                    }
+                    let allowsSpeedSample =
+                        resumedCount == 0
+                        || finalLegBytes >= HLSMidStreamResumePolicy.minimumSpeedSampleBytes
+                    if allowsSpeedSample {
+                        await HLSSourcePreferenceCache.shared.recordResult(
+                            url: resolvedURL, for: canonicalURLs, elapsedMilliseconds: streamElapsed,
+                            bytes: Int64(streamedBytes), succeeded: true, metricsID: metricsID,
+                            networkClass: networkClass, scope: healthScope)
+                    }
+                    if shouldAvoidSlowStartupHost {
+                        let reason = Self.slowStartupAvoidanceReason(
+                            path: requestPath, elapsedMilliseconds: streamElapsed)
+                        await HLSSourcePreferenceCache.shared.recordSessionAvoidance(
+                            host: resolvedURL.host, reason: reason, metricsID: metricsID,
+                            networkClass: networkClass, scope: healthScope)
+                        await PlayerMetricsLog.record(.network, metricsID: metricsID ?? requestPath,
+                            message: "startupAvoid host=\(resolvedURL.host ?? "-") reason=\(reason) bytes=\(streamedBytes / 1024)KB"
+                        )
+                    }
+                    if requestPath.contains("/segment-0.m4s") || requestPath.contains("/init.mp4") {
+                        await PlayerMetricsLog.record(.network, metricsID: metricsID ?? requestPath,
+                            message: "host=\(resolvedURL.host ?? "-") \(Int(streamElapsed.rounded()))ms \(streamedBytes / 1024)KB")
+                    }
+                    await Self.recordProxyRangeMetrics(
+                        metricsID: metricsID, path: requestPath, cacheSource: "stream", startupSource: nil,
+                        bytes: streamedBytes, elapsedMilliseconds: streamElapsed, traceSource: "network",
+                        traceBytes: receivedBytesForDiagnostics)
+                    if !shouldAvoidSlowStartupHost {
+                        await HLSSourcePreferenceCache.shared.recordPreferredURL(
+                            resolvedURL, for: canonicalURLs, networkClass: networkClass, scope: healthScope)
+                    }
+                    if fallbackIndex > 0 {
+                        PlayerMetricsLog.logger.info(
+                            "hlsProxyRangeStreamFallbackSuccess fallbackIndex=\(fallbackIndex, privacy: .public) path=\(requestPath, privacy: .public)"
+                        )
+                    }
                 }
                 return } catch {
                 if case .reserved(let token) = reservation {

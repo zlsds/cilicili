@@ -2962,22 +2962,30 @@ nonisolated enum RemoteImageClarityPreset: String, CaseIterable, Identifiable, C
 
 nonisolated final class RemoteImageClarityPresetCache: @unchecked Sendable {
     static let shared = RemoteImageClarityPresetCache()
-    private let cachedPreset = OSAllocatedUnfairLock<RemoteImageClarityPreset?>(initialState: nil)
-    private var observer: NSObjectProtocol?
-    private init() {
-        observer = NotificationCenter.default.addObserver(
-            forName: UserDefaults.didChangeNotification, object: UserDefaults.standard, queue: nil
-        ) { [weak self] _ in
-            self?.invalidate()
-        }
+    private struct CacheState {
+        var version: UInt64 = 0
+        var preset: RemoteImageClarityPreset?
     }
+    private let state = OSAllocatedUnfairLock(initialState: CacheState())
+    private init() {}
     func current() -> RemoteImageClarityPreset {
-        if let cached = cachedPreset.withLock({ $0 }) { return cached }
+        let version = BiliStandardUserDefaultsVersion.shared.current
+        if let cached = state.withLock({ $0.version == version ? $0.preset : nil }) { return cached }
         let resolved = RemoteImageClarityPreset.resolveStored(in: .standard)
-        cachedPreset.withLock { $0 = resolved }
+        state.withLock {
+            $0.version = version
+            $0.preset = resolved
+        }
         return resolved
     }
-    func invalidate() { cachedPreset.withLock { $0 = nil } }
+    func update(_ preset: RemoteImageClarityPreset) {
+        let version = BiliStandardUserDefaultsVersion.shared.current
+        state.withLock {
+            $0.version = version
+            $0.preset = preset
+        }
+    }
+    func invalidate() { state.withLock { $0.preset = nil } }
 }
 
 nonisolated final class RemoteImageDecodedMemoryStore: @unchecked Sendable {
@@ -3011,11 +3019,15 @@ nonisolated final class RemoteImageDecodedMemoryStore: @unchecked Sendable {
     ) -> UIImage? {
         let effectivePixelSize = RemoteImageDecodeSizing.effectiveTargetPixelSize(
             targetPixelSize, scale: scale, policy: decodePolicy, environment: PlaybackEnvironment.current)
-        let identity = url.absoluteString.biliImageCacheIdentityURLString()
-        let exactKey = "\(identity)#px=\(effectivePixelSize)"
+        let rawURL = url.absoluteString
+        let identity = rawURL.biliImageCacheIdentityURLString()
+        let scopedIdentity = Self.exactScopedIdentity(
+            identity: identity, sourceMaxSide: rawURL.biliImageSourceMaxPixelSide)
+        let exactKey = "\(scopedIdentity)#px=\(effectivePixelSize)"
         if let exact = cache.object(forKey: exactKey as NSString) { return exact }
         guard decodePolicy == .standard, effectivePixelSize > 0 else { return nil }
-        let buckets = metadataLock.withLock { $0.bucketsByIdentity[identity] }
+        let groupKey = Self.coalescingGroupKey(forIdentity: identity)
+        let buckets = metadataLock.withLock { $0.bucketsByIdentity[groupKey] }
         guard let buckets, !buckets.isEmpty else { return nil }
         let minimumAcceptable = Int((Double(effectivePixelSize) * 0.90).rounded(.down))
         let liveBuckets = buckets.compactMap { bucket -> (pixelSize: Int, image: UIImage)? in
@@ -3047,6 +3059,7 @@ nonisolated final class RemoteImageDecodedMemoryStore: @unchecked Sendable {
     }
     func store(_ image: UIImage, forCacheKey key: String, identity: String, sourcePixelSize: CGSize?) {
         let parsedPixelSize = Self.parsedPixelSize(fromCacheKey: key)
+        let groupKey = Self.coalescingGroupKey(forIdentity: identity)
         cache.setObject(image, forKey: key as NSString, cost: image.memoryCost)
         metadataLock.withLock { state in
             if let sourcePixelSize {
@@ -3054,11 +3067,22 @@ nonisolated final class RemoteImageDecodedMemoryStore: @unchecked Sendable {
             }
             state.keys.insert(key)
             if let parsedPixelSize {
-                var list = state.bucketsByIdentity[identity] ?? []
+                let effectiveBucketPixelSize: Int
+                if let sourcePixelSize {
+                    let sourceMax = Int(max(sourcePixelSize.width, sourcePixelSize.height).rounded())
+                    if sourceMax > 0 {
+                        effectiveBucketPixelSize = parsedPixelSize > 0 ? min(parsedPixelSize, sourceMax) : sourceMax
+                    } else {
+                        effectiveBucketPixelSize = parsedPixelSize
+                    }
+                } else {
+                    effectiveBucketPixelSize = parsedPixelSize
+                }
+                var list = state.bucketsByIdentity[groupKey] ?? []
                 if !list.contains(where: { $0.cacheKey == key }) {
-                    list.append(BucketEntry(pixelSize: parsedPixelSize, cacheKey: key))
-                    if list.count > 4 { list.removeFirst(list.count - 4) }
-                    state.bucketsByIdentity[identity] = list
+                    list.append(BucketEntry(pixelSize: effectiveBucketPixelSize, cacheKey: key))
+                    if list.count > 6 { list.removeFirst(list.count - 6) }
+                    state.bucketsByIdentity[groupKey] = list
                 }
             }
             if state.keys.count > 4_096 {
@@ -3079,12 +3103,37 @@ nonisolated final class RemoteImageDecodedMemoryStore: @unchecked Sendable {
             return count
         }
     }
+    static func exactScopedIdentity(identity: String, sourceMaxSide: Int?) -> String {
+        if let sourceMaxSide, sourceMaxSide > 0, sourceMaxSide < 160 {
+            return "\(identity)#exact=\(sourceMaxSide)"
+        }
+        return identity
+    }
     static func cacheKeyString(
         for url: URL, scale: CGFloat, targetPixelSize: Int?, decodePolicy: RemoteImageDecodePolicy
     ) -> String {
         let effectivePixelSize = RemoteImageDecodeSizing.effectiveTargetPixelSize(
             targetPixelSize, scale: scale, policy: decodePolicy, environment: PlaybackEnvironment.current)
-        return "\(url.absoluteString.biliImageCacheIdentityURLString())#px=\(effectivePixelSize)"
+        let rawURL = url.absoluteString
+        let scopedIdentity = exactScopedIdentity(
+            identity: rawURL.biliImageCacheIdentityURLString(), sourceMaxSide: rawURL.biliImageSourceMaxPixelSide)
+        return "\(scopedIdentity)#px=\(effectivePixelSize)"
+    }
+    static func coalescingGroupKey(forIdentity identity: String) -> String {
+        var working = identity[...]
+        if let exactRange = working.range(of: "#exact=", options: .backwards) {
+            let suffix = working[exactRange.upperBound...]
+            if !suffix.isEmpty, suffix.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) {
+                working = working[..<exactRange.lowerBound]
+            }
+        }
+        if let markerRange = working.range(of: "#src-", options: .backwards) {
+            let suffix = working[markerRange.upperBound...]
+            if !suffix.isEmpty, suffix.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) {
+                working = working[..<markerRange.lowerBound]
+            }
+        }
+        return String(working)
     }
     private static func parsedPixelSize(fromCacheKey key: String) -> Int? {
         guard let markerRange = key.range(of: "#px=", options: .backwards) else { return nil }
@@ -3372,7 +3421,7 @@ nonisolated final class RemoteImageFastDiskCache: @unchecked Sendable {
     }
     func existingFileURL(forIdentity identity: String) -> URL? {
         let fileKey = Self.fileKey(for: identity)
-        let now = CACurrentMediaTime()
+        let now = Date().timeIntervalSinceReferenceDate
         let lookup: (indexed: Bool, found: Bool) = state.withLock { s in
             if s.entries[fileKey] != nil {
                 s.entries[fileKey]?.lastAccess = now
@@ -3403,7 +3452,7 @@ nonisolated final class RemoteImageFastDiskCache: @unchecked Sendable {
             let fileURL = self.directoryURL.appending(path: fileKey)
             do {
                 try data.write(to: fileURL, options: .atomic)
-                let now = CACurrentMediaTime()
+                let now = Date().timeIntervalSinceReferenceDate
                 let trimTarget: Int? = self.state.withLock { s in
                     if let previous = s.entries[fileKey] { s.totalBytes = max(0, s.totalBytes - previous.bytes) }
                     s.entries[fileKey] = Entry(bytes: byteCount, lastAccess: now)
@@ -4284,35 +4333,36 @@ actor RemoteImageCache {
     }
     private func insertInFlight(_ load: InFlightImageLoad, for key: ImageCacheKey) {
         inFlight[key] = load
-        inFlightKeysByIdentity[key.identity, default: []].insert(key)
+        inFlightKeysByIdentity[key.coalescingGroupKey, default: []].insert(key)
     }
     private func removeInFlight(for key: ImageCacheKey) {
         inFlight[key] = nil
-        guard var keys = inFlightKeysByIdentity[key.identity] else { return }
+        let groupKey = key.coalescingGroupKey
+        guard var keys = inFlightKeysByIdentity[groupKey] else { return }
         keys.remove(key)
         if keys.isEmpty {
-            inFlightKeysByIdentity.removeValue(forKey: key.identity)
+            inFlightKeysByIdentity.removeValue(forKey: groupKey)
         } else {
-            inFlightKeysByIdentity[key.identity] = keys
+            inFlightKeysByIdentity[groupKey] = keys
         }
     }
     private func reusableInFlightKey(for key: ImageCacheKey) -> ImageCacheKey? {
         if inFlight[key] != nil { return key }
         guard let requestedPixelSize = key.targetPixelSize,
-            let candidateKeys = inFlightKeysByIdentity[key.identity],
+            let candidateKeys = inFlightKeysByIdentity[key.coalescingGroupKey],
             !candidateKeys.isEmpty
         else { return nil }
-        let matchingSizes = candidateKeys.map { $0.targetPixelSize ?? 0 }
+        let matchingSizes = candidateKeys.map(\.coalescingPixelSize)
         guard let bestPixelSize = RemoteImageBucketCoalescingPolicy.reusableLargerBucket(
             requestedPixelSize: requestedPixelSize, availablePixelSizes: matchingSizes)
         else { return nil }
-        return candidateKeys.first { ($0.targetPixelSize ?? 0) == bestPixelSize }
+        return candidateKeys.first { $0.coalescingPixelSize == bestPixelSize }
     }
     private func cancelWaiter(_ waiterID: UUID, for key: ImageCacheKey) {
         let resolvedKey: ImageCacheKey
         if inFlight[key]?.waiters[waiterID] != nil {
             resolvedKey = key
-        } else if let candidateKeys = inFlightKeysByIdentity[key.identity],
+        } else if let candidateKeys = inFlightKeysByIdentity[key.coalescingGroupKey],
             let coalesced = candidateKeys.first(where: { inFlight[$0]?.waiters[waiterID] != nil })
         {
             resolvedKey = coalesced
@@ -4390,14 +4440,15 @@ actor RemoteImageCache {
         let loadID = UUID()
         let networkPriority = priority.networkTaskPriority
         let priorityHandle = BiliNetworkTaskPriorityHandle(priority: networkPriority)
-        let identity = key.identity
+        let diskIdentity = RemoteImageDecodedMemoryStore.exactScopedIdentity(
+            identity: key.identity, sourceMaxSide: key.sourceMaxSide)
         let task = Task.detached(priority: priority.taskPriority) { [weak self] in
             let result: ImageTaskResult = await {
                 guard !Task.isCancelled else {
                     RemoteImageCDNHealthMemory.shared.recordCancellation(for: url)
                     return .cancelled
                 }
-                if cachePolicy == .standard, let diskFileURL = fastDiskCache?.existingFileURL(forIdentity: identity) {
+                if cachePolicy == .standard, let diskFileURL = fastDiskCache?.existingFileURL(forIdentity: diskIdentity) {
                     if let decoded = await RemoteImageDecodePool.readAndDecodeFromDisk(
                         fileURL: diskFileURL, scale: scale, targetPixelSize: effectiveTargetPixelSize,
                         priority: priority)
@@ -4447,7 +4498,7 @@ actor RemoteImageCache {
                     let allowsCaching = RemoteImageResponseCachePolicy.allowsDiskPersistence(
                         response: response, byteCount: data.count)
                     if cachePolicy == .standard, allowsCaching {
-                        fastDiskCache?.store(data, forIdentity: identity)
+                        fastDiskCache?.store(data, forIdentity: diskIdentity)
                     }
                     return .image(
                         decoded.image, sourcePixelSize: decoded.sourcePixelSize, allowsCaching: allowsCaching)
@@ -4468,8 +4519,11 @@ actor RemoteImageCache {
     }
     private func cacheKey(for url: URL, scale: CGFloat, targetPixelSize: Int?,
         decodePolicy: RemoteImageDecodePolicy = .standard) -> ImageCacheKey {
-        ImageCacheKey(identity: url.absoluteString.biliImageCacheIdentityURLString(),
-            targetPixelSize: effectiveTargetPixelSize(targetPixelSize, scale: scale, decodePolicy: decodePolicy))
+        let rawURL = url.absoluteString
+        return ImageCacheKey(
+            identity: rawURL.biliImageCacheIdentityURLString(),
+            targetPixelSize: effectiveTargetPixelSize(targetPixelSize, scale: scale, decodePolicy: decodePolicy),
+            sourceMaxSide: rawURL.biliImageSourceMaxPixelSide)
     }
     private func cachedImage(for url: URL, scale: CGFloat, targetPixelSize: Int?,
         decodePolicy: RemoteImageDecodePolicy = .standard) -> UIImage? {
@@ -4590,7 +4644,23 @@ nonisolated private struct RemoteImageAdaptiveBudget: Equatable, Sendable {
 nonisolated private struct ImageCacheKey: Hashable, Sendable {
     let identity: String
     let targetPixelSize: Int?
-    nonisolated var stringKey: String { "\(identity)#px=\(targetPixelSize ?? 0)" }
+    let sourceMaxSide: Int?
+    nonisolated var coalescingGroupKey: String {
+        RemoteImageDecodedMemoryStore.coalescingGroupKey(forIdentity: identity)
+    }
+    nonisolated var coalescingPixelSize: Int {
+        guard let targetPixelSize, targetPixelSize > 0 else {
+            if let sourceMaxSide, sourceMaxSide > 0 { return sourceMaxSide }
+            return 0
+        }
+        if let sourceMaxSide, sourceMaxSide > 0 { return min(sourceMaxSide, targetPixelSize) }
+        return targetPixelSize
+    }
+    nonisolated var stringKey: String {
+        let scopedIdentity = RemoteImageDecodedMemoryStore.exactScopedIdentity(
+            identity: identity, sourceMaxSide: sourceMaxSide)
+        return "\(scopedIdentity)#px=\(targetPixelSize ?? 0)"
+    }
     nonisolated var nsKey: NSURL {
         let cacheString = stringKey
         return NSURL(string: cacheString) ?? NSURL(fileURLWithPath: cacheString)

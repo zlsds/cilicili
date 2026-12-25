@@ -233,7 +233,86 @@ nonisolated enum BiliCommentTimestampExtractor {
     }
 }
 
+nonisolated enum BiliEmoteTextRenderPath: Equatable, Sendable {
+    case plainText
+    case leadingNamePlainText
+    case attributedLabel
+}
+
 nonisolated enum BiliEmoteTextRenderPathPolicy {
+    /// Conservative bound ensuring inline `… 展开` can never trigger even at large Dynamic Type sizes.
+    static func fitsConservativelyWithinLineLimit(_ trimmed: String, lineLimit: Int) -> Bool {
+        guard lineLimit > 0 else { return false }
+        guard trimmed.utf16.count <= lineLimit * 10 else { return false }
+        var newlineCount = 0
+        var previousWasCR = false
+        for scalar in trimmed.unicodeScalars {
+            if scalar == "\n" {
+                if !previousWasCR {
+                    newlineCount += 1
+                    if newlineCount >= lineLimit { return false }
+                }
+                previousWasCR = false
+            } else if scalar == "\r" || scalar == "\u{2028}" || scalar == "\u{2029}" {
+                newlineCount += 1
+                if newlineCount >= lineLimit { return false }
+                previousWasCR = (scalar == "\r")
+            } else {
+                previousWasCR = false
+            }
+        }
+        return true
+    }
+
+    /// Resolves the lightest safe rendering path for `BiliEmoteText`.
+    static func resolveRenderPath(
+        text: String,
+        hasContentEmotes: Bool,
+        hasContentMentions: Bool,
+        hasContentTopics: Bool,
+        hasContentVote: Bool,
+        hasInlineEmotes: Bool,
+        hasLeadingName: Bool,
+        showsLeadingUPBadge: Bool,
+        hasOnEmoteTap: Bool,
+        hasOnNonLinkTap: Bool,
+        hasOnExpand: Bool,
+        hasTimestampJumpContext: Bool,
+        resolvedLineLimit: Int?,
+        isAccessibilityDynamicType: Bool = false
+    ) -> BiliEmoteTextRenderPath {
+        // Pure prose has no emotes/links/mentions/timestamps to disambiguate, so emote-tap handlers
+        // are irrelevant when no emotes exist and plain tap handlers can attach directly to Text.
+        _ = hasOnEmoteTap
+        _ = hasOnNonLinkTap
+        guard !hasContentEmotes, !hasContentMentions, !hasContentTopics, !hasContentVote,
+            !hasInlineEmotes, !showsLeadingUPBadge
+        else { return .attributedLabel }
+        if hasLeadingName && hasOnExpand { return .attributedLabel }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            let hints = BiliMentionTextRenderer.InlineTextScanHints.scan(trimmed)
+            if hints.hasAt || hints.hasHash || hints.hasOpenBrace || hints.hasPotentialLink || hints.hasPotentialBiliID {
+                return .attributedLabel
+            }
+            if hasTimestampJumpContext && hints.hasColonWithDigit {
+                return .attributedLabel
+            }
+        }
+        if hasLeadingName {
+            return .leadingNamePlainText
+        }
+        if hasOnExpand {
+            guard !isAccessibilityDynamicType,
+                let resolvedLineLimit,
+                fitsConservativelyWithinLineLimit(trimmed, lineLimit: resolvedLineLimit)
+            else {
+                return .attributedLabel
+            }
+        }
+        return .plainText
+    }
+
     /// Uses a lightweight native SwiftUI `Text` fast path when content is pure prose with no
     /// emotes, links, mentions, topics, votes, timestamps, leading badges, or custom tap handlers.
     static func canUsePlainSwiftUIText(
@@ -301,27 +380,53 @@ struct BiliEmoteText: View {
         let resolvedLineLimit = lineLimit
             ?? ((onExpand != nil && commentBodyCollapseLineLimit > 0) ? commentBodyCollapseLineLimit : nil)
         let rawText = plainText ?? content?.message ?? ""
-        let canUseFastPath = BiliEmoteTextRenderPathPolicy.canUsePlainSwiftUIText(
+        let hasContentEmotes = !(content?.emotes.isEmpty ?? true)
+        let hasInlineEmotes = !inlineEmotes.isEmpty
+        let hasLeadingName = !(leadingName?.isEmpty ?? true)
+        let renderPath = BiliEmoteTextRenderPathPolicy.resolveRenderPath(
             text: rawText,
-            hasContentEmotes: !(content?.emotes.isEmpty ?? true),
+            hasContentEmotes: hasContentEmotes,
             hasContentMentions: !(content?.mentions.isEmpty ?? true),
             hasContentTopics: !(content?.topics.isEmpty ?? true),
             hasContentVote: content?.vote != nil,
-            hasInlineEmotes: !inlineEmotes.isEmpty,
-            hasLeadingName: !(leadingName?.isEmpty ?? true),
+            hasInlineEmotes: hasInlineEmotes,
+            hasLeadingName: hasLeadingName,
             showsLeadingUPBadge: showsLeadingUPBadge,
-            hasOnEmoteTap: (onEmoteTap ?? commentEmoteTapHandler) != nil,
+            hasOnEmoteTap: (onEmoteTap ?? commentEmoteTapHandler) != nil && (hasContentEmotes || hasInlineEmotes),
             hasOnNonLinkTap: onNonLinkTap != nil,
             hasOnExpand: onExpand != nil,
-            hasTimestampJumpContext: (timestampJumpContext?.videoDurationSeconds ?? 0) > 0)
-        if canUseFastPath {
+            hasTimestampJumpContext: (timestampJumpContext?.videoDurationSeconds ?? 0) > 0,
+            resolvedLineLimit: resolvedLineLimit,
+            isAccessibilityDynamicType: dynamicTypeSize.isAccessibilitySize)
+        if renderPath != .attributedLabel {
             let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-            Text(trimmed.isEmpty ? " " : trimmed)
-                .font(Font(resolvedFont as CTFont))
-                .foregroundStyle(textColor)
+            let bodyText = trimmed.isEmpty ? " " : trimmed
+            let fastText: Text = {
+                if renderPath == .leadingNamePlainText, let leadingName, !leadingName.isEmpty {
+                    let resolvedLeadingNameFont =
+                        leadingNameTypographyRole?.uiFont(contentSizeCategory: dynamicTypeSize.uiContentSizeCategory)
+                        ?? UIFont.systemFont(ofSize: resolvedFont.pointSize, weight: .semibold)
+                    let prefix = Text("\(leadingName)：")
+                        .font(Font(resolvedLeadingNameFont as CTFont))
+                        .foregroundStyle(leadingNameColor)
+                    let body = Text(bodyText)
+                        .font(Font(resolvedFont as CTFont))
+                        .foregroundStyle(textColor)
+                    return Text("\(prefix)\(body)")
+                }
+                return Text(bodyText)
+                    .font(Font(resolvedFont as CTFont))
+                    .foregroundStyle(textColor)
+            }()
+            let baseView = fastText
                 .lineSpacing(lineSpacing)
                 .lineLimit(resolvedLineLimit)
                 .frame(maxWidth: fillsAvailableWidth ? .infinity : nil, alignment: .leading)
+            if let onNonLinkTap {
+                baseView.contentShape(Rectangle()).onTapGesture(perform: onNonLinkTap)
+            } else {
+                baseView
+            }
         } else {
             BiliAttributedEmoteLabel(
                 input: BiliEmoteRenderInput(
@@ -478,7 +583,12 @@ private struct BiliAttributedEmoteLabel: UIViewRepresentable {
     let onNonLinkTap: (() -> Void)?
     var onExpand: (() -> Void)? = nil
     private static let sharedRenderCache = BiliEmoteRenderCache()
-    static func clearRenderCache() { sharedRenderCache.clear() }
+    private static let sharedPlaceholderRenderCache = BiliEmoteRenderCache(
+        countLimit: 64, totalCostLimit: 4 * 1024 * 1024)
+    static func clearRenderCache() {
+        sharedRenderCache.clear()
+        sharedPlaceholderRenderCache.clear()
+    }
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIView(context: Context) -> BiliInteractiveAttributedLabel {
         let label = BiliInteractiveAttributedLabel()
@@ -559,6 +669,7 @@ private struct BiliAttributedEmoteLabel: UIViewRepresentable {
         var appliedRenderKey: String?
         var appliedDisplayKey: String?
         var lastMeasuredWidth: CGFloat?
+        private var cachedInput: BiliEmoteRenderInput?
         private var cachedInputKey: String?
         private var cachedRenderResult: BiliEmoteRenderResult?
         private var missingImagesTask: Task<Void, Never>?
@@ -588,16 +699,43 @@ private struct BiliAttributedEmoteLabel: UIViewRepresentable {
             }
             return nil
         }
-        func render(_ input: BiliEmoteRenderInput) -> BiliEmoteRenderResult {
-            let inputKey = input.cacheKey
-            if cachedInputKey == inputKey, let cachedRenderResult { return cachedRenderResult }
+        func render(
+            _ input: BiliEmoteRenderInput, bypassPlaceholderCache: Bool = false, precomputedInputKey: String? = nil
+        ) -> BiliEmoteRenderResult {
+            if !bypassPlaceholderCache, let cachedInput, cachedInput == input, let cachedRenderResult {
+                return cachedRenderResult
+            }
+            let inputKey: String
+            if let precomputedInputKey {
+                inputKey = precomputedInputKey
+            } else if let cachedInput, cachedInput == input, let existingKey = cachedInputKey {
+                inputKey = existingKey
+            } else {
+                inputKey = input.cacheKey
+            }
             if let result = BiliAttributedEmoteLabel.sharedRenderCache.result(for: inputKey) {
+                BiliAttributedEmoteLabel.sharedPlaceholderRenderCache.remove(for: inputKey)
+                cachedInput = input
                 cachedInputKey = inputKey
                 cachedRenderResult = result
                 return result
             }
+            if !bypassPlaceholderCache,
+                let placeholder = BiliAttributedEmoteLabel.sharedPlaceholderRenderCache.result(for: inputKey)
+            {
+                cachedInput = input
+                cachedInputKey = inputKey
+                cachedRenderResult = placeholder
+                return placeholder
+            }
             let result = input.render(baseCacheKey: inputKey)
-            if result.missingImageURLs.isEmpty { BiliAttributedEmoteLabel.sharedRenderCache.set(result, for: inputKey) }
+            if result.missingImageURLs.isEmpty {
+                BiliAttributedEmoteLabel.sharedRenderCache.set(result, for: inputKey)
+                BiliAttributedEmoteLabel.sharedPlaceholderRenderCache.remove(for: inputKey)
+            } else {
+                BiliAttributedEmoteLabel.sharedPlaceholderRenderCache.set(result, for: inputKey)
+            }
+            cachedInput = input
             cachedInputKey = inputKey
             cachedRenderResult = result
             return result
@@ -632,12 +770,13 @@ private struct BiliAttributedEmoteLabel: UIViewRepresentable {
             }
         }
         func flushRenderedText(for input: BiliEmoteRenderInput, into label: BiliInteractiveAttributedLabel) {
-            cachedInputKey = nil
             previewKey = nil
-            let renderResult = render(input)
-            if renderResult.missingImageURLs.isEmpty {
-                BiliAttributedEmoteLabel.sharedRenderCache.set(renderResult, for: input.cacheKey)
-            }
+            let resolvedKey = (cachedInput == input ? cachedInputKey : nil) ?? input.cacheKey
+            BiliAttributedEmoteLabel.sharedPlaceholderRenderCache.remove(for: resolvedKey)
+            cachedInput = nil
+            cachedInputKey = nil
+            cachedRenderResult = nil
+            let renderResult = render(input, bypassPlaceholderCache: true, precomputedInputKey: resolvedKey)
             let width = measuredWidth(proposedWidth: lastMeasuredWidth, boundsWidth: label.bounds.width)
             let resolved = BiliEmoteLabelUpdatePolicy.resolveDisplayText(
                 sourceAttributedText: renderResult.attributedString,
@@ -1017,15 +1156,19 @@ enum BiliMentionTextRenderer {
 
 private final class BiliEmoteRenderCache {
     private let cache = NSCache<NSString, BiliEmoteRenderCacheEntry>()
-    init() {
-        cache.countLimit = BiliEmoteCacheBudget.renderCountLimit
-        cache.totalCostLimit = BiliEmoteCacheBudget.renderCostLimit
+    init(
+        countLimit: Int = BiliEmoteCacheBudget.renderCountLimit,
+        totalCostLimit: Int = BiliEmoteCacheBudget.renderCostLimit
+    ) {
+        cache.countLimit = countLimit
+        cache.totalCostLimit = totalCostLimit
     }
     func result(for key: String) -> BiliEmoteRenderResult? { cache.object(forKey: key as NSString)?.result }
     func set(_ result: BiliEmoteRenderResult, for key: String) {
         let entry = BiliEmoteRenderCacheEntry(result: result)
         cache.setObject(entry, forKey: key as NSString, cost: entry.memoryCost)
     }
+    func remove(for key: String) { cache.removeObject(forKey: key as NSString) }
     func clear() { cache.removeAllObjects() }
 }
 
@@ -1055,7 +1198,25 @@ nonisolated enum BiliEmoteCacheBudget {
     }
 }
 
-struct BiliEmoteRenderInput {
+struct BiliEmoteRenderInput: Equatable {
+    static func == (lhs: BiliEmoteRenderInput, rhs: BiliEmoteRenderInput) -> Bool {
+        lhs.trimmedMessage == rhs.trimmedMessage
+            && lhs.lineLimit == rhs.lineLimit
+            && lhs.emoteSize == rhs.emoteSize
+            && lhs.lineSpacing == rhs.lineSpacing
+            && lhs.timestampDurationLimitSeconds == rhs.timestampDurationLimitSeconds
+            && lhs.showsLeadingUPBadge == rhs.showsLeadingUPBadge
+            && lhs.leadingName == rhs.leadingName
+            && lhs.baseFont == rhs.baseFont
+            && lhs.leadingNameFont == rhs.leadingNameFont
+            && lhs.textColor == rhs.textColor
+            && lhs.linkColor == rhs.linkColor
+            && lhs.expandTintColor == rhs.expandTintColor
+            && lhs.leadingNameColor == rhs.leadingNameColor
+            && lhs.accentColor == rhs.accentColor
+            && lhs.inlineEmotes == rhs.inlineEmotes
+            && lhs.content == rhs.content
+    }
     let content: CommentContent?
     let inlineEmotes: [String: BiliInlineEmote]
     let plainText: String?

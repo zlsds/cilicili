@@ -5855,7 +5855,7 @@ nonisolated extension String {
         }
         return nil
     }
-    var biliImageURLPixelBucket: Int? {
+    var biliImageSourceMaxPixelSide: Int? {
         let normalized = normalizedBiliURL()
         var maxSide = 0
         if let atIndex = normalized.firstIndex(of: "@") {
@@ -5881,7 +5881,10 @@ nonisolated extension String {
                 }
             }
         }
-        guard maxSide > 0 else { return nil }
+        return maxSide > 0 ? maxSide : nil
+    }
+    var biliImageURLPixelBucket: Int? {
+        guard let maxSide = biliImageSourceMaxPixelSide else { return nil }
         return ((maxSide + 159) / 160) * 160
     }
     private func biliResizeSuffixURL(dimensions: String) -> String {

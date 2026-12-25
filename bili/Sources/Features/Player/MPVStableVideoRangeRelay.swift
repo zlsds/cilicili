@@ -170,7 +170,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         var didLogStop = false
         var telemetry = TelemetrySnapshot()
         var nextConnectionID: UInt64 = 1
-        var startContinuation: CheckedContinuation<URL, Error>?
+        var listenerPort: NWEndpoint.Port?
+        var listenerError: Error?
+        var startContinuation: CheckedContinuation<NWEndpoint.Port, Error>?
         var startDeadlineTask: Task<Void, Never>?
         var activeTasks: [UInt64: Task<Void, Never>] = [:]
         var activeConnections: [UInt64: NWConnection] = [:]
@@ -278,8 +280,11 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     deinit { stop() }
 
     @discardableResult
-    private func finishStart(_ result: Result<URL, Error>) -> Bool {
-        let claimed = stateLock.withLock { state -> (CheckedContinuation<URL, Error>?, Task<Void, Never>?) in
+    private func finishStart(
+        _ result: Result<NWEndpoint.Port, Error>,
+        beforeResume: (() -> Void)? = nil
+    ) -> Bool {
+        let claimed = stateLock.withLock { state -> (CheckedContinuation<NWEndpoint.Port, Error>?, Task<Void, Never>?) in
             let cont = state.startContinuation
             state.startContinuation = nil
             let task = state.startDeadlineTask
@@ -288,6 +293,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         }
         claimed.1?.cancel()
         guard let continuation = claimed.0 else { return false }
+        beforeResume?()
         continuation.resume(with: result)
         return true
     }
@@ -315,6 +321,67 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         }
         let startClock = CACurrentMediaTime()
         let wholeStartDeadlineAt = startClock + (Double(MPVStableVideoRangeRelayPolicy.preflightTimeoutNanoseconds) / 1_000_000_000)
+
+        // Start loopback NWListener concurrently with the remote `bytes=0-0` anchor probe.
+        listener.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                let resolution = self.stateLock.withLock { s -> (isClosed: Bool, port: NWEndpoint.Port?) in
+                    guard !s.isClosed else { return (true, nil) }
+                    if let port = self.listener.port {
+                        s.listenerPort = port
+                        return (false, port)
+                    }
+                    s.listenerError = PlayerEngineError.unsupportedMedia
+                    return (false, nil)
+                }
+                guard !resolution.isClosed else { return }
+                if let port = resolution.port {
+                    _ = self.finishStart(.success(port))
+                } else {
+                    _ = self.finishStart(.failure(PlayerEngineError.unsupportedMedia))
+                    self.recordStartSummaryIfNeeded(
+                        outcome: "directFallback", reason: "listenerError", selectedURL: nil,
+                        elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
+                    self.stop()
+                }
+            case .failed(let error):
+                self.stateLock.withLock { s in
+                    s.listenerPort = nil
+                    if s.listenerError == nil { s.listenerError = error }
+                }
+                _ = self.finishStart(.failure(error))
+                self.recordStartSummaryIfNeeded(
+                    outcome: "directFallback", reason: "listenerError", selectedURL: nil,
+                    elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
+                self.stop()
+            case .waiting(let error):
+                self.stateLock.withLock { s in
+                    s.listenerPort = nil
+                    if s.listenerError == nil { s.listenerError = error }
+                }
+                _ = self.finishStart(.failure(error))
+                self.recordStartSummaryIfNeeded(
+                    outcome: "directFallback", reason: "listenerError", selectedURL: nil,
+                    elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
+                self.stop()
+            case .cancelled:
+                self.stateLock.withLock { s in
+                    s.listenerPort = nil
+                    if s.listenerError == nil { s.listenerError = CancellationError() }
+                }
+                if self.finishStart(.failure(CancellationError())) {
+                    self.recordStartSummaryIfNeeded(
+                        outcome: "cancelled", reason: "cancelled", selectedURL: nil,
+                        elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
+                }
+            default: break
+            }
+        }
+        listener.newConnectionHandler = { [weak self] in self?.handleConnection($0) }
+        listener.start(queue: queue)
+
         // Probe the app-selected URL first under the fixed 2.5s total startup deadline.
         // In automatic mode only, a prompt terminal route/identity failure may try at most
         // one distinct declared backup candidate sequentially within the remaining budget.
@@ -335,7 +402,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         } catch {
             probeResult = ProbeResult(failureCategory: Self.fallbackReasonCategory(for: error))
         }
-        stateLock.withLock { $0.telemetry.backupState = probeResult.backupState }
+        let backupState = probeResult.backupState
+        stateLock.withLock { $0.telemetry.backupState = backupState }
         guard let descriptor = probeResult.descriptor else {
             let elapsedMs = Int(((CACurrentMediaTime() - startClock) * 1_000).rounded())
             let isCancelled = probeResult.failureCategory == "cancelled" || Task.isCancelled
@@ -348,94 +416,97 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         }
         let rejectedPrimaryURL = probeResult.rejectedPrimaryURL
         let remainingNanoseconds = UInt64(max(0.05, wholeStartDeadlineAt - CACurrentMediaTime()) * 1_000_000_000)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let shouldStart = stateLock.withLock { state -> Bool in
-                    guard !state.isClosed, !Task.isCancelled, state.pinnedDescriptor == nil else { return false }
-                    state.pinnedDescriptor = descriptor
-                    state.stickyURL = descriptor.anchorURL
-                    state.stickyEpoch = NetworkPathSnapshot.shared.networkGeneration
-                    state.budgetEpoch = state.stickyEpoch
-                    if let rejectedPrimaryURL, rejectedPrimaryURL != descriptor.anchorURL {
-                        state.invalidCandidateEpochs[rejectedPrimaryURL] = state.stickyEpoch
+
+        let port: NWEndpoint.Port
+        do {
+            port = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<NWEndpoint.Port, Error>) in
+                    enum ListenerCheck {
+                        case ready(NWEndpoint.Port)
+                        case failed(Error)
+                        case cancelled
+                        case pending
                     }
-                    state.startContinuation = continuation
-                    state.startDeadlineTask = Task { [weak self] in
-                        try? await Task.sleep(nanoseconds: remainingNanoseconds)
-                        guard !Task.isCancelled, let self else { return }
-                        // Atomically claim & nil startContinuation via finishStart; if `.ready` already won, no-op.
-                        guard self.finishStart(.failure(CancellationError())) else { return }
-                        self.recordStartSummaryIfNeeded(
-                            outcome: "directFallback", reason: "timeout", selectedURL: nil,
-                            elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
-                        self.stop()
-                    }
-                    return true
-                }
-                guard shouldStart else {
-                    self.recordStartSummaryIfNeeded(
-                        outcome: "cancelled", reason: "cancelled", selectedURL: nil,
-                        elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
-                listener.stateUpdateHandler = { [weak self] state in
-                    guard let self else { return }
-                    switch state {
-                    case .ready:
-                        let isClosed = self.stateLock.withLock { $0.isClosed }
-                        guard !isClosed,
-                              let port = self.listener.port,
-                              let url = URL(string: "http://127.0.0.1:\(port.rawValue)\(self.routePath)") else {
-                            self.recordStartSummaryIfNeeded(
-                                outcome: "directFallback", reason: "listenerError", selectedURL: nil,
-                                elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
+                    let check: ListenerCheck = stateLock.withLock { state in
+                        guard !state.isClosed, !Task.isCancelled, state.pinnedDescriptor == nil else {
+                            return .cancelled
+                        }
+                        state.pinnedDescriptor = descriptor
+                        state.stickyURL = descriptor.anchorURL
+                        state.stickyEpoch = NetworkPathSnapshot.shared.networkGeneration
+                        state.budgetEpoch = state.stickyEpoch
+                        if let rejectedPrimaryURL, rejectedPrimaryURL != descriptor.anchorURL {
+                            state.invalidCandidateEpochs[rejectedPrimaryURL] = state.stickyEpoch
+                        }
+                        if let existingError = state.listenerError {
+                            return .failed(existingError)
+                        }
+                        if let existingPort = state.listenerPort {
+                            return .ready(existingPort)
+                        }
+                        state.startContinuation = continuation
+                        state.startDeadlineTask = Task { [weak self] in
+                            try? await Task.sleep(nanoseconds: remainingNanoseconds)
+                            guard !Task.isCancelled, let self else { return }
+                            // Atomically claim & nil startContinuation via finishStart; record timeout telemetry
+                            // before resuming the continuation so `start()` cannot misattribute it as `cancelled`.
+                            guard self.finishStart(.failure(CancellationError()), beforeResume: {
+                                self.recordStartSummaryIfNeeded(
+                                    outcome: "directFallback", reason: "timeout", selectedURL: nil,
+                                    elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
+                            }) else { return }
                             self.stop()
-                            return
                         }
-                        if self.finishStart(.success(url)) {
-                            let startState = probeResult.backupState == "ok" ? "backupProbe" : "on"
-                            self.recordStartSummaryIfNeeded(
-                                outcome: startState, reason: "none", selectedURL: descriptor.anchorURL,
-                                elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
-                        }
-                    case .failed(let error):
-                        if self.finishStart(.failure(error)) {
-                            self.recordStartSummaryIfNeeded(
-                                outcome: "directFallback", reason: "listenerError", selectedURL: nil,
-                                elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
-                        }
-                        self.stop()
-                    case .waiting(let error):
-                        if self.finishStart(.failure(error)) {
-                            self.recordStartSummaryIfNeeded(
-                                outcome: "directFallback", reason: "listenerError", selectedURL: nil,
-                                elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
-                        }
-                        self.stop()
+                        return .pending
+                    }
+                    switch check {
+                    case .ready(let existingPort):
+                        continuation.resume(returning: existingPort)
+                    case .failed(let existingError):
+                        continuation.resume(throwing: existingError)
                     case .cancelled:
-                        if self.finishStart(.failure(CancellationError())) {
-                            self.recordStartSummaryIfNeeded(
-                                outcome: "cancelled", reason: "cancelled", selectedURL: nil,
-                                elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
-                        }
-                    default: break
+                        continuation.resume(throwing: CancellationError())
+                    case .pending:
+                        break
                     }
                 }
-                listener.newConnectionHandler = { [weak self] in self?.handleConnection($0) }
-                listener.start(queue: queue)
+            } onCancel: {
+                self.recordStartSummaryIfNeeded(
+                    outcome: "cancelled", reason: "cancelled", selectedURL: nil,
+                    elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
+                self.stop()
             }
-        } onCancel: {
-            self.recordStartSummaryIfNeeded(
-                outcome: "cancelled", reason: "cancelled", selectedURL: nil,
+        } catch {
+            let isCancelled = error is CancellationError || Task.isCancelled
+            recordStartSummaryIfNeeded(
+                outcome: isCancelled ? "cancelled" : "directFallback",
+                reason: isCancelled ? "cancelled" : "listenerError",
+                selectedURL: nil,
                 elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
-            self.stop()
+            stop()
+            throw error
         }
+
+        let isClosed = stateLock.withLock { $0.isClosed }
+        guard !isClosed,
+              let url = URL(string: "http://127.0.0.1:\(port.rawValue)\(routePath)")
+        else {
+            recordStartSummaryIfNeeded(
+                outcome: "directFallback", reason: "listenerError", selectedURL: nil,
+                elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
+            stop()
+            throw PlayerEngineError.unsupportedMedia
+        }
+        let startState = probeResult.backupState == "ok" ? "backupProbe" : "on"
+        recordStartSummaryIfNeeded(
+            outcome: startState, reason: "none", selectedURL: descriptor.anchorURL,
+            elapsedMs: Int(((CACurrentMediaTime() - startClock) * 1_000).rounded()))
+        return url
     }
 
     func stop() {
         let toCancel = stateLock.withLock { state -> (
-            [Task<Void, Never>], [NWConnection], CheckedContinuation<URL, Error>?, Task<Void, Never>?, [Task<Void, Never>], String?
+            [Task<Void, Never>], [NWConnection], CheckedContinuation<NWEndpoint.Port, Error>?, Task<Void, Never>?, [Task<Void, Never>], String?
         ) in
             guard !state.isClosed else { return ([], [], nil, nil, [], nil) }
             state.isClosed = true
@@ -799,12 +870,15 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     }
 
     private func probeSingle(url: URL, timeoutSeconds: TimeInterval) async -> SingleProbeOutcome {
+        let clampedTimeout = max(0.05, timeoutSeconds)
+        let probeDeadlineAt = CACurrentMediaTime() + clampedTimeout
         let probeRange = HTTPByteRange(start: 0, endInclusive: 0)
         let req = HLSRemoteRangeStreamer.makeRangeRequest(
             url: url, range: probeRange, headers: upstreamHeaders, forceIdentityEncoding: true,
-            requestTimeoutInterval: max(0.05, timeoutSeconds))
+            requestTimeoutInterval: clampedTimeout)
         let leg = transport.start(request: req)
-        defer { leg.cancel() }
+        var shouldCancelLeg = true
+        defer { if shouldCancelLeg { leg.cancel() } }
         do {
             let response = try await leg.response()
             let validated = try HLSRemoteObjectIdentityValidator.validateStrict(
@@ -815,6 +889,32 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                     error: HLSRemoteDeterministicIdentityError(
                         underlying: .invalidRangeResponse(statusCode: validated.statusCode, url: response.url ?? url, range: probeRange)),
                     isDeterministicIdentity: true)
+            }
+            // Drain the 1-byte `bytes=0-0` body to clean EOF so CFNetwork returns the
+            // keep-alive socket / HTTP/2 stream to the shared pool instead of tearing it down
+            // via unread-body cancellation (TCP RST / HTTP/2 RST_STREAM).
+            let drainRemaining = probeDeadlineAt - CACurrentMediaTime()
+            if drainRemaining > 0.02 {
+                let drainBudgetNanos = UInt64(min(drainRemaining, 0.35) * 1_000_000_000)
+                let drainedCleanly = try await PendingTaskDeadline.value(within: drainBudgetNanos) {
+                    var receivedBytes = 0
+                    for try await chunk in leg.chunks {
+                        receivedBytes += chunk.count
+                        if receivedBytes > 1 {
+                            return false
+                        }
+                    }
+                    return true
+                }
+                if drainedCleanly == true {
+                    shouldCancelLeg = false
+                } else if drainedCleanly == false {
+                    return .failure(
+                        error: HLSRemoteDeterministicIdentityError(
+                            underlying: .invalidRangeResponse(statusCode: validated.statusCode, url: response.url ?? url, range: probeRange)),
+                        isDeterministicIdentity: true)
+                }
+                // On nil (drain deadline expired), `shouldCancelLeg` stays true so defer cancels the leg.
             }
             return .success(
                 PinnedObjectDescriptor(
@@ -939,26 +1039,45 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     }
 }
 
-/// MPV-only streaming `HLSRemoteRangeTransport` reusing `HLSRemoteRangeStreamHandler`.
-/// Removes the shared 18s absolute `timeoutIntervalForResource` cap for healthy long-lived
-/// buffered downloads and enforces an explicit HTTPS/host allowlist on redirects without
-/// altering `HLSRemoteRangeSystemTransport.shared` (AVPlayer HLS).
-nonisolated private final class MPVRelayRangeTransport: NSObject, URLSessionDataDelegate, HLSRemoteRangeTransport, @unchecked Sendable {
-    private struct Registry {
-        var isInvalidated = false
-        var handlers: [ObjectIdentifier: HLSRemoteRangeStreamHandler] = [:]
-        var redirectCounts: [ObjectIdentifier: Int] = [:]
-    }
-    private let registry = OSAllocatedUnfairLock(initialState: Registry())
-    private let delegateQueue: OperationQueue
-    private var activeSession: URLSession!
+/// Shared ephemeral `URLSession` pool for MPV video range relays.
+/// Serializes delegate delivery (`maxConcurrentOperationCount = 1`), disables cookies/credentials,
+/// enforces the `DASHAudioRecovery` redirect allowlist + max-5 redirect cap + credential stripping,
+/// and refreshes cleanly when `NetworkPathSnapshot.shared.networkGeneration` advances.
+nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    static let shared = MPVRelaySharedSessionPool()
 
-    override init() {
+    private struct TaskEntry {
+        let handler: HLSRemoteRangeStreamHandler
+        var redirectCount: Int = 0
+        let onComplete: (@Sendable (URLSessionTask, Bool) -> Void)?
+    }
+
+    private static let preconnectCooldownSeconds: CFTimeInterval = 45
+
+    private struct State {
+        var sessionEpoch: UInt64
+        var session: URLSession?
+        var entries: [ObjectIdentifier: TaskEntry] = [:]
+        var lastPreconnectAtByOrigin: [String: CFTimeInterval] = [:]
+    }
+
+    private let stateLock: OSAllocatedUnfairLock<State>
+    private let delegateQueue: OperationQueue
+
+    private override init() {
         let queue = OperationQueue()
-        queue.maxConcurrentOperationCount = 2
+        // Serialize URLSession delegate delivery, not the transfers themselves.
+        queue.maxConcurrentOperationCount = 1
         queue.qualityOfService = .userInitiated
         self.delegateQueue = queue
+        let initialEpoch = NetworkPathSnapshot.shared.networkGeneration
+        self.stateLock = OSAllocatedUnfairLock(initialState: State(sessionEpoch: initialEpoch, session: nil))
         super.init()
+        let initialSession = makeSession()
+        stateLock.withLock { $0.session = initialSession }
+    }
+
+    private func makeSession() -> URLSession {
         let config = BiliURLSessionFactory.makePlaybackStreamingConfiguration()
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
@@ -966,74 +1085,149 @@ nonisolated private final class MPVRelayRangeTransport: NSObject, URLSessionData
         config.urlCredentialStorage = nil
         config.timeoutIntervalForRequest = MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds
         config.timeoutIntervalForResource = MPVStableVideoRangeRelayPolicy.streamingResourceTimeoutSeconds
-        self.activeSession = URLSession(configuration: config, delegate: self, delegateQueue: queue)
+        return URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
     }
 
-    private final class StreamHandle: HLSRemoteRangeTransportStream, @unchecked Sendable {
-        let task: URLSessionDataTask
-        let handler: HLSRemoteRangeStreamHandler
-        weak var owner: MPVRelayRangeTransport?
-        private let cancelled = OSAllocatedUnfairLock(initialState: false)
-        init(task: URLSessionDataTask, handler: HLSRemoteRangeStreamHandler, owner: MPVRelayRangeTransport) {
-            self.task = task
-            self.handler = handler
-            self.owner = owner
+    func preconnectOrigins(_ urls: [URL]) {
+        var seenOrigins = Set<String>()
+        var candidates: [(origin: String, request: URLRequest)] = []
+        for url in urls {
+            guard DASHAudioRecovery.accepts(url),
+                  let scheme = url.scheme?.lowercased(), !scheme.isEmpty,
+                  let host = url.host?.lowercased(), !host.isEmpty
+            else { continue }
+            var components = URLComponents()
+            components.scheme = scheme
+            components.host = host
+            components.port = url.port
+            components.path = "/"
+            guard let originURL = components.url else { continue }
+            let originKey = "\(scheme)://\(host)\(url.port.map { ":\($0)" } ?? "")"
+            guard seenOrigins.insert(originKey).inserted else { continue }
+            var request = URLRequest(url: originURL)
+            request.httpMethod = "HEAD"
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.timeoutInterval = 4.0
+            request.httpShouldHandleCookies = false
+            request.networkServiceType = .responsiveData
+            request.assumesHTTP3Capable = false
+            candidates.append((originKey, request))
         }
-        var chunks: AsyncThrowingStream<Data, Error> { handler.chunks }
-        func response() async throws -> URLResponse {
-            try await withTaskCancellationHandler {
-                try await handler.response()
-            } onCancel: {
-                cancel()
+        guard !candidates.isEmpty else { return }
+
+        let currentEpoch = NetworkPathSnapshot.shared.networkGeneration
+        let now = CACurrentMediaTime()
+
+        let needsSessionSwap: Bool = stateLock.withLock { state in
+            guard let existing = state.session, state.sessionEpoch >= currentEpoch else {
+                return true
             }
-        }
-        func cancel() {
-            guard cancelled.withLock({ guard !$0 else { return false }; $0 = true; return true }) else { return }
-            handler.cancelStream()
-            task.cancel()
-            owner?.finish(task: task)
-        }
-        deinit { cancel() }
-    }
-
-    func start(request: URLRequest) -> any HLSRemoteRangeTransportStream {
-        let task = activeSession.dataTask(with: request)
-        let handler = HLSRemoteRangeStreamHandler(task: task)
-        let rejected = registry.withLock { state -> Bool in
-            guard !state.isInvalidated else { return true }
-            let key = ObjectIdentifier(task)
-            state.handlers[key] = handler
-            state.redirectCounts[key] = 0
+            Self.startPreconnectTasksLocked(candidates: candidates, on: existing, now: now, state: &state)
             return false
         }
-        if rejected {
-            handler.cancelStream()
-            task.cancel()
-        } else {
+        guard needsSessionSwap else { return }
+
+        let candidate = makeSession()
+        let cleanup: (retired: URLSession?, unusedCandidate: URLSession?) = stateLock.withLock { state in
+            let activeSession: URLSession
+            let retired: URLSession?
+            let unusedCandidate: URLSession?
+            if let existing = state.session, state.sessionEpoch >= currentEpoch {
+                activeSession = existing
+                retired = nil
+                unusedCandidate = candidate
+            } else {
+                retired = state.session
+                state.session = candidate
+                state.sessionEpoch = currentEpoch
+                state.lastPreconnectAtByOrigin.removeAll(keepingCapacity: false)
+                activeSession = candidate
+                unusedCandidate = nil
+            }
+            Self.startPreconnectTasksLocked(candidates: candidates, on: activeSession, now: now, state: &state)
+            return (retired, unusedCandidate)
+        }
+        cleanup.retired?.finishTasksAndInvalidate()
+        cleanup.unusedCandidate?.invalidateAndCancel()
+    }
+
+    private static func startPreconnectTasksLocked(
+        candidates: [(origin: String, request: URLRequest)],
+        on session: URLSession,
+        now: CFTimeInterval,
+        state: inout State
+    ) {
+        if state.lastPreconnectAtByOrigin.count >= 64 {
+            state.lastPreconnectAtByOrigin = state.lastPreconnectAtByOrigin.filter {
+                now - $0.value < preconnectCooldownSeconds
+            }
+        }
+        for item in candidates {
+            if let lastAt = state.lastPreconnectAtByOrigin[item.origin],
+               now - lastAt < preconnectCooldownSeconds
+            {
+                continue
+            }
+            state.lastPreconnectAtByOrigin[item.origin] = now
+            // Completion-handler task bypasses data/completion delegate callbacks so the HEAD
+            // finishes cleanly without entering `state.entries` or tearing down keep-alive sockets.
+            let task = session.dataTask(with: item.request) { _, _, _ in }
             task.resume()
         }
-        return StreamHandle(task: task, handler: handler, owner: self)
+    }
+
+    func createTask(
+        request: URLRequest,
+        onComplete: (@Sendable (URLSessionTask, Bool) -> Void)? = nil
+    ) -> (task: URLSessionDataTask, handler: HLSRemoteRangeStreamHandler) {
+        let currentEpoch = NetworkPathSnapshot.shared.networkGeneration
+        if let fast = stateLock.withLock({ state -> (URLSessionDataTask, HLSRemoteRangeStreamHandler)? in
+            guard let existing = state.session, state.sessionEpoch >= currentEpoch else { return nil }
+            let task = existing.dataTask(with: request)
+            let handler = HLSRemoteRangeStreamHandler(task: task)
+            state.entries[ObjectIdentifier(task)] = TaskEntry(handler: handler, redirectCount: 0, onComplete: onComplete)
+            return (task, handler)
+        }) {
+            return fast
+        }
+
+        let candidate = makeSession()
+        let created = stateLock.withLock { state -> (
+            task: URLSessionDataTask,
+            handler: HLSRemoteRangeStreamHandler,
+            retired: URLSession?,
+            unusedCandidate: URLSession?
+        ) in
+            let activeSession: URLSession
+            let retired: URLSession?
+            let unusedCandidate: URLSession?
+            if let existing = state.session, state.sessionEpoch >= currentEpoch {
+                activeSession = existing
+                retired = nil
+                unusedCandidate = candidate
+            } else {
+                retired = state.session
+                state.session = candidate
+                state.sessionEpoch = currentEpoch
+                state.lastPreconnectAtByOrigin.removeAll(keepingCapacity: false)
+                activeSession = candidate
+                unusedCandidate = nil
+            }
+            let task = activeSession.dataTask(with: request)
+            let handler = HLSRemoteRangeStreamHandler(task: task)
+            state.entries[ObjectIdentifier(task)] = TaskEntry(handler: handler, redirectCount: 0, onComplete: onComplete)
+            return (task, handler, retired, unusedCandidate)
+        }
+        created.retired?.finishTasksAndInvalidate()
+        created.unusedCandidate?.invalidateAndCancel()
+        return (created.task, created.handler)
     }
 
     func finish(task: URLSessionTask) {
-        let removed = registry.withLock { state -> HLSRemoteRangeStreamHandler? in
-            let key = ObjectIdentifier(task)
-            state.redirectCounts.removeValue(forKey: key)
-            return state.handlers.removeValue(forKey: key)
+        let removed = stateLock.withLock { state -> TaskEntry? in
+            state.entries.removeValue(forKey: ObjectIdentifier(task))
         }
-        removed?.cancelStream()
-    }
-
-    func invalidate() {
-        let all = registry.withLock { state -> [HLSRemoteRangeStreamHandler] in
-            state.isInvalidated = true
-            let values = Array(state.handlers.values)
-            state.handlers.removeAll(keepingCapacity: false)
-            state.redirectCounts.removeAll(keepingCapacity: false)
-            return values
-        }
-        all.forEach { $0.cancelStream() }
-        activeSession.invalidateAndCancel()
+        removed?.handler.cancelStream()
     }
 
     func urlSession(
@@ -1043,12 +1237,13 @@ nonisolated private final class MPVRelayRangeTransport: NSObject, URLSessionData
         guard let targetURL = request.url, DASHAudioRecovery.accepts(targetURL) else {
             return completionHandler(nil)
         }
-        let allowed = registry.withLock { state -> Bool in
+        let allowed = stateLock.withLock { state -> Bool in
             let key = ObjectIdentifier(task)
-            guard !state.isInvalidated, state.handlers[key] != nil else { return false }
-            let next = (state.redirectCounts[key] ?? 0) + 1
+            guard var entry = state.entries[key] else { return false }
+            let next = entry.redirectCount + 1
             guard next <= MPVStableVideoRangeRelayPolicy.maxRedirects else { return false }
-            state.redirectCounts[key] = next
+            entry.redirectCount = next
+            state.entries[key] = entry
             return true
         }
         guard allowed else { return completionHandler(nil) }
@@ -1064,7 +1259,7 @@ nonisolated private final class MPVRelayRangeTransport: NSObject, URLSessionData
         _: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        guard let handler = registry.withLock({ $0.handlers[ObjectIdentifier(dataTask)] }) else {
+        guard let handler = stateLock.withLock({ $0.entries[ObjectIdentifier(dataTask)]?.handler }) else {
             return completionHandler(.cancel)
         }
         handler.receive(response: response)
@@ -1072,15 +1267,144 @@ nonisolated private final class MPVRelayRangeTransport: NSObject, URLSessionData
     }
 
     func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        registry.withLock({ $0.handlers[ObjectIdentifier(dataTask)] })?.receive(data: data)
+        stateLock.withLock({ $0.entries[ObjectIdentifier(dataTask)]?.handler })?.receive(data: data)
     }
 
     func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let removed = registry.withLock { state -> HLSRemoteRangeStreamHandler? in
-            let key = ObjectIdentifier(task)
-            state.redirectCounts.removeValue(forKey: key)
-            return state.handlers.removeValue(forKey: key)
+        let removed = stateLock.withLock { state -> TaskEntry? in
+            state.entries.removeValue(forKey: ObjectIdentifier(task))
         }
-        removed?.complete(error: error)
+        removed?.onComplete?(task, error == nil)
+        removed?.handler.complete(error: error)
+    }
+}
+
+/// Per-relay scoped `HLSRemoteRangeTransport` backed by `MPVRelaySharedSessionPool`.
+/// Tracks and cancels ONLY tasks created by this relay instance on `invalidate()` —
+/// never calls `invalidateAndCancel()` on the shared `URLSession`.
+nonisolated private final class MPVRelayRangeTransport: HLSRemoteRangeTransport, @unchecked Sendable {
+    private struct Registry {
+        var isInvalidated = false
+        var activeTasks: [ObjectIdentifier: (task: URLSessionDataTask, handler: HLSRemoteRangeStreamHandler)] = [:]
+    }
+
+    private let pool: MPVRelaySharedSessionPool
+    private let registry = OSAllocatedUnfairLock(initialState: Registry())
+
+    init(pool: MPVRelaySharedSessionPool = .shared) {
+        self.pool = pool
+    }
+
+    private final class CancelledStreamHandle: HLSRemoteRangeTransportStream, @unchecked Sendable {
+        var chunks: AsyncThrowingStream<Data, Error> {
+            AsyncThrowingStream { $0.finish(throwing: CancellationError()) }
+        }
+        func response() async throws -> URLResponse { throw CancellationError() }
+        func cancel() {}
+    }
+
+    private final class StreamHandle: HLSRemoteRangeTransportStream, @unchecked Sendable {
+        let task: URLSessionDataTask
+        let handler: HLSRemoteRangeStreamHandler
+        weak var owner: MPVRelayRangeTransport?
+        private let terminated = OSAllocatedUnfairLock(initialState: false)
+
+        init(task: URLSessionDataTask, handler: HLSRemoteRangeStreamHandler, owner: MPVRelayRangeTransport) {
+            self.task = task
+            self.handler = handler
+            self.owner = owner
+        }
+
+        var chunks: AsyncThrowingStream<Data, Error> { handler.chunks }
+
+        func response() async throws -> URLResponse {
+            try await withTaskCancellationHandler {
+                try await handler.response()
+            } onCancel: {
+                cancel()
+            }
+        }
+
+        func markCompleted() {
+            terminated.withLock { $0 = true }
+        }
+
+        func cancel() {
+            guard terminated.withLock({ guard !$0 else { return false }; $0 = true; return true }) else { return }
+            handler.cancelStream()
+            task.cancel()
+            owner?.finish(task: task)
+        }
+
+        deinit { cancel() }
+    }
+
+    private final class WeakStreamHandleBox: @unchecked Sendable {
+        private struct Storage {
+            weak var handle: StreamHandle?
+        }
+
+        private let lock = OSAllocatedUnfairLock(initialState: Storage())
+        func set(_ handle: StreamHandle) { lock.withLock { $0.handle = handle } }
+        func markCompleted() {
+            let handle = lock.withLock { $0.handle }
+            handle?.markCompleted()
+        }
+    }
+
+    func start(request: URLRequest) -> any HLSRemoteRangeTransportStream {
+        guard !registry.withLock({ $0.isInvalidated }) else {
+            return CancelledStreamHandle()
+        }
+        let handleBox = WeakStreamHandleBox()
+        let (task, handler) = pool.createTask(request: request) { [weak self, handleBox] completedTask, succeeded in
+            if succeeded {
+                handleBox.markCompleted()
+            }
+            self?.removeTask(forKey: ObjectIdentifier(completedTask))
+        }
+        let handle = StreamHandle(task: task, handler: handler, owner: self)
+        handleBox.set(handle)
+        let key = ObjectIdentifier(task)
+        let rejected = registry.withLock { state -> Bool in
+            guard !state.isInvalidated else { return true }
+            state.activeTasks[key] = (task, handler)
+            return false
+        }
+        if rejected {
+            pool.finish(task: task)
+            handler.cancelStream()
+            task.cancel()
+            handle.markCompleted()
+        } else {
+            task.resume()
+        }
+        return handle
+    }
+
+    private func removeTask(forKey key: ObjectIdentifier) {
+        registry.withLock { _ = $0.activeTasks.removeValue(forKey: key) }
+    }
+
+    func finish(task: URLSessionTask) {
+        let removed = registry.withLock { state -> (task: URLSessionDataTask, handler: HLSRemoteRangeStreamHandler)? in
+            state.activeTasks.removeValue(forKey: ObjectIdentifier(task))
+        }
+        pool.finish(task: task)
+        removed?.handler.cancelStream()
+    }
+
+    func invalidate() {
+        let owned = registry.withLock { state -> [(task: URLSessionDataTask, handler: HLSRemoteRangeStreamHandler)] in
+            state.isInvalidated = true
+            let values = Array(state.activeTasks.values)
+            state.activeTasks.removeAll(keepingCapacity: false)
+            return values
+        }
+        for entry in owned {
+            pool.finish(task: entry.task)
+            entry.handler.cancelStream()
+            entry.task.cancel()
+        }
     }
 }

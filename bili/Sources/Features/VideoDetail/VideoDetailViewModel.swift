@@ -753,6 +753,9 @@ extension UIApplication {
         didRecordDetailLoadedEvent = false
         PlayerMetricsLog.record(.detailLoadStart, metricsID: detail.bvid, title: detail.title)
         schedulePgcPlaybackSigningKeyWarmup()
+        if commentTarget != nil {
+            beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: true)
+        }
         if activateCurrentDetailForFastStart(source: "seed") {
             await startPlaybackAfterFastStartActivation()
             return

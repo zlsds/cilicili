@@ -544,6 +544,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         case hwdecCurrent = 9
         case coreIdle = 10
         case videoSigPeak = 11
+        case audioSampleRate = 13
 
         var name: String {
             switch self {
@@ -558,12 +559,13 @@ nonisolated private struct MPVLoadRequest: Sendable {
             case .hwdecCurrent: "hwdec-current"
             case .coreIdle: "core-idle"
             case .videoSigPeak: "video-params/sig-peak"
+            case .audioSampleRate: "audio-params/samplerate"
             }
         }
 
         var format: mpv_format {
             switch self {
-            case .timePos, .duration, .demuxerCacheTime, .videoSigPeak: MPV_FORMAT_DOUBLE
+            case .timePos, .duration, .demuxerCacheTime, .videoSigPeak, .audioSampleRate: MPV_FORMAT_DOUBLE
             case .pause, .pausedForCache, .eofReached, .coreIdle: MPV_FORMAT_FLAG
             case .videoWidth, .videoHeight: MPV_FORMAT_INT64
             case .hwdecCurrent: MPV_FORMAT_STRING
@@ -617,6 +619,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var audioRecoveryEpoch: UInt64 = 0
         private var audioRecoveryDeadline: DispatchTime?
         private var audioVerificationDeadline: DispatchTime?
+        private var audioRecoveryTimer: DispatchWorkItem?
         private var exhaustedAudioRecovery = false
         private var remainingAudio: [String] = []
         private var recoveryHeaders: MPVHTTPHeaderConfiguration?
@@ -1124,6 +1127,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private func cancelAudioRecovery(_ handle: OpaquePointer) {
             if let pendingAudioCommand { mpv_abort_async_command(handle, pendingAudioCommand) }
             self.pendingAudioCommand = nil
+            audioRecoveryTimer?.cancel()
+            audioRecoveryTimer = nil
             audioRecoveryEpoch &+= 1
             audioRecoveryDeadline = nil
             audioVerificationDeadline = nil
@@ -1204,7 +1209,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private static func externalAudioIsReady(_ handle: OpaquePointer, expected: String) -> Bool {
             Self.stringProperty(handle, "current-tracks/audio/external-filename") == expected &&
             Self.stringProperty(handle, "current-tracks/audio/selected") == "yes" &&
-            (Self.stringProperty(handle, "audio-params/samplerate").flatMap(Int.init) ?? 0) > 0
+            (Self.doubleProperty(handle, "audio-params/samplerate") ?? 0) > 0
         }
 
         private func finishAudioRecovery(_ handle: OpaquePointer, status: MPVAudioRecoveryEvent,
@@ -1217,7 +1222,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             batch.append(.audioRecovery(status))
         }
 
-        private func checkAudioRecovery(_ handle: OpaquePointer, into batch: inout [MPVRuntimeEvent]) {
+        private func checkExternalAudioRecoveryIfNeeded(_ handle: OpaquePointer, into batch: inout [MPVRuntimeEvent]) {
             guard let media = audioRecoveryURL, let deadline = audioRecoveryDeadline else { return }
             let now = DispatchTime.now()
             guard now < deadline else {
@@ -1257,14 +1262,32 @@ nonisolated private struct MPVLoadRequest: Sendable {
             finishAudioRecovery(handle, status: .exhausted, into: &batch)
         }
 
-        private func pollAudioRecovery(epoch: UInt64) {
-            queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-                guard let self, self.audioRecoveryEpoch == epoch, !self.isShutDown, let handle = self.mpv else { return }
-                var batch: [MPVRuntimeEvent] = []
-                self.checkAudioRecovery(handle, into: &batch)
-                if !batch.isEmpty { self.eventHandler(self.currentGeneration, batch) }
-                if self.audioRecoveryEpoch == epoch { self.pollAudioRecovery(epoch: epoch) }
+        private func scheduleAudioRecoveryDeadlineCheck(epoch: UInt64) {
+            audioRecoveryTimer?.cancel()
+            audioRecoveryTimer = nil
+            guard audioRecoveryEpoch == epoch, audioRecoveryURL != nil, let hardDeadline = audioRecoveryDeadline else {
+                return
             }
+            let nextDeadline: DispatchTime
+            if pendingAudioCommand == nil, let verifyDeadline = audioVerificationDeadline, verifyDeadline < hardDeadline {
+                nextDeadline = verifyDeadline
+            } else {
+                nextDeadline = hardDeadline
+            }
+            let now = DispatchTime.now()
+            let fireAt = nextDeadline > now ? nextDeadline : now + .milliseconds(5)
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.audioRecoveryEpoch == epoch, !self.isShutDown, let handle = self.mpv else { return }
+                self.audioRecoveryTimer = nil
+                var batch: [MPVRuntimeEvent] = []
+                self.checkExternalAudioRecoveryIfNeeded(handle, into: &batch)
+                if !batch.isEmpty { self.eventHandler(self.currentGeneration, batch) }
+                if self.audioRecoveryEpoch == epoch, self.audioRecoveryURL != nil {
+                    self.scheduleAudioRecoveryDeadlineCheck(epoch: epoch)
+                }
+            }
+            audioRecoveryTimer = work
+            queue.asyncAfter(deadline: fireAt, execute: work)
         }
 
         private func scheduleEventDrain() {
@@ -1312,14 +1335,19 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         if Self.stringProperty(handle, "current-tracks/audio/selected") == "yes" {
                             audioVerificationDeadline = now + 0.65
                         }
-                        checkAudioRecovery(handle, into: &batch)
-                        if audioRecoveryURL != nil { pollAudioRecovery(epoch: audioRecoveryEpoch) }
+                        checkExternalAudioRecoveryIfNeeded(handle, into: &batch)
+                        if audioRecoveryURL != nil {
+                            scheduleAudioRecoveryDeadlineCheck(epoch: audioRecoveryEpoch)
+                        }
                     }
                 case MPV_EVENT_COMMAND_REPLY:
                     if let pendingAudioCommand, event.reply_userdata == pendingAudioCommand {
                         self.pendingAudioCommand = nil
                         audioVerificationDeadline = event.error < 0 ? nil : .now() + 0.45
-                        checkAudioRecovery(handle, into: &batch)
+                        checkExternalAudioRecoveryIfNeeded(handle, into: &batch)
+                        if audioRecoveryURL != nil {
+                            scheduleAudioRecoveryDeadlineCheck(epoch: audioRecoveryEpoch)
+                        }
                     }
                 case MPV_EVENT_VIDEO_RECONFIG:
                     batch.append(.videoReconfig)
@@ -1343,6 +1371,15 @@ nonisolated private struct MPVLoadRequest: Sendable {
                        let property = event.data?.assumingMemoryBound(to: mpv_event_property.self).pointee,
                        property.format == MPV_FORMAT_DOUBLE, let data = property.data {
                         pacingBoundary(.rate(data.load(as: Double.self)), handle)
+                    } else if event.reply_userdata == MPVObservedProperty.audioSampleRate.rawValue {
+                        if let property = event.data?.assumingMemoryBound(to: mpv_event_property.self).pointee,
+                           property.format == MPV_FORMAT_DOUBLE, let data = property.data
+                        {
+                            let rate = data.assumingMemoryBound(to: Double.self).pointee
+                            if rate.isFinite, rate > 0 {
+                                checkExternalAudioRecoveryIfNeeded(handle, into: &batch)
+                            }
+                        }
                     } else if let mapped = Self.decodePropertyEvent(event) {
                         if pacing != nil {
                             switch mapped {
@@ -1411,6 +1448,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
             case .videoSigPeak:
                 guard prop.format == MPV_FORMAT_DOUBLE, let data = prop.data else { return nil }
                 return .videoSigPeak(data.assumingMemoryBound(to: Double.self).pointee)
+            case .audioSampleRate:
+                return nil
             }
         }
 
@@ -2267,15 +2306,89 @@ nonisolated struct MPVStartupMilestones {
         cachedRenderedVideoTime = nil
         cachedDuration = source.durationHint
         cachedDemuxerCacheEndTime = nil
-        cachedVideoWidth = 0
-        cachedVideoHeight = 0
+        if !isAudioOnly,
+           let width = source.videoStream?.width, let height = source.videoStream?.height,
+           width > 0, height > 0
+        {
+            cachedVideoWidth = width
+            cachedVideoHeight = height
+            if hostView.superview != nil {
+                refreshSurfaceLayout()
+            }
+        } else {
+            cachedVideoWidth = 0
+            cachedVideoHeight = 0
+        }
         cachedHwdecCurrent = nil
 
         audioSession.prewarmIfNeeded()
         onLoadingProgressChange?(0.18)
         publishPlaybackState(.preparing)
 
+        if !source.isLiveStream {
+            let preconnectOriginURLs = [primaryURL, source.audioURL]
+                .compactMap { $0 }
+                .compactMap(Self.preconnectOriginURL(for:))
+            if !preconnectOriginURLs.isEmpty {
+                Task.detached(priority: .utility) {
+                    MPVRelaySharedSessionPool.shared.preconnectOrigins(preconnectOriginURLs)
+                }
+            }
+        }
+
         #if canImport(Libmpv)
+            // Start relay preflight + listener bind concurrently with drain barrier & MPV init.
+            var startedRelay: MPVStableVideoRangeRelay?
+            var relayStartTask: Task<(url: URL?, elapsedMs: Double), Never>?
+            var relayCommitted = false
+            defer {
+                if !relayCommitted {
+                    relayStartTask?.cancel()
+                    if let startedRelay {
+                        startedRelay.stop()
+                        if self.videoRangeRelay === startedRelay {
+                            self.videoRangeRelay = nil
+                        }
+                    }
+                }
+            }
+
+            let relayScopeResult: Result<MPVStableVideoRangeRelayScope, MPVStableVideoRangeRelayScope.Rejection> =
+                MPVStableVideoRangeRelayPolicy.stored()
+                ? MPVStableVideoRangeRelayScope.resolve(source: source, selectedVideoURL: primaryURL,
+                                                       sessionID: "\(source.metricsID)-\(generation)")
+                : .failure(.disabled)
+            switch relayScopeResult {
+            case .success(let relayScope):
+                if relayScope.approvedURLs.first != primaryURL {
+                    PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID,
+                        message: "relayScope state=declaredAnchorRestored selected=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) auto=\(source.usesAutomaticCDNSelection ? 1 : 0)")
+                }
+                if let relay = try? MPVStableVideoRangeRelay(
+                    scope: relayScope, httpHeaders: source.httpHeaders, metricsID: source.metricsID)
+                {
+                    startedRelay = relay
+                    self.videoRangeRelay = relay
+                    let preflightStart = CACurrentMediaTime()
+                    relayStartTask = Task.detached(priority: .userInitiated) { () -> (url: URL?, elapsedMs: Double) in
+                        do {
+                            let localRelayURL = try await relay.start()
+                            return (localRelayURL, (CACurrentMediaTime() - preflightStart) * 1_000)
+                        } catch {
+                            return (nil, (CACurrentMediaTime() - preflightStart) * 1_000)
+                        }
+                    }
+                } else {
+                    PlayerMetricsLog.record(
+                        .manifestStage, metricsID: source.metricsID,
+                        message: "relayStart state=directFallback reason=initFailed primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=none auto=\(source.usesAutomaticCDNSelection ? 1 : 0) backup=none")
+                }
+            case .failure(let reason):
+                PlayerMetricsLog.record(
+                    .manifestStage, metricsID: source.metricsID,
+                    message: "relayStart state=directFallback reason=\(reason.rawValue) effective=\(source.cdnPreference.rawValue) primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=none auto=\(source.usesAutomaticCDNSelection ? 1 : 0) backup=none")
+            }
+
             var prepareDrainMs: Double?
             if MPVRuntimeDrainCoordinator.shared.activeDrainCount > 0 {
                 let drainStart = CACurrentMediaTime()
@@ -2320,53 +2433,24 @@ nonisolated struct MPVStartupMilestones {
 
             var resolvedPrimaryURLString = primaryURL.absoluteString
             var prepareRelayPreflightMs: Double?
-            let relayScopeResult: Result<MPVStableVideoRangeRelayScope, MPVStableVideoRangeRelayScope.Rejection> =
-                MPVStableVideoRangeRelayPolicy.stored()
-                ? MPVStableVideoRangeRelayScope.resolve(source: source, selectedVideoURL: primaryURL,
-                                                       sessionID: "\(source.metricsID)-\(generation)")
-                : .failure(.disabled)
-            switch relayScopeResult {
-            case .success(let relayScope):
-                if relayScope.approvedURLs.first != primaryURL {
-                    PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID,
-                        message: "relayScope state=declaredAnchorRestored selected=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) auto=\(source.usesAutomaticCDNSelection ? 1 : 0)")
+            if let relay = startedRelay, let relayTask = relayStartTask {
+                let relayOutcome = await withTaskCancellationHandler {
+                    await relayTask.value
+                } onCancel: {
+                    relayTask.cancel()
+                    relay.stop()
                 }
-                let relay = try? MPVStableVideoRangeRelay(
-                    scope: relayScope, httpHeaders: source.httpHeaders, metricsID: source.metricsID)
-                if let relay {
-                    self.videoRangeRelay = relay
-                    let preflightStart = CACurrentMediaTime()
-                    do {
-                        let localRelayURL = try await relay.start()
-                        prepareRelayPreflightMs = (CACurrentMediaTime() - preflightStart) * 1_000
-                        guard !Task.isCancelled, isCurrentGeneration(generation) else {
-                            relay.stop()
-                            if self.videoRangeRelay === relay { self.videoRangeRelay = nil }
-                            return
-                        }
-                        resolvedPrimaryURLString = localRelayURL.absoluteString
-                    } catch {
-                        prepareRelayPreflightMs = (CACurrentMediaTime() - preflightStart) * 1_000
-                        relay.stop()
-                        if self.videoRangeRelay === relay { self.videoRangeRelay = nil }
-                        guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
-                    }
+                prepareRelayPreflightMs = relayOutcome.elapsedMs
+                guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
+                if let localRelayURL = relayOutcome.url {
+                    resolvedPrimaryURLString = localRelayURL.absoluteString
                 } else {
-                    PlayerMetricsLog.record(
-                        .manifestStage, metricsID: source.metricsID,
-                        message: "relayStart state=directFallback reason=initFailed primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=none auto=\(source.usesAutomaticCDNSelection ? 1 : 0) backup=none")
+                    relay.stop()
+                    if self.videoRangeRelay === relay { self.videoRangeRelay = nil }
                 }
-            case .failure(let reason):
-                PlayerMetricsLog.record(
-                    .manifestStage, metricsID: source.metricsID,
-                    message: "relayStart state=directFallback reason=\(reason.rawValue) effective=\(source.cdnPreference.rawValue) primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=none auto=\(source.usesAutomaticCDNSelection ? 1 : 0) backup=none")
             }
 
-            guard !Task.isCancelled, isCurrentGeneration(generation) else {
-                videoRangeRelay?.stop()
-                videoRangeRelay = nil
-                return
-            }
+            guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
 
             let headers = Self.mediaHTTPHeaderConfiguration(
                 referer: source.referer,
@@ -2411,10 +2495,9 @@ nonisolated struct MPVStartupMilestones {
                     prepareInitMs: prepareInitMs,
                     prepareRelayPreflightMs: prepareRelayPreflightMs)
             }
-            guard !Task.isCancelled, isCurrentGeneration(generation) else {
-                videoRangeRelay?.stop()
-                videoRangeRelay = nil
-                return
+            guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
+            if startedRelay != nil, self.videoRangeRelay === startedRelay {
+                relayCommitted = true
             }
             bridge.loadMedia(request)
             onLoadingProgressChange?(0.55)
@@ -2440,6 +2523,18 @@ nonisolated struct MPVStartupMilestones {
             publishPlaybackState(.failed(lastErrorMessage))
             throw PlayerEngineError.unsupportedMedia
         #endif
+    }
+
+    private nonisolated static func preconnectOriginURL(for url: URL) -> URL? {
+        guard DASHAudioRecovery.accepts(url), let scheme = url.scheme, let host = url.host, !host.isEmpty else {
+            return nil
+        }
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = host
+        components.port = url.port
+        components.path = "/"
+        return components.url
     }
 
     // MARK: - Transport & Audio Controls
@@ -3040,14 +3135,14 @@ nonisolated struct MPVStartupMilestones {
                 }
 
             case let .videoWidth(width):
-                if width > 0 {
+                if width > 0, cachedVideoWidth != width {
                     cachedVideoWidth = width
                     shouldFlushSurfaceResizeReconfig = true
                     shouldRefreshHostFrame = true
                 }
 
             case let .videoHeight(height):
-                if height > 0 {
+                if height > 0, cachedVideoHeight != height {
                     cachedVideoHeight = height
                     shouldFlushSurfaceResizeReconfig = true
                     shouldRefreshHostFrame = true
@@ -3420,6 +3515,9 @@ nonisolated struct MPVStartupMilestones {
     }
 
     private func configureAudioSession() {
+        if wantsPlayback && isAwaitingAudioSessionActivation {
+            return
+        }
         audioSessionActivationGeneration &+= 1
         let generation = audioSessionActivationGeneration
         var isReturningSynchronously = true

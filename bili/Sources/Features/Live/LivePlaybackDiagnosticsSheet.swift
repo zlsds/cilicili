@@ -1051,6 +1051,17 @@ nonisolated enum LiveStreamCandidateFastProber {
         case timedOut
     }
 
+    struct CachedWinnerVerificationResult: Equatable, Sendable {
+        let status: CachedWinnerVerificationStatus
+        let finalURL: URL?
+        let playlistText: String?
+        init(status: CachedWinnerVerificationStatus, finalURL: URL? = nil, playlistText: String? = nil) {
+            self.status = status
+            self.finalURL = finalURL
+            self.playlistText = playlistText
+        }
+    }
+
     struct CachedWinnerVerificationOutcome: Equatable, Sendable {
         let probeOutcome: LiveStreamFastProbeOutcome
         let usedCachedWinnerFastPath: Bool
@@ -1115,13 +1126,48 @@ nonisolated enum LiveStreamCandidateFastProber {
         request.httpMethod = "GET"
         request.networkServiceType = .responsiveData
         for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
+        let maxPlaylistBytes = 256 * 1024
+        let disallowedMediaTypes = ["video/x-flv", "video/mp2t", "video/mp4", "application/octet-stream"]
         do {
-            let (data, response) = try await session.data(for: request)
-            if Task.isCancelled { return .probeCancelled(index: index) }
+            let (bytes, response) = try await session.bytes(for: request)
             guard let http = response as? HTTPURLResponse,
                   (200...299).contains(http.statusCode),
-                  isValidHLSPlaylistData(data),
-                  let playlistText = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii),
+                  http.expectedContentLength <= Int64(maxPlaylistBytes)
+            else {
+                bytes.task.cancel()
+                return .probeFailure(index: index)
+            }
+            let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+            if disallowedMediaTypes.contains(where: { contentType.contains($0) }) {
+                bytes.task.cancel()
+                return .probeFailure(index: index)
+            }
+            var buffer = Data()
+            if http.expectedContentLength > 0 {
+                buffer.reserveCapacity(min(Int(http.expectedContentLength), maxPlaylistBytes))
+            }
+            var didVerifyPrefix = false
+            for try await byte in bytes {
+                if Task.isCancelled {
+                    bytes.task.cancel()
+                    return .probeCancelled(index: index)
+                }
+                buffer.append(byte)
+                if buffer.count > maxPlaylistBytes {
+                    bytes.task.cancel()
+                    return .probeFailure(index: index)
+                }
+                if !didVerifyPrefix && buffer.count >= prefixProbeByteLimit {
+                    guard isValidHLSPlaylistData(buffer) else {
+                        bytes.task.cancel()
+                        return .probeFailure(index: index)
+                    }
+                    didVerifyPrefix = true
+                }
+            }
+            if Task.isCancelled { return .probeCancelled(index: index) }
+            guard isValidHLSPlaylistData(buffer),
+                  let playlistText = String(data: buffer, encoding: .utf8) ?? String(data: buffer, encoding: .ascii),
                   playlistText.contains("#EXTM3U")
             else { return .probeFailure(index: index) }
             return .probeSuccess(
@@ -1233,11 +1279,67 @@ nonisolated enum LiveStreamCandidateFastProber {
             winnerPlaylist: warmPlaylist)
     }
 
+    static func verifyCandidatePlaylist(
+        _ candidate: LiveStreamURLCandidate,
+        headers: [String: String],
+        session: URLSession,
+        budgetNanoseconds: UInt64 = LivePlaybackPolicy.cachedWinnerVerificationBudgetNanoseconds,
+        requestTimeout: TimeInterval = LivePlaybackPolicy.cachedWinnerVerificationTimeoutSeconds
+    ) async -> CachedWinnerVerificationResult {
+        let coordinator = ProbeRaceCoordinator(probeCount: 1)
+        let race = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                coordinator.install(continuation)
+                let task = Task.detached(priority: .userInitiated) {
+                    let event = await probeFullPlaylistEvent(
+                        index: 0, candidate: candidate, headers: headers,
+                        session: session, requestTimeout: requestTimeout)
+                    coordinator.record(event)
+                }
+                coordinator.register(task)
+                let budgetTask = Task.detached(priority: .userInitiated) {
+                    do {
+                        try await Task.sleep(nanoseconds: budgetNanoseconds)
+                        coordinator.record(.budgetExpired)
+                    } catch {}
+                }
+                coordinator.register(budgetTask)
+            }
+        } onCancel: {
+            coordinator.cancelAll()
+        }
+        if race.winnerIndex == 0 {
+            return CachedWinnerVerificationResult(
+                status: .healthy, finalURL: race.winnerFinalURL, playlistText: race.winnerPlaylistText)
+        }
+        if race.failedIndices.contains(0) {
+            return CachedWinnerVerificationResult(status: .failed)
+        }
+        return CachedWinnerVerificationResult(status: .timedOut)
+    }
+
     static func resolveWithCachedWinnerVerification(
         _ candidates: [LiveStreamURLCandidate],
         healthMemory: LiveStreamStartupHealthMemory = .shared,
         verificationBudgetNanoseconds: UInt64 = LivePlaybackPolicy.cachedWinnerVerificationBudgetNanoseconds,
         verifyCandidate: @escaping @Sendable (LiveStreamURLCandidate, UInt64) async -> CachedWinnerVerificationStatus,
+        raceCandidates: @escaping @Sendable ([LiveStreamURLCandidate]) async -> LiveStreamFastProbeOutcome
+    ) async -> CachedWinnerVerificationOutcome {
+        await resolveWithCachedWinnerVerification(
+            candidates,
+            healthMemory: healthMemory,
+            verificationBudgetNanoseconds: verificationBudgetNanoseconds,
+            verifyCandidateResult: { candidate, budget in
+                CachedWinnerVerificationResult(status: await verifyCandidate(candidate, budget))
+            },
+            raceCandidates: raceCandidates)
+    }
+
+    static func resolveWithCachedWinnerVerification(
+        _ candidates: [LiveStreamURLCandidate],
+        healthMemory: LiveStreamStartupHealthMemory = .shared,
+        verificationBudgetNanoseconds: UInt64 = LivePlaybackPolicy.cachedWinnerVerificationBudgetNanoseconds,
+        verifyCandidateResult: @escaping @Sendable (LiveStreamURLCandidate, UInt64) async -> CachedWinnerVerificationResult,
         raceCandidates: @escaping @Sendable ([LiveStreamURLCandidate]) async -> LiveStreamFastProbeOutcome
     ) async -> CachedWinnerVerificationOutcome {
         let startedAt = CACurrentMediaTime()
@@ -1264,7 +1366,8 @@ nonisolated enum LiveStreamCandidateFastProber {
                 demotedCachedWinner: nil)
         }
 
-        let verificationStatus = await verifyCandidate(preferred, verificationBudgetNanoseconds)
+        let verificationResult = await verifyCandidateResult(preferred, verificationBudgetNanoseconds)
+        let verificationStatus = verificationResult.status
         guard !Task.isCancelled, healthMemory.currentNetworkEpoch == expectedEpoch else {
             return inconclusive(1)
         }
@@ -1272,12 +1375,25 @@ nonisolated enum LiveStreamCandidateFastProber {
         if verificationStatus == .healthy {
             let elapsedMs = max(0, Int(PlayerMetricsLog.elapsedMilliseconds(since: startedAt).rounded()))
             healthMemory.recordProbeSuccess(for: preferred, expectedEpoch: expectedEpoch)
+            let warmPlaylist: LiveHLSWarmPlaylist?
+            if let finalURL = verificationResult.finalURL,
+               let playlistText = verificationResult.playlistText
+            {
+                warmPlaylist = LiveHLSWarmPlaylist(
+                    requestedURL: preferred.url,
+                    finalURL: finalURL,
+                    playlistText: playlistText,
+                    fetchedAt: CACurrentMediaTime())
+            } else {
+                warmPlaylist = nil
+            }
             let outcome = LiveStreamFastProbeOutcome(
                 candidates: candidates,
                 winnerHost: preferred.normalizedStartupHost,
                 probedCount: 1,
                 elapsedMilliseconds: elapsedMs,
-                failedCandidates: [])
+                failedCandidates: [],
+                winnerPlaylist: warmPlaylist)
             return CachedWinnerVerificationOutcome(
                 probeOutcome: outcome,
                 usedCachedWinnerFastPath: true,
@@ -1339,8 +1455,8 @@ nonisolated enum LiveStreamCandidateFastProber {
             candidates,
             healthMemory: healthMemory,
             verificationBudgetNanoseconds: verificationBudgetNanoseconds,
-            verifyCandidate: { candidate, budget in
-                await verifyCandidatePrefix(
+            verifyCandidateResult: { candidate, budget in
+                await verifyCandidatePlaylist(
                     candidate, headers: headers, session: session,
                     budgetNanoseconds: budget, requestTimeout: verificationRequestTimeout)
             },
@@ -1358,15 +1474,28 @@ nonisolated enum LiveStreamCandidateFastProber {
                    })
                 {
                     let singleStartedAt = CACurrentMediaTime()
-                    let status = await verifyCandidatePrefix(
+                    let verification = await verifyCandidatePlaylist(
                         pool[singleIndex], headers: headers, session: session,
                         budgetNanoseconds: fallbackBudgetNanoseconds, requestTimeout: fallbackRequestTimeout)
                     let elapsedMs = max(0, Int(PlayerMetricsLog.elapsedMilliseconds(since: singleStartedAt).rounded()))
-                    switch status {
+                    switch verification.status {
                     case .healthy:
+                        let warmPlaylist: LiveHLSWarmPlaylist?
+                        if let finalURL = verification.finalURL,
+                           let playlistText = verification.playlistText
+                        {
+                            warmPlaylist = LiveHLSWarmPlaylist(
+                                requestedURL: pool[singleIndex].url,
+                                finalURL: finalURL,
+                                playlistText: playlistText,
+                                fetchedAt: CACurrentMediaTime())
+                        } else {
+                            warmPlaylist = nil
+                        }
                         return LiveStreamFastProbeOutcome(
                             candidates: pool, winnerHost: pool[singleIndex].normalizedStartupHost,
-                            probedCount: 1, elapsedMilliseconds: elapsedMs, failedCandidates: [])
+                            probedCount: 1, elapsedMilliseconds: elapsedMs, failedCandidates: [],
+                            winnerPlaylist: warmPlaylist)
                     case .failed:
                         return LiveStreamFastProbeOutcome(
                             candidates: pool, winnerHost: nil, probedCount: 1,

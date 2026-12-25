@@ -117,6 +117,13 @@ actor BiliAPIRiskControl {
         checkCooldown(for: request.url, accountScope: Self.accountScope(for: request), now: now)
     }
 
+    func checkCooldownAndEpoch(
+        for request: URLRequest,
+        now: Date = Date()
+    ) -> (decision: BiliAPIRiskControlDecision, epoch: UInt64) {
+        (checkCooldown(for: request, now: now), sessionEpoch)
+    }
+
     func checkCooldown(
         for url: URL?,
         accountScope: String = "anon",

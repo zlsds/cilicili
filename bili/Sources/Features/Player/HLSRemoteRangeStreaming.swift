@@ -1322,10 +1322,19 @@ enum HLSRemoteRangeStreamer {
                                 if identityPolicy != nil { watchdogState.setWritingLocalSink(false, at: CACurrentMediaTime()) }
                             }
                             if !didStartResponse {
-                                try await writeToSink(responseHeader, sink: sink)
+                                if outboundChunk.count <= maximumStartupChunkSize {
+                                    try await writeToSink(
+                                        coalescedFirstPacket(
+                                            responseHeader: responseHeader, firstChunk: outboundChunk),
+                                        sink: sink)
+                                } else {
+                                    try await writeToSink(responseHeader, sink: sink)
+                                    try await writeToSink(outboundChunk, sink: sink)
+                                }
                                 didStartResponse = true
+                            } else {
+                                try await writeToSink(outboundChunk, sink: sink)
                             }
-                            try await writeToSink(outboundChunk, sink: sink)
                             let wroteAt = CACurrentMediaTime()
                             lastDownstreamByteAt = wroteAt
                             watchdogState.recordDownstreamByte(at: wroteAt)
@@ -1363,10 +1372,19 @@ enum HLSRemoteRangeStreamer {
                             if identityPolicy != nil { watchdogState.setWritingLocalSink(false, at: CACurrentMediaTime()) }
                         }
                         if !didStartResponse {
-                            try await writeToSink(responseHeader, sink: sink)
+                            if outboundChunk.count <= maximumStartupChunkSize {
+                                try await writeToSink(
+                                    coalescedFirstPacket(
+                                        responseHeader: responseHeader, firstChunk: outboundChunk),
+                                    sink: sink)
+                            } else {
+                                try await writeToSink(responseHeader, sink: sink)
+                                try await writeToSink(outboundChunk, sink: sink)
+                            }
                             didStartResponse = true
+                        } else {
+                            try await writeToSink(outboundChunk, sink: sink)
                         }
-                        try await writeToSink(outboundChunk, sink: sink)
                         let wroteAt = CACurrentMediaTime()
                         lastDownstreamByteAt = wroteAt
                         watchdogState.recordDownstreamByte(at: wroteAt)
@@ -1873,9 +1891,16 @@ enum HLSRemoteRangeStreamer {
         var initialError: Error?
 
         do {
-            try await writeToSink(responseHeader, sink: sink)
+            if candidate.firstOutboundChunk.count <= maximumStartupChunkSize {
+                try await writeToSink(
+                    coalescedFirstPacket(
+                        responseHeader: responseHeader, firstChunk: candidate.firstOutboundChunk),
+                    sink: sink)
+            } else {
+                try await writeToSink(responseHeader, sink: sink)
+                try await writeToSink(candidate.firstOutboundChunk, sink: sink)
+            }
             didStartResponse = true
-            try await writeToSink(candidate.firstOutboundChunk, sink: sink)
             totalBodyBytesSent += Int64(candidate.firstOutboundChunk.count)
             await onFirstChunkSent?(candidate.firstOutboundChunk.count)
             let chunkSize = candidate.startupChunkSize
@@ -2859,4 +2884,33 @@ nonisolated final class VideoRangeStreamCacheCollector: @unchecked Sendable {
         data = nil
     }
     deinit { cancel() }
+}
+
+enum VideoRangeStreamCacheMaintenance {
+    @discardableResult
+    nonisolated static func cleanupOrphanedFiles(olderThan maxAge: TimeInterval = 3600) -> Int {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "cc.bili.hls-stream-cache", isDirectory: true)
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        let cutoff = Date().addingTimeInterval(-max(maxAge, 0))
+        var removedCount = 0
+        for fileURL in urls where fileURL.pathExtension == "tmp" {
+            let values = try? fileURL.resourceValues(
+                forKeys: [.contentModificationDateKey, .creationDateKey, .isRegularFileKey])
+            guard values?.isRegularFile != false else { continue }
+            let fileDate = values?.contentModificationDate ?? values?.creationDate ?? .distantPast
+            guard fileDate < cutoff else { continue }
+            if (try? fm.removeItem(at: fileURL)) != nil {
+                removedCount += 1
+            }
+        }
+        return removedCount
+    }
 }

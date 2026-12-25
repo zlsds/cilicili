@@ -43,7 +43,7 @@ nonisolated enum VideoDetailCommentDeepLinkResolution {
     }
 }
 
-nonisolated struct VideoDetailCommentDisplayItem: Identifiable, Equatable {
+nonisolated struct VideoDetailCommentDisplayItem: Identifiable, Equatable, Sendable {
     let id: Int
     let comment: Comment
     let display: VideoDetailCommentDisplayModel
@@ -54,7 +54,7 @@ nonisolated struct VideoDetailCommentDisplayItem: Identifiable, Equatable {
     }
 }
 
-nonisolated struct VideoDetailCommentDisplayModel: Equatable {
+nonisolated struct VideoDetailCommentDisplayModel: Equatable, Sendable {
     let authorName: String
     let authorOwner: VideoOwner?
     let avatarURLString: String?
@@ -90,7 +90,7 @@ nonisolated struct VideoDetailCommentDisplayModel: Equatable {
     }
 }
 
-nonisolated struct VideoDetailCommentListSignature: Equatable {
+nonisolated struct VideoDetailCommentListSignature: Equatable, Sendable {
     private(set) var items: [VideoDetailCommentSignature]
     init(_ comments: [Comment]) { items = comments.map(VideoDetailCommentSignature.init) }
     init(items: [VideoDetailCommentSignature]) { self.items = items }
@@ -98,10 +98,20 @@ nonisolated struct VideoDetailCommentListSignature: Equatable {
         guard !comments.isEmpty else { return }
         items.append(contentsOf: comments.map(VideoDetailCommentSignature.init))
     }
+    mutating func append(signatures: [VideoDetailCommentSignature]) {
+        guard !signatures.isEmpty else { return }
+        items.append(contentsOf: signatures)
+    }
     mutating func replace(at index: Int, with comment: Comment) {
         guard items.indices.contains(index) else { return }
         items[index] = VideoDetailCommentSignature(comment)
     }
+}
+
+nonisolated struct VideoDetailPreparedCommentBatch: Sendable {
+    let addedComments: [Comment]
+    let displayItems: [VideoDetailCommentDisplayItem]
+    let signatures: [VideoDetailCommentSignature]
 }
 
 struct VideoDetailActiveCommentsLoad: Equatable {
@@ -127,6 +137,8 @@ struct VideoDetailCommentListState {
     var subjectControl: CommentSubjectControl?
     var lastPageLoadStartedAt: CFTimeInterval = 0
     var activeLoad: VideoDetailActiveCommentsLoad?
+    var isCommentsVisible = false
+    var needsMediaPrefetchOnVisible = false
 }
 
 struct VideoDetailCommentsRenderSnapshot: Equatable {
@@ -179,6 +191,13 @@ struct VideoDetailCommentsRenderSnapshot: Equatable {
             inputDisable: inputDisable, inputDisableText: inputDisableText)
     }
     mutating func setComments(_ newComments: [Comment]) {
+        if comments.count == newComments.count,
+            commentItems.count == comments.count,
+            commentsSignature.items.count == comments.count,
+            comments == newComments
+        {
+            return
+        }
         guard !comments.isEmpty else {
             comments = newComments
             commentItems = Self.makeCommentItems(newComments)
@@ -211,6 +230,20 @@ struct VideoDetailCommentsRenderSnapshot: Equatable {
         comments.append(contentsOf: newComments)
         commentItems.append(contentsOf: Self.makeCommentItems(newComments))
         commentsSignature.append(newComments)
+    }
+    mutating func appendPreparedComments(
+        _ newComments: [Comment],
+        displayItems: [VideoDetailCommentDisplayItem],
+        signatures: [VideoDetailCommentSignature]
+    ) {
+        guard !newComments.isEmpty else { return }
+        guard displayItems.count == newComments.count, signatures.count == newComments.count else {
+            appendComments(newComments)
+            return
+        }
+        comments.append(contentsOf: newComments)
+        commentItems.append(contentsOf: displayItems)
+        commentsSignature.append(signatures: signatures)
     }
     mutating func replaceComment(at index: Int, with comment: Comment) {
         guard comments.indices.contains(index), commentItems.indices.contains(index),
@@ -318,7 +351,7 @@ nonisolated struct VideoDetailCommentDialogDisplayCacheEntry {
     let items: [VideoDetailCommentDialogDisplayItem]
 }
 
-nonisolated struct VideoDetailCommentTarget: Hashable {
+nonisolated struct VideoDetailCommentTarget: Hashable, Sendable {
     let oid: String
     let type: Int
     let bvid, contextKey: String
@@ -330,6 +363,12 @@ nonisolated struct VideoDetailCommentTarget: Hashable {
         } else if detail.isPGCEpisode, let episodeID = detail.pgcEpisodeID, episodeID > 0 {
             self.oid = String(episodeID)
             self.type = 33
+        } else if !detail.isPGCEpisode,
+            let resolvedAID = BiliVideoID.bvToAV(bvid) ?? BiliVideoID.parseSyntheticAVID(bvid),
+            resolvedAID > 0
+        {
+            self.oid = String(resolvedAID)
+            self.type = 1
         } else {
             return nil
         }
@@ -455,7 +494,7 @@ nonisolated enum VideoDetailCommentThreadResolver {
     }
 }
 
-nonisolated struct VideoDetailCommentSignature: Equatable {
+nonisolated struct VideoDetailCommentSignature: Equatable, Sendable {
     let id: Int
     let like, likeState, replyCount: Int?
     let isPinned: Bool
@@ -513,7 +552,7 @@ nonisolated struct VideoDetailCommentsRenderChangeSignature: Equatable {
     var inputDisableText: String? { snapshot.inputDisableText }
     func commentsLoadTaskID(autoLoads: Bool) -> String {
         [
-            detail?.aid.map(String.init) ?? "aid-", detail?.bvid ?? "", detail?.cid.map(String.init) ?? "cid-",
+            detail?.aid.map(String.init) ?? "aid-", detail?.bvid ?? "",
             detail?.pgcEpisodeID.map { "ep\($0)" } ?? "ep-", String(autoLoads),
         ].joined(separator: "|")
     }
@@ -905,34 +944,67 @@ extension VideoDetailViewModel {
         }
     }
     func resetCommentStateAfterCancellation(isInitialPage: Bool, wasLoadingMore: Bool) {
-        if comments.isEmpty, isInitialPage, !didCompleteInitialCommentLoad {
-            commentState = .idle
-        } else {
-            commentState = .loaded
+        let nextState: LoadingState = (comments.isEmpty && isInitialPage && !didCompleteInitialCommentLoad) ? .idle : .loaded
+        let nextLoadMoreState: LoadingState = wasLoadingMore ? .failed("评论加载已中断，点击重试") : .idle
+        commentListState.state = nextState
+        commentListState.loadMoreState = nextLoadMoreState
+        commentsRenderStore.updateSnapshot { snapshot in
+            snapshot.state = nextState
+            snapshot.loadMoreState = nextLoadMoreState
         }
-        commentLoadMoreState = wasLoadingMore ? .failed("评论加载已中断，点击重试") : .idle
     }
     func failCommentPageLoad(_ error: Error, presentsErrors: Bool) {
+        let nextState: LoadingState
+        let nextLoadMoreState: LoadingState
         if !presentsErrors || !comments.isEmpty {
-            commentState = .loaded
-            commentLoadMoreState = .failed(error.localizedDescription)
+            nextState = .loaded
+            nextLoadMoreState = .failed(error.localizedDescription)
         } else {
-            commentState = .failed(error.localizedDescription)
-            commentLoadMoreState = .idle
+            nextState = .failed(error.localizedDescription)
+            nextLoadMoreState = .idle
+        }
+        commentListState.state = nextState
+        commentListState.loadMoreState = nextLoadMoreState
+        commentsRenderStore.updateSnapshot { snapshot in
+            snapshot.state = nextState
+            snapshot.loadMoreState = nextLoadMoreState
         }
     }
     var commentFirstPageCacheAccountIdentity: String {
-        if libraryStore.guestModeEnabled {
-            return "guest-mode"
-        }
-        let multi = libraryStore.multiAccountEnabled
-        let resolvedMID = multi
-            ? (sessionStore.interactionAccountMID ?? sessionStore.mainAccountMID)
-            : sessionStore.mainAccountMID
-        let version = multi
-            ? sessionStore.interactionAccountCredentialVersion
-            : sessionStore.playbackCredentialVersion
-        return "\(resolvedMID.map(String.init) ?? "guest")|m\(multi ? 1 : 0)|v\(version)"
+        BiliAPIClient.commentsAccountIdentityKey(libraryStore: libraryStore, sessionStore: sessionStore)
+    }
+    private nonisolated static func prepareCommentBatch(
+        from page: CommentPage,
+        existingIDs: Set<Int>,
+        isExistingEmpty: Bool,
+        policy: BiliCommentFilterPolicy
+    ) async -> VideoDetailPreparedCommentBatch {
+        await Task.detached(priority: .userInitiated) {
+            let pageComments =
+                isExistingEmpty ? (page.topReplies ?? []) + (page.replies ?? []) : (page.replies ?? [])
+            var filtered = policy.filter(pageComments)
+            if policy.blocksPinnedLotteryComments {
+                filtered = filtered.filter { comment in
+                    !(comment.isPinned && BiliAPIClient.cachedPinnedLotteryDynamicVerdict(for: comment) == true)
+                }
+            }
+            var seen = existingIDs
+            var addedComments: [Comment] = []
+            var displayItems: [VideoDetailCommentDisplayItem] = []
+            var signatures: [VideoDetailCommentSignature] = []
+            addedComments.reserveCapacity(filtered.count)
+            displayItems.reserveCapacity(filtered.count)
+            signatures.reserveCapacity(filtered.count)
+            for comment in filtered where seen.insert(comment.id).inserted {
+                addedComments.append(comment)
+                displayItems.append(VideoDetailCommentDisplayItem(comment: comment))
+                signatures.append(VideoDetailCommentSignature(comment))
+            }
+            return VideoDetailPreparedCommentBatch(
+                addedComments: addedComments,
+                displayItems: displayItems,
+                signatures: signatures)
+        }.value
     }
     func loadCommentsPage(presentsErrors: Bool, emptyPageSkipLimit: Int = 0, bypassInitialCache: Bool = false) async {
         if PlaybackDiagnosticsExperiment.skipCommentLoading {
@@ -995,7 +1067,26 @@ extension VideoDetailViewModel {
                     resetCommentStateAfterCancellation(isInitialPage: isInitialPage, wasLoadingMore: isLoadingMore)
                     return
                 }
-                applyLoadedCommentPage(page, isInitialPage: isInitialPage)
+                let filterPolicy = libraryStore.commentFilterPolicy
+                let existingIDs = Set(commentListState.comments.map(\.id))
+                let isExistingEmpty = commentListState.comments.isEmpty
+                let preparedBatch = await Self.prepareCommentBatch(
+                    from: page, existingIDs: existingIDs, isExistingEmpty: isExistingEmpty, policy: filterPolicy)
+                guard
+                    isCurrentCommentPageLoad(
+                        target: target, sort: sort, accountIdentity: accountIdentity, generation: generation)
+                else { return }
+                guard !Task.isCancelled else {
+                    didResolveLoadingState = true
+                    resetCommentStateAfterCancellation(isInitialPage: isInitialPage, wasLoadingMore: isLoadingMore)
+                    return
+                }
+                let reusablePreparedBatch: VideoDetailPreparedCommentBatch? =
+                    (libraryStore.commentFilterPolicy == filterPolicy
+                        && commentListState.comments.isEmpty == isExistingEmpty
+                        && commentListState.comments.count == existingIDs.count)
+                    ? preparedBatch : nil
+                applyLoadedCommentPage(page, isInitialPage: isInitialPage, preparedBatch: reusablePreparedBatch)
                 let pageComments = (page.topReplies ?? []) + (page.replies ?? [])
                 if isInitialPage, !pageComments.isEmpty || page.cursor?.isEnd == true {
                     BiliCommentFirstPageCache.shared.store(
@@ -1114,20 +1205,38 @@ extension VideoDetailViewModel {
     }
     func beginCommentPageLoad(isLoadingMore: Bool) {
         if isLoadingMore {
-            commentLoadMoreState = .loading
+            commentListState.loadMoreState = .loading
+            commentsRenderStore.updateSnapshot { $0.loadMoreState = .loading }
         } else {
             replyPreviewHydrator.reset()
-            commentState = .loading
-            commentLoadMoreState = .idle
+            commentListState.state = .loading
+            commentListState.loadMoreState = .idle
+            commentsRenderStore.updateSnapshot { snapshot in
+                snapshot.state = .loading
+                snapshot.loadMoreState = .idle
+            }
         }
     }
-    func applyLoadedCommentPage(_ page: CommentPage, isInitialPage: Bool) {
+    func applyLoadedCommentPage(
+        _ page: CommentPage, isInitialPage: Bool, preparedBatch: VideoDetailPreparedCommentBatch? = nil
+    ) {
         if let subjectControl = page.subjectControl { commentListState.subjectControl = subjectControl }
-        let pageComments =
-            commentListState.comments.isEmpty ? (page.topReplies ?? []) + (page.replies ?? []) : (page.replies ?? [])
-        let filtered = filteredComments(pageComments)
-        var seen = Set(commentListState.comments.map(\.id))
-        let addedComments = filtered.filter { seen.insert($0.id).inserted }
+        let addedComments: [Comment]
+        let preparedDisplayItems: [VideoDetailCommentDisplayItem]?
+        let preparedSignatures: [VideoDetailCommentSignature]?
+        if let preparedBatch {
+            addedComments = preparedBatch.addedComments
+            preparedDisplayItems = preparedBatch.displayItems
+            preparedSignatures = preparedBatch.signatures
+        } else {
+            let pageComments =
+                commentListState.comments.isEmpty ? (page.topReplies ?? []) + (page.replies ?? []) : (page.replies ?? [])
+            let filtered = filteredComments(pageComments)
+            var seen = Set(commentListState.comments.map(\.id))
+            addedComments = filtered.filter { seen.insert($0.id).inserted }
+            preparedDisplayItems = nil
+            preparedSignatures = nil
+        }
         if !addedComments.isEmpty { commentListState.comments.append(contentsOf: addedComments) }
         if let foldCard = page.foldCard {
             commentListState.foldCard = foldCard
@@ -1146,8 +1255,28 @@ extension VideoDetailViewModel {
         let nextDidCompleteInitial = commentListState.didCompleteInitialLoad
         let nextInputDisable = commentListState.subjectControl?.inputDisable ?? false
         let nextInputDisableText = commentListState.subjectControl?.rootText
+        let allComments = commentListState.comments
         commentsRenderStore.updateSnapshot { snapshot in
-            if !addedComments.isEmpty { snapshot.appendComments(addedComments) }
+            if isInitialPage {
+                if allComments.count == addedComments.count {
+                    if let preparedDisplayItems, let preparedSignatures {
+                        snapshot.setComments([])
+                        snapshot.appendPreparedComments(
+                            addedComments, displayItems: preparedDisplayItems, signatures: preparedSignatures)
+                    } else {
+                        snapshot.setComments(addedComments)
+                    }
+                } else {
+                    snapshot.setComments(allComments)
+                }
+            } else if !addedComments.isEmpty {
+                if let preparedDisplayItems, let preparedSignatures {
+                    snapshot.appendPreparedComments(
+                        addedComments, displayItems: preparedDisplayItems, signatures: preparedSignatures)
+                } else {
+                    snapshot.appendComments(addedComments)
+                }
+            }
             snapshot.foldCard = nextFoldCard
             snapshot.hasMoreComments = nextHasMore
             snapshot.didCompleteInitialLoad = nextDidCompleteInitial
@@ -1627,6 +1756,7 @@ extension VideoDetailViewModel {
         }
         await loadReplyPage(for: comment, reset: replyThreadPages[comment.id] == 0)
     }
+    nonisolated static let initialCommentsPlaybackStartupWaitCapNanoseconds: UInt64 = 700_000_000
     nonisolated static func postFirstFrameCommentDelayNanoseconds(shouldPreferConservativePlayback: Bool) -> UInt64 {
         shouldPreferConservativePlayback ? 240_000_000 : 0
     }
@@ -1641,19 +1771,83 @@ extension VideoDetailViewModel {
             && !isAwaitingRelatedVideoReturnPlayback
             && shouldPreferConservativePlayback
     }
-    private func resetCommentStateForInitialLoad() {
-        commentCursor = ""
-        commentsEnd = false
-        commentFoldCard = nil
-        isLoadingFoldedComments = false
+    private func waitForPlaybackStartupReleaseForInitialComments(
+        timeoutNanoseconds: UInt64 = VideoDetailViewModel.initialCommentsPlaybackStartupWaitCapNanoseconds
+    ) async {
+        guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation else { return }
+        guard timeoutNanoseconds > 0 else { return }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { [weak self] in
+                guard let self else { return }
+                _ = await self.waitForPlaybackStartupRelease(acceptsFailure: true)
+            }
+            group.addTask(priority: .utility) {
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+            }
+            _ = await group.next()
+            group.cancelAll()
+        }
+    }
+    func setCommentsVisibility(_ isVisible: Bool) {
+        let wasVisible = commentListState.isCommentsVisible
+        commentListState.isCommentsVisible = isVisible
+        if isVisible {
+            if !wasVisible, commentListState.needsMediaPrefetchOnVisible {
+                commentListState.needsMediaPrefetchOnVisible = false
+                if !comments.isEmpty {
+                    scheduleCommentMediaPrefetch(for: comments)
+                }
+            }
+        } else {
+            commentMediaPrefetchTask?.cancel()
+            commentMediaPrefetchTask = nil
+        }
+    }
+    private func resetCommentListStateWithoutPublishing(clearsSubjectControl: Bool = false) {
+        commentMediaPrefetchTask?.cancel()
+        commentMediaPrefetchTask = nil
+        commentListState.needsMediaPrefetchOnVisible = false
+        commentListState.cursor = ""
+        commentListState.end = false
+        commentListState.foldCard = nil
+        commentListState.isLoadingFoldedComments = false
         resetCommentThreadStateForNewComments()
-        comments = []
+        commentListState.comments = []
         if commentListState.needsThreadReload {
             commentListState.needsThreadReload = false
             commentThreadRenderStore.invalidateContent()
         }
-        commentLoadMoreState = .idle
-        didCompleteInitialCommentLoad = false
+        commentListState.loadMoreState = .idle
+        commentListState.didCompleteInitialLoad = false
+        if clearsSubjectControl {
+            commentListState.subjectControl = nil
+            commentListState.lastPageLoadStartedAt = 0
+        }
+    }
+    private func resetCommentStateForInitialLoad(
+        nextState: LoadingState? = nil,
+        clearsSubjectControl: Bool = false
+    ) {
+        resetCommentListStateWithoutPublishing(clearsSubjectControl: clearsSubjectControl)
+        if let nextState {
+            commentListState.state = nextState
+        }
+        let resolvedState = commentListState.state
+        let resolvedInputDisable = commentListState.subjectControl?.inputDisable ?? false
+        let resolvedInputDisableText = commentListState.subjectControl?.rootText
+        commentsRenderStore.updateSnapshot { snapshot in
+            snapshot.setComments([])
+            snapshot.hasMoreComments = true
+            snapshot.foldCard = nil
+            snapshot.isLoadingFoldedComments = false
+            snapshot.loadMoreState = .idle
+            snapshot.didCompleteInitialLoad = false
+            snapshot.state = resolvedState
+            if clearsSubjectControl {
+                snapshot.inputDisable = resolvedInputDisable
+                snapshot.inputDisableText = resolvedInputDisableText
+            }
+        }
     }
     @discardableResult
     func applyCachedInitialCommentPageIfAvailable(for target: VideoDetailCommentTarget, sort: CommentSort) -> Bool {
@@ -1663,7 +1857,7 @@ extension VideoDetailViewModel {
                 accountIdentity: commentFirstPageCacheAccountIdentity)
         else { return false }
         cancelCommentsLoadingTask()
-        resetCommentStateForInitialLoad()
+        resetCommentListStateWithoutPublishing()
         applyLoadedCommentPage(cachedPage, isInitialPage: true)
         let pageComments = (cachedPage.topReplies ?? []) + (cachedPage.replies ?? [])
         scheduleCommentMediaPrefetch(for: pageComments)
@@ -1676,10 +1870,7 @@ extension VideoDetailViewModel {
             return
         }
         cancelCommentsLoadingTask()
-        resetCommentStateForInitialLoad()
-        commentListState.subjectControl = nil
-        commentListState.lastPageLoadStartedAt = 0
-        commentState = .idle
+        resetCommentStateForInitialLoad(nextState: .idle, clearsSubjectControl: true)
     }
     func markCommentsLoadFinishedWaitingIfCurrent(_ token: UUID) {
         guard commentListState.activeLoad?.token == token else { return }
@@ -1717,12 +1908,11 @@ extension VideoDetailViewModel {
             } ?? false
             cancelCommentsLoadingTask()
             if didChangeSubjectOrAccount {
-                resetCommentStateForInitialLoad()
-                commentState = .idle
+                resetCommentStateForInitialLoad(nextState: .idle)
             }
         }
         if commentState.isLoading, commentsLoadingTask == nil { commentState = comments.isEmpty ? .idle : .loaded }
-        guard comments.isEmpty, !commentState.isLoading else { return }
+        guard comments.isEmpty, !didCompleteInitialCommentLoad, !commentState.isLoading else { return }
         if applyCachedInitialCommentPageIfAvailable(for: target, sort: sort) { return }
         cancelCommentsLoadingTask()
         let waitsForPlaybackStart = Self.shouldWaitForPlaybackStartBeforeInitialComments(
@@ -1740,7 +1930,7 @@ extension VideoDetailViewModel {
             guard let self else { return }
             defer { self.clearCommentsLoadingTaskIfCurrent(token) }
             if waitsForPlaybackStart {
-                _ = await self.waitForPlaybackStartupRelease(acceptsFailure: true)
+                await self.waitForPlaybackStartupReleaseForInitialComments()
                 guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation,
                     self.commentsLoadingToken == token
                 else { return }
@@ -1753,23 +1943,41 @@ extension VideoDetailViewModel {
         }
     }
     func loadInitialComments(bypassCache: Bool = false) async {
-        guard commentTarget != nil else {
+        guard let target = commentTarget else {
             if comments.isEmpty { commentState = .idle }
             return
         }
-        if bypassCache, let target = commentTarget {
+        if bypassCache {
             BiliCommentFirstPageCache.shared.invalidate(oid: target.oid, type: target.type)
         }
-        resetCommentStateForInitialLoad()
-        await loadCommentsPage(presentsErrors: true, emptyPageSkipLimit: 2, bypassInitialCache: bypassCache)
+        let willHitCache =
+            !PlaybackDiagnosticsExperiment.skipCommentLoading && !bypassCache
+            && BiliCommentFirstPageCache.shared.page(
+                oid: target.oid, type: target.type, sort: selectedCommentSort,
+                accountIdentity: commentFirstPageCacheAccountIdentity) != nil
+        if willHitCache {
+            resetCommentListStateWithoutPublishing()
+            await loadCommentsPage(presentsErrors: true, emptyPageSkipLimit: 2, bypassInitialCache: false)
+        } else {
+            replyPreviewHydrator.reset()
+            resetCommentStateForInitialLoad(
+                nextState: PlaybackDiagnosticsExperiment.skipCommentLoading ? .idle : .loading)
+            await loadCommentsPage(presentsErrors: true, emptyPageSkipLimit: 2, bypassInitialCache: bypassCache)
+        }
     }
     func scheduleCommentMediaPrefetch(for incomingComments: [Comment]) {
         guard !incomingComments.isEmpty, !isPlaybackInvalidatedForNavigation else { return }
+        guard commentListState.isCommentsVisible else {
+            commentListState.needsMediaPrefetchOnVisible = true
+            return
+        }
+        commentListState.needsMediaPrefetchOnVisible = false
         let conservative = PlaybackEnvironment.current.shouldPreferConservativePlayback
         let avatarPixelSize = CommentMediaThumbnailSizing.avatarPixelSize
         let picturePixelSize = CommentMediaThumbnailSizing.pictureTargetPixelSize(usesCompactImages: conservative)
-        let commentLimit = conservative ? 6 : 12
-        let pictureLimit = conservative ? 3 : 6
+        let commentLimit = 6
+        let pictureLimit = 2
+        let emoteLimit = conservative ? 6 : 10
         var seenAvatars = Set<String>()
         var avatarSources: [RemoteImageSource] = []
         var seenEmotes = Set<String>()
@@ -1784,9 +1992,9 @@ extension VideoDetailViewModel {
             {
                 avatarSources.append(source)
             }
-            if emoteURLs.count < (conservative ? 8 : 18), let emotes = comment.content?.emotes {
+            if emoteURLs.count < emoteLimit, let emotes = comment.content?.emotes {
                 for emote in emotes.values {
-                    guard emoteURLs.count < (conservative ? 8 : 18),
+                    guard emoteURLs.count < emoteLimit,
                         let rawURL = emote.displayURL,
                         seenEmotes.insert(rawURL).inserted,
                         let url = URL(string: rawURL)
@@ -1811,7 +2019,8 @@ extension VideoDetailViewModel {
             for preview in (comment.replies ?? []).prefix(2) { collect(from: preview) }
         }
         guard !avatarSources.isEmpty || !emoteURLs.isEmpty || !pictureSources.isEmpty else { return }
-        let concurrency = conservative ? 2 : 5
+        let concurrency = conservative ? 2 : 3
+        let pictureConcurrency = conservative ? 1 : 2
         commentMediaPrefetchTask?.cancel()
         commentMediaPrefetchTask = Task(priority: .utility) {
             async let avatarsTask: Void = {
@@ -1826,7 +2035,7 @@ extension VideoDetailViewModel {
             async let picturesTask: Void = {
                 guard !pictureSources.isEmpty else { return }
                 await RemoteImageCache.shared.prefetch(
-                    pictureSources, targetPixelSize: picturePixelSize, maximumConcurrentLoads: conservative ? 1 : 3)
+                    pictureSources, targetPixelSize: picturePixelSize, maximumConcurrentLoads: pictureConcurrency)
             }()
             _ = await (avatarsTask, emotesTask, picturesTask)
         }
@@ -1841,13 +2050,20 @@ extension VideoDetailViewModel {
         foldCard: CommentFoldCard? = nil, isLoadingFoldedComments: Bool = false,
         inputDisable: Bool = false, inputDisableText: String? = nil
     ) {
-        setSnapshot(
-            VideoDetailCommentsRenderSnapshot(
-                detail: detail, comments: comments, state: state, loadMoreState: loadMoreState,
-                selectedSort: selectedSort, didCompleteInitialLoad: didCompleteInitialLoad,
-                hasMoreComments: hasMoreComments, foldCard: foldCard,
-                isLoadingFoldedComments: isLoadingFoldedComments, inputDisable: inputDisable,
-                inputDisableText: inputDisableText))
+        updateSnapshot { snapshot in
+            snapshot.detail = detail
+            snapshot.replyCountText = VideoDetailCommentsRenderSnapshot.makeReplyCountText(detail: detail)
+            snapshot.setComments(comments)
+            snapshot.state = state
+            snapshot.loadMoreState = loadMoreState
+            snapshot.selectedSort = selectedSort
+            snapshot.didCompleteInitialLoad = didCompleteInitialLoad
+            snapshot.hasMoreComments = hasMoreComments
+            snapshot.foldCard = foldCard
+            snapshot.isLoadingFoldedComments = isLoadingFoldedComments
+            snapshot.inputDisable = inputDisable
+            snapshot.inputDisableText = inputDisableText
+        }
     }
     func appendComments(_ newComments: [Comment]) {
         guard !newComments.isEmpty else { return }
