@@ -562,8 +562,6 @@ extension VideoDetailViewModel {
             let liveFailedHosts = libraryStore.liveFailedRealProbeHosts()
             let liveHealthyUPOSRescueHosts = libraryStore.liveHealthyUPOSRescueHosts()
             var approvedVideoPlan: MPVDeclaredAutoRoutePlan?
-            var approvedAudioRescueURLs: [URL] = []
-            var orderedAudioURLs: [URL] = []
             if !isAudioOnly, let videoStream = variant.videoStream {
                 let basePlan = MPVDeclaredAutoRoutePlan.resolve(
                     primary: URL(string: videoStream.baseURL),
@@ -591,29 +589,36 @@ extension VideoDetailViewModel {
                         message: "routeRescue state=uposAllDeclaredFailedRescue media=video \(finalPlan.routeLogFields)")
                 }
             }
-            if let audioStream = listenAudioVariant?.stream ?? variant.audioStream {
-                let audioRoute = MPVDeclaredAutoVariantBuilder.resolveAudioRoute(
+            if isAudioOnly, let audioStream = listenAudioVariant?.stream ?? variant.audioStream {
+                resolvedAudioURL = MPVDeclaredAutoVariantBuilder.resolveAudioURL(
                     for: audioStream,
                     hint: hint,
                     scope: scope,
                     prefersBackupAudioURL: libraryStore.prefersBackupAudioURL,
                     avoidedHosts: liveFailedHosts,
-                    liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
-                    preferredHealthyVideoHost: resolvedVideoURL?.host)
-                resolvedAudioURL = audioRoute.urls.first
-                orderedAudioURLs = audioRoute.urls
-                approvedAudioRescueURLs = audioRoute.approvedRescueURLs
-                if !approvedAudioRescueURLs.isEmpty {
-                    let audioOrigin = MPVDeclaredAutoRoutePlan.hostOnlyLabel(resolvedAudioURL?.host)
-                    PlayerMetricsLog.record(
-                        .manifestStage, metricsID: detail.bvid, title: detail.title,
-                        message: "routeRescue state=uposAllDeclaredFailedRescue media=audio origin=\(audioOrigin) rescueCount=\(approvedAudioRescueURLs.count)")
-                }
+                    preferredHealthyVideoHost: nil)
             }
             if let mpvEngine = resolvedEngine as? MPVPlayerRenderingEngine {
                 mpvEngine.configureDeclaredAutoVideoPlan(approvedVideoPlan)
+                mpvEngine.configureLiveAudioProbeScope(
+                    failedHostsProvider: { [weak libraryStore] in
+                        libraryStore?.liveFailedRealProbeHosts() ?? []
+                    },
+                    contextTokenProvider: { [weak libraryStore] in
+                        guard let libraryStore else { return "" }
+                        return "\(libraryStore.currentPlaybackCDNProbeContextKey)|\(libraryStore.currentPlaybackCDNProbeAccountScope)|\(libraryStore.currentPlaybackCDNProbeSettingsConfigToken)"
+                    })
             } else if resolvedEngine == nil {
-                resolvedEngine = MPVPlayerRenderingEngine(declaredAutoVideoPlan: approvedVideoPlan)
+                let engine = MPVPlayerRenderingEngine(declaredAutoVideoPlan: approvedVideoPlan)
+                engine.configureLiveAudioProbeScope(
+                    failedHostsProvider: { [weak libraryStore] in
+                        libraryStore?.liveFailedRealProbeHosts() ?? []
+                    },
+                    contextTokenProvider: { [weak libraryStore] in
+                        guard let libraryStore else { return "" }
+                        return "\(libraryStore.currentPlaybackCDNProbeContextKey)|\(libraryStore.currentPlaybackCDNProbeAccountScope)|\(libraryStore.currentPlaybackCDNProbeSettingsConfigToken)"
+                    })
+                resolvedEngine = engine
             }
             resolvedCDNPreference = .automatic
             return PlayerStateViewModel(
@@ -621,8 +626,6 @@ extension VideoDetailViewModel {
                 videoStream: isAudioOnly ? nil : variant.videoStream,
                 audioStream: listenAudioVariant?.stream ?? variant.audioStream,
                 advertisedAudio: (isAudioOnly || isOffline) ? [] : currentPlayURLData?.dash?.audio ?? [],
-                approvedAudioRescueURLs: approvedAudioRescueURLs,
-                orderedAudioURLs: orderedAudioURLs,
                 alternateVideoRenditions: (isAudioOnly || isOffline) ? [] : alternateVideoRenditions, title: playbackTitle,
                 authorName: detail.owner?.name,
                 referer: isOffline ? "" : "https://www.bilibili.com/video/\(detail.bvid)",

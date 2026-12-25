@@ -76,8 +76,9 @@ nonisolated enum HLSMidStreamResumePolicy {
                     // Permanent auth/expiry/range rejection on one node won't heal on the same URL,
                     // but an alternate CDN node may still serve the remaining byte range.
                     return hasAlternateSource
-                case .serverUnavailable, .timeout, .network, .invalidResponse, .terminalStall, .openFailureUnknownTrack,
-                    .unknown, .codecUnsupported, .hardwareDecodeRejected, .decoderFailed:
+                case .serverUnavailable, .timeout, .network, .invalidResponse, .terminalStall,
+                     .externalAudioExhausted, .openFailureUnknownTrack, .unknown, .codecUnsupported,
+                     .hardwareDecodeRejected, .decoderFailed:
                     break
                 }
             }

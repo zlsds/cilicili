@@ -15,23 +15,13 @@ nonisolated enum DASHAudioRecovery {
     static func tracks(
         selected: DASHStream?,
         selectedURL: URL?,
-        advertised: [DASHStream],
-        approvedRescueURLs: [URL] = [],
-        orderedPrimaryURLs: [URL] = [],
-        avoidedHosts: Set<String> = []
+        advertised: [DASHStream]
     ) -> [Track] {
         guard let selected, let selectedURL, accepts(selectedURL) else { return [] }
         let listedSelected = [URL(string: selected.baseURL)].compactMap { $0 } + selected.backupPlayURLs
-        let validApprovedRescue = approvedRescueURLs.filter {
-            accepts($0) && MPVDeclaredAutoRoutePlan.isRescuableUPOSURL($0)
-        }
-        let allowedPrimarySet = Set(listedSelected).union(validApprovedRescue)
-        guard allowedPrimarySet.contains(selectedURL) else {
+        guard listedSelected.contains(selectedURL) else {
             return []
         }
-        // Strictly reject any foreign BVID/CID/representation URL injected via orderedPrimaryURLs.
-        let allowedOrderedPrimary = orderedPrimaryURLs.filter { allowedPrimarySet.contains($0) }
-        let normalizedAvoided = Set(avoidedHosts.compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil })
         // Only borrow representations from the exact response the selected stream belongs to.
         let lower = advertised.contains(selected) ? advertised.filter {
             $0.id != selected.id && $0.codecs?.lowercased().hasPrefix("mp4a.") == true &&
@@ -42,34 +32,13 @@ nonisolated enum DASHAudioRecovery {
         for stream in [selected] + lower {
             let listed = [URL(string: stream.baseURL)].compactMap { $0 } + stream.backupPlayURLs
             if stream == selected {
-                // Pin selectedURL at index 0 to match actual audio-files[0] & manual selection.
-                // Demote avoided hosts only among same-representation remainder before prefix(2).
                 guard seen.insert(selectedURL).inserted else { continue }
-                let remainderRaw = (allowedOrderedPrimary + validApprovedRescue + listed)
-                    .filter { accepts($0) && seen.insert($0).inserted }
-                let remainder: [URL]
-                if normalizedAvoided.isEmpty || remainderRaw.count <= 1 {
-                    remainder = remainderRaw
-                } else {
-                    let healthy = remainderRaw.filter { !normalizedAvoided.contains($0.host?.lowercased() ?? "") }
-                    let avoided = remainderRaw.filter { normalizedAvoided.contains($0.host?.lowercased() ?? "") }
-                    remainder = healthy.isEmpty ? remainderRaw : (healthy + avoided)
-                }
-                result.append(Track(stream: stream, urls: [selectedURL] + Array(remainder.prefix(2))))
+                let remainder = listed.filter { accepts($0) && seen.insert($0).inserted }
+                result.append(Track(stream: stream, urls: [selectedURL] + remainder))
             } else {
-                let uniqueAccepted = listed.filter { accepts($0) && seen.insert($0).inserted }
-                let prioritized: [URL]
-                if normalizedAvoided.isEmpty || uniqueAccepted.count <= 1 {
-                    prioritized = uniqueAccepted
-                } else {
-                    let healthy = uniqueAccepted.filter { !normalizedAvoided.contains($0.host?.lowercased() ?? "") }
-                    let avoided = uniqueAccepted.filter { normalizedAvoided.contains($0.host?.lowercased() ?? "") }
-                    prioritized = healthy.isEmpty ? uniqueAccepted : (healthy + avoided)
-                }
-                let urls = Array(prioritized.prefix(3))
+                let urls = listed.filter { accepts($0) && seen.insert($0).inserted }
                 if !urls.isEmpty { result.append(Track(stream: stream, urls: urls)) }
             }
-            if result.count == 3 { break }
         }
         return result
     }

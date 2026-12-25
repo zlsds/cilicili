@@ -920,14 +920,14 @@ extension VideoDetailViewModel {
         source: VideoDetailPlaybackRecoveryFailureSource = .playerCallback,
         preservedPlaybackIntent: Bool? = nil
     ) {
-        // Both the callback and error observer can report this. They must not
-        // step through six video qualities for an exhausted, shared audio track.
-        if message == DASHAudioRecovery.exhausted || reason?.underlyingDescription == DASHAudioRecovery.exhausted {
-            guard !isPlaybackInvalidatedForNavigation, selectedPlayVariant?.id == failedVariant.id else { return }
-            playbackFallbackMessage = DASHAudioRecovery.exhausted
-            return
-        }
+        // Register connectivity observer BEFORE checking offline so first offline failure always auto-reconnects.
         ensurePlaybackConnectivityObserver()
+        // Both the callback and error observer can report exhausted external audio.
+        // Never step through video qualities/codecs for a shared audio failure.
+        // Allow at most one bounded fresh PlayURL refresh in automatic MPV mode via the existing owner.
+        let isExternalAudioExhausted = reason?.category == .externalAudioExhausted
+            || message == DASHAudioRecovery.exhausted
+            || reason?.underlyingDescription == DASHAudioRecovery.exhausted
         let isOfflineLocalVariant = failedVariant.videoURL?.isFileURL == true || failedVariant.audioURL?.isFileURL == true
         if !isOfflineLocalVariant, NetworkPathSnapshot.shared.networkUnavailable == true,
             !isPlaybackInvalidatedForNavigation, !hasPendingNavigationInterruption,
@@ -943,6 +943,29 @@ extension VideoDetailViewModel {
                     "source=\(source.rawValue)",
                     "resume=\(String(format: "%.2fs", savedResume))",
                 ])
+            return
+        }
+        if isExternalAudioExhausted {
+            guard !isPlaybackInvalidatedForNavigation, selectedPlayVariant?.id == failedVariant.id else { return }
+            if isMPVAutoDeclaredMode, !isOfflineLocalVariant, !playURLState.isLoading {
+                let refreshKey = currentNoDeclaredCandidatesAttemptKey(cid: selectedCID ?? 0)
+                switch noDeclaredCandidatesAttemptOwner.consumeRefresh(for: refreshKey) {
+                case .allowRefresh(let token):
+                    let didSchedule = schedulePlaybackRecoveryReload(
+                        after: message, failedVariant: failedVariant, reason: reason,
+                        preservedPlaybackIntent: preservedPlaybackIntent,
+                        noDeclaredCandidatesToken: token)
+                    if !didSchedule {
+                        noDeclaredCandidatesAttemptOwner.finishRefresh(for: token)
+                        playbackFallbackMessage = DASHAudioRecovery.exhausted
+                    }
+                    return
+                case .exhausted:
+                    playbackFallbackMessage = DASHAudioRecovery.exhausted
+                    return
+                }
+            }
+            playbackFallbackMessage = DASHAudioRecovery.exhausted
             return
         }
         // Bounded single PlayURL refresh per open/retry attempt when MPV `.automatic` has 0 usable declared candidates.

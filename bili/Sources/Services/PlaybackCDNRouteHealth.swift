@@ -717,6 +717,8 @@ nonisolated final class MPVExternalAudioHostAvoidance: @unchecked Sendable {
         let scope: PlaybackCDNRouteHealthScope
         let expiresAt: Date
         let reason: String
+        let confirmedExpiresAt: Date?
+        var isConfirmedTransportFailure: Bool { confirmedExpiresAt != nil }
     }
 
     private let lock = NSLock()
@@ -744,6 +746,7 @@ nonisolated final class MPVExternalAudioHostAvoidance: @unchecked Sendable {
         host rawHost: String?,
         scope: PlaybackCDNRouteHealthScope = .current(),
         reason: String,
+        isConfirmedTransportFailure: Bool = false,
         ttl: TimeInterval = defaultTTL,
         now: Date = Date()
     ) {
@@ -751,8 +754,23 @@ nonisolated final class MPVExternalAudioHostAvoidance: @unchecked Sendable {
         lock.withLock {
             guard scope.networkGeneration >= highestGeneration else { return }
             pruneLocked(currentGeneration: scope.networkGeneration, now: now)
-            entries[Key(scopeKey: scope.key, host: host)] = Entry(
-                scope: scope, expiresAt: now.addingTimeInterval(ttl), reason: reason)
+            let key = Key(scopeKey: scope.key, host: host)
+            let newExpiry = now.addingTimeInterval(ttl)
+            let existing = entries[key]
+            // A soft/generic failure (`noTrack`/`noSampleRate`/`timeout`/`err`) must NEVER extend
+            // an existing confirmed TLS/connect hard-failure TTL.
+            let nextConfirmedExpiry: Date?
+            if isConfirmedTransportFailure {
+                nextConfirmedExpiry = max(existing?.confirmedExpiresAt ?? .distantPast, newExpiry)
+            } else {
+                nextConfirmedExpiry = existing?.confirmedExpiresAt.flatMap { $0 > now ? $0 : nil }
+            }
+            let nextExpiry = max(existing?.expiresAt ?? .distantPast, newExpiry)
+            entries[key] = Entry(
+                scope: scope,
+                expiresAt: nextExpiry,
+                reason: isConfirmedTransportFailure ? reason : (existing?.confirmedExpiresAt.map { $0 > now } == true ? existing!.reason : reason),
+                confirmedExpiresAt: nextConfirmedExpiry)
         }
     }
 
@@ -796,17 +814,36 @@ nonisolated final class MPVExternalAudioHostAvoidance: @unchecked Sendable {
         }
     }
 
-    func demotingAvoidedURLs(
-        _ urls: [URL],
+    func confirmedTransportFailedHosts(
         scope: PlaybackCDNRouteHealthScope = .current(),
         now: Date = Date()
-    ) -> [URL] {
-        guard urls.count > 1 else { return urls }
-        let avoided = avoidedHosts(scope: scope, now: now)
-        guard !avoided.isEmpty else { return urls }
-        let healthy = urls.filter { !avoided.contains(($0.host ?? "").lowercased()) }
-        let demoted = urls.filter { avoided.contains(($0.host ?? "").lowercased()) }
-        return healthy + demoted
+    ) -> Set<String> {
+        guard !scope.isUnknown else { return [] }
+        return lock.withLock {
+            pruneLocked(currentGeneration: max(highestGeneration, scope.networkGeneration), now: now)
+            var result = Set<String>()
+            for (key, entry) in entries
+            where entry.scope == scope && (entry.confirmedExpiresAt.map { $0 > now } ?? false) {
+                result.insert(key.host)
+            }
+            return result
+        }
+    }
+
+    func softAvoidedHosts(
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        now: Date = Date()
+    ) -> Set<String> {
+        guard !scope.isUnknown else { return [] }
+        return lock.withLock {
+            pruneLocked(currentGeneration: max(highestGeneration, scope.networkGeneration), now: now)
+            var result = Set<String>()
+            for (key, entry) in entries
+            where entry.scope == scope && !(entry.confirmedExpiresAt.map { $0 > now } ?? false) {
+                result.insert(key.host)
+            }
+            return result
+        }
     }
 
     func resetForTesting() {

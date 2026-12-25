@@ -20,6 +20,16 @@ nonisolated enum PlaybackCDNProbeMode: String, Codable, Equatable, Sendable {
     var title: String { self == .realPlaybackURL ? "真实播放 URL" : "Host 裸探测" }
 }
 
+nonisolated enum PlaybackCDNProbeFailureKind: String, Codable, Equatable, Sendable {
+    case none
+    case transportHostFailure
+    case httpServerOrTimeout
+    case httpObjectOrPolicy
+    case cancelled
+    case offlineOrLocal
+    case unknown
+}
+
 nonisolated struct PlaybackCDNProbeResult: Identifiable, Codable, Equatable, Sendable {
     static let throttledThroughputThresholdKBps: Double = 512
     let preference: PlaybackCDNPreference
@@ -33,18 +43,20 @@ nonisolated struct PlaybackCDNProbeResult: Identifiable, Codable, Equatable, Sen
     let probedHost, probePathDescription: String?
     let measuredBytes: Int?
     let downloadKilobytesPerSecond: Double?
+    let failureKind: PlaybackCDNProbeFailureKind?
     // Persist only on carried evidence; a fresh sample inherits its own snapshot time.
     var verifiedAt: Date? = nil
     private enum CodingKeys: String, CodingKey {
         case preference, elapsedMilliseconds, didSucceed, errorDescription, addressFamily, probeMode, httpStatusCode
         case hostWasRewritten, isWeakReference, isCandidateCompatible, probedHost, probePathDescription, measuredBytes
-        case downloadKilobytesPerSecond, verifiedAt
+        case downloadKilobytesPerSecond, failureKind, verifiedAt
     }
     init(preference: PlaybackCDNPreference, elapsedMilliseconds: Int?, didSucceed: Bool, errorDescription: String?,
         addressFamily: PlaybackNetworkAddressFamily? = nil, probeMode: PlaybackCDNProbeMode = .bareHostFallback,
         httpStatusCode: Int? = nil, hostWasRewritten: Bool = false, isWeakReference: Bool = false,
         isCandidateCompatible: Bool = true, probedHost: String? = nil, probePathDescription: String? = nil,
-        measuredBytes: Int? = nil, downloadKilobytesPerSecond: Double? = nil) {
+        measuredBytes: Int? = nil, downloadKilobytesPerSecond: Double? = nil,
+        failureKind: PlaybackCDNProbeFailureKind? = nil) {
         self.preference = preference
         self.elapsedMilliseconds = elapsedMilliseconds
         self.didSucceed = didSucceed
@@ -59,6 +71,7 @@ nonisolated struct PlaybackCDNProbeResult: Identifiable, Codable, Equatable, Sen
         self.probePathDescription = probePathDescription
         self.measuredBytes = measuredBytes
         self.downloadKilobytesPerSecond = downloadKilobytesPerSecond
+        self.failureKind = failureKind
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -76,14 +89,16 @@ nonisolated struct PlaybackCDNProbeResult: Identifiable, Codable, Equatable, Sen
         probePathDescription = try c.opt(.probePathDescription)
         measuredBytes = try c.opt(.measuredBytes)
         downloadKilobytesPerSecond = try c.opt(.downloadKilobytesPerSecond)
+        failureKind = try c.opt(.failureKind)
         verifiedAt = try c.opt(.verifiedAt)
     }
     var id: PlaybackCDNPreference { preference }
     nonisolated var isHostLevelTransportFailure: Bool {
-        guard !didSucceed, isCandidateCompatible, !hostWasRewritten else { return false }
-        if errorDescription == "测速已取消" || errorDescription == "测速被取消" { return false }
-        guard let code = httpStatusCode else { return true }
-        return code == 408 || (500...599).contains(code)
+        guard !didSucceed, isCandidateCompatible else { return false }
+        // Only definitive TLS / certificate / TCP connect failures on the actual probed destination
+        // may suppress a host. Timeouts, connection drops, HTTP 408/5xx, ambiguous DNS, cancellations,
+        // offline states, weak/bare probes, and object-level HTTP statuses must NEVER poison hosts.
+        return failureKind == .transportHostFailure
     }
     var isActionableForPlaybackRecommendation: Bool { didSucceed && !isWeakReference && elapsedMilliseconds != nil }
     var isThrottledThroughput: Bool {
@@ -183,12 +198,17 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
         for var previousResult in freshPrevious {
             previousResult.verifiedAt = previousResult.verifiedAt ?? previous.probedAt
             if let index = mergedResults.firstIndex(where: { $0.preference == previousResult.preference }) {
-                if !mergedResults[index].isActionableForPlaybackRecommendation { mergedResults[index] = previousResult }
+                if !mergedResults[index].isActionableForPlaybackRecommendation,
+                   !mergedResults[index].isHostLevelTransportFailure
+                {
+                    mergedResults[index] = previousResult
+                }
             } else { mergedResults.append(previousResult) }
         }
+        let survivingActionable = mergedResults.filter(\.isActionableForPlaybackRecommendation)
         let recommended = previous.recommendedPreference.flatMap { pref in
-            freshPrevious.contains(where: { $0.preference == pref }) ? pref : nil
-        } ?? freshPrevious.first?.preference
+            survivingActionable.contains(where: { $0.preference == pref }) ? pref : nil
+        } ?? survivingActionable.first?.preference
         return PlaybackCDNProbeSnapshot(probedAt: probedAt, recommendedPreference: recommended, results: mergedResults)
     }
 }
@@ -522,7 +542,8 @@ nonisolated enum PlaybackCDNProbeService {
                         hostWasRewritten: measured.hostWasRewritten, isWeakReference: measured.isWeakReference,
                         isCandidateCompatible: measured.isCandidateCompatible, probedHost: measured.probedHost,
                         probePathDescription: measured.probePathDescription, measuredBytes: measured.measuredBytes,
-                        downloadKilobytesPerSecond: measured.downloadKilobytesPerSecond)
+                        downloadKilobytesPerSecond: measured.downloadKilobytesPerSecond,
+                        failureKind: .none)
                 }, onProgress: onProgress)
             var merged = Dictionary(uniqueKeysWithValues: rankedStage1.map { ($0.preference, $0) })
             for updated in throughputResults { merged[updated.preference] = updated }
@@ -615,7 +636,7 @@ nonisolated enum PlaybackCDNProbeService {
     ) async -> PlaybackCDNProbeResult {
         guard let host = preference.host else {
             return PlaybackCDNProbeResult(preference: preference, elapsedMilliseconds: nil, didSucceed: false,
-                errorDescription: "没有可测速 Host", probeMode: .bareHostFallback)
+                errorDescription: "没有可测速 Host", probeMode: .bareHostFallback, failureKind: .offlineOrLocal)
         }
         let defaultMode: PlaybackCDNProbeMode = playbackURLs.isEmpty ? .bareHostFallback : .realPlaybackURL
         guard let target = probeTarget(preference: preference, host: host, playbackURLs: playbackURLs) else {
@@ -623,7 +644,8 @@ nonisolated enum PlaybackCDNProbeService {
                 : (preference.requiresIntactSignedHost ? "当前视频未下发 Akamai 签名地址" : "当前视频未下发该 CDN 地址")
             return PlaybackCDNProbeResult(preference: preference, elapsedMilliseconds: nil, didSucceed: false,
                 errorDescription: reason, addressFamily: addressFamilyPreference.requiredFamily,
-                probeMode: defaultMode, isCandidateCompatible: playbackURLs.isEmpty, probedHost: host)
+                probeMode: defaultMode, isCandidateCompatible: playbackURLs.isEmpty, probedHost: host,
+                failureKind: .offlineOrLocal)
         }
         let probeHost = target.url.host ?? host
         if let requiredFamily = addressFamilyPreference.requiredFamily {
@@ -631,13 +653,14 @@ nonisolated enum PlaybackCDNProbeService {
                 guard try await resolvedAddressFamilies(for: probeHost).contains(requiredFamily) else {
                     return PlaybackCDNProbeResult(preference: preference, elapsedMilliseconds: nil, didSucceed: false,
                         errorDescription: "未解析到 \(requiredFamily.title) 地址", addressFamily: nil,
-                        probeMode: target.mode, probedHost: probeHost)
+                        probeMode: target.mode, probedHost: probeHost, failureKind: .offlineOrLocal)
                 }
             } catch {
                 let reason =
                     (error as? DNSResolutionError)?.reasonDescription ?? "DNS 解析失败：\(error.localizedDescription)"
                 return PlaybackCDNProbeResult(preference: preference, elapsedMilliseconds: nil, didSucceed: false,
-                    errorDescription: reason, addressFamily: nil, probeMode: target.mode, probedHost: probeHost)
+                    errorDescription: reason, addressFamily: nil, probeMode: target.mode, probedHost: probeHost,
+                    failureKind: .unknown)
             }
         }
         let effectiveRangeBytes = target.mode == .realPlaybackURL ? max(1, rangeByteLength) : 1
@@ -668,23 +691,37 @@ nonisolated enum PlaybackCDNProbeService {
                     && effectiveRangeBytes >= minimumBytesForThroughputEstimate
                     && sample.count >= minimumBytesForThroughputEstimate)
                 ? (Double(sample.count) / 1024.0) / max(elapsedSeconds, 0.005) : nil
+            let finalResponseHost = sample.response.url?.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil
+            let requestedHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil
+            let redirectedToDifferentHost = finalResponseHost != nil && requestedHost != nil && finalResponseHost != requestedHost
+            let effectiveHostWasRewritten = target.hostWasRewritten || redirectedToDifferentHost
+            let effectiveProbedHost = redirectedToDifferentHost ? finalResponseHost : url.host
+            let httpFailureKind: PlaybackCDNProbeFailureKind = didSucceed
+                ? .none
+                : ((statusCode == 408 || (500...599).contains(statusCode)) ? .httpServerOrTimeout : .httpObjectOrPolicy)
             return PlaybackCDNProbeResult(preference: preference, elapsedMilliseconds: elapsed, didSucceed: didSucceed,
                 errorDescription: didSucceed ? nil : ((200...299).contains(statusCode) ? "未收到可验证的范围数据" : httpFailureDescription(statusCode: statusCode, mode: target.mode)),
                 addressFamily: addressFamilyPreference.requiredFamily, probeMode: target.mode,
-                httpStatusCode: statusCode, hostWasRewritten: target.hostWasRewritten,
-                isWeakReference: target.isWeakReference, probedHost: url.host,
+                httpStatusCode: statusCode, hostWasRewritten: effectiveHostWasRewritten,
+                isWeakReference: target.isWeakReference, probedHost: effectiveProbedHost,
                 probePathDescription: pathDescription(for: url), measuredBytes: didSucceed ? sample.count : nil,
-                downloadKilobytesPerSecond: throughputKBps)
+                downloadKilobytesPerSecond: throughputKBps, failureKind: httpFailureKind)
         } catch {
             let elapsedDuration = ContinuousClock.now - start
             let elapsedSeconds = Double(elapsedDuration.components.seconds)
                 + Double(elapsedDuration.components.attoseconds) / 1e18
+            let failingHost = (error as? URLError)?.failingURL?.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil
+            let requestedHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil
+            let redirectedToDifferentHost = failingHost != nil && requestedHost != nil && failingHost != requestedHost
+            let effectiveHostWasRewritten = target.hostWasRewritten || redirectedToDifferentHost
+            let effectiveProbedHost = failingHost ?? url.host
             return PlaybackCDNProbeResult(
                 preference: preference, elapsedMilliseconds: Int(elapsedSeconds * 1000),
                 didSucceed: false, errorDescription: networkFailureDescription(error),
                 addressFamily: addressFamilyPreference.requiredFamily, probeMode: target.mode,
-                hostWasRewritten: target.hostWasRewritten, isWeakReference: target.isWeakReference,
-                probedHost: url.host, probePathDescription: pathDescription(for: url))
+                hostWasRewritten: effectiveHostWasRewritten, isWeakReference: target.isWeakReference,
+                probedHost: effectiveProbedHost, probePathDescription: pathDescription(for: url),
+                failureKind: classifyProbeFailureKind(error))
         }
     }
     private struct ProbeTarget: Sendable {
@@ -718,6 +755,28 @@ nonisolated enum PlaybackCDNProbeService {
         case 500...599: return "CDN 服务异常（HTTP \(statusCode)）"
         case 959: return mode == .bareHostFallback ? "CDN 拒绝裸探测，仅代表 Host 可达性弱参考（HTTP 959）" : "CDN 拒绝当前播放请求（HTTP 959）"
         default: return "HTTP 状态异常（\(statusCode)）"
+        }
+    }
+    nonisolated static func classifyProbeFailureKind(_ error: Error) -> PlaybackCDNProbeFailureKind {
+        if error is CancellationError { return .cancelled }
+        guard let urlError = error as? URLError else { return .unknown }
+        switch urlError.code {
+        case .cancelled:
+            return .cancelled
+        case .cannotConnectToHost, .secureConnectionFailed, .serverCertificateUntrusted,
+             .serverCertificateHasBadDate, .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot:
+            return .transportHostFailure
+        case .timedOut, .networkConnectionLost:
+            return .httpServerOrTimeout
+        case .notConnectedToInternet, .cannotLoadFromNetwork, .internationalRoamingOff, .dataNotAllowed,
+             .appTransportSecurityRequiresSecureConnection:
+            return .offlineOrLocal
+        case .badServerResponse, .resourceUnavailable:
+            return .httpObjectOrPolicy
+        case .cannotFindHost, .dnsLookupFailed:
+            return .unknown
+        default:
+            return .unknown
         }
     }
     private static func networkFailureDescription(_ error: Error) -> String {

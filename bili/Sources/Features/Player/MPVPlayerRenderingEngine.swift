@@ -756,12 +756,245 @@ nonisolated private enum MPVAudioRecoveryEvent: String, Sendable {
 nonisolated private struct MPVAudioRecoveryReport: Sendable, Equatable {
     let event: MPVAudioRecoveryEvent
     let host: String
+    let audioHost: String?
     let reason: String?
 
     init(_ event: MPVAudioRecoveryEvent, url: String? = nil, reason: String? = nil) {
         self.event = event
         self.host = url.map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0) } ?? "unknown"
+        self.audioHost = url.flatMap { raw in
+            URL(string: raw)?.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil
+        }
         self.reason = reason
+    }
+}
+
+/// Single bounded parallel first-link precheck for external DASH audio candidates in automatic mode.
+/// Runs overlapped with video relay preflight + mpv init using a 420ms soft cancellation budget
+/// (structured task-group cancellation may wait briefly for an in-flight URLSession child to unwind).
+nonisolated enum MPVAudioStartupPrecheck {
+    static let budgetSeconds: TimeInterval = 0.42
+    static let maxConcurrency = 3
+
+    enum ProbeDisposition: Sendable, Equatable {
+        case playable
+        case transportFailure(host: String, reason: String)
+        case httpFailure(host: String, statusCode: Int)
+        case unconfirmed
+    }
+
+    struct Outcome: Sendable, Equatable {
+        let audioFiles: [String]
+        let fallbackAudio: [String]?
+        let allConfirmedUnavailable: Bool
+        let lastFailedAudioHost: String?
+        let lastFailedStatusCode: Int?
+        let lastFailureReason: String?
+        let elapsedMs: Double
+        let skippedDeadCount: Int
+        let probedCount: Int
+    }
+
+    static func classify(statusCode: Int, count: Int, host: String?) -> ProbeDisposition {
+        if count > 0, (200...299).contains(statusCode) {
+            return .playable
+        }
+        if (400...599).contains(statusCode) || statusCode == 959 {
+            return .httpFailure(host: host?.lowercased() ?? "unknown", statusCode: statusCode)
+        }
+        return .unconfirmed
+    }
+
+    static func classify(error: Error, host: String?) -> ProbeDisposition {
+        if error is CancellationError { return .unconfirmed }
+        guard let urlError = error as? URLError else { return .unconfirmed }
+        switch urlError.code {
+        case .cannotConnectToHost, .secureConnectionFailed, .serverCertificateUntrusted,
+             .serverCertificateHasBadDate, .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot:
+            let failingHost = urlError.failingURL?.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil
+            let label = failingHost ?? host?.lowercased() ?? "unknown"
+            return .transportFailure(host: label, reason: "urle=\(urlError.code.rawValue)")
+        case .cannotFindHost, .dnsLookupFailed, .timedOut, .networkConnectionLost, .cancelled,
+             .notConnectedToInternet, .cannotLoadFromNetwork,
+             .internationalRoamingOff, .dataNotAllowed, .appTransportSecurityRequiresSecureConnection:
+            return .unconfirmed
+        default:
+            return .unconfirmed
+        }
+    }
+
+    static func run(
+        runnableURLs: [URL],
+        knownFailedURLs: [URL],
+        budgetSeconds: TimeInterval = budgetSeconds,
+        probe: @escaping @Sendable (URL) async -> ProbeDisposition,
+        onTransportFailure: (@Sendable (String, String) -> Void)? = nil
+    ) async -> Outcome {
+        let start = ContinuousClock.now
+        func elapsedMs() -> Double {
+            let d = ContinuousClock.now - start
+            return Double(d.components.seconds) * 1_000.0 + Double(d.components.attoseconds) / 1e15
+        }
+        if runnableURLs.isEmpty {
+            let failedHost = knownFailedURLs.first?.host?.lowercased()
+            return Outcome(
+                audioFiles: [],
+                fallbackAudio: nil,
+                allConfirmedUnavailable: !knownFailedURLs.isEmpty,
+                lastFailedAudioHost: failedHost,
+                lastFailedStatusCode: nil,
+                lastFailureReason: knownFailedURLs.isEmpty ? nil : "allKnownFailed",
+                elapsedMs: elapsedMs(),
+                skippedDeadCount: knownFailedURLs.count,
+                probedCount: 0)
+        }
+
+        enum Step: Sendable {
+            case probed(index: Int, url: URL, disposition: ProbeDisposition)
+            case budgetExpired
+        }
+
+        return await withTaskGroup(of: Step.self) { group in
+            group.addTask {
+                try? await Task.sleep(for: .milliseconds(max(50, Int((budgetSeconds * 1_000).rounded()))))
+                return .budgetExpired
+            }
+
+            var nextIndex = 0
+            var inFlight = 0
+            var activeCleanIndices = Set<Int>()
+            let limit = max(1, min(maxConcurrency, runnableURLs.count))
+            func launchNext() {
+                while inFlight < limit, nextIndex < runnableURLs.count {
+                    let url = runnableURLs[nextIndex]
+                    // Never let an unproven MCDN probe race ahead of still-unprobed/in-flight clean URLs.
+                    if url.isPCDNOrMCDNURL, inFlight > 0 {
+                        if !activeCleanIndices.isEmpty { break }
+                    }
+                    let idx = nextIndex
+                    nextIndex += 1
+                    inFlight += 1
+                    if !url.isPCDNOrMCDNURL {
+                        activeCleanIndices.insert(idx)
+                    }
+                    group.addTask {
+                        let disposition = await probe(url)
+                        return .probed(index: idx, url: url, disposition: disposition)
+                    }
+                }
+            }
+            launchNext()
+
+            var deadIndices = Set<Int>()
+            var unconfirmedCount = 0
+            var probedCount = 0
+            var lastFailedHost: String?
+            var lastFailedStatus: Int?
+            var lastReason: String?
+
+            func remainingCandidates(excluding winnerIndex: Int?, maxCount: Int) -> [String] {
+                var urls: [String] = []
+                urls.reserveCapacity(maxCount)
+                for (idx, url) in runnableURLs.enumerated() {
+                    if let winnerIndex, idx == winnerIndex { continue }
+                    if deadIndices.contains(idx) { continue }
+                    urls.append(url.absoluteString)
+                    if urls.count >= maxCount { break }
+                }
+                return urls
+            }
+
+            while let step = await group.next() {
+                switch step {
+                case .budgetExpired:
+                    group.cancelAll()
+                    let fallback = remainingCandidates(excluding: nil, maxCount: 3)
+                    return Outcome(
+                        audioFiles: [],
+                        fallbackAudio: fallback.isEmpty ? nil : fallback,
+                        allConfirmedUnavailable: false,
+                        lastFailedAudioHost: lastFailedHost,
+                        lastFailedStatusCode: lastFailedStatus,
+                        lastFailureReason: "precheckBudgetExpired",
+                        elapsedMs: elapsedMs(),
+                        skippedDeadCount: knownFailedURLs.count,
+                        probedCount: probedCount)
+                case let .probed(index, url, disposition):
+                    inFlight -= 1
+                    activeCleanIndices.remove(index)
+                    probedCount += 1
+                    switch disposition {
+                    case .playable:
+                        group.cancelAll()
+                        let fallback = remainingCandidates(excluding: index, maxCount: 2)
+                        return Outcome(
+                            audioFiles: [url.absoluteString],
+                            fallbackAudio: fallback,
+                            allConfirmedUnavailable: false,
+                            lastFailedAudioHost: nil,
+                            lastFailedStatusCode: nil,
+                            lastFailureReason: nil,
+                            elapsedMs: elapsedMs(),
+                            skippedDeadCount: knownFailedURLs.count,
+                            probedCount: probedCount)
+                    case let .transportFailure(host, reason):
+                        deadIndices.insert(index)
+                        lastFailedHost = host
+                        lastFailedStatus = nil
+                        lastReason = reason
+                        onTransportFailure?(host, reason)
+                    case let .httpFailure(host, statusCode):
+                        deadIndices.insert(index)
+                        lastFailedHost = host
+                        lastFailedStatus = statusCode
+                        lastReason = "http=\(statusCode)"
+                    case .unconfirmed:
+                        unconfirmedCount += 1
+                    }
+                    if !Task.isCancelled {
+                        launchNext()
+                    }
+                    if inFlight == 0 {
+                        group.cancelAll()
+                        let hasUnconfirmed = unconfirmedCount > 0 || Task.isCancelled
+                        if hasUnconfirmed {
+                            let fallback = remainingCandidates(excluding: nil, maxCount: 3)
+                            return Outcome(
+                                audioFiles: [],
+                                fallbackAudio: fallback.isEmpty ? nil : fallback,
+                                allConfirmedUnavailable: false,
+                                lastFailedAudioHost: lastFailedHost,
+                                lastFailedStatusCode: lastFailedStatus,
+                                lastFailureReason: lastReason,
+                                elapsedMs: elapsedMs(),
+                                skippedDeadCount: knownFailedURLs.count,
+                                probedCount: probedCount)
+                        }
+                        return Outcome(
+                            audioFiles: [],
+                            fallbackAudio: nil,
+                            allConfirmedUnavailable: true,
+                            lastFailedAudioHost: lastFailedHost ?? knownFailedURLs.first?.host?.lowercased(),
+                            lastFailedStatusCode: lastFailedStatus,
+                            lastFailureReason: lastReason ?? "allProbesFailed",
+                            elapsedMs: elapsedMs(),
+                            skippedDeadCount: knownFailedURLs.count,
+                            probedCount: probedCount)
+                    }
+                }
+            }
+            let fallback = remainingCandidates(excluding: nil, maxCount: 3)
+            return Outcome(
+                audioFiles: [],
+                fallbackAudio: fallback.isEmpty ? nil : fallback,
+                allConfirmedUnavailable: false,
+                lastFailedAudioHost: lastFailedHost,
+                lastFailedStatusCode: lastFailedStatus,
+                lastFailureReason: lastReason,
+                elapsedMs: elapsedMs(),
+                skippedDeadCount: knownFailedURLs.count,
+                probedCount: probedCount)
+        }
     }
 }
 
@@ -1237,6 +1470,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var exhaustedAudioRecovery = false
         private var remainingAudio: [String] = []
         private var recoveryHeaders: MPVHTTPHeaderConfiguration?
+        private var audioRecoveryIsPrimary = false
         private var pendingAudioCommand: UInt64?
         private var nextAudioCommand: UInt64 = 1024
         private var speedGeneration = MPVSpeedGenerationState()
@@ -1578,6 +1812,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 self.exhaustedAudioRecovery = false
                 self.remainingAudio = request.fallbackAudio ?? []
                 self.recoveryHeaders = request.recoveryHeaders
+                self.audioRecoveryIsPrimary = !request.audioFiles.isEmpty
                 self.playlistLoadEpoch.beginLoad(
                     generation: request.generation,
                     expectedPath: request.primaryURL,
@@ -1904,6 +2139,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             lastAudioFailureReason = nil
             remainingAudio.removeAll(keepingCapacity: false)
             recoveryHeaders = nil
+            audioRecoveryIsPrimary = false
         }
 
         func cancelPendingAudioRecovery() {
@@ -2185,7 +2421,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
             guard pendingAudioCommand == nil, Self.stringProperty(handle, "path") == media else { return }
             if let expectedAudioURL, Self.externalAudioIsReady(handle, expected: expectedAudioURL) {
-                let status: MPVAudioRecoveryEvent = recoveryHeaders != nil ? .primaryReady : .attached
+                let status: MPVAudioRecoveryEvent = audioRecoveryIsPrimary ? .primaryReady : .attached
                 finishAudioRecovery(handle, status: status, audioURL: expectedAudioURL, into: &batch)
                 return
             }
@@ -2217,6 +2453,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 }
                 expectedAudioURL = candidate
                 recordedFailureAudioURL = nil
+                audioRecoveryIsPrimary = false
                 pendingAudioCommand = id
                 audioVerificationDeadline = nil
                 batch.append(.audioRecovery(MPVAudioRecoveryReport(.trying, url: candidate)))
@@ -2887,6 +3124,16 @@ nonisolated struct MPVStartupMilestones {
     private var cachedHwdecCurrent: String?
     private var lastAudioRouteSignature: String?
     private var declaredAutoVideoPlan: MPVDeclaredAutoRoutePlan?
+    private var liveFailedAudioProbeHostsProvider: (() -> Set<String>)?
+    private var liveAudioProbeContextTokenProvider: (() -> String)?
+
+    func configureLiveAudioProbeScope(
+        failedHostsProvider: @escaping () -> Set<String>,
+        contextTokenProvider: @escaping () -> String
+    ) {
+        self.liveFailedAudioProbeHostsProvider = failedHostsProvider
+        self.liveAudioProbeContextTokenProvider = contextTokenProvider
+    }
     private var stallSummaryTracker = MPVStallSummaryTracker()
     private var anomalyTelemetryWindow = MPVBoundedTelemetryWindow()
     private var anomalyTelemetryTask: Task<Void, Never>?
@@ -3494,9 +3741,37 @@ nonisolated struct MPVStartupMilestones {
 
         // Capture scope once so prepare, fallback ordering, and retry share the exact same epoch.
         let audioRecoveryScope = PlaybackCDNRouteHealthScope.current()
-        let initialAvoidedAudioHosts = MPVExternalAudioHostAvoidance.shared.avoidedHosts(
-            scope: audioRecoveryScope)
-        let recoveryTracks = source.audioRecoveryTracks(avoidedHosts: initialAvoidedAudioHosts)
+        // Only run automatic remote precheck for eligible HTTPS bilivideo DASH audio;
+        // local/offline file:// and non-eligible URLs keep their exact original `audioFiles` & gate.
+        let isRemoteEligibleDASHVideoAudio = !isAudioOnly
+            && !source.isLiveStream
+            && source.audioURL.map { !$0.isFileURL && DASHAudioRecovery.accepts($0) } == true
+        let shouldRunAutoAudioPrecheck = source.usesAutomaticCDNSelection && isRemoteEligibleDASHVideoAudio
+        let capturedAudioProbeContextToken = liveAudioProbeContextTokenProvider?() ?? ""
+        let confirmedFailedAudioHosts = shouldRunAutoAudioPrecheck
+            ? (liveFailedAudioProbeHostsProvider?() ?? []).union(
+                MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope: audioRecoveryScope))
+            : []
+        let softDemotedAudioHosts = shouldRunAutoAudioPrecheck
+            ? MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope: audioRecoveryScope)
+            : []
+        let audioCandidatePlan: MPVDeclaredAudioCandidatePlanner.Plan? = shouldRunAutoAudioPrecheck
+            ? MPVDeclaredAudioCandidatePlanner.plan(
+                selectedStream: source.audioStream,
+                selectedURL: source.audioURL,
+                advertised: source.advertisedAudio,
+                isAutomaticSelection: true,
+                scope: audioRecoveryScope,
+                knownFailedHosts: confirmedFailedAudioHosts,
+                softDemotedHosts: softDemotedAudioHosts,
+                preferredHealthyVideoHost: primaryURL.host)
+            : nil
+        let manualRecoveryTracks: [DASHAudioRecovery.Track] = (!shouldRunAutoAudioPrecheck && !isAudioOnly && !source.isLiveStream)
+            ? source.audioRecoveryTracks
+            : []
+        let expectsExternalAudio = shouldRunAutoAudioPrecheck
+            ? !(audioCandidatePlan?.runnableURLs.isEmpty ?? true)
+            : !manualRecoveryTracks.isEmpty
         finishAndEmitPresentationWindow(at: CACurrentMediaTime())
         playbackGeneration &+= 1
         let generation = playbackGeneration
@@ -3512,7 +3787,7 @@ nonisolated struct MPVStartupMilestones {
         hostView.isHidden = false
         hasLoadedOrLoadingMedia = true
         hasFileLoaded = false
-        isWaitingForExternalAudio = !recoveryTracks.isEmpty
+        isWaitingForExternalAudio = expectsExternalAudio
         externalAudioWaitDeadline = nil
         hasObservedPlaybackRestart = false
         audioReadyTelemetryGeneration = nil
@@ -3582,19 +3857,63 @@ nonisolated struct MPVStartupMilestones {
         }()
 
         #if canImport(Libmpv)
-            // Start relay preflight + listener bind concurrently with drain barrier & MPV init.
+            // Start relay preflight + listener bind AND bounded audio precheck concurrently with drain barrier & MPV init.
             var startedRelay: MPVStableVideoRangeRelay?
             var relayStartTask: Task<(url: URL?, elapsedMs: Double), Never>?
+            var audioPrecheckTask: Task<MPVAudioStartupPrecheck.Outcome, Never>?
             var relayCommitted = false
             defer {
                 if !relayCommitted {
                     relayStartTask?.cancel()
+                    audioPrecheckTask?.cancel()
                     if let startedRelay {
                         startedRelay.stop()
                         if self.videoRangeRelay === startedRelay {
                             self.videoRangeRelay = nil
                         }
                     }
+                }
+            }
+            if shouldRunAutoAudioPrecheck, let plan = audioCandidatePlan, !plan.runnableURLs.isEmpty || !plan.knownFailedURLs.isEmpty {
+                let probeHeaders = DASHAudioRecovery.mediaHeaders(source.httpHeaders)
+                let capturedScope = audioRecoveryScope
+                audioPrecheckTask = Task.detached(priority: .userInitiated) {
+                    await MPVAudioStartupPrecheck.run(
+                        runnableURLs: plan.runnableURLs,
+                        knownFailedURLs: plan.knownFailedURLs,
+                        probe: { candidateURL in
+                            var req = URLRequest(url: candidateURL)
+                            req.httpMethod = "GET"
+                            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                            req.timeoutInterval = MPVAudioStartupPrecheck.budgetSeconds
+                            req.networkServiceType = .responsiveData
+                            req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+                            req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+                            for (key, value) in probeHeaders {
+                                req.setValue(value, forHTTPHeaderField: key)
+                            }
+                            do {
+                                let sample = try await PlaybackBoundedPrefixProbe.read(req, limit: 1)
+                                return MPVAudioStartupPrecheck.classify(
+                                    statusCode: sample.response.statusCode,
+                                    count: sample.count,
+                                    host: candidateURL.host)
+                            } catch {
+                                return MPVAudioStartupPrecheck.classify(error: error, host: candidateURL.host)
+                            }
+                        },
+                        onTransportFailure: { host, reason in
+                            guard !Task.isCancelled,
+                                  capturedScope.isCurrent(),
+                                  !capturedScope.isUnknown,
+                                  NetworkPathSnapshot.shared.networkUnavailable != true
+                            else { return }
+                            MPVExternalAudioHostAvoidance.shared.markAvoided(
+                                host: host,
+                                scope: capturedScope,
+                                reason: reason,
+                                isConfirmedTransportFailure: true)
+                        })
                 }
             }
 
@@ -3784,17 +4103,105 @@ nonisolated struct MPVStartupMilestones {
                 referer: source.referer,
                 httpHeaders: source.httpHeaders)
             let effectiveAudio = resolvedMPVAudioState()
-            // Preserve per-representation order from recoveryTracks (no cross-rep flatten demote)
-            // and never repeat the actual primary audio-files[0] URL in fallback.
-            let primaryAudioSet = Set(audioFiles)
-            var fallbackSeen = Set<String>()
-            let orderedFallbackAudio: [String] = recoveryTracks.flatMap(\.urls)
-                .map(\.absoluteString)
-                .filter { !primaryAudioSet.contains($0) && fallbackSeen.insert($0).inserted }
-            let fallbackAudioURLStrings: [String]? = recoveryTracks.isEmpty ? nil : orderedFallbackAudio
+            let resolvedAudioFiles: [String]
+            let fallbackAudioURLStrings: [String]?
+            if let audioPrecheckTask {
+                let outcome = await withTaskCancellationHandler {
+                    await audioPrecheckTask.value
+                } onCancel: {
+                    audioPrecheckTask.cancel()
+                }
+                guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
+                let currentContextToken = liveAudioProbeContextTokenProvider?() ?? ""
+                // Do not reject `.unknown` networkClass (cold launch, VPN/TUN `.other`, simulator) as changed;
+                // keep `!capturedScope.isUnknown` strictly on the avoidance write guard inside `onTransportFailure`.
+                let precheckScopeIsCurrent = audioRecoveryScope.isCurrent()
+                    && currentContextToken == capturedAudioProbeContextToken
+                PlayerMetricsLog.record(
+                    .manifestStage, metricsID: source.metricsID, title: source.title,
+                    message: "audioPrecheck elapsedMs=\(String(format: "%.1f", outcome.elapsedMs)) skippedDead=\(outcome.skippedDeadCount) probed=\(outcome.probedCount) winner=\(outcome.audioFiles.first.map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0) } ?? "none") fallbackCount=\(outcome.fallbackAudio?.count ?? 0) exhausted=\(outcome.allConfirmedUnavailable ? 1 : 0) scopeCurrent=\(precheckScopeIsCurrent ? 1 : 0)")
+                if !precheckScopeIsCurrent {
+                    // Scope changed (account/credential/network/protocol/settings) during precheck:
+                    // never apply stale precheck results or spend the new context's refresh budget.
+                    let message = "网络或账号上下文已变更，正在重新准备播放"
+                    hasFailedCurrentMedia = true
+                    isWaitingForExternalAudio = false
+                    externalAudioWaitDeadline = nil
+                    lastErrorMessage = message
+                    lastPlaybackFailureReason = HLSBridgeFailureReason(
+                        layer: .local,
+                        category: .network,
+                        statusCode: nil,
+                        urlHost: nil,
+                        rangeDescription: nil,
+                        underlyingDescription: "audioPrecheckScopeChanged")
+                    publishPlaybackState(.failed(message))
+                    throw NSError(
+                        domain: "cc.bili.mpv.audio",
+                        code: NSURLErrorNetworkConnectionLost,
+                        userInfo: [NSLocalizedDescriptionKey: message])
+                }
+                if outcome.allConfirmedUnavailable {
+                    isWaitingForExternalAudio = false
+                    externalAudioWaitDeadline = nil
+                    hasFailedCurrentMedia = true
+                    isMPVPaused = true
+                    wantsPlayback = false
+                    if NetworkPathSnapshot.shared.networkUnavailable == true {
+                        // Never fall through silently with empty audio while offline;
+                        // throw a typed offline failure so handlePlaybackError freezes & auto-reconnects.
+                        let offlineMessage = "当前网络不可用，请检查网络后重试"
+                        lastErrorMessage = offlineMessage
+                        lastPlaybackFailureReason = HLSBridgeFailureReason(
+                            layer: .local,
+                            category: .network,
+                            statusCode: nil,
+                            urlHost: outcome.lastFailedAudioHost,
+                            rangeDescription: nil,
+                            underlyingDescription: "offlineAudioUnavailable")
+                        publishPlaybackState(.failed(offlineMessage))
+                        throw NSError(
+                            domain: "cc.bili.mpv.audio",
+                            code: NSURLErrorNotConnectedToInternet,
+                            userInfo: [NSLocalizedDescriptionKey: offlineMessage])
+                    }
+                    lastErrorMessage = DASHAudioRecovery.exhausted
+                    lastPlaybackFailureReason = HLSBridgeFailureReason(
+                        layer: .local,
+                        category: .externalAudioExhausted,
+                        statusCode: outcome.lastFailedStatusCode,
+                        urlHost: outcome.lastFailedAudioHost,
+                        rangeDescription: nil,
+                        underlyingDescription: "externalAudioExhausted")
+                    publishPlaybackState(.failed(DASHAudioRecovery.exhausted))
+                    throw NSError(
+                        domain: "cc.bili.mpv.audio",
+                        code: -1,
+                        userInfo: [NSLocalizedDescriptionKey: DASHAudioRecovery.exhausted])
+                }
+                resolvedAudioFiles = outcome.audioFiles
+                fallbackAudioURLStrings = outcome.fallbackAudio
+            } else {
+                // Manual CDN, local/offline file://, or non-eligible audio URL:
+                // preserve exact original `audioFiles` and non-nil `fallbackAudio` sentinel so
+                // `EngineRuntime` verifies the exact track instead of hanging on `isWaitingForExternalAudio`.
+                resolvedAudioFiles = audioFiles
+                if !manualRecoveryTracks.isEmpty {
+                    let primaryAudioSet = Set(audioFiles)
+                    var fallbackSeen = Set<String>()
+                    fallbackAudioURLStrings = manualRecoveryTracks.flatMap(\.urls)
+                        .map(\.absoluteString)
+                        .filter { !primaryAudioSet.contains($0) && fallbackSeen.insert($0).inserted }
+                } else {
+                    fallbackAudioURLStrings = nil
+                }
+            }
+            // Exact 1-to-1 invariant with EngineRuntime.loadMedia (`audioRecoveryURL = request.fallbackAudio == nil ? nil : ...`).
+            let hasExternalAudioToVerify = (fallbackAudioURLStrings != nil)
+            isWaitingForExternalAudio = hasExternalAudioToVerify
             let request = MPVLoadRequest(
                 primaryURL: resolvedPrimaryURLString,
-                audioFiles: audioFiles,
+                audioFiles: resolvedAudioFiles,
                 fallbackAudio: fallbackAudioURLStrings,
                 audioRecoveryScope: audioRecoveryScope,
                 recoveryHeaders: Self.buildHTTPHeaderConfiguration(referer: "https://www.bilibili.com/",
@@ -3826,7 +4233,7 @@ nonisolated struct MPVStartupMilestones {
                     attemptID: MPVStartupMilestones.makeOpaqueAttemptID(),
                     logicalSessionID: source.metricsID,
                     generation: generation,
-                    expectsExternalAudio: !recoveryTracks.isEmpty,
+                    expectsExternalAudio: hasExternalAudioToVerify,
                     prepareDrainMs: prepareDrainMs,
                     prepareInitMs: prepareInitMs,
                     prepareRelayPreflightMs: prepareRelayPreflightMs)
@@ -4442,20 +4849,20 @@ nonisolated struct MPVStartupMilestones {
                     deactivateAudioSessionIfPossible(immediate: true)
                     onPlaybackIntentChange?(false)
                     lastErrorMessage = DASHAudioRecovery.exhausted
-                    // Keep layer=.local so an unobservable external audio wait timeout
-                    // is never misattributed as a CDN/source failure.
+                    // Keep layer=.local and typed .externalAudioExhausted with actual audio host (never video host)
+                    // so exhausted external audio never triggers video codec/host fallback.
                     lastPlaybackFailureReason = HLSBridgeFailureReason(
                         layer: .local,
-                        category: .timeout,
+                        category: .externalAudioExhausted,
                         statusCode: nil,
-                        urlHost: source?.videoURL?.host ?? source?.audioURL?.host,
+                        urlHost: report.audioHost ?? source?.audioURL?.host?.lowercased(),
                         rangeDescription: nil,
-                        underlyingDescription: "externalAudioWaitTimeout")
+                        underlyingDescription: "externalAudioExhausted")
                     emitAndClearStartupMilestones(
                         outcome: .failed,
                         at: CACurrentMediaTime(),
                         sawPlaybackRestart: hasObservedPlaybackRestart,
-                        failureType: "externalAudioTimeout",
+                        failureType: "externalAudioExhausted",
                         recoveryAction: "none")
                     publishPlaybackState(.failed(DASHAudioRecovery.exhausted))
                 }

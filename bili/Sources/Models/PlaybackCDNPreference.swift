@@ -632,6 +632,8 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
                 scopeSummary: scopeText)
         }
 
+        let normalizedFailedHosts = Set(
+            liveFailedHosts.compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil })
         let lookupHealth: (URL) -> PlaybackCDNRouteHealthSummary = { url in
             let host = url.host ?? ""
             if let healthSummary {
@@ -643,9 +645,10 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
         func rankSlice(_ slice: [URL]) -> [URL] {
             guard slice.count > 1 else { return slice }
             let entries = slice.enumerated().map { idx, url -> (index: Int, url: URL, tier: Int, score: Double) in
+                let host = (url.host ?? "").lowercased()
                 let summary = lookupHealth(url)
                 let tier: Int
-                if summary.isDegraded {
+                if normalizedFailedHosts.contains(host) || summary.isDegraded {
                     tier = 2
                 } else if summary.isTrustedCandidate {
                     tier = 0
@@ -683,12 +686,15 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
                 let matchedPCDN = pcdn.filter { hintPreference.matchesHost($0.host) }
                 let matchedAll = matchedClean + matchedPCDN
                 preferredHostMissing = matchedAll.isEmpty
-                let healthyMatchedClean = matchedClean.filter { !lookupHealth($0).isDegraded }
+                let isHealthy: (URL) -> Bool = { url in
+                    !normalizedFailedHosts.contains((url.host ?? "").lowercased()) && !lookupHealth(url).isDegraded
+                }
+                let healthyMatchedClean = matchedClean.filter(isHealthy)
                 let matchedCleanHasTrusted = healthyMatchedClean.contains { lookupHealth($0).isTrustedCandidate }
                 let trustedRemainingClean = clean.filter { url in
                     !healthyMatchedClean.contains(url)
                         && lookupHealth(url).isTrustedCandidate
-                        && !lookupHealth(url).isDegraded
+                        && isHealthy(url)
                 }
                 if !healthyMatchedClean.isEmpty {
                     let remainingClean = clean.filter { !healthyMatchedClean.contains($0) }
@@ -701,8 +707,8 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
                         ordered = (healthyMatchedClean + rankSlice(remainingClean) + rankSlice(pcdn))
                             .removingDuplicates()
                     }
-                } else if clean.isEmpty, !matchedPCDN.filter({ !lookupHealth($0).isDegraded }).isEmpty {
-                    let healthyMatchedPCDN = matchedPCDN.filter { !lookupHealth($0).isDegraded }
+                } else if clean.isEmpty, !matchedPCDN.filter(isHealthy).isEmpty {
+                    let healthyMatchedPCDN = matchedPCDN.filter(isHealthy)
                     let remainingPCDN = pcdn.filter { !healthyMatchedPCDN.contains($0) }
                     ordered = (healthyMatchedPCDN + rankSlice(remainingPCDN)).removingDuplicates()
                 } else {
@@ -1000,20 +1006,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                 now: now)
             declaredForRescue = basePlan.orderedURLs
         }
-        let rescueURLs = liveHealthyUPOSRescueHosts.isEmpty
-            ? []
-            : MPVDeclaredAutoRoutePlan.allDeclaredFailedUPOSRescueURLs(
-                declaredURLs: declaredForRescue,
-                requestedPreference: .automatic,
-                failedHosts: avoidedHosts,
-                liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
-                includeAudioSessionAvoidance: true,
-                scope: scope,
-                healthSummary: healthSummary,
-                now: now)
-        if !rescueURLs.isEmpty {
-            return ((rescueURLs + rankedDeclared).removingDuplicates(), rescueURLs)
-        }
+        // Never synthesize host-rewritten/undeclared audio rescue URLs; only server-declared URLs are eligible.
         return (rankedDeclared, [])
     }
 
@@ -1107,6 +1100,125 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
             || title?.localizedCaseInsensitiveContains("HDR") == true
             || title?.localizedCaseInsensitiveContains("Vivid") == true
             || title?.contains("杜比视界") == true
+    }
+}
+
+/// Single-owner declared audio candidate planner across compatible representations.
+/// Strictly server-declared URLs only: never rewrites hosts or signed URLs, and never
+/// infers object availability from global host health.
+nonisolated enum MPVDeclaredAudioCandidatePlanner {
+    struct Plan: Sendable, Equatable {
+        let runnableURLs: [URL]
+        let knownFailedURLs: [URL]
+        var allDeclaredAreKnownFailed: Bool { runnableURLs.isEmpty && !knownFailedURLs.isEmpty }
+    }
+
+    static func plan(
+        selectedStream: DASHStream?,
+        selectedURL: URL?,
+        advertised: [DASHStream],
+        isAutomaticSelection: Bool,
+        scope: PlaybackCDNRouteHealthScope,
+        knownFailedHosts: Set<String>,
+        softDemotedHosts: Set<String> = [],
+        preferredHealthyVideoHost: String?,
+        prefersBackupAudioURL: Bool = false,
+        healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
+        isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+        now: Date = Date()
+    ) -> Plan {
+        guard let selectedStream else {
+            if let selectedURL, selectedURL.isFileURL || DASHAudioRecovery.accepts(selectedURL) {
+                return Plan(runnableURLs: [selectedURL], knownFailedURLs: [])
+            }
+            return Plan(runnableURLs: [], knownFailedURLs: [])
+        }
+        // Manual CDN selection pins the exact chosen stream and URL; never auto-skip to other hosts.
+        if !isAutomaticSelection {
+            let pinned: [URL] = selectedURL.flatMap {
+                ($0.isFileURL || DASHAudioRecovery.accepts($0)) ? [$0] : nil
+            } ?? [URL(string: selectedStream.baseURL)].compactMap { $0 }.filter {
+                $0.isFileURL || DASHAudioRecovery.accepts($0)
+            }
+            return Plan(runnableURLs: pinned, knownFailedURLs: [])
+        }
+        // Only definitive transport-level host failures belong in `knownFailedHosts`.
+        // Generic `degraded` route health or unconfirmed `noTrack`/`noSampleRate`/`timeout` errors
+        // are demoted to the tail of `runnableURLs`, NEVER hard-skipped or treated as dead.
+        let normalizedConfirmedFailed = Set(
+            knownFailedHosts.compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil })
+        let normalizedSoftDemoted = Set(
+            softDemotedHosts.compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil })
+        let normalizedVideoHost = preferredHealthyVideoHost?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .emptyToNil
+        let lookupHealth: (String) -> PlaybackCDNRouteHealthSummary = { host in
+            if let healthSummary { return healthSummary(host, scope) }
+            return PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope, now: now)
+        }
+
+        // Preserve quality order: selected stream first, then compatible mp4a.* streams in same response.
+        let compatibleOthers = advertised.contains(selectedStream)
+            ? advertised.filter {
+                $0.id != selectedStream.id
+                    && $0.codecs?.lowercased().hasPrefix("mp4a.") == true
+                    && ($0.bandwidth ?? 0) > 0
+            }.sorted {
+                if $0.audioPlaybackRank != $1.audioPlaybackRank {
+                    return $0.audioPlaybackRank < $1.audioPlaybackRank
+                }
+                return ($0.bandwidth ?? 0) > ($1.bandwidth ?? 0)
+            }
+            : []
+
+        var tier0Common: [URL] = []
+        var tier1TrustedClean: [URL] = []
+        var tier2UnprovenClean: [URL] = []
+        var tier3UnprovenMCDN: [URL] = []
+        var tier4DemotedClean: [URL] = []
+        var tier5DemotedMCDN: [URL] = []
+        var knownFailed: [URL] = []
+        var seen = Set<URL>()
+
+        for stream in [selectedStream] + compatibleOthers {
+            let primary = URL(string: stream.baseURL)
+            let backups = stream.backupPlayURLs
+            let rawList: [URL]
+            if prefersBackupAudioURL {
+                rawList = backups + (primary.map { [$0] } ?? [])
+            } else {
+                rawList = (primary.map { [$0] } ?? []) + backups
+            }
+            let cellularOrdered = isCellularNetwork
+                ? CellularBiliTrafficCompatibility.prioritizedURLs(rawList, isCellularNetwork: true)
+                : rawList
+            for url in cellularOrdered where DASHAudioRecovery.accepts(url) && seen.insert(url).inserted {
+                let host = (url.host ?? "").lowercased()
+                let summary = lookupHealth(host)
+                if normalizedConfirmedFailed.contains(host) {
+                    knownFailed.append(url)
+                } else if normalizedSoftDemoted.contains(host) || summary.isDegraded {
+                    if url.isPCDNOrMCDNURL {
+                        tier5DemotedMCDN.append(url)
+                    } else {
+                        tier4DemotedClean.append(url)
+                    }
+                } else if url.isPCDNOrMCDNURL {
+                    tier3UnprovenMCDN.append(url)
+                } else if let normalizedVideoHost, host == normalizedVideoHost {
+                    tier0Common.append(url)
+                } else if summary.isTrustedCandidate {
+                    tier1TrustedClean.append(url)
+                } else {
+                    tier2UnprovenClean.append(url)
+                }
+            }
+        }
+        return Plan(
+            runnableURLs: tier0Common + tier1TrustedClean + tier2UnprovenClean
+                + tier3UnprovenMCDN + tier4DemotedClean + tier5DemotedMCDN,
+            knownFailedURLs: knownFailed)
     }
 }
 
