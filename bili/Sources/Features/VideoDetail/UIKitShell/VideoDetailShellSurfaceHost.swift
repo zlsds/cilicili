@@ -4570,7 +4570,6 @@ private struct SurfaceOnlyUIKitMoreControlsButton: UIViewRepresentable {
 }
 
 private struct VideoDetailDanmakuToggleButton: View {
-    @Environment(\.appThemeTintColor) private var appTintColor
     let isEnabled: Bool
     let metrics: PlayerNativeControlMetrics
     var diameter: CGFloat? = nil
@@ -4582,18 +4581,11 @@ private struct VideoDetailDanmakuToggleButton: View {
             Haptics.light()
             action()
         } label: {
-            ZStack {
-                if isEnabled {
-                    Circle()
-                        .fill(appTintColor.opacity(0.28))
-                        .frame(width: max(resolvedDiameter - 6, 22), height: max(resolvedDiameter - 6, 22))
-                }
-                Image(isEnabled ? "DanmakuOn" : "DanmakuOff")
-                    .font(.system(size: iconSize, weight: .semibold))
-                    .foregroundStyle(isEnabled ? Color.white : Color.white.opacity(0.76))
-            }
-            .frame(width: resolvedDiameter, height: resolvedDiameter)
-            .contentShape(Circle())
+            Image(isEnabled ? "DanmakuOn" : "DanmakuOff")
+                .font(.system(size: iconSize, weight: .semibold))
+                .foregroundStyle(isEnabled ? Color.white : Color.white.opacity(0.76))
+                .frame(width: resolvedDiameter, height: resolvedDiameter)
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(isEnabled ? "关闭弹幕" : "开启弹幕")
