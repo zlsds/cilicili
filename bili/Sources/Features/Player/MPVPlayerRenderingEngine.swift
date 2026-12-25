@@ -113,7 +113,7 @@ nonisolated enum MPVGPUNextEfficiencyPolicy {
     ]
 }
 
-nonisolated enum MPVDisplaySyncPolicy {
+nonisolated struct MPVDisplaySyncPolicy {
     /// Keep the audio clock as master — validated across `Libmpv-v4` / `cili_speed_cmd`
     /// and immune to Low Power Mode / Limit Frame Rate / thermal refresh drops.
     static let videoSync = "audio"
@@ -122,6 +122,164 @@ nonisolated enum MPVDisplaySyncPolicy {
     /// to `UIScreen.maximumFramesPerSecond` (which reports 120 Hz even when capped at 60 Hz).
     static func displayFPSOverride(maximumFramesPerSecond _: Int) -> String {
         "0"
+    }
+}
+
+/// Real MPV frame/cache sample read on demand during bounded anomaly/stall windows.
+nonisolated struct MPVTelemetrySample: Equatable, Sendable {
+    let frameDropCount: Int64?
+    let decoderFrameDropCount: Int64?
+    let voDelayedFrameCount: Int64?
+    let demuxerCacheDuration: Double?
+    let playbackTime: Double?
+
+    static let empty = MPVTelemetrySample(
+        frameDropCount: nil,
+        decoderFrameDropCount: nil,
+        voDelayedFrameCount: nil,
+        demuxerCacheDuration: nil,
+        playbackTime: nil)
+}
+
+/// Tracks `paused-for-cache` true->false (and terminal stop/unload) transitions, emitting a
+/// summary ONLY when the stall lasted `>= 150ms`.
+nonisolated struct MPVStallSummaryTracker: Sendable {
+    static let minimumDurationMs: Double = 150.0
+    private(set) var activeStallStartAt: CFTimeInterval?
+
+    mutating func transition(isPausedForCache: Bool, at now: CFTimeInterval) -> Double? {
+        if isPausedForCache {
+            if activeStallStartAt == nil {
+                activeStallStartAt = now
+            }
+            return nil
+        }
+        guard let start = activeStallStartAt else { return nil }
+        activeStallStartAt = nil
+        let durationMs = max(0, (now - start) * 1_000)
+        return durationMs >= Self.minimumDurationMs ? durationMs : nil
+    }
+
+    mutating func finishIfActive(at now: CFTimeInterval) -> Double? {
+        transition(isPausedForCache: false, at: now)
+    }
+
+    mutating func reset() {
+        activeStallStartAt = nil
+    }
+
+    static func formatSummary(
+        durationMs: Double,
+        cacheAheadSeconds: Double?,
+        rate: Double,
+        audioState: String,
+        mode: String,
+        originHost: String?,
+        sample: MPVTelemetrySample,
+        terminalReason: String? = nil
+    ) -> String {
+        let cacheLabel = cacheAheadSeconds.flatMap { $0.isFinite && $0 >= 0 ? String(format: "%.2fs", $0) : nil } ?? "-"
+        let rateLabel = String(format: "%.2f", rate)
+        let originLabel = MPVStableVideoRangeRelay.strictCDNHostLabel(for: originHost)
+        let fd = sample.frameDropCount.map(String.init) ?? "-"
+        let dfd = sample.decoderFrameDropCount.map(String.init) ?? "-"
+        let vd = sample.voDelayedFrameCount.map(String.init) ?? "-"
+        var line = "mpvCacheStall durationMs=\(Int(durationMs.rounded())) cacheAhead=\(cacheLabel) rate=\(rateLabel) audioState=\(audioState) mode=\(mode) origin=\(originLabel) frameDrop=\(fd) decoderFrameDrop=\(dfd) voDelayed=\(vd)"
+        if let terminalReason {
+            line += " reason=\(terminalReason)"
+        }
+        return line
+    }
+}
+
+/// Bounded 2-second telemetry sampling window armed only by cache stalls or playback-rate changes.
+/// Coalesces overlapping triggers and never runs continuously.
+nonisolated struct MPVBoundedTelemetryWindow: Sendable {
+    static let windowDurationSeconds: TimeInterval = 2.0
+    static let maxSamples: Int = 4
+    static let sampleOffsetsSeconds: [TimeInterval] = [0.5, 1.0, 1.5, 2.0]
+
+    private(set) var isActive = false
+    private(set) var trigger = ""
+    private(set) var generation = 0
+    private(set) var startedAt: CFTimeInterval = 0
+    private(set) var baseline: MPVTelemetrySample?
+    private(set) var samples: [MPVTelemetrySample] = []
+
+    @discardableResult
+    mutating func arm(
+        trigger: String,
+        generation: Int,
+        at now: CFTimeInterval,
+        baseline: MPVTelemetrySample? = nil
+    ) -> Bool {
+        if isActive, self.generation == generation, (now - startedAt) < Self.windowDurationSeconds {
+            return false
+        }
+        self.isActive = true
+        self.trigger = trigger
+        self.generation = generation
+        self.startedAt = now
+        self.baseline = baseline
+        self.samples = []
+        return true
+    }
+
+    mutating func recordSample(
+        _ sample: MPVTelemetrySample,
+        generation: Int,
+        at now: CFTimeInterval,
+        rate: Double,
+        mode: String,
+        originHost: String?
+    ) -> String? {
+        guard isActive, self.generation == generation else { return nil }
+        samples.append(sample)
+        guard samples.count >= Self.maxSamples || (now - startedAt) >= Self.windowDurationSeconds else {
+            return nil
+        }
+        return finish(at: now, rate: rate, mode: mode, originHost: originHost)
+    }
+
+    mutating func finish(
+        at now: CFTimeInterval,
+        rate: Double,
+        mode: String,
+        originHost: String?
+    ) -> String? {
+        guard isActive else { return nil }
+        let capturedTrigger = trigger
+        let capturedSamples = samples
+        let capturedBaseline = baseline
+        let elapsedMs = Int(max(0, (now - startedAt) * 1_000).rounded())
+        cancel()
+        guard let last = capturedSamples.last else { return nil }
+        let first = capturedBaseline ?? capturedSamples.first
+        let ptDelta: String = {
+            guard let startPT = first?.playbackTime, let endPT = last.playbackTime,
+                  startPT.isFinite, endPT.isFinite
+            else { return "-" }
+            return String(format: "%.2fs", endPT - startPT)
+        }()
+        let cacheLabel = last.demuxerCacheDuration.flatMap { $0.isFinite && $0 >= 0 ? String(format: "%.2fs", $0) : nil } ?? "-"
+        let fdLabel = last.frameDropCount.map(String.init) ?? "-"
+        let fdDelta: String = {
+            guard let startFD = first?.frameDropCount, let endFD = last.frameDropCount else { return "-" }
+            return String(endFD - startFD)
+        }()
+        let dfdLabel = last.decoderFrameDropCount.map(String.init) ?? "-"
+        let vdLabel = last.voDelayedFrameCount.map(String.init) ?? "-"
+        let originLabel = MPVStableVideoRangeRelay.strictCDNHostLabel(for: originHost)
+        return "mpvAnomalySample trigger=\(capturedTrigger) samples=\(capturedSamples.count) windowMs=\(elapsedMs) ptDelta=\(ptDelta) cacheAhead=\(cacheLabel) frameDrop=\(fdLabel) frameDropDelta=\(fdDelta) decoderFrameDrop=\(dfdLabel) voDelayed=\(vdLabel) rate=\(String(format: "%.2f", rate)) mode=\(mode) origin=\(originLabel)"
+    }
+
+    mutating func cancel() {
+        isActive = false
+        trigger = ""
+        generation = 0
+        startedAt = 0
+        baseline = nil
+        samples.removeAll(keepingCapacity: false)
     }
 }
 
@@ -717,6 +875,29 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
         func latestPositionSnapshot(forGeneration generation: Int) -> MPVPositionCacheState? {
             positionCacheLock.withLock { $0.generation == generation ? $0 : nil }
+        }
+
+        func readTelemetrySample(
+            forGeneration generation: Int,
+            completion: @escaping @Sendable (MPVTelemetrySample) -> Void
+        ) {
+            queue.async { [weak self] in
+                guard let self, !self.isShutDown, self.currentGeneration == generation, let handle = self.mpv else {
+                    completion(.empty)
+                    return
+                }
+                let sample = MPVTelemetrySample(
+                    frameDropCount: Self.int64Property(handle, "frame-drop-count"),
+                    decoderFrameDropCount: Self.int64Property(handle, "decoder-frame-drop-count"),
+                    voDelayedFrameCount: Self.int64Property(handle, "vo-delayed-frame-count"),
+                    demuxerCacheDuration: Self.doubleProperty(handle, "demuxer-cache-duration").flatMap {
+                        $0.isFinite && $0 >= 0 ? $0 : nil
+                    },
+                    playbackTime: Self.doubleProperty(handle, "playback-time").flatMap {
+                        $0.isFinite && $0 >= 0 ? $0 : nil
+                    })
+                completion(sample)
+            }
         }
 
         func markFirstFrameReported(generation: Int) {
@@ -1967,10 +2148,15 @@ nonisolated struct MPVStartupMilestones {
     private var cachedRenderedVideoTime: TimeInterval?
     private var cachedDuration: TimeInterval?
     private var cachedDemuxerCacheEndTime: TimeInterval?
+    private var cachedDemuxerCacheDuration: Double?
     private var cachedVideoWidth = 0
     private var cachedVideoHeight = 0
     private var cachedHwdecCurrent: String?
     private var lastAudioRouteSignature: String?
+    private var declaredAutoVideoPlan: MPVDeclaredAutoRoutePlan?
+    private var stallSummaryTracker = MPVStallSummaryTracker()
+    private var anomalyTelemetryWindow = MPVBoundedTelemetryWindow()
+    private var anomalyTelemetryTask: Task<Void, Never>?
 
     private var currentRate: Double = 1.0
     private var targetVolume: Float = 1.0
@@ -2108,8 +2294,12 @@ nonisolated struct MPVStartupMilestones {
 
     // MARK: - Lifecycle
 
-    init(audioSession: PlaybackAudioSession = .shared) {
+    init(
+        audioSession: PlaybackAudioSession = .shared,
+        declaredAutoVideoPlan: MPVDeclaredAutoRoutePlan? = nil
+    ) {
         self.audioSession = audioSession
+        self.declaredAutoVideoPlan = declaredAutoVideoPlan
         // Non-1x1 initial frame ensures MoltenVK has a valid initial geometry if prepared before attachSurface.
         self.hostView = MPVMetalHostView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
         self.hostView.onDrawableSizeChanged = { [weak self] size in
@@ -2118,7 +2308,13 @@ nonisolated struct MPVStartupMilestones {
         registerAppLifecycleObserversIfNeeded()
     }
 
+    func configureDeclaredAutoVideoPlan(_ plan: MPVDeclaredAutoRoutePlan?) {
+        declaredAutoVideoPlan = plan
+    }
+
     deinit {
+        anomalyTelemetryTask?.cancel()
+        anomalyTelemetryTask = nil
         removeAppLifecycleObservers()
         if let audioRouteObserver {
             NotificationCenter.default.removeObserver(audioRouteObserver)
@@ -2450,6 +2646,8 @@ nonisolated struct MPVStartupMilestones {
         let recoveryTracks = source.audioRecoveryTracks
         playbackGeneration &+= 1
         let generation = playbackGeneration
+        cancelAnomalyTelemetryWindow()
+        stallSummaryTracker.reset()
         videoRangeRelay?.stop()
         videoRangeRelay = nil
         registerAppLifecycleObserversIfNeeded()
@@ -2485,6 +2683,7 @@ nonisolated struct MPVStartupMilestones {
         cachedRenderedVideoTime = nil
         cachedDuration = source.durationHint
         cachedDemuxerCacheEndTime = nil
+        cachedDemuxerCacheDuration = nil
         if !isAudioOnly,
            let width = source.videoStream?.width, let height = source.videoStream?.height,
            width > 0, height > 0
@@ -2506,15 +2705,22 @@ nonisolated struct MPVStartupMilestones {
         onLoadingProgressChange?(0.18)
         publishPlaybackState(.preparing)
 
-        if !source.isLiveStream, !isAudioOnly {
-            // Only preconnect video origin routed through `MPVRelaySharedSessionPool`;
-            // direct FFmpeg external audio does not share the URLSession connection pool.
-            if let videoOriginURL = Self.preconnectOriginURL(for: primaryURL) {
-                Task.detached(priority: .utility) {
-                    MPVRelaySharedSessionPool.shared.preconnectOrigins([videoOriginURL])
-                }
+        // Resolve one immutable declared-only route plan for MPV `.automatic` video mode.
+        let resolvedAutoPlan: MPVDeclaredAutoRoutePlan? = {
+            guard source.usesAutomaticCDNSelection, !isAudioOnly, let videoStream = source.videoStream else {
+                return nil
             }
-        }
+            if let injected = declaredAutoVideoPlan, injected.orderedURLs.contains(primaryURL) {
+                return injected.anchored(at: primaryURL)
+            }
+            let basePlan = MPVDeclaredAutoRoutePlan.resolve(
+                primary: URL(string: videoStream.baseURL),
+                backups: videoStream.backupPlayURLs,
+                requestedPreference: .automatic,
+                hint: .none,
+                scope: .current())
+            return basePlan.orderedURLs.contains(primaryURL) ? basePlan.anchored(at: primaryURL) : basePlan
+        }()
 
         #if canImport(Libmpv)
             // Start relay preflight + listener bind concurrently with drain barrier & MPV init.
@@ -2533,13 +2739,35 @@ nonisolated struct MPVStartupMilestones {
                 }
             }
 
+            let relayRouteSummary = resolvedAutoPlan.map {
+                MPVStableVideoRangeRelayScope.RouteSummary(
+                    preferredHostMissing: $0.preferredHostMissing,
+                    declaredCount: $0.declaredCount,
+                    eligibleCount: $0.eligibleCount,
+                    mode: $0.mode.rawValue,
+                    hintAgeSeconds: $0.hintAgeSeconds,
+                    scopeSummary: $0.scopeSummary)
+            }
             let relayScopeResult: Result<MPVStableVideoRangeRelayScope, MPVStableVideoRangeRelayScope.Rejection> =
                 MPVStableVideoRangeRelayPolicy.stored()
-                ? MPVStableVideoRangeRelayScope.resolve(source: source, selectedVideoURL: primaryURL,
-                                                       sessionID: "\(source.metricsID)-\(generation)")
+                ? MPVStableVideoRangeRelayScope.resolve(
+                    source: source,
+                    selectedVideoURL: primaryURL,
+                    sessionID: "\(source.metricsID)-\(generation)",
+                    approvedDeclaredOrder: resolvedAutoPlan?.orderedURLs,
+                    routeSummary: relayRouteSummary)
                 : .failure(.disabled)
             switch relayScopeResult {
             case .success(let relayScope):
+                // Only preconnect video origin when the relay is actually used, using the approved order's origin.
+                if !source.isLiveStream, !isAudioOnly,
+                   let approvedPrimary = relayScope.approvedURLs.first,
+                   let videoOriginURL = Self.preconnectOriginURL(for: approvedPrimary)
+                {
+                    Task.detached(priority: .utility) {
+                        MPVRelaySharedSessionPool.shared.preconnectOrigins([videoOriginURL])
+                    }
+                }
                 if relayScope.approvedURLs.first != primaryURL {
                     PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID,
                         message: "relayScope state=declaredAnchorRestored selected=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) auto=\(source.usesAutomaticCDNSelection ? 1 : 0)")
@@ -2559,14 +2787,17 @@ nonisolated struct MPVStartupMilestones {
                         }
                     }
                 } else {
+                    let routeFields = resolvedAutoPlan.map { " \($0.routeLogFields)" } ?? " origin=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host))"
                     PlayerMetricsLog.record(
                         .manifestStage, metricsID: source.metricsID,
-                        message: "relayStart state=directFallback reason=initFailed primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=none auto=\(source.usesAutomaticCDNSelection ? 1 : 0) backup=none")
+                        message: "relayStart state=directFallback reason=initFailed primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=none auto=\(source.usesAutomaticCDNSelection ? 1 : 0) backup=none\(routeFields)")
                 }
             case .failure(let reason):
+                let routeFields = resolvedAutoPlan.map { " \($0.routeLogFields)" } ?? " origin=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host))"
+                let fallbackMode = (resolvedAutoPlan?.mode == .directDeclared) ? "directDeclared" : "directFallback"
                 PlayerMetricsLog.record(
                     .manifestStage, metricsID: source.metricsID,
-                    message: "relayStart state=directFallback reason=\(reason.rawValue) effective=\(source.cdnPreference.rawValue) primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=none auto=\(source.usesAutomaticCDNSelection ? 1 : 0) backup=none")
+                    message: "relayStart state=\(fallbackMode) reason=\(reason.rawValue) effective=\(source.cdnPreference.rawValue) primary=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for: primaryURL.host)) selected=none auto=\(source.usesAutomaticCDNSelection ? 1 : 0) backup=none\(routeFields)")
             }
 
             var prepareDrainMs: Double?
@@ -2774,6 +3005,10 @@ nonisolated struct MPVStartupMilestones {
     }
 
     func stop(synchronousVideoSuspend: Bool) {
+        if let stalledDurationMs = stallSummaryTracker.finishIfActive(at: CACurrentMediaTime()) {
+            emitCacheStallSummary(durationMs: stalledDurationMs, sample: .empty, terminalReason: "stop")
+        }
+        cancelAnomalyTelemetryWindow()
         removeAppLifecycleObservers()
         playbackGeneration &+= 1
         let stopGeneration = playbackGeneration
@@ -2807,6 +3042,7 @@ nonisolated struct MPVStartupMilestones {
         cachedRenderedVideoTime = nil
         cachedDuration = nil
         cachedDemuxerCacheEndTime = nil
+        cachedDemuxerCacheDuration = nil
         cachedVideoWidth = 0
         cachedVideoHeight = 0
         cachedHwdecCurrent = nil
@@ -2876,6 +3112,7 @@ nonisolated struct MPVStartupMilestones {
         let previousRate = currentRate
         guard abs(previousRate - clamped) > 0.001 else { return }
         currentRate = clamped
+        armAnomalyTelemetryWindow(trigger: "rateChange", generation: playbackGeneration)
         #if canImport(Libmpv)
             guard let runtime else { return }
             guard isTemporary,
@@ -3040,14 +3277,32 @@ nonisolated struct MPVStartupMilestones {
         }
     }
 
+    nonisolated static func hasBufferObservation(
+        hasMedia: Bool,
+        cachedDemuxerCacheEndTime: TimeInterval?,
+        observedDemuxerCacheDuration: Double? = nil
+    ) -> Bool {
+        guard hasMedia else { return false }
+        if let cacheEnd = cachedDemuxerCacheEndTime, cacheEnd.isFinite, cacheEnd >= 0 {
+            return true
+        }
+        if let cacheDuration = observedDemuxerCacheDuration, cacheDuration.isFinite, cacheDuration >= 0 {
+            return true
+        }
+        return false
+    }
+
     var currentBufferAheadSeconds: Double? {
         syncCachedPositionsFromRuntime()
-        guard let cacheEnd = cachedDemuxerCacheEndTime, cacheEnd.isFinite, cacheEnd >= 0 else {
-            return nil
+        if let cacheEnd = cachedDemuxerCacheEndTime, cacheEnd.isFinite, cacheEnd >= 0 {
+            let current = cachedCurrentTime ?? 0
+            let safeCurrent = current.isFinite && current >= 0 ? current : 0
+            return max(0, cacheEnd - safeCurrent)
         }
-        let current = cachedCurrentTime ?? 0
-        let safeCurrent = current.isFinite && current >= 0 ? current : 0
-        return max(0, cacheEnd - safeCurrent)
+        if let cacheDuration = cachedDemuxerCacheDuration, cacheDuration.isFinite, cacheDuration >= 0 {
+            return cacheDuration
+        }
+        return nil
     }
 
     func snapshot(durationHint: TimeInterval?) -> PlayerPlaybackSnapshot {
@@ -3062,7 +3317,10 @@ nonisolated struct MPVStartupMilestones {
             isPlaying: isActivelyPlaying,
             isSeekable: hasFileLoaded || resolvedDuration > 0,
             bufferedRanges: currentBufferedRanges(),
-            bufferObservationAvailable: hasMedia)
+            bufferObservationAvailable: Self.hasBufferObservation(
+                hasMedia: hasMedia,
+                cachedDemuxerCacheEndTime: cachedDemuxerCacheEndTime,
+                observedDemuxerCacheDuration: cachedDemuxerCacheDuration))
     }
 
     func recoveryBufferSnapshot() -> PlayerPlaybackSnapshot? {
@@ -3329,7 +3587,48 @@ nonisolated struct MPVStartupMilestones {
                 shouldSyncState = true
 
             case let .pausedForCache(buffering):
+                let wasPausedForCache = isPausedForCache
                 isPausedForCache = buffering
+                let now = CACurrentMediaTime()
+                let stallDurationMs = stallSummaryTracker.transition(isPausedForCache: buffering, at: now)
+                if buffering, !wasPausedForCache {
+                    armAnomalyTelemetryWindow(trigger: "cacheStall", generation: generation)
+                } else if let stallDurationMs {
+                    let capturedRate = currentRate
+                    let capturedAudioState = telemetryAudioStateLabel()
+                    let capturedMode = videoRangeRelay != nil ? "relay" : "direct"
+                    let capturedOriginHost = source?.videoURL?.host ?? source?.audioURL?.host
+                    let capturedCacheAhead = currentBufferAheadSeconds
+                    let capturedMetricsID = source?.metricsID ?? ""
+                    let capturedTitle = source?.title ?? ""
+                    #if canImport(Libmpv)
+                        if let bridge = runtime {
+                            bridge.readTelemetrySample(forGeneration: generation) { [weak self] sample in
+                                Task { @MainActor [weak self] in
+                                    if let dur = sample.demuxerCacheDuration, self?.isCurrentGeneration(generation) == true {
+                                        self?.cachedDemuxerCacheDuration = dur
+                                    }
+                                    let message = MPVStallSummaryTracker.formatSummary(
+                                        durationMs: stallDurationMs,
+                                        cacheAheadSeconds: sample.demuxerCacheDuration ?? capturedCacheAhead,
+                                        rate: capturedRate,
+                                        audioState: capturedAudioState,
+                                        mode: capturedMode,
+                                        originHost: capturedOriginHost,
+                                        sample: sample)
+                                    if !capturedMetricsID.isEmpty {
+                                        PlayerMetricsLog.record(.manifestStage, metricsID: capturedMetricsID,
+                                                                title: capturedTitle, message: message)
+                                    }
+                                }
+                            }
+                        } else {
+                            emitCacheStallSummary(durationMs: stallDurationMs, sample: .empty)
+                        }
+                    #else
+                        emitCacheStallSummary(durationMs: stallDurationMs, sample: .empty)
+                    #endif
+                }
                 shouldSyncState = true
 
             case let .eofReached(reached):
@@ -3619,8 +3918,82 @@ nonisolated struct MPVStartupMilestones {
         }
     }
 
+    private func telemetryAudioStateLabel() -> String {
+        if isWaitingForExternalAudio { return "waiting" }
+        if lastErrorMessage == DASHAudioRecovery.exhausted { return "exhausted" }
+        if source?.audioURL == nil && source?.playbackContentMode != .audioOnly { return "none" }
+        return "ready"
+    }
+
+    private func emitCacheStallSummary(durationMs: Double, sample: MPVTelemetrySample, terminalReason: String? = nil) {
+        guard let source, !source.metricsID.isEmpty else { return }
+        let message = MPVStallSummaryTracker.formatSummary(
+            durationMs: durationMs,
+            cacheAheadSeconds: sample.demuxerCacheDuration ?? currentBufferAheadSeconds,
+            rate: currentRate,
+            audioState: telemetryAudioStateLabel(),
+            mode: videoRangeRelay != nil ? "relay" : "direct",
+            originHost: source.videoURL?.host ?? source.audioURL?.host,
+            sample: sample,
+            terminalReason: terminalReason)
+        PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID, title: source.title, message: message)
+    }
+
+    private func cancelAnomalyTelemetryWindow() {
+        anomalyTelemetryTask?.cancel()
+        anomalyTelemetryTask = nil
+        anomalyTelemetryWindow.cancel()
+    }
+
+    private func armAnomalyTelemetryWindow(trigger: String, generation: Int) {
+        guard isCurrentGeneration(generation) else { return }
+        #if canImport(Libmpv)
+            guard let bridge = runtime else { return }
+            let now = CACurrentMediaTime()
+            guard anomalyTelemetryWindow.arm(trigger: trigger, generation: generation, at: now) else { return }
+            anomalyTelemetryTask?.cancel()
+            anomalyTelemetryTask = Task { @MainActor [weak self] in
+                var previousOffset: TimeInterval = 0
+                for offset in MPVBoundedTelemetryWindow.sampleOffsetsSeconds {
+                    let delay = max(0, offset - previousOffset)
+                    previousOffset = offset
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    guard !Task.isCancelled, let self, self.isCurrentGeneration(generation) else { return }
+                    let sample: MPVTelemetrySample = await withCheckedContinuation { continuation in
+                        bridge.readTelemetrySample(forGeneration: generation) { value in
+                            continuation.resume(returning: value)
+                        }
+                    }
+                    guard !Task.isCancelled, self.isCurrentGeneration(generation) else { return }
+                    if let dur = sample.demuxerCacheDuration {
+                        self.cachedDemuxerCacheDuration = dur
+                    }
+                    let summary = self.anomalyTelemetryWindow.recordSample(
+                        sample,
+                        generation: generation,
+                        at: CACurrentMediaTime(),
+                        rate: self.currentRate,
+                        mode: self.videoRangeRelay != nil ? "relay" : "direct",
+                        originHost: self.source?.videoURL?.host ?? self.source?.audioURL?.host)
+                    if let summary {
+                        if let source = self.source, !source.metricsID.isEmpty {
+                            PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID,
+                                                    title: source.title, message: summary)
+                        }
+                        self.anomalyTelemetryTask = nil
+                        return
+                    }
+                }
+                self?.anomalyTelemetryTask = nil
+            }
+        #else
+            _ = trigger
+        #endif
+    }
+
     private func pauseInternal(deactivatesAudioSession: Bool, notifiesStateChange: Bool) {
         guard !isStopped else { return }
+        cancelAnomalyTelemetryWindow()
         invalidateAudioSessionActivation()
         wantsPlayback = false
         onPlaybackIntentChange?(false)

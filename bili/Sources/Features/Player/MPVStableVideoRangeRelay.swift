@@ -43,11 +43,21 @@ nonisolated enum MPVStableVideoRangeRelayPolicy {
 /// Explicit representation and session scope bound to a single relay instance.
 /// Approved URLs come strictly from the selected `DASHStream` representation.
 nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
+    struct RouteSummary: Equatable, Sendable {
+        let preferredHostMissing: Bool
+        let declaredCount: Int
+        let eligibleCount: Int
+        let mode: String
+        let hintAgeSeconds: TimeInterval?
+        let scopeSummary: String
+    }
+
     let sessionID: String
     let accountScope: String?
     let representationID: String
     let approvedURLs: [URL]
     var isAutomaticSelection: Bool = false
+    var routeSummary: RouteSummary? = nil
 
     enum Rejection: String, Error {
         case disabled, notVideo, live, noRepresentation, selectedURLDisallowed, selectedNotAdvertised
@@ -58,14 +68,20 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
         source: PlayerStreamSource,
         selectedVideoURL: URL,
         sessionID: String = UUID().uuidString,
-        accountScope: String? = nil
+        accountScope: String? = nil,
+        approvedDeclaredOrder: [URL]? = nil,
+        routeSummary: RouteSummary? = nil
     ) -> MPVStableVideoRangeRelayScope? {
-        try? resolve(source: source, selectedVideoURL: selectedVideoURL, sessionID: sessionID, accountScope: accountScope).get()
+        try? resolve(
+            source: source, selectedVideoURL: selectedVideoURL, sessionID: sessionID,
+            accountScope: accountScope, approvedDeclaredOrder: approvedDeclaredOrder,
+            routeSummary: routeSummary).get()
     }
 
     @MainActor
     static func resolve(
-        source: PlayerStreamSource, selectedVideoURL: URL, sessionID: String, accountScope: String? = nil
+        source: PlayerStreamSource, selectedVideoURL: URL, sessionID: String, accountScope: String? = nil,
+        approvedDeclaredOrder: [URL]? = nil, routeSummary: RouteSummary? = nil
     ) -> Result<Self, Rejection> {
         guard source.playbackContentMode == .video else { return .failure(.notVideo) }
         guard !source.isLiveStream else { return .failure(.live) }
@@ -96,8 +112,13 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
         }
 
         let advertisedSet = Set(advertised)
-        let preferredOrder = stream.playbackURLCandidates(cdnPreference: source.cdnPreference)
-            .filter { advertisedSet.contains($0) }
+        let preferredOrder: [URL]
+        if let approvedDeclaredOrder {
+            preferredOrder = approvedDeclaredOrder.filter { advertisedSet.contains($0) }
+        } else {
+            preferredOrder = stream.playbackURLCandidates(cdnPreference: source.cdnPreference)
+                .filter { advertisedSet.contains($0) }
+        }
         let restoredManualAnchor = anchor != selectedVideoURL && !source.usesAutomaticCDNSelection
         var seen = Set<URL>()
         let approved = ([anchor] + preferredOrder + advertised).filter {
@@ -112,7 +133,8 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
             accountScope: accountScope,
             representationID: repID,
             approvedURLs: approved,
-            isAutomaticSelection: source.usesAutomaticCDNSelection))
+            isAutomaticSelection: source.usesAutomaticCDNSelection,
+            routeSummary: routeSummary))
     }
 }
 
@@ -248,6 +270,13 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         var primaryCDN: String = "unknown"
         var selectedCDN: String = "none"
         var startElapsedMs: Int = 0
+        var candidateCount: Int = 0
+        var modeLabel: String = "relay"
+        var preferredHostMissing: Bool? = nil
+        var declaredCount: Int? = nil
+        var declaredEligible: Int? = nil
+        var scopeSummary: String? = nil
+        var hintAgeSeconds: TimeInterval? = nil
         var getCount: Int = 0
         var headCount: Int = 0
         var httpErrorCount: Int = 0
@@ -259,7 +288,25 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         var stickySwitches: Int = 0
         var replenishes: Int = 0
         func startLogMessage(isAutomatic: Bool) -> String {
-            "relayStart state=\(startOutcome) reason=\(fallbackReason) ms=\(startElapsedMs) primary=\(primaryCDN) selected=\(selectedCDN) auto=\(isAutomatic ? 1 : 0) backup=\(backupState)"
+            var parts = [
+                "relayStart",
+                "state=\(startOutcome)",
+                "reason=\(fallbackReason)",
+                "ms=\(startElapsedMs)",
+                "primary=\(primaryCDN)",
+                "selected=\(selectedCDN)",
+                "auto=\(isAutomatic ? 1 : 0)",
+                "backup=\(backupState)",
+                "candidateCount=\(candidateCount)",
+                "mode=\(modeLabel)",
+            ]
+            if let preferredHostMissing { parts.append("preferredHostMissing=\(preferredHostMissing ? 1 : 0)") }
+            if let declaredCount { parts.append("declaredCount=\(declaredCount)") }
+            if let declaredEligible { parts.append("declaredEligible=\(declaredEligible)") }
+            if let scopeSummary { parts.append("scope=\(scopeSummary)") }
+            if let hintAgeSeconds { parts.append("hintAge=\(Int(hintAgeSeconds.rounded()))s") }
+            parts.append("origin=\(selectedCDN != "none" ? selectedCDN : primaryCDN)")
+            return parts.joined(separator: " ")
         }
         var stopLogMessage: String {
             "relayStop state=\(startOutcome) reason=\(fallbackReason) get=\(getCount) head=\(headCount) httpErr=\(httpErrorCount) streamAbort=\(streamAbortCount) resumes=\(resumes) budgetDenied=\(budgetDenied) newEpoch=\(newEpochCount) validatorReject=\(validatorRejects) stickySwitch=\(stickySwitches) replenish=\(replenishes) selected=\(selectedCDN)"
@@ -317,7 +364,25 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             self.ownedTransport = relayTransport
         }
         let primaryCDN = Self.strictCDNHostLabel(for: scope.approvedURLs.first?.host)
-        stateLock.withLock { $0.telemetry.primaryCDN = primaryCDN }
+        let candidateCount = scope.approvedURLs.count
+        let modeLabel: String = {
+            if let explicit = scope.routeSummary?.mode, !explicit.isEmpty {
+                return explicit
+            }
+            return candidateCount <= 1 ? "relaySingleNoBackup" : "relayMulti"
+        }()
+        stateLock.withLock {
+            $0.telemetry.primaryCDN = primaryCDN
+            $0.telemetry.candidateCount = candidateCount
+            $0.telemetry.modeLabel = modeLabel
+            if let summary = scope.routeSummary {
+                $0.telemetry.preferredHostMissing = summary.preferredHostMissing
+                $0.telemetry.declaredCount = summary.declaredCount
+                $0.telemetry.declaredEligible = summary.eligibleCount
+                $0.telemetry.scopeSummary = summary.scopeSummary
+                $0.telemetry.hintAgeSeconds = summary.hintAgeSeconds
+            }
+        }
     }
 
     private static let allowedCDNSuffixes = [

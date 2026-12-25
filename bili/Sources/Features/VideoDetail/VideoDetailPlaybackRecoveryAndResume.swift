@@ -189,6 +189,28 @@ nonisolated struct SameRepresentationRouteRetryBudget: Sendable, Equatable {
     }
 }
 
+/// Fences MPV `.automatic` zero-declared-candidates PlayURL refreshes to at most ONE per
+/// `(videoID, cid, accountScope, networkGeneration)` to prevent refresh loops.
+@MainActor
+final class MPVNoDeclaredCandidatesRefreshFence {
+    static let shared = MPVNoDeclaredCandidatesRefreshFence()
+    private var budget = SameRepresentationRouteRetryBudget()
+
+    func tryConsume(for key: SameRepresentationRouteRetryBudget.Key) -> Bool {
+        guard !budget.hasSpent(for: key) else { return false }
+        budget.markSpent(for: key)
+        return true
+    }
+
+    func hasSpent(for key: SameRepresentationRouteRetryBudget.Key) -> Bool {
+        budget.hasSpent(for: key)
+    }
+
+    func resetForTesting() {
+        budget.resetForExplicitUserChange()
+    }
+}
+
 nonisolated enum SameRepresentationRouteCandidateSelector {
     static func selectAlternateVariant(
         for failedVariant: PlayVariant,
@@ -568,17 +590,27 @@ extension VideoDetailViewModel {
             ].joined(separator: "|"))
     }
     func playbackFallbackVariant(excluding failedVariant: PlayVariant) -> PlayVariant? {
+        let usesMPVAutoDeclared = libraryStore.playbackEnginePreference == .mpv
+            && libraryStore.playbackCDNPreference == .automatic
+        let cdnPreference: PlaybackCDNPreference = usesMPVAutoDeclared
+            ? .automatic
+            : libraryStore.effectivePlaybackCDNPreference
+        let declaredAutoHint: MPVDeclaredAutoHostHint? = usesMPVAutoDeclared
+            ? libraryStore.automaticPlaybackCDNHostHint()
+            : nil
         if let progressive = HLSVideoRenditionPlanner.progressiveFallbackVariant(
             startupVariant: failedVariant, playURLData: currentPlayURLData,
-            cdnPreference: libraryStore.effectivePlaybackCDNPreference,
-            codecPreference: libraryStore.videoCodecPreference), !failedPlayVariantIDs.contains(progressive.id)
+            cdnPreference: cdnPreference,
+            codecPreference: libraryStore.videoCodecPreference,
+            declaredAutoHint: declaredAutoHint), !failedPlayVariantIDs.contains(progressive.id)
         {
             return progressive
         }
         if let codecFallback = HLSVideoRenditionPlanner.codecFallbackVariant(
             startupVariant: failedVariant, playURLData: currentPlayURLData,
-            cdnPreference: libraryStore.effectivePlaybackCDNPreference,
-            codecPreference: libraryStore.videoCodecPreference, allowsHDRStartupFallback: true),
+            cdnPreference: cdnPreference,
+            codecPreference: libraryStore.videoCodecPreference, allowsHDRStartupFallback: true,
+            declaredAutoHint: declaredAutoHint),
             !failedPlayVariantIDs.contains(codecFallback.id)
         {
             return codecFallback
@@ -664,6 +696,29 @@ extension VideoDetailViewModel {
                     "source=\(source.rawValue)",
                     "resume=\(String(format: "%.2fs", savedResume))",
                 ])
+            return
+        }
+        // Bounded single PlayURL refresh fence when MPV `.automatic` has 0 usable declared candidates.
+        if libraryStore.playbackEnginePreference == .mpv,
+           libraryStore.playbackCDNPreference == .automatic,
+           playbackContentMode == .video,
+           !isOfflineLocalVariant,
+           !isPlaybackInvalidatedForNavigation,
+           selectedPlayVariant?.id == failedVariant.id,
+           failedVariant.videoURL == nil || message == PlayerEngineError.missingVideoURL.localizedDescription
+        {
+            let refreshKey = SameRepresentationRouteRetryBudget.Key(
+                videoID: detail.bvid.isEmpty ? "aid:\(detail.aid ?? 0)" : detail.bvid,
+                cid: selectedCID ?? 0,
+                accountScope: playbackAccountScope,
+                networkGeneration: NetworkPathSnapshot.shared.networkGeneration)
+            if MPVNoDeclaredCandidatesRefreshFence.shared.tryConsume(for: refreshKey) {
+                schedulePlaybackRecoveryReload(
+                    after: message, failedVariant: failedVariant, reason: reason,
+                    preservedPlaybackIntent: preservedPlaybackIntent)
+            } else {
+                playbackFallbackMessage = "当前线路没有可用的播放地址，请稍后重试"
+            }
             return
         }
         let fallbackVariant = playbackFallbackVariant(excluding: failedVariant)
@@ -1323,7 +1378,9 @@ extension VideoDetailViewModel {
         let playURLElapsed = playURLElapsedMilliseconds ?? elapsedMilliseconds(since: playURLLoadStartTime)
         let prepareElapsed = playerViewModel.prepareElapsedMilliseconds
         let playbackElapsed = playerViewModel.firstFrameElapsedMilliseconds ?? firstFrameElapsedMilliseconds
-        let cdnPreference = libraryStore.effectivePlaybackCDNPreference
+        let cdnPreference: PlaybackCDNPreference = (
+            libraryStore.playbackEnginePreference == .mpv && libraryStore.playbackCDNPreference == .automatic
+        ) ? .automatic : libraryStore.effectivePlaybackCDNPreference
         let resumeText = resumeCandidate.time > 0.25 ? String(format: "%.2fs", resumeCandidate.time) : "none"
         var summaryParts = [
             "detail=\(formattedMilliseconds(detailElapsed))", "playurl=\(formattedMilliseconds(playURLElapsed))",

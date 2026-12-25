@@ -472,14 +472,19 @@ extension VideoDetailViewModel {
             source: resumeCandidate.sourceTitle, targetTime: resumeTime > 0.25 ? resumeTime : nil,
             cid: resumeCandidate.cid, status: resumeTime > 0.25 ? "创建播放器，等待首轮 seek" : "从头播放",
             reason: resumeCandidate.reason)
-        let cdnPreference = libraryStore.effectivePlaybackCDNPreference
+        let usesMPVAutoDeclared = libraryStore.playbackEnginePreference == .mpv
+            && libraryStore.playbackCDNPreference == .automatic
+        let cdnPreference: PlaybackCDNPreference = usesMPVAutoDeclared
+            ? .automatic
+            : libraryStore.effectivePlaybackCDNPreference
         PlayerMetricsLog.record(
             .playerCreated, metricsID: detail.bvid, title: detail.title,
             message: "\(variant.title) · CDN \(cdnPreference.title)")
         if let host = variant.videoURL?.host ?? variant.audioURL?.host {
+            let safeHost = MPVDeclaredAutoRoutePlan.hostOnlyLabel(host)
             PlayerMetricsLog.record(
                 .network, metricsID: detail.bvid, title: detail.title,
-                message: "host=\(host) cdn=\(cdnPreference.rawValue) quality=\(variant.quality)")
+                message: "host=\(safeHost) cdn=\(cdnPreference.rawValue) quality=\(variant.quality)")
         }
         observePlaybackErrors(playerViewModel, variant: variant)
         observeFirstFrameMetrics(playerViewModel, variant: variant, resumeCandidate: resumeCandidate)
@@ -544,8 +549,62 @@ extension VideoDetailViewModel {
                 }
             }
         #endif
+        let usesMPVAutoDeclared = !isOffline
+            && libraryStore.playbackCDNPreference == .automatic
+            && (resolvedEngine is MPVPlayerRenderingEngine
+                || (resolvedEngine == nil && libraryStore.playbackEnginePreference == .mpv))
+        var resolvedVideoURL: URL? = isAudioOnly ? nil : variant.videoURL
+        var resolvedAudioURL: URL? = listenAudioVariant?.url ?? variant.audioURL
+        let resolvedCDNPreference: PlaybackCDNPreference
+        if usesMPVAutoDeclared {
+            let hint = libraryStore.automaticPlaybackCDNHostHint()
+            let scope = PlaybackCDNRouteHealthScope.current()
+            var approvedVideoPlan: MPVDeclaredAutoRoutePlan?
+            if !isAudioOnly, let videoStream = variant.videoStream {
+                let basePlan = MPVDeclaredAutoRoutePlan.resolve(
+                    primary: URL(string: videoStream.baseURL),
+                    backups: videoStream.backupPlayURLs,
+                    requestedPreference: .automatic,
+                    hint: hint,
+                    scope: scope)
+                let finalPlan: MPVDeclaredAutoRoutePlan
+                if let candidate = resolvedVideoURL, basePlan.orderedURLs.contains(candidate) {
+                    finalPlan = basePlan.anchored(at: candidate)
+                } else {
+                    finalPlan = basePlan
+                }
+                approvedVideoPlan = finalPlan
+                resolvedVideoURL = finalPlan.primaryURL
+                if finalPlan.mode == .noDeclaredCandidates {
+                    PlayerMetricsLog.record(
+                        .manifestStage, metricsID: detail.bvid, title: detail.title,
+                        message: "relayStart state=noDeclaredCandidates \(finalPlan.routeLogFields)")
+                }
+            }
+            if let audioStream = listenAudioVariant?.stream ?? variant.audioStream {
+                let baseAudioPlan = MPVDeclaredAutoRoutePlan.resolve(
+                    primary: URL(string: audioStream.baseURL),
+                    backups: audioStream.backupPlayURLs,
+                    requestedPreference: .automatic,
+                    hint: hint,
+                    scope: scope)
+                if let candidate = resolvedAudioURL, baseAudioPlan.orderedURLs.contains(candidate) {
+                    resolvedAudioURL = candidate
+                } else {
+                    resolvedAudioURL = baseAudioPlan.primaryURL
+                }
+            }
+            if let mpvEngine = resolvedEngine as? MPVPlayerRenderingEngine {
+                mpvEngine.configureDeclaredAutoVideoPlan(approvedVideoPlan)
+            } else if resolvedEngine == nil {
+                resolvedEngine = MPVPlayerRenderingEngine(declaredAutoVideoPlan: approvedVideoPlan)
+            }
+            resolvedCDNPreference = .automatic
+        } else {
+            resolvedCDNPreference = libraryStore.effectivePlaybackCDNPreference
+        }
         return PlayerStateViewModel(
-            videoURL: isAudioOnly ? nil : variant.videoURL, audioURL: listenAudioVariant?.url ?? variant.audioURL,
+            videoURL: resolvedVideoURL, audioURL: resolvedAudioURL,
             videoStream: isAudioOnly ? nil : variant.videoStream,
             audioStream: listenAudioVariant?.stream ?? variant.audioStream,
             advertisedAudio: (isAudioOnly || isOffline) ? [] : currentPlayURLData?.dash?.audio ?? [],
@@ -555,7 +614,7 @@ extension VideoDetailViewModel {
             durationHint: resumeDurationHint(for: selectedCID), resumeTime: resumeTime,
             startupResumePolicy: resumeTime > 0.25 ? .immediate : .deferred,
             dynamicRange: isAudioOnly ? .sdr : variant.dynamicRange,
-            cdnPreference: libraryStore.effectivePlaybackCDNPreference, requestedCDNPreference: libraryStore.playbackCDNPreference, metricsID: detail.bvid,
+            cdnPreference: resolvedCDNPreference, requestedCDNPreference: libraryStore.playbackCDNPreference, metricsID: detail.bvid,
             httpHeaders: isOffline ? [:] : BiliHLSManifestBuilder.httpHeaders(
                 referer: "https://www.bilibili.com/video/\(detail.bvid)", cookieHeader: sessionStore.cookieHeader()),
             artworkURL: isOffline ? offlineCoverURL : playbackTransitionCoverURL(),

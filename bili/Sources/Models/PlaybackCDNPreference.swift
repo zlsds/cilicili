@@ -319,6 +319,432 @@ enum PlaybackCDNPreference: String, CaseIterable, Identifiable, Codable, Sendabl
     }
 }
 
+nonisolated struct MPVDeclaredAutoHostHint: Equatable, Sendable {
+    let preference: PlaybackCDNPreference?
+    let isFresh: Bool
+    let ageSeconds: TimeInterval?
+
+    static let none = MPVDeclaredAutoHostHint(preference: nil, isFresh: false, ageSeconds: nil)
+}
+
+nonisolated enum MPVDeclaredAutoRouteMode: String, Equatable, Sendable {
+    case relayMulti
+    case relaySingleNoBackup
+    case directDeclared
+    case noDeclaredCandidates
+}
+
+/// Pure, immutable, declared-only route plan for MPV `.automatic` mode.
+/// Never synthesizes URLs, never rewrites host/path/query, and never crosses representations.
+nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
+    let orderedURLs: [URL]
+    let relayEligibleURLs: [URL]
+    let preferredHostMissing: Bool
+    let declaredCount: Int
+    let eligibleCount: Int
+    let mode: MPVDeclaredAutoRouteMode
+    let hintHost: String?
+    let hintAgeSeconds: TimeInterval?
+    let scopeSummary: String
+
+    var primaryURL: URL? { orderedURLs.first }
+    var backupURLs: [URL] { Array(orderedURLs.dropFirst()) }
+    var backupStateLabel: String {
+        mode == .relayMulti ? "declared" : "none"
+    }
+    var originHostLabel: String {
+        Self.hostOnlyLabel(primaryURL?.host)
+    }
+    var routeLogFields: String {
+        let hintAgeLabel = hintAgeSeconds.map { "\(Int($0.rounded()))s" } ?? "-"
+        return [
+            "preferredHostMissing=\(preferredHostMissing ? 1 : 0)",
+            "declaredCount=\(declaredCount)",
+            "declaredEligible=\(eligibleCount)",
+            "scope=\(scopeSummary)",
+            "hintAge=\(hintAgeLabel)",
+            "candidateCount=\(orderedURLs.count)",
+            "mode=\(mode.rawValue)",
+            "origin=\(originHostLabel)",
+        ].joined(separator: " ")
+    }
+
+    func anchored(at selectedURL: URL, isRelayEligible: (URL) -> Bool = { DASHAudioRecovery.accepts($0) })
+        -> MPVDeclaredAutoRoutePlan
+    {
+        guard orderedURLs.contains(selectedURL) else { return self }
+        if orderedURLs.first == selectedURL { return self }
+        let reordered = [selectedURL] + orderedURLs.filter { $0 != selectedURL }
+        let relayEligible = reordered.filter(isRelayEligible)
+        let updatedMode = Self.resolveMode(orderedURLs: reordered, relayEligibleURLs: relayEligible,
+                                           isRelayEligible: isRelayEligible)
+        return MPVDeclaredAutoRoutePlan(
+            orderedURLs: reordered,
+            relayEligibleURLs: relayEligible,
+            preferredHostMissing: preferredHostMissing,
+            declaredCount: declaredCount,
+            eligibleCount: eligibleCount,
+            mode: updatedMode,
+            hintHost: hintHost,
+            hintAgeSeconds: hintAgeSeconds,
+            scopeSummary: scopeSummary)
+    }
+
+    static func hostOnlyLabel(_ rawHost: String?) -> String {
+        guard let raw = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return "unknown"
+        }
+        let parsed = (URL(string: raw)?.host ?? URL(string: "https://\(raw)")?.host ?? raw)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            .lowercased()
+        guard !parsed.isEmpty else { return "unknown" }
+        let allowedSuffixes = [
+            ".bilivideo.com", ".bilivideo.cn", ".bilivideo.net",
+            ".biliapi.net", ".hdslb.com", ".acgvideo.com",
+        ]
+        if allowedSuffixes.contains(where: { parsed.hasSuffix($0) })
+            || PlaybackCDNPreference.akamaiSignedHosts.contains(parsed)
+        {
+            return parsed
+        }
+        return "other"
+    }
+
+    static func scopeSummary(for scope: PlaybackCDNRouteHealthScope) -> String {
+        "\(scope.networkClass)|\(scope.protocolFamily)|g\(scope.networkGeneration)"
+    }
+
+    private static func isUsableDeclaredURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              url.user == nil, url.password == nil,
+              let host = url.host, !host.isEmpty
+        else { return false }
+        return true
+    }
+
+    private static func resolveMode(
+        orderedURLs: [URL],
+        relayEligibleURLs: [URL],
+        isRelayEligible: (URL) -> Bool
+    ) -> MPVDeclaredAutoRouteMode {
+        guard let primary = orderedURLs.first else { return .noDeclaredCandidates }
+        guard isRelayEligible(primary) else { return .directDeclared }
+        return relayEligibleURLs.count >= 2 ? .relayMulti : .relaySingleNoBackup
+    }
+
+    static func resolve(
+        primary: URL?,
+        backups: [URL],
+        requestedPreference: PlaybackCDNPreference = .automatic,
+        hint: MPVDeclaredAutoHostHint = .none,
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
+        isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+        isRelayEligible: (URL) -> Bool = { DASHAudioRecovery.accepts($0) },
+        now: Date = Date()
+    ) -> MPVDeclaredAutoRoutePlan {
+        let rawCandidates = ([primary].compactMap { $0 } + backups).removingDuplicates()
+        let declared = rawCandidates.filter(isUsableDeclaredURL)
+        let scopeText = scopeSummary(for: scope)
+        let hintPreference = hint.isFresh ? hint.preference.flatMap { $0.isManualHost ? $0 : nil } : nil
+        let hintHostLabel = hintPreference.map { Self.hostOnlyLabel($0.host) }
+
+        guard !declared.isEmpty else {
+            return MPVDeclaredAutoRoutePlan(
+                orderedURLs: [],
+                relayEligibleURLs: [],
+                preferredHostMissing: hintPreference != nil,
+                declaredCount: 0,
+                eligibleCount: 0,
+                mode: .noDeclaredCandidates,
+                hintHost: hintHostLabel,
+                hintAgeSeconds: hint.ageSeconds,
+                scopeSummary: scopeText)
+        }
+
+        let lookupHealth: (URL) -> PlaybackCDNRouteHealthSummary = { url in
+            let host = url.host ?? ""
+            if let healthSummary {
+                return healthSummary(host, scope)
+            }
+            return PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope, now: now)
+        }
+
+        func rankSlice(_ slice: [URL]) -> [URL] {
+            guard slice.count > 1 else { return slice }
+            let entries = slice.enumerated().map { idx, url -> (index: Int, url: URL, tier: Int, score: Double) in
+                let summary = lookupHealth(url)
+                let tier: Int
+                if summary.isDegraded {
+                    tier = 2
+                } else if summary.isTrustedCandidate {
+                    tier = 0
+                } else {
+                    tier = 1
+                }
+                return (idx, url, tier, summary.score)
+            }
+            func sortGroup(_ items: [(index: Int, url: URL, tier: Int, score: Double)]) -> [URL] {
+                let sorted = items.sorted { lhs, rhs in
+                    if lhs.tier == 1 {
+                        return lhs.index < rhs.index
+                    }
+                    if abs(lhs.score - rhs.score) > 0.01 {
+                        return lhs.score < rhs.score
+                    }
+                    return lhs.index < rhs.index
+                }.map(\.url)
+                return isCellularNetwork
+                    ? CellularBiliTrafficCompatibility.prioritizedURLs(sorted, isCellularNetwork: true)
+                    : sorted
+            }
+            return sortGroup(entries.filter { $0.tier == 0 })
+                + sortGroup(entries.filter { $0.tier == 1 })
+                + sortGroup(entries.filter { $0.tier == 2 })
+        }
+
+        let ordered: [URL]
+        let preferredHostMissing: Bool
+        if requestedPreference == .automatic {
+            let clean = declared.filter { !$0.isPCDNOrMCDNURL }
+            let pcdn = declared.filter(\.isPCDNOrMCDNURL)
+            if let hintPreference {
+                let matchedClean = clean.filter { hintPreference.matchesHost($0.host) }
+                let matchedPCDN = pcdn.filter { hintPreference.matchesHost($0.host) }
+                let matchedAll = matchedClean + matchedPCDN
+                preferredHostMissing = matchedAll.isEmpty
+                let healthyMatchedClean = matchedClean.filter { !lookupHealth($0).isDegraded }
+                if !healthyMatchedClean.isEmpty {
+                    let remainingClean = clean.filter { !healthyMatchedClean.contains($0) }
+                    ordered = (healthyMatchedClean + rankSlice(remainingClean) + rankSlice(pcdn)).removingDuplicates()
+                } else if clean.isEmpty, !matchedPCDN.filter({ !lookupHealth($0).isDegraded }).isEmpty {
+                    let healthyMatchedPCDN = matchedPCDN.filter { !lookupHealth($0).isDegraded }
+                    let remainingPCDN = pcdn.filter { !healthyMatchedPCDN.contains($0) }
+                    ordered = (healthyMatchedPCDN + rankSlice(remainingPCDN)).removingDuplicates()
+                } else {
+                    ordered = (rankSlice(clean) + rankSlice(pcdn)).removingDuplicates()
+                }
+            } else {
+                preferredHostMissing = false
+                ordered = (rankSlice(clean) + rankSlice(pcdn)).removingDuplicates()
+            }
+        } else {
+            preferredHostMissing = false
+            ordered = declared
+        }
+
+        let relayEligible = ordered.filter(isRelayEligible)
+        let mode = resolveMode(orderedURLs: ordered, relayEligibleURLs: relayEligible, isRelayEligible: isRelayEligible)
+        return MPVDeclaredAutoRoutePlan(
+            orderedURLs: ordered,
+            relayEligibleURLs: relayEligible,
+            preferredHostMissing: preferredHostMissing,
+            declaredCount: declared.count,
+            eligibleCount: relayEligible.count,
+            mode: mode,
+            hintHost: hintHostLabel,
+            hintAgeSeconds: hint.ageSeconds,
+            scopeSummary: scopeText)
+    }
+}
+
+/// Builds PlayURL variants and listen-audio variants for MPV `.automatic` mode using strictly
+/// server-declared URLs, preserving quality/codec selection and independent video/audio routing.
+nonisolated enum MPVDeclaredAutoVariantBuilder {
+    static func playVariants(
+        from data: PlayURLData,
+        hint: MPVDeclaredAutoHostHint,
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        codecPreference: VideoCodecPreference,
+        requiresHardwareDecode: Bool,
+        prefersBackupAudioURL: Bool,
+        healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
+        isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+        now: Date = Date()
+    ) -> [PlayVariant] {
+        let bestAudio = data.dash?.bestAudioStream
+        let resolvedAudioURL = bestAudio.flatMap { audioStream in
+            resolveAudioURL(
+                for: audioStream,
+                hint: hint,
+                scope: scope,
+                prefersBackupAudioURL: prefersBackupAudioURL,
+                healthSummary: healthSummary,
+                isCellularNetwork: isCellularNetwork,
+                now: now)
+        }
+        let videosByQuality = Dictionary(grouping: data.dash?.video ?? [], by: { $0.id ?? 0 })
+        let descriptions = Dictionary(uniqueKeysWithValues: zip(data.acceptQuality ?? [], data.acceptDescription ?? []))
+        let supportByQuality = (data.supportFormats ?? []).reduce(into: [Int: PlaySupportFormat]()) { result, format in
+            if let q = format.quality, result[q] == nil { result[q] = format }
+        }
+        var orderedQualities = [Int]()
+        func appendQuality(_ q: Int?) { if let q, !orderedQualities.contains(q) { orderedQualities.append(q) } }
+        data.supportFormats?.forEach { appendQuality($0.quality) }
+        data.acceptQuality?.forEach(appendQuality)
+        data.dash?.video?.forEach { appendQuality($0.id) }
+        if orderedQualities.isEmpty { appendQuality(data.quality) }
+
+        var variants = [PlayVariant]()
+        for q in orderedQualities {
+            let support = supportByQuality[q]
+            let candidates = (videosByQuality[q] ?? []).filter(\.isHardwareDecodingCompatibleVideo)
+            guard let stream = DashStreamDispatcher.selectBestStream(from: candidates, preference: codecPreference),
+                  let videoURL = MPVDeclaredAutoRoutePlan.resolve(
+                    primary: URL(string: stream.baseURL),
+                    backups: stream.backupPlayURLs,
+                    requestedPreference: .automatic,
+                    hint: hint,
+                    scope: scope,
+                    healthSummary: healthSummary,
+                    isCellularNetwork: isCellularNetwork,
+                    now: now).primaryURL,
+                  let bestAudio,
+                  let audioURL = resolvedAudioURL
+            else { continue }
+            let rawTitle = support?.title ?? descriptions[q]
+            variants.append(
+                PlayVariant(
+                    quality: q, title: rawTitle ?? BiliVideoQuality.title(for: q),
+                    videoURL: videoURL, audioURL: audioURL,
+                    videoStream: stream, audioStream: bestAudio,
+                    codec: stream.codecLabel ?? support?.codecLabel,
+                    resolution: stream.resolutionLabel, frameRate: stream.frameRate, bandwidth: stream.bandwidth,
+                    isHDR: isHDR(quality: q, title: rawTitle), badge: support?.badge))
+        }
+        if (!requiresHardwareDecode || !variants.contains(where: \.isPlayable)), let durl = data.durl, !durl.isEmpty {
+            let q = data.quality ?? orderedQualities.first ?? 0
+            let support = supportByQuality[q]
+            let rawTitle = support?.title ?? descriptions[q]
+            let title = rawTitle ?? BiliVideoQuality.title(for: q)
+            for item in durl {
+                let backups = item.backupURL?.compactMap(URL.init(string:)) ?? []
+                guard let streamURL = MPVDeclaredAutoRoutePlan.resolve(
+                    primary: URL(string: item.url),
+                    backups: backups,
+                    requestedPreference: .automatic,
+                    hint: hint,
+                    scope: scope,
+                    healthSummary: healthSummary,
+                    isCellularNetwork: isCellularNetwork,
+                    now: now).primaryURL,
+                    !variants.contains(where: { $0.videoURL == streamURL })
+                else { continue }
+                variants.append(
+                    PlayVariant(
+                        quality: q, title: title, videoURL: streamURL, audioURL: nil,
+                        videoStream: nil, audioStream: nil,
+                        codec: support?.codecLabel, resolution: nil, frameRate: nil, bandwidth: nil,
+                        isHDR: isHDR(quality: q, title: rawTitle), badge: support?.badge))
+            }
+        }
+        for q in orderedQualities where q > 0 && !variants.contains(where: { $0.quality == q }) {
+            let support = supportByQuality[q]
+            let advertised = videosByQuality[q] ?? []
+            let rep = DashStreamDispatcher.selectBestStream(
+                from: advertised.filter { !requiresHardwareDecode || $0.isHardwareDecodingCompatibleVideo },
+                preference: codecPreference)
+            let rawTitle = support?.title ?? descriptions[q]
+            variants.append(
+                PlayVariant(
+                    quality: q, title: rawTitle ?? BiliVideoQuality.title(for: q),
+                    videoURL: nil, audioURL: nil, videoStream: rep, audioStream: nil,
+                    codec: rep?.codecLabel ?? support?.codecLabel,
+                    resolution: rep?.resolutionLabel, frameRate: rep?.frameRate, bandwidth: rep?.bandwidth,
+                    isHDR: isHDR(quality: q, title: rawTitle), badge: support?.badge,
+                    isAvailabilityPending: advertised.isEmpty))
+        }
+        return variants
+    }
+
+    static func videoListenAudioVariants(
+        from data: PlayURLData,
+        hint: MPVDeclaredAutoHostHint,
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        prefersBackupAudioURL: Bool,
+        healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
+        isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+        now: Date = Date()
+    ) -> [VideoListenAudioVariant] {
+        var seen = Set<String>()
+        return (data.dash?.audio ?? []).filter(\.isHardwareDecodingCompatibleAudio).compactMap { stream in
+            guard let url = resolveAudioURL(
+                for: stream,
+                hint: hint,
+                scope: scope,
+                prefersBackupAudioURL: prefersBackupAudioURL,
+                healthSummary: healthSummary,
+                isCellularNetwork: isCellularNetwork,
+                now: now)
+            else { return nil }
+            let variant = VideoListenAudioVariant(stream: stream, url: url)
+            return seen.insert(variant.id).inserted ? variant : nil
+        }.sorted {
+            $0.kind.sortRank != $1.kind.sortRank
+                ? $0.kind.sortRank < $1.kind.sortRank : ($0.stream.bandwidth ?? 0) > ($1.stream.bandwidth ?? 0)
+        }
+    }
+
+    static func resolveAudioURL(
+        for stream: DASHStream,
+        hint: MPVDeclaredAutoHostHint,
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        prefersBackupAudioURL: Bool,
+        healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
+        isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+        now: Date = Date()
+    ) -> URL? {
+        if prefersBackupAudioURL {
+            return declaredBackupFirstURLs(
+                primary: URL(string: stream.baseURL),
+                backups: stream.backupPlayURLs,
+                isCellularNetwork: isCellularNetwork).first
+        }
+        return MPVDeclaredAutoRoutePlan.resolve(
+            primary: URL(string: stream.baseURL),
+            backups: stream.backupPlayURLs,
+            requestedPreference: .automatic,
+            hint: hint,
+            scope: scope,
+            healthSummary: healthSummary,
+            isCellularNetwork: isCellularNetwork,
+            now: now).primaryURL
+    }
+
+    private static func declaredBackupFirstURLs(
+        primary: URL?, backups: [URL], isCellularNetwork: Bool
+    ) -> [URL] {
+        let uniqueBackups = backups.removingDuplicates().filter {
+            guard let scheme = $0.scheme?.lowercased(), scheme == "https" || scheme == "http",
+                  $0.user == nil, $0.password == nil, let host = $0.host, !host.isEmpty
+            else { return false }
+            return true
+        }
+        let primaryList = [primary].compactMap { $0 }.filter {
+            guard let scheme = $0.scheme?.lowercased(), scheme == "https" || scheme == "http",
+                  $0.user == nil, $0.password == nil, let host = $0.host, !host.isEmpty
+            else { return false }
+            return true
+        }
+        let ordered = (
+            uniqueBackups.filter { !$0.isPCDNOrMCDNURL }
+                + primaryList.filter { !$0.isPCDNOrMCDNURL }
+                + uniqueBackups.filter(\.isPCDNOrMCDNURL)
+                + primaryList.filter(\.isPCDNOrMCDNURL)
+        ).removingDuplicates()
+        return isCellularNetwork
+            ? CellularBiliTrafficCompatibility.prioritizedURLs(ordered, isCellularNetwork: true)
+            : ordered
+    }
+
+    private static func isHDR(quality: Int, title: String?) -> Bool {
+        quality == 129 || quality == 125 || quality == 126
+            || title?.localizedCaseInsensitiveContains("HDR") == true
+            || title?.localizedCaseInsensitiveContains("Vivid") == true
+            || title?.contains("杜比视界") == true
+    }
+}
+
 extension URL {
     fileprivate nonisolated var isUPGCXCodeURL: Bool { path.contains("/upgcxcode/") }
     fileprivate nonisolated var isAkamaiHost: Bool {

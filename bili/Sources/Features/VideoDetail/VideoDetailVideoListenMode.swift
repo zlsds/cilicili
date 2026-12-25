@@ -422,9 +422,18 @@ extension VideoDetailViewModel {
         return selectedVideoListenAudioVariant?.title ?? "自动降级"
     }
     func applyVideoListenAudioVariants(from data: PlayURLData) {
-        let variants = data.videoListenAudioVariants(
-            cdnPreference: libraryStore.effectivePlaybackCDNPreference,
-            prefersBackupAudioURL: libraryStore.prefersBackupAudioURL)
+        let variants: [VideoListenAudioVariant]
+        if libraryStore.playbackEnginePreference == .mpv, libraryStore.playbackCDNPreference == .automatic {
+            variants = MPVDeclaredAutoVariantBuilder.videoListenAudioVariants(
+                from: data,
+                hint: libraryStore.automaticPlaybackCDNHostHint(),
+                scope: .current(),
+                prefersBackupAudioURL: libraryStore.prefersBackupAudioURL)
+        } else {
+            variants = data.videoListenAudioVariants(
+                cdnPreference: libraryStore.effectivePlaybackCDNPreference,
+                prefersBackupAudioURL: libraryStore.prefersBackupAudioURL)
+        }
         let automaticStream = data.dash?.bestAudioStream
         videoListenAudioVariants = variants
         automaticVideoListenAudioVariantID = variants.first { $0.stream == automaticStream }?.id ?? variants.first?.id

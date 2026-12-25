@@ -930,18 +930,25 @@ nonisolated struct RecoveryRevealDiagnosticState: Sendable {
 
 nonisolated struct PlaybackRecoveryBaseline: Equatable, Sendable {
     enum BufferState: String, Sendable { case covered, uncovered, unknown }
+    enum BufferEvidenceSource: String, Sendable {
+        case avPlayerLoadedTimeRanges
+        case mpvDemuxerCacheAheadEstimate
+    }
     let sampleID, build: String
     let requestedTargetTime: Double?
     let mode, networkClass: String
     let bufferState: BufferState
     let bufferAheadSeconds: Double?
+    let bufferEvidence: BufferEvidenceSource
     init(sampleID: String = UUID().uuidString, build: String = "-", mode: String, networkClass: String,
-        targetTime: Double?, ranges: [PlayerBufferedRange]?) {
+        targetTime: Double?, ranges: [PlayerBufferedRange]?,
+        bufferEvidence: BufferEvidenceSource = .avPlayerLoadedTimeRanges) {
         self.sampleID = sampleID
         self.build = build
         requestedTargetTime = targetTime.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
         self.mode = mode
         self.networkClass = networkClass
+        self.bufferEvidence = bufferEvidence
         guard let targetTime, targetTime.isFinite, targetTime >= 0, let ranges else {
             bufferState = .unknown
             bufferAheadSeconds = nil
@@ -974,7 +981,7 @@ nonisolated struct PlaybackRecoveryBaseline: Equatable, Sendable {
             requestedTargetTime.map { String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), $0) } ?? "-"
         return "sampleID=\(sampleID) sampleBuild=\(build) mode=\(mode) networkClass=\(networkClass)"
             + " requestedTargetSeconds=\(target) targetLoadedRange=\(bufferState.rawValue) loadedAheadSeconds=\(ahead)"
-            + " bufferEvidence=avPlayerLoadedTimeRanges mediaCacheState=unknown"
+            + " bufferEvidence=\(bufferEvidence.rawValue) mediaCacheState=unknown"
     }
 }
 

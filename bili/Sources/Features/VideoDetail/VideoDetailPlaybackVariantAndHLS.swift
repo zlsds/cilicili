@@ -4,24 +4,37 @@ import OSLog
 nonisolated enum HLSVideoRenditionPlanner {
     static func progressiveFallbackVariant(
         startupVariant: PlayVariant, playURLData: PlayURLData?, cdnPreference: PlaybackCDNPreference,
-        codecPreference: VideoCodecPreference
+        codecPreference: VideoCodecPreference, declaredAutoHint: MPVDeclaredAutoHostHint? = nil
     ) -> PlayVariant? {
         guard let playURLData, startupVariant.audioURL != nil else { return nil }
-        return playURLData.playVariants(
-            cdnPreference: cdnPreference, codecPreference: codecPreference, requiresHardwareDecode: false
-        ).first {
+        let variants: [PlayVariant]
+        if let declaredAutoHint, cdnPreference == .automatic {
+            variants = MPVDeclaredAutoVariantBuilder.playVariants(
+                from: playURLData,
+                hint: declaredAutoHint,
+                scope: .current(),
+                codecPreference: codecPreference,
+                requiresHardwareDecode: false,
+                prefersBackupAudioURL: PlaybackAudioURLPolicy.stored())
+        } else {
+            variants = playURLData.playVariants(
+                cdnPreference: cdnPreference, codecPreference: codecPreference, requiresHardwareDecode: false)
+        }
+        return variants.first {
             $0.isPlayable && $0.isProgressiveFastStart && $0.quality == startupVariant.quality
                 && $0.id != startupVariant.id
         }
     }
     static func codecFallbackVariant(
         startupVariant: PlayVariant, playURLData: PlayURLData?, cdnPreference: PlaybackCDNPreference,
-        codecPreference: VideoCodecPreference, allowsHDRStartupFallback: Bool = false
+        codecPreference: VideoCodecPreference, allowsHDRStartupFallback: Bool = false,
+        declaredAutoHint: MPVDeclaredAutoHostHint? = nil
     ) -> PlayVariant? {
         guard
             let rendition = codecFallbackRenditions(
                 startupVariant: startupVariant, playURLData: playURLData, cdnPreference: cdnPreference,
-                codecPreference: codecPreference, limit: 1, allowsHDRStartupFallback: allowsHDRStartupFallback
+                codecPreference: codecPreference, limit: 1, allowsHDRStartupFallback: allowsHDRStartupFallback,
+                declaredAutoHint: declaredAutoHint
             ).first
         else { return nil }
         let dynamicRange = rendition.dynamicRange
@@ -35,7 +48,8 @@ nonisolated enum HLSVideoRenditionPlanner {
     }
     static func codecFallbackRenditions(
         startupVariant: PlayVariant, playURLData: PlayURLData?, cdnPreference: PlaybackCDNPreference,
-        codecPreference: VideoCodecPreference, limit: Int, allowsHDRStartupFallback: Bool = false
+        codecPreference: VideoCodecPreference, limit: Int, allowsHDRStartupFallback: Bool = false,
+        declaredAutoHint: MPVDeclaredAutoHostHint? = nil
     ) -> [PlayerVideoRenditionSource] {
         guard limit > 0, startupVariant.dynamicRange == .sdr || allowsHDRStartupFallback, let playURLData,
             let startupURL = startupVariant.videoURL, startupVariant.audioURL != nil,
@@ -48,11 +62,23 @@ nonisolated enum HLSVideoRenditionPlanner {
         let startupIsHighFrameRate = isHighFrameRate(
             quality: startupVariant.quality, title: startupVariant.title, badge: startupVariant.badge,
             frameRate: startupVariant.frameRate)
+        let scope = PlaybackCDNRouteHealthScope.current()
+        func resolvedURL(for stream: DASHStream) -> URL? {
+            if let declaredAutoHint, cdnPreference == .automatic {
+                return MPVDeclaredAutoRoutePlan.resolve(
+                    primary: URL(string: stream.baseURL),
+                    backups: stream.backupPlayURLs,
+                    requestedPreference: .automatic,
+                    hint: declaredAutoHint,
+                    scope: scope).primaryURL
+            }
+            return stream.playURL(cdnPreference: cdnPreference)
+        }
         var seenURLs = Set([startupURL])
         return (playURLData.dash?.video ?? []).filter { stream in
             guard stream.id == startupVariant.quality, stream.isHardwareDecodingCompatibleVideo,
                 fallbackFamilies.contains(stream.videoCodecFamily),
-                let url = stream.playURL(cdnPreference: cdnPreference), seenURLs.insert(url).inserted
+                let url = resolvedURL(for: stream), seenURLs.insert(url).inserted
             else { return false }
             return isHighFrameRate(
                 quality: startupVariant.quality, title: startupVariant.title, badge: startupVariant.badge,
@@ -62,7 +88,7 @@ nonisolated enum HLSVideoRenditionPlanner {
             let rIdx = order.firstIndex(of: rhs.videoCodecFamily) ?? Int.max
             return lIdx != rIdx ? lIdx < rIdx : (lhs.bandwidth ?? 0) > (rhs.bandwidth ?? 0)
         }.prefix(limit).compactMap { stream in
-            guard let url = stream.playURL(cdnPreference: cdnPreference) else { return nil }
+            guard let url = resolvedURL(for: stream) else { return nil }
             let range: BiliVideoDynamicRange =
                 stream.isDolbyVisionVideoCodec
                 ? .dolbyVision : (stream.videoCodecFamily == .h264 ? .sdr : startupVariant.dynamicRange)
@@ -387,7 +413,16 @@ extension VideoDetailViewModel {
     }
     var adaptiveStartupPreferredQuality: Int? { targetPlaybackPreferredQuality }
     func playVariants(from data: PlayURLData) -> [PlayVariant] {
-        data.playVariants(
+        if libraryStore.playbackEnginePreference == .mpv, libraryStore.playbackCDNPreference == .automatic {
+            return MPVDeclaredAutoVariantBuilder.playVariants(
+                from: data,
+                hint: libraryStore.automaticPlaybackCDNHostHint(),
+                scope: .current(),
+                codecPreference: libraryStore.videoCodecPreference,
+                requiresHardwareDecode: libraryStore.forceHardwareDecodeEnabled,
+                prefersBackupAudioURL: libraryStore.prefersBackupAudioURL)
+        }
+        return data.playVariants(
             cdnPreference: libraryStore.effectivePlaybackCDNPreference,
             codecPreference: libraryStore.videoCodecPreference,
             requiresHardwareDecode: libraryStore.forceHardwareDecodeEnabled,

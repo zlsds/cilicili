@@ -1244,6 +1244,36 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             recommendation: playbackCDNRecommendation(allowExpired: true),
             scope: .current())
     }
+    /// Read-only fresh probe hint strictly for MPV `.automatic` declared-only route selection.
+    /// Expired or degraded probe results never force-lock host selection.
+    func automaticPlaybackCDNHostHint(now: Date = Date()) -> MPVDeclaredAutoHostHint {
+        guard let snapshot = playbackCDNProbeSnapshotForCurrentContext else {
+            return .none
+        }
+        let snapshotAge = max(0, now.timeIntervalSince(snapshot.probedAt))
+        guard !snapshot.isExpired(now: now, freshnessInterval: playbackCDNProbeRefreshInterval) else {
+            return MPVDeclaredAutoHostHint(preference: nil, isFresh: false, ageSeconds: snapshotAge)
+        }
+        let fresh = snapshot.freshActionableResults(at: now)
+        let winningResult: PlaybackCDNProbeResult?
+        if let recommended = snapshot.recommendedPreference,
+           let matched = fresh.first(where: { $0.preference == recommended })
+        {
+            winningResult = matched
+        } else {
+            winningResult = fresh.first
+        }
+        guard let result = winningResult, result.preference != .automatic else {
+            return MPVDeclaredAutoHostHint(preference: nil, isFresh: true, ageSeconds: snapshotAge)
+        }
+        let age = max(0, now.timeIntervalSince(result.verifiedAt ?? snapshot.probedAt))
+        if let host = result.preference.host,
+           PlaybackCDNRouteHealthStore.shared.hasDegradedServingEvidence(host: host, scope: .current(), now: now)
+        {
+            return MPVDeclaredAutoHostHint(preference: nil, isFresh: true, ageSeconds: age)
+        }
+        return MPVDeclaredAutoHostHint(preference: result.preference, isFresh: true, ageSeconds: age)
+    }
     func beginPlaybackCDNProbe() -> PlaybackCDNProbeContext {
         playbackCDNProbeEpochGate.makeContext(
             contextKey: currentPlaybackCDNProbeContextKey,

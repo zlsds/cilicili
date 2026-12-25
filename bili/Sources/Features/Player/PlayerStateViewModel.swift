@@ -3580,7 +3580,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
             sampleID: sampleID, build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-",
             mode: mode, networkClass: String(describing: PlaybackEnvironment.current.networkClass),
             targetTime: targetTime,
-            ranges: snapshot?.bufferObservationAvailable == true ? snapshot?.bufferedRanges : nil)
+            ranges: snapshot?.bufferObservationAvailable == true ? snapshot?.bufferedRanges : nil,
+            bufferEvidence: isUsingMPVEngine ? .mpvDemuxerCacheAheadEstimate : .avPlayerLoadedTimeRanges)
     }
     private func recordManualResumePlayRequest() {
         guard var timing = manualResumeRecoveryTiming, let pauseToPlay = timing.beginPlay(at: CACurrentMediaTime())

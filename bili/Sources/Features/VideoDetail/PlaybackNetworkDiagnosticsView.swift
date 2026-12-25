@@ -116,14 +116,70 @@ enum PlaybackNetworkDiagnosticFormat {
         guard let source else { return "未获取" }
         return sourceTitles[source] ?? source
     }
-    static func playbackURLPreferenceSummary(_ snapshot: PlaybackURLPreferenceSnapshot) -> String {
-        "\(snapshot.networkTitle) · \(playbackURLThroughputText(snapshot.averageKilobytesPerSecond)) · 失败 \(snapshot.failureRatePercent)% · \(snapshot.attemptCount) 样本 · \(snapshot.lastUpdatedAt.formatted(date: .abbreviated, time: .shortened))"
+    nonisolated static let shortPrefixProbeSectionTitle = "短前缀探测排行（512KB/128KB 探测，非长流真实播放）"
+    nonisolated static let shortPrefixProbeHostRowTitle = "当前 Host 短前缀探测历史"
+    nonisolated static let shortPrefixProbeNoticeText =
+        "来自 PlaybackURLPreferenceScores 的 512KB/256KB（视频）及 128KB（音频）短前缀 Range 探测与历史记录，并非 MPV 长流真实播放；仅作候选排序参考。"
+    nonisolated static let liveRouteHealthRowTitle = "当前 Host 实时播放健康"
+    nonisolated static let historicalHLSBridgeSectionTitle = "历史 HLSBridge 线路"
+    nonisolated static let historicalHLSBridgeNoticeText = "来自 HLSSourceScores-v2 历史记录，不代表当前 MPV 实时长流状态。"
+    nonisolated static let historicalEntryStalenessThreshold: TimeInterval = 30 * 60
+    private nonisolated struct PersistedHLSScoreTimestamp: Decodable { let date: Date }
+    nonisolated static func formattedAge(_ date: Date, now: Date = Date()) -> String {
+        let age = now.timeIntervalSince(date)
+        guard age.isFinite, age >= 0 else { return "刚刚" }
+        let seconds = Int(age.rounded())
+        if seconds < 60 { return "\(seconds) 秒前" }
+        let minutes = seconds / 60
+        if minutes < 60 { return "\(minutes) 分钟前" }
+        let hours = minutes / 60
+        if hours < 48 { return "\(hours) 小时前" }
+        return "\(hours / 24) 天前"
     }
-    static func hlsBridgeSourceSummary(_ snapshot: HLSBridgeSourceDiagnosticsSnapshot) -> String {
+    nonisolated static func isHistoricalEntryStale(_ date: Date?, now: Date = Date()) -> Bool {
+        guard let date else { return true }
+        return now.timeIntervalSince(date) >= historicalEntryStalenessThreshold
+    }
+    nonisolated static func loadHLSBridgeSourceScoreDates(
+        networkKey: String, directory: URL? = nil
+    ) -> [String: Date] {
+        let baseDirectory = directory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let fileURL = baseDirectory.appendingPathComponent("HLSSourceScores-v2.json")
+        guard let data = try? Data(contentsOf: fileURL),
+            let scores = try? JSONDecoder.bili.decode([String: PersistedHLSScoreTimestamp].self, from: data)
+        else { return [:] }
+        let prefix = "\(networkKey)|"
+        var datesByHost: [String: Date] = [:]
+        for (key, entry) in scores where key.hasPrefix(prefix) {
+            let host = String(key.dropFirst(prefix.count)).lowercased()
+            if !host.isEmpty { datesByHost[host] = entry.date }
+        }
+        return datesByHost
+    }
+    nonisolated static func playbackURLPreferenceSummary(
+        _ snapshot: PlaybackURLPreferenceSnapshot, now: Date = Date()
+    ) -> String {
+        let ageText = formattedAge(snapshot.lastUpdatedAt, now: now)
+        let freshness = isHistoricalEntryStale(snapshot.lastUpdatedAt, now: now) ? "历史记录 · \(ageText)" : "最近 \(ageText)"
+        return "\(snapshot.networkTitle) · \(playbackURLThroughputText(snapshot.averageKilobytesPerSecond)) · 失败 \(snapshot.failureRatePercent)% · \(snapshot.attemptCount) 样本 · 短前缀探测 · \(freshness) · \(snapshot.lastUpdatedAt.formatted(date: .abbreviated, time: .shortened))"
+    }
+    nonisolated static func hlsBridgeSourceSummary(
+        _ snapshot: HLSBridgeSourceDiagnosticsSnapshot, lastUpdatedAt: Date? = nil, now: Date = Date()
+    ) -> String {
+        let attemptCount = snapshot.successCount + snapshot.failureCount
+        let failureRatePercent =
+            attemptCount > 0 ? Int((Double(snapshot.failureCount) / Double(attemptCount) * 100).rounded()) : 0
         var parts = [
-            playbackURLThroughputText(snapshot.averageKilobytesPerSecond), "失败 \(snapshot.failureRatePercent)%",
-            "\(snapshot.attemptCount) 样本",
+            playbackURLThroughputText(snapshot.averageKilobytesPerSecond), "失败 \(failureRatePercent)%",
+            "\(attemptCount) 样本",
         ]
+        if let lastUpdatedAt {
+            let ageText = formattedAge(lastUpdatedAt, now: now)
+            parts.append(isHistoricalEntryStale(lastUpdatedAt, now: now) ? "历史记录 · \(ageText)" : "最近 \(ageText)")
+            parts.append(lastUpdatedAt.formatted(date: .abbreviated, time: .shortened))
+        } else {
+            parts.append("历史记录（无时间戳）")
+        }
         if snapshot.isSessionAvoided {
             parts.append(
                 "避让 \(snapshot.avoidanceReason ?? "-") 至 \(snapshot.avoidanceExpiresAt.map { $0.formatted(date: .omitted, time: .shortened) } ?? "-")"
@@ -131,7 +187,37 @@ enum PlaybackNetworkDiagnosticFormat {
         }
         return parts.joined(separator: " · ")
     }
-    static func playbackURLThroughputText(_ kilobytesPerSecond: Int) -> String {
+    nonisolated static func routeHealthSummary(_ summary: PlaybackCDNRouteHealthSummary) -> String {
+        guard summary.trustedSamples > 0 else {
+            return "暂无实时播放健康样本（需长流真实播放累积）"
+        }
+        var parts = [
+            "样本 \(summary.trustedSamples)",
+            "近期失败 \(summary.recentFailures)",
+            "良好启动 \(summary.goodStartups)",
+            "慢启动 \(summary.slowStartups)",
+            "卡顿 \(summary.bufferingEvents)（近期 \(summary.recentBufferingEvents)）",
+        ]
+        if let averageMS = summary.averageStartupMilliseconds {
+            parts.append("启动均值 \(averageMS) ms")
+        }
+        if summary.isDegraded {
+            parts.append("已降级")
+        } else if summary.isTrustedCandidate {
+            parts.append("可信候选")
+        } else {
+            parts.append("观察中")
+        }
+        return parts.joined(separator: " · ")
+    }
+    nonisolated static func probeFreshnessSummary(
+        _ snapshot: PlaybackCDNProbeSnapshot, freshnessInterval: TimeInterval, now: Date = Date()
+    ) -> String {
+        let ageText = formattedAge(snapshot.probedAt, now: now)
+        let isExpired = snapshot.isExpired(now: now, freshnessInterval: freshnessInterval)
+        return isExpired ? "已过期（仅展示参考）· \(ageText)" : "有效（测速提示）· \(ageText)"
+    }
+    nonisolated static func playbackURLThroughputText(_ kilobytesPerSecond: Int) -> String {
         guard kilobytesPerSecond > 0 else { return "吞吐 -" }
         return kilobytesPerSecond >= 1024
             ? String(format: "%.1f MB/s", Double(kilobytesPerSecond) / 1024) : "\(kilobytesPerSecond) KB/s"
@@ -285,6 +371,8 @@ struct PlaybackNetworkDiagnosticsSheet: View {
     @State private var cacheSummary: ResourceCacheSummary?
     @State private var playbackURLPreferenceSnapshots: [PlaybackURLPreferenceSnapshot] = []
     @State private var hlsBridgeSourceSnapshots: [HLSBridgeSourceDiagnosticsSnapshot] = []
+    @State private var hlsBridgeSourceUpdatedDates: [String: Date] = [:]
+    @State private var cachedRouteHealthSummary: PlaybackCDNRouteHealthSummary?
     init(
         diagnosticsStore: VideoDetailNetworkDiagnosticsRenderStore, relatedStore: VideoDetailRelatedRenderStore,
         libraryStore: LibraryStore
@@ -305,6 +393,10 @@ struct PlaybackNetworkDiagnosticsSheet: View {
         guard let host = variant?.videoURL?.host?.lowercased() else { return nil }
         return playbackURLPreferenceSnapshots.first { $0.host == host }
             ?? PlaybackURLPreferenceStore.shared.snapshot(forHost: host)
+    }
+    private var currentHostRouteHealth: PlaybackCDNRouteHealthSummary? {
+        guard let host = variant?.videoURL?.host?.lowercased(), !host.isEmpty else { return nil }
+        return cachedRouteHealthSummary?.host == host ? cachedRouteHealthSummary : nil
     }
     var body: some View {
         let env = PlaybackEnvironment.current
@@ -382,16 +474,30 @@ struct PlaybackNetworkDiagnosticsSheet: View {
             if libraryStore.playbackCDNPreference == .automatic {
                 diagnosticRow("测速参考", libraryStore.automaticPlaybackCDNRecommendation?.title ?? "暂无可用推荐")
             }
+            if let snap = libraryStore.playbackCDNProbeSnapshotForCurrentContext {
+                diagnosticRow(
+                    "测速提示时效",
+                    PlaybackNetworkDiagnosticFormat.probeFreshnessSummary(
+                        snap, freshnessInterval: libraryStore.playbackCDNProbeRefreshInterval))
+            }
             diagnosticRow("已选视频 Host", routeAttribution.selectedVideoText)
             if variant?.audioURL != nil { diagnosticRow("已选音频 Host", routeAttribution.selectedAudioText) }
             diagnosticRow("实际视频 CDN", routeAttribution.servingVideoText)
             if variant?.audioURL != nil { diagnosticRow("实际音频 CDN", routeAttribution.servingAudioText) }
+            if let routeHealth = currentHostRouteHealth {
+                diagnosticMultilineRow(
+                    PlaybackNetworkDiagnosticFormat.liveRouteHealthRowTitle,
+                    PlaybackNetworkDiagnosticFormat.routeHealthSummary(routeHealth))
+            }
             if let currentHostSnapshot {
                 diagnosticMultilineRow(
-                    "当前 Host 历史", PlaybackNetworkDiagnosticFormat.playbackURLPreferenceSummary(currentHostSnapshot))
+                    PlaybackNetworkDiagnosticFormat.shortPrefixProbeHostRowTitle,
+                    PlaybackNetworkDiagnosticFormat.playbackURLPreferenceSummary(currentHostSnapshot))
             }
             if !playbackURLPreferenceSnapshots.isEmpty {
                 DisclosureGroup {
+                    Text(PlaybackNetworkDiagnosticFormat.shortPrefixProbeNoticeText)
+                        .font(.caption2).foregroundStyle(.secondary).padding(.vertical, 2)
                     ForEach(playbackURLPreferenceSnapshots.prefix(6)) { snap in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 8) {
@@ -405,16 +511,18 @@ struct PlaybackNetworkDiagnosticsSheet: View {
                         }.padding(.vertical, 3)
                     }
                 } label: {
-                    Label("真实播放排行", systemImage: "list.bullet.rectangle")
+                    Label(PlaybackNetworkDiagnosticFormat.shortPrefixProbeSectionTitle, systemImage: "list.bullet.rectangle")
                 }
             }
         }
     }
     @ViewBuilder private var hlsBridgeSection: some View {
         if variant?.audioURL != nil {
-            Section("HLSBridge") {
+            Section {
+                Text(PlaybackNetworkDiagnosticFormat.historicalHLSBridgeNoticeText)
+                    .font(.caption2).foregroundStyle(.secondary)
                 if hlsBridgeSourceSnapshots.isEmpty {
-                    Text("等待 HLSBridge 线路样本").font(.caption).foregroundStyle(.secondary)
+                    Text("暂无历史 HLSBridge 线路样本").font(.caption).foregroundStyle(.secondary)
                 } else {
                     ForEach(hlsBridgeSourceSnapshots.prefix(8)) { snap in
                         VStack(alignment: .leading, spacing: 4) {
@@ -427,12 +535,17 @@ struct PlaybackNetworkDiagnosticsSheet: View {
                                     .caption.monospacedDigit()
                                 ).foregroundStyle(.secondary)
                             }
-                            Text(PlaybackNetworkDiagnosticFormat.hlsBridgeSourceSummary(snap)).font(.caption2)
+                            Text(
+                                PlaybackNetworkDiagnosticFormat.hlsBridgeSourceSummary(
+                                    snap, lastUpdatedAt: hlsBridgeSourceUpdatedDates[snap.host.lowercased()])
+                            ).font(.caption2)
                                 .foregroundStyle(snap.isSessionAvoided || snap.failureCount > 0 ? .orange : .secondary)
                                 .lineLimit(2)
                         }.padding(.vertical, 3)
                     }
                 }
+            } header: {
+                Text(PlaybackNetworkDiagnosticFormat.historicalHLSBridgeSectionTitle)
             }
         }
     }
@@ -579,7 +692,10 @@ struct PlaybackNetworkDiagnosticsSheet: View {
             if let snapshot = libraryStore.playbackCDNProbeSnapshotForCurrentContext {
                 let isExpired = snapshot.isExpired(freshnessInterval: libraryStore.playbackCDNProbeRefreshInterval)
                 diagnosticRow("测速时间", snapshot.probedAt.formatted(date: .abbreviated, time: .shortened))
-                diagnosticRow("有效状态", isExpired ? "已过期" : "有效")
+                diagnosticRow(
+                    "有效状态",
+                    PlaybackNetworkDiagnosticFormat.probeFreshnessSummary(
+                        snapshot, freshnessInterval: libraryStore.playbackCDNProbeRefreshInterval))
                 diagnosticRow("测速参考", snapshot.recommendedPreference?.title ?? "暂无参考")
                 diagnosticRow("测速模式", snapshot.isWeakReferenceOnly ? "Host 裸探测弱参考" : "真实播放 URL 优先")
                 if let rec = snapshot.recommendedPreference, let res = snapshot.result(for: rec) {
@@ -663,20 +779,29 @@ struct PlaybackNetworkDiagnosticsSheet: View {
         {
             lines.append("外部媒体线路：当前使用，可能是没有 B站候选或播放兜底；请以运营商账单为准。")
         }
+        if let host = variant?.videoURL?.host?.lowercased(), !host.isEmpty {
+            let routeHealth =
+                currentHostRouteHealth
+                ?? PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: PlaybackCDNRouteHealthScope.current())
+            lines.append(
+                "\(PlaybackNetworkDiagnosticFormat.liveRouteHealthRowTitle)：\(PlaybackNetworkDiagnosticFormat.routeHealthSummary(routeHealth))"
+            )
+        }
         if let currentHostSnapshot {
             lines.append(
-                "当前 Host 历史：\(PlaybackNetworkDiagnosticFormat.playbackURLPreferenceSummary(currentHostSnapshot))")
+                "\(PlaybackNetworkDiagnosticFormat.shortPrefixProbeHostRowTitle)：\(PlaybackNetworkDiagnosticFormat.playbackURLPreferenceSummary(currentHostSnapshot))"
+            )
         }
         if !playbackURLPreferenceSnapshots.isEmpty {
-            lines.append("真实播放排行：")
+            lines.append("\(PlaybackNetworkDiagnosticFormat.shortPrefixProbeSectionTitle)：")
             lines += playbackURLPreferenceSnapshots.prefix(6).map {
                 "  \($0.host) · \(PlaybackNetworkDiagnosticFormat.playbackURLPreferenceSummary($0))"
             }
         }
         if !hlsBridgeSourceSnapshots.isEmpty {
-            lines.append("HLSBridge 线路：")
+            lines.append("\(PlaybackNetworkDiagnosticFormat.historicalHLSBridgeSectionTitle)（HLSSourceScores-v2，非当前 MPV 实时长流）：")
             lines += hlsBridgeSourceSnapshots.prefix(8).map {
-                "  #\($0.order) \($0.host) · \(PlaybackNetworkDiagnosticFormat.hlsBridgeSourceSummary($0))"
+                "  #\($0.order) \($0.host) · \(PlaybackNetworkDiagnosticFormat.hlsBridgeSourceSummary($0, lastUpdatedAt: hlsBridgeSourceUpdatedDates[$0.host.lowercased()]))"
             }
         }
         lines += [
@@ -776,6 +901,7 @@ struct PlaybackNetworkDiagnosticsSheet: View {
         if let snap = libraryStore.playbackCDNProbeSnapshotForCurrentContext {
             lines += [
                 "测速时间：\(snap.probedAt.formatted(date: .abbreviated, time: .shortened))",
+                "测速提示时效：\(PlaybackNetworkDiagnosticFormat.probeFreshnessSummary(snap, freshnessInterval: libraryStore.playbackCDNProbeRefreshInterval))",
                 "测速参考：\(snap.recommendedPreference?.title ?? "暂无参考")",
                 "测速模式：\(snap.isWeakReferenceOnly ? "Host 裸探测弱参考" : "真实播放 URL 优先")",
                 "测速是否过期：\(snap.isExpired(freshnessInterval: libraryStore.playbackCDNProbeRefreshInterval) ? "是" : "否")",
@@ -856,6 +982,19 @@ struct PlaybackNetworkDiagnosticsSheet: View {
         isProbingPlaybackCDN = false
     }
     private func refreshHLSBridgeSources() async {
+        let networkKey = PlaybackEnvironment.current.networkClass.performanceSampleKey
+        let host = variant?.videoURL?.host?.lowercased()
+        let scope = PlaybackCDNRouteHealthScope.current()
+        async let scoreDates = Task.detached(priority: .utility) {
+            PlaybackNetworkDiagnosticFormat.loadHLSBridgeSourceScoreDates(networkKey: networkKey)
+        }.value
+        async let routeHealth = Task.detached(priority: .utility) { () -> PlaybackCDNRouteHealthSummary? in
+            guard let host, !host.isEmpty else { return nil }
+            return PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope)
+        }.value
+        let (loadedDates, loadedHealth) = await (scoreDates, routeHealth)
+        hlsBridgeSourceUpdatedDates = loadedDates
+        cachedRouteHealthSummary = loadedHealth
         guard let variant else {
             hlsBridgeSourceSnapshots = []
             return

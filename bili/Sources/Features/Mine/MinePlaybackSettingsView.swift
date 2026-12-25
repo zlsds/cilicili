@@ -523,11 +523,11 @@ struct MinePlaybackSettingsView: View {
         if let bestSnapshot = playbackURLPreferenceSnapshots.first {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    MineSettingsLabel("真实播放优先").font(.caption.weight(.semibold))
+                    MineSettingsLabel("短前缀探测参考（非长流）").font(.caption.weight(.semibold))
                     Spacer(minLength: 8)
                     Text(bestSnapshot.host).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1)
                 }
-                Text("根据 AVPlayer 实际码率、传输耗时和新增 stall，在接口候选地址内自动修正 CDN Host 排序。").font(.caption2).foregroundStyle(
+                Text(PlaybackNetworkDiagnosticFormat.shortPrefixProbeNoticeText).font(.caption2).foregroundStyle(
                     .secondary)
                 DisclosureGroup(isExpanded: $isShowingPlaybackURLPreferenceDetails) {
                     VStack(alignment: .leading, spacing: 8) {
@@ -537,6 +537,10 @@ struct MinePlaybackSettingsView: View {
                                 kbps <= 0
                                 ? "吞吐 -"
                                 : (kbps >= 1024 ? String(format: "%.1f MB/s", Double(kbps) / 1024) : "\(kbps) KB/s")
+                            let ageText = PlaybackNetworkDiagnosticFormat.formattedAge(snapshot.lastUpdatedAt)
+                            let freshness =
+                                PlaybackNetworkDiagnosticFormat.isHistoricalEntryStale(snapshot.lastUpdatedAt)
+                                ? "历史记录 · \(ageText)" : "最近 \(ageText)"
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 8) {
                                     Text(snapshot.host).font(.caption.monospaced()).lineLimit(1)
@@ -550,13 +554,13 @@ struct MinePlaybackSettingsView: View {
                                     Text("\(snapshot.attemptCount) 样本")
                                 }.font(.caption2).foregroundStyle(snapshot.failureCount > 0 ? .orange : .secondary)
                                     .lineLimit(1)
-                                Text("最近 \(snapshot.lastUpdatedAt.formatted(date: .abbreviated, time: .shortened))")
+                                Text("\(freshness) · \(snapshot.lastUpdatedAt.formatted(date: .abbreviated, time: .shortened))")
                                     .font(.caption2).foregroundStyle(.secondary)
                             }.padding(.vertical, 3)
                         }
                     }.padding(.top, 4)
                 } label: {
-                    MineSettingsLabel("真实播放排行").font(.caption)
+                    MineSettingsLabel(PlaybackNetworkDiagnosticFormat.shortPrefixProbeSectionTitle).font(.caption)
                 }
             }.padding(.vertical, 2)
         }
