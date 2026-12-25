@@ -15,8 +15,7 @@ import UIKit
     let usesFullscreenLayout, usesDuoFoldedHorizontalBounds: Bool
     static func standardPlayerHeight(forWidth width: CGFloat) -> CGFloat { (max(width, 0) * 9 / 16).rounded() }
     static func supportsInteractiveCollapse(videoAspectRatio: CGFloat, isPlaybackActive: Bool = false) -> Bool {
-        videoAspectRatio > 0 && isPlaybackActive
-            && (videoAspectRatio < 0.9 || usesFullWidthAspectRatioVideo(videoAspectRatio: videoAspectRatio))
+        videoAspectRatio > 0 && isPlaybackActive && videoAspectRatio < 0.9
     }
     static func usesFullWidthAspectRatioVideo(videoAspectRatio: CGFloat) -> Bool {
         videoAspectRatio.isFinite && videoAspectRatio >= 1 && videoAspectRatio < 16.0 / 9
@@ -42,8 +41,16 @@ import UIKit
         return max(standard, min(proposed, maximum))
     }
     static func minimumPlayerHeight(
-        forWidth width: CGFloat, isPlaybackActive _: Bool, videoAspectRatio _: CGFloat = 16.0 / 9
-    ) -> CGFloat { standardPlayerHeight(forWidth: width) }
+        forWidth width: CGFloat, isPlaybackActive _: Bool, videoAspectRatio: CGFloat = 16.0 / 9
+    ) -> CGFloat {
+        // A full-width 4:3 (or square/3:2) picture already consumes its exact
+        // aspect-fit height. Shrinking the stage would introduce side bars.
+        // Keep its geometry while the detail content scrolls independently.
+        if usesFullWidthAspectRatioVideo(videoAspectRatio: videoAspectRatio) {
+            return max(width, 0) / videoAspectRatio
+        }
+        return standardPlayerHeight(forWidth: width)
+    }
     static func resolvedPlayerHeight(
         bounds: CGSize, videoAspectRatio: CGFloat, currentPlayerHeight: CGFloat?, isPlaybackActive: Bool
     ) -> CGFloat {
