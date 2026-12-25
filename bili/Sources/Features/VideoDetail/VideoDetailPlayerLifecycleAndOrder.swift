@@ -582,17 +582,14 @@ extension VideoDetailViewModel {
                 }
             }
             if let audioStream = listenAudioVariant?.stream ?? variant.audioStream {
-                let baseAudioPlan = MPVDeclaredAutoRoutePlan.resolve(
-                    primary: URL(string: audioStream.baseURL),
-                    backups: audioStream.backupPlayURLs,
-                    requestedPreference: .automatic,
+                let orderedAudioURLs = MPVDeclaredAutoVariantBuilder.orderedAudioURLs(
+                    for: audioStream,
                     hint: hint,
-                    scope: scope)
-                if let candidate = resolvedAudioURL, baseAudioPlan.orderedURLs.contains(candidate) {
-                    resolvedAudioURL = candidate
-                } else {
-                    resolvedAudioURL = baseAudioPlan.primaryURL
-                }
+                    scope: scope,
+                    prefersBackupAudioURL: libraryStore.prefersBackupAudioURL,
+                    avoidedHosts: libraryStore.liveFailedRealProbeHosts(),
+                    preferredHealthyVideoHost: resolvedVideoURL?.host)
+                resolvedAudioURL = orderedAudioURLs.first
             }
             if let mpvEngine = resolvedEngine as? MPVPlayerRenderingEngine {
                 mpvEngine.configureDeclaredAutoVideoPlan(approvedVideoPlan)

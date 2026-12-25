@@ -831,11 +831,15 @@ extension VideoDetailViewModel {
         let declaredAutoHint: MPVDeclaredAutoHostHint? = usesMPVAutoDeclared
             ? libraryStore.automaticPlaybackCDNHostHint()
             : nil
+        let avoidedAudioHosts: Set<String> = usesMPVAutoDeclared
+            ? libraryStore.liveFailedRealProbeHosts()
+            : []
         if let progressive = HLSVideoRenditionPlanner.progressiveFallbackVariant(
             startupVariant: failedVariant, playURLData: currentPlayURLData,
             cdnPreference: cdnPreference,
             codecPreference: libraryStore.videoCodecPreference,
-            declaredAutoHint: declaredAutoHint), !failedPlayVariantIDs.contains(progressive.id)
+            declaredAutoHint: declaredAutoHint,
+            avoidedAudioHosts: avoidedAudioHosts), !failedPlayVariantIDs.contains(progressive.id)
         {
             return progressive
         }

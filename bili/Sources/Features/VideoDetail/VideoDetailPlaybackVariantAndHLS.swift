@@ -4,7 +4,8 @@ import OSLog
 nonisolated enum HLSVideoRenditionPlanner {
     static func progressiveFallbackVariant(
         startupVariant: PlayVariant, playURLData: PlayURLData?, cdnPreference: PlaybackCDNPreference,
-        codecPreference: VideoCodecPreference, declaredAutoHint: MPVDeclaredAutoHostHint? = nil
+        codecPreference: VideoCodecPreference, declaredAutoHint: MPVDeclaredAutoHostHint? = nil,
+        avoidedAudioHosts: Set<String> = []
     ) -> PlayVariant? {
         guard let playURLData, startupVariant.audioURL != nil else { return nil }
         let variants: [PlayVariant]
@@ -15,7 +16,8 @@ nonisolated enum HLSVideoRenditionPlanner {
                 scope: .current(),
                 codecPreference: codecPreference,
                 requiresHardwareDecode: false,
-                prefersBackupAudioURL: PlaybackAudioURLPolicy.stored())
+                prefersBackupAudioURL: PlaybackAudioURLPolicy.stored(),
+                avoidedAudioHosts: avoidedAudioHosts)
         } else {
             variants = playURLData.playVariants(
                 cdnPreference: cdnPreference, codecPreference: codecPreference, requiresHardwareDecode: false)
@@ -420,7 +422,8 @@ extension VideoDetailViewModel {
                 scope: .current(),
                 codecPreference: libraryStore.videoCodecPreference,
                 requiresHardwareDecode: libraryStore.forceHardwareDecodeEnabled,
-                prefersBackupAudioURL: libraryStore.prefersBackupAudioURL)
+                prefersBackupAudioURL: libraryStore.prefersBackupAudioURL,
+                avoidedAudioHosts: libraryStore.liveFailedRealProbeHosts())
         }
         return data.playVariants(
             cdnPreference: libraryStore.effectivePlaybackCDNPreference,

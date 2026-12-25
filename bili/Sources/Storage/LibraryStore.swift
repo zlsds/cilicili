@@ -1352,6 +1352,29 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         }
         return resolved
     }
+    /// Returns lowercased hosts that failed a real-URL probe in the current live network context.
+    /// Persisted historical snapshots are excluded; invalidated whenever networkGeneration or context changes.
+    func liveFailedRealProbeHosts(now: Date = Date()) -> Set<String> {
+        invalidateActiveProbeHintIfContextChanged()
+        guard let live = liveProbeSnapshotRecord,
+              !live.snapshot.isExpired(now: now, freshnessInterval: playbackCDNProbeRefreshInterval)
+        else { return [] }
+        var hosts = Set<String>()
+        for result in live.snapshot.results
+        where result.probeMode == .realPlaybackURL && !result.didSucceed && result.isCandidateCompatible {
+            if let probed = result.probedHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !probed.isEmpty
+            {
+                hosts.insert(probed)
+            }
+            if let prefHost = result.preference.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !prefHost.isEmpty
+            {
+                hosts.insert(prefHost)
+            }
+        }
+        return hosts
+    }
     func beginPlaybackCDNProbeAttempt() -> PlaybackCDNProbeAttemptToken {
         invalidateActiveProbeHintIfContextChanged()
         let contextKey = currentPlaybackCDNProbeContextKey

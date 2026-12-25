@@ -588,21 +588,12 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         codecPreference: VideoCodecPreference,
         requiresHardwareDecode: Bool,
         prefersBackupAudioURL: Bool,
+        avoidedAudioHosts: Set<String> = [],
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         now: Date = Date()
     ) -> [PlayVariant] {
         let bestAudio = data.dash?.bestAudioStream
-        let resolvedAudioURL = bestAudio.flatMap { audioStream in
-            resolveAudioURL(
-                for: audioStream,
-                hint: hint,
-                scope: scope,
-                prefersBackupAudioURL: prefersBackupAudioURL,
-                healthSummary: healthSummary,
-                isCellularNetwork: isCellularNetwork,
-                now: now)
-        }
         let videosByQuality = Dictionary(grouping: data.dash?.video ?? [], by: { $0.id ?? 0 })
         let descriptions = Dictionary(uniqueKeysWithValues: zip(data.acceptQuality ?? [], data.acceptDescription ?? []))
         let supportByQuality = (data.supportFormats ?? []).reduce(into: [Int: PlaySupportFormat]()) { result, format in
@@ -630,7 +621,16 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                     isCellularNetwork: isCellularNetwork,
                     now: now).primaryURL,
                   let bestAudio,
-                  let audioURL = resolvedAudioURL
+                  let audioURL = resolveAudioURL(
+                    for: bestAudio,
+                    hint: hint,
+                    scope: scope,
+                    prefersBackupAudioURL: prefersBackupAudioURL,
+                    avoidedHosts: avoidedAudioHosts,
+                    preferredHealthyVideoHost: videoURL.host,
+                    healthSummary: healthSummary,
+                    isCellularNetwork: isCellularNetwork,
+                    now: now)
             else { continue }
             let rawTitle = support?.title ?? descriptions[q]
             variants.append(
@@ -692,6 +692,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         hint: MPVDeclaredAutoHostHint,
         scope: PlaybackCDNRouteHealthScope = .current(),
         prefersBackupAudioURL: Bool,
+        avoidedAudioHosts: Set<String> = [],
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         now: Date = Date()
@@ -703,6 +704,8 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                 hint: hint,
                 scope: scope,
                 prefersBackupAudioURL: prefersBackupAudioURL,
+                avoidedHosts: avoidedAudioHosts,
+                preferredHealthyVideoHost: nil,
                 healthSummary: healthSummary,
                 isCellularNetwork: isCellularNetwork,
                 now: now)
@@ -720,29 +723,79 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         hint: MPVDeclaredAutoHostHint,
         scope: PlaybackCDNRouteHealthScope = .current(),
         prefersBackupAudioURL: Bool,
+        avoidedHosts: Set<String> = [],
+        preferredHealthyVideoHost: String? = nil,
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         now: Date = Date()
     ) -> URL? {
+        orderedAudioURLs(
+            for: stream,
+            hint: hint,
+            scope: scope,
+            prefersBackupAudioURL: prefersBackupAudioURL,
+            avoidedHosts: avoidedHosts,
+            preferredHealthyVideoHost: preferredHealthyVideoHost,
+            healthSummary: healthSummary,
+            isCellularNetwork: isCellularNetwork,
+            now: now
+        ).first
+    }
+
+    /// Returns strictly server-declared audio URLs for `stream`, demoting avoided/degraded/probe-failed
+    /// hosts to the back (never producing 0 candidates when all hosts are avoided) and prioritizing
+    /// healthy trusted or video-matching hosts ahead of unproven hosts.
+    static func orderedAudioURLs(
+        for stream: DASHStream,
+        hint: MPVDeclaredAutoHostHint,
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        prefersBackupAudioURL: Bool,
+        avoidedHosts: Set<String> = [],
+        preferredHealthyVideoHost: String? = nil,
+        healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
+        isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+        now: Date = Date()
+    ) -> [URL] {
+        let primary = URL(string: stream.baseURL)
+        let backups = stream.backupPlayURLs
         if prefersBackupAudioURL {
             return declaredBackupFirstURLs(
-                primary: URL(string: stream.baseURL),
-                backups: stream.backupPlayURLs,
-                isCellularNetwork: isCellularNetwork).first
+                primary: primary,
+                backups: backups,
+                scope: scope,
+                avoidedHosts: avoidedHosts,
+                preferredHealthyVideoHost: preferredHealthyVideoHost,
+                healthSummary: healthSummary,
+                isCellularNetwork: isCellularNetwork,
+                now: now)
         }
-        return MPVDeclaredAutoRoutePlan.resolve(
-            primary: URL(string: stream.baseURL),
-            backups: stream.backupPlayURLs,
+        let baseOrdered = MPVDeclaredAutoRoutePlan.resolve(
+            primary: primary,
+            backups: backups,
             requestedPreference: .automatic,
             hint: hint,
             scope: scope,
             healthSummary: healthSummary,
             isCellularNetwork: isCellularNetwork,
-            now: now).primaryURL
+            now: now).orderedURLs
+        return rankDeclaredAudioURLs(
+            baseOrdered,
+            scope: scope,
+            avoidedHosts: avoidedHosts,
+            preferredHealthyVideoHost: preferredHealthyVideoHost,
+            healthSummary: healthSummary,
+            now: now)
     }
 
     private static func declaredBackupFirstURLs(
-        primary: URL?, backups: [URL], isCellularNetwork: Bool
+        primary: URL?,
+        backups: [URL],
+        scope: PlaybackCDNRouteHealthScope,
+        avoidedHosts: Set<String>,
+        preferredHealthyVideoHost: String?,
+        healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)?,
+        isCellularNetwork: Bool,
+        now: Date
     ) -> [URL] {
         let uniqueBackups = backups.removingDuplicates().filter {
             guard let scheme = $0.scheme?.lowercased(), scheme == "https" || scheme == "http",
@@ -762,9 +815,60 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                 + uniqueBackups.filter(\.isPCDNOrMCDNURL)
                 + primaryList.filter(\.isPCDNOrMCDNURL)
         ).removingDuplicates()
-        return isCellularNetwork
+        let cellularOrdered = isCellularNetwork
             ? CellularBiliTrafficCompatibility.prioritizedURLs(ordered, isCellularNetwork: true)
             : ordered
+        return rankDeclaredAudioURLs(
+            cellularOrdered,
+            scope: scope,
+            avoidedHosts: avoidedHosts,
+            preferredHealthyVideoHost: preferredHealthyVideoHost,
+            healthSummary: healthSummary,
+            now: now)
+    }
+
+    private static func rankDeclaredAudioURLs(
+        _ baseOrdered: [URL],
+        scope: PlaybackCDNRouteHealthScope,
+        avoidedHosts: Set<String>,
+        preferredHealthyVideoHost: String?,
+        healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)?,
+        now: Date
+    ) -> [URL] {
+        guard baseOrdered.count > 1 else { return baseOrdered }
+        let normalizedVideoHost = preferredHealthyVideoHost?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .emptyToNil
+        let sessionAvoided = MPVExternalAudioHostAvoidance.shared.avoidedHosts(scope: scope, now: now)
+        let avoided = sessionAvoided.union(
+            avoidedHosts.compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil })
+        let lookupHealth: (URL) -> PlaybackCDNRouteHealthSummary = { url in
+            let host = url.host ?? ""
+            if let healthSummary {
+                return healthSummary(host, scope)
+            }
+            return PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope, now: now)
+        }
+        func isDemoted(_ url: URL) -> Bool {
+            let host = (url.host ?? "").lowercased()
+            return avoided.contains(host) || lookupHealth(url).isDegraded
+        }
+        func isPreferredHealthy(_ url: URL) -> Bool {
+            if let normalizedVideoHost, (url.host ?? "").lowercased() == normalizedVideoHost {
+                return true
+            }
+            return lookupHealth(url).isTrustedCandidate
+        }
+        func rankHealthySlice(_ slice: [URL]) -> [URL] {
+            slice.filter(isPreferredHealthy) + slice.filter { !isPreferredHealthy($0) }
+        }
+        let healthyClean = baseOrdered.filter { !isDemoted($0) && !$0.isPCDNOrMCDNURL }
+        let healthyPCDN = baseOrdered.filter { !isDemoted($0) && $0.isPCDNOrMCDNURL }
+        let demotedClean = baseOrdered.filter { isDemoted($0) && !$0.isPCDNOrMCDNURL }
+        let demotedPCDN = baseOrdered.filter { isDemoted($0) && $0.isPCDNOrMCDNURL }
+        return (rankHealthySlice(healthyClean) + rankHealthySlice(healthyPCDN) + demotedClean + demotedPCDN)
+            .removingDuplicates()
     }
 
     private static func isHDR(quality: Int, title: String?) -> Bool {

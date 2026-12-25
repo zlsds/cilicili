@@ -428,7 +428,8 @@ extension VideoDetailViewModel {
                 from: data,
                 hint: libraryStore.automaticPlaybackCDNHostHint(),
                 scope: .current(),
-                prefersBackupAudioURL: libraryStore.prefersBackupAudioURL)
+                prefersBackupAudioURL: libraryStore.prefersBackupAudioURL,
+                avoidedAudioHosts: libraryStore.liveFailedRealProbeHosts())
         } else {
             variants = data.videoListenAudioVariants(
                 cdnPreference: libraryStore.effectivePlaybackCDNPreference,

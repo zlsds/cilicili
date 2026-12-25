@@ -84,6 +84,9 @@ enum PlaybackNetworkDiagnosticFormat {
     static func formattedBytes(_ bytes: Int) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
     }
+    static func probeRecommendationLabel(for result: PlaybackCDNProbeResult) -> String {
+        result.isActionableForPlaybackRecommendation ? "可推荐" : (result.isWeakReference ? "弱参考" : "不可推荐")
+    }
     static func hlsVariantText(_ diagnostics: PlayerEngineDiagnostics) -> String {
         let count = diagnostics.hlsVideoVariantCount
         let qualities = diagnostics.hlsVideoVariantQualities.map { "q\($0)" }.joined(separator: "/")
@@ -1036,7 +1039,7 @@ struct PlaybackNetworkDiagnosticsSheet: View {
             if snap.isWeakReferenceOnly { lines.append("测速说明：403/959 表示 CDN 拒绝裸探测，不代表真实播放失败；弱参考不会更新自动推荐。") }
             lines.append("测速结果：")
             lines += snap.results.prefix(8).map { r in
-                "  \(r.preference.title) · \(r.probeMode.title) · \(r.httpStatusTitle ?? "无 HTTP") · \(r.elapsedMilliseconds.map { "\($0) ms" } ?? "无耗时") · \(r.hostWasRewritten ? "已重写 Host" : "未重写 Host") · \(r.isWeakReference ? "弱参考" : "可推荐") · \(r.userFacingStatus)"
+                "  \(r.preference.title) · \(r.probeMode.title) · \(r.httpStatusTitle ?? "无 HTTP") · \(r.elapsedMilliseconds.map { "\($0) ms" } ?? "无耗时") · \(r.hostWasRewritten ? "已重写 Host" : "未重写 Host") · \(PlaybackNetworkDiagnosticFormat.probeRecommendationLabel(for: r)) · \(r.userFacingStatus)"
             }
         }
         addOpt("播放器错误", player?.errorMessage)

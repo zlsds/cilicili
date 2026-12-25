@@ -697,7 +697,8 @@ extension VideoDetailViewModel {
             scope: .current(),
             codecPreference: .auto,
             requiresHardwareDecode: false,
-            prefersBackupAudioURL: libraryStore.prefersBackupAudioURL)
+            prefersBackupAudioURL: libraryStore.prefersBackupAudioURL,
+            avoidedAudioHosts: libraryStore.liveFailedRealProbeHosts())
         return declaredUnfiltered.contains(where: \.isPlayable)
     }
     private func handleMPVNoDeclaredCandidatesDuringLoad(

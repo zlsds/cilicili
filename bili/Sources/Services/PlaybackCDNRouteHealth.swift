@@ -660,3 +660,109 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
         lock.withLock { persistTask = task }
     }
 }
+
+/// Session-scoped, in-memory avoidance tracker for external audio hosts that failed
+/// open/verification in the current `(networkClass, protocolFamily, networkGeneration)` scope.
+/// Never persists to disk; automatically invalidates entries on TTL expiry or generation change.
+nonisolated final class MPVExternalAudioHostAvoidance: @unchecked Sendable {
+    static let shared = MPVExternalAudioHostAvoidance()
+    static let defaultTTL: TimeInterval = 10 * 60
+
+    private struct Key: Hashable, Sendable {
+        let scopeKey: String
+        let host: String
+    }
+
+    private struct Entry: Sendable {
+        let scope: PlaybackCDNRouteHealthScope
+        let expiresAt: Date
+        let reason: String
+    }
+
+    private let lock = NSLock()
+    private var entries: [Key: Entry] = [:]
+
+    private static func normalizedHost(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty
+        else { return nil }
+        return URL(string: trimmed)?.host?.lowercased() ?? trimmed
+    }
+
+    private func pruneLocked(currentGeneration: UInt64, now: Date) {
+        entries = entries.filter { _, entry in
+            entry.scope.networkGeneration == currentGeneration && entry.expiresAt > now
+        }
+    }
+
+    func markAvoided(
+        host rawHost: String?,
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        reason: String,
+        ttl: TimeInterval = defaultTTL,
+        now: Date = Date()
+    ) {
+        guard !scope.isUnknown, let host = Self.normalizedHost(rawHost), ttl > 0 else { return }
+        lock.withLock {
+            pruneLocked(currentGeneration: scope.networkGeneration, now: now)
+            entries[Key(scopeKey: scope.key, host: host)] = Entry(
+                scope: scope, expiresAt: now.addingTimeInterval(ttl), reason: reason)
+        }
+    }
+
+    func clear(
+        host rawHost: String?,
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        now: Date = Date()
+    ) {
+        guard let host = Self.normalizedHost(rawHost) else { return }
+        lock.withLock {
+            pruneLocked(currentGeneration: scope.networkGeneration, now: now)
+            entries.removeValue(forKey: Key(scopeKey: scope.key, host: host))
+        }
+    }
+
+    func isAvoided(
+        host rawHost: String?,
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        now: Date = Date()
+    ) -> Bool {
+        guard !scope.isUnknown, let host = Self.normalizedHost(rawHost) else { return false }
+        return lock.withLock {
+            pruneLocked(currentGeneration: scope.networkGeneration, now: now)
+            return entries[Key(scopeKey: scope.key, host: host)] != nil
+        }
+    }
+
+    func avoidedHosts(
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        now: Date = Date()
+    ) -> Set<String> {
+        guard !scope.isUnknown else { return [] }
+        return lock.withLock {
+            pruneLocked(currentGeneration: scope.networkGeneration, now: now)
+            var result = Set<String>()
+            for (key, entry) in entries where entry.scope == scope {
+                result.insert(key.host)
+            }
+            return result
+        }
+    }
+
+    func demotingAvoidedURLs(
+        _ urls: [URL],
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        now: Date = Date()
+    ) -> [URL] {
+        guard urls.count > 1 else { return urls }
+        let avoided = avoidedHosts(scope: scope, now: now)
+        guard !avoided.isEmpty else { return urls }
+        let healthy = urls.filter { !avoided.contains(($0.host ?? "").lowercased()) }
+        let demoted = urls.filter { avoided.contains(($0.host ?? "").lowercased()) }
+        return healthy + demoted
+    }
+
+    func resetForTesting() {
+        lock.withLock { entries.removeAll() }
+    }
+}

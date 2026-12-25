@@ -1022,6 +1022,10 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         }
     }
 
+    nonisolated static func primarySuccessBackupState(hasBackupCandidates: Bool) -> String {
+        hasBackupCandidates ? "unused" : "none"
+    }
+
     private func probeAnchor(deadlineAt: CFTimeInterval) async -> ProbeResult {
         guard !Task.isCancelled, !stateLock.withLock({ $0.isClosed }),
               let primaryURL = scope.approvedURLs.first
@@ -1046,7 +1050,11 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             if let leg = transport.probeLeg(url: primaryURL, requiresDelivery: true) {
                 recordRouteHealth(leg, .delivered, isStartup: true, startupMilliseconds: elapsedMs)
             }
-            return ProbeResult(descriptor: descriptor, rejectedPrimaryURL: nil, failureCategory: "none", backupState: "none")
+            return ProbeResult(
+                descriptor: descriptor,
+                rejectedPrimaryURL: nil,
+                failureCategory: "none",
+                backupState: Self.primarySuccessBackupState(hasBackupCandidates: backupURL != nil))
         case .failure(let error, let isDeterministicIdentity):
             if isDeterministicIdentity {
                 stateLock.withLock { $0.telemetry.validatorRejects += 1 }
