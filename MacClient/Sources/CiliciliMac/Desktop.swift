@@ -70,8 +70,13 @@ private enum MacPlaybackDiagLogger{
     @Published var canLoadMore=false
     @Published var comments=[MacCommentPreview]()
     @Published var hotComments=true
-    @Published var panelIssue:String?
-    @Published var panelLoading=false
+    @Published var commentsLoading=false
+    @Published var commentsIssue:String?
+    @Published var relatedLoading=false
+    @Published var relatedIssue:String?
+    @Published var canLoadMoreComments=false
+    var panelIssue:String?{shelfPanel == .comments ? commentsIssue:relatedIssue}
+    var panelLoading:Bool{shelfPanel == .comments ? commentsLoading:relatedLoading}
     @Published var related=[Movie]()
     @Published var position:Double=0
     @Published var duration:Double=0
@@ -84,7 +89,15 @@ private enum MacPlaybackDiagLogger{
     private var recommendIndex=0
     private var dynamicOffset:String?
     private var controlsPending=false
-    private var panelTask:Task<Void,Never>?
+    private var commentTask:Task<Void,Never>?
+    private var relatedTask:Task<Void,Never>?
+    private var commentRequestID=UUID()
+    private var relatedRequestID=UUID()
+    private var commentSubject:Int?
+    private var commentSort:Bool?
+    private var commentCursor:String?
+    private var commentsFetched=false
+    private var relatedFetched=false
     @Published var selectedRoute: PlaybackCDNRouteEndpoint?
     @Published var current: Movie?
     @Published var currentDetail:DesktopCatalog.Details?
@@ -96,6 +109,16 @@ private enum MacPlaybackDiagLogger{
     @Published var playbackIssue: String?
     @Published var loading = false
     @Published var visibility:NavigationSplitViewVisibility = .all
+    // Keep the user's normal split-view visibility even while the player is immersive.
+    // Native NSWindow fullscreen is independent; this state never changes the window frame.
+    @Published private var playerPresentation=PlayerFullscreenPresentation()
+    var isPlayerFullscreen:Bool {playerPresentation.isActive}
+    var playerColumnVisibility:Binding<NavigationSplitViewVisibility>{
+        Binding(get:{self.playerPresentation.effectiveVisibility(normal:self.visibility,immersive:.detailOnly)},set:{if !self.isPlayerFullscreen{self.visibility=$0}})
+    }
+    var canTogglePlayerFullscreen:Bool {current != nil || fileTitle != nil}
+    func togglePlayerFullscreen(){playerPresentation.toggle(hasMedia:canTogglePlayerFullscreen)}
+    func exitPlayerFullscreen(){if isPlayerFullscreen{playerPresentation.exit()}}
     @Published var ready = false
     @Published var loadingPlayback = false
     @Published var apiMilliseconds:Double?
@@ -351,34 +374,100 @@ private enum MacPlaybackDiagLogger{
         let changed=section != .search;submittedSearch=q
         if changed{browse(.search)}else{close();Task{await refresh()}}
     }
+    // Independent content lanes. Their lifetimes follow current media/account, not
+    // the fullscreen shelf; tab toggles neither cancel nor duplicate valid requests.
     func setPanel(_ selected:ShelfPanel?){
-        shelfPanel=selected;panelTask?.cancel();panelIssue=nil;panelLoading=false
-        guard selected == .comments || selected == .related,let movie=current else{return}
-        let id=generation,auth=catalog.snapshot();panelLoading=true
-        let aid=currentDetail?.aid ?? movie.aid;let hot=hotComments
-        panelTask=Task { [weak self] in
+        let refresh=shelfPanel==selected
+        shelfPanel=selected
+        if selected == .comments{loadComments(force:refresh)}
+        if selected == .related{loadRelated(force:refresh)}
+    }
+    func ensureDetailContentLoaded(){
+        loadComments()
+        loadRelated()
+    }
+    func loadComments(force:Bool=false){
+        requestComments(append:false,force:force)
+    }
+    func loadMoreComments(){
+        guard canLoadMoreComments,commentTask==nil else{return}
+        requestComments(append:true,force:false)
+    }
+    private func requestComments(append:Bool,force:Bool){
+        guard let movie=current else{return}
+        let aid=(currentDetail?.aid).flatMap{$0>0 ? $0:nil} ?? movie.aid.flatMap{$0>0 ? $0:nil}
+        guard let aid else{
+            // The feed may omit AID. Detail hydration calls ensureDetailContentLoaded;
+            // CID is never substituted for the comment subject.
+            commentsLoading=loadingPlayback
+            if !loadingPlayback{commentsIssue=CatalogError.rejected.localizedDescription}
+            return
+        }
+        let hot=hotComments
+        let changedSubject=commentSubject != aid || commentSort != hot
+        if append && changedSubject{return}
+        if !force && !changedSubject{
+            if commentTask != nil || (!append && commentsFetched){return}
+        }
+        let cursor=append ? commentCursor:nil
+        if append && cursor==nil{return}
+        commentTask?.cancel();commentRequestID=UUID()
+        let request=commentRequestID,id=generation,auth=catalog.snapshot()
+        if !append{comments=[];commentCursor=nil;canLoadMoreComments=false;commentsFetched=false}
+        commentSubject=aid;commentSort=hot;commentsIssue=nil;commentsLoading=true
+        commentTask=Task(priority:.utility){[weak self] in
             do{
                 guard let self else{return}
+                let result=try await self.catalog.commentsPage(aid:aid,hot:hot,cursor:cursor ?? "",expectedAuth:auth)
                 try Task.checkCancellation()
-                guard self.generation==id,self.shelfPanel==selected,catalog.snapshot()==auth else{return}
-                if selected == .comments{
-                    guard let aid else{throw CatalogError.rejected}
-                    let result=try await catalog.comments(aid:aid,hot:hot,expectedAuth:auth)
-                    try Task.checkCancellation();guard self.generation==id,self.shelfPanel==selected,catalog.snapshot()==auth else{return};comments=result
-                }else{
-                    let result=try await catalog.related(movie,expectedAuth:auth)
-                    try Task.checkCancellation();guard self.generation==id,self.shelfPanel==selected,catalog.snapshot()==auth else{return};related=result
-                }
-                panelLoading=false
-            }catch{guard let self,!Task.isCancelled,self.generation==id,self.shelfPanel==selected,catalog.snapshot()==auth else{return};panelIssue=error.localizedDescription;panelLoading=false}
+                guard self.generation==id,self.commentRequestID==request,self.catalog.snapshot()==auth else{return}
+                let existing=append ? self.comments:[]
+                var seen=Set(existing.map(\.id))
+                let added=result.items.filter{seen.insert($0.id).inserted}
+                self.comments=existing+added
+                let next=result.cursor?.effectiveNext
+                self.commentCursor=(!added.isEmpty && next != cursor) ? next:nil
+                self.canLoadMoreComments=self.commentCursor != nil
+                self.commentsFetched=true;self.commentsLoading=false;self.commentTask=nil
+            }catch{
+                guard let self,!Task.isCancelled,self.generation==id,self.commentRequestID==request,self.catalog.snapshot()==auth else{return}
+                self.commentsIssue=error.localizedDescription;self.commentsLoading=false;self.commentTask=nil
+            }
         }
+    }
+    func loadRelated(force:Bool=false){
+        guard let movie=current else{return}
+        if !force && (relatedTask != nil || relatedFetched){return}
+        relatedTask?.cancel();relatedRequestID=UUID()
+        let request=relatedRequestID,id=generation,auth=catalog.snapshot()
+        relatedIssue=nil;relatedLoading=true
+        relatedTask=Task(priority:.utility){[weak self] in
+            do{
+                guard let self else{return}
+                let result=try await self.catalog.related(movie,expectedAuth:auth)
+                try Task.checkCancellation()
+                guard self.generation==id,self.relatedRequestID==request,self.catalog.snapshot()==auth else{return}
+                self.related=result;self.relatedFetched=true;self.relatedLoading=false;self.relatedTask=nil
+            }catch{
+                guard let self,!Task.isCancelled,self.generation==id,self.relatedRequestID==request,self.catalog.snapshot()==auth else{return}
+                self.relatedIssue=error.localizedDescription;self.relatedLoading=false;self.relatedTask=nil
+            }
+        }
+    }
+    private func resetDetailContent(){
+        commentTask?.cancel();commentTask=nil;commentRequestID=UUID()
+        relatedTask?.cancel();relatedTask=nil;relatedRequestID=UUID()
+        comments=[];related=[];commentsIssue=nil;relatedIssue=nil;commentsLoading=false;relatedLoading=false
+        commentSubject=nil;commentSort=nil;commentCursor=nil;canLoadMoreComments=false
+        commentsFetched=false;relatedFetched=false
     }
     func accountDidChange(){
         close();listGeneration=UUID();listing=[];listIssue=nil;loading=false;recommendIndex=0;reloadHistory()
     }
     func close() {
+        exitPlayerFullscreen()
         let closingID=generation
-        panelTask?.cancel();shelfPanel=nil;comments=[];related=[];panelIssue=nil;panelLoading=false;position=0;duration=0;playbackPaused=false;controlsPending=false;editingSeek=false;sliderValue=0
+        resetDetailContent();shelfPanel=nil;position=0;duration=0;playbackPaused=false;controlsPending=false;editingSeek=false;sliderValue=0
 #if canImport(Libmpv)
         stopRelay();nativeSurface?.metalLayer.clear()
 #endif
@@ -428,6 +517,9 @@ private enum MacPlaybackDiagLogger{
                 guard self.generation==id else{return}
                 guard self.catalog.isCurrent(plan),let url=plan.videoCandidates.first else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;return}
                 self.currentDetail=details;self.currentCID=cid;self.activePlan=plan;self.apiMilliseconds=(CACurrentMediaTime()-apiStarted)*1000
+                // A pending or already populated comment lane must follow the authoritative AID.
+                if self.commentsLoading || self.commentSubject != nil || self.shelfPanel == .comments{self.loadComments()}
+                self.loadRelated()
 #if canImport(Libmpv)
                 if let saved,saved.cid==cid {self.nativeResumeTime=saved.elapsed ?? 0}
                 self.play(url,generation:id)
@@ -437,7 +529,8 @@ private enum MacPlaybackDiagLogger{
                 else{self.playbackIssue="此开发构建尚未链接 MPV，不能播放独立音轨。";self.loadingPlayback=false}
 #endif
             } catch { guard let self, self.generation == id, !Task.isCancelled else {return}
-                self.playbackIssue = error.localizedDescription; self.loadingPlayback = false }
+                self.playbackIssue = error.localizedDescription; self.loadingPlayback = false
+                if self.commentsLoading && self.commentTask==nil{self.loadComments()} }
         }
     }
     func openFile() {
@@ -604,12 +697,12 @@ private enum MacPlaybackDiagLogger{
     }
     func perform(_ c:DesktopCommand){switch c{
         case .popular:browse(.popular);case .history:browse(.history);case .recommend:browse(.recommend);case .dynamic:browse(.dynamic);case .search:browse(.search);case .profile:browse(.profile);case .openFile:openFile()
-        case .togglePlayback:togglePlayback();case .backwards:seek(-10);case .forwards:seek(10);case .slower:setSpeed(max(0.5,speed-0.25));case .faster:setSpeed(min(3,speed+0.25));case .comments:setPanel(shelfPanel == .comments ? nil:.comments)
+        case .togglePlayback:togglePlayback();case .backwards:seek(-10);case .forwards:seek(10);case .slower:setSpeed(max(0.5,speed-0.25));case .faster:setSpeed(min(3,speed+0.25));case .comments:setPanel(shelfPanel == .comments ? nil:.comments);case .playerFullscreen:togglePlayerFullscreen()
     }}
-    func available(_ c:DesktopCommand)->Bool{switch c{case .togglePlayback,.backwards,.forwards,.slower,.faster:ready;case .comments:currentDetail?.aid != nil || current?.aid != nil;default:true}}
+    func available(_ c:DesktopCommand)->Bool{switch c{case .togglePlayback,.backwards,.forwards,.slower,.faster:ready;case .comments:currentDetail?.aid != nil || current?.aid != nil;case .playerFullscreen:canTogglePlayerFullscreen;default:true}}
 
 }
-struct CommandTarget { let model:WindowState; let canSeek:Bool }
+struct CommandTarget { let model:WindowState; let canSeek:Bool; let isPlayerFullscreen:Bool }
 struct WindowContext: FocusedValueKey { typealias Value = CommandTarget }
 extension FocusedValues { var ciliWindow: CommandTarget? { get {self[WindowContext.self]} set {self[WindowContext.self]=newValue} } }
 @main struct CiliDesktop: App {
@@ -631,22 +724,31 @@ struct DesktopCommands: Commands {
     @FocusedValue(\.ciliWindow) var current
     @ViewBuilder func item(_ c:DesktopCommand)->some View {
         let b = shortcuts.map.values[c] ?? c.initial
-        Button(c.title) { current?.model.perform(c) }
+        let title=c == .playerFullscreen && current?.isPlayerFullscreen == true ? "退出播放器全屏" : c.title
+        Button(title) { current?.model.perform(c) }
           .keyboardShortcut(KeyEquivalent(Character(b.key)),modifiers: [.command, b.option ? .option : [], b.shift ? .shift : []])
           .disabled(current?.model.available(c) != true)
     }
     var body:some Commands {
         CommandGroup(after:.newItem) { item(.openFile) }
         CommandMenu("前往") { item(.recommend);item(.popular);item(.dynamic);item(.search);Divider();item(.history);item(.profile) }
-        CommandMenu("播放") { item(.togglePlayback);Divider();item(.backwards);item(.forwards);Divider();item(.slower);item(.faster);Divider();item(.comments) }
+        CommandMenu("播放") { item(.togglePlayback);Divider();item(.backwards);item(.forwards);Divider();item(.slower);item(.faster);Divider();item(.comments);Divider();item(.playerFullscreen)
+            // Escape is offered only in player-immersive mode; native window fullscreen
+            // retains the OS menu command and its Ctrl-Command-F shortcut.
+            Button("退出播放器全屏 (Esc)"){current?.model.exitPlayerFullscreen()}
+                .keyboardShortcut(.escape,modifiers:[])
+                .disabled(current?.isPlayerFullscreen != true)
+        }
     }
 }
 struct BrowserWindow: View {
     @StateObject var state=WindowState()
     @AppStorage("mac.feed.density.v1") private var density=1
     @State private var didConsumeStartBVID=false
+    @State private var detailTab: MacPlayerDetailTab = .overview
+    @Environment(\.colorScheme) private var windowColorScheme
     var body:some View{
-        NavigationSplitView(columnVisibility:$state.visibility){
+        NavigationSplitView(columnVisibility:state.playerColumnVisibility){
             List(selection:Binding(get:{Optional(state.section)},set:{if let value=$0{state.browse(value)}})){
                 Section("浏览") {ForEach([WindowState.Section.recommend,.popular,.dynamic,.search]){item in Label(item.rawValue,systemImage:item.icon).tag(item)}}
                 Section("资料库") {ForEach([WindowState.Section.history,.profile]){item in Label(item.rawValue,systemImage:item.icon).tag(item)}}
@@ -659,7 +761,7 @@ struct BrowserWindow: View {
         .frame(minWidth:740,minHeight:490)
         .searchable(text:$state.searchText,placement:.toolbar,prompt:"搜索视频")
         .onSubmit(of:.search){state.submitSearch()}
-        .focusedSceneValue(\.ciliWindow,CommandTarget(model:state,canSeek:state.ready))
+        .focusedSceneValue(\.ciliWindow,CommandTarget(model:state,canSeek:state.ready,isPlayerFullscreen:state.isPlayerFullscreen))
         .task(id:state.section){await state.refresh()}
         .onAppear{
             guard !didConsumeStartBVID else{return}
@@ -713,32 +815,105 @@ struct BrowserWindow: View {
             }.frame(maxWidth:1600,alignment:.leading).padding(24).frame(maxWidth:.infinity,alignment:.center)
         }.toolbar{if state.section != .profile{ToolbarItem{Picker("列密度",selection:$density){Text("宽松").tag(0);Text("标准").tag(1);Text("紧凑").tag(2)}.pickerStyle(.menu)}}}
     }
-    var playerPane:some View{
-        VStack(alignment:.leading,spacing:6){
+    private func playerPane(fullscreen: Bool) -> some View {
+        GeometryReader { proxy in
+            let transportHeight = MacPlayerDetailGeometry.toolbarHeight
+            let availableHeight = fullscreen ? proxy.size.height : max(proxy.size.height - transportHeight, 0)
+            ZStack(alignment: .bottom) {
+                // The sole native host remains mounted during every layout transition.
+                ZStack {
+                    Color.black
 #if canImport(Libmpv)
-            MacNativePlayerView(model:state).aspectRatio(state.currentDetail?.dimension?.aspectRatio ?? 16/9,contentMode:.fit).background(.black).clipShape(RoundedRectangle(cornerRadius:10))
-            HStack(spacing:10){
-                Text(Self.clock(state.editingSeek ? state.sliderValue:state.position)).font(.caption.monospacedDigit())
-                Slider(value:Binding(get:{state.editingSeek ? state.sliderValue:state.position},set:{value in if state.editingSeek{state.sliderValue=value}else{state.seekAbsolute(value)}}),in:0...max(1,state.duration),onEditingChanged:{editing in
-                    if editing{state.sliderValue=state.position;state.editingSeek=true}else{state.editingSeek=false;state.seekAbsolute(state.sliderValue)}
-                }).accessibilityLabel("播放进度")
-                Text(Self.clock(state.duration)).font(.caption.monospacedDigit())
-            }.disabled(!state.ready || state.duration<=0)
-            HStack(spacing:8){
-                Button{state.seek(-10)}label:{Image(systemName:"gobackward.10")}.accessibilityLabel("后退 10 秒")
-                Button{state.togglePlayback()}label:{Image(systemName:state.playbackPaused ? "play.fill":"pause.fill")}.accessibilityLabel(state.playbackPaused ? "播放":"暂停")
-                Button{state.seek(10)}label:{Image(systemName:"goforward.10")}.accessibilityLabel("前进 10 秒")
-                Spacer(minLength:4)
-                Menu{ForEach([0.5,0.75,1.0,1.25,1.5,2.0,2.5,3.0],id:\.self){rate in Button(String(format:"%g×",rate)){state.setSpeed(rate)}}}label:{Text(String(format:"%g×",state.speed))}.accessibilityLabel("播放倍速")
-                Menu{ForEach([0.0,25.0,50.0,75.0,100.0],id:\.self){value in Button("\(Int(value))%") {state.setVolume(value)}}}label:{Image(systemName:state.volume==0 ? "speaker.slash":"speaker.wave.2")}.accessibilityLabel("播放器音量")
-                Button{NSApp.keyWindow?.toggleFullScreen(nil)}label:{Image(systemName:"arrow.up.left.and.arrow.down.right")}.accessibilityLabel("全屏窗口")
-            }.modifier(DesktopGlassControls()).disabled(!state.ready)
+                    MacNativePlayerView(model: state)
+                        .aspectRatio(state.currentDetail?.dimension?.aspectRatio ?? 16/9, contentMode: .fit)
 #else
-            VideoPlayer(player:state.player).aspectRatio(state.currentDetail?.dimension?.aspectRatio ?? 16/9,contentMode:.fit).background(.black)
+                    VideoPlayer(player: state.player)
+                        .aspectRatio(state.currentDetail?.dimension?.aspectRatio ?? 16/9, contentMode: .fit)
 #endif
-            if state.ready{Text("在此处双指横滑以快进或后退").font(.caption).foregroundStyle(.secondary).frame(maxWidth:.infinity).padding(.vertical,4).overlay{ScrubStrip{state.seek($0)}}}
+                }
+                .frame(maxWidth: .infinity)
+                .aspectRatio(16/9, contentMode: .fit)
+                .frame(width: proxy.size.width, height: availableHeight)
+                .clipShape(RoundedRectangle(cornerRadius: fullscreen ? 0 : MacPlayerChromeMetrics.cornerRadius))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+
+#if canImport(Libmpv)
+                transportRow
+                    .padding(.horizontal, fullscreen ? 20 : 0)
+                    .padding(.bottom, fullscreen ? 12 : 0)
+                    .frame(height: transportHeight)
+                    .background {
+                        if fullscreen {
+                            LinearGradient(colors: [.clear, .black.opacity(0.65)], startPoint: .top, endPoint: .bottom)
+                        }
+                    }
+                    .environment(\.colorScheme, fullscreen ? .dark : windowColorScheme)
+#else
+                MacPlayerGlassIcon(symbol: state.isPlayerFullscreen ? "arrow.down.right.and.arrow.up.left" :
+                    "arrow.up.left.and.arrow.down.right", title: state.isPlayerFullscreen ? "退出播放器全屏" : "播放器全屏") {
+                    state.togglePlayerFullscreen()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                .padding(12)
+#endif
+            }
         }
     }
+
+#if canImport(Libmpv)
+    private var transportRow: some View {
+        VStack(spacing: 4) {
+            if state.ready {
+                Text("双指横滑以快进或后退")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 20)
+                    .overlay { ScrubStrip { state.seek($0) } }
+            }
+            HStack(spacing: MacPlayerChromeMetrics.spacing) {
+                Text(Self.clock(state.editingSeek ? state.sliderValue : state.position)).font(.caption.monospacedDigit())
+                Slider(value: Binding(get: { state.editingSeek ? state.sliderValue : state.position }, set: { value in
+                    if state.editingSeek { state.sliderValue = value } else { state.seekAbsolute(value) }
+                }), in: 0...max(1, state.duration), onEditingChanged: { editing in
+                    if editing { state.sliderValue = state.position; state.editingSeek = true }
+                    else { state.editingSeek = false; state.seekAbsolute(state.sliderValue) }
+                }).accessibilityLabel("播放进度")
+                Text(Self.clock(state.duration)).font(.caption.monospacedDigit())
+            }
+            .disabled(!state.ready || state.duration <= 0)
+
+            HStack(spacing: 4) {
+                MacPlayerGlassIcon(symbol: state.playbackPaused ? "play.fill" : "pause.fill",
+                    title: state.playbackPaused ? "播放" : "暂停") { state.togglePlayback() }
+                    .disabled(!state.ready)
+                MacPlayerGlassIcon(symbol: "gobackward.10", title: "后退 10 秒") { state.seek(-10) }
+                    .disabled(!state.ready)
+                MacPlayerGlassIcon(symbol: "goforward.10", title: "前进 10 秒") { state.seek(10) }
+                    .disabled(!state.ready)
+                Spacer(minLength: 0)
+                Menu {
+                    ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0], id: \.self) { rate in
+                        Button(String(format: "%g×", rate)) { state.setSpeed(rate) }
+                    }
+                } label: { Text(String(format: "%g×", state.speed)).font(.callout.monospacedDigit()) }
+                    .modifier(DesktopGlassControls())
+                    .accessibilityLabel("播放倍速").disabled(!state.ready)
+                Menu {
+                    ForEach([0.0, 25.0, 50.0, 75.0, 100.0], id: \.self) { value in
+                        Button("\(Int(value))%") { state.setVolume(value) }
+                    }
+                } label: {
+                    Image(systemName: state.volume == 0 ? "speaker.slash" : "speaker.wave.2")
+                }.modifier(DesktopGlassControls()).accessibilityLabel("播放器音量").disabled(!state.ready)
+                MacPlayerGlassIcon(symbol: state.isPlayerFullscreen ? "arrow.down.right.and.arrow.up.left" :
+                    "arrow.up.left.and.arrow.down.right", title: state.isPlayerFullscreen ? "退出播放器全屏" : "播放器全屏") {
+                    state.togglePlayerFullscreen()
+                }
+            }
+            .frame(height: MacPlayerChromeMetrics.hitTarget)
+        }
+        .help("可使用触控板或键盘控制播放")
+    }
+#endif
     static func clock(_ value:Double)->String{
         let s=Int(max(0,min(value.isFinite ? value:0,864000)));return s>=3600 ? String(format:"%d:%02d:%02d",s/3600,(s/60)%60,s%60):String(format:"%d:%02d",s/60,s%60)
     }
@@ -754,75 +929,209 @@ struct BrowserWindow: View {
             if let e=state.playbackIssue {Text(e); if let m=state.current,let link=DesktopCatalog.watchPage(m) {HStack{Button("重试"){state.open(m,preferredCID:state.currentCID)}; Link("在哔哩哔哩打开",destination:link)}} }
         }.frame(maxWidth:.infinity,alignment:.leading)
     }
-    var detail:some View{
-        GeometryReader{geometry in
-            let side=geometry.size.width>=990 && (state.shelfPanel == .comments || state.shelfPanel == .related)
-            HStack(alignment:.top,spacing:18){
-                VStack(spacing:12){
-                    let available=max(1,geometry.size.width-40-(side ? 342:0))
-                    let aspect=state.currentDetail?.dimension?.aspectRatio ?? 16/9
-                    let videoWidth=min(available,max(120,(geometry.size.height-255)*aspect))
-                    playerPane.frame(maxWidth:videoWidth)
-                    ScrollView{bottomShelf(includeInspector:!side)}
-                }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
-                if side{Divider();ScrollView{panelContent}.frame(width:320)}
-            }.padding(20)
-        }.toolbar{Button("返回",systemImage:"chevron.backward"){state.close()}}
-    }
-    private func bottomShelf(includeInspector:Bool)->some View{
-        VStack(alignment:.leading,spacing:12){
-            VStack(alignment:.leading,spacing:6){
-                Text(state.current?.title ?? state.fileTitle ?? "").font(.title2.bold()).lineLimit(2)
-                if let m=state.current{Text([m.owner?.name,m.viewCount.map{DesktopFeedCard.count($0)+" 播放"}].compactMap{$0}.joined(separator:" · ")).font(.subheadline).foregroundStyle(.secondary)}
+    var detail: some View {
+        MacPlayerDetailLayout(fullscreen: state.isPlayerFullscreen, tab: detailTab,
+            player: { fullscreen in playerPane(fullscreen: fullscreen) },
+            overview: { split in overviewPane(split: split) },
+            comments: { split in commentsPane(split: split) })
+            .padding(state.isPlayerFullscreen ? 0 : 16)
+            .toolbar {
+                if !state.isPlayerFullscreen {
+                    Button("返回", systemImage: "chevron.backward") { state.close() }
+                }
             }
-            HStack(spacing:12){
-                shelfCard("简介",symbol:"info.circle",detail:state.current?.owner?.name ?? "本地视频",panel:.info)
-                shelfCard("继续播放",symbol:"play.circle",detail:"本机历史",panel:.continued)
-                shelfCard("分集",symbol:"rectangle.stack",detail:state.currentDetail?.pages.map{String($0.count)+" 集"} ?? "无分集",panel:.episodes)
+            .task(id: state.current?.id) {
+                detailTab = .overview
+                guard state.current != nil else { return }
+                state.ensureDetailContentLoaded()
             }
-            if state.current != nil{HStack{
-                Button{state.setPanel(state.shelfPanel == .comments ? nil:.comments)}label:{Label("评论",systemImage:"bubble.left.and.bubble.right")}
-                Button{state.setPanel(state.shelfPanel == .related ? nil:.related)}label:{Label("相关推荐",systemImage:"play.rectangle.on.rectangle")}
-                Spacer()
-            }.modifier(DesktopGlassControls()).disabled(state.currentDetail==nil)}
-            if includeInspector,state.shelfPanel != nil{Divider();panelContent}
-            if state.loadingPlayback || state.playbackIssue != nil {inspectorPane}
-        }.frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,6)
     }
-    @ViewBuilder private var panelContent:some View{
-        if let panel=state.shelfPanel{
-            switch panel{
-            case .info:
-                if let desc=state.currentDetail?.desc,!desc.isEmpty{Text(desc).font(.body).textSelection(.enabled)}
-                DisclosureGroup("播放器网络诊断"){inspectorPane}
-            case .continued:
-                ForEach(state.history.filter{$0.id != state.current?.id}.prefix(10)){entry in Button(entry.movie.title){state.open(entry.movie,preferredCID:entry.cid,resume:true)}.buttonStyle(.plain)}
-                if state.history.filter({$0.id != state.current?.id}).isEmpty{Text("还没有其他观看记录。").foregroundStyle(.secondary)}
-            case .episodes:
-                if let pages=state.currentDetail?.pages,let movie=state.current{
-                    ForEach(pages){page in Button{state.open(movie,preferredCID:page.cid)}label:{Label(page.part ?? "第 \(page.page ?? 1) 集",systemImage:page.cid==state.currentCID ? "play.fill":"play")}.modifier(DesktopGlassControls())}
-                }else{Text("没有其他分集。").foregroundStyle(.secondary)}
-            case .comments:
-                HStack{Text("评论").font(.headline);Spacer();Picker("排序",selection:$state.hotComments){Text("热度").tag(true);Text("最新").tag(false)}.pickerStyle(.menu).onChange(of:state.hotComments){_,_ in state.setPanel(.comments)};Button("刷新",systemImage:"arrow.clockwise"){state.setPanel(.comments)}.labelStyle(.iconOnly)}
-                if state.panelLoading{ProgressView()}
-                else if let error=state.panelIssue{Text(error).foregroundStyle(.secondary)}
-                else if state.comments.isEmpty{Text("暂无评论").foregroundStyle(.secondary)}
-                else{ForEach(state.comments){comment in VStack(alignment:.leading,spacing:5){Text(comment.member?.uname ?? "用户").font(.subheadline.weight(.medium));Text(comment.content?.message ?? "").font(.body).textSelection(.enabled);Text("\(comment.like ?? 0) 赞 · \(comment.rcount ?? 0) 回复").font(.caption).foregroundStyle(.secondary);Divider()}}}
-            case .related:
-                HStack{Text("相关推荐").font(.headline);Spacer();Button("刷新",systemImage:"arrow.clockwise"){state.setPanel(.related)}.labelStyle(.iconOnly)}
-                if state.panelLoading{ProgressView()}
-                else if let error=state.panelIssue{Text(error).foregroundStyle(.secondary)}
-                else if state.related.isEmpty{Text("暂无相关推荐").foregroundStyle(.secondary)}
-                else{ForEach(state.related){movie in Button{state.open(movie)}label:{DesktopFeedCard(movie:movie)}.buttonStyle(.plain)}}
+
+    private var detailTabs: some View {
+        Picker("视频内容", selection: $detailTab) {
+            ForEach(MacPlayerDetailTab.allCases, id: \.self) { tab in
+                Text(tab.rawValue).tag(tab)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .accessibilityIdentifier("ui.mac.player.detail.tabs")
+    }
+
+    private func overviewPane(split: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !split, state.current != nil { detailTabs }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(state.current?.title ?? state.fileTitle ?? "").font(.title2.bold())
+                            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        if let m = state.current {
+                            Text([m.owner?.name, m.viewCount.map { DesktopFeedCard.count($0) + " 播放" }]
+                                .compactMap { $0 }.joined(separator: " · "))
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }
+                    if state.current != nil {
+                        shelfButtons
+                        shelfContent
+                        relatedContent
+                    }
+                    if state.loadingPlayback || state.playbackIssue != nil { inspectorPane }
+                    else {
+                        DisclosureGroup("播放器网络诊断") { inspectorPane }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 16)
             }
         }
     }
-    private func shelfCard(_ title:String,symbol:String,detail:String,panel:WindowState.ShelfPanel)->some View {
-        Button{state.setPanel(state.shelfPanel==panel ? nil : panel)}label:{
-            VStack(alignment:.leading,spacing:6){
-                Label(title,systemImage:symbol).font(.headline)
+
+    private var shelfButtons: some View {
+        HStack(spacing: 8) {
+            shelfCard("简介", symbol: "info.circle", detail: state.current?.owner?.name ?? "",
+                panel: .info)
+            shelfCard("继续观看", symbol: "play.circle", detail: "本机历史", panel: .continued)
+            if let pages = state.currentDetail?.pages, !pages.isEmpty {
+                shelfCard("选集", symbol: "rectangle.stack", detail: "\(pages.count) 集", panel: .episodes)
+            }
+        }
+    }
+
+    @ViewBuilder private var shelfContent: some View {
+        switch state.shelfPanel {
+        case .info:
+            if let desc = state.currentDetail?.desc, !desc.isEmpty {
+                Text(desc).font(.callout).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        case .continued:
+            if state.history.filter({ $0.id != state.current?.id }).isEmpty {
+                Text("还没有其他观看记录。").foregroundStyle(.secondary)
+            } else {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 10) {
+                        ForEach(state.history.filter { $0.id != state.current?.id }.prefix(10)) { entry in
+                            Button { state.open(entry.movie, preferredCID: entry.cid, resume: true) } label: {
+                                DesktopFeedCard(movie: entry.movie).frame(width: 168)
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        case .episodes:
+            if let pages = state.currentDetail?.pages, let movie = state.current {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) {
+                        ForEach(pages) { page in
+                            Button { state.open(movie, preferredCID: page.cid) } label: {
+                                Label(page.part ?? "第 \(page.page ?? 1) 集",
+                                    systemImage: page.cid == state.currentCID ? "play.fill" : "play")
+                                    .lineLimit(1).padding(8)
+                            }.modifier(DesktopGlassControls())
+                        }
+                    }
+                }
+            }
+        default: EmptyView()
+        }
+    }
+
+    private var relatedContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("相关推荐").font(.headline)
+                Spacer()
+                Button("刷新", systemImage: "arrow.clockwise") { state.loadRelated(force: true) }
+                    .labelStyle(.iconOnly).modifier(DesktopGlassControls())
+            }
+            if state.relatedLoading && state.related.isEmpty {
+                ProgressView("正在加载相关推荐").frame(maxWidth: .infinity).padding(.vertical, 20)
+            } else if let error = state.relatedIssue, state.related.isEmpty {
+                Text(error).foregroundStyle(.secondary)
+                Button("重试") { state.loadRelated(force: true) }.modifier(DesktopGlassControls())
+            } else if state.related.isEmpty {
+                Text("暂无相关推荐").foregroundStyle(.secondary)
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 16)],
+                alignment: .leading, spacing: 16) {
+                ForEach(state.related) { movie in
+                    Button { state.open(movie) } label: {
+                        DesktopFeedCard(movie: movie)
+                    }.buttonStyle(.plain).accessibilityLabel(movie.title)
+                }
+            }
+        }.accessibilityIdentifier("ui.mac.player.related")
+    }
+
+    private func commentsPane(split: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !split, state.current != nil { detailTabs }
+            HStack {
+                Text("评论").font(.headline)
+                Spacer()
+                Picker("排序", selection: $state.hotComments) {
+                    Text("热度").tag(true)
+                    Text("最新").tag(false)
+                }.pickerStyle(.menu)
+                    .onChange(of: state.hotComments) { _, _ in state.loadComments(force: true) }
+                Button("刷新", systemImage: "arrow.clockwise") { state.loadComments(force: true) }
+                    .labelStyle(.iconOnly).modifier(DesktopGlassControls())
+            }
+            if state.current == nil {
+                ContentUnavailableView("本地视频", systemImage: "bubble.left.and.bubble.right")
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 15) {
+                        if state.commentsLoading && state.comments.isEmpty {
+                            ProgressView("正在加载评论").frame(maxWidth: .infinity).padding(.vertical, 20)
+                        } else if let error = state.commentsIssue, state.comments.isEmpty {
+                            Text(error).foregroundStyle(.secondary)
+                            Button("重试") { state.loadComments(force: true) }.modifier(DesktopGlassControls())
+                        } else if state.comments.isEmpty {
+                            Text("暂无评论").foregroundStyle(.secondary)
+                        }
+                        ForEach(state.comments) { comment in
+                            HStack(alignment: .top, spacing: 10) {
+                                if let raw = comment.member?.avatar, let url = URL(string: raw.normalizedBiliURL()),
+                                    url.scheme == "https" {
+                                    AsyncImage(url: url) { phase in
+                                        if let image = phase.image { image.resizable().scaledToFill() }
+                                        else { Image(systemName: "person.crop.circle").resizable() }
+                                    }.frame(width: 30, height: 30).clipShape(Circle())
+                                } else {
+                                    Image(systemName: "person.crop.circle")
+                                        .font(.system(size: 29)).foregroundStyle(.secondary)
+                                }
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(comment.member?.uname ?? "用户").font(.subheadline.weight(.medium))
+                                    Text(comment.content?.message ?? "").font(.body)
+                                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                    Text("\(comment.like ?? 0) 赞 · \(comment.rcount ?? 0) 回复")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            Divider()
+                        }
+                        if state.canLoadMoreComments {
+                            Button("加载更多") { state.loadMoreComments() }
+                                .modifier(DesktopGlassControls()).disabled(state.commentsLoading)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }.accessibilityIdentifier("ui.mac.player.comments")
+    }
+
+    private func shelfCard(_ title: String, symbol: String, detail: String,
+        panel: WindowState.ShelfPanel) -> some View {
+        Button { state.setPanel(state.shelfPanel == panel ? nil : panel) } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(title, systemImage: symbol).font(.subheadline.weight(.semibold)).lineLimit(1)
                 Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            }.padding(12).frame(maxWidth:.infinity,minHeight:74,maxHeight:74,alignment:.leading)
+            }
+            .padding(8).frame(maxWidth: .infinity, minHeight: MacPlayerChromeMetrics.cardHeight,
+                maxHeight: MacPlayerChromeMetrics.cardHeight, alignment: .leading)
         }.modifier(DesktopGlassControls()).accessibilityLabel(title)
     }
 

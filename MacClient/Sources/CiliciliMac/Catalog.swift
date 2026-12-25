@@ -44,17 +44,77 @@ struct MacDynamicVideoPage:Decodable,Sendable{
         }
     }
 }
+// Read-only projections of the shared iPad web comment contract. Reuse the
+// shared lossy decoders and preserve opaque cursor offsets; do not invent IDs.
 struct MacCommentPreview:Decodable,Identifiable,Sendable{
     let rpid:Int;let member:Member?;let content:Content?;let like:Int?;let rcount:Int?;let ctime:Int?
     var id:Int{rpid}
-    struct Member:Decodable,Sendable{let uname,avatar:String?}
-    struct Content:Decodable,Sendable{let message:String?}
+    enum CodingKeys:String,CodingKey{case rpid,rpidString="rpid_str",member,content,like,rcount,ctime}
+    init(from decoder:Decoder)throws {
+        let c=try decoder.container(keyedBy:CodingKeys.self)
+        guard let id=c.lossyInt(.rpid,.rpidString),id>0 else{throw CatalogError.rejected}
+        rpid=id;member=c.soft(.member);content=c.soft(.content)
+        like=c.lossyInt(.like);rcount=c.lossyInt(.rcount);ctime=c.lossyInt(.ctime)
+    }
+    struct Member:Decodable,Sendable{
+        let uname,avatar:String?
+        enum CodingKeys:String,CodingKey{case uname,avatar}
+        init(from decoder:Decoder)throws{let c=try decoder.container(keyedBy:CodingKeys.self);uname=c.lossyStr(.uname);avatar=c.lossyStr(.avatar)}
+    }
+    struct Content:Decodable,Sendable{
+        let message:String?
+        enum CodingKeys:String,CodingKey{case message}
+        init(from decoder:Decoder)throws{let c=try decoder.container(keyedBy:CodingKeys.self);message=c.lossyStr(.message)}
+    }
+}
+private struct MacContentRow<Value:Decodable>:Decodable{
+    let value:Value?
+    init(from decoder:Decoder)throws{value=try? Value(from:decoder)}
 }
 struct MacCommentPage:Decodable,Sendable{
     let replies,topReplies:[MacCommentPreview]?
-    enum CodingKeys:String,CodingKey{case replies,topReplies="top_replies"}
+    let cursor:Cursor?
+    enum CodingKeys:String,CodingKey{case replies,cursor,topReplies="top_replies"}
+    struct Cursor:Decodable,Sendable{
+        let next,nextOffset:String?
+        let isEnd:Bool?
+        enum CodingKeys:String,CodingKey{case next,nextOffset="next_offset",isEnd="is_end",paginationReply="pagination_reply"}
+        struct PaginationReply:Decodable,Sendable{
+            let nextOffset:String?;let isEnd:Bool?
+            enum CodingKeys:String,CodingKey{case nextOffset="next_offset",isEnd="is_end"}
+            init(from decoder:Decoder)throws{let c=try decoder.container(keyedBy:CodingKeys.self);nextOffset=c.lossyStr(.nextOffset);isEnd=c.lossyBool(.isEnd)}
+        }
+        init(from decoder:Decoder)throws{
+            let c=try decoder.container(keyedBy:CodingKeys.self)
+            let nested:PaginationReply?=c.soft(.paginationReply)
+            next=c.lossyStr(.next);nextOffset=c.lossyStr(.nextOffset) ?? nested?.nextOffset
+            isEnd=c.lossyBool(.isEnd) ?? nested?.isEnd
+        }
+        var effectiveNext:String?{isEnd == true ? nil:(nextOffset?.trimmedNil ?? next?.trimmedNil)}
+    }
+    init(replies:[MacCommentPreview]?=nil,topReplies:[MacCommentPreview]?=nil,cursor:Cursor?=nil){
+        self.replies=replies;self.topReplies=topReplies;self.cursor=cursor
+    }
+    init(from decoder:Decoder)throws{
+        let c=try decoder.container(keyedBy:CodingKeys.self)
+        let rows=try c.decodeIfPresent([MacContentRow<MacCommentPreview>].self,forKey:.replies)
+        let tops=try c.decodeIfPresent([MacContentRow<MacCommentPreview>].self,forKey:.topReplies)
+        replies=rows?.compactMap(\.value);topReplies=tops?.compactMap(\.value)
+        cursor=c.soft(.cursor)
+        if (rows?.count ?? 0)+(tops?.count ?? 0)>0, (replies?.isEmpty ?? true) && (topReplies?.isEmpty ?? true){throw CatalogError.rejected}
+    }
     var items:[MacCommentPreview]{var seen=Set<Int>();return ((topReplies ?? [])+(replies ?? [])).filter{seen.insert($0.id).inserted}}
 }
+private struct MacRelatedPage:Decodable{
+    let items:[VideoItem]
+    init(_ items:[VideoItem]){self.items=items}
+    init(from decoder:Decoder)throws{
+        let rows=try decoder.singleValueContainer().decode([MacContentRow<VideoItem>].self)
+        items=rows.compactMap(\.value)
+        if !rows.isEmpty && items.isEmpty{throw CatalogError.rejected}
+    }
+}
+private struct MacCommentPaginationRequest:Encodable{let offset:String}
 enum CatalogError: LocalizedError {
     case unavailable, rejected, unsupported, changedScope
     var errorDescription: String? { switch self {
@@ -226,7 +286,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         }onCancel:{cancellation.cancel()}
     }
     private func get<T:Decodable>(_ route:String,_ params:[String:String],_:T.Type,auth:BiliAccountCredentialSnapshot,
-            base:URL?=nil,anonymous:Bool=false,allowGuestNav:Bool=false) async throws -> (T,HTTPURLResponse){
+            base:URL?=nil,anonymous:Bool=false,allowGuestNav:Bool=false,emptyPayload:T?=nil) async throws -> (T,HTTPURLResponse){
         let url=try BiliContentEndpoint.resolvedURL(base:base ?? apiBase,path:route,query:params)
         guard url.scheme=="https",["api.bilibili.com","passport.bilibili.com"].contains(url.host ?? "") else{throw CatalogError.rejected}
         var req=URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:12)
@@ -248,6 +308,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         guard http.statusCode==200 else{throw BiliAPIError.api(code:http.statusCode,message:nil)}
         let envelope=try JSONDecoder.bili.decode(BiliResponse<T>.self,from:bytes)
         if allowGuestNav,route=="/x/web-interface/nav",!auth.isLoggedIn,envelope.code == -101,let payload=envelope.payload {return(payload,http)}
+        if envelope.code==0,envelope.payload==nil,let emptyPayload{return(emptyPayload,http)}
         return (try envelope.unwrap(),http)
     }
     private func movies(_ videos:[VideoItem])->[Movie]{
@@ -271,16 +332,28 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let auth=snapshot();guard auth.isLoggedIn else{throw BiliAPIError.missingSESSDATA}
         return try await get(BiliContentEndpoint.dynamicPath,BiliContentEndpoint.dynamicQuery(type:"video",hostMID:nil,offset:offset),MacDynamicVideoPage.self,auth:auth).0
     }
-    func comments(aid:Int,hot:Bool,expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws -> [MacCommentPreview] {
+    func commentsPage(aid:Int,hot:Bool,cursor:String="",expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws -> MacCommentPage {
         guard aid>0 else{throw CatalogError.rejected}
         let auth=expectedAuth ?? snapshot()
-        let query=["oid":String(aid),"type":"1","mode":hot ? "3":"2","plat":"1","pagination_str":#"{"offset":""}"#]
-        return try await get(BiliContentEndpoint.commentsPath,query,MacCommentPage.self,auth:auth).0.items
+        let pagination=String(decoding:try JSONEncoder().encode(MacCommentPaginationRequest(offset:cursor)),as:UTF8.self)
+        let query=["oid":String(aid),"type":"1","mode":hot ? "3":"2","plat":"1","pagination_str":pagination]
+        return try await get(BiliContentEndpoint.commentsPath,query,MacCommentPage.self,auth:auth,emptyPayload:MacCommentPage()).0
+    }
+    func comments(aid:Int,hot:Bool,expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws -> [MacCommentPreview] {
+        try await commentsPage(aid:aid,hot:hot,expectedAuth:expectedAuth).items
     }
     func related(_ movie:Movie,expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws->[Movie]{
-        let auth=expectedAuth ?? snapshot();guard Self.watchPage(movie) != nil else{throw CatalogError.rejected}
-        let (data,_)=try await get(BiliContentEndpoint.relatedPath,["bvid":movie.bvid,"pn":"1","ps":"40"],[VideoItem].self,auth:auth)
-        return movies(data)
+        let auth=expectedAuth ?? snapshot()
+        let canonical=BiliVideoID.canonicalPlayableID(movie.bvid)
+        guard BiliVideoID.extractBVID(from:canonical)==canonical || (movie.aid ?? 0)>0 else{throw CatalogError.rejected}
+        let id:(key:String,value:String)
+        if BiliVideoID.extractBVID(from:canonical)==canonical{id=BiliVideoID.webViewIdentifierQueryItem(for:canonical)}
+        else if let aid=movie.aid,aid>0{id=("aid",String(aid))}
+        else{throw CatalogError.rejected}
+        let (data,_)=try await get(BiliContentEndpoint.relatedPath,[id.key:id.value,"pn":"1","ps":"40"],MacRelatedPage.self,auth:auth,emptyPayload:MacRelatedPage([]))
+        let filtered=movies(data.items).filter{$0.bvid != canonical}
+        if !data.items.isEmpty && filtered.isEmpty && data.items.contains(where:{$0.bvid != canonical}){throw CatalogError.rejected}
+        return filtered
     }
     func profile() async throws->NavUserInfo{
         let auth=snapshot();let (user,_)=try await get("/x/web-interface/nav",[:],NavUserInfo.self,auth:auth,allowGuestNav:true)

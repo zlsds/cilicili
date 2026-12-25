@@ -1,12 +1,12 @@
 import Foundation
 enum DesktopCommand: String, CaseIterable, Identifiable, Codable {
-    case popular, history, openFile, togglePlayback, backwards, forwards, recommend, dynamic, search, profile, slower, faster, comments
+    case popular, history, openFile, togglePlayback, backwards, forwards, recommend, dynamic, search, profile, slower, faster, comments, playerFullscreen
     var id:Self{self}
     var title:String{switch self{
-        case .popular:"热门";case .history:"观看历史";case .openFile:"打开视频文件…";case .togglePlayback:"播放／暂停";case .backwards:"后退 10 秒";case .forwards:"前进 10 秒";case .recommend:"推荐";case .dynamic:"动态";case .search:"搜索";case .profile:"我的";case .slower:"降低倍速";case .faster:"提高倍速";case .comments:"评论区"
+        case .popular:"热门";case .history:"观看历史";case .openFile:"打开视频文件…";case .togglePlayback:"播放／暂停";case .backwards:"后退 10 秒";case .forwards:"前进 10 秒";case .recommend:"推荐";case .dynamic:"动态";case .search:"搜索";case .profile:"我的";case .slower:"降低倍速";case .faster:"提高倍速";case .comments:"评论区";case .playerFullscreen:"播放器全屏"
     }}
     var initial:BindingKey{switch self{
-        case .popular:BindingKey("1");case .history:BindingKey("2");case .openFile:BindingKey("o");case .togglePlayback:BindingKey("k");case .backwards:BindingKey("[",option:true);case .forwards:BindingKey("]",option:true);case .recommend:BindingKey("3");case .dynamic:BindingKey("4");case .search:BindingKey("5");case .profile:BindingKey("6");case .slower:BindingKey("[",shift:true);case .faster:BindingKey("]",shift:true);case .comments:BindingKey("b",shift:true)
+        case .popular:BindingKey("1");case .history:BindingKey("2");case .openFile:BindingKey("o");case .togglePlayback:BindingKey("k");case .backwards:BindingKey("[",option:true);case .forwards:BindingKey("]",option:true);case .recommend:BindingKey("3");case .dynamic:BindingKey("4");case .search:BindingKey("5");case .profile:BindingKey("6");case .slower:BindingKey("[",shift:true);case .faster:BindingKey("]",shift:true);case .comments:BindingKey("b",shift:true);case .playerFullscreen:BindingKey("u")
     }}
 
 }
@@ -48,4 +48,12 @@ struct KeyMap {
         values=restored
     }
     var data: Data? { try? JSONEncoder().encode(Dictionary(uniqueKeysWithValues: values.map { ($0.key.rawValue, $0.value) })) }
+}
+
+// App-local presentation state only. Window fullscreen remains AppKit-owned.
+struct PlayerFullscreenPresentation {
+    private(set) var isActive=false
+    mutating func toggle(hasMedia:Bool){isActive=hasMedia && !isActive}
+    mutating func exit(){isActive=false}
+    func effectiveVisibility<T>(normal:T,immersive:T)->T{isActive ? immersive:normal}
 }
