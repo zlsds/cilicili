@@ -7,11 +7,7 @@ nonisolated enum DASHAudioRecovery {
         let stream: DASHStream
         let urls: [URL]
     }
-    static func accepts(_ url: URL) -> Bool {
-        guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
-              let host = url.host?.lowercased() else { return false }
-        return ["bilivideo.com", "bilivideo.cn"].contains { host == $0 || host.hasSuffix("." + $0) }
-    }
+    static func accepts(_ url: URL) -> Bool { BiliDeclaredMediaPolicy.acceptsRelay(url) }
     static func tracks(
         selected: DASHStream?,
         selectedURL: URL?,
@@ -43,9 +39,6 @@ nonisolated enum DASHAudioRecovery {
         return result
     }
     static func mediaHeaders(_ original: [String: String]) -> [String: String] {
-        var result = original.filter { ["user-agent", "accept", "accept-language"].contains($0.key.lowercased()) }
-        result["Referer"] = "https://www.bilibili.com/"
-        result["Origin"] = "https://www.bilibili.com"
-        return result
+        BiliDeclaredMediaPolicy.mediaHeaders(original)
     }
 }

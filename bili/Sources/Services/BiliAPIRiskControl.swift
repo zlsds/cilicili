@@ -66,10 +66,10 @@ actor BiliAPIRiskControl {
         guard let cookieHeader = request.value(forHTTPHeaderField: "Cookie"), !cookieHeader.isEmpty else {
             return "anon"
         }
-        if let mid = BiliAPIClient.cookieValue(named: "DedeUserID", in: cookieHeader), !mid.isEmpty {
+        if let mid = BiliSharedCookie.cookieValue(named: "DedeUserID", in: cookieHeader), !mid.isEmpty {
             return "mid:\(mid)"
         }
-        if let sess = BiliAPIClient.cookieValue(named: "SESSDATA", in: cookieHeader), !sess.isEmpty {
+        if let sess = BiliSharedCookie.cookieValue(named: "SESSDATA", in: cookieHeader), !sess.isEmpty {
             return "auth"
         }
         return "anon"

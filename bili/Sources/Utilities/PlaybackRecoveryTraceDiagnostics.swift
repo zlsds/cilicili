@@ -1116,10 +1116,5 @@ nonisolated enum RelatedPrefetchDiagnostics {
             requestedCodec.flatMap { req in prefetchCodec.map { req == $0 } }
         )
     }
-    static func cdnHostLabel(_ host: String?) -> String {
-        guard let host, !host.isEmpty else { return "unknown" }
-        let firstLabel = host.lowercased().split(separator: ".").first.map(String.init) ?? "unknown"
-        let safeLabel = firstLabel.filter { $0.isLetter || $0.isNumber || $0 == "-" }
-        return safeLabel.isEmpty ? "unknown" : String(safeLabel.prefix(32))
-    }
+    static func cdnHostLabel(_ host:String?)->String {SharedRelayHostLabel.cdnHostLabel(host)}
 }

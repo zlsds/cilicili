@@ -1,0 +1,986 @@
+import SwiftUI
+import AVKit
+import CoreImage
+import CoreImage.CIFilterBuiltins
+import QuartzCore
+
+// Native adapter around the exact shared 1095 planner and classifier. Evidence writes
+// are returned to the calling account/generation owner; no detached task changes health.
+private struct MacAudioPrecheckResult:Sendable{let outcome:MPVAudioStartupPrecheck.Outcome;let transportFailures:[String:String]}
+private final class MacAudioPrecheckEvidence:@unchecked Sendable{
+    private let lock=NSLock();private var failures=[String:String]()
+    func record(_ host:String,_ reason:String){lock.withLock{failures[host]=reason}}
+    func snapshot()->[String:String]{lock.withLock{failures}}
+}
+private enum MacAudioPrecheckAdapter{
+    static func run(_ plan:MacDeclaredPlaybackPlan) async -> MacAudioPrecheckResult{
+        let config=SharedPlaybackTransport.makeEphemeralConfig(maxConnections:3,serviceType:.responsiveData,requestTimeout:MPVAudioStartupPrecheck.budgetSeconds,resourceTimeout:MPVAudioStartupPrecheck.budgetSeconds)
+        config.httpShouldSetCookies=false;config.httpCookieStorage=nil
+        let session=URLSession(configuration:config,delegate:MacAPIRedirectFence(),delegateQueue:nil);defer{session.invalidateAndCancel()}
+        let headers=DASHAudioRecovery.mediaHeaders(SharedPlaybackTransport.playbackHeaders(referer:"https://www.bilibili.com/",cookieHeader:nil))
+        let evidence=MacAudioPrecheckEvidence()
+        let outcome=await MPVAudioStartupPrecheck.run(runnableURLs:plan.audioCandidates,knownFailedURLs:plan.knownFailedAudioCandidates,probe:{url in
+            let req=MPVAudioStartupPrecheck.request(url:url,headers:headers)
+            do{let result=try await SharedBoundedPrefixProbe.read(req,limit:1,session:session);return MPVAudioStartupPrecheck.classify(statusCode:result.response.statusCode,count:result.count,host:url.host)}
+            catch{return MPVAudioStartupPrecheck.classify(error:error,host:url.host)}
+        },onTransportFailure:{host,reason in evidence.record(host,reason)})
+        return .init(outcome:outcome,transportFailures:evidence.snapshot())
+    }
+}
+// Redacted playback diagnostics sidecar (zero URLs, cookies, tokens, or account IDs).
+private enum MacPlaybackDiagLogger{
+    private static let queue=DispatchQueue(label:"cc.bili.mac.diaglog",qos:.utility)
+    private static let isoFormatter:ISO8601DateFormatter={let f=ISO8601DateFormatter();f.formatOptions=[.withInternetDateTime,.withFractionalSeconds];return f}()
+    static let logURL:URL={
+        let dir=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/CiliciliDev",isDirectory:true)
+        return dir.appendingPathComponent("playback-diag.jsonl")
+    }()
+    static func write(_ payload:[String:Any]){
+        var row=payload
+        row["ts"]=isoFormatter.string(from:Date())
+        guard JSONSerialization.isValidJSONObject(row),let data=try? JSONSerialization.data(withJSONObject:row) else{return}
+        queue.async{
+            let dir=logURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+            var line=data;line.append(0x0A)
+            if let handle=try? FileHandle(forWritingTo:logURL){
+                try? handle.seekToEnd();try? handle.write(contentsOf:line);try? handle.close()
+            }else{
+                try? line.write(to:logURL,options:.atomic)
+            }
+        }
+    }
+}
+@MainActor final class Shortcuts: ObservableObject {
+    @Published var map = KeyMap(data: UserDefaults.standard.data(forKey:"mac.bindings.v1"))
+    func save() { UserDefaults.standard.set(map.data, forKey:"mac.bindings.v1") }
+}
+@MainActor final class WindowState: ObservableObject {
+    enum Section: String, CaseIterable, Identifiable {
+        case recommend="推荐", popular="热门", dynamic="动态", search="搜索", history="观看历史", profile="我的"
+        var id:Self{self}
+        var icon:String{switch self{case .recommend:"house";case .popular:"flame";case .dynamic:"person.2";case .search:"magnifyingglass";case .history:"clock";case .profile:"person.crop.circle"}}
+        var isFeed:Bool{self != .history && self != .profile}
+    }
+    @Published var section:Section = .recommend
+    @Published var listing=[Movie]()
+    @Published var history=[MacHistoryEntry]()
+    @Published var searchText=""
+    @Published var submittedSearch=""
+    @Published var canLoadMore=false
+    @Published var comments=[MacCommentPreview]()
+    @Published var hotComments=true
+    @Published var panelIssue:String?
+    @Published var panelLoading=false
+    @Published var related=[Movie]()
+    @Published var position:Double=0
+    @Published var duration:Double=0
+    @Published var playbackPaused=false
+    @Published var speed:Double=1
+    @Published var volume:Double=100
+    @Published var sliderValue:Double=0
+    @Published var editingSeek=false
+    private var page=1
+    private var recommendIndex=0
+    private var dynamicOffset:String?
+    private var controlsPending=false
+    private var panelTask:Task<Void,Never>?
+    @Published var selectedRoute: PlaybackCDNRouteEndpoint?
+    @Published var current: Movie?
+    @Published var currentDetail:DesktopCatalog.Details?
+    @Published var currentCID:Int?
+    @Published var shelfPanel:ShelfPanel?
+    enum ShelfPanel:String {case info, episodes, continued, comments, related}
+    @Published var fileTitle: String?
+    @Published var listIssue: String?
+    @Published var playbackIssue: String?
+    @Published var loading = false
+    @Published var visibility:NavigationSplitViewVisibility = .all
+    @Published var ready = false
+    @Published var loadingPlayback = false
+    @Published var apiMilliseconds:Double?
+    @Published var fileLoadedMilliseconds:Double?
+    @Published var restartMilliseconds:Double?
+    @Published var rawRestartMilliseconds:Double?
+    @Published var drawableMilliseconds:Double?
+    @Published var audioReadyMilliseconds:Double?
+    @Published var audioPrecheckMilliseconds:Double?
+    @Published var audioSwitchCount=0
+    @Published var selectedAudioHost:String?
+    @Published var diagVODrop:Int64?
+    @Published var diagDecDrop:Int64?
+    @Published var diagPausedForCache=false
+    @Published var diagCacheStallCount=0
+    @Published var diagCacheBuffering:Double?
+    @Published var diagCacheDuration:Double?
+    @Published var diagAvsyncMs:Double?
+    @Published var diagMaxAvsyncMs:Double?
+    @Published var diagContainerFps:Double?
+    @Published var diagEstimatedVfFps:Double?
+    @Published var diagHwdecCurrent:String?
+    @Published var diagPresentStats:MacMeasuredMetalLayer.PresentationStats?
+    private var lastDiagLogClock:CFTimeInterval=0
+    private var mediaOpenClock:CFTimeInterval?
+    private var mpvSubmitClock:CFTimeInterval?
+    let player = AVPlayer()
+#if canImport(Libmpv)
+    private let native = MacMPVBackend()
+    private weak var nativeSurface:MacMPVMetalHostView?
+    private var pendingNativeURL:URL?
+    private var audioPrecheckTask:Task<MacAudioPrecheckResult,Never>?
+    private var audioLaunchTask:Task<Void,Never>?
+    private var nativeResumeTime:Double=0
+    private var nativeGeneration:UUID?
+    private var relayStartTask:Task<Void,Never>?
+    private var nativeRelay:MPVStableVideoRangeRelay?
+    private var nativeResumePaused=false
+    private var confirmedUnplayableVideoURLs=Set<URL>()
+    @Published var relayStage=""
+    @Published var nativeStage = ""
+    func attachNativeSurface(_ view:MacMPVMetalHostView){
+        guard view.window != nil else{return}
+        if nativeSurface === view { startNativeIfReady();return }
+        nativeSurface=view
+        // Reattachment of the same NSView retains the exact handle/layer; only a truly new
+        // layer requires teardown. Preserve current media and paused intent before replacing it.
+        if nativeGeneration != nil{
+            let oldID=generation
+            relayStartTask?.cancel();relayStartTask=nil;audioPrecheckTask?.cancel();audioPrecheckTask=nil;audioLaunchTask?.cancel();audioLaunchTask=nil;nativeGeneration=nil
+            native.snapshotStateAndStop{ [weak self,weak view] pos,_,paused in
+                Task{@MainActor [weak self,weak view] in
+                    guard let self,let view,self.generation==oldID,self.nativeSurface===view else{return}
+                    self.stopRelay()
+                    if let pos,pos.isFinite,pos>=0{self.nativeResumeTime=pos}
+                    if let paused{self.nativeResumePaused=paused}
+                    self.ready=false;self.loadingPlayback=true;self.startNativeIfReady()
+                }
+            }
+        }else{startNativeIfReady()}
+    }
+    func detachNativeSurface(_ view:MacMPVMetalHostView){
+        // A transient detach (window toolbar/full-screen/layout) does not own media lifetime.
+        // Explicit close()/window disappearance owns termination and pending task cancellation.
+        guard nativeSurface===view else{return}
+    }
+    private func stopRelay(){
+        relayStartTask?.cancel();relayStartTask=nil;audioPrecheckTask?.cancel();audioPrecheckTask=nil;audioLaunchTask?.cancel();audioLaunchTask=nil;nativeRelay?.stop();nativeRelay=nil
+    }
+    private func startNativeIfReady(){
+        guard let view=nativeSurface,view.window != nil,let url=pendingNativeURL,nativeGeneration==nil else{return}
+        if let plan=activePlan,!catalog.isCurrent(plan){playbackIssue="登录或网络已改变，请重试。";loadingPlayback=false;return}
+        let mediaID=generation,attempt=UUID()
+        nativeGeneration=attempt;nativeStage="打开媒体"
+        if let plan=activePlan,plan.expectsExternalAudio{audioPrecheckTask=Task.detached(priority:.userInitiated){await MacAudioPrecheckAdapter.run(plan)}}
+        guard let plan=activePlan,let stream=plan.variant.videoStream else{
+            launchNative(url:url,relay:nil,view:view,mediaID:mediaID,attempt:attempt);return
+        }
+        let eligible=plan.videoCandidates.filter{!confirmedUnplayableVideoURLs.contains($0)}
+        guard let preferred=eligible.contains(url) ? url : eligible.first else{
+            audioPrecheckTask?.cancel();audioPrecheckTask=nil
+            playbackIssue="没有其他可用的已声明视频线路。";loadingPlayback=false;nativeGeneration=nil;return
+        }
+        let resolution=MPVStableVideoRangeRelayScope.resolveDeclaredVideo(
+            stream:stream,selectedVideoURL:preferred,sessionID:attempt.uuidString,
+            accountScope:(plan.accountMID.map(String.init) ?? "guest")+"|"+String(plan.credentialVersion),
+            cdnPreference:.automatic,usesAutomaticSelection:true,approvedDeclaredOrder:eligible)
+        guard case .success(let rawScope)=resolution else{
+            // Exact shared scope disallowed/foreign source: do not silently bypass it.
+            audioPrecheckTask?.cancel();audioPrecheckTask=nil
+            playbackIssue="视频线路未通过中继身份校验。";loadingPlayback=false;nativeGeneration=nil;return
+        }
+        let scope=MPVStableVideoRangeRelayScope(sessionID:rawScope.sessionID,accountScope:rawScope.accountScope,
+            representationID:rawScope.representationID,approvedURLs:rawScope.approvedURLs.filter{!confirmedUnplayableVideoURLs.contains($0)},
+            isAutomaticSelection:rawScope.isAutomaticSelection,routeSummary:rawScope.routeSummary)
+        let started=CACurrentMediaTime()
+        do{
+            let relay=try MPVStableVideoRangeRelay(scope:scope,httpHeaders:SharedPlaybackTransport.playbackHeaders(referer:"https://www.bilibili.com/",cookieHeader:nil),metricsID:attempt.uuidString)
+            nativeRelay=relay;relayStage="中继探测"
+            relayStartTask=Task{@MainActor [weak self,weak view] in
+                guard let self,let view else{relay.stop();return}
+                let localURL:URL?
+                do{localURL=try await relay.start()}catch{localURL=nil}
+                guard !Task.isCancelled,self.generation==mediaID,self.nativeGeneration==attempt,
+                      self.nativeRelay===relay,self.nativeSurface===view else{relay.stop();return}
+                guard self.catalog.isCurrent(plan) else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;self.stopRelay();return}
+                let elapsed=Int((CACurrentMediaTime()-started)*1000)
+                if let localURL {
+                    self.relayStage="中继已接管 · \(elapsed) ms"
+                    self.launchNative(url:localURL,relay:relay,view:view,mediaID:mediaID,attempt:attempt)
+                    return
+                }
+                let evidence=relay.startCandidateEvidenceSnapshot()
+                self.confirmedUnplayableVideoURLs.formUnion(evidence.values.filter{$0.disposition == .confirmedUnplayable}.map(\.url))
+                let candidate=MPVStableVideoRangeRelay.selectDirectFallbackURL(primaryURL:preferred,
+                    approvedURLs:scope.approvedURLs,evidence:evidence,isAutomaticSelection:true)
+                relay.stop();self.nativeRelay=nil
+                guard let candidate else{
+                    self.relayStage="确认节点不可用";self.playbackIssue="已确认不可播放的线路，未盲目重连。"
+                    self.loadingPlayback=false;self.nativeGeneration=nil;return
+                }
+                self.relayStage="直连 · \(elapsed) ms";self.pendingNativeURL=candidate
+                self.selectedRoute = .selected(url:candidate)
+                self.launchNative(url:candidate,relay:nil,view:view,mediaID:mediaID,attempt:attempt)
+            }
+        }catch{
+            // Listener construction failure is not evidence the media route is bad. Match
+            // shared fallback's unknown-primary behavior, not an independent negative vote.
+            relayStage="中继不可用 · 直连";launchNative(url:preferred,relay:nil,view:view,mediaID:mediaID,attempt:attempt)
+        }
+    }
+    private func launchNative(url:URL,relay:MPVStableVideoRangeRelay?,view:MacMPVMetalHostView,mediaID:UUID,attempt:UUID){
+        if let plan=activePlan,plan.expectsExternalAudio{
+            guard let precheck=audioPrecheckTask else{playbackIssue=DASHAudioRecovery.exhausted;loadingPlayback=false;stopRelay();return}
+            audioLaunchTask=Task{@MainActor [weak self,weak view] in
+                let result=await withTaskCancellationHandler{await precheck.value}onCancel:{precheck.cancel()}
+                guard let self,let view,!Task.isCancelled,self.generation==mediaID,self.nativeGeneration==attempt,self.nativeSurface===view else{return}
+                guard self.catalog.isCurrent(plan) else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;self.stopRelay();return}
+                audioPrecheckMilliseconds=result.outcome.elapsedMs
+                if !plan.scope.isUnknown,NetworkPathSnapshot.shared.networkUnavailable != true{
+                    for (host,reason) in result.transportFailures{MPVExternalAudioHostAvoidance.shared.markAvoided(host:host,scope:plan.scope,reason:reason,isConfirmedTransportFailure:true)}
+                }
+                let audio=result.outcome.audioFiles.first.flatMap(URL.init(string:))
+                let fallback=(result.outcome.fallbackAudio ?? []).compactMap(URL.init(string:))
+                guard !result.outcome.allConfirmedUnavailable,audio != nil || !fallback.isEmpty else{
+                    self.loadingPlayback=false;self.ready=false;self.nativeStage="音频不可用";self.playbackIssue=DASHAudioRecovery.exhausted;self.stopRelay();return
+                }
+                // Preserve non-nil fallback sentinel even for a single playable primary: decoded audio must be verified.
+                self.launchNativeEngine(url:url,relay:relay,view:view,mediaID:mediaID,attempt:attempt,audio:audio,fallback:fallback)
+            }
+        }else{launchNativeEngine(url:url,relay:relay,view:view,mediaID:mediaID,attempt:attempt,audio:nil,fallback:nil)}
+    }
+    private func launchNativeEngine(url:URL,relay:MPVStableVideoRangeRelay?,view:MacMPVMetalHostView,mediaID:UUID,attempt:UUID,audio:URL?,fallback:[URL]?){
+        mpvSubmitClock=CACurrentMediaTime();view.metalLayer.clear();controlsPending=false
+        selectedAudioHost=audio?.host
+        native.start(url:url,audioURL:audio,fallbackAudio:fallback,declaredAudio:activePlan?.audioCandidates ?? [],
+                    resumeTime:nativeResumeTime,paused:nativeResumePaused,relay:relay,layer:view.metalLayer,generation:attempt){[weak self] resultID,status in
+            Task { @MainActor [weak self] in
+                guard let self,self.generation==mediaID,self.nativeGeneration==resultID else{return}
+                if let plan=self.activePlan,!self.catalog.isCurrent(plan){self.close();return}
+                switch status {
+                case .loaded:
+                    self.nativeStage="媒体已打开，等待播放"
+                    if let submitted=self.mpvSubmitClock{self.fileLoadedMilliseconds=(CACurrentMediaTime()-submitted)*1000}
+                case .restart:
+                    if let submitted=self.mpvSubmitClock{self.rawRestartMilliseconds=(CACurrentMediaTime()-submitted)*1000}
+                case .advancing:
+                    if !self.ready {self.recordHistory()}
+                    self.ready=true;self.loadingPlayback=false;self.nativeStage="MPV"
+                    if self.restartMilliseconds==nil,let submitted=self.mpvSubmitClock{
+                        self.restartMilliseconds=(CACurrentMediaTime()-submitted)*1000
+                        // A marker is separate from actual presentation. First callback after
+                        // playback restart is conservative and is never attributed to an old generation.
+                        view.metalLayer.arm(id:resultID){[weak self] observedID,presentedAt in
+                            Task{@MainActor [weak self] in
+                                guard let self,self.generation==mediaID,self.nativeGeneration==observedID,
+                                      let opened=self.mediaOpenClock,presentedAt>=opened else{return}
+                                self.drawableMilliseconds=(presentedAt-opened)*1000
+                            }
+                        }
+                    }
+                case .ended:
+                    self.ready=false;self.loadingPlayback=false;self.nativeStage="播放结束";self.stopRelay()
+                case .audioTrying(let host):
+                    self.selectedAudioHost=host;self.audioSwitchCount+=1;self.nativeStage="切换独立音频"
+                case .audioReady(let host):
+                    self.selectedAudioHost=host
+                    if let opened=self.mediaOpenClock{self.audioReadyMilliseconds=(CACurrentMediaTime()-opened)*1000}
+                    if let plan=self.activePlan,plan.scope.isCurrent(),!plan.scope.isUnknown{MPVExternalAudioHostAvoidance.shared.clear(host:host,scope:plan.scope)}
+                case .audioFailed(let host,let reason):
+                    MacPlaybackDiagLogger.write(["event":"audioFailed","bvid":self.current?.bvid ?? "local","audioHost":MPVStableVideoRangeRelay.strictCDNHostLabel(for:host),"reason":reason])
+                    if let plan=self.activePlan,plan.scope.isCurrent(),!plan.scope.isUnknown{MPVExternalAudioHostAvoidance.shared.markAvoided(host:host,scope:plan.scope,reason:reason)}
+                case .audioExhausted:
+                    MacPlaybackDiagLogger.write(["event":"audioExhausted","bvid":self.current?.bvid ?? "local","videoHost":self.selectedRoute?.displayText ?? "unknown","audioSwitchCount":self.audioSwitchCount])
+                    self.ready=false;self.loadingPlayback=false;self.nativeStage="独立音频不可用";self.playbackIssue=DASHAudioRecovery.exhausted;self.stopRelay()
+                case .failed(let code):
+                    MacPlaybackDiagLogger.write(["event":"mpvFailed","bvid":self.current?.bvid ?? "local","code":Int(code),"videoHost":self.selectedRoute?.displayText ?? "unknown"])
+                    self.ready=false;self.loadingPlayback=false;self.playbackIssue="MPV 打开失败（代码 \(code)）";self.stopRelay()
+                }
+            }
+        }
+    }
+
+#endif
+    let catalog = DesktopCatalog.shared
+    private var activePlan:MacDeclaredPlaybackPlan?
+    private var listGeneration=UUID()
+    private var closeCompletion:Task<Void,Never>?
+    private var loadTask: Task<Void,Never>?
+    private var observation: NSKeyValueObservation?
+    private var generation = UUID()
+    private func historyKey(account:Int?)->String{"mac.viewingHistory.v3."+(account.map(String.init) ?? "guest")}
+    private var historyKey:String {historyKey(account:catalog.snapshot().accountMID)}
+    init(){ reloadHistory() }
+    private func readHistory(_ key:String)->[MacHistoryEntry]{
+        (try? JSONDecoder().decode([MacHistoryEntry].self,from:UserDefaults.standard.data(forKey:key) ?? Data())) ?? []
+    }
+    func reloadHistory(){history=readHistory(historyKey)}
+    func refresh(append:Bool=false) async {
+        let section=self.section
+        if append && (loading || !canLoadMore){return}
+        if !append{listGeneration=UUID();page=1;dynamicOffset=nil;canLoadMore=false}
+        let id=listGeneration,auth=catalog.snapshot();loading=true;listIssue=nil
+        let query=submittedSearch
+        defer{if listGeneration==id{loading=false}}
+        do{
+            if section == .profile{_ = try await catalog.profile();return}
+            if section == .history{reloadHistory();return}
+            if section == .search && query.isEmpty {listing=[];return}
+            let result:[Movie];var nextOffset:String?;var more=true
+            switch section{
+            case .recommend: result=try await catalog.recommended(index:recommendIndex)
+            case .popular: result=try await catalog.popular(page:page)
+            case .search: result=try await catalog.search(query,page:page)
+            case .dynamic:
+                let feed=try await catalog.dynamic(offset:dynamicOffset);result=feed.movies()
+                nextOffset=feed.offset;more=feed.hasMore==true && nextOffset?.isEmpty==false && nextOffset != dynamicOffset
+            default:return
+            }
+            try Task.checkCancellation()
+            guard listGeneration==id,self.section==section,catalog.snapshot()==auth,submittedSearch==query else{return}
+            var seen=Set(append ? listing.map(\.id):[])
+            let unique=result.filter{seen.insert($0.id).inserted}
+            listing=(append ? listing:[])+unique;page+=1;dynamicOffset=nextOffset
+            if section == .recommend{recommendIndex+=1}
+            canLoadMore=more && (!unique.isEmpty || section == .dynamic)
+        }catch{
+            if !Task.isCancelled,listGeneration==id,self.section==section,catalog.snapshot()==auth{listIssue=error.localizedDescription}
+        }
+    }
+    func submitSearch(){
+        let q=searchText.trimmingCharacters(in:.whitespacesAndNewlines);guard !q.isEmpty else{return}
+        let changed=section != .search;submittedSearch=q
+        if changed{browse(.search)}else{close();Task{await refresh()}}
+    }
+    func setPanel(_ selected:ShelfPanel?){
+        shelfPanel=selected;panelTask?.cancel();panelIssue=nil;panelLoading=false
+        guard selected == .comments || selected == .related,let movie=current else{return}
+        let id=generation,auth=catalog.snapshot();panelLoading=true
+        let aid=currentDetail?.aid ?? movie.aid;let hot=hotComments
+        panelTask=Task { [weak self] in
+            do{
+                guard let self else{return}
+                try Task.checkCancellation()
+                guard self.generation==id,self.shelfPanel==selected,catalog.snapshot()==auth else{return}
+                if selected == .comments{
+                    guard let aid else{throw CatalogError.rejected}
+                    let result=try await catalog.comments(aid:aid,hot:hot,expectedAuth:auth)
+                    try Task.checkCancellation();guard self.generation==id,self.shelfPanel==selected,catalog.snapshot()==auth else{return};comments=result
+                }else{
+                    let result=try await catalog.related(movie,expectedAuth:auth)
+                    try Task.checkCancellation();guard self.generation==id,self.shelfPanel==selected,catalog.snapshot()==auth else{return};related=result
+                }
+                panelLoading=false
+            }catch{guard let self,!Task.isCancelled,self.generation==id,self.shelfPanel==selected,catalog.snapshot()==auth else{return};panelIssue=error.localizedDescription;panelLoading=false}
+        }
+    }
+    func accountDidChange(){
+        close();listGeneration=UUID();listing=[];listIssue=nil;loading=false;recommendIndex=0;reloadHistory()
+    }
+    func close() {
+        let closingID=generation
+        panelTask?.cancel();shelfPanel=nil;comments=[];related=[];panelIssue=nil;panelLoading=false;position=0;duration=0;playbackPaused=false;controlsPending=false;editingSeek=false;sliderValue=0
+#if canImport(Libmpv)
+        stopRelay();nativeSurface?.metalLayer.clear()
+#endif
+        generation=UUID();loadTask?.cancel();observation=nil;player.pause();player.replaceCurrentItem(with:nil)
+#if canImport(Libmpv)
+        if let plan=activePlan,catalog.isCurrent(plan),let movie=current,let cid=currentCID{
+            let key=historyKey(account:plan.accountMID)
+            // Start the snapshot immediately on runtime queue. The result is tagged with the
+            // prior media UUID and will be committed only while that exact scoped entry exists.
+            let (result,continuation)=AsyncStream<(Double?,Double?)>.makeStream()
+            native.snapshotAndStop {pos,duration in
+                continuation.yield((pos,duration));continuation.finish()
+            }
+            closeCompletion=Task{@MainActor [weak self] in
+                for await (pos,duration) in result {
+                    guard let pos,let duration,DesktopCatalog.shared.isCurrent(plan) else{return}
+                    var records=(try? JSONDecoder().decode([MacHistoryEntry].self,from:UserDefaults.standard.data(forKey:key) ?? Data())) ?? []
+                    guard let index=records.firstIndex(where:{$0.id==movie.bvid && $0.cid==cid && $0.playbackID==closingID}) else{return}
+                    records[index].updateResume(elapsed:pos,duration:duration)
+                    guard DesktopCatalog.shared.isCurrent(plan) else{return}
+                    UserDefaults.standard.set(try? JSONEncoder().encode(records),forKey:key)
+                    if let self,self.historyKey==key {self.history=records}
+                }
+            }
+        }else{native.stop()}
+        pendingNativeURL=nil;nativeGeneration=nil;nativeResumeTime=0;nativeResumePaused=false;confirmedUnplayableVideoURLs.removeAll();nativeStage="";relayStage=""
+#endif
+        activePlan=nil;apiMilliseconds=nil;fileLoadedMilliseconds=nil;restartMilliseconds=nil;rawRestartMilliseconds=nil;drawableMilliseconds=nil;audioReadyMilliseconds=nil;audioPrecheckMilliseconds=nil;audioSwitchCount=0;selectedAudioHost=nil;diagVODrop=nil;diagDecDrop=nil;diagPausedForCache=false;diagCacheStallCount=0;diagCacheBuffering=nil;diagCacheDuration=nil;diagAvsyncMs=nil;diagMaxAvsyncMs=nil;diagContainerFps=nil;diagEstimatedVfFps=nil;diagHwdecCurrent=nil;diagPresentStats=nil;lastDiagLogClock=0;mediaOpenClock=nil;mpvSubmitClock=nil;selectedRoute = nil; currentDetail=nil;currentCID=nil;current = nil; fileTitle = nil; playbackIssue = nil; loadingPlayback = false; ready = false
+    }
+    func browse(_ s:Section) { if s==section{if current != nil || fileTitle != nil{close()};return};close();listGeneration=UUID();listing=[];listIssue=nil;loading=false;section=s;if s == .history{reloadHistory()} }
+    func open(_ movie: Movie,preferredCID:Int?=nil,resume:Bool=false) {
+        close();current=movie;loadingPlayback=true;mediaOpenClock=CACurrentMediaTime()
+        let closing=closeCompletion
+        let id=generation
+        let auth=catalog.snapshot()
+        loadTask = Task { [weak self, catalog] in
+            do {
+                await closing?.value
+                try Task.checkCancellation()
+                guard let self,self.generation==id else{return}
+                guard self.catalog.snapshot()==auth else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;return}
+                let saved=resume ? self.readHistory(self.historyKey).first(where:{$0.id==movie.bvid}) : nil
+                let requestedCID=preferredCID ?? saved?.cid
+                let apiStarted=CACurrentMediaTime()
+                let (plan,details,cid)=try await catalog.stream(movie,selectedCID:requestedCID,expectedAuth:auth)
+                try Task.checkCancellation()
+                guard self.generation==id else{return}
+                guard self.catalog.isCurrent(plan),let url=plan.videoCandidates.first else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;return}
+                self.currentDetail=details;self.currentCID=cid;self.activePlan=plan;self.apiMilliseconds=(CACurrentMediaTime()-apiStarted)*1000
+#if canImport(Libmpv)
+                if let saved,saved.cid==cid {self.nativeResumeTime=saved.elapsed ?? 0}
+                self.play(url,generation:id)
+#else
+                // The dependency-free prototype does not silently play video-only DASH.
+                if !plan.expectsExternalAudio{self.play(url,generation:id)}
+                else{self.playbackIssue="此开发构建尚未链接 MPV，不能播放独立音轨。";self.loadingPlayback=false}
+#endif
+            } catch { guard let self, self.generation == id, !Task.isCancelled else {return}
+                self.playbackIssue = error.localizedDescription; self.loadingPlayback = false }
+        }
+    }
+    func openFile() {
+        let panel = NSOpenPanel(); panel.allowedContentTypes = [.movie,.mpeg4Movie,.quickTimeMovie]; panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let u = panel.url else { return }
+        close(); fileTitle = u.lastPathComponent; loadingPlayback = true;mediaOpenClock=CACurrentMediaTime(); play(u,generation:generation)
+    }
+    private func play(_ u: URL, generation id: UUID) {
+        selectedRoute = u.isFileURL ? nil : .selected(url:u)
+#if canImport(Libmpv)
+        pendingNativeURL=u;startNativeIfReady()
+#else
+        let item = AVPlayerItem(url:u)
+        observation = item.observe(\.status, options:[.initial,.new]) { [weak self] item,_ in
+            let status = item.status
+            Task { @MainActor [weak self] in
+                guard let self,self.generation==id else{return}
+                if let plan=self.activePlan,!self.catalog.isCurrent(plan){self.close();return}
+                if status == .readyToPlay {
+                    self.ready = true; self.loadingPlayback = false; self.player.play()
+                    self.recordHistory()
+                } else if status == .failed { self.loadingPlayback = false; self.ready = false; self.playbackIssue = "播放器无法打开这个片源。" }
+            }
+        }
+        player.replaceCurrentItem(with:item)
+#endif
+    }
+    private func recordHistory(){
+        guard let movie=current,let cid=currentCID,let plan=activePlan,catalog.isCurrent(plan) else{return}
+        let key=historyKey(account:plan.accountMID)
+        var records=readHistory(key)
+        let prior=records.first(where:{$0.id==movie.bvid && $0.cid==cid})
+        records.removeAll{$0.id==movie.bvid}
+        records.insert(.init(movie:movie,cid:cid,playbackID:generation,elapsed:prior?.elapsed,duration:prior?.duration),at:0)
+        records=Array(records.prefix(100))
+        guard catalog.isCurrent(plan) else{return}
+        UserDefaults.standard.set(try? JSONEncoder().encode(records),forKey:key)
+        history=records
+    }
+    var diagnosticsText:String{
+        func ms(_ value:Double?)->String{value.map{String(format:"%.0f ms",$0)} ?? "未观测"}
+        let variant=activePlan?.variant
+        let audioHost=selectedAudioHost
+        let route=selectedRoute?.displayText ?? "未知"
+#if canImport(Libmpv)
+        let relay=relayStage
+#else
+        let relay="未链接 MPV"
+#endif
+        return ["取流 "+ms(apiMilliseconds),"视频线路 "+route,
+                "音频线路 "+(audioHost.map{MPVStableVideoRangeRelay.strictCDNHostLabel(for:$0)} ?? "未知"),
+                "画质 "+(variant.map{BiliVideoQuality.title(for:$0.quality)} ?? "未知"),
+                "编码 "+(variant?.codec ?? "未知"),relay,
+                "音频 precheck "+ms(audioPrecheckMilliseconds),"音频就绪（已解码输入，非可闻输出） "+ms(audioReadyMilliseconds),"音轨切换 \(audioSwitchCount)","FILE_LOADED "+ms(fileLoadedMilliseconds),"PLAYBACK_RESTART 原始引擎标记 "+ms(rawRestartMilliseconds),"引擎重启且音频门控通过 "+ms(restartMilliseconds),
+                "Restart 后首次观测展示（非视频PTS） "+ms(drawableMilliseconds),
+                "掉帧(VO/解码) \(diagVODrop.map(String.init) ?? "未观测") / \(diagDecDrop.map(String.init) ?? "未观测")",
+                "缓冲暂停 \(diagPausedForCache ? "是":"否")（累计 \(diagCacheStallCount) 次）",
+                "缓存 \(diagCacheBuffering.map{String(format:"%.0f%%",$0)} ?? "未观测") / \(diagCacheDuration.map{String(format:"%.1fs",$0)} ?? "未观测")",
+                "avsync \(ms(diagAvsyncMs))（峰值 \(ms(diagMaxAvsyncMs))）",
+                "硬解 \(diagHwdecCurrent ?? "未观测") · 源/渲染fps \(diagContainerFps.map{String(format:"%.2f",$0)} ?? "-") / \(diagEstimatedVfFps.map{String(format:"%.2f",$0)} ?? "-")",
+                "展示fps/p50/p95/max/g40/g60 "+(diagPresentStats.map{String(format:"%.1f / %@ / %@ / %@ / %d / %d",$0.fps,ms($0.p50Ms),ms($0.p95Ms),ms($0.maxMs),$0.ge40,$0.ge60)} ?? "未观测")].joined(separator:"\n")
+    }
+    func togglePlayback(){
+        guard ready else{return}
+#if canImport(Libmpv)
+        native.command(["cycle","pause"])
+#else
+        if player.timeControlStatus == .paused {player.play()} else {player.pause()}
+#endif
+    }
+    func seek(_ delta:Double) {
+#if canImport(Libmpv)
+        guard ready, delta.isFinite else{return}
+        native.command(["seek",String(max(-120,min(120,delta))),"relative+exact"])
+#else
+        guard ready, let item = player.currentItem else {return}
+        let now = player.currentTime().seconds; guard now.isFinite else {return}
+        let dur = item.duration.seconds
+        let end = dur.isFinite ? dur : Double.greatestFiniteMagnitude
+        player.seek(to:CMTime(seconds:min(end,max(0,now+delta)),preferredTimescale:600))
+#endif
+    }
+    func readControls(){
+#if canImport(Libmpv)
+        guard ready,!controlsPending,let attempt=nativeGeneration else{return};controlsPending=true
+        native.readControls(expected:attempt){[weak self] observed,values in Task{@MainActor [weak self] in
+            guard let self,self.nativeGeneration==observed else{return};self.controlsPending=false
+            guard let values else{return}
+            if let v=values.position,abs(v-self.position)>0.08 {self.position=max(0,v)};if let v=values.duration,abs(v-self.duration)>0.01 {self.duration=max(0,v)}
+            if let v=values.speed,v != self.speed {self.speed=v};if let v=values.volume,v != self.volume {self.volume=v};if let v=values.paused,v != self.playbackPaused {self.playbackPaused=v}
+            self.diagVODrop=values.voDrop;self.diagDecDrop=values.decDrop
+            if let pfc=values.pausedForCache {
+                if pfc && !self.diagPausedForCache { self.diagCacheStallCount += 1 }
+                self.diagPausedForCache=pfc
+            }
+            self.diagCacheBuffering=values.cacheBuffering;self.diagCacheDuration=values.cacheDuration
+            self.diagAvsyncMs=values.avsyncMs
+            if let av=values.avsyncMs {
+                let absAv=abs(av)
+                if self.diagMaxAvsyncMs==nil || absAv>(self.diagMaxAvsyncMs ?? 0) { self.diagMaxAvsyncMs=absAv }
+            }
+            self.diagContainerFps=values.containerFps;self.diagEstimatedVfFps=values.estimatedVfFps
+            self.diagHwdecCurrent=values.hwdecCurrent
+            let stats=self.nativeSurface?.metalLayer.snapshot(for:observed)
+            self.diagPresentStats=stats
+            let now=CACurrentMediaTime()
+            if now-self.lastDiagLogClock>=1.0 {
+                self.lastDiagLogClock=now
+                let variant=self.activePlan?.variant
+                var payload:[String:Any]=[
+                    "event":"sample",
+                    "bvid":self.current?.bvid ?? "local",
+                    "quality":variant?.quality ?? -1,
+                    "codec":variant?.codec ?? "unknown",
+                    "videoHost":self.selectedRoute?.displayText ?? "unknown",
+                    "audioHost":self.selectedAudioHost.map{MPVStableVideoRangeRelay.strictCDNHostLabel(for:$0)} ?? "unknown",
+                    "relay":self.relayStage,
+                    "pos":self.position,"dur":self.duration,"speed":self.speed,"paused":self.playbackPaused,
+                    "cacheStallCount":self.diagCacheStallCount,"pausedForCache":self.diagPausedForCache
+                ]
+                if let v=self.apiMilliseconds{payload["apiMs"]=v}
+                if let v=self.audioPrecheckMilliseconds{payload["audioPrecheckMs"]=v}
+                if let v=self.audioReadyMilliseconds{payload["audioReadyMs"]=v}
+                if let v=self.fileLoadedMilliseconds{payload["fileLoadedMs"]=v}
+                if let v=self.rawRestartMilliseconds{payload["rawRestartMs"]=v}
+                if let v=self.restartMilliseconds{payload["restartMs"]=v}
+                if let v=self.drawableMilliseconds{payload["firstDrawableMs"]=v}
+                payload["audioSwitchCount"]=self.audioSwitchCount
+                if let v=values.voDrop{payload["voDrop"]=v}
+                if let v=values.decDrop{payload["decDrop"]=v}
+                if let v=values.cacheBuffering{payload["cacheBuf"]=v}
+                if let v=values.cacheDuration{payload["cacheDurS"]=v}
+                if let v=values.avsyncMs{payload["avsyncMs"]=v}
+                if let v=self.diagMaxAvsyncMs{payload["maxAvsyncMs"]=v}
+                if let v=values.containerFps{payload["srcFps"]=v}
+                if let v=values.estimatedVfFps{payload["estVfFps"]=v}
+                if let v=values.hwdecCurrent{payload["hwdec"]=v}
+                if let s=stats{
+                    payload["presFps"]=s.fps;payload["presCount"]=s.presented;payload["presWinMs"]=s.windowMs
+                    if let v=s.p50Ms{payload["p50Ms"]=v}
+                    if let v=s.p95Ms{payload["p95Ms"]=v}
+                    if let v=s.maxMs{payload["maxMs"]=v}
+                    payload["ge40"]=s.ge40;payload["ge60"]=s.ge60
+                }
+                MacPlaybackDiagLogger.write(payload)
+            }
+        }}
+#endif
+    }
+    func seekAbsolute(_ seconds:Double){
+#if canImport(Libmpv)
+        guard ready,seconds.isFinite,duration>0 else{return};native.command(["seek",String(max(0,min(seconds,duration))),"absolute+exact"])
+#endif
+    }
+    func setSpeed(_ rate:Double){
+#if canImport(Libmpv)
+        guard ready,rate.isFinite,(0.5...3).contains(rate) else{return};native.command(["set","speed",String(rate)]);speed=rate
+#endif
+    }
+    func setVolume(_ value:Double){
+#if canImport(Libmpv)
+        guard ready,value.isFinite else{return};let v=max(0,min(100,value));native.command(["set","volume",String(v)]);volume=v
+#endif
+    }
+    func perform(_ c:DesktopCommand){switch c{
+        case .popular:browse(.popular);case .history:browse(.history);case .recommend:browse(.recommend);case .dynamic:browse(.dynamic);case .search:browse(.search);case .profile:browse(.profile);case .openFile:openFile()
+        case .togglePlayback:togglePlayback();case .backwards:seek(-10);case .forwards:seek(10);case .slower:setSpeed(max(0.5,speed-0.25));case .faster:setSpeed(min(3,speed+0.25));case .comments:setPanel(shelfPanel == .comments ? nil:.comments)
+    }}
+    func available(_ c:DesktopCommand)->Bool{switch c{case .togglePlayback,.backwards,.forwards,.slower,.faster:ready;case .comments:currentDetail?.aid != nil || current?.aid != nil;default:true}}
+
+}
+struct CommandTarget { let model:WindowState; let canSeek:Bool }
+struct WindowContext: FocusedValueKey { typealias Value = CommandTarget }
+extension FocusedValues { var ciliWindow: CommandTarget? { get {self[WindowContext.self]} set {self[WindowContext.self]=newValue} } }
+@main struct CiliDesktop: App {
+    @StateObject var shortcuts = Shortcuts()
+    var body:some Scene {
+        WindowGroup("Cilicili") { BrowserWindow().environmentObject(shortcuts) }
+          .defaultSize(width:1120,height:730)
+          .commands { SidebarCommands(); DesktopCommands(shortcuts:shortcuts) }
+        Settings {
+            TabView {
+                AccountSettings().tabItem {Label("账号",systemImage:"person.crop.circle")}
+                KeysSettings().tabItem {Label("快捷键",systemImage:"keyboard")}
+            }.frame(width:500,height:390).environmentObject(shortcuts)
+        }
+    }
+}
+struct DesktopCommands: Commands {
+    @ObservedObject var shortcuts:Shortcuts
+    @FocusedValue(\.ciliWindow) var current
+    @ViewBuilder func item(_ c:DesktopCommand)->some View {
+        let b = shortcuts.map.values[c] ?? c.initial
+        Button(c.title) { current?.model.perform(c) }
+          .keyboardShortcut(KeyEquivalent(Character(b.key)),modifiers: [.command, b.option ? .option : [], b.shift ? .shift : []])
+          .disabled(current?.model.available(c) != true)
+    }
+    var body:some Commands {
+        CommandGroup(after:.newItem) { item(.openFile) }
+        CommandMenu("前往") { item(.recommend);item(.popular);item(.dynamic);item(.search);Divider();item(.history);item(.profile) }
+        CommandMenu("播放") { item(.togglePlayback);Divider();item(.backwards);item(.forwards);Divider();item(.slower);item(.faster);Divider();item(.comments) }
+    }
+}
+struct BrowserWindow: View {
+    @StateObject var state=WindowState()
+    @AppStorage("mac.feed.density.v1") private var density=1
+    @State private var didConsumeStartBVID=false
+    var body:some View{
+        NavigationSplitView(columnVisibility:$state.visibility){
+            List(selection:Binding(get:{Optional(state.section)},set:{if let value=$0{state.browse(value)}})){
+                Section("浏览") {ForEach([WindowState.Section.recommend,.popular,.dynamic,.search]){item in Label(item.rawValue,systemImage:item.icon).tag(item)}}
+                Section("资料库") {ForEach([WindowState.Section.history,.profile]){item in Label(item.rawValue,systemImage:item.icon).tag(item)}}
+            }.listStyle(.sidebar).navigationTitle("Cilicili").navigationSplitViewColumnWidth(min:160,ideal:205,max:260)
+        } detail:{
+            if state.current != nil || state.fileTitle != nil {detail}
+            else if state.section == .profile {profile}
+            else {browse}
+        }
+        .frame(minWidth:740,minHeight:490)
+        .searchable(text:$state.searchText,placement:.toolbar,prompt:"搜索视频")
+        .onSubmit(of:.search){state.submitSearch()}
+        .focusedSceneValue(\.ciliWindow,CommandTarget(model:state,canSeek:state.ready))
+        .task(id:state.section){await state.refresh()}
+        .onAppear{
+            guard !didConsumeStartBVID else{return}
+            let args=ProcessInfo.processInfo.arguments
+            if let i=args.firstIndex(of:"--start-bvid"),i+1<args.count{
+                let raw=args[i+1]
+                if let bvid=BiliVideoID.extractBVID(from:raw){
+                    didConsumeStartBVID=true
+                    state.open(Movie(bvid:bvid,title:bvid,pic:nil,owner:nil))
+                }
+            }
+        }
+        .task(id:state.ready){while state.ready && !Task.isCancelled{state.readControls();try? await Task.sleep(for:.milliseconds(250))}}
+        .onReceive(DesktopCatalog.shared.account.$playbackAccountCredentialVersion.dropFirst()){_ in
+            Task{@MainActor in state.accountDidChange();await state.refresh()}
+        }.onDisappear{state.close()}
+    }
+    private var profile:some View {
+        ScrollView {VStack(alignment:.leading,spacing:24){
+            Text("我的").font(.largeTitle.bold())
+            GroupBox("账号"){AccountSettings().frame(maxWidth:.infinity,alignment:.leading)}
+            GroupBox("本机资料库"){
+                Button{state.browse(.history)}label:{Label("观看历史",systemImage:"clock")}.modifier(DesktopGlassControls())
+            }
+            SettingsLink{Label("设置…",systemImage:"gearshape")}
+            if let issue=state.listIssue{Text(issue).font(.callout).foregroundStyle(.secondary)}
+        }.frame(maxWidth:680,alignment:.leading).padding(28)}
+    }
+    var browse:some View {
+        ScrollView {
+            VStack(alignment:.leading,spacing:18){
+                HStack(alignment:.firstTextBaseline){
+                    VStack(alignment:.leading,spacing:4){Text(state.section.rawValue).font(.largeTitle.bold());if state.section == .dynamic{Text("关注 UP 主的投稿视频").font(.subheadline).foregroundStyle(.secondary)}else if state.section == .search && !state.submittedSearch.isEmpty{Text(state.submittedSearch).font(.subheadline).foregroundStyle(.secondary)}}
+                    Spacer()
+                    if state.section.isFeed{Button("刷新",systemImage:"arrow.clockwise"){Task{await state.refresh()}}.labelStyle(.iconOnly).modifier(DesktopGlassControls()).disabled(state.loading)}
+                }
+                if state.section == .search && state.submittedSearch.isEmpty{ContentUnavailableView("输入关键词或 BVID",systemImage:"magnifyingglass",description:Text("在窗口上方的搜索框搜索。"))}
+                else if state.section == .history && state.history.isEmpty{ContentUnavailableView("暂无本机观看历史",systemImage:"clock")}
+                if state.loading && state.listing.isEmpty{ProgressView().frame(maxWidth:.infinity).padding(28)}
+                if let error=state.listIssue {VStack(alignment:.leading,spacing:8){Text(error).font(.callout).foregroundStyle(.secondary);Button("重试"){Task{await state.refresh()}}.modifier(DesktopGlassControls())}}
+                let minimum:[CGFloat]=[290,230,180]
+                LazyVGrid(columns:[GridItem(.adaptive(minimum:minimum[max(0,min(density,2))]),spacing:18)],alignment:.leading,spacing:24){
+                    ForEach(state.section == .history ? state.history.map(\.movie):state.listing){m in
+                        Button{state.open(m,resume:state.section == .history)}label:{DesktopFeedCard(movie:m)}
+                            .buttonStyle(.plain).accessibilityLabel(m.title + "，" + (m.owner?.name ?? ""))
+                    }
+                }
+                if state.canLoadMore && state.section.isFeed{
+                    Button{Task{await state.refresh(append:true)}}label:{if state.loading{ProgressView().controlSize(.small)}else{Text("加载更多")}}.modifier(DesktopGlassControls()).disabled(state.loading).frame(maxWidth:.infinity)
+                }
+            }.frame(maxWidth:1600,alignment:.leading).padding(24).frame(maxWidth:.infinity,alignment:.center)
+        }.toolbar{if state.section != .profile{ToolbarItem{Picker("列密度",selection:$density){Text("宽松").tag(0);Text("标准").tag(1);Text("紧凑").tag(2)}.pickerStyle(.menu)}}}
+    }
+    var playerPane:some View{
+        VStack(alignment:.leading,spacing:6){
+#if canImport(Libmpv)
+            MacNativePlayerView(model:state).aspectRatio(state.currentDetail?.dimension?.aspectRatio ?? 16/9,contentMode:.fit).background(.black).clipShape(RoundedRectangle(cornerRadius:10))
+            HStack(spacing:10){
+                Text(Self.clock(state.editingSeek ? state.sliderValue:state.position)).font(.caption.monospacedDigit())
+                Slider(value:Binding(get:{state.editingSeek ? state.sliderValue:state.position},set:{value in if state.editingSeek{state.sliderValue=value}else{state.seekAbsolute(value)}}),in:0...max(1,state.duration),onEditingChanged:{editing in
+                    if editing{state.sliderValue=state.position;state.editingSeek=true}else{state.editingSeek=false;state.seekAbsolute(state.sliderValue)}
+                }).accessibilityLabel("播放进度")
+                Text(Self.clock(state.duration)).font(.caption.monospacedDigit())
+            }.disabled(!state.ready || state.duration<=0)
+            HStack(spacing:8){
+                Button{state.seek(-10)}label:{Image(systemName:"gobackward.10")}.accessibilityLabel("后退 10 秒")
+                Button{state.togglePlayback()}label:{Image(systemName:state.playbackPaused ? "play.fill":"pause.fill")}.accessibilityLabel(state.playbackPaused ? "播放":"暂停")
+                Button{state.seek(10)}label:{Image(systemName:"goforward.10")}.accessibilityLabel("前进 10 秒")
+                Spacer(minLength:4)
+                Menu{ForEach([0.5,0.75,1.0,1.25,1.5,2.0,2.5,3.0],id:\.self){rate in Button(String(format:"%g×",rate)){state.setSpeed(rate)}}}label:{Text(String(format:"%g×",state.speed))}.accessibilityLabel("播放倍速")
+                Menu{ForEach([0.0,25.0,50.0,75.0,100.0],id:\.self){value in Button("\(Int(value))%") {state.setVolume(value)}}}label:{Image(systemName:state.volume==0 ? "speaker.slash":"speaker.wave.2")}.accessibilityLabel("播放器音量")
+                Button{NSApp.keyWindow?.toggleFullScreen(nil)}label:{Image(systemName:"arrow.up.left.and.arrow.down.right")}.accessibilityLabel("全屏窗口")
+            }.modifier(DesktopGlassControls()).disabled(!state.ready)
+#else
+            VideoPlayer(player:state.player).aspectRatio(state.currentDetail?.dimension?.aspectRatio ?? 16/9,contentMode:.fit).background(.black)
+#endif
+            if state.ready{Text("在此处双指横滑以快进或后退").font(.caption).foregroundStyle(.secondary).frame(maxWidth:.infinity).padding(.vertical,4).overlay{ScrubStrip{state.seek($0)}}}
+        }
+    }
+    static func clock(_ value:Double)->String{
+        let s=Int(max(0,min(value.isFinite ? value:0,864000)));return s>=3600 ? String(format:"%d:%02d:%02d",s/3600,(s/60)%60,s%60):String(format:"%d:%02d",s/60,s%60)
+    }
+    var inspectorPane: some View {
+        VStack(alignment:.leading,spacing:8) {
+            Text(state.current?.title ?? state.fileTitle ?? "").font(.title2.bold()).textSelection(.enabled)
+            if let m=state.current {Text(m.owner?.name ?? "").font(.subheadline).foregroundStyle(.secondary)}
+            if state.current != nil || state.fileTitle != nil {
+                Text(state.diagnosticsText).font(.caption).monospacedDigit().textSelection(.enabled)
+                Button("复制网络诊断"){NSPasteboard.general.clearContents();NSPasteboard.general.setString(state.diagnosticsText,forType:.string)}
+            }
+            if state.loadingPlayback {ProgressView("正在打开视频")}
+            if let e=state.playbackIssue {Text(e); if let m=state.current,let link=DesktopCatalog.watchPage(m) {HStack{Button("重试"){state.open(m,preferredCID:state.currentCID)}; Link("在哔哩哔哩打开",destination:link)}} }
+        }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+    var detail:some View{
+        GeometryReader{geometry in
+            let side=geometry.size.width>=990 && (state.shelfPanel == .comments || state.shelfPanel == .related)
+            HStack(alignment:.top,spacing:18){
+                VStack(spacing:12){
+                    let available=max(1,geometry.size.width-40-(side ? 342:0))
+                    let aspect=state.currentDetail?.dimension?.aspectRatio ?? 16/9
+                    let videoWidth=min(available,max(120,(geometry.size.height-255)*aspect))
+                    playerPane.frame(maxWidth:videoWidth)
+                    ScrollView{bottomShelf(includeInspector:!side)}
+                }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
+                if side{Divider();ScrollView{panelContent}.frame(width:320)}
+            }.padding(20)
+        }.toolbar{Button("返回",systemImage:"chevron.backward"){state.close()}}
+    }
+    private func bottomShelf(includeInspector:Bool)->some View{
+        VStack(alignment:.leading,spacing:12){
+            VStack(alignment:.leading,spacing:6){
+                Text(state.current?.title ?? state.fileTitle ?? "").font(.title2.bold()).lineLimit(2)
+                if let m=state.current{Text([m.owner?.name,m.viewCount.map{DesktopFeedCard.count($0)+" 播放"}].compactMap{$0}.joined(separator:" · ")).font(.subheadline).foregroundStyle(.secondary)}
+            }
+            HStack(spacing:12){
+                shelfCard("简介",symbol:"info.circle",detail:state.current?.owner?.name ?? "本地视频",panel:.info)
+                shelfCard("继续播放",symbol:"play.circle",detail:"本机历史",panel:.continued)
+                shelfCard("分集",symbol:"rectangle.stack",detail:state.currentDetail?.pages.map{String($0.count)+" 集"} ?? "无分集",panel:.episodes)
+            }
+            if state.current != nil{HStack{
+                Button{state.setPanel(state.shelfPanel == .comments ? nil:.comments)}label:{Label("评论",systemImage:"bubble.left.and.bubble.right")}
+                Button{state.setPanel(state.shelfPanel == .related ? nil:.related)}label:{Label("相关推荐",systemImage:"play.rectangle.on.rectangle")}
+                Spacer()
+            }.modifier(DesktopGlassControls()).disabled(state.currentDetail==nil)}
+            if includeInspector,state.shelfPanel != nil{Divider();panelContent}
+            if state.loadingPlayback || state.playbackIssue != nil {inspectorPane}
+        }.frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,6)
+    }
+    @ViewBuilder private var panelContent:some View{
+        if let panel=state.shelfPanel{
+            switch panel{
+            case .info:
+                if let desc=state.currentDetail?.desc,!desc.isEmpty{Text(desc).font(.body).textSelection(.enabled)}
+                DisclosureGroup("播放器网络诊断"){inspectorPane}
+            case .continued:
+                ForEach(state.history.filter{$0.id != state.current?.id}.prefix(10)){entry in Button(entry.movie.title){state.open(entry.movie,preferredCID:entry.cid,resume:true)}.buttonStyle(.plain)}
+                if state.history.filter({$0.id != state.current?.id}).isEmpty{Text("还没有其他观看记录。").foregroundStyle(.secondary)}
+            case .episodes:
+                if let pages=state.currentDetail?.pages,let movie=state.current{
+                    ForEach(pages){page in Button{state.open(movie,preferredCID:page.cid)}label:{Label(page.part ?? "第 \(page.page ?? 1) 集",systemImage:page.cid==state.currentCID ? "play.fill":"play")}.modifier(DesktopGlassControls())}
+                }else{Text("没有其他分集。").foregroundStyle(.secondary)}
+            case .comments:
+                HStack{Text("评论").font(.headline);Spacer();Picker("排序",selection:$state.hotComments){Text("热度").tag(true);Text("最新").tag(false)}.pickerStyle(.menu).onChange(of:state.hotComments){_,_ in state.setPanel(.comments)};Button("刷新",systemImage:"arrow.clockwise"){state.setPanel(.comments)}.labelStyle(.iconOnly)}
+                if state.panelLoading{ProgressView()}
+                else if let error=state.panelIssue{Text(error).foregroundStyle(.secondary)}
+                else if state.comments.isEmpty{Text("暂无评论").foregroundStyle(.secondary)}
+                else{ForEach(state.comments){comment in VStack(alignment:.leading,spacing:5){Text(comment.member?.uname ?? "用户").font(.subheadline.weight(.medium));Text(comment.content?.message ?? "").font(.body).textSelection(.enabled);Text("\(comment.like ?? 0) 赞 · \(comment.rcount ?? 0) 回复").font(.caption).foregroundStyle(.secondary);Divider()}}}
+            case .related:
+                HStack{Text("相关推荐").font(.headline);Spacer();Button("刷新",systemImage:"arrow.clockwise"){state.setPanel(.related)}.labelStyle(.iconOnly)}
+                if state.panelLoading{ProgressView()}
+                else if let error=state.panelIssue{Text(error).foregroundStyle(.secondary)}
+                else if state.related.isEmpty{Text("暂无相关推荐").foregroundStyle(.secondary)}
+                else{ForEach(state.related){movie in Button{state.open(movie)}label:{DesktopFeedCard(movie:movie)}.buttonStyle(.plain)}}
+            }
+        }
+    }
+    private func shelfCard(_ title:String,symbol:String,detail:String,panel:WindowState.ShelfPanel)->some View {
+        Button{state.setPanel(state.shelfPanel==panel ? nil : panel)}label:{
+            VStack(alignment:.leading,spacing:6){
+                Label(title,systemImage:symbol).font(.headline)
+                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }.padding(12).frame(maxWidth:.infinity,minHeight:74,maxHeight:74,alignment:.leading)
+        }.modifier(DesktopGlassControls()).accessibilityLabel(title)
+    }
+
+}
+@MainActor final class EditState: ObservableObject { @Published var editing:DesktopCommand?; @Published var message="" }
+struct KeysSettings: View {
+    @EnvironmentObject var shortcuts:Shortcuts
+    @StateObject private var editor = EditState()
+    var body:some View { Form {
+        Section("快捷键") {
+            ForEach(DesktopCommand.allCases) {c in
+                LabeledContent(c.title) {
+                    if editor.editing == c { KeyCapture { e in
+                        if e.keyCode == 53 { editor.editing=nil; editor.message=""; return }
+                        guard let x=e.characters(byApplyingModifiers: [])?.lowercased(), e.modifierFlags.contains(.command),
+                              !e.modifierFlags.contains(.control) else {editor.message="请使用 ⌘ 加字母或数字，可加 ⇧ 或 ⌥。";return}
+                        let k=BindingKey(x,option:e.modifierFlags.contains(.option),shift:e.modifierFlags.contains(.shift))
+                        guard shortcuts.map.set(k,for:c) else {editor.message="此组合已占用或由系统保留。";return}
+                        shortcuts.save(); editor.editing=nil;editor.message=""
+                    }.frame(width:140,height:28) }
+                    else {Button(shortcuts.map.values[c]?.label ?? c.initial.label){editor.editing=c;editor.message=""}.accessibilityLabel("修改\(c.title)快捷键")}
+                }
+            }
+            if !editor.message.isEmpty {Text(editor.message).foregroundStyle(.secondary)}
+            Button("恢复默认快捷键"){shortcuts.map=KeyMap();shortcuts.save();editor.editing=nil;editor.message=""}
+        }
+    }.formStyle(.grouped).frame(width:460,height:350) }
+}
+struct KeyCapture:NSViewRepresentable {
+    let action:(NSEvent)->Void
+    func makeNSView(context:Context)->CaptureView {let v=CaptureView(labelWithString:"按下组合键 · Esc 取消");v.onCapture=action;return v}
+    func updateNSView(_ nsView:CaptureView,context:Context){nsView.onCapture=action}
+    final class CaptureView:NSTextField {
+        var onCapture:((NSEvent)->Void)?
+        override var acceptsFirstResponder:Bool{true}
+        override func viewDidMoveToWindow(){super.viewDidMoveToWindow();DispatchQueue.main.async{[weak self] in guard let self else{return};self.window?.makeFirstResponder(self)}}
+        override func performKeyEquivalent(with event:NSEvent)->Bool{
+            guard self.window?.firstResponder === self else{return super.performKeyEquivalent(with:event)}
+            onCapture?(event);return true
+        }
+        override func keyDown(with e:NSEvent){onCapture?(e)}
+    }
+}
+
+#if canImport(Libmpv)
+struct MacNativePlayerView:NSViewRepresentable {
+    let model:WindowState
+    func makeNSView(context:Context)->MacMPVMetalHostView{
+        let view=MacMPVMetalHostView()
+        view.onWindowAttachment={ [weak model,weak view] attached in
+            guard let model,let view else{return}
+            DispatchQueue.main.async{
+                if attached,view.window != nil{model.attachNativeSurface(view)}
+                else if view.window == nil{model.detachNativeSurface(view)}
+            }
+        }
+        return view
+    }
+    func updateNSView(_ view:MacMPVMetalHostView,context:Context){}
+}
+#endif
+
+private struct DesktopFeedCard:View{
+    let movie:Movie
+    static func count(_ value:Int)->String{value>=10000 ? String(format:"%.1f万",Double(value)/10000):String(value)}
+    var body:some View{VStack(alignment:.leading,spacing:6){
+        MovieCover(urlString:movie.pic).overlay(alignment:.bottomTrailing){
+            if let duration=movie.duration,duration>0{Text(BrowserWindow.clock(Double(duration))).font(.caption2.monospacedDigit()).padding(.horizontal,5).padding(.vertical,3).background(.black.opacity(0.7),in:RoundedRectangle(cornerRadius:4)).foregroundStyle(.white).padding(6)}
+        }
+        Text(movie.title).font(.headline).lineLimit(2,reservesSpace:true).frame(maxWidth:.infinity,alignment:.leading)
+        Text([movie.owner?.name,movie.viewCount.map{Self.count($0)+" 播放"}].compactMap{$0}.joined(separator:" · ")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        if let reason=movie.reason,!reason.isEmpty{Text(reason).font(.caption2).foregroundStyle(.secondary).lineLimit(1)}
+    }.contentShape(Rectangle())}
+}
+private struct MovieCover:View {
+    let urlString:String?
+    var url:URL? {
+        guard let value=urlString,let u=URL(string:value.normalizedBiliURL()),u.scheme=="https" else{return nil}
+        return u
+    }
+    var body:some View{
+        Color.secondary.opacity(0.1).aspectRatio(16/9,contentMode:.fit).overlay {
+            if let url {AsyncImage(url:url){phase in
+                if let image=phase.image {image.resizable().scaledToFill()} else {Color.clear}
+            }}
+        }.clipped().clipShape(RoundedRectangle(cornerRadius:8))
+    }
+}
+
+@MainActor final class MacLoginState:ObservableObject {
+    @Published var qrImage:NSImage?
+    @Published var status=""
+    @Published var running=false
+    private var task:Task<Void,Never>?
+    deinit{task?.cancel()}
+    func stop(){task?.cancel();task=nil;qrImage=nil;running=false}
+    func login(){
+        stop();running=true;status="生成二维码..."
+        task=Task{[weak self] in
+            guard let self else{return}
+            defer {if !Task.isCancelled{self.running=false}}
+            do{
+                let auth=DesktopCatalog.shared.snapshot()
+                let code=try await DesktopCatalog.shared.generateLogin(expectedAuth:auth)
+                try Task.checkCancellation()
+                guard let u=URL(string:code.url),u.scheme=="https",let host=u.host,
+                      (host=="bilibili.com" || host.hasSuffix(".bilibili.com")) else{throw CatalogError.rejected}
+                let filter=CIFilter.qrCodeGenerator()
+                filter.message=Data(code.url.utf8)
+                guard let image=filter.outputImage?.transformed(by:CGAffineTransform(scaleX:6,y:6)),
+                      let cg=CIContext().createCGImage(image,from:image.extent) else{throw CatalogError.rejected}
+                qrImage=NSImage(cgImage:cg,size:NSSize(width:200,height:200));status="使用哔哩哔哩扫描二维码"
+                for _ in 0..<60 {
+                    try await Task.sleep(nanoseconds:2_000_000_000)
+                    let poll=try await DesktopCatalog.shared.pollLogin(code.qrcodeKey,expectedAuth:auth)
+                    try Task.checkCancellation()
+                    switch poll{
+                    case .confirmed: qrImage=nil;status="登录成功";return
+                    case .expired: qrImage=nil;status="二维码已过期";return
+                    case .waitingForConfirm: status="请在手机上确认"
+                    case .waitingForScan: status="等待扫描"
+                    case .unknown: qrImage=nil;status="登录未完成，请重试";return
+                    }
+                }
+                qrImage=nil;status="二维码已超时"
+            }catch{if !Task.isCancelled{qrImage=nil;status=error.localizedDescription}}
+        }
+    }
+}
+struct AccountSettings:View {
+    @ObservedObject private var account=DesktopCatalog.shared.account
+    @StateObject private var login=MacLoginState()
+    var body:some View {
+        VStack(spacing:12) {
+            if let error=account.credentialStorageError{
+                Text(error).foregroundStyle(.secondary)
+                Button("重试凭据存储"){
+                    account.retryCredentialStorage()
+                    login.status=account.credentialStorageError ?? "凭据存储已恢复"
+                }
+            }
+            if let user=account.user,user.isLogin==true{
+                Label(user.uname ?? (user.mid.map { "已登录（MID \($0)）" } ?? "已登录"),systemImage:"person.crop.circle.fill")
+                Button("退出登录"){do{try account.logout();login.status="已退出"}catch{login.status=error.localizedDescription}}
+            }else{
+                if let image=login.qrImage{Image(nsImage:image).interpolation(.none).frame(width:200,height:200)}
+                Button("二维码登录"){login.login()}.disabled(login.running || account.credentialStorageError != nil)
+                if login.running{Button("取消"){login.stop()}}
+            }
+            Text(login.status).font(.caption).foregroundStyle(.secondary)
+            Text("登录信息持久保存在当前用户的 macOS 登录钥匙串（隔离命名空间、不同步 iCloud、不读取浏览器或 iOS 凭据）。").font(.caption).foregroundStyle(.secondary)
+        }.padding(20).onDisappear{login.stop()}
+    }
+}
+
+struct DesktopGlassControls:ViewModifier {
+    func body(content:Content)->some View{
+        if #available(macOS 26,*) {content.buttonStyle(.glass)}
+        else{content.buttonStyle(.bordered)}
+    }
+}

@@ -469,7 +469,9 @@ nonisolated struct StoredBiliAccountCredentials: Codable, Equatable, Sendable {
         credentialsByMID[mid] = nil
         accounts.removeAll { $0.mid == mid }
         try deleteAccountCredentials(for: mid)
+        #if os(iOS)
         ScopedCommentDraftCache.shared.remove(accountMID: mid)
+        #endif
         if playbackAccountMID == mid {
             playbackAccountMID = mainAccountMID
             playbackAccountCredentialVersion &+= 1
@@ -490,15 +492,49 @@ nonisolated struct StoredBiliAccountCredentials: Codable, Equatable, Sendable {
     }
     func logout() throws {
         let allMIDs = Set(credentialsByMID.keys).union(accounts.map(\.mid))
-        for mid in allMIDs {
-            try? deleteAccountCredentials(for: mid)
-            ScopedCommentDraftCache.shared.remove(accountMID: mid)
-        }
-        for key in [
-            accountRegistryKey, accountCredentialsBundleKey, sessdataKey, accessKeyKey, loginCookieHeaderKey,
-            loginCredentialKindKey,
-        ] {
-            try? keychain.delete(key)
+        if keychain.requiresStrictDeleteVerification {
+            var firstDeleteError: Error?
+            for mid in allMIDs {
+                do {
+                    try deleteAccountCredentialsStrict(for: mid)
+                    #if os(iOS)
+                    ScopedCommentDraftCache.shared.remove(accountMID: mid)
+                    #endif
+                } catch {
+                    if firstDeleteError == nil { firstDeleteError = error }
+                }
+            }
+            for key in [
+                accountRegistryKey, accountCredentialsBundleKey, sessdataKey, accessKeyKey, loginCookieHeaderKey,
+                loginCredentialKindKey,
+            ] {
+                do {
+                    try keychain.delete(key)
+                } catch {
+                    if firstDeleteError == nil { firstDeleteError = error }
+                }
+            }
+            if let firstDeleteError {
+                // Retain retryable state so a failed delete never fakes logout or silently
+                // resurrects the account on restart, while bumping epochs to cancel active work.
+                credentialStorageError = firstDeleteError.localizedDescription
+                bumpAllVersions()
+                syncThreadSafeSnapshot()
+                throw firstDeleteError
+            }
+        } else {
+            for mid in allMIDs {
+                try? deleteAccountCredentials(for: mid)
+                #if os(iOS)
+                ScopedCommentDraftCache.shared.remove(accountMID: mid)
+                #endif
+            }
+            for key in [
+                accountRegistryKey, accountCredentialsBundleKey, sessdataKey, accessKeyKey, loginCookieHeaderKey,
+                loginCredentialKindKey,
+            ] {
+                try? keychain.delete(key)
+            }
         }
         credentialStorageError = nil
         credentialsByMID = [:]
@@ -650,6 +686,17 @@ nonisolated struct StoredBiliAccountCredentials: Codable, Equatable, Sendable {
         try keychain.delete("MULTI_ACCOUNT_\(mid)_COOKIE_HEADER")
         try keychain.delete("MULTI_ACCOUNT_\(mid)_ACCESS_KEY")
         try keychain.delete("MULTI_ACCOUNT_\(mid)_CREDENTIAL_KIND")
+    }
+    private func deleteAccountCredentialsStrict(for mid: Int) throws {
+        var firstError: Error?
+        for key in [
+            "MULTI_ACCOUNT_\(mid)_COOKIE_HEADER",
+            "MULTI_ACCOUNT_\(mid)_ACCESS_KEY",
+            "MULTI_ACCOUNT_\(mid)_CREDENTIAL_KIND",
+        ] {
+            do { try keychain.delete(key) } catch { if firstError == nil { firstError = error } }
+        }
+        if let firstError { throw firstError }
     }
     private func mirrorMainCredentialsToLegacyKeys() throws {
         guard let mainAccountMID, let credentials = credentialsByMID[mainAccountMID] else { return }

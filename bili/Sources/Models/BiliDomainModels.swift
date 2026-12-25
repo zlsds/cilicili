@@ -1,32 +1,5 @@
 import Foundation
 
-nonisolated struct QRCodeLoginInfo: Decodable, Hashable {
-    let url, qrcodeKey: String
-    enum CodingKeys: String, CodingKey { case url, qrcodeKey = "qrcode_key" }
-}
-
-nonisolated struct QRCodeLoginPollData: Decodable, Hashable {
-    let url, refreshToken: String?
-    let timestamp: Int?
-    let code: Int
-    let message: String?
-    enum CodingKeys: String, CodingKey { case url, timestamp, code, message, refreshToken = "refresh_token" }
-    var status: QRCodeLoginPollStatus {
-        switch code {
-        case 0: .confirmed
-        case 86038: .expired
-        case 86090: .waitingForConfirm
-        case 86101: .waitingForScan
-        default: .unknown(code)
-        }
-    }
-}
-
-struct QRCodeLoginPollResult {
-    let data: QRCodeLoginPollData
-    let cookies: [HTTPCookie]
-}
-
 nonisolated struct AppQRCodeLoginAuthInfo: Decodable, Hashable, Sendable {
     let authCode, url: String
     enum CodingKeys: String, CodingKey { case authCode = "auth_code", url }
@@ -83,33 +56,6 @@ nonisolated struct AppLoginWebKeyData: Decodable, Hashable, Sendable {
     let key: String
 }
 
-enum QRCodeLoginPollStatus: Equatable {
-    case waitingForScan, waitingForConfirm, confirmed, expired, unknown(Int)
-}
-
-nonisolated struct NavUserInfo: Decodable, Sendable {
-    let isLogin: Bool?
-    let face, uname: String?
-    let mid: Int?
-    let wbiImg: WBIImage?
-    let vipStatus: Int?
-    var isVIP: Bool { vipStatus == 1 }
-    init(isLogin: Bool?, face: String?, uname: String?, mid: Int?, wbiImg: WBIImage?, vipStatus: Int? = nil) {
-        self.isLogin = isLogin
-        self.face = face
-        self.uname = uname
-        self.mid = mid
-        self.wbiImg = wbiImg
-        self.vipStatus = vipStatus
-    }
-    enum CodingKeys: String, CodingKey { case face, uname, mid, isLogin, vipStatus, wbiImg = "wbi_img" }
-}
-
-nonisolated struct WBIImage: Decodable, Sendable {
-    let imgURL, subURL: String
-    enum CodingKeys: String, CodingKey { case imgURL = "img_url", subURL = "sub_url" }
-}
-
 nonisolated struct PgcSeasonRoute: Hashable, Identifiable {
     let seasonID, episodeID: Int?
     let title: String
@@ -137,17 +83,7 @@ nonisolated struct PgcSeasonRoute: Hashable, Identifiable {
         guard let seasonID = media.seasonID else { return nil }
         self.init(seasonID: seasonID, title: media.title, cover: media.cover)
     }
-    static func routeID(in url: URL?, prefix: String) -> Int? {
-        guard let url, let host = url.host?.lowercased(), host == "bilibili.com" || host.hasSuffix(".bilibili.com")
-        else { return nil }
-        let parts = url.path.split(separator: "/")
-        guard parts.count == 3, parts[0] == "bangumi", parts[1] == "play", parts[2].hasPrefix(prefix) else { return nil }
-        let digits = parts[2].dropFirst(prefix.count)
-        guard !digits.isEmpty, digits.allSatisfy({ $0.isASCII && $0.isNumber }), let id = Int(digits), id > 0 else {
-            return nil
-        }
-        return id
-    }
+    static func routeID(in url: URL?, prefix: String) -> Int? { BiliSharedPGCRoute.routeID(in: url, prefix: prefix) }
     func playbackEpisode(in season: PgcSeasonInfo) -> PgcEpisode? {
         guard let episodeID else { return season.preferredPlaybackEpisode }
         return ([season.episodes] + season.sections.map(\.episodes)).joined().first {

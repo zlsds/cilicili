@@ -291,8 +291,7 @@ actor PlayURLCache {
 }
 
 nonisolated enum BiliURLSessionFactory {
-    static let mobileUserAgent =
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
+    static let mobileUserAgent = SharedPlaybackTransport.mobileUserAgent
     static let webUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     static let imageUserAgent = mobileUserAgent
@@ -385,8 +384,7 @@ nonisolated enum BiliURLSessionFactory {
             headers: playbackHeaders(referer: "https://www.bilibili.com/", cookieHeader: nil))
     }
     static func makePlaybackStreamingConfiguration() -> URLSessionConfiguration {
-        makeEphemeralConfig(maxConnections: 8, serviceType: .video, requestTimeout: 4, resourceTimeout: 180,
-            headers: playbackHeaders(referer: "https://www.bilibili.com/", cookieHeader: nil))
+        SharedPlaybackTransport.makePlaybackStreamingConfiguration()
     }
     static func makeWebPageStreamingConfiguration() -> URLSessionConfiguration {
         let config = makeAPIConfiguration()
@@ -409,19 +407,11 @@ nonisolated enum BiliURLSessionFactory {
                     "Accept-Language": "zh-CN,zh;q=0.9", "Referer": "https://www.bilibili.com/", ]),
             delegate: nil, delegateQueue: nil)
     }
-    private static func makeEphemeralConfig(maxConnections: Int, waits: Bool = false,
-        serviceType: NSURLRequest.NetworkServiceType, requestTimeout: TimeInterval, resourceTimeout: TimeInterval,
-        headers: [String: String]? = nil) -> URLSessionConfiguration {
-        let config = URLSessionConfiguration.ephemeral
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.urlCache = nil
-        config.httpMaximumConnectionsPerHost = maxConnections
-        config.waitsForConnectivity = waits
-        config.networkServiceType = serviceType
-        config.timeoutIntervalForRequest = requestTimeout
-        config.timeoutIntervalForResource = resourceTimeout
-        if let headers { config.httpAdditionalHeaders = headers }
-        return config
+    private static func makeEphemeralConfig(maxConnections:Int,waits:Bool=false,
+        serviceType:NSURLRequest.NetworkServiceType,requestTimeout:TimeInterval,resourceTimeout:TimeInterval,
+        headers:[String:String]?=nil)->URLSessionConfiguration{
+        SharedPlaybackTransport.makeEphemeralConfig(maxConnections:maxConnections,waits:waits,
+          serviceType:serviceType,requestTimeout:requestTimeout,resourceTimeout:resourceTimeout,headers:headers)
     }
     static func apiCacheStatistics() -> URLCacheStatistics {
         URLCacheStatistics(memoryUsage: apiURLCache.currentMemoryUsage, memoryCapacity: apiURLCache.memoryCapacity,
@@ -441,11 +431,8 @@ nonisolated enum BiliURLSessionFactory {
         ["Referer": "https://www.bilibili.com/", "User-Agent": imageUserAgent,
             "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8", "Accept-Language": "zh-CN,zh;q=0.9"]
     }
-    static func playbackHeaders(referer: String, cookieHeader: String?) -> [String: String] {
-        var headers = ["User-Agent": mobileUserAgent, "Referer": referer, "Accept": "*/*",
-            "Accept-Language": "zh-CN,zh;q=0.9"]
-        if let cookieHeader, !cookieHeader.isEmpty { headers["Cookie"] = cookieHeader }
-        return headers
+    static func playbackHeaders(referer:String,cookieHeader:String?)->[String:String]{
+        SharedPlaybackTransport.playbackHeaders(referer:referer,cookieHeader:cookieHeader)
     }
 }
 
@@ -694,18 +681,6 @@ nonisolated struct BiliNetworkRetryPolicy: Sendable {
     }
     func canRetry(_ request: URLRequest) -> Bool { retryMethods.contains((request.httpMethod ?? "GET").uppercased()) }
     func shouldRetry(statusCode: Int) -> Bool { retryStatusCodes.contains(statusCode) }
-}
-
-nonisolated enum RetryAfterHTTPDateParser {
-    private static let lock = NSLock()
-    private static let formatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss 'GMT'"
-        return formatter
-    }()
-    static func parse(_ header: String) -> Date? { lock.withLock { formatter.date(from: header) } }
 }
 
 nonisolated enum BiliNetworkRetry {
@@ -1959,21 +1934,6 @@ nonisolated enum ResourceCacheCenter {
         await clearProgressiveMedia()
         await clearDanmakuSegments()
     }
-}
-
-nonisolated final class BiliStandardUserDefaultsVersion: @unchecked Sendable {
-    static let shared = BiliStandardUserDefaultsVersion()
-    private let versionLock = OSAllocatedUnfairLock<UInt64>(initialState: 1)
-    private var observer: NSObjectProtocol?
-    private init() {
-        observer = NotificationCenter.default.addObserver(
-            forName: UserDefaults.didChangeNotification, object: UserDefaults.standard, queue: nil
-        ) { [weak self] _ in
-            self?.bump()
-        }
-    }
-    var current: UInt64 { versionLock.withLock { $0 } }
-    func bump() { versionLock.withLock { $0 &+= 1 } }
 }
 
 nonisolated enum ResourceLoadingExperiment {

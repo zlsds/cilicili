@@ -4,111 +4,6 @@ import OSLog
 import QuartzCore
 import Security
 
-nonisolated enum BiliAPIError: LocalizedError, Sendable {
-    case invalidURL, emptyData, missingPayload, missingSESSDATA, missingCSRF, emptyPlayURL
-    case api(code: Int, message: String?)
-    case unsupportedHardwarePlayback(String)
-    var errorDescription: String? {
-        switch self {
-        case .invalidURL: return "Invalid URL"
-        case .emptyData: return "Empty response"
-        case .api(let code, let message): return "API \(code): \(message ?? "Unknown error")"
-        case .missingPayload: return "Missing response data"
-        case .missingSESSDATA: return "Login cookie not found"
-        case .missingCSRF: return "登录 Cookie 中缺少 bili_jct，无法提交互动操作"
-        case .emptyPlayURL: return "播放接口没有返回清晰度或播放地址"
-        case .unsupportedHardwarePlayback(let detail): return detail.isEmpty ? "播放接口没有返回可硬解的 HEVC/AAC 播放地址" : detail
-        }
-    }
-}
-
-nonisolated protocol BiliCacheableAPIResponse { var shouldCacheResponseData: Bool { get } }
-nonisolated protocol BiliUnwrappableAPIResponse { var hasUnwrappablePayload: Bool { get } }
-
-nonisolated extension BiliResponse: BiliCacheableAPIResponse, BiliUnwrappableAPIResponse {
-    var shouldCacheResponseData: Bool { code == 0 }
-    var hasUnwrappablePayload: Bool { code == 0 && payload != nil }
-    func checkCode() throws {
-        guard code == 0 else { throw BiliAPIError.api(code: code, message: displayMessage) }
-    }
-    func unwrap() throws -> T {
-        try checkCode()
-        guard let payload else { throw BiliAPIError.missingPayload }
-        return payload
-    }
-}
-
-extension JSONDecoder {
-    nonisolated static var bili: JSONDecoder {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .useDefaultKeys
-        return decoder
-    }
-}
-
-extension JSONEncoder {
-    nonisolated static var bili: JSONEncoder { JSONEncoder() }
-}
-
-nonisolated struct WBIKeys: Codable, Sendable {
-    let imgKey, subKey: String
-}
-
-nonisolated enum WBISigner {
-    private static let shanghaiTimeZone = TimeZone(identifier: "Asia/Shanghai") ?? TimeZone(secondsFromGMT: 8 * 3600)!
-    static let maxCacheAgeSeconds: TimeInterval = 12 * 60 * 60
-    static func isKeyFresh(storedAt: Date, now: Date = Date()) -> Bool {
-        let elapsed = now.timeIntervalSince(storedAt)
-        guard elapsed >= -60, elapsed < maxCacheAgeSeconds else { return false }
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = shanghaiTimeZone
-        return calendar.isDate(storedAt, inSameDayAs: now)
-    }
-    private static let mixinKeyEncTab: [Int] = [46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5,
-        49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
-        22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52]
-    private static let allowed = CharacterSet(
-        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~")
-    static func sign(_ params: [String: String], keys: WBIKeys, timestamp: Int = Int(Date().timeIntervalSince1970))
-        -> [String: String] {
-        let mixinKey = makeMixinKey(imgKey: keys.imgKey, subKey: keys.subKey)
-        var all = params
-        all["wts"] = String(timestamp)
-        let query = all.keys.sorted().map { key in
-            let rawValue = all[key] ?? ""
-            let sanitized = sanitizeWBIValue(rawValue)
-            let encoded = sanitized.addingPercentEncoding(withAllowedCharacters: allowed) ?? sanitized
-            return "\(key)=\(encoded)"
-        }.joined(separator: "&")
-        all["w_rid"] = BiliAPIClient.md5Hex(query + mixinKey)
-        return all
-    }
-    static func sanitizeWBIValue(_ value: String) -> String {
-        let utf8 = value.utf8
-        guard utf8.contains(where: { $0 == 0x21 || $0 == 0x27 || $0 == 0x28 || $0 == 0x29 || $0 == 0x2A }) else {
-            return value
-        }
-        var filtered = String.UnicodeScalarView()
-        filtered.reserveCapacity(value.unicodeScalars.count)
-        for scalar in value.unicodeScalars {
-            switch scalar.value {
-            case 0x21, 0x27, 0x28, 0x29, 0x2A: continue
-            default: filtered.append(scalar)
-            }
-        }
-        return String(filtered)
-    }
-    private static func makeMixinKey(imgKey: String, subKey: String) -> String {
-        let combined = Array((imgKey + subKey).utf8)
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(32)
-        for index in mixinKeyEncTab.prefix(32) where combined.indices.contains(index) {
-            bytes.append(combined[index])
-        }
-        return String(decoding: bytes, as: UTF8.self)
-    }
-}
-
 nonisolated enum BiliAppSigner {
     enum Profile: Sendable, Equatable {
         case androidPhone, androidHD, androidLogin, androidTV
@@ -626,7 +521,7 @@ nonisolated extension BiliAPIClient {
         } onCancel: { waiter.fail(CancellationError()) }
     }
     static func md5Hex(_ value: String) -> String {
-        BiliFastHexEncoder.lowercaseHex(Insecure.MD5.hash(data: Data(value.utf8)))
+        BiliSharedCrypto.md5Hex(value)
     }
     static func buildMultipartBody(boundary: String, fields: [String: String], fileField: String, fileName: String,
         mimeType: String, fileData: Data) -> Data {
@@ -1128,15 +1023,7 @@ nonisolated extension BiliAPIClient {
         if let fastURL = Self.fastResolvedRequestURL(base: base, path: path, query: query) {
             url = fastURL
         } else {
-            guard var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
-                throw BiliAPIError.invalidURL
-            }
-            components.path = path
-            if !query.isEmpty {
-                components.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
-            }
-            guard let resolved = components.url else { throw BiliAPIError.invalidURL }
-            url = resolved
+            url = try BiliContentEndpoint.resolvedURL(base: base, path: path, query: query)
         }
         var request = URLRequest(url: url, cachePolicy: cachePolicy)
         let resolvedCookieHeader: String
@@ -1229,22 +1116,8 @@ nonisolated extension BiliAPIClient {
         }
         return String(bytes.map { characters[Int($0) % characters.count] })
     }
-    static func cookieValue(named name: String, in header: String) -> String? {
-        guard !header.isEmpty, !name.isEmpty else { return nil }
-        var cursor = header.startIndex
-        while cursor < header.endIndex {
-            let nextSemi = header[cursor...].firstIndex(of: ";") ?? header.endIndex
-            let pair = header[cursor..<nextSemi]
-            if let eq = pair.firstIndex(of: "=") {
-                let key = trimmedASCIISubstring(pair[..<eq])
-                if key == name {
-                    let value = trimmedASCIISubstring(pair[pair.index(after: eq)...])
-                    if !value.isEmpty { return String(value) }
-                }
-            }
-            cursor = nextSemi < header.endIndex ? header.index(after: nextSemi) : header.endIndex
-        }
-        return nil
+    static func cookieValue(named name:String,in header:String)->String? {
+        BiliSharedCookie.cookieValue(named:name,in:header)
     }
     @inline(__always) private static func trimmedASCIISubstring(_ slice: Substring) -> Substring {
         var s = slice.startIndex

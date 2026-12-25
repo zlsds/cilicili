@@ -631,14 +631,6 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
         "\(scope.networkClass)|\(scope.protocolFamily)|g\(scope.networkGeneration)"
     }
 
-    private static func isUsableDeclaredURL(_ url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
-              url.user == nil, url.password == nil,
-              let host = url.host, !host.isEmpty
-        else { return false }
-        return true
-    }
-
     private static func resolveMode(
         orderedURLs: [URL],
         relayEligibleURLs: [URL],
@@ -662,8 +654,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
         isRelayEligible: (URL) -> Bool = { DASHAudioRecovery.accepts($0) },
         now: Date = Date()
     ) -> MPVDeclaredAutoRoutePlan {
-        let rawCandidates = ([primary].compactMap { $0 } + backups).removingDuplicates()
-        let declared = rawCandidates.filter(isUsableDeclaredURL)
+        let declared = BiliDeclaredMediaPolicy.candidates(primary: primary, backups: backups)
         let scopeText = scopeSummary(for: scope)
         let hintPreference = (hint.isFresh && hint.isVerifiedRealURL)
             ? hint.preference.flatMap { $0.isManualHost ? $0 : nil }

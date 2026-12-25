@@ -525,7 +525,7 @@ extension BiliAPIClient {
         if let task = await videoContentListTask(for: taskKey) { return try await task.value }
         let task = Task<[VideoItem], Error>(priority: .userInitiated) { [self] in
             let response: BiliResponse<BiliPage<VideoItem>> = try await get(
-                base: baseURL, path: "/x/web-interface/popular", query: ["pn": String(page), "ps": "20"],
+                base: baseURL, path: BiliContentEndpoint.popularPath, query: BiliContentEndpoint.popularQuery(page: page),
                 cachePolicy: bypassCache ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy,
                 responseCachePolicy: bypassCache ? nil : .brief)
             try response.checkCode()
@@ -545,7 +545,7 @@ extension BiliAPIClient {
         cookieHeader: String, urlPriority: Float = URLSessionTask.defaultPriority) async throws -> VideoItem {
         if let task = await videoContentDetailTask(for: taskKey) { return try await task.value }
         let task = Task<VideoItem, Error>(priority: priority) { [self] in
-            try await getPayload(path: "/x/web-interface/view", query: query, cookieHeader: cookieHeader,
+            try await getPayload(path: BiliContentEndpoint.detailPath, query: query, cookieHeader: cookieHeader,
                 responseCachePolicy: .detail, priority: urlPriority)
         }
         await setVideoContentDetailTask(task, for: taskKey)
@@ -563,7 +563,7 @@ extension BiliAPIClient {
         let idParam = BiliVideoID.webViewIdentifierQueryItem(for: bvid)
         if bypassesCache {
             return try await getPayload(
-                path: "/x/web-interface/view", query: [idParam.key: idParam.value], cookieHeader: context.cookieHeader,
+                path: BiliContentEndpoint.detailPath, query: [idParam.key: idParam.value], cookieHeader: context.cookieHeader,
                 cachePolicy: .reloadIgnoringLocalCacheData, priority: URLSessionTask.highPriority)
         }
         return try await coalescedVideoDetail(
@@ -580,7 +580,7 @@ extension BiliAPIClient {
         let context = await videoContentRequestContext()
         let idParam = BiliVideoID.webViewIdentifierQueryItem(for: bvid)
         let response: BiliResponse<[VideoItem]> = try await get(
-            base: baseURL, path: "/x/web-interface/archive/related",
+            base: baseURL, path: BiliContentEndpoint.relatedPath,
             query: [idParam.key: idParam.value, "pn": "1", "ps": "40"], userAgent: Self.webUserAgent,
             cookieHeader: context.guestModeCookieHeader,
             cachePolicy: forceRefresh ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy,
@@ -1237,12 +1237,11 @@ extension BiliAPIClient {
     }
     nonisolated static func playURLQuery(bvid: String, cid: Int, qn: Int, streamSource: PlaybackStreamSourcePreference,
         codecPreference: PlayURLCodecPreference = .hevc, tryLook: Bool = true) -> [String: String] {
-        let idParam = BiliVideoID.playURLIdentifierQueryItem(for: bvid)
-        var query = [idParam.key: idParam.value, "cid": String(cid), "qn": String(qn), "fnval": "4048", "fnver": "0",
-            "fourk": "1", "platform": streamSource.playURLPlatform, "high_quality": "1", "otype": "json",
+        var query = BiliSharedPlayURLQuery.base(bvid:bvid,cid:cid,qn:qn,tryLook:tryLook)
+        query.merge(["platform": streamSource.playURLPlatform, "high_quality": "1", "otype": "json",
             "gaia_source": "pre-load", "isGaiaAvoided": "true", "web_location": "1315873", "dm_img_list": "[]",
             "dm_img_str": Self.randomAlphaNumeric(length: 16), "dm_cover_img_str": Self.randomAlphaNumeric(length: 32),
-            "dm_img_inter": #"{"ds":[],"wh":[0,0,0],"of":[0,0,0]}"#]
+            "dm_img_inter": #"{"ds":[],"wh":[0,0,0],"of":[0,0,0]}"#] ) { _, new in new }
         if tryLook { query["try_look"] = "1" }
         if let videoCodecid = codecPreference.videoCodecid(requestedQuality: qn) {
             query["video_codecid"] = videoCodecid
@@ -1283,7 +1282,7 @@ extension BiliAPIClient {
                 let query = Self.playURLQuery(bvid: bvid, cid: cid, qn: requestedQuality, streamSource: streamSource,
                     codecPreference: codecPreference)
                 let response: BiliResponse<PlayURLData> = try await get(
-                    base: baseURL, path: "/x/player/playurl", query: query, referer: referer,
+                    base: baseURL, path: BiliContentEndpoint.playURLPath, query: query, referer: referer,
                     userAgent: userAgent(for: streamSource), cookieHeader: cookieHeader,
                     cachePolicy: .reloadIgnoringLocalCacheData, priority: priority)
                 let requestedData = try requireRequestedQualityIfNeeded(
@@ -1610,7 +1609,7 @@ extension BiliAPIClient {
                 "fourk": "1", "mobi_app": profile.mobiApp, "platform": profile.platform, "build": profile.build,
                 "qn": String(requestedQuality), ], profile: profile)
         let response: BiliResponse<PlayURLData> = try await get(
-            base: baseURL, path: "/x/player/playurl", query: query, userAgent: profile.userAgent,
+            base: baseURL, path: BiliContentEndpoint.playURLPath, query: query, userAgent: profile.userAgent,
             cookieHeader: cookieHeader)
         try response.checkCode()
         guard let data = response.payload else { throw BiliAPIError.emptyPlayURL }
@@ -1749,7 +1748,7 @@ extension BiliAPIClient {
             path = "/x/player/wbi/playurl"
         } else {
             signedQuery = rawQuery
-            path = "/x/player/playurl"
+            path = BiliContentEndpoint.playURLPath
         }
         let response: BiliResponse<PlayURLData> = try await get(
             base: baseURL,
@@ -2740,7 +2739,7 @@ extension BiliAPIClient {
     func fetchAnonymousPlayURLMetadata(bvid: String, cid: Int, referer: String, query: [String: String],
         streamSource: PlaybackStreamSourcePreference) async throws -> PlayURLData {
         let response: BiliResponse<PlayURLData> = try await get(
-            base: baseURL, path: "/x/player/playurl", query: query, referer: referer,
+            base: baseURL, path: BiliContentEndpoint.playURLPath, query: query, referer: referer,
             userAgent: userAgent(for: streamSource), cookieHeader: await anonymousCookieHeader(purpose: .playback),
             cachePolicy: .reloadIgnoringLocalCacheData)
         return try requirePlayURLData(response)

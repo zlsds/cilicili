@@ -7,8 +7,7 @@ import UIKit
 
 private let dynamicUploaderWebUserAgent =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.2 Safari/605.1.15"
-private let dynamicWebFeatures =
-    "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,decorationCard,onlyfansAssetsV2,forwardListHidden,ugcDelete"
+private let dynamicWebFeatures = BiliContentEndpoint.dynamicWebFeatures
 private let liveAPIURL = URL(string: "https://api.live.bilibili.com")!
 
 /// Which recommendation cursor a request reads and advances. The portrait player (Issue #78) pages its own stream,
@@ -285,11 +284,7 @@ extension BiliAPIClient {
             guestModeEnabled: context.guestModeEnabled)
         let keys = try await fetchWBIKeys(priority: URLSessionTask.highPriority)
         let pageSize = Self.recommendRequestPageSize(limit)
-        let signed = WBISigner.sign(
-            [
-                "version": "1", "homepage_ver": "1", "feed_version": "V8", "ps": String(pageSize),
-                "fresh_idx": String(freshIndex), "brush": String(freshIndex), "fresh_idx_1h": String(freshIndex),
-                "fresh_type": "4", ], keys: keys)
+        let signed = WBISigner.sign(BiliContentEndpoint.recommendQuery(freshIndex: freshIndex, pageSize: pageSize), keys: keys)
         let diagnosticsRequestID = UUID()
         homeRecommendDiagnosticsStore.recordRequest(
             HomeRecommendDiagnosticsSnapshot(
@@ -307,7 +302,7 @@ extension BiliAPIClient {
                 recommendReasonCount: nil, errorMessage: nil, requestID: diagnosticsRequestID))
         let response: BiliResponse<RecommendFeedData>
         do {
-            response = try await get(base: baseURL, path: "/x/web-interface/wbi/index/top/feed/rcmd", query: signed,
+            response = try await get(base: baseURL, path: BiliContentEndpoint.recommendPath, query: signed,
                 cookieHeader: cookieHeader, cachePolicy: .reloadIgnoringLocalCacheData,
                 responseCachePolicy: nil, priority: URLSessionTask.highPriority)
         } catch {
@@ -667,10 +662,9 @@ extension BiliAPIClient {
     private func searchTypedResults<Result: Decodable & Sendable>(
         keyword: String, searchType: String, page: Int = 1, order: String? = nil) async throws -> [Result] {
         let keys = try await fetchWBIKeys(priority: URLSessionTask.highPriority)
-        var params = ["keyword": keyword, "search_type": searchType, "page": String(page), "page_size": "20"]
-        if let order, !order.isEmpty { params["order"] = order }
+        let params = BiliContentEndpoint.searchQuery(keyword: keyword, searchType: searchType, page: page, order: order)
         let response: BiliResponse<SearchTypeData<Result>> = try await get(
-            base: baseURL, path: "/x/web-interface/wbi/search/type", query: WBISigner.sign(params, keys: keys),
+            base: baseURL, path: BiliContentEndpoint.searchPath, query: WBISigner.sign(params, keys: keys),
             responseCachePolicy: .brief)
         try response.checkCode()
         return response.payload?.result ?? []
@@ -895,13 +889,8 @@ extension BiliAPIClient {
         if let expectedAccountIdentityKey, authSnapshot.identityKey != expectedAccountIdentityKey {
             throw CancellationError()
         }
-        var query = ["platform": "web", "features": dynamicWebFeatures, "web_location": "333.1365"]
         let normalizedHostMID = (hostMID ?? 0) > 0 ? hostMID : nil
-        if let normalizedHostMID {
-            query["host_mid"] = String(normalizedHostMID)
-        }
-        query["type"] = (kind == .up ? DynamicFeedKind.all.rawValue : kind.rawValue)
-        if let offset, !offset.isEmpty { query["offset"] = offset }
+        let query = BiliContentEndpoint.dynamicQuery(type: kind == .up ? DynamicFeedKind.all.rawValue : kind.rawValue, hostMID: normalizedHostMID, offset: offset)
         let isInitialRequest = offset?.isEmpty != false
         let diskSnapshotIdentity = isInitialRequest && kind == .all && normalizedHostMID == nil
             ? DynamicFeedDiskSnapshotStore.accountIdentity(for: authSnapshot.currentUserMID) : nil
@@ -943,7 +932,7 @@ extension BiliAPIClient {
             }
         }
         return try await getPayload(
-            path: "/x/polymer/web-dynamic/v1/feed/all", query: query, cookieHeader: cookieHeader,
+            path: BiliContentEndpoint.dynamicPath, query: query, cookieHeader: cookieHeader,
             cachePolicy: bypassCache ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy,
             responseCachePolicy: bypassCache ? nil : .brief, priority: priority, onUnwrappedData: onUnwrappedData)
     }

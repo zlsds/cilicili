@@ -606,7 +606,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         userDefaults.string(forKey: videoDetailDefaultContentTabKey).flatMap(VideoDetailContentTab.init(rawValue:))
             ?? defaultVideoDetailDefaultContentTab
     }
-    nonisolated static let defaultPlaybackHistorySyncThresholdSeconds = 5
+    nonisolated static let defaultPlaybackHistorySyncThresholdSeconds = BiliSharedHistoryPolicy.defaultPlaybackHistorySyncThresholdSeconds
     nonisolated static let supportedPlaybackHistorySyncThresholdSeconds = [5, 10, 30]
     nonisolated static let supportedVideoQualities = BiliVideoQuality.supportedQualities
     nonisolated static let supportedLiveQualities = LiveStreamQuality.supportedQualities

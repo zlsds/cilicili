@@ -63,6 +63,7 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
         case disabled, notVideo, live, noRepresentation, selectedURLDisallowed, selectedNotAdvertised
     }
 
+#if os(iOS)
     @MainActor
     static func make(
         source: PlayerStreamSource,
@@ -91,13 +92,29 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
         guard source.playbackContentMode == .video else { return .failure(.notVideo) }
         guard !source.isLiveStream else { return .failure(.live) }
         guard let stream = source.videoStream else { return .failure(.noRepresentation) }
+        return resolveDeclaredVideo(stream:stream, selectedVideoURL:selectedVideoURL,
+          sessionID:sessionID, accountScope:accountScope, cdnPreference:source.cdnPreference,
+          usesAutomaticSelection:source.usesAutomaticCDNSelection, approvedDeclaredOrder:approvedDeclaredOrder,
+          approvedUPOSAllDeclaredFailedRescueURLs:approvedUPOSAllDeclaredFailedRescueURLs,routeSummary:routeSummary,
+          excludedFailedURLs:excludedFailedURLs)
+    }
+#endif
+    /// Shared renderer-independent scope factory. Caller supplies the exact declared video
+    /// representation and account-scoped route plan, never an arbitrary host.
+    static func resolveDeclaredVideo(
+        stream:DASHStream, selectedVideoURL:URL, sessionID:String,accountScope:String?=nil,
+        cdnPreference:PlaybackCDNPreference,usesAutomaticSelection:Bool,
+        approvedDeclaredOrder:[URL]?=nil,approvedUPOSAllDeclaredFailedRescueURLs:[URL]=[],
+        routeSummary:RouteSummary?=nil,
+        excludedFailedURLs:Set<URL>=[]
+    )->Result<Self,Rejection>{
         guard DASHAudioRecovery.accepts(selectedVideoURL) else { return .failure(.selectedURLDisallowed) }
 
         let advertised = ([URL(string: stream.baseURL)].compactMap { $0 } + stream.backupPlayURLs)
         let rescueTemplates = advertised.filter(MPVDeclaredAutoRoutePlan.isRescuableUPOSURL).compactMap {
             URLComponents(url: $0, resolvingAgainstBaseURL: false)
         }
-        let verifiedRescue: [URL] = (source.usesAutomaticCDNSelection && !rescueTemplates.isEmpty && !approvedUPOSAllDeclaredFailedRescueURLs.isEmpty)
+        let verifiedRescue: [URL] = (usesAutomaticSelection && !rescueTemplates.isEmpty && !approvedUPOSAllDeclaredFailedRescueURLs.isEmpty)
             ? approvedUPOSAllDeclaredFailedRescueURLs.filter { candidate in
                 guard DASHAudioRecovery.accepts(candidate),
                       MPVDeclaredAutoRoutePlan.isRescuableUPOSURL(candidate),
@@ -118,7 +135,7 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
             anchor = selectedVideoURL
         } else {
             guard let selected = URLComponents(url: selectedVideoURL, resolvingAgainstBaseURL: false),
-                  let preferredHost = source.cdnPreference.host?.lowercased(),
+                  let preferredHost = cdnPreference.host?.lowercased(),
                   preferredHost == selectedVideoURL.host?.lowercased(),
                   let declared = advertised.first(where: { candidate in
                     guard DASHAudioRecovery.accepts(candidate),
@@ -138,11 +155,11 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
         if let approvedDeclaredOrder {
             preferredOrder = approvedDeclaredOrder.filter { allowedSet.contains($0) }
         } else {
-            preferredOrder = stream.playbackURLCandidates(cdnPreference: source.cdnPreference)
+            preferredOrder = stream.playbackURLCandidates(cdnPreference: cdnPreference)
                 .filter { advertisedSet.contains($0) }
         }
-        let restoredManualAnchor = anchor != selectedVideoURL && !source.usesAutomaticCDNSelection
-        let shouldFilterFailed = source.usesAutomaticCDNSelection && !excludedFailedURLs.isEmpty
+        let restoredManualAnchor = anchor != selectedVideoURL && !usesAutomaticSelection
+        let shouldFilterFailed = usesAutomaticSelection && !excludedFailedURLs.isEmpty
         var seen = Set<URL>()
         let approved = ([anchor] + preferredOrder + verifiedRescue + advertised).filter {
             DASHAudioRecovery.accepts($0)
@@ -157,7 +174,7 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
             accountScope: accountScope,
             representationID: repID,
             approvedURLs: approved,
-            isAutomaticSelection: source.usesAutomaticCDNSelection,
+            isAutomaticSelection: usesAutomaticSelection,
             routeSummary: routeSummary))
     }
 }
@@ -442,7 +459,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         guard allowedCDNSuffixes.contains(where: { raw.hasSuffix($0) }) else {
             return "other"
         }
-        return RelatedPrefetchDiagnostics.cdnHostLabel(raw)
+        return SharedRelayHostLabel.cdnHostLabel(raw)
     }
 
     var telemetrySnapshot: TelemetrySnapshot {
@@ -452,7 +469,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     private static func emitLog(metricsID: String?, message: String) {
         guard let metricsID, !metricsID.isEmpty else { return }
         Task { @MainActor in
-            PlayerMetricsLog.record(.manifestStage, metricsID: metricsID, message: message)
+            SharedRelayMetrics.record(.manifestStage, metricsID: metricsID, message: message)
         }
     }
 
@@ -570,6 +587,36 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     /// Unprobed URLs are intentionally absent so unknown candidates are never treated as failed.
     func startCandidateEvidenceSnapshot() -> [URL: RelayStartCandidateEvidence] {
         stateLock.withLock { $0.candidateEvidence }
+    }
+
+    static func selectDirectFallbackURL(
+        primaryURL: URL,
+        approvedURLs: [URL],
+        evidence: [URL: MPVStableVideoRangeRelay.RelayStartCandidateEvidence],
+        excludedURLs: Set<URL> = [],
+        isAutomaticSelection: Bool = true
+    ) -> URL? {
+        guard isAutomaticSelection,
+              evidence[primaryURL]?.disposition == .confirmedUnplayable
+        else { return primaryURL }
+        let eligible = approvedURLs.filter { url in
+            url != primaryURL
+                && !excludedURLs.contains(url)
+                && evidence[url]?.disposition != .confirmedUnplayable
+        }
+        guard !eligible.isEmpty else { return nil }
+        let clean = eligible.filter { !$0.isPCDNOrMCDNURL }
+        let pcdn = eligible.filter(\.isPCDNOrMCDNURL)
+        return (clean + pcdn).first
+    }
+
+    /// Only this listener's unguessable path and actual port can be passed to a renderer.
+    /// Do not accept an arbitrary http://127.0.0.1 address from a media payload.
+    func authorizesLocalPlaybackURL(_ url:URL)->Bool{
+        guard url.scheme=="http",url.host=="127.0.0.1",url.user==nil,url.password==nil,
+              url.query==nil,url.fragment==nil,url.path==routePath,
+              let port=listener.port, url.port==Int(port.rawValue) else{return false}
+        return stateLock.withLock{!$0.isClosed}
     }
 
     /// Distinguishes relay-only validator incompatibilities and cancellations/timeouts from
@@ -1531,7 +1578,7 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
     }
 
     private func makeSession() -> URLSession {
-        let config = BiliURLSessionFactory.makePlaybackStreamingConfiguration()
+        let config = SharedPlaybackTransport.makePlaybackStreamingConfiguration()
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.httpCookieStorage = nil
@@ -1567,6 +1614,7 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
             candidates.append((originKey, request))
         }
         guard !candidates.isEmpty else { return }
+        let approvedCandidates=candidates
 
         let currentEpoch = NetworkPathSnapshot.shared.networkGeneration
         let now = CACurrentMediaTime()
@@ -1575,7 +1623,7 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
             guard let existing = state.session, state.sessionEpoch >= currentEpoch else {
                 return true
             }
-            Self.startPreconnectTasksLocked(candidates: candidates, on: existing, now: now, state: &state)
+            Self.startPreconnectTasksLocked(candidates:approvedCandidates, on: existing, now: now, state: &state)
             return false
         }
         guard needsSessionSwap else { return }
@@ -1597,7 +1645,7 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
                 activeSession = candidate
                 unusedCandidate = nil
             }
-            Self.startPreconnectTasksLocked(candidates: candidates, on: activeSession, now: now, state: &state)
+            Self.startPreconnectTasksLocked(candidates:approvedCandidates, on: activeSession, now: now, state: &state)
             return (retired, unusedCandidate)
         }
         cleanup.retired?.finishTasksAndInvalidate()

@@ -228,17 +228,6 @@ enum PlayerPlaybackPhase: Equatable, Sendable {
     }
 }
 
-enum PlayerEngineError: LocalizedError {
-    case missingVideoURL, missingAudioURL, unsupportedMedia
-    var errorDescription: String? {
-        switch self {
-        case .missingVideoURL: "没有可播放的视频地址"
-        case .missingAudioURL: "没有可播放的音频地址"
-        case .unsupportedMedia: "当前视频流暂不支持播放"
-        }
-    }
-}
-
 struct PlayerQualityControls {
     let title: String
     let items: [PlayerQualityControlItem]

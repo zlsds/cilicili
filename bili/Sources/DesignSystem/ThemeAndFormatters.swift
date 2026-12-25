@@ -420,49 +420,7 @@ nonisolated enum BiliFormatters {
         return padLeadingMinutes ? "\(twoDigits(m)):\(twoDigits(s))" : "\(m):\(twoDigits(s))"
     }
     static func fixedDecimal(_ value: Double, fractionDigits: Int) -> String {
-        guard value.isFinite else {
-            return String(format: "%.\(max(fractionDigits, 0))f", value)
-        }
-        let scale: Double
-        let divisor: Int64
-        switch fractionDigits {
-        case 1:
-            scale = 10
-            divisor = 10
-        case 2:
-            scale = 100
-            divisor = 100
-        case 3:
-            scale = 1_000
-            divisor = 1_000
-        default:
-            return String(format: "%.\(max(fractionDigits, 0))f", value)
-        }
-        let absScaled = (abs(value) * scale).rounded()
-        guard absScaled < Double(Int64.max / 2) else {
-            return String(format: "%.\(fractionDigits)f", value)
-        }
-        let total = Int64(absScaled)
-        let integerPart = total / divisor
-        let fractionPart = total % divisor
-        let signPrefix = value.sign == .minus ? "-" : ""
-        switch fractionDigits {
-        case 1:
-            return "\(signPrefix)\(integerPart).\(fractionPart)"
-        case 2:
-            let frac = fractionPart < 10 ? "0\(fractionPart)" : "\(fractionPart)"
-            return "\(signPrefix)\(integerPart).\(frac)"
-        default:
-            let frac: String =
-                if fractionPart < 10 {
-                    "00\(fractionPart)"
-                } else if fractionPart < 100 {
-                    "0\(fractionPart)"
-                } else {
-                    "\(fractionPart)"
-                }
-            return "\(signPrefix)\(integerPart).\(frac)"
-        }
+        BiliSharedFormatting.fixedDecimal(value, fractionDigits:fractionDigits)
     }
     static func relativeTime(_ timestamp: Int?) -> String {
         guard let timestamp, timestamp > 0 else { return "" }

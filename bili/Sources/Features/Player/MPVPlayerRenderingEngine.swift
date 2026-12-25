@@ -769,235 +769,6 @@ nonisolated private struct MPVAudioRecoveryReport: Sendable, Equatable {
     }
 }
 
-/// Single bounded parallel first-link precheck for external DASH audio candidates in automatic mode.
-/// Runs overlapped with video relay preflight + mpv init using a 420ms soft cancellation budget
-/// (structured task-group cancellation may wait briefly for an in-flight URLSession child to unwind).
-nonisolated enum MPVAudioStartupPrecheck {
-    static let budgetSeconds: TimeInterval = 0.42
-    static let maxConcurrency = 3
-
-    enum ProbeDisposition: Sendable, Equatable {
-        case playable
-        case transportFailure(host: String, reason: String)
-        case httpFailure(host: String, statusCode: Int)
-        case unconfirmed
-    }
-
-    struct Outcome: Sendable, Equatable {
-        let audioFiles: [String]
-        let fallbackAudio: [String]?
-        let allConfirmedUnavailable: Bool
-        let lastFailedAudioHost: String?
-        let lastFailedStatusCode: Int?
-        let lastFailureReason: String?
-        let elapsedMs: Double
-        let skippedDeadCount: Int
-        let probedCount: Int
-    }
-
-    static func classify(statusCode: Int, count: Int, host: String?) -> ProbeDisposition {
-        if count > 0, (200...299).contains(statusCode) {
-            return .playable
-        }
-        if (400...599).contains(statusCode) || statusCode == 959 {
-            return .httpFailure(host: host?.lowercased() ?? "unknown", statusCode: statusCode)
-        }
-        return .unconfirmed
-    }
-
-    static func classify(error: Error, host: String?) -> ProbeDisposition {
-        if error is CancellationError { return .unconfirmed }
-        guard let urlError = error as? URLError else { return .unconfirmed }
-        switch urlError.code {
-        case .cannotConnectToHost, .secureConnectionFailed, .serverCertificateUntrusted,
-             .serverCertificateHasBadDate, .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot:
-            let failingHost = urlError.failingURL?.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil
-            let label = failingHost ?? host?.lowercased() ?? "unknown"
-            return .transportFailure(host: label, reason: "urle=\(urlError.code.rawValue)")
-        case .cannotFindHost, .dnsLookupFailed, .timedOut, .networkConnectionLost, .cancelled,
-             .notConnectedToInternet, .cannotLoadFromNetwork,
-             .internationalRoamingOff, .dataNotAllowed, .appTransportSecurityRequiresSecureConnection:
-            return .unconfirmed
-        default:
-            return .unconfirmed
-        }
-    }
-
-    static func run(
-        runnableURLs: [URL],
-        knownFailedURLs: [URL],
-        budgetSeconds: TimeInterval = budgetSeconds,
-        probe: @escaping @Sendable (URL) async -> ProbeDisposition,
-        onTransportFailure: (@Sendable (String, String) -> Void)? = nil
-    ) async -> Outcome {
-        let start = ContinuousClock.now
-        func elapsedMs() -> Double {
-            let d = ContinuousClock.now - start
-            return Double(d.components.seconds) * 1_000.0 + Double(d.components.attoseconds) / 1e15
-        }
-        if runnableURLs.isEmpty {
-            let failedHost = knownFailedURLs.first?.host?.lowercased()
-            return Outcome(
-                audioFiles: [],
-                fallbackAudio: nil,
-                allConfirmedUnavailable: !knownFailedURLs.isEmpty,
-                lastFailedAudioHost: failedHost,
-                lastFailedStatusCode: nil,
-                lastFailureReason: knownFailedURLs.isEmpty ? nil : "allKnownFailed",
-                elapsedMs: elapsedMs(),
-                skippedDeadCount: knownFailedURLs.count,
-                probedCount: 0)
-        }
-
-        enum Step: Sendable {
-            case probed(index: Int, url: URL, disposition: ProbeDisposition)
-            case budgetExpired
-        }
-
-        return await withTaskGroup(of: Step.self) { group in
-            group.addTask {
-                try? await Task.sleep(for: .milliseconds(max(50, Int((budgetSeconds * 1_000).rounded()))))
-                return .budgetExpired
-            }
-
-            var nextIndex = 0
-            var inFlight = 0
-            var activeCleanIndices = Set<Int>()
-            let limit = max(1, min(maxConcurrency, runnableURLs.count))
-            func launchNext() {
-                while inFlight < limit, nextIndex < runnableURLs.count {
-                    let url = runnableURLs[nextIndex]
-                    // Never let an unproven MCDN probe race ahead of still-unprobed/in-flight clean URLs.
-                    if url.isPCDNOrMCDNURL, inFlight > 0 {
-                        if !activeCleanIndices.isEmpty { break }
-                    }
-                    let idx = nextIndex
-                    nextIndex += 1
-                    inFlight += 1
-                    if !url.isPCDNOrMCDNURL {
-                        activeCleanIndices.insert(idx)
-                    }
-                    group.addTask {
-                        let disposition = await probe(url)
-                        return .probed(index: idx, url: url, disposition: disposition)
-                    }
-                }
-            }
-            launchNext()
-
-            var deadIndices = Set<Int>()
-            var unconfirmedCount = 0
-            var probedCount = 0
-            var lastFailedHost: String?
-            var lastFailedStatus: Int?
-            var lastReason: String?
-
-            func remainingCandidates(excluding winnerIndex: Int?, maxCount: Int) -> [String] {
-                var urls: [String] = []
-                urls.reserveCapacity(maxCount)
-                for (idx, url) in runnableURLs.enumerated() {
-                    if let winnerIndex, idx == winnerIndex { continue }
-                    if deadIndices.contains(idx) { continue }
-                    urls.append(url.absoluteString)
-                    if urls.count >= maxCount { break }
-                }
-                return urls
-            }
-
-            while let step = await group.next() {
-                switch step {
-                case .budgetExpired:
-                    group.cancelAll()
-                    let fallback = remainingCandidates(excluding: nil, maxCount: 3)
-                    return Outcome(
-                        audioFiles: [],
-                        fallbackAudio: fallback.isEmpty ? nil : fallback,
-                        allConfirmedUnavailable: false,
-                        lastFailedAudioHost: lastFailedHost,
-                        lastFailedStatusCode: lastFailedStatus,
-                        lastFailureReason: "precheckBudgetExpired",
-                        elapsedMs: elapsedMs(),
-                        skippedDeadCount: knownFailedURLs.count,
-                        probedCount: probedCount)
-                case let .probed(index, url, disposition):
-                    inFlight -= 1
-                    activeCleanIndices.remove(index)
-                    probedCount += 1
-                    switch disposition {
-                    case .playable:
-                        group.cancelAll()
-                        let fallback = remainingCandidates(excluding: index, maxCount: 2)
-                        return Outcome(
-                            audioFiles: [url.absoluteString],
-                            fallbackAudio: fallback,
-                            allConfirmedUnavailable: false,
-                            lastFailedAudioHost: nil,
-                            lastFailedStatusCode: nil,
-                            lastFailureReason: nil,
-                            elapsedMs: elapsedMs(),
-                            skippedDeadCount: knownFailedURLs.count,
-                            probedCount: probedCount)
-                    case let .transportFailure(host, reason):
-                        deadIndices.insert(index)
-                        lastFailedHost = host
-                        lastFailedStatus = nil
-                        lastReason = reason
-                        onTransportFailure?(host, reason)
-                    case let .httpFailure(host, statusCode):
-                        deadIndices.insert(index)
-                        lastFailedHost = host
-                        lastFailedStatus = statusCode
-                        lastReason = "http=\(statusCode)"
-                    case .unconfirmed:
-                        unconfirmedCount += 1
-                    }
-                    if !Task.isCancelled {
-                        launchNext()
-                    }
-                    if inFlight == 0 {
-                        group.cancelAll()
-                        let hasUnconfirmed = unconfirmedCount > 0 || Task.isCancelled
-                        if hasUnconfirmed {
-                            let fallback = remainingCandidates(excluding: nil, maxCount: 3)
-                            return Outcome(
-                                audioFiles: [],
-                                fallbackAudio: fallback.isEmpty ? nil : fallback,
-                                allConfirmedUnavailable: false,
-                                lastFailedAudioHost: lastFailedHost,
-                                lastFailedStatusCode: lastFailedStatus,
-                                lastFailureReason: lastReason,
-                                elapsedMs: elapsedMs(),
-                                skippedDeadCount: knownFailedURLs.count,
-                                probedCount: probedCount)
-                        }
-                        return Outcome(
-                            audioFiles: [],
-                            fallbackAudio: nil,
-                            allConfirmedUnavailable: true,
-                            lastFailedAudioHost: lastFailedHost ?? knownFailedURLs.first?.host?.lowercased(),
-                            lastFailedStatusCode: lastFailedStatus,
-                            lastFailureReason: lastReason ?? "allProbesFailed",
-                            elapsedMs: elapsedMs(),
-                            skippedDeadCount: knownFailedURLs.count,
-                            probedCount: probedCount)
-                    }
-                }
-            }
-            let fallback = remainingCandidates(excluding: nil, maxCount: 3)
-            return Outcome(
-                audioFiles: [],
-                fallbackAudio: fallback.isEmpty ? nil : fallback,
-                allConfirmedUnavailable: false,
-                lastFailedAudioHost: lastFailedHost,
-                lastFailedStatusCode: lastFailedStatus,
-                lastFailureReason: lastReason,
-                elapsedMs: elapsedMs(),
-                skippedDeadCount: knownFailedURLs.count,
-                probedCount: probedCount)
-        }
-    }
-}
-
 /// Actual demuxer seekable intervals are distinct from cache duration/end estimates.
 nonisolated struct MPVDemuxerCacheObservation: Equatable, Sendable {
     let seekableRanges: [PlayerBufferedRange]?
@@ -2369,9 +2140,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         // decoding audio. A selected track plus its decoded input format is the
         // signal; neither a track entry nor audible output is required by itself.
         private static func externalAudioIsReady(_ handle: OpaquePointer, expected: String) -> Bool {
-            Self.stringProperty(handle, "current-tracks/audio/external-filename") == expected &&
-            Self.stringProperty(handle, "current-tracks/audio/selected") == "yes" &&
-            (Self.doubleProperty(handle, "audio-params/samplerate") ?? 0) > 0
+            MPVSharedCommands.externalAudioIsReady(handle, expected:expected)
         }
 
         private func recordAudioHostFailure(_ rawURL: String?, reason: String) {
@@ -2442,22 +2211,17 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 }
                 recoveryHeaders = nil
             }
-            while !remainingAudio.isEmpty {
-                let candidate = remainingAudio.removeFirst()
-                nextAudioCommand &+= 1
-                let id = nextAudioCommand
-                let rc = Self.runCommand(handle, ["audio-add", candidate, "select"], asyncID: id)
-                guard rc >= 0 else {
-                    recordAudioHostFailure(candidate, reason: "err=\(rc)")
-                    continue
-                }
+            if let attachment = MPVSharedCommands.attachNextAudio(handle,candidates:&remainingAudio,nextID:&nextAudioCommand,onSubmitFailure:{candidate,rc in
+                recordAudioHostFailure(candidate,reason:"err=\(rc)")
+            }) {
+                let candidate=attachment.url,id=attachment.id
                 expectedAudioURL = candidate
                 recordedFailureAudioURL = nil
                 audioRecoveryIsPrimary = false
                 pendingAudioCommand = id
                 audioVerificationDeadline = nil
                 batch.append(.audioRecovery(MPVAudioRecoveryReport(.trying, url: candidate)))
-                queue.asyncAfter(deadline: .now() + 1.7) { [weak self] in
+                queue.asyncAfter(deadline: .now() + MPVAudioRecoveryTiming.attachCommandTimeout) { [weak self] in
                     guard let self, self.pendingAudioCommand == id, !self.isShutDown, let handle = self.mpv else { return }
                     self.lastAudioFailureReason = "timeout"
                     self.recordAudioHostFailure(self.expectedAudioURL, reason: "timeout")
@@ -2565,7 +2329,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     if audioRecoveryURL != nil, audioRecoveryDeadline == nil {
                         let now = DispatchTime.now()
                         let baseStart = audioRecoveryLoadStart ?? now
-                        let targetDeadline = baseStart + 6.5
+                        let targetDeadline = baseStart + MPVAudioRecoveryTiming.totalFromLoad
                         // Preserve enough post-FILE_LOADED grace for primary decode verification (0.65s)
                         // and, when backups remain, at least one bounded backup audio-add attempt (1.7s + 0.45s).
                         let minGraceSeconds = MPVPlayerRenderingEngine.postFileLoadedAudioMinimumGrace(
@@ -2581,7 +2345,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         // No selected track is a definitive failure after opening
                         // the demuxer. An open track gets a short decode grace.
                         if Self.stringProperty(handle, "current-tracks/audio/selected") == "yes" {
-                            audioVerificationDeadline = now + 0.65
+                            audioVerificationDeadline = now + MPVAudioRecoveryTiming.primaryVerification
                             lastAudioFailureReason = nil
                         } else {
                             lastAudioFailureReason = "noTrack"
@@ -2601,7 +2365,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                             audioVerificationDeadline = nil
                         } else {
                             self.lastAudioFailureReason = nil
-                            audioVerificationDeadline = .now() + 0.45
+                            audioVerificationDeadline = .now() + MPVAudioRecoveryTiming.backupVerification
                         }
                         checkExternalAudioRecoveryIfNeeded(handle, into: &batch)
                         if audioRecoveryURL != nil {
@@ -2772,30 +2536,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
         @discardableResult
         private static func setStringArray(_ mpv: OpaquePointer, name: String, values: [String]) -> Int32 {
-            var cStrings: [UnsafeMutablePointer<CChar>?] = values.map { strdup($0) }
-            defer {
-                for pointer in cStrings {
-                    if let pointer { free(pointer) }
-                }
-            }
-            var childNodes: [mpv_node] = cStrings.map { pointer in
-                var node = mpv_node()
-                node.format = MPV_FORMAT_STRING
-                node.u.string = pointer
-                return node
-            }
-            return childNodes.withUnsafeMutableBufferPointer { buffer in
-                var list = mpv_node_list()
-                list.num = Int32(buffer.count)
-                list.values = buffer.baseAddress
-                list.keys = nil
-                return withUnsafeMutablePointer(to: &list) { listPointer in
-                    var rootNode = mpv_node()
-                    rootNode.format = MPV_FORMAT_NODE_ARRAY
-                    rootNode.u.list = listPointer
-                    return mpv_set_property(mpv, name, MPV_FORMAT_NODE, &rootNode)
-                }
-            }
+            MPVSharedCommands.setStringArray(mpv, name:name, values:values)
         }
 
         @discardableResult
@@ -2841,18 +2582,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
         @discardableResult
         private static func runCommand(_ mpv: OpaquePointer, _ args: [String], asyncID: UInt64? = nil) -> Int32 {
-            var cStrings: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
-            defer {
-                for pointer in cStrings {
-                    if let pointer { free(pointer) }
-                }
-            }
-            var constArgs: [UnsafePointer<CChar>?] = cStrings.map { $0.map { UnsafePointer($0) } }
-            constArgs.append(nil)
-            return constArgs.withUnsafeMutableBufferPointer { buffer in
-                if let asyncID { return mpv_command_async(mpv, asyncID, buffer.baseAddress) }
-                return mpv_command(mpv, buffer.baseAddress)
-            }
+            MPVSharedCommands.runCommand(mpv, args, asyncID:asyncID)
         }
 
         private static func errorString(_ code: Int32) -> String {
@@ -3929,16 +3659,7 @@ nonisolated struct MPVStartupMilestones {
                         runnableURLs: plan.runnableURLs,
                         knownFailedURLs: plan.knownFailedURLs,
                         probe: { candidateURL in
-                            var req = URLRequest(url: candidateURL)
-                            req.httpMethod = "GET"
-                            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-                            req.timeoutInterval = MPVAudioStartupPrecheck.budgetSeconds
-                            req.networkServiceType = .responsiveData
-                            req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-                            req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-                            for (key, value) in probeHeaders {
-                                req.setValue(value, forHTTPHeaderField: key)
-                            }
+                            let req = MPVAudioStartupPrecheck.request(url: candidateURL, headers: probeHeaders)
                             do {
                                 let sample = try await PlaybackBoundedPrefixProbe.read(req, limit: 1)
                                 return MPVAudioStartupPrecheck.classify(
@@ -4324,7 +4045,7 @@ nonisolated struct MPVStartupMilestones {
     }
 
     nonisolated static func postFileLoadedAudioMinimumGrace(hasBackup: Bool) -> TimeInterval {
-        hasBackup ? 2.5 : 0.9
+        MPVAudioRecoveryTiming.minimumPostFileLoadedGrace(hasBackup:hasBackup)
     }
 
     /// Selects the next unfailed direct URL from `approvedURLs` when `primaryURL` was
@@ -4338,18 +4059,12 @@ nonisolated struct MPVStartupMilestones {
         excludedURLs: Set<URL> = [],
         isAutomaticSelection: Bool = true
     ) -> URL? {
-        guard isAutomaticSelection,
-              evidence[primaryURL]?.disposition == .confirmedUnplayable
-        else { return primaryURL }
-        let eligible = approvedURLs.filter { url in
-            url != primaryURL
-                && !excludedURLs.contains(url)
-                && evidence[url]?.disposition != .confirmedUnplayable
-        }
-        guard !eligible.isEmpty else { return nil }
-        let clean = eligible.filter { !$0.isPCDNOrMCDNURL }
-        let pcdn = eligible.filter(\.isPCDNOrMCDNURL)
-        return (clean + pcdn).first
+        MPVStableVideoRangeRelay.selectDirectFallbackURL(
+            primaryURL: primaryURL,
+            approvedURLs: approvedURLs,
+            evidence: evidence,
+            excludedURLs: excludedURLs,
+            isAutomaticSelection: isAutomaticSelection)
     }
 
     private nonisolated static func preconnectOriginURL(for url: URL) -> URL? {

@@ -347,10 +347,10 @@ actor HLSProxyStartupMetrics {
             order.removeFirst(overflow)
         }
         let message = session.summary
-        PlayerMetricsLog.logger.info(
+        SharedRelayMetrics.logger.info(
             "hlsProxyStartup id=\(metricsID, privacy: .public) path=\(path, privacy: .public) source=\(source, privacy: .public) elapsedMs=\(elapsedMilliseconds, format: .fixed(precision: 1), privacy: .public) bytes=\(bytes, privacy: .public) summary=\(message, privacy: .public)"
         )
-        await PlayerMetricsLog.record(.network, metricsID: metricsID, message: message)
+        await SharedRelayMetrics.record(.network, metricsID: metricsID, message: message)
     }
     private struct Session: Sendable {
         private var entries: [StartupBucket: Entry] = [:]
@@ -424,13 +424,13 @@ actor HLSProxyCacheMetrics {
             order.removeFirst(overflow)
         }
         let message = session.summary
-        PlayerMetricsLog.logger.info(
+        SharedRelayMetrics.logger.info(
             "hlsProxyCache id=\(metricsID, privacy: .public) path=\(path, privacy: .public) source=\(source, privacy: .public) elapsedMs=\(elapsedMilliseconds, format: .fixed(precision: 1), privacy: .public) bytes=\(bytes, privacy: .public) summary=\(message, privacy: .public)"
         )
         let count = (updateCounts[metricsID] ?? 0) + 1
         updateCounts[metricsID] = count
         if count <= 2 || count.isMultiple(of: 12) {
-            await PlayerMetricsLog.record(.mediaCache, metricsID: metricsID, message: message)
+            await SharedRelayMetrics.record(.mediaCache, metricsID: metricsID, message: message)
         }
     }
     private struct Session: Sendable {
@@ -478,13 +478,6 @@ nonisolated final class HLSProxyFailureStore: @unchecked Sendable {
         defer { lock.unlock() }
         guard let value, now.timeIntervalSince(value.date) <= maxAge else { return nil }
         return value.reason
-    }
-}
-
-extension Array where Element == URL {
-    nonisolated func removingDuplicates() -> [URL] {
-        var seen = Set<String>()
-        return filter { seen.insert($0.absoluteString).inserted }
     }
 }
 
@@ -715,7 +708,7 @@ nonisolated enum HLSRemoteObjectIdentityValidator {
         let contentType: String?
     }
     static func strongQuotedETag(_ rawETag: String?) -> String? {
-        guard let candidate = OfflineVideoDownloadManager.normalizedStrongIfRangeETag(rawETag) else { return nil }
+        guard let candidate = SharedHTTPIdentity.normalizedStrongIfRangeETag(rawETag) else { return nil }
         let bytes = Array(candidate.utf8)
         guard bytes.count >= 3, bytes.first == 0x22, bytes.last == 0x22 else { return nil }
         for b in bytes[1..<(bytes.count - 1)] {
@@ -1691,8 +1684,8 @@ enum HLSRemoteRangeStreamer {
             }
             let switchedSource = nextIndex != activeURLIndex
             activeURLIndex = nextIndex
-            PlayerMetricsLog.logger.info(
-                "hlsProxyMidStreamResume attempt=\(resumeCount, privacy: .public) switched=\(switchedSource, privacy: .public) sent=\(totalBodyBytesSent, privacy: .public)/\(range.length, privacy: .public) fromHost=\(currentURL.host ?? "-", privacy: .public) toHost=\(allURLs[activeURLIndex].host ?? "-", privacy: .public) reason=\(legError.localizedDescription, privacy: .public)"
+            SharedRelayMetrics.logger.info(
+                "hlsProxyMidStreamResume attempt=\(resumeCount, privacy: .public) switched=\(switchedSource, privacy: .public) sent=\(totalBodyBytesSent, privacy: .public)/\(range.length, privacy: .public) fromHost=\(currentURL.host ?? "-", privacy: .public) toHost=\(allURLs[activeURLIndex].host ?? "-", privacy: .public) reason=\(legError.localizedDescription, privacy: .private)"
             )
             let retryDelay = HLSMidStreamResumePolicy.retryDelayNanoseconds(
                 resumeAttempt: resumeCount, switchedSource: switchedSource)
@@ -1749,7 +1742,7 @@ enum HLSRemoteRangeStreamer {
             return HedgedStreamResult(sourceURL: result.finalSourceURL, responderURL: result.responderURL,
                 sourceIndex: 0, cachePayload: result.cachePayload,
                 keptConnectionAlive: result.keptConnectionAlive, bytesReceived: result.bytesReceived,
-                firstChunkElapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: start),
+                firstChunkElapsedMilliseconds: SharedRelayMetrics.elapsedMilliseconds(since: start),
                 resumedCount: result.resumedCount, stalledURLs: result.stalledURLs,
                 finalLegBytes: result.finalLegBytes)
         }
@@ -1787,7 +1780,7 @@ enum HLSRemoteRangeStreamer {
                             HedgedCandidateOutcome(
                                 requestedURL: url, responderHost: responderHost, completed: false, succeeded: false,
                                 bytesReceived: 0,
-                                elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: candidateStart),
+                                elapsedMilliseconds: SharedRelayMetrics.elapsedMilliseconds(since: candidateStart),
                                 cancelled: cancelled, cancelledByHedge: cancelledByHedge, started: true,
                                 failureHost: failureHost,
                                 hedgeDelayMilliseconds: hedgeDelayMilliseconds))
@@ -1825,7 +1818,7 @@ enum HLSRemoteRangeStreamer {
                                 requestedURL: payload.finalSourceURL,
                                 responderHost: payload.responderURL?.host ?? candidate.responderHost,
                                 completed: true, succeeded: true, bytesReceived: payload.bytesReceived,
-                                elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: candidate.startedAt),
+                                elapsedMilliseconds: SharedRelayMetrics.elapsedMilliseconds(since: candidate.startedAt),
                                 cancelled: false, cancelledByHedge: false, started: true, failureHost: nil,
                                 hedgeDelayMilliseconds: hedgeDelayMilliseconds))
                         return candidate
@@ -1845,7 +1838,7 @@ enum HLSRemoteRangeStreamer {
                             HedgedCandidateOutcome(
                                 requestedURL: candidate.sourceURL, responderHost: candidate.responderHost,
                                 completed: false, succeeded: false, bytesReceived: candidate.receivedByteCount,
-                                elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: candidate.startedAt),
+                                elapsedMilliseconds: SharedRelayMetrics.elapsedMilliseconds(since: candidate.startedAt),
                                 cancelled: cancelled, cancelledByHedge: false, started: true,
                                 failureHost: failureHost,
                                 hedgeDelayMilliseconds: hedgeDelayMilliseconds))
@@ -2560,14 +2553,14 @@ nonisolated private final class HLSRemoteRangePreparedCandidate: @unchecked Send
                         chunk, transform: transform, didApplyTransform: &didApplyTransform, allowIncomplete: false)
                 else { continue }
                 firstOutboundChunk = outbound
-                firstChunkElapsedMilliseconds = PlayerMetricsLog.elapsedMilliseconds(since: startedAt)
+                firstChunkElapsedMilliseconds = SharedRelayMetrics.elapsedMilliseconds(since: startedAt)
                 return
             }
             guard !chunk.isEmpty, let outbound = HLSRemoteRangeStreamer.resolveOutboundChunk(
                     chunk, transform: transform, didApplyTransform: &didApplyTransform, allowIncomplete: true)
             else { throw HLSBridgeRemoteFailure.emptyResponse(url: sourceURL, range: range) }
             firstOutboundChunk = outbound
-            firstChunkElapsedMilliseconds = PlayerMetricsLog.elapsedMilliseconds(since: startedAt)
+            firstChunkElapsedMilliseconds = SharedRelayMetrics.elapsedMilliseconds(since: startedAt)
         } onCancel: {
             task.cancel()
         }
@@ -2609,7 +2602,7 @@ nonisolated final class HLSRemoteRangeStreamingSession: NSObject, URLSessionData
         delegateQueue.maxConcurrentOperationCount = 1
         delegateQueue.qualityOfService = .userInitiated
         super.init()
-        session = URLSession(configuration: BiliURLSessionFactory.makePlaybackStreamingConfiguration(), delegate: self,
+        session = URLSession(configuration: SharedPlaybackTransport.makePlaybackStreamingConfiguration(), delegate: self,
             delegateQueue: delegateQueue)
     }
     func start(request: URLRequest) -> (task: URLSessionDataTask, handler: HLSRemoteRangeStreamHandler) {
@@ -2630,7 +2623,7 @@ nonisolated final class HLSRemoteRangeStreamingSession: NSObject, URLSessionData
     func refreshForNetworkPathChange() {
         lock.lock()
         let oldSession = session!
-        session = URLSession(configuration: BiliURLSessionFactory.makePlaybackStreamingConfiguration(), delegate: self,
+        session = URLSession(configuration: SharedPlaybackTransport.makePlaybackStreamingConfiguration(), delegate: self,
             delegateQueue: delegateQueue)
         lock.unlock()
         oldSession.finishTasksAndInvalidate()
@@ -2640,7 +2633,7 @@ nonisolated final class HLSRemoteRangeStreamingSession: NSObject, URLSessionData
         let oldSession = session!
         let oldHandlers = Array(handlers.values)
         handlers.removeAll(keepingCapacity: false)
-        session = URLSession(configuration: BiliURLSessionFactory.makePlaybackStreamingConfiguration(), delegate: self,
+        session = URLSession(configuration: SharedPlaybackTransport.makePlaybackStreamingConfiguration(), delegate: self,
             delegateQueue: delegateQueue)
         lock.unlock()
         let transitionError = URLError(.networkConnectionLost)
