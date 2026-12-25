@@ -499,7 +499,7 @@ private enum MacPlaybackDiagLogger{
     }
     func browse(_ s:Section) { if s==section{if current != nil || fileTitle != nil{close()};return};close();listGeneration=UUID();listing=[];listIssue=nil;loading=false;section=s;if s == .history{reloadHistory()} }
     func open(_ movie: Movie,preferredCID:Int?=nil,resume:Bool=false) {
-        close();current=movie;loadingPlayback=true;mediaOpenClock=CACurrentMediaTime()
+        close();current=movie;loadingPlayback=true;mediaOpenClock=CACurrentMediaTime();ensureDetailContentLoaded()
         let closing=closeCompletion
         let id=generation
         let auth=catalog.snapshot()
@@ -518,7 +518,7 @@ private enum MacPlaybackDiagLogger{
                 guard self.catalog.isCurrent(plan),let url=plan.videoCandidates.first else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;return}
                 self.currentDetail=details;self.currentCID=cid;self.activePlan=plan;self.apiMilliseconds=(CACurrentMediaTime()-apiStarted)*1000
                 // A pending or already populated comment lane must follow the authoritative AID.
-                if self.commentsLoading || self.commentSubject != nil || self.shelfPanel == .comments{self.loadComments()}
+                self.loadComments()
                 self.loadRelated()
 #if canImport(Libmpv)
                 if let saved,saved.cid==cid {self.nativeResumeTime=saved.elapsed ?? 0}
