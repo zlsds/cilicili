@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manage cilicili's shared and temporary Xcode DerivedData directories."""
+"""Manage cilicili's shared DerivedData, SourcePackages, cache keys, and global build lock."""
 
 from __future__ import annotations
 
@@ -26,6 +26,11 @@ MARKER = ".cilicili-temporary-derived-data.json"
 RETENTION = dt.timedelta(days=7)
 LABEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
 
+DEFAULT_GLOBAL_LOCK_PATH = Path.home() / "Library/Application Support/SideloadBuildLocks/global-heavy-build.lock"
+DEFAULT_RELEASE_SOURCE_PACKAGES = Path.home() / "Library/Caches/cilicili/SourcePackages-release"
+WARN_FREE_GB = 50.0
+MIN_FREE_GB = 25.0
+
 
 def now() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
@@ -42,22 +47,120 @@ def parse_timestamp(value: str) -> dt.datetime:
     return parsed.astimezone(dt.timezone.utc)
 
 
-def xcode_major() -> str:
+def canonical_path(path: Path) -> Path:
+    """Normalize macOS /tmp -> /private/tmp and resolve symlinks cleanly."""
+    return path.expanduser().resolve()
+
+
+def global_lock_path() -> Path:
+    override = os.environ.get("SIDELOAD_GLOBAL_BUILD_LOCK", "").strip()
+    return Path(override).expanduser() if override else DEFAULT_GLOBAL_LOCK_PATH
+
+
+def release_source_packages_path() -> Path:
+    override = os.environ.get("CILICILI_RELEASE_SOURCE_PACKAGES", "").strip()
+    return Path(override).expanduser() if override else DEFAULT_RELEASE_SOURCE_PACKAGES
+
+
+def xcode_version_full() -> str:
     try:
         result = subprocess.run(
-            ["xcodebuild", "-version"], check=True, capture_output=True, text=True
+            ["xcodebuild", "-version"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
         )
-    except (OSError, subprocess.CalledProcessError) as error:
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         raise RuntimeError(f"Unable to read the selected Xcode version: {error}") from error
+    return " ".join(line.strip() for line in result.stdout.splitlines() if line.strip())
 
-    match = re.search(r"^Xcode\s+(\d+)(?:\.|\s|$)", result.stdout, re.MULTILINE)
+
+def xcode_major() -> str:
+    version_text = xcode_version_full()
+    match = re.search(r"\bXcode\s+(\d+)(?:\.|\s|$)", version_text)
     if not match:
-        raise RuntimeError(f"Could not parse the selected Xcode version: {result.stdout.strip()}")
+        raise RuntimeError(f"Could not parse the selected Xcode version: {version_text}")
     return match.group(1)
 
 
+def sdk_version(sdk: str = "iphoneos") -> str:
+    try:
+        result = subprocess.run(
+            ["xcrun", "--sdk", sdk, "--show-sdk-version"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return "unknown"
+    return result.stdout.strip() or "unknown"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def disk_space_info(target: Path, *, min_free_gb: float | None = None, warn_free_gb: float | None = None) -> dict[str, object]:
+    probe = target
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    usage = shutil.disk_usage(probe)
+    free_gb = usage.free / (1024 ** 3)
+    total_gb = usage.total / (1024 ** 3)
+    floor = MIN_FREE_GB if min_free_gb is None else min_free_gb
+    warn = WARN_FREE_GB if warn_free_gb is None else warn_free_gb
+    status = "ok"
+    if free_gb < floor:
+        status = "blocked"
+    elif free_gb < warn:
+        status = "warn"
+    return {
+        "probe_path": str(probe),
+        "free_gb": round(free_gb, 2),
+        "total_gb": round(total_gb, 2),
+        "used_pct": round((1 - usage.free / usage.total) * 100, 1) if usage.total else None,
+        "warn_free_gb": warn,
+        "min_free_gb": floor,
+        "status": status,
+    }
+
+
+def enforce_disk_floor(target: Path) -> dict[str, object]:
+    env_min = os.environ.get("BUILD_CACHE_MIN_FREE_GB", "").strip()
+    min_free = float(env_min) if env_min else MIN_FREE_GB
+    info = disk_space_info(target, min_free_gb=min_free)
+    if os.environ.get("BUILD_CACHE_SKIP_DISK_CHECK") == "1":
+        return info
+    if info["status"] == "blocked":
+        raise RuntimeError(
+            f"Disk free space too low ({info['free_gb']} GiB < {min_free} GiB floor on {info['probe_path']}). "
+            "Trash verified expired build intermediates before running heavy builds."
+        )
+    if info["status"] == "warn":
+        print(
+            f"build-cache: WARNING low disk space ({info['free_gb']} GiB free, "
+            f"{info['used_pct']}% used on {info['probe_path']})",
+            file=sys.stderr,
+        )
+    return info
+
+
 def shared_path() -> Path:
+    override = os.environ.get("CILICILI_DERIVED_DATA_PATH", "").strip()
+    if override:
+        return canonical_path(Path(override))
     return SHARED_ROOT / f"Xcode-{xcode_major()}"
+
+
+def resolved_lock_root() -> Path:
+    override = os.environ.get("CILICILI_BUILD_CACHE_LOCK_ROOT", "").strip()
+    return canonical_path(Path(override)) if override else LOCK_ROOT
 
 
 def ensure_directory(path: Path, *, create: bool) -> Path | None:
@@ -66,7 +169,7 @@ def ensure_directory(path: Path, *, create: bool) -> Path | None:
     if not path.exists():
         if not create:
             return None
-        path.mkdir()
+        path.mkdir(parents=True, exist_ok=True)
     if not path.is_dir():
         raise RuntimeError(f"Build-cache path is not a directory: {path}")
     resolved = path.resolve(strict=True)
@@ -109,7 +212,64 @@ def ensure_lock_root() -> Path:
 
 def lock_path(cache_path: Path) -> Path:
     digest = hashlib.sha256(str(cache_path.resolve()).encode()).hexdigest()[:24]
-    return LOCK_ROOT / f"{digest}.lock"
+    return resolved_lock_root() / f"{digest}.lock"
+
+
+class GlobalHeavyBuildLock:
+    """Shared cross-project lock coordinating Cilicili and OSS heavy builds/resigns."""
+
+    def __init__(self, path: Path | None = None, *, nonblocking: bool = True, read_only: bool = False):
+        self.path = path or global_lock_path()
+        self.nonblocking = nonblocking
+        self.read_only = read_only
+        self.fd: int | None = None
+
+    def _read_owner(self) -> str:
+        try:
+            return self.path.read_text(encoding="utf-8", errors="replace").strip()[:200] or "unknown owner"
+        except OSError:
+            return "unknown owner"
+
+    def __enter__(self) -> "GlobalHeavyBuildLock":
+        no_follow = getattr(os, "O_NOFOLLOW", 0)
+        if self.read_only:
+            if self.path.exists():
+                if self.path.is_symlink():
+                    raise RuntimeError(f"Refusing symlinked global build lock: {self.path}")
+                fd = os.open(self.path, os.O_RDONLY | no_follow)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except BlockingIOError as exc:
+                    raise RuntimeError(f"Global heavy-build lock busy ({self.path}): {self._read_owner()}") from exc
+                finally:
+                    os.close(fd)
+            return self
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.is_symlink():
+            raise RuntimeError(f"Refusing symlinked global build lock: {self.path}")
+        self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR | no_follow, 0o600)
+        flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if self.nonblocking else 0)
+        try:
+            fcntl.flock(self.fd, flags)
+        except BlockingIOError as exc:
+            owner = self._read_owner()
+            os.close(self.fd)
+            self.fd = None
+            raise RuntimeError(f"Global heavy-build lock busy ({self.path}): {owner}") from exc
+        os.ftruncate(self.fd, 0)
+        payload = json.dumps({"pid": os.getpid(), "app": "cilicili", "at": timestamp(now())})
+        os.write(self.fd, payload.encode("utf-8"))
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        if self.fd is not None:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self.fd)
+                self.fd = None
 
 
 class CacheLock:
@@ -119,7 +279,10 @@ class CacheLock:
         self.fd: int | None = None
 
     def __enter__(self) -> "CacheLock":
-        ensure_lock_root()
+        if os.environ.get("CILICILI_BUILD_CACHE_LOCK_ROOT", "").strip():
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            ensure_lock_root()
         if self.path.is_symlink():
             raise RuntimeError(f"Refusing symlinked build-cache lock: {self.path}")
         no_follow = getattr(os, "O_NOFOLLOW", 0)
@@ -166,6 +329,75 @@ def read_marker(path: Path) -> dict[str, object] | None:
     return metadata
 
 
+def compute_cache_key(
+    *,
+    configuration: str,
+    sdk: str = "iphoneos",
+    arch: str = "arm64",
+    swift_mode: str = "wholemodule",
+    libmpv_sha256: str = "stock",
+    native_resize: bool = False,
+    disable_upstream_updates: bool = True,
+    worktree_path: Path | None = None,
+    package_resolved: Path | None = None,
+) -> dict[str, object]:
+    pkg_file = package_resolved or (
+        ROOT / "bili.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+    )
+    pkg_sha = sha256_file(pkg_file) if pkg_file.is_file() else "missing"
+    wt = canonical_path(worktree_path or ROOT)
+    payload = {
+        "package_resolved_sha256": pkg_sha,
+        "xcode_version": xcode_version_full(),
+        "sdk": sdk,
+        "sdk_version": sdk_version(sdk),
+        "arch": arch,
+        "configuration": configuration,
+        "swift_compilation_mode": swift_mode,
+        "patched_libmpv_sha256": libmpv_sha256,
+        "native_resize": native_resize,
+        "disable_upstream_updates": disable_upstream_updates,
+        "worktree_path": str(wt),
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return {"digest": digest, "inputs": payload}
+
+
+def manifest_path_for(cache_dir: Path, configuration: str) -> Path:
+    return cache_dir / f".cilicili-cache-key-{configuration.lower()}.json"
+
+
+def check_cache_key(cache_dir: Path, configuration: str, expected: dict[str, object]) -> dict[str, object]:
+    mpath = manifest_path_for(cache_dir, configuration)
+    if not mpath.is_file():
+        return {"cache_hit": False, "reason": "no_manifest", "manifest_path": str(mpath), "digest": expected["digest"]}
+    try:
+        prev = json.loads(mpath.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"cache_hit": False, "reason": "corrupt_manifest", "manifest_path": str(mpath), "digest": expected["digest"]}
+    if prev.get("digest") == expected["digest"]:
+        return {"cache_hit": True, "reason": "exact_match", "manifest_path": str(mpath), "digest": expected["digest"]}
+    prev_inputs = prev.get("inputs", {}) if isinstance(prev.get("inputs"), dict) else {}
+    cur_inputs = expected.get("inputs", {}) if isinstance(expected.get("inputs"), dict) else {}
+    changed = sorted(k for k, v in cur_inputs.items() if prev_inputs.get(k) != v)
+    return {
+        "cache_hit": False,
+        "reason": "key_mismatch",
+        "changed_fields": changed,
+        "manifest_path": str(mpath),
+        "digest": expected["digest"],
+    }
+
+
+def write_cache_key(cache_dir: Path, configuration: str, expected: dict[str, object]) -> Path:
+    mpath = manifest_path_for(cache_dir, configuration)
+    mpath.parent.mkdir(parents=True, exist_ok=True)
+    tmp = mpath.with_suffix(".json.new")
+    tmp.write_text(json.dumps(expected, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(mpath)
+    return mpath
+
+
 def temporary_path(label: str, major: str) -> Path:
     if not LABEL_PATTERN.fullmatch(label):
         raise ValueError("Temporary cache labels must use 1-40 letters, numbers, dots, underscores or hyphens.")
@@ -204,13 +436,23 @@ def command_with_derived_data(command: list[str], cache_path: Path) -> list[str]
     result: list[str] = []
     index = 0
     while index < len(command):
-        if command[index] == "-derivedDataPath":
+        token = command[index]
+        if token == "-derivedDataPath":
             index += 2
             continue
-        result.append(command[index])
+        if token.startswith("-derivedDataPath="):
+            index += 1
+            continue
+        result.append(token)
         index += 1
     result.extend(["-derivedDataPath", str(cache_path)])
     return result
+
+
+def _mark_temp_failed(cache_path: Path, **extra: object) -> None:
+    metadata = read_marker(cache_path) or {}
+    metadata.update({"state": "failed", "failed_at": timestamp(now()), **extra})
+    write_marker(cache_path, metadata)
 
 
 def run_command(command: list[str], label: str | None) -> int:
@@ -221,55 +463,71 @@ def run_command(command: list[str], label: str | None) -> int:
     if label:
         cache_path = temporary_path(label, major)
     else:
-        cache_path = ensure_shared_cache(SHARED_ROOT / f"Xcode-{major}", create=True)
-        if cache_path is None:
-            raise RuntimeError(f"Could not prepare shared DerivedData: {SHARED_ROOT}")
-    if label:
-        # temporary_path already created the leaf directory and its marker.
-        assert cache_path.is_dir()
+        override = os.environ.get("CILICILI_DERIVED_DATA_PATH", "").strip()
+        if override:
+            candidate = canonical_path(Path(override))
+            if candidate.is_symlink():
+                raise RuntimeError(f"Refusing symlinked DerivedData override: {override}")
+            candidate.mkdir(parents=True, exist_ok=True)
+            cache_path = candidate
+        else:
+            cache_path = ensure_shared_cache(SHARED_ROOT / f"Xcode-{major}", create=True)
+            if cache_path is None:
+                raise RuntimeError(f"Could not prepare shared DerivedData: {SHARED_ROOT}")
+
+    enforce_disk_floor(cache_path)
+
+    held_cache = os.environ.get("CILICILI_CACHE_LOCK_HELD", "")
+    already_holds_this_cache = bool(held_cache) and canonical_path(Path(held_cache)) == canonical_path(cache_path)
+    held_global = os.environ.get("SIDELOAD_GLOBAL_LOCK_HELD", "")
+    gpath = global_lock_path()
+    already_holds_global = bool(held_global) and canonical_path(Path(held_global)) == canonical_path(gpath)
 
     environment = os.environ.copy()
     environment["CILICILI_DERIVED_DATA_PATH"] = str(cache_path)
     environment["CILICILI_CACHE_LOCK_HELD"] = str(cache_path)
+    environment["SIDELOAD_GLOBAL_LOCK_HELD"] = str(gpath)
     command = command_with_derived_data(command, cache_path)
 
     try:
-        with CacheLock(cache_path):
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            if not already_holds_global:
+                stack.enter_context(GlobalHeavyBuildLock(gpath, nonblocking=True))
+            if not already_holds_this_cache:
+                stack.enter_context(CacheLock(cache_path))
             result = subprocess.run(command, cwd=ROOT, env=environment)
     except KeyboardInterrupt:
         if label:
-            metadata = read_marker(cache_path) or {}
-            metadata.update({"state": "failed", "failed_at": timestamp(now()), "exit_status": 130})
-            write_marker(cache_path, metadata)
+            _mark_temp_failed(cache_path, exit_status=130)
             print(f"Temporary cache retained for diagnosis: {cache_path}", file=sys.stderr)
         return 130
     except OSError as error:
         if label:
-            metadata = read_marker(cache_path) or {}
-            metadata.update({"state": "failed", "failed_at": timestamp(now()), "error": str(error)})
-            write_marker(cache_path, metadata)
+            _mark_temp_failed(cache_path, error=str(error))
         raise RuntimeError(f"Could not start build command: {error}") from error
 
     if label:
         metadata = read_marker(cache_path) or {}
         if result.returncode == 0:
             metadata.update({"state": "completed", "completed_at": timestamp(now())})
-            write_marker(cache_path, metadata)
             with CacheLock(cache_path):
+                write_marker(cache_path, metadata)
                 safe_remove_temporary_cache(cache_path, metadata)
             print(f"Removed successful temporary cache: {cache_path}")
         else:
             metadata.update(
                 {"state": "failed", "failed_at": timestamp(now()), "exit_status": result.returncode}
             )
-            write_marker(cache_path, metadata)
+            with CacheLock(cache_path):
+                write_marker(cache_path, metadata)
             expires = now() + RETENTION
             print(
                 f"Build failed; temporary cache retained until at least {timestamp(expires)}: {cache_path}",
                 file=sys.stderr,
             )
     if result.returncode == 0:
-        # Run age-based cleanup once at task completion, never in a background job.
         clean(execute=True, quiet=True)
     return result.returncode
 
@@ -337,9 +595,15 @@ def temporary_candidates() -> list[tuple[Path, dict[str, object]]]:
 
 def status() -> int:
     stable = shared_path()
+    disk = disk_space_info(stable)
     print(f"Shared DerivedData: {stable}")
     current_cache = ensure_shared_cache(stable, create=False)
     print(f"  {human_size(directory_size(current_cache)) if current_cache else 'not created'}")
+    print(f"Release SourcePackages: {release_source_packages_path()}")
+    rsp = release_source_packages_path()
+    print(f"  {human_size(directory_size(rsp)) if rsp.is_dir() else 'not created'}")
+    print(f"Global build lock: {global_lock_path()}")
+    print(f"Disk: {disk['free_gb']} GiB free ({disk['used_pct']}% used) [{disk['status']}]")
     shared_root = ensure_shared_cache_root(create=False)
     if shared_root is not None:
         total = 0
@@ -426,9 +690,25 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="action", required=True)
     subparsers.add_parser("path", help="print the shared cache path for the selected Xcode major")
+    subparsers.add_parser("release-source-packages", help="print the isolated Release SourcePackages cache path")
+    subparsers.add_parser("global-lock-path", help="print the shared Cilicili/OSS global lock path")
     subparsers.add_parser("status", help="show managed cache paths and disk use")
     clean_parser = subparsers.add_parser("clean", help="preview or clean temporary caches older than 7 days")
     clean_parser.add_argument("--execute", action="store_true", help="delete eligible, unlocked temporary caches")
+
+    for cmd_name in ("check-key", "write-key"):
+        kp = subparsers.add_parser(cmd_name, help=f"{cmd_name} for DerivedData reuse validation")
+        kp.add_argument("--derived-data", type=Path, default=None)
+        kp.add_argument("--configuration", default="Release")
+        kp.add_argument("--sdk", default="iphoneos")
+        kp.add_argument("--arch", default="arm64")
+        kp.add_argument("--swift-mode", default="wholemodule")
+        kp.add_argument("--libmpv-sha", default="stock")
+        kp.add_argument("--native-resize", action="store_true")
+        kp.add_argument("--disable-upstream-updates", action="store_true", default=True)
+        kp.add_argument("--worktree", type=Path, default=None)
+        kp.add_argument("--package-resolved", type=Path, default=None)
+
     run_parser = subparsers.add_parser("run", help="run a build with an explicit, locked DerivedData path")
     run_parser.add_argument("--temporary", metavar="LABEL", help="use an isolated cache, removed after success")
     run_parser.add_argument("command", nargs=argparse.REMAINDER, help="command and arguments after --")
@@ -438,10 +718,35 @@ def main() -> int:
         if args.action == "path":
             print(shared_path())
             return 0
+        if args.action == "release-source-packages":
+            print(release_source_packages_path())
+            return 0
+        if args.action == "global-lock-path":
+            print(global_lock_path())
+            return 0
         if args.action == "status":
             return status()
         if args.action == "clean":
             return clean(args.execute)
+        if args.action in ("check-key", "write-key"):
+            dd = args.derived_data or shared_path()
+            key = compute_cache_key(
+                configuration=args.configuration,
+                sdk=args.sdk,
+                arch=args.arch,
+                swift_mode=args.swift_mode,
+                libmpv_sha256=args.libmpv_sha,
+                native_resize=args.native_resize,
+                disable_upstream_updates=args.disable_upstream_updates,
+                worktree_path=args.worktree,
+                package_resolved=args.package_resolved,
+            )
+            if args.action == "check-key":
+                print(json.dumps(check_cache_key(dd, args.configuration, key), indent=2))
+                return 0
+            written = write_cache_key(dd, args.configuration, key)
+            print(json.dumps({"written": str(written), "digest": key["digest"]}, indent=2))
+            return 0
         if args.action == "run":
             command = args.command[1:] if args.command[:1] == ["--"] else args.command
             return run_command(command, args.temporary)

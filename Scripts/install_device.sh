@@ -274,7 +274,11 @@ else
   grep -E "BUILD SUCCEEDED" "$BUILD_LOG" | tail -n 1
 
   [[ -d "$APP_PATH" ]] || die "构建完成但未找到产物: $APP_PATH"
-  INSTALL_APP="$APP_PATH"
+  STAGING_DIR="$ROOT_DIR/build/device-install-staging"
+  INSTALL_APP="$STAGING_DIR/bili.app"
+  rm -rf "$STAGING_DIR"
+  mkdir -p "$STAGING_DIR"
+  ditto "$APP_PATH" "$INSTALL_APP"
   REMOVE_OUT="$(zsh "$ROOT_DIR/Scripts/remove-empty-frameworks.sh" "$INSTALL_APP")"
   echo "$REMOVE_OUT"
   if [[ "$REMOVE_OUT" != *"Removed 0 empty framework"* ]]; then
