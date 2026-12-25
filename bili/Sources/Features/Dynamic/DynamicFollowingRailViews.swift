@@ -18,7 +18,13 @@ nonisolated enum DynamicSelectedUPHeaderPolicy {
 }
 
 nonisolated enum DynamicFollowingRailLayoutPolicy {
-    static let sidebarMinimumContainerWidth: CGFloat = 640
+    // Reserve room for two readable media cards after the rail, its divider, and feed margins.
+    static let minimumReadableCardWidth: CGFloat = 280
+    static let regularFeedInset: CGFloat = 20
+    static let compactFeedInset: CGFloat = 16
+    static let feedColumnSpacing: CGFloat = 12
+    static let sidebarMinimumContainerWidth: CGFloat = sidebarStandardWidth + 1
+        + 2 * minimumReadableCardWidth + feedColumnSpacing + 2 * regularFeedInset
     static let sidebarStandardWidth: CGFloat = 216
     static let sidebarAccessibilityWidth: CGFloat = 252
     static let horizontalItemWidth: CGFloat = 64
@@ -37,10 +43,11 @@ nonisolated enum DynamicFollowingRailLayoutPolicy {
     static func usesSidebar(
         containerWidth: CGFloat,
         horizontalSizeClass: UserInterfaceSizeClass?,
-        userInterfaceIdiom: UIUserInterfaceIdiom
+        userInterfaceIdiom: UIUserInterfaceIdiom,
+        isAccessibilitySize: Bool = false
     ) -> Bool {
         userInterfaceIdiom == .pad
-            && horizontalSizeClass == .regular
+            && !isAccessibilitySize
             && containerWidth >= sidebarMinimumContainerWidth
     }
 
@@ -118,6 +125,7 @@ struct DynamicOnlyVideoFilterToggle: View {
     let isOn: Bool
     let onToggle: () -> Void
     var accessibilityID: String = "dynamic.filter.onlyVideo"
+    @Environment(\.iPadDynamicCornerTreatment) private var unifiedCorners
 
     var body: some View {
         Button {
@@ -135,13 +143,23 @@ struct DynamicOnlyVideoFilterToggle: View {
             .foregroundStyle(isOn ? Color.white : Color.primary)
             .padding(.horizontal, 10)
             .frame(minHeight: 28)
-            .background(
-                isOn ? appTintFillColor : Color(.secondarySystemFill),
-                in: Capsule()
-            )
+            .background {
+                let fill = isOn ? appTintFillColor : Color(.secondarySystemFill)
+                if unifiedCorners {
+                    RoundedRectangle(cornerRadius: DynamicFeedMediaMetrics.sidebarControlRadius, style: .continuous).fill(fill)
+                } else {
+                    Capsule().fill(fill)
+                }
+            }
             .overlay {
                 if !isOn, colorSchemeContrast == .increased {
-                    Capsule().strokeBorder(Color(.separator).opacity(0.5), lineWidth: 1)
+                    let border = Color(.separator).opacity(0.5)
+                    if unifiedCorners {
+                        RoundedRectangle(cornerRadius: DynamicFeedMediaMetrics.sidebarControlRadius, style: .continuous)
+                            .strokeBorder(border, lineWidth: 1)
+                    } else {
+                        Capsule().strokeBorder(border, lineWidth: 1)
+                    }
                 }
             }
             .contentShape(Rectangle().inset(by: -8))
@@ -547,7 +565,7 @@ struct DynamicFollowingSidebar: View {
                                     .frame(maxWidth: .infinity, minHeight: 36)
                             }
                             .buttonStyle(.bordered)
-                            .buttonBorderShape(.capsule)
+                            .buttonBorderShape(.roundedRectangle(radius: DynamicFeedMediaMetrics.sidebarControlRadius))
                             .tint(appTintColor)
                             .frame(minHeight: DynamicFollowingRailLayoutPolicy.rowMinimumHeight)
                             .accessibilityIdentifier("dynamic.following.retryInitial")
@@ -648,7 +666,7 @@ struct DynamicFollowingSidebar: View {
             .frame(maxWidth: .infinity, minHeight: DynamicFollowingRailLayoutPolicy.rowMinimumHeight, alignment: .leading)
             .background(
                 isAllSelected ? appTintColor.opacity(0.14) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                in: RoundedRectangle(cornerRadius: DynamicFeedMediaMetrics.sidebarControlRadius, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -690,7 +708,7 @@ struct DynamicFollowingSidebar: View {
             .frame(maxWidth: .infinity, minHeight: DynamicFollowingRailLayoutPolicy.rowMinimumHeight, alignment: .leading)
             .background(
                 isSelected ? appTintColor.opacity(0.14) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                in: RoundedRectangle(cornerRadius: DynamicFeedMediaMetrics.sidebarControlRadius, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

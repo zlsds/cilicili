@@ -3,6 +3,36 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
+nonisolated enum CommentShortPullRefreshPolicy {
+    /// Direct downward pan translation (pt) matching Home's 42pt finger threshold so 40pt drags
+    /// stay below threshold (after ~10-15pt UIScrollView touch slop) and 60pt drags trigger reliably.
+    static let minimumFingerTranslation: CGFloat = 42
+    /// Scroll view must genuinely start at top (`contentOffset.y + adjustedContentInset.top <= 1pt`).
+    static let topOffsetTolerance: CGFloat = 1.0
+    /// Horizontal-to-vertical ratio guard matching Home so tab swipes never trigger refresh.
+    static let maximumHorizontalRatio: CGFloat = 0.65
+
+    static func isAtTop(contentOffsetY: CGFloat, adjustedTopInset: CGFloat) -> Bool {
+        guard contentOffsetY.isFinite, adjustedTopInset.isFinite else { return false }
+        return (contentOffsetY + adjustedTopInset) <= topOffsetTolerance
+    }
+
+    static func shouldTrigger(
+        didBeginAtTop: Bool,
+        verticalTranslation: CGFloat,
+        horizontalTranslation: CGFloat,
+        isAlreadyRefreshing: Bool
+    ) -> Bool {
+        guard didBeginAtTop,
+            !isAlreadyRefreshing,
+            verticalTranslation.isFinite,
+            horizontalTranslation.isFinite,
+            verticalTranslation >= minimumFingerTranslation
+        else { return false }
+        return abs(horizontalTranslation) <= verticalTranslation * maximumHorizontalRatio
+    }
+}
+
 @MainActor struct VideoDetailCommentsCellEnvironment {
     let dependencies: AppDependencies
     let libraryStore: LibraryStore
@@ -288,6 +318,11 @@ private struct VideoDetailCommentRowHostView: View {
         private var prefetchTask: Task<Void, Never>?
         private var refreshTask: Task<Void, Never>?
         private var activeRefreshControlTaskToken: UUID?
+        private var didTriggerLowThresholdRefreshForCurrentDrag = false
+        private var didBeginDragWithNestedSheetBlocked = false
+        private var didBeginRefreshDragAtTop = false
+        private var lastRefreshGestureAdmitted = false
+        private var didRejectRefreshGestureByDirection = false
         private var pendingDeferredSeedItems: [Item] = []
         private var pendingDeferredSeedWidth: CGFloat = 0
         private var lastPrefetchBatchIDs: [Int] = []
@@ -408,6 +443,7 @@ private struct VideoDetailCommentRowHostView: View {
                 enabled: props.showsBottomEdgeEffect, isActiveContent: props.isActive)
             container.sheetChrome.attach(to: props.sheetDriver)
             syncTabSwipeRegistration(tableView: view, container: container, resetTransform: false)
+            view.panGestureRecognizer.addTarget(self, action: #selector(handleRefreshPan(_:)))
             syncRefreshControlAttachment(on: view)
             subscribeToStore()
             if view.bounds.width > 10 {
@@ -437,6 +473,8 @@ private struct VideoDetailCommentRowHostView: View {
             prefetchTask?.cancel()
             prefetchTask = nil
             cancelActiveRefreshControlTask(endRefreshing: true)
+            resetRefreshPanTracking()
+            tableView?.panGestureRecognizer.removeTarget(self, action: #selector(handleRefreshPan(_:)))
             if let existingRefreshControl = tableView?.refreshControl {
                 existingRefreshControl.removeTarget(
                     self, action: #selector(handleRefreshControlTriggered(_:)), for: .valueChanged)
@@ -722,21 +760,135 @@ private struct VideoDetailCommentRowHostView: View {
             activeRefreshControlTaskToken = nil
             refreshTask?.cancel()
             refreshTask = nil
+            resetRefreshPanTracking()
             if endRefreshing, let control = tableView?.refreshControl, control.isRefreshing {
                 control.endRefreshing()
             }
         }
+        private func canAdmitNativeRefresh() -> Bool {
+            props.isActive
+                && props.tabSwipeDriver?.isTransitionActive != true
+                && lastRefreshGestureAdmitted
+                && !didRejectRefreshGestureByDirection
+                && !didTriggerLowThresholdRefreshForCurrentDrag
+                && !didBeginDragWithNestedSheetBlocked
+                && (containerView?.sheetChrome.allowsInnerTopPullToRefresh ?? true)
+        }
         @objc private func handleRefreshControlTriggered(_ sender: UIRefreshControl) {
-            guard props.isActive, let refreshAction = props.actions.refreshComments else {
+            if refreshTask != nil || props.store.isRefreshingComments {
+                // Never end an active refresh indicator while a refresh is genuinely in flight.
+                return
+            }
+            guard canAdmitNativeRefresh(), let refreshAction = props.actions.refreshComments else {
                 if sender.isRefreshing { sender.endRefreshing() }
                 return
             }
-            guard refreshTask == nil, !props.store.isRefreshingComments else {
-                if !props.store.isRefreshingComments, sender.isRefreshing {
-                    sender.endRefreshing()
-                }
-                return
+            didTriggerLowThresholdRefreshForCurrentDrag = true
+            startRefreshTask(for: sender, action: refreshAction)
+        }
+        @objc private func handleRefreshPan(_ gesture: UIPanGestureRecognizer) {
+            guard let tableView else { return }
+            handleRefreshPanStateChange(gesture.state, translation: gesture.translation(in: tableView))
+        }
+        private func rejectCurrentRefreshGesture() {
+            lastRefreshGestureAdmitted = false
+            didRejectRefreshGestureByDirection = true
+        }
+        private func applyLiveGestureGuards(verticalTranslation: CGFloat, horizontalTranslation: CGFloat) -> Bool {
+            guard props.isActive,
+                props.tabSwipeDriver?.isTransitionActive != true,
+                !didBeginDragWithNestedSheetBlocked,
+                (containerView?.sheetChrome.allowsInnerTopPullToRefresh ?? true)
+            else {
+                rejectCurrentRefreshGesture()
+                return false
             }
+            if verticalTranslation.isFinite, horizontalTranslation.isFinite,
+                verticalTranslation >= 12,
+                abs(horizontalTranslation) > verticalTranslation * CommentShortPullRefreshPolicy.maximumHorizontalRatio
+            {
+                rejectCurrentRefreshGesture()
+                return false
+            }
+            return true
+        }
+        @discardableResult func handleRefreshPanStateChange(
+            _ state: UIGestureRecognizer.State, translation: CGPoint
+        ) -> Bool {
+            switch state {
+            case .began:
+                resetRefreshPanTracking()
+                didBeginDragWithNestedSheetBlocked = !(containerView?.sheetChrome.allowsInnerTopPullToRefresh ?? true)
+                didBeginRefreshDragAtTop = tableView.map {
+                    CommentShortPullRefreshPolicy.isAtTop(
+                        contentOffsetY: $0.contentOffset.y,
+                        adjustedTopInset: $0.adjustedContentInset.top)
+                } ?? false
+                let tabBlocked = props.tabSwipeDriver?.isTransitionActive == true
+                if didBeginRefreshDragAtTop && !didBeginDragWithNestedSheetBlocked && !tabBlocked && props.isActive {
+                    lastRefreshGestureAdmitted = true
+                } else {
+                    rejectCurrentRefreshGesture()
+                }
+                return false
+            case .changed:
+                guard let tableView else {
+                    rejectCurrentRefreshGesture()
+                    return false
+                }
+                return evaluateLowThresholdPull(
+                    in: tableView, verticalTranslation: translation.y, horizontalTranslation: translation.x)
+            case .ended:
+                // Re-check final translation & active guards on .ended so extreme diagonal/tab/sheet
+                // endings permanently reject late UIRefreshControl .valueChanged events.
+                _ = applyLiveGestureGuards(verticalTranslation: translation.y, horizontalTranslation: translation.x)
+                return false
+            case .cancelled, .failed:
+                // Cancelled/failed gestures are never admissible for late native .valueChanged events.
+                rejectCurrentRefreshGesture()
+                return false
+            default:
+                return false
+            }
+        }
+        private func resetRefreshPanTracking() {
+            didTriggerLowThresholdRefreshForCurrentDrag = false
+            didBeginDragWithNestedSheetBlocked = false
+            didBeginRefreshDragAtTop = false
+            lastRefreshGestureAdmitted = false
+            didRejectRefreshGestureByDirection = false
+        }
+        private func evaluateLowThresholdPull(
+            in tableView: UITableView, verticalTranslation: CGFloat, horizontalTranslation: CGFloat
+        ) -> Bool {
+            guard applyLiveGestureGuards(
+                verticalTranslation: verticalTranslation, horizontalTranslation: horizontalTranslation)
+            else { return false }
+            guard didBeginRefreshDragAtTop,
+                lastRefreshGestureAdmitted,
+                !didRejectRefreshGestureByDirection,
+                !didTriggerLowThresholdRefreshForCurrentDrag,
+                refreshTask == nil,
+                !props.store.isRefreshingComments,
+                let refreshAction = props.actions.refreshComments,
+                let refreshControl = tableView.refreshControl
+            else { return false }
+            guard CommentShortPullRefreshPolicy.shouldTrigger(
+                didBeginAtTop: didBeginRefreshDragAtTop,
+                verticalTranslation: verticalTranslation,
+                horizontalTranslation: horizontalTranslation,
+                isAlreadyRefreshing: refreshControl.isRefreshing || refreshTask != nil
+                    || props.store.isRefreshingComments)
+            else { return false }
+            didTriggerLowThresholdRefreshForCurrentDrag = true
+            Haptics.light()
+            refreshControl.beginRefreshing()
+            startRefreshTask(for: refreshControl, action: refreshAction)
+            return true
+        }
+        private func startRefreshTask(
+            for sender: UIRefreshControl, action refreshAction: @escaping @MainActor () async -> Bool
+        ) {
             let token = UUID()
             activeRefreshControlTaskToken = token
             refreshTask = Task { @MainActor [weak self, weak sender] in

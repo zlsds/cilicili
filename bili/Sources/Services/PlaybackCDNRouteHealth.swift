@@ -155,10 +155,14 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
             buffered: sample.succeeded && sample.buffered,
             startupMilliseconds: sample.isStartup ? sample.startupMilliseconds : nil)
         let key = Self.key(host: host, scope: scope)
-        let reference = max(now, samplesByKey[key]?.map(\.recordedAt).max() ?? sample.recordedAt, sample.recordedAt)
+        // Reject samples outside authoritative [now - sampleTTL, now + 120s] so expired or
+        // future-skewed timestamps never evict valid history or pollute the active store.
+        guard now.timeIntervalSince(normalized.recordedAt) <= Self.sampleTTL,
+              normalized.recordedAt <= now.addingTimeInterval(120)
+        else { return }
         var list = (samplesByKey[key] ?? []).filter {
-            reference.timeIntervalSince($0.recordedAt) <= Self.sampleTTL
-                && $0.recordedAt <= reference.addingTimeInterval(120)
+            now.timeIntervalSince($0.recordedAt) <= Self.sampleTTL
+                && $0.recordedAt <= now.addingTimeInterval(120)
         }
         list.append(normalized)
         if list.count > Self.maxSamplesPerHost { list.removeFirst(list.count - Self.maxSamplesPerHost) }
@@ -354,12 +358,22 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
         let lastBadAt = sorted.last {
             !$0.succeeded || ($0.isStartup && $0.slowStartup) || ($0.succeeded && $0.buffered)
         }?.recordedAt ?? .distantPast
-        let consecutiveGood = sorted.filter {
-            $0.recordedAt > lastBadAt && $0.succeeded && $0.isStartup && !$0.slowStartup
-        }.filter {
-            now.timeIntervalSince($0.recordedAt) <= Self.candidateWindow && $0.recordedAt <= now.addingTimeInterval(120)
-        }.count
-        return consecutiveGood >= 2
+        // Keep recovery validity aligned with sampleTTL (24h) so a recovered primary does not
+        // silently relapse after candidateWindow (2h) with zero new failures. Count only
+        // distinct real startup timestamps that succeeded without slow startup or buffering.
+        var distinctGoodTimestamps = Set<Date>()
+        for sample in sorted where
+            sample.recordedAt > lastBadAt
+            && sample.succeeded
+            && sample.isStartup
+            && !sample.slowStartup
+            && !sample.buffered
+            && now.timeIntervalSince(sample.recordedAt) <= Self.sampleTTL
+            && sample.recordedAt <= now.addingTimeInterval(120)
+        {
+            distinctGoodTimestamps.insert(sample.recordedAt)
+        }
+        return distinctGoodTimestamps.count >= 2
     }
 
     private static func key(host: String, scope: PlaybackCDNRouteHealthScope) -> String {
@@ -715,9 +729,14 @@ nonisolated final class MPVExternalAudioHostAvoidance: @unchecked Sendable {
         return URL(string: trimmed)?.host?.lowercased() ?? trimmed
     }
 
+    private var highestGeneration: UInt64 = 0
+
     private func pruneLocked(currentGeneration: UInt64, now: Date) {
+        if currentGeneration > highestGeneration {
+            highestGeneration = currentGeneration
+        }
         entries = entries.filter { _, entry in
-            entry.scope.networkGeneration == currentGeneration && entry.expiresAt > now
+            entry.scope.networkGeneration == highestGeneration && entry.expiresAt > now
         }
     }
 
@@ -730,6 +749,7 @@ nonisolated final class MPVExternalAudioHostAvoidance: @unchecked Sendable {
     ) {
         guard !scope.isUnknown, let host = Self.normalizedHost(rawHost), ttl > 0 else { return }
         lock.withLock {
+            guard scope.networkGeneration >= highestGeneration else { return }
             pruneLocked(currentGeneration: scope.networkGeneration, now: now)
             entries[Key(scopeKey: scope.key, host: host)] = Entry(
                 scope: scope, expiresAt: now.addingTimeInterval(ttl), reason: reason)
@@ -741,8 +761,9 @@ nonisolated final class MPVExternalAudioHostAvoidance: @unchecked Sendable {
         scope: PlaybackCDNRouteHealthScope = .current(),
         now: Date = Date()
     ) {
-        guard let host = Self.normalizedHost(rawHost) else { return }
+        guard !scope.isUnknown, let host = Self.normalizedHost(rawHost) else { return }
         lock.withLock {
+            guard scope.networkGeneration >= highestGeneration else { return }
             pruneLocked(currentGeneration: scope.networkGeneration, now: now)
             entries.removeValue(forKey: Key(scopeKey: scope.key, host: host))
         }
@@ -755,7 +776,7 @@ nonisolated final class MPVExternalAudioHostAvoidance: @unchecked Sendable {
     ) -> Bool {
         guard !scope.isUnknown, let host = Self.normalizedHost(rawHost) else { return false }
         return lock.withLock {
-            pruneLocked(currentGeneration: scope.networkGeneration, now: now)
+            pruneLocked(currentGeneration: max(highestGeneration, scope.networkGeneration), now: now)
             return entries[Key(scopeKey: scope.key, host: host)] != nil
         }
     }
@@ -766,7 +787,7 @@ nonisolated final class MPVExternalAudioHostAvoidance: @unchecked Sendable {
     ) -> Set<String> {
         guard !scope.isUnknown else { return [] }
         return lock.withLock {
-            pruneLocked(currentGeneration: scope.networkGeneration, now: now)
+            pruneLocked(currentGeneration: max(highestGeneration, scope.networkGeneration), now: now)
             var result = Set<String>()
             for (key, entry) in entries where entry.scope == scope {
                 result.insert(key.host)
@@ -789,6 +810,9 @@ nonisolated final class MPVExternalAudioHostAvoidance: @unchecked Sendable {
     }
 
     func resetForTesting() {
-        lock.withLock { entries.removeAll() }
+        lock.withLock {
+            entries.removeAll()
+            highestGeneration = 0
+        }
     }
 }

@@ -9,7 +9,20 @@ extension EnvironmentValues {
     }
 }
 
-enum DynamicFeedMediaMetrics { static let coverCornerRadius: CGFloat = 16 }
+// Local to the iPad Dynamic view hierarchy; other uses keep their existing geometry.
+private struct IPadDynamicCornerTreatmentKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var iPadDynamicCornerTreatment: Bool {
+        get { self[IPadDynamicCornerTreatmentKey.self] }
+        set { self[IPadDynamicCornerTreatmentKey.self] = newValue }
+    }
+}
+enum DynamicFeedMediaMetrics {
+    static let coverCornerRadius: CGFloat = 16
+    static let compactInset: CGFloat = 8
+    static let insetCoverRadius = coverCornerRadius - compactInset
+    static let sidebarControlRadius: CGFloat = 10
+}
 
 struct FixedAspectPreview<Content: View>: View {
     let aspectRatio: CGFloat
@@ -182,6 +195,7 @@ struct DynamicOriginalPreview: View {
 // MARK: - Archive, Article & PGC Previews
 
 struct DynamicArchivePreview: View {
+    @Environment(\.iPadDynamicCornerTreatment) private var unifiedCorners
     enum Style { case large, compact }
     @Environment(\.videoCoverAspectRatio) private var videoCoverAspectRatio
     let video: VideoItem
@@ -212,7 +226,7 @@ struct DynamicArchivePreview: View {
                         showsDurationBadge: showsCoverBadges,
                         playBadge: showsCoverBadges ? VideoCoverPlayBadge(size: 28, iconSize: 12) : nil)
                 }.background(BiliMediaPlaceholder(style: .video, iconSize: 16)).videoCoverSurface(
-                    cornerRadius: 16, shadowLevel: nil
+                    cornerRadius: unifiedCorners ? DynamicFeedMediaMetrics.insetCoverRadius : 16, shadowLevel: nil
                 ).frame(width: compactCoverSize.width, height: compactCoverSize.height)
                 VStack(alignment: .leading, spacing: 7) {
                     DynamicVideoTitleText(video.title, style: .compact, lineLimit: 2)
@@ -220,8 +234,8 @@ struct DynamicArchivePreview: View {
                         if let ownerName = video.owner?.name, !ownerName.isEmpty { Text(ownerName).lineLimit(1) }
                     }.appTypography(.homeCardAuthor, fallback: .caption).foregroundStyle(CommentPalette.authorName)
                 }.frame(maxWidth: .infinity, alignment: .leading).layoutPriority(1)
-            }.padding(8).background(Color(.secondarySystemGroupedBackground)).clipShape(
-                RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }.padding(DynamicFeedMediaMetrics.compactInset).background(Color(.secondarySystemGroupedBackground)).clipShape(
+                RoundedRectangle(cornerRadius: unifiedCorners ? DynamicFeedMediaMetrics.coverCornerRadius : 8, style: .continuous))
         }
     }
 }
@@ -382,6 +396,7 @@ struct DynamicLiveRouteLink<Label: View>: View {
 }
 
 struct DynamicLivePreview: View {
+    @Environment(\.iPadDynamicCornerTreatment) private var unifiedCorners
     enum Style { case large, compact }
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.appThemeTintColor) private var appTintColor
@@ -399,9 +414,9 @@ struct DynamicLivePreview: View {
                     titleView.padding(.horizontal, 10)
                     metadataView.padding(.horizontal, 10).padding(.bottom, 10)
                 }.background(Color(.secondarySystemGroupedBackground)).clipShape(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: unifiedCorners ? DynamicFeedMediaMetrics.coverCornerRadius : 12, style: .continuous)
                 ).overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(
+                    RoundedRectangle(cornerRadius: unifiedCorners ? DynamicFeedMediaMetrics.coverCornerRadius : 12, style: .continuous).stroke(
                         Color(.separator).opacity(0.10), lineWidth: 0.5)
                 }
             case .compact:
@@ -411,8 +426,8 @@ struct DynamicLivePreview: View {
                         titleView
                         metadataView
                     }.frame(maxWidth: .infinity, alignment: .leading)
-                }.padding(8).background(Color(.secondarySystemGroupedBackground)).clipShape(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }.padding(DynamicFeedMediaMetrics.compactInset).background(Color(.secondarySystemGroupedBackground)).clipShape(
+                    RoundedRectangle(cornerRadius: unifiedCorners ? DynamicFeedMediaMetrics.coverCornerRadius : 8, style: .continuous))
             }
         }.accessibilityElement(children: .combine).accessibilityLabel("直播 \(live.displayTitle)")
     }
@@ -452,7 +467,8 @@ struct DynamicLivePreview: View {
                     }.padding(8)
             }
         }.background(BiliMediaPlaceholder(style: .video, iconSize: 17)).videoCoverSurface(
-            cornerRadius: 12, shadowLevel: .regular)
+            cornerRadius: unifiedCorners ? (style == .large ? DynamicFeedMediaMetrics.coverCornerRadius : DynamicFeedMediaMetrics.insetCoverRadius) : 12,
+            shadowLevel: .regular)
     }
     private var titleView: some View {
         DynamicVideoTitleText(live.displayTitle, style: style == .large ? .feed : .compact, lineLimit: 2)
@@ -498,6 +514,7 @@ struct DynamicPaidArticleTextPreview: View {
 }
 
 struct DynamicPaidContentPreview: View {
+    @Environment(\.iPadDynamicCornerTreatment) private var unifiedCorners
     enum Style { case large, compact }
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.appThemeTintColor) private var appTintColor
@@ -516,9 +533,9 @@ struct DynamicPaidContentPreview: View {
                         metadataView
                     }.padding(.horizontal, 10).padding(.bottom, 10)
                 }.background(Color(.secondarySystemGroupedBackground)).clipShape(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: unifiedCorners ? DynamicFeedMediaMetrics.coverCornerRadius : 12, style: .continuous)
                 ).overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(
+                    RoundedRectangle(cornerRadius: unifiedCorners ? DynamicFeedMediaMetrics.coverCornerRadius : 12, style: .continuous).stroke(
                         Color(.separator).opacity(0.10), lineWidth: 0.5)
                 }
             case .compact:
@@ -528,8 +545,8 @@ struct DynamicPaidContentPreview: View {
                         titleView
                         metadataView
                     }.frame(maxWidth: .infinity, alignment: .leading)
-                }.padding(8).background(Color(.secondarySystemGroupedBackground)).clipShape(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }.padding(DynamicFeedMediaMetrics.compactInset).background(Color(.secondarySystemGroupedBackground)).clipShape(
+                    RoundedRectangle(cornerRadius: unifiedCorners ? DynamicFeedMediaMetrics.coverCornerRadius : 8, style: .continuous))
             }
         }.accessibilityElement(children: .combine).accessibilityLabel("\(content.badgeText) \(content.title)")
     }
@@ -567,7 +584,8 @@ struct DynamicPaidContentPreview: View {
                 }.padding(style == .large ? 10 : 7).frame(
                     maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
-        }.videoCoverSurface(cornerRadius: style == .large ? 16 : 10, shadowLevel: style == .large ? .control : .regular)
+        }.videoCoverSurface(cornerRadius: style == .large ? DynamicFeedMediaMetrics.coverCornerRadius : (unifiedCorners ? DynamicFeedMediaMetrics.insetCoverRadius : 10),
+            shadowLevel: style == .large ? .control : .regular)
     }
     private var titleView: some View {
         DynamicVideoTitleText(content.title, style: .feed, lineLimit: 2)

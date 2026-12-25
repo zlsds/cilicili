@@ -1226,6 +1226,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var cacheObservationWorkItem: DispatchWorkItem?
         private var audioRecoveryURL: String?
         private var expectedAudioURL: String?
+        private var recordedFailureAudioURL: String?
         private var audioRecoveryScope: PlaybackCDNRouteHealthScope?
         private var lastAudioFailureReason: String?
         private var audioRecoveryEpoch: UInt64 = 0
@@ -1570,6 +1571,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 self.cancelAudioRecovery(handle)
                 self.audioRecoveryURL = request.fallbackAudio == nil ? nil : request.primaryURL
                 self.expectedAudioURL = request.fallbackAudio == nil ? nil : request.audioFiles.first
+                self.recordedFailureAudioURL = nil
                 self.audioRecoveryScope = request.fallbackAudio == nil ? nil : request.audioRecoveryScope
                 self.lastAudioFailureReason = nil
                 self.exhaustedAudioRecovery = false
@@ -1894,6 +1896,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             audioVerificationDeadline = nil
             audioRecoveryURL = nil
             expectedAudioURL = nil
+            recordedFailureAudioURL = nil
             audioRecoveryScope = nil
             lastAudioFailureReason = nil
             remainingAudio.removeAll(keepingCapacity: false)
@@ -2133,18 +2136,17 @@ nonisolated private struct MPVLoadRequest: Sendable {
         }
 
         private func recordAudioHostFailure(_ rawURL: String?, reason: String) {
-            guard let rawURL, let scope = audioRecoveryScope else { return }
+            guard let rawURL, let scope = audioRecoveryScope, scope.isCurrent(), !scope.isUnknown else { return }
+            // Idempotent per audio candidate: timeout -> abort reply -> exhausted must record only once.
+            // Keep external-audio recovery failures out of shared PlaybackCDNRouteHealthStore so
+            // unconfirmed noTrack/noSampleRate errors never poison healthy video hosts.
+            guard recordedFailureAudioURL != rawURL else { return }
+            recordedFailureAudioURL = rawURL
             MPVExternalAudioHostAvoidance.shared.markAvoided(host: rawURL, scope: scope, reason: reason)
-            if scope.isCurrent(), !scope.isUnknown, NetworkPathSnapshot.shared.networkUnavailable != true,
-               let url = URL(string: rawURL)
-            {
-                PlaybackCDNRouteHealthStore.shared.record(
-                    url: url, scope: scope, succeeded: false, isStartup: true)
-            }
         }
 
         private func clearAudioHostAvoidance(_ rawURL: String?) {
-            guard let rawURL, let scope = audioRecoveryScope else { return }
+            guard let rawURL, let scope = audioRecoveryScope, scope.isCurrent(), !scope.isUnknown else { return }
             MPVExternalAudioHostAvoidance.shared.clear(host: rawURL, scope: scope)
         }
 
@@ -2211,6 +2213,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     continue
                 }
                 expectedAudioURL = candidate
+                recordedFailureAudioURL = nil
                 pendingAudioCommand = id
                 audioVerificationDeadline = nil
                 batch.append(.audioRecovery(MPVAudioRecoveryReport(.trying, url: candidate)))
@@ -2832,6 +2835,8 @@ nonisolated struct MPVStartupMilestones {
     private var source: PlayerStreamSource?
     private var playbackGeneration = 0
     private var startupMilestones: MPVStartupMilestones?
+    private var audioReadyTelemetryGeneration: Int?
+    private var audioReadyTelemetryAt: CFTimeInterval?
     private var audioSessionActivationGeneration = 0
     private var isAwaitingAudioSessionActivation = false
 
@@ -3469,7 +3474,11 @@ nonisolated struct MPVStartupMilestones {
             audioFiles = source.audioURL.map { [$0.absoluteString] } ?? []
         }
 
-        let recoveryTracks = source.audioRecoveryTracks
+        // Capture scope once so prepare, fallback ordering, and retry share the exact same epoch.
+        let audioRecoveryScope = PlaybackCDNRouteHealthScope.current()
+        let initialAvoidedAudioHosts = MPVExternalAudioHostAvoidance.shared.avoidedHosts(
+            scope: audioRecoveryScope)
+        let recoveryTracks = source.audioRecoveryTracks(avoidedHosts: initialAvoidedAudioHosts)
         finishAndEmitPresentationWindow(at: CACurrentMediaTime())
         playbackGeneration &+= 1
         let generation = playbackGeneration
@@ -3486,6 +3495,8 @@ nonisolated struct MPVStartupMilestones {
         isWaitingForExternalAudio = !recoveryTracks.isEmpty
         externalAudioWaitDeadline = nil
         hasObservedPlaybackRestart = false
+        audioReadyTelemetryGeneration = nil
+        audioReadyTelemetryAt = nil
         didReportFirstFrame = false
         startupMilestones = nil
         hasFailedCurrentMedia = false
@@ -3699,12 +3710,14 @@ nonisolated struct MPVStartupMilestones {
                 referer: source.referer,
                 httpHeaders: source.httpHeaders)
             let effectiveAudio = resolvedMPVAudioState()
-            let audioRecoveryScope = PlaybackCDNRouteHealthScope.current()
-            let rawFallbackAudio = recoveryTracks.isEmpty ? [] : Array(recoveryTracks.flatMap(\.urls).dropFirst())
-            let fallbackAudioURLStrings: [String]? = recoveryTracks.isEmpty ? nil :
-                MPVExternalAudioHostAvoidance.shared
-                    .demotingAvoidedURLs(rawFallbackAudio, scope: audioRecoveryScope)
-                    .map(\.absoluteString)
+            // Preserve per-representation order from recoveryTracks (no cross-rep flatten demote)
+            // and never repeat the actual primary audio-files[0] URL in fallback.
+            let primaryAudioSet = Set(audioFiles)
+            var fallbackSeen = Set<String>()
+            let orderedFallbackAudio: [String] = recoveryTracks.flatMap(\.urls)
+                .map(\.absoluteString)
+                .filter { !primaryAudioSet.contains($0) && fallbackSeen.insert($0).inserted }
+            let fallbackAudioURLStrings: [String]? = recoveryTracks.isEmpty ? nil : orderedFallbackAudio
             let request = MPVLoadRequest(
                 primaryURL: resolvedPrimaryURLString,
                 audioFiles: audioFiles,
@@ -3863,6 +3876,8 @@ nonisolated struct MPVStartupMilestones {
         isWaitingForExternalAudio = false
         externalAudioWaitDeadline = nil
         hasObservedPlaybackRestart = false
+        audioReadyTelemetryGeneration = nil
+        audioReadyTelemetryAt = nil
         didReportFirstFrame = false
         emitAndClearStartupMilestones(outcome: .cancelled, at: CACurrentMediaTime(), sawPlaybackRestart: false)
         hasFailedCurrentMedia = false
@@ -4048,6 +4063,8 @@ nonisolated struct MPVStartupMilestones {
         cachedCurrentTime = target
         cachedRenderedVideoTime = nil
         hasObservedPlaybackRestart = false
+        audioReadyTelemetryGeneration = nil
+        audioReadyTelemetryAt = nil
         isEOFReached = false
         #if canImport(Libmpv)
             runtime?.recordSeekTarget(target, generation: playbackGeneration)
@@ -4094,6 +4111,8 @@ nonisolated struct MPVStartupMilestones {
         cachedCurrentTime = target
         cachedRenderedVideoTime = nil
         hasObservedPlaybackRestart = false
+        audioReadyTelemetryGeneration = nil
+        audioReadyTelemetryAt = nil
         #if canImport(Libmpv)
             runtime?.recordSeekTarget(target, generation: playbackGeneration)
         #endif
@@ -4121,6 +4140,8 @@ nonisolated struct MPVStartupMilestones {
         cachedCurrentTime = target
         cachedRenderedVideoTime = nil
         hasObservedPlaybackRestart = false
+        audioReadyTelemetryGeneration = nil
+        audioReadyTelemetryAt = nil
         #if canImport(Libmpv)
             runtime?.recordSeekTarget(target, generation: generation)
         #endif
@@ -4287,7 +4308,24 @@ nonisolated struct MPVStartupMilestones {
                 case .trying: break
                 case .primaryReady, .attached:
                     guard !hasFailedCurrentMedia else { continue }
-                    startupMilestones?.record(.audioReady, at: CACurrentMediaTime())
+                    let audioReadyAt = CACurrentMediaTime()
+                    startupMilestones?.record(.audioReady, at: audioReadyAt)
+                    if audioReadyTelemetryGeneration != generation {
+                        audioReadyTelemetryGeneration = generation
+                        audioReadyTelemetryAt = audioReadyAt
+                        if let source, let recordedAt = audioReadyTelemetryAt {
+                            let sinceLoadField: String
+                            if let loadAt = startupMilestones?.loadSubmittedAt {
+                                sinceLoadField = String(format: "%.1f", max(0, (recordedAt - loadAt) * 1_000))
+                            } else {
+                                sinceLoadField = "unknown"
+                            }
+                            PlayerMetricsLog.record(
+                                .manifestStage,
+                                metricsID: source.metricsID,
+                                message: "mpvAudioReadySplit gen=\(generation) event=\(report.event.rawValue) audioReadyMono=\(String(format: "%.3f", recordedAt)) sinceLoadMs=\(sinceLoadField) earlyEngineMarkerAlreadyFired=\(didReportFirstFrame) proxyOnly=true")
+                        }
+                    }
                     isWaitingForExternalAudio = false
                     externalAudioWaitDeadline = nil
                     if wantsPlayback { startMPVPlaybackNow() }
@@ -4786,9 +4824,20 @@ nonisolated struct MPVStartupMilestones {
         #endif
         let frameAt = CACurrentMediaTime()
         let sawPlaybackRestart = hasObservedPlaybackRestart
+        let audioWaiting = isWaitingForExternalAudio
+        // Snapshot reflects engine restart + external-audio gate only — NOT physical display presentation
+        // or true hardware-decoded first frame (simulator stubs are proxy-only).
+        let engineRestartWithAudioGateOpen = sawPlaybackRestart && !audioWaiting
         let safeTime = time.isFinite && time >= 0 ? time : 0
         onLoadingProgressChange?(1.0)
         onFirstFrame?(safeTime)
+        if let source {
+            let audioOrigin = audioReadyTelemetryGeneration == playbackGeneration ? "ready" : (audioWaiting ? "waiting" : "unknown")
+            PlayerMetricsLog.record(
+                .manifestStage,
+                metricsID: source.metricsID,
+                message: "mpvFirstFrameSplit gen=\(playbackGeneration) engineMarkerOnly=true sawPlaybackRestart=\(sawPlaybackRestart) audioWaiting=\(audioWaiting) engineRestartWithAudioGateOpen=\(engineRestartWithAudioGateOpen) audioReadyState=\(audioOrigin)")
+        }
         emitAndClearStartupMilestones(
             outcome: .engineMarker,
             at: frameAt,

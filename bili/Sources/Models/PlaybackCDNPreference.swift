@@ -490,6 +490,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
         requestedPreference: PlaybackCDNPreference,
         failedHosts: Set<String>,
         liveHealthyUPOSRescueHosts: [String],
+        includeAudioSessionAvoidance: Bool = false,
         scope: PlaybackCDNRouteHealthScope = .current(),
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         now: Date = Date()
@@ -503,7 +504,9 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             if let healthSummary { return healthSummary(host, scope) }
             return PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope, now: now)
         }
-        let sessionAvoided = MPVExternalAudioHostAvoidance.shared.avoidedHosts(scope: scope, now: now)
+        let sessionAvoided = includeAudioSessionAvoidance
+            ? MPVExternalAudioHostAvoidance.shared.avoidedHosts(scope: scope, now: now)
+            : Set<String>()
         let allFailed = sessionAvoided.union(
             failedHosts.compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil })
 
@@ -762,7 +765,9 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
     ) -> [PlayVariant] {
         let bestAudio = data.dash?.bestAudioStream
         let videosByQuality = Dictionary(grouping: data.dash?.video ?? [], by: { $0.id ?? 0 })
-        let descriptions = Dictionary(uniqueKeysWithValues: zip(data.acceptQuality ?? [], data.acceptDescription ?? []))
+        let descriptions = zip(data.acceptQuality ?? [], data.acceptDescription ?? []).reduce(into: [Int: String]()) { result, pair in
+            if result[pair.0] == nil { result[pair.0] = pair.1 }
+        }
         let supportByQuality = (data.supportFormats ?? []).reduce(into: [Int: PlaySupportFormat]()) { result, format in
             if let q = format.quality, result[q] == nil { result[q] = format }
         }
@@ -1002,6 +1007,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                 requestedPreference: .automatic,
                 failedHosts: avoidedHosts,
                 liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
+                includeAudioSessionAvoidance: true,
                 scope: scope,
                 healthSummary: healthSummary,
                 now: now)

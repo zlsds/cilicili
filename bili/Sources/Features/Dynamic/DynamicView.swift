@@ -106,6 +106,7 @@ struct DynamicContentRoot: View {
     @State private var onlyVideoPosts = false
     @State private var selectedUP: VideoOwner?
     @State private var showsUPSelector = false
+    @State private var sidebarSearchVisible = false
 
     init(api: BiliAPIClient, libraryStore: LibraryStore, sessionStore: SessionStore) {
         self.api = api
@@ -164,7 +165,8 @@ struct DynamicContentRoot: View {
                 && DynamicFollowingRailLayoutPolicy.usesSidebar(
                     containerWidth: safeSize.width,
                     horizontalSizeClass: horizontalSizeClass,
-                    userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
+                    userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
+                    isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
             let sidebarWidth = DynamicFollowingRailLayoutPolicy.sidebarWidth(
                 isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
             let feedSize = DynamicFollowingRailLayoutPolicy.feedContainerSize(
@@ -224,7 +226,8 @@ struct DynamicContentRoot: View {
                                 for: choice,
                                 metrics: metrics,
                                 trailingChromeClearance: trailingChromeClearance,
-                                layoutMode: layoutMode)
+                                layoutMode: layoutMode,
+                                allowsIPadAuthorSwipe: false)
                         }
                         .background {
                             TabBarContentScrollViewBinder()
@@ -236,9 +239,13 @@ struct DynamicContentRoot: View {
                             for: selectedUP.map { .uploader(mid: $0.mid) } ?? .all,
                             metrics: metrics,
                             trailingChromeClearance: trailingChromeClearance,
-                            layoutMode: layoutMode)
+                            layoutMode: layoutMode,
+                            allowsIPadAuthorSwipe: UIDevice.current.userInterfaceIdiom == .pad && !usesSidebar)
                     }
                 }
+            }
+            .onChange(of: usesSidebar, initial: true) { _, visible in
+                sidebarSearchVisible = visible
             }
             .task(id: sessionStore.isLoggedIn) {
                 if sessionStore.isLoggedIn {
@@ -246,6 +253,7 @@ struct DynamicContentRoot: View {
                 }
             }
         }
+        .environment(\.iPadDynamicCornerTreatment, UIDevice.current.userInterfaceIdiom == .pad)
         .duoCoverFullWidthContainer()
         .oledPureBlackBackground(fallback: feedBackgroundColor)
         .contentMargins(.top, 0, for: .scrollContent)
@@ -257,7 +265,7 @@ struct DynamicContentRoot: View {
                     hasSelectedUP: selectedUP != nil,
                     layoutMode: layoutMode,
                     visibleLayoutModes: visibleLayoutModes,
-                    showsUPSearch: sessionStore.isLoggedIn,
+                    showsUPSearch: sessionStore.isLoggedIn && !sidebarSearchVisible,
                     onSelectLayoutMode: { libraryStore.setDynamicFeedLayoutMode($0) },
                     onSetLayoutModeVisible: { libraryStore.setDynamicFeedLayoutMode($0, isVisible: $1) },
                     onSearchUP: { showsUPSelector = true })
@@ -280,7 +288,7 @@ struct DynamicContentRoot: View {
                         onSetModeVisible: { libraryStore.setDynamicFeedLayoutMode($0, isVisible: $1) })
                 }
             }
-            if usesRootNavigationToolbar && sessionStore.isLoggedIn {
+            if usesRootNavigationToolbar && sessionStore.isLoggedIn && !sidebarSearchVisible {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         Haptics.light()
@@ -329,7 +337,8 @@ struct DynamicContentRoot: View {
         for choice: DynamicUPPagerChoice,
         metrics: DynamicFeedLayoutGeometry.Metrics,
         trailingChromeClearance: CGFloat,
-        layoutMode: DynamicFeedLayoutMode
+        layoutMode: DynamicFeedLayoutMode,
+        allowsIPadAuthorSwipe: Bool
     ) -> some View {
         let pageViewModel = holder.viewModel(
             for: activeFeedKind,
@@ -354,7 +363,8 @@ struct DynamicContentRoot: View {
             onFilterByUP: { filterFeedByUP($0) },
             onClearSelectedUP: clearSelectedUPFilter,
             showsInlineSelectedUPHeader: false,
-            enablesLegacyAuthorSwipe: false,
+            enablesLegacyAuthorSwipe: allowsIPadAuthorSwipe,
+            allowsIPadAuthorSwipe: allowsIPadAuthorSwipe,
             titleState: DynamicTitleScrollPolicy.scrollDrivenTitleState(
                 titleState,
                 userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,

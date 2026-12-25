@@ -324,6 +324,7 @@ struct DynamicWaterfallFeedView: View {
                             onPressVideo: { viewModel.beginPressedPreloadIfNeeded(for: $0) }
                         )
                         .equatable()
+                        .dynamicIPadAnchorCard(cell.id)
                         .onAppear { viewModel.scheduleImageLookahead(visibleID: cell.id) }
                         .dynamicLoadMoreTask(if: cell.id == triggerID || cell.id == lastID, id: cell.id) {
                             await viewModel.loadMoreIfNeeded(current: cell.item)
@@ -368,6 +369,7 @@ struct DynamicUniformGridFeedView: View {
                     onPressVideo: { viewModel.beginPressedPreloadIfNeeded(for: $0) }
                 )
                 .equatable()
+                .dynamicIPadAnchorCard(cell.id)
                 .onAppear { viewModel.scheduleImageLookahead(visibleID: cell.id) }
                 .dynamicLoadMoreTask(if: cell.id == triggerID || cell.id == lastID, id: cell.id) {
                     await viewModel.loadMoreIfNeeded(current: cell.item)
@@ -611,7 +613,7 @@ private struct DynamicWaterfallCard: View, Equatable {
     private var bottomRightDurationText: String? {
         display.videoDisplay?.durationText.nilIfEmpty ?? display.pgc?.durationText?.nilIfEmpty
     }
-    private let cardCornerRadius: CGFloat = 16
+    private let cardCornerRadius = DynamicFeedMediaMetrics.coverCornerRadius
     private var forcesHighContrastBadge: Bool { colorSchemeContrast == .increased || reduceTransparency }
     private var visualModel: DynamicWaterfallCardVisualModel {
         let titleHeight = DynamicGridCardMetrics.headlineLineAreaHeight(for: dynamicTypeSize)

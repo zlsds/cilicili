@@ -77,7 +77,7 @@ struct CommentComposerTriggerButton: View {
             .padding(.horizontal, CommentHeaderMetrics.composerHorizontalPadding)
             .padding(.vertical, CommentHeaderMetrics.controlVerticalPadding)
             .frame(maxWidth: .infinity, minHeight: Self.minHeight, alignment: .leading)
-            .background(Color(uiColor: .secondarySystemFill).opacity(isInputDisabled ? 0.65 : 1), in: Capsule())
+            .biliRegularGlassEffect(interactive: isInteractive && !isInputDisabled, in: Capsule())
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -132,7 +132,7 @@ struct CommentSortControl: View {
             ).fixedSize().padding(.horizontal, style == .compact ? 10 : CommentHeaderMetrics.sortHorizontalPadding)
                 .padding(.vertical, style == .compact ? 5 : CommentHeaderMetrics.controlVerticalPadding).frame(
                     minHeight: style == .compact ? 28 : CommentHeaderMetrics.controlMinHeight
-                ).background(Color(uiColor: .secondarySystemFill), in: Capsule())
+                ).biliRegularGlassEffect(interactive: isInteractive, in: Capsule())
                 .padding(.vertical, hitExpansion).contentShape(Rectangle()).padding(.vertical, -hitExpansion)
                 .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: selectedSort)
         } primaryAction: {

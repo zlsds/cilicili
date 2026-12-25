@@ -1131,6 +1131,12 @@ import UIKit
             isActiveContent: isActiveTab)
     }
     var isOuterPinnedAtTopForInnerScrollForTesting: Bool { outerPinnedAtTopForInnerScroll }
+    var allowsInnerTopPullToRefresh: Bool {
+        guard configuration.maxTravel > 0.5 else { return true }
+        return !outerPinnedAtTopForInnerScroll
+            && outerScrollView.contentOffset.y <= 0.5
+            && driver?.isAnimating != true
+    }
     @discardableResult func coordinateInnerDidScroll(_ scrollView: UIScrollView) -> Bool {
         guard !isSyncingInner else { return true }
         let maxTravel = configuration.maxTravel

@@ -563,6 +563,7 @@ extension VideoDetailViewModel {
             let liveHealthyUPOSRescueHosts = libraryStore.liveHealthyUPOSRescueHosts()
             var approvedVideoPlan: MPVDeclaredAutoRoutePlan?
             var approvedAudioRescueURLs: [URL] = []
+            var orderedAudioURLs: [URL] = []
             if !isAudioOnly, let videoStream = variant.videoStream {
                 let basePlan = MPVDeclaredAutoRoutePlan.resolve(
                     primary: URL(string: videoStream.baseURL),
@@ -600,6 +601,7 @@ extension VideoDetailViewModel {
                     liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
                     preferredHealthyVideoHost: resolvedVideoURL?.host)
                 resolvedAudioURL = audioRoute.urls.first
+                orderedAudioURLs = audioRoute.urls
                 approvedAudioRescueURLs = audioRoute.approvedRescueURLs
                 if !approvedAudioRescueURLs.isEmpty {
                     let audioOrigin = MPVDeclaredAutoRoutePlan.hostOnlyLabel(resolvedAudioURL?.host)
@@ -620,6 +622,7 @@ extension VideoDetailViewModel {
                 audioStream: listenAudioVariant?.stream ?? variant.audioStream,
                 advertisedAudio: (isAudioOnly || isOffline) ? [] : currentPlayURLData?.dash?.audio ?? [],
                 approvedAudioRescueURLs: approvedAudioRescueURLs,
+                orderedAudioURLs: orderedAudioURLs,
                 alternateVideoRenditions: (isAudioOnly || isOffline) ? [] : alternateVideoRenditions, title: playbackTitle,
                 authorName: detail.owner?.name,
                 referer: isOffline ? "" : "https://www.bilibili.com/video/\(detail.bvid)",

@@ -17,6 +17,26 @@ nonisolated enum DynamicFeedLayoutGeometry {
         padGridColumnDensity: PadGridColumnDensity = .defaultValue,
         userInterfaceIdiom: UIUserInterfaceIdiom = .unspecified
     ) -> Metrics {
+        if userInterfaceIdiom == .pad {
+            let inset = containerSize.width >= 600
+                ? DynamicFollowingRailLayoutPolicy.regularFeedInset
+                : DynamicFollowingRailLayoutPolicy.compactFeedInset
+            let contentWidth = AdaptiveLayoutPolicy.centeredContentWidth(
+                containerWidth: containerSize.width,
+                maxContentWidth: layoutMode.usesMultiColumnFeed
+                    ? AdaptiveLayoutPolicy.multiColumnFeedMaxWidth : AdaptiveLayoutPolicy.readingColumnMaxWidth,
+                horizontalInset: inset)
+            let rawColumns = AdaptiveLayoutPolicy.dynamicWaterfallColumnCount(
+                containerWidth: containerSize.width, containerHeight: containerSize.height,
+                horizontalSizeClass: horizontalSizeClass, horizontalInset: inset,
+                columnSpacing: DynamicFollowingRailLayoutPolicy.feedColumnSpacing,
+                padGridColumnDensity: padGridColumnDensity, userInterfaceIdiom: .pad)
+            let spacing = DynamicFollowingRailLayoutPolicy.feedColumnSpacing
+            let cap = max(1, Int((contentWidth + spacing)
+                / (DynamicFollowingRailLayoutPolicy.minimumReadableCardWidth + spacing)))
+            return Metrics(horizontalInset: inset, contentWidth: contentWidth,
+                columnCount: layoutMode.usesMultiColumnFeed ? max(1, min(rawColumns, cap)) : 1)
+        }
         let baseHorizontalInset = AdaptiveLayoutPolicy.horizontalInset(
             for: containerSize.width, horizontalSizeClass: horizontalSizeClass, containerHeight: containerSize.height,
             adaptiveEnabled: true)
@@ -82,7 +102,8 @@ struct DynamicFeedScreenContent: View {
                 && DynamicFollowingRailLayoutPolicy.usesSidebar(
                     containerWidth: safeSize.width,
                     horizontalSizeClass: horizontalSizeClass,
-                    userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
+                    userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
+                    isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
             let sidebarWidth = DynamicFollowingRailLayoutPolicy.sidebarWidth(
                 isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
             let feedSize = DynamicFollowingRailLayoutPolicy.feedContainerSize(
@@ -130,6 +151,7 @@ struct DynamicFeedScrollContent: View {
     @Environment(\.isPagerPagePrepared) private var isPagerPagePrepared
     @Environment(\.videoCoverAspectRatio) private var videoCoverAspectRatio
     @State private var refreshRequestID = 0
+    @State private var adaptiveAnchor = DynamicIPadVisibleAnchor()
     let api: BiliAPIClient
     @ObservedObject var viewModel: DynamicViewModel
     var followingListStore: DynamicFollowingListStore? = nil
@@ -146,6 +168,7 @@ struct DynamicFeedScrollContent: View {
     var onClearSelectedUP: (() -> Void)? = nil
     var showsInlineSelectedUPHeader = false
     var enablesLegacyAuthorSwipe = true
+    var allowsIPadAuthorSwipe = false
     var titleState: FeedChromeTitleState?
     var body: some View {
         let effectiveColumnCount = DynamicFeedLayoutGeometry.effectiveColumnCount(
@@ -154,6 +177,35 @@ struct DynamicFeedScrollContent: View {
             layoutMode: layoutMode, contentWidth: contentWidth, columnCount: effectiveColumnCount,
             displayScale: displayScale, videoCoverAspectRatio: videoCoverAspectRatio,
             isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
+        let anchorLayout = DynamicIPadAnchorLayout(
+            model: ObjectIdentifier(viewModel), mode: layoutMode,
+            width: Int(contentWidth.rounded()), columns: effectiveColumnCount)
+        let reportAnchor = makeAnchorReporter(for: anchorLayout)
+        ScrollViewReader { scrollProxy in
+            feedScrollView(
+                effectiveColumnCount: effectiveColumnCount,
+                coverPrefetchProfile: coverPrefetchProfile,
+                reportAnchor: reportAnchor
+            )
+            .task(id: anchorLayout) {
+                await settleAdaptiveAnchor(for: anchorLayout, scrollProxy: scrollProxy)
+            }
+        }
+    }
+    private func makeAnchorReporter(
+        for anchorLayout: DynamicIPadAnchorLayout
+    ) -> (@MainActor (String, Bool) -> Void)? {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { return nil }
+        let anchor = adaptiveAnchor
+        return { id, visible in
+            anchor.update(id: id, visible: visible, layout: anchorLayout)
+        }
+    }
+    private func feedScrollView(
+        effectiveColumnCount: Int,
+        coverPrefetchProfile: DynamicCoverPrefetchProfile,
+        reportAnchor: (@MainActor (String, Bool) -> Void)?
+    ) -> some View {
         ScrollView {
             VStack(spacing: 0) {
                 DynamicFeedBodyContent(
@@ -167,7 +219,8 @@ struct DynamicFeedScrollContent: View {
                     maxWidth: nil, fixedWidth: contentWidth, horizontalInset: horizontalInset,
                     trailingChromeClearance: trailingChromeClearance
                 ).padding(.bottom, 18)
-            }.background {
+            }.environment(\.dynamicIPadAnchorVisibility, reportAnchor)
+            .background {
                 NativeFeedRefreshControlTrigger(requestID: refreshRequestID, action: refreshFromNativePull).frame(
                     width: 0, height: 0)
             }.background {
@@ -186,7 +239,8 @@ struct DynamicFeedScrollContent: View {
                         isAllFeedSelected: isAllFeedSelected,
                         selectedUP: selectedUP,
                         onFilterByUP: onFilterByUP,
-                        onClearSelectedUP: onClearSelectedUP)
+                        onClearSelectedUP: onClearSelectedUP,
+                        allowsIPadAuthorSwipe: allowsIPadAuthorSwipe)
                 {
                     DynamicFollowingHorizontalSwipeBridge(configuration: authorSwipeConfiguration)
                         .frame(width: 0, height: 0)
@@ -244,6 +298,25 @@ struct DynamicFeedScrollContent: View {
                     transaction.disablesAnimations = true
                 }
             }
+    }
+    private func settleAdaptiveAnchor(
+        for anchorLayout: DynamicIPadAnchorLayout, scrollProxy: ScrollViewProxy
+    ) async {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { return }
+        // Resize can produce many intermediate layouts. Preserve the initial ID until
+        // the resize settles instead of chasing intermediate visible cells.
+        guard let candidate = adaptiveAnchor.beginLayout(
+            anchorLayout, orderedIDs: viewModel.cells.map(\.id)) else { return }
+        do { try await Task.sleep(for: .milliseconds(140)) } catch { return }
+        guard !Task.isCancelled, adaptiveAnchor.pending(layout: anchorLayout) == candidate,
+            viewModel.cells.contains(where: { $0.id == candidate }) else {
+            adaptiveAnchor.finish(layout: anchorLayout)
+            return
+        }
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { scrollProxy.scrollTo(candidate, anchor: .top) }
+        adaptiveAnchor.finish(layout: anchorLayout)
     }
     private func refreshFromNativePull() async {
         guard isLoggedIn, !viewModel.isRefreshing else { return }
@@ -404,6 +477,93 @@ struct DynamicAdaptiveBottomPadding: ViewModifier {
     }
 }
 
+// MARK: - iPad adaptive anchor (separate from the existing per-author offset restoration)
+
+private struct DynamicIPadAnchorLayout: Hashable {
+    let model: ObjectIdentifier
+    let mode: DynamicFeedLayoutMode
+    let width, columns: Int
+}
+
+@MainActor private final class DynamicIPadVisibleAnchor {
+    private var layout: DynamicIPadAnchorLayout?
+    private var visibleByLayout: [DynamicIPadAnchorLayout: Set<String>] = [:]
+    private var lastNonempty: [DynamicIPadAnchorLayout: Set<String>] = [:]
+    private var pendingID: String?
+
+    func update(id: String, visible isVisible: Bool, layout incoming: DynamicIPadAnchorLayout) {
+        if layout == nil { layout = incoming }
+        // New geometry may emit visibility before its task runs. Never overwrite old geometry.
+        if isVisible { visibleByLayout[incoming, default: []].insert(id) }
+        else { visibleByLayout[incoming]?.remove(id) }
+        if let snapshot = visibleByLayout[incoming], !snapshot.isEmpty {
+            lastNonempty[incoming] = snapshot
+        }
+        // Bound transient state under continuous window resize.
+        if visibleByLayout.count > 6 {
+            visibleByLayout = visibleByLayout.filter { $0.key == layout || $0.key == incoming }
+            lastNonempty = lastNonempty.filter { $0.key == layout || $0.key == incoming }
+        }
+    }
+
+    func beginLayout(_ next: DynamicIPadAnchorLayout, orderedIDs: [String]) -> String? {
+        guard let old = layout, old != next else {
+            layout = next
+            return pendingID
+        }
+        if old.model != next.model || old.mode != next.mode {
+            pendingID = nil
+        } else if pendingID == nil {
+            // If the old lazy cells disappeared during resize, use their last visible membership.
+            let visible = visibleByLayout[old] ?? []
+            let candidates = visible.isEmpty ? lastNonempty[old] ?? [] : visible
+            pendingID = orderedIDs.first(where: { candidates.contains($0) })
+        }
+        layout = next
+        visibleByLayout = visibleByLayout.filter { $0.key == next }
+        lastNonempty = lastNonempty.filter { $0.key == next }
+        return pendingID
+    }
+
+    func pending(layout incoming: DynamicIPadAnchorLayout) -> String? {
+        layout == incoming ? pendingID : nil
+    }
+    func finish(layout incoming: DynamicIPadAnchorLayout) {
+        if layout == incoming { pendingID = nil }
+    }
+}
+
+private struct DynamicIPadAnchorVisibilityKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (String, Bool) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var dynamicIPadAnchorVisibility: (@MainActor (String, Bool) -> Void)? {
+        get { self[DynamicIPadAnchorVisibilityKey.self] }
+        set { self[DynamicIPadAnchorVisibilityKey.self] = newValue }
+    }
+}
+
+private struct DynamicIPadAnchorCard: ViewModifier {
+    @Environment(\.dynamicIPadAnchorVisibility) private var report
+    let id: String
+    @ViewBuilder func body(content: Content) -> some View {
+        if let report {
+            content.id(id).onScrollVisibilityChange(threshold: 0.01) { visible in
+                report(id, visible)
+            }.onDisappear { report(id, false) }
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    func dynamicIPadAnchorCard(_ id: String) -> some View {
+        modifier(DynamicIPadAnchorCard(id: id))
+    }
+}
+
 // MARK: - Scroll Restoration
 
 struct DynamicFeedScrollRestoration: ViewModifier {
@@ -555,6 +715,7 @@ struct DynamicFeedItemsList: View {
                     isLoadMoreTrigger: cell.id == triggerID || cell.id == lastID
                 )
                 .equatable()
+                .dynamicIPadAnchorCard(cell.id)
                 .onAppear { viewModel.scheduleImageLookahead(visibleIndex: index) }
             }
         }

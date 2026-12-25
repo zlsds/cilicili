@@ -144,9 +144,13 @@ nonisolated enum DynamicFollowingSwipePolicy {
         isAllFeedSelected: Bool,
         selectedUP: VideoOwner?,
         onFilterByUP: ((VideoOwner) -> Void)?,
-        onClearSelectedUP: (() -> Void)?
+        onClearSelectedUP: (() -> Void)?,
+        allowsIPadAuthorSwipe: Bool = false
     ) -> Self? {
-        guard UIDevice.current.userInterfaceIdiom == .phone,
+        // The existing directional/overscroll gates remain shared with iPhone.
+        // Only the adaptive narrow iPad page opts in.
+        let idiom = UIDevice.current.userInterfaceIdiom
+        guard idiom == .phone || (idiom == .pad && allowsIPadAuthorSwipe),
             isLoggedIn,
             let followingListStore,
             let onFilterByUP,
