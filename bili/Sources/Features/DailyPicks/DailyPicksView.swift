@@ -265,6 +265,19 @@ nonisolated private struct DailyPicksViewportGeometry: Equatable, Sendable {
 private struct DailyPicksTitleScrollSample: Equatable {
     let offset: CGFloat
     let topInset: CGFloat
+    let isAtTop: Bool
+
+    static func quantized(offset: CGFloat, topInset: CGFloat) -> Self {
+        let clampedTopInset = (topInset * 2).rounded() / 2
+        let isAtTop = offset <= 0.5
+        let clampedOffset: CGFloat
+        if offset > FeedChromeTitleState.fadeDistance + 4 {
+            clampedOffset = FeedChromeTitleState.fadeDistance + 4
+        } else {
+            clampedOffset = (offset * 2).rounded() / 2
+        }
+        return Self(offset: clampedOffset, topInset: clampedTopInset, isAtTop: isAtTop)
+    }
 }
 
 struct DailyPicksView: View {
@@ -507,9 +520,9 @@ struct DailyPicksView: View {
                     }
 
                     if viewModel.isPoolSearchActive {
-                        let searchResults = viewModel.poolSearchResults
+                        let searchCells = viewModel.debouncedPoolSearchCells
                         DailyPicksSearchHeaderRow(
-                            resultCount: searchResults.count,
+                            resultCount: searchCells.count,
                             accentTintColor: appTintColor,
                             softBadgeTextColor: softBadgeTextColor,
                             onBinge: openPortraitSwipeSession
@@ -520,7 +533,7 @@ struct DailyPicksView: View {
                             trailingChromeClearance: trailingChromeClearance)
                         .padding(.bottom, DailyPicksPresentationPolicy.headerToGridSpacing)
 
-                        if searchResults.isEmpty {
+                        if searchCells.isEmpty && !viewModel.isPoolSearchPending {
                             DailyPicksEmptyOrErrorCard(
                                 title: "今日候选池暂未匹配到相关视频",
                                 message: "试试换一个更短的关键词、UP 主名或分区名称。",
@@ -536,9 +549,9 @@ struct DailyPicksView: View {
                                 trailingChromeClearance: trailingChromeClearance)
                             .padding(.top, 8)
                             .padding(.bottom, DailyPicksPresentationPolicy.sectionSpacing)
-                        } else {
+                        } else if !searchCells.isEmpty {
                             DailyPicksVideoGroupGrid(
-                                items: searchResults,
+                                cells: searchCells,
                                 watchedBVIDs: viewModel.locallyWatchedBVIDs,
                                 metrics: metrics,
                                 trailingChromeClearance: trailingChromeClearance,
@@ -565,7 +578,7 @@ struct DailyPicksView: View {
                             .padding(.bottom, DailyPicksPresentationPolicy.headerToGridSpacing)
 
                             DailyPicksVideoGroupGrid(
-                                items: snapshot.todayPicks,
+                                cells: viewModel.todayPickCells,
                                 watchedBVIDs: viewModel.locallyWatchedBVIDs,
                                 metrics: metrics,
                                 trailingChromeClearance: trailingChromeClearance,
@@ -594,7 +607,7 @@ struct DailyPicksView: View {
                             .padding(.bottom, DailyPicksPresentationPolicy.headerToGridSpacing)
 
                             DailyPicksVideoGroupGrid(
-                                items: snapshot.growthPicks,
+                                cells: viewModel.growthPickCells,
                                 watchedBVIDs: viewModel.locallyWatchedBVIDs,
                                 metrics: metrics,
                                 trailingChromeClearance: trailingChromeClearance,
@@ -617,7 +630,7 @@ struct DailyPicksView: View {
                                 .padding(.bottom, DailyPicksPresentationPolicy.headerToGridSpacing)
 
                             DailyPicksVideoGroupGrid(
-                                items: section.items,
+                                cells: viewModel.regionSectionCells[section.regionID] ?? [],
                                 watchedBVIDs: viewModel.locallyWatchedBVIDs,
                                 metrics: metrics,
                                 trailingChromeClearance: trailingChromeClearance,
@@ -700,13 +713,13 @@ struct DailyPicksView: View {
         }
         .rootFloatingTabBarContentPadding()
         .contentMargins(.top, 0, for: .scrollContent)
+        .defersRemoteImageLoadsDuringFastScroll()
         .onScrollGeometryChange(for: DailyPicksTitleScrollSample.self) { geometry in
-            DailyPicksTitleScrollSample(
+            DailyPicksTitleScrollSample.quantized(
                 offset: geometry.contentOffset.y + geometry.contentInsets.top,
                 topInset: geometry.contentInsets.top)
         } action: { _, sample in
-            let atTop = sample.offset <= 0.5
-            if isAtTop != atTop { isAtTop = atTop }
+            if isAtTop != sample.isAtTop { isAtTop = sample.isAtTop }
             titleState?.update(
                 scrollSum: sample.offset,
                 insetsTop: sample.topInset,
@@ -1269,16 +1282,13 @@ private struct DailyPicksSectionHeader: View {
 }
 
 private struct DailyPicksVideoGroupGrid: View {
-    let items: [DailyPicksScoredVideo]
+    let cells: [HomeVideoCellModel]
     let watchedBVIDs: Set<String>
     let metrics: HomeFeedLayoutMetrics
     let trailingChromeClearance: CGFloat
     let actions: HomeFeedContentActions
 
     var body: some View {
-        let cells = items.enumerated().map { index, scored in
-            HomeVideoCellModel(video: scored.videoItem, index: index)
-        }
         if metrics.mode.isDoubleColumn {
             LazyVGrid(columns: metrics.feedColumns, spacing: metrics.feedSpacing) {
                 ForEach(cells) { cell in

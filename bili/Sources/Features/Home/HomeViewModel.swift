@@ -368,9 +368,10 @@ private enum RecommendationUndoRecord {
         guard revision == requestRevision, !Task.isCancelled else { return }
         await refresh(resetCursor: true)
     }
-    func loadMoreIfNeeded(current video: VideoItem?) async {
+    func loadMoreIfNeeded(current video: VideoItem?, prefetchWindow: Int = HomeViewModel.paginationPrefetchWindow) async {
+        let effectiveWindow = max(Self.paginationPrefetchWindow, prefetchWindow)
         guard let video, !state.isLoading, !isRefreshing, let index = videos.lastIndex(where: { $0.id == video.id }),
-            index >= max(0, videos.count - Self.paginationPrefetchWindow)
+            index >= max(0, videos.count - effectiveWindow)
         else { return }
         await performLoadMore()
     }
@@ -745,6 +746,8 @@ private enum RecommendationUndoRecord {
                 return
             }
             let hydratedVideos = await api.hydrateRecommendMetadataIfNeeded(batchCandidates, policy: policy) { batch in
+                await RemoteImageLoadSuppressionGate.shared.waitUntilAllowed(priority: .prefetch)
+                guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in _ = self?.mergeHydratedVideosIfNeeded(batch, revision: revision) }
             }
             let completed = !Task.isCancelled

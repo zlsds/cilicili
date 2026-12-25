@@ -400,6 +400,8 @@ struct DynamicCommentsHeader: View {
 
 struct DynamicCommentsListContent: View {
     @Environment(\.appThemeTintColor) private var appTintColor
+    @AppStorage(CommentInteractionSettings.longPressActionsEnabledKey) private var longPressCommentActionsEnabled =
+        false
     @ObservedObject var viewModel: DynamicCommentsViewModel
     let highlightedCommentID: Int?
     let showReplies: (Comment) -> Void
@@ -451,7 +453,7 @@ struct DynamicCommentsListContent: View {
                 }
                 DynamicCommentsFooter(viewModel: viewModel).padding(.horizontal, contentHorizontalPadding).padding(
                     .vertical, 10)
-            }
+            }.environment(\.commentLongPressActionsEnabled, longPressCommentActionsEnabled)
         }
     }
 }
@@ -495,8 +497,7 @@ struct DynamicCommentsFooter: View {
 }
 
 struct DynamicCommentRow: View {
-    @AppStorage(CommentInteractionSettings.longPressActionsEnabledKey) private var longPressCommentActionsEnabled =
-        false
+    @Environment(\.commentLongPressActionsEnabled) private var longPressCommentActionsEnabled
     @Environment(\.commentInlineReplyExpandThreshold) private var inlineReplyExpandThreshold
     @State private var isTextExpanded = false
     let item: DynamicCommentRowItem
@@ -575,8 +576,7 @@ struct DynamicCommentRow: View {
 }
 
 struct DynamicReplyPreviewRow: View {
-    @AppStorage(CommentInteractionSettings.longPressActionsEnabledKey) private var longPressCommentActionsEnabled =
-        false
+    @Environment(\.commentLongPressActionsEnabled) private var longPressCommentActionsEnabled
     @Environment(\.commentContentOwnerMID) private var contentOwnerMID
     let reply: Comment
     var isFullyExpandedInline = false
@@ -612,6 +612,8 @@ struct DynamicCommentRepliesSheetPresentation: Identifiable {
 
 struct DynamicCommentRepliesSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(CommentInteractionSettings.longPressActionsEnabledKey) private var longPressCommentActionsEnabled =
+        false
     let rootComment: Comment
     let replyStore: DynamicCommentReplyStore
     let api: BiliAPIClient
@@ -702,7 +704,8 @@ struct DynamicCommentRepliesSheet: View {
                     return CommentReplyTreeBuilder.replyChain(endingAt: target, in: combined, rootComment: rootComment)
                 }
             }
-        ).commentActionModals(coordinator: commentActionCoordinator, libraryStore: api.libraryStore)
+        ).environment(\.commentLongPressActionsEnabled, longPressCommentActionsEnabled)
+            .commentActionModals(coordinator: commentActionCoordinator, libraryStore: api.libraryStore)
             .commentSheetPresentation(
                 level: .secondary, onDismiss: { dismiss() },
                 onRefresh: {
@@ -1092,8 +1095,7 @@ private struct DynamicCommentReplyRowBody: View {
 }
 
 struct DynamicCommentReplyRootView: View {
-    @AppStorage(CommentInteractionSettings.longPressActionsEnabledKey) private var longPressCommentActionsEnabled =
-        false
+    @Environment(\.commentLongPressActionsEnabled) private var longPressCommentActionsEnabled
     let comment: Comment
     let reply: (() -> Void)?
     private let display: DynamicCommentRowDisplayModel
@@ -1116,8 +1118,7 @@ struct DynamicCommentReplyRootView: View {
 }
 
 struct DynamicCommentReplyDetailRow: View {
-    @AppStorage(CommentInteractionSettings.longPressActionsEnabledKey) private var longPressCommentActionsEnabled =
-        false
+    @Environment(\.commentLongPressActionsEnabled) private var longPressCommentActionsEnabled
     let item: DynamicCommentReplyItem
     var avatarSize: CGFloat = CommentRowMetrics.subReplyAvatarSize
     let showDialog: (() -> Void)?
@@ -1146,8 +1147,7 @@ struct DynamicCommentReplyDetailRow: View {
 }
 
 struct DynamicCommentDialogRow: View {
-    @AppStorage(CommentInteractionSettings.longPressActionsEnabledKey) private var longPressCommentActionsEnabled =
-        false
+    @Environment(\.commentLongPressActionsEnabled) private var longPressCommentActionsEnabled
     @Environment(\.appThemeTintColor) private var appTintColor
     let item: DynamicCommentDialogItem
     let isFocused: Bool

@@ -493,16 +493,67 @@ nonisolated private enum MPVAudioRecoveryEvent: String, Sendable {
     case primaryReady, trying, attached, exhausted
 }
 
+/// Mutated under the bridge position lock. Only observations may advance latestTimePos.
+nonisolated struct MPVPositionCacheState: Sendable {
+    let generation: Int
+    private(set) var latestTimePos: Double?
+    var latestDemuxerCacheTime: Double?
+    var hasReportedFirstFrame = false
+    private(set) var requestedSeekTarget: Double?
+    private(set) var seekGeneration: UInt64 = 0
+    private var submittedSeek: UInt64?
+    private var observedSeek: UInt64?
+
+    init(generation: Int = 0) { self.generation = generation }
+
+    @discardableResult
+    mutating func requestSeek(_ target: Double) -> UInt64 {
+        seekGeneration &+= 1
+        requestedSeekTarget = target
+        submittedSeek = nil
+        observedSeek = nil
+        return seekGeneration
+    }
+
+    mutating func submitted(_ epoch: UInt64, succeeded: Bool) {
+        guard epoch == seekGeneration, requestedSeekTarget != nil else { return }
+        if succeeded { submittedSeek = epoch }
+        else { requestedSeekTarget = nil }
+    }
+
+    mutating func seekStarted() { observedSeek = submittedSeek }
+
+    mutating func restart() -> Bool {
+        if requestedSeekTarget != nil {
+            guard observedSeek == seekGeneration else { return false }
+            requestedSeekTarget = nil
+            latestTimePos = nil
+            submittedSeek = nil
+            observedSeek = nil
+        }
+        return true
+    }
+
+    var visibleTimePos: Double? { requestedSeekTarget == nil ? latestTimePos : nil }
+
+    mutating func observe(_ seconds: Double, generation: Int) -> UInt64? {
+        guard self.generation == generation, requestedSeekTarget == nil,
+              seconds.isFinite, seconds >= 0 else { return nil }
+        latestTimePos = seconds
+        return hasReportedFirstFrame ? nil : seekGeneration
+    }
+}
+
 nonisolated private enum MPVRuntimeEvent: Sendable {
     case fileLoaded
     case externalAudioWaitDeadline(CFTimeInterval)
     case audioRecovery(MPVAudioRecoveryEvent)
     case videoReconfig
-    case playbackRestart
+    case playbackRestart(UInt64)
     case endFileEOF
     case endFileError(code: Int32, message: String)
     case loadCommandResult(code: Int32, message: String, submittedAt: CFTimeInterval)
-    case timePos(Double)
+    case timePos(Double, UInt64)
     case duration(Double)
     case pause(Bool)
     case pausedForCache(Bool)
@@ -604,9 +655,11 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
         private static let queueKey = DispatchSpecificKey<UInt8>()
         private static let queueValue: UInt8 = 1
+        private static let shaderCachePathLock = OSAllocatedUnfairLock<String?>(initialState: nil)
 
         let queue = DispatchQueue(label: "cc.bili.mpv-engine", qos: .userInitiated)
         private let drainStateLock = OSAllocatedUnfairLock(initialState: false)
+        private let positionCacheLock = OSAllocatedUnfairLock(initialState: MPVPositionCacheState())
         private let eventHandler: EventBatchHandler
 
         // Accessed exclusively on `queue`.
@@ -644,6 +697,43 @@ nonisolated private struct MPVLoadRequest: Sendable {
             queue.setSpecific(key: Self.queueKey, value: Self.queueValue)
         }
 
+        private static func ensureShaderCacheDirectoryPath() -> String? {
+            if let cached = shaderCachePathLock.withLock({ $0 }) {
+                return cached
+            }
+            guard let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+                return nil
+            }
+            let dirURL = cachesDir.appendingPathComponent("mpv-shader-cache", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+                let path = dirURL.path
+                shaderCachePathLock.withLock { $0 = path }
+                return path
+            } catch {
+                return nil
+            }
+        }
+
+        func latestPositionSnapshot(forGeneration generation: Int) -> MPVPositionCacheState? {
+            positionCacheLock.withLock { $0.generation == generation ? $0 : nil }
+        }
+
+        func markFirstFrameReported(generation: Int) {
+            positionCacheLock.withLock { state in
+                guard state.generation == generation else { return }
+                state.hasReportedFirstFrame = true
+            }
+        }
+
+        func recordSeekTarget(_ target: Double, generation: Int) {
+            guard target.isFinite, target >= 0 else { return }
+            positionCacheLock.withLock { state in
+                guard state.generation == generation else { return }
+                _ = state.requestSeek(target)
+            }
+        }
+
         func initializeIfNeeded(
             layerBox: RetainedMPVLayerBox,
             widValue: Int64,
@@ -678,6 +768,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     Self.setOptionString(handle, "vo", "gpu-next")
                     Self.setOptionString(handle, "gpu-api", "vulkan")
                     Self.setOptionString(handle, "gpu-context", "moltenvk")
+                    Self.setOptionString(handle, "gpu-shader-cache", "yes")
+                    if let shaderCacheDir = Self.ensureShaderCacheDirectoryPath() {
+                        Self.setOptionString(handle, "gpu-shader-cache-dir", shaderCacheDir)
+                    }
                     for (option, value) in MPVGPUNextEfficiencyPolicy.startupOptions {
                         Self.setOptionString(handle, option, value)
                     }
@@ -833,6 +927,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
         }
 
         func loadMedia(_ request: MPVLoadRequest) {
+            positionCacheLock.withLock { state in
+                state = MPVPositionCacheState(generation: request.generation)
+            }
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
                 // Discard stale events from any prior load before advancing generation.
@@ -1069,18 +1166,31 @@ nonisolated private struct MPVLoadRequest: Sendable {
         }
 
         func seek(to target: TimeInterval, keyframesOnly: Bool = false, completion: (@Sendable () -> Void)? = nil) {
+            let (generation, epoch) = positionCacheLock.withLock { ($0.generation, $0.seekGeneration) }
             let mode = keyframesOnly ? "absolute+keyframes" : "absolute"
             let targetString = String(format: "%.3f", max(target, 0))
             queue.async { [weak self] in
                 defer { completion?() }
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
+                // libmpv seek/restart events have no command ID. Drain prior events while
+                // the new request is fenced, then arm only this submitted command.
+                self.drainEventsOnQueue()
+                guard self.positionCacheLock.withLock({ state in
+                    state.generation == generation && generation == self.currentGeneration && state.seekGeneration == epoch
+                        && state.requestedSeekTarget == target
+                }) else { return }
                 if self.pacing != nil { self.pacingBoundary(.seek, handle) }
                 self.gateSpeedLocked(handle)
-                _ = Self.runCommand(handle, ["seek", targetString, mode])
+                let status = Self.runCommand(handle, ["seek", targetString, mode])
+                self.positionCacheLock.withLock { state in
+                    guard state.generation == self.currentGeneration else { return }
+                    state.submitted(epoch, succeeded: status >= 0)
+                }
             }
         }
 
         func shutdownAsync(onMainCleanup: (@MainActor @Sendable () -> Void)? = nil) {
+            positionCacheLock.withLock { $0 = MPVPositionCacheState() }
             queue.async { [self] in
                 guard !self.isShutDown else {
                     if let onMainCleanup {
@@ -1171,34 +1281,40 @@ nonisolated private struct MPVLoadRequest: Sendable {
         /// Proactively seed core state on `MPV_EVENT_FILE_LOADED` in case mpv coalesced
         /// property-change notifications across consecutive identically-dimensioned videos.
         /// Emitted before `.fileLoaded` so resumed `time-pos` never triggers first-frame early.
-        private static func seedCoreProperties(from handle: OpaquePointer, into batch: inout [MPVRuntimeEvent]) {
-            if let duration = doubleProperty(handle, MPVObservedProperty.duration.name),
+        private func seedCoreProperties(from handle: OpaquePointer, into batch: inout [MPVRuntimeEvent]) {
+            if let duration = Self.doubleProperty(handle, MPVObservedProperty.duration.name),
                duration.isFinite, duration > 0
             {
                 batch.append(.duration(duration))
             }
-            if let timePos = doubleProperty(handle, MPVObservedProperty.timePos.name),
+            if let timePos = Self.doubleProperty(handle, MPVObservedProperty.timePos.name),
                timePos.isFinite, timePos >= 0
             {
-                batch.append(.timePos(timePos))
+                if let epoch = positionCacheLock.withLock({ $0.observe(timePos, generation: currentGeneration) }) {
+                    batch.append(.timePos(timePos, epoch))
+                }
             }
-            if let cacheTime = doubleProperty(handle, MPVObservedProperty.demuxerCacheTime.name),
+            if let cacheTime = Self.doubleProperty(handle, MPVObservedProperty.demuxerCacheTime.name),
                cacheTime.isFinite, cacheTime >= 0
             {
-                batch.append(.demuxerCacheTime(cacheTime))
+                positionCacheLock.withLock { state in
+                    if state.generation == currentGeneration {
+                        state.latestDemuxerCacheTime = cacheTime
+                    }
+                }
             }
-            if let paused = flagProperty(handle, MPVObservedProperty.pause.name) {
+            if let paused = Self.flagProperty(handle, MPVObservedProperty.pause.name) {
                 batch.append(.pause(paused))
             }
-            if let pausedForCache = flagProperty(handle, MPVObservedProperty.pausedForCache.name) {
+            if let pausedForCache = Self.flagProperty(handle, MPVObservedProperty.pausedForCache.name) {
                 batch.append(.pausedForCache(pausedForCache))
             }
-            let width = int64Property(handle, MPVObservedProperty.videoWidth.name)
+            let width = Self.int64Property(handle, MPVObservedProperty.videoWidth.name)
                 .flatMap { $0 > 0 ? Int($0) : nil }
-                ?? int64Property(handle, "dwidth").flatMap { $0 > 0 ? Int($0) : nil }
-            let height = int64Property(handle, MPVObservedProperty.videoHeight.name)
+                ?? Self.int64Property(handle, "dwidth").flatMap { $0 > 0 ? Int($0) : nil }
+            let height = Self.int64Property(handle, MPVObservedProperty.videoHeight.name)
                 .flatMap { $0 > 0 ? Int($0) : nil }
-                ?? int64Property(handle, "dheight").flatMap { $0 > 0 ? Int($0) : nil }
+                ?? Self.int64Property(handle, "dheight").flatMap { $0 > 0 ? Int($0) : nil }
             if let width { batch.append(.videoWidth(width)) }
             if let height { batch.append(.videoHeight(height)) }
         }
@@ -1324,7 +1440,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     }
                     return
                 case MPV_EVENT_FILE_LOADED:
-                    Self.seedCoreProperties(from: handle, into: &batch)
+                    seedCoreProperties(from: handle, into: &batch)
                     batch.append(.fileLoaded)
                     if audioRecoveryURL != nil, audioRecoveryDeadline == nil {
                         let now = DispatchTime.now()
@@ -1351,9 +1467,22 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     }
                 case MPV_EVENT_VIDEO_RECONFIG:
                     batch.append(.videoReconfig)
+                case MPV_EVENT_SEEK:
+                    positionCacheLock.withLock { state in
+                        guard state.generation == currentGeneration else { return }
+                        state.seekStarted()
+                    }
                 case MPV_EVENT_PLAYBACK_RESTART:
+                    // An older restart can already be queued while a newer seek is still running.
+                    guard Self.flagProperty(handle, "seeking") != true else { continue }
+                    let position = Self.doubleProperty(handle, MPVObservedProperty.timePos.name)
+                    guard let epoch = positionCacheLock.withLock({ state -> UInt64? in
+                        guard state.generation == currentGeneration, state.restart() else { return nil }
+                        if let position { _ = state.observe(position, generation: currentGeneration) }
+                        return state.seekGeneration
+                    }) else { continue }
                     self.startAutoBenchIfNeeded(handle)
-                    batch.append(.playbackRestart)
+                    batch.append(.playbackRestart(epoch))
                 case MPV_EVENT_END_FILE:
                     if let data = event.data {
                         let endFile = data.assumingMemoryBound(to: mpv_event_end_file.self).pointee
@@ -1378,6 +1507,29 @@ nonisolated private struct MPVLoadRequest: Sendable {
                             let rate = data.assumingMemoryBound(to: Double.self).pointee
                             if rate.isFinite, rate > 0 {
                                 checkExternalAudioRecoveryIfNeeded(handle, into: &batch)
+                            }
+                        }
+                    } else if event.reply_userdata == MPVObservedProperty.timePos.rawValue {
+                        if let property = event.data?.assumingMemoryBound(to: mpv_event_property.self).pointee,
+                           property.format == MPV_FORMAT_DOUBLE, let data = property.data
+                        {
+                            let seconds = data.assumingMemoryBound(to: Double.self).pointee
+                            if seconds.isFinite, seconds >= 0 {
+                                if let epoch = positionCacheLock.withLock({ $0.observe(seconds, generation: currentGeneration) }) {
+                                    batch.append(.timePos(seconds, epoch))
+                                }
+                            }
+                        }
+                    } else if event.reply_userdata == MPVObservedProperty.demuxerCacheTime.rawValue {
+                        if let property = event.data?.assumingMemoryBound(to: mpv_event_property.self).pointee,
+                           property.format == MPV_FORMAT_DOUBLE, let data = property.data
+                        {
+                            let cacheEnd = data.assumingMemoryBound(to: Double.self).pointee
+                            if cacheEnd.isFinite, cacheEnd >= 0 {
+                                positionCacheLock.withLock { state in
+                                    guard state.generation == currentGeneration else { return }
+                                    state.latestDemuxerCacheTime = cacheEnd
+                                }
                             }
                         }
                     } else if let mapped = Self.decodePropertyEvent(event) {
@@ -1410,9 +1562,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             guard let propertyID = MPVObservedProperty(rawValue: event.reply_userdata) else { return nil }
 
             switch propertyID {
-            case .timePos:
-                guard prop.format == MPV_FORMAT_DOUBLE, let data = prop.data else { return nil }
-                return .timePos(data.assumingMemoryBound(to: Double.self).pointee)
+            case .timePos: return nil // Handled under the position lock before generic decoding.
             case .duration:
                 guard prop.format == MPV_FORMAT_DOUBLE, let data = prop.data else { return nil }
                 return .duration(data.assumingMemoryBound(to: Double.self).pointee)
@@ -1864,6 +2014,32 @@ nonisolated struct MPVStartupMilestones {
         var debugPlayerItemIdentity: ObjectIdentifier? { nil }
         func debugBeginRecoveryTrace(type _: String, at _: Double, fields _: [String: String]) {}
         func debugRecoveryEvent(_: String, fields _: [String: String]) {}
+
+        #if canImport(Libmpv)
+            var debugIsWaitingForExternalAudio: Bool { isWaitingForExternalAudio }
+            var debugWantsPlayback: Bool { wantsPlayback }
+            var debugLastPlaybackState: PlayerEnginePlaybackState { lastPlaybackState }
+
+            func debugPrepareExternalAudioWait(wantsPlayback: Bool, hasFileLoaded: Bool = true) {
+                isStopped = false
+                hasLoadedOrLoadingMedia = true
+                self.hasFileLoaded = hasFileLoaded
+                hasFailedCurrentMedia = false
+                isWaitingForExternalAudio = true
+                isMPVPaused = true
+                isPausedForCache = false
+                isCoreIdle = false
+                self.wantsPlayback = wantsPlayback
+                isAwaitingAudioSessionActivation = false
+                lastPlaybackState = wantsPlayback ? .buffering : .paused
+            }
+
+            func debugDeliverAudioRecoveryPrimaryReady() {
+                handleRuntimeEventBatch(
+                    generation: playbackGeneration,
+                    events: [.audioRecovery(.primaryReady)])
+            }
+        #endif
     #endif
 
     var isCurrentVideoSurfaceHealthyForDisplay: Bool {
@@ -2163,6 +2339,9 @@ nonisolated struct MPVStartupMilestones {
         }
         if surfaceView === surface {
             surfaceView = nil
+            if !canActivatePlaybackAudio {
+                invalidateAudioSessionActivation()
+            }
         }
     }
 
@@ -2321,17 +2500,18 @@ nonisolated struct MPVStartupMilestones {
         }
         cachedHwdecCurrent = nil
 
-        audioSession.prewarmIfNeeded()
+        if surfaceView != nil, canActivatePlaybackAudio {
+            audioSession.prewarmIfNeeded()
+        }
         onLoadingProgressChange?(0.18)
         publishPlaybackState(.preparing)
 
-        if !source.isLiveStream {
-            let preconnectOriginURLs = [primaryURL, source.audioURL]
-                .compactMap { $0 }
-                .compactMap(Self.preconnectOriginURL(for:))
-            if !preconnectOriginURLs.isEmpty {
+        if !source.isLiveStream, !isAudioOnly {
+            // Only preconnect video origin routed through `MPVRelaySharedSessionPool`;
+            // direct FFmpeg external audio does not share the URLSession connection pool.
+            if let videoOriginURL = Self.preconnectOriginURL(for: primaryURL) {
                 Task.detached(priority: .utility) {
-                    MPVRelaySharedSessionPool.shared.preconnectOrigins(preconnectOriginURLs)
+                    MPVRelaySharedSessionPool.shared.preconnectOrigins([videoOriginURL])
                 }
             }
         }
@@ -2539,8 +2719,15 @@ nonisolated struct MPVStartupMilestones {
 
     // MARK: - Transport & Audio Controls
 
+    var canActivatePlaybackAudio: Bool {
+        guard let viewModel, !viewModel.isTerminated, !viewModel.isStandbyPrewarm,
+              ActivePlaybackCoordinator.shared.isActive(viewModel) else { return false }
+        return surfaceView != nil || source?.playbackContentMode == .audioOnly
+            || isVideoSurfaceSuspendedForBackgroundPlayback && didReportFirstFrame
+    }
+
     func play() {
-        guard hasMedia, lastErrorMessage != DASHAudioRecovery.exhausted else { return }
+        guard canActivatePlaybackAudio, hasMedia, lastErrorMessage != DASHAudioRecovery.exhausted else { return }
         wantsPlayback = true
         onPlaybackIntentChange?(true)
         configureAudioSession()
@@ -2569,7 +2756,7 @@ nonisolated struct MPVStartupMilestones {
         #if canImport(Libmpv)
             runtime?.suspendVideoOutputSynchronously(pausePlayback: true)
         #endif
-        deactivateAudioSessionIfPossible()
+        deactivateAudioSessionIfPossible(immediate: true)
         publishPlaybackState(.paused)
     }
 
@@ -2764,8 +2951,11 @@ nonisolated struct MPVStartupMilestones {
         cancelLiveScrubPreview()
         let target = clampSeekTime(time, durationHint: nil)
         cachedCurrentTime = target
+        cachedRenderedVideoTime = nil
+        hasObservedPlaybackRestart = false
         isEOFReached = false
         #if canImport(Libmpv)
+            runtime?.recordSeekTarget(target, generation: playbackGeneration)
             runtime?.seek(to: target)
         #endif
         if wantsPlayback { publishPlaybackState(.buffering) }
@@ -2773,6 +2963,7 @@ nonisolated struct MPVStartupMilestones {
     }
 
     func seekToLiveEdge() -> TimeInterval? {
+        syncCachedPositionsFromRuntime()
         guard hasMedia, let cacheEnd = cachedDemuxerCacheEndTime, cacheEnd.isFinite, cacheEnd > 0 else {
             return nil
         }
@@ -2801,6 +2992,11 @@ nonisolated struct MPVStartupMilestones {
         let target = min(max(progress, 0), 1) * resolvedDuration
         pendingLiveScrubTarget = target
         cachedCurrentTime = target
+        cachedRenderedVideoTime = nil
+        hasObservedPlaybackRestart = false
+        #if canImport(Libmpv)
+            runtime?.recordSeekTarget(target, generation: playbackGeneration)
+        #endif
         guard !isLiveScrubInFlight else { return }
         dispatchNextLiveScrub()
     }
@@ -2815,6 +3011,11 @@ nonisolated struct MPVStartupMilestones {
         wantsPlayback = false
         isEOFReached = false
         cachedCurrentTime = target
+        cachedRenderedVideoTime = nil
+        hasObservedPlaybackRestart = false
+        #if canImport(Libmpv)
+            runtime?.recordSeekTarget(target, generation: generation)
+        #endif
         publishPlaybackState(.buffering)
 
         #if canImport(Libmpv)
@@ -2839,12 +3040,23 @@ nonisolated struct MPVStartupMilestones {
         }
     }
 
+    var currentBufferAheadSeconds: Double? {
+        syncCachedPositionsFromRuntime()
+        guard let cacheEnd = cachedDemuxerCacheEndTime, cacheEnd.isFinite, cacheEnd >= 0 else {
+            return nil
+        }
+        let current = cachedCurrentTime ?? 0
+        let safeCurrent = current.isFinite && current >= 0 ? current : 0
+        return max(0, cacheEnd - safeCurrent)
+    }
+
     func snapshot(durationHint: TimeInterval?) -> PlayerPlaybackSnapshot {
+        syncCachedPositionsFromRuntime()
         let resolvedDuration = effectiveDuration(durationHint: durationHint)
         let isActivelyPlaying = !isStopped && hasFileLoaded && !isMPVPaused && !isPausedForCache && !isCoreIdle
         return PlayerPlaybackSnapshot(
             currentTime: cachedCurrentTime,
-            renderedVideoTime: cachedRenderedVideoTime ?? cachedCurrentTime,
+            renderedVideoTime: cachedRenderedVideoTime,
             requiresRenderedVideoTimeForRecovery: false,
             duration: resolvedDuration > 0 ? resolvedDuration : durationHint,
             isPlaying: isActivelyPlaying,
@@ -2859,7 +3071,8 @@ nonisolated struct MPVStartupMilestones {
     }
 
     func currentRenderedVideoTime() -> TimeInterval? {
-        cachedRenderedVideoTime ?? cachedCurrentTime
+        syncCachedPositionsFromRuntime()
+        return cachedRenderedVideoTime
     }
 
     func currentVideoFrameImage() -> UIImage? {
@@ -2992,6 +3205,7 @@ nonisolated struct MPVStartupMilestones {
                     publishPlaybackState(.failed(DASHAudioRecovery.exhausted))
                 }
             case .fileLoaded:
+                syncCachedPositionsFromRuntime()
                 startupMilestones?.record(.fileLoaded, at: CACurrentMediaTime())
                 hasFileLoaded = true
                 hasFailedCurrentMedia = false
@@ -3016,18 +3230,16 @@ nonisolated struct MPVStartupMilestones {
                 shouldFlushSurfaceResizeReconfig = true
 
             case .videoReconfig:
+                syncCachedPositionsFromRuntime()
                 startupMilestones?.record(.videoReconfigured, at: CACurrentMediaTime())
-                if hasFileLoaded, !isVideoSurfaceSuspendedForBackgroundPlayback {
-                    cachedRenderedVideoTime = cachedCurrentTime ?? cachedRenderedVideoTime
-                }
                 shouldFlushSurfaceResizeReconfig = true
 
-            case .playbackRestart:
+            case let .playbackRestart(epoch):
+                guard acceptsPositionEvent(epoch) else { continue }
                 hasObservedPlaybackRestart = true
-                if hasFileLoaded {
-                    let current = cachedCurrentTime ?? 0
-                    cachedRenderedVideoTime = current
-                    reportFirstFrameIfNeeded(at: current)
+                syncCachedPositionsFromRuntime()
+                if hasFileLoaded, let observed = cachedRenderedVideoTime {
+                    reportFirstFrameIfNeeded(at: observed)
                 }
                 shouldSyncState = true
                 shouldFlushSurfaceResizeReconfig = true
@@ -3094,8 +3306,8 @@ nonisolated struct MPVStartupMilestones {
                 Self.logger.error("mpv playback error code=\(code, privacy: .public) category=\(classifiedReason.category.rawValue, privacy: .public) error=\(redactedMessage, privacy: .public)")
                 publishPlaybackState(.failed(redactedMessage))
 
-            case let .timePos(seconds):
-                guard seconds.isFinite, seconds >= 0 else { continue }
+            case let .timePos(seconds, epoch):
+                guard acceptsPositionEvent(epoch), seconds.isFinite, seconds >= 0 else { continue }
                 let previous = cachedCurrentTime
                 cachedCurrentTime = seconds
                 if hasFileLoaded, !isMPVPaused || hasObservedPlaybackRestart {
@@ -3375,10 +3587,12 @@ nonisolated struct MPVStartupMilestones {
     private func reportFirstFrameIfNeeded(at time: TimeInterval) {
         guard !didReportFirstFrame, !isStopped else { return }
         didReportFirstFrame = true
+        #if canImport(Libmpv)
+            runtime?.markFirstFrameReported(generation: playbackGeneration)
+        #endif
         let frameAt = CACurrentMediaTime()
         let sawPlaybackRestart = hasObservedPlaybackRestart
         let safeTime = time.isFinite && time >= 0 ? time : 0
-        cachedRenderedVideoTime = safeTime
         onLoadingProgressChange?(1.0)
         onFirstFrame?(safeTime)
         emitAndClearStartupMilestones(
@@ -3388,12 +3602,12 @@ nonisolated struct MPVStartupMilestones {
     }
 
     private func startMPVPlaybackNow() {
-        guard hasMedia, wantsPlayback, !hasFailedCurrentMedia, !isAwaitingAudioSessionActivation else { return }
+        guard canActivatePlaybackAudio, hasMedia, wantsPlayback, !hasFailedCurrentMedia, !isAwaitingAudioSessionActivation else { return }
+        applyAudioStateToMPV()
         guard !isWaitingForExternalAudio else {
             publishPlaybackState(.buffering)
             return
         }
-        applyAudioStateToMPV()
         #if canImport(Libmpv)
             startupMilestones?.record(.unpauseRequested, at: CACurrentMediaTime())
             runtime?.setPaused(false)
@@ -3488,7 +3702,33 @@ nonisolated struct MPVStartupMilestones {
         return max(time, 0)
     }
 
+    private func acceptsPositionEvent(_ epoch: UInt64) -> Bool {
+        #if canImport(Libmpv)
+            guard let state = runtime?.latestPositionSnapshot(forGeneration: playbackGeneration) else { return false }
+            return state.seekGeneration == epoch && state.requestedSeekTarget == nil
+        #else
+            return false
+        #endif
+    }
+
+    private func syncCachedPositionsFromRuntime() {
+        #if canImport(Libmpv)
+            guard let runtime, !isStopped else { return }
+            guard let latest = runtime.latestPositionSnapshot(forGeneration: playbackGeneration) else { return }
+            if let timePos = latest.visibleTimePos {
+                cachedCurrentTime = timePos
+                if hasFileLoaded, !isMPVPaused || hasObservedPlaybackRestart {
+                    cachedRenderedVideoTime = timePos
+                }
+            }
+            if let cacheEnd = latest.latestDemuxerCacheTime, cacheEnd.isFinite, cacheEnd >= 0 {
+                cachedDemuxerCacheEndTime = cacheEnd
+            }
+        #endif
+    }
+
     private func currentBufferedRanges() -> [PlayerBufferedRange] {
+        syncCachedPositionsFromRuntime()
         guard let cacheEnd = cachedDemuxerCacheEndTime, cacheEnd.isFinite, cacheEnd > 0 else {
             return []
         }
@@ -3528,10 +3768,9 @@ nonisolated struct MPVStartupMilestones {
                 guard let self, !self.isStopped, self.audioSessionActivationGeneration == generation else {
                     return false
                 }
-                if !isReturningSynchronously, let viewModel = self.viewModel {
-                    let isActive = ActivePlaybackCoordinator.shared.isActive(viewModel)
-                    if !isActive { self.isAwaitingAudioSessionActivation = false }
-                    return isActive
+                guard self.canActivatePlaybackAudio, self.wantsPlayback else {
+                    self.isAwaitingAudioSessionActivation = false
+                    return false
                 }
                 return true
             },
@@ -3545,10 +3784,10 @@ nonisolated struct MPVStartupMilestones {
         isReturningSynchronously = false
     }
 
-    private func deactivateAudioSessionIfPossible() {
+    private func deactivateAudioSessionIfPossible(immediate: Bool = false) {
         guard let viewModel, ActivePlaybackCoordinator.shared.isActive(viewModel) else { return }
         let sampleID = viewModel.manualPauseAudioDeactivationSampleID
-        audioSession.deactivate { [weak viewModel] milliseconds, succeeded in
+        audioSession.deactivate(immediate: immediate || sampleID != nil) { [weak viewModel] milliseconds, succeeded in
             guard let sampleID else { return }
             viewModel?.recordManualPauseAudioDeactivation(
                 milliseconds: milliseconds, succeeded: succeeded, sampleID: sampleID)

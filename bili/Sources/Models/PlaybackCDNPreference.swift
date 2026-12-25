@@ -91,9 +91,14 @@ enum PlaybackCDNGroup: String, CaseIterable, Identifiable, Sendable {
 
 enum PlaybackCDNPreference: String, CaseIterable, Identifiable, Codable, Sendable {
     case automatic, baseURL, backupURL, custom
-    case ali, alib, alio1, cos, cosb, coso1, hw, hwb, hwo1, hw08c, hw08h, hw08ct, tfHW, tfTX
+    case ali, alib, alio1, cos, cosb, coso1, hw, hwb, hwo1, hw08c, hw08h, hw08ct, tfHW, tfTX, bd
     case akamai, aliov, cosov, hwov, hkBCache
     nonisolated static let customHostStorageKey = "cc.bili.playback.customCDNHost.v1"
+    nonisolated private static let defaultAkamaiHost = "upos-hz-mirrorakam.akamaized.net"
+    nonisolated static let akamaiSignedHosts: Set<String> = [
+        defaultAkamaiHost,
+        "upos-bstar1-mirrorakam.akamaized.net",
+    ]
     nonisolated private static let hostSpecs: [Self: (title: String, host: String, group: PlaybackCDNGroup)] = [
         .ali: ("阿里云 ali", "upos-sz-mirrorali.bilivideo.com", .domestic),
         .alib: ("阿里云 alib", "upos-sz-mirroralib.bilivideo.com", .domestic),
@@ -109,7 +114,8 @@ enum PlaybackCDNPreference: String, CaseIterable, Identifiable, Codable, Sendabl
         .hw08ct: ("华为云 08ct", "upos-sz-mirror08ct.bilivideo.com", .domestic),
         .tfHW: ("华为云 tf_hw", "upos-tf-all-hw.bilivideo.com", .domestic),
         .tfTX: ("腾讯云 tf_tx", "upos-tf-all-tx.bilivideo.com", .domestic),
-        .akamai: ("Akamai 海外", "upos-hz-mirrorakam.akamaized.net", .overseas),
+        .bd: ("百度云 bd", "upos-sz-mirrorbd.bilivideo.com", .domestic),
+        .akamai: ("Akamai 海外", defaultAkamaiHost, .overseas),
         .aliov: ("阿里云海外 aliov", "upos-sz-mirroraliov.bilivideo.com", .overseas),
         .cosov: ("腾讯云海外 cosov", "upos-sz-mirrorcosov.bilivideo.com", .overseas),
         .hwov: ("华为云海外 hwov", "upos-sz-mirrorhwov.bilivideo.com", .overseas),
@@ -133,6 +139,7 @@ enum PlaybackCDNPreference: String, CaseIterable, Identifiable, Codable, Sendabl
         case .ali, .alib, .alio1: "阿里云 CDN"
         case .cos, .cosb, .coso1, .tfTX: "腾讯云 CDN"
         case .hw, .hwb, .hwo1, .hw08c, .hw08h, .hw08ct, .tfHW: "华为云 CDN"
+        case .bd: "百度云 CDN"
         case .akamai: "Akamai 海外（原样使用接口签名链接，不跨 Host 改写）"
         case .aliov, .cosov, .hwov, .hkBCache: "海外或跨境 CDN"
         }
@@ -153,11 +160,21 @@ enum PlaybackCDNPreference: String, CaseIterable, Identifiable, Codable, Sendabl
         }
     }
     nonisolated var isOverseas: Bool { group == .overseas }
-    nonisolated var requiresIntactSignedHost: Bool { self == .akamai }
+    nonisolated var requiresIntactSignedHost: Bool {
+        self == .akamai || (self == .custom && host?.isSignedAkamaiHost == true)
+    }
+    nonisolated func matchesHost(_ candidate: String?) -> Bool {
+        guard let candidate else { return false }
+        return self == .akamai ? candidate.isSignedAkamaiHost : candidate.lowercased() == host
+    }
+    /// Use the actual supplied host for both probe DNS resolution and the original signed request.
+    nonisolated func matchingPlaybackURL(in candidates: [URL]) -> URL? {
+        candidates.first { matchesHost($0.host) }
+    }
     nonisolated static func preferences(in group: PlaybackCDNGroup) -> [PlaybackCDNPreference] {
         switch group {
         case .smart: [.automatic, .backupURL, .baseURL]
-        case .domestic: [.ali, .alio1, .cos, .coso1, .hw, .hwo1, .hw08c, .hw08h, .tfHW, .tfTX, .alib, .cosb, .hwb,
+        case .domestic: [.ali, .alio1, .cos, .coso1, .hw, .hwo1, .hw08c, .hw08h, .bd, .tfHW, .tfTX, .alib, .cosb, .hwb,
             .hw08ct]
         case .overseas: [.hkBCache, .aliov, .cosov, .hwov, .akamai]
         case .custom: [.custom]
@@ -201,14 +218,19 @@ enum PlaybackCDNPreference: String, CaseIterable, Identifiable, Codable, Sendabl
         case .automatic: ordered = Self.automaticCleanOrderedURLs(candidates: candidates)
         case .baseURL: ordered = candidates
         case .backupURL: ordered = Self.cleanBackupURLs(primary: primary, backups: backups)
-        case .akamai: ordered = Self.intactSignedHostURLs(host: Self.akamai.host, candidates: candidates)
-        default: ordered = host.map { Self.manualHostURLs(host: $0, candidates: candidates) } ?? candidates
+        default:
+            if requiresIntactSignedHost {
+                ordered = intactSignedHostURLs(candidates: candidates)
+            } else {
+                ordered = host.map { Self.manualHostURLs(host: $0, candidates: candidates) } ?? candidates
+            }
         }
         let compatibleOrder: [URL]
         if let explicitHost = host?.lowercased(),
             CellularBiliTrafficCompatibility.classify(host: explicitHost) == .external {
-            let explicitMatches = ordered.filter { $0.host?.lowercased() == explicitHost }
-            let tail = ordered.filter { $0.host?.lowercased() != explicitHost }
+            let matchesExplicit: (URL) -> Bool = { matchesHost($0.host) }
+            let explicitMatches = ordered.filter(matchesExplicit)
+            let tail = ordered.filter { !matchesExplicit($0) }
             let prioritizedTail = CellularBiliTrafficCompatibility.prioritizedURLs(tail,
                 isCellularNetwork: isCellularNetwork)
             compatibleOrder = (explicitMatches + prioritizedTail).removingDuplicates()
@@ -257,19 +279,16 @@ enum PlaybackCDNPreference: String, CaseIterable, Identifiable, Codable, Sendabl
         }
         return backupFirst
     }
-    nonisolated private static func intactSignedHostURLs(host: String?, candidates: [URL]) -> [URL] {
-        guard let targetHost = host?.lowercased() else { return candidates }
-        let matched = candidates.filter { $0.host?.lowercased() == targetHost }
+    nonisolated private func intactSignedHostURLs(candidates: [URL]) -> [URL] {
+        let matched = candidates.filter { matchesHost($0.host) }
         return matched.isEmpty ? candidates : (matched + candidates).removingDuplicates()
     }
     nonisolated private static func manualHostURLs(host: String, candidates: [URL]) -> [URL] {
-        var akamaiFallback, mcdnResource, upgcxcodeFallback: URL?
-        for url in candidates {
-            if url.isRewritableBiliMirrorURL {
+        var mcdnResource, upgcxcodeFallback: URL?
+        for url in candidates where !url.isAkamaiHost {
+            if url.isBiliMirrorURL {
                 if url.hasMCDNQuery {
                     upgcxcodeFallback = upgcxcodeFallback ?? url
-                } else if url.isAkamaiHost {
-                    akamaiFallback = akamaiFallback ?? url
                 } else if let rewritten = url.rewritingHost(host) {
                     return ([rewritten] + candidates).removingDuplicates()
                 }
@@ -283,13 +302,14 @@ enum PlaybackCDNPreference: String, CaseIterable, Identifiable, Codable, Sendabl
                 return ([rewritten] + candidates).removingDuplicates()
             }
         }
-        if let rewritten = upgcxcodeFallback?.rewritingHost(host) ?? mcdnResource?.proxiedTFURL
-            ?? akamaiFallback?.rewritingHost(host) { return ([rewritten] + candidates).removingDuplicates() }
+        if let rewritten = upgcxcodeFallback?.rewritingHost(host) ?? mcdnResource?.proxiedTFURL {
+            return ([rewritten] + candidates).removingDuplicates()
+        }
         return candidates
     }
     nonisolated private static func pcdnRescueURL(from candidates: [URL], fallbackHost: String) -> URL? {
         var upgcxcodeFallback, mcdnResource: URL?
-        for url in candidates {
+        for url in candidates where !url.isAkamaiHost {
             if url.isSZBDYDURL, let rewritten = url.rewritingSZBDYDURL(fallbackHost: fallbackHost) { return rewritten }
             if url.isMCDNResourceURL {
                 mcdnResource = mcdnResource ?? url
@@ -301,8 +321,10 @@ enum PlaybackCDNPreference: String, CaseIterable, Identifiable, Codable, Sendabl
 
 extension URL {
     fileprivate nonisolated var isUPGCXCodeURL: Bool { path.contains("/upgcxcode/") }
-    fileprivate nonisolated var isAkamaiHost: Bool { host?.lowercased() == PlaybackCDNPreference.akamai.host }
-    fileprivate nonisolated var isCleanBiliMirrorURL: Bool { isRewritableBiliMirrorURL && !hasMCDNQuery }
+    fileprivate nonisolated var isAkamaiHost: Bool {
+        host?.isSignedAkamaiHost == true
+    }
+    fileprivate nonisolated var isCleanBiliMirrorURL: Bool { isBiliMirrorURL && !hasMCDNQuery }
     fileprivate nonisolated var isIPorMCDNHost: Bool {
         guard let host = host?.lowercased() else { return false }
         return host.contains(".mcdn.bilivideo.") || Self.isIPv4LiteralHost(host)
@@ -327,7 +349,7 @@ extension URL {
             || isBadMirrorOr302Host
     }
     fileprivate nonisolated var isPCDNOrMCDNURL: Bool { isMCDNResourceURL || isMCDNHost || hasMCDNQuery || isSZBDYDURL }
-    fileprivate nonisolated var isRewritableBiliMirrorURL: Bool {
+    fileprivate nonisolated var isBiliMirrorURL: Bool {
         guard isUPGCXCodeURL, let host = host?.lowercased(), host.isKnownBiliMediaCDNHost, !isBadMirrorOr302Host else {
             return false
         }
@@ -445,6 +467,7 @@ extension URL {
         return true
     }
     fileprivate nonisolated func rewritingHost(_ host: String) -> URL? {
+        guard !isAkamaiHost, !host.isSignedAkamaiHost else { return nil }
         if Self.isCleanHostToken(host) {
             let raw = absoluteString
             if let schemeSep = raw.range(of: "://") {
@@ -488,6 +511,7 @@ extension URL {
             let existingAuthority = raw[authorityStart..<authorityEnd]
             let resolvedHost =
                 (fastSourceHost.map(String.init).flatMap { $0.isEmpty ? nil : $0 }) ?? fallbackHost
+            guard !resolvedHost.isSignedAkamaiHost else { return nil }
             if !existingAuthority.utf8.contains(0x40), Self.isCleanHostToken(resolvedHost) {
                 var rebuilt = String()
                 rebuilt.reserveCapacity(12 + resolvedHost.utf8.count + raw[authorityEnd...].utf8.count)
@@ -504,14 +528,18 @@ extension URL {
         }?.value
         components.scheme = "https"
         components.host = sourceHost?.isEmpty == false ? sourceHost : fallbackHost
+        guard components.host?.isSignedAkamaiHost != true else { return nil }
         components.port = 443
         return components.url
     }
 }
 
 extension String {
+    fileprivate nonisolated var isSignedAkamaiHost: Bool {
+        PlaybackCDNPreference.akamaiSignedHosts.contains(lowercased())
+    }
     fileprivate nonisolated var isKnownBiliMediaCDNHost: Bool {
-        contains(".bilivideo.") || contains(".acgvideo.") || contains(".akamaized.")
+        contains(".bilivideo.") || contains(".acgvideo.") || isSignedAkamaiHost
             || hasSuffix(".edge.mountaintoys.cn")
     }
 }

@@ -3,12 +3,21 @@ import Foundation
 
 // MARK: - Signatures & Row/Reply Models
 
-nonisolated struct DynamicCommentListSignature: Equatable {
-    let items: [DynamicCommentSignature]
+nonisolated struct DynamicCommentListSignature: Equatable, Sendable {
+    private(set) var items: [DynamicCommentSignature]
     init(_ comments: [Comment]) { items = comments.map(DynamicCommentSignature.init) }
+    init(items: [DynamicCommentSignature]) { self.items = items }
+    mutating func append(signatures: [DynamicCommentSignature]) {
+        guard !signatures.isEmpty else { return }
+        items.append(contentsOf: signatures)
+    }
+    mutating func replace(at index: Int, with comment: Comment) {
+        guard items.indices.contains(index) else { return }
+        items[index] = DynamicCommentSignature(comment)
+    }
 }
 
-nonisolated struct DynamicCommentSignature: Equatable {
+nonisolated struct DynamicCommentSignature: Equatable, Sendable {
     let id: Int
     let parentID, dialogID: Int?
     let authorName, avatar, message: String?
@@ -32,7 +41,7 @@ nonisolated struct DynamicCommentSignature: Equatable {
     }
 }
 
-nonisolated struct DynamicCommentReplyPreviewSignature: Equatable {
+nonisolated struct DynamicCommentReplyPreviewSignature: Equatable, Sendable {
     let id: Int
     let authorName, message: String?
     init(_ comment: Comment) {
@@ -42,7 +51,7 @@ nonisolated struct DynamicCommentReplyPreviewSignature: Equatable {
     }
 }
 
-struct DynamicCommentRowItem: Identifiable, Equatable {
+nonisolated struct DynamicCommentRowItem: Identifiable, Equatable, Sendable {
     let id: Int
     let comment: Comment
     let display: DynamicCommentRowDisplayModel
@@ -53,7 +62,7 @@ struct DynamicCommentRowItem: Identifiable, Equatable {
     }
 }
 
-struct DynamicCommentRowDisplayModel: Equatable {
+nonisolated struct DynamicCommentRowDisplayModel: Equatable, Sendable {
     let authorName: String
     let authorOwner: VideoOwner?
     let avatarURLString: String?
@@ -64,7 +73,8 @@ struct DynamicCommentRowDisplayModel: Equatable {
     let visibleReplyCount: Int
     let pictures: [DynamicImageItem]
     init(comment: Comment) {
-        authorName = comment.member?.uname?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "未知用户"
+        let trimmedName = comment.member?.uname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        authorName = trimmedName.isEmpty ? "未知用户" : trimmedName
         authorOwner = comment.member?.videoOwner
         avatarURLString = comment.member?.avatar
         isVIPAuthor = comment.member?.hasVIPNicknameColor ?? false
@@ -660,9 +670,17 @@ extension Array where Element == Comment {
 
 nonisolated enum DynamicCommentRefreshOutcome: Equatable, Sendable { case refreshed, superseded, failed }
 
+private nonisolated struct DynamicPreparedCommentBatch: Sendable {
+    let addedComments: [Comment]
+    let rowItems: [DynamicCommentRowItem]
+    let signatures: [DynamicCommentSignature]
+}
+
 @MainActor final class DynamicCommentsViewModel: ObservableObject {
     private(set) var comments: [Comment] = [] {
         didSet {
+            guard !isApplyingIncrementalCommentMutation else { return }
+            commentIDSet = Set(comments.map(\.id))
             let nextSignature = DynamicCommentListSignature(comments)
             guard nextSignature != commentItemsSignature else { return }
             commentItemsSignature = nextSignature
@@ -684,6 +702,8 @@ nonisolated enum DynamicCommentRefreshOutcome: Equatable, Sendable { case refres
     private var cursor = ""
     private var commentsEnd = false
     private var commentItemsSignature = DynamicCommentListSignature([])
+    private var commentIDSet: Set<Int> = []
+    private var isApplyingIncrementalCommentMutation = false
     private let replyPreviewHydrator = CommentReplyPreviewHydrator()
     private var commentMediaPrefetchTask: Task<Void, Never>?
     private var loadGeneration = 0
@@ -917,13 +937,29 @@ nonisolated enum DynamicCommentRefreshOutcome: Equatable, Sendable { case refres
                     BiliCommentFirstPageCache.shared.store(
                         page, oid: oid, type: type, sort: sort, accountIdentity: accountIdentity)
                 }
-                let filteredPageComments = applyCommentFilter(pageComments, policy: filterPolicy)
+                let filteredPageComments: [Comment]
                 if replacesExistingComments {
-                    if !filteredPageComments.isEmpty || comments.isEmpty {
-                        comments = filteredPageComments.uniqueByCommentID()
+                    let filtered = applyCommentFilter(pageComments, policy: filterPolicy)
+                    filteredPageComments = filtered
+                    if !filtered.isEmpty || comments.isEmpty {
+                        comments = filtered.uniqueByCommentID()
                     }
                 } else {
-                    appendUniqueComments(filteredPageComments)
+                    let activePolicy = filterPolicy
+                    let existingIDs = commentIDSet
+                    let existingCount = comments.count
+                    let preparedBatch = await Self.prepareCommentBatch(
+                        from: pageComments, existingIDs: existingIDs, policy: activePolicy)
+                    guard generation == loadGeneration else { return .superseded }
+                    try Task.checkCancellation()
+                    if filterPolicy == activePolicy, comments.count == existingCount {
+                        filteredPageComments = preparedBatch.addedComments
+                        appendPreparedComments(preparedBatch)
+                    } else {
+                        let filtered = applyCommentFilter(pageComments, policy: filterPolicy)
+                        filteredPageComments = filtered
+                        appendUniqueComments(filtered)
+                    }
                 }
                 if isInitialPage {
                     schedulePinnedLotteryDynamicVerificationIfNeeded(for: filteredPageComments, generation: generation)
@@ -1016,9 +1052,93 @@ nonisolated enum DynamicCommentRefreshOutcome: Equatable, Sendable { case refres
             _ = await (avatarsTask, emotesTask)
         }
     }
+    private nonisolated static func prepareCommentBatch(
+        from pageComments: [Comment], existingIDs: Set<Int>, policy: BiliCommentFilterPolicy
+    ) async -> DynamicPreparedCommentBatch {
+        await Task.detached(priority: .userInitiated) {
+            var filtered = policy.filter(pageComments)
+            if policy.blocksPinnedLotteryComments {
+                filtered = filtered.filter { comment in
+                    !(comment.isPinned && BiliAPIClient.cachedPinnedLotteryDynamicVerdict(for: comment) == true)
+                }
+            }
+            var seen = existingIDs
+            var addedComments: [Comment] = []
+            var rowItems: [DynamicCommentRowItem] = []
+            var signatures: [DynamicCommentSignature] = []
+            addedComments.reserveCapacity(filtered.count)
+            rowItems.reserveCapacity(filtered.count)
+            signatures.reserveCapacity(filtered.count)
+            for comment in filtered where seen.insert(comment.id).inserted {
+                addedComments.append(comment)
+                rowItems.append(DynamicCommentRowItem(comment: comment))
+                signatures.append(DynamicCommentSignature(comment))
+            }
+            return DynamicPreparedCommentBatch(
+                addedComments: addedComments, rowItems: rowItems, signatures: signatures)
+        }.value
+    }
+    private func appendPreparedComments(_ batch: DynamicPreparedCommentBatch) {
+        guard !batch.addedComments.isEmpty else { return }
+        guard batch.rowItems.count == batch.addedComments.count,
+            batch.signatures.count == batch.addedComments.count
+        else {
+            appendUniqueComments(batch.addedComments)
+            return
+        }
+        var addedComments: [Comment] = []
+        var addedItems: [DynamicCommentRowItem] = []
+        var addedSignatures: [DynamicCommentSignature] = []
+        addedComments.reserveCapacity(batch.addedComments.count)
+        addedItems.reserveCapacity(batch.rowItems.count)
+        addedSignatures.reserveCapacity(batch.signatures.count)
+        for index in batch.addedComments.indices {
+            let comment = batch.addedComments[index]
+            if commentIDSet.insert(comment.id).inserted {
+                addedComments.append(comment)
+                addedItems.append(batch.rowItems[index])
+                addedSignatures.append(batch.signatures[index])
+            }
+        }
+        guard !addedComments.isEmpty else { return }
+        isApplyingIncrementalCommentMutation = true
+        comments.append(contentsOf: addedComments)
+        isApplyingIncrementalCommentMutation = false
+        commentItemsSignature.append(signatures: addedSignatures)
+        commentItems.append(contentsOf: addedItems)
+    }
     private func appendUniqueComments(_ more: [Comment]) {
-        var seen = Set(comments.map(\.id))
-        comments.append(contentsOf: more.filter { seen.insert($0.id).inserted })
+        guard !more.isEmpty else { return }
+        var addedComments: [Comment] = []
+        var addedItems: [DynamicCommentRowItem] = []
+        var addedSignatures: [DynamicCommentSignature] = []
+        addedComments.reserveCapacity(more.count)
+        addedItems.reserveCapacity(more.count)
+        addedSignatures.reserveCapacity(more.count)
+        for comment in more where commentIDSet.insert(comment.id).inserted {
+            addedComments.append(comment)
+            addedItems.append(DynamicCommentRowItem(comment: comment))
+            addedSignatures.append(DynamicCommentSignature(comment))
+        }
+        guard !addedComments.isEmpty else { return }
+        isApplyingIncrementalCommentMutation = true
+        comments.append(contentsOf: addedComments)
+        isApplyingIncrementalCommentMutation = false
+        commentItemsSignature.append(signatures: addedSignatures)
+        commentItems.append(contentsOf: addedItems)
+    }
+    private func replaceCommentIncrementally(at index: Int, with updated: Comment) {
+        guard comments.indices.contains(index), commentItems.indices.contains(index),
+            commentItemsSignature.items.indices.contains(index)
+        else {
+            if comments.indices.contains(index) { comments[index] = updated }
+            return
+        }
+        isApplyingIncrementalCommentMutation = true
+        comments[index] = updated
+        isApplyingIncrementalCommentMutation = false
+        commentItemsSignature.replace(at: index, with: updated)
+        commentItems[index] = DynamicCommentRowItem(comment: updated)
     }
     private func fetchCommentsWithTimeout(
         oid: String, type: Int, cursor: String, sort: CommentSort, cookieHeader: String? = nil
@@ -1058,7 +1178,7 @@ nonisolated enum DynamicCommentRefreshOutcome: Equatable, Sendable { case refres
             guard !previewSlice.isEmpty, let index = self.comments.firstIndex(where: { $0.id == latestComment.id })
             else { return }
             let updated = self.comments[index].withReplies(previewSlice)
-            if updated != self.comments[index] { self.comments[index] = updated }
+            if updated != self.comments[index] { self.replaceCommentIncrementally(at: index, with: updated) }
         }
     }
 }

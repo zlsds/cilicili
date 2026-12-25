@@ -741,7 +741,8 @@ extension BiliAPIClient {
         let context = await playbackAPIRequestContext()
         let requestedQuality = preferredQuality ?? context.effectivePreferredVideoQuality ?? qn
         let streamSource = context.playbackStreamSourcePreference
-        let keys = try await fetchWBIKeys(priority: URLSessionTask.highPriority)
+        var keys = try await fetchWBIKeys(priority: URLSessionTask.highPriority)
+        var didRefreshWBIForRiskControl = false
         let referer =
             epID.map { "https://www.bilibili.com/bangumi/play/ep\($0)" }
             ?? seasonID.map { "https://www.bilibili.com/bangumi/play/ss\($0)" }
@@ -759,11 +760,24 @@ extension BiliAPIClient {
                 if let videoCodecid = codecPreference.videoCodecid(requestedQuality: requestedQuality) {
                     query["video_codecid"] = videoCodecid
                 }
-                let response: BiliResponse<PgcPlayURLResult> = try await get(
-                    base: baseURL, path: "/pgc/player/web/v2/playurl", query: WBISigner.sign(query, keys: keys),
-                    referer: referer, userAgent: userAgent(for: streamSource), cookieHeader: context.cookieHeader,
-                    cachePolicy: .reloadIgnoringLocalCacheData, priority: URLSessionTask.highPriority)
-                try response.checkCode()
+                let response: BiliResponse<PgcPlayURLResult>
+                do {
+                    let initialResponse: BiliResponse<PgcPlayURLResult> = try await get(
+                        base: baseURL, path: "/pgc/player/web/v2/playurl", query: WBISigner.sign(query, keys: keys),
+                        referer: referer, userAgent: userAgent(for: streamSource), cookieHeader: context.cookieHeader,
+                        cachePolicy: .reloadIgnoringLocalCacheData, priority: URLSessionTask.highPriority)
+                    try initialResponse.checkCode()
+                    response = initialResponse
+                } catch where !didRefreshWBIForRiskControl && Self.isWBIRiskControlError(error) {
+                    didRefreshWBIForRiskControl = true
+                    keys = try await refreshWBIKeysAfterRiskControl()
+                    let retriedResponse: BiliResponse<PgcPlayURLResult> = try await get(
+                        base: baseURL, path: "/pgc/player/web/v2/playurl", query: WBISigner.sign(query, keys: keys),
+                        referer: referer, userAgent: userAgent(for: streamSource), cookieHeader: context.cookieHeader,
+                        cachePolicy: .reloadIgnoringLocalCacheData, priority: URLSessionTask.highPriority)
+                    try retriedResponse.checkCode()
+                    response = retriedResponse
+                }
                 guard let data = response.payload?.videoInfo else { throw BiliAPIError.missingPayload }
                 if let code = data.code, code != 0 { throw BiliAPIError.api(code: code, message: data.message) }
                 if data.playVariants.isEmpty {
@@ -1300,11 +1314,15 @@ extension BiliAPIClient {
         allowsCodecFallbackAfterAnyError: Bool = false) async throws -> PlayURLData {
         let ordered = codecPreferences.flatMap { $0.isEmpty ? nil : $0 }
             ?? PlayURLCodecPreference.extendedPlaybackOrder(requestedQuality: requestedQuality)
+        var activeKeys = keys
+        var didRefreshWBIForRiskControl = false
         var lastError: Error?
         var bestFallbackData: PlayURLData?
         for codecPreference in ordered {
             let stage = "\(stagePrefix)\(codecPreference.stageSuffix)"
             do {
+                let currentKeys = activeKeys
+                let allowRiskRefresh = !didRefreshWBIForRiskControl
                 let data = try await runCachedPlayURLStage(
                     stage, bvid: bvid, cid: cid, qn: requestedQuality,
                     cookieMode: "\(cookieModePrefix)-\(codecPreference.rawValue)", credentialVersion: credentialVersion,
@@ -1312,15 +1330,31 @@ extension BiliAPIClient {
                 ) { [self] in
                     let query = Self.playURLQuery(bvid: bvid, cid: cid, qn: requestedQuality,
                         streamSource: streamSource, codecPreference: codecPreference, tryLook: tryLook)
-                    let response: BiliResponse<PlayURLData> = try await get(
-                        base: baseURL, path: "/x/player/wbi/playurl", query: WBISigner.sign(query, keys: keys),
-                        referer: referer, userAgent: userAgent(for: streamSource), cookieHeader: cookieHeader,
-                        cachePolicy: .reloadIgnoringLocalCacheData, priority: priority)
-                    let base = try requirePlayURLData(response, requirePlayablePayload: true)
+                    let base: PlayURLData
+                    do {
+                        let response: BiliResponse<PlayURLData> = try await get(
+                            base: baseURL, path: "/x/player/wbi/playurl", query: WBISigner.sign(query, keys: currentKeys),
+                            referer: referer, userAgent: userAgent(for: streamSource), cookieHeader: cookieHeader,
+                            cachePolicy: .reloadIgnoringLocalCacheData, priority: priority)
+                        base = try requirePlayURLData(response, requirePlayablePayload: true)
+                    } catch where allowRiskRefresh && Self.isWBIRiskControlError(error) {
+                        let refreshedKeys = try await refreshWBIKeysAfterRiskControl()
+                        let retryResponse: BiliResponse<PlayURLData> = try await get(
+                            base: baseURL, path: "/x/player/wbi/playurl", query: WBISigner.sign(query, keys: refreshedKeys),
+                            referer: referer, userAgent: userAgent(for: streamSource), cookieHeader: cookieHeader,
+                            cachePolicy: .reloadIgnoringLocalCacheData, priority: priority)
+                        base = try requirePlayURLData(retryResponse, requirePlayablePayload: true)
+                    }
                     let requested = requiresRequestedQuality
                         ? try requireRequestedQualityIfNeeded(base, requestedQuality: requestedQuality) : base
                     guard codecPreference.accepts(requested) else { throw BiliAPIError.emptyPlayURL }
                     return requested
+                }
+                if allowRiskRefresh, let latestCachedKeys = await state.freshCachedWBIKeys() {
+                    if latestCachedKeys.imgKey != activeKeys.imgKey || latestCachedKeys.subKey != activeKeys.subKey {
+                        activeKeys = latestCachedKeys
+                        didRefreshWBIForRiskControl = true
+                    }
                 }
                 if codecPreference != .hevc {
                     logPlayURLStage(stage, bvid: bvid, cid: cid, start: CACurrentMediaTime(), data: data)
@@ -1342,7 +1376,9 @@ extension BiliAPIClient {
         if let bestFallbackData { return bestFallbackData }
         throw lastError ?? BiliAPIError.emptyPlayURL
     }
-    nonisolated func shouldRefreshWBIKeys(after error: Error) -> Bool { shouldTryAlternatePlayURLCodec(after: error) }
+    nonisolated func shouldRefreshWBIKeys(after error: Error) -> Bool {
+        shouldTryAlternatePlayURLCodec(after: error) || Self.isWBIRiskControlError(error)
+    }
     nonisolated func shouldRetryWBIAnonymously(after error: Error) -> Bool {
         guard let biliError = error as? BiliAPIError else { return false }
         switch biliError {
@@ -2425,12 +2461,20 @@ extension BiliAPIClient {
         do {
             stageTracker.set("keys")
             let keysStart = CACurrentMediaTime()
-            let keys = try await fetchWBIKeys(priority: URLSessionTask.highPriority)
+            var keys = try await fetchWBIKeys(priority: URLSessionTask.highPriority)
             keysElapsed = PlayerMetricsLog.elapsedMilliseconds(since: keysStart)
             stageTracker.set("baseRequest")
-            let initialAttempt = await fetchPiliPlusWBIQualityAttempt(
+            var initialAttempt = await fetchPiliPlusWBIQualityAttempt(
                 bvid: bvid, cid: cid, queryQuality: queryQuality, requestedQuality: requestedQuality, keys: keys,
                 context: context)
+            if !initialAttempt.isSuccessful, let error = initialAttempt.error, Self.isWBIRiskControlError(error) {
+                stageTracker.set("riskControlRefreshKeys")
+                keys = try await refreshWBIKeysAfterRiskControl()
+                stageTracker.set("baseRetryAfter352")
+                initialAttempt = await fetchPiliPlusWBIQualityAttempt(
+                    bvid: bvid, cid: cid, queryQuality: queryQuality, requestedQuality: requestedQuality, keys: keys,
+                    context: context)
+            }
             baseAttempt = initialAttempt
             var selectedAttempt = initialAttempt
             if !initialAttempt.isSuccessful, let error = initialAttempt.error,

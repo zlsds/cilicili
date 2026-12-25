@@ -301,8 +301,41 @@ nonisolated enum BiliURLSessionFactory {
     static let preconnectAPIURL = URL(string: "https://api.bilibili.com/")!
     static let preconnectAppAPIURL = URL(string: "https://app.bilibili.com/")!
     static let sharedMediaDownloadSession: URLSession = makeImageSession()
-    private static let apiURLCache = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 16 * 1024 * 1024,
-        directory: URL.cachesDirectory.appending(path: "BiliAPICache", directoryHint: .isDirectory))
+    static let legacyBiliAPICachePurgedMigrationKey = "cc.bili.migration.biliAPICachePurged.v1"
+    static let apiURLCacheDirectoryURL = URL.cachesDirectory.appending(path: "BiliAPICache", directoryHint: .isDirectory)
+    private static let apiURLCache: URLCache = {
+        purgeLegacyAPICacheIfNeeded()
+        return URLCache(
+            memoryCapacity: 32 * 1024 * 1024, diskCapacity: 16 * 1024 * 1024, directory: apiURLCacheDirectoryURL)
+    }()
+    static func purgeLegacyAPICacheIfNeeded(
+        userDefaults: UserDefaults = .standard,
+        directoryURL: URL = apiURLCacheDirectoryURL,
+        moveDirectory: (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) }
+    ) {
+        guard !userDefaults.bool(forKey: legacyBiliAPICachePurgedMigrationKey) else { return }
+        let trashURL = directoryURL.deletingLastPathComponent().appending(
+            path: "\(directoryURL.lastPathComponent).legacy-purge-\(UUID().uuidString)",
+            directoryHint: .isDirectory)
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: directoryURL.path)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            userDefaults.set(true, forKey: legacyBiliAPICachePurgedMigrationKey)
+            return
+        } catch {
+            return
+        }
+        do {
+            try moveDirectory(directoryURL, trashURL)
+        } catch {
+            // URLCache will reuse the live path. Retry migration on the next launch.
+            return
+        }
+        DispatchQueue.global(qos: .utility).async {
+            try? FileManager.default.removeItem(at: trashURL)
+        }
+        userDefaults.set(true, forKey: legacyBiliAPICachePurgedMigrationKey)
+    }
     static let legacyImageURLCacheDirectoryURL = URL.cachesDirectory.appending(
         path: "BiliRemoteImageCache", directoryHint: .isDirectory)
     static let imageURLCache = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 0, directory: nil)
@@ -352,7 +385,7 @@ nonisolated enum BiliURLSessionFactory {
             headers: playbackHeaders(referer: "https://www.bilibili.com/", cookieHeader: nil))
     }
     static func makePlaybackStreamingConfiguration() -> URLSessionConfiguration {
-        makeEphemeralConfig(maxConnections: 8, serviceType: .video, requestTimeout: 4, resourceTimeout: 18,
+        makeEphemeralConfig(maxConnections: 8, serviceType: .video, requestTimeout: 4, resourceTimeout: 180,
             headers: playbackHeaders(referer: "https://www.bilibili.com/", cookieHeader: nil))
     }
     static func makeWebPageStreamingConfiguration() -> URLSessionConfiguration {
@@ -516,7 +549,7 @@ private nonisolated final class BiliWebPagePlayInfoStreamingDelegate: NSObject, 
     private var handlers: [Int: BiliWebPagePlayInfoStreamHandler] = [:]
     override init() {
         delegateQueue = OperationQueue()
-        delegateQueue.maxConcurrentOperationCount = 2
+        delegateQueue.maxConcurrentOperationCount = 1
         delegateQueue.qualityOfService = .userInitiated
         super.init()
     }

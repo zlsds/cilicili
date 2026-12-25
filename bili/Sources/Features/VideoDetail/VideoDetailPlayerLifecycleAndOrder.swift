@@ -1595,6 +1595,7 @@ extension VideoDetailViewModel {
         }
     }
     func resetSponsorBlockSegments() {
+        VideoDetailSponsorBlockComputeState.table.object(forKey: self)?.reset()
         cancelSponsorBlockTask()
         sponsorBlockSegments = []
         sponsorBlockRemoteSegments = []
@@ -1620,7 +1621,10 @@ extension VideoDetailViewModel {
         sponsorBlockTask = nil
         sponsorBlockSubtitleFetchTask?.cancel()
         sponsorBlockSubtitleFetchTask = nil
-        if advancesGeneration { sponsorBlockGeneration += 1 }
+        if advancesGeneration {
+            sponsorBlockGeneration += 1
+            VideoDetailSponsorBlockComputeState.table.object(forKey: self)?.cancelPendingCompute()
+        }
     }
     func updateSponsorBlockViewPoints(_ viewPoints: [VideoViewPoint], forCID cid: Int) {
         guard selectedCID == cid else { return }
@@ -1635,33 +1639,67 @@ extension VideoDetailViewModel {
     }
     func recomputeAndApplySponsorBlockSegments(preservesSkippedIDs: Bool) {
         let config = libraryStore.sponsorBlockConfig
+        let computeState = VideoDetailSponsorBlockComputeState.forViewModel(self)
         guard config.isEnabled else {
+            computeState.cancelPendingCompute()
             if !sponsorBlockSegments.isEmpty {
                 sponsorBlockSegments = []
                 applySponsorBlockSegmentsToPlayer(preservesSkippedIDs: false)
             }
             return
         }
-        let remote = (config.dataSourceMode == .localOnly) ? [] : sponsorBlockRemoteSegments
-        let local: [SponsorBlockSegment]
         if config.dataSourceMode == .remoteOnly {
-            local = []
-        } else {
-            let subtitleCues = subtitleRenderStore.primaryLoadedCuesForSponsorBlock
-                ?? (sponsorBlockSubtitleCueCID == selectedCID ? sponsorBlockLocalSubtitleCues : [])
-            let durationSec = Double(resolvedCommentTimestampDurationSeconds ?? detail.duration ?? 0)
-            let input = LocalSponsorDetectionInput(
-                viewPoints: sponsorBlockViewPoints, comments: comments, subtitleCues: subtitleCues,
-                danmakuItems: danmakuItems, videoDurationSeconds: durationSec,
-                enableChapters: config.localChaptersEnabled, enableComments: config.localCommentsEnabled,
-                enableSubtitles: config.localSubtitlesEnabled, enableDanmaku: config.localDanmakuEnabled)
-            local = LocalSponsorBlockDetector.detect(input: input)
+            computeState.cancelPendingCompute()
+            let merged = LocalSponsorBlockDetector.mergeSegments(
+                remote: sponsorBlockRemoteSegments, local: [], enabledCategories: config.enabledCategories)
+            guard merged != sponsorBlockSegments || !preservesSkippedIDs else { return }
+            sponsorBlockSegments = merged
+            applySponsorBlockSegmentsToPlayer(preservesSkippedIDs: preservesSkippedIDs)
+            return
         }
-        let merged = LocalSponsorBlockDetector.mergeSegments(
-            remote: remote, local: local, enabledCategories: config.enabledCategories)
-        guard merged != sponsorBlockSegments || !preservesSkippedIDs else { return }
-        sponsorBlockSegments = merged
-        applySponsorBlockSegmentsToPlayer(preservesSkippedIDs: preservesSkippedIDs)
+        computeState.pendingPreservesSkippedIDs = computeState.pendingPreservesSkippedIDs && preservesSkippedIDs
+        computeState.computeGeneration &+= 1
+        computeState.computeTask?.cancel()
+        let expectedComputeGen = computeState.computeGeneration
+        let expectedSBGen = sponsorBlockGeneration
+        let expectedCID = selectedCID
+        let remoteSnapshot = (config.dataSourceMode == .localOnly) ? [] : sponsorBlockRemoteSegments
+        let enabledCategories = config.enabledCategories
+        let subtitleCues = subtitleRenderStore.primaryLoadedCuesForSponsorBlock
+            ?? (sponsorBlockSubtitleCueCID == selectedCID ? sponsorBlockLocalSubtitleCues : [])
+        let durationSec = Double(resolvedCommentTimestampDurationSeconds ?? detail.duration ?? 0)
+        let input = LocalSponsorDetectionInput(
+            viewPoints: sponsorBlockViewPoints, comments: comments, subtitleCues: subtitleCues,
+            danmakuItems: danmakuItems, videoDurationSeconds: durationSec,
+            enableChapters: config.localChaptersEnabled, enableComments: config.localCommentsEnabled,
+            enableSubtitles: config.localSubtitlesEnabled, enableDanmaku: config.localDanmakuEnabled)
+        let danmakuRevision = danmakuItemsRevision
+        let previousCache = computeState.cache
+        computeState.computeTask = Task.detached(priority: .utility) { [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled else { return }
+            var nextCache = previousCache
+            let local = nextCache.detect(input: input, danmakuRevision: danmakuRevision)
+            let merged = LocalSponsorBlockDetector.mergeSegments(
+                remote: remoteSnapshot, local: local, enabledCategories: enabledCategories)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, !self.isPlaybackInvalidatedForNavigation,
+                    self.sponsorBlockGeneration == expectedSBGen,
+                    self.selectedCID == expectedCID,
+                    self.libraryStore.sponsorBlockConfig.isEnabled
+                else { return }
+                let state = VideoDetailSponsorBlockComputeState.forViewModel(self)
+                guard state.computeGeneration == expectedComputeGen else { return }
+                state.cache = nextCache
+                state.computeTask = nil
+                let effectivePreservesSkippedIDs = state.pendingPreservesSkippedIDs
+                state.pendingPreservesSkippedIDs = true
+                guard merged != self.sponsorBlockSegments || !effectivePreservesSkippedIDs else { return }
+                self.sponsorBlockSegments = merged
+                self.applySponsorBlockSegmentsToPlayer(preservesSkippedIDs: effectivePreservesSkippedIDs)
+            }
+        }
     }
     func scheduleLocalSponsorSubtitleFetchIfNeeded(cid: Int) {
         guard !isPlaybackInvalidatedForNavigation, selectedCID == cid else { return }
@@ -1688,5 +1726,173 @@ extension VideoDetailViewModel {
                 }
             }
         }
+    }
+}
+
+private nonisolated struct LocalSponsorSignalCache: Sendable {
+    private struct ChaptersKey: Equatable, Sendable {
+        let count: Int
+        let durationBucket: Int
+        let digest: Int
+    }
+    private struct CommentsKey: Equatable, Sendable {
+        let count: Int
+        let durationBucket: Int
+        let digest: Int
+    }
+    private struct SubtitlesKey: Equatable, Sendable {
+        let count: Int
+        let durationBucket: Int
+        let digest: Int
+    }
+    private struct DanmakuKey: Equatable, Sendable {
+        let revision: Int
+        let count: Int
+        let durationBucket: Int
+        let commentJumpHints: [LocalSponsorBlockDetector.CommentJumpHint]
+    }
+
+    private var chaptersKey: ChaptersKey?
+    private var chapterSegments: [SponsorBlockSegment] = []
+    private var commentsKey: CommentsKey?
+    private var commentSegments: [SponsorBlockSegment] = []
+    private var commentJumpHints: [LocalSponsorBlockDetector.CommentJumpHint] = []
+    private var subtitlesKey: SubtitlesKey?
+    private var subtitleSegments: [SponsorBlockSegment] = []
+    private var danmakuKey: DanmakuKey?
+    private var danmakuSegments: [SponsorBlockSegment] = []
+
+    mutating func detect(input: LocalSponsorDetectionInput, danmakuRevision: Int) -> [SponsorBlockSegment] {
+        let durationBucket = Int(input.videoDurationSeconds.rounded())
+        let resolvedChapters: [SponsorBlockSegment]
+        if input.enableChapters {
+            let key = Self.makeChaptersKey(input.viewPoints, durationBucket: durationBucket)
+            if chaptersKey != key {
+                chapterSegments = LocalSponsorBlockDetector.detectFromViewPoints(
+                    input.viewPoints, duration: input.videoDurationSeconds)
+                chaptersKey = key
+            }
+            resolvedChapters = chapterSegments
+        } else {
+            resolvedChapters = []
+        }
+
+        let resolvedCommentSegments: [SponsorBlockSegment]
+        let resolvedJumpHints: [LocalSponsorBlockDetector.CommentJumpHint]
+        if input.enableComments {
+            let key = Self.makeCommentsKey(input.comments, durationBucket: durationBucket)
+            if commentsKey != key {
+                let output = LocalSponsorBlockDetector.detectFromComments(
+                    input.comments, duration: input.videoDurationSeconds)
+                commentSegments = output.segments
+                commentJumpHints = output.jumpHints
+                commentsKey = key
+            }
+            resolvedCommentSegments = commentSegments
+            resolvedJumpHints = commentJumpHints
+        } else {
+            resolvedCommentSegments = []
+            resolvedJumpHints = []
+        }
+
+        let resolvedSubtitles: [SponsorBlockSegment]
+        if input.enableSubtitles {
+            let key = Self.makeSubtitlesKey(input.subtitleCues, durationBucket: durationBucket)
+            if subtitlesKey != key {
+                subtitleSegments = LocalSponsorBlockDetector.detectFromSubtitles(
+                    input.subtitleCues, duration: input.videoDurationSeconds)
+                subtitlesKey = key
+            }
+            resolvedSubtitles = subtitleSegments
+        } else {
+            resolvedSubtitles = []
+        }
+
+        let resolvedDanmaku: [SponsorBlockSegment]
+        if input.enableDanmaku {
+            let key = DanmakuKey(
+                revision: danmakuRevision, count: input.danmakuItems.count,
+                durationBucket: durationBucket, commentJumpHints: resolvedJumpHints)
+            if danmakuKey != key {
+                danmakuSegments = LocalSponsorBlockDetector.detectFromDanmaku(
+                    input.danmakuItems, duration: input.videoDurationSeconds,
+                    commentJumpHints: resolvedJumpHints)
+                danmakuKey = key
+            }
+            resolvedDanmaku = danmakuSegments
+        } else {
+            resolvedDanmaku = []
+        }
+
+        let all = resolvedChapters + resolvedCommentSegments + resolvedSubtitles + resolvedDanmaku
+        return LocalSponsorBlockDetector.corroborateLocalSegments(all)
+    }
+
+    private static func makeChaptersKey(_ viewPoints: [VideoViewPoint], durationBucket: Int) -> ChaptersKey {
+        var hasher = Hasher()
+        for vp in viewPoints {
+            hasher.combine(Int((vp.from * 10).rounded()))
+            hasher.combine(Int((vp.to * 10).rounded()))
+            hasher.combine(vp.content)
+        }
+        return ChaptersKey(count: viewPoints.count, durationBucket: durationBucket, digest: hasher.finalize())
+    }
+
+    private static func makeCommentsKey(_ comments: [Comment], durationBucket: Int) -> CommentsKey {
+        var hasher = Hasher()
+        for comment in comments {
+            hasher.combine(comment.rpid)
+            hasher.combine(comment.like ?? 0)
+            hasher.combine(comment.isPinned)
+            hasher.combine(comment.isUpLiked)
+            hasher.combine(comment.content?.message?.utf8.count ?? 0)
+        }
+        return CommentsKey(count: comments.count, durationBucket: durationBucket, digest: hasher.finalize())
+    }
+
+    private static func makeSubtitlesKey(_ cues: [VideoSubtitleCue], durationBucket: Int) -> SubtitlesKey {
+        var hasher = Hasher()
+        if let first = cues.first {
+            hasher.combine(Int((first.from * 10).rounded()))
+            hasher.combine(first.content)
+        }
+        if let last = cues.last {
+            hasher.combine(Int((last.to * 10).rounded()))
+            hasher.combine(last.content)
+        }
+        if cues.count > 2 {
+            let mid = cues[cues.count / 2]
+            hasher.combine(Int((mid.from * 10).rounded()))
+            hasher.combine(mid.content)
+        }
+        return SubtitlesKey(count: cues.count, durationBucket: durationBucket, digest: hasher.finalize())
+    }
+}
+
+@MainActor
+private final class VideoDetailSponsorBlockComputeState {
+    static let table = NSMapTable<AnyObject, VideoDetailSponsorBlockComputeState>.weakToStrongObjects()
+    static func forViewModel(_ viewModel: VideoDetailViewModel) -> VideoDetailSponsorBlockComputeState {
+        if let existing = table.object(forKey: viewModel) { return existing }
+        let created = VideoDetailSponsorBlockComputeState()
+        table.setObject(created, forKey: viewModel)
+        return created
+    }
+
+    var computeGeneration: UInt64 = 0
+    var computeTask: Task<Void, Never>?
+    var pendingPreservesSkippedIDs = true
+    var cache = LocalSponsorSignalCache()
+
+    func cancelPendingCompute() {
+        computeGeneration &+= 1
+        computeTask?.cancel()
+        computeTask = nil
+    }
+
+    func reset() {
+        cancelPendingCompute()
+        pendingPreservesSkippedIDs = true
+        cache = LocalSponsorSignalCache()
     }
 }

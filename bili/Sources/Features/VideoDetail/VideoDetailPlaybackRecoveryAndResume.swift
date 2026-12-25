@@ -127,6 +127,7 @@ struct VideoDetailPlaybackRecoveryDecision: Sendable, Equatable {
 nonisolated struct PlaybackSourceContextScope: Equatable, Hashable, Sendable {
     let accountScope: String
     let networkGeneration: UInt64
+    var probeConfiguration: String? = nil
 }
 
 nonisolated enum StartupPlayURLScopePolicy {
@@ -358,11 +359,213 @@ struct VideoDetailPlaybackRecoveryCoordinator: Sendable, Equatable {
     }
 }
 
+nonisolated struct PlaybackReconnectFence: Equatable, Sendable {
+    let account: String
+    let bvid: String
+    let cid: Int?
+    let videoGeneration: Int
+    let reloadGeneration: Int
+    let owner: ObjectIdentifier?
+    let engineRevision: Int?
+    let pauseGeneration: Int?
+    let seekGeneration: UInt64?
+
+    func accepts(_ current: Self) -> Bool {
+        account == current.account && bvid == current.bvid && cid == current.cid
+            && videoGeneration == current.videoGeneration && reloadGeneration == current.reloadGeneration
+            && owner == current.owner && engineRevision == current.engineRevision
+            && pauseGeneration == current.pauseGeneration
+    }
+
+    func resumeTime(current: Self, saved: TimeInterval, target: TimeInterval?, live: TimeInterval) -> TimeInterval? {
+        guard accepts(current) else { return nil }
+        return seekGeneration == current.seekGeneration ? saved : (target ?? live)
+    }
+}
+
+nonisolated enum PlaybackRecoveryLoad {
+    struct Request: Sendable {
+        let account: String
+        let bvid: String
+        let cid: Int?
+        let generation: Int
+        let autoplay: Bool
+        let resumeTime: TimeInterval
+        let rate: Double
+    }
+    @TaskLocal static var request: Request?
+}
+
+@MainActor private final class VideoDetailOfflineRecoveryState {
+    struct PendingOfflineRecovery {
+        let message: String
+        let failedVariant: PlayVariant
+        let reason: HLSBridgeFailureReason?
+        let preservedPlaybackIntent: Bool
+        let resumeTime: TimeInterval
+        let fence: PlaybackReconnectFence
+    }
+
+    struct PreservedResumePosition {
+        let time: TimeInterval
+        let bvid: String
+        let cid: Int?
+        let account: String
+    }
+
+    var preservedResume: PreservedResumePosition?
+    var pendingOfflineRecovery: PendingOfflineRecovery?
+    var retryFence: PlaybackReconnectFence?
+    var retryRequest: PlaybackRecoveryLoad.Request?
+    var connectivityObserver: AnyCancellable?
+    var wasNetworkUnavailable: Bool = NetworkPathSnapshot.shared.networkUnavailable == true
+}
+
 extension VideoDetailViewModel {
+    @MainActor private static let offlineRecoveryStateMap =
+        NSMapTable<VideoDetailViewModel, VideoDetailOfflineRecoveryState>.weakToStrongObjects()
+
+    private var offlineRecoveryState: VideoDetailOfflineRecoveryState {
+        if let existing = Self.offlineRecoveryStateMap.object(forKey: self) {
+            return existing
+        }
+        let created = VideoDetailOfflineRecoveryState()
+        Self.offlineRecoveryStateMap.setObject(created, forKey: self)
+        return created
+    }
+
+    private var reconnectFence: PlaybackReconnectFence {
+        let player = stablePlayerViewModel
+        return PlaybackReconnectFence(
+            account: playbackAccountScope, bvid: detail.bvid, cid: selectedCID,
+            videoGeneration: startupPlayURLGeneration, reloadGeneration: playbackRecoveryReloadGeneration,
+            owner: player.map(ObjectIdentifier.init), engineRevision: player?.engineBindingRevision,
+            pauseGeneration: player?.explicitPauseGeneration, seekGeneration: player?.explicitSeekGeneration)
+    }
+
+    private var hasCurrentRecoveryOwner: Bool {
+        guard !isPlaybackInvalidatedForNavigation, !isPlaybackTerminatedForNavigation,
+              !hasPendingNavigationInterruption else { return false }
+        if let player = stablePlayerViewModel {
+            return !player.isTerminated && ActivePlaybackCoordinator.shared.isActive(player)
+        }
+        return ActivePlaybackCoordinator.shared.currentActivePlayer() == nil
+    }
+
+    func rememberOfflinePlayURLFailure() {
+        guard NetworkPathSnapshot.shared.networkUnavailable == true else { return }
+        ensurePlaybackConnectivityObserver()
+        offlineRecoveryState.wasNetworkUnavailable = true
+        offlineRecoveryState.retryFence = reconnectFence
+        offlineRecoveryState.retryRequest = PlaybackRecoveryLoad.request
+    }
+
+    var pendingRecoveryResumeTime: TimeInterval? {
+        guard let preserved = offlineRecoveryState.preservedResume,
+              preserved.bvid == detail.bvid, preserved.cid == selectedCID,
+              preserved.account == playbackAccountScope
+        else { return nil }
+        return preserved.time
+    }
+
+    func preserveRecoveryResumeTime(_ candidate: TimeInterval) {
+        guard candidate.isFinite, candidate >= 0 else { return }
+        offlineRecoveryState.preservedResume = VideoDetailOfflineRecoveryState.PreservedResumePosition(
+            time: candidate, bvid: detail.bvid, cid: selectedCID, account: playbackAccountScope)
+    }
+
+    func clearPendingRecoveryResumeTime() {
+        offlineRecoveryState.preservedResume = nil
+    }
+
+    private func ensurePlaybackConnectivityObserver() {
+        let state = offlineRecoveryState
+        guard state.connectivityObserver == nil else { return }
+        state.wasNetworkUnavailable = NetworkPathSnapshot.shared.networkUnavailable == true
+        state.connectivityObserver = NotificationCenter.default.publisher(for: .biliPlaybackConnectivityDidChange)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.handlePlaybackConnectivityDidChange()
+            }
+    }
+
+    private func handlePlaybackConnectivityDidChange() {
+        let state = offlineRecoveryState
+        let isOffline = NetworkPathSnapshot.shared.networkUnavailable == true
+        let wasOffline = state.wasNetworkUnavailable
+        state.wasNetworkUnavailable = isOffline
+        guard !isOffline, wasOffline else { return }
+        defer {
+            state.retryFence = nil
+            state.retryRequest = nil
+        }
+        guard !isPlaybackInvalidatedForNavigation, !isPlaybackTerminatedForNavigation else {
+            state.pendingOfflineRecovery = nil
+            clearPendingRecoveryResumeTime()
+            return
+        }
+        if let pending = state.pendingOfflineRecovery {
+            state.pendingOfflineRecovery = nil
+            let current = reconnectFence
+            guard hasCurrentRecoveryOwner, selectedPlayVariant?.id == pending.failedVariant.id,
+                  let resume = pending.fence.resumeTime(
+                    current: current, saved: pending.resumeTime,
+                    target: stablePlayerViewModel?.lastExplicitSeekTarget, live: currentPlaybackResumeTime())
+            else {
+                clearPendingRecoveryResumeTime()
+                playbackFallbackMessage = nil
+                return
+            }
+            let autoplay = pending.fence.seekGeneration == current.seekGeneration
+                ? pending.preservedPlaybackIntent : currentPlaybackIntent()
+            preserveRecoveryResumeTime(resume)
+            playbackRecoveryCoordinator.reset()
+            PlayerMetricsLog.record(
+                .playbackRecovery, metricsID: detail.bvid, title: detail.title,
+                message: "stage=connectivityRestored action=resume attempt=\(playbackRecoveryAttemptCount) resume=\(String(format: "%.2fs", pendingRecoveryResumeTime ?? pending.resumeTime))")
+            if let player = stablePlayerViewModel, !player.isTerminated, player.errorMessage == nil,
+                selectedPlayVariant != nil
+            {
+                playbackFallbackMessage = nil
+                clearPendingRecoveryResumeTime()
+                if autoplay {
+                    player.play()
+                }
+                return
+            }
+            schedulePlaybackRecoveryReload(
+                after: pending.message, failedVariant: pending.failedVariant, reason: pending.reason,
+                preservedPlaybackIntent: autoplay, resumeOverride: resume)
+            return
+        }
+        guard let fence = state.retryFence else { return }
+        let retryRequest = state.retryRequest
+        if case .failed = playURLState, selectedPlayVariant == nil, fence == reconnectFence, hasCurrentRecoveryOwner {
+            PlayerMetricsLog.record(
+                .playbackRecovery, metricsID: detail.bvid, title: detail.title,
+                message: "stage=connectivityRestored action=retryPlayURL resume=\(String(format: "%.2fs", pendingRecoveryResumeTime ?? 0))")
+            Task { @MainActor [weak self] in
+                guard let self, self.reconnectFence == fence, self.hasCurrentRecoveryOwner else { return }
+                await PlaybackRecoveryLoad.$request.withValue(retryRequest) {
+                    await self.retryPlayURL()
+                }
+            }
+        }
+    }
+
+    var playbackAccountScope: String {
+        "\(libraryStore.guestModeEnabled ? "guest" : "acct")-\(sessionStore.playbackCredentialVersion)-\(sessionStore.playbackAccountCredentialVersion)-\(sessionStore.accountConfigurationVersion)-\(libraryStore.multiAccountEnabled ? 1 : 0)"
+    }
+
     func currentPlaybackSourceContextScope() -> PlaybackSourceContextScope {
         PlaybackSourceContextScope(
-            accountScope: "\(libraryStore.guestModeEnabled ? "guest" : "acct")-\(sessionStore.playbackCredentialVersion)-\(sessionStore.accountConfigurationVersion)",
-            networkGeneration: NetworkPathSnapshot.shared.networkGeneration)
+            accountScope: playbackAccountScope,
+            networkGeneration: NetworkPathSnapshot.shared.networkGeneration,
+            probeConfiguration: [
+                libraryStore.playbackCDNPreference.rawValue, libraryStore.effectivePlaybackCDNPreference.rawValue,
+                libraryStore.currentPlaybackCDNProbeContextKey, libraryStore.playbackStreamSourcePreference.rawValue,
+                libraryStore.videoCodecPreference.rawValue, String(libraryStore.forceHardwareDecodeEnabled),
+            ].joined(separator: "|"))
     }
     func playbackFallbackVariant(excluding failedVariant: PlayVariant) -> PlayVariant? {
         if let progressive = HLSVideoRenditionPlanner.progressiveFallbackVariant(
@@ -405,6 +608,31 @@ extension VideoDetailViewModel {
             !$0.isProgressiveFastStart
         } ?? candidates.first
     }
+    private func freezeOfflineRecovery(
+        message: String, variant: PlayVariant, reason: HLSBridgeFailureReason?, intent: Bool?
+    ) -> TimeInterval? {
+        let fence = reconnectFence
+        guard selectedPlayVariant?.id == variant.id, hasCurrentRecoveryOwner,
+              currentPlayURLContextScope == nil || currentPlayURLContextScope?.accountScope == fence.account
+        else { return nil }
+        let state = offlineRecoveryState
+        // A duplicate failure must not rebase an older autoplay intent onto a later pause.
+        if let pending = state.pendingOfflineRecovery, pending.fence.owner == fence.owner,
+           pending.fence.bvid == fence.bvid, pending.fence.cid == fence.cid,
+           pending.fence.videoGeneration == fence.videoGeneration,
+           pending.fence.reloadGeneration == fence.reloadGeneration {
+            return nil
+        }
+        let saved = currentPlaybackResumeTime()
+        preserveRecoveryResumeTime(saved)
+        state.wasNetworkUnavailable = true
+        state.pendingOfflineRecovery = VideoDetailOfflineRecoveryState.PendingOfflineRecovery(
+            message: message, failedVariant: variant, reason: reason,
+            preservedPlaybackIntent: intent ?? currentPlaybackIntent(), resumeTime: saved, fence: fence)
+        playbackFallbackMessage = "当前网络不可用，恢复连接后将自动继续播放"
+        return saved
+    }
+
     func handlePlaybackError(_ message: String, for failedVariant: PlayVariant) {
         handlePlaybackError(message, reason: nil, for: failedVariant, source: .errorObserver)
     }
@@ -418,6 +646,24 @@ extension VideoDetailViewModel {
         if message == DASHAudioRecovery.exhausted || reason?.underlyingDescription == DASHAudioRecovery.exhausted {
             guard !isPlaybackInvalidatedForNavigation, selectedPlayVariant?.id == failedVariant.id else { return }
             playbackFallbackMessage = DASHAudioRecovery.exhausted
+            return
+        }
+        ensurePlaybackConnectivityObserver()
+        let isOfflineLocalVariant = failedVariant.videoURL?.isFileURL == true || failedVariant.audioURL?.isFileURL == true
+        if !isOfflineLocalVariant, NetworkPathSnapshot.shared.networkUnavailable == true,
+            !isPlaybackInvalidatedForNavigation, !hasPendingNavigationInterruption,
+            selectedPlayVariant?.id == failedVariant.id
+        {
+            guard let savedResume = freezeOfflineRecovery(
+                message: message, variant: failedVariant, reason: reason, intent: preservedPlaybackIntent)
+            else { return }
+            recordPlaybackRecoveryStage(
+                "offlineFrozen", status: "frozen", attempt: playbackRecoveryAttemptCount,
+                failedVariant: failedVariant, reason: reason,
+                extraParts: [
+                    "source=\(source.rawValue)",
+                    "resume=\(String(format: "%.2fs", savedResume))",
+                ])
             return
         }
         let fallbackVariant = playbackFallbackVariant(excluding: failedVariant)
@@ -523,7 +769,8 @@ extension VideoDetailViewModel {
         if decision.shouldMarkFailedVariant { failedPlayVariantIDs.insert(failedVariant.id) }
         if decision.shouldRefreshCDN {
             // Recover this playback, but keep the app-wide recommendation measurement-driven.
-            PlaybackCDNProbeCoordinator.shared.refreshForPlaybackPressure(libraryStore: libraryStore)
+            PlaybackCDNProbeCoordinator.shared.refreshForPlaybackPressure(
+                libraryStore: libraryStore, owner: self)
         }
         switch decision.action {
         case .ignore: return
@@ -625,17 +872,31 @@ extension VideoDetailViewModel {
     }
     @discardableResult func schedulePlaybackRecoveryReload(
         after message: String, failedVariant: PlayVariant, reason: HLSBridgeFailureReason? = nil,
-        preservedPlaybackIntent: Bool? = nil
+        preservedPlaybackIntent: Bool? = nil, resumeOverride: TimeInterval? = nil
     ) -> Bool {
+        ensurePlaybackConnectivityObserver()
+        let isOfflineLocalVariant = failedVariant.videoURL?.isFileURL == true || failedVariant.audioURL?.isFileURL == true
+        if !isOfflineLocalVariant, NetworkPathSnapshot.shared.networkUnavailable == true,
+            !isPlaybackInvalidatedForNavigation
+        {
+            guard let savedResume = freezeOfflineRecovery(
+                message: message, variant: failedVariant, reason: reason, intent: preservedPlaybackIntent)
+            else { return false }
+            recordPlaybackRecoveryStage(
+                "reloadFrozenOffline", status: "frozen", attempt: playbackRecoveryAttemptCount,
+                failedVariant: failedVariant, reason: reason,
+                extraParts: ["resume=\(String(format: "%.2fs", savedResume))"])
+            return false
+        }
         guard playbackRecoveryAttemptCount < Self.playbackRecoveryReloadAttemptLimit, !playURLState.isLoading,
             !isPlaybackInvalidatedForNavigation
         else { return false }
         playbackRecoveryAttemptCount += 1
         let attempt = playbackRecoveryAttemptCount
-        let resumeTime = currentPlaybackResumeTime()
+        let resumeTime = resumeOverride ?? currentPlaybackResumeTime()
+        preserveRecoveryResumeTime(resumeTime)
         let shouldResumePlayback = preservedPlaybackIntent ?? currentPlaybackIntent()
-        let initialPlayer = stablePlayerViewModel
-        let initialPauseGeneration = initialPlayer?.explicitPauseGeneration
+        let account = playbackAccountScope
         let playbackRate = stablePlayerViewModel?.playbackRate ?? .x10
         let (aid, bvid, cid, failedVariantID) = (detail.aid, detail.bvid, selectedCID, failedVariant.id)
         cancelPlaybackRecoveryReloadTask(advancesGeneration: false)
@@ -676,7 +937,8 @@ extension VideoDetailViewModel {
             defer { if self.playbackRecoveryReloadGeneration == generation { self.playbackRecoveryReloadTask = nil } }
             let isStillCurrent = {
                 !self.isPlaybackInvalidatedForNavigation && self.playbackRecoveryReloadGeneration == generation
-                    && self.selectedCID == cid
+                    && self.selectedCID == cid && self.playbackAccountScope == account
+                    && self.hasCurrentRecoveryOwner && self.stablePlayerViewModel == nil
                     && (self.selectedPlayVariant?.id == failedVariantID || self.selectedPlayVariant == nil)
                     && self.isCurrentVideoContext(aid: aid, bvid: bvid)
             }
@@ -690,21 +952,20 @@ extension VideoDetailViewModel {
             self.cancelStartupPlayURLTask()
             self.recordPlaybackRecoveryStage(
                 "playURLReloadStart", status: "started", attempt: attempt, failedVariant: failedVariant, reason: reason)
-            await self.loadPlayURL(mode: .playbackRecovery)
+            let request = PlaybackRecoveryLoad.Request(
+                account: account, bvid: bvid, cid: cid, generation: generation,
+                autoplay: shouldResumePlayback, resumeTime: resumeTime, rate: playbackRate.rawValue)
+            await PlaybackRecoveryLoad.$request.withValue(request) {
+                await self.loadPlayURL(mode: .playbackRecovery)
+            }
             guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation,
                 self.playbackRecoveryReloadGeneration == generation, self.isCurrentVideoContext(aid: aid, bvid: bvid),
+                self.playbackAccountScope == account,
                 self.selectedCID == cid, self.selectedPlayVariant?.isPlayable == true
             else { return }
             self.recordPlaybackRecoveryStage(
                 "playerRecreated", status: "started", attempt: attempt, failedVariant: failedVariant, reason: reason,
                 extraParts: ["selectedQ=\(self.selectedPlayVariant?.quality ?? 0)"])
-            let didPauseDuringReload =
-                initialPlayer != nil && self.stablePlayerViewModel === initialPlayer
-                && self.stablePlayerViewModel?.explicitPauseGeneration != initialPauseGeneration
-            let resolvedShouldResumePlayback = didPauseDuringReload ? false : shouldResumePlayback
-            self.updateStablePlayerViewModelIfNeeded(
-                resumeTimeOverride: resumeTime, shouldResumePlayback: resolvedShouldResumePlayback,
-                playbackRateOverride: playbackRate)
         }
         return true
     }
@@ -771,8 +1032,13 @@ extension VideoDetailViewModel {
         pendingPlaybackHistoryResumeCID = nil
         return resumeTime
     }
+    private var resolvedCloudHistoryAID: Int? {
+        if let aid = detail.aid, aid > 0 { return aid }
+        if let converted = BiliVideoID.bvToAV(detail.bvid), converted > 0 { return converted }
+        return nil
+    }
     private func prepareCloudHistoryResumeIfNeeded(currentCID: Int, allowsCIDRedirect: Bool = true) async {
-        guard manuallySelectedPageCID == nil, !didResolveCloudHistoryResume, let aid = detail.aid,
+        guard manuallySelectedPageCID == nil, !didResolveCloudHistoryResume, let aid = resolvedCloudHistoryAID,
             let request = api.cloudHistoryReadRequest()
         else { return }
         let bvid = detail.bvid
@@ -865,7 +1131,7 @@ extension VideoDetailViewModel {
     func beginCloudHistoryResumeFetchIfNeeded() {
         discardPendingCloudHistoryIfStale()
         guard playbackOptions.resumesPlaybackHistory, manuallySelectedPageCID == nil, !didResolveCloudHistoryResume,
-            pendingPlaybackHistoryResumeTime == nil, let aid = detail.aid, aid > 0,
+            pendingPlaybackHistoryResumeTime == nil, let aid = resolvedCloudHistoryAID, aid > 0,
             let request = api.cloudHistoryReadRequest()
         else { return }
         if cloudHistoryResumeFetch?.aid == aid, cloudHistoryResumeFetch?.identity == request.identity { return }
@@ -944,14 +1210,39 @@ extension VideoDetailViewModel {
         return didApply
     }
     func currentPlaybackResumeTime() -> TimeInterval {
-        guard let player = stablePlayerViewModel else { return 0 }
-        let bestTime = max(player.playbackSnapshot().currentTime ?? 0, player.currentTime)
-        return bestTime.isFinite ? max(bestTime, 0) : 0
+        guard let player = stablePlayerViewModel else { return pendingRecoveryResumeTime ?? 0 }
+        if player.lastUserSeekAt != nil {
+            // The player clock rejects stale engine samples after a forced seek.
+            if player.isUserSeeking, let target = player.lastExplicitSeekTarget { return target }
+            return player.currentTime.isFinite ? max(0, player.currentTime) : 0
+        }
+        let active = player.playbackSnapshot().currentTime ?? player.currentTime
+        if active.isFinite, active > 0 { return active }
+        return pendingRecoveryResumeTime ?? max(0, player.currentTime)
     }
+
+    var isCurrentRecoveryLoad: Bool {
+        guard let request = PlaybackRecoveryLoad.request else { return true }
+        return !Task.isCancelled && request.generation == playbackRecoveryReloadGeneration
+            && request.account == playbackAccountScope && request.bvid == detail.bvid
+            && request.cid == selectedCID && stablePlayerViewModel == nil && hasCurrentRecoveryOwner
+    }
+
+    func applyPlayerForLoadedPlayURL(resumeTime: TimeInterval?) {
+        guard let request = PlaybackRecoveryLoad.request else {
+            updateStablePlayerViewModelIfNeeded(resumeTimeOverride: resumeTime)
+            return
+        }
+        guard isCurrentRecoveryLoad else { return }
+        updateStablePlayerViewModelIfNeeded(
+            resumeTimeOverride: request.resumeTime, shouldResumePlayback: request.autoplay,
+            playbackRateOverride: BiliPlaybackRate(rawValue: request.rate))
+    }
+
     func playbackResumeCandidate(resumeTimeOverride: TimeInterval?, localResumeTime: TimeInterval)
         -> PlaybackResumeCandidate
     {
-        if let resumeTimeOverride, resumeTimeOverride > 0.25 {
+        if let resumeTimeOverride, resumeTimeOverride.isFinite, resumeTimeOverride >= 0 {
             return PlaybackResumeCandidate(
                 time: resumeTimeOverride, sourceTitle: resumeSourceTitle(for: "override"), reason: "显式续播目标",
                 cid: selectedCID)
@@ -990,6 +1281,11 @@ extension VideoDetailViewModel {
         )
     }
     func observePlaybackErrors(_ playerViewModel: PlayerStateViewModel, variant: PlayVariant) {
+        ensurePlaybackConnectivityObserver()
+        playerViewModel.onExplicitRecoverySeek = { [weak self, weak playerViewModel] in
+            guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel else { return }
+            self.clearPendingRecoveryResumeTime()
+        }
         stablePlayerErrorCancellable = playerViewModel.errorMessagePublisher.compactMap { $0 }.removeDuplicates().sink {
             [weak self, weak playerViewModel] message in
             guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel,
@@ -1002,9 +1298,14 @@ extension VideoDetailViewModel {
     func observeFirstFrameMetrics(
         _ playerViewModel: PlayerStateViewModel, variant: PlayVariant, resumeCandidate: PlaybackResumeCandidate
     ) {
+        ensurePlaybackConnectivityObserver()
         stablePlayerFirstFrameCancellable = playerViewModel.firstFrameElapsedMillisecondsPublisher.compactMap { $0 }.first()
             .sink { [weak self, weak playerViewModel] firstFrameElapsedMilliseconds in
                 guard let self, let playerViewModel, self.stablePlayerViewModel === playerViewModel else { return }
+                self.clearPendingRecoveryResumeTime()
+                self.offlineRecoveryState.pendingOfflineRecovery = nil
+                self.offlineRecoveryState.retryFence = nil
+                self.offlineRecoveryState.retryRequest = nil
                 self.finishPlaybackStartupWaiters(with: .firstFrame)
                 self.recordStartupPlaybackMetrics(
                     variant: variant, resumeCandidate: resumeCandidate, playerViewModel: playerViewModel,
@@ -1068,7 +1369,8 @@ extension VideoDetailViewModel {
                 "bgSuspended=\(didSuspendDuringStartup ? 1 : 0)",
             ].joined(separator: " "))
         guard shouldRefreshCDN, libraryStore.playbackCDNPreference == .automatic else { return }
-        PlaybackCDNProbeCoordinator.shared.refreshForPlaybackPressure(libraryStore: libraryStore)
+        PlaybackCDNProbeCoordinator.shared.refreshForPlaybackPressure(
+            libraryStore: libraryStore, owner: self)
     }
     func prioritizeCurrentPlaybackForStartup() async {
         await VideoPreloadCenter.shared.updatePlaybackPreferences(

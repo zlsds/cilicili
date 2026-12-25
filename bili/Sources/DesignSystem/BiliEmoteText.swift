@@ -241,7 +241,10 @@ nonisolated enum BiliEmoteTextRenderPath: Equatable, Sendable {
 
 nonisolated enum BiliEmoteTextRenderPathPolicy {
     /// Conservative bound ensuring inline `… 展开` can never trigger even at large Dynamic Type sizes.
-    static func fitsConservativelyWithinLineLimit(_ trimmed: String, lineLimit: Int) -> Bool {
+    static func fitsConservativelyWithinLineLimit(
+        _ trimmed: String, lineLimit: Int, isLargeDynamicType: Bool = false
+    ) -> Bool {
+        _ = isLargeDynamicType
         guard lineLimit > 0 else { return false }
         guard trimmed.utf16.count <= lineLimit * 10 else { return false }
         var newlineCount = 0
@@ -279,7 +282,8 @@ nonisolated enum BiliEmoteTextRenderPathPolicy {
         hasOnExpand: Bool,
         hasTimestampJumpContext: Bool,
         resolvedLineLimit: Int?,
-        isAccessibilityDynamicType: Bool = false
+        isAccessibilityDynamicType: Bool = false,
+        isLargeDynamicType: Bool = false
     ) -> BiliEmoteTextRenderPath {
         // Pure prose has no emotes/links/mentions/timestamps to disambiguate, so emote-tap handlers
         // are irrelevant when no emotes exist and plain tap handlers can attach directly to Text.
@@ -303,12 +307,9 @@ nonisolated enum BiliEmoteTextRenderPathPolicy {
             return .leadingNamePlainText
         }
         if hasOnExpand {
-            guard !isAccessibilityDynamicType,
-                let resolvedLineLimit,
-                fitsConservativelyWithinLineLimit(trimmed, lineLimit: resolvedLineLimit)
-            else {
-                return .attributedLabel
-            }
+            // Preserve layout-based width & truncation detection whenever `onExpand` is supplied so
+            // narrow containers (e.g. compact phones or iPad split sheets) never truncate without `… 展开`.
+            return .attributedLabel
         }
         return .plainText
     }
@@ -397,7 +398,8 @@ struct BiliEmoteText: View {
             hasOnExpand: onExpand != nil,
             hasTimestampJumpContext: (timestampJumpContext?.videoDurationSeconds ?? 0) > 0,
             resolvedLineLimit: resolvedLineLimit,
-            isAccessibilityDynamicType: dynamicTypeSize.isAccessibilitySize)
+            isAccessibilityDynamicType: dynamicTypeSize.isAccessibilitySize,
+            isLargeDynamicType: dynamicTypeSize >= .xxLarge)
         if renderPath != .attributedLabel {
             let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
             let bodyText = trimmed.isEmpty ? " " : trimmed
@@ -1680,15 +1682,24 @@ final class BiliEmoteImageStore {
     static let shared = BiliEmoteImageStore()
     private let cache = NSCache<NSURL, UIImage>()
     private let placeholderCache = NSCache<NSNumber, UIImage>()
+    private nonisolated static let optimizedURLCache = OSAllocatedUnfairLock<[String: URL]>(initialState: [:])
+    private nonisolated static let optimizedURLCacheLimit = 512
     private init() {
         cache.countLimit = BiliEmoteCacheBudget.imageCountLimit
         cache.totalCostLimit = BiliEmoteCacheBudget.imageCostLimit
         placeholderCache.countLimit = 8
     }
     nonisolated static func optimizedEmoteURL(for url: URL, targetPixelSize: Int = 132) -> URL {
+        let key = targetPixelSize == 132 ? url.absoluteString : "\(targetPixelSize)|\(url.absoluteString)"
+        if let cached = optimizedURLCache.withLock({ $0[key] }) { return cached }
         let normalized = url.absoluteString.normalizedBiliURL()
         let resized = normalized.biliImageThumbnailURL(maxSide: targetPixelSize)
-        return URL(string: resized) ?? URL(string: normalized) ?? url
+        let resolved = URL(string: resized) ?? URL(string: normalized) ?? url
+        optimizedURLCache.withLock { cache in
+            if cache.count >= optimizedURLCacheLimit { cache.removeAll(keepingCapacity: true) }
+            cache[key] = resolved
+        }
+        return resolved
     }
     func cachedImage(for url: URL) -> UIImage? {
         if let direct = cache.object(forKey: url as NSURL) { return direct }

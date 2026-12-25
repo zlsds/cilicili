@@ -539,6 +539,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored var onPlaybackFailureWithReason: ((String?, HLSBridgeFailureReason?) -> Void)?
     @ObservationIgnored private var failurePlaybackIntentSnapshot: (intent: Bool, engineCallbackGeneration: Int)?
     @ObservationIgnored private(set) var explicitPauseGeneration = 0
+    @ObservationIgnored private(set) var explicitSeekGeneration: UInt64 = 0
+    @ObservationIgnored private(set) var lastExplicitSeekTarget: TimeInterval?
+    @ObservationIgnored var onExplicitRecoverySeek: (@MainActor () -> Void)?
     @ObservationIgnored var onBufferingPressure: ((Int) -> Void)?
     @ObservationIgnored var onFirstFramePresented: (@MainActor () -> Void)?
     @ObservationIgnored var onExplicitPlaybackStartRequested: (@MainActor () -> Void)?
@@ -893,6 +896,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored private var onSponsorBlockSegmentSkipped: (@Sendable (SponsorBlockSkipEvent) async -> Void)?
     @ObservationIgnored private(set) var isTerminated = false
     @ObservationIgnored private var isStopping = false
+    @ObservationIgnored private var isNetworkOfflineForPlayback = NetworkPathSnapshot.shared.networkUnavailable == true
+    @ObservationIgnored private var deferredOfflineRecoveryReason: PlaybackRecoveryWatchdogReason?
     @ObservationIgnored private var lastBufferingPressureNotificationCount = 0
     @ObservationIgnored private var startupStallTask: Task<Void, Never>?
     @ObservationIgnored private var startupStallTaskGeneration: UInt64 = 0
@@ -1100,6 +1105,45 @@ enum PlayerScrubInteractionSource: String, Sendable {
         observe(UIApplication.didEnterBackgroundNotification) { $0.setAppInBackgroundForNowPlaying(true) }
         observe(UIApplication.willEnterForegroundNotification) { $0.setAppInBackgroundForNowPlaying(false) }
         observe(UIApplication.didBecomeActiveNotification) { $0.setAppInBackgroundForNowPlaying(false) }
+        observe(.biliPlaybackConnectivityDidChange) { $0.handlePlaybackConnectivityDidChange() }
+    }
+    private func handlePlaybackConnectivityDidChange() {
+        guard !isTerminated, !isLocalOfflineStreamSource else { return }
+        let isOffline = NetworkPathSnapshot.shared.networkUnavailable == true
+        let wasOffline = isNetworkOfflineForPlayback
+        isNetworkOfflineForPlayback = isOffline
+        if isOffline {
+            if playbackRecoveryWatchdogTask != nil {
+                deferredOfflineRecoveryReason = deferredOfflineRecoveryReason ?? (hasPresentedPlayback ? .stall : .firstFrame)
+                playbackRecoveryWatchdogTask?.cancel()
+                playbackRecoveryWatchdogTask = nil
+                PlayerMetricsLog.record(
+                    .playbackRecovery, metricsID: metricsID, title: title,
+                    message: "stage=watchdogFrozenOffline reason=\(deferredOfflineRecoveryReason?.logTitle ?? "stall") attempt=\(recoveryAttemptCount)")
+            }
+            return
+        }
+        guard wasOffline else { return }
+        let pendingReason = deferredOfflineRecoveryReason
+        deferredOfflineRecoveryReason = nil
+        guard wantsAutoplay, ActivePlaybackCoordinator.shared.isActive(self) else { return }
+        if engine.hasMedia, errorMessage == nil {
+            if isBuffering || !hasPresentedPlayback || playbackPhase == .recovering || pendingReason != nil {
+                let rearmReason = pendingReason ?? (hasPresentedPlayback ? .stall : .firstFrame)
+                PlayerMetricsLog.record(
+                    .playbackRecovery, metricsID: metricsID, title: title,
+                    message: "stage=connectivityRestored action=rearm reason=\(rearmReason.logTitle) attempt=\(recoveryAttemptCount)")
+                if surfaceView != nil || allowsPlaybackRecoveryWithDetachedSurface {
+                    engine.play()
+                    engine.setPlaybackRate(playbackRate.rawValue)
+                    schedulePlaybackRecoveryWatchdog(reason: rearmReason)
+                }
+            }
+        } else if !engine.hasMedia, mediaPreparationTask == nil, errorMessage == nil,
+            canActivatePlayback(allowsDetachedSurface: allowsSameOwnerDetachedMPVPrepare)
+        {
+            prepareMediaAndPlay()
+        }
     }
     func setAppInBackgroundForNowPlaying(_ isInBackground: Bool) {
         guard !isTerminated else { return }
@@ -1114,6 +1158,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
             if !hasPresentedPlayback, wantsAutoplay, isBuffering, playbackPhase != .paused {
                 scheduleStartupStallTimerIfNeeded()
             }
+        }
+        if didChange {
+            rescheduleTimeObserverIfNeeded()
         }
         if didChange || !isInBackground {
             syncRemotePlaybackControls(forceNowPlayingTimeUpdate: isInBackground)
@@ -1921,6 +1968,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
             return UIApplication.shared.applicationState
         #endif
     }
+    private var allowsSameOwnerDetachedMPVPrepare: Bool {
+        isUsingMPVEngine && !isLiveStream && playbackContentMode == .video
+            && !isStandbyPrewarm && !DLNACastSessionManager.shared.isAirPlayRouteActive
+    }
     private var allowsPlaybackRecoveryWithDetachedSurface: Bool {
         playbackContentMode == .audioOnly || isPictureInPictureActive || engine.isPictureInPictureActive
             || isExternalPlaybackActive
@@ -2163,6 +2214,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         ) else { return false }
         guard ActivePlaybackCoordinator.shared.isActive(self) else { return false }
         isAppInBackgroundForNowPlaying = true
+        rescheduleTimeObserverIfNeeded()
         syncPictureInPictureState()
         if isPictureInPictureActive, !pausesActivePictureInPicture {
             if canBypassStartupFirstFrameAudioSuppression { releaseStartupFirstFrameAudioSuppressionIfNeeded() }
@@ -2465,11 +2517,25 @@ enum PlayerScrubInteractionSource: String, Sendable {
         lastDeferredWatchdogLogReason = nil
         didRearmAfterGateExit = false
         failedAttemptFenceActive = false
+        deferredOfflineRecoveryReason = nil
+    }
+    var isLocalOfflineStreamSource: Bool {
+        streamSource.videoURL?.isFileURL == true || streamSource.audioURL?.isFileURL == true
     }
     private func schedulePlaybackRecoveryWatchdog(reason: PlaybackRecoveryWatchdogReason, overrideDelay: UInt64? = nil) {
         guard !isTerminated, wantsAutoplay, engine.hasMedia, errorMessage == nil,
             ActivePlaybackCoordinator.shared.isActive(self) else { return }
         if reason == .firstFrame, hasPresentedPlayback { return }
+        if !isLocalOfflineStreamSource, NetworkPathSnapshot.shared.networkUnavailable == true {
+            isNetworkOfflineForPlayback = true
+            deferredOfflineRecoveryReason = reason
+            playbackRecoveryWatchdogTask?.cancel()
+            playbackRecoveryWatchdogTask = nil
+            PlayerMetricsLog.record(
+                .playbackRecovery, metricsID: metricsID, title: title,
+                message: "stage=watchdogFrozenOffline reason=\(reason.logTitle) attempt=\(recoveryAttemptCount)")
+            return
+        }
         playbackRecoveryWatchdogTask?.cancel()
         let baselineTime = engine.snapshot(durationHint: durationHint).currentTime ?? currentTime
         let baselineAttempt = recoveryAttemptCount
@@ -2571,6 +2637,12 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 case .proceed:
                     self.lastDeferredWatchdogLogReason = nil
                 }
+            }
+            if !self.isLocalOfflineStreamSource, NetworkPathSnapshot.shared.networkUnavailable == true {
+                self.isNetworkOfflineForPlayback = true
+                self.deferredOfflineRecoveryReason = resolvedReason
+                self.playbackRecoveryWatchdogTask = nil
+                return
             }
             self.performPlaybackRecovery(
                 reason: resolvedReason, baselineTime: baselineTime, surfaceGeneration: baselineSurfaceGeneration)
@@ -2774,6 +2846,12 @@ enum PlayerScrubInteractionSource: String, Sendable {
         guard canActivatePlayback(generation: surfaceGeneration, allowsDetachedSurface: allowsDetachedSurface) else {
             playbackRecoveryWatchdogTask = nil
             return }
+        if !isLocalOfflineStreamSource, NetworkPathSnapshot.shared.networkUnavailable == true {
+            isNetworkOfflineForPlayback = true
+            deferredOfflineRecoveryReason = resolvedReason
+            playbackRecoveryWatchdogTask = nil
+            return
+        }
         let waitState = engine.startupWaitState
         if (waitState.reason == .preFileLoad || waitState.reason == .externalAudio), !engine.needsMediaRecovery {
             // Neither a stuck pre-FILE_LOADED open nor an expired external-audio wait
@@ -3760,6 +3838,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         }
         wantsAutoplay = shouldAutoplay
         if !shouldAutoplay {
+            explicitPauseGeneration &+= 1
             navigationAudioSuspension?.shouldResumePlayback = false
             cancelScrubSeekTasks(resetUserSeeking: true)
             cancelActivePlaybackTracking()
@@ -4051,6 +4130,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         var signpostMessage = "mode=tap pending"
         defer { PlayerMetricsLog.endSignpostedInterval("PlayerSeek", signpostState, message: signpostMessage) }
         if let time = engine.seek(toProgress: progress, duration: duration) {
+            lastExplicitSeekTarget = time
             updatePlaybackTime(time, force: true, countsAsNaturalPlayback: false, isExplicitSeek: true)
             beginSeekRecoveryTracking(
                 reason: "tap", targetTime: time, targetProgress: progress, startedAt: userSeekStart,
@@ -4082,6 +4162,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         let targetProgress = min(max(progress, 0), 1)
         let resolvedDuration = duration ?? durationHint ?? playbackClock.duration ?? initialSnapshot.duration ?? 0
         let optimisticTargetTime = resolvedDuration > 0 ? targetProgress * resolvedDuration : nil
+        lastExplicitSeekTarget = optimisticTargetTime
         let recoveryBaselineContext = recoveryBaseline(snapshot: initialSnapshot, targetTime: optimisticTargetTime,
             mode: shouldResumeAfterSeek ? "seekPlaying" : "seekPaused").diagnosticText
         let userSeekStart = CACurrentMediaTime()
@@ -4173,6 +4254,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 self.engine.setTemporaryAudioSuppressed(false)
                 return }
             if let appliedTime {
+                self.lastExplicitSeekTarget = appliedTime
                 if !self.usesNativePlaybackSurfaceController { self.setPendingUserSeekRevealTarget(appliedTime) }
                 self.updatePlaybackTime(appliedTime, force: true, countsAsNaturalPlayback: false, isExplicitSeek: true)
                 if shouldResumeAfterSeek {
@@ -4254,6 +4336,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             duration ?? durationHint ?? playbackClock.duration ?? engine.snapshot(durationHint: durationHint).duration
             ?? 0
         let optimisticTargetTime = resolvedDuration > 0 ? targetProgress * resolvedDuration : nil
+        lastExplicitSeekTarget = optimisticTargetTime
         let recoveryBaselineContext = recoveryBaseline(snapshot: initialSnapshot, targetTime: optimisticTargetTime,
             mode: shouldResumeAfterSeek ? "seekPlaying" : "seekPaused").diagnosticText
         let signpostState = PlayerMetricsLog.beginSignpostedInterval(
@@ -4351,6 +4434,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         var signpostMessage = "mode=step pending"
         defer { PlayerMetricsLog.endSignpostedInterval("PlayerSeek", signpostState, message: signpostMessage) }
         if let time = engine.seek(by: interval, from: currentTime, duration: duration ?? durationHint) {
+            lastExplicitSeekTarget = time
             updatePlaybackTime(time, force: true, countsAsNaturalPlayback: false, isExplicitSeek: true)
             let reason = interval < 0 ? "step-back" : "step-forward"
             beginSeekRecoveryTracking(reason: reason, targetTime: time, targetProgress: nil, startedAt: userSeekStart,
@@ -4827,12 +4911,20 @@ enum PlayerScrubInteractionSource: String, Sendable {
         guard !isTerminated else { return }
         guard mediaPreparationTask == nil else { return }
         let baselineSurfaceGeneration = surfaceAttachmentGeneration
-        guard canActivatePlayback(generation: baselineSurfaceGeneration) else { return }
+        let isDetachedMPVPrepare = (surfaceView == nil) && allowsSameOwnerDetachedMPVPrepare
+        guard !isDetachedMPVPrepare || ActivePlaybackCoordinator.shared.isActive(self),
+            canActivatePlayback(generation: baselineSurfaceGeneration, allowsDetachedSurface: isDetachedMPVPrepare)
+        else { return }
         isPreparing = true
         loadingProgress = max(loadingProgress, 0.12)
         playbackPhase = .preparing
         recoveryAttemptCount = 0
         resetPlaybackRecoveryWaitTracking()
+        if isDetachedMPVPrepare {
+            // Keep audio strictly muted with zero preplay/seek/audio-session activation until surface attaches.
+            isSuppressingAudioForStartupFirstFrame = true
+            engine.setTemporaryAudioSuppressed(true)
+        }
         PlayerMetricsLog.logger.info(
             "prepareRequested id=\(self.metricsID, privacy: .public) elapsedMs=\(PlayerMetricsLog.elapsedMilliseconds(since: self.metricsStartTime), format: .fixed(precision: 1), privacy: .public)"
         )
@@ -4869,9 +4961,16 @@ enum PlayerScrubInteractionSource: String, Sendable {
                         effectivePreparationSource = self.streamSourceForPreparation()
                     }
                 }
+                guard !isDetachedMPVPrepare || ActivePlaybackCoordinator.shared.isActive(self) else {
+                    self.clearMediaPreparationTaskIfCurrent(preparationGeneration)
+                    return
+                }
                 try await self.engine.prepare(source: effectivePreparationSource)
+                let stillAuthorized = isDetachedMPVPrepare
+                    ? ActivePlaybackCoordinator.shared.isActive(self) && self.canActivatePlayback(allowsDetachedSurface: true)
+                    : self.canActivatePlayback(generation: baselineSurfaceGeneration)
                 guard !Task.isCancelled, !self.isTerminated, preparationGeneration == self.mediaPreparationGeneration,
-                    self.canActivatePlayback(generation: baselineSurfaceGeneration) else {
+                    stillAuthorized else {
                     self.clearMediaPreparationTaskIfCurrent(preparationGeneration)
                     return }
                 PlayerMetricsLog.logger.info(
@@ -4882,6 +4981,14 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 self.prepareElapsedMilliseconds = self.elapsedMilliseconds()
                 self.clearMediaPreparationTaskIfCurrent(preparationGeneration)
                 self.loadingProgress = max(self.loadingProgress, 0.72)
+                if isDetachedMPVPrepare, self.surfaceView == nil {
+                    // Surface is still detached: hold strictly muted & paused until attachSurface arrives.
+                    self.isSuppressingAudioForStartupFirstFrame = true
+                    self.engine.setTemporaryAudioSuppressed(true)
+                    self.refreshPlaybackState()
+                    signpostMessage = "id=\(self.metricsID) detachedPrepared elapsed=\(self.elapsedMessage())"
+                    return
+                }
                 self.refreshSeamlessPlaybackHandoffResumeTarget()
                 let didApplyPendingResume = self.applyPendingStartupResumeIfPossible()
                 if didApplyPendingResume {
@@ -4895,8 +5002,11 @@ enum PlayerScrubInteractionSource: String, Sendable {
                 }
                 signpostMessage = "id=\(self.metricsID) success elapsed=\(self.elapsedMessage())"
             } catch {
+                let stillAuthorized = isDetachedMPVPrepare
+                    ? ActivePlaybackCoordinator.shared.isActive(self) && self.canActivatePlayback(allowsDetachedSurface: true)
+                    : self.canActivatePlayback(generation: baselineSurfaceGeneration)
                 guard !Task.isCancelled, !self.isTerminated, preparationGeneration == self.mediaPreparationGeneration,
-                    self.canActivatePlayback(generation: baselineSurfaceGeneration) else {
+                    stillAuthorized else {
                     self.clearMediaPreparationTaskIfCurrent(preparationGeneration)
                     return }
                 PlayerMetricsLog.logger.error(
@@ -5249,7 +5359,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
             hasActiveSponsorBlock: sponsorBlockEnabled && !sponsorBlockSegments.isEmpty && wantsAutoplay && engine.hasMedia,
             isActivelyPlaying: wantsAutoplay || isPlaying,
             playbackRate: playbackRate.rawValue,
-            isPowerConstrained: env.isLowPowerModeEnabled || env.isThermallyConstrained)
+            isPowerConstrained: env.isLowPowerModeEnabled || env.isThermallyConstrained,
+            isAppInBackground: isAppInBackgroundForNowPlaying)
     }
     private func refreshPlaybackState() {
         guard !isTerminated else { return }
@@ -5370,6 +5481,11 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private func applyImmediateResumeTimeIfNeeded() {
         guard !didApplyResumeTime, resumeTime > 0.25 else { return }
         didApplyResumeTime = true
+        if isUsingMPVEngine, engine.startupWaitState.reason == .preFileLoad {
+            // MPV already received `start=<resumeTime>` in prepare(source:); never issue an early seek pre-FILE_LOADED.
+            scheduleImmediateResumeCorrectionIfNeeded()
+            return
+        }
         seekToStartupResumeTime(reason: "prepareReturned")
         scheduleImmediateResumeCorrectionIfNeeded()
     }
@@ -5378,7 +5494,38 @@ enum PlayerScrubInteractionSource: String, Sendable {
         cancelStartupResumeRetryTask()
         let targetTime = resumeTime
         let retryGeneration = advanceStartupResumeRetryGeneration()
+        let usesMPV = isUsingMPVEngine
         startupResumeRetryTask = Task { @MainActor [weak self] in
+            if usesMPV {
+                // Suppress 90/180ms pre-FILE_LOADED double-seeks when MPV already has `start=`;
+                // wait until FILE_LOADED and only correct if post-FILE_LOADED position is clearly un-resumed.
+                for delay: UInt64 in [250_000_000, 350_000_000, 500_000_000, 750_000_000, 1_000_000_000] {
+                    try? await Task.sleep(nanoseconds: delay)
+                    guard let self, !Task.isCancelled, !self.isTerminated,
+                        self.startupResumeRetryGeneration == retryGeneration, self.canActivatePlayback()
+                    else { return }
+                    if self.engine.startupWaitState.reason == .preFileLoad { continue }
+                    let currentPlaybackTime = max(
+                        self.engine.snapshot(durationHint: self.durationHint).currentTime ?? 0, self.currentTime)
+                    let clearlyUnresumed = targetTime > 5.0
+                        ? currentPlaybackTime < 2.0
+                        : !self.hasReachedStartupResumeTarget(currentPlaybackTime, targetTime: targetTime)
+                    if !clearlyUnresumed {
+                        self.recordStartupResumeRecoveryIfNeeded(currentTime: currentPlaybackTime, source: "mpvStart")
+                        self.clearStartupResumeRetryTaskIfCurrent(retryGeneration)
+                        return
+                    }
+                    self.seekToStartupResumeTime(reason: "mpvPostFileLoadedCorrection")
+                    if self.wantsAutoplay, self.canActivatePlayback() {
+                        self.engine.play()
+                        self.engine.setPlaybackRate(self.playbackRate.rawValue)
+                    }
+                    self.clearStartupResumeRetryTaskIfCurrent(retryGeneration)
+                    return
+                }
+                self?.clearStartupResumeRetryTaskIfCurrent(retryGeneration)
+                return
+            }
             for delay: UInt64 in [90_000_000, 180_000_000, 320_000_000, 520_000_000, 850_000_000] {
                 try? await Task.sleep(nanoseconds: delay)
                 guard let self, !Task.isCancelled, !self.isTerminated,
@@ -5489,16 +5636,30 @@ enum PlayerScrubInteractionSource: String, Sendable {
         }
     }
     private func schedulePlaybackActivationAfterSurfaceAttachIfNeeded(generation: Int) {
-        guard wantsAutoplay else { return }
-        if isLiveStream, engine.hasMedia, hasCurrentSurface(generation: generation),
-            errorMessage == nil, ActivePlaybackCoordinator.shared.isActive(self)
-        {
-            startPreparedPlayback()
+        guard wantsAutoplay, !isTerminated, errorMessage == nil,
+            ActivePlaybackCoordinator.shared.isActive(self)
+        else { return }
+        if hasCurrentSurface(generation: generation) {
+            if mediaPreparationTask != nil {
+                return
+            }
+            if engine.hasMedia {
+                if !isLiveStream, !hasPresentedPlayback {
+                    refreshSeamlessPlaybackHandoffResumeTarget()
+                    let didApplyPendingResume = applyPendingStartupResumeIfPossible()
+                    if didApplyPendingResume { return }
+                    if startupResumePolicy == .immediate { applyImmediateResumeTimeIfNeeded() }
+                }
+                startPreparedPlayback()
+            } else {
+                prepareMediaAndPlay()
+            }
             return
         }
         Task { @MainActor [weak self] in
             guard let self, !self.isTerminated, self.hasCurrentSurface(generation: generation), self.wantsAutoplay,
                 self.errorMessage == nil, ActivePlaybackCoordinator.shared.isActive(self) else { return }
+            if self.mediaPreparationTask != nil { return }
             if self.engine.hasMedia { self.startPreparedPlayback() } else { self.prepareMediaAndPlay() }
         }
     }
@@ -5912,6 +6073,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
         pendingPausedSeekRecoveryMetric = nil
         manualResumeRecoveryTiming = nil
         lastUserSeekAt = Date()
+        explicitSeekGeneration &+= 1
+        lastExplicitSeekTarget = nil
+        onExplicitRecoverySeek?()
         cancelStartupResumeCorrectionAfterUserSeek()
     }
     private func startPausedSeekRecoveryForPlaybackIfNeeded() {
@@ -6866,6 +7030,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         videoPresentationSize = nextSize
     }
     private func syncEngineDiagnosticsForPeriodicRefresh() {
+        guard !isAppInBackgroundForNowPlaying else { return }
         if isPreparing || isBuffering || isUserSeeking || playbackPhase == .waitingForFirstFrame
             || playbackPhase == .recovering || playbackPhase == .seeking {
             syncEngineDiagnostics()
@@ -7153,9 +7318,12 @@ extension PlayerStateViewModel: AVPlayerViewControllerDelegate {
 nonisolated enum PlayerPlaybackPollingPolicy {
     static func refreshInterval(
         isUserSeeking: Bool, isTransitional: Bool, hasActiveSponsorBlock: Bool, isActivelyPlaying: Bool,
-        playbackRate: Double, isPowerConstrained: Bool
+        playbackRate: Double, isPowerConstrained: Bool, isAppInBackground: Bool = false
     ) -> TimeInterval {
         if isUserSeeking { return 0.04 }
+        if isAppInBackground {
+            return hasActiveSponsorBlock ? 5.0 : 8.0
+        }
         if isTransitional { return 0.35 }
         if hasActiveSponsorBlock { return 0.5 }
         if isActivelyPlaying {

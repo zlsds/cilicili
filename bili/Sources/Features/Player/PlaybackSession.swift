@@ -292,13 +292,16 @@ nonisolated enum PlaybackAudioSessionEventDecoder {
 /// AVAudioSession is process-wide: a new player must wait for the old player's
 /// deactivation before activating. Only the blocking system call leaves MainActor.
 @MainActor final class PlaybackAudioSession {
-    static let shared = PlaybackAudioSession(usesBackgroundActivation: true)
+    static let shared = PlaybackAudioSession(
+        usesBackgroundActivation: true,
+        deactivationGraceNanoseconds: 400_000_000)
     private static let systemAudioSessionQueue = DispatchQueue(
         label: "cc.bili.playback-audio-session", qos: .userInitiated)
     private let deactivateOperation: @Sendable () -> Bool
     private let activateOperation: (@MainActor () -> Bool)?
     private let asyncActivateOperation: (@Sendable () -> Bool)?
-    private var pendingDeactivation, pendingActivation: Task<Void, Never>?
+    private let deactivationGraceNanoseconds: UInt64
+    private var pendingDeactivation, pendingActivation, pendingGraceDeactivation: Task<Void, Never>?
     private var isSessionActive = false
     private nonisolated(unsafe) var notificationObservers: [NSObjectProtocol] = []
     var isDeactivating: Bool { pendingDeactivation != nil }
@@ -314,15 +317,19 @@ nonisolated enum PlaybackAudioSessionEventDecoder {
         } catch { return false }
     }
     init(deactivate: @escaping @Sendable () -> Bool = PlaybackAudioSession.defaultDeactivate,
-        activate: @escaping @MainActor () -> Bool = { PlaybackAudioSession.defaultActivate() }) {
+        activate: @escaping @MainActor () -> Bool = { PlaybackAudioSession.defaultActivate() },
+        deactivationGraceNanoseconds: UInt64 = 0) {
         deactivateOperation = deactivate
         activateOperation = activate
         asyncActivateOperation = nil
+        self.deactivationGraceNanoseconds = deactivationGraceNanoseconds
     }
     init(usesBackgroundActivation: Bool,
         deactivate: @escaping @Sendable () -> Bool = PlaybackAudioSession.defaultDeactivate,
-        asyncActivate: @escaping @Sendable () -> Bool = PlaybackAudioSession.defaultActivate) {
+        asyncActivate: @escaping @Sendable () -> Bool = PlaybackAudioSession.defaultActivate,
+        deactivationGraceNanoseconds: UInt64 = 0) {
         deactivateOperation = deactivate
+        self.deactivationGraceNanoseconds = deactivationGraceNanoseconds
         if usesBackgroundActivation {
             activateOperation = nil
             asyncActivateOperation = asyncActivate
@@ -375,6 +382,14 @@ nonisolated enum PlaybackAudioSessionEventDecoder {
                     [weak self] _ in
                     Task { @MainActor [weak self] in self?.invalidateActiveState() }
                 })
+            if deactivationGraceNanoseconds > 0 {
+                observers.append(
+                    center.addObserver(
+                        forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+                    ) { [weak self] _ in
+                        Task { @MainActor [weak self] in self?.flushPendingGraceDeactivationImmediately() }
+                    })
+            }
             notificationObservers = observers
         } else {
             activateOperation = { asyncActivate() }
@@ -390,12 +405,22 @@ nonisolated enum PlaybackAudioSessionEventDecoder {
             break
         }
     }
-    func invalidateActiveState() { isSessionActive = false }
+    func invalidateActiveState() {
+        pendingGraceDeactivation?.cancel()
+        pendingGraceDeactivation = nil
+        isSessionActive = false
+    }
     func prewarmIfNeeded() {
         guard asyncActivateOperation != nil, !isSessionActive, !isDeactivating, pendingActivation == nil else { return }
         activate(when: { true }, completion: { _ in })
     }
-    func deactivate(completion: @escaping @MainActor (Double, Bool) -> Void) {
+    private func flushPendingGraceDeactivationImmediately() {
+        guard let graceTask = pendingGraceDeactivation else { return }
+        graceTask.cancel()
+        pendingGraceDeactivation = nil
+        performSystemDeactivation(completion: { _, _ in })
+    }
+    private func performSystemDeactivation(completion: @escaping @MainActor (Double, Bool) -> Void) {
         isSessionActive = false
         guard pendingDeactivation == nil else { return }
         let operation = deactivateOperation
@@ -411,8 +436,35 @@ nonisolated enum PlaybackAudioSessionEventDecoder {
             completion(result.0, result.1)
         }
     }
+    func deactivate(
+        immediate: Bool = false,
+        completion: @escaping @MainActor (Double, Bool) -> Void
+    ) {
+        let shouldDeactivateImmediately =
+            immediate
+            || deactivationGraceNanoseconds == 0
+            || UIApplication.shared.applicationState == .background
+        if shouldDeactivateImmediately {
+            pendingGraceDeactivation?.cancel()
+            pendingGraceDeactivation = nil
+            performSystemDeactivation(completion: completion)
+            return
+        }
+        guard pendingDeactivation == nil, pendingGraceDeactivation == nil else { return }
+        let graceNanoseconds = deactivationGraceNanoseconds
+        pendingGraceDeactivation = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: graceNanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            self.pendingGraceDeactivation = nil
+            self.performSystemDeactivation(completion: completion)
+        }
+    }
     func activate(force: Bool = false, when isCurrent: @escaping @MainActor () -> Bool,
         completion: @escaping @MainActor (Bool) -> Void) {
+        if let graceTask = pendingGraceDeactivation {
+            graceTask.cancel()
+            pendingGraceDeactivation = nil
+        }
         if let pendingDeactivation {
             Task {
                 await pendingDeactivation.value

@@ -225,34 +225,79 @@ struct ZoomyThumbnailImageView: UIViewRepresentable {
 }
 
 final class ZoomyThumbnailUIImageView: UIView {
-    var image: UIImage? { didSet { if image !== oldValue { setNeedsDisplay() } } }
-    var displayContentMode: UIView.ContentMode = .scaleAspectFill {
-        didSet { if displayContentMode != oldValue { setNeedsDisplay() } }
+    private let imageView: UIImageView = {
+        let view = UIImageView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.contentMode = .scaleToFill
+        view.layer.magnificationFilter = .trilinear
+        view.layer.minificationFilter = .trilinear
+        return view
+    }()
+
+    var image: UIImage? {
+        didSet {
+            guard image !== oldValue else { return }
+            imageView.image = image
+            updateImageViewLayout()
+        }
     }
-    var contentAlignment: ZoomyImageContentAlignment = .center { didSet { setNeedsDisplay() } }
+    var displayContentMode: UIView.ContentMode = .scaleAspectFill {
+        didSet {
+            guard displayContentMode != oldValue else { return }
+            updateImageViewLayout()
+        }
+    }
+    var contentAlignment: ZoomyImageContentAlignment = .center {
+        didSet {
+            guard contentAlignment != oldValue else { return }
+            updateImageViewLayout()
+        }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        clipsToBounds = true
+        addSubview(imageView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
     override var intrinsicContentSize: CGSize { .zero }
+
     override func layoutSubviews() {
         super.layoutSubviews()
-        setNeedsDisplay()
+        updateImageViewLayout()
     }
-    override func draw(_ rect: CGRect) {
+
+    private func updateImageViewLayout() {
         guard let image, image.size.width > 0, image.size.height > 0, bounds.width > 0, bounds.height > 0 else {
+            imageView.frame = bounds
             return
         }
-        UIGraphicsGetCurrentContext()?.interpolationQuality = .high
         let widthScale = bounds.width / image.size.width
         let heightScale = bounds.height / image.size.height
         let scale: CGFloat
         switch displayContentMode {
-        case .scaleAspectFit: scale = min(widthScale, heightScale)
-        case .scaleAspectFill: scale = max(widthScale, heightScale)
+        case .scaleAspectFit:
+            imageView.contentMode = .scaleToFill
+            scale = min(widthScale, heightScale)
+        case .scaleAspectFill:
+            imageView.contentMode = .scaleToFill
+            scale = max(widthScale, heightScale)
         default:
-            image.draw(in: bounds)
+            imageView.contentMode = displayContentMode
+            imageView.frame = bounds
             return
         }
         let scaledSize = CGSize(width: image.size.width * scale, height: image.size.height * scale)
         let originY = contentAlignment == .center ? bounds.midY - scaledSize.height / 2 : bounds.minY
-        image.draw(in: CGRect(origin: CGPoint(x: bounds.midX - scaledSize.width / 2, y: originY), size: scaledSize))
+        imageView.frame = CGRect(
+            origin: CGPoint(x: bounds.midX - scaledSize.width / 2, y: originY),
+            size: scaledSize)
     }
 }
 

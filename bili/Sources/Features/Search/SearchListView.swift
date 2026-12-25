@@ -61,8 +61,10 @@ private struct SearchCardPressButtonStyle: ButtonStyle {
 struct SearchListView: View {
     @Environment(\.rootTabScrollRequest) private var rootTabScrollRequest
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.padGridColumnDensity) private var padGridColumnDensity
+    @Environment(\.videoCoverAspectRatio) private var videoCoverAspectRatio
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.appThemeTintFillColor) private var appTintFillColor
@@ -72,7 +74,6 @@ struct SearchListView: View {
     var onDismissKeyboard: (() -> Void)? = nil
     var onFocusSearch: (() -> Void)? = nil
     @State private var scrollPosition = ScrollPosition()
-    @State private var isPaginationVisible = false
     @State private var containerSize: CGSize = .zero
     @State private var trailingChromeClearance: CGFloat = 0
     @State private var isConfirmingClearHistory = false
@@ -117,7 +118,7 @@ struct SearchListView: View {
     }
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 12) {
                 if !viewModel.showsDiscovery { scopeBar.padding(.horizontal, -horizontalInset) }
                 if viewModel.showsDiscovery {
                     discoveryContent
@@ -157,7 +158,12 @@ struct SearchListView: View {
             titleState?.update(
                 scrollSum: sample.sum, insetsTop: sample.insetsTop, tracksRefreshInsetInflation: false)
         }.onDisappear { scrollOffsets.saved = scrollOffsets.current }.onAppear {
+            viewModel.updateCoverPrefetchProfile(coverAspectRatio: videoCoverAspectRatio, displayScale: displayScale)
             if let saved = scrollOffsets.saved { scrollPosition.scrollTo(y: saved) }
+        }.onChange(of: videoCoverAspectRatio) { _, nextRatio in
+            viewModel.updateCoverPrefetchProfile(coverAspectRatio: nextRatio, displayScale: displayScale)
+        }.onChange(of: displayScale) { _, nextScale in
+            viewModel.updateCoverPrefetchProfile(coverAspectRatio: videoCoverAspectRatio, displayScale: nextScale)
         }.onChange(of: rootTabScrollRequest) { _, request in
             guard request != nil, scrollOffsets.current > 0.5 else { return }
             scrollOffsets.saved = nil
@@ -326,7 +332,7 @@ struct SearchListView: View {
                             }.buttonStyle(SearchCardPressButtonStyle())
                                 .accessibilityLabel("热门搜索第 \(rank) 名，\(item.showName ?? item.keyword)")
                         }
-                    }.id(discoveryColumns.count)
+                    }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -414,27 +420,31 @@ struct SearchListView: View {
         }
     }
     @ViewBuilder private var resultsContent: some View {
+        let results = viewModel.results
+        let lookaheadWindow = max(4, resultColumnCount * 2)
+        let triggerID = results.isEmpty ? nil : results[max(0, results.count - lookaheadWindow)].id
+        let lastID = results.last?.id
         if resultColumnCount > 1 {
             LazyVGrid(columns: resultColumns, alignment: .leading, spacing: 12) {
-                ForEach(viewModel.results) { result in
+                ForEach(results) { result in
                     SearchStructuredResultCard(result: result) { isSuccess, message in
                         presentActionFeedback(isSuccess: isSuccess, message: message)
+                    }
+                    .homeLoadMoreTask(if: result.id == triggerID || result.id == lastID, id: result.id) {
+                        await viewModel.loadMoreIfNeeded(current: result, prefetchWindow: lookaheadWindow)
                     }
                 }
             }
         } else {
-            ForEach(viewModel.results) { result in
-                SearchStructuredResultCard(result: result) { isSuccess, message in
-                    presentActionFeedback(isSuccess: isSuccess, message: message)
+            LazyVStack(alignment: .leading, spacing: 12) {
+                ForEach(results) { result in
+                    SearchStructuredResultCard(result: result) { isSuccess, message in
+                        presentActionFeedback(isSuccess: isSuccess, message: message)
+                    }
+                    .homeLoadMoreTask(if: result.id == triggerID || result.id == lastID, id: result.id) {
+                        await viewModel.loadMoreIfNeeded(current: result, prefetchWindow: lookaheadWindow)
+                    }
                 }
-            }
-        }
-        if !viewModel.results.isEmpty {
-            Color.clear.frame(height: 1).accessibilityHidden(true).onAppear {
-                isPaginationVisible = true
-                requestNextPage()
-            }.onDisappear { isPaginationVisible = false }.onChange(of: viewModel.state.isLoading) { _, isLoading in
-                if !isLoading { requestNextPage() }
             }
         }
         if viewModel.state.isLoading {
@@ -461,10 +471,6 @@ struct SearchListView: View {
             Text("已显示全部结果").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(
                 .vertical, 10)
         }
-    }
-    private func requestNextPage() {
-        guard isPaginationVisible, viewModel.state == .loaded else { return }
-        Task { await viewModel.loadMoreIfNeeded(current: viewModel.results.last) }
     }
 }
 

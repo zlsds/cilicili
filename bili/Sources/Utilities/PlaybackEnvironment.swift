@@ -162,6 +162,9 @@ final class NetworkPathSnapshot: @unchecked Sendable {
     nonisolated(unsafe) private var cachedNetworkUnavailable: Bool?
     nonisolated(unsafe) private var cachedPathStatus: String = "unknown"
     nonisolated(unsafe) private var cachedNetworkGeneration: UInt64 = 0
+    nonisolated(unsafe) private var cachedInterfaceNames: [String]?
+    nonisolated(unsafe) private var cachedIsExpensive: Bool?
+    nonisolated(unsafe) private var cachedIsConstrained: Bool?
     nonisolated(unsafe) private var primaryUnavailable: Bool?
     nonisolated(unsafe) private var primaryHasPhysicalInterface = false
     nonisolated(unsafe) private var physicalUnavailable: [String: Bool] = [:]
@@ -231,7 +234,11 @@ final class NetworkPathSnapshot: @unchecked Sendable {
             case .requiresConnection: "requiresConnection"
             @unknown default: "unknown"
             }
+        let interfaceNames = path.availableInterfaces.map(\.name).sorted()
+        let isExpensive = path.isExpensive
+        let isConstrained = path.isConstrained
         let (didChange, connectivityChanged) = lock.withLock {
+            let previousPrimaryUnavailable = primaryUnavailable
             cachedPathStatus = pathStatus
             primaryHasPhysicalInterface = path.availableInterfaces.contains {
                 $0.type == .wifi || $0.type == .cellular || $0.type == .wiredEthernet
@@ -241,11 +248,22 @@ final class NetworkPathSnapshot: @unchecked Sendable {
             let connectivityChanged = cachedNetworkUnavailable != resolved
             cachedNetworkUnavailable = resolved
             #if DEBUG
-                cachedDiagnosticsFlags = (path.isConstrained, path.isExpensive)
+                cachedDiagnosticsFlags = (isConstrained, isExpensive)
             #endif
-            let didChange = cachedClass != value || cachedUsesCellular != usesCellular
+            let recoveredFromUnsatisfied = (previousPrimaryUnavailable == true) && (path.status == .satisfied)
+            let interfacesChanged =
+                path.status == .satisfied && cachedInterfaceNames != nil && cachedInterfaceNames != interfaceNames
+            let flagsChanged =
+                (cachedIsExpensive != nil && cachedIsExpensive != isExpensive)
+                || (cachedIsConstrained != nil && cachedIsConstrained != isConstrained)
+            let didChange =
+                cachedClass != value || cachedUsesCellular != usesCellular || interfacesChanged || flagsChanged
+                || recoveredFromUnsatisfied
             cachedClass = value
             cachedUsesCellular = usesCellular
+            cachedInterfaceNames = interfaceNames
+            cachedIsExpensive = isExpensive
+            cachedIsConstrained = isConstrained
             if didChange { cachedNetworkGeneration &+= 1 }
             return (didChange, connectivityChanged)
         }
@@ -543,6 +561,24 @@ nonisolated enum MemoryPressureEvictionCoordinator {
             cleansTemporaryFiles: cleansTemporaryFiles)
     }
 
+    static func evictForBackground() {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { evictMainActorCaches() }
+        } else {
+            Task { @MainActor in evictMainActorCaches() }
+        }
+        evictSynchronousNonisolatedCaches(level: .critical)
+        Task(priority: .utility) {
+            await evictBackgroundAsyncCaches()
+        }
+    }
+
+    static func evictForBackgroundNow() async {
+        await MainActor.run { evictMainActorCaches() }
+        evictSynchronousNonisolatedCaches(level: .critical)
+        await evictBackgroundAsyncCaches()
+    }
+
     @MainActor private static func evictMainActorCaches() {
         RemoteImageDisplayMemoryCache.shared.clear()
         BiliEmoteMemoryCache.clear()
@@ -551,11 +587,22 @@ nonisolated enum MemoryPressureEvictionCoordinator {
     private static func evictSynchronousNonisolatedCaches(level: AppMemoryPressureLevel) {
         BiliAPIDecodedObjectCache.shared.clear()
         BiliCommentFirstPageCache.shared.clear()
+        DailyPicksDiskStore.shared.evictInMemoryCacheIfIdle()
         if level == .critical {
             BiliURLSessionFactory.imageURLCache.removeAllCachedResponses()
-            BiliURLSessionFactory.clearAPICache()
-            URLCache.shared.removeAllCachedResponses()
         }
+    }
+
+    private static func evictBackgroundAsyncCaches() async {
+        await RemoteImageCache.shared.clearMemoryCache(cancelInFlight: false)
+        await VideoRangeCache.shared.clearHotMemoryCache()
+        await BiliAPIResponseMemoryCache.shared.clearMemoryOnly()
+        await ProgressiveMediaSegmentCache.shared.clear()
+        await DanmakuResourceCache.shared.clear()
+        await HLSRenditionCache.shared.clearMemoryCache()
+        await DynamicFeedWarmCache.shared.clear()
+        await DynamicAuthorFirstPagePrefetchCache.shared.clearAll()
+        DailyPicksDiskStore.shared.evictInMemoryCacheIfIdle()
     }
 
     private static func evictAsyncCaches(
@@ -570,6 +617,7 @@ nonisolated enum MemoryPressureEvictionCoordinator {
         await HLSRenditionCache.shared.clearMemoryCache()
         await PlayURLCache.shared.clearMemoryCache()
         await VideoPreloadCenter.shared.clearMemoryCache()
+        await DynamicFeedWarmCache.shared.clear()
         if cleansTemporaryFiles {
             _ = ZoomyTemporaryMediaMaintenance.cleanupTemporaryFiles()
         }

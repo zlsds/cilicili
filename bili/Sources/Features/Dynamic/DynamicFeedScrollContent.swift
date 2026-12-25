@@ -117,9 +117,11 @@ struct DynamicFeedScreenContent: View {
 
 struct DynamicFeedScrollContent: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.isPagerPageActive) private var isPagerPageActive
     @Environment(\.isPagerPagePrepared) private var isPagerPagePrepared
+    @Environment(\.videoCoverAspectRatio) private var videoCoverAspectRatio
     @State private var refreshRequestID = 0
     let api: BiliAPIClient
     @ObservedObject var viewModel: DynamicViewModel
@@ -139,6 +141,9 @@ struct DynamicFeedScrollContent: View {
     var enablesLegacyAuthorSwipe = true
     var titleState: FeedChromeTitleState?
     var body: some View {
+        let coverPrefetchProfile = DynamicCoverPrefetchProfile(
+            layoutMode: layoutMode, contentWidth: contentWidth, columnCount: waterfallColumnCount,
+            displayScale: displayScale, videoCoverAspectRatio: videoCoverAspectRatio)
         ScrollView {
             VStack(spacing: 0) {
                 DynamicFeedBodyContent(
@@ -187,11 +192,14 @@ struct DynamicFeedScrollContent: View {
         ).contentMargins(.top, 0, for: .scrollContent).scrollBounceBehavior(.always, axes: .vertical)
             .duoCoverFullWidthContainer().defersRemoteImageLoadsDuringFastScroll().oledPureBlackBackground(
                 fallback: layoutMode == .list ? Color(.systemBackground) : Color(.systemGroupedBackground)
-            ).nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false).task(
+            ).nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false).task(id: coverPrefetchProfile) {
+                viewModel.updateCoverPrefetchProfile(coverPrefetchProfile)
+            }.task(
                 id: DynamicFeedLoadIdentity(
                     model: ObjectIdentifier(viewModel), isLoggedIn: isLoggedIn, isPrepared: isPagerPagePrepared)
             ) {
                 guard isPagerPagePrepared else { return }
+                viewModel.setPageActive(isPagerPageActive)
                 if isLoggedIn { followingListStore?.triggerLoadInitialIfNeeded() }
                 await viewModel.loadInitial()
                 guard !Task.isCancelled else { return }
@@ -199,7 +207,12 @@ struct DynamicFeedScrollContent: View {
                     followingListStore?.observeDynamicItems(
                         viewModel.items, forHostMID: viewModel.query.hostMID, reordersIfUnreadChanged: false)
                 }
+            }.onAppear {
+                viewModel.setPageActive(isPagerPageActive)
+            }.onDisappear {
+                viewModel.setPageActive(false)
             }.onChange(of: isPagerPageActive) { _, isActive in
+                viewModel.setPageActive(isActive)
                 guard isActive, isPagerPagePrepared, viewModel.shouldResumeInitialLoadOnActivation else { return }
                 Task { @MainActor in
                     guard !Task.isCancelled else { return }
@@ -328,7 +341,7 @@ private struct DynamicFeedBodyContent: View {
     var onClearSelectedUP: (() -> Void)? = nil
     var showsInlineSelectedUPHeader = true
     var body: some View {
-        LazyVStack(spacing: 0) {
+        VStack(spacing: 0) {
             if showsInlineFollowingBar, isLoggedIn, let followingListStore {
                 DynamicFollowingHorizontalBar(
                     store: followingListStore,
@@ -396,15 +409,32 @@ struct DynamicFeedScrollRestoration: ViewModifier {
     @State private var position = ScrollPosition()
     @State private var samples = DynamicFeedScrollState()
     func body(content: Content) -> some View {
-        content.scrollPosition($position).onScrollGeometryChange(for: DynamicTitleScrollSample.self) { geometry in
-            let rawSum = geometry.contentOffset.y + geometry.contentInsets.top
-            return DynamicTitleScrollSample.quantized(sum: rawSum, insetsTop: geometry.contentInsets.top)
-        } action: { _, sample in
-            samples.update(max(0, sample.sum), for: viewModel)
-            if isActive {
-                DynamicTitleScrollPolicy.applyScrollSample(
-                    to: titleState, scrollSum: sample.sum, insetsTop: sample.insetsTop, isRefreshing: isRefreshing,
-                    userInterfaceIdiom: UIDevice.current.userInterfaceIdiom, hasSelectedUP: hasSelectedUP)
+        let base = content.scrollPosition($position)
+        Group {
+            if let titleState {
+                base.onScrollGeometryChange(for: DynamicTitleScrollSample.self) { geometry in
+                    let rawSum = geometry.contentOffset.y + geometry.contentInsets.top
+                    return DynamicTitleScrollSample.quantized(sum: rawSum, insetsTop: geometry.contentInsets.top)
+                } action: { _, sample in
+                    samples.update(max(0, sample.sum), for: viewModel)
+                    if isActive {
+                        DynamicTitleScrollPolicy.applyScrollSample(
+                            to: titleState, scrollSum: sample.sum, insetsTop: sample.insetsTop,
+                            isRefreshing: isRefreshing,
+                            userInterfaceIdiom: UIDevice.current.userInterfaceIdiom, hasSelectedUP: hasSelectedUP)
+                    }
+                }
+            } else {
+                base.onScrollGeometryChange(for: Bool.self) { geometry in
+                    (geometry.contentOffset.y + geometry.contentInsets.top) <= 0.5
+                } action: { _, isAtTop in
+                    samples.updateIsAtTop(isAtTop, for: viewModel)
+                }.onScrollPhaseChange { _, newPhase, context in
+                    guard newPhase == .idle else { return }
+                    let offset = max(0, context.geometry.contentOffset.y + context.geometry.contentInsets.top)
+                    samples.update(offset, for: viewModel)
+                    samples.save()
+                }
             }
         }.onChange(of: ObjectIdentifier(viewModel)) { _, _ in restorePosition() }.onAppear { restorePosition() }
             .onDisappear { samples.save() }.onChange(of: rootTabScrollRequest) { _, request in
@@ -427,16 +457,27 @@ struct DynamicFeedScrollRestoration: ViewModifier {
 @MainActor final class DynamicFeedScrollState {
     private weak var model: DynamicViewModel?
     private var current: CGFloat = 0
-    func isAtTop(of source: DynamicViewModel) -> Bool { model === source && current <= 0.5 }
+    private var atTop = true
+    func isAtTop(of source: DynamicViewModel) -> Bool { model === source && atTop }
     func activate(_ next: DynamicViewModel) -> CGFloat {
         if model !== next {
             save()
             model = next
             current = next.savedScrollOffset
+            atTop = current <= 0.5
         }
         return current
     }
-    func update(_ offset: CGFloat, for source: DynamicViewModel) { if model === source { current = max(0, offset) } }
+    func update(_ offset: CGFloat, for source: DynamicViewModel) {
+        guard model === source else { return }
+        current = max(0, offset)
+        atTop = current <= 0.5
+    }
+    func updateIsAtTop(_ isAtTop: Bool, for source: DynamicViewModel) {
+        guard model === source else { return }
+        atTop = isAtTop
+        if isAtTop { current = 0 }
+    }
     func save() { model?.savedScrollOffset = current }
 }
 
@@ -493,15 +534,19 @@ struct DynamicFeedItemsList: View {
     var body: some View {
         let lastID = cells.last?.id
         let triggerID = DynamicFeedPaginationSentinel.triggerID(in: cells)
-        ForEach(cells) { cell in
-            DynamicFeedListRow(
-                api: api,
-                viewModel: viewModel,
-                cell: cell,
-                contentWidth: contentWidth,
-                isLast: cell.id == lastID,
-                isLoadMoreTrigger: cell.id == triggerID || cell.id == lastID
-            ).equatable()
+        LazyVStack(spacing: 0) {
+            ForEach(Array(cells.enumerated()), id: \.element.id) { index, cell in
+                DynamicFeedListRow(
+                    api: api,
+                    viewModel: viewModel,
+                    cell: cell,
+                    contentWidth: contentWidth,
+                    isLast: cell.id == lastID,
+                    isLoadMoreTrigger: cell.id == triggerID || cell.id == lastID
+                )
+                .equatable()
+                .onAppear { viewModel.scheduleImageLookahead(visibleIndex: index) }
+            }
         }
     }
 }

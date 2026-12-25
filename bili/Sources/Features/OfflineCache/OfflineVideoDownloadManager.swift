@@ -30,6 +30,295 @@ nonisolated struct OfflineDownloadResult: Sendable {
     let etag: String?
 }
 
+nonisolated protocol OfflineStreamTask: AnyObject, Sendable {
+    func suspend()
+    func resume()
+    func cancel()
+}
+
+extension URLSessionDataTask: OfflineStreamTask {}
+
+nonisolated final class OfflineChunkedStreamTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private static let highWaterBufferedBytes = 4 * 1024 * 1024
+    private static let lowWaterBufferedBytes = 1 * 1024 * 1024
+
+    struct OpenedStream: Sendable {
+        let response: HTTPURLResponse
+        let chunks: AsyncThrowingStream<Data, Error>
+        private let activeStream: ActiveStream
+
+        fileprivate init(
+            response: HTTPURLResponse,
+            chunks: AsyncThrowingStream<Data, Error>,
+            activeStream: ActiveStream
+        ) {
+            self.response = response
+            self.chunks = chunks
+            self.activeStream = activeStream
+        }
+
+        func didConsume(byteCount: Int) {
+            activeStream.didConsumeChunk(byteCount: byteCount)
+        }
+
+        func cancel() {
+            activeStream.cancel()
+        }
+    }
+
+    nonisolated final class ActiveStream: @unchecked Sendable {
+        private let lock = NSLock()
+        private var responseContinuation: CheckedContinuation<HTTPURLResponse, Error>?
+        private var chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation?
+        private weak var task: (any OfflineStreamTask)?
+        private var bufferedBytes = 0
+        private var desiredSuspended = false
+        private var appliedSuspended = false
+        private var isAdjustingSuspension = false
+        private var isCancelled = false
+        private var isFinished = false
+
+        init(
+            responseContinuation: CheckedContinuation<HTTPURLResponse, Error>?,
+            chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation
+        ) {
+            self.responseContinuation = responseContinuation
+            self.chunkContinuation = chunkContinuation
+        }
+
+        func bind(task: any OfflineStreamTask) {
+            lock.withLock {
+                self.task = task
+                // URLSession creates suspended tasks. Never start a pre-cancelled request.
+                appliedSuspended = !isCancelled
+            }
+            syncTaskSuspensionIfNeeded()
+        }
+
+        func receive(response: URLResponse) -> URLSession.ResponseDisposition {
+            guard let http = response as? HTTPURLResponse else {
+                complete(error: OfflineDownloadError.invalidHTTPStatus(-1))
+                return .cancel
+            }
+            let continuation = lock.withLock {
+                defer { responseContinuation = nil }
+                return responseContinuation
+            }
+            guard let continuation else { return .cancel }
+            continuation.resume(returning: http)
+            return .allow
+        }
+
+        func receive(data: Data) {
+            guard !data.isEmpty else { return }
+            let cont: AsyncThrowingStream<Data, Error>.Continuation? = lock.withLock {
+                guard !isFinished, let chunkContinuation else { return nil }
+                bufferedBytes += data.count
+                if bufferedBytes >= OfflineChunkedStreamTransfer.highWaterBufferedBytes {
+                    desiredSuspended = true
+                }
+                return chunkContinuation
+            }
+            cont?.yield(data)
+            syncTaskSuspensionIfNeeded()
+        }
+
+        func didConsumeChunk(byteCount: Int) {
+            let needsResume = lock.withLock {
+                guard !isFinished else { return false }
+                bufferedBytes = max(0, bufferedBytes - byteCount)
+                guard desiredSuspended, bufferedBytes <= OfflineChunkedStreamTransfer.lowWaterBufferedBytes
+                else { return false }
+                desiredSuspended = false
+                return true
+            }
+            if needsResume { syncTaskSuspensionIfNeeded() }
+        }
+
+        // One caller owns all task transitions. While a URLSession call is outside
+        // the lock, other callers only update the desired state for its next pass.
+        private func syncTaskSuspensionIfNeeded() {
+            lock.lock()
+            guard !isAdjustingSuspension else {
+                lock.unlock()
+                return
+            }
+            isAdjustingSuspension = true
+            while let task {
+                if isCancelled && !appliedSuspended {
+                    self.task = nil
+                    lock.unlock()
+                    task.cancel()
+                    lock.lock()
+                    break
+                }
+                guard desiredSuspended != appliedSuspended else { break }
+                let suspend = desiredSuspended
+                lock.unlock()
+                if suspend {
+                    task.suspend()
+                } else {
+                    task.resume()
+                }
+                lock.lock()
+                appliedSuspended = suspend
+            }
+            isAdjustingSuspension = false
+            lock.unlock()
+        }
+
+        func complete(error: Error?) {
+            let (respCont, chunkCont): (
+                CheckedContinuation<HTTPURLResponse, Error>?,
+                AsyncThrowingStream<Data, Error>.Continuation?
+            ) = lock.withLock {
+                guard !isFinished else { return (nil, nil) }
+                isFinished = true
+                task = nil
+                let r = responseContinuation
+                let c = chunkContinuation
+                responseContinuation = nil
+                chunkContinuation = nil
+                return (r, c)
+            }
+            if let error {
+                respCont?.resume(throwing: error)
+                chunkCont?.finish(throwing: error)
+            } else {
+                respCont?.resume(throwing: OfflineDownloadError.invalidHTTPStatus(-1))
+                chunkCont?.finish()
+            }
+        }
+
+        func cancel() {
+            let (respCont, chunkCont): (
+                CheckedContinuation<HTTPURLResponse, Error>?,
+                AsyncThrowingStream<Data, Error>.Continuation?
+            ) = lock.withLock {
+                guard !isFinished else { return (nil, nil) }
+                isFinished = true
+                isCancelled = true
+                desiredSuspended = false
+                defer {
+                    responseContinuation = nil
+                    chunkContinuation = nil
+                }
+                return (responseContinuation, chunkContinuation)
+            }
+            respCont?.resume(throwing: CancellationError())
+            chunkCont?.finish(throwing: CancellationError())
+            syncTaskSuspensionIfNeeded()
+        }
+    }
+
+    private let lock = NSLock()
+    private let delegateQueue: OperationQueue
+    private var session: URLSession!
+    private var activeStreams: [Int: ActiveStream] = [:]
+
+    init(configuration: URLSessionConfiguration) {
+        let queue = OperationQueue()
+        queue.name = "cc.bili.offline.chunked-stream"
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .utility
+        self.delegateQueue = queue
+        super.init()
+        self.session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+    }
+
+    func invalidate() {
+        let streams = lock.withLock { () -> [ActiveStream] in
+            let current = Array(activeStreams.values)
+            activeStreams.removeAll()
+            return current
+        }
+        streams.forEach { $0.cancel() }
+        session.invalidateAndCancel()
+    }
+
+    func start(request: URLRequest) async throws -> OpenedStream {
+        let (chunks, chunkContinuation) = AsyncThrowingStream.makeStream(of: Data.self, throwing: Error.self)
+        let streamBox = ActiveStreamBox()
+
+        let response: HTTPURLResponse = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { responseContinuation in
+                let activeStream = ActiveStream(
+                    responseContinuation: responseContinuation,
+                    chunkContinuation: chunkContinuation)
+                streamBox.set(activeStream)
+                chunkContinuation.onTermination = { _ in
+                    activeStream.cancel()
+                }
+                let task = session.dataTask(with: request)
+                lock.withLock {
+                    activeStreams[task.taskIdentifier] = activeStream
+                }
+                activeStream.bind(task: task)
+            }
+        } onCancel: {
+            streamBox.cancel()
+        }
+
+        guard let activeStream = streamBox.current else {
+            throw CancellationError()
+        }
+        return OpenedStream(response: response, chunks: chunks, activeStream: activeStream)
+    }
+
+    private final class ActiveStreamBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stream: ActiveStream?
+        private var cancelledBeforeSet = false
+
+        var current: ActiveStream? { lock.withLock { stream } }
+
+        func set(_ stream: ActiveStream) {
+            let shouldCancel = lock.withLock { () -> Bool in
+                self.stream = stream
+                return cancelledBeforeSet
+            }
+            if shouldCancel {
+                stream.cancel()
+            }
+        }
+
+        func cancel() {
+            let target = lock.withLock { () -> ActiveStream? in
+                cancelledBeforeSet = true
+                return stream
+            }
+            target?.cancel()
+        }
+    }
+
+    func urlSession(
+        _: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let stream = lock.withLock({ activeStreams[dataTask.taskIdentifier] }) else {
+            completionHandler(.cancel)
+            return
+        }
+        let disposition = stream.receive(response: response)
+        if disposition == .cancel {
+            _ = lock.withLock { activeStreams.removeValue(forKey: dataTask.taskIdentifier) }
+        }
+        completionHandler(disposition)
+    }
+
+    func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard let stream = lock.withLock({ activeStreams[dataTask.taskIdentifier] }) else { return }
+        stream.receive(data: data)
+    }
+
+    func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let stream = lock.withLock { activeStreams.removeValue(forKey: task.taskIdentifier) }
+        stream?.complete(error: error)
+    }
+}
+
 actor OfflineChunkWriter {
     let directory: URL
     let finalFileName: String
@@ -270,6 +559,7 @@ actor OfflineChunkWriter {
     @Published private(set) var activeDownloadIDs: Set<String> = []
 
     private let session: URLSession
+    private let streamTransfer: OfflineChunkedStreamTransfer
     private let chunkSizeBytes: Int64
     private let customExecutor: EntryDownloadExecutor?
 
@@ -291,8 +581,9 @@ actor OfflineChunkWriter {
         self.maxConcurrentDownloads = max(1, maxConcurrentDownloads)
         self.chunkSizeBytes = max(64 * 1024, chunkSizeBytes)
         self.customExecutor = customExecutor
+        let resolvedSession: URLSession
         if let session {
-            self.session = session
+            resolvedSession = session
         } else {
             let config = URLSessionConfiguration.ephemeral
             config.httpShouldSetCookies = false
@@ -302,8 +593,14 @@ actor OfflineChunkWriter {
             config.timeoutIntervalForRequest = 30
             config.timeoutIntervalForResource = 600
             config.httpMaximumConnectionsPerHost = 4
-            self.session = URLSession(configuration: config)
+            resolvedSession = URLSession(configuration: config)
         }
+        self.session = resolvedSession
+        self.streamTransfer = OfflineChunkedStreamTransfer(configuration: resolvedSession.configuration)
+    }
+
+    isolated deinit {
+        streamTransfer.invalidate()
     }
 
     // MARK: - Enqueue
@@ -683,7 +980,7 @@ actor OfflineChunkWriter {
         activeDownloadIDs.insert(id)
         let entryDir = store.ensureEntryDirectory(for: entry)
         let chunkSize = chunkSizeBytes
-        let session = session
+        let streamTransfer = streamTransfer
         let customExecutor = customExecutor
 
         let task = Task { @MainActor [weak self] in
@@ -708,7 +1005,7 @@ actor OfflineChunkWriter {
                         entry: entry,
                         spec: spec,
                         entryDir: entryDir,
-                        session: session,
+                        streamTransfer: streamTransfer,
                         chunkSizeBytes: chunkSize)
                 }
 
@@ -766,7 +1063,7 @@ actor OfflineChunkWriter {
         entry: OfflineVideoEntry,
         spec: DownloadSpec,
         entryDir: URL,
-        session: URLSession,
+        streamTransfer: OfflineChunkedStreamTransfer,
         chunkSizeBytes: Int64
     ) async throws -> (videoResult: OfflineDownloadResult, audioResult: OfflineDownloadResult?) {
         guard let videoTrack = entry.videoTrack else {
@@ -786,7 +1083,7 @@ actor OfflineChunkWriter {
             fileName: videoTrack.relativeFileName,
             identityHash: videoTrack.identityHash,
             chunkSizeBytes: chunkSizeBytes,
-            session: session
+            streamTransfer: streamTransfer
         ) { [weak self] done, total in
             Task { [weak self] in
                 let snapshot = await progressAccumulator.updateVideo(downloaded: done, expected: total)
@@ -812,7 +1109,7 @@ actor OfflineChunkWriter {
                 fileName: audioTrack.relativeFileName,
                 identityHash: audioTrack.identityHash,
                 chunkSizeBytes: chunkSizeBytes,
-                session: session
+                streamTransfer: streamTransfer
             ) { [weak self] done, total in
                 Task { [weak self] in
                     let snapshot = await progressAccumulator.updateAudio(downloaded: done, expected: total)
@@ -840,7 +1137,7 @@ actor OfflineChunkWriter {
         fileName: String,
         identityHash: String,
         chunkSizeBytes: Int64,
-        session: URLSession,
+        streamTransfer: OfflineChunkedStreamTransfer,
         onProgress: @escaping @Sendable (Int64, Int64?) -> Void
     ) async throws -> OfflineDownloadResult {
         guard !candidates.isEmpty else {
@@ -857,7 +1154,7 @@ actor OfflineChunkWriter {
                     referer: referer,
                     writer: writer,
                     chunkSizeBytes: chunkSizeBytes,
-                    session: session,
+                    streamTransfer: streamTransfer,
                     onProgress: onProgress)
                 return result
             } catch is CancellationError {
@@ -874,7 +1171,7 @@ actor OfflineChunkWriter {
         referer: String,
         writer: OfflineChunkWriter,
         chunkSizeBytes: Int64,
-        session: URLSession,
+        streamTransfer: OfflineChunkedStreamTransfer,
         onProgress: @escaping @Sendable (Int64, Int64?) -> Void
     ) async throws -> OfflineDownloadResult {
         let resumeState = await writer.prepareForResume()
@@ -887,7 +1184,7 @@ actor OfflineChunkWriter {
         }
 
         var didResetAfter416 = false
-        let streamingFlushThreshold = Int(min(chunkSizeBytes, 2 * 1024 * 1024))
+        let streamingFlushThreshold = Int(min(chunkSizeBytes, 512 * 1024))
 
         while true {
             try Task.checkCancellation()
@@ -908,10 +1205,9 @@ actor OfflineChunkWriter {
                 request.setValue(strongETag, forHTTPHeaderField: "If-Range")
             }
 
-            let (asyncBytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                throw OfflineDownloadError.invalidHTTPStatus(-1)
-            }
+            let transfer = try await streamTransfer.start(request: request)
+            defer { transfer.cancel() }
+            let http = transfer.response
 
             if http.statusCode == 416 {
                 if let totalBytes, totalBytes > 0, offset >= totalBytes {
@@ -954,9 +1250,11 @@ actor OfflineChunkWriter {
                 var isFirstChunk = true
                 var receivedAnyBytes = false
 
-                for try await byte in asyncBytes {
+                for try await chunk in transfer.chunks {
+                    transfer.didConsume(byteCount: chunk.count)
                     try Task.checkCancellation()
-                    buffer.append(byte)
+                    guard !chunk.isEmpty else { continue }
+                    buffer.append(chunk)
                     if buffer.count >= streamingFlushThreshold {
                         let progress = try await writer.appendStreaming200Chunk(
                             data: buffer,
@@ -1008,12 +1306,14 @@ actor OfflineChunkWriter {
             if let contentLength, contentLength > 0, contentLength <= Int64(maxChunkBytes) {
                 data.reserveCapacity(Int(contentLength))
             }
-            for try await byte in asyncBytes {
+            for try await chunk in transfer.chunks {
+                transfer.didConsume(byteCount: chunk.count)
                 try Task.checkCancellation()
-                data.append(byte)
-                if data.count > maxChunkBytes {
+                guard !chunk.isEmpty else { continue }
+                if data.count + chunk.count > maxChunkBytes {
                     throw OfflineDownloadError.invalidContentRange
                 }
+                data.append(chunk)
             }
 
             if data.isEmpty {

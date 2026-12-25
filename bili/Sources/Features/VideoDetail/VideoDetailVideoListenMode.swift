@@ -1093,6 +1093,9 @@ extension VideoDetailViewModel {
     }
     private func preloadVideoListenPgcEpisode(_ video: VideoItem) async {
         guard let cid = video.cid else { return }
+        let cdnPreference = libraryStore.effectivePlaybackCDNPreference
+        let scopeToken = await VideoPreloadCenter.shared.currentScopeToken(
+            accountScope: playbackAccountScope, cdnPreference: cdnPreference)
         do {
             let data: PlayURLData
             do {
@@ -1108,7 +1111,7 @@ extension VideoDetailViewModel {
             await VideoPreloadCenter.shared.store(
                 data, bvid: video.bvid, cid: cid, page: nil, preferredQuality: adaptiveStartupPreferredQuality,
                 targetPreferredQuality: targetPlaybackPreferredQuality,
-                cdnPreference: libraryStore.effectivePlaybackCDNPreference, warmsMedia: false, mediaWarmupDelay: 0)
+                cdnPreference: cdnPreference, warmsMedia: false, mediaWarmupDelay: 0, scopeToken: scopeToken)
             PlayerMetricsLog.record(
                 .manifestStage, metricsID: detail.bvid, title: detail.title,
                 message: "listenNextAudioPreload ready target=ep\(video.pgcEpisodeID ?? 0)")

@@ -143,8 +143,8 @@ struct VideoDetailCommentListState {
 
 struct VideoDetailCommentsRenderSnapshot: Equatable {
     var detail: VideoItem?
-    var comments: [Comment]
-    var commentItems: [VideoDetailCommentDisplayItem]
+    private(set) var comments: [Comment]
+    private(set) var commentItems: [VideoDetailCommentDisplayItem]
     var state, loadMoreState: LoadingState
     var selectedSort: CommentSort
     var didCompleteInitialLoad, hasMoreComments: Bool
@@ -154,6 +154,24 @@ struct VideoDetailCommentsRenderSnapshot: Equatable {
     var inputDisable: Bool
     var inputDisableText: String?
     private(set) var commentsSignature: VideoDetailCommentListSignature
+    // A separately constructed snapshot must never look like an append, even after deferral.
+    private(set) var nonAppendGeneration = UUID()
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.detail == rhs.detail
+            && lhs.comments == rhs.comments
+            && lhs.commentItems == rhs.commentItems
+            && lhs.state == rhs.state
+            && lhs.loadMoreState == rhs.loadMoreState
+            && lhs.selectedSort == rhs.selectedSort
+            && lhs.didCompleteInitialLoad == rhs.didCompleteInitialLoad
+            && lhs.hasMoreComments == rhs.hasMoreComments
+            && lhs.foldCard == rhs.foldCard
+            && lhs.isLoadingFoldedComments == rhs.isLoadingFoldedComments
+            && lhs.replyCountText == rhs.replyCountText
+            && lhs.inputDisable == rhs.inputDisable
+            && lhs.inputDisableText == rhs.inputDisableText
+            && lhs.commentsSignature == rhs.commentsSignature
+    }
     var shouldShowEmptyCommentsState: Bool {
         guard didCompleteInitialLoad, comments.isEmpty, state == .loaded else { return false }
         return !hasMoreComments
@@ -185,6 +203,7 @@ struct VideoDetailCommentsRenderSnapshot: Equatable {
     var changeSignature: VideoDetailCommentsRenderChangeSignature {
         VideoDetailCommentsRenderChangeSignature(
             detailBVID: detail?.bvid, detailReplyCount: detail?.stat?.reply, commentsSignature: commentsSignature,
+            commentItems: commentItems,
             state: state, loadMoreState: loadMoreState, selectedSort: selectedSort,
             didCompleteInitialLoad: didCompleteInitialLoad, hasMoreComments: hasMoreComments, foldCard: foldCard,
             isLoadingFoldedComments: isLoadingFoldedComments, replyCountText: replyCountText,
@@ -202,6 +221,7 @@ struct VideoDetailCommentsRenderSnapshot: Equatable {
             comments = newComments
             commentItems = Self.makeCommentItems(newComments)
             commentsSignature = VideoDetailCommentListSignature(newComments)
+            nonAppendGeneration = UUID()
             return
         }
         var oldIndexByID: [Int: Int] = [:]
@@ -224,6 +244,7 @@ struct VideoDetailCommentsRenderSnapshot: Equatable {
         comments = newComments
         commentItems = updatedDisplayItems
         commentsSignature = VideoDetailCommentListSignature(items: updatedSignatures)
+        nonAppendGeneration = UUID()
     }
     mutating func appendComments(_ newComments: [Comment]) {
         guard !newComments.isEmpty else { return }
@@ -252,6 +273,7 @@ struct VideoDetailCommentsRenderSnapshot: Equatable {
         comments[index] = comment
         commentItems[index] = VideoDetailCommentDisplayItem(comment: comment)
         commentsSignature.replace(at: index, with: comment)
+        nonAppendGeneration = UUID()
     }
     static func makeCommentItems(_ comments: [Comment]) -> [VideoDetailCommentDisplayItem] {
         comments.map(VideoDetailCommentDisplayItem.init(comment:))
@@ -344,6 +366,15 @@ nonisolated struct VideoDetailCommentReplyDisplaySignature: Equatable {
 nonisolated struct VideoDetailCommentReplyDisplayCacheEntry {
     let signature: VideoDetailCommentReplyDisplaySignature
     let items: [VideoDetailCommentReplyDisplayItem]
+    let itemsByID: [Int: VideoDetailCommentReplyDisplayItem]
+    init(signature: VideoDetailCommentReplyDisplaySignature, items: [VideoDetailCommentReplyDisplayItem]) {
+        self.signature = signature
+        self.items = items
+        var map: [Int: VideoDetailCommentReplyDisplayItem] = [:]
+        map.reserveCapacity(items.count)
+        for item in items { map[item.id] = item }
+        self.itemsByID = map
+    }
 }
 
 nonisolated struct VideoDetailCommentDialogDisplayCacheEntry {
@@ -395,10 +426,31 @@ struct VideoDetailCommentThreadRepliesSnapshot: Equatable {
     let state: LoadingState
     let replies: [Comment]
     let replyDisplays: [VideoDetailCommentReplyDisplayItem]
+    let replyDisplaysByID: [Int: VideoDetailCommentReplyDisplayItem]
     let hasMoreReplies: Bool
     let foldCard: CommentFoldCard?
     let isLoadingFoldedReplies: Bool
     var hasLoadedReplies: Bool { !replies.isEmpty }
+    init(
+        state: LoadingState, replies: [Comment], replyDisplays: [VideoDetailCommentReplyDisplayItem],
+        replyDisplaysByID: [Int: VideoDetailCommentReplyDisplayItem]? = nil,
+        hasMoreReplies: Bool, foldCard: CommentFoldCard?, isLoadingFoldedReplies: Bool
+    ) {
+        self.state = state
+        self.replies = replies
+        self.replyDisplays = replyDisplays
+        if let replyDisplaysByID {
+            self.replyDisplaysByID = replyDisplaysByID
+        } else {
+            var map: [Int: VideoDetailCommentReplyDisplayItem] = [:]
+            map.reserveCapacity(replyDisplays.count)
+            for item in replyDisplays { map[item.id] = item }
+            self.replyDisplaysByID = map
+        }
+        self.hasMoreReplies = hasMoreReplies
+        self.foldCard = foldCard
+        self.isLoadingFoldedReplies = isLoadingFoldedReplies
+    }
 }
 
 struct VideoDetailCommentThreadDialogSnapshot: Equatable {
@@ -409,33 +461,35 @@ struct VideoDetailCommentThreadDialogSnapshot: Equatable {
 
 struct VideoDetailCommentThreadRenderSnapshot: Equatable {
     var replyThreads: [Int: [Comment]] = [:]
+    var replyThreadVersions: [Int: Int] = [:]
     var replyThreadStates: [Int: LoadingState] = [:]
     var replyThreadHasMore: [Int: Bool] = [:]
     var replyThreadSorts: [Int: CommentSort] = [:]
     var replyThreadFoldCards: [Int: CommentFoldCard] = [:]
     var replyThreadLoadingFoldIDs: Set<Int> = []
     var dialogThreads: [String: [Comment]] = [:]
+    var dialogThreadVersions: [String: Int] = [:]
     var dialogThreadStates: [String: LoadingState] = [:]
     var dialogThreadHasMore: [String: Bool] = [:]
     var changeSignature: VideoDetailCommentThreadRenderChangeSignature {
         VideoDetailCommentThreadRenderChangeSignature(
-            replyThreads: replyThreads.mapValues(VideoDetailCommentListSignature.init),
+            replyThreadVersions: replyThreadVersions,
             replyThreadStates: replyThreadStates, replyThreadHasMore: replyThreadHasMore,
             replyThreadSorts: replyThreadSorts, replyThreadFoldCards: replyThreadFoldCards,
             replyThreadLoadingFoldIDs: replyThreadLoadingFoldIDs,
-            dialogThreads: dialogThreads.mapValues(VideoDetailCommentListSignature.init),
+            dialogThreadVersions: dialogThreadVersions,
             dialogThreadStates: dialogThreadStates, dialogThreadHasMore: dialogThreadHasMore)
     }
 }
 
 nonisolated struct VideoDetailCommentThreadRenderChangeSignature: Equatable {
-    let replyThreads: [Int: VideoDetailCommentListSignature]
+    let replyThreadVersions: [Int: Int]
     let replyThreadStates: [Int: LoadingState]
     let replyThreadHasMore: [Int: Bool]
     let replyThreadSorts: [Int: CommentSort]
     let replyThreadFoldCards: [Int: CommentFoldCard]
     let replyThreadLoadingFoldIDs: Set<Int>
-    let dialogThreads: [String: VideoDetailCommentListSignature]
+    let dialogThreadVersions: [String: Int]
     let dialogThreadStates: [String: LoadingState]
     let dialogThreadHasMore: [String: Bool]
 }
@@ -445,10 +499,25 @@ nonisolated struct VideoDetailCommentThreadRenderChangeSignature: Equatable {
     @Published private(set) var contentRevision = 0
     var replyDisplayCache: [Int: VideoDetailCommentReplyDisplayCacheEntry] = [:]
     var dialogDisplayCache: [String: VideoDetailCommentDialogDisplayCacheEntry] = [:]
+    private var cachedReplySignatures: [Int: VideoDetailCommentListSignature] = [:]
+    private var cachedDialogSignatures: [String: VideoDetailCommentListSignature] = [:]
+    private var replyThreadVersions: [Int: Int] = [:]
+    private var dialogThreadVersions: [String: Int] = [:]
+    private var batchDepth = 0
+    private var pendingBatchedSnapshot: VideoDetailCommentThreadRenderSnapshot?
     func invalidateContent() {
         replyDisplayCache.removeAll()
         dialogDisplayCache.removeAll()
         contentRevision &+= 1
+    }
+    func performBatchedUpdates(_ body: () -> Void) {
+        batchDepth += 1
+        body()
+        batchDepth -= 1
+        if batchDepth == 0, let pending = pendingBatchedSnapshot {
+            pendingBatchedSnapshot = nil
+            commitSnapshot(pending)
+        }
     }
     func update(
         replyThreads: [Int: [Comment]], replyThreadStates: [Int: LoadingState], replyThreadHasMore: [Int: Bool],
@@ -456,17 +525,67 @@ nonisolated struct VideoDetailCommentThreadRenderChangeSignature: Equatable {
         replyThreadLoadingFoldIDs: Set<Int> = [], dialogThreads: [String: [Comment]],
         dialogThreadStates: [String: LoadingState], dialogThreadHasMore: [String: Bool] = [:]
     ) {
-        setSnapshot(
-            VideoDetailCommentThreadRenderSnapshot(
-                replyThreads: replyThreads, replyThreadStates: replyThreadStates,
-                replyThreadHasMore: replyThreadHasMore, replyThreadSorts: replyThreadSorts,
-                replyThreadFoldCards: replyThreadFoldCards, replyThreadLoadingFoldIDs: replyThreadLoadingFoldIDs,
-                dialogThreads: dialogThreads, dialogThreadStates: dialogThreadStates,
-                dialogThreadHasMore: dialogThreadHasMore))
+        let next = VideoDetailCommentThreadRenderSnapshot(
+            replyThreads: replyThreads, replyThreadStates: replyThreadStates,
+            replyThreadHasMore: replyThreadHasMore, replyThreadSorts: replyThreadSorts,
+            replyThreadFoldCards: replyThreadFoldCards, replyThreadLoadingFoldIDs: replyThreadLoadingFoldIDs,
+            dialogThreads: dialogThreads, dialogThreadStates: dialogThreadStates,
+            dialogThreadHasMore: dialogThreadHasMore)
+        if batchDepth > 0 {
+            pendingBatchedSnapshot = next
+            return
+        }
+        commitSnapshot(next)
     }
-    private func setSnapshot(_ next: VideoDetailCommentThreadRenderSnapshot) {
-        guard next.changeSignature != snapshot.changeSignature else { return }
-        snapshot = next
+    private static func hasIdenticalStorage(_ lhs: [Comment], _ rhs: [Comment]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        if lhs.isEmpty { return true }
+        return lhs.withUnsafeBufferPointer(\.baseAddress) == rhs.withUnsafeBufferPointer(\.baseAddress)
+    }
+    private func commitSnapshot(_ next: VideoDetailCommentThreadRenderSnapshot) {
+        var resolved = next
+        if replyThreadVersions.count != next.replyThreads.count {
+            for key in Array(replyThreadVersions.keys) where next.replyThreads[key] == nil {
+                replyThreadVersions.removeValue(forKey: key)
+                cachedReplySignatures.removeValue(forKey: key)
+            }
+        }
+        for (id, comments) in next.replyThreads {
+            if let existing = snapshot.replyThreads[id],
+                Self.hasIdenticalStorage(existing, comments),
+                replyThreadVersions[id] != nil
+            {
+                continue
+            }
+            let signature = VideoDetailCommentListSignature(comments)
+            if cachedReplySignatures[id] != signature || replyThreadVersions[id] == nil {
+                cachedReplySignatures[id] = signature
+                replyThreadVersions[id] = (replyThreadVersions[id] ?? 0) &+ 1
+            }
+        }
+        if dialogThreadVersions.count != next.dialogThreads.count {
+            for key in Array(dialogThreadVersions.keys) where next.dialogThreads[key] == nil {
+                dialogThreadVersions.removeValue(forKey: key)
+                cachedDialogSignatures.removeValue(forKey: key)
+            }
+        }
+        for (key, comments) in next.dialogThreads {
+            if let existing = snapshot.dialogThreads[key],
+                Self.hasIdenticalStorage(existing, comments),
+                dialogThreadVersions[key] != nil
+            {
+                continue
+            }
+            let signature = VideoDetailCommentListSignature(comments)
+            if cachedDialogSignatures[key] != signature || dialogThreadVersions[key] == nil {
+                cachedDialogSignatures[key] = signature
+                dialogThreadVersions[key] = (dialogThreadVersions[key] ?? 0) &+ 1
+            }
+        }
+        resolved.replyThreadVersions = replyThreadVersions
+        resolved.dialogThreadVersions = dialogThreadVersions
+        guard resolved.changeSignature != snapshot.changeSignature else { return }
+        snapshot = resolved
     }
 }
 
@@ -497,7 +616,7 @@ nonisolated enum VideoDetailCommentThreadResolver {
 nonisolated struct VideoDetailCommentSignature: Equatable, Sendable {
     let id: Int
     let like, likeState, replyCount: Int?
-    let isPinned: Bool
+    let isPinned, isUpLiked, isUpReplied: Bool
     let message: String?
     let replyIDs: [Int]
     let pictureURLs: [String]
@@ -507,6 +626,8 @@ nonisolated struct VideoDetailCommentSignature: Equatable, Sendable {
         likeState = comment.likeState
         replyCount = comment.replyCount
         isPinned = comment.isPinned
+        isUpLiked = comment.isUpLiked
+        isUpReplied = comment.isUpReplied
         message = comment.content?.message
         replyIDs = (comment.replies ?? []).map(\.id)
         pictureURLs = (comment.content?.pictures ?? []).compactMap(\.url)
@@ -522,6 +643,8 @@ nonisolated struct VideoDetailCommentsRenderChangeSignature: Equatable {
     let detailBVID: String?
     let detailReplyCount: Int?
     let commentsSignature: VideoDetailCommentListSignature
+    // Reply IDs alone miss edits. Array equality short-circuits for appends and shared storage.
+    let commentItems: [VideoDetailCommentDisplayItem]
     let state, loadMoreState: LoadingState
     let selectedSort: CommentSort
     let didCompleteInitialLoad, hasMoreComments: Bool
@@ -535,6 +658,7 @@ nonisolated struct VideoDetailCommentsRenderChangeSignature: Equatable {
 @MainActor final class VideoDetailCommentsRenderStore: ObservableObject {
     @Published private(set) var snapshot = VideoDetailCommentsRenderSnapshot()
     private var deferredSnapshot = VideoDetailDeferredValue<VideoDetailCommentsRenderSnapshot>()
+    private(set) var commentsNonAppendRevision: Int = 0
     var detail: VideoItem? { snapshot.detail }
     var comments: [Comment] { snapshot.comments }
     var commentItems: [VideoDetailCommentDisplayItem] { snapshot.commentItems }
@@ -559,19 +683,36 @@ nonisolated struct VideoDetailCommentsRenderChangeSignature: Equatable {
     func updateSnapshot(_ transform: (inout VideoDetailCommentsRenderSnapshot) -> Void) {
         var next = deferredSnapshot.pendingOrNil ?? snapshot
         transform(&next)
-        setSnapshot(next)
+        commitSnapshot(next, preservesAppendFastPath: true)
     }
     func setSnapshot(_ next: VideoDetailCommentsRenderSnapshot) {
-        guard
-            let next = deferredSnapshot.submit(
-                next, current: snapshot, isEquivalent: { $0.changeSignature == $1.changeSignature })
-        else { return }
-        snapshot = next
+        commitSnapshot(next, preservesAppendFastPath: false)
     }
     func setUpdatesDeferred(_ deferred: Bool) {
         guard let pending = deferredSnapshot.setDeferred(deferred), pending.changeSignature != snapshot.changeSignature
         else { return }
+        if pending.nonAppendGeneration != snapshot.nonAppendGeneration
+            || pending.commentItems.count < snapshot.commentItems.count
+            || snapshot.commentItems.isEmpty
+        {
+            commentsNonAppendRevision &+= 1
+        }
         snapshot = pending
+    }
+    private func commitSnapshot(_ next: VideoDetailCommentsRenderSnapshot, preservesAppendFastPath: Bool) {
+        let previous = snapshot
+        guard
+            let committed = deferredSnapshot.submit(
+                next, current: previous, isEquivalent: { $0.changeSignature == $1.changeSignature })
+        else { return }
+        if !preservesAppendFastPath
+            || committed.nonAppendGeneration != previous.nonAppendGeneration
+            || committed.commentItems.count < previous.commentItems.count
+            || previous.commentItems.isEmpty
+        {
+            commentsNonAppendRevision &+= 1
+        }
+        snapshot = committed
     }
 }
 
@@ -605,19 +746,23 @@ extension VideoDetailViewModel {
         let key = dialogKey(root: root, reply: reply)
         let token = beginDialogThreadLoad(for: key)
         defer { clearDialogThreadLoadIfCurrent(key: key, token: token) }
-        if reset {
-            dialogThreadOffsets[key] = nil
-            dialogThreadHasMore[key] = false
-        }
         let fallbackReplies = filteredComments(localDialogReplies(root: root, reply: reply))
         guard let dialogID = reply.dialogID, dialogID > 0 else {
             guard isCurrentDialogThreadLoad(key: key, rootID: root.id, token: token, target: target) else { return }
-            dialogThreads[key] = fallbackReplies
-            dialogThreadHasMore[key] = false
-            dialogThreadStates[key] = .loaded
+            commentThreadRenderStore.performBatchedUpdates {
+                dialogThreads[key] = fallbackReplies
+                dialogThreadHasMore[key] = false
+                dialogThreadStates[key] = .loaded
+            }
             return
         }
-        dialogThreadStates[key] = .loading
+        commentThreadRenderStore.performBatchedUpdates {
+            if reset {
+                dialogThreadOffsets[key] = nil
+                dialogThreadHasMore[key] = false
+            }
+            dialogThreadStates[key] = .loading
+        }
         do {
             let offset = reset ? nil : dialogThreadOffsets[key]
             let page = try await api.fetchCommentDialog(
@@ -635,14 +780,16 @@ extension VideoDetailViewModel {
                 existingCount = existing.count
                 resolvedReplies = uniqueComments(existing + fetchedReplies)
             }
-            dialogThreads[key] = resolvedReplies
             let nextOffset = page.cursor?.effectiveNext
             let hasMore = CommentThreadPaginationPolicy.hasMoreDialogReplies(
                 page: page, requestOffset: offset, reset: reset, existingCount: existingCount,
                 mergedCount: resolvedReplies.count)
-            dialogThreadOffsets[key] = hasMore ? nextOffset : nil
-            dialogThreadHasMore[key] = hasMore
-            dialogThreadStates[key] = .loaded
+            commentThreadRenderStore.performBatchedUpdates {
+                dialogThreads[key] = resolvedReplies
+                dialogThreadOffsets[key] = hasMore ? nextOffset : nil
+                dialogThreadHasMore[key] = hasMore
+                dialogThreadStates[key] = .loaded
+            }
         } catch {
             if Self.isCommentLoadCancellation(error) {
                 if isCurrentDialogThreadLoad(key: key, rootID: root.id, token: token, target: target),
@@ -653,8 +800,10 @@ extension VideoDetailViewModel {
                 return
             }
             guard isCurrentDialogThreadLoad(key: key, rootID: root.id, token: token, target: target) else { return }
-            dialogThreads[key] = uniqueComments(filteredComments(dialogThreads[key] ?? []) + fallbackReplies)
-            dialogThreadStates[key] = .failed(error.localizedDescription)
+            commentThreadRenderStore.performBatchedUpdates {
+                dialogThreads[key] = uniqueComments(filteredComments(dialogThreads[key] ?? []) + fallbackReplies)
+                dialogThreadStates[key] = .failed(error.localizedDescription)
+            }
         }
     }
     func appendUniqueComments(_ more: [Comment]) {
@@ -1405,16 +1554,18 @@ extension VideoDetailViewModel {
             let hasMore = CommentThreadPaginationPolicy.hasMoreReplies(
                 page: page, requestedPage: nextPage, requestOffset: requestOffset, reset: reset,
                 existingCount: existingCount, mergedCount: replies.count)
-            replyThreads[comment.id] = replies
-            replyThreadPages[comment.id] = nextPage
-            replyThreadOffsets[comment.id] = hasMore ? page.cursor?.effectiveNext : nil
-            if let foldCard = page.foldCard {
-                replyThreadFoldCards[comment.id] = foldCard
-            } else if reset {
-                replyThreadFoldCards[comment.id] = nil
+            commentThreadRenderStore.performBatchedUpdates {
+                replyThreads[comment.id] = replies
+                replyThreadPages[comment.id] = nextPage
+                replyThreadOffsets[comment.id] = hasMore ? page.cursor?.effectiveNext : nil
+                if let foldCard = page.foldCard {
+                    replyThreadFoldCards[comment.id] = foldCard
+                } else if reset {
+                    replyThreadFoldCards[comment.id] = nil
+                }
+                replyThreadHasMore[comment.id] = hasMore
+                replyThreadStates[comment.id] = .loaded
             }
-            replyThreadHasMore[comment.id] = hasMore
-            replyThreadStates[comment.id] = .loaded
         } catch {
             if Self.isCommentLoadCancellation(error) {
                 if isCurrentReplyThreadLoad(commentID: comment.id, token: token, target: target),
@@ -1425,10 +1576,12 @@ extension VideoDetailViewModel {
                 return
             }
             guard isCurrentReplyThreadLoad(commentID: comment.id, token: token, target: target) else { return }
-            if reset, replyThreads[comment.id] == nil {
-                replyThreads[comment.id] = filteredComments(comment.replies ?? [])
+            commentThreadRenderStore.performBatchedUpdates {
+                if reset, replyThreads[comment.id] == nil {
+                    replyThreads[comment.id] = filteredComments(comment.replies ?? [])
+                }
+                replyThreadStates[comment.id] = .failed(error.localizedDescription)
             }
-            replyThreadStates[comment.id] = .failed(error.localizedDescription)
         }
     }
     func loadFoldedReplies(for comment: Comment) async {
@@ -1500,12 +1653,14 @@ extension VideoDetailViewModel {
                 let hasMore = CommentThreadPaginationPolicy.hasMoreReplies(
                     page: page, requestedPage: 1, requestOffset: nil, reset: true, existingCount: 0,
                     mergedCount: merged.count)
-                self.replyThreads[latestComment.id] = merged
-                self.replyThreadPages[latestComment.id] = 1
-                self.replyThreadOffsets[latestComment.id] = hasMore ? page.cursor?.effectiveNext : nil
-                self.replyThreadFoldCards[latestComment.id] = page.foldCard
-                self.replyThreadHasMore[latestComment.id] = hasMore
-                self.replyThreadStates[latestComment.id] = .loaded
+                self.commentThreadRenderStore.performBatchedUpdates {
+                    self.replyThreads[latestComment.id] = merged
+                    self.replyThreadPages[latestComment.id] = 1
+                    self.replyThreadOffsets[latestComment.id] = hasMore ? page.cursor?.effectiveNext : nil
+                    self.replyThreadFoldCards[latestComment.id] = page.foldCard
+                    self.replyThreadHasMore[latestComment.id] = hasMore
+                    self.replyThreadStates[latestComment.id] = .loaded
+                }
                 self.applyHydratedPreviewReplies(merged, forCommentID: latestComment.id)
             } catch {}
         }
@@ -1560,33 +1715,35 @@ extension VideoDetailViewModel {
         dialogThreadLoadTokens.removeAll()
     }
     func clearCommentThreadCaches(preservingRootID: Int? = nil) {
-        if let id = preservingRootID {
-            func keep<V>(_ dict: [Int: V]) -> [Int: V] { dict[id].map { [id: $0] } ?? [:] }
-            replyThreads = keep(replyThreads)
-            replyThreadStates = keep(replyThreadStates)
-            replyThreadPages = keep(replyThreadPages)
-            replyThreadOffsets = keep(replyThreadOffsets)
-            replyThreadHasMore = keep(replyThreadHasMore)
-            replyThreadFoldCards = keep(replyThreadFoldCards)
-            replyThreadLoadingFoldIDs = replyThreadLoadingFoldIDs.contains(id) ? [id] : []
-            if let box = replyThreadFoldTokenBoxes.object(forKey: self) {
-                box.tokens = box.tokens[id].map { [id: $0] } ?? [:]
+        commentThreadRenderStore.performBatchedUpdates {
+            if let id = preservingRootID {
+                func keep<V>(_ dict: [Int: V]) -> [Int: V] { dict[id].map { [id: $0] } ?? [:] }
+                replyThreads = keep(replyThreads)
+                replyThreadStates = keep(replyThreadStates)
+                replyThreadPages = keep(replyThreadPages)
+                replyThreadOffsets = keep(replyThreadOffsets)
+                replyThreadHasMore = keep(replyThreadHasMore)
+                replyThreadFoldCards = keep(replyThreadFoldCards)
+                replyThreadLoadingFoldIDs = replyThreadLoadingFoldIDs.contains(id) ? [id] : []
+                if let box = replyThreadFoldTokenBoxes.object(forKey: self) {
+                    box.tokens = box.tokens[id].map { [id: $0] } ?? [:]
+                }
+            } else {
+                replyThreads = [:]
+                replyThreadStates = [:]
+                replyThreadPages = [:]
+                replyThreadOffsets = [:]
+                replyThreadHasMore = [:]
+                replyThreadFoldCards = [:]
+                replyThreadLoadingFoldIDs = []
+                clearAllReplyThreadFoldLoadTokens()
+                deepLinkCommentThreadAnchor = nil
             }
-        } else {
-            replyThreads = [:]
-            replyThreadStates = [:]
-            replyThreadPages = [:]
-            replyThreadOffsets = [:]
-            replyThreadHasMore = [:]
-            replyThreadFoldCards = [:]
-            replyThreadLoadingFoldIDs = []
-            clearAllReplyThreadFoldLoadTokens()
-            deepLinkCommentThreadAnchor = nil
+            dialogThreads = [:]
+            dialogThreadStates = [:]
+            dialogThreadOffsets = [:]
+            dialogThreadHasMore = [:]
         }
-        dialogThreads = [:]
-        dialogThreadStates = [:]
-        dialogThreadOffsets = [:]
-        dialogThreadHasMore = [:]
     }
     func resetCommentThreadStateForNewComments() {
         clearCommentThreadLoads()
@@ -1701,21 +1858,23 @@ extension VideoDetailViewModel {
     ) {
         deepLinkCommentThreadAnchor = VideoDetailCommentThreadAnchor(
             contextKey: target.subjectKey, rootID: rootComment.id)
-        replyThreads[rootComment.id] = replies
-        replyThreadPages[rootComment.id] = lastLoadedPage
-        if let offset = cursor?.effectiveNext {
-            replyThreadOffsets[rootComment.id] = offset
-        } else {
-            replyThreadOffsets[rootComment.id] = nil
+        commentThreadRenderStore.performBatchedUpdates {
+            replyThreads[rootComment.id] = replies
+            replyThreadPages[rootComment.id] = lastLoadedPage
+            if let offset = cursor?.effectiveNext {
+                replyThreadOffsets[rootComment.id] = offset
+            } else {
+                replyThreadOffsets[rootComment.id] = nil
+            }
+            replyThreadFoldCards[rootComment.id] = foldCard
+            if let isEnd = cursor?.isEnd {
+                replyThreadHasMore[rootComment.id] = !isEnd && !(cursor?.effectiveNext ?? "").isEmpty
+            } else {
+                replyThreadHasMore[rootComment.id] = VideoDetailCommentDeepLinkResolution.hasMoreReplies(
+                    replyCount: rootComment.replyCount, loadedReplyCount: replies.count, reachedEmptyPage: reachedEmptyPage)
+            }
+            replyThreadStates[rootComment.id] = .loaded
         }
-        replyThreadFoldCards[rootComment.id] = foldCard
-        if let isEnd = cursor?.isEnd {
-            replyThreadHasMore[rootComment.id] = !isEnd && !(cursor?.effectiveNext ?? "").isEmpty
-        } else {
-            replyThreadHasMore[rootComment.id] = VideoDetailCommentDeepLinkResolution.hasMoreReplies(
-                replyCount: rootComment.replyCount, loadedReplyCount: replies.count, reachedEmptyPage: reachedEmptyPage)
-        }
-        replyThreadStates[rootComment.id] = .loaded
     }
     func replies(for comment: Comment) -> [Comment] { replyThreads[comment.id] ?? comment.replies ?? [] }
     func hasMoreReplies(for comment: Comment) -> Bool {
@@ -1744,10 +1903,12 @@ extension VideoDetailViewModel {
     private func resetAndLoadReplyPage(
         for comment: Comment, focusReplyID: Int? = nil, fallbackReply: Comment? = nil
     ) async {
-        replyThreadPages[comment.id] = 0
-        replyThreadOffsets[comment.id] = nil
-        replyThreadFoldCards[comment.id] = nil
-        replyThreadHasMore[comment.id] = true
+        commentThreadRenderStore.performBatchedUpdates {
+            replyThreadPages[comment.id] = 0
+            replyThreadOffsets[comment.id] = nil
+            replyThreadFoldCards[comment.id] = nil
+            replyThreadHasMore[comment.id] = true
+        }
         await loadReplyPage(for: comment, reset: true, focusReplyID: focusReplyID, fallbackReply: fallbackReply)
     }
     func loadMoreReplies(for comment: Comment) async {
@@ -2094,9 +2255,10 @@ extension VideoDetailViewModel {
     func replies(for comment: Comment) -> [Comment] { snapshot.replyThreads[comment.id] ?? comment.replies ?? [] }
     func repliesSnapshot(for comment: Comment) -> VideoDetailCommentThreadRepliesSnapshot {
         let replies = replies(for: comment)
+        let entry = replyDisplayCacheEntry(for: comment, replies: replies)
         return VideoDetailCommentThreadRepliesSnapshot(
             state: snapshot.replyThreadStates[comment.id] ?? .idle, replies: replies,
-            replyDisplays: replyDisplays(for: comment, replies: replies),
+            replyDisplays: entry.items, replyDisplaysByID: entry.itemsByID,
             hasMoreReplies: hasMoreReplies(for: comment, loadedCount: replies.count),
             foldCard: snapshot.replyThreadFoldCards[comment.id],
             isLoadingFoldedReplies: snapshot.replyThreadLoadingFoldIDs.contains(comment.id))
@@ -2112,11 +2274,17 @@ extension VideoDetailViewModel {
     func replyState(for comment: Comment) -> LoadingState { snapshot.replyThreadStates[comment.id] ?? .idle }
     func replySort(for comment: Comment) -> CommentSort { snapshot.replyThreadSorts[comment.id] ?? .hot }
     func replyDisplays(for comment: Comment, replies: [Comment]) -> [VideoDetailCommentReplyDisplayItem] {
+        replyDisplayCacheEntry(for: comment, replies: replies).items
+    }
+    private func replyDisplayCacheEntry(for comment: Comment, replies: [Comment])
+        -> VideoDetailCommentReplyDisplayCacheEntry
+    {
         let signature = VideoDetailCommentReplyDisplaySignature(rootComment: comment, replies: replies)
-        if let cached = replyDisplayCache[comment.id], cached.signature == signature { return cached.items }
+        if let cached = replyDisplayCache[comment.id], cached.signature == signature { return cached }
         let items = VideoDetailCommentReplyDisplayItems.make(replies: replies, rootComment: comment)
-        replyDisplayCache[comment.id] = VideoDetailCommentReplyDisplayCacheEntry(signature: signature, items: items)
-        return items
+        let entry = VideoDetailCommentReplyDisplayCacheEntry(signature: signature, items: items)
+        replyDisplayCache[comment.id] = entry
+        return entry
     }
     func hasMoreReplies(for comment: Comment, loadedCount: Int) -> Bool {
         if let hasMore = snapshot.replyThreadHasMore[comment.id] { return hasMore }

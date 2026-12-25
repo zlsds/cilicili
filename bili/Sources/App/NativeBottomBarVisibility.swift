@@ -395,8 +395,17 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
                 tabBar.unselectedItemTintColor = Self.highContrastUnselectedTabTintColor
             }
             let effectiveShowsLabels = showsTabBarLabels ?? LibraryStore.defaultShowsTabBarLabels
+            let nonSearchDisplayedTabs = displayedTabs.filter { $0 != .search }
+            var nonSearchTabIndex = 0
             for uiTab in tabBarController.tabs {
-                guard let appTab = Self.resolvedAppTab(for: uiTab) else {
+                if uiTab is UISearchTab {
+                    continue
+                }
+                let positionalFallback =
+                    nonSearchTabIndex < nonSearchDisplayedTabs.count
+                    ? nonSearchDisplayedTabs[nonSearchTabIndex] : nil
+                nonSearchTabIndex += 1
+                guard let appTab = Self.resolvedAppTab(for: uiTab) ?? positionalFallback else {
                     continue
                 }
                 if uiTab.accessibilityIdentifier != appTab.tabBarIdentity {

@@ -1011,8 +1011,22 @@ enum HLSRemoteRangeStreamer {
                 $0.legBytesReceived += Int64(count)
             }
         }
+        func recordBytesAndBeginLocalSinkWrite(_ count: Int, at now: CFTimeInterval) {
+            lock.withLock {
+                $0.lastActivityAt = now
+                $0.legBytesReceived += Int64(count)
+                $0.isWritingLocalSink = true
+            }
+        }
         func recordDownstreamByte(at now: CFTimeInterval) {
             lock.withLock {
+                $0.lastActivityAt = now
+                $0.lastDownstreamByteAt = now
+            }
+        }
+        func finishLocalSinkWrite(at now: CFTimeInterval) {
+            lock.withLock {
+                $0.isWritingLocalSink = false
                 $0.lastActivityAt = now
                 $0.lastDownstreamByteAt = now
             }
@@ -1051,7 +1065,8 @@ enum HLSRemoteRangeStreamer {
     ) -> URLRequest {
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        request.timeoutInterval = requestTimeoutInterval ?? (range.length > 1_500_000 ? 3.2 : 2.0)
+        // Keep CFNetwork request timeout >= 12s so smart stall watchdogs own stall attribution.
+        request.timeoutInterval = requestTimeoutInterval ?? (range.length > 1_500_000 ? 15.0 : 12.0)
         headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
         if forceIdentityEncoding {
             request.httpShouldHandleCookies = false
@@ -1214,15 +1229,22 @@ enum HLSRemoteRangeStreamer {
             let disablesProgressSlowdown = identityPolicy?.disableProgressSlowdown ?? false
 
             let watchdogTask = Task(priority: .utility) {
+                let baseSleepNanos = stallCheckIntervalNanoseconds
+                let maxAdaptiveSleepNanos: UInt64 = 500_000_000
+                var nextSleepNanos = baseSleepNanos
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: stallCheckIntervalNanoseconds)
+                    try? await Task.sleep(nanoseconds: nextSleepNanos)
                     if Task.isCancelled { return }
                     let now = CACurrentMediaTime()
                     let state = watchdogState.snapshot()
                     // Local loopback sink backpressure must never be misclassified as a remote stall.
-                    if state.isWritingLocalSink { continue }
+                    if state.isWritingLocalSink {
+                        nextSleepNanos = baseSleepNanos
+                        continue
+                    }
+                    let elapsedSinceActivity = now - state.lastActivityAt
                     let hitSilentDeadline = silentBudget.map { now - state.lastDownstreamByteAt >= $0 } ?? false
-                    if hitSilentDeadline || (now - state.lastActivityAt >= stallTimeout) {
+                    if hitSilentDeadline || (elapsedSinceActivity >= stallTimeout) {
                         let reportedTimeout = hitSilentDeadline ? (silentBudget ?? stallTimeout) : stallTimeout
                         if watchdogState.triggerIfUnset(.stall(reportedTimeout)) {
                             legStream.cancel()
@@ -1243,11 +1265,19 @@ enum HLSRemoteRangeStreamer {
                         }
                         return
                     }
+                    if baseSleepNanos >= 100_000_000, elapsedSinceActivity < stallTimeout * 0.5 {
+                        let halfStallNanos = UInt64(max(0.1, min(0.5, stallTimeout * 0.5)) * 1_000_000_000)
+                        nextSleepNanos = max(baseSleepNanos, min(maxAdaptiveSleepNanos, halfStallNanos))
+                    } else {
+                        nextSleepNanos = baseSleepNanos
+                    }
                 }
             }
 
             var pendingChunk = Data()
-            pendingChunk.reserveCapacity(chunkSize)
+            if !flushImmediately {
+                pendingChunk.reserveCapacity(chunkSize)
+            }
             var didNotifyFirstByte = false
             var didNotifyVerifiedLeg = false
             var legBytesReceived: Int64 = 0
@@ -1305,39 +1335,65 @@ enum HLSRemoteRangeStreamer {
                             : rawData
                         let now = CACurrentMediaTime()
                         legBytesReceived += Int64(data.count)
-                        watchdogState.recordBytes(data.count, at: now)
                         if !didNotifyFirstByte, totalBodyBytesSent == 0 {
                             didNotifyFirstByte = true
                             onFirstByteReceived?(
                                 currentURL, data.count, max((now - legStart) * 1_000, 0), now)
                         }
-                        pendingChunk.append(data)
-                        if (flushImmediately || pendingChunk.count >= chunkSize),
-                            let outboundChunk = resolveOutboundChunk(
-                                pendingChunk, transform: transform, didApplyTransform: &didApplyTransform,
-                                allowIncomplete: flushImmediately)
-                        {
-                            if identityPolicy != nil { watchdogState.setWritingLocalSink(true, at: CACurrentMediaTime()) }
-                            defer {
-                                if identityPolicy != nil { watchdogState.setWritingLocalSink(false, at: CACurrentMediaTime()) }
+                        // Zero-copy fast path when flushing directly with no pending bytes or transform.
+                        let directFastPath = flushImmediately && pendingChunk.isEmpty && transform == nil
+                        let outboundChunk: Data?
+                        if directFastPath {
+                            outboundChunk = data
+                        } else {
+                            watchdogState.recordBytes(data.count, at: now)
+                            pendingChunk.append(data)
+                            if flushImmediately || pendingChunk.count >= chunkSize {
+                                outboundChunk = resolveOutboundChunk(
+                                    pendingChunk, transform: transform, didApplyTransform: &didApplyTransform,
+                                    allowIncomplete: flushImmediately)
+                            } else {
+                                outboundChunk = nil
                             }
-                            if !didStartResponse {
-                                if outboundChunk.count <= maximumStartupChunkSize {
-                                    try await writeToSink(
-                                        coalescedFirstPacket(
-                                            responseHeader: responseHeader, firstChunk: outboundChunk),
-                                        sink: sink)
+                        }
+                        if let outboundChunk {
+                            if directFastPath {
+                                if identityPolicy != nil {
+                                    watchdogState.recordBytesAndBeginLocalSinkWrite(data.count, at: now)
                                 } else {
-                                    try await writeToSink(responseHeader, sink: sink)
+                                    watchdogState.recordBytes(data.count, at: now)
+                                }
+                            } else if identityPolicy != nil {
+                                watchdogState.setWritingLocalSink(true, at: now)
+                            }
+                            do {
+                                if !didStartResponse {
+                                    if outboundChunk.count <= maximumStartupChunkSize {
+                                        try await writeToSink(
+                                            coalescedFirstPacket(
+                                                responseHeader: responseHeader, firstChunk: outboundChunk),
+                                            sink: sink)
+                                    } else {
+                                        try await writeToSink(responseHeader, sink: sink)
+                                        try await writeToSink(outboundChunk, sink: sink)
+                                    }
+                                    didStartResponse = true
+                                } else {
                                     try await writeToSink(outboundChunk, sink: sink)
                                 }
-                                didStartResponse = true
-                            } else {
-                                try await writeToSink(outboundChunk, sink: sink)
+                            } catch {
+                                if identityPolicy != nil {
+                                    watchdogState.setWritingLocalSink(false, at: CACurrentMediaTime())
+                                }
+                                throw error
                             }
                             let wroteAt = CACurrentMediaTime()
                             lastDownstreamByteAt = wroteAt
-                            watchdogState.recordDownstreamByte(at: wroteAt)
+                            if identityPolicy != nil {
+                                watchdogState.finishLocalSinkWrite(at: wroteAt)
+                            } else {
+                                watchdogState.recordDownstreamByte(at: wroteAt)
+                            }
                             bytesSinceLastFailure += Int64(outboundChunk.count)
                             identityPolicy?.onSustainedVerifiedDelivery?(bytesSinceLastFailure)
                             if let identityPolicy, episodeResumeCount > 0,
@@ -1352,13 +1408,15 @@ enum HLSRemoteRangeStreamer {
                                 didNotifyVerifiedLeg = true
                                 identityPolicy?.onVerifiedLegDelivered?(currentURL, legEpoch, legSequence)
                             }
-                            try cacheCollector?.append(pendingChunk)
+                            try cacheCollector?.append(directFastPath ? outboundChunk : pendingChunk)
                             totalBodyBytesSent += Int64(outboundChunk.count)
                             if !didNotifyFirstChunk {
                                 didNotifyFirstChunk = true
                                 await onFirstChunkSent?(outboundChunk.count)
                             }
-                            pendingChunk.removeAll(keepingCapacity: true)
+                            if !directFastPath {
+                                pendingChunk.removeAll(keepingCapacity: true)
+                            }
                         }
                     }
 
@@ -1368,26 +1426,34 @@ enum HLSRemoteRangeStreamer {
                             allowIncomplete: true)
                     {
                         if identityPolicy != nil { watchdogState.setWritingLocalSink(true, at: CACurrentMediaTime()) }
-                        defer {
-                            if identityPolicy != nil { watchdogState.setWritingLocalSink(false, at: CACurrentMediaTime()) }
-                        }
-                        if !didStartResponse {
-                            if outboundChunk.count <= maximumStartupChunkSize {
-                                try await writeToSink(
-                                    coalescedFirstPacket(
-                                        responseHeader: responseHeader, firstChunk: outboundChunk),
-                                    sink: sink)
+                        do {
+                            if !didStartResponse {
+                                if outboundChunk.count <= maximumStartupChunkSize {
+                                    try await writeToSink(
+                                        coalescedFirstPacket(
+                                            responseHeader: responseHeader, firstChunk: outboundChunk),
+                                        sink: sink)
+                                } else {
+                                    try await writeToSink(responseHeader, sink: sink)
+                                    try await writeToSink(outboundChunk, sink: sink)
+                                }
+                                didStartResponse = true
                             } else {
-                                try await writeToSink(responseHeader, sink: sink)
                                 try await writeToSink(outboundChunk, sink: sink)
                             }
-                            didStartResponse = true
-                        } else {
-                            try await writeToSink(outboundChunk, sink: sink)
+                        } catch {
+                            if identityPolicy != nil {
+                                watchdogState.setWritingLocalSink(false, at: CACurrentMediaTime())
+                            }
+                            throw error
                         }
                         let wroteAt = CACurrentMediaTime()
                         lastDownstreamByteAt = wroteAt
-                        watchdogState.recordDownstreamByte(at: wroteAt)
+                        if identityPolicy != nil {
+                            watchdogState.finishLocalSinkWrite(at: wroteAt)
+                        } else {
+                            watchdogState.recordDownstreamByte(at: wroteAt)
+                        }
                         bytesSinceLastFailure += Int64(outboundChunk.count)
                         if let identityPolicy, episodeResumeCount > 0,
                            bytesSinceLastFailure >= identityPolicy.stableProgressResetBytes
@@ -2529,7 +2595,7 @@ nonisolated enum PlaybackRangeStreamingSessionCoordinator {
     }
 }
 
-nonisolated private final class HLSRemoteRangeStreamingSession: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+nonisolated final class HLSRemoteRangeStreamingSession: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     static let shared = HLSRemoteRangeStreamingSession()
     private let lock = NSLock()
     private let delegateQueue: OperationQueue
@@ -2567,6 +2633,20 @@ nonisolated private final class HLSRemoteRangeStreamingSession: NSObject, URLSes
         lock.unlock()
         oldSession.finishTasksAndInvalidate()
     }
+    nonisolated func invalidateForNetworkTransition() {
+        lock.lock()
+        let oldSession = session!
+        let oldHandlers = Array(handlers.values)
+        handlers.removeAll(keepingCapacity: false)
+        session = URLSession(configuration: BiliURLSessionFactory.makePlaybackStreamingConfiguration(), delegate: self,
+            delegateQueue: delegateQueue)
+        lock.unlock()
+        let transitionError = URLError(.networkConnectionLost)
+        for handler in oldHandlers {
+            handler.complete(error: transitionError)
+        }
+        oldSession.invalidateAndCancel()
+    }
     func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard let handler = handler(for: dataTask) else {
@@ -2594,6 +2674,7 @@ nonisolated private final class HLSRemoteRangeStreamingSession: NSObject, URLSes
 nonisolated final class HLSRemoteRangeStreamHandler: @unchecked Sendable {
     private static let highWaterMarkBytes = 2 * 1024 * 1024
     private static let lowWaterMarkBytes = 512 * 1024
+    private static let coalesceTargetBytes = 128 * 1024
     private let lock = NSLock()
     private weak var dataTask: URLSessionDataTask?
     private var responseContinuation: CheckedContinuation<URLResponse, Error>?
@@ -2702,9 +2783,41 @@ nonisolated final class HLSRemoteRangeStreamHandler: @unchecked Sendable {
                 var shouldSyncSuspension = false
                 lock.lock()
                 if bufferHeadIndex < bufferedChunks.count {
-                    let chunk = bufferedChunks[bufferHeadIndex]
-                    bufferedChunks[bufferHeadIndex] = Data()
-                    bufferHeadIndex += 1
+                    let availableCount = bufferedChunks.count - bufferHeadIndex
+                    let chunk: Data
+                    if availableCount == 1 || bufferedChunks[bufferHeadIndex].count >= Self.coalesceTargetBytes {
+                        chunk = bufferedChunks[bufferHeadIndex]
+                        bufferedChunks[bufferHeadIndex] = Data()
+                        bufferHeadIndex += 1
+                    } else {
+                        var drainEndIndex = bufferHeadIndex
+                        var coalescedBytes = 0
+                        while drainEndIndex < bufferedChunks.count {
+                            let nextCount = bufferedChunks[drainEndIndex].count
+                            if coalescedBytes > 0 && coalescedBytes + nextCount > Self.coalesceTargetBytes {
+                                break
+                            }
+                            coalescedBytes += nextCount
+                            drainEndIndex += 1
+                            if coalescedBytes >= Self.coalesceTargetBytes {
+                                break
+                            }
+                        }
+                        if drainEndIndex - bufferHeadIndex == 1 {
+                            chunk = bufferedChunks[bufferHeadIndex]
+                            bufferedChunks[bufferHeadIndex] = Data()
+                            bufferHeadIndex += 1
+                        } else {
+                            var merged = Data()
+                            merged.reserveCapacity(coalescedBytes)
+                            for idx in bufferHeadIndex..<drainEndIndex {
+                                merged.append(bufferedChunks[idx])
+                                bufferedChunks[idx] = Data()
+                            }
+                            bufferHeadIndex = drainEndIndex
+                            chunk = merged
+                        }
+                    }
                     if bufferHeadIndex >= bufferedChunks.count {
                         bufferedChunks.removeAll(keepingCapacity: true)
                         bufferHeadIndex = 0

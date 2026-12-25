@@ -13,6 +13,7 @@ extension EnvironmentValues {
     @Entry var commentActionCoordinator: CommentActionCoordinator? = nil
     @Entry var commentReplyChainProvider: (@MainActor (Comment) -> [Comment])? = nil
     @Entry var commentInlineReplyExpandThreshold: Int = CommentInlineReplyExpandPolicy.defaultThreshold
+    @Entry var commentLongPressActionsEnabled: Bool = false
     @Entry var videoCommentReplyComposerAction: ((Comment) -> Void)? = nil
     @Entry var appContentColorScheme: ColorScheme? = nil
     @Entry var commentSheetToolbarConfiguration = CommentSheetToolbarConfiguration(onDismiss: {}, onRefresh: {})
@@ -20,6 +21,7 @@ extension EnvironmentValues {
 }
 
 struct CommentAvatar: View {
+    @Environment(\.isOffscreenCommentHeightMeasurement) private var isOffscreenMeasurement
     let urlString: String?
     let owner: VideoOwner?
     let size: CGFloat
@@ -29,13 +31,17 @@ struct CommentAvatar: View {
         self.size = size
     }
     var body: some View {
-        Group {
-            if let owner {
-                VideoOwnerRouteLink(owner: owner) { avatarImage }.accessibilityLabel("查看 \(owner.name) 的个人主页")
-            } else {
-                avatarImage
-            }
-        }.dynamicCommentHitArea(.control)
+        if isOffscreenMeasurement {
+            Color.clear.frame(width: size, height: size)
+        } else {
+            Group {
+                if let owner {
+                    VideoOwnerRouteLink(owner: owner) { avatarImage }.accessibilityLabel("查看 \(owner.name) 的个人主页")
+                } else {
+                    avatarImage
+                }
+            }.dynamicCommentHitArea(.control)
+        }
     }
     private var avatarImage: some View {
         let pixelSize = Int(size * 3)
@@ -87,6 +93,7 @@ nonisolated enum CommentContextMenuPolicy {
 }
 
 private struct CommentActionsMenu: ViewModifier {
+    @Environment(\.isOffscreenCommentHeightMeasurement) private var isOffscreenMeasurement
     @Environment(\.commentModerationContext) private var moderationContext
     @Environment(\.commentActionCoordinator) private var coordinator
     @Environment(\.commentReplyChainProvider) private var replyChainProvider
@@ -96,6 +103,13 @@ private struct CommentActionsMenu: ViewModifier {
     let replyAction: (() -> Void)?
     let comment: Comment?
     func body(content: Content) -> some View {
+        if isOffscreenMeasurement {
+            content
+        } else {
+            activeBody(content: content)
+        }
+    }
+    @ViewBuilder private func activeBody(content: Content) -> some View {
         let copyText = text?.commentCopyText
         let hasModeration = comment != nil && moderationContext != nil
         if copyText != nil || replyAction != nil || hasModeration || (comment != nil && coordinator != nil) {

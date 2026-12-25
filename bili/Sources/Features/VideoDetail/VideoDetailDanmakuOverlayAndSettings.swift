@@ -90,12 +90,23 @@ struct VideoDetailDanmakuOverlaySnapshot: Equatable {
     var publishedWindowRange: Range<Int> = 0..<0
     var lastWindowCenterBucket: Int?
     private(set) var usesLandscapePlaybackChrome = false
+    private(set) var isSuspendedForBackground = false
     let normalWindowLookBehind: TimeInterval = 12
     let normalWindowLookAhead: TimeInterval = 48
     let windowRecenterInterval: TimeInterval = 16
     var isEffectivelyVisible: Bool {
-        snapshot.isEnabled && (usesLandscapePlaybackChrome || !snapshot.settings.hidesInPortrait)
+        !isSuspendedForBackground && snapshot.isEnabled
+            && (usesLandscapePlaybackChrome || !snapshot.settings.hidesInPortrait)
             && !snapshot.isPictureInPictureActive
+    }
+    func setSuspendedForBackground(_ suspended: Bool, currentTime: TimeInterval? = nil) {
+        guard isSuspendedForBackground != suspended else { return }
+        isSuspendedForBackground = suspended
+        if !suspended, isEffectivelyVisible {
+            lastWindowCenterBucket = nil
+            let time = currentTime ?? playerViewModel?.playbackClock.currentTime ?? 0
+            updateWindow(around: time, force: true)
+        }
     }
     func setUsesLandscapePlaybackChrome(_ usesLandscape: Bool) {
         guard usesLandscapePlaybackChrome != usesLandscape else { return }
@@ -381,6 +392,7 @@ private struct VideoDetailDanmakuOverlayBody: View {
 final class VideoDetailNativeDanmakuContainerView: UIView {
     let rendererHostView = DanmakuRendererHostView(frame: .zero)
     var onBoundsSizeChanged: (() -> Void)?
+    var onWindowChanged: (() -> Void)?
     private var lastReportedBoundsSize: CGSize = .zero
 
     override init(frame: CGRect) {
@@ -393,6 +405,11 @@ final class VideoDetailNativeDanmakuContainerView: UIView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        onWindowChanged?()
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -517,6 +534,7 @@ nonisolated enum VideoDetailNativeDanmakuLayoutPolicy {
     private var videoAspectRatio: CGFloat = 16.0 / 9.0
     private var isLayoutTransitioning = false
     private(set) var isAudioOnlyPlayback = false
+    private var isSceneInBackground = false
     /// Portrait player (Issue #78): danmaku runs in the band above a landscape picture instead of over it.
     private var portraitFeedBand: CGRect?
     private var portraitFeedPictureFrame: CGRect?
@@ -529,12 +547,94 @@ nonisolated enum VideoDetailNativeDanmakuLayoutPolicy {
         containerView.onBoundsSizeChanged = { [weak self] in
             self?.applyCurrentConfigurationIfNeeded()
         }
+        containerView.onWindowChanged = { [weak self] in
+            self?.syncSceneBackgroundStateFromWindow()
+        }
         overlayState.$snapshot.dropFirst().sink { [weak self] snapshot in
             self?.applyCurrentConfigurationIfNeeded(snapshotOverride: snapshot)
         }.store(in: &cancellables)
         DanmakuStabilityStressStore.shared.$activeOverlay.dropFirst().sink { [weak self] activeOverlay in
             self?.applyCurrentConfigurationIfNeeded(stressOverlayOverride: .some(activeOverlay))
         }.store(in: &cancellables)
+        NotificationCenter.default.publisher(for: UIScene.didEnterBackgroundNotification).sink {
+            [weak self] notification in
+            self?.handleSceneDidEnterBackgroundNotification(notification)
+        }.store(in: &cancellables)
+        NotificationCenter.default.publisher(for: UIScene.willEnterForegroundNotification).sink {
+            [weak self] notification in
+            self?.handleSceneWillEnterForegroundNotification(notification)
+        }.store(in: &cancellables)
+        NotificationCenter.default.publisher(for: UIScene.didActivateNotification).sink {
+            [weak self] notification in
+            self?.handleSceneWillEnterForegroundNotification(notification)
+        }.store(in: &cancellables)
+        NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification).sink {
+            [weak self] _ in
+            self?.handleApplicationDidEnterBackgroundNotification()
+        }.store(in: &cancellables)
+        NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification).sink {
+            [weak self] _ in
+            self?.handleApplicationWillEnterForegroundNotification()
+        }.store(in: &cancellables)
+    }
+
+    private func syncSceneBackgroundStateFromWindow() {
+        guard let scene = containerView.window?.windowScene else { return }
+        let sceneBackground = scene.activationState == .background
+        if sceneBackground {
+            setSceneInBackground(true)
+        } else if isSceneInBackground {
+            setSceneInBackground(false)
+        }
+    }
+
+    private func handleSceneDidEnterBackgroundNotification(_ notification: Notification) {
+        guard let scene = notification.object as? UIWindowScene,
+              let currentScene = containerView.window?.windowScene,
+              scene === currentScene
+        else { return }
+        setSceneInBackground(true)
+    }
+
+    private func handleSceneWillEnterForegroundNotification(_ notification: Notification) {
+        guard let scene = notification.object as? UIWindowScene,
+              let currentScene = containerView.window?.windowScene,
+              scene === currentScene
+        else { return }
+        setSceneInBackground(false)
+    }
+
+    private func handleApplicationDidEnterBackgroundNotification() {
+        if let scene = containerView.window?.windowScene,
+           scene.activationState == .foregroundActive || scene.activationState == .foregroundInactive
+        {
+            return
+        }
+        setSceneInBackground(true)
+    }
+
+    private func handleApplicationWillEnterForegroundNotification() {
+        if let scene = containerView.window?.windowScene, scene.activationState == .background {
+            return
+        }
+        setSceneInBackground(false)
+    }
+
+    private func setSceneInBackground(_ background: Bool) {
+        guard isSceneInBackground != background else { return }
+        isSceneInBackground = background
+        let liveTime = boundPlayerViewModel?.playbackClock.currentTime
+        overlayState.setSuspendedForBackground(background, currentTime: liveTime)
+        if !background {
+            if let liveTime {
+                lastSyncedClockTime = liveTime
+                containerView.rendererHostView.synchronizePlaybackTime(liveTime, force: true)
+            }
+            applyCurrentConfigurationIfNeeded()
+            if let liveTime {
+                reportPlaybackTime(liveTime, force: true)
+            }
+        }
     }
 
     func bind(
@@ -622,7 +722,7 @@ nonisolated enum VideoDetailNativeDanmakuLayoutPolicy {
         containerView.rendererHostView.synchronizePlaybackTime(playerViewModel.playbackClock.currentTime, force: true)
         clockCancellable = playerViewModel.playbackClock.$currentTime.removeDuplicates { abs($0 - $1) < 0.05 }.sink {
             [weak self, weak playbackClock = playerViewModel.playbackClock] time in
-            guard let self else { return }
+            guard let self, !self.isSceneInBackground else { return }
             if self.clockMode == .standalone {
                 if playbackClock?.isDeliveringExplicitSeekUpdate == true { return }
                 self.lastSyncedClockTime = time
@@ -745,7 +845,7 @@ nonisolated enum VideoDetailNativeDanmakuLayoutPolicy {
     }
 
     private func reportPlaybackTime(_ playbackTime: TimeInterval, force: Bool = false) {
-        guard let onPlaybackTime else { return }
+        guard !isSceneInBackground, let onPlaybackTime else { return }
         let sanitizedTime = max(0, playbackTime)
         let secondBucket = Int(sanitizedTime.rounded(.down))
         guard force || lastReportedPlaybackSecond != secondBucket else { return }

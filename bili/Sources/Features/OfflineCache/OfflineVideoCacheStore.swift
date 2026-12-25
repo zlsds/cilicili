@@ -14,7 +14,8 @@ private actor OfflineManifestWriter {
         entries: [OfflineVideoEntry],
         generation: UInt64,
         manifestURL: URL,
-        backupURL: URL
+        backupURL: URL,
+        writeBackup: Bool
     ) {
         guard generation >= latestGeneration else { return }
         latestGeneration = generation
@@ -28,7 +29,9 @@ private actor OfflineManifestWriter {
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(OfflineManifestPayload(entries: entries)) else { return }
         try? data.write(to: manifestURL, options: .atomic)
-        try? data.write(to: backupURL, options: .atomic)
+        if writeBackup {
+            try? data.write(to: backupURL, options: .atomic)
+        }
     }
 }
 
@@ -50,6 +53,9 @@ private actor OfflineManifestWriter {
     private let manifestWriter = OfflineManifestWriter()
     private var writeGeneration: UInt64 = 0
     private var pendingWriteTask: Task<Void, Never>?
+    private var initialLoadTask: Task<Void, Never>?
+    private var hasLoadedManifest = false
+    private var hasDeferredManifestWrite = false
     private var cidToEntryID: [Int: String] = [:]
     private var lastPositionPersistAtByID: [String: Date] = [:]
 
@@ -61,7 +67,7 @@ private actor OfflineManifestWriter {
         rootDirectory.appendingPathComponent(Self.manifestBackupFileName, isDirectory: false)
     }
 
-    init(rootDirectory: URL? = nil) {
+    init(rootDirectory: URL? = nil, loadsSynchronously: Bool? = nil) {
         if let rootDirectory {
             self.rootDirectory = rootDirectory
         } else {
@@ -69,11 +75,37 @@ private actor OfflineManifestWriter {
                 ?? FileManager.default.temporaryDirectory
             self.rootDirectory = base.appendingPathComponent("OfflineVideos", isDirectory: true)
         }
-        ensureRootDirectoryExcludedFromBackup()
-        loadAndReconcileFromDisk()
+        let shouldLoadSynchronously = loadsSynchronously ?? (rootDirectory != nil)
+        if shouldLoadSynchronously {
+            Self.ensureRootDirectoryExcludedFromBackup(at: self.rootDirectory)
+            loadAndReconcileFromDisk()
+        } else {
+            let directory = self.rootDirectory
+            let primaryURL = directory.appendingPathComponent(Self.manifestFileName, isDirectory: false)
+            let backupURL = directory.appendingPathComponent(Self.manifestBackupFileName, isDirectory: false)
+            let read = Task.detached(priority: .userInitiated) {
+                Self.ensureRootDirectoryExcludedFromBackup(at: directory)
+                return Self.loadAndReconcileEntries(
+                    rootDirectory: directory, manifestURL: primaryURL, backupURL: backupURL)
+            }
+            initialLoadTask = Task { @MainActor [weak self] in
+                let result = await read.value
+                guard let self else { return }
+                self.initialLoadTask = nil
+                self.applyInitialManifest(result)
+            }
+        }
+    }
+
+    func waitForInitialLoad() async {
+        await initialLoadTask?.value
     }
 
     private func ensureRootDirectoryExcludedFromBackup() {
+        Self.ensureRootDirectoryExcludedFromBackup(at: rootDirectory)
+    }
+
+    nonisolated private static func ensureRootDirectoryExcludedFromBackup(at rootDirectory: URL) {
         let fm = FileManager.default
         if !fm.fileExists(atPath: rootDirectory.path) {
             try? fm.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
@@ -84,27 +116,34 @@ private actor OfflineManifestWriter {
         try? targetURL.setResourceValues(values)
     }
 
-    private func decodeManifest(at url: URL) -> [OfflineVideoEntry]? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
+    // Only two genuinely absent manifests indicate a new store. Protected or
+    // malformed data must never authorize replacing both files with an empty list.
+    nonisolated private static func readManifest(primary: URL, backup: URL) -> [OfflineVideoEntry]? {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let payload = try? decoder.decode(OfflineManifestPayload.self, from: data) {
-            return payload.entries
+        var readFailed = false
+        for url in [primary, backup] {
+            do {
+                let data = try Data(contentsOf: url)
+                if let payload = try? decoder.decode(OfflineManifestPayload.self, from: data) {
+                    return payload.entries
+                }
+                return try decoder.decode([OfflineVideoEntry].self, from: data)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                continue
+            } catch {
+                readFailed = true
+            }
         }
-        return try? decoder.decode([OfflineVideoEntry].self, from: data)
+        return readFailed ? nil : []
     }
 
-    private func loadAndReconcileFromDisk() {
-        let loaded: [OfflineVideoEntry]
-        if let primary = decodeManifest(at: manifestURL) {
-            loaded = primary
-        } else if let backup = decodeManifest(at: manifestBackupURL) {
-            loaded = backup
-        } else {
-            loaded = []
-        }
-
-        var reconciled = loaded
+    nonisolated private static func loadAndReconcileEntries(
+        rootDirectory: URL,
+        manifestURL: URL,
+        backupURL: URL
+    ) -> (entries: [OfflineVideoEntry], didMutate: Bool)? {
+        guard var reconciled = readManifest(primary: manifestURL, backup: backupURL) else { return nil }
         var didMutate = false
         let fm = FileManager.default
         for idx in reconciled.indices {
@@ -114,8 +153,12 @@ private actor OfflineManifestWriter {
                 didMutate = true
             }
             if reconciled[idx].status == .completed {
-                let videoURL = localVideoURL(for: reconciled[idx])
-                guard let videoURL, fm.fileExists(atPath: videoURL.path) else {
+                let entryDir = rootDirectory.appendingPathComponent(reconciled[idx].id, isDirectory: true)
+                guard let videoRelative = reconciled[idx].videoTrack?.relativeFileName,
+                    !videoRelative.isEmpty,
+                    fm.fileExists(
+                        atPath: entryDir.appendingPathComponent(videoRelative, isDirectory: false).path)
+                else {
                     reconciled[idx].status = .failed
                     reconciled[idx].errorMessage = "本地缓存文件缺失，请重新缓存"
                     reconciled[idx].updatedAt = Date()
@@ -123,8 +166,7 @@ private actor OfflineManifestWriter {
                     continue
                 }
                 if let audioTrack = reconciled[idx].audioTrack {
-                    let audioURL = entryDirectory(for: reconciled[idx])
-                        .appendingPathComponent(audioTrack.relativeFileName, isDirectory: false)
+                    let audioURL = entryDir.appendingPathComponent(audioTrack.relativeFileName, isDirectory: false)
                     if !fm.fileExists(atPath: audioURL.path) {
                         reconciled[idx].status = .failed
                         reconciled[idx].errorMessage = "本地音轨文件缺失，请重新缓存"
@@ -134,16 +176,29 @@ private actor OfflineManifestWriter {
                 }
             }
         }
+        return (reconciled, didMutate)
+    }
 
-        entries = reconciled
+    private func loadAndReconcileFromDisk() {
+        guard !hasLoadedManifest else { return }
+        applyInitialManifest(Self.loadAndReconcileEntries(
+            rootDirectory: rootDirectory, manifestURL: manifestURL, backupURL: manifestBackupURL))
+    }
+
+    private func applyInitialManifest(_ result: (entries: [OfflineVideoEntry], didMutate: Bool)?) {
+        // A synchronous remove/clear may already have hydrated and mutated the store.
+        guard !hasLoadedManifest, let result else { return }
+        hasLoadedManifest = true
+        let liveIDs = Set(entries.map(\.id))
+        entries.append(contentsOf: result.entries.filter { !liveIDs.contains($0.id) })
         rebuildIndexes()
-        var initialProgress: [String: Double] = [:]
-        for item in entries {
-            initialProgress[item.id] = item.progressFraction
+        var progress = progressByID
+        for item in entries where progress[item.id] == nil {
+            progress[item.id] = item.progressFraction
         }
-        progressByID = initialProgress
-
-        if didMutate {
+        progressByID = progress
+        if result.didMutate || hasDeferredManifestWrite {
+            hasDeferredManifestWrite = false
             scheduleManifestWrite()
         }
     }
@@ -156,7 +211,12 @@ private actor OfflineManifestWriter {
         cidToEntryID = map
     }
 
-    private func scheduleManifestWrite() {
+    private func scheduleManifestWrite(writeBackup: Bool = true) {
+        guard hasLoadedManifest else {
+            hasDeferredManifestWrite = true
+            if initialLoadTask == nil { loadAndReconcileFromDisk() }
+            return
+        }
         writeGeneration &+= 1
         let generation = writeGeneration
         let snapshot = entries
@@ -168,12 +228,15 @@ private actor OfflineManifestWriter {
                 entries: snapshot,
                 generation: generation,
                 manifestURL: manifestURL,
-                backupURL: backupURL)
+                backupURL: backupURL,
+                writeBackup: writeBackup)
         }
     }
 
     /// Awaits any in-flight asynchronous manifest persistence (useful in unit tests or backgrounding).
     func flushPendingSaves() async {
+        await waitForInitialLoad()
+        if hasDeferredManifestWrite { loadAndReconcileFromDisk() }
         await pendingWriteTask?.value
     }
 
@@ -317,12 +380,12 @@ private actor OfflineManifestWriter {
         expectedAudioBytes: Int64? = nil,
         totalBytes: Int64? = nil
     ) {
+        guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
         let clamped = min(max(fraction.isFinite ? fraction : 0, 0), 1)
         let previous = progressByID[id] ?? -1
         if abs(clamped - previous) >= 0.01 || clamped == 0 || clamped == 1 {
             progressByID[id] = clamped
         }
-        guard let idx = entries.firstIndex(where: { $0.id == id }) else { return }
         if let downloadedVideoBytes {
             entries[idx].videoTrack?.downloadedBytes = downloadedVideoBytes
         }
@@ -364,12 +427,14 @@ private actor OfflineManifestWriter {
         let lastPersist = lastPositionPersistAtByID[id] ?? .distantPast
         if now.timeIntervalSince(lastPersist) >= 5.0 {
             lastPositionPersistAtByID[id] = now
-            scheduleManifestWrite()
+            scheduleManifestWrite(writeBackup: false)
         }
     }
 
     func remove(ids: Set<String>) {
         guard !ids.isEmpty else { return }
+        loadAndReconcileFromDisk()
+        guard hasLoadedManifest else { return }
         let fm = FileManager.default
         let removedEntries = entries.filter { ids.contains($0.id) }
         for item in removedEntries {
@@ -384,6 +449,8 @@ private actor OfflineManifestWriter {
     }
 
     func clearAll() {
+        loadAndReconcileFromDisk()
+        guard hasLoadedManifest else { return }
         let fm = FileManager.default
         for item in entries {
             let dir = entryDirectory(for: item)
@@ -408,6 +475,8 @@ private actor OfflineManifestWriter {
     }
 
     func reconcileDiskState() {
+        loadAndReconcileFromDisk()
+        guard hasLoadedManifest else { return }
         var didMutate = false
         let fm = FileManager.default
         for idx in entries.indices where entries[idx].status == .completed {
@@ -431,7 +500,7 @@ private actor OfflineManifestWriter {
         }
         if didMutate {
             rebuildIndexes()
-            scheduleManifestWrite()
+            scheduleManifestWrite(writeBackup: true)
         }
     }
 

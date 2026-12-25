@@ -1,17 +1,33 @@
 import Combine
 import SwiftUI
 
+enum UploaderPaginationSentinel {
+    static func triggerID<Element: Identifiable>(in items: [Element], window: Int) -> Element.ID? {
+        guard !items.isEmpty else { return nil }
+        return items[max(0, items.count - max(1, window))].id
+    }
+    static func triggerSeasonID(in items: [UploaderSpaceVideoPreview], window: Int) -> Int? {
+        guard !items.isEmpty else { return nil }
+        return items[max(0, items.count - max(1, window))].seasonID
+    }
+}
+
 struct UploaderVideosSection: View {
     @Environment(\.appThemeTintColor) private var appTintColor
     @Environment(\.appThemeSoftBadgeTextColor) private var softBadgeTextColor
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.isPagerPageActive) private var isPagerPageActive
     @ObservedObject var viewModel: UploaderViewModel
     let metrics: HomeFeedLayoutMetrics
     var onActionFeedback: ((Bool, String) -> Void)? = nil
 
     var body: some View {
         let selectedCategory = viewModel.selectedSubmissionCategory
+        let prefetchProfile = HomeFeedCoverPrefetchProfile.make(
+            layout: metrics.mode, metrics: metrics, displayScale: displayScale)
+        let _ = viewModel.setVideosSectionActive(isPagerPageActive)
 
         VStack(alignment: .leading, spacing: 12) {
             if viewModel.submissionCategories.count > 1 {
@@ -41,6 +57,14 @@ struct UploaderVideosSection: View {
             } else {
                 videoGridContent(selectedCategory: selectedCategory)
             }
+        }
+        .task(id: prefetchProfile.cacheIdentity) {
+            viewModel.updateVideoCoverPrefetchProfile(prefetchProfile)
+        }
+        .task(id: isPagerPageActive) {
+            viewModel.setVideosSectionActive(isPagerPageActive)
+            guard isPagerPageActive else { return }
+            await viewModel.loadSubmissionCategoriesIfNeeded()
         }
     }
 
@@ -222,6 +246,10 @@ struct UploaderVideosSection: View {
                 .padding(.top, 48)
             }
         } else {
+            let columnCount = max(metrics.feedColumns.count, 1)
+            let lookaheadWindow = max(6, columnCount * 2)
+            let triggerID = UploaderPaginationSentinel.triggerID(in: videos, window: lookaheadWindow)
+            let lastID = videos.last?.id
             LazyVGrid(columns: metrics.feedColumns, spacing: metrics.feedSpacing) {
                 ForEach(videos) { video in
                     VideoRouteLink(video) {
@@ -248,7 +276,10 @@ struct UploaderVideosSection: View {
                     }.searchVideoContextMenu(
                         video: video, showsOwnerAction: false, showsWatchLaterAction: true,
                         onActionFeedback: onActionFeedback
-                    ).task { await viewModel.loadMoreActiveSubmissionIfNeeded(currentVideo: video) }
+                    ).homeLoadMoreTask(if: video.id == triggerID || video.id == lastID, id: video.id) {
+                        await viewModel.loadMoreActiveSubmissionIfNeeded(
+                            currentVideo: video, prefetchWindow: lookaheadWindow)
+                    }
                 }
                 if loadingState.isLoading {
                     InlineLoadingStateView(title: "正在加载更多").padding(.vertical, 8).gridCellColumns(
@@ -258,7 +289,7 @@ struct UploaderVideosSection: View {
                         .vertical, 14
                     ).gridCellColumns(metrics.feedColumns.count)
                 }
-            }.id(metrics.feedColumns.count).frame(maxWidth: .infinity).padding(.horizontal, metrics.feedHorizontalPadding)
+            }.frame(maxWidth: .infinity).padding(.horizontal, metrics.feedHorizontalPadding)
         }
     }
 
@@ -282,13 +313,18 @@ struct UploaderVideosSection: View {
                     .padding(.top, 48)
             }
         } else {
+            let lookaheadWindow = 6
+            let triggerID = UploaderPaginationSentinel.triggerID(in: items, window: lookaheadWindow)
+            let lastID = items.last?.id
             LazyVStack(alignment: .leading, spacing: 12) {
                 ForEach(items) { item in
                     NavigationLink(value: item.articleRoute(owner: viewModel.currentOwnerSnapshot)) {
                         UploaderOpusCardRow(item: item)
                     }
                     .buttonStyle(.plain)
-                    .task { await viewModel.loadMoreOpusIfNeeded(currentOpus: item) }
+                    .homeLoadMoreTask(if: item.id == triggerID || item.id == lastID, id: item.id) {
+                        await viewModel.loadMoreOpusIfNeeded(currentOpus: item, prefetchWindow: lookaheadWindow)
+                    }
                 }
                 if loadingState.isLoading {
                     InlineLoadingStateView(title: "正在加载更多图文").padding(.vertical, 8)
@@ -376,6 +412,8 @@ struct UploaderDynamicsSection: View {
         self.horizontalInset = horizontalInset
     }
     var body: some View {
+        let lookaheadWindow = 6
+        let triggerID = UploaderPaginationSentinel.triggerID(in: viewModel.dynamicItems, window: lookaheadWindow)
         let lastItemID = viewModel.dynamicItems.last?.id
         let cardWidth: CGFloat? = contentWidth > 0 ? contentWidth : nil
         LazyVStack(spacing: 0) {
@@ -393,8 +431,11 @@ struct UploaderDynamicsSection: View {
                 ForEach(viewModel.dynamicItems) { item in
                     VStack(spacing: 0) {
                         DynamicFeedCard(item: item, api: api, contentWidth: cardWidth).frame(maxWidth: .infinity)
-                            .padding(.vertical, 16).dynamicLoadMoreTask(if: item.id == lastItemID, id: item.id) {
-                                await viewModel.loadMoreDynamicsIfNeeded(current: item)
+                            .padding(.vertical, 16).dynamicLoadMoreTask(
+                                if: item.id == triggerID || item.id == lastItemID, id: item.id
+                            ) {
+                                await viewModel.loadMoreDynamicsIfNeeded(
+                                    current: item, prefetchWindow: lookaheadWindow)
                             }
                         if item.id != lastItemID { Divider().padding(.leading, 66) }
                     }
@@ -422,18 +463,22 @@ struct UploaderDynamicsSection: View {
 }
 
 private func uploaderAspectCover(_ urlString: String?, aspectRatio: CGFloat, cornerRadius: CGFloat) -> some View {
-    Color.clear.aspectRatio(aspectRatio, contentMode: .fit).overlay {
-        GeometryReader { geometry in
+    let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    return Color.clear
+        .aspectRatio(aspectRatio, contentMode: .fit)
+        .overlay {
             CachedRemoteImage(
-                url: urlString.flatMap { URL(string: $0.biliImageThumbnailURL(maxSide: 480)) }, targetPixelSize: 480
+                url: urlString.flatMap { URL(string: $0.biliImageThumbnailURL(maxSide: 480)) },
+                fallbackURL: urlString.flatMap { URL(string: $0.normalizedBiliURL()) },
+                targetPixelSize: 480
             ) { image in
                 image.resizable().scaledToFill()
             } placeholder: {
                 Rectangle().fill(.quaternary)
-            }.frame(width: geometry.size.width, height: geometry.size.height).clipShape(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            }
         }
-    }
+        .clipped()
+        .clipShape(shape)
 }
 
 struct UploaderFavoriteFolderRoute: Hashable { let folder: FavoriteFolder }
@@ -533,10 +578,22 @@ struct UploaderSpaceBangumiGrid: View {
             isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
     }
     var body: some View {
+        let lookaheadWindow = max(6, columnCount * 2)
+        let triggerSeasonID = UploaderPaginationSentinel.triggerSeasonID(in: items, window: lookaheadWindow)
+        let lastSeasonID = items.last?.seasonID
         LazyVGrid(
             columns: Array(repeating: GridItem(.flexible(minimum: 0), alignment: .top), count: columnCount),
             alignment: .leading, spacing: 14
-        ) { ForEach(items, id: \.seasonID) { item in seasonCell(item).task { await loadMore?(item.seasonID) } } }
+        ) {
+            ForEach(items, id: \.seasonID) { item in
+                let isTrigger =
+                    loadMore != nil && item.seasonID != nil
+                    && (item.seasonID == triggerSeasonID || item.seasonID == lastSeasonID)
+                seasonCell(item).homeLoadMoreTask(if: isTrigger, id: String(item.seasonID ?? 0)) {
+                    await loadMore?(item.seasonID)
+                }
+            }
+        }
         .padding(14).background(
             Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
@@ -596,10 +653,12 @@ private struct UploaderFavoriteFolderList: View {
                     LibraryEmptyRow(title: "这个收藏夹还没有视频", systemImage: "folder")
                 }
             } else {
+                let triggerID = UploaderPaginationSentinel.triggerID(in: model.entries, window: 6)
+                let lastID = model.entries.last?.id
                 ForEach(model.entries) { item in
                     VideoRouteLink(item.videoItem) { LibraryVideoRow(item: item, timestampTitle: "收藏时间") }
                         .searchVideoContextMenu(video: item.videoItem)
-                        .task {
+                        .homeLoadMoreTask(if: item.id == triggerID || item.id == lastID, id: item.id) {
                             await model.loadMoreIfNeeded(current: item)
                         }
                 }
@@ -682,9 +741,11 @@ private struct UploaderSpaceLibraryContent: View {
                     }
                 } else if !model.bangumi.isEmpty {
                     UploaderSpaceBangumiGrid(items: model.bangumi, containerWidth: containerWidth) { seasonID in
-                        if seasonID == model.bangumi.last?.seasonID, model.loadMoreState == .idle {
-                            await model.loadMore()
-                        }
+                        guard let seasonID, model.loadMoreState == .idle,
+                            let index = model.bangumi.lastIndex(where: { $0.seasonID == seasonID }),
+                            index >= max(0, model.bangumi.count - 6)
+                        else { return }
+                        await model.loadMore()
                     }
                 }
                 if model.state == .idle || model.state.isLoading {
@@ -722,7 +783,7 @@ private struct UploaderSpaceLibraryContent: View {
         } action: { _, metrics in
             if abs(metrics.width - containerWidth) > 0.5 { containerWidth = metrics.width }
             if abs(metrics.height - trailingChromeClearance) > 0.5 { trailingChromeClearance = metrics.height }
-        }.nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false).navigationTitle(kind.title)
+        }.defersRemoteImageLoadsDuringFastScroll().nativeTopScrollEdgeEffect(hidesRootNavigationTitle: false).navigationTitle(kind.title)
             .navigationBarTitleDisplayMode(.inline).toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {

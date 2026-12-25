@@ -121,8 +121,7 @@ nonisolated struct VideoDetailCommentDialogDisplayItem: Identifiable, Equatable 
 }
 
 private struct CommentReplyItemRowBody: View {
-    @AppStorage(CommentInteractionSettings.longPressActionsEnabledKey) private var longPressCommentActionsEnabled =
-        false
+    @Environment(\.commentLongPressActionsEnabled) private var longPressCommentActionsEnabled
     @Environment(\.videoCommentReplyComposerAction) private var replyToComment
     let comment: Comment
     let display: VideoDetailCommentDisplayModel
@@ -185,9 +184,9 @@ private struct CommentReplyItemRowBody: View {
 struct CommentReplyRootView: View {
     let comment: Comment
     private let display: CommentRowDisplayModel
-    init(comment: Comment) {
+    init(comment: Comment, display: CommentRowDisplayModel? = nil) {
         self.comment = comment
-        self.display = CommentRowDisplayModel(comment: comment)
+        self.display = display ?? CommentRowDisplayModel(comment: comment)
     }
     var body: some View {
         CommentReplyItemRowBody(
@@ -261,6 +260,8 @@ struct CommentDialogSheet: View {
     @EnvironmentObject private var dependencies: AppDependencies
     @Environment(\.dismiss) private var dismiss
     @Environment(\.videoDetailSplitSheetDismiss) private var splitSheetDismiss
+    @AppStorage(CommentInteractionSettings.longPressActionsEnabledKey) private var longPressCommentActionsEnabled =
+        false
     let rootComment: Comment
     let focusReply: Comment
     let store: VideoDetailCommentThreadRenderStore
@@ -285,6 +286,7 @@ struct CommentDialogSheet: View {
                 enablesPullDownDismiss: splitSheetDismiss != nil,
                 onPanelDismiss: { if let splitSheetDismiss { splitSheetDismiss() } else { dismiss() } })
         }.environment(\.videoCommentReplyComposerAction) { composerTarget = .reply(root: rootComment, parent: $0) }
+            .environment(\.commentLongPressActionsEnabled, longPressCommentActionsEnabled)
             .environment(\.commentReplyChainProvider) {
                 dialogReplyChain(endingAt: $0, store: store, rootComment: rootComment, focusReply: focusReply)
             }.commentActionModals(coordinator: commentActionCoordinator, libraryStore: dependencies.libraryStore)
@@ -317,15 +319,33 @@ private struct CommentDialogPageView: View {
     let loadMoreDialog: (Comment, Comment) async -> Void
     var enablesPullDownDismiss: Bool = false
     var onPanelDismiss: (() -> Void)? = nil
+    private let rootDisplay: CommentRowDisplayModel
     @State private var didScrollOnLoad = false
     @State private var isScrollAtTop = true
+    init(
+        rootComment: Comment, focusReply: Comment, store: VideoDetailCommentThreadRenderStore,
+        loadDialog: @escaping (Comment, Comment) async -> Void,
+        reloadDialog: @escaping (Comment, Comment) async -> Void,
+        loadMoreDialog: @escaping (Comment, Comment) async -> Void,
+        enablesPullDownDismiss: Bool = false, onPanelDismiss: (() -> Void)? = nil
+    ) {
+        self.rootComment = rootComment
+        self.focusReply = focusReply
+        self.store = store
+        self.loadDialog = loadDialog
+        self.reloadDialog = reloadDialog
+        self.loadMoreDialog = loadMoreDialog
+        self.enablesPullDownDismiss = enablesPullDownDismiss
+        self.onPanelDismiss = onPanelDismiss
+        self.rootDisplay = CommentRowDisplayModel(comment: rootComment)
+    }
     var body: some View {
         let snapshot = store.dialogSnapshot(for: rootComment, reply: focusReply)
         let replyIDs = snapshot.items.map(\.id)
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    CommentReplyRootView(comment: rootComment).padding(.horizontal, standardHorizontalInset).padding(
+                    CommentReplyRootView(comment: rootComment, display: rootDisplay).padding(.horizontal, standardHorizontalInset).padding(
                         .vertical, 10)
                     CommentSheetSectionBand()
                     if !snapshot.items.isEmpty {
@@ -424,6 +444,8 @@ struct CommentRepliesSheet: View {
     @EnvironmentObject private var dependencies: AppDependencies
     @Environment(\.dismiss) private var dismiss
     @Environment(\.videoDetailSplitSheetDismiss) private var splitSheetDismiss
+    @AppStorage(CommentInteractionSettings.longPressActionsEnabledKey) private var longPressCommentActionsEnabled =
+        false
     let rootComment: Comment
     let store: VideoDetailCommentThreadRenderStore
     let initialReplyID: Int?
@@ -491,6 +513,7 @@ struct CommentRepliesSheet: View {
                 repliesDestinationContent(for: reply)
             }
         ).environment(\.videoCommentReplyComposerAction) { composerTarget = .reply(root: rootComment, parent: $0) }
+            .environment(\.commentLongPressActionsEnabled, longPressCommentActionsEnabled)
             .commentActionModals(coordinator: commentActionCoordinator, libraryStore: dependencies.libraryStore)
             .commentSheetPresentation(
                 onDismiss: dismissSheet,
@@ -569,6 +592,7 @@ private struct CommentRepliesSheetContentHost: View {
     let loadReplies: (Comment) async -> Void
     let enablesPullDownDismiss: Bool
     let onPanelDismiss: (() -> Void)?
+    private let rootDisplay: CommentRowDisplayModel
     @StateObject private var treeCoordinator: CommentReplyTreeCoordinator
     @State private var didCompleteLoadedAnchorScroll = false
     @State private var anchorHighlightTrigger = 0
@@ -586,6 +610,7 @@ private struct CommentRepliesSheetContentHost: View {
         self.store = store
         self.highlightedReplyID = highlightedReplyID
         self.isActiveScreen = isActiveScreen
+        self.rootDisplay = CommentRowDisplayModel(comment: rootComment)
         _treeCoordinator = StateObject(wrappedValue: CommentReplyTreeCoordinator(initialMode: defaultViewMode))
         self.reloadReplies = reloadReplies
         self.loadMoreReplies = loadMoreReplies
@@ -610,7 +635,7 @@ private struct CommentRepliesSheetContentHost: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    CommentReplyRootView(comment: rootComment).padding(.horizontal, pad).padding(.vertical, 8)
+                    CommentReplyRootView(comment: rootComment, display: rootDisplay).padding(.horizontal, pad).padding(.vertical, 8)
                     CommentSheetSectionBand()
                     CommentRepliesHeaderBar(
                         totalCount: totalReplyCount, selectedSort: store.replySort(for: rootComment),
@@ -691,7 +716,7 @@ private struct CommentRepliesSheetContentHost: View {
         } else {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if treeCoordinator.isTreeMode {
-                    let displaysByID = Dictionary(uniqueKeysWithValues: snapshot.replyDisplays.map { ($0.id, $0) })
+                    let displaysByID = snapshot.replyDisplaysByID
                     let nodes = treeCoordinator.visibleNodes(
                         replies: snapshot.replies, rootID: rootComment.rpid, blockedMIDs: blockedAuthorMIDs)
                     if !nodes.isEmpty && nodes.allSatisfy({ $0.depth == 0 && !$0.hasChildren }) {

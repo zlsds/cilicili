@@ -2454,26 +2454,50 @@ nonisolated final class SponsorBlockSegmentCache: @unchecked Sendable {
     private struct Entry {
         let segments: [SponsorBlockSegment]
         let expiresAt: Date
+        var lastAccessTick: UInt64
     }
     private let lock = NSLock()
     private var entries: [String: Entry] = [:]
+    private var accessTick: UInt64 = 0
     func get(key: String) -> [SponsorBlockSegment]? {
-        lock.withLock {
-            guard let entry = entries[key] else { return nil }
-            if entry.expiresAt > Date() { return entry.segments }
+        let now = Date()
+        return lock.withLock {
+            guard var entry = entries[key] else { return nil }
+            if entry.expiresAt > now {
+                accessTick &+= 1
+                entry.lastAccessTick = accessTick
+                entries[key] = entry
+                return entry.segments
+            }
             entries.removeValue(forKey: key)
             return nil
         }
     }
     func set(key: String, segments: [SponsorBlockSegment]) {
         let ttl = segments.isEmpty ? Self.emptyTTLSeconds : Self.nonEmptyTTLSeconds
+        let now = Date()
         lock.withLock {
-            if entries.count >= Self.maxEntries { entries.removeAll(keepingCapacity: true) }
-            entries[key] = Entry(segments: segments, expiresAt: Date().addingTimeInterval(ttl))
+            accessTick &+= 1
+            if entries[key] == nil, entries.count >= Self.maxEntries {
+                let expiredKeys = entries.compactMap { $0.value.expiresAt <= now ? $0.key : nil }
+                for expiredKey in expiredKeys { entries.removeValue(forKey: expiredKey) }
+                while entries.count >= Self.maxEntries,
+                    let lruKey = entries.min(by: { $0.value.lastAccessTick < $1.value.lastAccessTick })?.key
+                {
+                    entries.removeValue(forKey: lruKey)
+                }
+            }
+            entries[key] = Entry(
+                segments: segments,
+                expiresAt: now.addingTimeInterval(ttl),
+                lastAccessTick: accessTick)
         }
     }
     func clear() {
-        lock.withLock { entries.removeAll() }
+        lock.withLock {
+            entries.removeAll()
+            accessTick = 0
+        }
     }
 }
 
@@ -2501,6 +2525,29 @@ nonisolated final class SponsorBlockService: @unchecked Sendable {
     private let retryDelay: Duration
     private let cache: SponsorBlockSegmentCache
     private let registry: SponsorBlockServerRegistry
+    private final class InFlightFetchEntry: @unchecked Sendable {
+        let id: UUID
+        let task: Task<[SponsorBlockSegment], Error>
+        var waiterCount: Int
+        init(id: UUID, task: Task<[SponsorBlockSegment], Error>, waiterCount: Int = 1) {
+            self.id = id
+            self.task = task
+            self.waiterCount = waiterCount
+        }
+    }
+    private final class WaiterReleaseBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var didRelease = false
+        func tryAcquire() -> Bool {
+            lock.withLock {
+                if didRelease { return false }
+                didRelease = true
+                return true
+            }
+        }
+    }
+    private let inFlightLock = NSLock()
+    private var inFlightFetches: [String: InFlightFetchEntry] = [:]
     private static let maxAutoFailoverServers = 5
     private static let fastFailoverURLErrorCodes: Set<URLError.Code> = [
         .dnsLookupFailed, .cannotFindHost, .cannotConnectToHost, .timedOut,
@@ -2542,6 +2589,82 @@ nonisolated final class SponsorBlockService: @unchecked Sendable {
         let cacheScope = usesDynamicAutoPool ? "auto" : (serverURL ?? baseURL).absoluteString
         let cacheKey = "\(cacheScope)|\(bvid)|\(cid)|\(normalizedCategories.joined(separator: ","))"
         if useCache, let cached = cache.get(key: cacheKey) { return cached }
+        guard useCache else {
+            return try await performFetchSkipSegments(
+                bvid: bvid, cid: cid, normalizedCategories: normalizedCategories,
+                usesDynamicAutoPool: usesDynamicAutoPool, serverURL: serverURL,
+                cacheKey: cacheKey, useCache: false)
+        }
+        let waiter = acquireFetchWaiter(cacheKey: cacheKey) { [self] in
+            try await performFetchSkipSegments(
+                bvid: bvid, cid: cid, normalizedCategories: normalizedCategories,
+                usesDynamicAutoPool: usesDynamicAutoPool, serverURL: serverURL,
+                cacheKey: cacheKey, useCache: true)
+        }
+        return try await waiter.value()
+    }
+    nonisolated struct FetchWaiter: Sendable {
+        fileprivate let task: Task<[SponsorBlockSegment], Error>
+        fileprivate let release: @Sendable (Bool) -> Void
+
+        func cancel() { release(true) }
+
+        func value() async throws -> [SponsorBlockSegment] {
+            defer { release(false) }
+            let segments = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                cancel()
+            }
+            try Task.checkCancellation()
+            return segments
+        }
+    }
+    func acquireFetchWaiter(
+        cacheKey: String, operation: @escaping @Sendable () async throws -> [SponsorBlockSegment]
+    ) -> FetchWaiter {
+        let entry: InFlightFetchEntry = inFlightLock.withLock {
+            if let existing = inFlightFetches[cacheKey] {
+                existing.waiterCount += 1
+                return existing
+            }
+            let entryID = UUID()
+            let task = Task<[SponsorBlockSegment], Error> { [self] in
+                defer {
+                    self.inFlightLock.withLock {
+                        if self.inFlightFetches[cacheKey]?.id == entryID {
+                            self.inFlightFetches.removeValue(forKey: cacheKey)
+                        }
+                    }
+                }
+                return try await operation()
+            }
+            let created = InFlightFetchEntry(id: entryID, task: task, waiterCount: 1)
+            inFlightFetches[cacheKey] = created
+            return created
+        }
+        let releaseBox = WaiterReleaseBox()
+        return FetchWaiter(task: entry.task) { [self] cancelIfLast in
+            guard releaseBox.tryAcquire() else { return }
+            let shouldCancel = inFlightLock.withLock {
+                entry.waiterCount -= 1
+                guard entry.waiterCount == 0, inFlightFetches[cacheKey] === entry else { return false }
+                // A new waiter must never join this task between unlocking and cancellation.
+                inFlightFetches.removeValue(forKey: cacheKey)
+                return cancelIfLast
+            }
+            if shouldCancel { entry.task.cancel() }
+        }
+    }
+    private func performFetchSkipSegments(
+        bvid: String,
+        cid: Int,
+        normalizedCategories: [String],
+        usesDynamicAutoPool: Bool,
+        serverURL: URL?,
+        cacheKey: String,
+        useCache: Bool
+    ) async throws -> [SponsorBlockSegment] {
         let serverChain: [URL]
         if usesDynamicAutoPool {
             let dynamicServers = await registry.orderedAutoServerURLs(forWrite: false)
@@ -2787,11 +2910,171 @@ nonisolated enum LocalSponsorBlockDetector {
     private nonisolated static let danmakuJumpHintKeywords = ["空降", "指路", "正片", "回来", "跳过", "恰完"]
 
     @inline(__always) private static func containsTimestampColon(_ text: String) -> Bool {
-        text.utf8.contains(0x3A) || text.contains("：")
+        if let fast = text.utf8.withContiguousStorageIfAvailable({ buf -> Bool in
+            let count = buf.count
+            var i = 0
+            while i < count {
+                let b = buf[i]
+                if b == 0x3A { return true }
+                if b == 0xEF, i + 2 < count, buf[i + 1] == 0xBC, buf[i + 2] == 0x9A { return true }
+                i += 1
+            }
+            return false
+        }) {
+            return fast
+        }
+        return text.utf8.contains(0x3A) || text.contains("：")
     }
     @inline(__always) private static func containsAny(_ text: String, keywords: [String]) -> Bool {
         for keyword in keywords where text.contains(keyword) { return true }
         return false
+    }
+    private struct DanmakuSignalMask {
+        var hasColon = false
+        var hasJumpHint = false
+        var hasAdStart = false
+        var hasAdEnd = false
+    }
+    @inline(__always) private static func readUTF8Triple(_ buf: UnsafeBufferPointer<UInt8>, at index: Int) -> UInt32 {
+        (UInt32(buf[index]) << 16) | (UInt32(buf[index + 1]) << 8) | UInt32(buf[index + 2])
+    }
+    private static func scanDanmakuSignalsUTF8(_ text: String) -> DanmakuSignalMask {
+        if let mask = text.utf8.withContiguousStorageIfAvailable({ scanDanmakuSignalsUTF8Buffer($0) }) {
+            return mask
+        }
+        return Array(text.utf8).withUnsafeBufferPointer { scanDanmakuSignalsUTF8Buffer($0) }
+    }
+    private static func scanDanmakuSignalsUTF8Buffer(_ buf: UnsafeBufferPointer<UInt8>) -> DanmakuSignalMask {
+        let count = buf.count
+        var mask = DanmakuSignalMask()
+        var i = 0
+        while i < count {
+            let b0 = buf[i]
+            if b0 < 0x80 {
+                if b0 == 0x3A { mask.hasColon = true }
+                i += 1
+                continue
+            }
+            if b0 >= 0xE0 && b0 <= 0xEF {
+                guard i + 2 < count else { break }
+                if b0 == 0xEF {
+                    if buf[i + 1] == 0xBC && buf[i + 2] == 0x9A { mask.hasColon = true }
+                    i += 3
+                    continue
+                }
+                let cp = readUTF8Triple(buf, at: i)
+                switch cp {
+                case 0xE681B0: // 恰 -> 恰饭 / 恰完 / 恰完了
+                    if i + 5 < count {
+                        let cp2 = readUTF8Triple(buf, at: i + 3)
+                        if cp2 == 0xE9A5AD {
+                            mask.hasAdStart = true
+                        } else if cp2 == 0xE5AE8C {
+                            mask.hasJumpHint = true
+                            if i + 8 < count, readUTF8Triple(buf, at: i + 6) == 0xE4BA86 {
+                                mask.hasAdEnd = true
+                            }
+                        }
+                    }
+                case 0xE7A1AC: // 硬广
+                    if i + 5 < count, readUTF8Triple(buf, at: i + 3) == 0xE5B9BF { mask.hasAdStart = true }
+                case 0xE8BDAF: // 软广
+                    if i + 5 < count, readUTF8Triple(buf, at: i + 3) == 0xE5B9BF { mask.hasAdStart = true }
+                case 0xE59586: // 商单
+                    if i + 5 < count, readUTF8Triple(buf, at: i + 3) == 0xE58D95 { mask.hasAdStart = true }
+                case 0xE98791: // 金主
+                    if i + 5 < count, readUTF8Triple(buf, at: i + 3) == 0xE4B8BB { mask.hasAdStart = true }
+                case 0xE5B9BF: // 广告时间 / 广告结束
+                    if i + 11 < count, readUTF8Triple(buf, at: i + 3) == 0xE5918A {
+                        let cp3 = readUTF8Triple(buf, at: i + 6)
+                        let cp4 = readUTF8Triple(buf, at: i + 9)
+                        if cp3 == 0xE697B6 && cp4 == 0xE997B4 {
+                            mask.hasAdStart = true
+                        } else if cp3 == 0xE7BB93 && cp4 == 0xE69D9F {
+                            mask.hasAdEnd = true
+                        }
+                    }
+                case 0xE998B2: // 防不胜防
+                    if i + 11 < count,
+                       readUTF8Triple(buf, at: i + 3) == 0xE4B88D,
+                       readUTF8Triple(buf, at: i + 6) == 0xE8839C,
+                       readUTF8Triple(buf, at: i + 9) == 0xE998B2
+                    {
+                        mask.hasAdStart = true
+                    }
+                case 0xE78C9D: // 猝不及防
+                    if i + 11 < count,
+                       readUTF8Triple(buf, at: i + 3) == 0xE4B88D,
+                       readUTF8Triple(buf, at: i + 6) == 0xE58F8A,
+                       readUTF8Triple(buf, at: i + 9) == 0xE998B2
+                    {
+                        mask.hasAdStart = true
+                    }
+                case 0xE69DA5: // 来了来了
+                    if i + 11 < count,
+                       readUTF8Triple(buf, at: i + 3) == 0xE4BA86,
+                       readUTF8Triple(buf, at: i + 6) == 0xE69DA5,
+                       readUTF8Triple(buf, at: i + 9) == 0xE4BA86
+                    {
+                        mask.hasAdStart = true
+                    }
+                case 0xE6ACA2: // 欢迎回来
+                    if i + 11 < count,
+                       readUTF8Triple(buf, at: i + 3) == 0xE8BF8E,
+                       readUTF8Triple(buf, at: i + 6) == 0xE59B9E,
+                       readUTF8Triple(buf, at: i + 9) == 0xE69DA5
+                    {
+                        mask.hasAdEnd = true
+                    }
+                case 0xE7A9BA: // 空降 / 空降成功
+                    if i + 5 < count, readUTF8Triple(buf, at: i + 3) == 0xE9998D {
+                        mask.hasJumpHint = true
+                        if i + 11 < count,
+                           readUTF8Triple(buf, at: i + 6) == 0xE68890,
+                           readUTF8Triple(buf, at: i + 9) == 0xE58A9F
+                        {
+                            mask.hasAdEnd = true
+                        }
+                    }
+                case 0xE6849F: // 感谢指路
+                    if i + 11 < count,
+                       readUTF8Triple(buf, at: i + 3) == 0xE8B0A2,
+                       readUTF8Triple(buf, at: i + 6) == 0xE68C87,
+                       readUTF8Triple(buf, at: i + 9) == 0xE8B7AF
+                    {
+                        mask.hasAdEnd = true
+                    }
+                case 0xE6ADA3: // 正片 / 正片开始
+                    if i + 5 < count, readUTF8Triple(buf, at: i + 3) == 0xE78987 {
+                        mask.hasJumpHint = true
+                        if i + 11 < count,
+                           readUTF8Triple(buf, at: i + 6) == 0xE5BC80,
+                           readUTF8Triple(buf, at: i + 9) == 0xE5A78B
+                        {
+                            mask.hasAdEnd = true
+                        }
+                    }
+                case 0xE68C87: // 指路
+                    if i + 5 < count, readUTF8Triple(buf, at: i + 3) == 0xE8B7AF { mask.hasJumpHint = true }
+                case 0xE59B9E: // 回来
+                    if i + 5 < count, readUTF8Triple(buf, at: i + 3) == 0xE69DA5 { mask.hasJumpHint = true }
+                case 0xE8B7B3: // 跳过
+                    if i + 5 < count, readUTF8Triple(buf, at: i + 3) == 0xE8BF87 { mask.hasJumpHint = true }
+                default:
+                    break
+                }
+                i += 3
+                continue
+            }
+            if b0 >= 0xC0 && b0 < 0xE0 {
+                i += 2
+            } else if b0 >= 0xF0 {
+                i += 4
+            } else {
+                i += 1
+            }
+        }
+        return mask
     }
 
     static func parseTimestampSeconds(first: String, second: String, third: String?) -> Double? {
@@ -2941,11 +3224,12 @@ nonisolated enum LocalSponsorBlockDetector {
         var jumpCues: [JumpCue] = []
         var adStartTimes: [Double] = []
         var adEndTimes: [Double] = []
-        // Single pass over all danmaku items without sorting/copying thousands of DanmakuItem structs
+        // Single-pass UTF-8 byte scan over all danmaku items (avoids 17 Unicode grapheme scans per item).
         for item in items {
             let text = item.text
             guard !text.isEmpty else { continue }
-            if containsTimestampColon(text), containsAny(text, keywords: danmakuJumpHintKeywords),
+            let signals = scanDanmakuSignalsUTF8(text)
+            if signals.hasColon && signals.hasJumpHint,
                 let m = firstMatch(timestampTokenRegex, in: text),
                 let targetSec = parseTimestampMatch(m, in: text, startGroup: 1)
             {
@@ -2958,8 +3242,8 @@ nonisolated enum LocalSponsorBlockDetector {
                         text: text.trimmingCharacters(in: .whitespacesAndNewlines)))
                 }
             }
-            if containsAny(text, keywords: danmakuAdStartKeywords) { adStartTimes.append(item.time) }
-            if containsAny(text, keywords: danmakuAdEndKeywords) { adEndTimes.append(item.time) }
+            if signals.hasAdStart { adStartTimes.append(item.time) }
+            if signals.hasAdEnd { adEndTimes.append(item.time) }
         }
         adStartTimes.sort()
         adEndTimes.sort()
@@ -3139,6 +3423,10 @@ nonisolated enum LocalSponsorBlockDetector {
                 input.danmakuItems, duration: input.videoDurationSeconds, commentJumpHints: commentOutput.jumpHints)
             : []
         let all = chapterSegments + commentOutput.segments + subtitleSegments + danmakuSegments
+        return corroborateLocalSegments(all)
+    }
+
+    static func corroborateLocalSegments(_ all: [SponsorBlockSegment]) -> [SponsorBlockSegment] {
         guard !all.isEmpty else { return [] }
         return all.map { segment in
             var sources: [String] = []

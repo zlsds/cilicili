@@ -219,8 +219,8 @@ import UIKit
 
 private struct LiveRoomSurfaceRoot: View {
     @ObservedObject var state: LiveRoomSurfaceHost.State
-    @ObservedObject var playbackControlsVisibility: PlayerPlaybackControlsVisibilityModel
-    @ObservedObject var danmakuOverlayState: LiveDanmakuOverlayState
+    let playbackControlsVisibility: PlayerPlaybackControlsVisibilityModel
+    let danmakuOverlayState: LiveDanmakuOverlayState
     @ObservedObject var viewModel: LiveRoomViewModel
     let dependencies: AppDependencies
     let onRequestFullscreen: (PlayerStateViewModel?) -> Void

@@ -422,7 +422,14 @@ enum DanmakuRenderPolicy {
         let widthFactor = width > 640 ? 1.0 : 0.70
         let environment = PlaybackEnvironment.current
         let sheddingFactor = loadShedding ? 0.55 : 1.0
-        let rateFactor = isUnlimited ? 1.0 : (rate >= 1.75 ? 0.72 : (rate > 1.15 ? 0.85 : 1.0))
+        let rateFactor: Double
+        if rate >= 2.5 {
+            rateFactor = 0.50
+        } else if isUnlimited {
+            rateFactor = rate >= 1.75 ? 0.80 : 1.0
+        } else {
+            rateFactor = rate >= 1.75 ? 0.72 : (rate > 1.15 ? 0.85 : 1.0)
+        }
         let thermalFactor: Double
         if environment.isThermallyConstrained || environment.isLowPowerModeEnabled {
             thermalFactor = min(settings.loadFactor, isUnlimited ? 0.70 : 0.55)
@@ -431,8 +438,13 @@ enum DanmakuRenderPolicy {
         } else if environment.shouldPreferConservativePlayback {
             thermalFactor = min(settings.loadFactor, isUnlimited ? 0.90 : 0.80)
         } else { thermalFactor = isUnlimited ? 1.0 : settings.loadFactor }
-        return max(loadShedding ? 8 : 12,
+        var resolvedCap = max(loadShedding ? 8 : 12,
             Int((baseCap * widthFactor * thermalFactor * sheddingFactor * rateFactor).rounded()))
+        if isUnlimited, rate >= 2.5 {
+            let highSpeedSafetyCeiling = environment.isThermallyElevated || environment.isThermallyConstrained ? 120 : 160
+            resolvedCap = min(resolvedCap, highSpeedSafetyCeiling)
+        }
+        return resolvedCap
     }
 }
 
@@ -560,34 +572,58 @@ nonisolated enum DanmakuEmoteAttributedTextRenderer {
 enum DanmakuFrameRatePolicy {
     static func preferredFramesPerSecond(
         displayMaximum: Int, requestedFrameRate: DanmakuFrameRateOption = .auto,
-        isLoadShedding: Bool, isLowPowerMode: Bool, isThermallyConstrained: Bool
+        isLoadShedding: Bool, isLowPowerMode: Bool, isThermallyConstrained: Bool,
+        isThermallyElevated: Bool = false
     ) -> Int {
         guard !isLoadShedding, !isLowPowerMode, !isThermallyConstrained else { return 30 }
         let screenMax = min(max(displayMaximum > 0 ? displayMaximum : 60, 30), 120)
-        guard requestedFrameRate != .auto else { return screenMax }
-        return min(max(requestedFrameRate.rawValue, 30), screenMax)
+        guard requestedFrameRate == .auto else {
+            return min(max(requestedFrameRate.rawValue, 30), screenMax)
+        }
+        return isThermallyElevated ? min(screenMax, 60) : screenMax
     }
     static func scrollingFrameRateRange(
         displayMaximum: Int, requestedFrameRate: DanmakuFrameRateOption = .auto,
         isLoadShedding: Bool, isLowPowerMode: Bool, isThermallyConstrained: Bool,
-        isCompactInlineViewport: Bool = false
+        isCompactInlineViewport: Bool = false,
+        isThermallyElevated: Bool = false,
+        isSmartMaskActive: Bool = false
     ) -> CAFrameRateRange {
-        _ = isCompactInlineViewport
-        let fps = Float(preferredFramesPerSecond(
+        var resolvedFPS = preferredFramesPerSecond(
             displayMaximum: displayMaximum, requestedFrameRate: requestedFrameRate,
             isLoadShedding: isLoadShedding, isLowPowerMode: isLowPowerMode,
-            isThermallyConstrained: isThermallyConstrained))
+            isThermallyConstrained: isThermallyConstrained,
+            isThermallyElevated: isThermallyElevated)
+        if requestedFrameRate == .auto {
+            if isCompactInlineViewport {
+                resolvedFPS = min(resolvedFPS, 60)
+            }
+            if isSmartMaskActive {
+                resolvedFPS = min(resolvedFPS, 60)
+            }
+            let resolvedPref = Float(resolvedFPS)
+            let resolvedMin = min(Float(60), resolvedPref)
+            return CAFrameRateRange(minimum: resolvedMin, maximum: resolvedPref, preferred: resolvedPref)
+        }
+        let fps = Float(resolvedFPS)
         return CAFrameRateRange(minimum: fps, maximum: fps, preferred: fps)
     }
     static func staticFrameRateRange(
         displayMaximum: Int, requestedFrameRate: DanmakuFrameRateOption = .auto,
-        isLoadShedding: Bool, isLowPowerMode: Bool, isThermallyConstrained: Bool
+        isLoadShedding: Bool, isLowPowerMode: Bool, isThermallyConstrained: Bool,
+        isThermallyElevated: Bool = false
     ) -> CAFrameRateRange {
-        let fps = Float(preferredFramesPerSecond(
+        let baseFPS = Float(preferredFramesPerSecond(
             displayMaximum: displayMaximum, requestedFrameRate: requestedFrameRate,
             isLoadShedding: isLoadShedding, isLowPowerMode: isLowPowerMode,
-            isThermallyConstrained: isThermallyConstrained))
-        return CAFrameRateRange(minimum: fps, maximum: fps, preferred: fps)
+            isThermallyConstrained: isThermallyConstrained,
+            isThermallyElevated: isThermallyElevated))
+        if requestedFrameRate == .auto {
+            let resolvedPref = min(Float(30), baseFPS)
+            let resolvedMin = min(Float(10), resolvedPref)
+            return CAFrameRateRange(minimum: resolvedMin, maximum: resolvedPref, preferred: resolvedPref)
+        }
+        return CAFrameRateRange(minimum: baseFPS, maximum: baseFPS, preferred: baseFPS)
     }
 }
 

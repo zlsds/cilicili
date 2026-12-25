@@ -128,6 +128,8 @@ extension BiliAPIClient: SearchAPIProviding {}
     private var lastKeyword = ""
     @Published private(set) var hasMore = false
     private var searchGeneration = 0
+    private var coverPrefetchAspectRatio: VideoCoverAspectRatio = .defaultValue
+    private var coverPrefetchDisplayScale: CGFloat = 3
     init(api: any SearchAPIProviding, historyDefaults: UserDefaults = .standard) {
         self.api = api
         self.historyDefaults = historyDefaults
@@ -249,10 +251,23 @@ extension BiliAPIClient: SearchAPIProviding {}
     func retryLoadMore() async {
         await loadMoreIfNeeded(current: results.last)
     }
-    func loadMoreIfNeeded(current item: SearchResultItem?) async {
+    func updateCoverPrefetchProfile(coverAspectRatio: VideoCoverAspectRatio, displayScale: CGFloat) {
+        let normalizedScale = max(displayScale, 1)
+        guard coverPrefetchAspectRatio != coverAspectRatio || abs(coverPrefetchDisplayScale - normalizedScale) > 0.01
+        else { return }
+        coverPrefetchAspectRatio = coverAspectRatio
+        coverPrefetchDisplayScale = normalizedScale
+        if !results.isEmpty {
+            scheduleCoverPrefetch(for: results)
+        }
+    }
+    func loadMoreIfNeeded(
+        current item: SearchResultItem?, prefetchWindow: Int = SearchViewModel.paginationPrefetchWindow
+    ) async {
+        let effectiveWindow = max(Self.paginationPrefetchWindow, prefetchWindow)
         guard let item, !state.isLoading, !lastKeyword.isEmpty, hasMore,
             let index = results.lastIndex(where: { $0.id == item.id }),
-            index >= max(0, results.count - Self.paginationPrefetchWindow)
+            index >= max(0, results.count - effectiveWindow)
         else { return }
         let generation = searchGeneration
         let keyword = lastKeyword
@@ -360,29 +375,27 @@ extension BiliAPIClient: SearchAPIProviding {}
     }
     private func scheduleCoverPrefetch(for items: [SearchResultItem]) {
         let isConservative = PlaybackEnvironment.current.shouldPreferConservativePlayback
-        let sources = items.prefix(isConservative ? 4 : 14).compactMap { item -> RemoteImageSource? in
-            switch item {
-            case .video(let video):
-                guard let pic = video.pic?.normalizedBiliURL(),
-                    let url = URL(string: pic.biliCoverThumbnailURL(width: 480, height: 270))
-                else { return nil }
-                return RemoteImageSource(url: url, fallbackURL: URL(string: pic))
-            case .live(let room): return room.resolvedCoverURL.map { RemoteImageSource(url: $0) }
-            case .bangumi(let media), .movie(let media):
-                return media.cover.flatMap { URL(string: $0.normalizedBiliURL()) }.map { RemoteImageSource(url: $0) }
-            case .user(let user):
-                guard let avatar = user.face?.normalizedBiliURL(),
-                    let url = URL(string: avatar.biliAvatarThumbnailURL(size: 120))
-                else { return nil }
-                return RemoteImageSource(url: url, fallbackURL: URL(string: avatar))
-            case .article: return nil
-            }
+        let aspectRatio = coverPrefetchAspectRatio
+        let displayScale = coverPrefetchDisplayScale
+        var groupedSources: [Int: [RemoteImageSource]] = [:]
+        var seenURLs = Set<URL>()
+        for item in items.prefix(isConservative ? 4 : 14) {
+            guard let request = SearchThumbnailRequestSizing.request(
+                for: item, coverAspectRatio: aspectRatio, displayScale: displayScale),
+                seenURLs.insert(request.source.url).inserted
+            else { continue }
+            groupedSources[request.targetPixelSize, default: []].append(request.source)
         }
-        guard !sources.isEmpty else { return }
+        guard !groupedSources.isEmpty else { return }
+        let batches = groupedSources.map { (targetPixelSize: $0.key, sources: $0.value) }
+        let concurrency = isConservative ? 2 : 5
         coverPrefetchTask?.cancel()
         coverPrefetchTask = Task(priority: .utility) {
-            await RemoteImageCache.shared.prefetch(
-                sources, targetPixelSize: 480, maximumConcurrentLoads: isConservative ? 2 : 5)
+            for batch in batches {
+                guard !Task.isCancelled else { return }
+                await RemoteImageCache.shared.prefetch(
+                    batch.sources, targetPixelSize: batch.targetPixelSize, maximumConcurrentLoads: concurrency)
+            }
         }
     }
 }

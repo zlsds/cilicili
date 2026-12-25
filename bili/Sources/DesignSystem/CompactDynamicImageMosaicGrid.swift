@@ -87,22 +87,51 @@ enum CompactDynamicImageDisplayItems {
 }
 
 struct CompactDynamicImageMosaicGrid: View {
-    @StateObject private var previewGroup = ZoomyImagePreviewGroup()
+    @Environment(\.isOffscreenCommentHeightMeasurement) private var isOffscreenMeasurement
     private let imageCount: Int
+    private let allDisplayItems: [CompactDynamicImageDisplayItem]
     private let displayedImages: [CompactDynamicImageDisplayItem]
-    private let previewItems: [ZoomyImagePreviewItem]
     private let accessibilityName: String
     private let placeholderFill: Color
     init(images: [DynamicImageItem], accessibilityName: String, placeholderFill: Color) {
         let visibleImages = images.filter { $0.normalizedURL != nil }
+        let displayItems = CompactDynamicImageDisplayItems.make(from: visibleImages)
         self.imageCount = visibleImages.count
-        self.displayedImages = CompactDynamicImageDisplayItems.make(from: visibleImages, limit: 9)
-        self.previewItems = CompactDynamicImageDisplayItems.previewItems(
-            from: CompactDynamicImageDisplayItems.make(from: visibleImages))
+        self.allDisplayItems = displayItems
+        self.displayedImages = displayItems.count > 9 ? Array(displayItems.prefix(9)) : displayItems
         self.accessibilityName = accessibilityName
         self.placeholderFill = placeholderFill
     }
     var body: some View {
+        if isOffscreenMeasurement {
+            if imageCount > 1 {
+                CompactCommentMosaicContainer(imageCount: displayedImages.count) {
+                    Color.clear
+                }
+            } else if let item = displayedImages.first {
+                let size = CompactDynamicImageTile.thumbnailSize(imageCount: imageCount, aspectRatio: item.aspectRatio)
+                HStack {
+                    Color.clear.frame(width: size.width, height: size.height)
+                    Spacer(minLength: 0)
+                }.frame(maxWidth: CompactDynamicImageMosaicMetrics.compactWidth, alignment: .leading)
+            }
+        } else {
+            CompactDynamicImageMosaicInteractiveGrid(
+                imageCount: imageCount, allDisplayItems: allDisplayItems, displayedImages: displayedImages,
+                accessibilityName: accessibilityName, placeholderFill: placeholderFill)
+        }
+    }
+}
+
+private struct CompactDynamicImageMosaicInteractiveGrid: View {
+    @StateObject private var previewGroup = ZoomyImagePreviewGroup()
+    let imageCount: Int
+    let allDisplayItems: [CompactDynamicImageDisplayItem]
+    let displayedImages: [CompactDynamicImageDisplayItem]
+    let accessibilityName: String
+    let placeholderFill: Color
+    var body: some View {
+        let previewItems = CompactDynamicImageDisplayItems.previewItems(from: allDisplayItems)
         if imageCount > 1 {
             CompactCommentMosaicContainer(imageCount: displayedImages.count) {
                 GeometryReader { proxy in
@@ -203,7 +232,7 @@ private struct CompactDynamicImageTile: View {
         }.accessibilityLabel(
             imageCount > 1 ? "第 \(item.index + 1) 张\(accessibilityName)，共 \(imageCount) 张" : accessibilityName)
     }
-    private static func thumbnailSize(imageCount: Int, aspectRatio: CGFloat) -> CGSize {
+    static func thumbnailSize(imageCount: Int, aspectRatio: CGFloat) -> CGSize {
         guard imageCount == 1 else { return CGSize(width: 86, height: 86) }
         let width: CGFloat = 132
         let ratio = min(max(aspectRatio, 0.55), 1.85)

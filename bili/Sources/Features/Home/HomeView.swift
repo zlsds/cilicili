@@ -600,38 +600,44 @@ struct HomeFeedScreenContent: View {
         let configuredLayout = runtimeSettings.currentSnapshot(fallback: dependencies.libraryStore).homeFeedLayout
         let base = AdaptiveLayoutPolicy.effectiveHomeFeedLayout(
             configuredLayout, restrictsToAdaptiveGrid: restrictsHomeFeedLayoutToAdaptiveGrid)
-        guard dynamicTypeSize.isAccessibilitySize else { return base }
-        switch base {
-        case .doubleColumn, .borderedDoubleColumn: return .singleColumn
-        case .singleColumn, .borderedSingleColumn: return base
-        }
+        return HomeFeedLayoutMetrics.cardLayout(base, dynamicTypeSize: dynamicTypeSize)
     }
-    private var preloadContext: HomeFeedPreloadContext {
-        let store = dependencies.libraryStore
-        return HomeFeedPreloadContext(
-            api: dependencies.api, preferredQuality: store.effectivePreferredVideoQuality,
-            cdnPreference: store.effectivePlaybackCDNPreference)
-    }
-    private var contentActions: HomeFeedContentActions {
-        let context = preloadContext
+    private func contentActions(loadMoreWindow: Int) -> HomeFeedContentActions {
+        let dependencies = self.dependencies
         let feedVideoSelect: ((VideoItem) -> Void)? = launchConfiguration.onFeedVideoSelect.map { select in
-            { [viewModel] video in select(video, viewModel.mode) }
+            { [viewModel, actionStore] video in
+                actionStore.preload.pauseVisiblePreload()
+                select(video, viewModel.mode)
+            }
+        }
+        let defaultVideoSelect: ((VideoItem) -> Void)? = launchConfiguration.onVideoSelect.map { select in
+            { [actionStore] video in
+                actionStore.preload.pauseVisiblePreload()
+                select(video)
+            }
         }
         return HomeFeedContentActions(
-            onVideoSelect: feedVideoSelect ?? launchConfiguration.onVideoSelect,
+            onVideoSelect: feedVideoSelect ?? defaultVideoSelect,
             onVideoTap: { video in
-                actionStore.preload.beginPressedPreloadIfNeeded(for: video, context: context)
+                actionStore.preload.pauseVisiblePreload()
+                let liveContext = HomeFeedPreloadContext.current(from: dependencies)
+                actionStore.preload.beginPressedPreloadIfNeeded(for: video, context: liveContext)
                 viewModel.recordRecommendClick(video)
                 actionStore.mode.openDetail(
                     for: video, onVideoSelect: launchConfiguration.onVideoSelect,
                     appendDetailPath: { detailPath.append($0) })
-            }, onVideoPress: { video in actionStore.preload.beginPressedPreloadIfNeeded(for: video, context: context) },
+            }, onVideoPress: { video in
+                let liveContext = HomeFeedPreloadContext.current(from: dependencies)
+                actionStore.preload.beginPressedPreloadIfNeeded(for: video, context: liveContext)
+            },
             onCardAppear: { video, index in
                 viewModel.recordRecommendExposure(video, index: index)
                 viewModel.scheduleImageLookahead(visibleIndex: index)
-                actionStore.preload.recordVisibleCard(video, index: index, context: context)
+                guard isPagerPageActive, detailPath.isEmpty else { return }
+                let liveContext = HomeFeedPreloadContext.current(from: dependencies)
+                actionStore.preload.recordVisibleCard(video, index: index, context: liveContext)
             }, onCardDisappear: { video in actionStore.preload.recordCardDisappearance(video) },
-            onLoadMore: { video in await viewModel.loadMoreIfNeeded(current: video) },
+            onLoadMore: { video in await viewModel.loadMoreIfNeeded(current: video, prefetchWindow: loadMoreWindow) },
             onRetryLoadMore: { await viewModel.retryLoadMore() },
             onRefreshFromLastSeenMarker: { actionStore.scroll.requestProgrammaticRefresh() },
             cardMenuActions: HomeVideoCardMenuActions(
@@ -661,8 +667,8 @@ struct HomeFeedScreenContent: View {
         let metrics = viewportState.layoutMetrics(
             for: layout, horizontalSizeClass: horizontalSizeClass, coverAspectRatio: videoCoverAspectRatio,
             padGridColumnDensity: padGridColumnDensity, userInterfaceIdiom: UIDevice.current.userInterfaceIdiom)
-        let prefetchProfile = HomeFeedCoverPrefetchProfile.make(
-            layout: layout, metrics: metrics, displayScale: displayScale)
+        let prefetchProfile = metrics.coverPrefetchProfile(displayScale: displayScale)
+        let prefetchIdentity = "\(metrics.mode.rawValue)|\(metrics.cardColumnCount)|\(prefetchProfile.cacheIdentity)"
         let idiom = UIDevice.current.userInterfaceIdiom
         let visibleLastSeenMarkerIndex =
             HomeFloatingRefreshPolicy.hidesLastSeenMarkerCard(userInterfaceIdiom: idiom)
@@ -683,6 +689,7 @@ struct HomeFeedScreenContent: View {
                     onSelectPage(.feed(targetMode))
                 })
         }
+        let loadMoreWindow = max(6, metrics.cardColumnCount * 3)
         HomeFeedScrollView(
             viewModel: viewModel, viewportState: $viewportState, scrollActions: actionStore.scroll,
             nativeRefreshActionStore: actionStore.nativeRefresh, layout: layout,
@@ -692,8 +699,8 @@ struct HomeFeedScreenContent: View {
                 metrics: metrics, cells: viewModel.videoCells, lastSeenMarkerIndex: visibleLastSeenMarkerIndex,
                 isLoadingMore: viewModel.state.isLoading && !viewModel.isRefreshing && !viewModel.isUserRefreshing,
                 loadMoreErrorMessage: viewModel.loadMoreErrorMessage,
-                actions: contentActions, viewportHeight: viewportState.viewportHeight)
-        }.frame(maxWidth: .infinity, maxHeight: .infinity).task(id: prefetchProfile.cacheIdentity) {
+                actions: contentActions(loadMoreWindow: loadMoreWindow), viewportHeight: viewportState.viewportHeight)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity).onChange(of: prefetchIdentity, initial: true) { _, _ in
             viewModel.updateImagePrefetchProfile(prefetchProfile)
         }.background(layout.homeFeedBackground).overlay(alignment: .top) { topBannerOverlay }
             .overlay(alignment: .bottomTrailing) {
@@ -725,10 +732,35 @@ struct HomeFeedScreenContent: View {
             }.navigationBarTitleDisplayMode(.inline).onAppear {
                 if isPagerPageActive {
                     StageOneBaselineMetricsStore.shared.markHomeFirstInteractive()
+                    if detailPath.isEmpty {
+                        actionStore.preload.resumeVisiblePreloadIfNeeded(
+                            context: HomeFeedPreloadContext.current(from: dependencies))
+                    } else {
+                        actionStore.preload.pauseVisiblePreload()
+                    }
+                } else {
+                    actionStore.preload.pauseVisiblePreload()
                 }
+            }.onDisappear {
+                actionStore.preload.pauseVisiblePreload()
             }.onChange(of: isPagerPageActive) { _, isActive in
                 if isActive {
                     StageOneBaselineMetricsStore.shared.markHomeFirstInteractive()
+                    if detailPath.isEmpty {
+                        actionStore.preload.resumeVisiblePreloadIfNeeded(
+                            context: HomeFeedPreloadContext.current(from: dependencies))
+                    } else {
+                        actionStore.preload.pauseVisiblePreload()
+                    }
+                } else {
+                    actionStore.preload.pauseVisiblePreload()
+                }
+            }.onChange(of: detailPath.isEmpty) { _, isEmpty in
+                if isEmpty && isPagerPageActive {
+                    actionStore.preload.resumeVisiblePreloadIfNeeded(
+                        context: HomeFeedPreloadContext.current(from: dependencies))
+                } else {
+                    actionStore.preload.pauseVisiblePreload()
                 }
             }
     }

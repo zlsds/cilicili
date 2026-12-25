@@ -76,8 +76,11 @@ extension VideoDetailViewModel {
         ResourceLoadingExperiment.resumeWarmupWait(
             normalBudget: PlaybackEnvironment.current.shouldPreferConservativePlayback ? 0.18 : 0.12)
     }
+    var effectiveStartupPlayURLLoadTimeoutNanoseconds: UInt64 {
+        PlaybackEnvironment.current.shouldPreferConservativePlayback ? 8_000_000_000 : 6_500_000_000
+    }
     var playURLRecoveryTimeoutNanoseconds: UInt64 {
-        PlaybackEnvironment.current.shouldPreferConservativePlayback ? 6_500_000_000 : 6_000_000_000
+        PlaybackEnvironment.current.shouldPreferConservativePlayback ? 8_000_000_000 : 6_500_000_000
     }
     var playURLFullRecoveryTimeoutNanoseconds: UInt64 {
         PlaybackEnvironment.current.shouldPreferConservativePlayback ? 10_000_000_000 : 8_500_000_000
@@ -179,7 +182,7 @@ extension VideoDetailViewModel {
             failedPlayVariantIDs.removeAll()
             let resumeTime = consumePendingPlaybackHistoryResumeTime(for: cid)
                 ?? (offlineEntry.lastPlaybackPosition > 0.25 ? offlineEntry.lastPlaybackPosition : nil)
-            updateStablePlayerViewModelIfNeeded(resumeTimeOverride: resumeTime)
+            applyPlayerForLoadedPlayURL(resumeTime: resumeTime)
             playURLState = .loaded
             PlayerMetricsLog.record(
                 .playURLLoaded, metricsID: detail.bvid, title: detail.title,
@@ -213,10 +216,12 @@ extension VideoDetailViewModel {
                 ])
         #endif
         var deferredPlayableFallback: VideoDetailPlayURLFallback?
+        let preferredQuality = adaptiveStartupPreferredQuality
+        let targetPreferredQuality = targetPlaybackPreferredQuality
+        let cdnPreference = libraryStore.effectivePlaybackCDNPreference
+        let preloadScopeToken = await VideoPreloadCenter.shared.currentScopeToken(
+            accountScope: playbackAccountScope, cdnPreference: cdnPreference)
         do {
-            let preferredQuality = adaptiveStartupPreferredQuality
-            let targetPreferredQuality = targetPlaybackPreferredQuality
-            let cdnPreference = libraryStore.effectivePlaybackCDNPreference
             trackBackgroundTask(
                 Task(priority: .utility) {
                     await VideoPreloadCenter.shared.updatePlaybackPreferences(
@@ -224,7 +229,8 @@ extension VideoDetailViewModel {
                         cdnPreference: cdnPreference)
                 })
             if let cachedMessage = await resolveCachedPlayURLForStartup(
-                cid: cid, page: pageNumber, mode: mode, deferredFallback: &deferredPlayableFallback)
+                cid: cid, page: pageNumber, mode: mode, scopeToken: preloadScopeToken,
+                deferredFallback: &deferredPlayableFallback)
             {
                 signpostMessage = cachedMessage
                 return
@@ -264,10 +270,12 @@ extension VideoDetailViewModel {
                 Self.recordStartupHistoryGateElapsed(historyGateElapsedMs, for: self)
             }
             signpostMessage = await applyNetworkPlayURLData(
-                data, cid: cid, page: pageNumber, capturedContextScope: resolved.ownerScope)
+                data, cid: cid, page: pageNumber, capturedContextScope: resolved.ownerScope,
+                scopeToken: preloadScopeToken)
         } catch {
             signpostMessage = await handlePlayURLLoadingError(
-                error, cid: cid, page: pageNumber, mode: mode, deferredPlayableFallback: deferredPlayableFallback)
+                error, cid: cid, page: pageNumber, mode: mode, scopeToken: preloadScopeToken,
+                deferredPlayableFallback: deferredPlayableFallback)
         }
     }
     #if DEBUG
@@ -276,14 +284,16 @@ extension VideoDetailViewModel {
         }
     #endif
     private func resolveCachedPlayURLForStartup(
-        cid: Int, page: Int?, mode: VideoDetailPlayURLLoadMode, deferredFallback: inout VideoDetailPlayURLFallback?
+        cid: Int, page: Int?, mode: VideoDetailPlayURLLoadMode, scopeToken: VideoPreloadCenter.ScopeToken,
+        deferredFallback: inout VideoDetailPlayURLFallback?
     ) async -> String? {
         guard playbackOptions.usesStartupCaches, mode.allowsStartupCache else { return nil }
         let bvid = detail.bvid
         let quality = adaptiveStartupPreferredQuality
         let lookup = await VideoPreloadCenter.shared.startupPlayURLCacheLookup(
             for: bvid, cid: cid, page: page, preferredQuality: quality,
-            maximumPendingWait: PlaybackEnvironment.current.preferredPlayURLStartupGrace)
+            maximumPendingWait: PlaybackEnvironment.current.preferredPlayURLStartupGrace,
+            scopeToken: scopeToken)
         if let pendingData = lookup.pendingOrCached,
             let msg = await resolveStartupCachedPlayURLCandidate(
                 pendingData, cid: cid, page: page, mode: mode, cacheKind: "PendingCache",
@@ -360,16 +370,23 @@ extension VideoDetailViewModel {
         return loadedSignpost
     }
     private func applyNetworkPlayURLData(
-        _ data: PlayURLData, cid: Int, page: Int?, capturedContextScope: PlaybackSourceContextScope? = nil
+        _ data: PlayURLData, cid: Int, page: Int?, capturedContextScope: PlaybackSourceContextScope? = nil,
+        scopeToken: VideoPreloadCenter.ScopeToken
     ) async -> String {
         let bvid = detail.bvid
         guard !Task.isCancelled else { return "bvid=\(bvid) cancelled" }
         guard isCurrentPlaybackContext(bvid: bvid, cid: cid, page: page) else { return "bvid=\(bvid) invalidated" }
-        await VideoPreloadCenter.shared.store(
-            data, bvid: bvid, cid: cid, page: page, preferredQuality: adaptiveStartupPreferredQuality,
-            targetPreferredQuality: targetPlaybackPreferredQuality,
-            cdnPreference: libraryStore.effectivePlaybackCDNPreference, warmsMedia: false, mediaWarmupDelay: 0)
-        guard isCurrentPlaybackContext(bvid: bvid, cid: cid, page: page) else { return "bvid=\(bvid) invalidated" }
+        let preferredQuality = adaptiveStartupPreferredQuality
+        let targetPreferredQuality = targetPlaybackPreferredQuality
+        let cdnPreference = libraryStore.effectivePlaybackCDNPreference
+        trackBackgroundTask(
+            Task(priority: .utility) {
+                await VideoPreloadCenter.shared.store(
+                    data, bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality,
+                    targetPreferredQuality: targetPreferredQuality,
+                    cdnPreference: cdnPreference, warmsMedia: false, mediaWarmupDelay: 0,
+                    scopeToken: scopeToken)
+            })
         PlayerMetricsLog.record(
             .playURLLoaded, metricsID: bvid, title: detail.title,
             message: playURLLoadedMessage(source: "network", data: data))
@@ -406,6 +423,7 @@ extension VideoDetailViewModel {
                 Self.recordStartupHistoryGateElapsed(historyGateElapsedMs, for: self)
             }
         }
+        guard isCurrentRecoveryLoad else { return }
         let afterHistoryGate = CACurrentMediaTime()
         currentPlayURLData = data
         currentPlayURLContextScope = capturedContextScope
@@ -428,6 +446,7 @@ extension VideoDetailViewModel {
         let selectedVariant = preferredDefaultVariant(in: variants)
         playVariants = variants
         selectedPlayVariant = selectedVariant
+        PlaybackCDNProbeCoordinator.shared.bindPlaybackSource(self)
         logSelectedPlayVariant(selectedVariant, availableVariants: variants, source: source)
         #if DEBUG
             PlayerMetricsLog.record(
@@ -473,7 +492,8 @@ extension VideoDetailViewModel {
             scheduleHistoryResumeWarmupInBackgroundIfNeeded(
                 selectedVariant, cid: cid, page: page, resumeTime: resumeTime)
         }
-        updateStablePlayerViewModelIfNeeded(resumeTimeOverride: resumeTime)
+        guard isCurrentRecoveryLoad else { return }
+        applyPlayerForLoadedPlayURL(resumeTime: resumeTime)
         let afterPlayerCreate = CACurrentMediaTime()
         PlayerMetricsLog.record(
             .manifestStage, metricsID: detail.bvid,
@@ -590,30 +610,37 @@ extension VideoDetailViewModel {
                 "startupWarmWait=\(result.rawValue) mode=immediateCreate \(elapsedMs)ms budget=\(Int((timeout * 1000).rounded()))ms codec=\(codec)"
         )
     }
-    private func scheduleAutomaticCDNRecommendationAfterFirstFrameIfNeeded(variant: PlayVariant?, cid: Int?, page: Int?)
-    {
-        guard libraryStore.playbackCDNPreference == .automatic, let cid, let variant,
-            !isPlaybackInvalidatedForNavigation
-        else { return }
+    static func playbackProbeURLs(for variant: PlayVariant?) -> [URL] {
+        guard let variant else { return [] }
         var urls = [variant.videoURL, variant.audioURL].compactMap { $0 }
         for stream in [variant.videoStream, variant.audioStream].compactMap({ $0 }) {
             if let base = URL(string: stream.baseURL) { urls.append(base) }
             urls += stream.backupPlayURLs
         }
         var seen = Set<String>()
-        let playbackURLs = urls.filter { seen.insert($0.absoluteString).inserted }
-        guard !playbackURLs.isEmpty else { return }
+        return urls.filter { seen.insert($0.absoluteString).inserted }
+    }
+    private func scheduleAutomaticCDNRecommendationAfterFirstFrameIfNeeded(variant: PlayVariant?, cid: Int?, page: Int?)
+    {
+        guard libraryStore.playbackCDNPreference == .automatic, let cid, let variant,
+            !isPlaybackInvalidatedForNavigation
+        else { return }
+        guard let scope = currentPlayURLContextScope, scope == currentPlaybackSourceContextScope() else { return }
+        let generation = startupPlayURLGeneration
+        let quality = variant.quality
         let bvid = detail.bvid
         trackBackgroundTask(
             Task(priority: .utility) { [weak self] in
                 guard let self, await self.waitForFirstFrameOrFailure(), !Task.isCancelled,
                     !self.isPlaybackInvalidatedForNavigation, self.detail.bvid == bvid, self.selectedCID == cid,
-                    self.selectedPageNumber == page, self.libraryStore.playbackCDNPreference == .automatic
+                    self.selectedPageNumber == page, self.libraryStore.playbackCDNPreference == .automatic,
+                    self.startupPlayURLGeneration == generation, self.selectedPlayVariant?.quality == quality,
+                    self.currentPlayURLContextScope == scope, self.currentPlaybackSourceContextScope() == scope
                 else { return }
                 PlayerMetricsLog.signpostEvent(
                     "VideoDetailCDNRecommendation", message: "postFirstFrame bvid=\(bvid) cid=\(cid)")
                 PlaybackCDNProbeCoordinator.shared.refreshAfterSuccessfulPlaybackIfNeeded(
-                    libraryStore: self.libraryStore, playbackURLs: playbackURLs)
+                    libraryStore: self.libraryStore, owner: self)
             })
     }
     private func playURLLoadedMessage(source: String, data: PlayURLData, note: String? = nil, error: Error? = nil)
@@ -643,9 +670,11 @@ extension VideoDetailViewModel {
         selectedPlayVariant = nil
         playURLElapsedMilliseconds = elapsedMilliseconds(since: playURLLoadStartTime)
         playURLState = .failed(message)
+        rememberOfflinePlayURLFailure()
     }
     private func handlePlayURLLoadingError(
         _ error: Error, cid: Int, page: Int?, mode: VideoDetailPlayURLLoadMode,
+        scopeToken: VideoPreloadCenter.ScopeToken,
         deferredPlayableFallback: VideoDetailPlayURLFallback?
     ) async -> String {
         if Task.isCancelled || Self.isExpectedPlayURLCancellation(error) { return "bvid=\(detail.bvid) cancelled" }
@@ -658,7 +687,8 @@ extension VideoDetailViewModel {
                     signpostMessage: "bvid=\(detail.bvid) deferred cache after failure")
             }
             if let stale = await VideoPreloadCenter.shared.cachedPlayablePlayURL(
-                for: detail.bvid, cid: cid, page: page, preferredQuality: nil), isPlayablePlayURLData(stale)
+                for: detail.bvid, cid: cid, page: page, preferredQuality: nil, scopeToken: scopeToken),
+                isPlayablePlayURLData(stale)
             {
                 return await applyPlayableFallbackPlayURLData(
                     stale, error: error, cid: cid, page: page, source: "stalePlayableCacheAfterNetworkFailure",
@@ -724,6 +754,8 @@ extension VideoDetailViewModel {
         cancelStartupPlayURLTask()
         guard !isPlaybackInvalidatedForNavigation, selectedCID == cid else { return false }
         do {
+            let startupRecoveryScopeToken = await VideoPreloadCenter.shared.currentScopeToken(
+                accountScope: playbackAccountScope, cdnPreference: libraryStore.effectivePlaybackCDNPreference)
             let startupData: PlayURLData
             var startupOwnerScope: PlaybackSourceContextScope?
             do {
@@ -740,7 +772,7 @@ extension VideoDetailViewModel {
             }
             if await applyRecoveredPlayURLData(
                 startupData, cid: cid, page: page, source: "startupRecovery",
-                capturedContextScope: startupOwnerScope)
+                capturedContextScope: startupOwnerScope, scopeToken: startupRecoveryScopeToken)
             {
                 return true
             }
@@ -754,6 +786,8 @@ extension VideoDetailViewModel {
         await api.clearCachedPlayURLFailures(bvid: detail.bvid)
         cancelStartupPlayURLTask()
         do {
+            let fullRecoveryScopeToken = await VideoPreloadCenter.shared.currentScopeToken(
+                accountScope: playbackAccountScope, cdnPreference: libraryStore.effectivePlaybackCDNPreference)
             let fullScope = currentPlaybackSourceContextScope()
             let fullData = try await fetchPlayURLWithTimeout(timeout: playURLFullRecoveryTimeoutNanoseconds) { [self] in
                 if detail.isPGCEpisode {
@@ -767,7 +801,8 @@ extension VideoDetailViewModel {
                     bvid: detail.bvid, cid: cid, page: page, preferredQuality: adaptiveStartupPreferredQuality)
             }
             if await applyRecoveredPlayURLData(
-                fullData, cid: cid, page: page, source: "networkRecovery", capturedContextScope: fullScope)
+                fullData, cid: cid, page: page, source: "networkRecovery", capturedContextScope: fullScope,
+                scopeToken: fullRecoveryScopeToken)
             {
                 return true
             }
@@ -782,16 +817,24 @@ extension VideoDetailViewModel {
     }
     private func applyRecoveredPlayURLData(
         _ data: PlayURLData, cid: Int, page: Int?, source: String,
-        capturedContextScope: PlaybackSourceContextScope? = nil
+        capturedContextScope: PlaybackSourceContextScope? = nil,
+        scopeToken: VideoPreloadCenter.ScopeToken
     ) async -> Bool {
         guard isPlayablePlayURLData(data), isCurrentPlaybackContext(bvid: detail.bvid, cid: cid, page: page) else {
             return false
         }
-        await VideoPreloadCenter.shared.store(
-            data, bvid: detail.bvid, cid: cid, page: page, preferredQuality: adaptiveStartupPreferredQuality,
-            targetPreferredQuality: targetPlaybackPreferredQuality,
-            cdnPreference: libraryStore.effectivePlaybackCDNPreference, warmsMedia: false, mediaWarmupDelay: 0)
-        guard isCurrentPlaybackContext(bvid: detail.bvid, cid: cid, page: page) else { return false }
+        let bvid = detail.bvid
+        let preferredQuality = adaptiveStartupPreferredQuality
+        let targetPreferredQuality = targetPlaybackPreferredQuality
+        let cdnPreference = libraryStore.effectivePlaybackCDNPreference
+        trackBackgroundTask(
+            Task(priority: .utility) {
+                await VideoPreloadCenter.shared.store(
+                    data, bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality,
+                    targetPreferredQuality: targetPreferredQuality,
+                    cdnPreference: cdnPreference, warmsMedia: false, mediaWarmupDelay: 0,
+                    scopeToken: scopeToken)
+            })
         PlayerMetricsLog.record(
             .playURLLoaded, metricsID: detail.bvid, title: detail.title,
             message: playURLLoadedMessage(source: source, data: data, note: "recovered"))
@@ -807,7 +850,7 @@ extension VideoDetailViewModel {
     {
         do {
             var ownerScope: PlaybackSourceContextScope?
-            let data = try await fetchPlayURLWithTimeout(timeout: playURLLoadTimeoutNanoseconds) { [self] in
+            let data = try await fetchPlayURLWithTimeout(timeout: effectiveStartupPlayURLLoadTimeoutNanoseconds) { [self] in
                 let resolved = try await startupPlayURLWithOwnerScope(bvid: bvid, cid: cid, page: page)
                 ownerScope = resolved.ownerScope
                 return resolved.data

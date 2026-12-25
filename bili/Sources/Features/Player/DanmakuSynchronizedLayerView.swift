@@ -680,6 +680,11 @@ enum DanmakuSharedTextGlyphCache {
     private static let maxSpeculativePlacementsPerTick = 8
     private static let pacingContinuationInterval: Duration = .milliseconds(24)
     private static let prewarmLookAhead: Double = 8.0
+    private static let maxPrewarmLookAhead: Double = 16.0
+    private static func effectivePrewarmLookAhead(for playbackRate: Double) -> Double {
+        let clampedRate = min(max(playbackRate, 1.0), 3.0)
+        return min(prewarmLookAhead * clampedRate, maxPrewarmLookAhead)
+    }
     private static let prewarmCoalesceLeadThreshold: Double = 4.5
     private static let minimumCoalescedPrewarmBatchCount = 6
     private static let maximumPrewarmItemsPerPass = 48
@@ -707,6 +712,10 @@ enum DanmakuSharedTextGlyphCache {
     private var lastAppliedMergeDuplicates = false
     private var lastAppliedEffectiveLoadShedding = false
     private var lastAppliedPreferredFrameRate: DanmakuFrameRateOption = .fps60
+    private var lastAppliedSmartMaskEligible = false
+    private var lastAppliedThermallyElevated = false
+    private var isSceneInBackground = false
+    private var needsForegroundReanchorWithoutBacklog = false
     private var viewportWidth: CGFloat { max(bounds.width, 1) }
     private var clockMode: DanmakuTimelineClockMode = .avPlayer
     private weak var playbackPlayer: AVPlayer?
@@ -721,6 +730,10 @@ enum DanmakuSharedTextGlyphCache {
     private var memoryWarningObserver: NSObjectProtocol?
     private var backgroundObserver: NSObjectProtocol?
     private var foregroundObserver: NSObjectProtocol?
+    private var didBecomeActiveObserver: NSObjectProtocol?
+    private var sceneBackgroundObserver: NSObjectProtocol?
+    private var sceneForegroundObserver: NSObjectProtocol?
+    private var sceneDidActivateObserver: NSObjectProtocol?
     private var activePrewarmTasks: [UUID: Task<Void, Never>] = [:]
     private var inFlightPrewarmKeys: Set<DanmakuGlyphCacheKey> = []
     private let backgroundPrewarmCountLock = OSAllocatedUnfairLock(initialState: 0)
@@ -844,12 +857,12 @@ enum DanmakuSharedTextGlyphCache {
         DanmakuSharedTextGlyphCache.object(
             forKey: DanmakuGlyphCacheKey(
                 item: item, viewportWidth: max(viewportWidth, 1), settings: settings.normalized,
-                scale: resolvedDisplayScale)) != nil
+                scale: resolvedGlyphRasterScale)) != nil
     }
     func debugCachedTextHasMissingEmotes(for item: DanmakuItem, settings: DanmakuSettings) -> Bool? {
         let key = DanmakuGlyphCacheKey(
             item: item, viewportWidth: max(viewportWidth, 1), settings: settings.normalized,
-            scale: resolvedDisplayScale)
+            scale: resolvedGlyphRasterScale)
         return DanmakuSharedTextGlyphCache.object(forKey: key).map { !$0.missingEmoteURLs.isEmpty }
     }
     func debugActiveBulletContents(for itemID: String) -> CGImage? {
@@ -920,23 +933,57 @@ enum DanmakuSharedTextGlyphCache {
             forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.layerPool.removeAll(keepingCapacity: false)
-                self?.maskLoader.clearCache()
-                self?.updateSmartMaskActivity()
-                DanmakuSharedTextGlyphCache.removeAll()
+                self?.handleApplicationDidEnterBackground()
             }
         }
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.handleWillEnterForeground()
+                self?.handleApplicationWillEnterForeground()
+            }
+        }
+        didBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleApplicationWillEnterForeground()
+            }
+        }
+        sceneBackgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIScene.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            MainActor.assumeIsolated {
+                self?.handleSceneDidEnterBackgroundNotification(notification)
+            }
+        }
+        sceneForegroundObserver = NotificationCenter.default.addObserver(
+            forName: UIScene.willEnterForegroundNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            MainActor.assumeIsolated {
+                self?.handleSceneWillEnterForegroundNotification(notification)
+            }
+        }
+        sceneDidActivateObserver = NotificationCenter.default.addObserver(
+            forName: UIScene.didActivateNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            MainActor.assumeIsolated {
+                self?.handleSceneWillEnterForegroundNotification(notification)
             }
         }
     }
     required init?(coder: NSCoder) { nil }
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        if let scene = window?.windowScene {
+            let sceneBackground = scene.activationState == .background
+            if sceneBackground {
+                isSceneInBackground = true
+                needsForegroundReanchorWithoutBacklog = true
+            } else if isSceneInBackground {
+                isSceneInBackground = false
+            }
+        }
         if window != nil {
             DanmakuStabilityInspector.shared.registerRenderer(self)
         } else {
@@ -953,6 +1000,14 @@ enum DanmakuSharedTextGlyphCache {
         let traitScale = traitCollection.displayScale
         return traitScale > 0 ? traitScale : 3
     }
+    private var resolvedGlyphRasterScale: CGFloat {
+        let baseScale = resolvedDisplayScale
+        let rate = configuration?.playbackRate ?? 1.0
+        if rate >= 2.0 || PlaybackEnvironment.current.isThermallyElevated {
+            return min(baseScale, 2.0)
+        }
+        return baseScale
+    }
     deinit {
         MainActor.assumeIsolated {
             if let memoryWarningObserver { NotificationCenter.default.removeObserver(memoryWarningObserver) }
@@ -961,6 +1016,14 @@ enum DanmakuSharedTextGlyphCache {
             backgroundObserver = nil
             if let foregroundObserver { NotificationCenter.default.removeObserver(foregroundObserver) }
             foregroundObserver = nil
+            if let didBecomeActiveObserver { NotificationCenter.default.removeObserver(didBecomeActiveObserver) }
+            didBecomeActiveObserver = nil
+            if let sceneBackgroundObserver { NotificationCenter.default.removeObserver(sceneBackgroundObserver) }
+            sceneBackgroundObserver = nil
+            if let sceneForegroundObserver { NotificationCenter.default.removeObserver(sceneForegroundObserver) }
+            sceneForegroundObserver = nil
+            if let sceneDidActivateObserver { NotificationCenter.default.removeObserver(sceneDidActivateObserver) }
+            sceneDidActivateObserver = nil
             cancelEmoteLoads()
             currentItemObservation?.invalidate()
             currentItemObservation = nil
@@ -975,6 +1038,13 @@ enum DanmakuSharedTextGlyphCache {
     func apply(configuration: DanmakuOverlayConfiguration, samplesStandaloneTime: Bool = true) {
         let workStart = DanmakuStabilityInspector.beginMainThreadWorkSample()
         defer { DanmakuStabilityInspector.endMainThreadWorkSample(workStart) }
+        if isSceneInBackground {
+            self.configuration = configuration
+            isLoadSheddingValue = configuration.isLoadShedding
+            updateRenderingActivity()
+            updateSmartMaskActivity()
+            return
+        }
         let previousParameters = layoutParameters
         let previousMaxVisibleCount = lastAppliedMaxVisibleCount
         let nextMaxVisibleCount = configuration.settings.danmakuKit.normalizedMaxVisibleCount
@@ -993,6 +1063,12 @@ enum DanmakuSharedTextGlyphCache {
         let previousPreferredFrameRate = lastAppliedPreferredFrameRate
         let nextPreferredFrameRate = configuration.settings.normalized.danmakuKit.preferredFrameRate
         lastAppliedPreferredFrameRate = nextPreferredFrameRate
+        let previousSmartMaskEligible = lastAppliedSmartMaskEligible
+        let nextSmartMaskEligible = isSmartMaskEligible(for: configuration)
+        lastAppliedSmartMaskEligible = nextSmartMaskEligible
+        let previousThermallyElevated = lastAppliedThermallyElevated
+        let nextThermallyElevated = PlaybackEnvironment.current.isThermallyElevated
+        lastAppliedThermallyElevated = nextThermallyElevated
         isLoadSheddingValue = configuration.isLoadShedding
         let parameters = resolveLayoutParameters(for: configuration)
         let parametersChanged = parameters != previousParameters
@@ -1081,12 +1157,16 @@ enum DanmakuSharedTextGlyphCache {
             if shouldScheduleImmediately, isRenderingActive, activeTimelineLayer != nil {
                 scheduleItems(through: now + Self.schedulingLookAhead, currentTime: now)
             } else if isRenderingActive {
-                prewarmUpcomingTextCache(after: now + Self.schedulingLookAhead, through: now + Self.prewarmLookAhead,
+                prewarmUpcomingTextCache(
+                    after: now + Self.schedulingLookAhead,
+                    through: now + Self.effectivePrewarmLookAhead(for: configuration.playbackRate),
                     configuration: configuration)
             }
         } else if activeTimelineLayer == nil { updateRenderingActivity() }
         if (previousEffectiveLoadShedding != nextEffectiveLoadShedding
-            || previousPreferredFrameRate != nextPreferredFrameRate),
+            || previousPreferredFrameRate != nextPreferredFrameRate
+            || previousSmartMaskEligible != nextSmartMaskEligible
+            || previousThermallyElevated != nextThermallyElevated),
             !activeEntries.isEmpty, isRenderingActive, activeTimelineLayer != nil
         {
             refreshActiveAnimationFrameRateRanges(for: configuration)
@@ -1267,15 +1347,23 @@ enum DanmakuSharedTextGlyphCache {
         return true
     }
     func synchronizePlaybackTime(_ time: TimeInterval, force: Bool) {
+        guard !isSceneInBackground else { return }
+        let suppressPast = needsForegroundReanchorWithoutBacklog
         switch clockMode {
         case .avPlayer: guard playerClockLayer != nil else { return }
-            let didJump = syncPlayerClock(forceReanchor: force)
-            if force || didJump { resynchronizePresentation(at: resolvedPlaybackTime()) }
+            let didJump = syncPlayerClock(forceReanchor: force || suppressPast)
+            if force || didJump || suppressPast {
+                needsForegroundReanchorWithoutBacklog = false
+                resynchronizePresentation(at: resolvedPlaybackTime(), suppressPastGrace: suppressPast)
+            }
         case .standalone:
             let didJump = syncStandaloneClock(
                 currentTime: time, isPlaying: standaloneIsPlaying, playbackRate: standalonePlaybackRate,
-                forceResync: force)
-            if didJump, standaloneClockLayer != nil { resynchronizePresentation(at: resolvedPlaybackTime()) }
+                forceResync: force || suppressPast)
+            if (didJump || suppressPast), standaloneClockLayer != nil {
+                needsForegroundReanchorWithoutBacklog = false
+                resynchronizePresentation(at: resolvedPlaybackTime(), suppressPastGrace: suppressPast)
+            }
         }
     }
     func setClockMode(_ mode: DanmakuTimelineClockMode) {
@@ -1389,7 +1477,9 @@ enum DanmakuSharedTextGlyphCache {
         }
     }
     private var isRenderingActive: Bool {
-        guard let configuration, configuration.isEnabled, configuration.hasPresentedPlayback, window != nil else {
+        guard !isSceneInBackground, let configuration, configuration.isEnabled, configuration.hasPresentedPlayback,
+            window != nil
+        else {
             return false
         }
         return clockMode == .standalone || playbackPlayer != nil
@@ -1829,7 +1919,72 @@ enum DanmakuSharedTextGlyphCache {
             resynchronizePresentation(at: resolvedPlaybackTime())
         }
     }
+    private func handleSceneDidEnterBackgroundNotification(_ notification: Notification) {
+        guard let scene = notification.object as? UIWindowScene,
+              let currentScene = window?.windowScene,
+              scene === currentScene
+        else { return }
+        suspendForSceneBackground(clearSharedGlyphCache: false)
+    }
+    private func handleSceneWillEnterForegroundNotification(_ notification: Notification) {
+        guard let scene = notification.object as? UIWindowScene,
+              let currentScene = window?.windowScene,
+              scene === currentScene
+        else { return }
+        handleWillEnterForeground()
+    }
+    private func handleApplicationDidEnterBackground() {
+        // iPad multi-window safety: never suspend or wipe shared cache while this view's scene is still foreground.
+        if let currentScene = window?.windowScene,
+           currentScene.activationState == .foregroundActive || currentScene.activationState == .foregroundInactive
+        {
+            return
+        }
+        let hasAnyForegroundScene = UIApplication.shared.connectedScenes.contains {
+            $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive
+        }
+        suspendForSceneBackground(clearSharedGlyphCache: !hasAnyForegroundScene)
+    }
+    private func handleApplicationWillEnterForeground() {
+        if let currentScene = window?.windowScene, currentScene.activationState == .background {
+            return
+        }
+        handleWillEnterForeground()
+    }
+    private func suspendForSceneBackground(clearSharedGlyphCache: Bool) {
+        isSceneInBackground = true
+        needsForegroundReanchorWithoutBacklog = true
+        updateRenderingActivity()
+        layerPool.removeAll(keepingCapacity: false)
+        maskLoader.clearCache()
+        updateSmartMaskActivity()
+        if clearSharedGlyphCache {
+            DanmakuSharedTextGlyphCache.removeAll()
+        }
+    }
     private func handleWillEnterForeground() {
+        let wasBackground = isSceneInBackground
+        isSceneInBackground = false
+        if wasBackground {
+            needsForegroundReanchorWithoutBacklog = true
+            if let configuration {
+                apply(configuration: configuration, samplesStandaloneTime: false)
+            } else {
+                updateRenderingActivity()
+                syncSmartMaskConfiguration()
+                updateSmartMaskActivity()
+            }
+            if isRenderingActive, activeTimelineLayer != nil {
+                if clockMode == .avPlayer {
+                    _ = syncPlayerClock(forceReanchor: true)
+                    needsForegroundReanchorWithoutBacklog = false
+                    resynchronizePresentation(at: resolvedPlaybackTime(), suppressPastGrace: true)
+                } else {
+                    resynchronizePresentation(at: resolvedPlaybackTime(), suppressPastGrace: true)
+                }
+            }
+            return
+        }
         guard isRenderingActive, clockMode == .avPlayer, playerClockLayer != nil else { return }
         _ = syncPlayerClock(forceReanchor: true)
     }
@@ -1964,7 +2119,7 @@ enum DanmakuSharedTextGlyphCache {
             through: now + Self.schedulingLookAhead, currentTime: now,
             respectSpeculativeBudget: sortedItems.count > 32)
     }
-    private func resynchronizePresentation(at explicitTime: Double? = nil) {
+    private func resynchronizePresentation(at explicitTime: Double? = nil, suppressPastGrace: Bool = false) {
         guard activeTimelineLayer != nil, bounds.width > 0, bounds.height > 0 else { return }
         debugResyncCount &+= 1
         lastPrewarmedHorizon = nil
@@ -1972,7 +2127,11 @@ enum DanmakuSharedTextGlyphCache {
         materializedAheadIds.removeAll()
         lastObservedPlaybackTime = now
         recycleAllActiveLayers()
-        positionCursor(at: now)
+        if suppressPastGrace {
+            cursor = lowerBound(of: now)
+        } else {
+            positionCursor(at: now)
+        }
         scheduleItems(through: now + Self.schedulingLookAhead, currentTime: now)
         updateSmartMaskActivity()
     }
@@ -1988,7 +2147,7 @@ enum DanmakuSharedTextGlyphCache {
             pacingContinuationTask?.cancel()
             pacingContinuationTask = nil
             prewarmUpcomingTextCache(
-                after: horizon, through: currentTime + Self.prewarmLookAhead,
+                after: horizon, through: currentTime + Self.effectivePrewarmLookAhead(for: configuration.playbackRate),
                 currentTime: currentTime, configuration: configuration)
             return
         }
@@ -2074,7 +2233,7 @@ enum DanmakuSharedTextGlyphCache {
                 through: horizon, configuration: configuration)
         }
         prewarmUpcomingTextCache(
-            after: horizon, through: currentTime + Self.prewarmLookAhead,
+            after: horizon, through: currentTime + Self.effectivePrewarmLookAhead(for: configuration.playbackRate),
             currentTime: currentTime, configuration: configuration, maximumActiveCount: maximumActiveCount)
         updateSmartMaskActivity()
     }
@@ -2156,7 +2315,7 @@ enum DanmakuSharedTextGlyphCache {
         effectiveStart: Double, duration: Double) {
         guard let containerLayer else { return }
         let bulletLayer = dequeueLayer()
-        bulletLayer.configure(image: cached.image, size: cached.size, contentsScale: resolvedDisplayScale)
+        bulletLayer.configure(image: cached.image, size: cached.size, contentsScale: resolvedGlyphRasterScale)
         if bulletLayer.superlayer !== containerLayer {
             containerLayer.addSublayer(bulletLayer)
         }
@@ -2280,13 +2439,16 @@ enum DanmakuSharedTextGlyphCache {
             isLoadShedding: effectiveLoadShedding,
             isLowPowerMode: environment.isLowPowerModeEnabled,
             isThermallyConstrained: environment.isThermallyConstrained,
-            isCompactInlineViewport: isCompactInlineViewport)
+            isCompactInlineViewport: isCompactInlineViewport,
+            isThermallyElevated: environment.isThermallyElevated,
+            isSmartMaskActive: isSmartMaskEligible(for: configuration))
         let staticAnchored = DanmakuFrameRatePolicy.staticFrameRateRange(
             displayMaximum: displayMax,
             requestedFrameRate: requestedFrameRate,
             isLoadShedding: effectiveLoadShedding,
             isLowPowerMode: environment.isLowPowerModeEnabled,
-            isThermallyConstrained: environment.isThermallyConstrained)
+            isThermallyConstrained: environment.isThermallyConstrained,
+            isThermallyElevated: environment.isThermallyElevated)
         return (scrolling, staticAnchored)
     }
     private func configureAnimation(
@@ -2361,10 +2523,15 @@ enum DanmakuSharedTextGlyphCache {
             return
         }
         dropExpiredOrphans(before: now)
-        let nextItemIDs = Set(sortedItems.map(\.id))
+        let nextItemsByID = Dictionary(sortedItems.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let candidates = activeEntries.map { entry in
-            let matches = nextItemIDs.contains(entry.item.id)
-                && (entry.item.isSelfSent || DanmakuRenderPolicy.supports(entry.item, settings: configuration.settings))
+            let matches: Bool
+            if let nextItem = nextItemsByID[entry.item.id] {
+                matches = nextItem.mergedCount == entry.item.mergedCount
+                    && (entry.item.isSelfSent || DanmakuRenderPolicy.supports(entry.item, settings: configuration.settings))
+            } else {
+                matches = false
+            }
             return DanmakuPlanCarryCandidate(
                 itemID: entry.item.id, startTime: entry.startTime, endTime: entry.endTime, matchesNextPlan: matches)
         }
@@ -2479,8 +2646,9 @@ enum DanmakuSharedTextGlyphCache {
     }
     // MARK: - Smart Person Mask (Cloud 15Hz / On-Device Vision 10Hz)
     private func syncSmartMaskConfiguration() {
-        guard clockMode == .avPlayer, let configuration, configuration.isEnabled,
-            configuration.hasPresentedPlayback, configuration.settings.danmakuKit.enablesSmartMask
+        guard clockMode == .avPlayer, !isSceneInBackground, let configuration, configuration.isEnabled,
+            configuration.hasPresentedPlayback, configuration.settings.danmakuKit.enablesSmartMask,
+            configuration.playbackRate < 2.0
         else {
             maskLoader.configure(maskInfo: nil)
             detachSmartMaskLayer()
@@ -2488,18 +2656,20 @@ enum DanmakuSharedTextGlyphCache {
         }
         maskLoader.configure(maskInfo: configuration.danmakuMaskInfo)
     }
+    private func isSmartMaskEligible(for configuration: DanmakuOverlayConfiguration) -> Bool {
+        guard clockMode == .avPlayer, !isSceneInBackground, configuration.isEnabled, configuration.hasPresentedPlayback
+        else { return false }
+        guard configuration.settings.danmakuKit.enablesSmartMask else { return false }
+        guard configuration.playbackRate < 2.0 else { return false }
+        let environment = PlaybackEnvironment.current
+        guard !environment.isThermallyConstrained, !environment.isLowPowerModeEnabled else { return false }
+        return configuration.danmakuMaskInfo?.normalizedURL != nil && !maskLoader.hasFailedPermanently
+    }
     private var resolvedSmartMaskMode: ActiveSmartMaskMode {
-        guard clockMode == .avPlayer, isRenderingActive, activeTimelineLayer != nil, let configuration else {
+        guard isRenderingActive, activeTimelineLayer != nil, let configuration, !activeEntries.isEmpty else {
             return .disabled
         }
-        guard configuration.settings.danmakuKit.enablesSmartMask else { return .disabled }
-        guard !activeEntries.isEmpty else { return .disabled }
-        let environment = PlaybackEnvironment.current
-        guard !environment.isThermallyConstrained, !environment.isLowPowerModeEnabled else { return .disabled }
-        if configuration.danmakuMaskInfo?.normalizedURL != nil, !maskLoader.hasFailedPermanently {
-            return .cloud
-        }
-        return .disabled
+        return isSmartMaskEligible(for: configuration) ? .cloud : .disabled
     }
     private func updateSmartMaskActivity() {
         let mode = resolvedSmartMaskMode
@@ -2780,8 +2950,9 @@ enum DanmakuSharedTextGlyphCache {
     {
         let settings = configuration.settings.normalized
         let width = max(viewportWidth, 1)
+        let rasterScale = resolvedGlyphRasterScale
         let key = DanmakuGlyphCacheKey(
-            item: item, viewportWidth: width, settings: settings, scale: resolvedDisplayScale)
+            item: item, viewportWidth: width, settings: settings, scale: rasterScale)
         if let cached = DanmakuSharedTextGlyphCache.object(forKey: key) {
             if cached.missingEmoteURLs.isEmpty { return cached }
             if !cached.missingEmoteURLs.contains(where: { cachedEmoteImageProvider($0) != nil }) {
@@ -2793,7 +2964,7 @@ enum DanmakuSharedTextGlyphCache {
         debugSynchronousTextRasterizationCount += 1
         let snapshots = emoteSnapshots(for: referencedEmoteURLs(for: item)).snapshots
         let built = Self.buildTextGlyph(item: item, viewportWidth: width, fontWeight: settings.danmakuKit.fontWeight,
-            fontScale: settings.danmakuKit.fontScale, scale: resolvedDisplayScale, cachedEmotes: snapshots,
+            fontScale: settings.danmakuKit.fontScale, scale: rasterScale, cachedEmotes: snapshots,
             placeholderProvider: { BiliEmoteImageStore.shared.placeholderImage(size: $0) })
         let result = built.cached
         let cost = result.image.bytesPerRow * result.image.height
@@ -2810,7 +2981,7 @@ enum DanmakuSharedTextGlyphCache {
     }
     private func isTextCached(for item: DanmakuItem, settings: DanmakuSettings) -> Bool {
         let key = DanmakuGlyphCacheKey(
-            item: item, viewportWidth: max(viewportWidth, 1), settings: settings, scale: resolvedDisplayScale)
+            item: item, viewportWidth: max(viewportWidth, 1), settings: settings, scale: resolvedGlyphRasterScale)
         return DanmakuSharedTextGlyphCache.object(forKey: key) != nil
     }
     private func prewarmUrgentImminentItems(
@@ -2822,7 +2993,7 @@ enum DanmakuSharedTextGlyphCache {
         guard index < sortedItems.count else { return }
         let settings = configuration.settings.normalized
         let width = max(viewportWidth, 1)
-        let scale = resolvedDisplayScale
+        let scale = resolvedGlyphRasterScale
         let nowClock = ContinuousClock.now
         var jobs: [DanmakuPrewarmRawJob] = []
         var emoteURLsToPrefetch: [URL] = []
@@ -2881,7 +3052,7 @@ enum DanmakuSharedTextGlyphCache {
         guard endHorizon > startHorizon, !sortedItems.isEmpty else { return }
         let settings = configuration.settings.normalized
         let width = max(viewportWidth, 1)
-        let scale = resolvedDisplayScale
+        let scale = resolvedGlyphRasterScale
         var hasher = Hasher()
         hasher.combine(width)
         hasher.combine(scale)
@@ -3013,7 +3184,9 @@ enum DanmakuSharedTextGlyphCache {
             failedEmoteCooldownByURL[url] = ContinuousClock.now + Self.emoteRetryCooldown
             if isRenderingActive, let configuration {
                 let now = lastObservedPlaybackTime ?? resolvedPlaybackTime()
-                prewarmUpcomingTextCache(after: now, through: now + Self.prewarmLookAhead, configuration: configuration)
+                prewarmUpcomingTextCache(
+                    after: now, through: now + Self.effectivePrewarmLookAhead(for: configuration.playbackRate),
+                    configuration: configuration)
             }
             return }
         failedEmoteCooldownByURL.removeValue(forKey: url)
@@ -3029,13 +3202,15 @@ enum DanmakuSharedTextGlyphCache {
                     didBeginTransaction = true
                 }
                 activeEntries[index].layer.configure(
-                    image: updated.image, size: updated.size, contentsScale: resolvedDisplayScale)
+                    image: updated.image, size: updated.size, contentsScale: resolvedGlyphRasterScale)
             }
             if didBeginTransaction { CATransaction.commit() }
         }
         if isRenderingActive, let configuration {
             let now = lastObservedPlaybackTime ?? resolvedPlaybackTime()
-            prewarmUpcomingTextCache(after: now, through: now + Self.prewarmLookAhead, configuration: configuration)
+            prewarmUpcomingTextCache(
+                after: now, through: now + Self.effectivePrewarmLookAhead(for: configuration.playbackRate),
+                configuration: configuration)
         }
     }
     private func cancelEmoteLoads() {

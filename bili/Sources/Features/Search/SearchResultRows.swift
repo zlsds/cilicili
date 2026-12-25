@@ -1,6 +1,101 @@
 import SwiftUI
 import UIKit
 
+nonisolated struct SearchThumbnailRequest: Equatable, Sendable {
+    let source: RemoteImageSource
+    let targetPixelSize: Int
+}
+
+nonisolated enum SearchThumbnailRequestSizing {
+    static let videoMaximumPixelLength = 480
+    static let liveCoverPixelWidth = 280
+    static let liveCoverPixelHeight = 176
+    static let liveCoverTargetPixelSize = 280
+    static let mediaPosterPixelWidth = 216
+    static let mediaPosterPixelHeight = 288
+    static let mediaPosterTargetPixelSize = 288
+    static let articlePosterPixelSide = 228
+    static let articlePosterTargetPixelSize = 228
+    static let userAvatarPixelSize = 112
+
+    static func videoCoverRequest(
+        rawURLString: String?, coverAspectRatio: VideoCoverAspectRatio, displayScale: CGFloat
+    ) -> SearchThumbnailRequest? {
+        guard let normalized = rawURLString?.normalizedBiliURL(), !normalized.isEmpty else { return nil }
+        let coverSize = coverAspectRatio.compactRowCoverSize
+        let scale = max(displayScale, 1)
+        let thumbString = normalized.biliCoverThumbnailURL(
+            fitting: coverSize, scale: scale, maximumPixelLength: videoMaximumPixelLength)
+        let fallbackURL = URL(string: normalized)
+        guard let url = URL(string: thumbString) ?? fallbackURL else { return nil }
+        let targetPixelSize = String.biliThumbnailMaxPixelSide(
+            fitting: coverSize, scale: scale, maximumPixelLength: videoMaximumPixelLength)
+        return SearchThumbnailRequest(
+            source: RemoteImageSource(url: url, fallbackURL: url == fallbackURL ? nil : fallbackURL),
+            targetPixelSize: targetPixelSize)
+    }
+
+    static func liveCoverRequest(resolvedCoverURL: URL?) -> SearchThumbnailRequest? {
+        guard let coverURL = resolvedCoverURL else { return nil }
+        let thumbString = coverURL.absoluteString.biliCoverThumbnailURL(
+            width: liveCoverPixelWidth, height: liveCoverPixelHeight)
+        let resolvedURL = URL(string: thumbString) ?? coverURL
+        return SearchThumbnailRequest(
+            source: RemoteImageSource(url: resolvedURL, fallbackURL: resolvedURL == coverURL ? nil : coverURL),
+            targetPixelSize: liveCoverTargetPixelSize)
+    }
+
+    static func mediaPosterRequest(rawURLString: String?) -> SearchThumbnailRequest? {
+        guard let normalized = rawURLString?.normalizedBiliURL(), !normalized.isEmpty else { return nil }
+        let fallbackURL = URL(string: normalized)
+        let thumbString = normalized.biliCoverThumbnailURL(
+            width: mediaPosterPixelWidth, height: mediaPosterPixelHeight)
+        guard let url = URL(string: thumbString) ?? fallbackURL else { return nil }
+        return SearchThumbnailRequest(
+            source: RemoteImageSource(url: url, fallbackURL: url == fallbackURL ? nil : fallbackURL),
+            targetPixelSize: mediaPosterTargetPixelSize)
+    }
+
+    static func articlePosterRequest(rawURLString: String?) -> SearchThumbnailRequest? {
+        guard let normalized = rawURLString?.normalizedBiliURL(), !normalized.isEmpty else { return nil }
+        let fallbackURL = URL(string: normalized)
+        let thumbString = normalized.biliCoverThumbnailURL(
+            width: articlePosterPixelSide, height: articlePosterPixelSide)
+        guard let url = URL(string: thumbString) ?? fallbackURL else { return nil }
+        return SearchThumbnailRequest(
+            source: RemoteImageSource(url: url, fallbackURL: url == fallbackURL ? nil : fallbackURL),
+            targetPixelSize: articlePosterTargetPixelSize)
+    }
+
+    static func userAvatarRequest(rawURLString: String?) -> SearchThumbnailRequest? {
+        let resolved = AvatarRemoteImageURLCache.resolve(urlString: rawURLString, pixelSize: userAvatarPixelSize)
+        guard let url = resolved.thumbnailURL ?? resolved.sourceURL else { return nil }
+        return SearchThumbnailRequest(
+            source: RemoteImageSource(url: url, fallbackURL: resolved.sourceURL == url ? nil : resolved.sourceURL),
+            targetPixelSize: userAvatarPixelSize)
+    }
+
+    @MainActor
+    static func request(
+        for item: SearchResultItem, coverAspectRatio: VideoCoverAspectRatio = .defaultValue,
+        displayScale: CGFloat = 3
+    ) -> SearchThumbnailRequest? {
+        switch item {
+        case .video(let video):
+            videoCoverRequest(
+                rawURLString: video.pic, coverAspectRatio: coverAspectRatio, displayScale: displayScale)
+        case .live(let room):
+            liveCoverRequest(resolvedCoverURL: room.resolvedCoverURL)
+        case .bangumi(let media), .movie(let media):
+            mediaPosterRequest(rawURLString: media.cover)
+        case .article(let article):
+            articlePosterRequest(rawURLString: article.imageURLs.first)
+        case .user(let user):
+            userAvatarRequest(rawURLString: user.face)
+        }
+    }
+}
+
 nonisolated enum SearchResultAccessibilityFormatter {
     static func metadataStatLabel(prefix: String, valueText: String) -> String? {
         let trimmedPrefix = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -343,8 +438,15 @@ struct SearchResultRouteRow: View {
         return HStack(alignment: .top, spacing: 12) {
             ZStack(alignment: .topLeading) {
                 CachedRemoteImage(
-                    url: coverString.flatMap { URL(string: $0.biliCoverThumbnailURL(width: 280, height: 176)) },
-                    fallbackURL: room.resolvedCoverURL, targetPixelSize: 280, animatesAppearance: false
+                    url: coverString.flatMap {
+                        URL(
+                            string: $0.biliCoverThumbnailURL(
+                                width: SearchThumbnailRequestSizing.liveCoverPixelWidth,
+                                height: SearchThumbnailRequestSizing.liveCoverPixelHeight))
+                    },
+                    fallbackURL: room.resolvedCoverURL,
+                    targetPixelSize: SearchThumbnailRequestSizing.liveCoverTargetPixelSize,
+                    animatesAppearance: false
                 ) { image in
                     image.resizable().scaledToFill()
                 } placeholder: {
@@ -409,8 +511,11 @@ struct SearchArticleResultRow: View {
         let publishDate = BiliFormatters.publishDate(article.pubTime)
         HStack(alignment: .top, spacing: 10) {
             SearchPosterCover(
-                sourceURLString: article.imageURLs.first?.normalizedBiliURL(), thumbnailWidth: 228,
-                thumbnailHeight: 228, targetPixelSize: 228, size: CGSize(width: 78, height: 78),
+                sourceURLString: article.imageURLs.first?.normalizedBiliURL(),
+                thumbnailWidth: SearchThumbnailRequestSizing.articlePosterPixelSide,
+                thumbnailHeight: SearchThumbnailRequestSizing.articlePosterPixelSide,
+                targetPixelSize: SearchThumbnailRequestSizing.articlePosterTargetPixelSize,
+                size: CGSize(width: 78, height: 78),
                 placeholderSystemImage: "doc.text")
             VStack(alignment: .leading, spacing: 5) {
                 Text(article.title).appTypography(.compactVideoTitle, fallback: .subheadline.weight(.semibold))
@@ -448,7 +553,10 @@ struct SearchMediaResultRow: View {
         let isAX = dynamicTypeSize.isAccessibilitySize
         HStack(alignment: .top, spacing: 10) {
             SearchPosterCover(
-                sourceURLString: media.cover, thumbnailWidth: 216, thumbnailHeight: 288, targetPixelSize: 288,
+                sourceURLString: media.cover,
+                thumbnailWidth: SearchThumbnailRequestSizing.mediaPosterPixelWidth,
+                thumbnailHeight: SearchThumbnailRequestSizing.mediaPosterPixelHeight,
+                targetPixelSize: SearchThumbnailRequestSizing.mediaPosterTargetPixelSize,
                 size: CGSize(width: 76, height: 102), placeholderSystemImage: "film")
             VStack(alignment: .leading, spacing: 5) {
                 Text(media.title).appTypography(.compactVideoTitle, fallback: .subheadline.weight(.semibold))
@@ -494,7 +602,7 @@ struct SearchUserResultRow: View {
     var body: some View {
         let isAX = dynamicTypeSize.isAccessibilitySize
         HStack(alignment: .top, spacing: 10) {
-            AvatarRemoteImage(urlString: user.face, pixelSize: 112) {
+            AvatarRemoteImage(urlString: user.face, pixelSize: SearchThumbnailRequestSizing.userAvatarPixelSize) {
                 Image(systemName: "person.crop.circle.fill").resizable().foregroundStyle(.secondary)
             }.frame(width: 54, height: 54).clipShape(Circle()).overlay { Circle().stroke(.quaternary, lineWidth: 0.7) }
                 .accessibilityHidden(true)

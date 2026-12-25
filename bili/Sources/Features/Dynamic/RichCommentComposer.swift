@@ -1,4 +1,5 @@
 import Combine
+import ImageIO
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -381,13 +382,74 @@ struct RichCommentSelection: Equatable, Sendable {
 }
 
 struct RichCommentImageDraft: Identifiable, Equatable, Sendable {
+    static let previewThumbnailMaxPixelSize = 160
+    static let normalizedUploadMaxPixelSize = 2560
+
     let id: UUID
     let sourceIdentifier: String?
     let data: Data
-    init(id: UUID = UUID(), sourceIdentifier: String?, data: Data) {
+    let previewThumbnail: UIImage?
+
+    init(
+        id: UUID = UUID(),
+        sourceIdentifier: String?,
+        data: Data,
+        previewThumbnail: UIImage? = nil
+    ) {
         self.id = id
         self.sourceIdentifier = sourceIdentifier
         self.data = data
+        self.previewThumbnail = previewThumbnail ?? Self.makePreviewThumbnail(from: data)
+    }
+
+    static func == (lhs: RichCommentImageDraft, rhs: RichCommentImageDraft) -> Bool {
+        lhs.id == rhs.id && lhs.sourceIdentifier == rhs.sourceIdentifier && lhs.data == rhs.data
+    }
+
+    nonisolated static func makePreviewThumbnail(
+        from data: Data,
+        maxPixelSize: Int = previewThumbnailMaxPixelSize
+    ) -> UIImage? {
+        guard !data.isEmpty,
+            let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+        else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(1, maxPixelSize),
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
+    }
+
+    nonisolated static func normalizedUploadJPEGData(
+        from data: Data,
+        maxPixelSize: Int = normalizedUploadMaxPixelSize,
+        compressionQuality: CGFloat = 0.88
+    ) -> Data? {
+        guard !data.isEmpty else { return nil }
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+        else {
+            return UIImage(data: data).map { $0.jpegData(compressionQuality: compressionQuality) ?? data }
+        }
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let pixelWidth = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let pixelHeight = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        let maxSourceSide = max(pixelWidth, pixelHeight)
+        let targetPixelSize = maxSourceSide > 0 ? min(maxSourceSide, max(1, maxPixelSize)) : max(1, maxPixelSize)
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceThumbnailMaxPixelSize: targetPixelSize,
+        ]
+        if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+            return UIImage(cgImage: cgImage).jpegData(compressionQuality: compressionQuality) ?? data
+        }
+        return UIImage(data: data).map { $0.jpegData(compressionQuality: compressionQuality) ?? data }
     }
 }
 
@@ -1586,7 +1648,7 @@ struct RichCommentComposerView: View {
             HStack(spacing: 8) {
                 ForEach(draft.images) { image in
                     ZStack(alignment: .topTrailing) {
-                        if let uiImage = UIImage(data: image.data) {
+                        if let uiImage = image.previewThumbnail {
                             Image(uiImage: uiImage).resizable().scaledToFill().frame(width: 68, height: 68).clipShape(
                                 .rect(cornerRadius: 12, style: .continuous))
                         } else {
@@ -1777,18 +1839,27 @@ struct RichCommentComposerView: View {
                         errorMessage = "无法读取所选图片"
                         continue
                     }
-                    let normalized = await Task.detached(priority: .userInitiated) {
-                        autoreleasepool { UIImage(data: data).map { $0.jpegData(compressionQuality: 0.88) ?? data } }
+                    let prepared: (data: Data, preview: UIImage?)? = await Task.detached(priority: .userInitiated) {
+                        autoreleasepool {
+                            guard let normalizedData = RichCommentImageDraft.normalizedUploadJPEGData(from: data) else {
+                                return nil
+                            }
+                            let preview = RichCommentImageDraft.makePreviewThumbnail(from: normalizedData)
+                            return (normalizedData, preview)
+                        }
                     }.value
                     try Task.checkCancellation()
                     guard generation == photoLoadGeneration else { return }
-                    guard let normalizedData = normalized else {
+                    guard let prepared else {
                         errorMessage = "无法处理所选图片"
                         continue
                     }
                     guard draft.images.count < Self.maximumImageCount else { return }
                     draft.images.append(
-                        RichCommentImageDraft(sourceIdentifier: item.itemIdentifier, data: normalizedData))
+                        RichCommentImageDraft(
+                            sourceIdentifier: item.itemIdentifier,
+                            data: prepared.data,
+                            previewThumbnail: prepared.preview))
                 } catch is CancellationError { return } catch {
                     if generation == photoLoadGeneration { errorMessage = error.localizedDescription }
                 }

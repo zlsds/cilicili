@@ -625,7 +625,9 @@ nonisolated enum DailyPicksProfilePersona {
 }
 
 @MainActor final class DailyPicksViewModel: ObservableObject, PortraitFeedSource {
-    @Published private(set) var snapshot: DailyPicksSnapshot?
+    @Published private(set) var snapshot: DailyPicksSnapshot? {
+        didSet { rebuildDisplayedCellModels() }
+    }
     @Published private(set) var isLoading = false
     @Published private(set) var isRefreshing = false
     @Published private(set) var errorMessage: String?
@@ -639,11 +641,25 @@ nonisolated enum DailyPicksProfilePersona {
     @Published private(set) var hasUnreadWeeklyReport = false
     @Published private(set) var locallyWatchedBVIDs: Set<String> = []
     @Published var durationFilter: DailyPicksDurationFilter = .all
-    @Published private(set) var archivedDailySnapshots: [DailyPicksSnapshot] = []
-    @Published private(set) var viewingArchiveDayKey: String?
+    @Published private(set) var archivedDailySnapshots: [DailyPicksSnapshot] = [] {
+        didSet {
+            if viewingArchiveDayKey != nil { rebuildDisplayedCellModels() }
+        }
+    }
+    @Published private(set) var viewingArchiveDayKey: String? {
+        didSet { rebuildDisplayedCellModels() }
+    }
     @Published private(set) var isBatchAddingWatchLater = false
     @Published var isPoolSearchPresented = false
-    @Published var poolSearchQuery = ""
+    @Published var poolSearchQuery = "" {
+        didSet { scheduleDebouncedPoolSearch() }
+    }
+    @Published private(set) var debouncedPoolSearchResults: [DailyPicksScoredVideo] = []
+    @Published private(set) var debouncedPoolSearchCells: [HomeVideoCellModel] = []
+    @Published private(set) var isPoolSearchPending = false
+    @Published private(set) var todayPickCells: [HomeVideoCellModel] = []
+    @Published private(set) var growthPickCells: [HomeVideoCellModel] = []
+    @Published private(set) var regionSectionCells: [Int: [HomeVideoCellModel]] = [:]
 
     let api: any DailyPicksAPIClientProtocol
     let libraryStore: LibraryStore
@@ -657,6 +673,9 @@ nonisolated enum DailyPicksProfilePersona {
     private var activeFetchTask: Task<DailyPicksPipelineResult, Error>?
     private var activeRequestToken = UUID()
     private var noticeDismissTask: Task<Void, Never>?
+    private var poolSearchDebounceTask: Task<Void, Never>?
+    private var debouncedPoolSearchQuery = ""
+    private var initialHydrationTask: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
     private var lastObservedAccountKey: String = ""
     private var lastAppliedItemsPerRegion: Int
@@ -700,17 +719,44 @@ nonisolated enum DailyPicksProfilePersona {
         self.diskStore = diskStore
         self.timeouts = timeouts
         self.nowProvider = nowProvider
-        self.negativeFeedback = diskStore.loadNegativeFeedback()
-        self.userPreferences = diskStore.loadUserPreferences()
         self.locallyWatchedBVIDs = libraryStore.watchedVideoBVIDs()
         self.lastAppliedItemsPerRegion = libraryStore.dailyPicksPerRegionCount
         self.lastAppliedRecommendationStyle = libraryStore.dailyPicksRecommendationStyle
         self.lastObservedAccountKey = Self.accountKey(sessionStore: sessionStore)
         let resolvedMID = Self.resolvedAccountMID(sessionStore: sessionStore)
-        self.archivedWeeklyReports = diskStore.loadWeeklyReports(accountMID: resolvedMID)
-        self.hasUnreadWeeklyReport = diskStore.hasUnreadWeeklyReport(accountMID: resolvedMID)
-        self.archivedDailySnapshots = diskStore.loadArchivedDailySnapshots(
-            accountMID: resolvedMID, isSignedIn: sessionStore.isLoggedIn)
+        if diskStore.isStateLoadedInMemory || diskStore.prefersSynchronousHydration {
+            self.negativeFeedback = diskStore.loadNegativeFeedback()
+            self.userPreferences = diskStore.loadUserPreferences()
+            self.archivedWeeklyReports = diskStore.loadWeeklyReports(accountMID: resolvedMID)
+            self.hasUnreadWeeklyReport = diskStore.hasUnreadWeeklyReport(accountMID: resolvedMID)
+            self.archivedDailySnapshots = diskStore.loadArchivedDailySnapshots(
+                accountMID: resolvedMID, isSignedIn: sessionStore.isLoggedIn)
+        } else {
+            self.negativeFeedback = .empty
+            self.userPreferences = .empty
+            self.archivedWeeklyReports = []
+            self.hasUnreadWeeklyReport = false
+            self.archivedDailySnapshots = []
+            let isSignedIn = sessionStore.isLoggedIn
+            self.initialHydrationTask = Task { @MainActor [weak self, diskStore] in
+                let hydrated = await Task.detached(priority: .userInitiated) {
+                    let feedback = diskStore.loadNegativeFeedback()
+                    let prefs = diskStore.loadUserPreferences()
+                    let weekly = diskStore.loadWeeklyReports(accountMID: resolvedMID)
+                    let unread = diskStore.hasUnreadWeeklyReport(accountMID: resolvedMID)
+                    let archives = diskStore.loadArchivedDailySnapshots(
+                        accountMID: resolvedMID, isSignedIn: isSignedIn)
+                    return (feedback, prefs, weekly, unread, archives)
+                }.value
+                guard let self, !Task.isCancelled else { return }
+                if self.negativeFeedback == .empty { self.negativeFeedback = hydrated.0 }
+                if self.userPreferences == .empty { self.userPreferences = hydrated.1 }
+                self.archivedWeeklyReports = hydrated.2
+                self.hasUnreadWeeklyReport = hydrated.3
+                self.archivedDailySnapshots = hydrated.4
+                self.initialHydrationTask = nil
+            }
+        }
 
         observeStoreChanges()
     }
@@ -722,6 +768,8 @@ nonisolated enum DailyPicksProfilePersona {
     deinit {
         activeFetchTask?.cancel()
         noticeDismissTask?.cancel()
+        poolSearchDebounceTask?.cancel()
+        initialHydrationTask?.cancel()
     }
 
     var currentConfiguration: DailyPicksScoringConfiguration {
@@ -776,6 +824,13 @@ nonisolated enum DailyPicksProfilePersona {
     var poolSearchResults: [DailyPicksScoredVideo] {
         let trimmed = poolSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
+        if debouncedPoolSearchQuery == trimmed, !isPoolSearchPending {
+            return debouncedPoolSearchResults
+        }
+        return computePoolSearchResultsSynchronously(trimmed: trimmed)
+    }
+
+    private func computePoolSearchResultsSynchronously(trimmed: String) -> [DailyPicksScoredVideo] {
         let now = nowProvider()
         if !isViewingArchive,
             let current = snapshot,
@@ -783,22 +838,131 @@ nonisolated enum DailyPicksProfilePersona {
                 dayKey: current.dayKey, accountMID: current.accountMID, isSignedIn: current.isSignedIn)
         {
             let watched = libraryStore.watchedVideoBVIDs().union(locallyWatchedBVIDs)
-            let profile = DailyPicksProfileBuilder.build(
-                from: pool.signals, extraWatchedBVIDs: watched, now: now)
-            return DailyPicksScoringEngine.searchPool(
-                query: trimmed,
-                candidates: pool.candidates,
-                profile: profile,
+            return Self.executePoolSearch(
+                trimmed: trimmed,
+                pool: pool,
+                watchedBVIDs: watched,
                 blockedOwnerMIDs: libraryStore.blockedHomeRecommendationUPMIDs,
                 negativeFeedback: negativeFeedback,
                 userPreferences: userPreferences,
                 statSnapshots: diskStore.loadStatSnapshots(),
                 configuration: currentConfiguration,
-                limit: 24,
                 now: now)
         }
+        return Self.filterSnapshotVideos(displayedSnapshot?.allDisplayedVideos ?? [], trimmed: trimmed)
+    }
+
+    private func scheduleDebouncedPoolSearch() {
+        poolSearchDebounceTask?.cancel()
+        let trimmed = poolSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            debouncedPoolSearchQuery = ""
+            debouncedPoolSearchResults = []
+            debouncedPoolSearchCells = []
+            isPoolSearchPending = false
+            return
+        }
+        isPoolSearchPending = true
+        let isArchive = isViewingArchive
+        let currentSnapshot = snapshot
+        let displayedVideos = displayedSnapshot?.allDisplayedVideos ?? []
+        let pool: DailyPicksDailyPoolCache? =
+            (!isArchive && currentSnapshot != nil)
+            ? resolvedPoolCache(
+                dayKey: currentSnapshot!.dayKey,
+                accountMID: currentSnapshot!.accountMID,
+                isSignedIn: currentSnapshot!.isSignedIn)
+            : nil
+        let watched = libraryStore.watchedVideoBVIDs().union(locallyWatchedBVIDs)
+        let blockedOwnerMIDs = libraryStore.blockedHomeRecommendationUPMIDs
+        let feedback = negativeFeedback
+        let preferences = userPreferences
+        let configuration = currentConfiguration
+        let now = nowProvider()
+        let store = diskStore
+
+        poolSearchDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, let self else { return }
+            let results: [DailyPicksScoredVideo] = await Task.detached(priority: .userInitiated) {
+                if let pool {
+                    let statSnapshots = store.loadStatSnapshots()
+                    return Self.executePoolSearch(
+                        trimmed: trimmed,
+                        pool: pool,
+                        watchedBVIDs: watched,
+                        blockedOwnerMIDs: blockedOwnerMIDs,
+                        negativeFeedback: feedback,
+                        userPreferences: preferences,
+                        statSnapshots: statSnapshots,
+                        configuration: configuration,
+                        now: now)
+                }
+                return Self.filterSnapshotVideos(displayedVideos, trimmed: trimmed)
+            }.value
+            guard !Task.isCancelled else { return }
+            self.debouncedPoolSearchQuery = trimmed
+            self.debouncedPoolSearchResults = results
+            self.debouncedPoolSearchCells = Self.buildCellModels(from: results)
+            self.isPoolSearchPending = false
+        }
+    }
+
+    private func rebuildDisplayedCellModels() {
+        guard let active = displayedSnapshot else {
+            todayPickCells = []
+            growthPickCells = []
+            regionSectionCells = [:]
+            return
+        }
+        todayPickCells = Self.buildCellModels(from: active.todayPicks)
+        growthPickCells = Self.buildCellModels(from: active.growthPicks)
+        var byRegion: [Int: [HomeVideoCellModel]] = [:]
+        byRegion.reserveCapacity(active.regionSections.count)
+        for section in active.regionSections {
+            byRegion[section.regionID] = Self.buildCellModels(from: section.items)
+        }
+        regionSectionCells = byRegion
+    }
+
+    private static func buildCellModels(from items: [DailyPicksScoredVideo]) -> [HomeVideoCellModel] {
+        items.enumerated().map { index, scored in
+            HomeVideoCellModel(video: scored.videoItem, index: index)
+        }
+    }
+
+    nonisolated private static func executePoolSearch(
+        trimmed: String,
+        pool: DailyPicksDailyPoolCache,
+        watchedBVIDs: Set<String>,
+        blockedOwnerMIDs: Set<Int64>,
+        negativeFeedback: DailyPicksNegativeFeedback,
+        userPreferences: DailyPicksUserPreferences,
+        statSnapshots: [String: [DailyPicksStatSample]],
+        configuration: DailyPicksScoringConfiguration,
+        now: Date
+    ) -> [DailyPicksScoredVideo] {
+        let profile = DailyPicksProfileBuilder.build(
+            from: pool.signals, extraWatchedBVIDs: watchedBVIDs, now: now)
+        return DailyPicksScoringEngine.searchPool(
+            query: trimmed,
+            candidates: pool.candidates,
+            profile: profile,
+            blockedOwnerMIDs: blockedOwnerMIDs,
+            negativeFeedback: negativeFeedback,
+            userPreferences: userPreferences,
+            statSnapshots: statSnapshots,
+            configuration: configuration,
+            limit: 24,
+            now: now)
+    }
+
+    nonisolated private static func filterSnapshotVideos(
+        _ videos: [DailyPicksScoredVideo],
+        trimmed: String
+    ) -> [DailyPicksScoredVideo] {
         let terms = trimmed.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
-        return (displayedSnapshot?.allDisplayedVideos ?? []).filter { item in
+        return videos.filter { item in
             let haystack = "\(item.video.title) \(item.video.ownerName ?? "") \(item.primaryRegionTitle) \(item.reasonText)"
                 .lowercased()
             return terms.allSatisfy { haystack.contains($0) }
@@ -845,6 +1009,7 @@ nonisolated enum DailyPicksProfilePersona {
     }
 
     func loadIfNeeded() async {
+        await initialHydrationTask?.value
         let now = nowProvider()
         let dayKey = DailyPicksDayKey.string(for: now)
         let isSignedIn = sessionStore.isLoggedIn
@@ -859,10 +1024,26 @@ nonisolated enum DailyPicksProfilePersona {
             return
         }
 
-        if let stored = diskStore.loadSnapshot(forDayKey: dayKey, accountMID: accountMID, isSignedIn: isSignedIn),
-            !stored.isEmpty
-        {
-            cachedPool = diskStore.loadPoolCache(forDayKey: dayKey, accountMID: accountMID, isSignedIn: isSignedIn)
+        let storedPair: (snapshot: DailyPicksSnapshot?, pool: DailyPicksDailyPoolCache?)
+        if diskStore.isStateLoadedInMemory || diskStore.prefersSynchronousHydration {
+            let stored = diskStore.loadSnapshot(forDayKey: dayKey, accountMID: accountMID, isSignedIn: isSignedIn)
+            let pool = stored != nil
+                ? diskStore.loadPoolCache(forDayKey: dayKey, accountMID: accountMID, isSignedIn: isSignedIn)
+                : nil
+            storedPair = (stored, pool)
+        } else {
+            let store = diskStore
+            storedPair = await Task.detached(priority: .userInitiated) {
+                let stored = store.loadSnapshot(forDayKey: dayKey, accountMID: accountMID, isSignedIn: isSignedIn)
+                let pool = stored != nil
+                    ? store.loadPoolCache(forDayKey: dayKey, accountMID: accountMID, isSignedIn: isSignedIn)
+                    : nil
+                return (stored, pool)
+            }.value
+        }
+
+        if let stored = storedPair.snapshot, !stored.isEmpty {
+            cachedPool = storedPair.pool
             snapshot = applyCurrentFilters(to: stored)
             errorMessage = nil
             refreshDailyArchiveList(accountMID: accountMID, isSignedIn: isSignedIn)
@@ -938,11 +1119,27 @@ nonisolated enum DailyPicksProfilePersona {
 
         let excluded = Set(currentSnapshot.shownBVIDsToday)
         if let pool = resolvedPoolCache(dayKey: dayKey, accountMID: accountMID, isSignedIn: isSignedIn) {
-            let nextSnapshot = rescore(
-                from: pool,
-                excludedBVIDs: excluded,
-                previousBatchIndex: currentSnapshot.batchIndex,
-                now: now)
+            let watched = libraryStore.watchedVideoBVIDs().union(locallyWatchedBVIDs)
+            let blockedOwnerMIDs = libraryStore.blockedHomeRecommendationUPMIDs
+            let feedback = negativeFeedback
+            let preferences = userPreferences
+            let configuration = currentConfiguration
+            let previousBatchIndex = currentSnapshot.batchIndex
+            let store = diskStore
+            let nextSnapshot = await Task.detached(priority: .userInitiated) {
+                let statSnapshots = store.loadStatSnapshots()
+                return Self.rescoreSnapshot(
+                    from: pool,
+                    watchedBVIDs: watched,
+                    blockedOwnerMIDs: blockedOwnerMIDs,
+                    negativeFeedback: feedback,
+                    userPreferences: preferences,
+                    statSnapshots: statSnapshots,
+                    excludedBVIDs: excluded,
+                    previousBatchIndex: previousBatchIndex,
+                    configuration: configuration,
+                    now: now)
+            }.value
             if !nextSnapshot.isEmpty {
                 snapshot = nextSnapshot
                 diskStore.save(snapshot: nextSnapshot, poolCache: pool)
@@ -1618,22 +1815,47 @@ nonisolated enum DailyPicksProfilePersona {
         now: Date
     ) -> DailyPicksSnapshot {
         let watched = libraryStore.watchedVideoBVIDs().union(locallyWatchedBVIDs)
-        let profile = DailyPicksProfileBuilder.build(
-            from: pool.signals, extraWatchedBVIDs: watched, now: now)
-        return DailyPicksScoringEngine.generateSnapshot(
-            dayKey: pool.dayKey,
-            accountMID: pool.accountMID,
-            isSignedIn: pool.isSignedIn,
-            candidates: pool.candidates,
-            profile: profile,
+        return Self.rescoreSnapshot(
+            from: pool,
+            watchedBVIDs: watched,
             blockedOwnerMIDs: libraryStore.blockedHomeRecommendationUPMIDs,
             negativeFeedback: negativeFeedback,
             userPreferences: userPreferences,
             statSnapshots: diskStore.loadStatSnapshots(),
             excludedBVIDs: excludedBVIDs,
             previousBatchIndex: previousBatchIndex,
-            degradedSources: pool.degradedSources,
             configuration: currentConfiguration,
+            now: now)
+    }
+
+    nonisolated private static func rescoreSnapshot(
+        from pool: DailyPicksDailyPoolCache,
+        watchedBVIDs: Set<String>,
+        blockedOwnerMIDs: Set<Int64>,
+        negativeFeedback: DailyPicksNegativeFeedback,
+        userPreferences: DailyPicksUserPreferences,
+        statSnapshots: [String: [DailyPicksStatSample]],
+        excludedBVIDs: Set<String>,
+        previousBatchIndex: Int,
+        configuration: DailyPicksScoringConfiguration,
+        now: Date
+    ) -> DailyPicksSnapshot {
+        let profile = DailyPicksProfileBuilder.build(
+            from: pool.signals, extraWatchedBVIDs: watchedBVIDs, now: now)
+        return DailyPicksScoringEngine.generateSnapshot(
+            dayKey: pool.dayKey,
+            accountMID: pool.accountMID,
+            isSignedIn: pool.isSignedIn,
+            candidates: pool.candidates,
+            profile: profile,
+            blockedOwnerMIDs: blockedOwnerMIDs,
+            negativeFeedback: negativeFeedback,
+            userPreferences: userPreferences,
+            statSnapshots: statSnapshots,
+            excludedBVIDs: excludedBVIDs,
+            previousBatchIndex: previousBatchIndex,
+            degradedSources: pool.degradedSources,
+            configuration: configuration,
             now: now)
     }
 

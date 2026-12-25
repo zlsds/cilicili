@@ -27,11 +27,15 @@ nonisolated enum DynamicWaterfallCardPresentationPolicy {
 
 private struct DynamicWaterfallCardPressStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var onPress: (() -> Void)? = nil
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .opacity(configuration.isPressed ? 0.94 : 1)
             .scaleEffect((!reduceMotion && configuration.isPressed) ? 0.985 : 1)
             .animation(reduceMotion ? nil : .smooth(duration: 0.14), value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { _, isPressed in
+                if isPressed { onPress?() }
+            }
     }
 }
 
@@ -179,6 +183,23 @@ private struct DynamicWaterfallCardPressStyle: ButtonStyle {
     static func primaryImageItem(for item: DynamicFeedItem, display: DynamicFeedCardDisplayModel) -> DynamicImageItem? {
         display.imageItems.first ?? item.original?.imageItems.first(where: { $0.normalizedURL != nil })
     }
+    static func resolveCoverSource(
+        for item: DynamicFeedItem, display: DynamicFeedCardDisplayModel
+    ) -> (rawURL: String, isDrawPhoto: Bool)? {
+        if let normalized = primaryImageItem(for: item, display: display)?.normalizedURL {
+            return (normalized, true)
+        }
+        let rawCovers: [String?] = [
+            display.video?.pic, display.pgc?.cover, display.live?.cover, display.paidVideo?.pic,
+            item.article?.cover ?? item.opusArticle?.cover,
+            item.original?.archive?.cover ?? item.original?.live?.cover
+                ?? item.original?.modules?.moduleDynamic?.major?.article?.cover,
+        ]
+        guard let cover = rawCovers.lazy.compactMap({ $0?.normalizedBiliURL() }).first(where: { !$0.isEmpty }) else {
+            return nil
+        }
+        return (cover, false)
+    }
     static func estimatedCardHeight(
         for item: DynamicFeedItem, cardWidth: CGFloat, dynamicTypeSize: DynamicTypeSize = .large,
         videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
@@ -268,6 +289,8 @@ enum DynamicGridCardMetrics {
 }
 
 struct DynamicWaterfallFeedView: View {
+    @EnvironmentObject private var dependencies: AppDependencies
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.videoCoverAspectRatio) private var videoCoverAspectRatio
     let api: BiliAPIClient
@@ -281,6 +304,10 @@ struct DynamicWaterfallFeedView: View {
         let cardWidth = DynamicGridCardMetrics.cardWidth(contentWidth: contentWidth, columnCount: effectiveColumns)
         let lastID = cells.last?.id
         let triggerID = DynamicFeedPaginationSentinel.triggerID(in: cells)
+        let isLoggedIn = dependencies.sessionStore.isLoggedIn
+        let canInteract = dependencies.sessionStore.credentialSnapshot(
+            for: .interaction, multiAccountEnabled: dependencies.libraryStore.multiAccountEnabled
+        ).isLoggedIn
         let columns = planner.columns(
             for: cells, columnCount: effectiveColumns, cardWidth: cardWidth,
             rowSpacing: DynamicGridCardMetrics.rowSpacing, dynamicTypeSize: dynamicTypeSize,
@@ -291,11 +318,15 @@ struct DynamicWaterfallFeedView: View {
                     ForEach(columns[columnIndex]) { cell in
                         DynamicWaterfallCard(
                             item: cell.item, display: cell.display, api: api, cardWidth: cardWidth,
-                            videoCoverAspectRatio: videoCoverAspectRatio
+                            videoCoverAspectRatio: videoCoverAspectRatio, displayScale: displayScale,
+                            isLoggedIn: isLoggedIn, canInteract: canInteract,
+                            onPressVideo: { viewModel.beginPressedPreloadIfNeeded(for: $0) }
                         )
-                            .dynamicLoadMoreTask(if: cell.id == triggerID || cell.id == lastID, id: cell.id) {
-                                await viewModel.loadMoreIfNeeded(current: cell.item)
-                            }
+                        .equatable()
+                        .onAppear { viewModel.scheduleImageLookahead(visibleID: cell.id) }
+                        .dynamicLoadMoreTask(if: cell.id == triggerID || cell.id == lastID, id: cell.id) {
+                            await viewModel.loadMoreIfNeeded(current: cell.item)
+                        }
                     }
                 }.frame(width: cardWidth)
             }
@@ -305,6 +336,8 @@ struct DynamicWaterfallFeedView: View {
 }
 
 struct DynamicUniformGridFeedView: View {
+    @EnvironmentObject private var dependencies: AppDependencies
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.videoCoverAspectRatio) private var videoCoverAspectRatio
     let api: BiliAPIClient
@@ -320,16 +353,25 @@ struct DynamicUniformGridFeedView: View {
             count: safeCount)
         let lastID = cells.last?.id
         let triggerID = DynamicFeedPaginationSentinel.triggerID(in: cells)
+        let isLoggedIn = dependencies.sessionStore.isLoggedIn
+        let canInteract = dependencies.sessionStore.credentialSnapshot(
+            for: .interaction, multiAccountEnabled: dependencies.libraryStore.multiAccountEnabled
+        ).isLoggedIn
         LazyVGrid(columns: gridColumns, alignment: .center, spacing: DynamicGridCardMetrics.rowSpacing) {
             ForEach(cells) { cell in
                 DynamicWaterfallCard(
-                    item: cell.item, display: cell.display, api: api, cardWidth: cardWidth, uniformVideoCardHeight: true,
-                    videoCoverAspectRatio: videoCoverAspectRatio
-                ).dynamicLoadMoreTask(if: cell.id == triggerID || cell.id == lastID, id: cell.id) {
+                    item: cell.item, display: cell.display, api: api, cardWidth: cardWidth,
+                    uniformVideoCardHeight: true, videoCoverAspectRatio: videoCoverAspectRatio,
+                    displayScale: displayScale, isLoggedIn: isLoggedIn, canInteract: canInteract,
+                    onPressVideo: { viewModel.beginPressedPreloadIfNeeded(for: $0) }
+                )
+                .equatable()
+                .onAppear { viewModel.scheduleImageLookahead(visibleID: cell.id) }
+                .dynamicLoadMoreTask(if: cell.id == triggerID || cell.id == lastID, id: cell.id) {
                     await viewModel.loadMoreIfNeeded(current: cell.item)
                 }
             }
-        }.id(safeCount).padding(.top, 8).accessibilityIdentifier("dynamic.feed.uniformGrid")
+        }.padding(.top, 8).accessibilityIdentifier("dynamic.feed.uniformGrid")
     }
 }
 
@@ -340,17 +382,22 @@ nonisolated struct DynamicWaterfallCoverRequest: Equatable, Sendable {
 }
 
 nonisolated enum DynamicWaterfallCoverThumbnailSizing {
-    static func quantizedTargetPixelSize(cardWidth: CGFloat, mediaHeight: CGFloat) -> Int {
-        let rawPixels = Int((max(cardWidth, mediaHeight) * 2).rounded())
+    static func quantizedTargetPixelSize(
+        cardWidth: CGFloat, mediaHeight: CGFloat, displayScale: CGFloat = 2
+    ) -> Int {
+        let scale = max(displayScale, 1)
+        let rawPixels = Int((max(cardWidth, mediaHeight) * scale).rounded())
         if rawPixels <= 540 { return 480 }
         return rawPixels <= 800 ? 720 : 960
     }
     static func resolveCoverRequest(
-        rawURLString: String, isDrawPhoto: Bool, cardWidth: CGFloat, mediaHeight: CGFloat, aspectRatio: CGFloat
+        rawURLString: String, isDrawPhoto: Bool, cardWidth: CGFloat, mediaHeight: CGFloat, aspectRatio: CGFloat,
+        displayScale: CGFloat = 2
     ) -> DynamicWaterfallCoverRequest? {
         let normalized = rawURLString.normalizedBiliURL()
         guard !normalized.isEmpty, let fallbackURL = URL(string: normalized) else { return nil }
-        let bucket = quantizedTargetPixelSize(cardWidth: cardWidth, mediaHeight: mediaHeight)
+        let bucket = quantizedTargetPixelSize(
+            cardWidth: cardWidth, mediaHeight: mediaHeight, displayScale: displayScale)
         let thumbnailString =
             if !isDrawPhoto && aspectRatio > 1.05 {
                 normalized.biliCoverThumbnailURL(
@@ -472,8 +519,7 @@ private struct DynamicWaterfallCardVisualBody: View, Equatable {
     }
 }
 
-private struct DynamicWaterfallCard: View {
-    @EnvironmentObject private var dependencies: AppDependencies
+private struct DynamicWaterfallCard: View, Equatable {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.appThemeTintColor) private var appTintColor
@@ -490,6 +536,10 @@ private struct DynamicWaterfallCard: View {
     let cardWidth: CGFloat
     let uniformVideoCardHeight: Bool
     let videoCoverAspectRatio: VideoCoverAspectRatio
+    let displayScale: CGFloat
+    let isLoggedIn: Bool
+    let canInteract: Bool
+    let onPressVideo: ((VideoItem) -> Void)?
     private let display: DynamicFeedCardDisplayModel
     private let headline: String
     private let resolvedMediaAspectRatio: CGFloat?
@@ -499,19 +549,35 @@ private struct DynamicWaterfallCard: View {
     @State private var cardNoticeMessage: String?
     @State private var cardNoticeIsWarning = false
     @State private var cardNoticeTask: Task<Void, Never>?
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.item == rhs.item
+            && lhs.cardWidth == rhs.cardWidth
+            && lhs.uniformVideoCardHeight == rhs.uniformVideoCardHeight
+            && lhs.videoCoverAspectRatio == rhs.videoCoverAspectRatio
+            && lhs.displayScale == rhs.displayScale
+            && lhs.isLoggedIn == rhs.isLoggedIn
+            && lhs.canInteract == rhs.canInteract
+            && lhs.api === rhs.api
+    }
     init(
         item: DynamicFeedItem, display: DynamicFeedCardDisplayModel? = nil, api: BiliAPIClient, cardWidth: CGFloat,
-        uniformVideoCardHeight: Bool = false, videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
+        uniformVideoCardHeight: Bool = false, videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue,
+        displayScale: CGFloat = 2, isLoggedIn: Bool = false, canInteract: Bool = false,
+        onPressVideo: ((VideoItem) -> Void)? = nil
     ) {
         self.item = item
         self.api = api
         self.cardWidth = cardWidth
         self.uniformVideoCardHeight = uniformVideoCardHeight
         self.videoCoverAspectRatio = videoCoverAspectRatio
+        self.displayScale = displayScale
+        self.isLoggedIn = isLoggedIn
+        self.canInteract = canInteract
+        self.onPressVideo = onPressVideo
         let resolvedDisplay = display ?? DynamicFeedCardDisplayModel(item: item)
         self.display = resolvedDisplay
         self.headline = DynamicWaterfallLayoutPlanner.headlineText(for: item, display: resolvedDisplay)
-        let coverSource = Self.resolveCoverSource(for: item, display: resolvedDisplay)
+        let coverSource = DynamicWaterfallLayoutPlanner.resolveCoverSource(for: item, display: resolvedDisplay)
         let aspectRatio =
             uniformVideoCardHeight
             ? (coverSource != nil ? videoCoverAspectRatio.ratio : nil)
@@ -521,29 +587,12 @@ private struct DynamicWaterfallCard: View {
         if let coverSource, let ratio = aspectRatio, ratio > 0 {
             self.coverRequest = DynamicWaterfallCoverThumbnailSizing.resolveCoverRequest(
                 rawURLString: coverSource.rawURL, isDrawPhoto: coverSource.isDrawPhoto, cardWidth: cardWidth,
-                mediaHeight: (cardWidth / ratio).rounded(), aspectRatio: ratio)
+                mediaHeight: (cardWidth / ratio).rounded(), aspectRatio: ratio, displayScale: displayScale)
         } else {
             self.coverRequest = nil
         }
         _likeState = State(
             initialValue: DynamicLikeDisplayState(isLiked: item.isLiked, likeCount: resolvedDisplay.initialLikeCount))
-    }
-    private static func resolveCoverSource(for item: DynamicFeedItem, display: DynamicFeedCardDisplayModel) -> (
-        rawURL: String, isDrawPhoto: Bool
-    )? {
-        if let normalized = DynamicWaterfallLayoutPlanner.primaryImageItem(for: item, display: display)?.normalizedURL {
-            return (normalized, true)
-        }
-        let rawCovers: [String?] = [
-            display.video?.pic, display.pgc?.cover, display.live?.cover, display.paidVideo?.pic,
-            item.article?.cover ?? item.opusArticle?.cover,
-            item.original?.archive?.cover ?? item.original?.live?.cover
-                ?? item.original?.modules?.moduleDynamic?.major?.article?.cover,
-        ]
-        guard let cover = rawCovers.lazy.compactMap({ $0?.normalizedBiliURL() }).first(where: { !$0.isEmpty }) else {
-            return nil
-        }
-        return (cover, false)
     }
     private var topRightBadgeText: String? {
         if display.imageItems.count > 1 { return "1/\(display.imageItems.count)" }
@@ -582,7 +631,13 @@ private struct DynamicWaterfallCard: View {
         VStack(alignment: .leading, spacing: 0) {
             Button(action: openCardDestination) {
                 DynamicWaterfallCardVisualBody(model: visualModel).equatable().contentShape(Rectangle())
-            }.buttonStyle(DynamicWaterfallCardPressStyle())
+            }.buttonStyle(
+                DynamicWaterfallCardPressStyle {
+                    if let video = display.video ?? display.paidVideo {
+                        onPressVideo?(video)
+                    }
+                }
+            )
                 .accessibilityLabel(
                     DynamicWaterfallCardPresentationPolicy.cardAccessibilityLabel(
                         authorName: display.authorName, headline: headline, badgeText: topRightBadgeText,
@@ -644,12 +699,12 @@ private struct DynamicWaterfallCard: View {
                     systemImage: display.video != nil
                         ? "play.circle" : (display.liveRoom != nil ? "dot.radiowaves.left.and.right" : "doc.text.magnifyingglass"))
             }
-            if let video = display.video, let aid = video.aid, aid > 0, dependencies.sessionStore.isLoggedIn {
+            if let video = display.video, let aid = video.aid, aid > 0, isLoggedIn {
                 Button {
                     Task { @MainActor in
                         do {
-                            let ctx = try await dependencies.api.libraryManagementContext(purpose: .historyRead)
-                            try await dependencies.api.setWatchLater(aid: aid, added: true, context: ctx)
+                            let ctx = try await api.libraryManagementContext(purpose: .historyRead)
+                            try await api.setWatchLater(aid: aid, added: true, context: ctx)
                             Haptics.success()
                             showCardNotice("已加稍后再看", isWarning: false)
                         } catch {
@@ -768,9 +823,7 @@ private struct DynamicWaterfallCard: View {
         detailNavigationPath?.wrappedValue.append(DynamicDetailTarget.loaded(item))
     }
     private func toggleLike() {
-        let account = dependencies.sessionStore.credentialSnapshot(
-            for: .interaction, multiAccountEnabled: dependencies.libraryStore.multiAccountEnabled)
-        guard account.isLoggedIn else {
+        guard canInteract else {
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
             showCardNotice("请先登录账号", isWarning: true)
             return
@@ -786,7 +839,7 @@ private struct DynamicWaterfallCard: View {
             withAnimation(.snappy(duration: 0.2)) { likeState = target }
         }
         Task { @MainActor in
-            do { try await dependencies.api.setDynamicLike(dynamicID: display.dynamicID, liked: target.isLiked) } catch
+            do { try await api.setDynamicLike(dynamicID: display.dynamicID, liked: target.isLiked) } catch
             {
                 UINotificationFeedbackGenerator().notificationOccurred(.warning)
                 if reduceMotion {

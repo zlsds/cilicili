@@ -1447,10 +1447,22 @@ struct VideoDetailShellContentView: View {
         let contentActionsSuppressed = state.suppressesInteractiveContentActions
         let guardedReply: (Comment) -> Void = { comment in
             guard allowsContentTap else { return }
+            Task { @MainActor [weak viewModel] in await viewModel?.loadReplies(for: comment) }
             onReply(comment)
         }
         let guardedReplyInThread: (Comment, Comment) -> Void = { rootComment, targetReply in
             guard allowsContentTap else { return }
+            let opensDialogDirectly = VideoDetailCommentReplyDialogEligibility.opensDialogDirectly(
+                for: targetReply, rootComment: rootComment,
+                viewMode: viewModel.libraryStore.defaultCommentReplySheetViewMode)
+            Task { @MainActor [weak viewModel] in
+                if opensDialogDirectly {
+                    await viewModel?.loadDialog(for: rootComment, reply: targetReply)
+                } else {
+                    await viewModel?.loadReplies(
+                        for: rootComment, focusReplyID: targetReply.id, fallbackReply: targetReply)
+                }
+            }
             if let onReplyInThread { onReplyInThread(rootComment, targetReply) } else { onReply(rootComment) }
         }
         let guardedOpenRootComposer: () -> Void = {
@@ -1578,17 +1590,27 @@ struct VideoDetailShellRepresentable: UIViewControllerRepresentable {
             },
             onReply: { comment in
                 guard sheetRoute == nil else { return }
+                Task { @MainActor [weak viewModel] in await viewModel?.loadReplies(for: comment) }
                 sheetRoute = .commentThread(
                     VideoDetailCommentThreadSheetPresentation(rootComment: comment, secondaryID: nil))
             },
             onReplyInThread: { rootComment, targetReply in
                 guard sheetRoute == nil else { return }
+                let opensDialogDirectly = VideoDetailCommentReplyDialogEligibility.opensDialogDirectly(
+                    for: targetReply, rootComment: rootComment,
+                    viewMode: libraryStore.defaultCommentReplySheetViewMode)
+                Task { @MainActor [weak viewModel] in
+                    if opensDialogDirectly {
+                        await viewModel?.loadDialog(for: rootComment, reply: targetReply)
+                    } else {
+                        await viewModel?.loadReplies(
+                            for: rootComment, focusReplyID: targetReply.id, fallbackReply: targetReply)
+                    }
+                }
                 sheetRoute = .commentThread(
                     VideoDetailCommentThreadSheetPresentation(
                         rootComment: rootComment, secondaryID: targetReply.id, targetReply: targetReply,
-                        opensDialogDirectly: VideoDetailCommentReplyDialogEligibility.opensDialogDirectly(
-                            for: targetReply, rootComment: rootComment,
-                            viewMode: libraryStore.defaultCommentReplySheetViewMode)))
+                        opensDialogDirectly: opensDialogDirectly))
             }, onSystemChromeVisibilityChange: { syncAsync(systemChromeVisibility, $0) },
             onInlineOverlayBottomToolbarHiddenChange: { syncAsync(inlineOverlayBottomToolbarHidden, $0) },
             onStatusBarCoveredBySheetChange: { syncAsync(adaptiveStatusBarStyle, $0) },
@@ -1665,18 +1687,18 @@ struct VideoDetailVerticalToolbarTabButton: View {
     }
     let contentConfiguration: ContentConfiguration
     let onNearBottom: (() -> Void)?
-    let content: Content
+    let content: () -> Content
     init(
         contentConfiguration: ContentConfiguration,
         onNearBottom: (() -> Void)? = nil,
-        @ViewBuilder content: () -> Content
+        @ViewBuilder content: @escaping () -> Content
     ) {
         self.contentConfiguration = contentConfiguration
         self.onNearBottom = onNearBottom
-        self.content = content()
+        self.content = content
     }
     func makeCoordinator() -> Coordinator {
-        Coordinator(rootView: content, contentConfiguration: contentConfiguration, onNearBottom: onNearBottom)
+        Coordinator(rootView: content(), contentConfiguration: contentConfiguration, onNearBottom: onNearBottom)
     }
     func makeUIView(context: Context) -> VideoDetailEdgeEffectScrollView {
         let scrollView = VideoDetailEdgeEffectScrollView(frame: .zero)
@@ -1704,7 +1726,7 @@ struct VideoDetailVerticalToolbarTabButton: View {
     }
     func updateUIView(_ scrollView: VideoDetailEdgeEffectScrollView, context: Context) {
         context.coordinator.update(
-            contentConfiguration: contentConfiguration, onNearBottom: onNearBottom, rootView: content)
+            contentConfiguration: contentConfiguration, onNearBottom: onNearBottom, makeRootView: content)
     }
     static func dismantleUIView(_ scrollView: VideoDetailEdgeEffectScrollView, coordinator: Coordinator) {
         scrollView.delegate = nil
@@ -1731,7 +1753,7 @@ struct VideoDetailVerticalToolbarTabButton: View {
         func update(
             contentConfiguration: ContentConfiguration,
             onNearBottom: (() -> Void)?,
-            rootView: Content
+            makeRootView: () -> Content
         ) {
             isUpdatingView = true
             defer { isUpdatingView = false }
@@ -1742,7 +1764,7 @@ struct VideoDetailVerticalToolbarTabButton: View {
                 lastNearBottomTriggerContentHeight = nil
             }
             self.contentConfiguration = contentConfiguration
-            hostingController.rootView = rootView
+            hostingController.rootView = makeRootView()
             hostingController.view.invalidateIntrinsicContentSize()
         }
         func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
@@ -1897,10 +1919,22 @@ struct VideoDetailSplitCommentsPane: View {
         let referer = bvid.isEmpty ? "https://www.bilibili.com" : "https://www.bilibili.com/video/\(bvid)"
         let guardedReply: (Comment) -> Void = { comment in
             guard allowsContentTap else { return }
+            Task { @MainActor [weak viewModel] in await viewModel?.loadReplies(for: comment) }
             onReply(comment)
         }
         let guardedReplyInThread: (Comment, Comment) -> Void = { rootComment, targetReply in
             guard allowsContentTap else { return }
+            let opensDialogDirectly = VideoDetailCommentReplyDialogEligibility.opensDialogDirectly(
+                for: targetReply, rootComment: rootComment,
+                viewMode: viewModel.libraryStore.defaultCommentReplySheetViewMode)
+            Task { @MainActor [weak viewModel] in
+                if opensDialogDirectly {
+                    await viewModel?.loadDialog(for: rootComment, reply: targetReply)
+                } else {
+                    await viewModel?.loadReplies(
+                        for: rootComment, focusReplyID: targetReply.id, fallbackReply: targetReply)
+                }
+            }
             if let onReplyInThread { onReplyInThread(rootComment, targetReply) } else { onReply(rootComment) }
         }
         let guardedOpenRootComposer: () -> Void = {

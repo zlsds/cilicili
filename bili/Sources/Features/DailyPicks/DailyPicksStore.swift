@@ -94,20 +94,33 @@ nonisolated final class DailyPicksDiskStore: @unchecked Sendable {
 
     private let directoryURL: URL
     private let fileName = "daily-picks-state-v1.json"
+    private let historyFileName = "daily-picks-history-v2.json"
     private let writesSynchronously: Bool
     private let writeQueue = DispatchQueue(label: "cc.bili.dailyPicks.diskStore.write", qos: .utility)
     private let lock = NSLock()
     private var lastGlobalPlaybackByBVID: [String: (recordedAt: Date, completionRatio: Double)] = [:]
     private var cachedState: DailyPicksPersistedState?
     private var hasLoadedFromDisk = false
-    private var pendingDiskPayload: DailyPicksPersistedState?
+    private var cachedHistorySignals: [DailyPicksSignalEntry]?
+    private var hasLoadedHistoryFromDisk = false
+    private enum WriteScope { case history, state, clear }
+    private var pendingWrite: WriteScope?
+    private var hasPendingWrites: Bool { pendingWrite != nil }
+    private var inFlightWriteCount = 0
     private var flushWorkItem: DispatchWorkItem?
     private var scheduledFlushDeadline: DispatchTime?
+    private let beforeAsyncPersist: (@Sendable () -> Void)?
+    private var hasPendingWeeklyReportReconciliation = false
     private var stateRevision: UInt64 = 0
     private var _diskDecodeCount = 0
     private var lifecycleObserverTokens: [NSObjectProtocol] = []
 
-    init(directoryURL: URL? = nil, writesSynchronously: Bool? = nil) {
+    init(
+        directoryURL: URL? = nil,
+        writesSynchronously: Bool? = nil,
+        beforeAsyncPersist: (@Sendable () -> Void)? = nil
+    ) {
+        self.beforeAsyncPersist = beforeAsyncPersist
         if let directoryURL {
             self.directoryURL = directoryURL
         } else {
@@ -156,10 +169,28 @@ nonisolated final class DailyPicksDiskStore: @unchecked Sendable {
         return _diskDecodeCount
     }
 
+    var isStateLoadedInMemory: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return hasLoadedFromDisk
+    }
+
+    var prefersSynchronousHydration: Bool {
+        writesSynchronously
+    }
+
     func flushPendingWrites() {
-        writeQueue.sync {
-            drainPendingDiskWrite()
-        }
+        writeQueue.sync { drainPendingDiskWrite() }
+    }
+
+    func evictInMemoryCacheIfIdle() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !hasPendingWrites, inFlightWriteCount == 0 else { return }
+        cachedState = nil
+        hasLoadedFromDisk = false
+        cachedHistorySignals = nil
+        hasLoadedHistoryFromDisk = false
     }
 
     func prewarmIfNeeded() {
@@ -177,6 +208,10 @@ nonisolated final class DailyPicksDiskStore: @unchecked Sendable {
 
     private var stateFileURL: URL {
         directoryURL.appendingPathComponent(fileName, isDirectory: false)
+    }
+
+    private var historyFileURL: URL {
+        directoryURL.appendingPathComponent(historyFileName, isDirectory: false)
     }
 
     func loadState() -> DailyPicksPersistedState {
@@ -243,7 +278,9 @@ nonisolated final class DailyPicksDiskStore: @unchecked Sendable {
     }
 
     func loadArchivedHistorySignals() -> [DailyPicksSignalEntry] {
-        loadState().archivedHistorySignals
+        lock.lock()
+        defer { lock.unlock() }
+        return loadHistorySignalsUnlocked()
     }
 
     func loadArchivedDailySnapshots(accountMID: Int?, isSignedIn: Bool) -> [DailyPicksSnapshot] {
@@ -311,19 +348,43 @@ nonisolated final class DailyPicksDiskStore: @unchecked Sendable {
             timestamp: now,
             completionRatio: completionRatio,
             kind: .history)
-        _ = mergeHistoryAndReconcileWeeklyReports(
-            incomingSignals: [entry], accountMID: accountMID, calendar: calendar, now: now,
-            writeDebounceInterval: Self.globalPlaybackWriteDebounceSeconds)
+        lock.lock()
+        defer { lock.unlock() }
+        let existingHistory = loadHistorySignalsUnlocked()
+        let tagCache = hasLoadedFromDisk ? (cachedState?.videoTagCache ?? [:]) : [:]
+        let mergedHistory = Self.mergeHistorySignals(
+            existing: existingHistory,
+            incoming: [entry],
+            tagCache: tagCache,
+            now: now)
+        cachedHistorySignals = mergedHistory
+        hasLoadedHistoryFromDisk = true
+        if hasLoadedFromDisk {
+            cachedState?.archivedHistorySignals = mergedHistory
+        }
+        hasPendingWeeklyReportReconciliation = true
+        scheduleWriteUnlocked(.history, debounceInterval: Self.globalPlaybackWriteDebounceSeconds)
     }
 
     func loadWeeklyReports(accountMID: Int?) -> [DailyPicksWeeklyReport] {
-        loadState().weeklyReports
+        lock.lock()
+        defer { lock.unlock() }
+        var state = loadStateUnlocked()
+        if hasPendingWeeklyReportReconciliation {
+            reconcilePendingWeeklyReportsUnlocked(&state, accountMID: accountMID, now: Date())
+        }
+        return state.weeklyReports
             .filter { !$0.isInProgressPreview && $0.accountMID == accountMID }
             .sorted { $0.startDate > $1.startDate }
     }
 
     func hasUnreadWeeklyReport(accountMID: Int?) -> Bool {
-        let state = loadState()
+        lock.lock()
+        defer { lock.unlock() }
+        var state = loadStateUnlocked()
+        if hasPendingWeeklyReportReconciliation {
+            reconcilePendingWeeklyReportsUnlocked(&state, accountMID: accountMID, now: Date())
+        }
         guard let latest = state.weeklyReports
             .filter({ !$0.isInProgressPreview && $0.accountMID == accountMID })
             .sorted(by: { $0.startDate > $1.startDate })
@@ -332,6 +393,25 @@ nonisolated final class DailyPicksDiskStore: @unchecked Sendable {
             return false
         }
         return state.lastViewedWeeklyReportKey != latest.weekKey
+    }
+
+    private func reconcilePendingWeeklyReportsUnlocked(
+        _ state: inout DailyPicksPersistedState,
+        accountMID: Int?,
+        calendar: Calendar = .current,
+        now: Date
+    ) {
+        hasPendingWeeklyReportReconciliation = false
+        let reconciled = DailyPicksWeeklyReportBuilder.reconcileArchivedReports(
+            existingReports: state.weeklyReports,
+            signals: state.archivedHistorySignals,
+            accountMID: accountMID,
+            calendar: calendar,
+            now: now)
+        if reconciled != state.weeklyReports {
+            state.weeklyReports = reconciled
+            writeStateUnlocked(state)
+        }
     }
 
     func markWeeklyReportViewed(weekKey: String) {
@@ -360,6 +440,9 @@ nonisolated final class DailyPicksDiskStore: @unchecked Sendable {
             tagCache: state.videoTagCache,
             now: now)
         state.archivedHistorySignals = mergedHistory
+        cachedHistorySignals = mergedHistory
+        hasLoadedHistoryFromDisk = true
+        hasPendingWeeklyReportReconciliation = false
 
         let combinedForWeekly = mergedHistory + incomingSignals.filter { $0.kind == .following }
         let reconciled = DailyPicksWeeklyReportBuilder.reconcileArchivedReports(
@@ -645,23 +728,11 @@ nonisolated final class DailyPicksDiskStore: @unchecked Sendable {
         lock.lock()
         cachedState = DailyPicksPersistedState()
         hasLoadedFromDisk = true
-        pendingDiskPayload = nil
-        flushWorkItem?.cancel()
-        flushWorkItem = nil
-        scheduledFlushDeadline = nil
-        stateRevision &+= 1
-        let revisionAtClear = stateRevision
-        let url = stateFileURL
+        cachedHistorySignals = []
+        hasLoadedHistoryFromDisk = true
+        hasPendingWeeklyReportReconciliation = false
+        scheduleWriteUnlocked(.clear, debounceInterval: 0)
         lock.unlock()
-
-        if writesSynchronously {
-            try? FileManager.default.removeItem(at: url)
-        } else {
-            writeQueue.async { [weak self] in
-                guard let self, self.currentRevision == revisionAtClear else { return }
-                try? FileManager.default.removeItem(at: url)
-            }
-        }
     }
 
     private static func mergeHistorySignals(
@@ -728,26 +799,73 @@ nonisolated final class DailyPicksDiskStore: @unchecked Sendable {
         return keptCurrent + others
     }
 
+    private func loadHistorySignalsUnlocked() -> [DailyPicksSignalEntry] {
+        if hasLoadedHistoryFromDisk {
+            return cachedHistorySignals ?? []
+        }
+        if hasLoadedFromDisk {
+            let loaded = cachedState?.archivedHistorySignals ?? []
+            cachedHistorySignals = loaded
+            hasLoadedHistoryFromDisk = true
+            return loaded
+        }
+        if let data = try? Data(contentsOf: historyFileURL) {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .secondsSince1970
+            if let decoded = try? decoder.decode([DailyPicksSignalEntry].self, from: data) {
+                cachedHistorySignals = decoded
+                hasLoadedHistoryFromDisk = true
+                return decoded
+            }
+        }
+        if FileManager.default.fileExists(atPath: stateFileURL.path) {
+            return loadStateUnlocked().archivedHistorySignals
+        }
+        cachedHistorySignals = []
+        hasLoadedHistoryFromDisk = true
+        return []
+    }
+
     private func loadStateUnlocked() -> DailyPicksPersistedState {
         if hasLoadedFromDisk {
-            return cachedState ?? DailyPicksPersistedState()
+            if var state = cachedState {
+                if hasLoadedHistoryFromDisk, let history = cachedHistorySignals {
+                    state.archivedHistorySignals = history
+                }
+                return state
+            }
+            return DailyPicksPersistedState()
         }
-        guard let data = try? Data(contentsOf: stateFileURL) else {
-            cachedState = DailyPicksPersistedState()
-            hasLoadedFromDisk = true
-            return cachedState ?? DailyPicksPersistedState()
-        }
-        _diskDecodeCount += 1
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
-        guard let decoded = try? decoder.decode(DailyPicksPersistedState.self, from: data),
-            decoded.schemaVersion >= 1,
-            decoded.schemaVersion <= DailyPicksPersistedState.currentSchemaVersion
-        else {
-            cachedState = DailyPicksPersistedState()
-            hasLoadedFromDisk = true
-            return cachedState ?? DailyPicksPersistedState()
+        var decoded: DailyPicksPersistedState
+        if let data = try? Data(contentsOf: stateFileURL) {
+            _diskDecodeCount += 1
+            if let parsed = try? decoder.decode(DailyPicksPersistedState.self, from: data),
+                parsed.schemaVersion >= 1,
+                parsed.schemaVersion <= DailyPicksPersistedState.currentSchemaVersion
+            {
+                decoded = parsed
+            } else {
+                decoded = DailyPicksPersistedState()
+            }
+        } else {
+            decoded = DailyPicksPersistedState()
         }
+
+        if hasLoadedHistoryFromDisk, let cachedHistory = cachedHistorySignals {
+            decoded.archivedHistorySignals = cachedHistory
+        } else if let historyData = try? Data(contentsOf: historyFileURL),
+            let splitHistory = try? decoder.decode([DailyPicksSignalEntry].self, from: historyData)
+        {
+            decoded.archivedHistorySignals = splitHistory
+            cachedHistorySignals = splitHistory
+            hasLoadedHistoryFromDisk = true
+        } else {
+            cachedHistorySignals = decoded.archivedHistorySignals
+            hasLoadedHistoryFromDisk = true
+        }
+
         cachedState = decoded
         hasLoadedFromDisk = true
         return decoded
@@ -759,40 +877,72 @@ nonisolated final class DailyPicksDiskStore: @unchecked Sendable {
     ) {
         cachedState = payload
         hasLoadedFromDisk = true
-        stateRevision &+= 1
-        if writesSynchronously {
-            pendingDiskPayload = nil
-            flushWorkItem?.cancel()
-            flushWorkItem = nil
-            scheduledFlushDeadline = nil
-            persistPayloadToDisk(payload)
-            return
-        }
-        pendingDiskPayload = payload
-        let targetDeadline = DispatchTime.now() + max(debounceInterval, 0)
-        if let existingDeadline = scheduledFlushDeadline, existingDeadline <= targetDeadline {
-            return
-        }
-        flushWorkItem?.cancel()
-        let workItem = DispatchWorkItem { [weak self] in
-            self?.drainPendingDiskWrite()
-        }
-        flushWorkItem = workItem
-        scheduledFlushDeadline = targetDeadline
-        writeQueue.asyncAfter(deadline: targetDeadline, execute: workItem)
+        cachedHistorySignals = payload.archivedHistorySignals
+        hasLoadedHistoryFromDisk = true
+        scheduleWriteUnlocked(.state, debounceInterval: debounceInterval)
     }
 
-    private func drainPendingDiskWrite() {
-        lock.lock()
-        let payload = pendingDiskPayload
-        pendingDiskPayload = nil
+    // One deadline and revision for both files. A history update must also carry any
+    // pending full-state change (including a clear followed by fresh playback).
+    private func scheduleWriteUnlocked(_ scope: WriteScope, debounceInterval: TimeInterval) {
+        stateRevision &+= 1
+        let revision = stateRevision
+        pendingWrite = scope == .history && (pendingWrite == .state || pendingWrite == .clear) ? .state : scope
+        if writesSynchronously {
+            // Synchronous stores have no queued writers. The caller holds the store lock.
+            let write = takePendingWriteUnlocked()
+            write?()
+            return
+        }
+
+        let target = DispatchTime.now() + max(debounceInterval, 0)
+        let deadline = min(scheduledFlushDeadline ?? target, target)
+        flushWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.drainPendingDiskWrite(revision: revision)
+        }
+        flushWorkItem = workItem
+        scheduledFlushDeadline = deadline
+        writeQueue.asyncAfter(deadline: deadline, execute: workItem)
+    }
+
+    private func takePendingWriteUnlocked() -> (() -> Void)? {
+        guard let scope = pendingWrite else { return nil }
+        pendingWrite = nil
         flushWorkItem?.cancel()
         flushWorkItem = nil
         scheduledFlushDeadline = nil
-        lock.unlock()
-        if let payload {
-            persistPayloadToDisk(payload)
+        // Snapshot at drain time, never when the delayed work was scheduled.
+        switch scope {
+        case .history:
+            guard let history = cachedHistorySignals else { return nil }
+            return { self.persistHistoryToDisk(history) }
+        case .state:
+            guard let state = cachedState else { return nil }
+            return { self.persistPayloadToDisk(state) }
+        case .clear:
+            return {
+                try? FileManager.default.removeItem(at: self.stateFileURL)
+                try? FileManager.default.removeItem(at: self.historyFileURL)
+            }
         }
+    }
+
+    private func drainPendingDiskWrite(revision: UInt64? = nil) {
+        lock.lock()
+        guard revision == nil || revision == stateRevision, let write = takePendingWriteUnlocked() else {
+            lock.unlock()
+            return
+        }
+        inFlightWriteCount += 1
+        lock.unlock()
+        defer {
+            lock.lock()
+            inFlightWriteCount -= 1
+            lock.unlock()
+        }
+        beforeAsyncPersist?()
+        write()
     }
 
     private func persistPayloadToDisk(_ payload: DailyPicksPersistedState) {
@@ -800,10 +950,111 @@ nonisolated final class DailyPicksDiskStore: @unchecked Sendable {
             try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .secondsSince1970
-            let data = try encoder.encode(payload)
+            let slimmed = Self.slimmedStateForDisk(payload)
+            let data = try encoder.encode(slimmed)
             try data.write(to: stateFileURL, options: [.atomic])
+            if !payload.archivedHistorySignals.isEmpty || FileManager.default.fileExists(atPath: historyFileURL.path) {
+                let historyData = try encoder.encode(payload.archivedHistorySignals)
+                try historyData.write(to: historyFileURL, options: [.atomic])
+            }
         } catch {
             // Best-effort local cache write; never crash UI on disk errors.
         }
+    }
+
+    private func persistHistoryToDisk(_ history: [DailyPicksSignalEntry]) {
+        do {
+            try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .secondsSince1970
+            let data = try encoder.encode(history)
+            try data.write(to: historyFileURL, options: [.atomic])
+        } catch {
+            // Best-effort local cache write; never crash UI on disk errors.
+        }
+    }
+
+    private static func slimmedStateForDisk(_ state: DailyPicksPersistedState) -> DailyPicksPersistedState {
+        DailyPicksPersistedState(
+            schemaVersion: state.schemaVersion,
+            snapshot: state.snapshot.map(slimmedSnapshot),
+            poolCache: state.poolCache.map(slimmedPoolCache),
+            signalCache: state.signalCache,
+            negativeFeedback: state.negativeFeedback,
+            userPreferences: state.userPreferences,
+            statSnapshots: state.statSnapshots,
+            videoTagCache: state.videoTagCache,
+            archivedHistorySignals: [],
+            weeklyReports: state.weeklyReports,
+            lastViewedWeeklyReportKey: state.lastViewedWeeklyReportKey,
+            archivedDailySnapshots: state.archivedDailySnapshots.map(slimmedSnapshot))
+    }
+
+    private static func slimmedSnapshot(_ snapshot: DailyPicksSnapshot) -> DailyPicksSnapshot {
+        DailyPicksSnapshot(
+            dayKey: snapshot.dayKey,
+            generatedAt: snapshot.generatedAt,
+            batchIndex: snapshot.batchIndex,
+            isSignedIn: snapshot.isSignedIn,
+            accountMID: snapshot.accountMID,
+            profileSummary: snapshot.profileSummary,
+            todayPicks: snapshot.todayPicks.map(slimmedScoredVideo),
+            growthPicks: snapshot.growthPicks.map(slimmedScoredVideo),
+            hasMeasuredGrowthSnapshots: snapshot.hasMeasuredGrowthSnapshots,
+            regionSections: snapshot.regionSections.map { section in
+                DailyPicksSection(
+                    regionID: section.regionID,
+                    title: section.title,
+                    systemImage: section.systemImage,
+                    affinityScore: section.affinityScore,
+                    isPinned: section.isPinned,
+                    items: section.items.map(slimmedScoredVideo))
+            },
+            degradedSources: snapshot.degradedSources,
+            shownBVIDsToday: snapshot.shownBVIDsToday,
+            hasRemainingCandidates: snapshot.hasRemainingCandidates)
+    }
+
+    private static func slimmedPoolCache(_ pool: DailyPicksDailyPoolCache) -> DailyPicksDailyPoolCache {
+        DailyPicksDailyPoolCache(
+            dayKey: pool.dayKey,
+            fetchedAt: pool.fetchedAt,
+            isSignedIn: pool.isSignedIn,
+            accountMID: pool.accountMID,
+            signals: pool.signals,
+            candidates: pool.candidates.map { candidate in
+                DailyPicksCandidate(
+                    video: slimmedStoredVideo(candidate.video),
+                    tid: candidate.tid,
+                    tname: candidate.tname,
+                    sources: candidate.sources,
+                    rankPosition: candidate.rankPosition,
+                    weeklyIssueTitle: candidate.weeklyIssueTitle,
+                    tags: candidate.tags)
+            },
+            degradedSources: pool.degradedSources)
+    }
+
+    private static func slimmedScoredVideo(_ scored: DailyPicksScoredVideo) -> DailyPicksScoredVideo {
+        DailyPicksScoredVideo(
+            video: slimmedStoredVideo(scored.video),
+            primaryRegionID: scored.primaryRegionID,
+            primaryRegionTitle: scored.primaryRegionTitle,
+            score: scored.score,
+            reasonText: scored.reasonText,
+            sourceLabels: scored.sourceLabels,
+            growthMetric: scored.growthMetric,
+            scoreBreakdown: scored.scoreBreakdown)
+    }
+
+    private static func slimmedStoredVideo(_ video: DailyPicksStoredVideo) -> DailyPicksStoredVideo {
+        guard video.desc != nil else { return video }
+        let item = video.toVideoItem()
+        return DailyPicksStoredVideo(
+            video: VideoItem(
+                bvid: item.bvid, aid: item.aid, title: item.title, pic: item.pic, desc: nil,
+                duration: item.duration, pubdate: item.pubdate, owner: item.owner, stat: item.stat,
+                cid: item.cid, pages: nil, dimension: nil, recommendReason: nil,
+                isChargingExclusive: item.isChargingExclusive))
     }
 }

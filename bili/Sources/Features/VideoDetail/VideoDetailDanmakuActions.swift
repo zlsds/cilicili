@@ -86,7 +86,7 @@ extension VideoDetailViewModel {
         danmakuSegmentTasks.removeAll()
         loadingDanmakuSegments.removeAll()
         loadedDanmakuSegments.removeAll()
-        danmakuSegmentItems.removeAll()
+        clearDanmakuSegments()
         danmakuTask?.cancel()
         let fallbackGeneration = advanceDanmakuLoadGeneration()
         danmakuState = .loading
@@ -95,45 +95,97 @@ extension VideoDetailViewModel {
             defer { self.clearFullDanmakuTaskIfCurrent(generation: fallbackGeneration) }
             do {
                 let rawItems = try await self.api.fetchDanmaku(cid: cid)
-                let sortedItems = await Task.detached(priority: .utility) {
+                var sortedItems = await Task.detached(priority: .utility) {
                     VideoDetailViewModel.sortedDanmakuItems(rawItems)
                 }.value
                 guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation, self.selectedCID == cid,
                     self.isDanmakuEnabled, self.danmakuLoadGeneration == fallbackGeneration
                 else { return }
+                // Sends can complete while the full fallback is fetching or sorting.
+                for segment in self.danmakuSegmentItems.values {
+                    Self.preserveSelfSentDanmaku(from: segment, in: &sortedItems)
+                }
                 self.updateDanmakuItems(sortedItems)
                 self.danmakuState = .loaded
             } catch {
                 guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation, self.selectedCID == cid,
                     self.danmakuLoadGeneration == fallbackGeneration
                 else { return }
-                self.updateDanmakuItems([])
+                self.refreshDanmakuItemsFromSegments()
                 self.danmakuState = .failed(error.localizedDescription)
             }
         }
     }
     func refreshDanmakuItemsFromSegments() { updateDanmakuItems(Self.mergedDanmakuItems(from: danmakuSegmentItems)) }
     nonisolated static func mergedDanmakuItems(from segmentsByIndex: [Int: [DanmakuItem]]) -> [DanmakuItem] {
-        let segmentArrays: [[DanmakuItem]] = segmentsByIndex.keys.sorted().compactMap { key in
-            guard let slice = segmentsByIndex[key], !slice.isEmpty else { return nil }
-            return isSegmentSorted(slice) ? slice : sortedDanmakuItems(slice)
+        let sortedKeys = segmentsByIndex.keys.sorted()
+        var keyedSegments: [(segmentIndex: Int, items: [DanmakuItem])] = []
+        keyedSegments.reserveCapacity(sortedKeys.count)
+        for key in sortedKeys {
+            guard let slice = segmentsByIndex[key], !slice.isEmpty else { continue }
+            let ordered = isSegmentSorted(slice) ? slice : sortedDanmakuItems(slice)
+            keyedSegments.append((segmentIndex: key, items: ordered))
         }
-        guard !segmentArrays.isEmpty else { return [] }
-        let totalItemCount = segmentArrays.reduce(0) { $0 + $1.count }
+        guard !keyedSegments.isEmpty else { return [] }
+        let totalItemCount = keyedSegments.reduce(0) { $0 + $1.items.count }
+
+        if keyedSegments.count == 1 {
+            let only = keyedSegments[0].items
+            if verifiedDisjointSegmentPrefix(for: only, segmentIndex: keyedSegments[0].segmentIndex) != nil {
+                return only
+            }
+            var seen = Set<String>(minimumCapacity: totalItemCount)
+            var merged = [DanmakuItem]()
+            merged.reserveCapacity(totalItemCount)
+            for item in only where seen.insert(item.id).inserted { merged.append(item) }
+            return merged
+        }
+
+        // Fast O(k) check first: only pay the segment-prefix verification pass when segments are
+        // strictly time-disjoint (standard Bilibili 6-minute segments), avoiding extra work on
+        // overlapping inputs.
+        var areTimesDisjoint = true
+        for idx in 0..<(keyedSegments.count - 1) {
+            if let prevLast = keyedSegments[idx].items.last,
+               let nextFirst = keyedSegments[idx + 1].items.first,
+               prevLast.time >= nextFirst.time
+            {
+                areTimesDisjoint = false
+                break
+            }
+        }
+        if areTimesDisjoint {
+            var seenPrefixes = Set<String>()
+            seenPrefixes.reserveCapacity(keyedSegments.count)
+            var allDisjointPrefixed = true
+            for entry in keyedSegments {
+                guard let prefix = verifiedDisjointSegmentPrefix(for: entry.items, segmentIndex: entry.segmentIndex),
+                      seenPrefixes.insert(prefix).inserted
+                else {
+                    allDisjointPrefixed = false
+                    break
+                }
+            }
+            if allDisjointPrefixed {
+                var merged = [DanmakuItem]()
+                merged.reserveCapacity(totalItemCount)
+                for entry in keyedSegments {
+                    merged.append(contentsOf: entry.items)
+                }
+                return merged
+            }
+        }
+
         var seen = Set<String>(minimumCapacity: totalItemCount)
         var merged = [DanmakuItem]()
         merged.reserveCapacity(totalItemCount)
-        if segmentArrays.count == 1 {
-            for item in segmentArrays[0] where seen.insert(item.id).inserted { merged.append(item) }
-            return merged
-        }
-        var cursors = [Int](repeating: 0, count: segmentArrays.count)
+        var cursors = [Int](repeating: 0, count: keyedSegments.count)
         while true {
             var bestSegment = -1
             var bestItem: DanmakuItem?
-            for segmentIdx in segmentArrays.indices {
+            for segmentIdx in keyedSegments.indices {
                 let cursor = cursors[segmentIdx]
-                let segment = segmentArrays[segmentIdx]
+                let segment = keyedSegments[segmentIdx].items
                 guard cursor < segment.count else { continue }
                 let candidate = segment[cursor]
                 if let currentBest = bestItem {
@@ -153,6 +205,45 @@ extension VideoDetailViewModel {
             if seen.insert(item.id).inserted { merged.append(item) }
         }
         return merged
+    }
+    private nonisolated static func verifiedDisjointSegmentPrefix(
+        for sortedItems: [DanmakuItem], segmentIndex: Int
+    ) -> String? {
+        guard let firstID = sortedItems.first?.id else { return nil }
+        let marker = "-seg\(segmentIndex)-"
+        guard let markerRange = firstID.range(of: marker) else { return nil }
+        let prefix = String(firstID[..<markerRange.upperBound])
+        let prefixUTF8 = Array(prefix.utf8)
+        let prefixCount = prefixUTF8.count
+        var previous: DanmakuItem?
+        for item in sortedItems {
+            let idUTF8 = item.id.utf8
+            guard idUTF8.count > prefixCount else { return nil }
+            var idx = idUTF8.startIndex
+            for byte in prefixUTF8 {
+                if idUTF8[idx] != byte { return nil }
+                idx = idUTF8.index(after: idx)
+            }
+            if let prev = previous, prev.time == item.time && prev.id == item.id {
+                return nil
+            }
+            previous = item
+        }
+        return prefix
+    }
+    nonisolated static func danmakuInsertionIndex(for item: DanmakuItem, in sortedItems: [DanmakuItem]) -> Int {
+        var low = 0
+        var high = sortedItems.count
+        while low < high {
+            let mid = (low + high) / 2
+            let existing = sortedItems[mid]
+            if existing.time < item.time || (existing.time == item.time && existing.id < item.id) {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low
     }
     private nonisolated static func isSegmentSorted(_ items: [DanmakuItem]) -> Bool {
         guard items.count > 1 else { return true }
@@ -240,20 +331,21 @@ extension VideoDetailViewModel {
         return sentItem
     }
     func insertSelfSentDanmaku(_ item: DanmakuItem, cid: Int) {
+        guard selectedCID == cid else { return }
         let segmentIndex = danmakuSegmentIndex(for: item.time)
         var existingSegment = danmakuSegmentItems[segmentIndex] ?? []
-        if !existingSegment.contains(where: { $0.id == item.id }) {
-            existingSegment.append(item)
-            danmakuSegmentItems[segmentIndex] = sortedDanmakuItems(existingSegment)
+        let segInsertIdx = Self.danmakuInsertionIndex(for: item, in: existingSegment)
+        let alreadyInSegment = (segInsertIdx < existingSegment.count && existingSegment[segInsertIdx].id == item.id)
+        if !alreadyInSegment {
+            existingSegment.insert(item, at: segInsertIdx)
+            replaceDanmakuSegment(existingSegment, at: segmentIndex)
         }
-        if didFallbackToFullDanmakuLoad {
-            var merged = danmakuItems
-            if !merged.contains(where: { $0.id == item.id }) {
-                merged.append(item)
-                updateDanmakuItems(sortedDanmakuItems(merged))
-            }
-        } else {
-            refreshDanmakuItemsFromSegments()
+        let mergedInsertIdx = Self.danmakuInsertionIndex(for: item, in: danmakuItems)
+        let alreadyInMerged = (mergedInsertIdx < danmakuItems.count && danmakuItems[mergedInsertIdx].id == item.id)
+        if !alreadyInMerged {
+            var nextItems = danmakuItems
+            nextItems.insert(item, at: mergedInsertIdx)
+            updateDanmakuItems(nextItems)
         }
         if danmakuState == .idle { danmakuState = .loaded }
         let fallbackCache = didFallbackToFullDanmakuLoad
@@ -262,48 +354,111 @@ extension VideoDetailViewModel {
                 item, for: cid, segmentIndex: fallbackCache ? 0 : segmentIndex)
         }
     }
-    func loadDanmakuSegment(cid: Int, segmentIndex: Int, generation: Int) {
-        guard danmakuLoadGeneration == generation else { return }
-        if let offlineItems = OfflineVideoCacheStore.shared.loadDanmakuSegment(cid: cid, segmentIndex: segmentIndex) {
-            let sorted = Self.sortedDanmakuItems(offlineItems)
-            let selfSent = (danmakuSegmentItems[segmentIndex] ?? []).filter(\.isSelfSent)
-            danmakuSegmentItems[segmentIndex] = selfSent.isEmpty ? sorted : Self.sortedDanmakuItems(sorted + selfSent)
-            loadedDanmakuSegments.insert(segmentIndex)
-            refreshDanmakuItemsFromSegments()
-            danmakuState = .loaded
+    private nonisolated static func preserveSelfSentDanmaku(
+        from segment: [DanmakuItem], in sorted: inout [DanmakuItem]
+    ) {
+        for own in segment where own.isSelfSent {
+            let index = danmakuInsertionIndex(for: own, in: sorted)
+            if index == sorted.count || sorted[index].id != own.id { sorted.insert(own, at: index) }
+        }
+    }
+    var danmakuSegmentContentRevision: UInt64 {
+        VideoDetailDanmakuMergeState.forViewModel(self).danmakuSegmentContentRevision
+    }
+    // All segment writes, including same-size replacements and evictions, invalidate snapshots.
+    func replaceDanmakuSegment(_ items: [DanmakuItem]?, at index: Int) {
+        danmakuSegmentItems[index] = items
+        VideoDetailDanmakuMergeState.forViewModel(self).danmakuSegmentContentRevision += 1
+    }
+    private func clearDanmakuSegments() {
+        let state = VideoDetailDanmakuMergeState.forViewModel(self)
+        state.cancelPendingTrim()
+        danmakuSegmentItems.removeAll()
+        state.danmakuSegmentContentRevision += 1
+    }
+    struct DanmakuSegmentMerge {
+        let cid: Int?
+        let generation: Int
+        let revision: UInt64
+        let task: Task<[DanmakuItem], Never>
+    }
+    func beginDanmakuSegmentMerge() -> DanmakuSegmentMerge {
+        let capturedRevision = danmakuSegmentContentRevision
+        let snapshot = danmakuSegmentItems
+        return DanmakuSegmentMerge(
+            cid: selectedCID, generation: danmakuLoadGeneration, revision: capturedRevision,
+            task: Task.detached(priority: .utility) {
+                VideoDetailViewModel.mergedDanmakuItems(from: snapshot)
+            })
+    }
+    func publishDanmakuSegmentMerge(_ initial: DanmakuSegmentMerge) async {
+        var merge = initial
+        while !Task.isCancelled {
+            let merged = await merge.task.value
+            guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation, isDanmakuEnabled,
+                !didFallbackToFullDanmakuLoad, selectedCID == merge.cid, danmakuLoadGeneration == merge.generation
+            else { return }
+            let state = VideoDetailDanmakuMergeState.forViewModel(self)
+            if state.publishedRevision == state.danmakuSegmentContentRevision { return }
+            guard danmakuSegmentContentRevision == merge.revision else {
+                merge = beginDanmakuSegmentMerge()
+                continue
+            }
+            state.publishedRevision = merge.revision
+            updateDanmakuItems(merged)
             return
         }
+    }
+    func loadDanmakuSegment(cid: Int, segmentIndex: Int, generation: Int) {
+        guard danmakuLoadGeneration == generation, danmakuSegmentTasks[segmentIndex] == nil else { return }
+        let offlineSegmentURL: URL? = {
+            let store = OfflineVideoCacheStore.shared
+            guard let entry = store.entries.first(where: { $0.cid == cid && $0.status == .completed }) else {
+                return nil
+            }
+            return store.danmakuSegmentURL(for: entry, segmentIndex: segmentIndex)
+        }()
         loadingDanmakuSegments.insert(segmentIndex)
         let task = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             defer { self.clearDanmakuSegmentTaskIfCurrent(segmentIndex: segmentIndex, generation: generation) }
             do {
-                let result = try await self.api.fetchDanmakuSegmentWithState(cid: cid, segmentIndex: segmentIndex)
+                let rawItems: [DanmakuItem]
+                let isClosedByOwner: Bool
+                if let offlineSegmentURL,
+                   let offlineItems = await Task.detached(priority: .utility) { () -> [DanmakuItem]? in
+                       guard let data = try? Data(contentsOf: offlineSegmentURL),
+                             let records = try? JSONDecoder().decode([OfflineDanmakuRecord].self, from: data)
+                       else { return nil }
+                       return records.map { $0.toDanmakuItem() }
+                   }.value
+                {
+                    rawItems = offlineItems
+                    isClosedByOwner = false
+                } else {
+                    let result = try await self.api.fetchDanmakuSegmentWithState(cid: cid, segmentIndex: segmentIndex)
+                    rawItems = result.items
+                    isClosedByOwner = result.isClosedByOwner
+                }
                 guard self.canApplyDanmakuSegment(cid: cid, segmentIndex: segmentIndex, generation: generation) else {
                     return
                 }
-                let existingSegmentsSnapshot = self.danmakuSegmentItems
-                let existingKeysAndCounts = existingSegmentsSnapshot.mapValues(\.count)
-                let selfSent = (existingSegmentsSnapshot[segmentIndex] ?? []).filter(\.isSelfSent)
-                let (finalSegment, premerged) = await Task.detached(priority: .utility) {
-                    let sorted = VideoDetailViewModel.sortedDanmakuItems(result.items)
-                    let combined = selfSent.isEmpty ? sorted : VideoDetailViewModel.sortedDanmakuItems(sorted + selfSent)
-                    var candidateSegments = existingSegmentsSnapshot
-                    candidateSegments[segmentIndex] = combined
-                    let merged = VideoDetailViewModel.mergedDanmakuItems(from: candidateSegments)
-                    return (combined, merged)
+                var sorted = await Task.detached(priority: .utility) {
+                    VideoDetailViewModel.sortedDanmakuItems(rawItems)
                 }.value
                 guard self.canApplyDanmakuSegment(cid: cid, segmentIndex: segmentIndex, generation: generation) else {
                     return
                 }
-                let snapshotStillMatches = self.danmakuSegmentItems.mapValues(\.count) == existingKeysAndCounts
-                if result.isClosedByOwner { self.isDanmakuClosedByOwner = true }
-                self.danmakuSegmentItems[segmentIndex] = finalSegment
+                // Commit only this segment before merging. A completed merge never writes back a snapshot.
+                Self.preserveSelfSentDanmaku(from: self.danmakuSegmentItems[segmentIndex] ?? [], in: &sorted)
+                if isClosedByOwner { self.isDanmakuClosedByOwner = true }
+                self.replaceDanmakuSegment(sorted, at: segmentIndex)
                 self.loadedDanmakuSegments.insert(segmentIndex)
-                if snapshotStillMatches {
-                    self.updateDanmakuItems(premerged)
-                } else {
-                    self.refreshDanmakuItemsFromSegments()
+                VideoDetailDanmakuMergeState.forViewModel(self).cancelPendingTrim()
+                let merge = self.beginDanmakuSegmentMerge()
+                await self.publishDanmakuSegmentMerge(merge)
+                guard self.canApplyDanmakuSegment(cid: cid, segmentIndex: segmentIndex, generation: generation) else {
+                    return
                 }
                 self.danmakuState = .loaded
             } catch {
@@ -351,9 +506,19 @@ extension VideoDetailViewModel {
         let retainedRange = retainedDanmakuSegmentRange(around: segmentIndex)
         let removableSegments = danmakuSegmentItems.keys.filter { !retainedRange.contains($0) }
         guard !removableSegments.isEmpty else { return }
-        removableSegments.forEach { danmakuSegmentItems[$0] = nil }
+        removableSegments.forEach { replaceDanmakuSegment(nil, at: $0) }
         loadedDanmakuSegments.subtract(removableSegments)
-        refreshDanmakuItemsFromSegments()
+        let trimState = VideoDetailDanmakuMergeState.forViewModel(self)
+        trimState.cancelPendingTrim()
+        if danmakuSegmentItems.isEmpty {
+            updateDanmakuItems([])
+            return
+        }
+        let merge = beginDanmakuSegmentMerge()
+        trimState.trimTask = Task(priority: .utility) { [weak self] in
+            await self?.publishDanmakuSegmentMerge(merge)
+            if !Task.isCancelled { trimState.trimTask = nil }
+        }
     }
     func retainedDanmakuSegmentRange(around segmentIndex: Int) -> ClosedRange<Int> {
         isDanmakuUnderPlaybackLoad
@@ -433,7 +598,7 @@ extension VideoDetailViewModel {
         advanceDanmakuLoadGeneration()
         loadedDanmakuSegments.removeAll()
         loadingDanmakuSegments.removeAll()
-        danmakuSegmentItems.removeAll()
+        clearDanmakuSegments()
         didFallbackToFullDanmakuLoad = false
         lastDanmakuScheduleKey = nil
         isDanmakuUnderPlaybackLoad = false
@@ -1173,5 +1338,23 @@ struct DanmakuAutoGrowingTextView: UIViewRepresentable {
             textView.invalidateIntrinsicContentSize()
             if parent.text != current { parent.text = current }
         }
+    }
+}
+
+@MainActor
+private final class VideoDetailDanmakuMergeState {
+    private static let table = NSMapTable<AnyObject, VideoDetailDanmakuMergeState>.weakToStrongObjects()
+    static func forViewModel(_ viewModel: VideoDetailViewModel) -> VideoDetailDanmakuMergeState {
+        if let existing = table.object(forKey: viewModel) { return existing }
+        let created = VideoDetailDanmakuMergeState()
+        table.setObject(created, forKey: viewModel)
+        return created
+    }
+    var danmakuSegmentContentRevision: UInt64 = 0
+    var publishedRevision: UInt64?
+    var trimTask: Task<Void, Never>?
+    func cancelPendingTrim() {
+        trimTask?.cancel()
+        trimTask = nil
     }
 }

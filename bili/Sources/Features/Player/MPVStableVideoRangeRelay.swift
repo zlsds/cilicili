@@ -3,6 +3,7 @@ import Network
 import os
 import QuartzCore
 import Security
+import Synchronization
 
 /// Feature gate for the MPV video-only stable HTTP Range relay.
 /// Default is ON; can be disabled via UserDefaults key `storageKey`.
@@ -115,6 +116,108 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
     }
 }
 
+nonisolated struct MPVRelayHealthLeg: Sendable {
+    let url: URL
+    let scope: PlaybackCDNRouteHealthScope
+
+    enum Outcome: Sendable {
+        case delivered
+        case upstreamError(Error)
+    }
+
+    func verdict(
+        _ outcome: Outcome, current: PlaybackCDNRouteHealthScope, offline: Bool, cancelled: Bool
+    ) -> Bool? {
+        guard !cancelled, !offline, scope == current else { return nil }
+        switch outcome {
+        case .delivered: return true
+        case .upstreamError(let error):
+            guard let urlError = error as? URLError else { return nil }
+            switch urlError.code {
+            case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost, .dnsLookupFailed:
+                return false
+            default: return nil
+            }
+        }
+    }
+}
+
+/// One per downstream GET. Only upstream reads can report failures. Validator,
+/// loopback writes and switching to another declared host never enter this path.
+nonisolated final class MPVRelayHealthTransport: HLSRemoteRangeTransport {
+    let upstream: any HLSRemoteRangeTransport
+    private struct Attempt: Sendable {
+        let leg: MPVRelayHealthLeg
+        let probeBytes = OSAllocatedUnfairLock(initialState: 0)
+    }
+    private let active = OSAllocatedUnfairLock<Attempt?>(initialState: nil)
+    private let record: (@Sendable (MPVRelayHealthLeg, MPVRelayHealthLeg.Outcome) -> Void)?
+
+    init(upstream: any HLSRemoteRangeTransport,
+         record: (@Sendable (MPVRelayHealthLeg, MPVRelayHealthLeg.Outcome) -> Void)? = nil) {
+        self.upstream = upstream
+        self.record = record
+    }
+
+    func start(request: URLRequest) -> any HLSRemoteRangeTransportStream {
+        let attempt = request.url.map { Attempt(leg: MPVRelayHealthLeg(url: $0, scope: .current())) }
+        active.withLock { $0 = attempt }
+        let stream = upstream.start(request: request)
+        guard let attempt else { return stream }
+        return Stream(upstream: stream, probeBytes: record == nil ? attempt.probeBytes : nil,
+                      failure: { [record] in record?(attempt.leg, .upstreamError($0)) })
+    }
+
+    // Anchor attempts are sequential. A validated header alone cannot establish delivery:
+    // the probe may have returned on its drain deadline without receiving the byte.
+    func probeLeg(url: URL, requiresDelivery: Bool) -> MPVRelayHealthLeg? {
+        guard let attempt = active.withLock({ $0 }), attempt.leg.url == url,
+              !requiresDelivery || attempt.probeBytes.withLock({ $0 == 1 }) else { return nil }
+        return attempt.leg
+    }
+
+    func verifiedDelivery(url: URL, epoch: UInt64) {
+        guard let leg = active.withLock({ $0?.leg }), leg.url == url, leg.scope.networkGeneration == epoch else { return }
+        record?(leg, .delivered)
+    }
+
+    private struct Stream: HLSRemoteRangeTransportStream {
+        let upstream: any HLSRemoteRangeTransportStream
+        let probeBytes: OSAllocatedUnfairLock<Int>?
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let failure: @Sendable (Error) -> Void
+
+        func response() async throws -> URLResponse {
+            do { return try await upstream.response() }
+            catch {
+                if !cancelled.withLock({ $0 }) { failure(error) }
+                throw error
+            }
+        }
+
+        var chunks: AsyncThrowingStream<Data, Error> {
+            // Pull one chunk at a time, retaining the handler's backpressure and cancellation.
+            let source = upstream.chunks
+            return AsyncThrowingStream(unfolding: {
+                var iterator = source.makeAsyncIterator()
+                do {
+                    let data = try await iterator.next()
+                    if let data { probeBytes?.withLock { $0 += data.count } }
+                    return data
+                } catch {
+                    if !cancelled.withLock({ $0 }) { failure(error) }
+                    throw error
+                }
+            })
+        }
+
+        func cancel() {
+            cancelled.withLock { $0 = true }
+            upstream.cancel()
+        }
+    }
+}
+
 /// Minimal video-only loopback HTTP Range relay for MPV.
 /// Reuses `HLSLoopbackEndpointPolicy`, `HLSProxyRequest`, `HLSProxyHTTPResponseBuilder`, `HTTPByteRange`,
 /// `HLSRemoteRangeStreamer.streamResilient`, `HLSRemoteRangeSystemTransport`, `HLSRemoteObjectIdentityValidator`,
@@ -126,7 +229,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     private let upstreamHeaders: [String: String]
     private let listener: NWListener
     private let queue: DispatchQueue
-    private let transport: any HLSRemoteRangeTransport
+    private let transport: MPVRelayHealthTransport
     private let ownedTransport: MPVRelayRangeTransport?
 
     /// Immutable identity pinned once from the approved anchor URL before exposing the local relay URL.
@@ -190,6 +293,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         var invalidCandidateEpochs: [URL: UInt64] = [:]
     }
     private let localPaceMeter = HLSTransferPaceMeter()
+    private let hasSessionResumes = Atomic<Bool>(false)
     private let stateLock = OSAllocatedUnfairLock(initialState: State())
 
     init(
@@ -205,11 +309,11 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         self.listener = try NWListener(using: HLSLoopbackEndpointPolicy.tcpListenerParameters(), on: .any)
         self.queue = DispatchQueue(label: "cc.bili.mpv-range-relay", qos: .userInitiated)
         if let transport {
-            self.transport = transport
+            self.transport = MPVRelayHealthTransport(upstream: transport)
             self.ownedTransport = nil
         } else {
             let relayTransport = MPVRelayRangeTransport()
-            self.transport = relayTransport
+            self.transport = MPVRelayHealthTransport(upstream: relayTransport)
             self.ownedTransport = relayTransport
         }
         let primaryCDN = Self.strictCDNHostLabel(for: scope.approvedURLs.first?.host)
@@ -239,6 +343,19 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         Task { @MainActor in
             PlayerMetricsLog.record(.manifestStage, metricsID: metricsID, message: message)
         }
+    }
+
+    private func recordRouteHealth(
+        _ leg: MPVRelayHealthLeg, _ outcome: MPVRelayHealthLeg.Outcome,
+        isStartup: Bool = false, startupMilliseconds: Int? = nil
+    ) {
+        guard let succeeded = leg.verdict(
+            outcome, current: .current(), offline: NetworkPathSnapshot.shared.networkUnavailable == true,
+            cancelled: Task.isCancelled || stateLock.withLock({ $0.isClosed }))
+        else { return }
+        PlaybackCDNRouteHealthStore.shared.record(
+            url: leg.url, scope: leg.scope, succeeded: succeeded, isStartup: isStartup,
+            slowStartup: (startupMilliseconds ?? 0) >= 900, startupMilliseconds: startupMilliseconds)
     }
 
     static func fallbackReasonCategory(for error: Error?) -> String {
@@ -726,11 +843,16 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 }
                 state.totalSessionResumes += 1
                 state.telemetry.resumes += 1
+                self.hasSessionResumes.store(true, ordering: .relaxed)
                 return true
             }
         }
+        let healthTransport = MPVRelayHealthTransport(upstream: transport.upstream) { [weak self] leg, outcome in
+            self?.recordRouteHealth(leg, outcome)
+        }
         let markSticky: @Sendable (URL, UInt64, UInt64) -> Void = { [weak self] verifiedURL, legEpoch, legSequence in
             guard let self, approvedSet.contains(verifiedURL) else { return }
+            healthTransport.verifiedDelivery(url: verifiedURL, epoch: legEpoch)
             let latestEpoch = NetworkPathSnapshot.shared.networkGeneration
             self.stateLock.withLock { state in
                 guard !state.isClosed,
@@ -772,13 +894,19 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             }
         }
         let recordSustained: @Sendable (Int64) -> Void = { [weak self] bytes in
-            guard let self, bytes >= MPVStableVideoRangeRelayPolicy.stableProgressResetBytes else { return }
+            guard let self,
+                  self.hasSessionResumes.load(ordering: .relaxed),
+                  bytes >= MPVStableVideoRangeRelayPolicy.stableProgressResetBytes
+            else { return }
             let now = CACurrentMediaTime()
             self.stateLock.withLock { state in
                 guard !state.isClosed, state.totalSessionResumes > 0,
                       now - state.lastReplenishAt >= MPVStableVideoRangeRelayPolicy.budgetReplenishCooldownSeconds
                 else { return }
                 state.totalSessionResumes -= 1
+                if state.totalSessionResumes == 0 {
+                    self.hasSessionResumes.store(false, ordering: .relaxed)
+                }
                 state.lastReplenishAt = now
                 state.telemetry.replenishes += 1
             }
@@ -816,7 +944,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 cacheLimit: 0,
                 closesConnection: true,
                 paceMeter: localPaceMeter,
-                transport: transport,
+                transport: healthTransport,
                 identityPolicy: policy)
         } catch HLSRangeStreamError.responseAlreadyStarted {
             stateLock.withLock { $0.telemetry.streamAbortCount += 1 }
@@ -836,30 +964,55 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
 
         let primaryBudget = deadlineAt - CACurrentMediaTime()
         guard primaryBudget > 0.05 else { return ProbeResult(failureCategory: "timeout") }
-        let primaryOutcome = await probeSingle(url: primaryURL, timeoutSeconds: primaryBudget)
+        let backupURL = scope.isAutomaticSelection
+            ? scope.approvedURLs.dropFirst().first(where: { $0 != primaryURL && DASHAudioRecovery.accepts($0) })
+            : nil
+        // Reserve backup probe + listener bind headroom when an automatic backup candidate exists
+        // so a primary SYN/TLS timeout can still try the backup inside the 2.5s startup deadline.
+        let primaryTimeout: TimeInterval =
+            (backupURL != nil && primaryBudget > 1.2 + MPVStableVideoRangeRelayPolicy.minimumBackupProbeRemainingSeconds)
+            ? min(primaryBudget, 1.35)
+            : primaryBudget
+        let primaryStart = CACurrentMediaTime()
+        let primaryOutcome = await probeSingle(url: primaryURL, timeoutSeconds: primaryTimeout)
         switch primaryOutcome {
         case .success(let descriptor):
+            let elapsedMs = Int(((CACurrentMediaTime() - primaryStart) * 1_000).rounded())
+            if let leg = transport.probeLeg(url: primaryURL, requiresDelivery: true) {
+                recordRouteHealth(leg, .delivered, isStartup: true, startupMilliseconds: elapsedMs)
+            }
             return ProbeResult(descriptor: descriptor, rejectedPrimaryURL: nil, failureCategory: "none", backupState: "none")
         case .failure(let error, let isDeterministicIdentity):
             if isDeterministicIdentity {
                 stateLock.withLock { $0.telemetry.validatorRejects += 1 }
             }
             let primaryCategory = isDeterministicIdentity ? "deterministicIdentity" : Self.fallbackReasonCategory(for: error)
+            if !isDeterministicIdentity, let leg = transport.probeLeg(url: primaryURL, requiresDelivery: false) {
+                recordRouteHealth(leg, .upstreamError(error), isStartup: true)
+            }
             let isClosed = stateLock.withLock { $0.isClosed }
+            let remaining = deadlineAt - CACurrentMediaTime()
             guard scope.isAutomaticSelection,
                   !Task.isCancelled,
                   !isClosed,
-                  Self.canProbeBackupAfterPrimaryFailure(error: error, isCancelled: Task.isCancelled || isClosed),
-                  let backupURL = scope.approvedURLs.dropFirst().first(where: { $0 != primaryURL && DASHAudioRecovery.accepts($0) })
+                  remaining >= MPVStableVideoRangeRelayPolicy.minimumBackupProbeRemainingSeconds,
+                  Self.canProbeBackupAfterPrimaryFailure(
+                      error: error, isCancelled: Task.isCancelled || isClosed, remainingBudget: remaining),
+                  let backupURL
             else { return ProbeResult(failureCategory: primaryCategory) }
 
-            let remaining = deadlineAt - CACurrentMediaTime()
-            guard remaining >= MPVStableVideoRangeRelayPolicy.minimumBackupProbeRemainingSeconds else {
-                return ProbeResult(failureCategory: primaryCategory)
-            }
+            let backupStart = CACurrentMediaTime()
             let backupOutcome = await probeSingle(url: backupURL, timeoutSeconds: remaining)
             guard case .success(let backupDescriptor) = backupOutcome else {
+                if case .failure(let backupError, false) = backupOutcome,
+                   let leg = transport.probeLeg(url: backupURL, requiresDelivery: false) {
+                    recordRouteHealth(leg, .upstreamError(backupError), isStartup: true)
+                }
                 return ProbeResult(failureCategory: primaryCategory, backupState: "fail")
+            }
+            let backupElapsedMs = Int(((CACurrentMediaTime() - backupStart) * 1_000).rounded())
+            if let leg = transport.probeLeg(url: backupURL, requiresDelivery: true) {
+                recordRouteHealth(leg, .delivered, isStartup: true, startupMilliseconds: backupElapsedMs)
             }
             return ProbeResult(
                 descriptor: backupDescriptor,
@@ -926,10 +1079,14 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         }
     }
 
-    /// Permits one sequential backup anchor probe only after a prompt terminal route failure
-    /// or unqualified object identity. Never on cancellation, auth/rate-limit (401/403/429),
-    /// timeouts, or TLS/certificate failures.
-    static func canProbeBackupAfterPrimaryFailure(error: Error, isCancelled: Bool) -> Bool {
+    /// Permits one sequential backup anchor probe after a prompt terminal route failure,
+    /// unqualified object identity, or `.timedOut` when sufficient preflight budget remains.
+    /// Never on cancellation, auth/rate-limit (401/403/429), or TLS/certificate failures.
+    static func canProbeBackupAfterPrimaryFailure(
+        error: Error,
+        isCancelled: Bool,
+        remainingBudget: TimeInterval = MPVStableVideoRangeRelayPolicy.minimumBackupProbeRemainingSeconds
+    ) -> Bool {
         if isCancelled || error is CancellationError { return false }
         if error is HLSRemoteDeterministicIdentityError { return true }
         if let failure = error as? HLSBridgeRemoteFailure {
@@ -939,6 +1096,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             switch failure.category {
             case .rangeUnsupported, .invalidResponse, .serverUnavailable:
                 return true
+            case .timeout:
+                return remainingBudget >= MPVStableVideoRangeRelayPolicy.minimumBackupProbeRemainingSeconds
             default:
                 return false
             }
@@ -947,8 +1106,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         guard ns.domain == NSURLErrorDomain else { return false }
         guard let code = URLError.Code(rawValue: ns.code) as URLError.Code? else { return false }
         switch code {
+        case .timedOut:
+            return remainingBudget >= MPVStableVideoRangeRelayPolicy.minimumBackupProbeRemainingSeconds
         case .cancelled,
-             .timedOut,
              .secureConnectionFailed,
              .serverCertificateHasBadDate,
              .serverCertificateUntrusted,
@@ -1228,6 +1388,27 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
             state.entries.removeValue(forKey: ObjectIdentifier(task))
         }
         removed?.handler.cancelStream()
+    }
+
+    /// Immediately cycles the shared `URLSession` and tears down dead-interface tasks via
+    /// `invalidateAndCancel()` outside `stateLock` so Wi-Fi<->5G transitions recover promptly.
+    nonisolated func invalidateForNetworkTransition() {
+        let currentEpoch = NetworkPathSnapshot.shared.networkGeneration
+        let replacement = makeSession()
+        let retired: (session: URLSession?, entries: [TaskEntry]) = stateLock.withLock { state in
+            let oldSession = state.session
+            let oldEntries = Array(state.entries.values)
+            state.session = replacement
+            state.sessionEpoch = currentEpoch
+            state.entries.removeAll(keepingCapacity: false)
+            state.lastPreconnectAtByOrigin.removeAll(keepingCapacity: false)
+            return (oldSession, oldEntries)
+        }
+        let transitionError = URLError(.networkConnectionLost)
+        for entry in retired.entries {
+            entry.handler.complete(error: transitionError)
+        }
+        retired.session?.invalidateAndCancel()
     }
 
     func urlSession(

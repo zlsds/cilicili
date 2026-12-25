@@ -74,8 +74,21 @@ nonisolated struct PlaybackCDNRouteHealthScope: Equatable, Sendable {
     }
 
     var key: String { "\(networkClass)|\(protocolFamily)|\(networkGeneration)" }
+    var persistentKey: String { "\(networkClass)|\(protocolFamily)" }
     var isUnknown: Bool { networkClass == "unknown" }
     func isCurrent() -> Bool { self == Self.current() }
+
+    static func persistentScopeKey(from rawScopeKey: String) -> String {
+        let parts = rawScopeKey.split(separator: "|", omittingEmptySubsequences: false)
+        guard parts.count >= 2 else { return rawScopeKey }
+        return "\(parts[0])|\(parts[1])"
+    }
+
+    static func parsedGeneration(fromScopeKey rawScopeKey: String) -> UInt64 {
+        let parts = rawScopeKey.split(separator: "|", omittingEmptySubsequences: false)
+        guard parts.count >= 3, let generation = UInt64(parts[2]) else { return 0 }
+        return generation
+    }
 }
 
 nonisolated struct PlaybackCDNRouteHealthSummary: Equatable, Sendable {
@@ -109,6 +122,9 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
     static let maxSamplesPerHost = 40
     static let maxHosts = 256
     private(set) var samplesByKey: [String: [PlaybackCDNRouteHealthSample]] = [:]
+    // Only samplesByKey and stickyPrimaryByScope describe measurements on this live path.
+    // Keep prior launches separate even when their generation numbers happen to match.
+    private(set) var historicalSamplesByKey: [String: [PlaybackCDNRouteHealthSample]] = [:]
     private(set) var stickyPrimaryByScope: [String: String] = [:]
 
     enum CodingKeys: String, CodingKey { case samplesByKey, stickyPrimaryByScope }
@@ -328,6 +344,78 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
     private static func key(host: String, scope: PlaybackCDNRouteHealthScope) -> String {
         "\(scope.key)|\(host.lowercased())"
     }
+
+    /// Produces a generation-free disk representation keyed by `networkClass|protocolFamily`
+    /// so cross-launch JSON entries never collide with or orphan in-memory `networkGeneration` epochs.
+    func persistedForDisk(now: Date = Date()) -> PlaybackCDNRouteHealthModel {
+        var persisted = PlaybackCDNRouteHealthModel()
+        var mergedSamples: [String: [PlaybackCDNRouteHealthSample]] = [:]
+        let allSamples = historicalSamplesByKey.merging(samplesByKey, uniquingKeysWith: +)
+        for (rawKey, samples) in allSamples {
+            let parts = rawKey.split(separator: "|", omittingEmptySubsequences: false)
+            let persistentKey: String
+            if parts.count >= 4 {
+                let host = parts[3...].joined(separator: "|")
+                persistentKey = "\(parts[0])|\(parts[1])|\(host)"
+            } else if parts.count == 3 {
+                persistentKey = rawKey
+            } else {
+                continue
+            }
+            let valid = samples.filter {
+                now.timeIntervalSince($0.recordedAt) <= Self.sampleTTL && $0.recordedAt <= now.addingTimeInterval(120)
+            }
+            guard !valid.isEmpty else { continue }
+            mergedSamples[persistentKey, default: []].append(contentsOf: valid)
+        }
+        for (persistentKey, combined) in mergedSamples {
+            let sorted = combined.sorted { $0.recordedAt < $1.recordedAt }
+            var deduped: [PlaybackCDNRouteHealthSample] = []
+            deduped.reserveCapacity(min(sorted.count, Self.maxSamplesPerHost))
+            for sample in sorted where deduped.last != sample {
+                deduped.append(sample)
+            }
+            if deduped.count > Self.maxSamplesPerHost {
+                deduped.removeFirst(deduped.count - Self.maxSamplesPerHost)
+            }
+            persisted.samplesByKey[persistentKey] = deduped
+        }
+        if persisted.samplesByKey.count > Self.maxHosts {
+            let excess = persisted.samplesByKey.count - Self.maxHosts
+            let oldestKeys = persisted.samplesByKey.sorted {
+                ($0.value.last?.recordedAt ?? .distantPast) < ($1.value.last?.recordedAt ?? .distantPast)
+            }.prefix(excess).map(\.key)
+            for key in oldestKeys { persisted.samplesByKey.removeValue(forKey: key) }
+        }
+        var bestStickyByPersistentScope: [String: (generation: UInt64, host: String)] = [:]
+        for (rawScopeKey, host) in stickyPrimaryByScope {
+            let persistentScope = PlaybackCDNRouteHealthScope.persistentScopeKey(from: rawScopeKey)
+            let generation = PlaybackCDNRouteHealthScope.parsedGeneration(fromScopeKey: rawScopeKey)
+            if let existing = bestStickyByPersistentScope[persistentScope], existing.generation > generation {
+                continue
+            }
+            bestStickyByPersistentScope[persistentScope] = (generation, host)
+        }
+        for (persistentScope, entry) in bestStickyByPersistentScope {
+            persisted.stickyPrimaryByScope[persistentScope] = entry.host
+        }
+        return persisted
+    }
+
+    /// A network class and address family cannot identify the current Wi-Fi or cellular path.
+    /// Restore history for persistence only. A sticky promotion must be earned again on this path.
+    func rehydratedFromDisk(networkGeneration: UInt64 = 0, now: Date = Date()) -> PlaybackCDNRouteHealthModel {
+        let normalized = persistedForDisk(now: now)
+        var hydrated = PlaybackCDNRouteHealthModel()
+        for (persistentKey, samples) in normalized.samplesByKey {
+            let parts = persistentKey.split(separator: "|", omittingEmptySubsequences: false)
+            guard parts.count >= 3 else { continue }
+            let host = parts[2...].joined(separator: "|")
+            let sessionKey = "\(parts[0])|\(parts[1])|\(networkGeneration)|\(host)"
+            hydrated.historicalSamplesByKey[sessionKey] = samples
+        }
+        return hydrated
+    }
 }
 
 nonisolated enum PlaybackCDNEffectiveSelection {
@@ -430,6 +518,7 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
         slowStartup: Bool = false, buffered: Bool = false, startupMilliseconds: Int? = nil, now: Date = Date()
     ) {
         guard let host else { return }
+        guard NetworkPathSnapshot.shared.networkUnavailable != true else { return }
         loadStoreIfNeeded()
         lock.withLock {
             model.record(
@@ -507,7 +596,7 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
         if let data = try? Data(contentsOf: storeURL),
             let loaded = try? JSONDecoder().decode(PlaybackCDNRouteHealthModel.self, from: data)
         {
-            loadedModel = loaded
+            loadedModel = loaded.rehydratedFromDisk(networkGeneration: NetworkPathSnapshot.shared.networkGeneration)
         } else {
             loadedModel = nil
         }
@@ -549,9 +638,10 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
             return model
         }
         guard let snapshot else { return }
+        let diskSnapshot = snapshot.persistedForDisk()
         try? FileManager.default.createDirectory(
             at: storeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? JSONEncoder().encode(snapshot).write(to: storeURL, options: .atomic)
+        try? JSONEncoder().encode(diskSnapshot).write(to: storeURL, options: .atomic)
     }
 
     private func schedulePersist() {

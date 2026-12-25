@@ -104,6 +104,8 @@ struct UploaderOpusCategoryBucket: Equatable {
     private var ownBangumiPage = 0
     private var isLoadingSpaceOverview = false
     private var videoCoverPrefetchTask: Task<Void, Never>?
+    private var videoCoverPrefetchProfile: HomeFeedCoverPrefetchProfile?
+    private var isVideosSectionActive = true
     private var page = 1
     private var videoCursor: UploaderVideoPageCursor?
     private var dynamicOffset: String?
@@ -322,10 +324,12 @@ struct UploaderOpusCategoryBucket: Equatable {
             ownBangumiListState = .loaded
         } catch { if canApplyResponse { ownBangumiListState = .failed(error.localizedDescription) } }
     }
-    func loadMoreOwnBangumiIfNeeded(seasonID: Int?) async {
-        guard seasonID != nil, seasonID == ownBangumiItems.last?.seasonID, ownBangumiLoadMoreState == .idle else {
-            return
-        }
+    func loadMoreOwnBangumiIfNeeded(seasonID: Int?, prefetchWindow: Int = 6) async {
+        let effectiveWindow = max(6, prefetchWindow)
+        guard let seasonID, ownBangumiLoadMoreState == .idle,
+            let index = ownBangumiItems.lastIndex(where: { $0.seasonID == seasonID }),
+            index >= max(0, ownBangumiItems.count - effectiveWindow)
+        else { return }
         await loadMoreOwnBangumi()
     }
     func loadMoreOwnBangumi() async {
@@ -347,13 +351,28 @@ struct UploaderOpusCategoryBucket: Equatable {
             ownBangumiLoadMoreState = .idle
         } catch { if canApplyResponse { ownBangumiLoadMoreState = .failed(error.localizedDescription) } }
     }
+    func setVideosSectionActive(_ isActive: Bool) {
+        isVideosSectionActive = isActive
+    }
+    func updateVideoCoverPrefetchProfile(_ profile: HomeFeedCoverPrefetchProfile) {
+        guard videoCoverPrefetchProfile != profile else { return }
+        videoCoverPrefetchProfile = profile
+        let currentVideos = activeSubmissionVideos
+        if !currentVideos.isEmpty {
+            scheduleVideoCoverPrefetch(for: currentVideos)
+        }
+    }
     func loadVideosIfNeeded() async {
         guard isCurrentViewerContext else { return }
-        async let categoriesTask: Void = loadSubmissionCategoriesIfNeeded()
-        if state != .loaded && !state.isLoading {
+        if isVideosSectionActive {
+            async let categoriesTask: Void = loadSubmissionCategoriesIfNeeded()
+            if state != .loaded && !state.isLoading {
+                await refresh(bypassCache: false)
+            }
+            _ = await categoriesTask
+        } else if state != .loaded && !state.isLoading {
             await refresh(bypassCache: false)
         }
-        _ = await categoriesTask
     }
 
     var currentOwnerSnapshot: VideoOwner {
@@ -512,24 +531,28 @@ struct UploaderOpusCategoryBucket: Equatable {
         }
     }
 
-    func loadMoreActiveSubmissionIfNeeded(currentVideo: VideoItem?) async {
+    func loadMoreActiveSubmissionIfNeeded(
+        currentVideo: VideoItem?, prefetchWindow: Int = UploaderViewModel.paginationPrefetchWindow
+    ) async {
         switch selectedSubmissionCategory {
         case .allVideos:
-            await loadMoreIfNeeded(current: currentVideo)
+            await loadMoreIfNeeded(current: currentVideo, prefetchWindow: prefetchWindow)
         case .charging, .season, .series:
-            await loadMoreCategoryVideosIfNeeded(selectedSubmissionCategory, current: currentVideo)
+            await loadMoreCategoryVideosIfNeeded(
+                selectedSubmissionCategory, current: currentVideo, prefetchWindow: prefetchWindow)
         case .opus:
             break
         }
     }
 
-    func loadMoreOpusIfNeeded(currentOpus: UploaderSpaceOpusItem?) async {
+    func loadMoreOpusIfNeeded(currentOpus: UploaderSpaceOpusItem?, prefetchWindow: Int = 6) async {
+        let effectiveWindow = max(6, prefetchWindow)
         guard isCurrentViewerContext,
             let currentOpus,
             opusBucket.hasMore,
             !opusBucket.state.isLoading,
             let index = opusBucket.items.lastIndex(where: { $0.id == currentOpus.id }),
-            index >= max(0, opusBucket.items.count - 4)
+            index >= max(0, opusBucket.items.count - effectiveWindow)
         else { return }
         await loadMoreOpus()
     }
@@ -637,14 +660,18 @@ struct UploaderOpusCategoryBucket: Equatable {
         }
     }
 
-    private func loadMoreCategoryVideosIfNeeded(_ category: UploaderSubmissionCategory, current: VideoItem?) async {
+    private func loadMoreCategoryVideosIfNeeded(
+        _ category: UploaderSubmissionCategory, current: VideoItem?,
+        prefetchWindow: Int = UploaderViewModel.paginationPrefetchWindow
+    ) async {
+        let effectiveWindow = max(Self.paginationPrefetchWindow, prefetchWindow)
         guard isCurrentViewerContext,
             let current,
             var bucket = categoryVideoBuckets[category],
             bucket.hasMore,
             !bucket.state.isLoading,
             let index = bucket.videos.lastIndex(where: { $0.id == current.id }),
-            index >= max(0, bucket.videos.count - Self.paginationPrefetchWindow)
+            index >= max(0, bucket.videos.count - effectiveWindow)
         else { return }
 
         let token = UUID()
@@ -749,10 +776,13 @@ struct UploaderOpusCategoryBucket: Equatable {
             state = .loaded
         } catch { if canApplyResponse { state = .failed(error.localizedDescription) } }
     }
-    func loadMoreIfNeeded(current video: VideoItem?) async {
+    func loadMoreIfNeeded(
+        current video: VideoItem?, prefetchWindow: Int = UploaderViewModel.paginationPrefetchWindow
+    ) async {
+        let effectiveWindow = max(Self.paginationPrefetchWindow, prefetchWindow)
         guard isCurrentViewerContext, let video, hasMoreVideos, !state.isLoading,
             let index = videos.lastIndex(where: { $0.id == video.id }),
-            index >= max(0, videos.count - Self.paginationPrefetchWindow)
+            index >= max(0, videos.count - effectiveWindow)
         else { return }
         state = .loading
         var didApplyResponse = false
@@ -801,8 +831,13 @@ struct UploaderOpusCategoryBucket: Equatable {
             dynamicState = .loaded
         } catch { if canApplyResponse { dynamicState = .failed(error.localizedDescription) } }
     }
-    func loadMoreDynamicsIfNeeded(current item: DynamicFeedItem?) async {
-        if let item, dynamicItems.last?.id == item.id { await loadMoreDynamics() }
+    func loadMoreDynamicsIfNeeded(current item: DynamicFeedItem?, prefetchWindow: Int = 6) async {
+        let effectiveWindow = max(6, prefetchWindow)
+        guard let item, dynamicHasMore, !dynamicState.isLoading,
+            let index = dynamicItems.lastIndex(where: { $0.id == item.id }),
+            index >= max(0, dynamicItems.count - effectiveWindow)
+        else { return }
+        await loadMoreDynamics()
     }
     func loadMoreDynamics() async {
         guard isCurrentViewerContext, dynamicHasMore, !dynamicState.isLoading else { return }
@@ -875,17 +910,21 @@ struct UploaderOpusCategoryBucket: Equatable {
     }
     private func scheduleVideoCoverPrefetch(for incomingVideos: [VideoItem]) {
         let isConservative = PlaybackEnvironment.current.shouldPreferConservativePlayback
+        let profile = videoCoverPrefetchProfile ?? .fallback(for: .doubleColumn)
+        var seenURLs = Set<URL>()
         let sources = incomingVideos.prefix(isConservative ? 4 : 14).compactMap { video -> RemoteImageSource? in
             guard let pic = video.pic?.normalizedBiliURL(),
-                let url = URL(string: pic.biliCoverThumbnailURL(width: 480, height: 270))
+                let source = profile.source(for: pic),
+                seenURLs.insert(source.url).inserted
             else { return nil }
-            return RemoteImageSource(url: url, fallbackURL: URL(string: pic))
+            return source
         }
         guard !sources.isEmpty else { return }
+        let targetPixelSize = profile.targetPixelSize
         videoCoverPrefetchTask?.cancel()
         videoCoverPrefetchTask = Task(priority: .utility) {
             await RemoteImageCache.shared.prefetch(
-                sources, targetPixelSize: 480, maximumConcurrentLoads: isConservative ? 2 : 5)
+                sources, targetPixelSize: targetPixelSize, maximumConcurrentLoads: isConservative ? 2 : 5)
         }
     }
     private func applyVideoPage(_ page: UploaderVideoPageResult, appending: Bool) {

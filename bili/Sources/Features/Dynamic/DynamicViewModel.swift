@@ -1,6 +1,7 @@
 import Combine
 import CryptoKit
 import Foundation
+import QuartzCore
 
 #if DEBUG
     import OSLog
@@ -253,83 +254,244 @@ actor DynamicFeedDiskSnapshotStore {
     }
 }
 
+nonisolated struct DynamicCoverPrefetchProfile: Equatable, Sendable {
+    let layoutMode: DynamicFeedLayoutMode
+    let contentWidth: CGFloat
+    let columnCount: Int
+    let displayScale: CGFloat
+    let videoCoverAspectRatio: VideoCoverAspectRatio
+
+    init(
+        layoutMode: DynamicFeedLayoutMode, contentWidth: CGFloat, columnCount: Int, displayScale: CGFloat,
+        videoCoverAspectRatio: VideoCoverAspectRatio
+    ) {
+        self.layoutMode = layoutMode
+        self.contentWidth = contentWidth.rounded(.down)
+        self.columnCount = max(1, columnCount)
+        self.displayScale = max(displayScale, 1)
+        self.videoCoverAspectRatio = videoCoverAspectRatio
+    }
+}
+
+private struct DynamicImageLookaheadRequest: Equatable {
+    let rootID: String
+    let startIndex: Int
+    let profile: DynamicCoverPrefetchProfile?
+}
+
 // MARK: - Lifecycle & Prefetch Coordinators
 
 @MainActor final class DynamicFeedResourcePrefetchCoordinator {
+    private static let pressPreloadCooldownSeconds: TimeInterval = 2.0
+    private static let lookaheadDebounceNanoseconds: UInt64 = 30_000_000
     private let api: BiliAPIClient
     private let libraryStore: LibraryStore
-    private var imagePrefetchTask, playbackPreloadTask: Task<Void, Never>?
+    private var imagePrefetchTask, imageLookaheadTask, playbackPreloadTask: Task<Void, Never>?
     private let resourcePrefetchDebouncer = TaskDebouncer()
+    private var coverPrefetchProfile: DynamicCoverPrefetchProfile?
+    private var imageLookaheadRequest: DynamicImageLookaheadRequest?
+    private var isPageActive = true
+    private var pendingResourceItems: [DynamicFeedItem]?
+    var hasPendingImageLookahead: Bool { imageLookaheadTask != nil }
+    private var pressedPreloadTimestamps: [String: TimeInterval] = [:]
     init(api: BiliAPIClient, libraryStore: LibraryStore) {
         self.api = api
         self.libraryStore = libraryStore
     }
     deinit {
         imagePrefetchTask?.cancel()
+        imageLookaheadTask?.cancel()
         playbackPreloadTask?.cancel()
     }
+    func setPageActive(_ isActive: Bool) {
+        guard isPageActive != isActive else { return }
+        isPageActive = isActive
+        if !isActive {
+            cancelImageLookahead()
+            imagePrefetchTask?.cancel()
+            imagePrefetchTask = nil
+            resourcePrefetchDebouncer.cancel()
+            playbackPreloadTask?.cancel()
+            playbackPreloadTask = nil
+        } else if let pending = pendingResourceItems {
+            scheduleResourcePrefetch(for: pending, initialDelay: 0.15)
+        }
+    }
+    func updateCoverPrefetchProfile(_ profile: DynamicCoverPrefetchProfile, items: [DynamicFeedItem]) {
+        guard coverPrefetchProfile != profile else { return }
+        coverPrefetchProfile = profile
+        cancelImageLookahead()
+        if isPageActive, !items.isEmpty { scheduleImagePrefetch(for: items) }
+    }
+    private func cancelImageLookahead() {
+        imageLookaheadTask?.cancel()
+        imageLookaheadTask = nil
+        imageLookaheadRequest = nil
+    }
+    func beginPressedPreloadIfNeeded(for video: VideoItem) {
+        let bvid = video.bvid
+        guard !bvid.isEmpty, !bvid.hasPrefix("av") else { return }
+        let now = CACurrentMediaTime()
+        if let lastPressedAt = pressedPreloadTimestamps[bvid],
+            now - lastPressedAt < Self.pressPreloadCooldownSeconds
+        {
+            return
+        }
+        if pressedPreloadTimestamps.count >= 64 {
+            pressedPreloadTimestamps = pressedPreloadTimestamps.filter {
+                now - $0.value < Self.pressPreloadCooldownSeconds * 2
+            }
+        }
+        pressedPreloadTimestamps[bvid] = now
+        let api = self.api
+        let preferredQuality = libraryStore.effectivePreferredVideoQuality
+        let cdnPreference = libraryStore.effectivePlaybackCDNPreference
+        Task.detached(priority: .userInitiated) {
+            await VideoPreloadCenter.shared.updatePlaybackPreferences(
+                preferredQuality: preferredQuality, cdnPreference: cdnPreference)
+            await VideoPreloadCenter.shared.preloadPlayInfo(
+                video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
+                priority: .userInitiated, warmsMedia: true, mediaWarmupDelay: 0, preloadSource: "dynamicPress")
+            await VideoPreloadCenter.shared.prioritizePlayback(for: video)
+        }
+    }
+    func scheduleImageLookahead(for items: [DynamicFeedItem], visibleIndex: Int) {
+        guard isPageActive, items.indices.contains(visibleIndex) else { return }
+        let conservative = PlaybackEnvironment.current.shouldPreferConservativePlayback
+        let usesMultiColumn = coverPrefetchProfile?.layoutMode.usesMultiColumnFeed ?? false
+        let startIndex = visibleIndex + (usesMultiColumn ? 4 : 3)
+        guard startIndex < items.count else { return }
+        let request = DynamicImageLookaheadRequest(
+            rootID: items.first?.id ?? "", startIndex: startIndex, profile: coverPrefetchProfile)
+        guard request != imageLookaheadRequest else { return }
+        imageLookaheadTask?.cancel()
+        imageLookaheadRequest = request
+        let limit = conservative ? 4 : (usesMultiColumn ? 12 : 8)
+        let slice = Array(items.dropFirst(startIndex).prefix(limit))
+        let profile = coverPrefetchProfile
+        imageLookaheadTask = Task(priority: .utility) { [weak self] in
+            do { try await Task.sleep(nanoseconds: Self.lookaheadDebounceNanoseconds) } catch { return }
+            guard !Task.isCancelled, let self, self.isPageActive else { return }
+            await self.prefetchImages(for: slice, conservative: conservative, profile: profile)
+            if !Task.isCancelled, self.imageLookaheadRequest == request {
+                self.imageLookaheadTask = nil
+            }
+        }
+    }
     func scheduleResourcePrefetch(for items: [DynamicFeedItem], initialDelay: TimeInterval) {
+        let environment = PlaybackEnvironment.current
+        let snapshot = Array(items.prefix(environment.shouldPreferConservativePlayback ? 5 : 12))
+        pendingResourceItems = snapshot
+        guard isPageActive else { return }
         if initialDelay <= 0.12 {
             Task { await ResourceLoadingForegroundPriorityGate.shared.beginFirstScreenPriorityWindow(for: .dynamic) }
         }
-        let environment = PlaybackEnvironment.current
-        let snapshot = Array(items.prefix(environment.shouldPreferConservativePlayback ? 5 : 12))
         let adaptiveDelay = initialDelay + (environment.shouldPreferConservativePlayback ? 0.30 : 0.04)
         resourcePrefetchDebouncer.schedule(delay: .milliseconds(max(Int64((adaptiveDelay * 1000).rounded()), 40))) {
             [weak self] in
-            guard let self else { return }
+            guard !Task.isCancelled, let self, self.isPageActive else { return }
+            self.pendingResourceItems = nil
             self.scheduleImagePrefetch(for: snapshot)
             if !environment.shouldPreferConservativePlayback {
-                self.schedulePlaybackPreload(for: snapshot, initialDelay: 0.45)
+                self.schedulePlaybackPreload(for: snapshot, initialDelay: 0.15)
             }
         }
     }
     private func scheduleImagePrefetch(for items: [DynamicFeedItem]) {
         imagePrefetchTask?.cancel()
         let conservative = PlaybackEnvironment.current.shouldPreferConservativePlayback
-        let plan = dynamicImagePrefetchPlan(for: items, conservative: conservative)
-        guard !plan.avatars.isEmpty || !plan.compact.isEmpty || !plan.expanded.isEmpty || !plan.covers.isEmpty else {
-            return
+        let profile = coverPrefetchProfile
+        let slice = Array(items.prefix(conservative ? 5 : 10))
+        imagePrefetchTask = Task(priority: .utility) { [weak self] in
+            guard !Task.isCancelled, let self, self.isPageActive else { return }
+            await self.prefetchImages(for: slice, conservative: conservative, profile: profile)
         }
+    }
+    private func prefetchImages(
+        for items: [DynamicFeedItem], conservative: Bool, profile: DynamicCoverPrefetchProfile?
+    ) async {
+        let plan = dynamicImagePrefetchPlan(for: items, conservative: conservative, profile: profile)
+        guard !plan.avatars.isEmpty || !plan.compact.isEmpty || !plan.expanded.isEmpty || !plan.coverGroups.isEmpty
+        else { return }
         let compactSize = DynamicImageThumbnailSizing.targetPixelSize(
             usesExpandedImage: false, usesCompactImages: conservative)
         let expandedSize = DynamicImageThumbnailSizing.targetPixelSize(
             usesExpandedImage: true, usesCompactImages: conservative)
-        let coverSize = conservative ? 360 : 480
         let maxConcurrency = conservative ? 2 : 6
-        imagePrefetchTask = Task(priority: .utility) {
-            guard !Task.isCancelled else { return }
-            async let compactImages: Void = RemoteImageCache.shared.prefetch(
-                plan.compact, targetPixelSize: compactSize, maximumConcurrentLoads: maxConcurrency)
-            async let covers: Void = RemoteImageCache.shared.prefetch(
-                plan.covers, targetPixelSize: coverSize, maximumConcurrentLoads: maxConcurrency)
-            async let expandedImages: Void = RemoteImageCache.shared.prefetch(
-                plan.expanded, targetPixelSize: expandedSize, maximumConcurrentLoads: conservative ? 1 : 3)
-            async let avatars: Void = RemoteImageCache.shared.prefetch(
-                plan.avatars, targetPixelSize: 96, maximumConcurrentLoads: conservative ? 1 : 3)
-            _ = await (compactImages, covers, expandedImages, avatars)
-        }
+        async let compactImages: Void = RemoteImageCache.shared.prefetch(
+            plan.compact, targetPixelSize: compactSize, maximumConcurrentLoads: maxConcurrency)
+        async let covers: Void = {
+            for group in plan.coverGroups {
+                guard !Task.isCancelled else { return }
+                await RemoteImageCache.shared.prefetch(
+                    group.sources, targetPixelSize: group.targetPixelSize, maximumConcurrentLoads: maxConcurrency)
+            }
+        }()
+        async let expandedImages: Void = RemoteImageCache.shared.prefetch(
+            plan.expanded, targetPixelSize: expandedSize, maximumConcurrentLoads: conservative ? 1 : 3)
+        async let avatars: Void = RemoteImageCache.shared.prefetch(
+            plan.avatars, targetPixelSize: 96, maximumConcurrentLoads: conservative ? 1 : 3)
+        _ = await (compactImages, covers, expandedImages, avatars)
     }
-    private func dynamicImagePrefetchPlan(for items: [DynamicFeedItem], conservative: Bool) -> (
+    private func dynamicImagePrefetchPlan(
+        for items: [DynamicFeedItem], conservative: Bool, profile: DynamicCoverPrefetchProfile?
+    ) -> (
         avatars: [RemoteImageSource], compact: [RemoteImageSource], expanded: [RemoteImageSource],
-        covers: [RemoteImageSource]
+        coverGroups: [(targetPixelSize: Int, sources: [RemoteImageSource])]
     ) {
         var avatars = [RemoteImageSource]()
         var compact = [RemoteImageSource]()
         var expanded = [RemoteImageSource]()
-        var covers = [RemoteImageSource]()
+        var coverBuckets = [Int: [RemoteImageSource]]()
         var seenURLs = Set<String>()
-        let coverSize = conservative ? 360 : 480
+
+        if let profile, profile.layoutMode.usesMultiColumnFeed, profile.contentWidth > 0 {
+            let cardWidth = DynamicGridCardMetrics.cardWidth(
+                contentWidth: profile.contentWidth, columnCount: profile.columnCount)
+            let isUniform = profile.layoutMode == .uniformGrid
+            for item in items {
+                let display = DynamicFeedCardDisplayModel(item: item)
+                guard let coverSource = DynamicWaterfallLayoutPlanner.resolveCoverSource(
+                    for: item, display: display)
+                else { continue }
+                let ratio =
+                    isUniform
+                    ? profile.videoCoverAspectRatio.ratio
+                    : DynamicWaterfallLayoutPlanner.visualAspectRatio(
+                        for: item, display: display, videoCoverAspectRatio: profile.videoCoverAspectRatio)
+                guard let ratio, ratio > 0,
+                    let request = DynamicWaterfallCoverThumbnailSizing.resolveCoverRequest(
+                        rawURLString: coverSource.rawURL, isDrawPhoto: coverSource.isDrawPhoto,
+                        cardWidth: cardWidth, mediaHeight: (cardWidth / ratio).rounded(),
+                        aspectRatio: ratio, displayScale: profile.displayScale),
+                    seenURLs.insert(request.url.absoluteString).inserted
+                else { continue }
+                coverBuckets[request.targetPixelSize, default: []].append(
+                    RemoteImageSource(url: request.url, fallbackURL: request.fallbackURL))
+            }
+            let coverGroups = coverBuckets.map { (targetPixelSize: $0.key, sources: $0.value) }
+            return (avatars, compact, expanded, coverGroups)
+        }
+
         let expandedSize = DynamicImageThumbnailSizing.targetPixelSize(
             usesExpandedImage: true, usesCompactImages: conservative)
+        let listCoverWidth = max(profile?.contentWidth ?? 360, 200)
+        let listAspectRatio = profile?.videoCoverAspectRatio ?? libraryStore.videoCoverAspectRatio
+        let listDisplayScale = profile?.displayScale ?? 3
+        let listCoverSize = CGSize(width: listCoverWidth, height: listCoverWidth * listAspectRatio.heightToWidthRatio)
+        let listMaxSidePixelSize = String.biliThumbnailMaxPixelSide(
+            fitting: listCoverSize, scale: listDisplayScale, maximumPixelLength: 1280)
         var scheduledImageCount = 0
-        func appendCover(_ rawSource: String?) {
-            guard let source = rawSource, seenURLs.insert(source).inserted,
-                let coverURL = URL(
-                    string: source.biliCoverThumbnailURL(width: coverSize, height: Int(Double(coverSize) * 9 / 16)))
-            else { return }
-            covers.append(RemoteImageSource(url: coverURL, fallbackURL: URL(string: source)))
+
+        func appendListVideoCover(_ rawSource: String?) {
+            guard let source = rawSource, !source.isEmpty, seenURLs.insert(source).inserted else { return }
+            let thumbString = source.biliImageThumbnailURL(
+                fitting: listCoverSize, scale: listDisplayScale, maximumPixelLength: 1280)
+            guard let coverURL = URL(string: thumbString) else { return }
+            coverBuckets[listMaxSidePixelSize, default: []].append(
+                RemoteImageSource(url: coverURL, fallbackURL: URL(string: source)))
         }
+
         for item in items.prefix(conservative ? 5 : 8) {
             if let source = item.author?.face?.normalizedBiliURL(), seenURLs.insert(source).inserted,
                 let avatarURL = URL(string: source.biliAvatarThumbnailURL(size: 96))
@@ -349,41 +511,77 @@ actor DynamicFeedDiskSnapshotStore {
                 }
                 scheduledImageCount += 1
             }
-            appendCover(item.archive?.asVideoItem(author: item.author)?.pic?.normalizedBiliURL())
-            appendCover(item.paidContent?.normalizedCoverURL)
+            appendListVideoCover(item.archive?.asVideoItem(author: item.author)?.pic?.normalizedBiliURL())
+            appendListVideoCover(item.paidContent?.normalizedCoverURL)
         }
-        return (avatars, compact, expanded, covers)
+        let coverGroups = coverBuckets.map { (targetPixelSize: $0.key, sources: $0.value) }
+        return (avatars, compact, expanded, coverGroups)
     }
     private func schedulePlaybackPreload(for items: [DynamicFeedItem], initialDelay: TimeInterval) {
         playbackPreloadTask?.cancel()
-        guard !PlaybackEnvironment.current.shouldPreferConservativePlayback else {
+        guard isPageActive, !PlaybackEnvironment.current.shouldPreferConservativePlayback else {
             playbackPreloadTask = nil
             return
         }
-        let candidates = Array(
-            items.compactMap { $0.archive?.asVideoItem(author: $0.author) }.filter { !$0.bvid.isEmpty }.prefix(3))
+        var seenBVIDs = Set<String>()
+        var candidates = [VideoItem]()
+        candidates.reserveCapacity(4)
+        for item in items {
+            let directVideo = item.archive?.asVideoItem(author: item.author)
+            let forwardedVideo = item.original?.archive?.asVideoItem(author: item.original?.author ?? item.author)
+            guard let video = directVideo ?? forwardedVideo,
+                !video.bvid.isEmpty,
+                !video.bvid.hasPrefix("av"),
+                seenBVIDs.insert(video.bvid).inserted
+            else { continue }
+            candidates.append(video)
+            if candidates.count >= 4 { break }
+        }
         guard !candidates.isEmpty else {
             playbackPreloadTask = nil
             return
         }
         let preferredQuality = libraryStore.effectivePreferredVideoQuality
         let cdnPreference = libraryStore.effectivePlaybackCDNPreference
-        playbackPreloadTask = Task(priority: .background) { [api, cdnPreference] in
+        let api = self.api
+        playbackPreloadTask = Task(priority: .utility) { [weak self] in
             if initialDelay > 0 { try? await Task.sleep(nanoseconds: UInt64(initialDelay * 1_000_000_000)) }
             let foregroundDelay = await ResourceLoadingForegroundPriorityGate.shared.backgroundDelayNanoseconds(
                 for: .dynamic)
             if foregroundDelay > 0 { try? await Task.sleep(nanoseconds: foregroundDelay) }
             guard !Task.isCancelled else { return }
+            let stillActive = await MainActor.run { self?.isPageActive ?? false }
+            guard stillActive else { return }
             await VideoPreloadCenter.shared.updatePlaybackPreferences(
                 preferredQuality: preferredQuality, cdnPreference: cdnPreference)
-            for (index, video) in candidates.enumerated() {
-                guard !Task.isCancelled else { return }
-                let isPrimary = index == 0
-                await VideoPreloadCenter.shared.preloadPlayInfo(
-                    video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
-                    priority: .background, warmsMedia: true, mediaWarmupMode: isPrimary ? .full : .routePlanOnly,
-                    mediaWarmupDelay: isPrimary ? 0.25 : 0.35, preloadSource: "dynamic")
-                if index < candidates.count - 1 { try? await Task.sleep(nanoseconds: 260_000_000) }
+            await withTaskGroup(of: Void.self) { group in
+                let maxConcurrency = 3
+                var iterator = candidates.enumerated().makeIterator()
+                var inFlight = 0
+                while inFlight < maxConcurrency, let (index, video) = iterator.next() {
+                    inFlight += 1
+                    let isPrimary = index == 0
+                    group.addTask {
+                        guard !Task.isCancelled else { return }
+                        await VideoPreloadCenter.shared.preloadPlayInfo(
+                            video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
+                            priority: .utility, warmsMedia: isPrimary,
+                            mediaWarmupMode: isPrimary ? .full : .routePlanOnly,
+                            mediaWarmupDelay: isPrimary ? 0.15 : 0.25, preloadSource: "dynamic")
+                    }
+                }
+                while await group.next() != nil {
+                    guard !Task.isCancelled, let (index, video) = iterator.next() else { continue }
+                    let isPrimary = index == 0
+                    group.addTask {
+                        guard !Task.isCancelled else { return }
+                        await VideoPreloadCenter.shared.preloadPlayInfo(
+                            video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
+                            priority: .utility, warmsMedia: isPrimary,
+                            mediaWarmupMode: isPrimary ? .full : .routePlanOnly,
+                            mediaWarmupDelay: isPrimary ? 0.15 : 0.25, preloadSource: "dynamic")
+                    }
+                }
             }
         }
     }
@@ -422,6 +620,18 @@ actor DynamicFeedDiskSnapshotStore {
             for: .dynamicFeed, multiAccountEnabled: libraryStore.multiAccountEnabled)
     }
     deinit { topUploaderStripTask?.cancel() }
+    func setPageActive(_ isActive: Bool) {
+        resourcePrefetchCoordinator.setPageActive(isActive)
+    }
+    func updateCoverPrefetchProfile(_ profile: DynamicCoverPrefetchProfile, items: [DynamicFeedItem]) {
+        resourcePrefetchCoordinator.updateCoverPrefetchProfile(profile, items: items)
+    }
+    func scheduleImageLookahead(for items: [DynamicFeedItem], visibleIndex: Int) {
+        resourcePrefetchCoordinator.scheduleImageLookahead(for: items, visibleIndex: visibleIndex)
+    }
+    func beginPressedPreloadIfNeeded(for video: VideoItem) {
+        resourcePrefetchCoordinator.beginPressedPreloadIfNeeded(for: video)
+    }
     func prepareLoggedOutState() {
         requestGeneration &+= 1
         topUploaderStripTask?.cancel()
@@ -831,6 +1041,22 @@ actor DynamicFeedDiskSnapshotStore {
         state = .idle
     }
     func invalidateAccount() { prepareLoggedOutState() }
+    func setPageActive(_ isActive: Bool) {
+        lifecycleCoordinator.setPageActive(isActive)
+    }
+    func updateCoverPrefetchProfile(_ profile: DynamicCoverPrefetchProfile) {
+        lifecycleCoordinator.updateCoverPrefetchProfile(profile, items: items)
+    }
+    func scheduleImageLookahead(visibleIndex: Int) {
+        lifecycleCoordinator.scheduleImageLookahead(for: items, visibleIndex: visibleIndex)
+    }
+    func scheduleImageLookahead(visibleID: String) {
+        guard let index = items.firstIndex(where: { $0.id == visibleID }) else { return }
+        lifecycleCoordinator.scheduleImageLookahead(for: items, visibleIndex: index)
+    }
+    func beginPressedPreloadIfNeeded(for video: VideoItem) {
+        lifecycleCoordinator.beginPressedPreloadIfNeeded(for: video)
+    }
     private func refreshCachedInitialPage(requestRevision: Int) {
         cachedInitialRefreshTask?.cancel()
         cachedInitialRefreshTask = Task { [weak self] in

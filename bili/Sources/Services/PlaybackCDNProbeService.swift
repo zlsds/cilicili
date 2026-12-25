@@ -1,3 +1,4 @@
+import Combine
 import Darwin
 import Foundation
 
@@ -106,7 +107,7 @@ nonisolated struct PlaybackCDNProbeResult: Identifiable, Codable, Equatable, Sen
         }
         if !isCandidateCompatible {
             return errorDescription
-                ?? (preference.requiresIntactSignedHost ? "当前视频未下发 Akamai 签名地址" : "当前播放 URL 不能安全改写到该 CDN")
+                ?? (preference.requiresIntactSignedHost ? "当前视频未下发 Akamai 签名地址" : "当前视频未下发该 CDN 地址")
         }
         if probeMode == .bareHostFallback, let httpStatusCode, httpStatusCode == 403 || httpStatusCode == 959 {
             return "CDN 拒绝裸探测（弱参考）"
@@ -186,29 +187,109 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
     }
 }
 
+nonisolated struct PlaybackProbeLease: Sendable {
+    let scope: PlaybackSourceContextScope
+    let expiration: Date
+
+    init?(scope: PlaybackSourceContextScope?, data: PlayURLData, now: Date = Date()) {
+        guard let scope, scope.probeConfiguration != nil,
+              PlayURLMediaExpiration.usesMediaURLExpiration(for: data) else { return nil }
+        self.scope = scope
+        expiration = PlayURLMediaExpiration.expirationDate(for: data, storedAt: now, fallbackTTL: 300)
+        guard PlayURLMediaExpiration.isReusable(expirationDate: expiration, now: now) else { return nil }
+    }
+
+    func accepts(_ current: PlaybackSourceContextScope, now: Date = Date()) -> Bool {
+        scope == current && PlayURLMediaExpiration.isReusable(expirationDate: expiration, now: now)
+    }
+}
+
 @MainActor final class PlaybackCDNProbeCoordinator {
     static let shared = PlaybackCDNProbeCoordinator()
     private var refreshTask: Task<PlaybackCDNProbeSnapshot?, Never>?
     private var refreshToken: UUID?
     private var refreshUsesPlaybackURLs = false
     private var lastPressureRefreshAt: Date?
-    private let pressureRefreshInterval: TimeInterval = 10 * 60
+    // Keep only a weak source and its authorization, never a global list of signed URLs.
+    private weak var source: VideoDetailViewModel?
+    private var lease: PlaybackProbeLease?
+    private var sourceObservers = Set<AnyCancellable>()
+    static func canRefreshForPressure(last: Date?, now: Date) -> Bool {
+        last.map { now.timeIntervalSince($0) >= 10 * 60 } ?? true
+    }
     private let failedProbeRetryInterval: TimeInterval = 15 * 60
     private init() {}
+    func bindPlaybackSource(_ owner: VideoDetailViewModel) {
+        invalidatePlaybackSource()
+        let store = owner.libraryStore
+        guard store.playbackCDNPreference == .automatic, let data = owner.currentPlayURLData,
+              let lease = PlaybackProbeLease(scope: owner.currentPlayURLContextScope, data: data),
+              lease.accepts(owner.currentPlaybackSourceContextScope()) else { return }
+        self.lease = lease
+        source = owner
+        func observe<P: Publisher>(_ changes: P) where P.Failure == Never {
+            changes.dropFirst().sink { [weak self] _ in self?.invalidatePlaybackSource() }
+                .store(in: &sourceObservers)
+        }
+        observe(owner.sessionStore.$playbackCredentialVersion)
+        observe(owner.sessionStore.$accountConfigurationVersion)
+        observe(store.$guestModeEnabled)
+        observe(store.$playbackCDNPreference)
+        observe(store.$playbackNetworkAddressFamilyPreference)
+        observe(store.$playbackStreamSourcePreference)
+        observe(store.$videoCodecPreference)
+        observe(store.$forceHardwareDecodeEnabled)
+        NotificationCenter.default.publisher(for: .biliPlaybackNetworkClassDidChange)
+            .sink { [weak self] _ in self?.invalidatePlaybackSource() }
+            .store(in: &sourceObservers)
+    }
+
+    private func invalidatePlaybackSource() {
+        sourceObservers.removeAll()
+        source = nil
+        lease = nil
+        if refreshUsesPlaybackURLs { cancelRefresh() }
+    }
+
+    private func cancelRefresh() {
+        refreshTask?.cancel()
+        refreshTask = nil
+        refreshToken = nil
+        refreshUsesPlaybackURLs = false
+    }
+
+    private func resolvedPlaybackURLs(_ store: LibraryStore, owner: VideoDetailViewModel? = nil) -> [URL] {
+        if let owner, source !== owner { return [] }
+        guard let source, source.libraryStore === store,
+              !source.isPlaybackInvalidatedForNavigation, !source.isPlaybackTerminatedForNavigation,
+              let lease, lease.scope == source.currentPlayURLContextScope,
+              lease.accepts(source.currentPlaybackSourceContextScope()),
+              let data = source.currentPlayURLData else {
+            invalidatePlaybackSource()
+            return []
+        }
+        let declared = data.playbackMediaURLStrings
+        return VideoDetailViewModel.playbackProbeURLs(for: source.selectedPlayVariant).filter {
+            declared.contains($0.absoluteString) && ["http", "https"].contains($0.scheme?.lowercased() ?? "")
+                && $0.host != nil
+        }
+    }
+
     func refreshIfNeeded(libraryStore: LibraryStore) {
         guard refreshTask == nil, shouldRefresh(libraryStore: libraryStore) else { return }
+        let effectiveURLs = resolvedPlaybackURLs(libraryStore)
         PlayerMetricsLog.signpostEvent(
-            "PlaybackCDNRefresh", message: "trigger=adaptive preference=\(libraryStore.playbackCDNPreference.rawValue)")
-        startRefresh(libraryStore: libraryStore)
+            "PlaybackCDNRefresh",
+            message: "trigger=adaptive mode=\(effectiveURLs.isEmpty ? "host" : "realURL") urls=\(effectiveURLs.count) preference=\(libraryStore.playbackCDNPreference.rawValue)")
+        startRefresh(libraryStore: libraryStore, playbackURLs: effectiveURLs)
     }
     func refreshAfterNetworkTransition(libraryStore: LibraryStore) {
-        if refreshTask != nil {
-            refreshTask?.cancel()
-            refreshTask = nil
-            refreshToken = nil
-            refreshUsesPlaybackURLs = false
-        }
-        refreshIfNeeded(libraryStore: libraryStore)
+        invalidatePlaybackSource()
+        cancelRefresh()
+        lastPressureRefreshAt = nil
+        guard shouldRefresh(libraryStore: libraryStore) else { return }
+        PlayerMetricsLog.signpostEvent("PlaybackCDNRefresh", message: "trigger=networkTransition mode=host")
+        startRefresh(libraryStore: libraryStore)
     }
     func refreshOnAppActivationIfNeeded(libraryStore: LibraryStore) {
         guard libraryStore.playbackCDNProbeRefreshPolicy == .appLaunch else {
@@ -219,22 +300,32 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
     }
     func refreshNow(libraryStore: LibraryStore, trigger: String = "manual") {
         guard refreshTask == nil, libraryStore.playbackCDNPreference == .automatic else { return }
+        let effectiveURLs = resolvedPlaybackURLs(libraryStore)
         PlayerMetricsLog.signpostEvent("PlaybackCDNRefresh",
-            message: "trigger=\(trigger) preference=\(libraryStore.playbackCDNPreference.rawValue)")
-        startRefresh(libraryStore: libraryStore, isManual: trigger == "manual")
+            message: "trigger=\(trigger) mode=\(effectiveURLs.isEmpty ? "host" : "realURL") urls=\(effectiveURLs.count) preference=\(libraryStore.playbackCDNPreference.rawValue)")
+        startRefresh(libraryStore: libraryStore, playbackURLs: effectiveURLs, isManual: trigger == "manual")
     }
-    func refreshForPlaybackPressure(libraryStore: LibraryStore) {
-        guard refreshTask == nil, libraryStore.playbackCDNPreference == .automatic else { return }
+    func refreshForPlaybackPressure(libraryStore: LibraryStore, owner: VideoDetailViewModel? = nil) {
         let now = Date()
-        if let lastPressureRefreshAt, now.timeIntervalSince(lastPressureRefreshAt) < pressureRefreshInterval { return }
+        guard libraryStore.playbackCDNPreference == .automatic,
+              NetworkPathSnapshot.shared.networkUnavailable != true,
+              Self.canRefreshForPressure(last: lastPressureRefreshAt, now: now)
+        else { return }
+        let effectiveURLs = resolvedPlaybackURLs(libraryStore, owner: owner)
+        if refreshTask != nil {
+            guard !refreshUsesPlaybackURLs, !effectiveURLs.isEmpty else { return }
+            cancelRefresh()
+        }
         lastPressureRefreshAt = now
         PlayerMetricsLog.signpostEvent(
-            "PlaybackCDNRefresh", message: "trigger=pressure preference=\(libraryStore.playbackCDNPreference.rawValue)")
-        startRefresh(libraryStore: libraryStore)
+            "PlaybackCDNRefresh",
+            message: "trigger=pressure mode=\(effectiveURLs.isEmpty ? "host" : "realURL") urls=\(effectiveURLs.count) preference=\(libraryStore.playbackCDNPreference.rawValue)")
+        startRefresh(libraryStore: libraryStore, playbackURLs: effectiveURLs)
     }
-    func refreshAfterSuccessfulPlaybackIfNeeded(libraryStore: LibraryStore, playbackURLs: [URL]) {
-        let playbackURLs = playbackURLs.removingDuplicates()
-        guard libraryStore.playbackCDNPreference == .automatic, !playbackURLs.isEmpty else { return }
+    func refreshAfterSuccessfulPlaybackIfNeeded(libraryStore: LibraryStore, owner: VideoDetailViewModel) {
+        guard libraryStore.playbackCDNPreference == .automatic else { return }
+        let playbackURLs = resolvedPlaybackURLs(libraryStore, owner: owner)
+        guard !playbackURLs.isEmpty else { return }
         let snapshot = libraryStore.playbackCDNProbeSnapshotForCurrentContext
         let hasVerified = snapshot?.freshActionableResults(at: Date()).isEmpty == false
         let sticky = snapshot?.recommendedPreference
@@ -242,9 +333,7 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
         guard !hasVerified || isStickyAvoided || shouldRefresh(libraryStore: libraryStore) else { return }
         if refreshTask != nil {
             guard !refreshUsesPlaybackURLs else { return }
-            refreshTask?.cancel()
-            refreshTask = nil
-            refreshToken = nil
+            cancelRefresh()
         }
         PlayerMetricsLog.signpostEvent(
             "PlaybackCDNRefresh", message: "trigger=postFirstFrame mode=realURL urls=\(playbackURLs.count)")
@@ -258,6 +347,7 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
                 && snapshot.isExpired(freshnessInterval: failedProbeRetryInterval))
     }
     private func startRefresh(libraryStore: LibraryStore, playbackURLs: [URL] = [], isManual: Bool = false) {
+        if !isManual, NetworkPathSnapshot.shared.networkUnavailable == true { return }
         let token = UUID()
         refreshToken = token
         refreshUsesPlaybackURLs = !playbackURLs.isEmpty
@@ -266,7 +356,17 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
         let addressFamilyPreference = libraryStore.playbackNetworkAddressFamilyPreference
         let serviceType: NSURLRequest.NetworkServiceType = isManual ? .responsiveData : .background
         refreshTask = Task(priority: .utility) { [weak self, weak libraryStore] in
-            guard let libraryStore else { return nil }
+            guard let self, self.refreshToken == token else { return nil }
+            defer {
+                if self.refreshToken == token {
+                    self.refreshTask = nil
+                    self.refreshToken = nil
+                    self.refreshUsesPlaybackURLs = false
+                }
+            }
+            guard let libraryStore, !Task.isCancelled,
+                  playbackURLs.isEmpty || self.resolvedPlaybackURLs(libraryStore) == playbackURLs
+            else { return nil }
             let signpostState = PlayerMetricsLog.beginSignpostedInterval(
                 "PlaybackCDNRefresh",
                 message: "mode=\(mode) preference=\(libraryStore.playbackCDNPreference.rawValue)")
@@ -274,19 +374,18 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
             defer {
                 PlayerMetricsLog.endSignpostedInterval("PlaybackCDNRefresh", signpostState, message: signpostMessage)
             }
-            let snapshot = await PlaybackCDNProbeService.recommendedSnapshot(
-                addressFamilyPreference: addressFamilyPreference, playbackURLs: playbackURLs,
-                networkServiceType: serviceType)
-            await MainActor.run {
-                guard let self else { return }
-                guard self.refreshToken == token else { return }
-                if !Task.isCancelled, libraryStore.isPlaybackCDNProbeContextCurrent(probeContext) {
-                    libraryStore.setPlaybackCDNProbeSnapshot(snapshot, context: probeContext)
-                }
-                self.refreshTask = nil
-                self.refreshToken = nil
-                self.refreshUsesPlaybackURLs = false
+            let authorized: @MainActor @Sendable () -> Bool = { [weak self, weak libraryStore] in
+                guard let self, let libraryStore, self.refreshToken == token else { return false }
+                return playbackURLs.isEmpty || self.resolvedPlaybackURLs(libraryStore) == playbackURLs
             }
+            let snapshot = await PlaybackCDNProbeService.$isAuthorized.withValue(authorized) {
+                await PlaybackCDNProbeService.recommendedSnapshot(
+                    addressFamilyPreference: addressFamilyPreference, playbackURLs: playbackURLs,
+                    networkServiceType: serviceType)
+            }
+            guard !Task.isCancelled, authorized(), libraryStore.isPlaybackCDNProbeContextCurrent(probeContext)
+            else { return nil }
+            libraryStore.setPlaybackCDNProbeSnapshot(snapshot, context: probeContext)
             signpostMessage = "mode=\(mode) result=\(snapshot.recommendedPreference?.rawValue ?? "-")"
             return snapshot
         }
@@ -294,6 +393,7 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
 }
 
 nonisolated enum PlaybackCDNProbeService {
+    @TaskLocal static var isAuthorized: (@MainActor @Sendable () -> Bool)?
     private static let probePath = "/upgcxcode/00/00/1/1.m4s"
     private static let timeout: TimeInterval = 2.2
     private static let throughputTimeout: TimeInterval = 3.8
@@ -446,26 +546,27 @@ nonisolated enum PlaybackCDNProbeService {
                 errorDescription: "没有可测速 Host", probeMode: .bareHostFallback)
         }
         let defaultMode: PlaybackCDNProbeMode = playbackURLs.isEmpty ? .bareHostFallback : .realPlaybackURL
+        guard let target = probeTarget(preference: preference, host: host, playbackURLs: playbackURLs) else {
+            let reason = playbackURLs.isEmpty ? "没有可测速 Host"
+                : (preference.requiresIntactSignedHost ? "当前视频未下发 Akamai 签名地址" : "当前视频未下发该 CDN 地址")
+            return PlaybackCDNProbeResult(preference: preference, elapsedMilliseconds: nil, didSucceed: false,
+                errorDescription: reason, addressFamily: addressFamilyPreference.requiredFamily,
+                probeMode: defaultMode, isCandidateCompatible: playbackURLs.isEmpty, probedHost: host)
+        }
+        let probeHost = target.url.host ?? host
         if let requiredFamily = addressFamilyPreference.requiredFamily {
             do {
-                guard try await resolvedAddressFamilies(for: host).contains(requiredFamily) else {
+                guard try await resolvedAddressFamilies(for: probeHost).contains(requiredFamily) else {
                     return PlaybackCDNProbeResult(preference: preference, elapsedMilliseconds: nil, didSucceed: false,
                         errorDescription: "未解析到 \(requiredFamily.title) 地址", addressFamily: nil,
-                        probeMode: defaultMode, probedHost: host)
+                        probeMode: target.mode, probedHost: probeHost)
                 }
             } catch {
                 let reason =
                     (error as? DNSResolutionError)?.reasonDescription ?? "DNS 解析失败：\(error.localizedDescription)"
                 return PlaybackCDNProbeResult(preference: preference, elapsedMilliseconds: nil, didSucceed: false,
-                    errorDescription: reason, addressFamily: nil, probeMode: defaultMode, probedHost: host)
+                    errorDescription: reason, addressFamily: nil, probeMode: target.mode, probedHost: probeHost)
             }
-        }
-        guard let target = probeTarget(preference: preference, host: host, playbackURLs: playbackURLs) else {
-            let reason = playbackURLs.isEmpty ? "没有可测速 Host"
-                : (preference.requiresIntactSignedHost ? "当前视频未下发 Akamai 签名地址" : "当前播放 URL 不能安全改写到该 CDN")
-            return PlaybackCDNProbeResult(preference: preference, elapsedMilliseconds: nil, didSucceed: false,
-                errorDescription: reason, addressFamily: addressFamilyPreference.requiredFamily,
-                probeMode: defaultMode, isCandidateCompatible: playbackURLs.isEmpty, probedHost: host)
         }
         let effectiveRangeBytes = target.mode == .realPlaybackURL ? max(1, rangeByteLength) : 1
         let url = target.url
@@ -480,6 +581,8 @@ nonisolated enum PlaybackCDNProbeService {
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         let start = ContinuousClock.now
         do {
+            try Task.checkCancellation()
+            if let isAuthorized, !(await isAuthorized()) { throw CancellationError() }
             let sample = try await PlaybackBoundedPrefixProbe.read(request, limit: effectiveRangeBytes,
                 smallBareHostLimit: target.mode == .bareHostFallback ? acceptedSmallBodyLimit : 0)
             try Task.checkCancellation()
@@ -521,18 +624,10 @@ nonisolated enum PlaybackCDNProbeService {
         -> ProbeTarget? {
         let playbackURLs = playbackURLs.removingDuplicates()
         if !playbackURLs.isEmpty {
-            if let url = playbackURLs.first(where: { $0.host?.localizedCaseInsensitiveCompare(host) == .orderedSame }) {
+            if let url = preference.matchingPlaybackURL(in: playbackURLs) {
                 return ProbeTarget(url: url, mode: .realPlaybackURL, hostWasRewritten: false, isWeakReference: false)
             }
-            if preference.requiresIntactSignedHost { return nil }
-            let rewritten = preference.preferredURLs(
-                primary: playbackURLs.first, backups: Array(playbackURLs.dropFirst()))
-            let candidates = ([rewritten.primary].compactMap { $0 } + rewritten.backups).removingDuplicates()
-            if let url = candidates.first(where: {
-                $0.host?.localizedCaseInsensitiveCompare(host) == .orderedSame && !playbackURLs.contains($0)
-            }) {
-                return ProbeTarget(url: url, mode: .realPlaybackURL, hostWasRewritten: true, isWeakReference: false)
-            }
+            // A host substitution would send this signature to an undeclared endpoint.
             return nil
         }
         return URL(string: "https://\(host)\(probePath)").map {

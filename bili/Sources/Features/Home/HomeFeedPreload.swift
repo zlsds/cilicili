@@ -2,10 +2,19 @@ import Foundation
 import SwiftUI
 import UIKit
 
-struct HomeFeedPreloadContext {
+nonisolated struct HomeFeedPreloadContext: Sendable {
     let api: BiliAPIClient
     let preferredQuality: Int?
     let cdnPreference: PlaybackCDNPreference
+
+    @MainActor
+    static func current(from dependencies: AppDependencies) -> HomeFeedPreloadContext {
+        let store = dependencies.libraryStore
+        return HomeFeedPreloadContext(
+            api: dependencies.api,
+            preferredQuality: store.effectivePreferredVideoQuality,
+            cdnPreference: store.effectivePlaybackCDNPreference)
+    }
 }
 
 nonisolated enum HomeFeedImagePrefetchPolicy {
@@ -258,19 +267,44 @@ struct HomeFeedImageLookaheadRequest: Equatable {
     }
     private static let stableVisiblePreloadDelayNanoseconds: UInt64 = 350_000_000
     private static let stableVisiblePreloadLimit = 5
-    private static let initialFullPreloadCardCount = 2
-    private var pressedPreloadVideos = Set<String>()
+    private static let pressPreloadCooldownSeconds: TimeInterval = 2.0
+    private var pressedPreloadTimestamps = [String: TimeInterval]()
     private var stableVisibleCandidates = [String: StableCandidate]()
     private var stableVisiblePreloadedVideos = Set<String>()
     private var stableVisiblePreloadTask: Task<Void, Never>?
     private var activeStableVisibleCandidateID: String?
     private var stableVisibleFeedRootBVID = ""
     private var latestContext: HomeFeedPreloadContext?
+    private(set) var isPaused = false
     deinit { stableVisiblePreloadTask?.cancel() }
+    func pauseVisiblePreload() {
+        isPaused = true
+        cancelStableVisiblePreload()
+    }
+    func resumeVisiblePreloadIfNeeded(context: HomeFeedPreloadContext? = nil) {
+        isPaused = false
+        if let context {
+            latestContext = context
+        }
+        guard let activeContext = context ?? latestContext else { return }
+        scheduleStableVisiblePreload(context: activeContext)
+    }
     func beginPressedPreloadIfNeeded(for video: VideoItem, context: HomeFeedPreloadContext) {
         let bvid = video.bvid
-        guard !bvid.isEmpty, !bvid.hasPrefix("av"), pressedPreloadVideos.insert(bvid).inserted else { return }
-        Task {
+        guard !bvid.isEmpty, !bvid.hasPrefix("av") else { return }
+        let now = CACurrentMediaTime()
+        if let lastPressedAt = pressedPreloadTimestamps[bvid],
+            now - lastPressedAt < Self.pressPreloadCooldownSeconds
+        {
+            return
+        }
+        if pressedPreloadTimestamps.count >= 64 {
+            pressedPreloadTimestamps = pressedPreloadTimestamps.filter {
+                now - $0.value < Self.pressPreloadCooldownSeconds * 2
+            }
+        }
+        pressedPreloadTimestamps[bvid] = now
+        Task.detached(priority: .userInitiated) {
             await VideoPreloadCenter.shared.updatePlaybackPreferences(
                 preferredQuality: context.preferredQuality, cdnPreference: context.cdnPreference)
             await VideoPreloadCenter.shared.preloadPlayInfo(
@@ -290,22 +324,30 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             stableVisibleFeedRootBVID = bvid
             latestContext = nil
         }
-        guard index >= Self.initialFullPreloadCardCount, video.cid != nil, !bvid.hasPrefix("av"), !video.isPGCEpisode
-        else { return }
+        guard video.cid != nil, !bvid.hasPrefix("av"), !video.isPGCEpisode else { return }
         stableVisibleCandidates[bvid] = StableCandidate(video: video, index: index)
         latestContext = context
+        guard !isPaused else { return }
         scheduleStableVisiblePreload(context: context)
     }
     func recordCardDisappearance(_ video: VideoItem) {
         guard !video.bvid.isEmpty else { return }
         stableVisibleCandidates.removeValue(forKey: video.bvid)
-        if let context = latestContext {
+        guard !isPaused else {
+            cancelStableVisiblePreload()
+            return
+        }
+        if let context = latestContext, !stableVisibleCandidates.isEmpty {
             scheduleStableVisiblePreload(context: context)
         } else {
             cancelStableVisiblePreload()
         }
     }
     private func scheduleStableVisiblePreload(context: HomeFeedPreloadContext) {
+        guard !isPaused else {
+            cancelStableVisiblePreload()
+            return
+        }
         let nextCandidate = stableVisibleCandidates.values.filter {
             !stableVisiblePreloadedVideos.contains($0.video.bvid)
         }.min { $0.index < $1.index }
@@ -322,7 +364,8 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         activeStableVisibleCandidateID = candidateBVID
         stableVisiblePreloadTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: Self.stableVisiblePreloadDelayNanoseconds)
-            guard !Task.isCancelled, let self, self.activeStableVisibleCandidateID == candidateBVID,
+            guard !Task.isCancelled, let self, !self.isPaused,
+                self.activeStableVisibleCandidateID == candidateBVID,
                 self.stableVisibleFeedRootBVID == feedRootBVID, self.stableVisibleCandidates[candidateBVID] != nil,
                 !PlaybackEnvironment.current.shouldPreferConservativePlayback
             else { return }

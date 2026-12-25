@@ -55,6 +55,15 @@ nonisolated struct WBIKeys: Codable, Sendable {
 }
 
 nonisolated enum WBISigner {
+    private static let shanghaiTimeZone = TimeZone(identifier: "Asia/Shanghai") ?? TimeZone(secondsFromGMT: 8 * 3600)!
+    static let maxCacheAgeSeconds: TimeInterval = 12 * 60 * 60
+    static func isKeyFresh(storedAt: Date, now: Date = Date()) -> Bool {
+        let elapsed = now.timeIntervalSince(storedAt)
+        guard elapsed >= -60, elapsed < maxCacheAgeSeconds else { return false }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = shanghaiTimeZone
+        return calendar.isDate(storedAt, inSameDayAs: now)
+    }
     private static let mixinKeyEncTab: [Int] = [46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5,
         49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
         22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52]
@@ -191,11 +200,22 @@ actor BiliAPIClientState {
         let videos: [VideoItem]
         let storedAt: Date
     }
-    private static let persistedWBIKeysKey = "cc.bili.persisted-wbi-keys.v1"
+    nonisolated enum WBIFetchPolicy: Sendable, Equatable {
+        case normal, force, riskControl
+    }
+    private let persistedWBIKeysKey: String
+    init(persistedWBIKeysKey: String = "cc.bili.persisted-wbi-keys.v1") {
+        self.persistedWBIKeysKey = persistedWBIKeysKey
+    }
     private let playURLFailureCacheLimit = 96
     private var cachedWBIKeys: WBIKeys?
     private var cachedWBIKeysDate: Date?
     private var wbiKeysTask: Task<WBIKeys, Error>?
+    private var wbiFetchEpoch: UInt64 = 0
+    private var wbiFetchID: UInt64 = 0
+    private var wbiFetchHandlesRiskControl = false
+    private var lastWBIRiskControlRefreshAt: Date?
+    private var lastWBIRiskControlRefreshEpoch: UInt64 = 0
     private var navTask: Task<NavUserInfo, Error>?
     private var videoListTasks: [String: Task<[VideoItem], Error>] = [:]
     private var prewarmedHomeRecommend: PrewarmedHomeRecommendResult?
@@ -212,13 +232,17 @@ actor BiliAPIClientState {
     private var playURLFailureCache: [String: CachedPlayURLFailure] = [:]
     private var playURLRequestTasks: [PendingPlayURLRequestKey: PendingPlayURLRequest] = [:]
     private var playURLStageTasks: [String: PendingPlayURLStageRequest] = [:]
-    func freshCachedWBIKeys() -> WBIKeys? {
-        if let keys = cachedWBIKeys, let date = cachedWBIKeysDate, Date().timeIntervalSince(date) < 12 * 60 * 60 {
-            return keys
+    func freshCachedWBIKeys(now: Date = Date()) -> WBIKeys? {
+        if let keys = cachedWBIKeys, let date = cachedWBIKeysDate {
+            if WBISigner.isKeyFresh(storedAt: date, now: now) {
+                return keys
+            }
+            cachedWBIKeys = nil
+            cachedWBIKeysDate = nil
         }
-        guard let data = UserDefaults.standard.data(forKey: Self.persistedWBIKeysKey),
+        guard let data = UserDefaults.standard.data(forKey: persistedWBIKeysKey),
             let persisted = try? JSONDecoder.bili.decode(PersistedWBIKeys.self, from: data),
-            Date().timeIntervalSince(persisted.storedAt) < 12 * 60 * 60
+            WBISigner.isKeyFresh(storedAt: persisted.storedAt, now: now)
         else { return nil }
         cachedWBIKeys = persisted.keys
         cachedWBIKeysDate = persisted.storedAt
@@ -227,20 +251,74 @@ actor BiliAPIClientState {
     func storeWBIKeys(_ keys: WBIKeys) {
         cachedWBIKeys = keys
         cachedWBIKeysDate = Date()
-        wbiKeysTask = nil
         if let data = try? JSONEncoder.bili.encode(PersistedWBIKeys(keys: keys, storedAt: Date())) {
-            UserDefaults.standard.set(data, forKey: Self.persistedWBIKeysKey)
+            UserDefaults.standard.set(data, forKey: persistedWBIKeysKey)
         }
     }
     func clearWBIKeys() {
         cachedWBIKeys = nil
         cachedWBIKeysDate = nil
-        wbiKeysTask = nil
-        UserDefaults.standard.removeObject(forKey: Self.persistedWBIKeysKey)
+        UserDefaults.standard.removeObject(forKey: persistedWBIKeysKey)
+    }
+    private func isWBICoolingDown(epoch: UInt64, now: Date, cooldown: TimeInterval = 5) -> Bool {
+        guard lastWBIRiskControlRefreshEpoch == epoch, let last = lastWBIRiskControlRefreshAt else { return false }
+        return now.timeIntervalSince(last) < cooldown
+    }
+    func shouldForceWBIRefreshAfterRiskControl(epoch: UInt64, now: Date = Date(), cooldown: TimeInterval = 5) -> Bool {
+        guard epoch >= lastWBIRiskControlRefreshEpoch,
+            !isWBICoolingDown(epoch: epoch, now: now, cooldown: cooldown)
+        else { return false }
+        lastWBIRiskControlRefreshEpoch = epoch
+        lastWBIRiskControlRefreshAt = now
+        return true
     }
     func wbiKeysFetchTask() -> Task<WBIKeys, Error>? { wbiKeysTask }
-    func setWBIKeysFetchTask(_ task: Task<WBIKeys, Error>) { wbiKeysTask = task }
-    func clearWBIKeysFetchTask() { wbiKeysTask = nil }
+    func setWBIKeysFetchTask(_ task: Task<WBIKeys, Error>) {
+        wbiFetchID &+= 1
+        wbiKeysTask = task
+        wbiFetchHandlesRiskControl = false
+    }
+    func clearWBIKeysFetchTask() {
+        wbiFetchID &+= 1
+        wbiKeysTask = nil
+        wbiFetchHandlesRiskControl = false
+    }
+
+    // No suspension between checking the epoch/cooldown and publishing the shared task.
+    func claimWBIKeysFetch(
+        policy: WBIFetchPolicy, epoch: UInt64, priority: TaskPriority, now: Date = Date(),
+        fetch: @escaping @Sendable () async throws -> WBIKeys
+    ) throws -> Task<WBIKeys, Error> {
+        guard epoch >= wbiFetchEpoch else { throw CancellationError() }
+        if epoch != wbiFetchEpoch {
+            clearWBIKeysFetchTask()
+            wbiFetchEpoch = epoch
+        }
+        let denial = BiliAPIError.api(code: -352, message: "WBI 签名刷新冷却中")
+        if policy == .riskControl {
+            if let task = wbiKeysTask, wbiFetchHandlesRiskControl { return task }
+            guard shouldForceWBIRefreshAfterRiskControl(epoch: epoch, now: now) else { throw denial }
+            clearWBIKeys()
+            wbiFetchHandlesRiskControl = true
+        }
+        if let task = wbiKeysTask { return task }
+        if policy == .normal, let keys = freshCachedWBIKeys(now: now) { return Task { keys } }
+        // Startup fallback can request a second forced refresh after a failed -352 retry.
+        if policy != .riskControl, isWBICoolingDown(epoch: epoch, now: now) { throw denial }
+        if policy == .force { clearWBIKeys() }
+
+        wbiFetchID &+= 1
+        let id = wbiFetchID
+        let task = Task<WBIKeys, Error>(priority: priority) {
+            defer { if id == self.wbiFetchID { self.clearWBIKeysFetchTask() } }
+            let keys = try await fetch()
+            guard id == self.wbiFetchID else { throw CancellationError() }
+            self.storeWBIKeys(keys)
+            return keys
+        }
+        wbiKeysTask = task
+        return task
+    }
     func navUserTask() -> Task<NavUserInfo, Error>? { navTask }
     func setNavUserTask(_ task: Task<NavUserInfo, Error>) { navTask = task }
     func clearNavUserTask() { navTask = nil }
@@ -650,9 +728,15 @@ nonisolated extension BiliAPIClient {
     func prewarmPlaybackSigningKeys(priority: Float = URLSessionTask.defaultPriority) async {
         _ = try? await fetchWBIKeys(priority: priority)
     }
+    nonisolated static func isWBIRiskControlError(_ error: Error) -> Bool {
+        if case BiliAPIError.api(let code, _) = error, code == -352 { return true }
+        return false
+    }
     func refreshPlaybackSigningKeys() async throws -> WBIKeys {
-        await state.clearWBIKeys()
-        return try await fetchWBIKeys(priority: URLSessionTask.highPriority, forcesNetworkRefresh: true)
+        try await fetchWBIKeys(priority: URLSessionTask.highPriority, forcesNetworkRefresh: true)
+    }
+    func refreshWBIKeysAfterRiskControl() async throws -> WBIKeys {
+        try await fetchWBIKeys(priority: URLSessionTask.highPriority, policy: .riskControl)
     }
     func signedWBIQuery(_ query: [String: String]) async throws -> [String: String] {
         WBISigner.sign(query, keys: try await fetchWBIKeys(priority: URLSessionTask.highPriority))
@@ -665,39 +749,34 @@ nonisolated extension BiliAPIClient {
     }
     func fetchWBIKeys(priority: Float = URLSessionTask.defaultPriority, forcesNetworkRefresh: Bool = false) async throws
         -> WBIKeys {
-        if !forcesNetworkRefresh, let keys = await state.freshCachedWBIKeys() { return keys }
-        if !forcesNetworkRefresh, let task = await state.wbiKeysFetchTask() { return try await task.value }
-        if !forcesNetworkRefresh, let navTask = await activeNavUserTask() {
-            if let info = try? await navTask.value, let image = info.wbiImg {
-                let keys = WBIKeys(imgKey: Self.fileStem(from: image.imgURL), subKey: Self.fileStem(from: image.subURL))
-                if !keys.imgKey.isEmpty, !keys.subKey.isEmpty {
-                    await state.storeWBIKeys(keys)
-                    return keys
+        try await fetchWBIKeys(priority: priority, policy: forcesNetworkRefresh ? .force : .normal)
+    }
+    private func fetchWBIKeys(priority: Float, policy: BiliAPIClientState.WBIFetchPolicy) async throws -> WBIKeys {
+        if policy == .normal, let keys = await state.freshCachedWBIKeys() { return keys }
+        let epoch = await riskControl.currentEpoch
+        let task = try await state.claimWBIKeysFetch(
+            policy: policy, epoch: epoch, priority: priority >= URLSessionTask.highPriority ? .userInitiated : .utility
+        ) { [self] in
+            if policy == .normal, let navTask = await activeNavUserTask() {
+                if let info = try? await navTask.value, let image = info.wbiImg {
+                    let keys = WBIKeys(imgKey: Self.fileStem(from: image.imgURL), subKey: Self.fileStem(from: image.subURL))
+                    if !keys.imgKey.isEmpty, !keys.subKey.isEmpty { return keys }
                 }
+                if let keys = await state.freshCachedWBIKeys() { return keys }
             }
-            if let keys = await state.freshCachedWBIKeys() { return keys }
-        }
-        let task = Task<WBIKeys, Error>(priority: priority >= URLSessionTask.highPriority ? .userInitiated : .utility) {
-            [self] in
             let response: BiliResponse<NavUserInfo> = try await get(
                 base: baseURL, path: "/x/web-interface/nav", query: [:],
-                cachePolicy: forcesNetworkRefresh ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy,
+                cachePolicy: policy == .normal ? .useProtocolCachePolicy : .reloadIgnoringLocalCacheData,
                 priority: priority)
-            guard let image = response.payload?.wbiImg else {
+            guard response.code != -352, let image = response.payload?.wbiImg else {
                 try response.checkCode()
                 throw BiliAPIError.missingPayload
             }
-            return WBIKeys(imgKey: Self.fileStem(from: image.imgURL), subKey: Self.fileStem(from: image.subURL))
-        }
-        await state.setWBIKeysFetchTask(task)
-        do {
-            let keys = try await task.value
-            await state.storeWBIKeys(keys)
+            let keys = WBIKeys(imgKey: Self.fileStem(from: image.imgURL), subKey: Self.fileStem(from: image.subURL))
+            guard !keys.imgKey.isEmpty, !keys.subKey.isEmpty else { throw BiliAPIError.missingPayload }
             return keys
-        } catch {
-            await state.clearWBIKeysFetchTask()
-            throw error
         }
+        return try await task.value
     }
     private static func fileStem(from url: String) -> String {
         URL(string: url)?.deletingPathExtension().lastPathComponent ?? ""

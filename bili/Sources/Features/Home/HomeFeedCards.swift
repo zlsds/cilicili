@@ -194,12 +194,24 @@ extension View {
         -> some View
     { if shouldAttachTask { task(id: id) { await action() } } else { self } }
     fileprivate func homeFeedCardLifecycle(
-        cell: HomeVideoCellModel, loadMoreTriggerCellID: String?, actions: HomeFeedContentActions
+        cell: HomeVideoCellModel, isLoadMoreTrigger: Bool, actions: HomeFeedContentActions
     ) -> some View {
         onAppear { actions.onCardAppear(cell.video, cell.index) }.onDisappear { actions.onCardDisappear(cell.video) }
-            .homeLoadMoreTask(if: cell.id == loadMoreTriggerCellID, id: cell.id) {
+            .homeLoadMoreTask(if: isLoadMoreTrigger, id: cell.id) {
                 await actions.onLoadMore(cell.video)
             }
+    }
+}
+
+extension HomeFeedLayoutMetrics {
+    static func cardLayout(_ base: HomeFeedLayout, dynamicTypeSize: DynamicTypeSize) -> HomeFeedLayout {
+        dynamicTypeSize.isAccessibilitySize && base.isDoubleColumn ? .singleColumn : base
+    }
+    var cardColumnCount: Int {
+        max(1, mode.isDoubleColumn ? feedColumns.count : singleColumnColumns.count)
+    }
+    func coverPrefetchProfile(displayScale: CGFloat) -> HomeFeedCoverPrefetchProfile {
+        .make(layout: mode, metrics: self, displayScale: displayScale)
     }
 }
 
@@ -211,7 +223,15 @@ struct HomeFeedContentSection: View {
     var loadMoreErrorMessage: String? = nil
     let actions: HomeFeedContentActions
     var viewportHeight: CGFloat? = nil
-    private var loadMoreTriggerCellID: String? { cells.last?.id }
+    private var loadMoreTriggerCellID: String? {
+        guard !cells.isEmpty else { return nil }
+        let window = max(6, metrics.cardColumnCount * 3)
+        return cells[max(0, cells.count - window)].id
+    }
+    private var loadMoreLastCellID: String? { cells.last?.id }
+    private func isLoadMoreTrigger(_ cell: HomeVideoCellModel) -> Bool {
+        cell.id == loadMoreTriggerCellID || cell.id == loadMoreLastCellID
+    }
     private var visibleLastSeenMarkerIndex: Int? {
         guard let lastSeenMarkerIndex, lastSeenMarkerIndex > 0, lastSeenMarkerIndex < cells.count else { return nil }
         return lastSeenMarkerIndex
@@ -226,7 +246,7 @@ struct HomeFeedContentSection: View {
                         HomeFeedLastSeenMarkerCard(metrics: metrics, action: actions.onRefreshFromLastSeenMarker)
                     }
                     HomeFeedDoubleColumnCard(
-                        metrics: metrics, cell: cell, loadMoreTriggerCellID: loadMoreTriggerCellID, actions: actions
+                        metrics: metrics, cell: cell, isLoadMoreTrigger: isLoadMoreTrigger(cell), actions: actions
                     ).equatable()
                 }
                 if isLoadingMore {
@@ -237,7 +257,7 @@ struct HomeFeedContentSection: View {
                         errorMessage: loadMoreErrorMessage, action: actions.onRetryLoadMore
                     ).gridCellColumns(metrics.feedColumns.count)
                 }
-            }.id(metrics.feedColumns.count).adaptiveCenteredFeedContainer(
+            }.adaptiveCenteredFeedContainer(
                 maxWidth: metrics.maxContentWidth, horizontalInset: metrics.feedHorizontalPadding)
         } else {
             singleColumnBody
@@ -251,7 +271,7 @@ struct HomeFeedContentSection: View {
                 {
                     let before = Array(cells.prefix(splitOffset))
                     let after = Array(cells.dropFirst(splitOffset))
-                    LazyVStack(spacing: metrics.singleColumnGridSpacing) {
+                    VStack(spacing: metrics.singleColumnGridSpacing) {
                         if !before.isEmpty { singleColumnGrid(cells: before, includesLoadingMore: false) }
                         HomeFeedLastSeenMarkerCard(metrics: metrics, action: actions.onRefreshFromLastSeenMarker)
                         if !after.isEmpty || isLoadingMore {
@@ -270,7 +290,7 @@ struct HomeFeedContentSection: View {
                         }
                         HomeFeedSingleColumnCard(
                             metrics: metrics, cell: cell, isFirstCell: cell.id == cells.first?.id,
-                            loadMoreTriggerCellID: loadMoreTriggerCellID, actions: actions
+                            isLoadMoreTrigger: isLoadMoreTrigger(cell), actions: actions
                         ).equatable()
                     }
                     if isLoadingMore {
@@ -290,7 +310,7 @@ struct HomeFeedContentSection: View {
             ForEach(gridCells) { cell in
                 HomeFeedSingleColumnCard(
                     metrics: metrics, cell: cell, isFirstCell: cell.id == cells.first?.id,
-                    loadMoreTriggerCellID: loadMoreTriggerCellID, actions: actions
+                    isLoadMoreTrigger: isLoadMoreTrigger(cell), actions: actions
                 ).equatable()
             }
             if includesLoadingMore {
@@ -309,11 +329,11 @@ private struct HomeFeedSingleColumnCard: View, Equatable {
     let metrics: HomeFeedLayoutMetrics
     let cell: HomeVideoCellModel
     let isFirstCell: Bool
-    let loadMoreTriggerCellID: String?
+    let isLoadMoreTrigger: Bool
     let actions: HomeFeedContentActions
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.metrics == rhs.metrics && lhs.cell == rhs.cell && lhs.isFirstCell == rhs.isFirstCell
-            && (lhs.cell.id == lhs.loadMoreTriggerCellID) == (rhs.cell.id == rhs.loadMoreTriggerCellID)
+            && lhs.isLoadMoreTrigger == rhs.isLoadMoreTrigger
             && lhs.actions.cardMenuActions?.canAddWatchLater == rhs.actions.cardMenuActions?.canAddWatchLater
             && lhs.actions.recommendationFeedback?.canSubmit == rhs.actions.recommendationFeedback?.canSubmit
             && lhs.actions.recommendationFeedback?.canSynchronizeBlock
@@ -325,18 +345,18 @@ private struct HomeFeedSingleColumnCard: View, Equatable {
             .equatable()
             .padding(.top, metrics.mode == .borderedSingleColumn ? 6 : (isFirstCell ? 0 : 9))
             .padding(.bottom, metrics.mode == .borderedSingleColumn ? 6 : 14)
-            .homeFeedCardLifecycle(cell: cell, loadMoreTriggerCellID: loadMoreTriggerCellID, actions: actions)
+            .homeFeedCardLifecycle(cell: cell, isLoadMoreTrigger: isLoadMoreTrigger, actions: actions)
     }
 }
 
 private struct HomeFeedDoubleColumnCard: View, Equatable {
     let metrics: HomeFeedLayoutMetrics
     let cell: HomeVideoCellModel
-    let loadMoreTriggerCellID: String?
+    let isLoadMoreTrigger: Bool
     let actions: HomeFeedContentActions
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.metrics == rhs.metrics && lhs.cell == rhs.cell
-            && (lhs.cell.id == lhs.loadMoreTriggerCellID) == (rhs.cell.id == rhs.loadMoreTriggerCellID)
+            && lhs.isLoadMoreTrigger == rhs.isLoadMoreTrigger
             && lhs.actions.cardMenuActions?.canAddWatchLater == rhs.actions.cardMenuActions?.canAddWatchLater
             && lhs.actions.recommendationFeedback?.canSubmit == rhs.actions.recommendationFeedback?.canSubmit
             && lhs.actions.recommendationFeedback?.canSynchronizeBlock
@@ -346,7 +366,7 @@ private struct HomeFeedDoubleColumnCard: View, Equatable {
     var body: some View {
         HomeFeedVideoCardButton(metrics: metrics, video: cell.video, display: cell.display, actions: actions)
             .equatable()
-            .homeFeedCardLifecycle(cell: cell, loadMoreTriggerCellID: loadMoreTriggerCellID, actions: actions)
+            .homeFeedCardLifecycle(cell: cell, isLoadMoreTrigger: isLoadMoreTrigger, actions: actions)
     }
 }
 
@@ -478,9 +498,7 @@ struct HomeFeedSkeletonSection: View {
         }.allowsHitTesting(false)
     }
     private var itemCount: Int {
-        let columns =
-            metrics.mode.isDoubleColumn
-            ? max(metrics.doubleColumns.count, 1) : max(metrics.singleColumnColumns.count, 1)
+        let columns = metrics.cardColumnCount
         guard let viewportHeight else {
             return metrics.mode.isDoubleColumn ? max(6, columns * 3) : (metrics.mode == .borderedSingleColumn ? 5 : 3)
         }
@@ -664,8 +682,84 @@ struct HomeRecommendationFeedbackActions {
     let block: (VideoOwner, Bool) async -> Void
 }
 
+struct HomeRecommendationDialogPresenter {
+    let presentBlockConfirmation: (VideoItem, HomeRecommendationFeedbackActions) -> Void
+    let presentFeedbackReasons: (VideoItem, HomeRecommendationFeedbackActions) -> Void
+}
+
+private struct HomeRecommendationDialogPresenterKey: EnvironmentKey {
+    static let defaultValue: HomeRecommendationDialogPresenter? = nil
+}
+
+extension EnvironmentValues {
+    var homeRecommendationDialogPresenter: HomeRecommendationDialogPresenter? {
+        get { self[HomeRecommendationDialogPresenterKey.self] }
+        set { self[HomeRecommendationDialogPresenterKey.self] = newValue }
+    }
+}
+
+struct HomeRecommendationDialogHostModifier: ViewModifier {
+    private struct Target {
+        let video: VideoItem
+        let actions: HomeRecommendationFeedbackActions
+    }
+    @State private var blockTarget: Target?
+    @State private var feedbackTarget: Target?
+    private var isBlockPresented: Binding<Bool> {
+        Binding(get: { blockTarget != nil }, set: { if !$0 { blockTarget = nil } })
+    }
+    private var isFeedbackPresented: Binding<Bool> {
+        Binding(get: { feedbackTarget != nil }, set: { if !$0 { feedbackTarget = nil } })
+    }
+    private var blockTitle: String {
+        let name = blockTarget?.video.owner?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty || name == "Unknown" || name == "未知用户" ? "屏蔽该 UP？" : "屏蔽「\(name)」？"
+    }
+    func body(content: Content) -> some View {
+        content
+            .environment(
+                \.homeRecommendationDialogPresenter,
+                HomeRecommendationDialogPresenter(
+                    presentBlockConfirmation: { video, actions in
+                        blockTarget = Target(video: video, actions: actions)
+                    },
+                    presentFeedbackReasons: { video, actions in
+                        feedbackTarget = Target(video: video, actions: actions)
+                    })
+            )
+            .confirmationDialog(blockTitle, isPresented: isBlockPresented, titleVisibility: .visible) {
+                if let target = blockTarget, let owner = target.video.owner {
+                    Button("仅在本机屏蔽", role: .destructive) {
+                        Task { await target.actions.block(owner, false) }
+                    }
+                    if target.actions.canSynchronizeBlock {
+                        Button("拉黑并同步到 Bilibili", role: .destructive) {
+                            Task { await target.actions.block(owner, true) }
+                        }
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("之后首页推荐将不再显示该 UP 的内容。")
+            }
+            .confirmationDialog("不感兴趣", isPresented: isFeedbackPresented, titleVisibility: .visible) {
+                if let target = feedbackTarget, let feedback = target.video.recommendationFeedback {
+                    ForEach([RecommendationFeedbackKind.dislike, .feedback], id: \.self) { kind in
+                        ForEach(feedback.reasons(for: kind)) { reason in
+                            Button(reason.name!) {
+                                Task { await target.actions.submit(target.video, kind, reason) }
+                            }
+                        }
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            }
+    }
+}
+
 struct HomeRecommendationFeedbackMenu: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.homeRecommendationDialogPresenter) private var dialogPresenter
     let video: VideoItem
     let metrics: HomeFeedLayoutMetrics
     var cardMenuActions: HomeVideoCardMenuActions? = nil
@@ -673,8 +767,6 @@ struct HomeRecommendationFeedbackMenu: ViewModifier {
     let onTap: () -> Void
     let onPress: () -> Void
     @State private var isMenuPresented = false
-    @State private var showsBlockConfirmation = false
-    @State private var showsFeedbackReasons = false
     func body(content: Content) -> some View {
         if HomeVideoCardContextMenuPolicy.hasAnyMenuAction(
             for: video, cardMenuActions: cardMenuActions, recommendationFeedback: actions)
@@ -735,33 +827,12 @@ struct HomeRecommendationFeedbackMenu: ViewModifier {
                     }
                     if let actions {
                         if actions.canSubmit, !actions.isBusy, video.recommendationFeedback?.hasReasons == true {
-                            Button("不感兴趣") { showsFeedbackReasons = true }
+                            Button("不感兴趣") { dialogPresenter?.presentFeedbackReasons(video, actions) }
                         }
                         if (video.owner?.mid ?? 0) > 0, !actions.isBusy {
-                            Button("屏蔽该 UP") { showsBlockConfirmation = true }
+                            Button("屏蔽该 UP") { dialogPresenter?.presentBlockConfirmation(video, actions) }
                         }
                     }
-                }.confirmationDialog(blockTitle, isPresented: $showsBlockConfirmation, titleVisibility: .visible) {
-                    if let actions, let owner = video.owner {
-                        Button("仅在本机屏蔽", role: .destructive) { Task { await actions.block(owner, false) } }
-                        if actions.canSynchronizeBlock {
-                            Button("拉黑并同步到 Bilibili", role: .destructive) {
-                                Task { await actions.block(owner, true) }
-                            }
-                        }
-                    }
-                    Button("取消", role: .cancel) {}
-                } message: {
-                    Text("之后首页推荐将不再显示该 UP 的内容。")
-                }.confirmationDialog("不感兴趣", isPresented: $showsFeedbackReasons, titleVisibility: .visible) {
-                    if let actions, let feedback = video.recommendationFeedback {
-                        ForEach([RecommendationFeedbackKind.dislike, .feedback], id: \.self) { kind in
-                            ForEach(feedback.reasons(for: kind)) { reason in
-                                Button(reason.name!) { Task { await actions.submit(video, kind, reason) } }
-                            }
-                        }
-                    }
-                    Button("取消", role: .cancel) {}
                 }
         } else {
             content

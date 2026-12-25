@@ -476,6 +476,17 @@ enum InlineTextExpansion {
         cache.countLimit = 400
         return cache
     }()
+    private static let scratchTextStorage = NSTextStorage()
+    private static let scratchLayoutManager = NSLayoutManager()
+    private static let scratchTextContainer: NSTextContainer = {
+        let container = NSTextContainer(size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        scratchLayoutManager.addTextContainer(container)
+        scratchTextStorage.addLayoutManager(scratchLayoutManager)
+        return container
+    }()
+    private static var isUsingScratchLayout = false
+    private static let emptyAttributedString = NSAttributedString()
     static func clearCache() { previewCache.removeAllObjects() }
     static func cachedPreviewStatus(forKey cacheKey: String) -> Bool? {
         previewCache.object(forKey: cacheKey as NSString).map { $0.preview != nil }
@@ -489,13 +500,33 @@ enum InlineTextExpansion {
             if let cacheKey { previewCache.setObject(PreviewCacheEntry(nil), forKey: cacheKey as NSString) }
             return nil
         }
-        let storage = NSTextStorage(attributedString: text)
-        let manager = NSLayoutManager()
-        let container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
-        container.lineFragmentPadding = 0
-        container.maximumNumberOfLines = lineLimit + 1
-        manager.addTextContainer(container)
-        storage.addLayoutManager(manager)
+        let storage: NSTextStorage
+        let manager: NSLayoutManager
+        let container: NSTextContainer
+        let usesScratch = !isUsingScratchLayout
+        if usesScratch {
+            isUsingScratchLayout = true
+            storage = scratchTextStorage
+            manager = scratchLayoutManager
+            container = scratchTextContainer
+            container.size = CGSize(width: width, height: .greatestFiniteMagnitude)
+            container.maximumNumberOfLines = lineLimit + 1
+            storage.setAttributedString(text)
+        } else {
+            storage = NSTextStorage(attributedString: text)
+            manager = NSLayoutManager()
+            container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
+            container.lineFragmentPadding = 0
+            container.maximumNumberOfLines = lineLimit + 1
+            manager.addTextContainer(container)
+            storage.addLayoutManager(manager)
+        }
+        defer {
+            if usesScratch {
+                storage.setAttributedString(emptyAttributedString)
+                isUsingScratchLayout = false
+            }
+        }
         func lineEnd(after limit: Int) -> Int? {
             var count = 0
             var end: Int?
@@ -578,6 +609,7 @@ enum InlineTextExpansion {
     private static func fastFitsWithinLineLimit(_ text: NSAttributedString, width: CGFloat, lineLimit: Int) -> Bool {
         let rawString = text.string
         var newlineCount = 0
+        var hasAttachment = false
         var prev2: UInt8 = 0
         var prev1: UInt8 = 0
         for byte in rawString.utf8 {
@@ -585,8 +617,7 @@ enum InlineTextExpansion {
                 newlineCount += 1
                 if newlineCount >= lineLimit { return false }
             } else if byte == 0xBC, prev2 == 0xEF, prev1 == 0xBF {
-                // U+FFFC (NSAttachmentCharacter): defer to TextKit layout
-                return false
+                hasAttachment = true
             }
             prev2 = prev1
             prev1 = byte
@@ -596,9 +627,31 @@ enum InlineTextExpansion {
             (attrs[.font] as? UIFont)?.lineHeight ?? 0,
             (attrs[.paragraphStyle] as? NSParagraphStyle)?.minimumLineHeight ?? 0)
         guard baseLineHeight > 0 else { return false }
+        var extraAttachmentAllowance: CGFloat = 0
+        if hasAttachment {
+            guard text.length <= lineLimit * 12 else { return false }
+            let maxStandardSide = baseLineHeight * 1.6
+            var hasNonStandardAttachment = false
+            var maxAttachmentHeight: CGFloat = 0
+            text.enumerateAttribute(.attachment, in: NSRange(location: 0, length: text.length), options: []) {
+                value, _, stop in
+                guard let attachment = value as? NSTextAttachment else { return }
+                let bounds = attachment.bounds
+                guard bounds.width > 0, bounds.height > 0,
+                    bounds.width <= maxStandardSide, bounds.height <= maxStandardSide
+                else {
+                    hasNonStandardAttachment = true
+                    stop.pointee = true
+                    return
+                }
+                if bounds.height > maxAttachmentHeight { maxAttachmentHeight = bounds.height }
+            }
+            guard !hasNonStandardAttachment else { return false }
+            extraAttachmentAllowance = min(max(0, maxAttachmentHeight - baseLineHeight), baseLineHeight * 0.45)
+        }
         let rect = text.boundingRect(
             with: CGSize(width: width, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
-        return rect.height <= baseLineHeight * CGFloat(lineLimit) + 0.5
+        return rect.height <= baseLineHeight * CGFloat(lineLimit) + extraAttachmentAllowance + 0.5
     }
 }

@@ -21,31 +21,102 @@ nonisolated struct StoredPGCIdentity: Codable, Equatable, Sendable {
 }
 
 nonisolated final class PlaybackProgressStorage: @unchecked Sendable {
+    static let defaultDebounceInterval: TimeInterval = 5.0
     private static let queue = DispatchQueue(label: "cc.bili.playback-progress", qos: .utility)
+    private static let sequenceLock = NSLock()
+    private static var nextSubmissionSequence: UInt64 = 0
+    private static var latestPersistedSequenceByTarget: [String: UInt64] = [:]
+
     private let defaults: UserDefaults
     private let key: String
+    private let targetIdentifier: String
+    private let debounceInterval: TimeInterval
     private let encode: @Sendable ([String: StoredPlaybackProgress]) throws -> Data
+    private let lock = NSLock()
+    private var pendingSubmission: (sequence: UInt64, progress: [String: StoredPlaybackProgress])?
+    private var flushWorkItem: DispatchWorkItem?
+
     init(
         defaults: UserDefaults, key: String,
+        debounceInterval: TimeInterval = PlaybackProgressStorage.defaultDebounceInterval,
         encode: @escaping @Sendable ([String: StoredPlaybackProgress]) throws -> Data = {
             try JSONEncoder.bili.encode($0)
         }
     ) {
         self.defaults = defaults
         self.key = key
+        self.targetIdentifier = "\(ObjectIdentifier(defaults).hashValue)|\(key)"
+        self.debounceInterval = max(0, debounceInterval)
         self.encode = encode
     }
+
     func save(_ progress: [String: StoredPlaybackProgress]) {
-        Self.queue.async { [self] in
-            guard !progress.isEmpty else {
-                defaults.removeObject(forKey: key)
-                return
+        let sequence = Self.sequenceLock.withLock { () -> UInt64 in
+            Self.nextSubmissionSequence &+= 1
+            return Self.nextSubmissionSequence
+        }
+        let workItem: DispatchWorkItem? = lock.withLock {
+            pendingSubmission = (sequence, progress)
+            if flushWorkItem != nil {
+                return nil
             }
-            if let data = try? encode(progress) { defaults.set(data, forKey: key) }
+            let item = DispatchWorkItem { [weak self] in
+                self?.drainPendingSubmissionOnQueue()
+            }
+            flushWorkItem = item
+            return item
+        }
+        guard let workItem else { return }
+        if debounceInterval > 0 {
+            Self.queue.asyncAfter(deadline: .now() + debounceInterval, execute: workItem)
+        } else {
+            Self.queue.async(execute: workItem)
         }
     }
+
+    func flushPendingWrites() {
+        let hasPending = lock.withLock { pendingSubmission != nil || flushWorkItem != nil }
+        guard hasPending else { return }
+        Self.queue.sync {
+            drainPendingSubmissionOnQueue()
+        }
+    }
+
     func waitForPendingOperations() async {
-        await withCheckedContinuation { continuation in Self.queue.async { continuation.resume() } }
+        await withCheckedContinuation { continuation in
+            Self.queue.async { [self] in
+                drainPendingSubmissionOnQueue()
+                continuation.resume()
+            }
+        }
+    }
+
+    private func drainPendingSubmissionOnQueue() {
+        let submission: (sequence: UInt64, progress: [String: StoredPlaybackProgress])? = lock.withLock {
+            flushWorkItem?.cancel()
+            flushWorkItem = nil
+            let current = pendingSubmission
+            pendingSubmission = nil
+            return current
+        }
+        guard let submission else { return }
+        let shouldPersist = Self.sequenceLock.withLock { () -> Bool in
+            if let lastPersisted = Self.latestPersistedSequenceByTarget[targetIdentifier],
+                submission.sequence < lastPersisted
+            {
+                return false
+            }
+            Self.latestPersistedSequenceByTarget[targetIdentifier] = submission.sequence
+            return true
+        }
+        guard shouldPersist else { return }
+        guard !submission.progress.isEmpty else {
+            defaults.removeObject(forKey: key)
+            return
+        }
+        if let data = try? encode(submission.progress) {
+            defaults.set(data, forKey: key)
+        }
     }
 }
 
@@ -1244,6 +1315,12 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             defaults.removeObject(forKey: snapshotsByContextKey)
         }
     }
+    private static let pgcIdentityPersistenceQueue = DispatchQueue(
+        label: "cc.bili.pgc-identity-persistence", qos: .utility)
+    func flushPendingPersistence() {
+        playbackProgressStorage.flushPendingWrites()
+        Self.pgcIdentityPersistenceQueue.sync {}
+    }
     private func persistPlaybackProgress() {
         if playbackProgressByBVID.count > Self.maxStoredPlaybackProgressCount {
             playbackProgressByBVID = Dictionary(
@@ -1258,8 +1335,13 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
                 uniqueKeysWithValues: pgcIdentityByBVID.values.sorted { $0.updatedAt > $1.updatedAt }
                     .prefix(Self.maxStoredPGCIdentityCount).map { ($0.bvid, $0) })
         }
-        if let data = try? JSONEncoder.bili.encode(pgcIdentityByBVID) {
-            userDefaults.set(data, forKey: Self.pgcIdentityByBVIDKey)
+        let snapshot = pgcIdentityByBVID
+        nonisolated(unsafe) let defaults = userDefaults
+        let key = Self.pgcIdentityByBVIDKey
+        Self.pgcIdentityPersistenceQueue.async {
+            if let data = try? JSONEncoder.bili.encode(snapshot) {
+                defaults.set(data, forKey: key)
+            }
         }
     }
     func setBlocksAdDynamics(_ isEnabled: Bool) { store(\.blocksAdDynamics, isEnabled, key: Self.blocksAdDynamicsKey) }

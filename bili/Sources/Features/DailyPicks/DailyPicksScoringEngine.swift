@@ -470,19 +470,54 @@ nonisolated enum DailyPicksProfileBuilder {
         return String(format: "%@ %02d:00–%02d:00", period, bestStart, end)
     }
 
-    static func extractKeywords(from title: String) -> [String] {
-        let cleaned = title.replacingOccurrences(
-            of: #"[\[\]【】（）()《》<>「」『』·•,，.。!！?？:：;；/|\\\-—_~]+"#,
-            with: " ",
-            options: .regularExpression)
-        var tokens: [String] = []
-        var seen = Set<String>()
+    @inline(__always) private static func isKeywordDelimiter(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        if v < 0x80 {
+            switch v {
+            case 0x09...0x0D, 0x20,  // ASCII whitespace
+                0x21, 0x28, 0x29, 0x2C, 0x2D, 0x2E, 0x2F,  // ! ( ) , - . /
+                0x3A, 0x3B, 0x3C, 0x3E, 0x3F,  // : ; < > ?
+                0x5B, 0x5C, 0x5D, 0x5F,  // [ \ ] _
+                0x7C, 0x7E:  // | ~
+                return true
+            default:
+                return false
+            }
+        }
+        switch v {
+        case 0x00B7, 0x2014, 0x2022,  // · — •
+            0x3002, 0x300A, 0x300B, 0x300C, 0x300D, 0x300E, 0x300F, 0x3010, 0x3011,  // 。《》「」『』【】
+            0xFF01, 0xFF08, 0xFF09, 0xFF0C, 0xFF1A, 0xFF1B, 0xFF1F:  // ！（），：；？
+            return true
+        default:
+            return scalar.properties.isWhitespace
+        }
+    }
 
-        for rawPart in cleaned.split(whereSeparator: \.isWhitespace) {
-            let part = String(rawPart).trimmingCharacters(in: .whitespacesAndNewlines)
+    static func extractKeywords(from title: String) -> [String] {
+        var tokens: [String] = []
+        tokens.reserveCapacity(8)
+        var seen = Set<String>()
+        let scalars = title.unicodeScalars
+        var index = scalars.startIndex
+        let end = scalars.endIndex
+
+        while index < end, tokens.count < 8 {
+            while index < end, isKeywordDelimiter(scalars[index]) {
+                scalars.formIndex(after: &index)
+            }
+            guard index < end else { break }
+            let tokenStart = index
+            var isAllASCII = true
+            while index < end, !isKeywordDelimiter(scalars[index]) {
+                if scalars[index].value >= 0x80 { isAllASCII = false }
+                scalars.formIndex(after: &index)
+            }
+            let rawSlice = title[tokenStart..<index]
+            let part = rawSlice.trimmingCharacters(in: .whitespacesAndNewlines)
             guard part.count >= 2 else { continue }
-            let lower = part.lowercased()
-            if part.allSatisfy({ $0.isASCII }) {
+            if isAllASCII {
+                let lower = part.lowercased()
                 if lower.count >= 2, lower.count <= 18, !lower.allSatisfy(\.isNumber),
                     seen.insert(lower).inserted
                 {
@@ -501,7 +536,6 @@ nonisolated enum DailyPicksProfileBuilder {
                     }
                 }
             }
-            if tokens.count >= 8 { break }
         }
         return tokens
     }

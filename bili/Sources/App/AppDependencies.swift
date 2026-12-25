@@ -90,17 +90,25 @@ import UIKit
         }.store(in: &sessionCancellables)
         NotificationCenter.default.publisher(for: .biliPlaybackNetworkClassDidChange).sink { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.playbackNetworkRefreshCoordinator.submit { [weak self] in
-                    self?.refreshForPlaybackNetworkClassChange()
-                }
+                self?.playbackNetworkRefreshCoordinator.submit(
+                    fastRefresh: { [weak self] in
+                        self?.invalidatePlaybackSessionsForNetworkTransition()
+                    },
+                    refresh: { [weak self] in
+                        self?.refreshForPlaybackNetworkClassChange()
+                    })
             }
         }.store(in: &sessionCancellables)
         NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification).sink { [weak self] _ in
+            self?.libraryStore.flushPendingPersistence()
             HomeFeedSnapshotStorage.shared.flushPendingSaves()
             StageOneBaselineMetricsStore.shared.flushPendingSaves()
             HomeRecommendFeedbackCenter.shared.flushPendingSaves()
             self?.homeRecommendDiagnosticsStore.flushPendingSaves()
             PlayerPerformanceStore.shared.flushPendingPersistenceForBackground()
+            // Notification observer order is unspecified. Drain both stores before eviction.
+            DailyPicksDiskStore.shared.flushPendingWrites()
+            MemoryPressureEvictionCoordinator.evictForBackground()
             Task(priority: .utility) {
                 await PlayerDiagnosticsFileWriter.shared.flushNow()
                 await LocalHLSBridge.flushSourcePreferencesForBackground()
@@ -214,7 +222,6 @@ import UIKit
             guard !Task.isCancelled, let self else { return }
             await RemoteImageCache.shared.applyAdaptiveBudget()
             await ResourceCacheCenter.enforceConfiguredLimit()
-            DailyPicksDiskStore.shared.prewarmIfNeeded()
             _ = await Task.detached(priority: .utility) {
                 PlaybackCDNRouteHealthStore.shared.preload()
                 let zoomyRemoved = ZoomyTemporaryMediaMaintenance.cleanupTemporaryFiles()
@@ -249,6 +256,12 @@ import UIKit
             scheduleStartupWorkIfNeeded()
         }
     }
+    private func invalidatePlaybackSessionsForNetworkTransition() {
+        Task.detached(priority: .userInitiated) {
+            HLSRemoteRangeStreamingSession.shared.invalidateForNetworkTransition()
+            MPVRelaySharedSessionPool.shared.invalidateForNetworkTransition()
+        }
+    }
     private func refreshForPlaybackNetworkClassChange() {
         StageOneBaselineMetricsStore.shared.recordNetworkRefreshBatch()
         libraryStore.syncPlaybackCDNProbeSnapshotForCurrentContext()
@@ -269,10 +282,24 @@ import UIKit
 }
 
 @MainActor final class PlaybackNetworkRefreshCoordinator {
+    private let fastTransitionDelay: Duration
     private let stabilizationDelay: Duration
+    private let fastDebouncer = TaskDebouncer()
     private let debouncer = TaskDebouncer()
-    init(stabilizationDelay: Duration = .seconds(1)) { self.stabilizationDelay = stabilizationDelay }
-    func submit(refresh: @escaping @MainActor () -> Void) {
+    init(
+        fastTransitionDelay: Duration = .milliseconds(150),
+        stabilizationDelay: Duration = .seconds(1)
+    ) {
+        self.fastTransitionDelay = fastTransitionDelay
+        self.stabilizationDelay = stabilizationDelay
+    }
+    func submit(
+        fastRefresh: (@MainActor () -> Void)? = nil,
+        refresh: @escaping @MainActor () -> Void
+    ) {
+        if let fastRefresh {
+            fastDebouncer.schedule(delay: fastTransitionDelay) { fastRefresh() }
+        }
         debouncer.schedule(delay: stabilizationDelay) { refresh() }
     }
 }

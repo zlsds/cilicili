@@ -155,9 +155,14 @@ nonisolated final class HLSTransferPaceMeter: @unchecked Sendable {
         let state = self.snapshot()
         let floorMs: Double
         switch environment.networkClass {
-        case .wifi: floorMs = (snapshot.isStartupPending || snapshot.isSeeking) ? 260 : 320
+        case .wifi:
+            if snapshot.isStartupPending || snapshot.isSeeking {
+                floorMs = 260
+            } else {
+                floorMs = snapshot.effectiveDeadlineSeconds > 1.2 ? 550 : 320
+            }
         case .unknown: floorMs = 340
-        case .cellular: floorMs = 520
+        case .cellular: floorMs = 220
         case .constrained: floorMs = 640
         }
         let baseMs = max(Double(baseDelayNanoseconds) / 1_000_000.0, floorMs)
@@ -187,7 +192,7 @@ nonisolated final class HLSTransferPaceMeter: @unchecked Sendable {
         let deadline = snapshot.effectiveDeadlineSeconds
         switch environment.networkClass {
         case .wifi, .unknown:
-            return deadline <= (isAudio ? 8.0 : 6.0)
+            return deadline <= (isAudio ? 2.2 : 1.6)
         case .cellular:
             return deadline <= (isAudio ? 4.5 : 3.5)
         case .constrained:
@@ -206,7 +211,14 @@ nonisolated final class HLSTransferPaceMeter: @unchecked Sendable {
         let isUrgent = snapshot.isStartupPending || snapshot.isSeeking || snapshot.effectiveDeadlineSeconds <= 4.0
         if isUrgent {
             if hasAlternateSource {
-                return environment.networkClass == .constrained ? 2.0 : 1.4
+                switch environment.networkClass {
+                case .cellular:
+                    return 2.2
+                case .constrained:
+                    return 2.2
+                case .wifi, .unknown:
+                    return 1.4
+                }
             }
             return environment.networkClass == .constrained ? 2.8 : 2.2
         }

@@ -309,7 +309,7 @@ struct HomeFeedScrollView<FeedContent: View>: View {
                     transaction.animation = nil
                     transaction.disablesAnimations = true
                 }
-            }
+            }.modifier(HomeRecommendationDialogHostModifier())
         }
     }
     private var emptyStatePresentation: HomeFeedEmptyStatePresentation {
@@ -343,15 +343,44 @@ struct HomeFeedScrollView<FeedContent: View>: View {
 
 private struct HomeScrollsToTopBehavior: UIViewRepresentable {
     let isEnabled: Bool
+    func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIView(context: Context) -> UIView {
         let view = UIView(frame: .zero)
         view.isUserInteractionEnabled = false
         return view
     }
     func updateUIView(_ view: UIView, context: Context) {
-        DispatchQueue.main.async { [weak view] in view?.enclosingScrollView?.scrollsToTop = isEnabled }
+        context.coordinator.apply(isEnabled: isEnabled, to: view)
     }
-    static func dismantleUIView(_ view: UIView, coordinator: ()) { view.enclosingScrollView?.scrollsToTop = true }
+    static func dismantleUIView(_ view: UIView, coordinator: Coordinator) {
+        coordinator.reset(view: view)
+    }
+    @MainActor final class Coordinator {
+        private var lastAppliedIsEnabled: Bool?
+        private weak var lastScrollView: UIScrollView?
+        func apply(isEnabled: Bool, to view: UIView) {
+            if let scrollView = view.enclosingScrollView {
+                guard lastScrollView !== scrollView || lastAppliedIsEnabled != isEnabled else { return }
+                scrollView.scrollsToTop = isEnabled
+                lastScrollView = scrollView
+                lastAppliedIsEnabled = isEnabled
+                return
+            }
+            guard lastAppliedIsEnabled != isEnabled else { return }
+            lastAppliedIsEnabled = isEnabled
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, let scrollView = view?.enclosingScrollView else { return }
+                let target = self.lastAppliedIsEnabled ?? isEnabled
+                scrollView.scrollsToTop = target
+                self.lastScrollView = scrollView
+            }
+        }
+        func reset(view: UIView) {
+            (view.enclosingScrollView ?? lastScrollView)?.scrollsToTop = true
+            lastScrollView = nil
+            lastAppliedIsEnabled = nil
+        }
+    }
 }
 
 private struct HomeNativeRefreshActionReader: View {
