@@ -53,11 +53,12 @@ enum AppTab: String, CaseIterable, Codable, Identifiable, Hashable {
         }
     }
     var systemImage: String { unselectedSystemImage }
+    var tabBarIdentity: String { "cc.bili.rootTab.\(rawValue)" }
     func tabBarSystemImage(isSelected: Bool) -> String {
         isSelected ? selectedSystemImage : unselectedSystemImage
     }
-    @MainActor func tabBarIconImage(isSelected: Bool) -> UIImage {
-        AppTabBarIconRenderer.image(for: self, isSelected: isSelected)
+    @MainActor func tabBarIconImage(isSelected: Bool, showsLabel: Bool = true) -> UIImage {
+        AppTabBarIconRenderer.image(for: self, isSelected: isSelected, showsLabel: showsLabel)
     }
     static let maxVisibleTabCount = 5
     var canHideFromRootTabBar: Bool { self != .home && participatesInRootTabVisibilitySettings }
@@ -99,41 +100,51 @@ enum AppTab: String, CaseIterable, Codable, Identifiable, Hashable {
     private struct CacheKey: Hashable {
         let tab: AppTab
         let isSelected: Bool
+        let showsLabel: Bool
     }
     private static var cache: [CacheKey: UIImage] = [:]
     static let canvasSize = CGSize(width: 27, height: 24)
     static let symbolPointSize: CGFloat = 22
+    static let iconOnlyCanvasSize = CGSize(width: 31, height: 28)
+    static let iconOnlySymbolPointSize: CGFloat = 25
     private static let symbolConfiguration = UIImage.SymbolConfiguration(
         pointSize: symbolPointSize, weight: .semibold, scale: .medium)
+    private static let iconOnlySymbolConfiguration = UIImage.SymbolConfiguration(
+        pointSize: iconOnlySymbolPointSize, weight: .semibold, scale: .medium)
     private static let bottomBaselineInset: CGFloat = 0.5
 
-    static func image(for tab: AppTab, isSelected: Bool) -> UIImage {
-        let key = CacheKey(tab: tab, isSelected: isSelected)
+    static func image(for tab: AppTab, isSelected: Bool, showsLabel: Bool = true) -> UIImage {
+        let key = CacheKey(tab: tab, isSelected: isSelected, showsLabel: showsLabel)
         if let cached = cache[key] { return cached }
         let symbolName = tab.tabBarSystemImage(isSelected: isSelected)
-        let rendered = renderTemplateSymbol(named: symbolName)
+        let rendered = renderTemplateSymbol(named: symbolName, centeredVertically: !showsLabel)
         cache[key] = rendered
         return rendered
     }
 
-    static func renderTemplateSymbol(named symbolName: String) -> UIImage {
-        guard let source = UIImage(systemName: symbolName, withConfiguration: symbolConfiguration) else {
+    static func renderTemplateSymbol(named symbolName: String, centeredVertically: Bool = false) -> UIImage {
+        let config = centeredVertically ? iconOnlySymbolConfiguration : symbolConfiguration
+        let targetCanvasSize = centeredVertically ? iconOnlyCanvasSize : canvasSize
+        guard let source = UIImage(systemName: symbolName, withConfiguration: config) else {
             return UIImage()
         }
         let format = UIGraphicsImageRendererFormat()
         format.scale = 3
         format.opaque = false
         let tintedSource = source.withTintColor(.black, renderingMode: .alwaysOriginal)
-        let rendered = UIGraphicsImageRenderer(size: canvasSize, format: format).image { _ in
-            let maxW = canvasSize.width
-            let maxH = canvasSize.height - bottomBaselineInset
+        let rendered = UIGraphicsImageRenderer(size: targetCanvasSize, format: format).image { _ in
+            let maxW = targetCanvasSize.width
+            let maxH = centeredVertically ? targetCanvasSize.height : (targetCanvasSize.height - bottomBaselineInset)
             let scaleRatio = min(1, min(maxW / max(tintedSource.size.width, 1), maxH / max(tintedSource.size.height, 1)))
             let drawSize = CGSize(
                 width: tintedSource.size.width * scaleRatio,
                 height: tintedSource.size.height * scaleRatio)
+            let rawOriginY = centeredVertically
+                ? (targetCanvasSize.height - drawSize.height) * 0.5
+                : (targetCanvasSize.height - bottomBaselineInset - drawSize.height)
             let origin = CGPoint(
-                x: ((canvasSize.width - drawSize.width) * 0.5 * format.scale).rounded() / format.scale,
-                y: ((canvasSize.height - bottomBaselineInset - drawSize.height) * format.scale).rounded() / format.scale)
+                x: ((targetCanvasSize.width - drawSize.width) * 0.5 * format.scale).rounded() / format.scale,
+                y: (rawOriginY * format.scale).rounded() / format.scale)
             tintedSource.draw(in: CGRect(origin: origin, size: drawSize))
         }
         return rendered.withRenderingMode(.alwaysTemplate)

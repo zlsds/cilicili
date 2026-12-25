@@ -240,8 +240,10 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var accountWatchLaterChangeRevision = 0
     @Published private(set) var dynamicCommentHitAreaVisualizationExperimentEnabled = false
     static let defaultShowsVideoDetailActionCounts = false
+    static let defaultShowsTabBarLabels = true
     @Published private(set) var videoDetailActionButtonStyle: VideoDetailActionButtonStyle = .plain
     @Published private(set) var showsVideoDetailActionCounts: Bool = defaultShowsVideoDetailActionCounts
+    @Published private(set) var showsTabBarLabels: Bool = defaultShowsTabBarLabels
     @Published private(set) var minimizesTabBarOnScroll = true
     @Published private(set) var duoBarAxis: DuoBarAxisPreference = .horizontal
     @Published private(set) var hidesDuoVerticalRailDanmakuButton = false
@@ -393,6 +395,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let blockedHomeRecommendationUPMIDsKey = "cc.bili.home.blockedUPMIDs.v1"
     private static let videoDetailActionButtonStyleKey = "cc.bili.videoDetail.actionButtonStyle.v1"
     private static let showsVideoDetailActionCountsKey = "cc.bili.videoDetail.showsActionCounts.v1"
+    private static let showsTabBarLabelsKey = "cc.bili.display.showsTabBarLabels.v1"
     private static let minimizesTabBarOnScrollKey = "cc.bili.display.minimizesTabBarOnScroll.v1"
     static let duoBarAxisKey = "cc.bili.display.duoBarAxis.v1"
     static let duoOuterBarAxisKey = "cc.bili.display.duoOuterBarAxis.v1"
@@ -852,6 +855,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             showsVideoDetailActionCounts = readBool(
                 Self.legacyShowsPortraitInteractionCountsKey, default: Self.defaultShowsVideoDetailActionCounts)
         }
+        showsTabBarLabels = readBool(Self.showsTabBarLabelsKey, default: Self.defaultShowsTabBarLabels)
         minimizesTabBarOnScroll = readBool(Self.minimizesTabBarOnScrollKey, default: true)
         if let storedAxisRaw = userDefaults.string(forKey: Self.duoBarAxisKey),
            let unifiedAxis = DuoBarAxisPreference(rawValue: storedAxisRaw)
@@ -1643,6 +1647,9 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         case "0", "false", "no", "n": return false
         default: return nil
         }
+    }
+    func setShowsTabBarLabels(_ isEnabled: Bool) {
+        store(\.showsTabBarLabels, isEnabled, key: Self.showsTabBarLabelsKey)
     }
     func setMinimizesTabBarOnScroll(_ isEnabled: Bool) {
         store(\.minimizesTabBarOnScroll, isEnabled, key: Self.minimizesTabBarOnScrollKey)
