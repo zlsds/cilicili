@@ -306,9 +306,17 @@ struct VideoChapterList: View {
                     .accessibilityFocused($isHeadingFocused)
                 Spacer()
                 Button(action: close) {
-                    Image(systemName: "xmark.circle.fill").font(.title2).foregroundStyle(.secondary)
-                        .frame(width: 44, height: 44).contentShape(Rectangle())
-                }.accessibilityLabel("关闭章节")
+                    Image(systemName: "xmark")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 34, height: 34)
+                        .biliRegularGlassEffect(interactive: true, in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭章节")
+                .accessibilityIdentifier("ui.player.chapters.close")
             }.padding(.leading, 16).padding(.trailing, 6).padding(.top, 8)
             ScrollViewReader { reader in
                 ScrollView {
@@ -344,10 +352,11 @@ struct VideoChapterList: View {
     }
 }
 
-nonisolated struct VideoChapterPresentationIdentity: Equatable {
+nonisolated struct VideoChapterPresentationIdentity: Equatable, Identifiable {
     let cid: Int
     let clock: ObjectIdentifier
     let isLandscape: Bool
+    var id: String { "\(cid)-\(isLandscape ? "L" : "P")" }
 }
 
 nonisolated enum VideoChapterInlinePanelPolicy {

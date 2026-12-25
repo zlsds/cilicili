@@ -85,14 +85,15 @@ struct PlayerNativeControlMetrics: Equatable {
             for: width, horizontalSizeClass: horizontalSizeClass, containerHeight: height, adaptiveEnabled: true)
         if (width >= 1120 && (isFullscreen || isLandscapeFullscreen)) || (!isFullscreen && width >= 960) {
             return PlayerNativeControlMetrics(
-                controlHeight: 44, progressControlHeight: 30, sliderVisualScale: 1.0, iconSize: 18,
+                controlHeight: 44, progressControlHeight: 30, sliderVisualScale: 1.0, iconSize: isLandscapeFullscreen && !isLive ? 22 : 18,
                 timeFont: .footnote.monospacedDigit(), stackSpacing: 10, groupSpacing: 16, controlSpacing: 10,
                 timeLabelWidth: 104, qualityButtonMaxWidth: 104, qualityHorizontalPadding: 12,
                 horizontalEdgeInset: max(adaptiveInset, 32), maxChromeWidth: 960)
         }
         if isLandscapeFullscreen || verticalSizeClass == .compact {
             return PlayerNativeControlMetrics(
-                controlHeight: 40, progressControlHeight: 28, sliderVisualScale: 0.96, iconSize: 17,
+                controlHeight: isLandscapeFullscreen && !isLive ? 44 : 40, progressControlHeight: 28,
+                sliderVisualScale: 0.96, iconSize: isLandscapeFullscreen && !isLive ? 20 : 17,
                 timeFont: .caption.monospacedDigit(), stackSpacing: 8, groupSpacing: 14, controlSpacing: 10,
                 timeLabelWidth: 96, qualityButtonMaxWidth: 112, qualityHorizontalPadding: 11,
                 horizontalEdgeInset: width >= 840 ? 28 : max(adaptiveInset, 20), maxChromeWidth: 960)
@@ -336,6 +337,7 @@ extension EnvironmentValues {
     @Entry var playerHidesFullscreenToggle = false
     /// Hides the entire playback button row (e.g. portrait swipe-feed mode where actions live in top/bottom toolbars).
     @Entry var playerHidesControlButtonRow = false
+    @Entry var playerUsesFullscreenCenterTransport = false
     /// Uses a refined 3.5 pt idle hairline track (expanding to 8 pt while scrubbing) in portrait feed playback.
     @Entry var playerProgressCompactTrack = false
 }
@@ -517,6 +519,7 @@ struct PlayerNativeControlButtonRow: View {
     @Environment(\.playerFullscreenToggleOverride) private var fullscreenToggleOverride
     @Environment(\.playerPortraitFeedEntry) private var portraitFeedEntry
     @Environment(\.playerHidesFullscreenToggle) private var hidesFullscreenToggle
+    @Environment(\.playerUsesFullscreenCenterTransport) private var usesFullscreenCenterTransport
     let clock: PlayerPlaybackClock
     let metrics: PlayerNativeControlMetrics
     let layout: BiliPlayerControlLayout
@@ -534,7 +537,7 @@ struct PlayerNativeControlButtonRow: View {
                 spacing: PlayerPortraitFeedEntryLayoutPolicy.rowSpacing(
                     controlSpacing: metrics.controlSpacing, showsEntry: showsPortraitFeedEntry)
             ) {
-                if layout.showsPlaybackToggle {
+                if layout.showsPlaybackToggle && !usesFullscreenCenterTransport {
                     PlayerNativeGlassIconButton(systemName: isPlaying ? "pause.fill" : "play.fill",
                         accessibilityLabel: isPlaying ? "暂停" : "播放",
                         accessibilityIdentifier: "ui.player.playback.toggle",
@@ -546,7 +549,6 @@ struct PlayerNativeControlButtonRow: View {
                 if layout.showsTimeLabel && !hidesTimeLabel {
                     PlayerNativeTimeLabel(clock: clock, metrics: metrics)
                         .frame(width: metrics.timeLabelWidth, height: metrics.controlHeight)
-                        .biliPlayerClearGlass(interactive: false, in: Capsule(), isEnabled: true)
                 }
                 if layout.isLive, let controlsAccessory { controlsAccessory.frame(height: metrics.controlHeight) }
                 Spacer(minLength: 0)
@@ -648,8 +650,11 @@ struct PlayerNativePlaybackControls: View {
                             } else { container }
                         } else { placeholderRow }
                     }
-                    if let bottomAccessory, !isScrubProgressOnlyActive {
+                    if let bottomAccessory {
                         bottomAccessory.frame(maxWidth: .infinity).padding(.top, 10)
+                            .opacity(isScrubProgressOnlyActive ? 0 : 1)
+                            .allowsHitTesting(!isScrubProgressOnlyActive)
+                            .accessibilityHidden(isScrubProgressOnlyActive)
                     }
                 }.frame(maxWidth: metrics.maxChromeWidth ?? .infinity).frame(maxWidth: .infinity, alignment: .center)
                     .padding(.leading, bottomEdgeButtonRowInsets.leading)
@@ -665,8 +670,11 @@ struct PlayerNativePlaybackControls: View {
                         if !hidesControlButtonRow {
                             if showsControlButtonRow { buttonRow(hidesTimeLabel: false) } else { placeholderRow }
                         }
-                        if let bottomAccessory, !isScrubProgressOnlyActive {
+                        if let bottomAccessory {
                             bottomAccessory.frame(maxWidth: .infinity).padding(.top, 6)
+                                .opacity(isScrubProgressOnlyActive ? 0 : 1)
+                                .allowsHitTesting(!isScrubProgressOnlyActive)
+                                .accessibilityHidden(isScrubProgressOnlyActive)
                         }
                     }.frame(maxWidth: metrics.maxChromeWidth ?? .infinity).frame(maxWidth: .infinity,
                         alignment: .center)

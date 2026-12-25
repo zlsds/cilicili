@@ -288,13 +288,6 @@ struct LiveRoomFullscreenStatusBarView: View {
                         action: onOpenCast
                     )
                 }
-                HStack(spacing: 8) {
-                    VideoDetailFullscreenClockStatus()
-                    Text("·").font(.system(size: 13, weight: .bold)).foregroundStyle(.white.opacity(0.55))
-                    VideoDetailFullscreenBatteryStatus()
-                }.padding(.horizontal, 12).frame(height: capsuleHeight)
-                    .biliPlayerClearGlass(interactive: false, in: Capsule())
-                    .allowsHitTesting(false)
             }
         }.frame(maxWidth: metrics.maxChromeWidth ?? .infinity).frame(maxWidth: .infinity, alignment: .center)
             .biliLiquidGlassForeground(shadowOpacity: 0.20)

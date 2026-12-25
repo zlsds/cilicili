@@ -678,6 +678,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
         )
         let shouldDeferPlayback = deferred || isBackgroundRenderFreezeActive
         viewModel.setContentRenderUpdatesDeferred(shouldDeferDetail)
+        // Never defer relatedRenderStore solely for fullscreen so switching videos in fullscreen
+        // or late-arriving related items always keep the "继续观看" shelf up to date.
+        viewModel.relatedRenderStore.setUpdatesDeferred(shouldDeferPlayback)
         viewModel.setPlaybackRenderUpdatesDeferred(shouldDeferPlayback)
         contentUpdateGate.setUpdatesDeferred(shouldDeferDetail)
     }
@@ -1626,6 +1629,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     let onDismissMoreControls: () -> Void
     let onRequestFullscreen: () -> Void
     let onExitFullscreen: () -> Void
+    var onOpenFullscreenComments: (() -> Void)? = nil
     let onToggleDanmaku: () -> Void
     let onShowDanmakuSettings: () -> Void
     var onOpenDanmakuComposer: () -> Void = {}
@@ -1672,7 +1676,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
                     },
                     onShowMoreControls: onShowMoreControls,
                     onDismissMoreControls: onDismissMoreControls, onRequestFullscreen: onRequestFullscreen,
-                    onExitFullscreen: onExitFullscreen, onToggleDanmaku: onToggleDanmaku,
+                    onExitFullscreen: onExitFullscreen, onOpenFullscreenComments: onOpenFullscreenComments,
+                    onToggleDanmaku: onToggleDanmaku,
                     onShowDanmakuSettings: onShowDanmakuSettings, onOpenDanmakuComposer: onOpenDanmakuComposer,
                     onNavigateBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin,
                     onMinimizeToInAppMiniPlayer: onMinimizeToInAppMiniPlayer
@@ -1778,6 +1783,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     let onDismissMoreControls: () -> Void
     let onRequestFullscreen: () -> Void
     let onExitFullscreen: () -> Void
+    var onOpenFullscreenComments: (() -> Void)? = nil
     let onToggleDanmaku: () -> Void
     let onShowDanmakuSettings: () -> Void
     var onOpenDanmakuComposer: () -> Void = {}
@@ -1917,6 +1923,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
                     runtimeSettings: runtimeSettings,
                     onShowMoreControls: onShowMoreControls, onDismissMoreControls: onDismissMoreControls,
                     onRequestFullscreen: onRequestFullscreen, onExitFullscreen: onExitFullscreen,
+                    onOpenFullscreenComments: onOpenFullscreenComments,
                     onToggleDanmaku: onToggleDanmaku, onShowDanmakuSettings: onShowDanmakuSettings,
                     onOpenDanmakuComposer: onOpenDanmakuComposer,
                     onNavigateBack: onNavigateBack, onReturnToOrigin: onReturnToOrigin,
@@ -2003,6 +2010,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
 @MainActor protocol VideoDetailRotationBridgeDelegate: AnyObject {
     func requestVideoDetailFullscreen()
     func requestVideoDetailExitFullscreen()
+    func requestVideoDetailFullscreenComments()
     func navigateBackFromVideoDetail()
 }
 
@@ -2399,6 +2407,10 @@ struct VideoRotationFrameReportFloatingWindow: View {
         playbackDiagnostics.markPageDisappeared()
         publishLatestRotationDiagnostic()
     }
+    fileprivate func showCommentsAfterFullscreenStageExit(expectedBVID: String) {
+        guard viewModel.detail.bvid == expectedBVID, !viewModel.isPlaybackTerminatedForNavigation else { return }
+        if selectedContentTab.wrappedValue != .comments { selectedContentTab.wrappedValue = .comments }
+    }
     private func commitHorizontalTabSwipe(to targetTab: VideoDetailContentTab) {
         guard selectedContentTab.wrappedValue != targetTab else { return }
         pendingSwipeCommittedTab = targetTab
@@ -2444,6 +2456,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             }, onDismissMoreControls: onDismissPlayerMoreControls,
             onRequestFullscreen: { [weak self] in self?.rotationDelegate?.requestVideoDetailFullscreen() },
             onExitFullscreen: { [weak self] in self?.rotationDelegate?.requestVideoDetailExitFullscreen() },
+            onOpenFullscreenComments: { [weak self] in self?.rotationDelegate?.requestVideoDetailFullscreenComments() },
             onToggleDanmaku: onToggleDanmaku, onShowDanmakuSettings: onShowDanmakuSettings,
             onOpenDanmakuComposer: onOpenDanmakuComposer,
             onNavigateBack: { [weak self] in self?.rotationDelegate?.navigateBackFromVideoDetail() },
@@ -2607,7 +2620,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
     private let libraryStore: LibraryStore
     private let navigationBarTouchPassthrough = PlaybackNavigationBarTouchPassthrough()
     private let collapsedBarDragController = VideoDetailCollapsedBarDragController()
-    private lazy var fullscreenStage = VideoFullscreenStageController(
+    private var pendingFullscreenCommentsBVID: String?
+    private lazy var fullscreenStage: VideoFullscreenStageController = VideoFullscreenStageController(
         bridgeController: self,
         rotationCoordinator: rotationCoordinator,
         libraryStore: libraryStore,
@@ -2625,8 +2639,18 @@ struct VideoRotationFrameReportFloatingWindow: View {
         },
         onStageActiveChanged: { [weak self] active in
             guard let self else { return }
-            if !active { self.reassertPortraitFeedPresentationIfNeeded() }
+            if !active, self.pendingFullscreenCommentsBVID == nil {
+                self.reassertPortraitFeedPresentationIfNeeded()
+            }
             self.contentController.contentModel.setFullscreenStageActive(active)
+            if !active, let expectedBVID = self.pendingFullscreenCommentsBVID {
+                self.pendingFullscreenCommentsBVID = nil
+                // The stage's inactive callback precedes synchronous reclaim/layout.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.fullscreenStage.isActive, self.viewIfLoaded?.window != nil else { return }
+                    self.contentController.showCommentsAfterFullscreenStageExit(expectedBVID: expectedBVID)
+                }
+            }
         },
         expectedPortraitInlineFrameProvider: { [weak self] portraitSize, hostView in
             self?.expectedPortraitInlinePlayerFrame(in: portraitSize, in: hostView) ?? .zero
@@ -3501,7 +3525,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
             self?.reconcileOrientationStateAfterRejectedRequest()
         }
     }
-    private func requestExitFullscreen() {
+    private func requestExitFullscreen(preservesShelfCommentsRequest: Bool = false) {
+        if !preservesShelfCommentsRequest { pendingFullscreenCommentsBVID = nil }
         if fullscreenStage.isActive {
             fullscreenStage.exitFullscreen()
             return
@@ -3871,6 +3896,15 @@ extension VideoDetailRotationBridgeViewController {
 extension VideoDetailRotationBridgeViewController: VideoDetailRotationBridgeDelegate {
     func requestVideoDetailFullscreen() { requestFullscreen() }
     func requestVideoDetailExitFullscreen() { requestExitFullscreen() }
+    func requestVideoDetailFullscreenComments() {
+        // Shelf only offered while the custom stage owns the media surface.
+        guard fullscreenStage.isActive, !contentController.viewModel.isPlaybackTerminatedForNavigation else { return }
+        if isPortraitFeedPresentationActive {
+            contentController.viewModel.endPortraitFeedPresentation()
+        }
+        pendingFullscreenCommentsBVID = contentController.viewModel.detail.bvid
+        requestExitFullscreen(preservesShelfCommentsRequest: true)
+    }
     func navigateBackFromVideoDetail() { handleBackButton() }
 }
 

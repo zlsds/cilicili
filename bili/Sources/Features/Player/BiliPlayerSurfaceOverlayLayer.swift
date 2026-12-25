@@ -213,6 +213,7 @@ struct BiliPlayerControlsOverlayLayer: View {
     @ObservedObject private var scrubState: PlayerScrubChromeState
     let state: BiliPlayerSurfaceChromeState
     let playbackControls: AnyView
+    let fullscreenSupplementalShelf: AnyView?
     let idleBottomProgressBar: AnyView?
     let showsIdleBottomProgressBar: Bool
     let usesFullscreenSafeArea, usesEdgeToEdgeBottomProgress, allowsProgressOnlyOverlay: Bool
@@ -223,9 +224,11 @@ struct BiliPlayerControlsOverlayLayer: View {
     init(state: BiliPlayerSurfaceChromeState, playbackControls: AnyView, usesFullscreenSafeArea: Bool = false,
         usesEdgeToEdgeBottomProgress: Bool = false, scrubState: PlayerScrubChromeState? = nil,
         allowsProgressOnlyOverlay: Bool = true, fullscreenSafeAreaOverride: EdgeInsets? = nil,
-        idleBottomProgressBar: AnyView? = nil, showsIdleBottomProgressBar: Bool = false) {
+        idleBottomProgressBar: AnyView? = nil, showsIdleBottomProgressBar: Bool = false,
+        fullscreenSupplementalShelf: AnyView? = nil) {
         self.state = state
         self.playbackControls = playbackControls
+        self.fullscreenSupplementalShelf = fullscreenSupplementalShelf
         self.idleBottomProgressBar = idleBottomProgressBar
         self.showsIdleBottomProgressBar = showsIdleBottomProgressBar
         self.usesFullscreenSafeArea = usesFullscreenSafeArea
@@ -280,7 +283,7 @@ struct BiliPlayerControlsOverlayLayer: View {
                 }
             }.opacity(presentation.auxiliaryChromeOpacity)
                 .allowsHitTesting(presentation.auxiliaryChromeAllowsHitTesting)
-            if presentation.showsPlaybackControlsContainer {
+            if presentation.showsPlaybackControlsContainer && fullscreenSupplementalShelf == nil {
                 Group {
                     if usesEdgeToEdgeBottomProgress {
                         let clearance: CGFloat = bottomInset > 0 ? 2 : (usesFullscreenChromeSpacing ? 10 : 6)
@@ -301,8 +304,19 @@ struct BiliPlayerControlsOverlayLayer: View {
                     .allowsHitTesting(presentation.playbackControlsContainerAllowsHitTesting)
                     .transition(bottomControlsTransition).zIndex(7)
             }
+            if presentation.showsAuxiliaryChrome, let fullscreenSupplementalShelf {
+                fullscreenSupplementalShelf
+                    .frame(maxWidth: controlMetrics.maxChromeWidth ?? .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .padding(.leading, leadingPad).padding(.trailing, trailingPad)
+                    .padding(.bottom, bottomInset + 10)
+                    .opacity(presentation.auxiliaryChromeOpacity)
+                    .allowsHitTesting(presentation.auxiliaryChromeAllowsHitTesting)
+                    .accessibilityHidden(!presentation.auxiliaryChromeAllowsHitTesting)
+                    .transition(bottomControlsTransition).zIndex(7)
+            }
             ZStack(alignment: .bottom) {
-                if showsIdleBottomProgressBar, let idleBottomProgressBar,
+                if fullscreenSupplementalShelf == nil, showsIdleBottomProgressBar, let idleBottomProgressBar,
                     !presentation.showsPlaybackControlsContainer
                 {
                     idleBottomProgressBar
