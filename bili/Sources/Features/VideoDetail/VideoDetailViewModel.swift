@@ -482,7 +482,10 @@ extension UIApplication {
     @Published var relatedElapsedMilliseconds: Int? { didSet { scheduleRenderStoreSync(.networkDiagnostics) } }
     @Published var lastPlayURLSource: String? { didSet { scheduleRenderStoreSync(.networkDiagnostics) } }
     var currentPlayURLData: PlayURLData? {
-        didSet { currentPlayURLContextScope = nil }
+        didSet {
+            currentPlayURLContextScope = nil
+            chainFailedVideoURLMemory.clear()
+        }
     }
     @Published var resumeDiagnostics: PlaybackResumeDiagnostics = .none {
         didSet { scheduleRenderStoreSync(.networkDiagnostics) }
@@ -531,6 +534,7 @@ extension UIApplication {
     var failedPlayVariantIDs = Set<String>()
     var currentPlayURLContextScope: PlaybackSourceContextScope?
     var sameRepresentationRouteRetryBudget = SameRepresentationRouteRetryBudget()
+    var chainFailedVideoURLMemory = MPVChainFailedVideoURLMemory()
     var playbackRecoveryAttemptCount = 0
     var playbackRecoveryCoordinator = VideoDetailPlaybackRecoveryCoordinator()
     var lastBufferingCDNRefreshCount = 0

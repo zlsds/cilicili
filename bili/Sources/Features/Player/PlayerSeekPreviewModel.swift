@@ -341,11 +341,17 @@ struct PlayerSeekPreviewPresentation {
         case idle, waiting, loading, unavailable
         case ready(VideoShotMetadata)
     }
-    private let metadataDelayNanoseconds: UInt64 = 120_000_000
+    // A full-surface pan is already confirmed by the axis-lock threshold.
+    // Progress controls begin at touch-down; keep a short tap guard there.
+    nonisolated static func metadataDelayNanoseconds(for source: PlayerScrubInteractionSource?) -> UInt64 {
+        source == .surfaceGesture ? 0 : 60_000_000
+    }
     private let maximumCachedFrames = 16
     private var metadataState: MetadataState = .idle
     private var metadataContext, activeContext: PlayerSeekPreviewContext?
     private var activeSource: PlayerScrubInteractionSource?
+    private var firstFrameStartedAt: CFTimeInterval?
+    private var metadataWasReadyAtBegin = false
     private var activeTile: VideoShotTile?
     private var activeImage: UIImage?
     private var anchorProgress: Double = 0
@@ -354,6 +360,7 @@ struct PlayerSeekPreviewPresentation {
     private var frameCacheOrder = [VideoShotTile]()
     private var metadataLoadTask, imageLoadTask: Task<Void, Never>?
     private var metadataLoadGeneration = 0
+    private var loadingSpriteURL: URL?
     private var imageLoadGeneration = 0
     deinit {
         metadataLoadTask?.cancel()
@@ -367,6 +374,9 @@ struct PlayerSeekPreviewPresentation {
             return }
         activeContext = context
         activeSource = source
+        firstFrameStartedAt = CACurrentMediaTime()
+        metadataWasReadyAtBegin = false
+        if metadataContext == context, case .ready = metadataState { metadataWasReadyAtBegin = true }
         scrubState.update(source: source)
         activeTile = nil
         activeImage = nil
@@ -408,6 +418,7 @@ struct PlayerSeekPreviewPresentation {
         presentation = nil
         activeContext = nil
         activeSource = nil
+        firstFrameStartedAt = nil
         scrubState.update(source: nil)
         activeTile = nil
         activeImage = nil
@@ -440,16 +451,18 @@ struct PlayerSeekPreviewPresentation {
         metadataLoadGeneration &+= 1
         let generation = metadataLoadGeneration
         metadataState = .waiting
+        let delay = Self.metadataDelayNanoseconds(for: activeSource)
         record("preview source=\(activeSource?.rawValue ?? "-") state=waiting")
         metadataLoadTask = Task { @MainActor [weak self, api, context] in
             do {
-                try await Task.sleep(nanoseconds: self?.metadataDelayNanoseconds ?? 0)
+                if delay > 0 { try await Task.sleep(nanoseconds: delay) }
                 guard let self, !Task.isCancelled, self.metadataLoadGeneration == generation,
                     self.metadataContext == context, self.activeContext == context, self.presentation != nil
                 else { return }
                 self.metadataState = .loading
                 self.refreshPresentation()
                 self.record("preview state=metadataLoading")
+                let requestStartedAt = CACurrentMediaTime()
                 let metadata = try await api.fetchVideoShot(bvid: context.bvid, cid: context.cid)
                 guard !Task.isCancelled, self.metadataLoadGeneration == generation, self.metadataContext == context
                 else { return }
@@ -461,7 +474,7 @@ struct PlayerSeekPreviewPresentation {
                     return }
                 self.metadataState = .ready(metadata)
                 self.refreshPresentation()
-                self.record("preview state=metadataReady sprites=\(metadata.imageURLs.count)")
+                self.record("preview state=metadataReady sprites=\(metadata.imageURLs.count) requestMs=\(String(format: "%.0f", (CACurrentMediaTime() - requestStartedAt) * 1_000))")
                 self.updateFrameIfPossible()
             } catch is CancellationError { return } catch {
                 guard let self, self.metadataLoadGeneration == generation, self.metadataContext == context else {
@@ -481,39 +494,48 @@ struct PlayerSeekPreviewPresentation {
         if let cached = frameCache[tile] {
             activeImage = cached
             refreshPresentation()
+            recordFirstFrame(path: "frameCache")
             return }
         activeImage = nil
-        refreshPresentation()
         loadFrame(tile, metadata: metadata, context: activeContext)
+        refreshPresentation()
     }
     private func loadFrame(_ tile: VideoShotTile, metadata: VideoShotMetadata, context: PlayerSeekPreviewContext) {
+        // Neighboring tiles share one sprite. Let its request finish, then crop
+        // whichever tile the finger is currently pointing at.
+        if imageLoadTask != nil, loadingSpriteURL == tile.sourceURL { return }
         imageLoadGeneration &+= 1
         let generation = imageLoadGeneration
         imageLoadTask?.cancel()
+        loadingSpriteURL = tile.sourceURL
         imageLoadTask = Task { @MainActor [weak self, tile, metadata, context] in
             let sprite = await RemoteImageCache.shared.load(
                 url: tile.sourceURL, scale: 1, targetPixelSize: nil, priority: .visible)
-            guard let self, !Task.isCancelled, self.imageLoadGeneration == generation, self.activeContext == context,
-                self.activeTile == tile else { return }
-            self.imageLoadTask = nil
-            guard let sprite else {
+            guard let self, !Task.isCancelled, self.imageLoadGeneration == generation,
+                self.activeContext == context else { return }
+            self.loadingSpriteURL = nil
+            guard let currentTile = self.activeTile, currentTile.sourceURL == tile.sourceURL,
+                self.activeImage == nil, let sprite else {
+                self.imageLoadTask = nil
                 self.refreshPresentation()
-                self.record("preview state=frameUnavailable")
-                return }
+                return
+            }
             let croppedFrame = await Task.detached(priority: .userInitiated) {
-                PlayerSeekPreviewImageCropper.crop(sprite: sprite, tile: tile)
+                PlayerSeekPreviewImageCropper.crop(sprite: sprite, tile: currentTile)
             }.value
-            guard !Task.isCancelled, self.imageLoadGeneration == generation, self.activeContext == context,
-                self.activeTile == tile else { return }
+            guard !Task.isCancelled, self.imageLoadGeneration == generation, self.activeContext == context else { return }
+            self.imageLoadTask = nil
+            guard self.activeTile == currentTile else { return }
             guard let frame = croppedFrame else {
                 self.refreshPresentation()
                 self.record("preview state=frameUnavailable")
                 return }
-            self.cache(frame, for: tile)
+            self.cache(frame, for: currentTile)
             self.activeImage = frame
             self.refreshPresentation()
+            self.recordFirstFrame(path: "sprite")
             self.record(
-                "preview state=frameReady frame=\(tile.frameIndex) grid=\(metadata.imageColumnCount)x\(metadata.imageRowCount)"
+                "preview state=frameReady frame=\(currentTile.frameIndex) grid=\(metadata.imageColumnCount)x\(metadata.imageRowCount)"
             )
         }
     }
@@ -539,6 +561,12 @@ struct PlayerSeekPreviewPresentation {
             progress: min(max(progress, 0), 1), duration: duration, image: activeImage,
             imageAspectRatio: metadata?.previewAspectRatio, isLoading: isLoading, isCancelPending: isCancelPending,
             anchorProgress: anchorProgress, fineScrubScale: fineScrubScale)
+    }
+    private func recordFirstFrame(path: String) {
+        guard let startedAt = firstFrameStartedAt else { return }
+        firstFrameStartedAt = nil
+        let elapsed = String(format: "%.0f", (CACurrentMediaTime() - startedAt) * 1_000)
+        record("preview state=firstFrame source=\(activeSource?.rawValue ?? "-") elapsedMs=\(elapsed) metadataWarm=\(metadataWasReadyAtBegin) path=\(path)")
     }
     private func record(_ message: String) {
         guard let metricsID = activeContext?.bvid ?? metadataContext?.bvid, !metricsID.isEmpty else { return }

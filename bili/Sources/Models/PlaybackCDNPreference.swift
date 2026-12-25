@@ -444,6 +444,57 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             approvedRescueURLs: approvedRescueURLs)
     }
 
+    /// Removes exact previously failed video URLs for the current playback chain before
+    /// selecting an anchor. Returns `self` unchanged when `excludedURLs` is empty, and
+    /// returns `.noDeclaredCandidates` when no unfailed approved URL remains so callers
+    /// take the typed no-candidates/fresh-recovery path instead of resurrecting a dead URL.
+    func excludingFailedURLs(
+        _ excludedURLs: Set<URL>,
+        isRelayEligible: (URL) -> Bool = { DASHAudioRecovery.accepts($0) }
+    ) -> MPVDeclaredAutoRoutePlan {
+        guard !excludedURLs.isEmpty else { return self }
+        let remaining = orderedURLs.filter { !excludedURLs.contains($0) }
+        guard let first = remaining.first else {
+            return MPVDeclaredAutoRoutePlan(
+                orderedURLs: [],
+                relayEligibleURLs: [],
+                preferredHostMissing: preferredHostMissing,
+                declaredCount: declaredCount,
+                eligibleCount: eligibleCount,
+                mode: .noDeclaredCandidates,
+                hintHost: hintHost,
+                hintAgeSeconds: hintAgeSeconds,
+                scopeSummary: scopeSummary,
+                usedAllDeclaredFailedUPOSRescue: false,
+                approvedRescueURLs: [])
+        }
+        let relayEligible = remaining.filter(isRelayEligible)
+        let remainingRescue = usedAllDeclaredFailedUPOSRescue
+            ? approvedRescueURLs.filter { remaining.contains($0) }
+            : []
+        let updatedMode: MPVDeclaredAutoRouteMode
+        if !remainingRescue.isEmpty, remainingRescue.contains(first) {
+            updatedMode = .uposAllDeclaredFailedRescue
+        } else {
+            updatedMode = Self.resolveMode(
+                orderedURLs: remaining,
+                relayEligibleURLs: relayEligible,
+                isRelayEligible: isRelayEligible)
+        }
+        return MPVDeclaredAutoRoutePlan(
+            orderedURLs: remaining,
+            relayEligibleURLs: relayEligible,
+            preferredHostMissing: preferredHostMissing,
+            declaredCount: declaredCount,
+            eligibleCount: eligibleCount,
+            mode: updatedMode,
+            hintHost: hintHost,
+            hintAgeSeconds: hintAgeSeconds,
+            scopeSummary: scopeSummary,
+            usedAllDeclaredFailedUPOSRescue: !remainingRescue.isEmpty,
+            approvedRescueURLs: remainingRescue)
+    }
+
     /// Strict eligibility check for Bilibili UPOS mirror hosts used as rescue sources or targets.
     /// Never admits Akamai, MCDN, SZBDYD, 302 redirectors, IP literals, or external hosts.
     static func isEligibleUPOSMirrorHost(_ rawHost: String?) -> Bool {

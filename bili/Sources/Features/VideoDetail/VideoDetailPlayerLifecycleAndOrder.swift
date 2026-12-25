@@ -561,9 +561,31 @@ extension VideoDetailViewModel {
             let scope = PlaybackCDNRouteHealthScope.current()
             let liveFailedHosts = libraryStore.liveFailedRealProbeHosts()
             let liveHealthyUPOSRescueHosts = libraryStore.liveHealthyUPOSRescueHosts()
+            let failedVideoChainKey: MPVChainFailedVideoURLMemory.Key?
+            let seededFailedVideoURLs: Set<URL>
+            if !isAudioOnly,
+               let videoStream = variant.videoStream,
+               let capturedScope = currentPlayURLContextScope,
+               VideoDetailPlaybackRecoveryCoordinator.canReuseDeclaredRouteForContext(
+                   capturedScope: capturedScope, currentScope: currentPlaybackSourceContextScope())
+            {
+                let key = MPVChainFailedVideoURLMemory.Key.make(
+                    bvid: detail.bvid,
+                    cid: selectedCID ?? 0,
+                    videoStream: videoStream,
+                    accountScope: capturedScope.accountScope,
+                    networkGeneration: capturedScope.networkGeneration)
+                chainFailedVideoURLMemory.validate(against: key)
+                failedVideoChainKey = key
+                seededFailedVideoURLs = chainFailedVideoURLMemory.urls(for: key)
+            } else {
+                chainFailedVideoURLMemory.clear()
+                failedVideoChainKey = nil
+                seededFailedVideoURLs = []
+            }
             var approvedVideoPlan: MPVDeclaredAutoRoutePlan?
             if !isAudioOnly, let videoStream = variant.videoStream {
-                let basePlan = MPVDeclaredAutoRoutePlan.resolve(
+                let rawBasePlan = MPVDeclaredAutoRoutePlan.resolve(
                     primary: URL(string: videoStream.baseURL),
                     backups: videoStream.backupPlayURLs,
                     requestedPreference: .automatic,
@@ -571,6 +593,10 @@ extension VideoDetailViewModel {
                     scope: scope,
                     liveFailedHosts: liveFailedHosts,
                     liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts)
+                // Consult chain-scoped failed exact video URLs BEFORE selecting an anchor so a
+                // previously failed basePlan.primaryURL cannot re-enter when the chosen alternate
+                // is filtered out by a newer live hint/health probe.
+                let basePlan = rawBasePlan.excludingFailedURLs(seededFailedVideoURLs)
                 let finalPlan: MPVDeclaredAutoRoutePlan
                 if let candidate = resolvedVideoURL, basePlan.orderedURLs.contains(candidate) {
                     finalPlan = basePlan.anchored(at: candidate)
@@ -608,6 +634,9 @@ extension VideoDetailViewModel {
                         guard let libraryStore else { return "" }
                         return "\(libraryStore.currentPlaybackCDNProbeContextKey)|\(libraryStore.currentPlaybackCDNProbeAccountScope)|\(libraryStore.currentPlaybackCDNProbeSettingsConfigToken)"
                     })
+                mpvEngine.configureFailedVideoAttemptChain(
+                    key: failedVideoChainKey,
+                    seededFailedURLs: seededFailedVideoURLs)
             } else if resolvedEngine == nil {
                 let engine = MPVPlayerRenderingEngine(declaredAutoVideoPlan: approvedVideoPlan)
                 engine.configureLiveAudioProbeScope(
@@ -618,6 +647,9 @@ extension VideoDetailViewModel {
                         guard let libraryStore else { return "" }
                         return "\(libraryStore.currentPlaybackCDNProbeContextKey)|\(libraryStore.currentPlaybackCDNProbeAccountScope)|\(libraryStore.currentPlaybackCDNProbeSettingsConfigToken)"
                     })
+                engine.configureFailedVideoAttemptChain(
+                    key: failedVideoChainKey,
+                    seededFailedURLs: seededFailedVideoURLs)
                 resolvedEngine = engine
             }
             resolvedCDNPreference = .automatic

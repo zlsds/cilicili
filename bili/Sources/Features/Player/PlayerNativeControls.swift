@@ -85,17 +85,19 @@ struct PlayerNativeControlMetrics: Equatable {
             for: width, horizontalSizeClass: horizontalSizeClass, containerHeight: height, adaptiveEnabled: true)
         if (width >= 1120 && (isFullscreen || isLandscapeFullscreen)) || (!isFullscreen && width >= 960) {
             return PlayerNativeControlMetrics(
-                controlHeight: 44, progressControlHeight: 30, sliderVisualScale: 1.0, iconSize: isLandscapeFullscreen && !isLive ? 22 : 18,
-                timeFont: .footnote.monospacedDigit(), stackSpacing: 10, groupSpacing: 16, controlSpacing: 10,
-                timeLabelWidth: 104, qualityButtonMaxWidth: 104, qualityHorizontalPadding: 12,
+                controlHeight: isLandscapeFullscreen && !isLive ? 36 : 44,
+                progressControlHeight: 30, sliderVisualScale: 1.0,
+                iconSize: isLandscapeFullscreen && !isLive ? 16 : 18,
+                timeFont: .footnote.monospacedDigit(), stackSpacing: 10, groupSpacing: 12, controlSpacing: 8,
+                timeLabelWidth: 104, qualityButtonMaxWidth: 96, qualityHorizontalPadding: 10,
                 horizontalEdgeInset: max(adaptiveInset, 32), maxChromeWidth: 960)
         }
         if isLandscapeFullscreen || verticalSizeClass == .compact {
             return PlayerNativeControlMetrics(
-                controlHeight: isLandscapeFullscreen && !isLive ? 44 : 40, progressControlHeight: 28,
-                sliderVisualScale: 0.96, iconSize: isLandscapeFullscreen && !isLive ? 20 : 17,
-                timeFont: .caption.monospacedDigit(), stackSpacing: 8, groupSpacing: 14, controlSpacing: 10,
-                timeLabelWidth: 96, qualityButtonMaxWidth: 112, qualityHorizontalPadding: 11,
+                controlHeight: isLandscapeFullscreen && !isLive ? 36 : 40, progressControlHeight: 28,
+                sliderVisualScale: 0.96, iconSize: isLandscapeFullscreen && !isLive ? 15 : 17,
+                timeFont: .caption.monospacedDigit(), stackSpacing: 8, groupSpacing: 10, controlSpacing: 8,
+                timeLabelWidth: 96, qualityButtonMaxWidth: 96, qualityHorizontalPadding: 9,
                 horizontalEdgeInset: width >= 840 ? 28 : max(adaptiveInset, 20), maxChromeWidth: 960)
         }
         if isFullscreen || width >= 560 {
@@ -267,13 +269,15 @@ struct PlayerNativeGlassIconButton: View {
         let icon = (assetImageName.map { Image($0) } ?? Image(systemName: systemName))
             .font(.system(size: metrics.iconSize, weight: .semibold))
             .frame(width: metrics.controlHeight, height: metrics.controlHeight)
+        let hitInset = -max(0, (44 - metrics.controlHeight) / 2)
         let btn = Button(action: action) {
             if usesSymbolReplaceTransition && !reduceMotion {
                 icon.contentTransition(.symbolEffect(.replace))
             } else {
                 icon
             }
-        }.biliPlayerCompactGlassCircle(metrics: metrics).accessibilityLabel(accessibilityLabel)
+        }.contentShape(Circle().inset(by: hitInset))
+            .biliPlayerCompactGlassCircle(metrics: metrics).accessibilityLabel(accessibilityLabel)
         if let accessibilityIdentifier { btn.accessibilityIdentifier(accessibilityIdentifier) } else { btn }
     }
 }
@@ -332,12 +336,12 @@ extension EnvironmentValues {
     /// Shown above the progress bar with the other controls, e.g. the portrait player's uploader row.
     @Entry var playerControlsTopAccessory: AnyView? = nil
     /// Shown below the playback button row with the other controls, e.g. the portrait player's bottom toolbar.
+    @Entry var playerControlsLeadingAccessory: AnyView? = nil
     @Entry var playerControlsBottomAccessory: AnyView? = nil
     /// Hides the trailing fullscreen/collapse button when collapse already lives in the top-leading bar.
     @Entry var playerHidesFullscreenToggle = false
     /// Hides the entire playback button row (e.g. portrait swipe-feed mode where actions live in top/bottom toolbars).
     @Entry var playerHidesControlButtonRow = false
-    @Entry var playerUsesFullscreenCenterTransport = false
     /// Uses a refined 3.5 pt idle hairline track (expanding to 8 pt while scrubbing) in portrait feed playback.
     @Entry var playerProgressCompactTrack = false
 }
@@ -516,10 +520,10 @@ nonisolated enum PlayerControlBarLayoutPolicy {
 }
 
 struct PlayerNativeControlButtonRow: View {
+    @Environment(\.playerControlsLeadingAccessory) private var envControlsLeadingAccessory
     @Environment(\.playerFullscreenToggleOverride) private var fullscreenToggleOverride
     @Environment(\.playerPortraitFeedEntry) private var portraitFeedEntry
     @Environment(\.playerHidesFullscreenToggle) private var hidesFullscreenToggle
-    @Environment(\.playerUsesFullscreenCenterTransport) private var usesFullscreenCenterTransport
     let clock: PlayerPlaybackClock
     let metrics: PlayerNativeControlMetrics
     let layout: BiliPlayerControlLayout
@@ -537,7 +541,7 @@ struct PlayerNativeControlButtonRow: View {
                 spacing: PlayerPortraitFeedEntryLayoutPolicy.rowSpacing(
                     controlSpacing: metrics.controlSpacing, showsEntry: showsPortraitFeedEntry)
             ) {
-                if layout.showsPlaybackToggle && !usesFullscreenCenterTransport {
+                if layout.showsPlaybackToggle {
                     PlayerNativeGlassIconButton(systemName: isPlaying ? "pause.fill" : "play.fill",
                         accessibilityLabel: isPlaying ? "暂停" : "播放",
                         accessibilityIdentifier: "ui.player.playback.toggle",
@@ -545,7 +549,12 @@ struct PlayerNativeControlButtonRow: View {
                         metrics: metrics,
                         action: actions.onTogglePlayback)
                 }
-                if let controlsLeadingAccessory { controlsLeadingAccessory.frame(height: metrics.controlHeight) }
+                if let leading = controlsLeadingAccessory ?? envControlsLeadingAccessory {
+                    let hitVerticalOverflow = max((44 - metrics.controlHeight) / 2, 0)
+                    leading
+                        .frame(height: max(metrics.controlHeight, 44))
+                        .padding(.vertical, -hitVerticalOverflow)
+                }
                 if layout.showsTimeLabel && !hidesTimeLabel {
                     PlayerNativeTimeLabel(clock: clock, metrics: metrics)
                         .frame(width: metrics.timeLabelWidth, height: metrics.controlHeight)

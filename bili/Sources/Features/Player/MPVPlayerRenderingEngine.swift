@@ -3083,6 +3083,8 @@ nonisolated struct MPVStartupMilestones {
         private nonisolated(unsafe) var runtime: MPVRuntimeBridge?
     #endif
     private nonisolated(unsafe) var videoRangeRelay: MPVStableVideoRangeRelay?
+    private var failedVideoChainKey: MPVChainFailedVideoURLMemory.Key?
+    private var failedVideoChainContextToken = ""
     private(set) var confirmedFailedDirectVideoURLs: Set<URL> = []
     private var attemptedDirectVideoURL: URL?
     var currentStartConfirmedFailedVideoURLs: Set<URL> { confirmedFailedDirectVideoURLs }
@@ -3402,6 +3404,26 @@ nonisolated struct MPVStartupMilestones {
 
     func configureDeclaredAutoVideoPlan(_ plan: MPVDeclaredAutoRoutePlan?) {
         declaredAutoVideoPlan = plan
+    }
+
+    func configureFailedVideoAttemptChain(
+        key: MPVChainFailedVideoURLMemory.Key?,
+        seededFailedURLs: Set<URL>
+    ) {
+        guard let key else {
+            failedVideoChainKey = nil
+            failedVideoChainContextToken = ""
+            confirmedFailedDirectVideoURLs.removeAll(keepingCapacity: false)
+            return
+        }
+        let token = liveAudioProbeContextTokenProvider?() ?? ""
+        if failedVideoChainKey == key && failedVideoChainContextToken == token {
+            confirmedFailedDirectVideoURLs.formUnion(seededFailedURLs)
+        } else {
+            failedVideoChainKey = key
+            failedVideoChainContextToken = token
+            confirmedFailedDirectVideoURLs = seededFailedURLs
+        }
     }
 
     deinit {
@@ -3741,21 +3763,25 @@ nonisolated struct MPVStartupMilestones {
 
         // Capture scope once so prepare, fallback ordering, and retry share the exact same epoch.
         let audioRecoveryScope = PlaybackCDNRouteHealthScope.current()
-        // Only run automatic remote precheck for eligible HTTPS bilivideo DASH audio;
-        // local/offline file:// and non-eligible URLs keep their exact original `audioFiles` & gate.
-        let isRemoteEligibleDASHVideoAudio = !isAudioOnly
+        // Only run automatic remote precheck for eligible HTTPS bilivideo DASH audio, or
+        // automatic-MPV third-party HTTPS audio (e.g. edge.mountaintoys.cn) when the actual
+        // MPVDeclaredAudioCandidatePlanner yields compliant server-declared bilivideo candidates
+        // (positive bandwidth & same declared response). Shared `DASHAudioRecovery.tracks`,
+        // manual/AVPlayer HLS, and local/offline file:// keep their exact original behavior.
+        let audioURLAcceptsDirect = source.audioURL.map(DASHAudioRecovery.accepts) == true
+        let isRemoteHTTPSDASHVideoAudio = !isAudioOnly
             && !source.isLiveStream
-            && source.audioURL.map { !$0.isFileURL && DASHAudioRecovery.accepts($0) } == true
-        let shouldRunAutoAudioPrecheck = source.usesAutomaticCDNSelection && isRemoteEligibleDASHVideoAudio
+            && source.audioURL.map { !$0.isFileURL && (DASHAudioRecovery.accepts($0) || $0.scheme?.lowercased() == "https") } == true
+        let preliminaryAutoAudioPrecheck = source.usesAutomaticCDNSelection && isRemoteHTTPSDASHVideoAudio
         let capturedAudioProbeContextToken = liveAudioProbeContextTokenProvider?() ?? ""
-        let confirmedFailedAudioHosts = shouldRunAutoAudioPrecheck
+        let confirmedFailedAudioHosts = preliminaryAutoAudioPrecheck
             ? (liveFailedAudioProbeHostsProvider?() ?? []).union(
                 MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope: audioRecoveryScope))
             : []
-        let softDemotedAudioHosts = shouldRunAutoAudioPrecheck
+        let softDemotedAudioHosts = preliminaryAutoAudioPrecheck
             ? MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope: audioRecoveryScope)
             : []
-        let audioCandidatePlan: MPVDeclaredAudioCandidatePlanner.Plan? = shouldRunAutoAudioPrecheck
+        let rawAudioCandidatePlan: MPVDeclaredAudioCandidatePlanner.Plan? = preliminaryAutoAudioPrecheck
             ? MPVDeclaredAudioCandidatePlanner.plan(
                 selectedStream: source.audioStream,
                 selectedURL: source.audioURL,
@@ -3766,6 +3792,11 @@ nonisolated struct MPVStartupMilestones {
                 softDemotedHosts: softDemotedAudioHosts,
                 preferredHealthyVideoHost: primaryURL.host)
             : nil
+        let hasPlannerAudioCandidates = rawAudioCandidatePlan.map {
+            !$0.runnableURLs.isEmpty || !$0.knownFailedURLs.isEmpty
+        } ?? false
+        let shouldRunAutoAudioPrecheck = preliminaryAutoAudioPrecheck && (audioURLAcceptsDirect || hasPlannerAudioCandidates)
+        let audioCandidatePlan: MPVDeclaredAudioCandidatePlanner.Plan? = shouldRunAutoAudioPrecheck ? rawAudioCandidatePlan : nil
         let manualRecoveryTracks: [DASHAudioRecovery.Track] = (!shouldRunAutoAudioPrecheck && !isAudioOnly && !source.isLiveStream)
             ? source.audioRecoveryTracks
             : []
@@ -3779,7 +3810,23 @@ nonisolated struct MPVStartupMilestones {
         stallSummaryTracker.reset()
         videoRangeRelay?.stop()
         videoRangeRelay = nil
-        confirmedFailedDirectVideoURLs.removeAll(keepingCapacity: false)
+        let prepareRepresentationID = MPVChainFailedVideoURLMemory.representationID(for: source.videoStream)
+        let shouldPreserveChainFailedVideoURLs: Bool = {
+            guard source.usesAutomaticCDNSelection,
+                  !isAudioOnly,
+                  !source.isLiveStream,
+                  let activeKey = failedVideoChainKey
+            else { return false }
+            return activeKey.bvid == source.metricsID
+                && activeKey.representationID == prepareRepresentationID
+                && activeKey.networkGeneration == audioRecoveryScope.networkGeneration
+                && failedVideoChainContextToken == capturedAudioProbeContextToken
+        }()
+        if !shouldPreserveChainFailedVideoURLs {
+            confirmedFailedDirectVideoURLs.removeAll(keepingCapacity: false)
+            failedVideoChainKey = nil
+            failedVideoChainContextToken = ""
+        }
         attemptedDirectVideoURL = nil
         registerAppLifecycleObserversIfNeeded()
 
@@ -3937,7 +3984,8 @@ nonisolated struct MPVStartupMilestones {
                     sessionID: "\(source.metricsID)-\(generation)",
                     approvedDeclaredOrder: resolvedAutoPlan?.orderedURLs,
                     approvedUPOSAllDeclaredFailedRescueURLs: approvedRescueURLs,
-                    routeSummary: relayRouteSummary)
+                    routeSummary: relayRouteSummary,
+                    excludedFailedURLs: source.usesAutomaticCDNSelection ? confirmedFailedDirectVideoURLs : [])
                 : .failure(.disabled)
             switch relayScopeResult {
             case .success(let relayScope):
@@ -4060,6 +4108,7 @@ nonisolated struct MPVStartupMilestones {
                             primaryURL: primaryURL,
                             approvedURLs: approvedOrder,
                             evidence: evidence,
+                            excludedURLs: confirmedFailedDirectVideoURLs,
                             isAutomaticSelection: true)
                         {
                             resolvedPrimaryURLString = alternateURL.absoluteString
@@ -4085,7 +4134,8 @@ nonisolated struct MPVStartupMilestones {
                                 underlyingDescription: failureInfo?.reason ?? "confirmedUnplayable")
                             PlayerMetricsLog.record(
                                 .manifestStage, metricsID: source.metricsID, title: source.title,
-                                message: "relayDirectSkip=\(fromHost)->none failedCount=\(failedURLs.count) reason=\(failureInfo?.reason ?? "networkError")")
+                                message: "relayDirectSkip=\(fromHost)->none failedCount=\(failedURLs.count) reason=\(failureInfo?.reason ?? "networkError")"
+                                    + (failureInfo?.statusCode.map { " status=\($0)" } ?? ""))
                             publishPlaybackState(.failed(message))
                             throw PlayerEngineError.unsupportedMedia
                         }
@@ -4248,6 +4298,7 @@ nonisolated struct MPVStartupMilestones {
             let drainLabel = prepareDrainMs.map { String(format: "%.1f", $0) } ?? "0.0"
             let relayLabel = prepareRelayPreflightMs.map { String(format: "%.1f", $0) } ?? "none"
             let audioOriginLabel = source.audioURL.map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0.host) } ?? "none"
+            let audioWinnerLabel = resolvedAudioFiles.first.map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0) } ?? "none"
             PlayerMetricsLog.record(
                 .manifestStage,
                 metricsID: source.metricsID,
@@ -4256,6 +4307,7 @@ nonisolated struct MPVStartupMilestones {
                     + " res=\(source.videoStream?.resolutionLabel ?? "-")"
                     + " audio=\(source.audioStream?.codecs ?? "-")"
                     + " audioOrigin=\(audioOriginLabel)"
+                    + " audioWinner=\(audioWinnerLabel)"
                     + " dash=\(source.audioURL != nil)"
                     + " range=\(source.dynamicRange.rawValue)"
                     + " hwdec=\(forceHardwareDecode ? "videotoolbox" : "auto")"
@@ -4283,13 +4335,16 @@ nonisolated struct MPVStartupMilestones {
         primaryURL: URL,
         approvedURLs: [URL],
         evidence: [URL: MPVStableVideoRangeRelay.RelayStartCandidateEvidence],
+        excludedURLs: Set<URL> = [],
         isAutomaticSelection: Bool = true
     ) -> URL? {
         guard isAutomaticSelection,
               evidence[primaryURL]?.disposition == .confirmedUnplayable
         else { return primaryURL }
         let eligible = approvedURLs.filter { url in
-            url != primaryURL && evidence[url]?.disposition != .confirmedUnplayable
+            url != primaryURL
+                && !excludedURLs.contains(url)
+                && evidence[url]?.disposition != .confirmedUnplayable
         }
         guard !eligible.isEmpty else { return nil }
         let clean = eligible.filter { !$0.isPCDNOrMCDNURL }

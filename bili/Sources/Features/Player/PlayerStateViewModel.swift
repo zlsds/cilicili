@@ -759,6 +759,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored private var startupMediaWarmupTask: Task<Void, Never>?
     @ObservationIgnored private var scrubSeekTask: Task<Void, Never>?
     @ObservationIgnored private var scrubSeekGeneration = 0
+    @ObservationIgnored private var pendingLivePreview: (progress: Double, duration: TimeInterval)?
     @ObservationIgnored private var liveScrubPreviewTask: Task<Void, Never>?
     @ObservationIgnored private var liveScrubPreviewGeneration = 0
     @ObservationIgnored private var lastLiveScrubDispatchedAt: CFTimeInterval = 0
@@ -4020,6 +4021,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
         clearActiveUserScrubInteraction()
     }
     private func cancelLiveScrubPreview() {
+        pendingLivePreview = nil
+        lastLiveScrubDispatchedAt = 0
         liveScrubPreviewGeneration &+= 1
         liveScrubPreviewTask?.cancel()
         liveScrubPreviewTask = nil
@@ -4031,31 +4034,31 @@ enum PlayerScrubInteractionSource: String, Sendable {
             duration ?? durationHint ?? playbackClock.duration ?? engine.snapshot(durationHint: durationHint).duration
             ?? 0
         guard resolvedDuration > 0 else { return }
-        let targetTime = clampedProgress * resolvedDuration
-        liveScrubPreviewGeneration &+= 1
-        let generation = liveScrubPreviewGeneration
-        // Only scrub buffered keyframes live so AVPlayer renders from memory/cache
-        // without spawning unbuffered Range HTTP requests that compete with finger-lift commit.
-        guard engine.isTimeBuffered(targetTime) else {
-            liveScrubPreviewTask?.cancel()
-            liveScrubPreviewTask = nil
-            return }
-        let now = CACurrentMediaTime()
-        if now - lastLiveScrubDispatchedAt >= 0.075 {
-            liveScrubPreviewTask?.cancel()
-            liveScrubPreviewTask = nil
-            lastLiveScrubDispatchedAt = now
-            engine.scrubLivePreview(toProgress: clampedProgress, duration: resolvedDuration)
-            return }
-        liveScrubPreviewTask?.cancel()
-        liveScrubPreviewTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 75_000_000)
-            guard let self, !Task.isCancelled, !self.isTerminated, self.isUserSeeking,
-                self.liveScrubPreviewGeneration == generation, self.engine.isTimeBuffered(targetTime) else { return }
-            self.liveScrubPreviewTask = nil
-            self.lastLiveScrubDispatchedAt = CACurrentMediaTime()
-            self.engine.scrubLivePreview(toProgress: clampedProgress, duration: resolvedDuration)
+        guard clampedProgress.isFinite, resolvedDuration.isFinite else { return }
+        pendingLivePreview = (clampedProgress, resolvedDuration)
+        // One latest target, one deadline; finger events never postpone the deadline.
+        guard liveScrubPreviewTask == nil else { return }
+        let remaining = 0.075 - (CACurrentMediaTime() - lastLiveScrubDispatchedAt)
+        if remaining <= 0 {
+            dispatchLatestBufferedScrubPreview()
+        } else {
+            let generation = liveScrubPreviewGeneration
+            liveScrubPreviewTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                guard let self, !Task.isCancelled, self.liveScrubPreviewGeneration == generation else { return }
+                self.liveScrubPreviewTask = nil
+                self.dispatchLatestBufferedScrubPreview()
+            }
         }
+    }
+    private func dispatchLatestBufferedScrubPreview() {
+        guard let target = pendingLivePreview else { return }
+        pendingLivePreview = nil
+        guard !isTerminated, isUserSeeking, engine.hasMedia else { return }
+        lastLiveScrubDispatchedAt = CACurrentMediaTime()
+        // The decoder may preview only buffered media; release still uses the exact seek path.
+        guard engine.isTimeBuffered(target.progress * target.duration) else { return }
+        engine.scrubLivePreview(toProgress: target.progress, duration: target.duration)
     }
     private func clearActiveUserScrubInteraction() {
         activeUserScrubSource = nil

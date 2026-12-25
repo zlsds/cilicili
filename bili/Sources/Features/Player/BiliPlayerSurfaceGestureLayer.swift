@@ -13,10 +13,10 @@ nonisolated enum PlayerDoubleTapGesturePolicy {
 }
 
 enum PlayerHorizontalSeekSensitivity {
-    private static let piliPlusDefaultSecondsPerFullWidth: TimeInterval = 90
-    private static let velocityBoostThresholdPointsPerSecond: CGFloat = 75
-    private static let velocityBoostSaturationPointsPerSecond: CGFloat = 650
-    static func secondsPerFullWidth(duration _: TimeInterval?) -> TimeInterval { piliPlusDefaultSecondsPerFullWidth }
+    static func secondsPerFullWidth(duration: TimeInterval?) -> TimeInterval {
+        guard let duration, duration.isFinite, duration > 0 else { return 90 }
+        return seekSpan(forDuration: duration, containerWidth: 1)
+    }
     /// Progressive full-width horizontal seek span scaled by video duration (LiLite curve):
     /// short clips stay precise (1:1 under 60s), rising to 100s at 23 min, 120s at 45 min,
     /// and approaching ~400s for very long videos without endless swiping.
@@ -27,26 +27,44 @@ enum PlayerHorizontalSeekSensitivity {
         if s < 60 {
             span = s
         } else if s < 1_380 {
-            span = 100 - pow((s - 1_380) / 209, 2)
+            span = 100 - 40 * pow((s - 1_380) / 1_320, 2)
         } else if s < 2_700 {
-            span = 100 + pow((s - 1_380) / 295, 2)
+            span = 100 + 20 * pow((s - 1_380) / 1_320, 2)
         } else {
             span = atan((s - 2_700) / 1_000) * 177 + 120
         }
         return min(s, max(1, span.rounded(.down)))
     }
     static func effectiveSecondsPerFullWidth(duration: TimeInterval?, horizontalVelocity: CGFloat) -> TimeInterval {
-        let baseSeconds = secondsPerFullWidth(duration: duration)
-        let speed = abs(horizontalVelocity)
-        guard speed > velocityBoostThresholdPointsPerSecond else { return baseSeconds }
-        let normalized = min(max((speed - velocityBoostThresholdPointsPerSecond)
-                    / (velocityBoostSaturationPointsPerSecond - velocityBoostThresholdPointsPerSecond), 0), 1)
-        let maxFastSeconds: TimeInterval = if let duration, duration > 0 {
-                min(max(baseSeconds, min(max(360, duration * 0.85), 1_500)), duration)
-            } else { 360 }
-        guard maxFastSeconds > baseSeconds else { return baseSeconds }
-        return baseSeconds + (maxFastSeconds - baseSeconds) * Double(pow(normalized, 0.82))
+        let base = secondsPerFullWidth(duration: duration)
+        guard horizontalVelocity.isFinite else { return base }
+        // Slow drags are linear. Fast drags smoothly reach at most twice the
+        // duration-aware span. Above six minutes of base span, no boost is added.
+        let t = Double(min(max((abs(horizontalVelocity) - 180) / 820, 0), 1))
+        let cap = max(base, min(duration ?? 360, base * 2, 360))
+        return base + (cap - base) * t * t * (3 - 2 * t)
     }
+}
+
+/// A new filter per gesture: early or isolated velocity spikes cannot jump the playhead.
+nonisolated struct PlayerSeekVelocityFilter {
+    private var timestamp: TimeInterval?
+    private var velocity: CGFloat = 0
+
+    mutating func update(_ sample: CGFloat, at now: TimeInterval) -> CGFloat {
+        guard sample.isFinite, now.isFinite else { return velocity }
+        defer { timestamp = now }
+        guard let timestamp else { return 0 }
+        let elapsed = min(max(now - timestamp, 0), 0.25)
+        let weight = CGFloat(1 - exp(-elapsed / 0.08))
+        velocity += (min(max(sample, -1_000), 1_000) - velocity) * weight
+        return velocity
+    }
+}
+
+nonisolated enum PlayerVolumeHUDTiming {
+    static let holdNanoseconds: UInt64 = 350_000_000
+    static let fadeSeconds = 0.15
 }
 
 enum PlayerSurfaceVerticalAdjustmentTarget: Equatable {
@@ -693,7 +711,7 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
     @StateObject private var systemControlsController = PlayerSystemControlsController()
     @State private var verticalAdjustmentTarget: PlayerSurfaceVerticalAdjustmentTarget?
     @State private var verticalAdjustmentValue: Float?
-    @State private var isVerticalAdjusting = false
+    @State private var volumeHUDDismissTask: Task<Void, Never>?
     @State private var danmakuToggleFeedbackEnabled: Bool?
     @State private var danmakuToggleFeedbackDismissTask: Task<Void, Never>?
     @State private var threeZoneVerticalGestureOverride: Bool?
@@ -708,14 +726,16 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                 clock: viewModel.playbackClock, durationHint: viewModel.displayDuration, canSeek: viewModel.canSeek,
                 allowsDoubleTapPlaybackToggle: allowsDoubleTapPlaybackToggle, onSingleTap: handleSurfaceSingleTap,
                 onDoubleTap: {
+                    clearReleasedVolumeHUD()
                     guard !viewModel.isTerminated else { return }
                     viewModel.togglePlayback()
                     visibilityActions.showAndSchedule()
                 }, onTwoFingerDoubleTap: onToggleDanmaku == nil ? nil : { handleTwoFingerDoubleTap() },
-                onBeginSpeedBoost: { speedBoostActions.beginIfNeeded() }, onUpdateSpeedBoost: { h, v in
+                onBeginSpeedBoost: { clearReleasedVolumeHUD(); speedBoostActions.beginIfNeeded() }, onUpdateSpeedBoost: { h, v in
                     speedBoostActions.updateGestureOffset(horizontalOffset: h, verticalOffset: v)
                 }, onEndSpeedBoost: { reason in speedBoostActions.end(reason: reason) },
                 onHorizontalSeekStart: { progress in
+                    clearReleasedVolumeHUD()
                     seekPreviewModel.beginScrub(
                         api: seekPreviewAPI, context: seekPreviewContext, source: .surfaceGesture, progress: progress,
                         duration: resolvedDuration)
@@ -757,7 +777,8 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                     if target == .volume {
                         systemControlsController.beginVolumeAdjustment()
                     }
-                    isVerticalAdjusting = true
+                    volumeHUDDismissTask?.cancel()
+                    volumeHUDDismissTask = nil
                     verticalAdjustmentTarget = target
                     verticalAdjustmentValue = value
                 }, onVerticalAdjustmentChanged: { target, value in
@@ -769,9 +790,21 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                     }
                 }, onVerticalAdjustmentEnded: { immediateRelease in
                     let wasVolume = verticalAdjustmentTarget == .volume
-                    isVerticalAdjusting = false
-                    verticalAdjustmentTarget = nil
-                    verticalAdjustmentValue = nil
+                    volumeHUDDismissTask?.cancel()
+                    if wasVolume && !immediateRelease {
+                        volumeHUDDismissTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: PlayerVolumeHUDTiming.holdNanoseconds)
+                            guard !Task.isCancelled else { return }
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: PlayerVolumeHUDTiming.fadeSeconds)) {
+                                verticalAdjustmentTarget = nil
+                                verticalAdjustmentValue = nil
+                            }
+                            volumeHUDDismissTask = nil
+                        }
+                    } else {
+                        verticalAdjustmentTarget = nil
+                        verticalAdjustmentValue = nil
+                    }
                     if wasVolume {
                         systemControlsController.endVolumeAdjustment(
                             cooldown: immediateRelease ? 0 : PlayerSystemControlsController.defaultVolumeSuppressionCooldown
@@ -779,7 +812,7 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                     }
                 }, portraitFeedPaging: portraitFeedGestures
             ).frame(maxWidth: .infinity, maxHeight: .infinity).accessibilityHidden(true)
-            if isVerticalAdjusting, let verticalAdjustmentTarget, let verticalAdjustmentValue {
+            if let verticalAdjustmentTarget, let verticalAdjustmentValue {
                 PlayerSurfaceVerticalAdjustmentIndicator(
                     target: verticalAdjustmentTarget, value: verticalAdjustmentValue
                 )
@@ -797,6 +830,9 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
             .onReceive(dependencies.libraryStore.$playerPinchFullscreenGestureEnabled.removeDuplicates()) { enabled in
                 if pinchFullscreenGestureOverride != enabled { pinchFullscreenGestureOverride = enabled }
             }.onDisappear {
+                clearReleasedVolumeHUD()
+                verticalAdjustmentTarget = nil
+                verticalAdjustmentValue = nil
                 systemControlsController.endVolumeAdjustment(cooldown: 0)
                 dismissDanmakuToggleFeedback()
                 seekPreviewModel.endScrub()
@@ -822,12 +858,21 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
         if let overrideAction { overrideAction() } else { toggleControls() }
     }
 
+    private func clearReleasedVolumeHUD() {
+        guard let task = volumeHUDDismissTask else { return }
+        task.cancel()
+        volumeHUDDismissTask = nil
+        verticalAdjustmentTarget = nil
+        verticalAdjustmentValue = nil
+    }
     private func handleSurfaceSingleTap() {
+        clearReleasedVolumeHUD()
         guard !viewModel.isTerminated else { return }
         Self.routeSurfaceSingleTap(overrideAction: onSurfaceSingleTap, toggleControls: visibilityActions.toggle)
     }
 
     private func handleTwoFingerDoubleTap() {
+        clearReleasedVolumeHUD()
         guard !viewModel.isTerminated, !isScreenLocked, let onToggleDanmaku else { return }
         let nextEnabled = !isDanmakuEnabled
         Haptics.light()
@@ -917,6 +962,7 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
         private var panMode: PanMode = .undecided
         private var panTouchBeganLocation: CGPoint?
         private var panStartLocation: CGPoint = .zero
+        private var seekVelocityFilter = PlayerSeekVelocityFilter()
         private var lastHorizontalTranslationX: CGFloat = 0
         private var currentSeekProgress: Double?
         private var verticalLevelTracker: PlayerLevelTracker?
@@ -1162,6 +1208,7 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                     panMode = .ignored
                     return }
                 let startProgress = min(max(parent.clock.progress, 0), 1)
+                seekVelocityFilter = PlayerSeekVelocityFilter()
                 panMode = .seeking(duration: duration)
                 lastHorizontalTranslationX = 0
                 currentSeekProgress = startProgress
@@ -1220,7 +1267,7 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                 lastHorizontalTranslationX = translation.x
                 let baseProgress = currentSeekProgress ?? parent.clock.progress
                 let effectiveSeconds = PlayerHorizontalSeekSensitivity.effectiveSecondsPerFullWidth(
-                    duration: duration, horizontalVelocity: velocity.x)
+                    duration: duration, horizontalVelocity: seekVelocityFilter.update(velocity.x, at: CACurrentMediaTime()))
                 let progress = min(max(baseProgress + Double(stepDX / size.width) * effectiveSeconds / duration, 0), 1)
                 currentSeekProgress = progress
                 parent.clock.updateSeekPreview(progress: progress)

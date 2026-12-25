@@ -85,7 +85,8 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
         source: PlayerStreamSource, selectedVideoURL: URL, sessionID: String, accountScope: String? = nil,
         approvedDeclaredOrder: [URL]? = nil,
         approvedUPOSAllDeclaredFailedRescueURLs: [URL] = [],
-        routeSummary: RouteSummary? = nil
+        routeSummary: RouteSummary? = nil,
+        excludedFailedURLs: Set<URL> = []
     ) -> Result<Self, Rejection> {
         guard source.playbackContentMode == .video else { return .failure(.notVideo) }
         guard !source.isLiveStream else { return .failure(.live) }
@@ -141,9 +142,11 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
                 .filter { advertisedSet.contains($0) }
         }
         let restoredManualAnchor = anchor != selectedVideoURL && !source.usesAutomaticCDNSelection
+        let shouldFilterFailed = source.usesAutomaticCDNSelection && !excludedFailedURLs.isEmpty
         var seen = Set<URL>()
         let approved = ([anchor] + preferredOrder + verifiedRescue + advertised).filter {
             DASHAudioRecovery.accepts($0)
+                && (!shouldFilterFailed || $0 == anchor || !excludedFailedURLs.contains($0))
                 && (!restoredManualAnchor || ($0.host?.lowercased() == anchor.host?.lowercased() && ($0.port ?? 443) == (anchor.port ?? 443)))
                 && seen.insert($0).inserted
         }
@@ -297,6 +300,12 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         var startOutcome: String = "pending"
         var fallbackReason: String = "none"
         var backupState: String = "none"
+        var primaryStatusCode: Int? = nil
+        var primaryURLErrorCode: Int? = nil
+        var backupHost: String? = nil
+        var backupReason: String? = nil
+        var backupStatusCode: Int? = nil
+        var backupURLErrorCode: Int? = nil
         var primaryCDN: String = "unknown"
         var selectedCDN: String = "none"
         var startElapsedMs: Int = 0
@@ -335,6 +344,12 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             if let declaredEligible { parts.append("declaredEligible=\(declaredEligible)") }
             if let scopeSummary { parts.append("scope=\(scopeSummary)") }
             if let hintAgeSeconds { parts.append("hintAge=\(Int(hintAgeSeconds.rounded()))s") }
+            if let primaryStatusCode { parts.append("primaryStatus=\(primaryStatusCode)") }
+            if let primaryURLErrorCode { parts.append("primaryURLError=\(primaryURLErrorCode)") }
+            if let backupHost { parts.append("backupHost=\(backupHost)") }
+            if let backupReason { parts.append("backupReason=\(backupReason)") }
+            if let backupStatusCode { parts.append("backupStatus=\(backupStatusCode)") }
+            if let backupURLErrorCode { parts.append("backupURLError=\(backupURLErrorCode)") }
             parts.append("origin=\(selectedCDN != "none" ? selectedCDN : primaryCDN)")
             return parts.joined(separator: " ")
         }
@@ -475,6 +490,31 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         return "networkError"
     }
 
+    static func redactedURLErrorCode(for error: Error) -> Int? {
+        if error is HLSRemoteDeterministicIdentityError
+            || error is HLSRemoteDisallowedRedirectError
+            || error is CancellationError
+            || error is HLSBridgeRemoteFailure
+        { return nil }
+        let ns = error as NSError
+        guard ns.domain == NSURLErrorDomain else { return nil }
+        return ns.code
+    }
+
+    static func isDisallowedRedirectResponse(_ response: HTTPURLResponse, requestURL: URL) -> Bool {
+        guard [301, 302, 303, 307, 308].contains(response.statusCode),
+              let rawLocation = response.value(forHTTPHeaderField: "Location")?
+                  .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawLocation.isEmpty,
+              let targetURL = URL(string: rawLocation, relativeTo: response.url ?? requestURL)?.absoluteURL
+        else { return false }
+        return !DASHAudioRecovery.accepts(targetURL)
+    }
+
+    struct HLSRemoteDisallowedRedirectError: Error, Equatable, Sendable {
+        let statusCode: Int
+    }
+
     private func recordStartSummaryIfNeeded(
         outcome: String, reason: String, selectedURL: URL?, elapsedMs: Int
     ) {
@@ -541,6 +581,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         if isDeterministicIdentity || error is HLSRemoteDeterministicIdentityError {
             return (.validatorIncompatible, "deterministicIdentity", nil)
         }
+        if let redirect = error as? HLSRemoteDisallowedRedirectError {
+            return (.confirmedUnplayable, "disallowedRedirect", redirect.statusCode)
+        }
         if error is CancellationError {
             return (.cancelled, "cancelled", nil)
         }
@@ -603,6 +646,12 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         var rejectedPrimaryURL: URL?
         var failureCategory: String = "none"
         var backupState: String = "none"
+        var primaryStatusCode: Int? = nil
+        var primaryURLErrorCode: Int? = nil
+        var backupHost: String? = nil
+        var backupReason: String? = nil
+        var backupStatusCode: Int? = nil
+        var backupURLErrorCode: Int? = nil
     }
 
     private enum SingleProbeOutcome: Sendable {
@@ -702,8 +751,15 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         } catch {
             probeResult = ProbeResult(failureCategory: Self.fallbackReasonCategory(for: error))
         }
-        let backupState = probeResult.backupState
-        stateLock.withLock { $0.telemetry.backupState = backupState }
+        stateLock.withLock { state in
+            state.telemetry.backupState = probeResult.backupState
+            state.telemetry.primaryStatusCode = probeResult.primaryStatusCode
+            state.telemetry.primaryURLErrorCode = probeResult.primaryURLErrorCode
+            state.telemetry.backupHost = probeResult.backupHost
+            state.telemetry.backupReason = probeResult.backupReason
+            state.telemetry.backupStatusCode = probeResult.backupStatusCode
+            state.telemetry.backupURLErrorCode = probeResult.backupURLErrorCode
+        }
         guard let descriptor = probeResult.descriptor else {
             let elapsedMs = Int(((CACurrentMediaTime() - startClock) * 1_000).rounded())
             let isCancelled = probeResult.failureCategory == "cancelled" || Task.isCancelled
@@ -1183,6 +1239,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 stateLock.withLock { $0.telemetry.validatorRejects += 1 }
             }
             let primaryCategory = isDeterministicIdentity ? "deterministicIdentity" : Self.fallbackReasonCategory(for: error)
+            let primaryStatusCode = primaryClass.statusCode
+            let primaryURLErrorCode = Self.redactedURLErrorCode(for: error)
             if !isDeterministicIdentity, let leg = transport.probeLeg(url: primaryURL, requiresDelivery: false) {
                 recordRouteHealth(leg, .upstreamError(error), isStartup: true)
             }
@@ -1195,13 +1253,25 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                   Self.canProbeBackupAfterPrimaryFailure(
                       error: error, isCancelled: Task.isCancelled || isClosed, remainingBudget: remaining),
                   let backupURL
-            else { return ProbeResult(failureCategory: primaryCategory) }
+            else {
+                return ProbeResult(
+                    failureCategory: primaryCategory,
+                    primaryStatusCode: primaryStatusCode,
+                    primaryURLErrorCode: primaryURLErrorCode)
+            }
 
+            let backupHostLabel = Self.strictCDNHostLabel(for: backupURL.host)
             let backupStart = CACurrentMediaTime()
             let backupOutcome = await probeSingle(url: backupURL, timeoutSeconds: remaining)
             guard case .success(let backupDescriptor) = backupOutcome else {
+                var backupReason: String?
+                var backupStatusCode: Int?
+                var backupURLErrorCode: Int?
                 if case .failure(let backupError, let backupDeterministic) = backupOutcome {
                     let backupClass = Self.classifyProbeError(backupError, isDeterministicIdentity: backupDeterministic)
+                    backupReason = backupClass.reason
+                    backupStatusCode = backupClass.statusCode
+                    backupURLErrorCode = Self.redactedURLErrorCode(for: backupError)
                     recordCandidateEvidence(
                         url: backupURL, disposition: backupClass.disposition,
                         reason: backupClass.reason, statusCode: backupClass.statusCode)
@@ -1209,7 +1279,15 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                         recordRouteHealth(leg, .upstreamError(backupError), isStartup: true)
                     }
                 }
-                return ProbeResult(failureCategory: primaryCategory, backupState: "fail")
+                return ProbeResult(
+                    failureCategory: primaryCategory,
+                    backupState: "fail",
+                    primaryStatusCode: primaryStatusCode,
+                    primaryURLErrorCode: primaryURLErrorCode,
+                    backupHost: backupHostLabel,
+                    backupReason: backupReason,
+                    backupStatusCode: backupStatusCode,
+                    backupURLErrorCode: backupURLErrorCode)
             }
             recordCandidateEvidence(url: backupURL, disposition: .confirmedPlayable, reason: "ok", statusCode: 206)
             let backupElapsedMs = Int(((CACurrentMediaTime() - backupStart) * 1_000).rounded())
@@ -1220,7 +1298,12 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 descriptor: backupDescriptor,
                 rejectedPrimaryURL: isDeterministicIdentity ? primaryURL : nil,
                 failureCategory: "none",
-                backupState: "ok")
+                backupState: "ok",
+                primaryStatusCode: primaryStatusCode,
+                primaryURLErrorCode: primaryURLErrorCode,
+                backupHost: backupHostLabel,
+                backupReason: "ok",
+                backupStatusCode: 206)
         }
     }
 
@@ -1236,6 +1319,13 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         defer { if shouldCancelLeg { leg.cancel() } }
         do {
             let response = try await leg.response()
+            if let http = response as? HTTPURLResponse,
+               Self.isDisallowedRedirectResponse(http, requestURL: url)
+            {
+                return .failure(
+                    error: HLSRemoteDisallowedRedirectError(statusCode: http.statusCode),
+                    isDeterministicIdentity: false)
+            }
             let validated = try HLSRemoteObjectIdentityValidator.validateStrict(
                 response, requestedRange: probeRange, expectedTotalLength: nil,
                 expectedStrongETag: nil, requireStrongETag: true, requireStrict206: true)
@@ -1291,6 +1381,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     ) -> Bool {
         if isCancelled || error is CancellationError { return false }
         if error is HLSRemoteDeterministicIdentityError { return true }
+        if error is HLSRemoteDisallowedRedirectError { return true }
         if let failure = error as? HLSBridgeRemoteFailure {
             if let code = failure.statusCode, [401, 403, 407, 429].contains(code) {
                 return false

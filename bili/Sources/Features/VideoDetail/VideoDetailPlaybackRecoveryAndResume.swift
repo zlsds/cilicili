@@ -189,6 +189,75 @@ nonisolated struct SameRepresentationRouteRetryBudget: Sendable, Equatable {
     }
 }
 
+/// Strictly chain-scoped exact failed video attempt URL memory shared across
+/// automatic MPV `sameRepRouteRetry` reprepare and `relayDirectSkip`.
+/// Never shared globally and never applied as a blanket host penalty across audio/video.
+nonisolated struct MPVChainFailedVideoURLMemory: Equatable, Sendable {
+    struct Key: Hashable, Sendable {
+        let bvid: String
+        let cid: Int
+        let representationID: String
+        let accountScope: String
+        let networkGeneration: UInt64
+
+        static func make(
+            bvid: String,
+            cid: Int,
+            videoStream: DASHStream?,
+            accountScope: String,
+            networkGeneration: UInt64
+        ) -> Self {
+            Self(
+                bvid: bvid,
+                cid: cid,
+                representationID: MPVChainFailedVideoURLMemory.representationID(for: videoStream),
+                accountScope: accountScope,
+                networkGeneration: networkGeneration)
+        }
+    }
+
+    static func representationID(for videoStream: DASHStream?) -> String {
+        guard let stream = videoStream else { return "none" }
+        return [
+            "id=\(stream.id.map(String.init) ?? "-")",
+            "codecs=\(stream.codecs ?? "-")",
+            "codecid=\(stream.codecid.map(String.init) ?? "-")",
+            "bw=\(stream.bandwidth.map(String.init) ?? "-")",
+            "size=\(stream.width.map(String.init) ?? "-")x\(stream.height.map(String.init) ?? "-")",
+            "fps=\(stream.frameRate ?? "-")",
+        ].joined(separator: ";")
+    }
+
+    private(set) var key: Key?
+    private(set) var failedURLs: Set<URL> = []
+
+    func urls(for requestedKey: Key) -> Set<URL> {
+        guard key == requestedKey else { return [] }
+        return failedURLs
+    }
+
+    mutating func record(_ urls: Set<URL>, for requestedKey: Key) {
+        guard !urls.isEmpty else { return }
+        if key != requestedKey {
+            key = requestedKey
+            failedURLs = urls
+        } else {
+            failedURLs.formUnion(urls)
+        }
+    }
+
+    mutating func validate(against activeKey: Key?) {
+        guard activeKey != key else { return }
+        key = nil
+        failedURLs.removeAll(keepingCapacity: false)
+    }
+
+    mutating func clear() {
+        key = nil
+        failedURLs.removeAll(keepingCapacity: false)
+    }
+}
+
 nonisolated enum MPVNoDeclaredCandidatesError: LocalizedError, Equatable, Sendable {
     case exhausted
     case cancelled
@@ -429,8 +498,14 @@ nonisolated enum SameRepresentationRouteCandidateSelector {
 
         let ranked = rankCandidates(eligible).filter { eligible.contains($0) }.removingDuplicates()
         let ordered = ranked.isEmpty ? eligible : (ranked + eligible).removingDuplicates()
+        let clean = ordered.filter { !$0.isPCDNOrMCDNURL }
+        let pcdn = ordered.filter(\.isPCDNOrMCDNURL)
         let failedHost = failedURL.host?.lowercased()
-        guard let chosenURL = ordered.first(where: { $0.host?.lowercased() != failedHost }) ?? ordered.first else {
+        guard let chosenURL = clean.first(where: { $0.host?.lowercased() != failedHost })
+            ?? clean.first
+            ?? pcdn.first(where: { $0.host?.lowercased() != failedHost })
+            ?? pcdn.first
+        else {
             return nil
         }
 
@@ -1030,6 +1105,7 @@ extension VideoDetailViewModel {
             else {
                 // Scope missing or changed (account/credential/config/guest/network):
                 // never replay old signed declared URLs or spend the new context's budget.
+                chainFailedVideoURLMemory.clear()
                 let didScheduleReload = schedulePlaybackRecoveryReload(
                     after: message, failedVariant: failedVariant, reason: reason,
                     preservedPlaybackIntent: preservedPlaybackIntent)
@@ -1054,11 +1130,23 @@ extension VideoDetailViewModel {
                 cid: selectedCID ?? 0,
                 accountScope: capturedScope.accountScope,
                 networkGeneration: capturedScope.networkGeneration)
+            let failedVideoChainKey = MPVChainFailedVideoURLMemory.Key.make(
+                bvid: detail.bvid,
+                cid: selectedCID ?? 0,
+                videoStream: failedVariant.videoStream,
+                accountScope: capturedScope.accountScope,
+                networkGeneration: capturedScope.networkGeneration)
+            chainFailedVideoURLMemory.validate(against: failedVideoChainKey)
+            var failedVideoURLs = stablePlayerViewModel?.currentStartConfirmedFailedVideoURLs ?? []
+            if let failedURL = failedVariant.videoURL {
+                failedVideoURLs.insert(failedURL)
+            }
+            chainFailedVideoURLMemory.record(failedVideoURLs, for: failedVideoChainKey)
             if !sameRepresentationRouteRetryBudget.hasSpent(for: routeRetryKey),
                let alternateVariant = SameRepresentationRouteCandidateSelector.selectAlternateVariant(
                     for: failedVariant,
                     usesAutomaticCDNSelection: usesAutomaticCDN,
-                    excludedURLs: stablePlayerViewModel?.currentStartConfirmedFailedVideoURLs ?? [],
+                    excludedURLs: chainFailedVideoURLMemory.urls(for: failedVideoChainKey),
                     rankCandidates: { candidates in
                         let scope = PlaybackCDNRouteHealthScope.current()
                         return SameRepresentationRouteCandidateSelector.rankByReadOnlyHealth(candidates) { host in

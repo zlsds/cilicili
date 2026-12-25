@@ -2977,19 +2977,6 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                     .opacity(isBareSurfaceTransitionActive ? 0 : 1).allowsHitTesting(!isBareSurfaceTransitionActive)
             }
             if showsCenterPlaybackControl { centerPlaybackControl.zIndex(5) }
-            else if canOfferFullscreenShelf, layout.split == nil, fullscreenShelfSelection == nil,
-                !isUserProgressScrubbing, !surfaceState.isUserSeeking,
-                render.state.showsActivePlaybackControls, playbackControlsVisibility.acceptsHitTesting
-            {
-                PlayerNativeGlassIconButton(
-                    systemName: surfaceState.isPlaying ? "pause.fill" : "play.fill",
-                    accessibilityLabel: surfaceState.isPlaying ? "暂停" : "播放",
-                    accessibilityIdentifier: "ui.player.playback.toggle",
-                    usesSymbolReplaceTransition: true,
-                    metrics: dynamicMetrics.sized(controlHeight: 56, iconSize: 26),
-                    action: render.nativeActions.onTogglePlayback
-                ).opacity(playbackControlsVisibility.opacity).zIndex(5)
-            }
             PlayerActiveCastPlaceholderOverlay(
                 isFullscreen: isFullscreenOverlayActive || isBareSurfaceTransitionActive,
                 isAudioOnly: isAudioOnlyPlayback,
@@ -3293,8 +3280,11 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         let shelfHeight = min(max(layout.playerSize.height * 0.30, 104), 156)
         let shelf: AnyView? = offersShelf && fullscreenShelfSelection != nil && !isUserProgressScrubbing
             ? AnyView(fullscreenShelfContent(height: shelfHeight)) : nil
-        let shelfEntries: AnyView? = offersShelf && fullscreenShelfSelection == nil
-            ? AnyView(fullscreenShelfContent(height: shelfHeight)) : portraitFeedBottomToolbarAccessory
+        // Place collapsed shelf chips on the exact same horizontal row as the right-side controls
+        // (via playerControlsLeadingAccessory) instead of adding a second bottom row.
+        let shelfLeadingChips: AnyView? = offersShelf && fullscreenShelfSelection == nil && !isUserProgressScrubbing
+            ? AnyView(fullscreenShelfContent(height: shelfHeight, showsCards: false)) : nil
+        let bottomAccessory: AnyView? = offersShelf ? nil : portraitFeedBottomToolbarAccessory
         return BiliPlayerControlsOverlayLayer(
             state: chromeState,
             playbackControls: AnyView(nativeControls), usesFullscreenSafeArea: isPortraitFullscreen,
@@ -3310,8 +3300,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             .environment(\.playerControlsTopAccessory, progressAccessory(
                 render.timeline, picker: chapterAccessoryPicker, splitLayout: layout.offeredSplit,
                 commit: render.nativeActions.onScrubEnded))
-            .environment(\.playerControlsBottomAccessory, shelfEntries)
-            .environment(\.playerUsesFullscreenCenterTransport, offersShelf && !showsCenterPlaybackControl)
+            .environment(\.playerControlsLeadingAccessory, shelfLeadingChips)
+            .environment(\.playerControlsBottomAccessory, bottomAccessory)
             .environment(
                 \.playerHidesFullscreenToggle,
                 isPortraitFeedChromeActive && !portraitFeedShowsRotateControl)
@@ -3737,11 +3727,11 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         playbackControlsVisibility.cancelAutoHide()
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { fullscreenShelfSelection = section }
     }
-    private func fullscreenShelfContent(height: CGFloat) -> some View {
+    private func fullscreenShelfContent(height: CGFloat, showsCards: Bool = true) -> some View {
         VideoDetailFullscreenShelf(
             detail: overlaySnapshot.historyVideo, selectedCID: overlaySnapshot.selectedCID,
             relatedStore: detailViewModel.relatedRenderStore, selection: fullscreenShelfSelection,
-            height: height, onSelect: selectFullscreenShelf,
+            height: height, showsCards: showsCards, onSelect: selectFullscreenShelf,
             onClose: { closeFullscreenShelf() },
             onComments: onOpenFullscreenComments == nil ? nil : {
                 closeFullscreenShelf(reschedule: false)
@@ -5603,6 +5593,7 @@ private struct VideoDetailFullscreenShelf: View {
     @ObservedObject var relatedStore: VideoDetailRelatedRenderStore
     let selection: VideoDetailFullscreenShelfSection?
     let height: CGFloat
+    var showsCards: Bool = true
     let onSelect: (VideoDetailFullscreenShelfSection) -> Void
     let onClose: () -> Void
     let onComments: (() -> Void)?
@@ -5635,22 +5626,22 @@ private struct VideoDetailFullscreenShelf: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 GlassEffectContainer(spacing: 8) {
                     HStack(spacing: 8) {
-                        if selection != nil {
+                        if showsCards && selection != nil {
                             Button(action: onClose) {
-                                Image(systemName: "chevron.down").font(.system(size: 18, weight: .medium))
-                                    .frame(width: 44, height: 44)
-                                    .contentShape(Circle())
+                                Image(systemName: "chevron.down").font(.system(size: 14, weight: .semibold))
+                                    .frame(width: 36, height: 36)
+                                    .contentShape(Circle().inset(by: -4))
                             }.buttonStyle(.plain).biliPlayerClearGlass(interactive: true, in: Circle())
                                 .accessibilityLabel("收起视频分节").accessibilityIdentifier("ui.player.shelf.close")
                         }
                         ForEach(availableSections) { section in
                             Button { onSelect(section) } label: {
-                                HStack(spacing: 5) {
+                                HStack(spacing: 4) {
                                     if section == selection {
-                                        Image(systemName: "checkmark").font(.caption.weight(.semibold))
+                                        Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
                                     }
-                                    Text(section.rawValue).font(.subheadline.weight(.medium)).fixedSize()
-                                }.padding(.horizontal, 13).frame(minHeight: 44).contentShape(Capsule())
+                                    Text(section.rawValue).font(.footnote.weight(.medium)).fixedSize()
+                                }.padding(.horizontal, 11).frame(height: 36).contentShape(Capsule().inset(by: -4))
                             }.buttonStyle(.plain).biliPlayerClearGlass(interactive: true, in: Capsule())
                                 .accessibilityAddTraits(section == selection ? [.isSelected] : [])
                                 .accessibilityIdentifier("ui.player.shelf." + section.rawValue)
@@ -5659,30 +5650,48 @@ private struct VideoDetailFullscreenShelf: View {
                 }
             }
             .frame(height: 44)
-            if let selection, availableSections.contains(selection) {
+            .padding(.vertical, -4)
+            if showsCards, let selection, availableSections.contains(selection) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 12) {
                         switch selection {
                         case .info:
                             if let owner = detail.owner {
                                 staticCard(width: height) {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Image(systemName: "person.crop.circle.fill").font(.system(size: 30))
-                                            .foregroundStyle(.secondary)
-                                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        CachedRemoteImage(
+                                            url: owner.face.flatMap { raw in
+                                                let normalized = raw.normalizedBiliURL()
+                                                return normalized.isEmpty ? nil : URL(string: normalized)
+                                            },
+                                            targetPixelSize: 160,
+                                            animatesAppearance: false
+                                        ) { image in
+                                            image.resizable().scaledToFill()
+                                        } placeholder: {
+                                            Image(systemName: "person.crop.circle.fill")
+                                                .resizable()
+                                                .scaledToFit()
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .frame(width: 44, height: 44)
+                                        .clipShape(Circle())
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                                         Text(owner.name).font(.subheadline.weight(.semibold)).lineLimit(1)
                                         Text("UP 主").font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
                             }
-                            staticCard(width: height * 1.85) {
-                                VStack(alignment: .leading, spacing: 5) {
-                                    Text("视频简介").font(.caption).foregroundStyle(.secondary)
-                                    Text(detail.title).font(.headline).lineLimit(2)
-                                    if let description = detail.desc, !description.isEmpty {
-                                        Text(description).font(.caption).foregroundStyle(.secondary).lineLimit(3)
-                                    }
-                                }.frame(maxHeight: .infinity, alignment: .bottomLeading)
+                            staticCard(width: height * 2.35) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("简介").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                                    Text(detail.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    let trimmedDesc = detail.desc?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                                    Text(trimmedDesc.isEmpty ? "暂无简介" : trimmedDesc)
+                                        .font(.footnote)
+                                        .foregroundStyle(trimmedDesc.isEmpty ? .secondary : .primary)
+                                        .lineLimit(4)
+                                }.frame(maxHeight: .infinity, alignment: .topLeading)
                             }
                             if let onComments {
                                 card(width: height, action: onComments) {

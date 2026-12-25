@@ -891,6 +891,7 @@ extension UIView {
     private var panMode = PanMode.undecided
     private var panTouchBeganLocation: CGPoint?
     private var panStartLocation: CGPoint?
+    private var seekVelocityFilter = PlayerSeekVelocityFilter()
     private var lastHorizontalTranslationX: CGFloat = 0
     private var currentSeekProgress: Double?
     private var isSpeedBoostGestureActive = false
@@ -1026,6 +1027,7 @@ extension UIView {
         guard gesture.state == .ended, let view = gesture.view, let viewModel, !viewModel.isTerminated,
             PlayerDoubleTapGesturePolicy.shouldTogglePlayback(
                 locationX: gesture.location(in: view).x, width: view.bounds.width) else { return }
+        hudModel.cancelDelayedDismissal()
         viewModel.togglePlayback()
     }
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
@@ -1033,7 +1035,8 @@ extension UIView {
             cancelActiveInteraction()
             return }
         switch gesture.state {
-        case .began: panStartLocation = panTouchBeganLocation ?? gesture.location(in: view)
+        case .began: hudModel.cancelDelayedDismissal()
+            panStartLocation = panTouchBeganLocation ?? gesture.location(in: view)
             lastHorizontalTranslationX = 0
             currentSeekProgress = nil
             panMode = isSpeedBoostGestureActive ? .ignored : .undecided
@@ -1063,7 +1066,9 @@ extension UIView {
             cancelActiveInteraction(speedBoostReason: .terminated)
             return }
         switch state {
-        case .began: guard !isSpeedBoostGestureActive, !isPanInteractionActive else { return }
+        case .began:
+            hudModel.cancelDelayedDismissal()
+            guard !isSpeedBoostGestureActive, !isPanInteractionActive else { return }
             if let location, containerWidth > 0,
                 !PlayerSpeedBoostPolicy.allowsGestureStart(at: location.x, containerWidth: containerWidth) {
                 return }
@@ -1110,6 +1115,7 @@ extension UIView {
                 panMode = .ignored
                 return }
             let startProgress = min(max(viewModel.playbackClock.currentTime / duration, 0), 1)
+            seekVelocityFilter = PlayerSeekVelocityFilter()
             panMode = .seeking(duration: duration)
             lastHorizontalTranslationX = 0
             currentSeekProgress = startProgress
@@ -1151,7 +1157,7 @@ extension UIView {
             lastHorizontalTranslationX = translation.x
             let baseProgress = currentSeekProgress ?? viewModel.playbackClock.progress
             let secondsPerWidth = PlayerHorizontalSeekSensitivity.effectiveSecondsPerFullWidth(
-                duration: duration, horizontalVelocity: velocity.x)
+                duration: duration, horizontalVelocity: seekVelocityFilter.update(velocity.x, at: CACurrentMediaTime()))
             let progress = min(max(baseProgress + Double(stepDX / size.width) * secondsPerWidth / duration, 0), 1)
             currentSeekProgress = progress
             viewModel.playbackClock.updateSeekPreview(progress: progress)
@@ -1166,6 +1172,7 @@ extension UIView {
         }
     }
     private func finishPanInteraction(commitsSeek: Bool, rollsBackVerticalAdjustment: Bool = false) {
+        var keepVolumeHUD = false
         if case .seeking = panMode {
             if commitsSeek, let currentSeekProgress {
                 viewModel?.seekAfterSliderCommit(to: currentSeekProgress)
@@ -1176,6 +1183,7 @@ extension UIView {
                 applySystemValue(initialValue, for: target)
             }
             if target == .volume {
+                keepVolumeHUD = commitsSeek && !rollsBackVerticalAdjustment
                 systemControlsController.endVolumeAdjustment(
                     cooldown: rollsBackVerticalAdjustment ? 0 : PlayerSystemControlsController.defaultVolumeSuppressionCooldown
                 )
@@ -1186,7 +1194,10 @@ extension UIView {
         panStartLocation = nil
         lastHorizontalTranslationX = 0
         currentSeekProgress = nil
-        hudModel.presentation = nil
+        if keepVolumeHUD { hudModel.dismissVolumeAfterRelease() } else {
+            hudModel.cancelDelayedDismissal()
+            hudModel.presentation = nil
+        }
         if !isSpeedBoostGestureActive && speedBoostModel.phase != .boosting {
             endCustomGestureControlsSuppressionIfNeeded()
         }
@@ -1401,6 +1412,24 @@ extension NativePlayerSurfaceGestureController: UIGestureRecognizerDelegate {
         case adjustment(target: PlayerSurfaceVerticalAdjustmentTarget, value: Float)
     }
     @Published var presentation: Presentation?
+    private var delayedDismissal: Task<Void, Never>?
+    func cancelDelayedDismissal() {
+        guard let task = delayedDismissal else { return }
+        task.cancel()
+        delayedDismissal = nil
+        presentation = nil
+    }
+    func dismissVolumeAfterRelease() {
+        delayedDismissal?.cancel()
+        delayedDismissal = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: PlayerVolumeHUDTiming.holdNanoseconds)
+            guard let self, !Task.isCancelled else { return }
+            withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .easeOut(duration: PlayerVolumeHUDTiming.fadeSeconds)) {
+                self.presentation = nil
+            }
+            self.delayedDismissal = nil
+        }
+    }
 }
 
 private struct NativePlayerSurfaceGestureHUD: View {
