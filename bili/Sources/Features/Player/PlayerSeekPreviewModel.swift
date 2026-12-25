@@ -334,6 +334,14 @@ struct PlayerSeekPreviewPresentation {
     }
 }
 
+nonisolated enum PlayerSeekPreviewWarmupPolicy {
+    static func hasSafeBuffer(time: TimeInterval, ranges: [PlayerBufferedRange]) -> Bool {
+        guard time.isFinite, time >= 0 else { return false }
+        // Contiguous real media already buffered; never sum across holes.
+        return ranges.contains { $0.start <= time && $0.end - time >= 2.5 }
+    }
+}
+
 @MainActor final class PlayerSeekPreviewModel: ObservableObject {
     @Published private(set) var presentation: PlayerSeekPreviewPresentation?
     let scrubState = PlayerScrubChromeState()
@@ -362,9 +370,17 @@ struct PlayerSeekPreviewPresentation {
     private var metadataLoadGeneration = 0
     private var loadingSpriteURL: URL?
     private var imageLoadGeneration = 0
+    private var warmSession: ObjectIdentifier?
+    private var warmContext: PlayerSeekPreviewContext?
+    private var warmMetadata = false
+    private var warmSpriteURL: URL?
+    private var warmSpriteTask, warmGuardTask: Task<Void, Never>?
+    private var warmGeneration: UInt64 = 0
     deinit {
         metadataLoadTask?.cancel()
         imageLoadTask?.cancel()
+        warmSpriteTask?.cancel()
+        warmGuardTask?.cancel()
     }
     func beginScrub(
         api: BiliAPIClient?, context: PlayerSeekPreviewContext?, source: PlayerScrubInteractionSource, progress: Double,
@@ -372,6 +388,12 @@ struct PlayerSeekPreviewPresentation {
         guard duration > 0 else {
             endScrub()
             return }
+        if warmContext == context {
+            // Promote matching speculative metadata; the foreground drag owns it now.
+            warmMetadata = false
+        } else {
+            cancelWarmup()
+        }
         activeContext = context
         activeSource = source
         firstFrameStartedAt = CACurrentMediaTime()
@@ -395,6 +417,8 @@ struct PlayerSeekPreviewPresentation {
                 metadata.tile(for: clampedProgress * duration)
             } else { nil }
         guard nextRoundedSecond != currentRoundedSecond || nextTile != activeTile else { return }
+        // Time updates immediately, but an old tile must never represent the new target.
+        if nextTile != activeTile { activeImage = nextTile.flatMap { frameCache[$0] } }
         publish(progress: clampedProgress, duration: duration, isCancelPending: presentation.isCancelPending)
         updateFrameIfPossible()
     }
@@ -409,6 +433,7 @@ struct PlayerSeekPreviewPresentation {
         refreshPresentation()
     }
     func endScrub() {
+        cancelWarmup()
         if case .waiting = metadataState {
             metadataLoadGeneration &+= 1
             metadataLoadTask?.cancel()
@@ -428,7 +453,76 @@ struct PlayerSeekPreviewPresentation {
         imageLoadTask?.cancel()
         imageLoadTask = nil
     }
-    private func prepareMetadataIfNeeded(api: BiliAPIClient, context: PlayerSeekPreviewContext) {
+    /// One optional metadata request and one sprite page per visible playback session.
+    func warmIfEligible(api: BiliAPIClient, context: PlayerSeekPreviewContext, player: PlayerStateViewModel) {
+        let session = ObjectIdentifier(player)
+        guard presentation == nil, warmSession != session || warmContext != context,
+            player.canWarmSeekPreview else { return }
+        cancelWarmup()
+        warmSession = session
+        warmContext = context
+        resetMetadataContextIfNeeded(context)
+        guard case .idle = metadataState else {
+            // Interactive loading or a cached result already did the important work.
+            return
+        }
+        warmMetadata = true
+        warmGeneration &+= 1
+        let generation = warmGeneration
+        let network = NetworkPathSnapshot.shared.networkGeneration
+        let binding = player.engineBindingRevision
+        warmGuardTask = Task { @MainActor [weak self, weak player] in
+            let deadline = CACurrentMediaTime() + 4
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard let self, !Task.isCancelled, self.warmGeneration == generation else { return }
+                guard CACurrentMediaTime() < deadline, let player, player.engineBindingRevision == binding,
+                    NetworkPathSnapshot.shared.networkGeneration == network,
+                    player.canWarmSeekPreview else {
+                    self.cancelWarmup()
+                    return
+                }
+                if !self.warmMetadata, self.warmSpriteTask == nil {
+                    self.warmGuardTask = nil
+                    return
+                }
+            }
+        }
+        scheduleMetadataLoad(api: api, context: context, warming: true) { [weak player] in
+            guard let player, player.engineBindingRevision == binding, player.canWarmSeekPreview,
+                NetworkPathSnapshot.shared.networkGeneration == network else { return nil }
+            return player.playbackClock.currentTime
+        }
+    }
+    func cancelWarmup() {
+        warmGeneration &+= 1
+        warmGuardTask?.cancel()
+        warmGuardTask = nil
+        warmSpriteTask?.cancel()
+        warmSpriteTask = nil
+        warmSpriteURL = nil
+        if warmMetadata {
+            warmMetadata = false
+            metadataLoadGeneration &+= 1
+            metadataLoadTask?.cancel()
+            metadataLoadTask = nil
+            metadataState = .idle
+        }
+    }
+    private func warmSprite(metadata: VideoShotMetadata, time: TimeInterval) {
+        guard presentation == nil, let tile = metadata.tile(for: time) else { return }
+        let generation = warmGeneration
+        warmSpriteURL = tile.sourceURL
+        warmSpriteTask = Task(priority: .utility) { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            _ = await RemoteImageCache.shared.load(url: tile.sourceURL, scale: 1,
+                targetPixelSize: nil, priority: .prefetch)
+            guard let self, !Task.isCancelled, self.warmGeneration == generation else { return }
+            self.warmSpriteTask = nil
+            self.warmSpriteURL = nil
+        }
+    }
+    private func resetMetadataContextIfNeeded(_ context: PlayerSeekPreviewContext) {
         if metadataContext != context {
             metadataLoadGeneration &+= 1
             metadataLoadTask?.cancel()
@@ -441,24 +535,32 @@ struct PlayerSeekPreviewPresentation {
             frameCache.removeAll()
             frameCacheOrder.removeAll()
         }
+    }
+    private func prepareMetadataIfNeeded(api: BiliAPIClient, context: PlayerSeekPreviewContext) {
+        resetMetadataContextIfNeeded(context)
         switch metadataState {
         case .ready: updateFrameIfPossible()
         case .waiting, .loading, .unavailable: break
         case .idle: scheduleMetadataLoad(api: api, context: context)
         }
     }
-    private func scheduleMetadataLoad(api: BiliAPIClient, context: PlayerSeekPreviewContext) {
+    private func scheduleMetadataLoad(api: BiliAPIClient, context: PlayerSeekPreviewContext, warming: Bool = false,
+        warmTimeIfEligible: @escaping @MainActor () -> TimeInterval? = { nil }) {
         metadataLoadGeneration &+= 1
         let generation = metadataLoadGeneration
         metadataState = .waiting
-        let delay = Self.metadataDelayNanoseconds(for: activeSource)
+        let delay = warming ? 0 : Self.metadataDelayNanoseconds(for: activeSource)
         record("preview source=\(activeSource?.rawValue ?? "-") state=waiting")
-        metadataLoadTask = Task { @MainActor [weak self, api, context] in
+        metadataLoadTask = Task(priority: warming ? .utility : .userInitiated) { @MainActor [weak self, api, context] in
             do {
                 if delay > 0 { try await Task.sleep(nanoseconds: delay) }
                 guard let self, !Task.isCancelled, self.metadataLoadGeneration == generation,
-                    self.metadataContext == context, self.activeContext == context, self.presentation != nil
-                else { return }
+                    self.metadataContext == context else { return }
+                guard (self.activeContext == context && self.presentation != nil)
+                    || (self.warmMetadata && warmTimeIfEligible() != nil) else {
+                    if self.warmMetadata { self.cancelWarmup() }
+                    return
+                }
                 self.metadataState = .loading
                 self.refreshPresentation()
                 self.record("preview state=metadataLoading")
@@ -467,20 +569,32 @@ struct PlayerSeekPreviewPresentation {
                 guard !Task.isCancelled, self.metadataLoadGeneration == generation, self.metadataContext == context
                 else { return }
                 self.metadataLoadTask = nil
+                let wasWarm = self.warmMetadata
+                let warmTime = wasWarm ? warmTimeIfEligible() : nil
+                self.warmMetadata = false
+                if wasWarm, warmTime == nil {
+                    self.metadataState = .idle
+                    self.cancelWarmup()
+                    return
+                }
                 guard metadata.isUsable else {
-                    self.metadataState = .unavailable
+                    self.metadataState = wasWarm ? .idle : .unavailable
                     self.refreshPresentation()
                     self.record("preview state=unavailable reason=emptyMetadata")
                     return }
                 self.metadataState = .ready(metadata)
                 self.refreshPresentation()
                 self.record("preview state=metadataReady sprites=\(metadata.imageURLs.count) requestMs=\(String(format: "%.0f", (CACurrentMediaTime() - requestStartedAt) * 1_000))")
+                if wasWarm, let time = warmTime {
+                    self.warmSprite(metadata: metadata, time: time)
+                }
                 self.updateFrameIfPossible()
             } catch is CancellationError { return } catch {
                 guard let self, self.metadataLoadGeneration == generation, self.metadataContext == context else {
                     return }
                 self.metadataLoadTask = nil
-                self.metadataState = .unavailable
+                self.metadataState = self.warmMetadata ? .idle : .unavailable
+                self.warmMetadata = false
                 self.refreshPresentation()
                 self.record("preview state=unavailable reason=metadataRequest")
             }
@@ -491,6 +605,7 @@ struct PlayerSeekPreviewPresentation {
             case .ready(let metadata) = metadataState, let tile = metadata.tile(for: presentation.currentTime),
             activeTile != tile else { return }
         activeTile = tile
+        if let warmSpriteURL, warmSpriteURL != tile.sourceURL { cancelWarmup() }
         if let cached = frameCache[tile] {
             activeImage = cached
             refreshPresentation()

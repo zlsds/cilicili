@@ -505,6 +505,7 @@ struct PlayerPlaybackProgressContext {
 struct BiliPlayerLifecycleActions {
     let onAppear: () -> Void
     let onPlayerChanged: () -> Void
+    let onSeekPreviewContextChanged: () -> Void
     let onScenePhaseChanged: (ScenePhase, Bool) -> Void
     let onDisappear: () -> Void
     let onFullscreenActiveChanged: () -> Void
@@ -671,7 +672,9 @@ struct BiliPlayerViewRuntimeContextBuilder {
     }
     private var lifecycleActions: BiliPlayerLifecycleActions {
         BiliPlayerLifecycleActions(
-            onAppear: handleAppear, onPlayerChanged: handlePlayerChange, onScenePhaseChanged: handleScenePhaseChange,
+            onAppear: handleAppear, onPlayerChanged: handlePlayerChange,
+            onSeekPreviewContextChanged: { seekPreviewModel.cancelWarmup(); startProgressReporter() },
+            onScenePhaseChanged: handleScenePhaseChange,
             onDisappear: handleDisappear, onFullscreenActiveChanged: handleFullscreenActiveChange,
             onPresentationChanged: handlePresentationChange, onLayoutTransitionChanged: handleLayoutTransitionChange,
             onSecondaryControlsPresentedChanged: handleSecondaryControlsPresentedChange,
@@ -681,6 +684,9 @@ struct BiliPlayerViewRuntimeContextBuilder {
         let ctx = progressContext
         progressReporter.start(clock: viewModel.playbackClock) { time in
             playbackProgressCoordinator.saveProgress(time, context: ctx)
+            guard let previewContext = PlayerSeekPreviewContext(bvid: historyVideo?.bvid ?? "", cid: historyCID),
+                allowsPlaybackActivation else { return }
+            seekPreviewModel.warmIfEligible(api: dependencies.api, context: previewContext, player: viewModel)
         }
     }
     private func handleAppear() {
@@ -700,6 +706,7 @@ struct BiliPlayerViewRuntimeContextBuilder {
         if speedBoostModel.phase != .locked {
             speedBoostActions.end(reason: .playerChanged)
         }
+        seekPreviewModel.cancelWarmup()
         seekPreviewModel.endScrub()
         seekTransitionSnapshotModel.release(immediate: true)
         rotationTransitionSnapshotModel.release(immediate: true)
@@ -730,8 +737,10 @@ struct BiliPlayerViewRuntimeContextBuilder {
                 viewModel.recoverPlaybackAfterTransientInactive()
             }
         case .inactive:
+            seekPreviewModel.cancelWarmup()
             speedBoostActions.end(reason: .systemInterrupted)
         case .background:
+            seekPreviewModel.cancelWarmup()
             speedBoostActions.end(reason: .background)
             let shouldSnapshotBeforeBackgroundSuspend =
                 viewModel.shouldContinuePlaybackInBackgroundForLifecycle && !viewModel.isPictureInPictureActive
@@ -748,6 +757,7 @@ struct BiliPlayerViewRuntimeContextBuilder {
         }
     }
     private func handleDisappear() {
+        seekPreviewModel.cancelWarmup()
         speedBoostActions.end(reason: viewModel.isTerminated ? .terminated : .disappear)
         appBackgroundRecoverySnapshotModel.release(immediate: true)
         progressReporter.stop()

@@ -3372,7 +3372,9 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             isLayoutTransitioning: configuration.isLayoutTransitioning,
             isSecondaryControlsPresented: configuration.isSecondaryControlsPresented,
             isPictureInPictureEnabled: effectivePictureInPictureEnabled, actions: context.lifecycleActions
-        ).onAppear {
+        ).onChange(of: context.renderContext.seekPreviewContext) { _, _ in
+            context.lifecycleActions.onSeekPreviewContextChanged()
+        }.onAppear {
             if !isAudioOnlyPlayback { detailViewModel.scheduleDanmakuLoadIfNeeded() }
             VideoDetailMoreMenuActionBridge.setMiniPlayerHandler(onMinimizeToInAppMiniPlayer, for: detailViewModel)
             syncPortraitFeedTopToolbar(portraitFeedTopToolbarSyncState)

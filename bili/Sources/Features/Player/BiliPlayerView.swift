@@ -201,6 +201,9 @@ struct BiliPlayerView: View {
             .onReceive(libraryStore.$pictureInPictureEnabled.removeDuplicates()) { enabled in
                 if pictureInPictureEnabledOverride != enabled { pictureInPictureEnabledOverride = enabled }
             }
+            .onChange(of: context.renderContext.seekPreviewContext) { _, _ in
+                context.lifecycleActions.onSeekPreviewContextChanged()
+            }
             .onChange(of: surfaceState.isUserSeeking) { _, isUserSeeking in
                 updateSeekTransitionSnapshot(isUserSeeking: isUserSeeking)
             }

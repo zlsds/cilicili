@@ -1416,6 +1416,7 @@ extension VideoDetailViewModel {
         startPagePlayURLLoadTask { vm, token in vm.pageLoadingToken == token && vm.selectedCID == page.cid }
     }
     func resetPlaybackStateForSelectedPage() {
+        _ = consumePendingNavigationReturnState()
         resetDanmakuLoad(clearItems: true, clearMask: true)
         currentPlayURLData = nil
         currentPlayURLContextScope = nil

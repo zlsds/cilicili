@@ -795,18 +795,11 @@ extension UIApplication {
         if !hasResolvedDetailMetadata { scheduleFullDetailLoadIfNeeded(priority: .utility, waitsForFirstFrame: false) }
         guard stablePlayerViewModel == nil else { return }
         if selectedPlayVariant?.isPlayable == true {
-            let resumeTime = pendingNavigationResumeTime
-            let shouldResumeOverride: Bool? =
-                isAwaitingRelatedVideoReturnPlayback
-                ? false
-                : (shouldResumePlaybackAfterCancelledNavigation
-                    ? true : (hasPendingNavigationInterruption ? false : nil))
             guard !isPlaybackInvalidatedForNavigation else { return }
+            let navigationReturn = consumePendingNavigationReturnState()
             updateStablePlayerViewModelIfNeeded(
-                resumeTimeOverride: resumeTime, shouldResumePlayback: shouldResumeOverride)
-            pendingNavigationResumeTime = nil
-            shouldResumePlaybackAfterCancelledNavigation = false
-            hasPendingNavigationInterruption = false
+                resumeTimeOverride: navigationReturn.resumeTime,
+                shouldResumePlayback: navigationReturn.shouldResumePlayback)
         } else {
             await loadPlayURLIfNeeded()
         }

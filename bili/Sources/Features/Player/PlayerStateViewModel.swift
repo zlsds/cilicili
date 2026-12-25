@@ -211,13 +211,60 @@ nonisolated enum PlaybackBufferingAccountingPolicy {
     }
 }
 
-private struct NavigationAudioSuspension {
+nonisolated struct NavigationAudioSuspension: Equatable {
     var volume: Float
     var isMuted: Bool
     let engineID: ObjectIdentifier
-    let resumeTime: TimeInterval
+    var resumeTime: TimeInterval
     var shouldResumePlayback: Bool
     var restoreRequested = false
+
+    static func updated(
+        existing: NavigationAudioSuspension?,
+        volume: Float,
+        isMuted: Bool,
+        engineID: ObjectIdentifier,
+        resumeTime: TimeInterval,
+        wantsAutoplay: Bool,
+        isPlaying: Bool,
+        snapshotIsPlaying: Bool
+    ) -> NavigationAudioSuspension {
+        let sanitizedResumeTime = resumeTime.isFinite ? max(resumeTime, 0) : 0
+        let isActivelyPlaying = wantsAutoplay || isPlaying || snapshotIsPlaying
+        guard let existing, existing.engineID == engineID else {
+            return NavigationAudioSuspension(
+                volume: volume,
+                isMuted: isMuted,
+                engineID: engineID,
+                resumeTime: sanitizedResumeTime,
+                shouldResumePlayback: isActivelyPlaying,
+                restoreRequested: false)
+        }
+        let nextShouldResume = isActivelyPlaying ? true : existing.shouldResumePlayback
+        let nextResumeTime: TimeInterval
+        if isActivelyPlaying || !existing.shouldResumePlayback {
+            nextResumeTime = sanitizedResumeTime
+        } else {
+            nextResumeTime = max(existing.resumeTime, sanitizedResumeTime)
+        }
+        return NavigationAudioSuspension(
+            volume: existing.volume,
+            isMuted: existing.isMuted,
+            engineID: engineID,
+            resumeTime: nextResumeTime,
+            shouldResumePlayback: nextShouldResume,
+            restoreRequested: false)
+    }
+
+    static func shouldSeekForwardOnRestore(
+        shouldStart: Bool,
+        alreadyPlaying: Bool,
+        resumeTime: TimeInterval,
+        currentTime: TimeInterval,
+        tolerance: TimeInterval
+    ) -> Bool {
+        shouldStart && !alreadyPlaying && resumeTime > 0.25 && resumeTime > currentTime + tolerance
+    }
 }
 
 private struct PlayerNowPlayingMetadataFingerprint: Equatable {
@@ -3557,6 +3604,21 @@ enum PlayerScrubInteractionSource: String, Sendable {
         recoveryTestRunnerStorage = runner
         return runner
     }
+    /// Speculative thumbnails must not compete with the MPV startup/audio gate.
+    var canWarmSeekPreview: Bool {
+        guard isUsingMPVEngine, !isTerminated, engine.hasMedia, hasPresentedPlayback, isPlaybackSurfaceReady,
+            isPlaying, playbackPhase == .playing, !isBuffering, !isUserSeeking, canSeek,
+            !isLiveStream, playbackContentMode == .video, errorMessage == nil,
+            ActivePlaybackCoordinator.shared.isActive(self), UIApplication.shared.applicationState == .active,
+            !isPictureInPictureActive, !PlaybackAudioSession.shared.isDeactivating,
+            engine.startupWaitState.reason == .none else { return false }
+        let environment = PlaybackEnvironment.current
+        guard environment.networkClass == .wifi, !environment.shouldPreferConservativePlayback,
+            NetworkPathSnapshot.shared.networkUnavailable == false,
+            let snapshot = engine.recoveryBufferSnapshot(), snapshot.bufferObservationAvailable,
+            let time = snapshot.currentTime, snapshot.isPlaying else { return false }
+        return PlayerSeekPreviewWarmupPolicy.hasSafeBuffer(time: time, ranges: snapshot.bufferedRanges)
+    }
     func recoveryTestObservation() -> PlaybackRecoveryTestObservation {
         let snapshot = engine.recoveryBufferSnapshot()
         let environment = PlaybackEnvironment.current
@@ -3827,8 +3889,13 @@ enum PlayerScrubInteractionSource: String, Sendable {
         let shouldStart = suspension.shouldResumePlayback && mayResume && !callerStartsPlayback
         if shouldStart { wantsAutoplay = true }
         let current = max(snapshot.currentTime ?? 0, currentTime)
-        if !alreadyPlaying, suspension.resumeTime > 0.25,
-            suspension.resumeTime > current + forcedPlaybackTimeGuardTolerance {
+        if NavigationAudioSuspension.shouldSeekForwardOnRestore(
+            shouldStart: shouldStart,
+            alreadyPlaying: alreadyPlaying,
+            resumeTime: suspension.resumeTime,
+            currentTime: current,
+            tolerance: forcedPlaybackTimeGuardTolerance)
+        {
             // A successful seek already resumes a player with autoplay intent.
             if applyStartupResumeTime(suspension.resumeTime, reason: "cancelledNavigation") { return true }
         }
@@ -4539,15 +4606,17 @@ enum PlayerScrubInteractionSource: String, Sendable {
         invalidatePictureInPicturePlaybackState()
     }
     private func silenceAudioForNavigationIfNeeded() {
-        navigationAudioSuspension?.restoreRequested = false
-        if navigationAudioSuspension == nil || navigationAudioSuspension?.engineID != ObjectIdentifier(engine) {
-            let snapshot = engine.snapshot(durationHint: durationHint)
-            let resumeTime = max(snapshot.currentTime ?? 0, currentTime)
-            navigationAudioSuspension = NavigationAudioSuspension(volume: engine.volume, isMuted: engine.isMuted,
-                engineID: ObjectIdentifier(engine),
-                resumeTime: resumeTime.isFinite ? max(resumeTime, 0) : 0,
-                shouldResumePlayback: wantsAutoplay || isPlaying || snapshot.isPlaying)
-        }
+        let snapshot = engine.snapshot(durationHint: durationHint)
+        let resumeTime = max(snapshot.currentTime ?? 0, currentTime)
+        navigationAudioSuspension = NavigationAudioSuspension.updated(
+            existing: navigationAudioSuspension,
+            volume: engine.volume,
+            isMuted: engine.isMuted,
+            engineID: ObjectIdentifier(engine),
+            resumeTime: resumeTime,
+            wantsAutoplay: wantsAutoplay,
+            isPlaying: isPlaying,
+            snapshotIsPlaying: snapshot.isPlaying)
         engine.setTemporaryAudioSuppressed(true)
     }
     func setSponsorBlockSegments(_ segments: [SponsorBlockSegment], isEnabled: Bool,

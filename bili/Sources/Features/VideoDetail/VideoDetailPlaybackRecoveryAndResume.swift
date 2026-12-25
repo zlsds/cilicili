@@ -1666,10 +1666,14 @@ extension VideoDetailViewModel {
 
     func applyPlayerForLoadedPlayURL(resumeTime: TimeInterval?) {
         guard let request = PlaybackRecoveryLoad.request else {
-            updateStablePlayerViewModelIfNeeded(resumeTimeOverride: resumeTime)
+            let navigationReturn = consumePendingNavigationReturnState()
+            updateStablePlayerViewModelIfNeeded(
+                resumeTimeOverride: navigationReturn.resumeTime ?? resumeTime,
+                shouldResumePlayback: navigationReturn.shouldResumePlayback)
             return
         }
         guard isCurrentRecoveryLoad else { return }
+        _ = consumePendingNavigationReturnState()
         updateStablePlayerViewModelIfNeeded(
             resumeTimeOverride: request.resumeTime, shouldResumePlayback: request.autoplay,
             playbackRateOverride: BiliPlaybackRate(rawValue: request.rate))

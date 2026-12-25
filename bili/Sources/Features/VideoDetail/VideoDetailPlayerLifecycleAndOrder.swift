@@ -1042,6 +1042,39 @@ extension VideoDetailViewModel {
         hasCompletedNavigationExitTransition = false
         NotificationCenter.default.post(name: Self.surfaceBindingEligibilityDidChangeNotification, object: self)
     }
+    nonisolated static func resolveNavigationReturnPlaybackIntent(
+        isAwaitingRelatedVideoReturnPlayback: Bool,
+        shouldResumePlaybackAfterCancelledNavigation: Bool,
+        hasPendingNavigationInterruption: Bool
+    ) -> Bool? {
+        if isAwaitingRelatedVideoReturnPlayback { return false }
+        if shouldResumePlaybackAfterCancelledNavigation { return true }
+        if hasPendingNavigationInterruption { return false }
+        return nil
+    }
+    nonisolated static func resolveNavigationExitResumeTime(
+        currentResumeTime: TimeInterval,
+        currentPositionIsKnown: Bool,
+        suspendedResumeTime: TimeInterval?,
+        suspendedShouldResumePlayback: Bool?
+    ) -> TimeInterval? {
+        let current = currentResumeTime.isFinite ? max(currentResumeTime, 0) : 0
+        let suspended = (suspendedResumeTime?.isFinite == true) ? max(suspendedResumeTime ?? 0, 0) : 0
+        let best = (suspendedShouldResumePlayback == false && currentPositionIsKnown) ? current : max(current, suspended)
+        if best > 0.25 { return best }
+        return currentPositionIsKnown ? 0 : nil
+    }
+    func consumePendingNavigationReturnState() -> (resumeTime: TimeInterval?, shouldResumePlayback: Bool?) {
+        let resumeTime = pendingNavigationResumeTime
+        let shouldResume = Self.resolveNavigationReturnPlaybackIntent(
+            isAwaitingRelatedVideoReturnPlayback: isAwaitingRelatedVideoReturnPlayback,
+            shouldResumePlaybackAfterCancelledNavigation: shouldResumePlaybackAfterCancelledNavigation,
+            hasPendingNavigationInterruption: hasPendingNavigationInterruption)
+        pendingNavigationResumeTime = nil
+        shouldResumePlaybackAfterCancelledNavigation = false
+        hasPendingNavigationInterruption = false
+        return (resumeTime, shouldResume)
+    }
     func resumePlaybackAfterCoveredNavigationIfNeeded() async {
         guard isPlaybackInvalidatedForNavigation || isPlaybackTerminatedForNavigation else { return }
         RelatedVideoSuspendedPlaybackRegistry.shared.unregister(self)
@@ -1052,13 +1085,29 @@ extension VideoDetailViewModel {
         isAwaitingRelatedVideoReturnPlayback = false
         NotificationCenter.default.post(name: Self.surfaceBindingEligibilityDidChangeNotification, object: self)
         if let player = stablePlayerViewModel {
+            let suspendedState = player.pendingNavigationResumeState()
+            let pendingResume = pendingNavigationResumeTime ?? suspendedState?.resumeTime
+            let expectedShouldResume =
+                suspendedState?.shouldResumePlayback ?? shouldResumePlaybackAfterCancelledNavigation
             player.setRelatedVideoReturnPlaybackPrompt(false)
-            _ = player.restoreAudioAfterCancelledNavigation(deferUntilSurfaceAttach: true)
-            shouldResumePlaybackAfterCancelledNavigation = false
-            pendingNavigationResumeTime = nil
-            hasPendingNavigationInterruption = false
+            let restored = player.restoreAudioAfterCancelledNavigation(deferUntilSurfaceAttach: true)
+            let deferred = !restored && player.pendingNavigationResumeState() != nil
+            _ = consumePendingNavigationReturnState()
+            let resumeText = pendingResume.map { String(format: "%.2fs", $0) } ?? "none"
+            PlayerMetricsLog.record(
+                .resumeDecision, metricsID: detail.bvid, title: detail.title,
+                message:
+                    "coveredReturn path=suspended restored=\(restored) deferred=\(deferred) shouldResume=\(expectedShouldResume) resumeTime=\(resumeText)"
+            )
             return
         }
+        let hasPlayableVariant = selectedPlayVariant?.isPlayable == true
+        let resumeText = pendingNavigationResumeTime.map { String(format: "%.2fs", $0) } ?? "none"
+        PlayerMetricsLog.record(
+            .resumeDecision, metricsID: detail.bvid, title: detail.title,
+            message:
+                "coveredReturn path=\(hasPlayableVariant ? "evictedRebuild" : "reloadPlayURL") shouldResume=\(shouldResumePlaybackAfterCancelledNavigation) hasInterruption=\(hasPendingNavigationInterruption) resumeTime=\(resumeText)"
+        )
         await load()
     }
     @discardableResult func handoffToInAppMiniPlayer() -> Bool {
@@ -1208,9 +1257,22 @@ extension VideoDetailViewModel {
         guard !isPlaybackInvalidatedForNavigation else { return }
         if handoffToSystemMiniPlayerIfEligible() { return }
         let resumeTime = currentPlaybackResumeTime()
+        let currentPositionIsKnown: Bool = {
+            guard let player = stablePlayerViewModel else { return pendingRecoveryResumeTime != nil }
+            if player.lastUserSeekAt != nil {
+                return player.isUserSeeking ? player.lastExplicitSeekTarget != nil : player.currentTime.isFinite
+            }
+            if let snapshotTime = player.playbackSnapshot().currentTime, snapshotTime.isFinite {
+                return snapshotTime > 0 || (player.hasPresentedPlayback && pendingRecoveryResumeTime == nil)
+            }
+            return (player.currentTime.isFinite && player.currentTime > 0) || pendingRecoveryResumeTime != nil
+        }()
         let suspendedState = stablePlayerViewModel?.pendingNavigationResumeState()
-        let bestResumeTime = max(resumeTime, suspendedState?.resumeTime ?? 0)
-        pendingNavigationResumeTime = bestResumeTime > 0.25 ? bestResumeTime : nil
+        pendingNavigationResumeTime = Self.resolveNavigationExitResumeTime(
+            currentResumeTime: resumeTime,
+            currentPositionIsKnown: currentPositionIsKnown,
+            suspendedResumeTime: suspendedState?.resumeTime,
+            suspendedShouldResumePlayback: suspendedState?.shouldResumePlayback)
         shouldResumePlaybackAfterCancelledNavigation = suspendedState?.shouldResumePlayback ?? currentPlaybackIntent()
         videoListenPlaybackSessionStore.removeState(for: detail)
         pendingVideoListenPlaybackSessionState = nil
