@@ -5,7 +5,8 @@ nonisolated enum HLSVideoRenditionPlanner {
     static func progressiveFallbackVariant(
         startupVariant: PlayVariant, playURLData: PlayURLData?, cdnPreference: PlaybackCDNPreference,
         codecPreference: VideoCodecPreference, declaredAutoHint: MPVDeclaredAutoHostHint? = nil,
-        avoidedAudioHosts: Set<String> = []
+        avoidedAudioHosts: Set<String> = [],
+        liveHealthyUPOSRescueHosts: [String] = []
     ) -> PlayVariant? {
         guard let playURLData, startupVariant.audioURL != nil else { return nil }
         let variants: [PlayVariant]
@@ -17,7 +18,8 @@ nonisolated enum HLSVideoRenditionPlanner {
                 codecPreference: codecPreference,
                 requiresHardwareDecode: false,
                 prefersBackupAudioURL: PlaybackAudioURLPolicy.stored(),
-                avoidedAudioHosts: avoidedAudioHosts)
+                avoidedAudioHosts: avoidedAudioHosts,
+                liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts)
         } else {
             variants = playURLData.playVariants(
                 cdnPreference: cdnPreference, codecPreference: codecPreference, requiresHardwareDecode: false)
@@ -30,13 +32,17 @@ nonisolated enum HLSVideoRenditionPlanner {
     static func codecFallbackVariant(
         startupVariant: PlayVariant, playURLData: PlayURLData?, cdnPreference: PlaybackCDNPreference,
         codecPreference: VideoCodecPreference, allowsHDRStartupFallback: Bool = false,
-        declaredAutoHint: MPVDeclaredAutoHostHint? = nil
+        declaredAutoHint: MPVDeclaredAutoHostHint? = nil,
+        liveFailedHosts: Set<String> = [],
+        liveHealthyUPOSRescueHosts: [String] = []
     ) -> PlayVariant? {
         guard
             let rendition = codecFallbackRenditions(
                 startupVariant: startupVariant, playURLData: playURLData, cdnPreference: cdnPreference,
                 codecPreference: codecPreference, limit: 1, allowsHDRStartupFallback: allowsHDRStartupFallback,
-                declaredAutoHint: declaredAutoHint
+                declaredAutoHint: declaredAutoHint,
+                liveFailedHosts: liveFailedHosts,
+                liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts
             ).first
         else { return nil }
         let dynamicRange = rendition.dynamicRange
@@ -51,7 +57,9 @@ nonisolated enum HLSVideoRenditionPlanner {
     static func codecFallbackRenditions(
         startupVariant: PlayVariant, playURLData: PlayURLData?, cdnPreference: PlaybackCDNPreference,
         codecPreference: VideoCodecPreference, limit: Int, allowsHDRStartupFallback: Bool = false,
-        declaredAutoHint: MPVDeclaredAutoHostHint? = nil
+        declaredAutoHint: MPVDeclaredAutoHostHint? = nil,
+        liveFailedHosts: Set<String> = [],
+        liveHealthyUPOSRescueHosts: [String] = []
     ) -> [PlayerVideoRenditionSource] {
         guard limit > 0, startupVariant.dynamicRange == .sdr || allowsHDRStartupFallback, let playURLData,
             let startupURL = startupVariant.videoURL, startupVariant.audioURL != nil,
@@ -72,7 +80,9 @@ nonisolated enum HLSVideoRenditionPlanner {
                     backups: stream.backupPlayURLs,
                     requestedPreference: .automatic,
                     hint: declaredAutoHint,
-                    scope: scope).primaryURL
+                    scope: scope,
+                    liveFailedHosts: liveFailedHosts,
+                    liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts).primaryURL
             }
             return stream.playURL(cdnPreference: cdnPreference)
         }
@@ -423,7 +433,8 @@ extension VideoDetailViewModel {
                 codecPreference: libraryStore.videoCodecPreference,
                 requiresHardwareDecode: libraryStore.forceHardwareDecodeEnabled,
                 prefersBackupAudioURL: libraryStore.prefersBackupAudioURL,
-                avoidedAudioHosts: libraryStore.liveFailedRealProbeHosts())
+                avoidedAudioHosts: libraryStore.liveFailedRealProbeHosts(),
+                liveHealthyUPOSRescueHosts: libraryStore.liveHealthyUPOSRescueHosts())
         }
         return data.playVariants(
             cdnPreference: libraryStore.effectivePlaybackCDNPreference,

@@ -1375,6 +1375,53 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         }
         return hosts
     }
+    /// Returns lowercased verified live-healthy Bilibili UPOS mirror hosts (`upos-*.bilivideo.com`)
+    /// from the fresh in-memory real-URL probe snapshot for the current network context (fastest first).
+    /// Persisted historical snapshots and weak/bare-host probes are strictly excluded.
+    func liveHealthyRealProbeUPOSHosts(now: Date = Date()) -> [String] {
+        invalidateActiveProbeHintIfContextChanged()
+        guard let live = liveProbeSnapshotRecord,
+              !live.snapshot.isExpired(now: now, freshnessInterval: playbackCDNProbeRefreshInterval)
+        else { return [] }
+        let failed = liveFailedRealProbeHosts(now: now)
+        let scope = currentRouteHealthScope()
+        var bestLatencyByHost: [String: Int] = [:]
+        for result in live.snapshot.results
+        where result.probeMode == .realPlaybackURL
+            && result.didSucceed
+            && !result.isWeakReference
+            && result.isCandidateCompatible
+        {
+            let verifiedAge = now.timeIntervalSince(result.verifiedAt ?? live.snapshot.probedAt)
+            guard verifiedAge >= -120, verifiedAge < playbackCDNProbeRefreshInterval else { continue }
+            guard let host = result.probedHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil
+                    ?? result.preference.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil,
+                  MPVDeclaredAutoRoutePlan.isEligibleUPOSMirrorHost(host),
+                  !failed.contains(host),
+                  !PlaybackCDNRouteHealthStore.shared.hasDegradedServingEvidence(host: host, scope: scope, now: now)
+            else { continue }
+            let latency = result.elapsedMilliseconds ?? Int.max
+            if let existing = bestLatencyByHost[host], existing <= latency { continue }
+            bestLatencyByHost[host] = latency
+        }
+        return bestLatencyByHost.sorted { lhs, rhs in
+            if lhs.value != rhs.value { return lhs.value < rhs.value }
+            return lhs.key < rhs.key
+        }.map(\.key)
+    }
+    /// Combines fresh live real-URL probe healthy UPOS hosts (first) with live trusted healthy
+    /// `PlaybackCDNRouteHealthStore` UPOS hosts on the current scope, excluding any failed hosts.
+    func liveHealthyUPOSRescueHosts(now: Date = Date()) -> [String] {
+        let failed = liveFailedRealProbeHosts(now: now)
+        let scope = currentRouteHealthScope()
+        var ordered = liveHealthyRealProbeUPOSHosts(now: now)
+        var seen = Set(ordered)
+        for host in PlaybackCDNRouteHealthStore.shared.trustedHealthyUPOSHosts(scope: scope, now: now)
+        where !failed.contains(host) && seen.insert(host).inserted {
+            ordered.append(host)
+        }
+        return ordered
+    }
     func beginPlaybackCDNProbeAttempt() -> PlaybackCDNProbeAttemptToken {
         invalidateActiveProbeHintIfContextChanged()
         let contextKey = currentPlaybackCDNProbeContextKey

@@ -834,12 +834,16 @@ extension VideoDetailViewModel {
         let avoidedAudioHosts: Set<String> = usesMPVAutoDeclared
             ? libraryStore.liveFailedRealProbeHosts()
             : []
+        let liveHealthyUPOSRescueHosts: [String] = usesMPVAutoDeclared
+            ? libraryStore.liveHealthyUPOSRescueHosts()
+            : []
         if let progressive = HLSVideoRenditionPlanner.progressiveFallbackVariant(
             startupVariant: failedVariant, playURLData: currentPlayURLData,
             cdnPreference: cdnPreference,
             codecPreference: libraryStore.videoCodecPreference,
             declaredAutoHint: declaredAutoHint,
-            avoidedAudioHosts: avoidedAudioHosts), !failedPlayVariantIDs.contains(progressive.id)
+            avoidedAudioHosts: avoidedAudioHosts,
+            liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts), !failedPlayVariantIDs.contains(progressive.id)
         {
             return progressive
         }
@@ -847,7 +851,9 @@ extension VideoDetailViewModel {
             startupVariant: failedVariant, playURLData: currentPlayURLData,
             cdnPreference: cdnPreference,
             codecPreference: libraryStore.videoCodecPreference, allowsHDRStartupFallback: true,
-            declaredAutoHint: declaredAutoHint),
+            declaredAutoHint: declaredAutoHint,
+            liveFailedHosts: avoidedAudioHosts,
+            liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts),
             !failedPlayVariantIDs.contains(codecFallback.id)
         {
             return codecFallback

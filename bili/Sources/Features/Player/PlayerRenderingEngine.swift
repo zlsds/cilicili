@@ -37,11 +37,16 @@ struct PlayerStreamSource: Equatable, Sendable {
     var usesAutomaticCDNSelection: Bool { (requestedCDNPreference ?? cdnPreference) == .automatic }
     var playbackContentMode: PlayerPlaybackContentMode = .video
     var advertisedAudio: [DASHStream] = []
+    var approvedAudioRescueURLs: [URL] = []
     var liveFallbackURLs: [URL] = []
     var liveWarmStartup: LiveHLSWarmStartupPayload? = nil
     var audioRecoveryTracks: [DASHAudioRecovery.Track] {
         guard playbackContentMode == .video, !isLiveStream else { return [] }
-        return DASHAudioRecovery.tracks(selected: audioStream, selectedURL: audioURL, advertised: advertisedAudio)
+        return DASHAudioRecovery.tracks(
+            selected: audioStream,
+            selectedURL: audioURL,
+            advertised: advertisedAudio,
+            approvedRescueURLs: approvedAudioRescueURLs)
     }
     func withResumeTime(_ resumeTime: TimeInterval) -> PlayerStreamSource {
         PlayerStreamSource(metricsID: metricsID, videoURL: videoURL, audioURL: audioURL, videoStream: videoStream,
@@ -49,7 +54,8 @@ struct PlayerStreamSource: Equatable, Sendable {
             httpHeaders: httpHeaders, title: title, durationHint: durationHint, isLiveStream: isLiveStream,
             isLiveHLS: isLiveHLS, liveHLSFormat: liveHLSFormat, resumeTime: max(resumeTime, 0),
             dynamicRange: dynamicRange, cdnPreference: cdnPreference, requestedCDNPreference: requestedCDNPreference, playbackContentMode: playbackContentMode,
-            advertisedAudio: advertisedAudio, liveFallbackURLs: liveFallbackURLs, liveWarmStartup: liveWarmStartup)
+            advertisedAudio: advertisedAudio, approvedAudioRescueURLs: approvedAudioRescueURLs,
+            liveFallbackURLs: liveFallbackURLs, liveWarmStartup: liveWarmStartup)
     }
     func withDirectExternalStream(url: URL, isLive: Bool) -> PlayerStreamSource {
         let lowercasedPath = url.pathExtension.lowercased()

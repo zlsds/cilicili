@@ -3576,6 +3576,9 @@ nonisolated struct MPVStartupMilestones {
                     hintAgeSeconds: $0.hintAgeSeconds,
                     scopeSummary: $0.scopeSummary)
             }
+            let approvedRescueURLs: [URL] = (resolvedAutoPlan?.usedAllDeclaredFailedUPOSRescue == true)
+                ? (resolvedAutoPlan?.approvedRescueURLs ?? [])
+                : []
             let relayScopeResult: Result<MPVStableVideoRangeRelayScope, MPVStableVideoRangeRelayScope.Rejection> =
                 MPVStableVideoRangeRelayPolicy.stored()
                 ? MPVStableVideoRangeRelayScope.resolve(
@@ -3583,6 +3586,7 @@ nonisolated struct MPVStartupMilestones {
                     selectedVideoURL: primaryURL,
                     sessionID: "\(source.metricsID)-\(generation)",
                     approvedDeclaredOrder: resolvedAutoPlan?.orderedURLs,
+                    approvedUPOSAllDeclaredFailedRescueURLs: approvedRescueURLs,
                     routeSummary: relayRouteSummary)
                 : .failure(.disabled)
             switch relayScopeResult {

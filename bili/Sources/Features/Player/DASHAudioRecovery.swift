@@ -12,10 +12,20 @@ nonisolated enum DASHAudioRecovery {
               let host = url.host?.lowercased() else { return false }
         return ["bilivideo.com", "bilivideo.cn"].contains { host == $0 || host.hasSuffix("." + $0) }
     }
-    static func tracks(selected: DASHStream?, selectedURL: URL?, advertised: [DASHStream]) -> [Track] {
-        guard let selected, let selectedURL, accepts(selectedURL),
-              ([URL(string: selected.baseURL)].compactMap { $0 } + selected.backupPlayURLs).contains(selectedURL)
-        else { return [] }
+    static func tracks(
+        selected: DASHStream?,
+        selectedURL: URL?,
+        advertised: [DASHStream],
+        approvedRescueURLs: [URL] = []
+    ) -> [Track] {
+        guard let selected, let selectedURL, accepts(selectedURL) else { return [] }
+        let listedSelected = [URL(string: selected.baseURL)].compactMap { $0 } + selected.backupPlayURLs
+        let validApprovedRescue = approvedRescueURLs.filter {
+            accepts($0) && MPVDeclaredAutoRoutePlan.isRescuableUPOSURL($0)
+        }
+        guard listedSelected.contains(selectedURL) || validApprovedRescue.contains(selectedURL) else {
+            return []
+        }
         // Only borrow representations from the exact response the selected stream belongs to.
         let lower = advertised.contains(selected) ? advertised.filter {
             $0.id != selected.id && $0.codecs?.lowercased().hasPrefix("mp4a.") == true &&
@@ -25,7 +35,7 @@ nonisolated enum DASHAudioRecovery {
         var result: [Track] = []
         for stream in [selected] + lower {
             let listed = [URL(string: stream.baseURL)].compactMap { $0 } + stream.backupPlayURLs
-            let ordered = stream == selected ? [selectedURL] + listed : listed
+            let ordered = stream == selected ? ([selectedURL] + validApprovedRescue + listed) : listed
             let urls = Array(ordered.filter { accepts($0) && seen.insert($0).inserted }.prefix(3))
             if !urls.isEmpty { result.append(Track(stream: stream, urls: urls)) }
             if result.count == 3 { break }

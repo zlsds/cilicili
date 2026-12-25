@@ -316,6 +316,27 @@ nonisolated struct PlaybackCDNRouteHealthModel: Codable, Equatable, Sendable {
         return summary.trustedSamples >= Self.minimumTrustedSamples && summary.isDegraded
     }
 
+    func trustedHealthyUPOSHosts(scope: PlaybackCDNRouteHealthScope, now: Date = Date()) -> [String] {
+        guard !scope.isUnknown else { return [] }
+        let prefix = scope.key + "|"
+        var candidates: [(host: String, avgMs: Int, score: Double)] = []
+        for key in samplesByKey.keys where key.hasPrefix(prefix) {
+            let host = String(key.dropFirst(prefix.count))
+            guard MPVDeclaredAutoRoutePlan.isEligibleUPOSMirrorHost(host) else { continue }
+            let hostSummary = summary(host: host, scope: scope, now: now)
+            guard hostSummary.isTrustedCandidate,
+                  !hostSummary.isDegraded,
+                  hostSummary.recentFailures == 0
+            else { continue }
+            candidates.append((host, hostSummary.averageStartupMilliseconds ?? Int.max, hostSummary.score))
+        }
+        return candidates.sorted { lhs, rhs in
+            if lhs.avgMs != rhs.avgMs { return lhs.avgMs < rhs.avgMs }
+            if abs(lhs.score - rhs.score) > 0.01 { return lhs.score < rhs.score }
+            return lhs.host < rhs.host
+        }.map(\.host)
+    }
+
     func hasRecovered(host rawHost: String?, networkClass: String, now: Date = Date()) -> Bool {
         hasRecovered(host: rawHost, scope: PlaybackCDNRouteHealthScope(networkClass: networkClass), now: now)
     }
@@ -579,6 +600,11 @@ nonisolated final class PlaybackCDNRouteHealthStore: @unchecked Sendable {
     ) -> Bool {
         loadStoreIfNeeded()
         return lock.withLock { model.hasDegradedServingEvidence(host: rawHost, scope: scope, now: now) }
+    }
+
+    func trustedHealthyUPOSHosts(scope: PlaybackCDNRouteHealthScope, now: Date = Date()) -> [String] {
+        loadStoreIfNeeded()
+        return lock.withLock { model.trustedHealthyUPOSHosts(scope: scope, now: now) }
     }
 
     func resetForTesting() {

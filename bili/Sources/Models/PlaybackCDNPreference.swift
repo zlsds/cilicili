@@ -345,11 +345,14 @@ nonisolated enum MPVDeclaredAutoRouteMode: String, Equatable, Sendable {
     case relayMulti
     case relaySingleNoBackup
     case directDeclared
+    case uposAllDeclaredFailedRescue
     case noDeclaredCandidates
 }
 
 /// Pure, immutable, declared-only route plan for MPV `.automatic` mode.
-/// Never synthesizes URLs, never rewrites host/path/query, and never crosses representations.
+/// Never synthesizes URLs except in the strictly gated all-declared-UPOS-failed rescue path,
+/// which preserves the exact `/upgcxcode/` path and signed query while switching only the host
+/// to a live-verified healthy Bilibili `upos-*.bilivideo.com` mirror.
 nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
     let orderedURLs: [URL]
     let relayEligibleURLs: [URL]
@@ -360,11 +363,40 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
     let hintHost: String?
     let hintAgeSeconds: TimeInterval?
     let scopeSummary: String
+    let usedAllDeclaredFailedUPOSRescue: Bool
+    let approvedRescueURLs: [URL]
+
+    init(
+        orderedURLs: [URL],
+        relayEligibleURLs: [URL],
+        preferredHostMissing: Bool,
+        declaredCount: Int,
+        eligibleCount: Int,
+        mode: MPVDeclaredAutoRouteMode,
+        hintHost: String?,
+        hintAgeSeconds: TimeInterval?,
+        scopeSummary: String,
+        usedAllDeclaredFailedUPOSRescue: Bool = false,
+        approvedRescueURLs: [URL] = []
+    ) {
+        self.orderedURLs = orderedURLs
+        self.relayEligibleURLs = relayEligibleURLs
+        self.preferredHostMissing = preferredHostMissing
+        self.declaredCount = declaredCount
+        self.eligibleCount = eligibleCount
+        self.mode = mode
+        self.hintHost = hintHost
+        self.hintAgeSeconds = hintAgeSeconds
+        self.scopeSummary = scopeSummary
+        self.usedAllDeclaredFailedUPOSRescue = usedAllDeclaredFailedUPOSRescue
+        self.approvedRescueURLs = approvedRescueURLs
+    }
 
     var primaryURL: URL? { orderedURLs.first }
     var backupURLs: [URL] { Array(orderedURLs.dropFirst()) }
     var backupStateLabel: String {
-        mode == .relayMulti ? "declared" : "none"
+        if mode == .uposAllDeclaredFailedRescue { return "rescue" }
+        return mode == .relayMulti ? "declared" : "none"
     }
     var originHostLabel: String {
         Self.hostOnlyLabel(primaryURL?.host)
@@ -379,6 +411,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             "hintAge=\(hintAgeLabel)",
             "candidateCount=\(orderedURLs.count)",
             "mode=\(mode.rawValue)",
+            "rescue=\(usedAllDeclaredFailedUPOSRescue ? 1 : 0)",
             "origin=\(originHostLabel)",
         ].joined(separator: " ")
     }
@@ -390,8 +423,13 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
         if orderedURLs.first == selectedURL { return self }
         let reordered = [selectedURL] + orderedURLs.filter { $0 != selectedURL }
         let relayEligible = reordered.filter(isRelayEligible)
-        let updatedMode = Self.resolveMode(orderedURLs: reordered, relayEligibleURLs: relayEligible,
+        let updatedMode: MPVDeclaredAutoRouteMode
+        if usedAllDeclaredFailedUPOSRescue, approvedRescueURLs.contains(selectedURL) {
+            updatedMode = .uposAllDeclaredFailedRescue
+        } else {
+            updatedMode = Self.resolveMode(orderedURLs: reordered, relayEligibleURLs: relayEligible,
                                            isRelayEligible: isRelayEligible)
+        }
         return MPVDeclaredAutoRoutePlan(
             orderedURLs: reordered,
             relayEligibleURLs: relayEligible,
@@ -401,7 +439,118 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             mode: updatedMode,
             hintHost: hintHost,
             hintAgeSeconds: hintAgeSeconds,
-            scopeSummary: scopeSummary)
+            scopeSummary: scopeSummary,
+            usedAllDeclaredFailedUPOSRescue: usedAllDeclaredFailedUPOSRescue,
+            approvedRescueURLs: approvedRescueURLs)
+    }
+
+    /// Strict eligibility check for Bilibili UPOS mirror hosts used as rescue sources or targets.
+    /// Never admits Akamai, MCDN, SZBDYD, 302 redirectors, IP literals, or external hosts.
+    static func isEligibleUPOSMirrorHost(_ rawHost: String?) -> Bool {
+        guard let raw = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty
+        else { return false }
+        let host = raw.hasSuffix(".") ? String(raw.dropLast()) : raw
+        guard host.hasPrefix("upos-"),
+              host.hasSuffix(".bilivideo.com"),
+              !host.contains(".mcdn."),
+              !host.contains(".szbdyd."),
+              !host.contains("akamaized.net"),
+              !host.isSignedAkamaiHost,
+              !host.contains("302ppio"),
+              !host.contains("302kodo"),
+              host != "upos-sz-mirror14b.bilivideo.com",
+              URL.isCleanHostToken(host)
+        else { return false }
+        let firstLabel = host.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+        return !firstLabel.contains("302")
+    }
+
+    /// True only for genuine HTTPS Bilibili `/upgcxcode/` UPOS URLs eligible for host-only rescue.
+    static func isRescuableUPOSURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              url.port == nil || url.port == 443,
+              isEligibleUPOSMirrorHost(url.host),
+              !url.isPCDNOrMCDNURL,
+              !url.isAkamaiHost,
+              url.path.lowercased().contains("/upgcxcode/")
+        else { return false }
+        return true
+    }
+
+    /// Safely synthesizes host-only UPOS rescue URLs ONLY when ALL 4 conditions hold:
+    /// 1. `requestedPreference == .automatic`
+    /// 2. Every usable declared URL in this representation is known-failed/avoided/degraded
+    /// 3. At least one declared URL is a genuine `https://upos-*.bilivideo.com/upgcxcode/` URL
+    /// 4. At least one verified live-healthy `upos-*.bilivideo.com` host is available and not failed
+    static func allDeclaredFailedUPOSRescueURLs(
+        declaredURLs: [URL],
+        requestedPreference: PlaybackCDNPreference,
+        failedHosts: Set<String>,
+        liveHealthyUPOSRescueHosts: [String],
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
+        now: Date = Date()
+    ) -> [URL] {
+        guard requestedPreference == .automatic,
+              !declaredURLs.isEmpty,
+              !liveHealthyUPOSRescueHosts.isEmpty
+        else { return [] }
+
+        let lookupHealthHost: (String) -> PlaybackCDNRouteHealthSummary = { host in
+            if let healthSummary { return healthSummary(host, scope) }
+            return PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope, now: now)
+        }
+        let sessionAvoided = MPVExternalAudioHostAvoidance.shared.avoidedHosts(scope: scope, now: now)
+        let allFailed = sessionAvoided.union(
+            failedHosts.compactMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil })
+
+        // Condition 2: EVERY usable declared URL must be known-failed/avoided/degraded.
+        for url in declaredURLs {
+            guard let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !host.isEmpty
+            else { return [] }
+            let isKnownFailed = allFailed.contains(host) || lookupHealthHost(host).isDegraded
+            if !isKnownFailed {
+                return []
+            }
+        }
+
+        // Condition 3: Must have a genuine Bilibili HTTPS `/upgcxcode/` UPOS source template.
+        guard let sourceTemplate = declaredURLs.first(where: isRescuableUPOSURL),
+              let sourceComponents = URLComponents(url: sourceTemplate, resolvingAgainstBaseURL: false)
+        else { return [] }
+
+        // Condition 4: Rewrite ONLY host to verified live-healthy UPOS mirror host(s).
+        let declaredSet = Set(declaredURLs)
+        var seenHosts = Set<String>()
+        var rescueURLs: [URL] = []
+        for rawHost in liveHealthyUPOSRescueHosts {
+            let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let host = trimmed.hasSuffix(".") ? String(trimmed.dropLast()) : trimmed
+            guard isEligibleUPOSMirrorHost(host),
+                  !allFailed.contains(host),
+                  !lookupHealthHost(host).isDegraded,
+                  seenHosts.insert(host).inserted
+            else { continue }
+            var components = URLComponents()
+            components.scheme = "https"
+            components.host = host
+            components.port = nil
+            components.user = nil
+            components.password = nil
+            components.percentEncodedPath = sourceComponents.percentEncodedPath
+            components.percentEncodedQuery = sourceComponents.percentEncodedQuery
+            guard let rescued = components.url,
+                  isRescuableUPOSURL(rescued),
+                  !declaredSet.contains(rescued)
+            else { continue }
+            rescueURLs.append(rescued)
+            if rescueURLs.count >= 3 { break }
+        }
+        return rescueURLs
     }
 
     static func hostOnlyLabel(_ rawHost: String?) -> String {
@@ -452,6 +601,8 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
         requestedPreference: PlaybackCDNPreference = .automatic,
         hint: MPVDeclaredAutoHostHint = .none,
         scope: PlaybackCDNRouteHealthScope = .current(),
+        liveFailedHosts: Set<String> = [],
+        liveHealthyUPOSRescueHosts: [String] = [],
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         isRelayEligible: (URL) -> Bool = { DASHAudioRecovery.accepts($0) },
@@ -563,10 +714,23 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             ordered = declared
         }
 
-        let relayEligible = ordered.filter(isRelayEligible)
-        let mode = resolveMode(orderedURLs: ordered, relayEligibleURLs: relayEligible, isRelayEligible: isRelayEligible)
+        let rescueURLs = (requestedPreference == .automatic && !liveHealthyUPOSRescueHosts.isEmpty)
+            ? allDeclaredFailedUPOSRescueURLs(
+                declaredURLs: declared,
+                requestedPreference: requestedPreference,
+                failedHosts: liveFailedHosts,
+                liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
+                scope: scope,
+                healthSummary: healthSummary,
+                now: now)
+            : []
+        let finalOrdered = rescueURLs.isEmpty ? ordered : (rescueURLs + ordered).removingDuplicates()
+        let relayEligible = finalOrdered.filter(isRelayEligible)
+        let mode: MPVDeclaredAutoRouteMode = rescueURLs.isEmpty
+            ? resolveMode(orderedURLs: finalOrdered, relayEligibleURLs: relayEligible, isRelayEligible: isRelayEligible)
+            : .uposAllDeclaredFailedRescue
         return MPVDeclaredAutoRoutePlan(
-            orderedURLs: ordered,
+            orderedURLs: finalOrdered,
             relayEligibleURLs: relayEligible,
             preferredHostMissing: preferredHostMissing,
             declaredCount: declared.count,
@@ -574,7 +738,9 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             mode: mode,
             hintHost: hintHostLabel,
             hintAgeSeconds: hint.ageSeconds,
-            scopeSummary: scopeText)
+            scopeSummary: scopeText,
+            usedAllDeclaredFailedUPOSRescue: !rescueURLs.isEmpty,
+            approvedRescueURLs: rescueURLs)
     }
 }
 
@@ -589,6 +755,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         requiresHardwareDecode: Bool,
         prefersBackupAudioURL: Bool,
         avoidedAudioHosts: Set<String> = [],
+        liveHealthyUPOSRescueHosts: [String] = [],
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         now: Date = Date()
@@ -617,6 +784,8 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                     requestedPreference: .automatic,
                     hint: hint,
                     scope: scope,
+                    liveFailedHosts: avoidedAudioHosts,
+                    liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
                     healthSummary: healthSummary,
                     isCellularNetwork: isCellularNetwork,
                     now: now).primaryURL,
@@ -627,6 +796,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                     scope: scope,
                     prefersBackupAudioURL: prefersBackupAudioURL,
                     avoidedHosts: avoidedAudioHosts,
+                    liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
                     preferredHealthyVideoHost: videoURL.host,
                     healthSummary: healthSummary,
                     isCellularNetwork: isCellularNetwork,
@@ -693,6 +863,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         scope: PlaybackCDNRouteHealthScope = .current(),
         prefersBackupAudioURL: Bool,
         avoidedAudioHosts: Set<String> = [],
+        liveHealthyUPOSRescueHosts: [String] = [],
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         now: Date = Date()
@@ -705,6 +876,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                 scope: scope,
                 prefersBackupAudioURL: prefersBackupAudioURL,
                 avoidedHosts: avoidedAudioHosts,
+                liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
                 preferredHealthyVideoHost: nil,
                 healthSummary: healthSummary,
                 isCellularNetwork: isCellularNetwork,
@@ -724,6 +896,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         scope: PlaybackCDNRouteHealthScope = .current(),
         prefersBackupAudioURL: Bool,
         avoidedHosts: Set<String> = [],
+        liveHealthyUPOSRescueHosts: [String] = [],
         preferredHealthyVideoHost: String? = nil,
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
@@ -735,6 +908,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
             scope: scope,
             prefersBackupAudioURL: prefersBackupAudioURL,
             avoidedHosts: avoidedHosts,
+            liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
             preferredHealthyVideoHost: preferredHealthyVideoHost,
             healthSummary: healthSummary,
             isCellularNetwork: isCellularNetwork,
@@ -745,21 +919,52 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
     /// Returns strictly server-declared audio URLs for `stream`, demoting avoided/degraded/probe-failed
     /// hosts to the back (never producing 0 candidates when all hosts are avoided) and prioritizing
     /// healthy trusted or video-matching hosts ahead of unproven hosts.
+    /// When ALL declared URLs are known-failed and a live-verified healthy UPOS mirror exists,
+    /// places host-only rescue URL(s) ahead of the failed declared URLs.
     static func orderedAudioURLs(
         for stream: DASHStream,
         hint: MPVDeclaredAutoHostHint,
         scope: PlaybackCDNRouteHealthScope = .current(),
         prefersBackupAudioURL: Bool,
         avoidedHosts: Set<String> = [],
+        liveHealthyUPOSRescueHosts: [String] = [],
         preferredHealthyVideoHost: String? = nil,
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         now: Date = Date()
     ) -> [URL] {
+        resolveAudioRoute(
+            for: stream,
+            hint: hint,
+            scope: scope,
+            prefersBackupAudioURL: prefersBackupAudioURL,
+            avoidedHosts: avoidedHosts,
+            liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
+            preferredHealthyVideoHost: preferredHealthyVideoHost,
+            healthSummary: healthSummary,
+            isCellularNetwork: isCellularNetwork,
+            now: now
+        ).urls
+    }
+
+    static func resolveAudioRoute(
+        for stream: DASHStream,
+        hint: MPVDeclaredAutoHostHint,
+        scope: PlaybackCDNRouteHealthScope = .current(),
+        prefersBackupAudioURL: Bool,
+        avoidedHosts: Set<String> = [],
+        liveHealthyUPOSRescueHosts: [String] = [],
+        preferredHealthyVideoHost: String? = nil,
+        healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
+        isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+        now: Date = Date()
+    ) -> (urls: [URL], approvedRescueURLs: [URL]) {
         let primary = URL(string: stream.baseURL)
         let backups = stream.backupPlayURLs
+        let rankedDeclared: [URL]
+        let declaredForRescue: [URL]
         if prefersBackupAudioURL {
-            return declaredBackupFirstURLs(
+            rankedDeclared = declaredBackupFirstURLs(
                 primary: primary,
                 backups: backups,
                 scope: scope,
@@ -768,23 +973,42 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                 healthSummary: healthSummary,
                 isCellularNetwork: isCellularNetwork,
                 now: now)
+            declaredForRescue = rankedDeclared
+        } else {
+            let basePlan = MPVDeclaredAutoRoutePlan.resolve(
+                primary: primary,
+                backups: backups,
+                requestedPreference: .automatic,
+                hint: hint,
+                scope: scope,
+                liveFailedHosts: avoidedHosts,
+                liveHealthyUPOSRescueHosts: [],
+                healthSummary: healthSummary,
+                isCellularNetwork: isCellularNetwork,
+                now: now)
+            rankedDeclared = rankDeclaredAudioURLs(
+                basePlan.orderedURLs,
+                scope: scope,
+                avoidedHosts: avoidedHosts,
+                preferredHealthyVideoHost: preferredHealthyVideoHost,
+                healthSummary: healthSummary,
+                now: now)
+            declaredForRescue = basePlan.orderedURLs
         }
-        let baseOrdered = MPVDeclaredAutoRoutePlan.resolve(
-            primary: primary,
-            backups: backups,
-            requestedPreference: .automatic,
-            hint: hint,
-            scope: scope,
-            healthSummary: healthSummary,
-            isCellularNetwork: isCellularNetwork,
-            now: now).orderedURLs
-        return rankDeclaredAudioURLs(
-            baseOrdered,
-            scope: scope,
-            avoidedHosts: avoidedHosts,
-            preferredHealthyVideoHost: preferredHealthyVideoHost,
-            healthSummary: healthSummary,
-            now: now)
+        let rescueURLs = liveHealthyUPOSRescueHosts.isEmpty
+            ? []
+            : MPVDeclaredAutoRoutePlan.allDeclaredFailedUPOSRescueURLs(
+                declaredURLs: declaredForRescue,
+                requestedPreference: .automatic,
+                failedHosts: avoidedHosts,
+                liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
+                scope: scope,
+                healthSummary: healthSummary,
+                now: now)
+        if !rescueURLs.isEmpty {
+            return ((rescueURLs + rankedDeclared).removingDuplicates(), rescueURLs)
+        }
+        return (rankedDeclared, [])
     }
 
     private static func declaredBackupFirstURLs(
@@ -1015,7 +1239,7 @@ extension URL {
         components.queryItems = [URLQueryItem(name: "url", value: absoluteString)]
         return components.url
     }
-    private nonisolated static func isCleanHostToken(_ host: String) -> Bool {
+    fileprivate nonisolated static func isCleanHostToken(_ host: String) -> Bool {
         guard !host.isEmpty else { return false }
         for byte in host.utf8 {
             let ok = (byte >= 0x30 && byte <= 0x39)

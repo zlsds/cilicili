@@ -70,18 +70,22 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
         sessionID: String = UUID().uuidString,
         accountScope: String? = nil,
         approvedDeclaredOrder: [URL]? = nil,
+        approvedUPOSAllDeclaredFailedRescueURLs: [URL] = [],
         routeSummary: RouteSummary? = nil
     ) -> MPVStableVideoRangeRelayScope? {
         try? resolve(
             source: source, selectedVideoURL: selectedVideoURL, sessionID: sessionID,
             accountScope: accountScope, approvedDeclaredOrder: approvedDeclaredOrder,
+            approvedUPOSAllDeclaredFailedRescueURLs: approvedUPOSAllDeclaredFailedRescueURLs,
             routeSummary: routeSummary).get()
     }
 
     @MainActor
     static func resolve(
         source: PlayerStreamSource, selectedVideoURL: URL, sessionID: String, accountScope: String? = nil,
-        approvedDeclaredOrder: [URL]? = nil, routeSummary: RouteSummary? = nil
+        approvedDeclaredOrder: [URL]? = nil,
+        approvedUPOSAllDeclaredFailedRescueURLs: [URL] = [],
+        routeSummary: RouteSummary? = nil
     ) -> Result<Self, Rejection> {
         guard source.playbackContentMode == .video else { return .failure(.notVideo) }
         guard !source.isLiveStream else { return .failure(.live) }
@@ -89,11 +93,27 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
         guard DASHAudioRecovery.accepts(selectedVideoURL) else { return .failure(.selectedURLDisallowed) }
 
         let advertised = ([URL(string: stream.baseURL)].compactMap { $0 } + stream.backupPlayURLs)
-        // Prefer an exact declaration. If the chooser synthesized a URL before encountering
-        // the genuine same-origin alternate, use ONLY that server-declared URL, query intact.
-        // Never manufacture a relay origin or move a working selection to a different CDN.
+        let rescueTemplates = advertised.filter(MPVDeclaredAutoRoutePlan.isRescuableUPOSURL).compactMap {
+            URLComponents(url: $0, resolvingAgainstBaseURL: false)
+        }
+        let verifiedRescue: [URL] = (source.usesAutomaticCDNSelection && !rescueTemplates.isEmpty && !approvedUPOSAllDeclaredFailedRescueURLs.isEmpty)
+            ? approvedUPOSAllDeclaredFailedRescueURLs.filter { candidate in
+                guard DASHAudioRecovery.accepts(candidate),
+                      MPVDeclaredAutoRoutePlan.isRescuableUPOSURL(candidate),
+                      let candidateComponents = URLComponents(url: candidate, resolvingAgainstBaseURL: false)
+                else { return false }
+                return rescueTemplates.contains { template in
+                    candidateComponents.percentEncodedPath == template.percentEncodedPath
+                        && candidateComponents.percentEncodedQuery == template.percentEncodedQuery
+                }
+            }
+            : []
+
+        // Prefer an exact declaration. Only allow explicitly approved all-declared-UPOS-failed
+        // rescue URLs (matching exact /upgcxcode/ path & signed query) or a genuine same-origin
+        // manual alternate. Never manufacture a relay origin or move a working selection.
         let anchor: URL
-        if advertised.contains(selectedVideoURL) {
+        if advertised.contains(selectedVideoURL) || verifiedRescue.contains(selectedVideoURL) {
             anchor = selectedVideoURL
         } else {
             guard let selected = URLComponents(url: selectedVideoURL, resolvingAgainstBaseURL: false),
@@ -112,16 +132,17 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
         }
 
         let advertisedSet = Set(advertised)
+        let allowedSet = verifiedRescue.isEmpty ? advertisedSet : advertisedSet.union(verifiedRescue)
         let preferredOrder: [URL]
         if let approvedDeclaredOrder {
-            preferredOrder = approvedDeclaredOrder.filter { advertisedSet.contains($0) }
+            preferredOrder = approvedDeclaredOrder.filter { allowedSet.contains($0) }
         } else {
             preferredOrder = stream.playbackURLCandidates(cdnPreference: source.cdnPreference)
                 .filter { advertisedSet.contains($0) }
         }
         let restoredManualAnchor = anchor != selectedVideoURL && !source.usesAutomaticCDNSelection
         var seen = Set<URL>()
-        let approved = ([anchor] + preferredOrder + advertised).filter {
+        let approved = ([anchor] + preferredOrder + verifiedRescue + advertised).filter {
             DASHAudioRecovery.accepts($0)
                 && (!restoredManualAnchor || ($0.host?.lowercased() == anchor.host?.lowercased() && ($0.port ?? 443) == (anchor.port ?? 443)))
                 && seen.insert($0).inserted
@@ -156,7 +177,16 @@ nonisolated struct MPVRelayHealthLeg: Sendable {
         case .upstreamError(let error):
             guard let urlError = error as? URLError else { return nil }
             switch urlError.code {
-            case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost, .dnsLookupFailed:
+            case .timedOut,
+                 .cannotFindHost,
+                 .cannotConnectToHost,
+                 .networkConnectionLost,
+                 .dnsLookupFailed,
+                 .secureConnectionFailed,
+                 .serverCertificateHasBadDate,
+                 .serverCertificateUntrusted,
+                 .serverCertificateHasUnknownRoot,
+                 .serverCertificateNotYetValid:
                 return false
             default: return nil
             }
