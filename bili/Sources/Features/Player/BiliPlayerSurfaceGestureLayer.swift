@@ -731,7 +731,7 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                     viewModel.togglePlayback()
                     visibilityActions.showAndSchedule()
                 }, onTwoFingerDoubleTap: onToggleDanmaku == nil ? nil : { handleTwoFingerDoubleTap() },
-                onBeginSpeedBoost: { clearReleasedVolumeHUD(); speedBoostActions.beginIfNeeded() }, onUpdateSpeedBoost: { h, v in
+                onBeginSpeedBoost: { clearReleasedVolumeHUD(); return speedBoostActions.beginIfNeeded() }, onUpdateSpeedBoost: { h, v in
                     speedBoostActions.updateGestureOffset(horizontalOffset: h, verticalOffset: v)
                 }, onEndSpeedBoost: { reason in speedBoostActions.end(reason: reason) },
                 onHorizontalSeekStart: { progress in
