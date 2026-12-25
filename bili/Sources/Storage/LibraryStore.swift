@@ -1361,13 +1361,14 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         else { return [] }
         var hosts = Set<String>()
         for result in live.snapshot.results
-        where result.probeMode == .realPlaybackURL && !result.didSucceed && result.isCandidateCompatible {
+        where result.probeMode == .realPlaybackURL && result.isHostLevelTransportFailure {
             if let probed = result.probedHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                !probed.isEmpty
             {
                 hosts.insert(probed)
             }
-            if let prefHost = result.preference.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            if !result.hostWasRewritten,
+               let prefHost = result.preference.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                !prefHost.isEmpty
             {
                 hosts.insert(prefHost)

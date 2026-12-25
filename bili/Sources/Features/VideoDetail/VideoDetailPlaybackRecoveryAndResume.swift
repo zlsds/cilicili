@@ -411,6 +411,7 @@ nonisolated enum SameRepresentationRouteCandidateSelector {
     static func selectAlternateVariant(
         for failedVariant: PlayVariant,
         usesAutomaticCDNSelection: Bool,
+        excludedURLs: Set<URL> = [],
         rankCandidates: ([URL]) -> [URL] = { $0 }
     ) -> PlayVariant? {
         guard usesAutomaticCDNSelection,
@@ -422,7 +423,7 @@ nonisolated enum SameRepresentationRouteCandidateSelector {
         let declared = ([URL(string: videoStream.baseURL)].compactMap { $0 } + videoStream.backupPlayURLs)
             .removingDuplicates()
         let eligible = declared.filter { candidate in
-            candidate != failedURL && DASHAudioRecovery.accepts(candidate)
+            candidate != failedURL && !excludedURLs.contains(candidate) && DASHAudioRecovery.accepts(candidate)
         }
         guard !eligible.isEmpty else { return nil }
 
@@ -454,12 +455,15 @@ nonisolated enum SameRepresentationRouteCandidateSelector {
         healthSummary: (String?) -> PlaybackCDNRouteHealthSummary
     ) -> [URL] {
         guard candidates.count > 1 else { return candidates }
-        let indexed = candidates.enumerated().map { (offset: $0.offset, url: $0.element, summary: healthSummary($0.element.host)) }
-        let hasTrusted = indexed.contains { $0.summary.isTrustedCandidate && !$0.summary.isDegraded }
-        guard hasTrusted else { return candidates }
+        let indexed = candidates.enumerated().map {
+            (offset: $0.offset, url: $0.element, summary: healthSummary($0.element.host))
+        }
         return indexed.sorted { lhs, rhs in
-            let lhsTrusted = lhs.summary.isTrustedCandidate && !lhs.summary.isDegraded
-            let rhsTrusted = rhs.summary.isTrustedCandidate && !rhs.summary.isDegraded
+            let lhsDegraded = lhs.summary.isDegraded
+            let rhsDegraded = rhs.summary.isDegraded
+            if lhsDegraded != rhsDegraded { return !lhsDegraded }
+            let lhsTrusted = lhs.summary.isTrustedCandidate && !lhsDegraded
+            let rhsTrusted = rhs.summary.isTrustedCandidate && !rhsDegraded
             if lhsTrusted != rhsTrusted { return lhsTrusted }
             if lhsTrusted && rhsTrusted, abs(lhs.summary.score - rhs.summary.score) > 0.01 {
                 return lhs.summary.score < rhs.summary.score
@@ -1031,6 +1035,7 @@ extension VideoDetailViewModel {
                let alternateVariant = SameRepresentationRouteCandidateSelector.selectAlternateVariant(
                     for: failedVariant,
                     usesAutomaticCDNSelection: usesAutomaticCDN,
+                    excludedURLs: stablePlayerViewModel?.currentStartConfirmedFailedVideoURLs ?? [],
                     rankCandidates: { candidates in
                         let scope = PlaybackCDNRouteHealthScope.current()
                         return SameRepresentationRouteCandidateSelector.rankByReadOnlyHealth(candidates) { host in

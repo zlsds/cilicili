@@ -368,6 +368,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         var lastEpochResetAt: CFTimeInterval = 0
         var newEpochRescuesUsed = 0
         var invalidCandidateEpochs: [URL: UInt64] = [:]
+        var candidateEvidence: [URL: RelayStartCandidateEvidence] = [:]
     }
     private let localPaceMeter = HLSTransferPaceMeter()
     private let hasSessionResumes = Atomic<Bool>(false)
@@ -508,6 +509,93 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         beforeResume?()
         continuation.resume(with: result)
         return true
+    }
+
+    enum RelayURLProbeDisposition: String, Sendable, Equatable {
+        case confirmedPlayable
+        case validatorIncompatible
+        case confirmedUnplayable
+        case timedOut
+        case cancelled
+    }
+
+    struct RelayStartCandidateEvidence: Sendable, Equatable {
+        let url: URL
+        let disposition: RelayURLProbeDisposition
+        let reason: String
+        let statusCode: Int?
+    }
+
+    /// Returns per-URL probe evidence recorded during this relay start only.
+    /// Unprobed URLs are intentionally absent so unknown candidates are never treated as failed.
+    func startCandidateEvidenceSnapshot() -> [URL: RelayStartCandidateEvidence] {
+        stateLock.withLock { $0.candidateEvidence }
+    }
+
+    /// Distinguishes relay-only validator incompatibilities and cancellations/timeouts from
+    /// authoritative HTTP >= 400 or completed transport failures where direct libmpv open would stall.
+    static func classifyProbeError(
+        _ error: Error,
+        isDeterministicIdentity: Bool
+    ) -> (disposition: RelayURLProbeDisposition, reason: String, statusCode: Int?) {
+        if isDeterministicIdentity || error is HLSRemoteDeterministicIdentityError {
+            return (.validatorIncompatible, "deterministicIdentity", nil)
+        }
+        if error is CancellationError {
+            return (.cancelled, "cancelled", nil)
+        }
+        if let failure = error as? HLSBridgeRemoteFailure {
+            let reason = fallbackReasonCategory(for: failure)
+            if failure.category == .rangeUnsupported {
+                return (.validatorIncompatible, reason, failure.statusCode)
+            }
+            if let code = failure.statusCode {
+                if (400...599).contains(code) {
+                    return (.confirmedUnplayable, reason, code)
+                }
+                return (.validatorIncompatible, reason, code)
+            }
+            switch failure.category {
+            case .timeout:
+                return (.timedOut, "timeout", nil)
+            case .cancelled:
+                return (.cancelled, "cancelled", nil)
+            case .invalidResponse, .serverUnavailable, .network:
+                return (.confirmedUnplayable, reason, nil)
+            default:
+                return (.timedOut, reason, nil)
+            }
+        }
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain, let code = URLError.Code(rawValue: ns.code) as URLError.Code? {
+            switch code {
+            case .cancelled:
+                return (.cancelled, "cancelled", nil)
+            case .timedOut:
+                return (.timedOut, "timeout", nil)
+            case .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .networkConnectionLost,
+                 .notConnectedToInternet, .resourceUnavailable, .internationalRoamingOff,
+                 .dataNotAllowed, .badServerResponse, .zeroByteResource,
+                 .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+                 .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid,
+                 .clientCertificateRejected, .clientCertificateRequired:
+                return (.confirmedUnplayable, "networkError", nil)
+            default:
+                return (.timedOut, "networkError", nil)
+            }
+        }
+        return (.timedOut, fallbackReasonCategory(for: error), nil)
+    }
+
+    private func recordCandidateEvidence(
+        url: URL,
+        disposition: RelayURLProbeDisposition,
+        reason: String,
+        statusCode: Int?
+    ) {
+        let entry = RelayStartCandidateEvidence(
+            url: url, disposition: disposition, reason: reason, statusCode: statusCode)
+        stateLock.withLock { $0.candidateEvidence[url] = entry }
     }
 
     private struct ProbeResult: Sendable {
@@ -1076,6 +1164,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         let primaryOutcome = await probeSingle(url: primaryURL, timeoutSeconds: primaryTimeout)
         switch primaryOutcome {
         case .success(let descriptor):
+            recordCandidateEvidence(url: primaryURL, disposition: .confirmedPlayable, reason: "ok", statusCode: 206)
             let elapsedMs = Int(((CACurrentMediaTime() - primaryStart) * 1_000).rounded())
             if let leg = transport.probeLeg(url: primaryURL, requiresDelivery: true) {
                 recordRouteHealth(leg, .delivered, isStartup: true, startupMilliseconds: elapsedMs)
@@ -1086,6 +1175,10 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 failureCategory: "none",
                 backupState: Self.primarySuccessBackupState(hasBackupCandidates: backupURL != nil))
         case .failure(let error, let isDeterministicIdentity):
+            let primaryClass = Self.classifyProbeError(error, isDeterministicIdentity: isDeterministicIdentity)
+            recordCandidateEvidence(
+                url: primaryURL, disposition: primaryClass.disposition,
+                reason: primaryClass.reason, statusCode: primaryClass.statusCode)
             if isDeterministicIdentity {
                 stateLock.withLock { $0.telemetry.validatorRejects += 1 }
             }
@@ -1107,12 +1200,18 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             let backupStart = CACurrentMediaTime()
             let backupOutcome = await probeSingle(url: backupURL, timeoutSeconds: remaining)
             guard case .success(let backupDescriptor) = backupOutcome else {
-                if case .failure(let backupError, false) = backupOutcome,
-                   let leg = transport.probeLeg(url: backupURL, requiresDelivery: false) {
-                    recordRouteHealth(leg, .upstreamError(backupError), isStartup: true)
+                if case .failure(let backupError, let backupDeterministic) = backupOutcome {
+                    let backupClass = Self.classifyProbeError(backupError, isDeterministicIdentity: backupDeterministic)
+                    recordCandidateEvidence(
+                        url: backupURL, disposition: backupClass.disposition,
+                        reason: backupClass.reason, statusCode: backupClass.statusCode)
+                    if !backupDeterministic, let leg = transport.probeLeg(url: backupURL, requiresDelivery: false) {
+                        recordRouteHealth(leg, .upstreamError(backupError), isStartup: true)
+                    }
                 }
                 return ProbeResult(failureCategory: primaryCategory, backupState: "fail")
             }
+            recordCandidateEvidence(url: backupURL, disposition: .confirmedPlayable, reason: "ok", statusCode: 206)
             let backupElapsedMs = Int(((CACurrentMediaTime() - backupStart) * 1_000).rounded())
             if let leg = transport.probeLeg(url: backupURL, requiresDelivery: true) {
                 recordRouteHealth(leg, .delivered, isStartup: true, startupMilliseconds: backupElapsedMs)

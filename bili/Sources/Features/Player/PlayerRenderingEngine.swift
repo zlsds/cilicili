@@ -335,6 +335,7 @@ struct PlayerQualityControlItem: Identifiable {
     func isTimeBuffered(_ time: TimeInterval) -> Bool
     func snapshot(durationHint: TimeInterval?) -> PlayerPlaybackSnapshot
     func recoveryBufferSnapshot() -> PlayerPlaybackSnapshot?
+    var currentStartConfirmedFailedVideoURLs: Set<URL> { get }
     func currentRenderedVideoTime() -> TimeInterval?
     func currentVideoFrameImage() -> UIImage?
     func currentSurfaceSnapshotImage() -> UIImage?
@@ -397,6 +398,7 @@ extension PlayerRenderingEngine {
             setVolume(0)
         }
     }
+    var currentStartConfirmedFailedVideoURLs: Set<URL> { [] }
     func currentVideoFrameImage() -> UIImage? { nil }
     func currentRenderedVideoTime() -> TimeInterval? { nil }
     func currentSurfaceSnapshotImage() -> UIImage? { nil }

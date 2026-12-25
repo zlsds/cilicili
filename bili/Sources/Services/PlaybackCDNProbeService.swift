@@ -79,6 +79,12 @@ nonisolated struct PlaybackCDNProbeResult: Identifiable, Codable, Equatable, Sen
         verifiedAt = try c.opt(.verifiedAt)
     }
     var id: PlaybackCDNPreference { preference }
+    nonisolated var isHostLevelTransportFailure: Bool {
+        guard !didSucceed, isCandidateCompatible, !hostWasRewritten else { return false }
+        if errorDescription == "测速已取消" || errorDescription == "测速被取消" { return false }
+        guard let code = httpStatusCode else { return true }
+        return code == 408 || (500...599).contains(code)
+    }
     var isActionableForPlaybackRecommendation: Bool { didSucceed && !isWeakReference && elapsedMilliseconds != nil }
     var isThrottledThroughput: Bool {
         downloadKilobytesPerSecond.map { $0 < Self.throttledThroughputThresholdKBps } ?? false

@@ -1230,6 +1230,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var audioRecoveryScope: PlaybackCDNRouteHealthScope?
         private var lastAudioFailureReason: String?
         private var audioRecoveryEpoch: UInt64 = 0
+        private var audioRecoveryLoadStart: DispatchTime?
         private var audioRecoveryDeadline: DispatchTime?
         private var audioVerificationDeadline: DispatchTime?
         private var audioRecoveryTimer: DispatchWorkItem?
@@ -1623,6 +1624,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 Self.setPropertyString(handle, "video-crop", "")
 
                 let loadSubmittedAt = CACurrentMediaTime()
+                self.audioRecoveryLoadStart = self.audioRecoveryURL == nil ? nil : DispatchTime.now()
                 let loadStatus = Self.runCommand(handle, ["loadfile", request.primaryURL, "replace"])
                 if loadStatus >= 0 {
                     let count = Self.int64Property(handle, "playlist-count")
@@ -1892,6 +1894,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             audioRecoveryTimer?.cancel()
             audioRecoveryTimer = nil
             audioRecoveryEpoch &+= 1
+            audioRecoveryLoadStart = nil
             audioRecoveryDeadline = nil
             audioVerificationDeadline = nil
             audioRecoveryURL = nil
@@ -2324,8 +2327,20 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     batch.append(.fileLoaded)
                     if audioRecoveryURL != nil, audioRecoveryDeadline == nil {
                         let now = DispatchTime.now()
-                        audioRecoveryDeadline = now + 6.5
-                        batch.append(.externalAudioWaitDeadline(CACurrentMediaTime() + 6.5))
+                        let baseStart = audioRecoveryLoadStart ?? now
+                        let targetDeadline = baseStart + 6.5
+                        // Preserve enough post-FILE_LOADED grace for primary decode verification (0.65s)
+                        // and, when backups remain, at least one bounded backup audio-add attempt (1.7s + 0.45s).
+                        let minGraceSeconds = MPVPlayerRenderingEngine.postFileLoadedAudioMinimumGrace(
+                            hasBackup: !remainingAudio.isEmpty)
+                        let minimumGrace = now + minGraceSeconds
+                        let resolvedDeadline = targetDeadline > minimumGrace ? targetDeadline : minimumGrace
+                        audioRecoveryDeadline = resolvedDeadline
+                        let remainingSeconds = Double(
+                            resolvedDeadline.uptimeNanoseconds >= now.uptimeNanoseconds
+                                ? resolvedDeadline.uptimeNanoseconds - now.uptimeNanoseconds : 0
+                        ) / 1_000_000_000
+                        batch.append(.externalAudioWaitDeadline(CACurrentMediaTime() + remainingSeconds))
                         // No selected track is a definitive failure after opening
                         // the demuxer. An open track gets a short decode grace.
                         if Self.stringProperty(handle, "current-tracks/audio/selected") == "yes" {
@@ -2831,6 +2846,9 @@ nonisolated struct MPVStartupMilestones {
         private nonisolated(unsafe) var runtime: MPVRuntimeBridge?
     #endif
     private nonisolated(unsafe) var videoRangeRelay: MPVStableVideoRangeRelay?
+    private(set) var confirmedFailedDirectVideoURLs: Set<URL> = []
+    private var attemptedDirectVideoURL: URL?
+    var currentStartConfirmedFailedVideoURLs: Set<URL> { confirmedFailedDirectVideoURLs }
 
     private var source: PlayerStreamSource?
     private var playbackGeneration = 0
@@ -3486,6 +3504,8 @@ nonisolated struct MPVStartupMilestones {
         stallSummaryTracker.reset()
         videoRangeRelay?.stop()
         videoRangeRelay = nil
+        confirmedFailedDirectVideoURLs.removeAll(keepingCapacity: false)
+        attemptedDirectVideoURL = nil
         registerAppLifecycleObserversIfNeeded()
 
         isStopped = false
@@ -3687,6 +3707,7 @@ nonisolated struct MPVStartupMilestones {
 
             var resolvedPrimaryURLString = primaryURL.absoluteString
             var prepareRelayPreflightMs: Double?
+            var relayDirectSkipLabel: String?
             if let relay = startedRelay, let relayTask = relayStartTask {
                 let relayOutcome = await withTaskCancellationHandler {
                     await relayTask.value
@@ -3698,10 +3719,63 @@ nonisolated struct MPVStartupMilestones {
                 guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
                 if let localRelayURL = relayOutcome.url {
                     resolvedPrimaryURLString = localRelayURL.absoluteString
+                    attemptedDirectVideoURL = nil
                 } else {
+                    let evidence = relay.startCandidateEvidenceSnapshot()
+                    let scopeIsCurrent = audioRecoveryScope.isCurrent()
+                    let failedURLs = Set(
+                        evidence.values
+                            .filter { $0.disposition == .confirmedUnplayable }
+                            .map(\.url))
+                    if relay.scope.isAutomaticSelection && scopeIsCurrent {
+                        confirmedFailedDirectVideoURLs.formUnion(failedURLs)
+                    }
+                    let approvedOrder = relay.scope.approvedURLs
                     relay.stop()
                     if self.videoRangeRelay === relay { self.videoRangeRelay = nil }
+                    if relay.scope.isAutomaticSelection,
+                       scopeIsCurrent,
+                       evidence[primaryURL]?.disposition == .confirmedUnplayable
+                    {
+                        if let alternateURL = Self.selectDirectFallbackURL(
+                            primaryURL: primaryURL,
+                            approvedURLs: approvedOrder,
+                            evidence: evidence,
+                            isAutomaticSelection: true)
+                        {
+                            resolvedPrimaryURLString = alternateURL.absoluteString
+                            attemptedDirectVideoURL = alternateURL
+                            let fromHost = MPVDeclaredAutoRoutePlan.hostOnlyLabel(primaryURL.host)
+                            let toHost = MPVDeclaredAutoRoutePlan.hostOnlyLabel(alternateURL.host)
+                            relayDirectSkipLabel = "\(fromHost)->\(toHost)"
+                        } else {
+                            let fromHost = MPVDeclaredAutoRoutePlan.hostOnlyLabel(primaryURL.host)
+                            let failureInfo = evidence[primaryURL]
+                            let failureCategory: HLSBridgeRemoteFailureCategory = failureInfo?.statusCode.map {
+                                HLSBridgeRemoteFailure.httpStatus($0, url: primaryURL, range: nil).reason.category
+                            } ?? .network
+                            let message = "首选播放节点不可用（\(failureInfo?.reason ?? "networkError")），已跳过盲重连"
+                            hasFailedCurrentMedia = true
+                            lastErrorMessage = message
+                            lastPlaybackFailureReason = HLSBridgeFailureReason(
+                                layer: .remoteRange,
+                                category: failureCategory,
+                                statusCode: failureInfo?.statusCode,
+                                urlHost: primaryURL.host,
+                                rangeDescription: nil,
+                                underlyingDescription: failureInfo?.reason ?? "confirmedUnplayable")
+                            PlayerMetricsLog.record(
+                                .manifestStage, metricsID: source.metricsID, title: source.title,
+                                message: "relayDirectSkip=\(fromHost)->none failedCount=\(failedURLs.count) reason=\(failureInfo?.reason ?? "networkError")")
+                            publishPlaybackState(.failed(message))
+                            throw PlayerEngineError.unsupportedMedia
+                        }
+                    } else {
+                        attemptedDirectVideoURL = primaryURL
+                    }
                 }
+            } else {
+                attemptedDirectVideoURL = primaryURL
             }
 
             guard !Task.isCancelled, isCurrentGeneration(generation) else { return }
@@ -3780,13 +3854,40 @@ nonisolated struct MPVStartupMilestones {
                     + " hwdec=\(forceHardwareDecode ? "videotoolbox" : "auto")"
                     + " drainMs=\(drainLabel)"
                     + " initMs=\(String(format: "%.1f", prepareInitMs))"
-                    + " relayPreflightMs=\(relayLabel)")
+                    + " relayPreflightMs=\(relayLabel)"
+                    + (relayDirectSkipLabel.map { " relayDirectSkip=\($0)" } ?? ""))
         #else
             hasFailedCurrentMedia = true
             lastErrorMessage = PlayerEngineError.unsupportedMedia.localizedDescription
             publishPlaybackState(.failed(lastErrorMessage))
             throw PlayerEngineError.unsupportedMedia
         #endif
+    }
+
+    nonisolated static func postFileLoadedAudioMinimumGrace(hasBackup: Bool) -> TimeInterval {
+        hasBackup ? 2.5 : 0.9
+    }
+
+    /// Selects the next unfailed direct URL from `approvedURLs` when `primaryURL` was
+    /// confirmed unplayable during this start's relay preflight.
+    /// Keeps `.validatorIncompatible`, `.timedOut`, and `.cancelled` candidates eligible,
+    /// prefers clean non-MCDN UPOS mirrors before unprobed MCDN, and never rewrites URLs.
+    nonisolated static func selectDirectFallbackURL(
+        primaryURL: URL,
+        approvedURLs: [URL],
+        evidence: [URL: MPVStableVideoRangeRelay.RelayStartCandidateEvidence],
+        isAutomaticSelection: Bool = true
+    ) -> URL? {
+        guard isAutomaticSelection,
+              evidence[primaryURL]?.disposition == .confirmedUnplayable
+        else { return primaryURL }
+        let eligible = approvedURLs.filter { url in
+            url != primaryURL && evidence[url]?.disposition != .confirmedUnplayable
+        }
+        guard !eligible.isEmpty else { return nil }
+        let clean = eligible.filter { !$0.isPCDNOrMCDNURL }
+        let pcdn = eligible.filter(\.isPCDNOrMCDNURL)
+        return (clean + pcdn).first
     }
 
     private nonisolated static func preconnectOriginURL(for url: URL) -> URL? {
@@ -4432,6 +4533,9 @@ nonisolated struct MPVStartupMilestones {
                         : classified
                     lastErrorMessage = redactedMessage
                     lastPlaybackFailureReason = reason
+                    if let attemptedDirectVideoURL {
+                        confirmedFailedDirectVideoURLs.insert(attemptedDirectVideoURL)
+                    }
                     emitAndClearStartupMilestones(
                         outcome: .failed,
                         at: submittedAt,
@@ -4458,6 +4562,9 @@ nonisolated struct MPVStartupMilestones {
                     didReportFirstFrame: didReportFirstFrame)
                 lastErrorMessage = redactedMessage
                 lastPlaybackFailureReason = classifiedReason
+                if !hasFileLoaded, let attemptedDirectVideoURL {
+                    confirmedFailedDirectVideoURLs.insert(attemptedDirectVideoURL)
+                }
                 emitAndClearStartupMilestones(
                     outcome: .failed,
                     at: CACurrentMediaTime(),

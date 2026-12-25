@@ -5334,6 +5334,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private func isCurrentEngineCallbackGeneration(_ generation: Int) -> Bool {
         !isTerminated && engineCallbackGeneration == generation
     }
+    var currentStartConfirmedFailedVideoURLs: Set<URL> { engine.currentStartConfirmedFailedVideoURLs }
     func consumeFailurePlaybackIntent() -> Bool? {
         guard !isTerminated,
             let snapshot = failurePlaybackIntentSnapshot,

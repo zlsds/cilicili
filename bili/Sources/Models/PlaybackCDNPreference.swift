@@ -1084,14 +1084,15 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
             let host = (url.host ?? "").lowercased()
             return avoided.contains(host) || lookupHealth(url).isDegraded
         }
-        func isPreferredHealthy(_ url: URL) -> Bool {
-            if let normalizedVideoHost, (url.host ?? "").lowercased() == normalizedVideoHost {
-                return true
-            }
-            return lookupHealth(url).isTrustedCandidate
+        func isCommonHealthyVideoHost(_ url: URL) -> Bool {
+            guard let normalizedVideoHost else { return false }
+            return (url.host ?? "").lowercased() == normalizedVideoHost
         }
         func rankHealthySlice(_ slice: [URL]) -> [URL] {
-            slice.filter(isPreferredHealthy) + slice.filter { !isPreferredHealthy($0) }
+            let common = slice.filter(isCommonHealthyVideoHost)
+            let trusted = slice.filter { !isCommonHealthyVideoHost($0) && lookupHealth($0).isTrustedCandidate }
+            let neutral = slice.filter { !isCommonHealthyVideoHost($0) && !lookupHealth($0).isTrustedCandidate }
+            return common + trusted + neutral
         }
         let healthyClean = baseOrdered.filter { !isDemoted($0) && !$0.isPCDNOrMCDNURL }
         let healthyPCDN = baseOrdered.filter { !isDemoted($0) && $0.isPCDNOrMCDNURL }
@@ -1138,7 +1139,7 @@ extension URL {
             || host.hasSuffix(".ahdohpiechei.com")
             || isBadMirrorOr302Host
     }
-    fileprivate nonisolated var isPCDNOrMCDNURL: Bool { isMCDNResourceURL || isMCDNHost || hasMCDNQuery || isSZBDYDURL }
+    nonisolated var isPCDNOrMCDNURL: Bool { isMCDNResourceURL || isMCDNHost || hasMCDNQuery || isSZBDYDURL }
     fileprivate nonisolated var isBiliMirrorURL: Bool {
         guard isUPGCXCodeURL, let host = host?.lowercased(), host.isKnownBiliMediaCDNHost, !isBadMirrorOr302Host else {
             return false
