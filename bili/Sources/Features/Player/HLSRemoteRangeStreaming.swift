@@ -38,6 +38,7 @@ nonisolated struct HLSBridgeFailureReason: Sendable, Equatable {
         switch layer {
         case .remoteRange, .proxy, .stream:
             category != .cancelled && category != .openFailureUnknownTrack
+                && category != .externalAudioExhausted
                 && !(layer == .stream && category == .unknown)
         case .avPlayerItem, .local: false
         }

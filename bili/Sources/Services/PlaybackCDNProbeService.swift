@@ -94,7 +94,7 @@ nonisolated struct PlaybackCDNProbeResult: Identifiable, Codable, Equatable, Sen
     }
     var id: PlaybackCDNPreference { preference }
     nonisolated var isHostLevelTransportFailure: Bool {
-        guard !didSucceed, isCandidateCompatible else { return false }
+        guard !didSucceed, isCandidateCompatible, probeMode == .realPlaybackURL, !isWeakReference else { return false }
         // Only definitive TLS / certificate / TCP connect failures on the actual probed destination
         // may suppress a host. Timeouts, connection drops, HTTP 408/5xx, ambiguous DNS, cancellations,
         // offline states, weak/bare probes, and object-level HTTP statuses must NEVER poison hosts.

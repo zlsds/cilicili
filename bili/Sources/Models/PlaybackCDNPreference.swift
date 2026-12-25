@@ -973,7 +973,6 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         let primary = URL(string: stream.baseURL)
         let backups = stream.backupPlayURLs
         let rankedDeclared: [URL]
-        let declaredForRescue: [URL]
         if prefersBackupAudioURL {
             rankedDeclared = declaredBackupFirstURLs(
                 primary: primary,
@@ -984,7 +983,6 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                 healthSummary: healthSummary,
                 isCellularNetwork: isCellularNetwork,
                 now: now)
-            declaredForRescue = rankedDeclared
         } else {
             let basePlan = MPVDeclaredAutoRoutePlan.resolve(
                 primary: primary,
@@ -1004,7 +1002,6 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                 preferredHealthyVideoHost: preferredHealthyVideoHost,
                 healthSummary: healthSummary,
                 now: now)
-            declaredForRescue = basePlan.orderedURLs
         }
         // Never synthesize host-rewritten/undeclared audio rescue URLs; only server-declared URLs are eligible.
         return (rankedDeclared, [])
