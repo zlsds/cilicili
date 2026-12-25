@@ -39,6 +39,23 @@ else
   exit 2
 fi
 
+if [[ -f "$PACKAGE_RESOLVED_PATH" ]]; then
+  PKG_RESOLVED_ARGS=(--package-resolved "$PACKAGE_RESOLVED_PATH")
+else
+  PKG_RESOLVED_ARGS=(--package-resolved "$PACKAGE_RESOLVED_PATH")
+fi
+if [[ -n "${CILICILI_PACKAGE_RESOLVED_SHA:-}" ]]; then
+  PKG_RESOLVED_ARGS+=(--package-resolved-sha "$CILICILI_PACKAGE_RESOLVED_SHA")
+fi
+if [[ -n "${CILICILI_PACKAGE_RESOLVED_SOURCE:-}" ]]; then
+  PKG_RESOLVED_ARGS+=(--package-resolved-source "$CILICILI_PACKAGE_RESOLVED_SOURCE")
+fi
+STAGING_ROOT="${CILICILI_STAGING_ROOT:-$(python3 "$TOOL_ROOT_DIR/Scripts/build-cache.py" staging-root)}"
+LOG_DIR="$STAGING_ROOT/logs"
+LOG_PATH="$LOG_DIR/release-unsigned-ipa.log"
+METRICS_PATH="$LOG_DIR/release-build-metrics.json"
+STAGE_PAYLOAD_DIR="$STAGING_ROOT/release-payload"
+
 if [[ "$DRY_RUN" == "1" ]]; then
   DD_PATH="${CILICILI_DERIVED_DATA_PATH:-$(python3 "$TOOL_ROOT_DIR/Scripts/build-cache.py" path)}"
   LIBMPV_SHA="stock"
@@ -60,10 +77,11 @@ if [[ "$DRY_RUN" == "1" ]]; then
     --libmpv-sha "$LIBMPV_SHA" \
     "${DRY_NATIVE_ARGS[@]}" \
     --worktree "$ROOT_DIR" \
-    --package-resolved "$PACKAGE_RESOLVED_PATH")"
+    "${PKG_RESOLVED_ARGS[@]}")"
   echo "[DRY-RUN] projectRoot=$ROOT_DIR toolRoot=$TOOL_ROOT_DIR commit=$COMMIT_SHA"
   echo "[DRY-RUN] derivedData=$DD_PATH"
   echo "[DRY-RUN] sourcePackages=$SOURCE_PACKAGES_DIR"
+  echo "[DRY-RUN] stagingRoot=$STAGING_ROOT"
   echo "[DRY-RUN] packageResolved=$PACKAGE_RESOLVED_PATH"
   echo "[DRY-RUN] libmpvSha=$LIBMPV_SHA"
   echo "[DRY-RUN] cacheKey=$CACHE_JSON"
@@ -89,13 +107,10 @@ if [[ "${CILICILI_CACHE_LOCK_HELD:-}" != "${CILICILI_DERIVED_DATA_PATH:-}" || -z
   exec python3 "$TOOL_ROOT_DIR/Scripts/build-cache.py" run -- zsh "$0" "$@"
 fi
 DERIVED_DATA_PATH="$CILICILI_DERIVED_DATA_PATH"
-EXPORT_DIR="$ROOT_DIR/build/release-unsigned-ipa"
-LOG_DIR="$ROOT_DIR/build/logs"
-LOG_PATH="$LOG_DIR/release-unsigned-ipa.log"
-METRICS_PATH="$LOG_DIR/release-build-metrics.json"
+EXPORT_DIR="${CILICILI_EXPORT_DIR:-$ROOT_DIR/build/release-unsigned-ipa}"
 IPA_PATH="$EXPORT_DIR/bili-release-unsigned.ipa"
 
-mkdir -p "$EXPORT_DIR" "$LOG_DIR" "$SOURCE_PACKAGES_DIR"
+mkdir -p "$EXPORT_DIR" "$LOG_DIR" "$SOURCE_PACKAGES_DIR" "$STAGING_ROOT"
 
 T_START="$(python3 -c 'import time; print(time.monotonic())')"
 T_SPM=0
@@ -139,7 +154,7 @@ CACHE_STATUS_JSON="$(python3 "$TOOL_ROOT_DIR/Scripts/build-cache.py" check-key \
   --libmpv-sha "$ACTUAL_LIBMPV_SHA" \
   "${NATIVE_RESIZE_ARGS[@]}" \
   --worktree "$ROOT_DIR" \
-  --package-resolved "$PACKAGE_RESOLVED_PATH")"
+  "${PKG_RESOLVED_ARGS[@]}")"
 
 echo "Building Release (unsigned, device, bundle ID: $BUNDLE_IDENTIFIER) ..."
 TX0="$(python3 -c 'import time; print(time.monotonic())')"
@@ -171,18 +186,18 @@ if [[ ! -d "$APP_PATH" ]]; then
   exit 1
 fi
 
-echo "Packaging IPA (stripping empty/stub frameworks in staging copy, NOT DerivedData) ..."
+echo "Packaging IPA (stripping empty/stub frameworks in /private/tmp staging copy, NOT DerivedData) ..."
 TP0="$(python3 -c 'import time; print(time.monotonic())')"
-PAYLOAD_DIR="$EXPORT_DIR/Payload"
-rm -rf "$PAYLOAD_DIR" "$IPA_PATH"
+PAYLOAD_DIR="$STAGE_PAYLOAD_DIR/Payload"
+rm -rf "$STAGE_PAYLOAD_DIR" "$IPA_PATH"
 mkdir -p "$PAYLOAD_DIR"
 ditto "$APP_PATH" "$PAYLOAD_DIR/bili.app"
 zsh "$TOOL_ROOT_DIR/Scripts/remove-empty-frameworks.sh" "$PAYLOAD_DIR/bili.app"
 
-(cd "$EXPORT_DIR" && zip -qry "$IPA_PATH" Payload)
+(cd "$STAGE_PAYLOAD_DIR" && zip -qry "$IPA_PATH" Payload)
 STAGE_INFO_PLIST="$PAYLOAD_DIR/bili.app/Info.plist"
-cp -f "$STAGE_INFO_PLIST" "$EXPORT_DIR/.staged-Info.plist"
-rm -rf "$PAYLOAD_DIR"
+cp -f "$STAGE_INFO_PLIST" "$STAGING_ROOT/.staged-Info.plist"
+rm -rf "$STAGE_PAYLOAD_DIR"
 T_PACK="$(python3 -c "import time; print(round(time.monotonic() - $TP0, 3))")"
 
 python3 "$TOOL_ROOT_DIR/Scripts/build-cache.py" write-key \
@@ -194,11 +209,11 @@ python3 "$TOOL_ROOT_DIR/Scripts/build-cache.py" write-key \
   --libmpv-sha "$ACTUAL_LIBMPV_SHA" \
   "${NATIVE_RESIZE_ARGS[@]}" \
   --worktree "$ROOT_DIR" \
-  --package-resolved "$PACKAGE_RESOLVED_PATH" > /dev/null
+  "${PKG_RESOLVED_ARGS[@]}" > /dev/null
 
 T_TOTAL="$(python3 -c "import time; print(round(time.monotonic() - $T_START, 3))")"
 
-python3 - "$EXPORT_DIR/.staged-Info.plist" "$IPA_PATH" "$COMMIT_SHA" "$METRICS_PATH" "$T_SPM" "$T_XCODE" "$T_PACK" "$T_TOTAL" "$CACHE_STATUS_JSON" "$ACTUAL_LIBMPV_SHA" "$DERIVED_DATA_PATH" "$SOURCE_PACKAGES_DIR" <<'PY'
+python3 - "$STAGING_ROOT/.staged-Info.plist" "$IPA_PATH" "$COMMIT_SHA" "$METRICS_PATH" "$T_SPM" "$T_XCODE" "$T_PACK" "$T_TOTAL" "$CACHE_STATUS_JSON" "$ACTUAL_LIBMPV_SHA" "$DERIVED_DATA_PATH" "$SOURCE_PACKAGES_DIR" <<'PY'
 import hashlib
 import json
 import os

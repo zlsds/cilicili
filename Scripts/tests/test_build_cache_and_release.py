@@ -49,14 +49,15 @@ class BuildCacheAndReleaseTests(unittest.TestCase):
         pbx.write_text(FAKE_PBX, encoding="utf-8")
         pkg = self.repo / "bili.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
         pkg.parent.mkdir(parents=True)
-        pkg.write_text('{"version": 3, "pins": []}', encoding="utf-8")
+        pkg.write_text('{"version": 3, "pins": [{"identity":"mpvkit"}]}', encoding="utf-8")
         git(self.repo, "add", ".")
         git(self.repo, "commit", "-m", "base")
         self.base_sha = git(self.repo, "rev-parse", "HEAD")
         git(self.repo, "branch", "release/installed", self.base_sha)
 
         (self.repo / "fix.txt").write_text("ok\n", encoding="utf-8")
-        git(self.repo, "add", "fix.txt")
+        pkg.write_text('{"version": 3, "pins": [{"identity":"mpvkit-v2"}]}', encoding="utf-8")
+        git(self.repo, "add", ".")
         git(self.repo, "commit", "-m", "approved")
         self.approved_sha = git(self.repo, "rev-parse", "HEAD")
 
@@ -66,6 +67,8 @@ class BuildCacheAndReleaseTests(unittest.TestCase):
         git(self.repo, "commit", "-m", "diverged")
         self.div_sha = git(self.repo, "rev-parse", "HEAD")
         git(self.repo, "checkout", "main")
+        # Mutate dev repo's Package.resolved AFTER branching to verify workflow hashes target SHA's git blob, not dev repo.
+        pkg.write_text('{"version": 3, "pins": [{"identity":"dev-dirty-drift"}]}', encoding="utf-8")
 
         self.wt = self.tmp / "cili-release-build"
         self.dd = self.tmp / "dd"
@@ -86,6 +89,7 @@ class BuildCacheAndReleaseTests(unittest.TestCase):
             "--base-ref", "release/installed",
             "--derived-data", str(self.dd),
             "--source-packages", str(self.tmp / "sp-release"),
+            "--staging-root", str(self.tmp / "staging"),
             "--lock-file", str(self.lock),
             "--patched-libmpv", str(self.libmpv),
             "--expected-libmpv-sha", self.libmpv_sha,
@@ -95,6 +99,12 @@ class BuildCacheAndReleaseTests(unittest.TestCase):
             setattr(ns, k, v)
         return ns
 
+    def test_defaults_point_to_private_tmp(self) -> None:
+        self.assertTrue(str(bc.DEFAULT_CACHE_BASE).startswith("/private/tmp/cili-build-cache"))
+        self.assertTrue(str(bc.SHARED_ROOT).startswith("/private/tmp/cili-build-cache/"))
+        self.assertTrue(str(bc.DEFAULT_RELEASE_SOURCE_PACKAGES).startswith("/private/tmp/cili-build-cache/"))
+        self.assertTrue(str(bc.STAGING_ROOT).startswith("/private/tmp/cili-build-cache/"))
+
     def test_command_with_derived_data_handles_equals_form(self) -> None:
         cmd = bc.command_with_derived_data(
             ["xcodebuild", "-derivedDataPath=/old", "-derivedDataPath", "/old2", "build"],
@@ -102,24 +112,39 @@ class BuildCacheAndReleaseTests(unittest.TestCase):
         )
         self.assertEqual(cmd, ["xcodebuild", "build", "-derivedDataPath", "/new/dd"])
 
+    def test_package_resolved_hashes_target_sha_blob(self) -> None:
+        expected_sha = bc.sha256_bytes(b'{"version": 3, "pins": [{"identity":"mpvkit-v2"}]}')
+        got_sha, got_src, _ = rw.resolve_target_package_resolved(self.repo, self.approved_sha, self.wt)
+        self.assertEqual(got_sha, expected_sha)
+        self.assertTrue(got_src.startswith("git_sha:"))
+
+    def test_bump_rejected_by_default_and_expected_build_checked(self) -> None:
+        with self.assertRaisesRegex(rw.GuardError, "Refusing to dirty"):
+            rw.run_workflow(self._args(bump_build=1092))
+        rep = rw.run_workflow(self._args(expected_build=1091))
+        self.assertEqual(rep["git_guard"]["target_sha_build"], 1091)
+        with self.assertRaisesRegex(rw.GuardError, "expected 1099"):
+            rw.run_workflow(self._args(expected_build=1099))
+
     def test_cache_key_hit_and_miss(self) -> None:
-        pkg = self.repo / "bili.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
         k1 = bc.compute_cache_key(
             configuration="Release", sdk="iphoneos", arch="arm64", swift_mode="wholemodule",
-            libmpv_sha256="abc", native_resize=True, worktree_path=self.wt, package_resolved=pkg,
+            libmpv_sha256="abc", native_resize=True, worktree_path=self.wt,
+            package_resolved_sha256="pkg1", package_resolved_source="git_sha:abc",
         )
         bc.write_cache_key(self.dd, "Release", k1)
         self.assertTrue(bc.check_cache_key(self.dd, "Release", k1)["cache_hit"])
 
         k2 = bc.compute_cache_key(
             configuration="Release", sdk="iphoneos", arch="arm64", swift_mode="wholemodule",
-            libmpv_sha256="xyz", native_resize=True, worktree_path=self.wt, package_resolved=pkg,
+            libmpv_sha256="xyz", native_resize=True, worktree_path=self.wt,
+            package_resolved_sha256="pkg1", package_resolved_source="git_sha:abc",
         )
         res = bc.check_cache_key(self.dd, "Release", k2)
         self.assertFalse(res["cache_hit"])
         self.assertEqual(res["changed_fields"], ["patched_libmpv_sha256"])
 
-    def test_global_lock_contention(self) -> None:
+    def test_global_lock_contention_and_no_nested_deadlock(self) -> None:
         self.lock.write_text('{"app":"oss","pid":12345}', encoding="utf-8")
         fd = os.open(self.lock, os.O_RDWR)
         try:
@@ -127,12 +152,31 @@ class BuildCacheAndReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "busy.*oss"):
                 with bc.GlobalHeavyBuildLock(self.lock, nonblocking=True, read_only=True):
                     pass
+
+            # Nested call from same lock holder exporting SIDELOAD_GLOBAL_LOCK_HELD must NOT deadlock.
+            env = os.environ.copy()
+            env.update({
+                "SIDELOAD_GLOBAL_BUILD_LOCK": str(self.lock),
+                "SIDELOAD_GLOBAL_LOCK_HELD": str(self.lock),
+                "CILICILI_DERIVED_DATA_PATH": str(self.dd),
+                "CILICILI_BUILD_CACHE_LOCK_ROOT": str(self.tmp / "locks"),
+                "BUILD_CACHE_SKIP_DISK_CHECK": "1",
+            })
+            proc = subprocess.run(
+                ["python3", str(SCRIPTS_DIR / "build-cache.py"), "run", "--", "python3", "-c", "print('nested-ok')"],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "nested-ok")
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
     def test_dry_run_ok_and_guards(self) -> None:
-        rep = rw.run_workflow(self._args(bump_build=1092, floor_build=1091))
+        rep = rw.run_workflow(self._args(bump_build=1092, allow_ephemeral_bump=True, floor_build=1091))
         self.assertEqual(rep["mode"], "dry-run")
         self.assertTrue(rep["libmpv"]["verified"])
         self.assertFalse(self.wt.exists())

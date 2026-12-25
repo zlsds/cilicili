@@ -19,15 +19,17 @@ import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_ROOT = ROOT / "build"
-SHARED_ROOT = BUILD_ROOT / "DerivedData"
-TEMP_ROOT = BUILD_ROOT / "Temp" / "DerivedData"
-LOCK_ROOT = BUILD_ROOT / "Temp" / ".build-cache-locks"
+DEFAULT_CACHE_BASE = Path("/private/tmp/cili-build-cache")
+SHARED_ROOT = DEFAULT_CACHE_BASE / "DerivedData"
+TEMP_ROOT = DEFAULT_CACHE_BASE / "Temp" / "DerivedData"
+LOCK_ROOT = DEFAULT_CACHE_BASE / "Temp" / ".build-cache-locks"
+STAGING_ROOT = DEFAULT_CACHE_BASE / "staging"
 MARKER = ".cilicili-temporary-derived-data.json"
 RETENTION = dt.timedelta(days=7)
 LABEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
 
 DEFAULT_GLOBAL_LOCK_PATH = Path.home() / "Library/Application Support/SideloadBuildLocks/global-heavy-build.lock"
-DEFAULT_RELEASE_SOURCE_PACKAGES = Path.home() / "Library/Caches/cilicili/SourcePackages-release"
+DEFAULT_RELEASE_SOURCE_PACKAGES = DEFAULT_CACHE_BASE / "SourcePackages-release"
 WARN_FREE_GB = 50.0
 MIN_FREE_GB = 25.0
 
@@ -96,6 +98,15 @@ def sdk_version(sdk: str = "iphoneos") -> str:
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return "unknown"
     return result.stdout.strip() or "unknown"
+
+
+def staging_root_path() -> Path:
+    override = os.environ.get("CILICILI_STAGING_ROOT", "").strip()
+    return canonical_path(Path(override)) if override else STAGING_ROOT
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def sha256_file(path: Path) -> str:
@@ -179,15 +190,17 @@ def ensure_directory(path: Path, *, create: bool) -> Path | None:
 
 
 def ensure_temp_root(*, create: bool) -> Path | None:
-    if ensure_directory(BUILD_ROOT, create=create) is None:
+    base = TEMP_ROOT.parent.parent
+    if ensure_directory(base, create=create) is None:
         return None
-    if ensure_directory(BUILD_ROOT / "Temp", create=create) is None:
+    if ensure_directory(TEMP_ROOT.parent, create=create) is None:
         return None
     return ensure_directory(TEMP_ROOT, create=create)
 
 
 def ensure_shared_cache(path: Path, *, create: bool) -> Path | None:
-    if ensure_directory(BUILD_ROOT, create=create) is None:
+    base = SHARED_ROOT.parent
+    if ensure_directory(base, create=create) is None:
         return None
     if ensure_directory(SHARED_ROOT, create=create) is None:
         return None
@@ -195,16 +208,18 @@ def ensure_shared_cache(path: Path, *, create: bool) -> Path | None:
 
 
 def ensure_shared_cache_root(*, create: bool) -> Path | None:
-    if ensure_directory(BUILD_ROOT, create=create) is None:
+    base = SHARED_ROOT.parent
+    if ensure_directory(base, create=create) is None:
         return None
     return ensure_directory(SHARED_ROOT, create=create)
 
 
 def ensure_lock_root() -> Path:
-    if ensure_directory(BUILD_ROOT, create=True) is None:
-        raise RuntimeError(f"Could not prepare build directory: {BUILD_ROOT}")
-    if ensure_directory(BUILD_ROOT / "Temp", create=True) is None:
-        raise RuntimeError(f"Could not prepare temporary directory: {BUILD_ROOT / 'Temp'}")
+    base = LOCK_ROOT.parent.parent
+    if ensure_directory(base, create=True) is None:
+        raise RuntimeError(f"Could not prepare cache base directory: {base}")
+    if ensure_directory(LOCK_ROOT.parent, create=True) is None:
+        raise RuntimeError(f"Could not prepare temporary directory: {LOCK_ROOT.parent}")
     if ensure_directory(LOCK_ROOT, create=True) is None:
         raise RuntimeError(f"Could not prepare build-cache lock directory: {LOCK_ROOT}")
     return LOCK_ROOT
@@ -340,14 +355,26 @@ def compute_cache_key(
     disable_upstream_updates: bool = True,
     worktree_path: Path | None = None,
     package_resolved: Path | None = None,
+    package_resolved_sha256: str | None = None,
+    package_resolved_source: str | None = None,
 ) -> dict[str, object]:
-    pkg_file = package_resolved or (
-        ROOT / "bili.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
-    )
-    pkg_sha = sha256_file(pkg_file) if pkg_file.is_file() else "missing"
+    if package_resolved_sha256 is not None:
+        pkg_sha = package_resolved_sha256
+        pkg_src = package_resolved_source or "explicit_sha256"
+    else:
+        pkg_file = package_resolved or (
+            ROOT / "bili.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+        )
+        if pkg_file.is_file():
+            pkg_sha = sha256_file(pkg_file)
+            pkg_src = package_resolved_source or str(pkg_file)
+        else:
+            pkg_sha = "missing"
+            pkg_src = package_resolved_source or "missing"
     wt = canonical_path(worktree_path or ROOT)
     payload = {
         "package_resolved_sha256": pkg_sha,
+        "package_resolved_source": pkg_src,
         "xcode_version": xcode_version_full(),
         "sdk": sdk,
         "sdk_version": sdk_version(sdk),
@@ -691,6 +718,7 @@ def main() -> int:
     subparsers = parser.add_subparsers(dest="action", required=True)
     subparsers.add_parser("path", help="print the shared cache path for the selected Xcode major")
     subparsers.add_parser("release-source-packages", help="print the isolated Release SourcePackages cache path")
+    subparsers.add_parser("staging-root", help="print the project-specific /private/tmp staging root")
     subparsers.add_parser("global-lock-path", help="print the shared Cilicili/OSS global lock path")
     subparsers.add_parser("status", help="show managed cache paths and disk use")
     clean_parser = subparsers.add_parser("clean", help="preview or clean temporary caches older than 7 days")
@@ -708,6 +736,8 @@ def main() -> int:
         kp.add_argument("--disable-upstream-updates", action="store_true", default=True)
         kp.add_argument("--worktree", type=Path, default=None)
         kp.add_argument("--package-resolved", type=Path, default=None)
+        kp.add_argument("--package-resolved-sha", default=None)
+        kp.add_argument("--package-resolved-source", default=None)
 
     run_parser = subparsers.add_parser("run", help="run a build with an explicit, locked DerivedData path")
     run_parser.add_argument("--temporary", metavar="LABEL", help="use an isolated cache, removed after success")
@@ -720,6 +750,9 @@ def main() -> int:
             return 0
         if args.action == "release-source-packages":
             print(release_source_packages_path())
+            return 0
+        if args.action == "staging-root":
+            print(staging_root_path())
             return 0
         if args.action == "global-lock-path":
             print(global_lock_path())
@@ -740,6 +773,8 @@ def main() -> int:
                 disable_upstream_updates=args.disable_upstream_updates,
                 worktree_path=args.worktree,
                 package_resolved=args.package_resolved,
+                package_resolved_sha256=args.package_resolved_sha,
+                package_resolved_source=args.package_resolved_source,
             )
             if args.action == "check-key":
                 print(json.dumps(check_cache_key(dd, args.configuration, key), indent=2))

@@ -227,7 +227,8 @@ echo "    App 路径: $APP_PATH"
 INSTALL_APP=""
 if [[ "$SKIP_BUILD" == "1" ]]; then
   [[ -d "$APP_PATH" ]] || die "SKIP_BUILD=1 但未找到 .app: $APP_PATH"
-  STAGING_DIR="$ROOT_DIR/build/device-install-staging"
+  STAGING_ROOT="${CILICILI_STAGING_ROOT:-$(python3 "$ROOT_DIR/Scripts/build-cache.py" staging-root)}"
+  STAGING_DIR="$STAGING_ROOT/device-install-staging"
   INSTALL_APP="$STAGING_DIR/bili.app"
   rm -rf "$STAGING_DIR"
   mkdir -p "$STAGING_DIR"
@@ -274,7 +275,8 @@ else
   grep -E "BUILD SUCCEEDED" "$BUILD_LOG" | tail -n 1
 
   [[ -d "$APP_PATH" ]] || die "构建完成但未找到产物: $APP_PATH"
-  STAGING_DIR="$ROOT_DIR/build/device-install-staging"
+  STAGING_ROOT="${CILICILI_STAGING_ROOT:-$(python3 "$ROOT_DIR/Scripts/build-cache.py" staging-root)}"
+  STAGING_DIR="$STAGING_ROOT/device-install-staging"
   INSTALL_APP="$STAGING_DIR/bili.app"
   rm -rf "$STAGING_DIR"
   mkdir -p "$STAGING_DIR"
