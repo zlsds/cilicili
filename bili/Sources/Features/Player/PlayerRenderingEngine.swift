@@ -1209,6 +1209,7 @@ struct PlayerPerformanceSession: Identifiable, Codable, Equatable, Sendable {
     var startupRangeWarmMilliseconds: Int?
     var startupPackageMessage: String?
     var lastSeekBufferReadyCoveragePercent: Int?
+    var lastRelayMessage: String?
     var failureMessage: String?
     var recentStartupSamples: [PlayerStartupPerformanceSample] = []
     var timeline: [PlayerPerformanceTimelineEntry] = []
@@ -1966,9 +1967,14 @@ enum PlayerPerformanceCopyTextFormatter {
             ?? event.date
         let message = event.message?.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(
             in: .whitespacesAndNewlines)
+        let normalizedMessage = message?.isEmpty == true ? nil : message
+        if let normalizedMessage,
+           normalizedMessage.hasPrefix("relayStart ") || normalizedMessage.hasPrefix("relayStop ") {
+            session.lastRelayMessage = normalizedMessage
+        }
         session.timeline.append(PlayerPerformanceTimelineEntry(
                 date: event.date, elapsedMilliseconds: Self.milliseconds(from: startedAt, to: event.date),
-                title: event.kind.title, message: message?.isEmpty == true ? nil : message))
+                title: event.kind.title, message: normalizedMessage))
         if session.timeline.count > 18 { session.timeline.removeFirst(session.timeline.count - 18) }
     }
     private func shouldResetPlaybackAttempt(for kind: PlayerPerformanceEvent.Kind, session: PlayerPerformanceSession

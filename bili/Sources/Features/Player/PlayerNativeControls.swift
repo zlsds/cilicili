@@ -1,6 +1,22 @@
 import Foundation
 import SwiftUI
 
+nonisolated enum DanmakuControlIconPolicy {
+    static func visibilityAssetName(isEnabled: Bool) -> String {
+        isEnabled ? "DanmakuOn" : "DanmakuOff"
+    }
+    static let sendSystemImageName = "plus.bubble"
+    static func visibilityAccessibilityLabel(isEnabled: Bool) -> String {
+        isEnabled ? "关闭弹幕" : "开启弹幕"
+    }
+    static func visibilityAccessibilityValue(isEnabled: Bool) -> String {
+        isEnabled ? "已开启" : "已关闭"
+    }
+    static let visibilityAccessibilityHint = "轻点切换弹幕显示状态"
+    static let sendAccessibilityLabel = "发弹幕"
+    static let sendAccessibilityHint = "轻点打开发送弹幕输入框"
+}
+
 nonisolated enum PlayerHardwareKeyboardCommand: String, CaseIterable, Equatable, Sendable {
     case togglePlayPause
     case seekBackward
@@ -539,7 +555,7 @@ struct PlayerNativeControlButtonRow: View {
                     PlayerNativeGlassIconButton(
                         systemName: "gear",
                         accessibilityLabel: layout.isLive ? "直播播放设置" : "弹幕设置",
-                        assetImageName: layout.isLive ? nil : (isDanmakuEnabled ? "DanmakuOn" : "DanmakuOff"),
+                        assetImageName: layout.isLive ? nil : DanmakuControlIconPolicy.visibilityAssetName(isEnabled: isDanmakuEnabled),
                         accessibilityIdentifier: "ui.player.danmaku.toggle", metrics: metrics,
                         action: actions.onToggleDanmaku)
                 }

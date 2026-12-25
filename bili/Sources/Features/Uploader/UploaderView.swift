@@ -303,8 +303,22 @@ struct UploaderSpaceContentView: View {
         .navigationTitle("")
         .nativeTopNavigationChrome()
         .bottomBarBackButton(isEnabled: !isPresentedInSheet, showsToolbar: false)
+        .onAppear {
+            viewModel.setPageActive(true)
+            viewModel.setVideosSectionActive(selectedSection == .videos)
+            viewModel.refreshVideoCellsIfTimeBucketChanged()
+        }
+        .onDisappear {
+            viewModel.setPageActive(false)
+        }
         .task {
             await viewModel.loadInitial()
+        }
+        .onChange(of: selectedSection) { _, nextSection in
+            viewModel.setVideosSectionActive(nextSection == .videos)
+            if nextSection == .home || nextSection == .videos {
+                viewModel.refreshVideoCellsIfTimeBucketChanged()
+            }
         }
         .onChange(of: owner.mid) { _, _ in
             selectedSection = .home
@@ -946,14 +960,16 @@ private struct UploaderSpaceOverviewContent: View {
             }
             if let overview = viewModel.spaceOverview {
                 videoSection(
-                    "投稿", group: overview.archive, defaultMID: viewModel.seedOwner.mid, limit: 4, showMore: true)
+                    "投稿", cells: viewModel.overviewArchiveCells, totalCount: overview.archive?.count, showMore: true)
             }
             favoritesSection
             if let overview = viewModel.spaceOverview {
                 videoSection(
-                    "最近点赞的视频", group: overview.likes, defaultMID: 0, limit: 2, isPublic: overview.privacy?.likesVisible)
+                    "最近点赞的视频", cells: viewModel.overviewLikesCells, totalCount: overview.likes?.count,
+                    isPublic: overview.privacy?.likesVisible)
                 videoSection(
-                    "最近投币的视频", group: overview.coins, defaultMID: 0, limit: 2, isPublic: overview.privacy?.coinsVisible)
+                    "最近投币的视频", cells: viewModel.overviewCoinsCells, totalCount: overview.coins?.count,
+                    isPublic: overview.privacy?.coinsVisible)
             }
             bangumiSection
             if let overview = viewModel.spaceOverview {
@@ -967,18 +983,18 @@ private struct UploaderSpaceOverviewContent: View {
         }
     }
     @ViewBuilder private func videoSection(
-        _ title: String, group: UploaderSpaceVideoGroup?, defaultMID: Int, limit: Int, isPublic: Bool? = nil,
+        _ title: String, cells: [UploaderVideoCardCell], totalCount: Int?, isPublic: Bool? = nil,
         showMore: Bool = false
     ) -> some View {
-        let videos = group?.items.compactMap { $0.video(defaultMID: defaultMID) } ?? []
-        if !videos.isEmpty {
+        if !cells.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
-                heading(title, count: group?.count, isPublic: isPublic, moreSection: showMore ? .videos : nil)
+                heading(title, count: totalCount, isPublic: isPublic, moreSection: showMore ? .videos : nil)
                 LazyVGrid(columns: metrics.feedColumns, spacing: metrics.feedSpacing) {
-                    ForEach(Array(videos.prefix(limit).enumerated()), id: \.offset) { _, video in
+                    ForEach(Array(cells.enumerated()), id: \.offset) { _, cell in
+                        let video = cell.video
                         VideoRouteLink(video) {
                             HomeFeedVideoCardLabel(
-                                metrics: metrics, display: VideoCardDisplayModel(video: video),
+                                metrics: metrics, display: cell.display,
                                 showsAuthorIdentity: false, usesGenericAuthorIcon: false)
                         }.searchVideoContextMenu(
                             video: video,

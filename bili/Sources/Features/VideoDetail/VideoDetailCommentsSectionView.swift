@@ -268,6 +268,7 @@ struct VideoDetailCommentsSectionActions {
     let retryComments: () async -> Void
     let loadMoreComments: () async -> Void
     var loadMoreCommentsDidStart: (() async -> Bool)? = nil
+    var refreshComments: (() async -> Bool)? = nil
     var loadFoldedComments: () async -> Void = {}
     let showReplies: (Comment) -> Void
     var showReplyInThread: ((Comment, Comment) -> Void)? = nil
@@ -289,6 +290,7 @@ struct VideoDetailCommentsSectionActions {
             retryComments: { [weak viewModel] in await viewModel?.retryComments() },
             loadMoreComments: { [weak viewModel] in _ = await viewModel?.loadMoreComments() },
             loadMoreCommentsDidStart: { [weak viewModel] in await viewModel?.loadMoreComments() ?? false },
+            refreshComments: { [weak viewModel] in await viewModel?.refreshComments() ?? false },
             loadFoldedComments: { [weak viewModel] in await viewModel?.loadFoldedComments() }, showReplies: onReply,
             showReplyInThread: onReplyInThread, replyToComment: onComposeReply,
             openCommentComposer: onOpenCommentComposer, showAllComments: nil,
@@ -424,9 +426,16 @@ private struct CommentsSectionView: View {
     @ObservedObject var store: VideoDetailCommentsRenderStore
     let style: CommentSectionStyle
     let actions: VideoDetailCommentsSectionActions
+    @State private var measuredContainerWidth: CGFloat = 0
     var body: some View {
-        let pad = standardHorizontalInset
-        let likeButtonTrailingPad = max((commentsTrailingInset ?? pad) - pad, 0)
+        let basePad = standardHorizontalInset
+        let baseLikeButtonTrailingPad = max((commentsTrailingInset ?? basePad) - basePad, 0)
+        let resolvedInsets = CommentReadingMeasurePolicy.resolvedInsets(
+            containerWidth: measuredContainerWidth,
+            baseHorizontalPadding: basePad,
+            baseLikeButtonTrailingPadding: baseLikeButtonTrailingPad)
+        let pad = resolvedInsets.horizontalPadding
+        let likeButtonTrailingPad = resolvedInsets.likeButtonTrailingPadding
         let hasCommentTarget = store.detail.map { VideoDetailCommentTarget(detail: $0) != nil } ?? true
         let shouldShowLoading =
             store.state.isLoading || (store.state == .idle && !store.didCompleteInitialLoad && hasCommentTarget)
@@ -474,7 +483,19 @@ private struct CommentsSectionView: View {
                     loadMoreFooter.padding(.horizontal, pad).padding(.top, 8)
                 }
             }
-        }.background(style == .grouped ? VideoDetailTheme.surface : Color.clear).task(
+        }.background(style == .grouped ? VideoDetailTheme.surface : Color.clear).onGeometryChange(
+            for: CGFloat.self
+        ) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if abs(measuredContainerWidth - newWidth) > 0.5 {
+                measuredContainerWidth = newWidth
+            }
+        }.refreshable {
+            if let refreshComments = actions.refreshComments {
+                _ = await refreshComments()
+            }
+        }.task(
             id: store.commentsLoadTaskID(autoLoads: true)
         ) { actions.beginInitialCommentsLoad() }
     }
@@ -517,7 +538,8 @@ private struct CommentsSectionView: View {
         } action: { _, frame in
             guard
                 let screenHeight = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }
-                ).first?.bounds.height, frame.minY < screenHeight + 300, frame.maxY > 0, !store.loadMoreState.isLoading
+                ).first?.bounds.height, frame.minY < screenHeight + 300, frame.maxY > 0,
+                !store.loadMoreState.isLoading, !store.isRefreshingComments
             else { return }
             actions.loadMoreCommentsAction()
         }

@@ -27,7 +27,6 @@ struct UploaderVideosSection: View {
         let selectedCategory = viewModel.selectedSubmissionCategory
         let prefetchProfile = HomeFeedCoverPrefetchProfile.make(
             layout: metrics.mode, metrics: metrics, displayScale: displayScale)
-        let _ = viewModel.setVideosSectionActive(isPagerPageActive)
 
         VStack(alignment: .leading, spacing: 12) {
             if viewModel.submissionCategories.count > 1 {
@@ -58,12 +57,20 @@ struct UploaderVideosSection: View {
                 videoGridContent(selectedCategory: selectedCategory)
             }
         }
+        .onAppear {
+            viewModel.setVideosSectionActive(isPagerPageActive)
+            viewModel.refreshVideoCellsIfTimeBucketChanged()
+        }
+        .onDisappear {
+            viewModel.setVideosSectionActive(false)
+        }
         .task(id: prefetchProfile.cacheIdentity) {
             viewModel.updateVideoCoverPrefetchProfile(prefetchProfile)
         }
         .task(id: isPagerPageActive) {
             viewModel.setVideosSectionActive(isPagerPageActive)
             guard isPagerPageActive else { return }
+            viewModel.refreshVideoCellsIfTimeBucketChanged()
             await viewModel.loadSubmissionCategoriesIfNeeded()
         }
     }
@@ -225,9 +232,9 @@ struct UploaderVideosSection: View {
     }
 
     @ViewBuilder private func videoGridContent(selectedCategory: UploaderSubmissionCategory) -> some View {
-        let videos = viewModel.activeSubmissionVideos
+        let cells = viewModel.activeSubmissionVideoCells
         let loadingState = viewModel.activeSubmissionLoadingState
-        if videos.isEmpty {
+        if cells.isEmpty {
             if loadingState.isLoading || loadingState == .idle {
                 HomeFeedSkeletonSection(metrics: metrics).accessibilityLabel("正在加载投稿")
             } else if case .failed(let message) = loadingState {
@@ -248,13 +255,14 @@ struct UploaderVideosSection: View {
         } else {
             let columnCount = max(metrics.feedColumns.count, 1)
             let lookaheadWindow = max(6, columnCount * 2)
-            let triggerID = UploaderPaginationSentinel.triggerID(in: videos, window: lookaheadWindow)
-            let lastID = videos.last?.id
+            let triggerID = UploaderPaginationSentinel.triggerID(in: cells, window: lookaheadWindow)
+            let lastID = cells.last?.id
             LazyVGrid(columns: metrics.feedColumns, spacing: metrics.feedSpacing) {
-                ForEach(videos) { video in
+                ForEach(cells) { cell in
+                    let video = cell.video
                     VideoRouteLink(video) {
                         HomeFeedVideoCardLabel(
-                            metrics: metrics, display: VideoCardDisplayModel(video: video),
+                            metrics: metrics, display: cell.display,
                             showsAuthorIdentity: false, usesGenericAuthorIcon: false)
                         .overlay(alignment: .topLeading) {
                             if video.isChargingExclusive {
@@ -276,7 +284,7 @@ struct UploaderVideosSection: View {
                     }.searchVideoContextMenu(
                         video: video, showsOwnerAction: false, showsWatchLaterAction: true,
                         onActionFeedback: onActionFeedback
-                    ).homeLoadMoreTask(if: video.id == triggerID || video.id == lastID, id: video.id) {
+                    ).homeLoadMoreTask(if: cell.id == triggerID || cell.id == lastID, id: cell.id) {
                         await viewModel.loadMoreActiveSubmissionIfNeeded(
                             currentVideo: video, prefetchWindow: lookaheadWindow)
                     }
@@ -527,15 +535,15 @@ struct UploaderFavoriteFolderPreviewCard: View {
                     if entries.indices.contains(index) {
                         let entry = entries[index]
                         VideoRouteLink(entry.videoItem) {
-                            VStack(alignment: .leading, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 6) {
                                 uploaderAspectCover(entry.pic, aspectRatio: videoCoverAspectRatio.ratio, cornerRadius: 8)
-                                Text(entry.title).font(.caption).foregroundStyle(.primary).lineLimit(
-                                    2, reservesSpace: true
-                                ).frame(maxWidth: .infinity, alignment: .leading)
+                                Text(entry.title).font(.footnote.weight(.medium)).lineSpacing(1.5).foregroundStyle(.primary)
+                                    .lineLimit(2, reservesSpace: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                             }.frame(maxWidth: .infinity, alignment: .topLeading).contentShape(Rectangle())
                         }.buttonStyle(.plain)
                     } else {
-                        VStack(spacing: 8) {
+                        VStack(spacing: 6) {
                             RoundedRectangle(cornerRadius: 8, style: .continuous).fill(
                                 Color(uiColor: .tertiarySystemFill)
                             ).aspectRatio(videoCoverAspectRatio.ratio, contentMode: .fit).overlay {
@@ -543,7 +551,8 @@ struct UploaderFavoriteFolderPreviewCard: View {
                                     ProgressView().accessibilityLabel("正在加载收藏预览")
                                 }
                             }
-                            Text(" ").font(.caption).lineLimit(2, reservesSpace: true).hidden()
+                            Text(" ").font(.footnote.weight(.medium)).lineSpacing(1.5)
+                                .lineLimit(2, reservesSpace: true).hidden()
                         }.frame(maxWidth: .infinity, alignment: .topLeading).accessibilityHidden(state == .loaded)
                     }
                 }
@@ -602,7 +611,8 @@ struct UploaderSpaceBangumiGrid: View {
             let route = PgcSeasonRoute(seasonID: id, title: item.archive.title, cover: item.archive.cover)
             let label = VStack(alignment: .leading, spacing: 6) {
                 uploaderAspectCover(item.archive.cover, aspectRatio: 112.0 / 150.0, cornerRadius: 10)
-                Text(item.archive.title).font(.caption).foregroundStyle(.primary).lineLimit(2, reservesSpace: true)
+                Text(item.archive.title).font(.footnote.weight(.medium)).lineSpacing(1.5).foregroundStyle(.primary)
+                    .lineLimit(2, reservesSpace: true)
             }.frame(minWidth: 0, maxWidth: .infinity, alignment: .topLeading).contentShape(Rectangle())
             Group {
                 if let openSeason {

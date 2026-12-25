@@ -286,6 +286,8 @@ private struct VideoDetailCommentRowHostView: View {
         private var storeCancellable, translationCancellable: AnyCancellable?
         private var deferredSeedTask: Task<Void, Never>?
         private var prefetchTask: Task<Void, Never>?
+        private var refreshTask: Task<Void, Never>?
+        private var activeRefreshControlTaskToken: UUID?
         private var pendingDeferredSeedItems: [Item] = []
         private var pendingDeferredSeedWidth: CGFloat = 0
         private var lastPrefetchBatchIDs: [Int] = []
@@ -406,6 +408,7 @@ private struct VideoDetailCommentRowHostView: View {
                 enabled: props.showsBottomEdgeEffect, isActiveContent: props.isActive)
             container.sheetChrome.attach(to: props.sheetDriver)
             syncTabSwipeRegistration(tableView: view, container: container, resetTransform: false)
+            syncRefreshControlAttachment(on: view)
             subscribeToStore()
             if view.bounds.width > 10 {
                 needsInitialSnapshotApply = false
@@ -433,6 +436,11 @@ private struct VideoDetailCommentRowHostView: View {
             widthResizeDebounceTask = nil
             prefetchTask?.cancel()
             prefetchTask = nil
+            cancelActiveRefreshControlTask(endRefreshing: true)
+            if let existingRefreshControl = tableView?.refreshControl {
+                existingRefreshControl.removeTarget(
+                    self, action: #selector(handleRefreshControlTriggered(_:)), for: .valueChanged)
+            }
             lastPrefetchBatchIDs = []
             tableView?.onLayout = nil
             tableView?.onStopDecelerating = nil
@@ -496,6 +504,7 @@ private struct VideoDetailCommentRowHostView: View {
                     enabled: props.showsBottomEdgeEffect, isActiveContent: props.isActive)
             }
             if storeChanged {
+                cancelActiveRefreshControlTask(endRefreshing: true)
                 expandedCommentIDs.removeAll()
                 if Self.logsHeightDebug { NSLog("CILICILI-HEIGHT clearAll storeChanged") }
                 deferredSeedTask?.cancel()
@@ -629,6 +638,7 @@ private struct VideoDetailCommentRowHostView: View {
                 if props.isActive {
                     relayoutForVisibilityIfNeeded(forceEvenIfInactive: false)
                 } else {
+                    cancelActiveRefreshControlTask(endRefreshing: true)
                     deferredSeedTask?.cancel()
                     deferredSeedTask = nil
                     pendingDeferredSeedItems = []
@@ -638,6 +648,10 @@ private struct VideoDetailCommentRowHostView: View {
                     lastPrefetchBatchIDs = []
                 }
                 if props.tabSwipeDriver == nil { updateAccessibility() }
+            }
+            if let tableView {
+                syncRefreshControlAttachment(on: tableView)
+                syncRefreshControlState(on: tableView)
             }
             var hasNewScrollAdjustment = false
             if let scrollAdjustment, scrollAdjustment.tab == props.tab, scrollAdjustment.token != lastAdjustmentToken {
@@ -672,10 +686,68 @@ private struct VideoDetailCommentRowHostView: View {
             storeCancellable = props.store.$snapshot.dropFirst().sink { [weak self] snapshot in
                 guard let self else { return }
                 self.trackLoadMoreStateTransition(snapshot.loadMoreState)
+                if !snapshot.isRefreshingComments {
+                    self.syncRefreshControlState(on: self.tableView)
+                }
                 self.scheduleSnapshotRefresh()
             }
             translationCancellable = CommentTranslationStore.shared.translationToggledPublisher.sink {
                 [weak self] rpid in self?.invalidateAndReloadCommentHeight(rpid)
+            }
+        }
+        private func syncRefreshControlAttachment(on tableView: VideoDetailCommentsTableView) {
+            if props.actions.refreshComments != nil {
+                if tableView.refreshControl == nil {
+                    let control = UIRefreshControl()
+                    control.accessibilityLabel = "刷新评论"
+                    control.accessibilityIdentifier = "comments.refreshControl"
+                    control.addTarget(
+                        self, action: #selector(handleRefreshControlTriggered(_:)), for: .valueChanged)
+                    tableView.refreshControl = control
+                }
+            } else if let existing = tableView.refreshControl {
+                existing.endRefreshing()
+                existing.removeTarget(
+                    self, action: #selector(handleRefreshControlTriggered(_:)), for: .valueChanged)
+                tableView.refreshControl = nil
+            }
+        }
+        private func syncRefreshControlState(on tableView: VideoDetailCommentsTableView?) {
+            guard let control = tableView?.refreshControl else { return }
+            if !props.store.isRefreshingComments, refreshTask == nil, control.isRefreshing {
+                control.endRefreshing()
+            }
+        }
+        private func cancelActiveRefreshControlTask(endRefreshing: Bool) {
+            activeRefreshControlTaskToken = nil
+            refreshTask?.cancel()
+            refreshTask = nil
+            if endRefreshing, let control = tableView?.refreshControl, control.isRefreshing {
+                control.endRefreshing()
+            }
+        }
+        @objc private func handleRefreshControlTriggered(_ sender: UIRefreshControl) {
+            guard props.isActive, let refreshAction = props.actions.refreshComments else {
+                if sender.isRefreshing { sender.endRefreshing() }
+                return
+            }
+            guard refreshTask == nil, !props.store.isRefreshingComments else {
+                if !props.store.isRefreshingComments, sender.isRefreshing {
+                    sender.endRefreshing()
+                }
+                return
+            }
+            let token = UUID()
+            activeRefreshControlTaskToken = token
+            refreshTask = Task { @MainActor [weak self, weak sender] in
+                _ = await refreshAction()
+                guard let self, self.activeRefreshControlTaskToken == token else { return }
+                self.refreshTask = nil
+                self.activeRefreshControlTaskToken = nil
+                self.syncRefreshControlState(on: self.tableView)
+                if let sender, !self.props.store.isRefreshingComments, sender.isRefreshing {
+                    sender.endRefreshing()
+                }
             }
         }
         private func trackLoadMoreStateTransition(_ state: LoadingState) {
@@ -977,8 +1049,21 @@ private struct VideoDetailCommentRowHostView: View {
             }
             return items
         }
+        private var currentLayoutWidth: CGFloat {
+            let boundsWidth = tableView?.bounds.width ?? 0
+            return boundsWidth > 10 ? boundsWidth : lastCachedWidth
+        }
+        private func effectiveCommentInsets(
+            forContainerWidth width: CGFloat
+        ) -> (horizontalPadding: CGFloat, likeButtonTrailingPadding: CGFloat) {
+            CommentReadingMeasurePolicy.resolvedInsets(
+                containerWidth: width,
+                baseHorizontalPadding: props.horizontalPadding,
+                baseLikeButtonTrailingPadding: props.likeButtonTrailingPadding)
+        }
         @ViewBuilder private func cellContent(for item: Item) -> some View {
             let props = props
+            let insets = effectiveCommentInsets(forContainerWidth: currentLayoutWidth)
             switch item {
             case .header:
                 CommentHeaderBar(
@@ -988,11 +1073,11 @@ private struct VideoDetailCommentRowHostView: View {
                     disabledPlaceholder: props.store.inputDisableText,
                     onOpenCommentComposer: props.actions.openCommentComposer,
                     selectSort: props.actions.selectCommentSortAction
-                ).padding(.horizontal, props.horizontalPadding).padding(.top, Self.listTopPadding).padding(.bottom, 10)
+                ).padding(.horizontal, insets.horizontalPadding).padding(.top, Self.listTopPadding).padding(.bottom, 10)
             case .loading:
                 CommentsSkeletonContent(
-                    horizontalPadding: props.horizontalPadding,
-                    likeButtonTrailingPadding: props.likeButtonTrailingPadding
+                    horizontalPadding: insets.horizontalPadding,
+                    likeButtonTrailingPadding: insets.likeButtonTrailingPadding
                 )
                     .frame(maxWidth: .infinity, alignment: .topLeading)
                     .accessibilityElement(children: .ignore)
@@ -1000,17 +1085,17 @@ private struct VideoDetailCommentRowHostView: View {
                     .accessibilityIdentifier("comments.loading")
             case .error(let message):
                 CommentUnavailableStateView(kind: .failed(message: message, retry: props.actions.retryCommentsAction))
-                    .padding(.horizontal, props.horizontalPadding).frame(
+                    .padding(.horizontal, insets.horizontalPadding).frame(
                         minHeight: emptyStateMinimumHeight, alignment: .center)
             case .reloadPrompt:
                 CommentUnavailableStateView(kind: .reloadPrompt(retry: props.actions.retryCommentsAction)).padding(
-                    .horizontal, props.horizontalPadding
+                    .horizontal, insets.horizontalPadding
                 ).frame(minHeight: emptyStateMinimumHeight, alignment: .center)
             case .empty:
                 CommentUnavailableStateView(
                     kind: .empty(openCommentComposer: props.store.inputDisable ? nil : props.actions.openCommentComposer)
                 )
-                    .padding(.horizontal, props.horizontalPadding).frame(
+                    .padding(.horizontal, insets.horizontalPadding).frame(
                         minHeight: emptyStateMinimumHeight, alignment: .center
                     ).accessibilityIdentifier("comments.empty")
             case .spacer: Color.clear.frame(height: 1)
@@ -1019,7 +1104,7 @@ private struct VideoDetailCommentRowHostView: View {
                 CommentsTableFooterContent(
                     loadMoreState: props.store.loadMoreState, hasMoreComments: props.store.hasMoreComments,
                     foldCard: props.store.foldCard, isLoadingFoldedComments: props.store.isLoadingFoldedComments,
-                    horizontalPadding: props.horizontalPadding, loadMore: props.actions.loadMoreCommentsAction,
+                    horizontalPadding: insets.horizontalPadding, loadMore: props.actions.loadMoreCommentsAction,
                     loadFoldedComments: props.actions.loadFoldedCommentsAction)
             }
         }
@@ -1254,7 +1339,7 @@ private struct VideoDetailCommentRowHostView: View {
         }
         private func requestLoadMorePage() {
             let store = props.store
-            guard !store.loadMoreState.isLoading else { return }
+            guard !store.isRefreshingComments, !store.loadMoreState.isLoading else { return }
             let token = store.comments.count
             guard requestedLoadMoreToken != token else { return }
             requestedLoadMoreToken = token
@@ -1312,8 +1397,10 @@ private struct VideoDetailCommentRowHostView: View {
             collapseLineLimit: Int
         ) -> CGFloat {
             let effectiveWidth = tableWidth > 10 ? tableWidth : 390
-            let contentWidth = max(
-                effectiveWidth - horizontalPadding * 2 - CommentRowMetrics.contentLeadingOffset, 180)
+            let contentWidth = CommentReadingMeasurePolicy.bodyContentWidth(
+                containerWidth: effectiveWidth,
+                baseHorizontalPadding: horizontalPadding,
+                leadingOffset: CommentRowMetrics.contentLeadingOffset)
             let charsPerLine = max(Int(contentWidth / 15.0), 10)
             let message = displayItem.comment.content?.message ?? ""
             let rawLines = max(1, (message.utf16.count + charsPerLine - 1) / charsPerLine)
@@ -1385,9 +1472,10 @@ private struct VideoDetailCommentRowHostView: View {
             displayItem: VideoDetailCommentDisplayItem, id: Int, fixedWidth: CGFloat?, isOffscreenMeasurement: Bool
         ) -> VideoDetailCommentRowHostView {
             let actions = props.actions
+            let insets = effectiveCommentInsets(forContainerWidth: fixedWidth ?? currentLayoutWidth)
             return VideoDetailCommentRowHostView(
-                displayItem: displayItem, style: props.style, horizontalPadding: props.horizontalPadding,
-                likeButtonTrailingPadding: props.likeButtonTrailingPadding,
+                displayItem: displayItem, style: props.style, horizontalPadding: insets.horizontalPadding,
+                likeButtonTrailingPadding: insets.likeButtonTrailingPadding,
                 ownerMID: props.ownerMID, cellEnvironment: props.cellEnvironment,
                 showReplies: { actions.showReplies(displayItem.comment) },
                 showReplyInThread: { targetReply in actions.showReply(displayItem.comment, targetReply: targetReply) },
@@ -1436,7 +1524,18 @@ private struct VideoDetailCommentRowHostView: View {
                 items: items, alreadySeeded: Set(seededHeights.keys), visibleIndices: visibleRange,
                 immediateBudget: VideoDetailCommentHeightSeedingPolicy.immediateSeedBudget,
                 viewportBuffer: 4)
-            for item in partition.immediate { measureSeedHeight(for: item, width: width) }
+            // Audit (Wave 3): partition.immediate mixes visible anchor rows (inside visibleRange) with
+            // invisible off-screen buffer rows (or pre-layout rows when visibleRange is nil). Visible
+            // rows always measure synchronously to preserve exact heights and scroll-anchor stability;
+            // invisible off-screen rows are strictly capped at immediateInvisibleSeedFrameBudgetSeconds
+            // (4.0ms) per pass and any remainder defers to scheduleDeferredSeedingIfIdle().
+            VideoDetailCommentHeightSeedingPolicy.seedImmediateItemsBounded(
+                immediate: partition.immediate,
+                items: items,
+                visibleIndices: visibleRange
+            ) { item in
+                measureSeedHeight(for: item, width: width)
+            }
             guard props.isActive else { return }
             let deferredWindow = VideoDetailCommentHeightSeedingPolicy.selectDeferredWindow(
                 items: items, alreadySeeded: Set(seededHeights.keys), visibleIndices: visibleRange)
@@ -1726,10 +1825,82 @@ nonisolated enum VideoDetailCommentHeightSeedPlanner {
 
 nonisolated enum VideoDetailCommentHeightSeedingPolicy {
     static let immediateSeedBudget = 5
+    static let immediateInvisibleSeedFrameBudgetSeconds: CFTimeInterval = 0.004
     static let maxDeferredSeedCount = 24
     static let deferredChunkSize = 4
     static let deferredChunkSleepNanoseconds: UInt64 = 16_000_000
     static let deferredChunkFrameBudgetSeconds: CFTimeInterval = 0.003
+
+    struct ImmediateSeedSplit<T: Hashable>: Equatable {
+        let visible: [T]
+        let offscreen: [T]
+    }
+
+    static func splitImmediateByVisibility<T: Hashable>(
+        immediate: [T],
+        items: [T],
+        visibleIndices: ClosedRange<Int>?
+    ) -> ImmediateSeedSplit<T> {
+        guard let visibleIndices, !immediate.isEmpty, !items.isEmpty else {
+            return ImmediateSeedSplit(visible: [], offscreen: immediate)
+        }
+        var visibleSet = Set<T>()
+        let lower = max(visibleIndices.lowerBound, 0)
+        let upper = min(visibleIndices.upperBound, items.count - 1)
+        if lower <= upper {
+            visibleSet.reserveCapacity(upper - lower + 1)
+            for index in lower...upper {
+                visibleSet.insert(items[index])
+            }
+        }
+        var visible: [T] = []
+        var offscreen: [T] = []
+        visible.reserveCapacity(min(immediate.count, visibleSet.count))
+        offscreen.reserveCapacity(immediate.count)
+        for item in immediate {
+            if visibleSet.contains(item) {
+                visible.append(item)
+            } else {
+                offscreen.append(item)
+            }
+        }
+        return ImmediateSeedSplit(visible: visible, offscreen: offscreen)
+    }
+
+    @discardableResult
+    static func seedImmediateItemsBounded<T: Hashable>(
+        immediate: [T],
+        items: [T],
+        visibleIndices: ClosedRange<Int>?,
+        offscreenBudgetSeconds: CFTimeInterval = immediateInvisibleSeedFrameBudgetSeconds,
+        now: () -> CFTimeInterval = { CACurrentMediaTime() },
+        measure: (T) -> Void
+    ) -> (measuredVisible: [T], measuredOffscreen: [T], deferredOffscreen: [T]) {
+        let split = splitImmediateByVisibility(
+            immediate: immediate, items: items, visibleIndices: visibleIndices)
+        let start = now()
+        for item in split.visible {
+            measure(item)
+        }
+        let budget = max(0, offscreenBudgetSeconds)
+        var measuredOffscreen: [T] = []
+        var deferredOffscreen: [T] = []
+        var exhausted = false
+        for item in split.offscreen {
+            if exhausted || (now() - start) >= budget {
+                exhausted = true
+                deferredOffscreen.append(item)
+                continue
+            }
+            measure(item)
+            measuredOffscreen.append(item)
+            if (now() - start) >= budget {
+                exhausted = true
+            }
+        }
+        return (split.visible, measuredOffscreen, deferredOffscreen)
+    }
+
     static func shouldSeedOffscreen(isActive: Bool, width: CGFloat) -> Bool {
         isActive && width > 10
     }

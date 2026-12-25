@@ -263,13 +263,18 @@ nonisolated struct DynamicCoverPrefetchProfile: Equatable, Sendable {
 
     init(
         layoutMode: DynamicFeedLayoutMode, contentWidth: CGFloat, columnCount: Int, displayScale: CGFloat,
-        videoCoverAspectRatio: VideoCoverAspectRatio
+        videoCoverAspectRatio: VideoCoverAspectRatio, isAccessibilitySize: Bool = false
     ) {
         self.layoutMode = layoutMode
         self.contentWidth = contentWidth.rounded(.down)
-        self.columnCount = max(1, columnCount)
+        self.columnCount = DynamicFeedLayoutGeometry.effectiveColumnCount(
+            rawColumns: columnCount, isAccessibilitySize: isAccessibilitySize)
         self.displayScale = max(displayScale, 1)
         self.videoCoverAspectRatio = videoCoverAspectRatio
+    }
+
+    var usesMultiColumnLookahead: Bool {
+        layoutMode.usesMultiColumnFeed && columnCount > 1
     }
 }
 
@@ -346,19 +351,23 @@ private struct DynamicImageLookaheadRequest: Equatable {
         let api = self.api
         let preferredQuality = libraryStore.effectivePreferredVideoQuality
         let cdnPreference = libraryStore.effectivePlaybackCDNPreference
+        let accountScope = PlaybackAccountScopeIdentity.make(
+            libraryStore: libraryStore, sessionStore: api.sessionStore)
         Task.detached(priority: .userInitiated) {
             await VideoPreloadCenter.shared.updatePlaybackPreferences(
-                preferredQuality: preferredQuality, cdnPreference: cdnPreference)
+                preferredQuality: preferredQuality, cdnPreference: cdnPreference,
+                expectedAccountScope: accountScope)
             await VideoPreloadCenter.shared.preloadPlayInfo(
                 video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
-                priority: .userInitiated, warmsMedia: true, mediaWarmupDelay: 0, preloadSource: "dynamicPress")
+                priority: .userInitiated, warmsMedia: true, mediaWarmupDelay: 0, preloadSource: "dynamicPress",
+                expectedAccountScope: accountScope)
             await VideoPreloadCenter.shared.prioritizePlayback(for: video)
         }
     }
     func scheduleImageLookahead(for items: [DynamicFeedItem], visibleIndex: Int) {
         guard isPageActive, items.indices.contains(visibleIndex) else { return }
         let conservative = PlaybackEnvironment.current.shouldPreferConservativePlayback
-        let usesMultiColumn = coverPrefetchProfile?.layoutMode.usesMultiColumnFeed ?? false
+        let usesMultiColumn = coverPrefetchProfile?.usesMultiColumnLookahead ?? false
         let startIndex = visibleIndex + (usesMultiColumn ? 4 : 3)
         guard startIndex < items.count else { return }
         let request = DynamicImageLookaheadRequest(
@@ -544,6 +553,8 @@ private struct DynamicImageLookaheadRequest: Equatable {
         let preferredQuality = libraryStore.effectivePreferredVideoQuality
         let cdnPreference = libraryStore.effectivePlaybackCDNPreference
         let api = self.api
+        let accountScope = PlaybackAccountScopeIdentity.make(
+            libraryStore: libraryStore, sessionStore: api.sessionStore)
         playbackPreloadTask = Task(priority: .utility) { [weak self] in
             if initialDelay > 0 { try? await Task.sleep(nanoseconds: UInt64(initialDelay * 1_000_000_000)) }
             let foregroundDelay = await ResourceLoadingForegroundPriorityGate.shared.backgroundDelayNanoseconds(
@@ -553,7 +564,8 @@ private struct DynamicImageLookaheadRequest: Equatable {
             let stillActive = await MainActor.run { self?.isPageActive ?? false }
             guard stillActive else { return }
             await VideoPreloadCenter.shared.updatePlaybackPreferences(
-                preferredQuality: preferredQuality, cdnPreference: cdnPreference)
+                preferredQuality: preferredQuality, cdnPreference: cdnPreference,
+                expectedAccountScope: accountScope)
             await withTaskGroup(of: Void.self) { group in
                 let maxConcurrency = 3
                 var iterator = candidates.enumerated().makeIterator()
@@ -567,7 +579,8 @@ private struct DynamicImageLookaheadRequest: Equatable {
                             video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
                             priority: .utility, warmsMedia: isPrimary,
                             mediaWarmupMode: isPrimary ? .full : .routePlanOnly,
-                            mediaWarmupDelay: isPrimary ? 0.15 : 0.25, preloadSource: "dynamic")
+                            mediaWarmupDelay: isPrimary ? 0.15 : 0.25, preloadSource: "dynamic",
+                            expectedAccountScope: accountScope)
                     }
                 }
                 while await group.next() != nil {
@@ -579,7 +592,8 @@ private struct DynamicImageLookaheadRequest: Equatable {
                             video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
                             priority: .utility, warmsMedia: isPrimary,
                             mediaWarmupMode: isPrimary ? .full : .routePlanOnly,
-                            mediaWarmupDelay: isPrimary ? 0.15 : 0.25, preloadSource: "dynamic")
+                            mediaWarmupDelay: isPrimary ? 0.15 : 0.25, preloadSource: "dynamic",
+                            expectedAccountScope: accountScope)
                     }
                 }
             }

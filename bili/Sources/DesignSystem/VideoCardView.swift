@@ -56,7 +56,7 @@ struct VideoCardTextStack: View {
     let showsPublishTimeInAuthorRow, showsAuthorIdentity, usesGenericAuthorIcon: Bool
     var showsRecommendReason = false
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
             StableVideoTitleText(display.title, style: .homeCompact).frame(
                 minHeight: StableVideoTitleText.minimumTwoLineHeight(
                     for: .homeCompact, dynamicTypeSize: dynamicTypeSize), alignment: .topLeading
@@ -379,32 +379,35 @@ struct VideoCompactListRow: View, Equatable {
                 StableVideoTitleText(display.title, style: .related, lineLimit: 2).frame(
                     minHeight: titleMinHeight, alignment: .topLeading)
                 if metadataStyle == .related { Spacer(minLength: 0) }
-                switch authorStyle {
-                case .plain:
-                    Text(display.authorName).appTypography(.compactAuthor, fallback: .caption2).foregroundStyle(
-                        CommentPalette.previewAuthorName
-                    ).lineLimit(1)
-                case .icon(let systemImage):
-                    Label(display.authorName, systemImage: systemImage).appTypography(
-                        .compactAuthor, fallback: .caption2
-                    ).foregroundStyle(.secondary).lineLimit(1)
-                }
-                if metadataStyle == .related {
-                    let statsText = VideoCompactRelatedMetadataFormatter.relatedStatsText(
-                        viewText: display.viewText, publishTimeText: display.publishTimeText)
-                    if !statsText.isEmpty {
-                        Text(statsText).appTypography(.commentMeta, fallback: .caption2).monospacedDigit()
-                            .foregroundStyle(CommentPalette.secondaryMeta).lineLimit(1)
+                VStack(alignment: .leading, spacing: 2) {
+                    switch authorStyle {
+                    case .plain:
+                        Text(display.authorName).appTypography(.compactAuthor, fallback: .caption2).foregroundStyle(
+                            CommentPalette.previewAuthorName
+                        ).lineLimit(1)
+                    case .icon(let systemImage):
+                        Label(display.authorName, systemImage: systemImage).appTypography(
+                            .compactAuthor, fallback: .caption2
+                        ).foregroundStyle(.secondary).lineLimit(1)
                     }
-                } else {
-                    HStack(spacing: 7) {
-                        if !display.viewText.isEmpty {
-                            Label(display.viewText, systemImage: "play.rectangle").labelStyle(.titleAndIcon)
+                    if metadataStyle == .related {
+                        let statsText = VideoCompactRelatedMetadataFormatter.relatedStatsText(
+                            viewText: display.viewText, publishTimeText: display.publishTimeText)
+                        if !statsText.isEmpty {
+                            Text(statsText).appTypography(.commentMeta, fallback: .caption2).monospacedDigit()
+                                .foregroundStyle(CommentPalette.secondaryMeta).lineLimit(1)
                         }
-                        if !display.publishTimeText.isEmpty {
-                            Label(display.publishTimeText, systemImage: "clock").labelStyle(.titleAndIcon)
-                        }
-                    }.appTypography(.tertiaryMetadata, fallback: .caption2).foregroundStyle(.secondary).lineLimit(1)
+                    } else {
+                        HStack(spacing: 7) {
+                            if !display.viewText.isEmpty {
+                                Label(display.viewText, systemImage: "play.rectangle").labelStyle(.titleAndIcon)
+                            }
+                            if !display.publishTimeText.isEmpty {
+                                Label(display.publishTimeText, systemImage: "clock").labelStyle(.titleAndIcon)
+                            }
+                        }.appTypography(.tertiaryMetadata, fallback: .caption2).monospacedDigit()
+                            .foregroundStyle(.secondary).lineLimit(1)
+                    }
                 }
             }.frame(maxWidth: .infinity, minHeight: coverSize.height, alignment: .topLeading)
         }.frame(maxWidth: .infinity, alignment: .topLeading).contentShape(Rectangle()).accessibilityElement(
@@ -618,7 +621,8 @@ private struct YouTubeStyleVideoFeedMetadataRow: View {
                 ).frame(maxWidth: .infinity, alignment: .leading)
             }
         } else {
-            Text(metadataText).appTypography(.metadata, fallback: .caption.weight(.medium)).foregroundStyle(.secondary)
+            Text(metadataText).appTypography(.metadata, fallback: .caption.weight(.medium)).monospacedDigit()
+                .foregroundStyle(.secondary)
                 .lineLimit(usesAccessibilityLayout ? 2 : 1).truncationMode(.tail).frame(
                     maxWidth: .infinity, alignment: .leading)
         }

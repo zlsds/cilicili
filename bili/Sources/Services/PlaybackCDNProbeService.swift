@@ -187,6 +187,60 @@ nonisolated struct PlaybackCDNProbeSnapshot: Codable, Equatable, Sendable {
     }
 }
 
+nonisolated struct ActiveProbeHint: Equatable, Sendable {
+    let capturedContextKey: String
+    let networkGeneration: UInt64
+    let accountScope: String
+    let settingsConfigToken: String
+    let monotonicCompletionID: UInt64
+    let probedAt: Date
+    let preference: PlaybackCDNPreference
+    let isVerifiedRealURL: Bool
+
+    func matches(
+        contextKey: String,
+        networkGeneration: UInt64,
+        accountScope: String,
+        settingsConfigToken: String
+    ) -> Bool {
+        capturedContextKey == contextKey
+            && self.networkGeneration == networkGeneration
+            && self.accountScope == accountScope
+            && self.settingsConfigToken == settingsConfigToken
+    }
+
+    func isFresh(at now: Date, freshnessInterval: TimeInterval) -> Bool {
+        let age = now.timeIntervalSince(probedAt)
+        return age >= -120 && age < freshnessInterval
+    }
+
+    func declaredAutoHostHint(
+        now: Date = Date(),
+        freshnessInterval: TimeInterval
+    ) -> MPVDeclaredAutoHostHint {
+        let age = max(0, now.timeIntervalSince(probedAt))
+        guard isVerifiedRealURL, preference.isManualHost else {
+            return MPVDeclaredAutoHostHint(
+                preference: nil, isFresh: false, ageSeconds: age, isVerifiedRealURL: false)
+        }
+        guard isFresh(at: now, freshnessInterval: freshnessInterval) else {
+            return MPVDeclaredAutoHostHint(
+                preference: nil, isFresh: false, ageSeconds: age, isVerifiedRealURL: true)
+        }
+        return MPVDeclaredAutoHostHint(
+            preference: preference, isFresh: true, ageSeconds: age, isVerifiedRealURL: true)
+    }
+}
+
+nonisolated struct PlaybackCDNProbeAttemptToken: Equatable, Sendable {
+    let context: PlaybackCDNProbeContext
+    let capturedContextKey: String
+    let networkGeneration: UInt64
+    let accountScope: String
+    let settingsConfigToken: String
+    let monotonicIssueID: UInt64
+}
+
 nonisolated struct PlaybackProbeLease: Sendable {
     let scope: PlaybackSourceContextScope
     let expiration: Date
@@ -227,20 +281,28 @@ nonisolated struct PlaybackProbeLease: Sendable {
               lease.accepts(owner.currentPlaybackSourceContextScope()) else { return }
         self.lease = lease
         source = owner
-        func observe<P: Publisher>(_ changes: P) where P.Failure == Never {
-            changes.dropFirst().sink { [weak self] _ in self?.invalidatePlaybackSource() }
-                .store(in: &sourceObservers)
+        store.updatePlaybackCDNProbeAccountScope(owner.playbackAccountScope)
+        func observe<P: Publisher>(_ changes: P, invalidatesActiveHint: Bool = false) where P.Failure == Never {
+            changes.dropFirst().sink { [weak self, weak store] _ in
+                if invalidatesActiveHint { store?.invalidateActiveProbeHint() }
+                self?.invalidatePlaybackSource()
+            }
+            .store(in: &sourceObservers)
         }
-        observe(owner.sessionStore.$playbackCredentialVersion)
-        observe(owner.sessionStore.$accountConfigurationVersion)
-        observe(store.$guestModeEnabled)
-        observe(store.$playbackCDNPreference)
-        observe(store.$playbackNetworkAddressFamilyPreference)
-        observe(store.$playbackStreamSourcePreference)
-        observe(store.$videoCodecPreference)
-        observe(store.$forceHardwareDecodeEnabled)
+        observe(owner.sessionStore.$playbackCredentialVersion, invalidatesActiveHint: true)
+        observe(owner.sessionStore.$playbackAccountCredentialVersion, invalidatesActiveHint: true)
+        observe(owner.sessionStore.$accountConfigurationVersion, invalidatesActiveHint: true)
+        observe(store.$guestModeEnabled, invalidatesActiveHint: true)
+        observe(store.$playbackCDNPreference, invalidatesActiveHint: true)
+        observe(store.$playbackNetworkAddressFamilyPreference, invalidatesActiveHint: true)
+        observe(store.$playbackStreamSourcePreference, invalidatesActiveHint: true)
+        observe(store.$videoCodecPreference, invalidatesActiveHint: true)
+        observe(store.$forceHardwareDecodeEnabled, invalidatesActiveHint: true)
         NotificationCenter.default.publisher(for: .biliPlaybackNetworkClassDidChange)
-            .sink { [weak self] _ in self?.invalidatePlaybackSource() }
+            .sink { [weak self, weak store] _ in
+                store?.handlePlaybackNetworkTransition()
+                self?.invalidatePlaybackSource()
+            }
             .store(in: &sourceObservers)
     }
 
@@ -286,6 +348,7 @@ nonisolated struct PlaybackProbeLease: Sendable {
     func refreshAfterNetworkTransition(libraryStore: LibraryStore) {
         invalidatePlaybackSource()
         cancelRefresh()
+        libraryStore.handlePlaybackNetworkTransition()
         lastPressureRefreshAt = nil
         guard shouldRefresh(libraryStore: libraryStore) else { return }
         PlayerMetricsLog.signpostEvent("PlaybackCDNRefresh", message: "trigger=networkTransition mode=host")
@@ -326,11 +389,11 @@ nonisolated struct PlaybackProbeLease: Sendable {
         guard libraryStore.playbackCDNPreference == .automatic else { return }
         let playbackURLs = resolvedPlaybackURLs(libraryStore, owner: owner)
         guard !playbackURLs.isEmpty else { return }
-        let snapshot = libraryStore.playbackCDNProbeSnapshotForCurrentContext
-        let hasVerified = snapshot?.freshActionableResults(at: Date()).isEmpty == false
-        let sticky = snapshot?.recommendedPreference
-        let isStickyAvoided = sticky != nil && sticky != libraryStore.automaticPlaybackCDNRecommendation
-        guard !hasVerified || isStickyAvoided || shouldRefresh(libraryStore: libraryStore) else { return }
+        let now = Date()
+        let liveHint = libraryStore.activePlaybackCDNProbeHint(now: now)
+        let hasVerified = liveHint != nil
+        let isHintDegraded = liveHint != nil && libraryStore.automaticPlaybackCDNHostHint(now: now).preference == nil
+        guard !hasVerified || isHintDegraded || shouldRefresh(libraryStore: libraryStore) else { return }
         if refreshTask != nil {
             guard !refreshUsesPlaybackURLs else { return }
             cancelRefresh()
@@ -352,7 +415,7 @@ nonisolated struct PlaybackProbeLease: Sendable {
         refreshToken = token
         refreshUsesPlaybackURLs = !playbackURLs.isEmpty
         let mode = playbackURLs.isEmpty ? "host" : "realURL"
-        let probeContext = libraryStore.beginPlaybackCDNProbe()
+        let probeToken = libraryStore.beginPlaybackCDNProbeAttempt()
         let addressFamilyPreference = libraryStore.playbackNetworkAddressFamilyPreference
         let serviceType: NSURLRequest.NetworkServiceType = isManual ? .responsiveData : .background
         refreshTask = Task(priority: .utility) { [weak self, weak libraryStore] in
@@ -365,6 +428,7 @@ nonisolated struct PlaybackProbeLease: Sendable {
                 }
             }
             guard let libraryStore, !Task.isCancelled,
+                  libraryStore.isPlaybackCDNProbeAttemptCurrent(probeToken),
                   playbackURLs.isEmpty || self.resolvedPlaybackURLs(libraryStore) == playbackURLs
             else { return nil }
             let signpostState = PlayerMetricsLog.beginSignpostedInterval(
@@ -375,7 +439,9 @@ nonisolated struct PlaybackProbeLease: Sendable {
                 PlayerMetricsLog.endSignpostedInterval("PlaybackCDNRefresh", signpostState, message: signpostMessage)
             }
             let authorized: @MainActor @Sendable () -> Bool = { [weak self, weak libraryStore] in
-                guard let self, let libraryStore, self.refreshToken == token else { return false }
+                guard let self, let libraryStore, self.refreshToken == token,
+                      libraryStore.isPlaybackCDNProbeAttemptCurrent(probeToken)
+                else { return false }
                 return playbackURLs.isEmpty || self.resolvedPlaybackURLs(libraryStore) == playbackURLs
             }
             let snapshot = await PlaybackCDNProbeService.$isAuthorized.withValue(authorized) {
@@ -383,9 +449,9 @@ nonisolated struct PlaybackProbeLease: Sendable {
                     addressFamilyPreference: addressFamilyPreference, playbackURLs: playbackURLs,
                     networkServiceType: serviceType)
             }
-            guard !Task.isCancelled, authorized(), libraryStore.isPlaybackCDNProbeContextCurrent(probeContext)
+            guard !Task.isCancelled, authorized(),
+                  libraryStore.commitPlaybackCDNProbeSnapshot(snapshot, token: probeToken)
             else { return nil }
-            libraryStore.setPlaybackCDNProbeSnapshot(snapshot, context: probeContext)
             signpostMessage = "mode=\(mode) result=\(snapshot.recommendedPreference?.rawValue ?? "-")"
             return snapshot
         }

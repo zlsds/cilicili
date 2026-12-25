@@ -132,6 +132,8 @@ struct VideoDetailCommentListState {
     var end = false
     var foldCard: CommentFoldCard?
     var isLoadingFoldedComments = false
+    var isRefreshing = false
+    var activeRefreshToken: UUID?
     var pageLoadGeneration = 0
     var needsThreadReload = false
     var subjectControl: CommentSubjectControl?
@@ -150,6 +152,7 @@ struct VideoDetailCommentsRenderSnapshot: Equatable {
     var didCompleteInitialLoad, hasMoreComments: Bool
     var foldCard: CommentFoldCard?
     var isLoadingFoldedComments: Bool
+    var isRefreshingComments: Bool
     var replyCountText: String?
     var inputDisable: Bool
     var inputDisableText: String?
@@ -167,6 +170,7 @@ struct VideoDetailCommentsRenderSnapshot: Equatable {
             && lhs.hasMoreComments == rhs.hasMoreComments
             && lhs.foldCard == rhs.foldCard
             && lhs.isLoadingFoldedComments == rhs.isLoadingFoldedComments
+            && lhs.isRefreshingComments == rhs.isRefreshingComments
             && lhs.replyCountText == rhs.replyCountText
             && lhs.inputDisable == rhs.inputDisable
             && lhs.inputDisableText == rhs.inputDisableText
@@ -183,6 +187,7 @@ struct VideoDetailCommentsRenderSnapshot: Equatable {
         detail: VideoItem? = nil, comments: [Comment] = [], state: LoadingState = .idle,
         loadMoreState: LoadingState = .idle, selectedSort: CommentSort = .hot, didCompleteInitialLoad: Bool = false,
         hasMoreComments: Bool = false, foldCard: CommentFoldCard? = nil, isLoadingFoldedComments: Bool = false,
+        isRefreshingComments: Bool = false,
         replyCountText: String? = nil, inputDisable: Bool = false, inputDisableText: String? = nil
     ) {
         self.detail = detail
@@ -196,6 +201,7 @@ struct VideoDetailCommentsRenderSnapshot: Equatable {
         self.hasMoreComments = hasMoreComments
         self.foldCard = foldCard
         self.isLoadingFoldedComments = isLoadingFoldedComments
+        self.isRefreshingComments = isRefreshingComments
         self.replyCountText = replyCountText ?? Self.makeReplyCountText(detail: detail)
         self.inputDisable = inputDisable
         self.inputDisableText = inputDisableText
@@ -206,7 +212,8 @@ struct VideoDetailCommentsRenderSnapshot: Equatable {
             commentItems: commentItems,
             state: state, loadMoreState: loadMoreState, selectedSort: selectedSort,
             didCompleteInitialLoad: didCompleteInitialLoad, hasMoreComments: hasMoreComments, foldCard: foldCard,
-            isLoadingFoldedComments: isLoadingFoldedComments, replyCountText: replyCountText,
+            isLoadingFoldedComments: isLoadingFoldedComments, isRefreshingComments: isRefreshingComments,
+            replyCountText: replyCountText,
             inputDisable: inputDisable, inputDisableText: inputDisableText)
     }
     mutating func setComments(_ newComments: [Comment]) {
@@ -650,6 +657,7 @@ nonisolated struct VideoDetailCommentsRenderChangeSignature: Equatable {
     let didCompleteInitialLoad, hasMoreComments: Bool
     let foldCard: CommentFoldCard?
     let isLoadingFoldedComments: Bool
+    let isRefreshingComments: Bool
     let replyCountText: String?
     let inputDisable: Bool
     let inputDisableText: String?
@@ -669,6 +677,7 @@ nonisolated struct VideoDetailCommentsRenderChangeSignature: Equatable {
     var hasMoreComments: Bool { snapshot.hasMoreComments }
     var foldCard: CommentFoldCard? { snapshot.foldCard }
     var isLoadingFoldedComments: Bool { snapshot.isLoadingFoldedComments }
+    var isRefreshingComments: Bool { snapshot.isRefreshingComments }
     var shouldShowEmptyCommentsState: Bool { snapshot.shouldShowEmptyCommentsState }
     var shouldShowCommentReloadPrompt: Bool { snapshot.shouldShowCommentReloadPrompt }
     var replyCountText: String? { snapshot.replyCountText }
@@ -1035,6 +1044,13 @@ extension VideoDetailViewModel {
             commentsRenderStore.updateSnapshot { $0.isLoadingFoldedComments = newValue }
         }
     }
+    var isRefreshingComments: Bool {
+        get { commentListState.isRefreshing }
+        set {
+            commentListState.isRefreshing = newValue
+            commentsRenderStore.updateSnapshot { $0.isRefreshingComments = newValue }
+        }
+    }
     var commentPageLoadGeneration: Int {
         get { commentListState.pageLoadGeneration }
         set { commentListState.pageLoadGeneration = newValue }
@@ -1044,12 +1060,176 @@ extension VideoDetailViewModel {
         set { commentListState.lastPageLoadStartedAt = newValue }
     }
     @discardableResult func loadMoreComments() async -> Bool {
-        guard !commentState.isLoading, !commentLoadMoreState.isLoading, !commentsEnd else { return false }
+        guard !isRefreshingComments, !commentState.isLoading, !commentLoadMoreState.isLoading, !commentsEnd else {
+            return false
+        }
         let now = CACurrentMediaTime()
         guard now - lastCommentPageLoadStartedAt >= 0.8 else { return false }
         lastCommentPageLoadStartedAt = now
         await loadCommentsPage(presentsErrors: false, emptyPageSkipLimit: 2)
         return true
+    }
+    @discardableResult func refreshComments() async -> Bool {
+        if PlaybackDiagnosticsExperiment.skipCommentLoading {
+            return false
+        }
+        guard !isRefreshingComments else { return false }
+        guard let target = commentTarget else {
+            if comments.isEmpty { commentState = .idle }
+            return false
+        }
+        let sort = selectedCommentSort
+        let accountIdentity = commentFirstPageCacheAccountIdentity
+        let refreshToken = UUID()
+        let hadExistingComments = !comments.isEmpty
+
+        // Cancel any in-flight initial load / older refresh / pagination and fence stale completions.
+        cancelCommentsLoadingTask(advancesGeneration: true)
+        commentListState.activeRefreshToken = refreshToken
+        isRefreshingComments = true
+
+        // Pull-to-refresh must bypass cached page 1 and fetch fresh comments without touching playback.
+        BiliCommentFirstPageCache.shared.invalidate(oid: target.oid, type: target.type)
+
+        commentsLoadingToken = refreshToken
+        commentListState.activeLoad = VideoDetailActiveCommentsLoad(
+            token: refreshToken, target: target, sort: sort,
+            accountIdentity: accountIdentity, isWaitingForPlaybackStart: false)
+
+        let generation = advanceCommentPageLoadGeneration()
+        let refreshTask = Task(priority: .userInitiated) { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performCommentsRefresh(
+                target: target,
+                sort: sort,
+                accountIdentity: accountIdentity,
+                generation: generation,
+                refreshToken: refreshToken,
+                hadExistingComments: hadExistingComments)
+        }
+        commentsLoadingTask = refreshTask
+
+        await withTaskCancellationHandler {
+            await refreshTask.value
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                if self?.commentListState.activeRefreshToken == refreshToken {
+                    refreshTask.cancel()
+                }
+            }
+        }
+        return true
+    }
+    private func performCommentsRefresh(
+        target: VideoDetailCommentTarget,
+        sort: CommentSort,
+        accountIdentity: String,
+        generation: Int,
+        refreshToken: UUID,
+        hadExistingComments: Bool
+    ) async {
+        defer {
+            if commentListState.activeRefreshToken == refreshToken {
+                commentListState.activeRefreshToken = nil
+                isRefreshingComments = false
+            }
+            clearCommentsLoadingTaskIfCurrent(refreshToken)
+        }
+        guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
+            commentListState.activeRefreshToken == refreshToken,
+            isCurrentCommentPageLoad(
+                target: target, sort: sort, accountIdentity: accountIdentity, generation: generation)
+        else { return }
+
+        if commentLoadMoreState.isLoading {
+            commentLoadMoreState = .idle
+        }
+        if !hadExistingComments {
+            commentState = .loading
+        }
+
+        var requestCursor = ""
+        var remainingEmptyPageSkips = 2
+        while true {
+            guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
+                commentListState.activeRefreshToken == refreshToken,
+                isCurrentCommentPageLoad(
+                    target: target, sort: sort, accountIdentity: accountIdentity, generation: generation)
+            else { return }
+            do {
+                let page = try await fetchCommentsWithTimeout(
+                    target: target, cursor: requestCursor, sort: sort, timeout: 15)
+                guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
+                    commentListState.activeRefreshToken == refreshToken,
+                    isCurrentCommentPageLoad(
+                        target: target, sort: sort, accountIdentity: accountIdentity, generation: generation)
+                else { return }
+
+                let filterPolicy = libraryStore.commentFilterPolicy
+                let preparedBatch = await Self.prepareCommentBatch(
+                    from: page, existingIDs: [], isExistingEmpty: true, policy: filterPolicy)
+                guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
+                    commentListState.activeRefreshToken == refreshToken,
+                    isCurrentCommentPageLoad(
+                        target: target, sort: sort, accountIdentity: accountIdentity, generation: generation)
+                else { return }
+
+                let nextCursor = page.cursor?.nextOffset?.trimmedNil ?? page.cursor?.next?.trimmedNil ?? ""
+                let resolvedEnd = page.cursor?.isEnd ?? ((page.replies ?? []).isEmpty && nextCursor.isEmpty)
+                if preparedBatch.addedComments.isEmpty, !resolvedEnd, remainingEmptyPageSkips > 0,
+                    !nextCursor.isEmpty, nextCursor != requestCursor
+                {
+                    remainingEmptyPageSkips -= 1
+                    requestCursor = nextCursor
+                    continue
+                }
+
+                let reusablePreparedBatch: VideoDetailPreparedCommentBatch? =
+                    libraryStore.commentFilterPolicy == filterPolicy ? preparedBatch : nil
+                let isFirstPageRequest = requestCursor.isEmpty
+                resetCommentListStateWithoutPublishing(clearsSubjectControl: false)
+                commentListState.lastPageLoadStartedAt = 0
+                applyLoadedCommentPage(page, isInitialPage: true, preparedBatch: reusablePreparedBatch)
+                let pageComments = (page.topReplies ?? []) + (page.replies ?? [])
+                if isFirstPageRequest, !pageComments.isEmpty || page.cursor?.isEnd == true {
+                    BiliCommentFirstPageCache.shared.store(
+                        page, oid: target.oid, type: target.type, sort: sort, accountIdentity: accountIdentity)
+                }
+                scheduleCommentMediaPrefetch(for: pageComments)
+                let pageImageCount = pageComments.reduce(0) { $0 + ($1.content?.pictures.count ?? 0) }
+                PlayerMetricsLog.record(
+                    .manifestStage, metricsID: detail.bvid,
+                    message: "commentPageRefreshed total=\(comments.count)" + " page=\(pageComments.count)"
+                        + " images=\(pageImageCount)" + " end=\(commentsEnd)")
+                finishCommentPageLoadWithoutSkip(previousCount: 0, previousCursor: requestCursor)
+                return
+            } catch is CancellationError {
+                guard commentListState.activeRefreshToken == refreshToken,
+                    isCurrentCommentPageLoad(
+                        target: target, sort: sort, accountIdentity: accountIdentity, generation: generation)
+                else { return }
+                if comments.isEmpty && !didCompleteInitialCommentLoad {
+                    commentState = .idle
+                } else if !comments.isEmpty {
+                    commentState = .loaded
+                }
+                return
+            } catch {
+                guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
+                    commentListState.activeRefreshToken == refreshToken,
+                    isCurrentCommentPageLoad(
+                        target: target, sort: sort, accountIdentity: accountIdentity, generation: generation)
+                else { return }
+                if comments.isEmpty {
+                    failCommentPageLoad(error, presentsErrors: true)
+                } else {
+                    commentState = .loaded
+                    transientFeedbackToast = VideoDetailTransientToast(
+                        message: "评论刷新失败：\(error.localizedDescription)")
+                }
+                return
+            }
+        }
     }
     private func runDirectCommentLoadTask(
         priority: TaskPriority = .userInitiated,
@@ -1707,6 +1887,10 @@ extension VideoDetailViewModel {
         commentsLoadingTask = nil
         commentsLoadingToken = nil
         commentListState.activeLoad = nil
+        if commentListState.activeRefreshToken != nil || commentListState.isRefreshing {
+            commentListState.activeRefreshToken = nil
+            isRefreshingComments = false
+        }
         if advancesGeneration { advanceCommentPageLoadGeneration() }
     }
     func clearCommentThreadLoads() {

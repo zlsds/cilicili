@@ -189,25 +189,221 @@ nonisolated struct SameRepresentationRouteRetryBudget: Sendable, Equatable {
     }
 }
 
-/// Fences MPV `.automatic` zero-declared-candidates PlayURL refreshes to at most ONE per
-/// `(videoID, cid, accountScope, networkGeneration)` to prevent refresh loops.
+nonisolated enum MPVNoDeclaredCandidatesError: LocalizedError, Equatable, Sendable {
+    case exhausted
+    case cancelled
+
+    var errorDescription: String? {
+        switch self {
+        case .exhausted:
+            return "当前线路没有可用的播放地址，请稍后重试"
+        case .cancelled:
+            return "播放地址刷新已取消"
+        }
+    }
+}
+
+nonisolated struct MPVNoDeclaredCandidatesAttemptKey: Hashable, Sendable {
+    let attemptOwnerID: UUID
+    let bvid: String
+    let cid: Int
+    let quality: Int?
+    let accountScope: String
+    let networkGeneration: UInt64
+}
+
+nonisolated struct MPVNoDeclaredCandidatesRefreshToken: Equatable, Sendable {
+    let ownerID: UUID
+    let generation: UInt64
+    let key: MPVNoDeclaredCandidatesAttemptKey
+}
+
+nonisolated enum MPVNoDeclaredCandidatesRefreshDecision: Equatable, Sendable {
+    case allowRefresh(MPVNoDeclaredCandidatesRefreshToken)
+    case exhausted(MPVNoDeclaredCandidatesError)
+}
+
+enum MPVNoDeclaredCandidatesRefreshOutcome<Value: Sendable>: Sendable {
+    case refreshed(Value, consumedKey: MPVNoDeclaredCandidatesAttemptKey)
+    case exhausted(MPVNoDeclaredCandidatesError)
+    case cancelled
+    case failed(Error)
+}
+
+/// Per-open / per-retry attempt owner fencing MPV `.automatic` zero-declared-candidates PlayURL
+/// refreshes to at most ONE bounded fresh fetch per `(attemptOwnerID, bvid, cid, quality, accountScope, networkGeneration)`.
 @MainActor
-final class MPVNoDeclaredCandidatesRefreshFence {
-    static let shared = MPVNoDeclaredCandidatesRefreshFence()
-    private var budget = SameRepresentationRouteRetryBudget()
+final class MPVNoDeclaredCandidatesAttemptOwner {
+    private(set) var ownerID: UUID
+    private(set) var activeGeneration: UInt64 = 0
+    private(set) var activeKey: MPVNoDeclaredCandidatesAttemptKey?
+    private var hasConsumedRefresh = false
+    private var isInFlight = false
+    private var cancelActiveRefresh: (() -> Void)?
 
-    func tryConsume(for key: SameRepresentationRouteRetryBudget.Key) -> Bool {
-        guard !budget.hasSpent(for: key) else { return false }
-        budget.markSpent(for: key)
-        return true
+    init(ownerID: UUID = UUID()) {
+        self.ownerID = ownerID
     }
 
-    func hasSpent(for key: SameRepresentationRouteRetryBudget.Key) -> Bool {
-        budget.hasSpent(for: key)
+    func syncContext(
+        bvid: String,
+        cid: Int,
+        quality: Int?,
+        accountScope: String,
+        networkGeneration: UInt64
+    ) -> MPVNoDeclaredCandidatesAttemptKey {
+        if let activeKey,
+           activeKey.bvid == bvid,
+           activeKey.cid == cid,
+           activeKey.quality == quality,
+           activeKey.accountScope == accountScope,
+           activeKey.networkGeneration == networkGeneration
+        {
+            return activeKey
+        }
+        cancelAndRotateOwner()
+        let nextKey = MPVNoDeclaredCandidatesAttemptKey(
+            attemptOwnerID: ownerID,
+            bvid: bvid,
+            cid: cid,
+            quality: quality,
+            accountScope: accountScope,
+            networkGeneration: networkGeneration)
+        activeKey = nextKey
+        return nextKey
     }
 
-    func resetForTesting() {
-        budget.resetForExplicitUserChange()
+    func consumeRefresh(for key: MPVNoDeclaredCandidatesAttemptKey) -> MPVNoDeclaredCandidatesRefreshDecision {
+        let synchronizedKey = syncContext(
+            bvid: key.bvid,
+            cid: key.cid,
+            quality: key.quality,
+            accountScope: key.accountScope,
+            networkGeneration: key.networkGeneration)
+        guard !hasConsumedRefresh else {
+            return .exhausted(.exhausted)
+        }
+        hasConsumedRefresh = true
+        isInFlight = true
+        activeGeneration &+= 1
+        let token = MPVNoDeclaredCandidatesRefreshToken(
+            ownerID: ownerID,
+            generation: activeGeneration,
+            key: synchronizedKey)
+        return .allowRefresh(token)
+    }
+
+    func hasSpent(for key: MPVNoDeclaredCandidatesAttemptKey) -> Bool {
+        guard let activeKey else { return false }
+        return activeKey.bvid == key.bvid
+            && activeKey.cid == key.cid
+            && activeKey.quality == key.quality
+            && activeKey.accountScope == key.accountScope
+            && activeKey.networkGeneration == key.networkGeneration
+            && hasConsumedRefresh
+    }
+
+    func isCurrent(
+        _ token: MPVNoDeclaredCandidatesRefreshToken,
+        against currentKey: MPVNoDeclaredCandidatesAttemptKey
+    ) -> Bool {
+        token.ownerID == ownerID
+            && token.generation == activeGeneration
+            && token.key == activeKey
+            && token.key.bvid == currentKey.bvid
+            && token.key.cid == currentKey.cid
+            && token.key.quality == currentKey.quality
+            && token.key.accountScope == currentKey.accountScope
+            && token.key.networkGeneration == currentKey.networkGeneration
+    }
+
+    func attachRefreshCancellation(for token: MPVNoDeclaredCandidatesRefreshToken, cancel: @escaping () -> Void) {
+        guard token.ownerID == ownerID, token.generation == activeGeneration else {
+            cancel()
+            return
+        }
+        cancelActiveRefresh?()
+        cancelActiveRefresh = cancel
+    }
+
+    func finishRefresh(for token: MPVNoDeclaredCandidatesRefreshToken) {
+        guard token.ownerID == ownerID, token.generation == activeGeneration else { return }
+        isInFlight = false
+        cancelActiveRefresh = nil
+    }
+
+    func resetForExplicitUserRetry() {
+        cancelAndRotateOwner()
+        activeKey = nil
+    }
+
+    func invalidate() {
+        cancelAndRotateOwner()
+        activeKey = nil
+    }
+
+    private func cancelAndRotateOwner() {
+        let cancel = cancelActiveRefresh
+        cancelActiveRefresh = nil
+        isInFlight = false
+        hasConsumedRefresh = false
+        ownerID = UUID()
+        activeGeneration &+= 1
+        cancel?()
+    }
+}
+
+@MainActor
+enum MPVNoDeclaredCandidatesRefreshExecutor {
+    static func execute<Value: Sendable>(
+        owner: MPVNoDeclaredCandidatesAttemptOwner,
+        key: MPVNoDeclaredCandidatesAttemptKey,
+        currentKey: @escaping @MainActor () -> MPVNoDeclaredCandidatesAttemptKey,
+        invalidateCaches: @escaping @MainActor () async -> Void,
+        fetch: @escaping @MainActor () async throws -> Value,
+        isPlayable: @escaping @MainActor (Value) -> Bool
+    ) async -> MPVNoDeclaredCandidatesRefreshOutcome<Value> {
+        guard case .allowRefresh(let token) = owner.consumeRefresh(for: key) else {
+            return .exhausted(.exhausted)
+        }
+        defer { owner.finishRefresh(for: token) }
+
+        let refreshTask = Task<MPVNoDeclaredCandidatesRefreshOutcome<Value>, Never> { @MainActor in
+            guard !Task.isCancelled, owner.isCurrent(token, against: currentKey()) else {
+                return .cancelled
+            }
+            await invalidateCaches()
+            guard !Task.isCancelled, owner.isCurrent(token, against: currentKey()) else {
+                return .cancelled
+            }
+            do {
+                let value = try await fetch()
+                guard !Task.isCancelled, owner.isCurrent(token, against: currentKey()) else {
+                    return .cancelled
+                }
+                return isPlayable(value) ? .refreshed(value, consumedKey: token.key) : .exhausted(.exhausted)
+            } catch {
+                if Task.isCancelled
+                    || VideoDetailViewModel.isExpectedPlayURLCancellation(error)
+                    || !owner.isCurrent(token, against: currentKey())
+                {
+                    return .cancelled
+                }
+                return .failed(error)
+            }
+        }
+        owner.attachRefreshCancellation(for: token) {
+            refreshTask.cancel()
+        }
+        let outcome = await withTaskCancellationHandler {
+            await refreshTask.value
+        } onCancel: {
+            refreshTask.cancel()
+        }
+        guard owner.isCurrent(token, against: currentKey()) else {
+            return .cancelled
+        }
+        return outcome
     }
 }
 
@@ -446,6 +642,43 @@ nonisolated enum PlaybackRecoveryLoad {
 extension VideoDetailViewModel {
     @MainActor private static let offlineRecoveryStateMap =
         NSMapTable<VideoDetailViewModel, VideoDetailOfflineRecoveryState>.weakToStrongObjects()
+
+    @MainActor private static let noDeclaredCandidatesAttemptOwnerMap =
+        NSMapTable<VideoDetailViewModel, MPVNoDeclaredCandidatesAttemptOwner>.weakToStrongObjects()
+
+    var noDeclaredCandidatesAttemptOwner: MPVNoDeclaredCandidatesAttemptOwner {
+        if let existing = Self.noDeclaredCandidatesAttemptOwnerMap.object(forKey: self) {
+            return existing
+        }
+        let created = MPVNoDeclaredCandidatesAttemptOwner()
+        Self.noDeclaredCandidatesAttemptOwnerMap.setObject(created, forKey: self)
+        return created
+    }
+
+    var isMPVAutoDeclaredMode: Bool {
+        libraryStore.playbackEnginePreference == .mpv
+            && libraryStore.playbackCDNPreference == .automatic
+            && playbackContentMode == .video
+    }
+
+    func currentNoDeclaredCandidatesAttemptKey(cid: Int? = nil) -> MPVNoDeclaredCandidatesAttemptKey {
+        MPVNoDeclaredCandidatesAttemptKey(
+            attemptOwnerID: noDeclaredCandidatesAttemptOwner.ownerID,
+            bvid: detail.bvid.isEmpty ? "aid:\(detail.aid ?? 0)" : detail.bvid,
+            cid: cid ?? selectedCID ?? 0,
+            quality: requestedPlaybackQuality,
+            accountScope: playbackAccountScope,
+            networkGeneration: NetworkPathSnapshot.shared.networkGeneration)
+    }
+
+    func syncNoDeclaredCandidatesAttemptKey(cid: Int? = nil) -> MPVNoDeclaredCandidatesAttemptKey {
+        noDeclaredCandidatesAttemptOwner.syncContext(
+            bvid: detail.bvid.isEmpty ? "aid:\(detail.aid ?? 0)" : detail.bvid,
+            cid: cid ?? selectedCID ?? 0,
+            quality: requestedPlaybackQuality,
+            accountScope: playbackAccountScope,
+            networkGeneration: NetworkPathSnapshot.shared.networkGeneration)
+    }
 
     private var offlineRecoveryState: VideoDetailOfflineRecoveryState {
         if let existing = Self.offlineRecoveryStateMap.object(forKey: self) {
@@ -698,26 +931,27 @@ extension VideoDetailViewModel {
                 ])
             return
         }
-        // Bounded single PlayURL refresh fence when MPV `.automatic` has 0 usable declared candidates.
-        if libraryStore.playbackEnginePreference == .mpv,
-           libraryStore.playbackCDNPreference == .automatic,
-           playbackContentMode == .video,
+        // Bounded single PlayURL refresh per open/retry attempt when MPV `.automatic` has 0 usable declared candidates.
+        if isMPVAutoDeclaredMode,
            !isOfflineLocalVariant,
            !isPlaybackInvalidatedForNavigation,
            selectedPlayVariant?.id == failedVariant.id,
            failedVariant.videoURL == nil || message == PlayerEngineError.missingVideoURL.localizedDescription
         {
-            let refreshKey = SameRepresentationRouteRetryBudget.Key(
-                videoID: detail.bvid.isEmpty ? "aid:\(detail.aid ?? 0)" : detail.bvid,
-                cid: selectedCID ?? 0,
-                accountScope: playbackAccountScope,
-                networkGeneration: NetworkPathSnapshot.shared.networkGeneration)
-            if MPVNoDeclaredCandidatesRefreshFence.shared.tryConsume(for: refreshKey) {
-                schedulePlaybackRecoveryReload(
+            guard !playURLState.isLoading else { return }
+            let refreshKey = currentNoDeclaredCandidatesAttemptKey(cid: selectedCID ?? 0)
+            switch noDeclaredCandidatesAttemptOwner.consumeRefresh(for: refreshKey) {
+            case .allowRefresh(let token):
+                let didSchedule = schedulePlaybackRecoveryReload(
                     after: message, failedVariant: failedVariant, reason: reason,
-                    preservedPlaybackIntent: preservedPlaybackIntent)
-            } else {
-                playbackFallbackMessage = "当前线路没有可用的播放地址，请稍后重试"
+                    preservedPlaybackIntent: preservedPlaybackIntent,
+                    noDeclaredCandidatesToken: token)
+                if !didSchedule {
+                    noDeclaredCandidatesAttemptOwner.finishRefresh(for: token)
+                    playbackFallbackMessage = MPVNoDeclaredCandidatesError.exhausted.localizedDescription
+                }
+            case .exhausted(let terminalError):
+                playbackFallbackMessage = terminalError.localizedDescription
             }
             return
         }
@@ -927,7 +1161,8 @@ extension VideoDetailViewModel {
     }
     @discardableResult func schedulePlaybackRecoveryReload(
         after message: String, failedVariant: PlayVariant, reason: HLSBridgeFailureReason? = nil,
-        preservedPlaybackIntent: Bool? = nil, resumeOverride: TimeInterval? = nil
+        preservedPlaybackIntent: Bool? = nil, resumeOverride: TimeInterval? = nil,
+        noDeclaredCandidatesToken: MPVNoDeclaredCandidatesRefreshToken? = nil
     ) -> Bool {
         ensurePlaybackConnectivityObserver()
         let isOfflineLocalVariant = failedVariant.videoURL?.isFileURL == true || failedVariant.audioURL?.isFileURL == true
@@ -987,11 +1222,25 @@ extension VideoDetailViewModel {
         stopAndClearStablePlayer()
         finishPlaybackStartupWaiters(with: nil)
         playURLState = .idle
-        playbackRecoveryReloadTask = Task { @MainActor [weak self] in
+        let recoveryTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { if self.playbackRecoveryReloadGeneration == generation { self.playbackRecoveryReloadTask = nil } }
+            defer {
+                if self.playbackRecoveryReloadGeneration == generation { self.playbackRecoveryReloadTask = nil }
+                if let noDeclaredCandidatesToken {
+                    self.noDeclaredCandidatesAttemptOwner.finishRefresh(for: noDeclaredCandidatesToken)
+                }
+            }
             let isStillCurrent = {
-                !self.isPlaybackInvalidatedForNavigation && self.playbackRecoveryReloadGeneration == generation
+                let matchesNoCandidateToken: Bool
+                if let noDeclaredCandidatesToken {
+                    matchesNoCandidateToken = self.noDeclaredCandidatesAttemptOwner.isCurrent(
+                        noDeclaredCandidatesToken,
+                        against: self.currentNoDeclaredCandidatesAttemptKey(cid: cid))
+                } else {
+                    matchesNoCandidateToken = true
+                }
+                return matchesNoCandidateToken
+                    && !self.isPlaybackInvalidatedForNavigation && self.playbackRecoveryReloadGeneration == generation
                     && self.selectedCID == cid && self.playbackAccountScope == account
                     && self.hasCurrentRecoveryOwner && self.stablePlayerViewModel == nil
                     && (self.selectedPlayVariant?.id == failedVariantID || self.selectedPlayVariant == nil)
@@ -1021,6 +1270,12 @@ extension VideoDetailViewModel {
             self.recordPlaybackRecoveryStage(
                 "playerRecreated", status: "started", attempt: attempt, failedVariant: failedVariant, reason: reason,
                 extraParts: ["selectedQ=\(self.selectedPlayVariant?.quality ?? 0)"])
+        }
+        playbackRecoveryReloadTask = recoveryTask
+        if let noDeclaredCandidatesToken {
+            noDeclaredCandidatesAttemptOwner.attachRefreshCancellation(for: noDeclaredCandidatesToken) {
+                recoveryTask.cancel()
+            }
         }
         return true
     }

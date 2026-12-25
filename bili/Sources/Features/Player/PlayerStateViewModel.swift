@@ -1193,7 +1193,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             audioInterruptionIntent.cancel()
             audioInterruptionState.reset()
             recordAudioSessionEvent("ios27.outputLost action=pause")
-            pause()
+            pauseForAudioRouteLoss()
         }
     }
     private func handleAudioSessionInterruption(_ notification: Notification) {
@@ -1236,7 +1236,17 @@ enum PlayerScrubInteractionSource: String, Sendable {
         audioInterruptionIntent.cancel()
         audioInterruptionState.reset()
         recordAudioSessionEvent("route=oldDeviceUnavailable action=pause")
+        pauseForAudioRouteLoss()
+    }
+    private func pauseForAudioRouteLoss() {
         pause()
+        manualResumeRecoveryTiming = nil
+        guard ActivePlaybackCoordinator.shared.isActive(self) else { return }
+        if let mpvEngine = engine as? MPVPlayerRenderingEngine {
+            mpvEngine.deactivateAudioSessionImmediatelyForRouteLoss()
+        } else {
+            PlaybackAudioSession.shared.deactivate(immediate: true) { _, _ in }
+        }
     }
     private func handleAudioMediaServicesReset() {
         guard playbackContentMode == .audioOnly, !isTerminated else { return }
@@ -5385,7 +5395,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
             standbyPiPPendingResumeTime = nil
         }
         if snapshot.isPlaying { recordManualResumeTransportPlaying(at: CACurrentMediaTime()) }
-        if snapshot.bufferObservationAvailable {
+        if snapshot.bufferObservationAvailable || isUsingMPVEngine {
+            // MPV unknown cache ranges must clear the previous seek epoch's UI.
             playbackClock.updateBufferedRanges(snapshot.bufferedRanges)
         }
         updateSeekBufferProgressIfNeeded(snapshot)
@@ -6569,7 +6580,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
         let normalizedProgress = min(max(progress, 0), 0.98)
         guard !isTerminated else { return }
         let snapshot = engine.snapshot(durationHint: durationHint)
-        if snapshot.bufferObservationAvailable {
+        if snapshot.bufferObservationAvailable || isUsingMPVEngine {
+            // MPV unknown cache ranges must clear the previous seek epoch's UI.
             playbackClock.updateBufferedRanges(snapshot.bufferedRanges)
         }
         updateSeekBufferProgressIfNeeded(snapshot)

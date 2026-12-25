@@ -604,6 +604,7 @@ extension VideoDetailViewModel {
         manuallySelectedPlayVariantQuality = variant.quality
         failedPlayVariantIDs.removeAll()
         sameRepresentationRouteRetryBudget.resetForExplicitUserChange()
+        noDeclaredCandidatesAttemptOwner.invalidate()
         playbackRecoveryAttemptCount = 0
         playbackRecoveryCoordinator.reset()
         lastBufferingCDNRefreshCount = 0

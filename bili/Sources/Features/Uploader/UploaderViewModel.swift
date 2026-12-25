@@ -61,9 +61,126 @@ struct UploaderOpusCategoryBucket: Equatable {
     var hasMore = true
 }
 
+nonisolated struct UploaderVideoCardCell: Identifiable, Equatable {
+    let id: String
+    let video: VideoItem
+    let display: VideoCardDisplayModel
+    let timeBucket: Int64
+}
+
+nonisolated struct UploaderVideoCardCellStore {
+    static let defaultMaxCachedCells = 240
+    static let timeBucketSeconds: TimeInterval = 60
+
+    static func timeBucket(for date: Date) -> Int64 {
+        Int64(floor(date.timeIntervalSince1970 / timeBucketSeconds))
+    }
+
+    let maxCachedCells: Int
+    private var entries: [String: UploaderVideoCardCell] = [:]
+    private var lastAccessSequence: [String: UInt64] = [:]
+    private var sequence: UInt64 = 0
+    private(set) var buildCount = 0
+    private(set) var cacheHitCount = 0
+
+    var cachedEntryCount: Int { entries.count }
+
+    init(maxCachedCells: Int = defaultMaxCachedCells) {
+        self.maxCachedCells = max(1, maxCachedCells)
+    }
+
+    mutating func cells(
+        for videos: [VideoItem],
+        now: Date = Date(),
+        keyPrefix: String = ""
+    ) -> [UploaderVideoCardCell] {
+        guard !videos.isEmpty else { return [] }
+        let bucket = Self.timeBucket(for: now)
+        var result: [UploaderVideoCardCell] = []
+        result.reserveCapacity(videos.count)
+        var activeKeys = Set<String>()
+        activeKeys.reserveCapacity(videos.count)
+
+        for video in videos {
+            let key = keyPrefix.isEmpty ? video.id : "\(keyPrefix):\(video.id)"
+            activeKeys.insert(key)
+            sequence &+= 1
+            lastAccessSequence[key] = sequence
+            if let existing = entries[key], existing.video == video, existing.timeBucket == bucket {
+                cacheHitCount += 1
+                result.append(existing)
+            } else {
+                buildCount += 1
+                let cell = UploaderVideoCardCell(
+                    id: video.id,
+                    video: video,
+                    display: VideoCardDisplayModel(video: video),
+                    timeBucket: bucket)
+                entries[key] = cell
+                result.append(cell)
+            }
+        }
+
+        evictIfNeeded(protecting: activeKeys)
+        return result
+    }
+
+    mutating func removeAll() {
+        entries.removeAll()
+        lastAccessSequence.removeAll()
+        sequence = 0
+    }
+
+    private mutating func evictIfNeeded(protecting activeKeys: Set<String>) {
+        guard entries.count > maxCachedCells else { return }
+        var overflow = entries.count - maxCachedCells
+        let evictableInactive = entries.keys
+            .filter { !activeKeys.contains($0) }
+            .sorted { (lastAccessSequence[$0] ?? 0) < (lastAccessSequence[$1] ?? 0) }
+        for key in evictableInactive where overflow > 0 {
+            entries.removeValue(forKey: key)
+            lastAccessSequence.removeValue(forKey: key)
+            overflow -= 1
+        }
+        if overflow > 0 {
+            let evictableAny = entries.keys
+                .sorted { (lastAccessSequence[$0] ?? 0) < (lastAccessSequence[$1] ?? 0) }
+            for key in evictableAny where overflow > 0 {
+                entries.removeValue(forKey: key)
+                lastAccessSequence.removeValue(forKey: key)
+                overflow -= 1
+            }
+        }
+    }
+}
+
+nonisolated struct UploaderCoverPrefetchPolicy: Equatable, Sendable {
+    let maxCount: Int
+    let maxConcurrentLoads: Int
+    let shouldPrefetch: Bool
+
+    static func resolve(
+        isPageActive: Bool,
+        isVideosSectionActive: Bool,
+        isConservative: Bool
+    ) -> UploaderCoverPrefetchPolicy {
+        guard isPageActive && isVideosSectionActive else {
+            return UploaderCoverPrefetchPolicy(maxCount: 0, maxConcurrentLoads: 0, shouldPrefetch: false)
+        }
+        return UploaderCoverPrefetchPolicy(
+            maxCount: isConservative ? 4 : 14,
+            maxConcurrentLoads: isConservative ? 2 : 5,
+            shouldPrefetch: true)
+    }
+}
+
 @MainActor final class UploaderViewModel: ObservableObject {
+    typealias CoverPrefetchExecutor = @Sendable ([RemoteImageSource], Int, Int) async -> Void
+
     @Published var profile: UploaderProfile?
-    @Published var videos: [VideoItem] = []
+    @Published var videos: [VideoItem] = [] {
+        didSet { syncAllVideoCells() }
+    }
     @Published var state: LoadingState = .idle
     @Published private(set) var profileState: LoadingState = .idle
     @Published private(set) var isFollowing = false
@@ -79,7 +196,9 @@ struct UploaderOpusCategoryBucket: Equatable {
     @Published var dynamicState: LoadingState = .idle
     let seedOwner: VideoOwner
     let viewerIdentity: UploaderSpaceRequestIdentity
-    @Published private(set) var spaceOverview: UploaderSpaceOverview?
+    @Published private(set) var spaceOverview: UploaderSpaceOverview? {
+        didSet { syncOverviewVideoCells() }
+    }
     @Published private(set) var spaceOverviewState: LoadingState = .idle
     @Published private(set) var ownSpaceFavorites: UploaderSpaceFavoriteGroup?
     @Published private(set) var ownSpaceFavoritesState: LoadingState = .idle
@@ -95,17 +214,32 @@ struct UploaderOpusCategoryBucket: Equatable {
     @Published private(set) var selectedSubmissionCategory: UploaderSubmissionCategory = .allVideos
     @Published private(set) var submissionCategories: [UploaderSubmissionCategory] = [.allVideos]
     @Published private(set) var isLoadingSubmissionCategories = false
-    @Published private(set) var categoryVideoBuckets: [UploaderSubmissionCategory: UploaderVideoCategoryBucket] = [:]
+    @Published private(set) var categoryVideoBuckets: [UploaderSubmissionCategory: UploaderVideoCategoryBucket] = [:] {
+        didSet { syncCategoryVideoCells() }
+    }
     @Published private(set) var opusBucket = UploaderOpusCategoryBucket()
     private static let paginationPrefetchWindow = 6
+    static let defaultCoverPrefetchDebounceNanoseconds: UInt64 = 60_000_000
     private let api: BiliAPIClient
     private let viewerSnapshot: BiliAPIClient.RequestSnapshot
+    private let nowProvider: @Sendable () -> Date
+    private let coverPrefetchDebounceNanoseconds: UInt64
+    private let coverPrefetchExecutor: CoverPrefetchExecutor
     private let uploaderVideosTimeoutNanoseconds: UInt64 = 8_000_000_000
     private var ownBangumiPage = 0
     private var isLoadingSpaceOverview = false
     private var videoCoverPrefetchTask: Task<Void, Never>?
     private var videoCoverPrefetchProfile: HomeFeedCoverPrefetchProfile?
+    private var isPageActive = true
     private var isVideosSectionActive = true
+    private var prefetchGeneration: UInt64 = 0
+    private var videoCellStore = UploaderVideoCardCellStore()
+    private var cachedAllVideoCells: [UploaderVideoCardCell] = []
+    private var cachedCategoryVideoCells: [UploaderSubmissionCategory: [UploaderVideoCardCell]] = [:]
+    private(set) var overviewArchiveCells: [UploaderVideoCardCell] = []
+    private(set) var overviewLikesCells: [UploaderVideoCardCell] = []
+    private(set) var overviewCoinsCells: [UploaderVideoCardCell] = []
+    private var lastVideoCellTimeBucket: Int64?
     private var page = 1
     private var videoCursor: UploaderVideoPageCursor?
     private var dynamicOffset: String?
@@ -115,9 +249,26 @@ struct UploaderOpusCategoryBucket: Equatable {
     private var discoveredChargingAvailable = false
     private var discoveredOpusAvailable = false
     private var activeCategoryRequestTokens: [UploaderSubmissionCategory: UUID] = [:]
-    init(seedOwner: VideoOwner, api: BiliAPIClient) {
+    var videoCellBuildCountForTesting: Int { videoCellStore.buildCount }
+    var videoCellCacheHitCountForTesting: Int { videoCellStore.cacheHitCount }
+    var cachedVideoCellCountForTesting: Int { videoCellStore.cachedEntryCount }
+    var hasPendingVideoCoverPrefetchForTesting: Bool { videoCoverPrefetchTask != nil }
+    var isCoverPrefetchActiveForTesting: Bool { isPageActive && isVideosSectionActive }
+    init(
+        seedOwner: VideoOwner,
+        api: BiliAPIClient,
+        nowProvider: @escaping @Sendable () -> Date = Date.init,
+        coverPrefetchDebounceNanoseconds: UInt64 = UploaderViewModel.defaultCoverPrefetchDebounceNanoseconds,
+        coverPrefetchExecutor: @escaping CoverPrefetchExecutor = { sources, targetPixelSize, maxConcurrent in
+            await RemoteImageCache.shared.prefetch(
+                sources, targetPixelSize: targetPixelSize, maximumConcurrentLoads: maxConcurrent)
+        }
+    ) {
         self.seedOwner = seedOwner
         self.api = api
+        self.nowProvider = nowProvider
+        self.coverPrefetchDebounceNanoseconds = coverPrefetchDebounceNanoseconds
+        self.coverPrefetchExecutor = coverPrefetchExecutor
         viewerSnapshot = api.requestSnapshot()
         viewerIdentity = UploaderSpaceRequestIdentity(viewerSnapshot)
     }
@@ -351,19 +502,83 @@ struct UploaderOpusCategoryBucket: Equatable {
             ownBangumiLoadMoreState = .idle
         } catch { if canApplyResponse { ownBangumiLoadMoreState = .failed(error.localizedDescription) } }
     }
+    func setPageActive(_ isActive: Bool) {
+        guard isPageActive != isActive else {
+            if !isActive { cancelPendingVideoCoverPrefetch() }
+            return
+        }
+        isPageActive = isActive
+        if !isActive {
+            cancelPendingVideoCoverPrefetch()
+        }
+    }
     func setVideosSectionActive(_ isActive: Bool) {
+        guard isVideosSectionActive != isActive else {
+            if !isActive { cancelPendingVideoCoverPrefetch() }
+            return
+        }
         isVideosSectionActive = isActive
+        if !isActive {
+            cancelPendingVideoCoverPrefetch()
+        }
+    }
+    func cancelPendingVideoCoverPrefetch() {
+        prefetchGeneration &+= 1
+        videoCoverPrefetchTask?.cancel()
+        videoCoverPrefetchTask = nil
     }
     func updateVideoCoverPrefetchProfile(_ profile: HomeFeedCoverPrefetchProfile) {
         guard videoCoverPrefetchProfile != profile else { return }
         videoCoverPrefetchProfile = profile
+        guard isPageActive && isVideosSectionActive else { return }
         let currentVideos = activeSubmissionVideos
         if !currentVideos.isEmpty {
             scheduleVideoCoverPrefetch(for: currentVideos)
         }
     }
+    func refreshVideoCellsIfTimeBucketChanged(now: Date? = nil) {
+        let currentDate = now ?? nowProvider()
+        let bucket = UploaderVideoCardCellStore.timeBucket(for: currentDate)
+        guard lastVideoCellTimeBucket != bucket else { return }
+        lastVideoCellTimeBucket = bucket
+        syncAllVideoCells(now: currentDate)
+        syncCategoryVideoCells(now: currentDate)
+        syncOverviewVideoCells(now: currentDate)
+    }
+    private func syncAllVideoCells(now: Date? = nil) {
+        let currentDate = now ?? nowProvider()
+        lastVideoCellTimeBucket = UploaderVideoCardCellStore.timeBucket(for: currentDate)
+        cachedAllVideoCells = videoCellStore.cells(for: videos, now: currentDate)
+    }
+    private func syncCategoryVideoCells(now: Date? = nil) {
+        let currentDate = now ?? nowProvider()
+        lastVideoCellTimeBucket = UploaderVideoCardCellStore.timeBucket(for: currentDate)
+        var next: [UploaderSubmissionCategory: [UploaderVideoCardCell]] = [:]
+        next.reserveCapacity(categoryVideoBuckets.count)
+        for (category, bucket) in categoryVideoBuckets {
+            next[category] = videoCellStore.cells(for: bucket.videos, now: currentDate, keyPrefix: category.id)
+        }
+        cachedCategoryVideoCells = next
+    }
+    private func syncOverviewVideoCells(now: Date? = nil) {
+        let currentDate = now ?? nowProvider()
+        lastVideoCellTimeBucket = UploaderVideoCardCellStore.timeBucket(for: currentDate)
+        let archiveVideos = Array(
+            (spaceOverview?.archive?.items.compactMap { $0.video(defaultMID: seedOwner.mid) } ?? []).prefix(4))
+        let likesVideos = Array(
+            (spaceOverview?.likes?.items.compactMap { $0.video(defaultMID: 0) } ?? []).prefix(2))
+        let coinsVideos = Array(
+            (spaceOverview?.coins?.items.compactMap { $0.video(defaultMID: 0) } ?? []).prefix(2))
+        overviewArchiveCells = videoCellStore.cells(
+            for: archiveVideos, now: currentDate, keyPrefix: "overview:archive")
+        overviewLikesCells = videoCellStore.cells(
+            for: likesVideos, now: currentDate, keyPrefix: "overview:likes")
+        overviewCoinsCells = videoCellStore.cells(
+            for: coinsVideos, now: currentDate, keyPrefix: "overview:coins")
+    }
     func loadVideosIfNeeded() async {
         guard isCurrentViewerContext else { return }
+        refreshVideoCellsIfTimeBucketChanged()
         if isVideosSectionActive {
             async let categoriesTask: Void = loadSubmissionCategoriesIfNeeded()
             if state != .loaded && !state.isLoading {
@@ -390,6 +605,17 @@ struct UploaderOpusCategoryBucket: Equatable {
             []
         case .charging, .season, .series:
             categoryVideoBuckets[selectedSubmissionCategory]?.videos ?? []
+        }
+    }
+
+    var activeSubmissionVideoCells: [UploaderVideoCardCell] {
+        switch selectedSubmissionCategory {
+        case .allVideos:
+            cachedAllVideoCells
+        case .opus:
+            []
+        case .charging, .season, .series:
+            cachedCategoryVideoCells[selectedSubmissionCategory] ?? []
         }
     }
 
@@ -506,6 +732,7 @@ struct UploaderOpusCategoryBucket: Equatable {
 
     func selectSubmissionCategory(_ category: UploaderSubmissionCategory) async {
         guard isCurrentViewerContext else { return }
+        refreshVideoCellsIfTimeBucketChanged()
         selectedSubmissionCategory = category
         switch category {
         case .allVideos:
@@ -808,8 +1035,7 @@ struct UploaderOpusCategoryBucket: Equatable {
     }
     func changeVideoOrder(_ order: UploaderVideoOrder) async {
         guard isCurrentViewerContext, order != videoOrder, !state.isLoading else { return }
-        videoCoverPrefetchTask?.cancel()
-        videoCoverPrefetchTask = nil
+        cancelPendingVideoCoverPrefetch()
         videoOrder = order
         videos = []
         await refresh()
@@ -908,11 +1134,22 @@ struct UploaderOpusCategoryBucket: Equatable {
             return pageResult
         }
     }
-    private func scheduleVideoCoverPrefetch(for incomingVideos: [VideoItem]) {
-        let isConservative = PlaybackEnvironment.current.shouldPreferConservativePlayback
+    private func canDispatchCoverPrefetch(generation: UInt64) -> Bool {
+        isPageActive && isVideosSectionActive && prefetchGeneration == generation
+    }
+    func scheduleVideoCoverPrefetch(for incomingVideos: [VideoItem], isConservative: Bool? = nil) {
+        let effectiveConservative = isConservative ?? PlaybackEnvironment.current.shouldPreferConservativePlayback
+        let policy = UploaderCoverPrefetchPolicy.resolve(
+            isPageActive: isPageActive,
+            isVideosSectionActive: isVideosSectionActive,
+            isConservative: effectiveConservative)
+        guard policy.shouldPrefetch else {
+            cancelPendingVideoCoverPrefetch()
+            return
+        }
         let profile = videoCoverPrefetchProfile ?? .fallback(for: .doubleColumn)
         var seenURLs = Set<URL>()
-        let sources = incomingVideos.prefix(isConservative ? 4 : 14).compactMap { video -> RemoteImageSource? in
+        let sources = incomingVideos.prefix(policy.maxCount).compactMap { video -> RemoteImageSource? in
             guard let pic = video.pic?.normalizedBiliURL(),
                 let source = profile.source(for: pic),
                 seenURLs.insert(source.url).inserted
@@ -921,11 +1158,26 @@ struct UploaderOpusCategoryBucket: Equatable {
         }
         guard !sources.isEmpty else { return }
         let targetPixelSize = profile.targetPixelSize
-        videoCoverPrefetchTask?.cancel()
-        videoCoverPrefetchTask = Task(priority: .utility) {
-            await RemoteImageCache.shared.prefetch(
-                sources, targetPixelSize: targetPixelSize, maximumConcurrentLoads: isConservative ? 2 : 5)
+        let debounceNanoseconds = coverPrefetchDebounceNanoseconds
+        let executor = coverPrefetchExecutor
+        let maxConcurrentLoads = policy.maxConcurrentLoads
+        cancelPendingVideoCoverPrefetch()
+        let generation = prefetchGeneration
+        videoCoverPrefetchTask = Task(priority: .utility) { [weak self] in
+            if debounceNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: debounceNanoseconds)
+            }
+            guard !Task.isCancelled else { return }
+            guard let self else { return }
+            let isAllowed = await self.canDispatchCoverPrefetch(generation: generation)
+            guard isAllowed, !Task.isCancelled else { return }
+            await executor(sources, targetPixelSize, maxConcurrentLoads)
+            await self.clearCoverPrefetchTaskIfCurrent(generation: generation)
         }
+    }
+    private func clearCoverPrefetchTaskIfCurrent(generation: UInt64) {
+        guard prefetchGeneration == generation else { return }
+        videoCoverPrefetchTask = nil
     }
     private func applyVideoPage(_ page: UploaderVideoPageResult, appending: Bool) {
         videoCursor = page.nextCursor

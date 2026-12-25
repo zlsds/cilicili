@@ -104,11 +104,13 @@ struct LiveRoomToolbarQuickActions: ToolbarContent {
                 viewModel.toggleDanmaku()
             } label: {
                 Label(
-                    viewModel.isDanmakuEnabled ? "关闭弹幕" : "开启弹幕",
-                    image: viewModel.isDanmakuEnabled ? "DanmakuOn" : "DanmakuOff")
+                    DanmakuControlIconPolicy.visibilityAccessibilityLabel(isEnabled: viewModel.isDanmakuEnabled),
+                    image: DanmakuControlIconPolicy.visibilityAssetName(isEnabled: viewModel.isDanmakuEnabled))
             }
             .tint(.primary)
-            .accessibilityLabel(viewModel.isDanmakuEnabled ? "关闭弹幕" : "开启弹幕")
+            .accessibilityLabel(DanmakuControlIconPolicy.visibilityAccessibilityLabel(isEnabled: viewModel.isDanmakuEnabled))
+            .accessibilityValue(DanmakuControlIconPolicy.visibilityAccessibilityValue(isEnabled: viewModel.isDanmakuEnabled))
+            .accessibilityHint(DanmakuControlIconPolicy.visibilityAccessibilityHint)
             .accessibilityIdentifier("ui.live.danmaku")
 
             if viewModel.roomID > 0, let url = URL(string: "https://live.bilibili.com/\(viewModel.roomID)") {
@@ -136,9 +138,10 @@ struct LiveRoomToolbarSendDanmakuAction: View {
     let onOpenDanmaku: () -> Void
     var body: some View {
         Button(action: onOpenDanmaku) {
-            Image("DanmakuCompose").frame(width: 38, height: 38)
+            Image(systemName: DanmakuControlIconPolicy.sendSystemImageName).frame(width: 38, height: 38)
         }
-        .accessibilityLabel("发弹幕")
+        .accessibilityLabel(DanmakuControlIconPolicy.sendAccessibilityLabel)
+        .accessibilityHint(DanmakuControlIconPolicy.sendAccessibilityHint)
         .accessibilityIdentifier("ui.live.sendDanmaku")
         .tint(.primary)
     }
@@ -238,8 +241,11 @@ struct LiveRoomTrailingControlsGroup: View {
         HStack(spacing: 2) {
             if isFullscreen {
                 Button(action: viewModel.toggleDanmaku) {
-                    assetIconSlot(viewModel.isDanmakuEnabled ? "DanmakuOn" : "DanmakuOff")
-                }.buttonStyle(.plain).tint(.primary).accessibilityLabel(viewModel.isDanmakuEnabled ? "关闭弹幕" : "开启弹幕")
+                    assetIconSlot(DanmakuControlIconPolicy.visibilityAssetName(isEnabled: viewModel.isDanmakuEnabled))
+                }.buttonStyle(.plain).tint(.primary)
+                    .accessibilityLabel(DanmakuControlIconPolicy.visibilityAccessibilityLabel(isEnabled: viewModel.isDanmakuEnabled))
+                    .accessibilityValue(DanmakuControlIconPolicy.visibilityAccessibilityValue(isEnabled: viewModel.isDanmakuEnabled))
+                    .accessibilityHint(DanmakuControlIconPolicy.visibilityAccessibilityHint)
                 capsuleDivider
             }
             Button(action: viewModel.refreshLiveToLatest) {

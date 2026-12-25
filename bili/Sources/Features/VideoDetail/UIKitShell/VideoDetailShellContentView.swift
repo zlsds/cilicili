@@ -1874,25 +1874,101 @@ struct VideoDetailSplitDetailPane: View {
     }
 }
 
+nonisolated enum VideoDetailSplitCommentsHeaderPolicy {
+    static func resolvedCountText(replyCountText: String?, knownReplyCount: Int? = nil) -> String? {
+        if let normalized = CommentComposerAccessPolicy.normalizedActiveCountText(replyCountText),
+            normalized != "-"
+        {
+            return normalized
+        }
+        if let knownReplyCount, knownReplyCount > 0 {
+            let formatted = BiliFormatters.compactCount(knownReplyCount)
+            if let normalized = CommentComposerAccessPolicy.normalizedActiveCountText(formatted),
+                normalized != "-"
+            {
+                return normalized
+            }
+        }
+        return nil
+    }
+    static func tabTitle(replyCountText: String?, knownReplyCount: Int? = nil) -> String {
+        guard let countText = resolvedCountText(replyCountText: replyCountText, knownReplyCount: knownReplyCount)
+        else {
+            return "评论"
+        }
+        return "评论 \(countText)"
+    }
+    static func accessibilityLabel(replyCountText: String?, knownReplyCount: Int? = nil) -> String {
+        guard let countText = resolvedCountText(replyCountText: replyCountText, knownReplyCount: knownReplyCount)
+        else {
+            return "评论"
+        }
+        return "评论，共 \(countText) 条"
+    }
+}
+
 private struct VideoDetailSplitCommentsHeaderBar: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var store: VideoDetailCommentsRenderStore
     let horizontalPadding: CGFloat
     let topSafeArea: CGFloat
     let selectSort: (CommentSort) -> Void
+    private var resolvedCountText: String? {
+        VideoDetailSplitCommentsHeaderPolicy.resolvedCountText(
+            replyCountText: store.replyCountText, knownReplyCount: store.detail?.stat?.reply)
+    }
+    private var headerAccessibilityLabel: String {
+        VideoDetailSplitCommentsHeaderPolicy.accessibilityLabel(
+            replyCountText: store.replyCountText, knownReplyCount: store.detail?.stat?.reply)
+    }
+    private var headerTitleLabel: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text("评论")
+                .font(.headline)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .layoutPriority(1)
+            if let resolvedCountText {
+                Text(resolvedCountText)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .truncationMode(.tail)
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(headerAccessibilityLabel)
+        .accessibilityAddTraits(.isHeader)
+    }
     var body: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .center, spacing: 8) {
-                Text("评论")
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                Spacer(minLength: 8)
-                CommentSortControl(
-                    selectedSort: store.selectedSort, isInteractive: true, style: .compact,
-                    selectSort: selectSort)
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 6) {
+                    headerTitleLabel
+                    CommentSortControl(
+                        selectedSort: store.selectedSort, isInteractive: true, style: .compact,
+                        selectSort: selectSort)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, horizontalPadding)
+                .padding(.top, max(topSafeArea, 0) + 10)
+                .padding(.bottom, 10)
+            } else {
+                HStack(alignment: .center, spacing: 8) {
+                    headerTitleLabel
+                    Spacer(minLength: 8)
+                    CommentSortControl(
+                        selectedSort: store.selectedSort, isInteractive: true, style: .compact,
+                        selectSort: selectSort)
+                }
+                .padding(.horizontal, horizontalPadding)
+                .padding(.top, max(topSafeArea, 0) + 10)
+                .padding(.bottom, 10)
             }
-            .padding(.horizontal, horizontalPadding)
-            .padding(.top, max(topSafeArea, 0) + 10)
-            .padding(.bottom, 10)
             Divider()
         }
         .background(VideoDetailTheme.background)
@@ -2040,9 +2116,12 @@ struct VideoDetailSplitColumnBottomToolbar: View {
                 }
                 if let onOpenDanmakuComposer {
                     Button(action: onOpenDanmakuComposer) {
-                        Image("DanmakuCompose").font(.system(size: 17, weight: .medium)).frame(width: 44, height: 44)
+                        Image(systemName: DanmakuControlIconPolicy.sendSystemImageName)
+                            .font(.system(size: 17, weight: .medium)).frame(width: 44, height: 44)
                             .contentShape(Circle())
-                    }.buttonStyle(.plain).foregroundStyle(.primary).tint(.primary).accessibilityLabel("发弹幕")
+                    }.buttonStyle(.plain).foregroundStyle(.primary).tint(.primary)
+                        .accessibilityLabel(DanmakuControlIconPolicy.sendAccessibilityLabel)
+                        .accessibilityHint(DanmakuControlIconPolicy.sendAccessibilityHint)
                         .accessibilityIdentifier("video.detail.toolbar-danmaku").biliGlassEffect(
                             interactive: true, in: Circle())
                 }

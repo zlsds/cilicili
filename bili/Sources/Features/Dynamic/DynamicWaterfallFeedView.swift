@@ -300,7 +300,8 @@ struct DynamicWaterfallFeedView: View {
     let columnCount: Int
     @StateObject private var planner = DynamicWaterfallLayoutPlanner()
     var body: some View {
-        let effectiveColumns = dynamicTypeSize.isAccessibilitySize ? 1 : max(1, columnCount)
+        let effectiveColumns = DynamicFeedLayoutGeometry.effectiveColumnCount(
+            rawColumns: columnCount, dynamicTypeSize: dynamicTypeSize)
         let cardWidth = DynamicGridCardMetrics.cardWidth(contentWidth: contentWidth, columnCount: effectiveColumns)
         let lastID = cells.last?.id
         let triggerID = DynamicFeedPaginationSentinel.triggerID(in: cells)
@@ -346,7 +347,8 @@ struct DynamicUniformGridFeedView: View {
     let contentWidth: CGFloat
     let columnCount: Int
     var body: some View {
-        let safeCount = dynamicTypeSize.isAccessibilitySize ? 1 : max(1, columnCount)
+        let safeCount = DynamicFeedLayoutGeometry.effectiveColumnCount(
+            rawColumns: columnCount, dynamicTypeSize: dynamicTypeSize)
         let cardWidth = DynamicGridCardMetrics.cardWidth(contentWidth: contentWidth, columnCount: safeCount)
         let gridColumns = Array(
             repeating: GridItem(.fixed(cardWidth), spacing: DynamicGridCardMetrics.columnSpacing, alignment: .top),

@@ -6,6 +6,12 @@ nonisolated enum DynamicFeedLayoutGeometry {
         let horizontalInset, contentWidth: CGFloat
         let columnCount: Int
     }
+    static func effectiveColumnCount(rawColumns: Int, dynamicTypeSize: DynamicTypeSize) -> Int {
+        effectiveColumnCount(rawColumns: rawColumns, isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
+    }
+    static func effectiveColumnCount(rawColumns: Int, isAccessibilitySize: Bool) -> Int {
+        isAccessibilitySize ? 1 : max(1, rawColumns)
+    }
     static func resolve(
         containerSize: CGSize, horizontalSizeClass: UserInterfaceSizeClass?, layoutMode: DynamicFeedLayoutMode,
         padGridColumnDensity: PadGridColumnDensity = .defaultValue,
@@ -118,6 +124,7 @@ struct DynamicFeedScreenContent: View {
 struct DynamicFeedScrollContent: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.isPagerPageActive) private var isPagerPageActive
     @Environment(\.isPagerPagePrepared) private var isPagerPagePrepared
@@ -141,16 +148,19 @@ struct DynamicFeedScrollContent: View {
     var enablesLegacyAuthorSwipe = true
     var titleState: FeedChromeTitleState?
     var body: some View {
+        let effectiveColumnCount = DynamicFeedLayoutGeometry.effectiveColumnCount(
+            rawColumns: waterfallColumnCount, dynamicTypeSize: dynamicTypeSize)
         let coverPrefetchProfile = DynamicCoverPrefetchProfile(
-            layoutMode: layoutMode, contentWidth: contentWidth, columnCount: waterfallColumnCount,
-            displayScale: displayScale, videoCoverAspectRatio: videoCoverAspectRatio)
+            layoutMode: layoutMode, contentWidth: contentWidth, columnCount: effectiveColumnCount,
+            displayScale: displayScale, videoCoverAspectRatio: videoCoverAspectRatio,
+            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
         ScrollView {
             VStack(spacing: 0) {
                 DynamicFeedBodyContent(
                     api: api, viewModel: viewModel, followingListStore: followingListStore,
                     showsInlineFollowingBar: showsInlineFollowingBar, isLoggedIn: isLoggedIn,
                     isAllFeedSelected: isAllFeedSelected, contentWidth: contentWidth, layoutMode: layoutMode,
-                    waterfallColumnCount: waterfallColumnCount, selectedUP: selectedUP, onChooseUP: onChooseUP,
+                    waterfallColumnCount: effectiveColumnCount, selectedUP: selectedUP, onChooseUP: onChooseUP,
                     onFilterByUP: onFilterByUP, onClearSelectedUP: onClearSelectedUP,
                     showsInlineSelectedUPHeader: showsInlineSelectedUPHeader
                 ).adaptiveCenteredFeedContainer(
@@ -625,6 +635,7 @@ struct DynamicFeedSkeletonScrollContent: View {
 }
 
 struct DynamicFeedSkeletonContent: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.videoCoverAspectRatio) private var videoCoverAspectRatio
     private static let aspectPatterns: [[CGFloat?]] = [
         [0.85, nil, 1.05], [nil, 0.90, 1.20], [1.05, nil, 0.88], [1.20, 0.95, nil],
@@ -632,10 +643,11 @@ struct DynamicFeedSkeletonContent: View {
     let layoutMode: DynamicFeedLayoutMode
     let contentWidth: CGFloat
     let columnCount: Int
-    private var safeColumns: Int { max(1, columnCount) }
+    private var safeColumns: Int {
+        DynamicFeedLayoutGeometry.effectiveColumnCount(rawColumns: columnCount, dynamicTypeSize: dynamicTypeSize)
+    }
     private var cardWidth: CGFloat {
-        let totalSpacing = DynamicGridCardMetrics.columnSpacing * CGFloat(max(safeColumns - 1, 0))
-        return max(floor((contentWidth - totalSpacing) / CGFloat(safeColumns)), 120)
+        DynamicGridCardMetrics.cardWidth(contentWidth: contentWidth, columnCount: safeColumns)
     }
     var body: some View {
         switch layoutMode {

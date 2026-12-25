@@ -179,3 +179,279 @@ nonisolated struct MPVPacingDiagnostics {
         return "thermal=\(thermal) lowPower=\(process.isLowPowerModeEnabled)"
     }
 }
+
+// MARK: - Short-Window Real Presentation Telemetry
+
+/// Explicitly separates compositor drawable presents from verified decoded video PTS
+/// advances and mpv clock proxies so callers never conflate redraw cadence with new frames.
+nonisolated enum MPVPresentationEvidenceKind: String, Sendable {
+    case drawablePresentedTime
+    case verifiedVideoPTS
+    case mpvTimePosProxy
+    case unavailable
+}
+
+nonisolated struct MPVPresentationFence: Equatable, Sendable {
+    let playbackGeneration: Int
+    let seekGeneration: UInt64
+}
+
+nonisolated struct MPVPresentationActivityState: Equatable, Sendable {
+    var isPlaying: Bool
+    var isPaused: Bool
+    var isPausedForCache: Bool
+    var isSurfaceVisible: Bool
+    var isForegroundActive: Bool
+    var isAudioOnly: Bool
+    var isEOFOrStatic: Bool
+
+    var isActiveForGapSampling: Bool {
+        isPlaying && !isPaused && !isPausedForCache && isSurfaceVisible
+            && isForegroundActive && !isAudioOnly && !isEOFOrStatic
+    }
+}
+
+nonisolated struct MPVPresentationWindowSummary: Equatable, Sendable {
+    let trigger: MPVPresentationWindowTracker.WindowTrigger
+    let fence: MPVPresentationFence
+    let windowDurationMs: Double
+    let evidenceKind: MPVPresentationEvidenceKind
+    let drawablePresentCount: Int
+    /// `nil` means decoded/presented video PTS advancement was not independently verified.
+    let distinctVideoPTSCount: Int?
+    let timePosProxyDeltaSeconds: Double?
+    let intervalCount: Int
+    let unpresentedCount: Int
+    let nonMonotonicCount: Int
+    let p50Ms: Double?
+    let p95Ms: Double?
+    let maxMs: Double?
+    let ge40MsCount: Int
+    let ge60MsCount: Int
+    let excludedInactiveTransitions: Int
+
+    var hasSamples: Bool {
+        intervalCount > 0 || drawablePresentCount > 0
+    }
+
+    var formattedSummary: String {
+        func ms(_ value: Double?) -> String {
+            guard let value, value.isFinite else { return "na" }
+            return String(format: "%.2f", value)
+        }
+        let ptsText = distinctVideoPTSCount.map(String.init) ?? "unknown"
+        let proxyDeltaText = timePosProxyDeltaSeconds.map {
+            $0.isFinite ? String(format: "%.3f", $0) : "na"
+        } ?? "na"
+        return "event=mpvPresWindow trigger=\(trigger.rawValue)"
+            + " gen=\(fence.playbackGeneration) seekGen=\(fence.seekGeneration)"
+            + " winMs=\(ms(windowDurationMs)) evidence=\(evidenceKind.rawValue)"
+            + " drawablePresents=\(drawablePresentCount) verifiedPTS=\(ptsText)"
+            + " timePosProxyDeltaS=\(proxyDeltaText)"
+            + " intervals=\(intervalCount) unpresented=\(unpresentedCount) nonMono=\(nonMonotonicCount)"
+            + " p50Ms=\(ms(p50Ms)) p95Ms=\(ms(p95Ms)) maxMs=\(ms(maxMs))"
+            + " ge40=\(ge40MsCount) ge60=\(ge60MsCount)"
+            + " excludedInactive=\(excludedInactiveTransitions)"
+    }
+}
+
+/// Pure-Swift, bounded short-window presentation gap tracker.
+/// Pure observer: never mutates playback clock, AV sync, or frame-drop thresholds.
+nonisolated struct MPVPresentationWindowTracker: Sendable {
+    enum WindowTrigger: String, Sendable {
+        case firstFrame
+        case seek
+        case resume
+        case rateChange
+        case stall
+    }
+
+    static let maxWindowDurationSeconds: Double = 2.0
+    static let maxIntervals: Int = 256
+
+    private struct ActiveWindow: Sendable {
+        let trigger: WindowTrigger
+        let fence: MPVPresentationFence
+        let startedAt: Double
+        var activity: MPVPresentationActivityState
+        var lastDrawablePresentedTime: Double?
+        var drawablePresentCount: Int = 0
+        var unpresentedCount: Int = 0
+        var nonMonotonicCount: Int = 0
+        var intervalsMs: [Double] = []
+        var lastVerifiedVideoPTS: Double?
+        var distinctVideoPTSCount: Int = 0
+        var hasVerifiedVideoPTS: Bool = false
+        var firstTimePosProxy: Double?
+        var lastTimePosProxy: Double?
+        var excludedInactiveTransitions: Int = 0
+    }
+
+    private var active: ActiveWindow?
+
+    var isActive: Bool { active != nil }
+    var activeFence: MPVPresentationFence? { active?.fence }
+    var isActiveForGapSampling: Bool { active?.activity.isActiveForGapSampling ?? false }
+
+    func isExpired(at now: Double) -> Bool {
+        guard let window = active else { return false }
+        return now - window.startedAt >= Self.maxWindowDurationSeconds
+    }
+
+    mutating func beginWindow(
+        trigger: WindowTrigger,
+        fence: MPVPresentationFence,
+        at now: Double,
+        activity: MPVPresentationActivityState
+    ) {
+        active = ActiveWindow(
+            trigger: trigger,
+            fence: fence,
+            startedAt: now,
+            activity: activity,
+            excludedInactiveTransitions: activity.isActiveForGapSampling ? 0 : 1)
+    }
+
+    mutating func updateActivity(_ activity: MPVPresentationActivityState, at now: Double) {
+        guard var window = active else { return }
+        if now - window.startedAt > Self.maxWindowDurationSeconds {
+            // Window budget elapsed; keep active state frozen until `finish(at:)` reads it.
+            window.lastDrawablePresentedTime = nil
+            window.activity = activity
+            active = window
+            return
+        }
+        let wasActive = window.activity.isActiveForGapSampling
+        window.activity = activity
+        if !activity.isActiveForGapSampling {
+            if wasActive {
+                window.excludedInactiveTransitions += 1
+            }
+            // Break gap continuity across pause, background, hidden surface, cache pause, or EOF.
+            window.lastDrawablePresentedTime = nil
+        }
+        active = window
+    }
+
+    @discardableResult
+    mutating func recordDrawablePresented(
+        time: Double,
+        fence: MPVPresentationFence,
+        at now: Double? = nil,
+        autoFinish: Bool = false
+    ) -> MPVPresentationWindowSummary? {
+        guard var window = active, window.fence == fence else { return nil }
+        if let now {
+            let elapsed = now - window.startedAt
+            if autoFinish ? (elapsed >= Self.maxWindowDurationSeconds) : (elapsed > Self.maxWindowDurationSeconds) {
+                return autoFinish ? finish(at: now) : nil
+            }
+        }
+        guard window.activity.isActiveForGapSampling else {
+            window.lastDrawablePresentedTime = nil
+            active = window
+            return nil
+        }
+        guard time.isFinite, time > 0 else {
+            window.unpresentedCount += 1
+            active = window
+            return nil
+        }
+        if let last = window.lastDrawablePresentedTime {
+            guard time > last else {
+                window.nonMonotonicCount += 1
+                active = window
+                return nil
+            }
+            if window.intervalsMs.count < Self.maxIntervals {
+                window.intervalsMs.append((time - last) * 1000.0)
+            }
+        }
+        window.lastDrawablePresentedTime = time
+        window.drawablePresentCount += 1
+        active = window
+        if autoFinish, window.intervalsMs.count >= Self.maxIntervals {
+            return finish(at: now ?? window.startedAt)
+        }
+        return nil
+    }
+
+    /// Records an independently verified video frame PTS advance. Never inferred from drawable presents.
+    mutating func recordVideoPTS(_ pts: Double, fence: MPVPresentationFence) {
+        guard var window = active, window.fence == fence else { return }
+        guard window.activity.isActiveForGapSampling, pts.isFinite, pts >= 0 else { return }
+        window.hasVerifiedVideoPTS = true
+        if let last = window.lastVerifiedVideoPTS {
+            if pts > last {
+                window.distinctVideoPTSCount += 1
+                window.lastVerifiedVideoPTS = pts
+            }
+        } else {
+            window.distinctVideoPTSCount = 1
+            window.lastVerifiedVideoPTS = pts
+        }
+        active = window
+    }
+
+    /// Records mpv `time-pos` / `playback-time` progress proxy separately from drawable presentation time.
+    mutating func recordTimePosProxy(_ timePos: Double, fence: MPVPresentationFence) {
+        guard var window = active, window.fence == fence else { return }
+        guard window.activity.isActiveForGapSampling, timePos.isFinite, timePos >= 0 else { return }
+        if window.firstTimePosProxy == nil {
+            window.firstTimePosProxy = timePos
+        }
+        window.lastTimePosProxy = timePos
+        active = window
+    }
+
+    mutating func cancel() {
+        active = nil
+    }
+
+    mutating func finish(at now: Double) -> MPVPresentationWindowSummary? {
+        guard let window = active else { return nil }
+        active = nil
+        let rawDurationSeconds = max(0, now - window.startedAt)
+        let boundedDurationSeconds = min(rawDurationSeconds, Self.maxWindowDurationSeconds)
+        let sorted = window.intervalsMs.sorted()
+        func percentile(_ fraction: Double) -> Double? {
+            guard !sorted.isEmpty else { return nil }
+            let index = max(0, min(sorted.count - 1, Int(ceil(Double(sorted.count) * fraction)) - 1))
+            return sorted[index]
+        }
+        let ge40 = sorted.count { $0 >= 40.0 - 0.000001 }
+        let ge60 = sorted.count { $0 >= 60.0 - 0.000001 }
+        let proxyDelta: Double? = if let first = window.firstTimePosProxy, let last = window.lastTimePosProxy {
+            last - first
+        } else {
+            nil
+        }
+        let evidenceKind: MPVPresentationEvidenceKind
+        if window.drawablePresentCount > 0 {
+            evidenceKind = .drawablePresentedTime
+        } else if window.hasVerifiedVideoPTS {
+            evidenceKind = .verifiedVideoPTS
+        } else if proxyDelta != nil {
+            evidenceKind = .mpvTimePosProxy
+        } else {
+            evidenceKind = .unavailable
+        }
+        return MPVPresentationWindowSummary(
+            trigger: window.trigger,
+            fence: window.fence,
+            windowDurationMs: boundedDurationSeconds * 1000.0,
+            evidenceKind: evidenceKind,
+            drawablePresentCount: window.drawablePresentCount,
+            distinctVideoPTSCount: window.hasVerifiedVideoPTS ? window.distinctVideoPTSCount : nil,
+            timePosProxyDeltaSeconds: proxyDelta,
+            intervalCount: sorted.count,
+            unpresentedCount: window.unpresentedCount,
+            nonMonotonicCount: window.nonMonotonicCount,
+            p50Ms: percentile(0.50),
+            p95Ms: percentile(0.95),
+            maxMs: sorted.last,
+            ge40MsCount: ge40,
+            ge60MsCount: ge60,
+            excludedInactiveTransitions: window.excludedInactiveTransitions)
+    }
+}

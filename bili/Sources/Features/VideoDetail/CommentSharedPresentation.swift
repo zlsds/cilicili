@@ -372,7 +372,8 @@ struct CommentLikeButton: View {
                     .minimumScaleFactor(0.82)
             }
         }
-        .font(.caption.weight(.medium))
+        .appTypography(.commentMeta, fallback: .caption)
+        .fontWeight(.medium)
         .foregroundStyle(state.isLiked ? appTintColor : CommentPalette.secondaryMeta)
         .frame(minWidth: 32, minHeight: 22, alignment: .trailing)
         .padding(.vertical, 11)
@@ -2272,6 +2273,44 @@ struct CommentShareCardSheet: View {
     }
 }
 
+nonisolated enum CommentReadingMeasurePolicy {
+    /// Widths at or below this threshold keep caller-provided padding untouched (phones & iPad split panes).
+    static let wideColumnThreshold: CGFloat = 720
+    /// Maximum readable comment column width (avatar + spacing + body text) on wide iPad full-width layouts.
+    static let maxReadableColumnWidth: CGFloat = 680
+
+    static func resolvedInsets(
+        containerWidth: CGFloat,
+        baseHorizontalPadding: CGFloat,
+        baseLikeButtonTrailingPadding: CGFloat
+    ) -> (horizontalPadding: CGFloat, likeButtonTrailingPadding: CGFloat) {
+        let safeWidth = max(containerWidth, 0)
+        let safeBase = max(baseHorizontalPadding, 0)
+        let safeTrailing = max(baseLikeButtonTrailingPadding, 0)
+        guard safeWidth > wideColumnThreshold else {
+            return (safeBase, safeTrailing)
+        }
+        let centeredInset = ((safeWidth - maxReadableColumnWidth) * 0.5).rounded(.down)
+        if centeredInset > safeBase {
+            return (centeredInset, 0)
+        }
+        return (safeBase, safeTrailing)
+    }
+
+    static func bodyContentWidth(
+        containerWidth: CGFloat,
+        baseHorizontalPadding: CGFloat,
+        leadingOffset: CGFloat
+    ) -> CGFloat {
+        let resolved = resolvedInsets(
+            containerWidth: containerWidth,
+            baseHorizontalPadding: baseHorizontalPadding,
+            baseLikeButtonTrailingPadding: 0
+        ).horizontalPadding
+        return max(containerWidth - resolved * 2 - leadingOffset, 180)
+    }
+}
+
 enum CommentRowMetrics {
     static let avatarSize: CGFloat = 34
     static let replyRootAvatarSize: CGFloat = 36
@@ -2381,7 +2420,7 @@ struct CommentRowLayout<Avatar: View, Header: View, BodyContent: View, Media: Vi
                     media.padding(.top, 8)
                     reply.padding(.top, 8)
                 }.frame(maxWidth: .infinity, alignment: .leading).layoutPriority(1)
-            }.padding(.vertical, 12)
+            }.padding(.vertical, 13)
         }
     }
 }

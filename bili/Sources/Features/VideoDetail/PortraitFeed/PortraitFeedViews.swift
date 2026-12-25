@@ -672,11 +672,12 @@ struct PortraitFeedTopToolbarModifier: ViewModifier {
                             Haptics.light()
                             model.onOpenDanmakuComposer?()
                         } label: {
-                            Image("DanmakuCompose")
+                            Image(systemName: DanmakuControlIconPolicy.sendSystemImageName)
                         }
                         .foregroundStyle(.white)
                         .environment(\.colorScheme, .dark)
-                        .accessibilityLabel("发弹幕")
+                        .accessibilityLabel(DanmakuControlIconPolicy.sendAccessibilityLabel)
+                        .accessibilityHint(DanmakuControlIconPolicy.sendAccessibilityHint)
                         .accessibilityIdentifier("ui.player.danmaku.send")
                     }
                 } else {
@@ -722,12 +723,13 @@ struct PortraitFeedTopToolbarModifier: ViewModifier {
                     ToolbarSpacer(.flexible, placement: .bottomBar)
                     ToolbarItem(placement: .bottomBar) {
                         PortraitFeedClearGlassCircleButton(
-                            assetName: "DanmakuCompose",
-                            accessibilityLabel: "发弹幕",
+                            systemName: DanmakuControlIconPolicy.sendSystemImageName,
+                            accessibilityLabel: DanmakuControlIconPolicy.sendAccessibilityLabel,
                             accessibilityIdentifier: "ui.player.danmaku.send"
                         ) {
                             model.onOpenDanmakuComposer?()
                         }
+                        .accessibilityHint(DanmakuControlIconPolicy.sendAccessibilityHint)
                         .environment(\.colorScheme, .dark)
                     }
                     .sharedBackgroundVisibility(.hidden)

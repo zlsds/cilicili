@@ -323,8 +323,22 @@ nonisolated struct MPVDeclaredAutoHostHint: Equatable, Sendable {
     let preference: PlaybackCDNPreference?
     let isFresh: Bool
     let ageSeconds: TimeInterval?
+    let isVerifiedRealURL: Bool
 
-    static let none = MPVDeclaredAutoHostHint(preference: nil, isFresh: false, ageSeconds: nil)
+    init(
+        preference: PlaybackCDNPreference?,
+        isFresh: Bool,
+        ageSeconds: TimeInterval?,
+        isVerifiedRealURL: Bool = true
+    ) {
+        self.preference = preference
+        self.isFresh = isFresh
+        self.ageSeconds = ageSeconds
+        self.isVerifiedRealURL = isVerifiedRealURL
+    }
+
+    static let none = MPVDeclaredAutoHostHint(
+        preference: nil, isFresh: false, ageSeconds: nil, isVerifiedRealURL: false)
 }
 
 nonisolated enum MPVDeclaredAutoRouteMode: String, Equatable, Sendable {
@@ -446,7 +460,9 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
         let rawCandidates = ([primary].compactMap { $0 } + backups).removingDuplicates()
         let declared = rawCandidates.filter(isUsableDeclaredURL)
         let scopeText = scopeSummary(for: scope)
-        let hintPreference = hint.isFresh ? hint.preference.flatMap { $0.isManualHost ? $0 : nil } : nil
+        let hintPreference = (hint.isFresh && hint.isVerifiedRealURL)
+            ? hint.preference.flatMap { $0.isManualHost ? $0 : nil }
+            : nil
         let hintHostLabel = hintPreference.map { Self.hostOnlyLabel($0.host) }
 
         guard !declared.isEmpty else {
@@ -514,9 +530,23 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
                 let matchedAll = matchedClean + matchedPCDN
                 preferredHostMissing = matchedAll.isEmpty
                 let healthyMatchedClean = matchedClean.filter { !lookupHealth($0).isDegraded }
+                let matchedCleanHasTrusted = healthyMatchedClean.contains { lookupHealth($0).isTrustedCandidate }
+                let trustedRemainingClean = clean.filter { url in
+                    !healthyMatchedClean.contains(url)
+                        && lookupHealth(url).isTrustedCandidate
+                        && !lookupHealth(url).isDegraded
+                }
                 if !healthyMatchedClean.isEmpty {
                     let remainingClean = clean.filter { !healthyMatchedClean.contains($0) }
-                    ordered = (healthyMatchedClean + rankSlice(remainingClean) + rankSlice(pcdn)).removingDuplicates()
+                    if !matchedCleanHasTrusted, !trustedRemainingClean.isEmpty {
+                        let orderedTrusted = rankSlice(trustedRemainingClean)
+                        let untrustedRemaining = remainingClean.filter { !trustedRemainingClean.contains($0) }
+                        ordered = (orderedTrusted + healthyMatchedClean + rankSlice(untrustedRemaining)
+                            + rankSlice(pcdn)).removingDuplicates()
+                    } else {
+                        ordered = (healthyMatchedClean + rankSlice(remainingClean) + rankSlice(pcdn))
+                            .removingDuplicates()
+                    }
                 } else if clean.isEmpty, !matchedPCDN.filter({ !lookupHealth($0).isDegraded }).isEmpty {
                     let healthyMatchedPCDN = matchedPCDN.filter { !lookupHealth($0).isDegraded }
                     let remainingPCDN = pcdn.filter { !healthyMatchedPCDN.contains($0) }

@@ -1398,9 +1398,10 @@ struct VideoDetailFullscreenBatteryStatus: View {
         let qualityButton = makeNativeQualityButton()
         let qualityGlassView = wrapInNativeMediaGlass(qualityButton, libraryStore: libraryStore)
         let sendDanmakuButton = makeNativeGlassControl(
-            image: UIImage(
-                named: "DanmakuCompose", in: .main, with: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)),
-            accessibilityLabel: "发弹幕", accessibilityIdentifier: "ui.player.nativeSendDanmakuButton")
+            systemImage: DanmakuControlIconPolicy.sendSystemImageName,
+            accessibilityLabel: DanmakuControlIconPolicy.sendAccessibilityLabel,
+            accessibilityIdentifier: "ui.player.nativeSendDanmakuButton")
+        sendDanmakuButton.accessibilityHint = DanmakuControlIconPolicy.sendAccessibilityHint
         sendDanmakuButton.addAction(UIAction { _ in onOpenDanmakuComposer() }, for: .primaryActionTriggered)
         let sendDanmakuGlassView = wrapInNativeMediaGlass(sendDanmakuButton, libraryStore: libraryStore)
         let optionsButton = makeNativeGlassControl(
@@ -1590,7 +1591,8 @@ struct VideoDetailFullscreenBatteryStatus: View {
             optionsWidthConstraint.constant = platterHeight
             optionsHeightConstraint.constant = platterHeight
             var dmConfig = sendDanmakuButton.configuration ?? UIButton.Configuration.plain()
-            dmConfig.image = UIImage(named: "DanmakuCompose", in: .main, with: symbolConfiguration)
+            dmConfig.image = UIImage(
+                systemName: DanmakuControlIconPolicy.sendSystemImageName, withConfiguration: symbolConfiguration)
             sendDanmakuButton.configuration = dmConfig
             var optConfig = optionsButton.configuration ?? UIButton.Configuration.plain()
             optConfig.image = UIImage(systemName: "gear", withConfiguration: symbolConfiguration)
@@ -4473,7 +4475,8 @@ private struct SurfaceOnlyUIKitSendDanmakuButton: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(action: action) }
     func makeUIView(context: Context) -> UIButton {
         let button = UIButton(primaryAction: context.coordinator.primaryAction)
-        button.accessibilityLabel = "发弹幕"
+        button.accessibilityLabel = DanmakuControlIconPolicy.sendAccessibilityLabel
+        button.accessibilityHint = DanmakuControlIconPolicy.sendAccessibilityHint
         button.accessibilityIdentifier = "ui.player.danmaku.send"
         button.tintColor = .white
         button.imageView?.contentMode = .center
@@ -4490,7 +4493,7 @@ private struct SurfaceOnlyUIKitSendDanmakuButton: UIViewRepresentable {
         configuration.contentInsets = .zero
         configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(
             pointSize: metrics.iconSize, weight: .semibold)
-        configuration.image = UIImage(named: "DanmakuCompose")
+        configuration.image = UIImage(systemName: DanmakuControlIconPolicy.sendSystemImageName)
         return configuration
     }
     @MainActor final class Coordinator {
@@ -4581,15 +4584,16 @@ private struct VideoDetailDanmakuToggleButton: View {
             Haptics.light()
             action()
         } label: {
-            Image(isEnabled ? "DanmakuOn" : "DanmakuOff")
+            Image(DanmakuControlIconPolicy.visibilityAssetName(isEnabled: isEnabled))
                 .font(.system(size: iconSize, weight: .semibold))
-                .foregroundStyle(isEnabled ? Color.white : Color.white.opacity(0.76))
+                .foregroundStyle(isEnabled ? Color.white : Color.white.opacity(0.62))
                 .frame(width: resolvedDiameter, height: resolvedDiameter)
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(isEnabled ? "关闭弹幕" : "开启弹幕")
-        .accessibilityValue(isEnabled ? "已开启" : "已关闭")
+        .accessibilityLabel(DanmakuControlIconPolicy.visibilityAccessibilityLabel(isEnabled: isEnabled))
+        .accessibilityValue(DanmakuControlIconPolicy.visibilityAccessibilityValue(isEnabled: isEnabled))
+        .accessibilityHint(DanmakuControlIconPolicy.visibilityAccessibilityHint)
         .accessibilityIdentifier("ui.player.danmaku.toggle")
     }
 }

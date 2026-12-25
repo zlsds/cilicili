@@ -568,7 +568,7 @@ struct MinePlaybackSettingsView: View {
     private func startPlaybackCDNProbe(isAutomatic: Bool) {
         guard !isProbingPlaybackCDN else { return }
         let resolved = libraryStore.resolvedPlaybackCDNProbeVideo
-        let probeContext = libraryStore.beginPlaybackCDNProbe()
+        let probeToken = libraryStore.beginPlaybackCDNProbeAttempt()
         let addressFamilyPreference = libraryStore.playbackNetworkAddressFamilyPreference
         let depth: PlaybackCDNProbeDepth = isAutomatic ? .adaptiveThroughput : .fullThroughput
         isProbingPlaybackCDN = true
@@ -591,13 +591,16 @@ struct MinePlaybackSettingsView: View {
                     fetchPlayURL: { [api] video in try await api.fetchPlayURLUncached(bvid: video.bvid, cid: video.cid)
                     })
                 try Task.checkCancellation()
-                guard libraryStore.isPlaybackCDNProbeContextCurrent(probeContext) else {
+                guard libraryStore.isPlaybackCDNProbeAttemptCurrent(probeToken) else {
+                    playbackCDNProbeMessage = "网络或协议设置已改变，请重新测试 CDN。"
+                    return
+                }
+                guard libraryStore.commitPlaybackCDNProbeSnapshot(snapshot, token: probeToken) else {
                     playbackCDNProbeMessage = "网络或协议设置已改变，请重新测试 CDN。"
                     return
                 }
                 playbackCDNSettingsSnapshot = snapshot
-                playbackCDNSettingsContextKey = probeContext.contextKey
-                libraryStore.setPlaybackCDNProbeSnapshot(snapshot, context: probeContext)
+                playbackCDNSettingsContextKey = probeToken.capturedContextKey
                 if let preference = snapshot.recommendedPreference, let result = snapshot.result(for: preference) {
                     let sourceText = resolved.isFallbackSample ? "公开样本视频" : "最近观看视频"
                     playbackCDNProbeMessage =
@@ -647,7 +650,7 @@ struct MinePlaybackSettingsView: View {
     func startProbe(libraryStore: LibraryStore, api: BiliAPIClient) {
         guard !isProbing else { return }
         let resolved = libraryStore.resolvedPlaybackCDNProbeVideo
-        let probeContext = libraryStore.beginPlaybackCDNProbe()
+        let probeToken = libraryStore.beginPlaybackCDNProbeAttempt()
         let addressFamilyPreference = libraryStore.playbackNetworkAddressFamilyPreference
         let scope = probeScope
         let candidates = scope.candidates
@@ -674,21 +677,26 @@ struct MinePlaybackSettingsView: View {
                     onProgress: { [weak self, weak libraryStore] result in
                         await MainActor.run {
                             guard let self, let libraryStore, !Task.isCancelled,
-                                libraryStore.isPlaybackCDNProbeContextCurrent(probeContext) else { return }
+                                libraryStore.isPlaybackCDNProbeAttemptCurrent(probeToken) else { return }
                             self.liveResultsByPreference[result.preference] = result
                             self.completedCount = min(self.completedCount + 1, self.totalCount)
                         }
                     }, fetchPlayURL: { video in try await api.fetchPlayURLUncached(bvid: video.bvid, cid: video.cid) })
                 try Task.checkCancellation()
                 guard let self, let libraryStore else { return }
-                guard libraryStore.isPlaybackCDNProbeContextCurrent(probeContext) else {
+                guard libraryStore.isPlaybackCDNProbeAttemptCurrent(probeToken) else {
+                    self.probeMessage = "网络或协议设置已变更，请重新测速。"
+                    return
+                }
+                let merged = self.mergedSnapshot(
+                    from: snapshot, existing: libraryStore.playbackCDNProbeSnapshotForCurrentContext)
+                guard libraryStore.commitPlaybackCDNProbeSnapshot(
+                    snapshot, displaySnapshot: merged, token: probeToken)
+                else {
                     self.probeMessage = "网络或协议设置已变更，请重新测速。"
                     return
                 }
                 for result in snapshot.results { self.liveResultsByPreference[result.preference] = result }
-                let merged = self.mergedSnapshot(
-                    from: snapshot, existing: libraryStore.playbackCDNProbeSnapshotForCurrentContext)
-                libraryStore.setPlaybackCDNProbeSnapshot(merged, context: probeContext)
                 if let recommended = merged.recommendedPreference, let best = merged.result(for: recommended) {
                     let sourceText = resolved.isFallbackSample ? "公开样本" : "最近观看视频"
                     self.probeMessage = "已完成（\(sourceText)）：最快 \(recommended.title)（\(best.formattedMetricsSummary)）"

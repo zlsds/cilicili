@@ -88,6 +88,7 @@ extension VideoDetailViewModel {
     func retryPlayURL() async {
         guard !isPlaybackTerminatedForNavigation else { return }
         isPlaybackInvalidatedForNavigation = false
+        noDeclaredCandidatesAttemptOwner.resetForExplicitUserRetry()
         await loadPlayURL()
     }
     func loadPlayURLIfNeeded() async {
@@ -253,7 +254,15 @@ extension VideoDetailViewModel {
             let resolved = try await startupPlayURLForDefaultQualityWithOwnerScope(
                 bvid: detail.bvid, cid: cid, page: pageNumber)
             let data = resolved.data
-            guard isPlayablePlayURLData(data) else { throw BiliAPIError.emptyPlayURL }
+            guard isPlayablePlayURLData(data) else {
+                if isMPVAutoDeclaredMode, !isCodecFilteredOutInMPVAutoMode(data) {
+                    signpostMessage = await handleMPVNoDeclaredCandidatesDuringLoad(
+                        cid: cid, page: pageNumber, mode: mode, startupTraceID: startupTraceID,
+                        relatedClickContext: relatedClickContext, skipsHistoryRedirect: skipsHistoryRedirect)
+                    return
+                }
+                throw BiliAPIError.emptyPlayURL
+            }
             playURLElapsedMilliseconds = elapsedMilliseconds(since: playURLLoadStartTime)
             let historyGateStart = CACurrentMediaTime()
             let redirected = await prepareHistoryResumeBeforeApplyingPlayURL(
@@ -440,7 +449,13 @@ extension VideoDetailViewModel {
             clearVideoListenAudioVariants()
             playVariants = []
             selectedPlayVariant = nil
-            playURLState = .failed(codecUnavailableMessage())
+            if isMPVAutoDeclaredMode, !isCodecFilteredOutInMPVAutoMode(data) {
+                let message = MPVNoDeclaredCandidatesError.exhausted.localizedDescription
+                playURLState = .failed(message)
+                playbackFallbackMessage = message
+            } else {
+                playURLState = .failed(codecUnavailableMessage())
+            }
             return
         }
         let selectedVariant = preferredDefaultVariant(in: variants)
@@ -672,6 +687,103 @@ extension VideoDetailViewModel {
         playURLState = .failed(message)
         rememberOfflinePlayURLFailure()
     }
+    private func isCodecFilteredOutInMPVAutoMode(_ data: PlayURLData) -> Bool {
+        guard libraryStore.forceHardwareDecodeEnabled
+            || libraryStore.videoCodecPreference.forcedUnavailableMessage != nil
+        else { return false }
+        let declaredUnfiltered = MPVDeclaredAutoVariantBuilder.playVariants(
+            from: data,
+            hint: libraryStore.automaticPlaybackCDNHostHint(),
+            scope: .current(),
+            codecPreference: .auto,
+            requiresHardwareDecode: false,
+            prefersBackupAudioURL: libraryStore.prefersBackupAudioURL)
+        return declaredUnfiltered.contains(where: \.isPlayable)
+    }
+    private func handleMPVNoDeclaredCandidatesDuringLoad(
+        cid: Int, page: Int?, mode: VideoDetailPlayURLLoadMode, startupTraceID: String,
+        relatedClickContext: PlayerMetricsLog.RelatedCandidateClickContext?,
+        skipsHistoryRedirect: Bool
+    ) async -> String {
+        let bvid = detail.bvid
+        let initialKey = syncNoDeclaredCandidatesAttemptKey(cid: cid)
+        let outcome = await MPVNoDeclaredCandidatesRefreshExecutor.execute(
+            owner: noDeclaredCandidatesAttemptOwner,
+            key: initialKey,
+            currentKey: { [self] in self.currentNoDeclaredCandidatesAttemptKey(cid: cid) },
+            invalidateCaches: { [self] in
+                await PlayURLCache.shared.invalidate(bvid: bvid)
+                await VideoPreloadCenter.shared.invalidatePlayURLCache(for: bvid)
+                await self.api.clearCachedPlayURLFailures(bvid: bvid)
+                self.cancelStartupPlayURLTask()
+            },
+            fetch: { [self] () async throws -> (data: PlayURLData, ownerScope: PlaybackSourceContextScope?, scopeToken: VideoPreloadCenter.ScopeToken) in
+                let refreshScopeToken = await VideoPreloadCenter.shared.currentScopeToken(
+                    accountScope: self.playbackAccountScope,
+                    cdnPreference: self.libraryStore.effectivePlaybackCDNPreference)
+                var ownerScope: PlaybackSourceContextScope?
+                let refreshedData = try await self.fetchPlayURLWithTimeout(
+                    timeout: self.playURLRecoveryTimeoutNanoseconds
+                ) { [self] in
+                    let resolved = try await self.startupPlayURLWithOwnerScope(
+                        bvid: bvid, cid: cid, page: page)
+                    ownerScope = resolved.ownerScope
+                    return resolved.data
+                }
+                return (refreshedData, ownerScope, refreshScopeToken)
+            },
+            isPlayable: { [self] payload in self.isPlayablePlayURLData(payload.data) })
+
+        switch outcome {
+        case .refreshed(let payload, let consumedKey):
+            guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
+                  isCurrentPlaybackContext(bvid: bvid, cid: cid, page: page),
+                  noDeclaredCandidatesAttemptOwner.activeKey == consumedKey,
+                  currentNoDeclaredCandidatesAttemptKey(cid: cid) == consumedKey
+            else {
+                return "bvid=\(bvid) noDeclaredCandidates stale"
+            }
+            playURLElapsedMilliseconds = elapsedMilliseconds(since: playURLLoadStartTime)
+            let historyGateStart = CACurrentMediaTime()
+            let redirected = await prepareHistoryResumeBeforeApplyingPlayURL(
+                payload.data, cid: cid, allowsCIDRedirect: !skipsHistoryRedirect)
+            let historyGateElapsedMs = max(0, Int(((CACurrentMediaTime() - historyGateStart) * 1_000).rounded()))
+            if redirected {
+                await loadPlayURL(
+                    mode: mode, startupTraceID: startupTraceID, relatedClickContext: relatedClickContext,
+                    skipsHistoryRedirect: true)
+                return "bvid=\(bvid) history cid"
+            }
+            if historyGateElapsedMs > 0 {
+                Self.recordStartupHistoryGateElapsed(historyGateElapsedMs, for: self)
+            }
+            guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
+                  isCurrentPlaybackContext(bvid: bvid, cid: cid, page: page),
+                  noDeclaredCandidatesAttemptOwner.activeKey == consumedKey,
+                  currentNoDeclaredCandidatesAttemptKey(cid: cid) == consumedKey
+            else {
+                return "bvid=\(bvid) noDeclaredCandidates stale"
+            }
+            return await applyNetworkPlayURLData(
+                payload.data, cid: cid, page: page, capturedContextScope: payload.ownerScope,
+                scopeToken: payload.scopeToken)
+        case .exhausted(let terminalError):
+            PlayerMetricsLog.record(
+                .manifestStage, metricsID: bvid, title: detail.title,
+                message: "noDeclaredCandidates state=exhausted cid=\(cid)")
+            resetPlayURLStateForFailure(terminalError.localizedDescription)
+            playbackFallbackMessage = terminalError.localizedDescription
+            return "bvid=\(bvid) noDeclaredCandidates exhausted"
+        case .cancelled:
+            return "bvid=\(bvid) noDeclaredCandidates cancelled"
+        case .failed(let refreshError):
+            if case BiliAPIError.api(let code, _) = refreshError, code == -351 || code == -352 {
+                playbackFallbackMessage = "播放接口被临时限制，请稍后重试"
+            }
+            resetPlayURLStateForFailure(refreshError.localizedDescription)
+            return "bvid=\(bvid) noDeclaredCandidates failed \(refreshError.localizedDescription)"
+        }
+    }
     private func handlePlayURLLoadingError(
         _ error: Error, cid: Int, page: Int?, mode: VideoDetailPlayURLLoadMode,
         scopeToken: VideoPreloadCenter.ScopeToken,
@@ -679,6 +791,12 @@ extension VideoDetailViewModel {
     ) async -> String {
         if Task.isCancelled || Self.isExpectedPlayURLCancellation(error) { return "bvid=\(detail.bvid) cancelled" }
         guard !isPlaybackInvalidatedForNavigation else { return "bvid=\(detail.bvid) invalidated" }
+        if let noCandidatesError = error as? MPVNoDeclaredCandidatesError {
+            if noCandidatesError == .cancelled { return "bvid=\(detail.bvid) noDeclaredCandidates cancelled" }
+            resetPlayURLStateForFailure(noCandidatesError.localizedDescription)
+            playbackFallbackMessage = noCandidatesError.localizedDescription
+            return "bvid=\(detail.bvid) noDeclaredCandidates exhausted"
+        }
         if mode.allowsNetworkFailureCacheFallback {
             if let fallback = deferredPlayableFallback {
                 return await applyPlayableFallbackPlayURLData(
@@ -738,6 +856,11 @@ extension VideoDetailViewModel {
     }
     private func recoverPlayURLAfterFailure(_ error: Error, cid: Int, page: Int?) async -> Bool {
         guard !isPlaybackInvalidatedForNavigation, selectedCID == cid else { return false }
+        if isMPVAutoDeclaredMode,
+           noDeclaredCandidatesAttemptOwner.hasSpent(for: currentNoDeclaredCandidatesAttemptKey(cid: cid))
+        {
+            return false
+        }
         let message = error.localizedDescription
         if case BiliAPIError.api(let code, _) = error, code == -351 {
             PlayerMetricsLog.record(
@@ -775,6 +898,13 @@ extension VideoDetailViewModel {
                 capturedContextScope: startupOwnerScope, scopeToken: startupRecoveryScopeToken)
             {
                 return true
+            }
+            if isMPVAutoDeclaredMode, !isPlayablePlayURLData(startupData),
+               !isCodecFilteredOutInMPVAutoMode(startupData)
+            {
+                _ = noDeclaredCandidatesAttemptOwner.consumeRefresh(
+                    for: currentNoDeclaredCandidatesAttemptKey(cid: cid))
+                return false
             }
         } catch {
             guard !Task.isCancelled else { return false }

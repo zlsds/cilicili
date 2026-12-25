@@ -106,7 +106,7 @@ enum PlaybackNetworkDiagnosticFormat {
     }
     static func formattedResumeTime(_ time: TimeInterval?) -> String {
         guard let time, time.isFinite, time > 0 else { return "无" }
-        return "\(BiliFormatters.duration(Int(time.rounded()))) · \(String(format: "%.1fs", time))"
+        return "\(BiliFormatters.duration(Int(time.rounded()))) · \(String(format: "%.1f s", time))"
     }
     static func nilIfEmpty(_ value: String?) -> String? {
         let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -292,7 +292,7 @@ enum PlaybackNetworkPlayerDiagnosticSnapshot {
                 PlaybackNetworkDiagnosticFormat.formattedMilliseconds(playerViewModel.lastBufferingElapsedMilliseconds)
             ), ("加载进度", "\(progress)%"),
         ]
-        if let fb = d.preferredForwardBufferDuration { result.append(("前向缓冲", String(format: "%.2fs", fb))) }
+        if let fb = d.preferredForwardBufferDuration { result.append(("前向缓冲", String(format: "%.2f s", fb))) }
         return result
     }
 }
@@ -310,7 +310,7 @@ extension PlaybackEnvironment.NetworkClass {
 
 private func diagnosticRow(_ title: String, _ value: String) -> some View {
     LabeledContent {
-        Text(value).multilineTextAlignment(.trailing).textSelection(.enabled)
+        Text(value).monospacedDigit().multilineTextAlignment(.trailing).textSelection(.enabled)
     } label: {
         Text(title)
     }
@@ -319,7 +319,8 @@ private func diagnosticRow(_ title: String, _ value: String) -> some View {
 private func diagnosticMultilineRow(_ title: String, _ value: String) -> some View {
     VStack(alignment: .leading, spacing: 12) {
         Text(title).font(.subheadline)
-        Text(value).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+        Text(PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(value))
+            .font(.caption).monospacedDigit().foregroundStyle(.secondary).textSelection(.enabled)
     }.frame(maxWidth: .infinity, alignment: .leading)
 }
 
@@ -332,11 +333,20 @@ private struct ObservedNetworkPlayerSection: View {
     let fallbackMessage: String?
     var body: some View {
         Section("播放器") {
-            ForEach(PlaybackNetworkPlayerDiagnosticSnapshot.rows(playerViewModel: playerViewModel), id: \.0) {
-                diagnosticRow($0.0, $0.1)
-            }
             if let error = playerViewModel.errorMessage, !error.isEmpty { diagnosticMultilineRow("错误", error) }
             if let fb = fallbackMessage, !fb.isEmpty { diagnosticMultilineRow("降级信息", fb) }
+            diagnosticRow("状态", PlaybackNetworkPlayerDiagnosticSnapshot.playerStateTitle(playerViewModel))
+            diagnosticRow("缓冲次数", "\(playerViewModel.bufferingCount)")
+            if let last = playerViewModel.lastBufferingElapsedMilliseconds {
+                diagnosticRow("最近缓冲", PlaybackNetworkDiagnosticFormat.formattedMilliseconds(last))
+            }
+            DisclosureGroup("播放器详细状态") {
+                let duplicate = Set(["状态", "缓冲次数", "最近缓冲", "准备耗时", "首帧耗时"])
+                ForEach(PlaybackNetworkPlayerDiagnosticSnapshot.rows(playerViewModel: playerViewModel)
+                    .filter { !duplicate.contains($0.0) }, id: \.0) {
+                    diagnosticRow($0.0, $0.1)
+                }
+            }
         }
     }
 }
@@ -350,6 +360,90 @@ nonisolated enum PlaybackNetworkDiagnosticsPresentationPolicy {
 
     static func copyRowTitle(isCopied: Bool) -> String {
         isCopied ? "已复制诊断信息" : "复制诊断信息"
+    }
+}
+
+/// The same startup measurements feed the compact header and the copied diagnosis.
+/// A missing duration is not a zero-duration event.
+struct PlaybackDiagnosticsStartupSummary {
+    let totalMilliseconds: Int?
+    let detailMilliseconds: Int?
+    let playURLMilliseconds: Int?
+    let playerMilliseconds: Int?
+    let prepareMilliseconds: Int?
+    let isPending: Bool
+    let didFail: Bool
+
+    var totalText: String {
+        if let totalMilliseconds { return PlaybackNetworkDiagnosticFormat.formattedMilliseconds(totalMilliseconds) }
+        if didFail { return "未成功起播" }
+        return isPending ? "等待首帧" : "未记录"
+    }
+    var stageRows: [(String, String)] {
+        [("视频详情", detailMilliseconds), ("播放地址", playURLMilliseconds),
+         ("播放器首帧", playerMilliseconds), ("播放器准备", prepareMilliseconds)].map {
+            ($0.0, PlaybackNetworkDiagnosticFormat.formattedMilliseconds($0.1))
+        }
+    }
+    static let phaseNote = "总首帧为本次启动记录；各阶段可能重叠或包含恢复等待，不直接相加。"
+}
+
+nonisolated struct PlaybackDiagnosticsRefreshKey: Equatable, Hashable {
+    let metricsID: String
+    let variantID: String?
+    let videoHost: String?
+    let audioHost: String?
+    let networkClass: String
+    let networkGeneration: UInt64
+    let protocolFamily: String
+
+    static func acceptsCompletion(captured: Self, current: Self, token: UUID, currentToken: UUID?) -> Bool {
+        captured == current && token == currentToken
+    }
+}
+
+/// Do not infer the current serving host from a recommendation, a selected URL or a probe.
+/// Relay messages describe the last recorded relay transition, not a live redirect observation.
+nonisolated struct PlaybackDiagnosticsRouteSummary {
+    let requestedMode: String
+    let videoHost: String?
+    let audioHost: String?
+    let hasVideo: Bool
+    let hasAudio: Bool
+    let hasEngineSource: Bool
+    let lastRelayMessage: String?
+
+    private func endpointTitle(_ host: String?) -> String {
+        host.map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0) } ?? "未记录"
+    }
+    var rows: [(String, String)] {
+        var rows: [(String, String)] = [("CDN 设置", requestedMode)]
+        let label = hasEngineSource ? "播放器已选" : "待加载"
+        if hasVideo { rows.append(("\(label)视频", endpointTitle(videoHost))) }
+        if hasAudio { rows.append(("\(label)音频", endpointTitle(audioHost))) }
+        rows.append(("Relay 最近状态", relayTitle))
+        return rows
+    }
+    var relayTitle: String {
+        guard let lastRelayMessage else { return "未记录" }
+        let fields = lastRelayMessage.split(separator: " ")
+        guard fields.first == "relayStart" || fields.first == "relayStop" else { return "未记录" }
+        func field(_ key: String) -> Substring? {
+            fields.first { $0.hasPrefix(key + "=") }?.dropFirst(key.count + 1)
+        }
+        if fields.first == "relayStop" { return "已停止（最近记录）" }
+        switch field("state") {
+        case "on":
+            switch field("mode") {
+            case "relayMulti": return "接管 · 有备用线路"
+            case "relaySingleNoBackup": return "接管 · 单线路"
+            default: return "接管（备用情况未记录）"
+            }
+        case "directDeclared": return "直连声明地址"
+        case "directFallback": return "已回退直连"
+        case "noDeclaredCandidates": return "无可用声明地址"
+        default: return "未记录"
+        }
     }
 }
 
@@ -373,6 +467,9 @@ struct PlaybackNetworkDiagnosticsSheet: View {
     @State private var hlsBridgeSourceSnapshots: [HLSBridgeSourceDiagnosticsSnapshot] = []
     @State private var hlsBridgeSourceUpdatedDates: [String: Date] = [:]
     @State private var cachedRouteHealthSummary: PlaybackCDNRouteHealthSummary?
+    @State private var loadedRefreshKey: PlaybackDiagnosticsRefreshKey?
+    @State private var historyRefreshToken: UUID?
+    @State private var networkRefreshGeneration: UInt64 = NetworkPathSnapshot.shared.networkGeneration
     init(
         diagnosticsStore: VideoDetailNetworkDiagnosticsRenderStore, relatedStore: VideoDetailRelatedRenderStore,
         libraryStore: LibraryStore
@@ -384,33 +481,63 @@ struct PlaybackNetworkDiagnosticsSheet: View {
             wrappedValue: PlayerPerformanceSessionObserver(metricsID: diagnosticsStore.metricsID))
     }
     private var variant: PlayVariant? { diagnosticsStore.selectedPlayVariant }
-    private var routeAttribution: PlaybackCDNRouteAttribution {
-        PlaybackCDNRouteAttribution(
-            engineName: diagnosticsStore.playerViewModel?.engineDiagnostics.engineName,
-            selectedVideoURL: variant?.videoURL, selectedAudioURL: variant?.audioURL)
+    private var currentSession: PlayerPerformanceSession? {
+        guard let session = performanceObserver.session, session.metricsID == diagnosticsStore.metricsID else { return nil }
+        return session
+    }
+    private var startupSummary: PlaybackDiagnosticsStartupSummary {
+        let session = currentSession
+        let player = diagnosticsStore.playerViewModel
+        return PlaybackDiagnosticsStartupSummary(
+            totalMilliseconds: session?.firstFrameTotalMilliseconds,
+            detailMilliseconds: session?.detailLoadMilliseconds ?? diagnosticsStore.detailLoadElapsedMilliseconds,
+            playURLMilliseconds: session?.playURLMilliseconds ?? diagnosticsStore.playURLElapsedMilliseconds,
+            playerMilliseconds: session?.firstFramePlayerMilliseconds ?? player?.firstFrameElapsedMilliseconds,
+            prepareMilliseconds: session?.prepareMilliseconds ?? player?.prepareElapsedMilliseconds,
+            isPending: (player?.hasPresentedPlayback == false || (session?.openedAt != nil && session?.firstFrameAt == nil))
+                && player?.errorMessage == nil,
+            didFail: session?.failureMessage != nil || player?.errorMessage != nil)
+    }
+    private var routeSummary: PlaybackDiagnosticsRouteSummary {
+        let diag = diagnosticsStore.playerViewModel?.engineDiagnostics
+        let hasEngineSource = diag?.sourceVideoHost != nil || diag?.sourceAudioHost != nil
+        let relay = currentSession?.lastRelayMessage
+            ?? currentSession?.timeline.reversed().compactMap(\.message).first {
+                $0.hasPrefix("relayStart ") || $0.hasPrefix("relayStop ")
+            }
+        return PlaybackDiagnosticsRouteSummary(
+            requestedMode: libraryStore.playbackCDNPreference.title,
+            videoHost: hasEngineSource ? diag?.sourceVideoHost : variant?.videoURL?.host,
+            audioHost: hasEngineSource ? diag?.sourceAudioHost : variant?.audioURL?.host,
+            hasVideo: hasEngineSource ? diag?.sourceVideoHost != nil : variant?.videoURL != nil,
+            hasAudio: hasEngineSource ? diag?.sourceAudioHost != nil : variant?.audioURL != nil,
+            hasEngineSource: hasEngineSource, lastRelayMessage: relay)
+    }
+    private var refreshKey: PlaybackDiagnosticsRefreshKey {
+        let scope = PlaybackCDNRouteHealthScope.current()
+        return PlaybackDiagnosticsRefreshKey(
+            metricsID: diagnosticsStore.metricsID, variantID: variant?.id,
+            videoHost: routeSummary.videoHost, audioHost: routeSummary.audioHost,
+            networkClass: scope.networkClass, networkGeneration: max(scope.networkGeneration, networkRefreshGeneration),
+            protocolFamily: scope.protocolFamily)
     }
     private var currentHostSnapshot: PlaybackURLPreferenceSnapshot? {
-        guard let host = variant?.videoURL?.host?.lowercased() else { return nil }
+        guard loadedRefreshKey == refreshKey, let host = routeSummary.videoHost?.lowercased() else { return nil }
         return playbackURLPreferenceSnapshots.first { $0.host == host }
-            ?? PlaybackURLPreferenceStore.shared.snapshot(forHost: host)
     }
     private var currentHostRouteHealth: PlaybackCDNRouteHealthSummary? {
-        guard let host = variant?.videoURL?.host?.lowercased(), !host.isEmpty else { return nil }
+        guard loadedRefreshKey == refreshKey, let host = routeSummary.videoHost?.lowercased(), !host.isEmpty else { return nil }
         return cachedRouteHealthSummary?.host == host ? cachedRouteHealthSummary : nil
     }
     var body: some View {
         let env = PlaybackEnvironment.current
-        let refreshTaskID = "\(diagnosticsStore.metricsID)|\(variant?.id ?? "none")"
+        let refreshTaskID = refreshKey
         NavigationStack {
             Form {
+                startupOverviewSection
+                cdnSection
+                streamSection
                 Section {
-                    let isCopied = copiedMessage != nil
-                    Button(action: copyDiagnostics) {
-                        Label(
-                            PlaybackNetworkDiagnosticsPresentationPolicy.copyRowTitle(isCopied: isCopied),
-                            systemImage: isCopied ? "checkmark.circle.fill" : "doc.on.doc")
-                    }
-                    .tint(isCopied ? .green : appTintColor)
                     Button(action: probePlaybackCDN) {
                         HStack(spacing: 8) {
                             Label(isProbingPlaybackCDN ? "CDN 测速中" : "重新测速 CDN", systemImage: "speedometer")
@@ -424,20 +551,18 @@ struct PlaybackNetworkDiagnosticsSheet: View {
                     .disabled(isProbingPlaybackCDN)
                     if let probeMessage { Text(probeMessage).font(.caption).foregroundStyle(.secondary) }
                 }
-                cdnSection
-                hlsBridgeSection
                 loadingMetricsSection
-                resumeSection
-                streamSection
                 playerStatusSection
+                probeSection
                 baselineSection
+                resumeSection
+                shortPrefixHistorySection
+                hlsBridgeSection
                 Section("设备网络") {
-                    diagnosticRow("网络类型", env.networkClass.diagnosticTitle)
                     diagnosticRow("省电模式", env.isLowPowerModeEnabled ? "开启" : "关闭")
                     diagnosticRow("温控限制", env.isThermallyConstrained ? "已触发" : "未触发")
                     diagnosticRow("保守播放策略", env.shouldPreferConservativePlayback ? "启用" : "未启用")
                 }
-                probeSection
             }.appNativeSheetRootChrome(title: "网络诊断") {
                 if let splitSheetDismiss { splitSheetDismiss() } else { dismiss() }
             } trailing: {
@@ -452,83 +577,95 @@ struct PlaybackNetworkDiagnosticsSheet: View {
                     .accessibilityLabel(
                         PlaybackNetworkDiagnosticsPresentationPolicy.copyRowTitle(isCopied: isCopied))
                 }
-            }.task {
-                playbackURLPreferenceSnapshots = PlaybackURLPreferenceStore.shared.rankedSnapshots(limit: 8)
-                await refreshHLSBridgeSources()
-                cacheSummary = await ResourceCacheCenter.summary()
             }.task(id: refreshTaskID) { await refreshHLSBridgeSources() }.onChange(of: diagnosticsStore.metricsID) {
                 _, id in performanceObserver.updateContext(metricsID: id)
             }
+            .onReceive(NotificationCenter.default.publisher(for: .biliPlaybackNetworkClassDidChange)) { _ in
+                networkRefreshGeneration = NetworkPathSnapshot.shared.networkGeneration
+            }
         }.onDisappear {
+            historyRefreshToken = nil
             cancelPlaybackCDNProbe()
             copiedMessageTask?.cancel()
             copiedMessageTask = nil
             copiedMessageToken = nil
         }.onChange(of: diagnosticsStore.metricsID) { _, _ in cancelPlaybackCDNProbe() }
     }
+    private var startupOverviewSection: some View {
+        let summary = startupSummary
+        return Section {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("总首帧").font(.subheadline).foregroundStyle(.secondary)
+                Text(summary.totalText).font(.title.weight(.semibold)).monospacedDigit()
+                Text(PlaybackDiagnosticsStartupSummary.phaseNote)
+                    .font(.caption2).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            ForEach(summary.stageRows, id: \.0) { diagnosticRow($0.0, $0.1) }
+            diagnosticRow("取流来源", PlaybackNetworkDiagnosticFormat.playURLSourceTitle(diagnosticsStore.lastPlayURLSource))
+        } header: { Text("启动速度") }
+    }
     private var cdnSection: some View {
-        Section("CDN") {
-            diagnosticRow("当前使用", libraryStore.effectivePlaybackCDNPreference.title)
-            diagnosticRow("设置模式", libraryStore.playbackCDNPreference.title)
+        Section("播放线路") {
+            ForEach(routeSummary.rows, id: \.0) { diagnosticRow($0.0, $0.1) }
             diagnosticRow("网络协议", libraryStore.playbackNetworkAddressFamilyPreference.title)
+            diagnosticRow("网络类型", PlaybackEnvironment.current.networkClass.diagnosticTitle)
             if libraryStore.playbackCDNPreference == .automatic {
-                diagnosticRow("测速参考", libraryStore.automaticPlaybackCDNRecommendation?.title ?? "暂无可用推荐")
+                let hint = libraryStore.automaticPlaybackCDNHostHint()
+                diagnosticRow("测速提示（非实际线路）", hint.preference?.title ?? "暂无有效提示")
             }
-            if let snap = libraryStore.playbackCDNProbeSnapshotForCurrentContext {
-                diagnosticRow(
-                    "测速提示时效",
-                    PlaybackNetworkDiagnosticFormat.probeFreshnessSummary(
-                        snap, freshnessInterval: libraryStore.playbackCDNProbeRefreshInterval))
-            }
-            diagnosticRow("已选视频 Host", routeAttribution.selectedVideoText)
-            if variant?.audioURL != nil { diagnosticRow("已选音频 Host", routeAttribution.selectedAudioText) }
-            diagnosticRow("实际视频 CDN", routeAttribution.servingVideoText)
-            if variant?.audioURL != nil { diagnosticRow("实际音频 CDN", routeAttribution.servingAudioText) }
+            Text("已选线路为播放器请求的地址；实际 CDN 重定向尚未观测，测速结果不能代表实际线路。")
+                .font(.caption2).foregroundStyle(.secondary)
             if let routeHealth = currentHostRouteHealth {
                 diagnosticMultilineRow(
-                    PlaybackNetworkDiagnosticFormat.liveRouteHealthRowTitle,
+                    "当前线路健康（含传输验证）",
                     PlaybackNetworkDiagnosticFormat.routeHealthSummary(routeHealth))
             }
+        }
+    }
+    private var shortPrefixHistorySection: some View {
+        Section {
+          DisclosureGroup {
             if let currentHostSnapshot {
                 diagnosticMultilineRow(
                     PlaybackNetworkDiagnosticFormat.shortPrefixProbeHostRowTitle,
                     PlaybackNetworkDiagnosticFormat.playbackURLPreferenceSummary(currentHostSnapshot))
             }
-            if !playbackURLPreferenceSnapshots.isEmpty {
-                DisclosureGroup {
+            if loadedRefreshKey == refreshKey, !playbackURLPreferenceSnapshots.isEmpty {
                     Text(PlaybackNetworkDiagnosticFormat.shortPrefixProbeNoticeText)
                         .font(.caption2).foregroundStyle(.secondary).padding(.vertical, 2)
                     ForEach(playbackURLPreferenceSnapshots.prefix(6)) { snap in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 8) {
-                                Text(snap.host).font(.caption.monospaced()).lineLimit(1)
+                                Text(MPVDeclaredAutoRoutePlan.hostOnlyLabel(snap.host)).font(.caption.monospaced()).lineLimit(1)
                                 Spacer(minLength: 8)
                                 Text("\(snap.averageMilliseconds) ms").font(.caption.monospacedDigit()).foregroundStyle(
                                     .secondary)
                             }
-                            Text(PlaybackNetworkDiagnosticFormat.playbackURLPreferenceSummary(snap)).font(.caption2)
+                            Text(PlaybackNetworkDiagnosticFormat.playbackURLPreferenceSummary(snap))
+                                .font(.caption2).monospacedDigit()
                                 .foregroundStyle(snap.failureCount > 0 ? .orange : .secondary).lineLimit(2)
                         }.padding(.vertical, 3)
                     }
-                } label: {
-                    Label(PlaybackNetworkDiagnosticFormat.shortPrefixProbeSectionTitle, systemImage: "list.bullet.rectangle")
-                }
             }
+          } label: {
+              Label(PlaybackNetworkDiagnosticFormat.shortPrefixProbeSectionTitle, systemImage: "list.bullet.rectangle")
+          }
         }
     }
     @ViewBuilder private var hlsBridgeSection: some View {
         if variant?.audioURL != nil {
             Section {
+              DisclosureGroup {
                 Text(PlaybackNetworkDiagnosticFormat.historicalHLSBridgeNoticeText)
                     .font(.caption2).foregroundStyle(.secondary)
-                if hlsBridgeSourceSnapshots.isEmpty {
+                if loadedRefreshKey != refreshKey || hlsBridgeSourceSnapshots.isEmpty {
                     Text("暂无历史 HLSBridge 线路样本").font(.caption).foregroundStyle(.secondary)
                 } else {
                     ForEach(hlsBridgeSourceSnapshots.prefix(8)) { snap in
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 8) {
                                 Text("#\(snap.order)").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
-                                Text(snap.host).font(.caption.monospaced()).lineLimit(1)
+                                Text(MPVDeclaredAutoRoutePlan.hostOnlyLabel(snap.host)).font(.caption.monospaced()).lineLimit(1)
                                 Spacer(minLength: 8)
                                 if snap.isSessionAvoided { Text("避让").font(.caption2).foregroundStyle(.orange) }
                                 Text(snap.averageMilliseconds.map { "\($0) ms" } ?? "-").font(
@@ -538,30 +675,23 @@ struct PlaybackNetworkDiagnosticsSheet: View {
                             Text(
                                 PlaybackNetworkDiagnosticFormat.hlsBridgeSourceSummary(
                                     snap, lastUpdatedAt: hlsBridgeSourceUpdatedDates[snap.host.lowercased()])
-                            ).font(.caption2)
+                            ).font(.caption2).monospacedDigit()
                                 .foregroundStyle(snap.isSessionAvoided || snap.failureCount > 0 ? .orange : .secondary)
                                 .lineLimit(2)
                         }.padding(.vertical, 3)
                     }
                 }
-            } header: {
-                Text(PlaybackNetworkDiagnosticFormat.historicalHLSBridgeSectionTitle)
+              } label: {
+                  Text(PlaybackNetworkDiagnosticFormat.historicalHLSBridgeSectionTitle)
+              }
             }
         }
     }
     private var loadingMetricsSection: some View {
-        Section("加载耗时") {
-            diagnosticRow(
-                "视频详情",
-                PlaybackNetworkDiagnosticFormat.formattedMilliseconds(diagnosticsStore.detailLoadElapsedMilliseconds))
-            diagnosticRow(
-                "播放地址",
-                PlaybackNetworkDiagnosticFormat.formattedMilliseconds(diagnosticsStore.playURLElapsedMilliseconds))
+        Section("其他加载") {
             diagnosticRow(
                 "相关推荐",
                 PlaybackNetworkDiagnosticFormat.formattedMilliseconds(diagnosticsStore.relatedElapsedMilliseconds))
-            diagnosticRow(
-                "取流来源", PlaybackNetworkDiagnosticFormat.playURLSourceTitle(diagnosticsStore.lastPlayURLSource))
             if relatedStore.lastLoadTimedOut {
                 Label("相关推荐最近一次加载超时，已停止等待并保留主播放优先。", systemImage: "clock.badge.exclamationmark").font(.caption)
                     .foregroundStyle(.orange)
@@ -609,26 +739,24 @@ struct PlaybackNetworkDiagnosticsSheet: View {
         }
     }
     private var baselineSection: some View {
-        Section("性能基线") {
-            if let session = performanceObserver.session {
-                diagnosticRow(
-                    "总首帧", PlaybackNetworkDiagnosticFormat.formattedMilliseconds(session.firstFrameTotalMilliseconds))
-                diagnosticRow(
-                    "播放器首帧", PlaybackNetworkDiagnosticFormat.formattedMilliseconds(session.firstFramePlayerMilliseconds)
-                )
-                diagnosticRow(
-                    "取流耗时", PlaybackNetworkDiagnosticFormat.formattedMilliseconds(session.playURLMilliseconds))
+        Section {
+          DisclosureGroup("详细启动与恢复记录") {
+            if let session = currentSession {
                 diagnosticRow("取流来源", PlaybackNetworkDiagnosticFormat.startupPlayURLTitle(for: session))
-                diagnosticRow(
-                    "Prepare", PlaybackNetworkDiagnosticFormat.formattedMilliseconds(session.prepareMilliseconds))
                 diagnosticRow("启动档位", PlaybackNetworkDiagnosticFormat.startupQualityTitle(session.startupQuality))
                 diagnosticRow("目标档位", PlaybackNetworkDiagnosticFormat.startupQualityTitle(session.startupTargetQuality))
-                diagnosticRow("HLS Route", PlaybackNetworkDiagnosticFormat.startupRoutePlanTitle(for: session))
+                if session.startupRoutePlanState != nil {
+                    diagnosticRow("HLS Route", PlaybackNetworkDiagnosticFormat.startupRoutePlanTitle(for: session))
+                }
                 if session.startupRoutePrebuildState != nil {
                     diagnosticRow("Route 预构建", PlaybackNetworkDiagnosticFormat.startupRoutePrebuildTitle(for: session))
                 }
-                diagnosticRow("启动包", PlaybackNetworkDiagnosticFormat.startupPackageTitle(for: session))
-                diagnosticRow("首片预热", PlaybackNetworkDiagnosticFormat.startupRangeWarmTitle(for: session))
+                if session.startupPackageRoutePlanState != nil || session.startupPackageRangeState != nil {
+                    diagnosticRow("启动包", PlaybackNetworkDiagnosticFormat.startupPackageTitle(for: session))
+                }
+                if session.startupRangeWarmState != nil || session.startupPackageRangeState != nil {
+                    diagnosticRow("首片预热", PlaybackNetworkDiagnosticFormat.startupRangeWarmTitle(for: session))
+                }
                 optionalMultilineRow("播放反馈", session.networkMessage)
                 optionalMultilineRow("首帧分段", session.startupBreakdownMessage)
                 optionalMultilineRow("HLS 启动请求", session.hlsStartupMessage)
@@ -683,12 +811,14 @@ struct PlaybackNetworkDiagnosticsSheet: View {
             } else {
                 Text("正在读取缓存基线...").font(.caption).foregroundStyle(.secondary)
             }
+          }
         }
     }
     private var probeSection: some View {
         let minutes = libraryStore.playbackCDNProbeRefreshIntervalMinutes
         let intervalTitle = (minutes >= 60 && minutes.isMultiple(of: 60)) ? "\(minutes / 60) 小时" : "\(minutes) 分钟"
-        return Section("最近测速") {
+        return Section {
+          DisclosureGroup("最近测速（非播放实测）") {
             if let snapshot = libraryStore.playbackCDNProbeSnapshotForCurrentContext {
                 let isExpired = snapshot.isExpired(freshnessInterval: libraryStore.playbackCDNProbeRefreshInterval)
                 diagnosticRow("测速时间", snapshot.probedAt.formatted(date: .abbreviated, time: .shortened))
@@ -730,7 +860,7 @@ struct PlaybackNetworkDiagnosticsSheet: View {
                                     if let http = result.httpStatusTitle { Text(http) }
                                     if result.hostWasRewritten { Text("已重写 Host") }
                                     if result.isWeakReference { Text("弱参考") }
-                                }.font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                                }.font(.caption2).monospacedDigit().foregroundStyle(.secondary).lineLimit(2)
                                 if let probedHost = result.probedHost {
                                     Text(
                                         [probedHost, result.probePathDescription].compactMap { $0 }.joined(
@@ -752,6 +882,7 @@ struct PlaybackNetworkDiagnosticsSheet: View {
                 ContentUnavailableView(
                     "暂无 CDN 测速结果", systemImage: "network.slash", description: Text("进入我的页面执行一次 CDN 测速后，这里会显示推荐节点和延迟。"))
             }
+          }
         }
     }
     private var diagnosticsText: String {
@@ -760,15 +891,17 @@ struct PlaybackNetworkDiagnosticsSheet: View {
         let compat = CellularBiliTrafficCompatibility.currentState
         let srcDiag = player?.engineDiagnostics
         let resume = diagnosticsStore.resumeDiagnostics
+        let startup = startupSummary
         var lines = [
             "播放器网络诊断", "视频：\(diagnosticsStore.videoTitle)", "BVID：\(diagnosticsStore.metricsID)",
-            "当前 CDN：\(libraryStore.effectivePlaybackCDNPreference.title)",
-            "CDN 设置：\(libraryStore.playbackCDNPreference.title)",
+            "总首帧：\(startup.totalText)",
+            PlaybackDiagnosticsStartupSummary.phaseNote,
+        ]
+        lines += startup.stageRows.map { "\($0.0)：\($0.1)" }
+        lines += routeSummary.rows.map { "\($0.0)：\($0.1)" }
+        lines += [
+            "实际 CDN：未观测重定向",
             "网络协议：\(libraryStore.playbackNetworkAddressFamilyPreference.title)",
-            "已选视频 Host：\(routeAttribution.selectedVideoText)",
-            "已选音频 Host：\(variant?.audioURL == nil ? "未获取" : routeAttribution.selectedAudioText)",
-            "实际视频 CDN：\(routeAttribution.servingVideoText)",
-            "实际音频 CDN：\(variant?.audioURL == nil ? "无音频流" : routeAttribution.servingAudioText)",
             "蜂窝网络线路策略：\(compat.userFacingStatus)；不代表运营商套餐免流承诺",
             "媒体域名归类：\(CellularBiliTrafficCompatibility.sourceHostSummary(videoHost: srcDiag?.sourceVideoHost, audioHost: srcDiag?.sourceAudioHost))",
         ]
@@ -779,12 +912,9 @@ struct PlaybackNetworkDiagnosticsSheet: View {
         {
             lines.append("外部媒体线路：当前使用，可能是没有 B站候选或播放兜底；请以运营商账单为准。")
         }
-        if let host = variant?.videoURL?.host?.lowercased(), !host.isEmpty {
-            let routeHealth =
-                currentHostRouteHealth
-                ?? PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: PlaybackCDNRouteHealthScope.current())
+        if let routeHealth = currentHostRouteHealth {
             lines.append(
-                "\(PlaybackNetworkDiagnosticFormat.liveRouteHealthRowTitle)：\(PlaybackNetworkDiagnosticFormat.routeHealthSummary(routeHealth))"
+                "当前线路健康（含传输验证）：\(PlaybackNetworkDiagnosticFormat.routeHealthSummary(routeHealth))"
             )
         }
         if let currentHostSnapshot {
@@ -792,16 +922,16 @@ struct PlaybackNetworkDiagnosticsSheet: View {
                 "\(PlaybackNetworkDiagnosticFormat.shortPrefixProbeHostRowTitle)：\(PlaybackNetworkDiagnosticFormat.playbackURLPreferenceSummary(currentHostSnapshot))"
             )
         }
-        if !playbackURLPreferenceSnapshots.isEmpty {
+        if loadedRefreshKey == refreshKey, !playbackURLPreferenceSnapshots.isEmpty {
             lines.append("\(PlaybackNetworkDiagnosticFormat.shortPrefixProbeSectionTitle)：")
             lines += playbackURLPreferenceSnapshots.prefix(6).map {
-                "  \($0.host) · \(PlaybackNetworkDiagnosticFormat.playbackURLPreferenceSummary($0))"
+                "  \(MPVDeclaredAutoRoutePlan.hostOnlyLabel($0.host)) · \(PlaybackNetworkDiagnosticFormat.playbackURLPreferenceSummary($0))"
             }
         }
-        if !hlsBridgeSourceSnapshots.isEmpty {
+        if loadedRefreshKey == refreshKey, !hlsBridgeSourceSnapshots.isEmpty {
             lines.append("\(PlaybackNetworkDiagnosticFormat.historicalHLSBridgeSectionTitle)（HLSSourceScores-v2，非当前 MPV 实时长流）：")
             lines += hlsBridgeSourceSnapshots.prefix(8).map {
-                "  #\($0.order) \($0.host) · \(PlaybackNetworkDiagnosticFormat.hlsBridgeSourceSummary($0, lastUpdatedAt: hlsBridgeSourceUpdatedDates[$0.host.lowercased()]))"
+                "  #\($0.order) \(MPVDeclaredAutoRoutePlan.hostOnlyLabel($0.host)) · \(PlaybackNetworkDiagnosticFormat.hlsBridgeSourceSummary($0, lastUpdatedAt: hlsBridgeSourceUpdatedDates[$0.host.lowercased()]))"
             }
         }
         lines += [
@@ -810,30 +940,30 @@ struct PlaybackNetworkDiagnosticsSheet: View {
             "分辨率：\(PlaybackNetworkDiagnosticFormat.nilIfEmpty(variant?.resolution) ?? "未知")",
             "帧率：\(PlaybackNetworkDiagnosticFormat.frameRateTitle(for: variant))",
             "带宽：\(PlaybackNetworkDiagnosticFormat.bandwidthTitle(for: variant))",
-            "视频详情耗时：\(PlaybackNetworkDiagnosticFormat.formattedMilliseconds(diagnosticsStore.detailLoadElapsedMilliseconds))",
-            "播放地址耗时：\(PlaybackNetworkDiagnosticFormat.formattedMilliseconds(diagnosticsStore.playURLElapsedMilliseconds))",
             "相关推荐耗时：\(PlaybackNetworkDiagnosticFormat.formattedMilliseconds(diagnosticsStore.relatedElapsedMilliseconds))",
             "取流来源：\(PlaybackNetworkDiagnosticFormat.playURLSourceTitle(diagnosticsStore.lastPlayURLSource))",
             "续播来源：\(resume.sourceTitle)",
             "续播目标：\(PlaybackNetworkDiagnosticFormat.formattedResumeTime(resume.targetTime))",
             "续播 CID：\(resume.cid.map(String.init) ?? "未确定")", "续播状态：\(resume.statusTitle)", "续播原因：\(resume.reason)",
         ]
-        if let s = performanceObserver.session {
+        if let s = currentSession {
             lines += [
-                "总首帧：\(PlaybackNetworkDiagnosticFormat.formattedMilliseconds(s.firstFrameTotalMilliseconds))",
-                "播放器首帧：\(PlaybackNetworkDiagnosticFormat.formattedMilliseconds(s.firstFramePlayerMilliseconds))",
                 "启动取流来源：\(PlaybackNetworkDiagnosticFormat.startupPlayURLTitle(for: s))",
                 "启动档位：\(PlaybackNetworkDiagnosticFormat.startupQualityTitle(s.startupQuality))",
                 "目标档位：\(PlaybackNetworkDiagnosticFormat.startupQualityTitle(s.startupTargetQuality))",
-                "PiliPlus 风格 AV1 取流：已启用", "HLS Route：\(PlaybackNetworkDiagnosticFormat.startupRoutePlanTitle(for: s))",
             ]
+            if s.startupRoutePlanState != nil {
+                lines.append("HLS Route：\(PlaybackNetworkDiagnosticFormat.startupRoutePlanTitle(for: s))")
+            }
             if s.startupRoutePrebuildState != nil {
                 lines.append("Route 预构建：\(PlaybackNetworkDiagnosticFormat.startupRoutePrebuildTitle(for: s))")
             }
-            lines += [
-                "启动包：\(PlaybackNetworkDiagnosticFormat.startupPackageTitle(for: s))",
-                "首片预热：\(PlaybackNetworkDiagnosticFormat.startupRangeWarmTitle(for: s))",
-            ]
+            if s.startupPackageRoutePlanState != nil || s.startupPackageRangeState != nil {
+                lines.append("启动包：\(PlaybackNetworkDiagnosticFormat.startupPackageTitle(for: s))")
+            }
+            if s.startupRangeWarmState != nil || s.startupPackageRangeState != nil {
+                lines.append("首片预热：\(PlaybackNetworkDiagnosticFormat.startupRangeWarmTitle(for: s))")
+            }
             for (k, v) in [
                 ("首帧调度", s.startupSchedulerMessage), ("播放反馈", s.networkMessage), ("首帧分段", s.startupBreakdownMessage),
                 ("启动阶段空档", s.startupGapMessage), ("HLS 启动请求", s.hlsStartupMessage), ("启动决策", s.startupDecisionMessage),
@@ -866,7 +996,7 @@ struct PlaybackNetworkDiagnosticsSheet: View {
                 ("最近播放恢复", s.playbackRecoveryMessage), ("最近倍速", s.speedBoostMessage),
             ] { addOpt(k, v) }
         }
-        if let c = cacheSummary {
+        if loadedRefreshKey == refreshKey, let c = cacheSummary {
             lines += [
                 "API SWR 缓存：\(c.apiMemory.count) 条，\(PlaybackNetworkDiagnosticFormat.formattedBytes(c.apiMemory.estimatedBytes))",
                 "API SWR 命中：fresh \(c.apiMemory.hits)，stale \(c.apiMemory.staleHits)，miss \(c.apiMemory.misses)",
@@ -891,12 +1021,10 @@ struct PlaybackNetworkDiagnosticsSheet: View {
             lines += ["实际编码：未知", "请求硬解：未知", "硬解兼容：未知", "异步硬解：未知"]
         }
         lines += [
-            "准备耗时：\(PlaybackNetworkDiagnosticFormat.formattedMilliseconds(player?.prepareElapsedMilliseconds))",
-            "首帧耗时：\(PlaybackNetworkDiagnosticFormat.formattedMilliseconds(player?.firstFrameElapsedMilliseconds))",
-            "缓冲次数：\(player?.bufferingCount ?? 0)",
+            "缓冲次数：\(player.map { String($0.bufferingCount) } ?? "未记录")",
             "最近缓冲：\(PlaybackNetworkDiagnosticFormat.formattedMilliseconds(player?.lastBufferingElapsedMilliseconds))",
             "网络类型：\(env.networkClass.diagnosticTitle)", "省电模式：\(env.isLowPowerModeEnabled ? "开启" : "关闭")",
-            "温控限制：\(env.isThermallyConstrained ? "已触发" : "未触发")", "AVPlayer 启动链路优化：已启用", "PiliPlus 风格 AV1 取流：已启用",
+            "温控限制：\(env.isThermallyConstrained ? "已触发" : "未触发")",
         ]
         if let snap = libraryStore.playbackCDNProbeSnapshotForCurrentContext {
             lines += [
@@ -904,7 +1032,6 @@ struct PlaybackNetworkDiagnosticsSheet: View {
                 "测速提示时效：\(PlaybackNetworkDiagnosticFormat.probeFreshnessSummary(snap, freshnessInterval: libraryStore.playbackCDNProbeRefreshInterval))",
                 "测速参考：\(snap.recommendedPreference?.title ?? "暂无参考")",
                 "测速模式：\(snap.isWeakReferenceOnly ? "Host 裸探测弱参考" : "真实播放 URL 优先")",
-                "测速是否过期：\(snap.isExpired(freshnessInterval: libraryStore.playbackCDNProbeRefreshInterval) ? "是" : "否")",
             ]
             if snap.isWeakReferenceOnly { lines.append("测速说明：403/959 表示 CDN 拒绝裸探测，不代表真实播放失败；弱参考不会更新自动推荐。") }
             lines.append("测速结果：")
@@ -937,7 +1064,7 @@ struct PlaybackNetworkDiagnosticsSheet: View {
         let token = UUID()
         let metricsID = diagnosticsStore.metricsID
         let family = libraryStore.playbackNetworkAddressFamilyPreference
-        let probeContext = libraryStore.beginPlaybackCDNProbe()
+        let probeToken = libraryStore.beginPlaybackCDNProbeAttempt()
         var probeURLs: [URL] = []
         var seen = Set<String>()
         for url in [variant?.videoURL, variant?.audioURL].compactMap({ $0 })
@@ -964,15 +1091,28 @@ struct PlaybackNetworkDiagnosticsSheet: View {
             }
             guard !Task.isCancelled, playbackCDNProbeToken == token, diagnosticsStore.metricsID == metricsID
             else { return }
-            guard libraryStore.isPlaybackCDNProbeContextCurrent(probeContext) else {
+            guard libraryStore.isPlaybackCDNProbeAttemptCurrent(probeToken) else {
                 probeMessage = "网络或协议设置已改变，请重新测速。"
                 return
             }
-            libraryStore.setPlaybackCDNProbeSnapshot(snapshot, context: probeContext)
+            guard libraryStore.commitPlaybackCDNProbeSnapshot(snapshot, token: probeToken) else {
+                probeMessage = "网络或协议设置已改变，请重新测速。"
+                return
+            }
             if let recommended { libraryStore.setPlaybackCDNPreference(recommended) }
             probeMessage = message
             AccessibilityNotification.Announcement(message).post()
-            playbackURLPreferenceSnapshots = PlaybackURLPreferenceStore.shared.rankedSnapshots(limit: 8)
+            let capturedRefreshKey = refreshKey
+            let loadedRanked = await Task.detached(priority: .utility) {
+                PlaybackURLPreferenceStore.shared.rankedSnapshots(limit: 8)
+            }.value
+            guard !Task.isCancelled,
+                  playbackCDNProbeToken == token,
+                  diagnosticsStore.metricsID == metricsID,
+                  loadedRefreshKey == capturedRefreshKey,
+                  refreshKey == capturedRefreshKey
+            else { return }
+            playbackURLPreferenceSnapshots = loadedRanked
         }
     }
     private func cancelPlaybackCDNProbe() {
@@ -982,9 +1122,17 @@ struct PlaybackNetworkDiagnosticsSheet: View {
         isProbingPlaybackCDN = false
     }
     private func refreshHLSBridgeSources() async {
+        let key = refreshKey
+        let token = UUID()
+        historyRefreshToken = token
+        loadedRefreshKey = nil
         let networkKey = PlaybackEnvironment.current.networkClass.performanceSampleKey
-        let host = variant?.videoURL?.host?.lowercased()
+        let host = key.videoHost?.lowercased()
         let scope = PlaybackCDNRouteHealthScope.current()
+        let capturedVariant = variant
+        let urls = ([capturedVariant?.videoURL] + (capturedVariant?.videoStream?.backupPlayURLs ?? [])
+            + [capturedVariant?.audioURL] + (capturedVariant?.audioStream?.backupPlayURLs ?? []))
+            .compactMap { $0 }.removingDuplicates()
         async let scoreDates = Task.detached(priority: .utility) {
             PlaybackNetworkDiagnosticFormat.loadHLSBridgeSourceScoreDates(networkKey: networkKey)
         }.value
@@ -992,21 +1140,21 @@ struct PlaybackNetworkDiagnosticsSheet: View {
             guard let host, !host.isEmpty else { return nil }
             return PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope)
         }.value
-        let (loadedDates, loadedHealth) = await (scoreDates, routeHealth)
+        async let ranked = Task.detached(priority: .utility) {
+            PlaybackURLPreferenceStore.shared.rankedSnapshots(limit: 8)
+        }.value
+        async let cache = ResourceCacheCenter.summary()
+        let hls = urls.isEmpty ? [] : await LocalHLSBridge.sourceDiagnostics(for: urls)
+        let (loadedDates, loadedHealth, loadedRanked, loadedCache) = await (scoreDates, routeHealth, ranked, cache)
+        guard !Task.isCancelled,
+              PlaybackDiagnosticsRefreshKey.acceptsCompletion(
+                captured: key, current: refreshKey, token: token, currentToken: historyRefreshToken)
+        else { return }
         hlsBridgeSourceUpdatedDates = loadedDates
         cachedRouteHealthSummary = loadedHealth
-        guard let variant else {
-            hlsBridgeSourceSnapshots = []
-            return
-        }
-        let cdn = libraryStore.effectivePlaybackCDNPreference
-        var urls: [URL] = []
-        var seen = Set<URL>()
-        for url
-            in ([variant.videoURL] + (variant.videoStream?.backupPlayURLs(cdnPreference: cdn) ?? []) + [
-                variant.audioURL
-            ] + (variant.audioStream?.backupPlayURLs(cdnPreference: cdn) ?? [])).compactMap({ $0 })
-        where seen.insert(url).inserted { urls.append(url) }
-        hlsBridgeSourceSnapshots = urls.isEmpty ? [] : await LocalHLSBridge.sourceDiagnostics(for: urls)
+        hlsBridgeSourceSnapshots = hls
+        playbackURLPreferenceSnapshots = loadedRanked
+        cacheSummary = loadedCache
+        loadedRefreshKey = key
     }
 }

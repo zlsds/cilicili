@@ -617,6 +617,23 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     nonisolated static let supportedRecommendMinimumLikeRatios = [0, 1, 2, 3, 4]
     private static let maxStoredPlaybackProgressCount = 240
     private static let maxStoredPGCIdentityCount = 400
+    private struct LiveProbeSnapshotRecord {
+        let contextKey: String
+        let networkGeneration: UInt64
+        let accountScope: String
+        let settingsConfigToken: String
+        let monotonicCompletionID: UInt64
+        let snapshot: PlaybackCDNProbeSnapshot
+    }
+    private let networkGenerationProvider: () -> UInt64
+    private var lastObservedNetworkGeneration: UInt64
+    private var networkTransitionCancellable: AnyCancellable?
+    private var playbackCDNProbeSessionScopeToken = "unbound"
+    private(set) var activeProbeHint: ActiveProbeHint?
+    private var liveProbeSnapshotRecord: LiveProbeSnapshotRecord?
+    private var nextProbeIssueID: UInt64 = 0
+    private var highestCommittedProbeID: UInt64 = 0
+    private var nextProbeCompletionID: UInt64 = 0
     private var playbackCDNProbeSnapshotsByContext: [String: PlaybackCDNProbeSnapshot] = [:]
     private var playbackCDNProbeEpochGate = PlaybackCDNProbeEpochGate()
     private var playbackProgressByBVID: [String: StoredPlaybackProgress] = [:]
@@ -682,8 +699,13 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let coldLaunchMigrationVersionKey = "cc.bili.coldLaunchMigrationVersion.v1"
     private static let currentColdLaunchMigrationVersion = 2
     private(set) var didSkipColdLaunchMigrationOnInit = false
-    init(userDefaults: UserDefaults = .standard) {
+    init(
+        userDefaults: UserDefaults = .standard,
+        networkGenerationProvider: @escaping () -> UInt64 = { NetworkPathSnapshot.shared.networkGeneration }
+    ) {
         self.userDefaults = userDefaults
+        self.networkGenerationProvider = networkGenerationProvider
+        self.lastObservedNetworkGeneration = networkGenerationProvider()
         self.playbackProgressStorage = PlaybackProgressStorage(defaults: userDefaults,
             key: Self.playbackProgressByBVIDKey)
         self.videoCodecPreference = VideoCodecPreference.stored(in: userDefaults)
@@ -691,6 +713,19 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         loadPreferencesFromDefaults(settleClarityMigration: true, skipCodecPreferenceRead: true)
         loadProbeSnapshotsOnInit()
         syncThreadSafeRequestSettings()
+        networkTransitionCancellable = NotificationCenter.default
+            .publisher(for: .biliPlaybackNetworkClassDidChange)
+            .sink { [weak self] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handlePlaybackNetworkTransition()
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.handlePlaybackNetworkTransition()
+                    }
+                }
+            }
     }
     func reloadPreferencesFromUserDefaults() {
         loadPreferencesFromDefaults(settleClarityMigration: false, skipCodecPreferenceRead: false)
@@ -1163,17 +1198,23 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         userDefaults.set(normalized ?? 0, forKey: Self.cellularPreferredLiveQualityKey)
     }
     func setPlaybackStreamSourcePreference(_ preference: PlaybackStreamSourcePreference) {
+        let changed = playbackStreamSourcePreference != preference
         storeRaw(\.playbackStreamSourcePreference, preference, key: Self.playbackStreamSourcePreferenceKey)
+        if changed { invalidateActiveProbeHintAndEpoch() }
     }
     func setVideoCodecPreference(_ preference: VideoCodecPreference) {
         let resolved = preference.resolvedForCurrentDevice
+        let changed = videoCodecPreference != resolved
         videoCodecPreference = resolved
         userDefaults.set(resolved.rawValue, forKey: Self.videoCodecPreferenceKey)
         PlayerSettings.shared.reload()
+        if changed { invalidateActiveProbeHintAndEpoch() }
     }
     func setForceHardwareDecodeEnabled(_ isEnabled: Bool) {
+        let changed = forceHardwareDecodeEnabled != isEnabled
         store(\.forceHardwareDecodeEnabled, isEnabled, key: Self.forceHardwareDecodeKey)
         PlayerSettings.shared.reload()
+        if changed { invalidateActiveProbeHintAndEpoch() }
     }
     func setPlaybackEnginePreference(_ preference: PlaybackEnginePreference) {
         storeRaw(\.playbackEnginePreference, preference, key: Self.playbackEnginePreferenceKey)
@@ -1189,8 +1230,10 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         storeRaw(\.homeRecommendFeedSourcePreference, preference, key: Self.homeRecommendFeedSourcePreferenceKey)
     }
     func setPlaybackCDNPreference(_ preference: PlaybackCDNPreference) {
+        let changed = playbackCDNPreference != preference
         playbackCDNPreference = preference
         userDefaults.set(preference.rawValue, forKey: Self.playbackCDNPreferenceKey)
+        if changed { invalidateActiveProbeHintAndEpoch() }
     }
     func setPlaybackCustomCDNHost(_ host: String?) {
         let normalizedHost = PlaybackCDNPreference.normalizedCustomHost(host)
@@ -1244,59 +1287,177 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             recommendation: playbackCDNRecommendation(allowExpired: true),
             scope: .current())
     }
-    /// Read-only fresh probe hint strictly for MPV `.automatic` declared-only route selection.
-    /// Expired or degraded probe results never force-lock host selection.
+    var currentPlaybackCDNProbeAccountScope: String {
+        "\(guestModeEnabled ? "guest" : "acct")|\(multiAccountEnabled ? 1 : 0)|\(playbackCDNProbeSessionScopeToken)"
+    }
+    var currentPlaybackCDNProbeSettingsConfigToken: String {
+        [
+            playbackCDNPreference.cacheKey,
+            playbackNetworkAddressFamilyPreference.rawValue,
+            playbackStreamSourcePreference.rawValue,
+            videoCodecPreference.rawValue,
+            forceHardwareDecodeEnabled ? "hw1" : "hw0",
+        ].joined(separator: "|")
+    }
+    func updatePlaybackCDNProbeAccountScope(_ accountScope: String) {
+        updatePlaybackCDNProbeSessionScope(accountScope)
+    }
+    func updatePlaybackCDNProbeSessionScope(_ token: String) {
+        let normalized = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let next = normalized.isEmpty ? "unbound" : normalized
+        guard playbackCDNProbeSessionScopeToken != next else { return }
+        playbackCDNProbeSessionScopeToken = next
+        invalidateActiveProbeHintAndEpoch()
+    }
+    func invalidateActiveProbeHint() {
+        invalidateActiveProbeHintAndEpoch()
+    }
+    func handlePlaybackNetworkTransition() {
+        lastObservedNetworkGeneration = currentNetworkGeneration()
+        invalidateActiveProbeHintAndEpoch()
+        let currentSnapshot = playbackCDNProbeSnapshotsByContext[currentPlaybackCDNProbeContextKey]
+        if playbackCDNProbeSnapshot != currentSnapshot { playbackCDNProbeSnapshot = currentSnapshot }
+    }
+    func activePlaybackCDNProbeHint(now: Date = Date()) -> ActiveProbeHint? {
+        invalidateActiveProbeHintIfContextChanged()
+        guard let hint = activeProbeHint,
+              hint.matches(
+                contextKey: currentPlaybackCDNProbeContextKey,
+                networkGeneration: currentNetworkGeneration(),
+                accountScope: currentPlaybackCDNProbeAccountScope,
+                settingsConfigToken: currentPlaybackCDNProbeSettingsConfigToken),
+              hint.isVerifiedRealURL,
+              hint.isFresh(at: now, freshnessInterval: playbackCDNProbeRefreshInterval)
+        else { return nil }
+        return hint
+    }
+    /// Read-only live in-memory probe hint strictly for MPV `.automatic` declared-only route selection.
+    /// Persisted `class|family` snapshots are historical/display-only and are never promoted here.
     func automaticPlaybackCDNHostHint(now: Date = Date()) -> MPVDeclaredAutoHostHint {
-        guard let snapshot = playbackCDNProbeSnapshotForCurrentContext else {
+        invalidateActiveProbeHintIfContextChanged()
+        guard let hint = activeProbeHint else {
             return .none
         }
-        let snapshotAge = max(0, now.timeIntervalSince(snapshot.probedAt))
-        guard !snapshot.isExpired(now: now, freshnessInterval: playbackCDNProbeRefreshInterval) else {
-            return MPVDeclaredAutoHostHint(preference: nil, isFresh: false, ageSeconds: snapshotAge)
+        let resolved = hint.declaredAutoHostHint(
+            now: now, freshnessInterval: playbackCDNProbeRefreshInterval)
+        guard resolved.isFresh, resolved.isVerifiedRealURL, let pref = resolved.preference else {
+            return resolved
         }
-        let fresh = snapshot.freshActionableResults(at: now)
-        let winningResult: PlaybackCDNProbeResult?
-        if let recommended = snapshot.recommendedPreference,
-           let matched = fresh.first(where: { $0.preference == recommended })
+        if let host = pref.host,
+           PlaybackCDNRouteHealthStore.shared.hasDegradedServingEvidence(
+            host: host, scope: currentRouteHealthScope(), now: now)
         {
-            winningResult = matched
-        } else {
-            winningResult = fresh.first
+            return MPVDeclaredAutoHostHint(
+                preference: nil, isFresh: true, ageSeconds: resolved.ageSeconds, isVerifiedRealURL: true)
         }
-        guard let result = winningResult, result.preference != .automatic else {
-            return MPVDeclaredAutoHostHint(preference: nil, isFresh: true, ageSeconds: snapshotAge)
-        }
-        let age = max(0, now.timeIntervalSince(result.verifiedAt ?? snapshot.probedAt))
-        if let host = result.preference.host,
-           PlaybackCDNRouteHealthStore.shared.hasDegradedServingEvidence(host: host, scope: .current(), now: now)
-        {
-            return MPVDeclaredAutoHostHint(preference: nil, isFresh: true, ageSeconds: age)
-        }
-        return MPVDeclaredAutoHostHint(preference: result.preference, isFresh: true, ageSeconds: age)
+        return resolved
     }
-    func beginPlaybackCDNProbe() -> PlaybackCDNProbeContext {
-        playbackCDNProbeEpochGate.makeContext(
-            contextKey: currentPlaybackCDNProbeContextKey,
-            networkGeneration: NetworkPathSnapshot.shared.networkGeneration)
+    func beginPlaybackCDNProbeAttempt() -> PlaybackCDNProbeAttemptToken {
+        invalidateActiveProbeHintIfContextChanged()
+        let contextKey = currentPlaybackCDNProbeContextKey
+        let generation = currentNetworkGeneration()
+        let accountScope = currentPlaybackCDNProbeAccountScope
+        let settingsToken = currentPlaybackCDNProbeSettingsConfigToken
+        let context = playbackCDNProbeEpochGate.makeContext(
+            contextKey: contextKey,
+            networkGeneration: generation)
+        let issueID = allocateProbeIssueID()
+        return PlaybackCDNProbeAttemptToken(
+            context: context,
+            capturedContextKey: contextKey,
+            networkGeneration: generation,
+            accountScope: accountScope,
+            settingsConfigToken: settingsToken,
+            monotonicIssueID: issueID)
     }
-    func isPlaybackCDNProbeContextCurrent(_ context: PlaybackCDNProbeContext) -> Bool {
-        playbackCDNProbeEpochGate.accepts(
-            context, currentContextKey: currentPlaybackCDNProbeContextKey,
-            currentNetworkGeneration: NetworkPathSnapshot.shared.networkGeneration)
+    func isPlaybackCDNProbeAttemptCurrent(_ token: PlaybackCDNProbeAttemptToken) -> Bool {
+        invalidateActiveProbeHintIfContextChanged()
+        let contextKey = currentPlaybackCDNProbeContextKey
+        let generation = currentNetworkGeneration()
+        let accountScope = currentPlaybackCDNProbeAccountScope
+        let settingsToken = currentPlaybackCDNProbeSettingsConfigToken
+        return playbackCDNProbeEpochGate.accepts(
+            token.context,
+            currentContextKey: contextKey,
+            currentNetworkGeneration: generation)
+            && token.capturedContextKey == contextKey
+            && token.networkGeneration == generation
+            && token.accountScope == accountScope
+            && token.settingsConfigToken == settingsToken
+            && token.monotonicIssueID > highestCommittedProbeID
     }
     @discardableResult
-    func setPlaybackCDNProbeSnapshot(
-        _ snapshot: PlaybackCDNProbeSnapshot?, context: PlaybackCDNProbeContext? = nil
+    func commitPlaybackCDNProbeSnapshot(
+        _ snapshot: PlaybackCDNProbeSnapshot?,
+        displaySnapshot: PlaybackCDNProbeSnapshot? = nil,
+        token: PlaybackCDNProbeAttemptToken
     ) -> Bool {
-        if let context, !isPlaybackCDNProbeContextCurrent(context) { return false }
-        let contextKey = context?.contextKey ?? currentPlaybackCDNProbeContextKey
-        let previousSnapshot = playbackCDNProbeSnapshotsByContext[contextKey]
-        let stabilized = playbackCDNPreference == .automatic
-            ? snapshot?.stabilizedRecommendation(previous: previousSnapshot)
+        guard isPlaybackCDNProbeAttemptCurrent(token) else { return false }
+        return applyPlaybackCDNProbeSnapshot(
+            snapshot,
+            displaySnapshot: displaySnapshot,
+            contextKey: token.capturedContextKey,
+            networkGeneration: token.networkGeneration,
+            accountScope: token.accountScope,
+            settingsConfigToken: token.settingsConfigToken,
+            issueID: token.monotonicIssueID)
+    }
+    private func applyPlaybackCDNProbeSnapshot(
+        _ snapshot: PlaybackCDNProbeSnapshot?,
+        displaySnapshot: PlaybackCDNProbeSnapshot? = nil,
+        contextKey: String,
+        networkGeneration: UInt64,
+        accountScope: String,
+        settingsConfigToken: String,
+        issueID: UInt64
+    ) -> Bool {
+        guard issueID > highestCommittedProbeID else { return false }
+        highestCommittedProbeID = issueID
+        // Never stabilize a live probe completion against disk-rehydrated historical snapshots.
+        let previousLiveSnapshot: PlaybackCDNProbeSnapshot?
+        if let existing = liveProbeSnapshotRecord,
+           existing.contextKey == contextKey,
+           existing.networkGeneration == networkGeneration,
+           existing.accountScope == accountScope,
+           existing.settingsConfigToken == settingsConfigToken
+        {
+            previousLiveSnapshot = existing.snapshot
+        } else {
+            previousLiveSnapshot = nil
+        }
+        let stabilizedRaw = playbackCDNPreference == .automatic
+            ? snapshot?.stabilizedRecommendation(previous: previousLiveSnapshot)
             : snapshot
-        playbackCDNProbeSnapshot = stabilized
-        playbackCDNProbeSnapshotsByContext[contextKey] = stabilized
-        let snapshotToPersist = stabilized
+        if let stabilizedRaw {
+            nextProbeCompletionID &+= 1
+            let completionID = nextProbeCompletionID
+            liveProbeSnapshotRecord = LiveProbeSnapshotRecord(
+                contextKey: contextKey,
+                networkGeneration: networkGeneration,
+                accountScope: accountScope,
+                settingsConfigToken: settingsConfigToken,
+                monotonicCompletionID: completionID,
+                snapshot: stabilizedRaw)
+            if let nextHint = makeActiveProbeHint(
+                from: stabilizedRaw,
+                contextKey: contextKey,
+                networkGeneration: networkGeneration,
+                accountScope: accountScope,
+                settingsConfigToken: settingsConfigToken,
+                completionID: completionID)
+            {
+                activeProbeHint = nextHint
+            } else if stabilizedRaw.results.contains(where: { $0.probeMode == .realPlaybackURL }) {
+                activeProbeHint = nil
+            }
+        } else {
+            liveProbeSnapshotRecord = nil
+            activeProbeHint = nil
+        }
+        let persistedSnapshot = snapshot == nil ? nil : (displaySnapshot ?? stabilizedRaw)
+        playbackCDNProbeSnapshot = persistedSnapshot
+        playbackCDNProbeSnapshotsByContext[contextKey] = persistedSnapshot
+        let snapshotToPersist = persistedSnapshot
         let snapshotsByContextToPersist = playbackCDNProbeSnapshotsByContext
         nonisolated(unsafe) let defaults = userDefaults
         let snapshotKey = Self.playbackCDNProbeSnapshotKey
@@ -1316,7 +1477,89 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         }
         return true
     }
+    private func makeActiveProbeHint(
+        from snapshot: PlaybackCDNProbeSnapshot,
+        contextKey: String,
+        networkGeneration: UInt64,
+        accountScope: String,
+        settingsConfigToken: String,
+        completionID: UInt64
+    ) -> ActiveProbeHint? {
+        let verifiedRealURLResults = snapshot.actionableResults.filter {
+            $0.probeMode == .realPlaybackURL && $0.preference.isManualHost
+        }
+        guard !verifiedRealURLResults.isEmpty else { return nil }
+        let winningResult: PlaybackCDNProbeResult?
+        if let recommended = snapshot.recommendedPreference,
+           let matched = verifiedRealURLResults.first(where: { $0.preference == recommended })
+        {
+            winningResult = matched
+        } else {
+            winningResult = verifiedRealURLResults.first
+        }
+        guard let result = winningResult else { return nil }
+        let effectiveProbedAt = result.verifiedAt ?? snapshot.probedAt
+        return ActiveProbeHint(
+            capturedContextKey: contextKey,
+            networkGeneration: networkGeneration,
+            accountScope: accountScope,
+            settingsConfigToken: settingsConfigToken,
+            monotonicCompletionID: completionID,
+            probedAt: effectiveProbedAt,
+            preference: result.preference,
+            isVerifiedRealURL: true)
+    }
+    private func currentNetworkGeneration() -> UInt64 {
+        networkGenerationProvider()
+    }
+    private func currentRouteHealthScope() -> PlaybackCDNRouteHealthScope {
+        PlaybackCDNRouteHealthScope(
+            networkClass: PlaybackEnvironment.current.networkClass.rawValue,
+            protocolFamily: playbackNetworkAddressFamilyPreference.rawValue,
+            networkGeneration: currentNetworkGeneration())
+    }
+    private func allocateProbeIssueID() -> UInt64 {
+        nextProbeIssueID &+= 1
+        return nextProbeIssueID
+    }
+    private func invalidateActiveProbeHintIfContextChanged() {
+        let generation = currentNetworkGeneration()
+        let contextKey = currentPlaybackCDNProbeContextKey
+        let accountScope = currentPlaybackCDNProbeAccountScope
+        let settingsToken = currentPlaybackCDNProbeSettingsConfigToken
+        var changed = false
+        if lastObservedNetworkGeneration != generation {
+            lastObservedNetworkGeneration = generation
+            changed = true
+        }
+        if let hint = activeProbeHint,
+           !hint.matches(
+            contextKey: contextKey,
+            networkGeneration: generation,
+            accountScope: accountScope,
+            settingsConfigToken: settingsToken)
+        {
+            changed = true
+        }
+        if let live = liveProbeSnapshotRecord,
+           live.contextKey != contextKey
+               || live.networkGeneration != generation
+               || live.accountScope != accountScope
+               || live.settingsConfigToken != settingsToken
+        {
+            changed = true
+        }
+        if changed {
+            invalidateActiveProbeHintAndEpoch()
+        }
+    }
+    private func invalidateActiveProbeHintAndEpoch() {
+        playbackCDNProbeEpochGate.noteNetworkContextChange()
+        activeProbeHint = nil
+        liveProbeSnapshotRecord = nil
+    }
     func syncPlaybackCDNProbeSnapshotForCurrentContext() {
+        invalidateActiveProbeHintIfContextChanged()
         let currentSnapshot = playbackCDNProbeSnapshotsByContext[currentPlaybackCDNProbeContextKey]
         if playbackCDNProbeSnapshot != currentSnapshot { playbackCDNProbeSnapshot = currentSnapshot }
     }
@@ -1334,7 +1577,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         "\(PlaybackEnvironment.current.networkClass.rawValue)|\(playbackNetworkAddressFamilyPreference.rawValue)"
     }
     private func clearPlaybackCDNProbeSnapshots() {
-        playbackCDNProbeEpochGate.noteNetworkContextChange()
+        invalidateActiveProbeHintAndEpoch()
         playbackCDNProbeSnapshot = nil
         playbackCDNProbeSnapshotsByContext.removeAll()
         nonisolated(unsafe) let defaults = userDefaults
@@ -1667,7 +1910,11 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     }
     func setIncognitoModeEnabled(_ isEnabled: Bool) { store(\.incognitoModeEnabled, isEnabled,
         key: Self.incognitoModeEnabledKey) }
-    func setGuestModeEnabled(_ isEnabled: Bool) { store(\.guestModeEnabled, isEnabled, key: Self.guestModeEnabledKey) }
+    func setGuestModeEnabled(_ isEnabled: Bool) {
+        let changed = guestModeEnabled != isEnabled
+        store(\.guestModeEnabled, isEnabled, key: Self.guestModeEnabledKey)
+        if changed { invalidateActiveProbeHintAndEpoch() }
+    }
     @available(*, deprecated, message: "Multi-account routing is always enabled")
     func setMultiAccountExperimentEnabled(_ isEnabled: Bool) {
         if isEnabled { userDefaults.set(true, forKey: Self.multiAccountExperimentEnabledKey) }

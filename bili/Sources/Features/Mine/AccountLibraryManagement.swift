@@ -40,6 +40,20 @@ enum AccountLibraryKind: Hashable, Identifiable {
 nonisolated enum AccountLibraryPresentationPolicy {
     static let minimumControlSide: CGFloat = 44
     static let showsCoverDurationMicroCapsule = true
+    static let showsCoverProgressBar = true
+    static let showsInlineBodyProgressBar = false
+
+    static func showsCoverProgress(for progress: Double?) -> Bool {
+        guard let progress, progress.isFinite else { return false }
+        return progress > 0 && progress < 1
+    }
+
+    static func resumeProgressAccessibilityValue(progress: Double?) -> String? {
+        guard let progress, progress.isFinite else { return nil }
+        let clamped = min(max(progress, 0), 1)
+        let percent = Int((clamped * 100).rounded())
+        return "已观看 \(percent)%"
+    }
 
     static func unreadBadgeBackgroundUIColor() -> UIColor {
         AccountMessagePresentationPolicy.unreadBadgeBackgroundUIColor()
@@ -411,10 +425,17 @@ struct LibraryVideoRow: View {
                 if AccountLibraryPresentationPolicy.showsCoverDurationMicroCapsule, !coverDurationText.isEmpty {
                     VideoCoverDurationBadge(coverDurationText, maxWidth: 74, style: .lightweight)
                         .padding(4)
-                        .padding(.bottom, (item.playbackProgress.map { $0 > 0 && $0 < 1 } ?? false) ? 3 : 0)
+                        .padding(
+                            .bottom,
+                            (AccountLibraryPresentationPolicy.showsCoverProgressBar
+                                && AccountLibraryPresentationPolicy.showsCoverProgress(for: item.playbackProgress))
+                                ? 3 : 0)
                 }
             }.overlay(alignment: .bottom) {
-                if let progress = item.playbackProgress, progress > 0, progress < 1 {
+                if AccountLibraryPresentationPolicy.showsCoverProgressBar,
+                    AccountLibraryPresentationPolicy.showsCoverProgress(for: item.playbackProgress),
+                    let progress = item.playbackProgress
+                {
                     GeometryReader { proxy in
                         ZStack(alignment: .leading) {
                             Color.black.opacity(0.45)
@@ -459,13 +480,26 @@ struct LibraryVideoRow: View {
                     }.font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
                 if let resumeTime = item.resumeTime {
+                    let resumeLabel = AccountLibraryPresentationPolicy.resumeProgressLabel(
+                        resumeTime: resumeTime, totalDuration: totalDuration)
+                    let progressAccessibilityValue = AccountLibraryPresentationPolicy
+                        .resumeProgressAccessibilityValue(progress: item.playbackProgress)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(
-                            AccountLibraryPresentationPolicy.resumeProgressLabel(
-                                resumeTime: resumeTime, totalDuration: totalDuration)
-                        ).font(.caption2.weight(.semibold)).monospacedDigit()
-                            .foregroundStyle(appTintColor)
-                        if let progress = item.playbackProgress { ProgressView(value: progress).tint(appTintColor) }
+                        if let progressAccessibilityValue {
+                            Text(resumeLabel)
+                                .font(.caption2.weight(.semibold)).monospacedDigit()
+                                .foregroundStyle(appTintColor)
+                                .accessibilityValue(progressAccessibilityValue)
+                        } else {
+                            Text(resumeLabel)
+                                .font(.caption2.weight(.semibold)).monospacedDigit()
+                                .foregroundStyle(appTintColor)
+                        }
+                        if AccountLibraryPresentationPolicy.showsInlineBodyProgressBar,
+                            let progress = item.playbackProgress
+                        {
+                            ProgressView(value: progress).tint(appTintColor)
+                        }
                     }
                 }
             }

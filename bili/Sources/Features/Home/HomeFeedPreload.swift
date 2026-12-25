@@ -6,6 +6,19 @@ nonisolated struct HomeFeedPreloadContext: Sendable {
     let api: BiliAPIClient
     let preferredQuality: Int?
     let cdnPreference: PlaybackCDNPreference
+    let accountScope: String?
+
+    init(
+        api: BiliAPIClient,
+        preferredQuality: Int?,
+        cdnPreference: PlaybackCDNPreference,
+        accountScope: String? = nil
+    ) {
+        self.api = api
+        self.preferredQuality = preferredQuality
+        self.cdnPreference = cdnPreference
+        self.accountScope = accountScope
+    }
 
     @MainActor
     static func current(from dependencies: AppDependencies) -> HomeFeedPreloadContext {
@@ -13,7 +26,9 @@ nonisolated struct HomeFeedPreloadContext: Sendable {
         return HomeFeedPreloadContext(
             api: dependencies.api,
             preferredQuality: store.effectivePreferredVideoQuality,
-            cdnPreference: store.effectivePlaybackCDNPreference)
+            cdnPreference: store.effectivePlaybackCDNPreference,
+            accountScope: PlaybackAccountScopeIdentity.make(
+                libraryStore: store, sessionStore: dependencies.sessionStore))
     }
 }
 
@@ -231,7 +246,9 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         }
         let preferredQuality = libraryStore.effectivePreferredVideoQuality
         let cdnPreference = libraryStore.effectivePlaybackCDNPreference
-        playbackPreloadTask = Task(priority: .utility) { [api, cdnPreference] in
+        let accountScope = PlaybackAccountScopeIdentity.make(
+            libraryStore: libraryStore, sessionStore: api.sessionStore)
+        playbackPreloadTask = Task(priority: .utility) { [api, cdnPreference, accountScope] in
             let startupDelay = Self.normalizedPlaybackPreloadInitialDelay(initialDelay)
             try? await Task.sleep(nanoseconds: UInt64(startupDelay * 1_000_000_000))
             let fgDelay = await ResourceLoadingForegroundPriorityGate.shared.backgroundDelayNanoseconds(for: .home)
@@ -241,11 +258,13 @@ struct HomeFeedImageLookaheadRequest: Equatable {
                 guard !Task.isCancelled else { return }
                 let isPrimary = index == 0
                 await VideoPreloadCenter.shared.updatePlaybackPreferences(
-                    preferredQuality: preferredQuality, cdnPreference: cdnPreference)
+                    preferredQuality: preferredQuality, cdnPreference: cdnPreference,
+                    expectedAccountScope: accountScope)
                 await VideoPreloadCenter.shared.preloadPlayInfo(
                     video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
                     priority: .utility, warmsMedia: true, mediaWarmupMode: isPrimary ? .full : .routePlanOnly,
-                    mediaWarmupDelay: isPrimary ? 0 : 0.08, preloadSource: "startup")
+                    mediaWarmupDelay: isPrimary ? 0 : 0.08, preloadSource: "startup",
+                    expectedAccountScope: accountScope)
                 if index < candidates.count - 1 { try? await Task.sleep(nanoseconds: 280_000_000) }
             }
         }
@@ -304,13 +323,24 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             }
         }
         pressedPreloadTimestamps[bvid] = now
+        let accountScope = context.accountScope ?? PlaybackAccountScopeIdentity.make(
+            libraryStore: context.api.libraryStore, sessionStore: context.api.sessionStore)
         Task.detached(priority: .userInitiated) {
             await VideoPreloadCenter.shared.updatePlaybackPreferences(
-                preferredQuality: context.preferredQuality, cdnPreference: context.cdnPreference)
+                preferredQuality: context.preferredQuality, cdnPreference: context.cdnPreference,
+                expectedAccountScope: accountScope)
             await VideoPreloadCenter.shared.preloadPlayInfo(
                 video, api: context.api, preferredQuality: context.preferredQuality,
                 cdnPreference: context.cdnPreference, priority: .userInitiated, warmsMedia: true, mediaWarmupDelay: 0,
-                preloadSource: "manual")
+                preloadSource: "manual", expectedAccountScope: accountScope)
+            guard !Task.isCancelled else { return }
+            let currentAccountScope = await MainActor.run {
+                PlaybackAccountScopeIdentity.make(
+                    libraryStore: context.api.libraryStore, sessionStore: context.api.sessionStore)
+            }
+            guard currentAccountScope == accountScope else { return }
+            let currentToken = await VideoPreloadCenter.shared.currentScopeToken()
+            guard currentToken.accountScope.isEmpty || currentToken.accountScope == accountScope else { return }
             await VideoPreloadCenter.shared.prioritizePlayback(for: video)
         }
     }
@@ -370,11 +400,15 @@ struct HomeFeedImageLookaheadRequest: Equatable {
                 !PlaybackEnvironment.current.shouldPreferConservativePlayback
             else { return }
             self.stableVisiblePreloadedVideos.insert(candidateBVID)
+            let accountScope = context.accountScope ?? PlaybackAccountScopeIdentity.make(
+                libraryStore: context.api.libraryStore, sessionStore: context.api.sessionStore)
             await VideoPreloadCenter.shared.updatePlaybackPreferences(
-                preferredQuality: context.preferredQuality, cdnPreference: context.cdnPreference)
+                preferredQuality: context.preferredQuality, cdnPreference: context.cdnPreference,
+                expectedAccountScope: accountScope)
             await VideoPreloadCenter.shared.preloadPlayInfo(
                 candidate.video, api: context.api, preferredQuality: context.preferredQuality,
-                cdnPreference: context.cdnPreference, priority: .utility, warmsMedia: false, preloadSource: "home")
+                cdnPreference: context.cdnPreference, priority: .utility, warmsMedia: false, preloadSource: "home",
+                expectedAccountScope: accountScope)
             if self.activeStableVisibleCandidateID == candidateBVID {
                 self.stableVisiblePreloadTask = nil
                 self.activeStableVisibleCandidateID = nil

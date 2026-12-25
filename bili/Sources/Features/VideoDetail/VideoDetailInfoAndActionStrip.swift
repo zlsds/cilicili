@@ -53,6 +53,8 @@ nonisolated enum VideoDetailActionCountBadgePolicy {
     static let placesGlassBadgesOutsideGlassContainer = true
     static let usesBorderStroke = false
     static let fontSize: CGFloat = 10.5
+    static let fontWeight: Font.Weight = .semibold
+    static let fontDesign: Font.Design = .default
     static let minimumHeight: CGFloat = 16.5
     static let minimumWidth: CGFloat = 18
     static let primaryShadowRadius: CGFloat = 2.5
@@ -886,7 +888,12 @@ private struct VideoDetailActionCountCornerBadge: View {
     var body: some View {
         let shape = Capsule(style: .continuous)
         Text(text)
-            .font(.system(size: VideoDetailActionCountBadgePolicy.fontSize, weight: .bold, design: .rounded))
+            .font(
+                .system(
+                    size: VideoDetailActionCountBadgePolicy.fontSize,
+                    weight: VideoDetailActionCountBadgePolicy.fontWeight,
+                    design: VideoDetailActionCountBadgePolicy.fontDesign)
+            )
             .monospacedDigit()
             .lineLimit(1)
             .fixedSize()
@@ -1079,6 +1086,7 @@ struct VideoDetailDescriptionRenderSnapshot: Equatable {
 
 nonisolated enum VideoDetailOverviewMetadataPolicy {
     static let collapsedTitleLineLimit = 2
+    static let titleLineSpacing: CGFloat = 2.5
 
     static func copyableBVIDText(from rawBVID: String) -> String? {
         let trimmed = rawBVID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1267,7 +1275,11 @@ struct VideoDetailInfoTitleText: View {
         isExpanded ? nil : VideoDetailOverviewMetadataPolicy.collapsedTitleLineLimit
     }
     var body: some View {
-        PlaybackDetailTitleText(text: text, lineLimit: Self.resolvedLineLimit(isExpanded: isExpanded), lineSpacing: 2)
+        PlaybackDetailTitleText(
+            text: text,
+            lineLimit: Self.resolvedLineLimit(isExpanded: isExpanded),
+            lineSpacing: VideoDetailOverviewMetadataPolicy.titleLineSpacing
+        )
             .transaction { $0.animation = nil }
     }
 }
@@ -1307,7 +1319,7 @@ struct VideoDetailInfoLoadingPlaceholder: View {
     }
     private func metadataText(ownerName: String?, detailMetadataText: String) -> Text {
         if let ownerName, !ownerName.isEmpty {
-            let prefix = Text(ownerName).font(.system(.footnote, weight: .semibold)).foregroundStyle(
+            let prefix = Text(ownerName).font(AppTypography.Role.videoDetailMetaAuthor.nativeFont()).foregroundStyle(
                 CommentPalette.authorName)
             guard !detailMetadataText.isEmpty else { return prefix }
             return prefix
@@ -1341,7 +1353,7 @@ struct VideoDetailResolvedInfoContent: View {
             if effectiveIsExpanded && presentation.hasExpandedContent {
                 expandedDetailContent(presentation: presentation)
                     .transition(.opacity)
-                    .padding(.top, 2)
+                    .padding(.top, 4)
                     .zIndex(0)
             }
         }
@@ -1350,7 +1362,7 @@ struct VideoDetailResolvedInfoContent: View {
     }
     @ViewBuilder private func disclosureHeader(presentation: VideoDetailInfoPresentation) -> some View {
         let canToggle = Self.canToggleExpansion(allowsCollapse: allowsCollapse, presentation: presentation)
-        let headerBody = VStack(alignment: .leading, spacing: 6) {
+        let headerBody = VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .top, spacing: 6) {
                 VideoDetailInfoTitleText(text: presentation.titleText, isExpanded: effectiveIsExpanded)
                 if canToggle {
@@ -1428,7 +1440,7 @@ struct VideoDetailResolvedInfoContent: View {
     }
     private func metadataText(presentation: VideoDetailInfoPresentation) -> Text {
         if let ownerSummary = presentation.ownerSummaryText, !ownerSummary.isEmpty {
-            let prefix = Text(ownerSummary).font(.system(.footnote, weight: .semibold)).foregroundStyle(
+            let prefix = Text(ownerSummary).font(AppTypography.Role.videoDetailMetaAuthor.nativeFont()).foregroundStyle(
                 CommentPalette.authorName)
             guard !presentation.detailMetadataText.isEmpty else { return prefix }
             return prefix

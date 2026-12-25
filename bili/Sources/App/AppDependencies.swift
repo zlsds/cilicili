@@ -3,6 +3,45 @@ import Foundation
 import Metal
 import UIKit
 
+@MainActor final class PlaybackAccountScopeBindCoordinator {
+    private var pendingTask: Task<Void, Never>?
+    private var latestSequence: UInt64 = 0
+    private let bindHandler: @Sendable (String, Bool) async -> Void
+
+    init(
+        bindHandler: @escaping @Sendable (String, Bool) async -> Void = { scope, onlyIfUnbound in
+            await VideoPreloadCenter.shared.bindAuthoritativeAccountScope(
+                scope, onlyIfUnbound: onlyIfUnbound)
+        }
+    ) {
+        self.bindHandler = bindHandler
+    }
+
+    func enqueue(_ accountScope: String, onlyIfUnbound: Bool = false) {
+        latestSequence &+= 1
+        let sequence = latestSequence
+        let previousTask = pendingTask
+        let handler = bindHandler
+        pendingTask = Task { @MainActor [weak self] in
+            await previousTask?.value
+            guard let self, self.latestSequence == sequence else { return }
+            await handler(accountScope, onlyIfUnbound)
+        }
+    }
+
+    func waitForPending() async {
+        while let task = pendingTask {
+            let observedSequence = latestSequence
+            await task.value
+            if latestSequence == observedSequence { break }
+        }
+    }
+
+    deinit {
+        pendingTask?.cancel()
+    }
+}
+
 @MainActor final class AppDependencies: ObservableObject {
     let sessionStore: SessionStore
     let libraryStore: LibraryStore
@@ -19,6 +58,7 @@ import UIKit
     private var hasCompletedStartupMaintenance = false
     private var earlyHomeRecommendPrefetchTask, networkPreconnectTask, startupWarmupTask, startupMaintenanceTask: Task<Void, Never>?
     private let playbackNetworkRefreshCoordinator = PlaybackNetworkRefreshCoordinator()
+    let accountScopeBindCoordinator = PlaybackAccountScopeBindCoordinator()
     init() {
         let sessionStore = SessionStore()
         let libraryStore = LibraryStore()
@@ -48,6 +88,36 @@ import UIKit
         self.appUpdateStore = AppUpdateStore(
             upstreamChecksEnabled: AppUpdatePolicy.allowsUpstreamChecks(
                 disableSetting: Bundle.main.object(forInfoDictionaryKey: "CiliciliDisableUpstreamUpdates") as? String))
+        let initialPlaybackAccountScope = PlaybackAccountScopeIdentity.make(
+            libraryStore: libraryStore, sessionStore: sessionStore)
+        libraryStore.updatePlaybackCDNProbeAccountScope(initialPlaybackAccountScope)
+        accountScopeBindCoordinator.enqueue(initialPlaybackAccountScope, onlyIfUnbound: true)
+        // Subscribe to the full 5-tuple before legacy invalidation sinks so emitted new values
+        // bind atomically without @Published willSet staleness.
+        Publishers.CombineLatest(
+            Publishers.CombineLatest3(
+                sessionStore.$playbackCredentialVersion,
+                sessionStore.$playbackAccountCredentialVersion,
+                sessionStore.$accountConfigurationVersion),
+            Publishers.CombineLatest(
+                libraryStore.$guestModeEnabled,
+                libraryStore.$multiAccountEnabled)
+        )
+        .map { versions, flags in
+            PlaybackAccountScopeIdentity.make(
+                guestModeEnabled: flags.0,
+                playbackCredentialVersion: versions.0,
+                playbackAccountCredentialVersion: versions.1,
+                accountConfigurationVersion: versions.2,
+                multiAccountEnabled: flags.1)
+        }
+        .removeDuplicates()
+        .dropFirst()
+        .sink { [weak self] accountScope in
+            guard let self else { return }
+            self.libraryStore.updatePlaybackCDNProbeAccountScope(accountScope)
+            self.accountScopeBindCoordinator.enqueue(accountScope)
+        }.store(in: &sessionCancellables)
         sessionStore.$playbackCredentialVersion.dropFirst().sink { [weak self] _ in
             HomeFeedSnapshotStorage.shared.clear()
             BiliCommentFirstPageCache.shared.clear()

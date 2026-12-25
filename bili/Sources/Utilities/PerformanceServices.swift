@@ -56,6 +56,28 @@ nonisolated struct StartupPlayURLCacheLookup: Sendable {
     let stored: PlayURLData?
 }
 
+nonisolated enum PlaybackAccountScopeIdentity {
+    static func make(
+        guestModeEnabled: Bool,
+        playbackCredentialVersion: Int,
+        playbackAccountCredentialVersion: Int,
+        accountConfigurationVersion: Int,
+        multiAccountEnabled: Bool
+    ) -> String {
+        "\(guestModeEnabled ? "guest" : "acct")-\(playbackCredentialVersion)-\(playbackAccountCredentialVersion)-\(accountConfigurationVersion)-\(multiAccountEnabled ? 1 : 0)"
+    }
+
+    @MainActor
+    static func make(libraryStore: LibraryStore, sessionStore: SessionStore) -> String {
+        make(
+            guestModeEnabled: libraryStore.guestModeEnabled,
+            playbackCredentialVersion: sessionStore.playbackCredentialVersion,
+            playbackAccountCredentialVersion: sessionStore.playbackAccountCredentialVersion,
+            accountConfigurationVersion: sessionStore.accountConfigurationVersion,
+            multiAccountEnabled: libraryStore.multiAccountEnabled)
+    }
+}
+
 actor VideoPreloadCenter {
     static let shared = VideoPreloadCenter()
     private let maxConcurrentPreloads = 4
@@ -99,7 +121,7 @@ actor VideoPreloadCenter {
     }
     private let networkEpochProvider: @Sendable () -> UInt64
     private var scopeGeneration: UInt64 = 0
-    private var accountScope = ""
+    private var accountScope: String?
     private var networkEpoch: UInt64
     private var cdnKey = PlaybackCDNPreference.automatic.cacheKey
     private var codecKey = VideoCodecPreference.stored().rawValue
@@ -126,20 +148,49 @@ actor VideoPreloadCenter {
     // Bind the account before starting the request. Completions only compare their captured token.
     @discardableResult
     func currentScopeToken(accountScope: String? = nil, cdnPreference: PlaybackCDNPreference? = nil) -> ScopeToken {
-        let account = accountScope ?? self.accountScope
         let epoch = networkEpochProvider()
         if let cdnPreference { defaultCDNPreference = cdnPreference }
         let cdn = defaultCDNPreference.cacheKey
         let codec = VideoCodecPreference.stored().rawValue
-        if account != self.accountScope || epoch != networkEpoch || cdn != cdnKey || codec != codecKey {
-            self.accountScope = account
+        var accountChanged = false
+        if let requestedAccount = accountScope {
+            if let boundAccount = self.accountScope {
+                if requestedAccount != boundAccount {
+                    self.accountScope = requestedAccount
+                    accountChanged = true
+                }
+            } else {
+                // Bind initial unbound state without wiping preloads captured for the same launch scope.
+                self.accountScope = requestedAccount
+            }
+        }
+        if accountChanged || epoch != networkEpoch || cdn != cdnKey || codec != codecKey {
             networkEpoch = epoch
             cdnKey = cdn
             codecKey = codec
             clearPlayURLCache()
         }
-        return ScopeToken(accountScope: account, scopeGeneration: scopeGeneration, networkEpoch: epoch,
-            cdnKey: cdn, codecKey: codec)
+        return ScopeToken(accountScope: self.accountScope ?? "", scopeGeneration: scopeGeneration,
+            networkEpoch: epoch, cdnKey: cdn, codecKey: codec)
+    }
+    @discardableResult
+    func bindAuthoritativeAccountScope(_ accountScope: String, onlyIfUnbound: Bool = false) -> ScopeToken {
+        if onlyIfUnbound, self.accountScope != nil {
+            return currentScopeToken()
+        }
+        return currentScopeToken(accountScope: accountScope)
+    }
+    private func admissionScope(
+        for expectedAccountScope: String?, cdnPreference: PlaybackCDNPreference? = nil
+    ) -> ScopeToken? {
+        if let expectedAccountScope {
+            if let boundAccount = self.accountScope {
+                guard expectedAccountScope == boundAccount else { return nil }
+            } else {
+                self.accountScope = expectedAccountScope
+            }
+        }
+        return currentScopeToken(cdnPreference: cdnPreference)
     }
     func resetForAccountChange(accountScope: String) {
         self.accountScope = accountScope
@@ -151,10 +202,10 @@ actor VideoPreloadCenter {
         return captured == nil || captured == current ? current : nil
     }
     func updatePlaybackPreferences(preferredQuality: Int?, targetPreferredQuality: Int? = nil,
-        cdnPreference: PlaybackCDNPreference = .automatic) {
+        cdnPreference: PlaybackCDNPreference = .automatic, expectedAccountScope: String? = nil) {
+        guard admissionScope(for: expectedAccountScope, cdnPreference: cdnPreference) != nil else { return }
         defaultPreferredQuality = Self.effectiveStartupQuality(preferredQuality)
         defaultTargetPreferredQuality = targetPreferredQuality ?? preferredQuality
-        currentScopeToken(cdnPreference: cdnPreference)
     }
     func cachedPlayURLMissingPreferredQuality(for bvid: String, cid: Int, page: Int?, preferredQuality: Int?) -> Bool {
         guard let preferredQuality,
@@ -168,8 +219,15 @@ actor VideoPreloadCenter {
         targetPreferredQuality: Int? = nil, cdnPreference: PlaybackCDNPreference = .automatic,
         priority: TaskPriority = .utility, warmsMedia: Bool = false,
         mediaWarmupMode: VideoPreloadMediaWarmupMode = .full, mediaWarmupDelay: TimeInterval = 0,
-        relatedPrefetchID: String? = nil, preloadSource: String = "other") {
+        relatedPrefetchID: String? = nil, preloadSource: String = "other",
+        expectedAccountScope: String? = nil) {
         guard !Task.isCancelled else { return }
+        guard admissionScope(for: expectedAccountScope, cdnPreference: cdnPreference) != nil else {
+            PlayerMetricsLog.logger.info(
+                "playInfoPreloadSkipped reason=staleAccountScope source=\(preloadSource, privacy: .public) bvid=\(video.bvid, privacy: .public)"
+            )
+            return
+        }
         guard warmsMedia || !PlaybackEnvironment.current.shouldPreferConservativePlayback || priority == .userInitiated
         else {
             #if DEBUG
@@ -194,7 +252,6 @@ actor VideoPreloadCenter {
             targetPreferredQuality ?? preferredQuality ?? defaultTargetPreferredQuality ?? defaultPreferredQuality
         defaultPreferredQuality = effectivePreferredQuality
         defaultTargetPreferredQuality = effectiveTargetPreferredQuality
-        currentScopeToken(cdnPreference: cdnPreference)
         guard let cid = video.cid else {
             #if DEBUG
                 if let relatedPrefetchID {
@@ -208,20 +265,23 @@ actor VideoPreloadCenter {
             preloadDetailAndPlayback(video, api: api, preferredQuality: effectivePreferredQuality,
                 targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference,
                 warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay,
-                priority: priority, preloadSource: preloadSource)
+                priority: priority, preloadSource: preloadSource, expectedAccountScope: expectedAccountScope)
             return
         }
         preloadPlayURL(bvid: video.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality,
             targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference, api: api,
             warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay,
-            priority: priority, relatedPrefetchID: relatedPrefetchID, preloadSource: preloadSource)
+            priority: priority, relatedPrefetchID: relatedPrefetchID, preloadSource: preloadSource,
+            expectedAccountScope: expectedAccountScope)
     }
     func preloadPlayInfo(bvid: String, cid: Int, page: Int?, api: BiliAPIClient, preferredQuality: Int?,
         targetPreferredQuality: Int? = nil, cdnPreference: PlaybackCDNPreference = .automatic,
-        priority: TaskPriority = .utility, preloadSource: String = "other") {
+        priority: TaskPriority = .utility, preloadSource: String = "other",
+        expectedAccountScope: String? = nil) {
         preloadPlayURL(bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality,
             targetPreferredQuality: targetPreferredQuality, cdnPreference: cdnPreference, api: api, warmsMedia: false,
-            mediaWarmupMode: .routePlanOnly, mediaWarmupDelay: 0, priority: priority, preloadSource: preloadSource)
+            mediaWarmupMode: .routePlanOnly, mediaWarmupDelay: 0, priority: priority, preloadSource: preloadSource,
+            expectedAccountScope: expectedAccountScope)
     }
     func preloadRelatedPlayURLAfterFirstFrame(_ video: VideoItem, api: BiliAPIClient, preferredQuality: Int?,
         targetPreferredQuality: Int? = nil, cdnPreference: PlaybackCDNPreference = .automatic,
@@ -363,13 +423,16 @@ actor VideoPreloadCenter {
     private func preloadPlayURL(bvid: String, cid: Int, page: Int?, preferredQuality: Int? = nil,
         targetPreferredQuality: Int? = nil, cdnPreference: PlaybackCDNPreference? = nil, api: BiliAPIClient,
         warmsMedia: Bool, mediaWarmupMode: VideoPreloadMediaWarmupMode, mediaWarmupDelay: TimeInterval,
-        priority: TaskPriority, relatedPrefetchID: String? = nil, preloadSource: String = "other") {
+        priority: TaskPriority, relatedPrefetchID: String? = nil, preloadSource: String = "other",
+        expectedAccountScope: String? = nil) {
         let effectivePreferredQuality = Self.effectiveStartupQuality(preferredQuality ?? defaultPreferredQuality)
         let effectiveTargetPreferredQuality =
             targetPreferredQuality ?? defaultTargetPreferredQuality ?? preferredQuality ?? defaultPreferredQuality
         guard !Task.isCancelled else { return }
         let effectiveCDNPreference = cdnPreference ?? defaultCDNPreference
-        let scope = currentScopeToken(cdnPreference: effectiveCDNPreference)
+        guard let scope = admissionScope(for: expectedAccountScope, cdnPreference: effectiveCDNPreference) else {
+            return
+        }
         let key = cacheKey(bvid: bvid, cid: cid, page: page, preferredQuality: effectivePreferredQuality)
         #if DEBUG
             let scopedKey = PlayURLCacheKey(scope: scope, request: key)
@@ -498,9 +561,10 @@ actor VideoPreloadCenter {
     func preloadDetailAndPlayback(_ video: VideoItem, api: BiliAPIClient, preferredQuality: Int? = nil,
         targetPreferredQuality: Int? = nil, cdnPreference: PlaybackCDNPreference? = nil, warmsMedia: Bool = true,
         mediaWarmupMode: VideoPreloadMediaWarmupMode = .full, mediaWarmupDelay: TimeInterval = 1.25,
-        priority: TaskPriority = .utility, preloadSource: String = "other") {
+        priority: TaskPriority = .utility, preloadSource: String = "other",
+        expectedAccountScope: String? = nil) {
         guard !Task.isCancelled, shouldAllowPreload(bvid: video.bvid, priority: priority) else { return }
-        let scope = currentScopeToken(cdnPreference: cdnPreference)
+        guard let scope = admissionScope(for: expectedAccountScope, cdnPreference: cdnPreference) else { return }
         let effectivePreferredQuality = Self.effectiveStartupQuality(preferredQuality ?? defaultPreferredQuality)
         let effectiveTargetPreferredQuality =
             targetPreferredQuality ?? defaultTargetPreferredQuality ?? preferredQuality ?? defaultPreferredQuality
@@ -508,7 +572,7 @@ actor VideoPreloadCenter {
             preloadPlayURL(bvid: video.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality,
                 targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference, api: api,
                 warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay,
-                priority: priority, preloadSource: preloadSource)
+                priority: priority, preloadSource: preloadSource, expectedAccountScope: expectedAccountScope)
             return
         }
         guard !video.bvid.isEmpty else { return }
@@ -517,7 +581,7 @@ actor VideoPreloadCenter {
             preloadPlayURL(bvid: cached.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality,
                 targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference, api: api,
                 warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay,
-                priority: priority, preloadSource: preloadSource)
+                priority: priority, preloadSource: preloadSource, expectedAccountScope: expectedAccountScope)
             return
         }
         if let detailTask = detailTasks[video.bvid] {
@@ -528,7 +592,7 @@ actor VideoPreloadCenter {
             preloadPlayURLAfterDetail(detailTask, api: api, preferredQuality: effectivePreferredQuality,
                 targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference,
                 warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay,
-                priority: priority, preloadSource: preloadSource)
+                priority: priority, preloadSource: preloadSource, expectedAccountScope: expectedAccountScope)
             return
         }
         detailTaskUserInitiatedFlags[video.bvid] = priority == .userInitiated
@@ -546,7 +610,8 @@ actor VideoPreloadCenter {
                         bvid: detail.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality,
                         targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference,
                         api: api, warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode,
-                        mediaWarmupDelay: mediaWarmupDelay, priority: priority, preloadSource: preloadSource)
+                        mediaWarmupDelay: mediaWarmupDelay, priority: priority, preloadSource: preloadSource,
+                        expectedAccountScope: expectedAccountScope)
                 }
                 return detail
             } catch {
@@ -558,7 +623,7 @@ actor VideoPreloadCenter {
     private func preloadPlayURLAfterDetail(_ detailTask: Task<VideoItem, Error>, api: BiliAPIClient,
         preferredQuality: Int?, targetPreferredQuality: Int?, cdnPreference: PlaybackCDNPreference?, warmsMedia: Bool,
         mediaWarmupMode: VideoPreloadMediaWarmupMode, mediaWarmupDelay: TimeInterval, priority: TaskPriority,
-        preloadSource: String = "other") {
+        preloadSource: String = "other", expectedAccountScope: String? = nil) {
         let scope = currentScopeToken()
         Task(priority: priority) {
             do {
@@ -567,7 +632,7 @@ actor VideoPreloadCenter {
                 self.preloadPlayURL(bvid: detail.bvid, cid: cid, page: nil, preferredQuality: preferredQuality,
                     targetPreferredQuality: targetPreferredQuality, cdnPreference: cdnPreference, api: api,
                     warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay,
-                    priority: priority, preloadSource: preloadSource)
+                    priority: priority, preloadSource: preloadSource, expectedAccountScope: expectedAccountScope)
             } catch {
                 guard !Task.isCancelled else { return }
                 PlayerMetricsLog.logger.info(
