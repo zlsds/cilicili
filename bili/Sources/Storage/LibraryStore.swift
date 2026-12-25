@@ -244,6 +244,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var videoDetailActionButtonStyle: VideoDetailActionButtonStyle = .plain
     @Published private(set) var showsVideoDetailActionCounts: Bool = defaultShowsVideoDetailActionCounts
     @Published private(set) var showsTabBarLabels: Bool = defaultShowsTabBarLabels
+    @Published private(set) var bottomScrollEdgeBlurEnabled: Bool = BottomScrollEdgeBlurPolicy.defaultIsEnabled
     @Published private(set) var minimizesTabBarOnScroll = true
     @Published private(set) var duoBarAxis: DuoBarAxisPreference = .horizontal
     @Published private(set) var hidesDuoVerticalRailDanmakuButton = false
@@ -856,6 +857,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
                 Self.legacyShowsPortraitInteractionCountsKey, default: Self.defaultShowsVideoDetailActionCounts)
         }
         showsTabBarLabels = readBool(Self.showsTabBarLabelsKey, default: Self.defaultShowsTabBarLabels)
+        bottomScrollEdgeBlurEnabled = readBool(
+            BottomScrollEdgeBlurPolicy.storageKey, default: BottomScrollEdgeBlurPolicy.defaultIsEnabled)
         minimizesTabBarOnScroll = readBool(Self.minimizesTabBarOnScrollKey, default: true)
         if let storedAxisRaw = userDefaults.string(forKey: Self.duoBarAxisKey),
            let unifiedAxis = DuoBarAxisPreference(rawValue: storedAxisRaw)
@@ -1650,6 +1653,9 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     }
     func setShowsTabBarLabels(_ isEnabled: Bool) {
         store(\.showsTabBarLabels, isEnabled, key: Self.showsTabBarLabelsKey)
+    }
+    func setBottomScrollEdgeBlurEnabled(_ isEnabled: Bool) {
+        store(\.bottomScrollEdgeBlurEnabled, isEnabled, key: BottomScrollEdgeBlurPolicy.storageKey)
     }
     func setMinimizesTabBarOnScroll(_ isEnabled: Bool) {
         store(\.minimizesTabBarOnScroll, isEnabled, key: Self.minimizesTabBarOnScrollKey)

@@ -374,6 +374,12 @@ struct MineDisplaySettingsSection: View {
             MineSettingsToggle(
                 "滚动时最小化 TabBar", info: "关闭后底部 TabBar 会始终保持完整高度。", get: { libraryStore.minimizesTabBarOnScroll },
                 set: { libraryStore.setMinimizesTabBarOnScroll($0) })
+            MineSettingsToggle(
+                "底部边缘模糊",
+                info: "默认开启，在支持底部渐进模糊的页面使用 Soft 柔和雾化；关闭后让内容直接穿过 Liquid Glass 底栏更清透。",
+                get: { libraryStore.bottomScrollEdgeBlurEnabled },
+                set: { libraryStore.setBottomScrollEdgeBlurEnabled($0) }
+            ).accessibilityIdentifier("settings.display.bottomScrollEdgeBlurEnabled")
             NavigationLink {
                 RootTabSettingsView(libraryStore: libraryStore).bottomBarBackButton()
             } label: {

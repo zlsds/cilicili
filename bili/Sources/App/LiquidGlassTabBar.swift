@@ -9,9 +9,26 @@ enum TopScrollEdgePolicy {
     }
 }
 
+nonisolated enum BottomScrollEdgeBlurPolicy: Sendable {
+    static let storageKey = "cc.bili.display.bottomScrollEdgeBlurEnabled.v1"
+    /// Preserves 1086's existing visual default (soft bottom scroll edge blur enabled).
+    static let defaultIsEnabled = true
+
+    static func usesSoftBottomEdgeEffect(settingEnabled: Bool, isPageEnabled: Bool) -> Bool {
+        settingEnabled && isPageEnabled
+    }
+
+    static func isBottomEdgeEffectHidden(
+        settingEnabled: Bool, isPageEnabled: Bool, explicitlyHidden: Bool = false
+    ) -> Bool {
+        explicitlyHidden || (isPageEnabled && !settingEnabled)
+    }
+}
+
 extension EnvironmentValues {
     @Entry var rootNavigationTitleHidden: Binding<Bool> = .constant(false)
     @Entry var prefersSoftTopScrollEdgeEffect = false
+    @Entry var bottomScrollEdgeBlurEnabled: Bool = BottomScrollEdgeBlurPolicy.defaultIsEnabled
 }
 
 extension View {
@@ -55,10 +72,10 @@ extension View {
             \.prefersSoftTopScrollEdgeEffect, true)
     }
     func nativeBottomScrollEdgeBlur(isEnabled: Bool = true) -> some View {
-        scrollEdgeEffectStyle(isEnabled ? .soft : nil, for: .bottom)
+        modifier(NativeBottomScrollEdgeBlurModifier(isEnabled: isEnabled))
     }
     func nativeBottomScrollEdgeBlurVisibility(isHidden: Bool) -> some View {
-        scrollEdgeEffectHidden(isHidden, for: .bottom)
+        modifier(NativeBottomScrollEdgeBlurVisibilityModifier(isHidden: isHidden))
     }
     @ViewBuilder func biliGlassEffect<S: Shape>(
         tint: Color? = nil, interactive: Bool = false, in shape: S
@@ -73,6 +90,31 @@ extension View {
     }
     func biliLiquidGlassForeground(shadowOpacity: Double = 0.20) -> some View {
         foregroundStyle(.white).shadow(color: .black.opacity(min(max(shadowOpacity, 0), 1)), radius: 2.5, x: 0, y: 1)
+    }
+}
+
+private struct NativeBottomScrollEdgeBlurModifier: ViewModifier {
+    @Environment(\.bottomScrollEdgeBlurEnabled) private var settingEnabled
+    let isEnabled: Bool
+    func body(content: Content) -> some View {
+        let usesSoft = BottomScrollEdgeBlurPolicy.usesSoftBottomEdgeEffect(
+            settingEnabled: settingEnabled, isPageEnabled: isEnabled)
+        let hidesBottom = BottomScrollEdgeBlurPolicy.isBottomEdgeEffectHidden(
+            settingEnabled: settingEnabled, isPageEnabled: isEnabled)
+        content
+            .scrollEdgeEffectStyle(usesSoft ? .soft : nil, for: .bottom)
+            .scrollEdgeEffectHidden(hidesBottom, for: .bottom)
+    }
+}
+
+private struct NativeBottomScrollEdgeBlurVisibilityModifier: ViewModifier {
+    @Environment(\.bottomScrollEdgeBlurEnabled) private var settingEnabled
+    let isHidden: Bool
+    func body(content: Content) -> some View {
+        content.scrollEdgeEffectHidden(
+            BottomScrollEdgeBlurPolicy.isBottomEdgeEffectHidden(
+                settingEnabled: settingEnabled, isPageEnabled: true, explicitlyHidden: isHidden),
+            for: .bottom)
     }
 }
 

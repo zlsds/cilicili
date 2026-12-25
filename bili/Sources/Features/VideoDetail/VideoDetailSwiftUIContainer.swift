@@ -1990,6 +1990,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             ).environment(\.showsVideoDetailActionCounts, runtimeSettings.showsActionCounts).environment(
                 \.commentBodyCollapseLineLimit, runtimeSettings.commentBodyCollapseLineLimit
             ).environment(\.commentInlineReplyExpandThreshold, runtimeSettings.commentInlineReplyExpandThreshold)
+            .environment(\.bottomScrollEdgeBlurEnabled, runtimeSettings.bottomScrollEdgeBlurEnabled)
     }
 }
 

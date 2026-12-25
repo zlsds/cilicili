@@ -217,7 +217,7 @@ struct RootTabView: View {
             hidesPlaybackStatusBar: hidesPlaybackStatusBar)
         let hidesGlobalHomeIndicator = AdaptiveLayoutPolicy.shouldHideRootBrowsingHomeIndicator(
             hidesPlaybackStatusBar: hidesPlaybackStatusBar)
-        return rootTabBar.overlay {
+        return rootTabBar.nativeBottomScrollEdgeBlur().overlay {
             InAppMiniPlayerOverlayView(
                 coordinator: InAppMiniPlayerCoordinator.shared,
                 isTabBarVisible: !hasActiveDetailRoute && visibleRootTabs.count > 1,
@@ -300,7 +300,9 @@ struct RootTabView: View {
                 \.showsVideoCoverDurationBadges, rootSettings.showsVideoCoverDurationBadges
             ).environment(\.showsVideoCoverStats, rootSettings.showsVideoCoverStats).environment(
                 \.videoCoverAspectRatio, rootSettings.videoCoverAspectRatio
-            ).environment(\.padGridColumnDensity, rootSettings.padGridColumnDensity).environment(\.oledPureBlackEnabled, rootSettings.oledPureBlackEnabled).environment(
+            ).environment(\.padGridColumnDensity, rootSettings.padGridColumnDensity).environment(
+                \.bottomScrollEdgeBlurEnabled, rootSettings.bottomScrollEdgeBlurEnabled
+            ).environment(\.oledPureBlackEnabled, rootSettings.oledPureBlackEnabled).environment(
                 \.liquidGlassStylePreference, rootSettings.liquidGlassStylePreference
             ).environment(
                 \.darkModeCoverDimmingEnabled, rootSettings.darkModeCoverDimmingEnabled
@@ -597,6 +599,7 @@ struct RootTabView: View {
                     isHidden: disablesDuoVerticalBar, statusBarHidden: hidesGlobalStatusBar,
                     persistentOverlaysHidden: hidesPlaybackStatusBar
                 ).environment(\.padGridColumnDensity, rootSettings.padGridColumnDensity)
+                    .environment(\.bottomScrollEdgeBlurEnabled, rootSettings.bottomScrollEdgeBlurEnabled)
                     .environment(\.rootTabScrollRequest, rootTabScrollRequests[tab]).environment(
                     \.showsHiddenRootPageSwitcher, showsPageSwitcher
                 ).environment(
@@ -645,6 +648,7 @@ struct RootTabView: View {
                     isHidden: disablesDuoVerticalBar, statusBarHidden: hidesGlobalStatusBar,
                     persistentOverlaysHidden: hidesPlaybackStatusBar
                 ).environment(\.padGridColumnDensity, rootSettings.padGridColumnDensity)
+                    .environment(\.bottomScrollEdgeBlurEnabled, rootSettings.bottomScrollEdgeBlurEnabled)
                     .environment(\.rootTabScrollRequest, rootTabScrollRequests[.search]).environment(
                     \.showsHiddenRootPageSwitcher, false
                 ).environment(\.rootHiddenPageSwitcher, nil).toolbarBackground(.hidden, for: .navigationBar)
