@@ -209,6 +209,45 @@ nonisolated enum SameRepresentationRouteCandidateSelector {
     }
 }
 
+nonisolated enum SharedPlaybackRefreshPolicy {
+    static let playURLAttemptLimit = 2
+
+    static func hasPlayURLBudget(attemptCount: Int, limit: Int, isLoading: Bool) -> Bool {
+        attemptCount < limit && !isLoading
+    }
+
+    static func canStartPlayURLRefresh(
+        attemptCount: Int, limit: Int = playURLAttemptLimit, isLoading: Bool,
+        isCurrent: Bool, isNetworkUnavailable: Bool, retryNotBefore: Date?, now: Date
+    ) -> Bool {
+        isCurrent && !isNetworkUnavailable && (retryNotBefore.map { now >= $0 } ?? true)
+            && hasPlayURLBudget(attemptCount: attemptCount, limit: limit, isLoading: isLoading)
+    }
+
+    static func isPressureCooldownElapsed(last: Date?, now: Date) -> Bool {
+        last.map { now.timeIntervalSince($0) >= 10 * 60 } ?? true
+    }
+
+    static func canStartCDNPressureProbe(
+        usesAutomaticCDN: Bool, isNetworkUnavailable: Bool, last: Date?, now: Date
+    ) -> Bool {
+        usesAutomaticCDN && !isNetworkUnavailable && isPressureCooldownElapsed(last: last, now: now)
+    }
+
+    // A live playback lease can replace a host-only probe already in flight.
+    static func canStartCDNProbe(isRunning: Bool, runningUsesPlaybackURLs: Bool, hasPlaybackURLs: Bool) -> Bool {
+        !isRunning || (!runningUsesPlaybackURLs && hasPlaybackURLs)
+    }
+
+    static func canProbeAfterFirstFrame(
+        usesAutomaticCDN: Bool, hasPlaybackURLs: Bool, hasVerifiedHint: Bool,
+        isHintDegraded: Bool, isRefreshDue: @autoclosure () -> Bool
+    ) -> Bool {
+        usesAutomaticCDN && hasPlaybackURLs
+            && (!hasVerifiedHint || isHintDegraded || isRefreshDue())
+    }
+}
+
 nonisolated struct VideoDetailPlaybackRecoveryCoordinator: Sendable, Equatable {
     private struct FailureSignature: Hashable, Sendable {
         let selectedVariantID: String?
@@ -249,7 +288,9 @@ nonisolated struct VideoDetailPlaybackRecoveryCoordinator: Sendable, Equatable {
             return ignored(.duplicateFailure)
         }
         let shouldRefreshCDN = Self.shouldRefreshCDN(for: input.reason)
-        let canReloadPlayURL = input.recoveryAttemptCount < input.maxRecoveryReloadAttempts && !input.playURLIsLoading
+        let canReloadPlayURL = SharedPlaybackRefreshPolicy.hasPlayURLBudget(
+            attemptCount: input.recoveryAttemptCount, limit: input.maxRecoveryReloadAttempts,
+            isLoading: input.playURLIsLoading)
         let prefersReload = Self.prefersPlayURLReload(message: input.message, reason: input.reason)
         let requiresReload = Self.requiresPlayURLReload(input.reason)
         if prefersReload || requiresReload, input.playURLIsLoading { return ignored(.playURLReloadInFlight) }

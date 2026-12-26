@@ -51,23 +51,11 @@ nonisolated struct CloudHistoryReadRequest: Sendable {
 }
 
 /// Opaque receipt for one exact existing cache entry and its validated scope.
-/// A replaced entry never inherits the old receipt or extends its expiry.
-nonisolated struct StartupPlayURLLookupIdentity:Hashable,Sendable {
-    let bvid:String
-    let cid:Int
-    let page:Int?
-    init(bvid:String,cid:Int,page:Int?){
-        self.bvid=bvid;self.cid=cid;self.page=(page ?? 0)>1 ? page:nil
-    }
-    func sameCID(_ other:Self)->Bool{bvid==other.bvid && cid==other.cid}
-}
-nonisolated struct StartupPlayURLCacheReceipt:Hashable,Sendable {
-    let scope:VideoPreloadCenter.ScopeToken
-    fileprivate let request:String
-    fileprivate let entryID:UUID
-    fileprivate let expiresAt:Date
+nonisolated struct StartupPlayURLCacheReceipt: Hashable, Sendable {
+    let scope: VideoPreloadCenter.ScopeToken
+    fileprivate let stamp: SharedPlaybackCacheReceipt<String>
     let exactVerifiedFallback: Bool
-    let entryIdentity,lookupIdentity:StartupPlayURLLookupIdentity
+    let entryIdentity, lookupIdentity: StartupPlayURLLookupIdentity
 }
 nonisolated struct StartupOwnedPlayURL:Sendable {
     let data:PlayURLData
@@ -925,17 +913,13 @@ actor VideoPreloadCenter {
         for key in pendingCacheKeys(bvid:bvid,cid:cid,page:normalizedPage(page),preferredQuality:preferredQuality){
             guard let entry=playURLCache[PlayURLCacheKey(scope:scope,request:key)] else{continue}
             let lookupIdentity=StartupPlayURLLookupIdentity(bvid:bvid,cid:cid,page:page)
-            guard entry.identity.sameCID(lookupIdentity),
-                entry.data.verifiedStartupFallback.map({
-                    StartupPlayURLLookupIdentity(bvid:$0.bvid,cid:$0.cid,page:$0.page)==entry.identity
-                }) ?? true else{continue}
-            // A page alias is valid only for ordinary data from an actual
-            // matching CID-bearing WBI request. Never transfer lower proof to a new page.
-            if entry.identity != lookupIdentity {
-                guard entry.identity.page==nil,lookupIdentity.page != nil,
-                    entry.data.verifiedStartupFallback==nil,
-                    entry.data.startupCIDBoundIdentity?.matches(bvid:bvid,cid:cid)==true else{continue}
-            }
+            // An ordinary WBI response can prove its CID even when its cache entry has no page.
+            guard entry.identity.allowsLookup(lookupIdentity,
+                verifiedFallback: entry.data.verifiedStartupFallback.map {
+                    StartupPlayURLLookupIdentity(bvid: $0.bvid, cid: $0.cid, page: $0.page)
+                },
+                hasCIDBoundProof: entry.data.startupCIDBoundIdentity?.matches(bvid: bvid, cid: cid) == true)
+            else { continue }
             if playableOnly {guard entry.data.hasPlayableStreamPayload else{continue}}
             else if let preferredQuality,entry.data.shouldRefetchForPreferredQuality(preferredQuality){continue}
             let exactVerifiedFallback = preferredQuality.map { q in
@@ -944,8 +928,9 @@ actor VideoPreloadCenter {
                     && entry.data.verifiedStartupFallback?.matches(bvid: bvid, cid: cid, page: page,
                         requestedQuality: q, networkGeneration: scope.networkEpoch) == true
             } ?? false
-            return StartupOwnedPlayURL(data:entry.data,receipt:.init(scope:scope,request:key,entryID:entry.entryID,
-                expiresAt:entry.expiresAt,exactVerifiedFallback:exactVerifiedFallback,
+            return StartupOwnedPlayURL(data:entry.data,receipt:.init(scope:scope,
+                stamp:.init(key:key,ownerID:entry.entryID,expiresAt:entry.expiresAt),
+                exactVerifiedFallback:exactVerifiedFallback,
                 entryIdentity:entry.identity,lookupIdentity:lookupIdentity),warmProvenance:entry.warmProvenance)
         }
         return nil
@@ -966,19 +951,18 @@ actor VideoPreloadCenter {
     func reopenStartupPlayURL(_ receipt:StartupPlayURLCacheReceipt,expected:StartupPlayURLLookupIdentity)->PlayURLData?{
         guard receipt.lookupIdentity==expected,
               let scope=validatedScope(receipt.scope),
-              let entry=playURLCache[PlayURLCacheKey(scope:scope,request:receipt.request)],
-              entry.entryID==receipt.entryID,entry.expiresAt==receipt.expiresAt,
-              entry.identity==receipt.entryIdentity,entry.identity.sameCID(expected),
-              entry.data.verifiedStartupFallback.map({
-                  StartupPlayURLLookupIdentity(bvid:$0.bvid,cid:$0.cid,page:$0.page)==entry.identity
-              }) ?? true,
-              PlayURLMediaExpiration.isReusable(expirationDate:entry.expiresAt),
-              entry.data.hasPlayableStreamPayload else{return nil}
-        if entry.identity != expected {
-            guard entry.identity.page==nil,expected.page != nil,!receipt.exactVerifiedFallback,
-                entry.data.verifiedStartupFallback==nil,
-                entry.data.startupCIDBoundIdentity?.matches(bvid:expected.bvid,cid:expected.cid)==true else{return nil}
-        }
+              let entry=playURLCache[PlayURLCacheKey(scope:scope,request:receipt.stamp.key)],
+              entry.identity == receipt.entryIdentity,
+              entry.identity.allowsLookup(expected,
+                  verifiedFallback: entry.data.verifiedStartupFallback.map {
+                      StartupPlayURLLookupIdentity(bvid: $0.bvid, cid: $0.cid, page: $0.page)
+                  },
+                  hasCIDBoundProof: entry.data.startupCIDBoundIdentity?.matches(bvid: expected.bvid, cid: expected.cid) == true,
+                  exactVerifiedFallback: receipt.exactVerifiedFallback),
+              receipt.stamp.canReopen(
+                  current: .init(key: receipt.stamp.key, ownerID: entry.entryID, expiresAt: entry.expiresAt),
+                  expected: receipt.stamp.key, now: Date()),
+              entry.data.hasPlayableStreamPayload else { return nil }
         return entry.data
     }
     func cachedOrPendingPlayURL(for bvid: String, cid: Int, page: Int?, waitsForPending: Bool = true,

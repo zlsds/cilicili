@@ -27,26 +27,12 @@ struct MacFeedHeader: View {
                 .pickerStyle(.menu)
                 .frame(height: SharedFeedHeaderLayout.macRefreshDiameter)
             }
-            refreshButton
+            MacRefreshButton(isRefreshing: isRefreshing, action: onRefresh)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, SharedFeedHeaderLayout.horizontalInset)
         .padding(.vertical, SharedFeedHeaderLayout.verticalInset)
         .frame(maxWidth: SharedFeedHeaderLayout.maxWidth)
         .frame(maxWidth: .infinity)
-    }
-
-    private var refreshButton: some View {
-        let diameter = SharedFeedHeaderLayout.macRefreshDiameter
-        return Button(action: onRefresh) {
-            Label("刷新", systemImage: "arrow.clockwise")
-                .labelStyle(.iconOnly)
-                .frame(width: diameter, height: diameter)
-                .background(.quaternary, in: Circle())
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .disabled(isRefreshing)
-        .help("刷新")
     }
 }

@@ -234,7 +234,7 @@ extension UIApplication {
     static let playbackTransitionReleaseDelayNanoseconds: UInt64 = 220_000_000
     static let playbackTransitionFadeDurationNanoseconds: UInt64 = 280_000_000
     static let playbackTransitionMaximumRetainNanoseconds: UInt64 = 6_000_000_000
-    static let playbackRecoveryReloadAttemptLimit = 2
+    static let playbackRecoveryReloadAttemptLimit = SharedPlaybackRefreshPolicy.playURLAttemptLimit
     static let renderStoreSyncCoalescingDelayNanoseconds: UInt64 = 16_000_000
     @Published var detail: VideoItem {
         didSet {

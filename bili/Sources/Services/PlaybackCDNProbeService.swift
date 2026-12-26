@@ -295,7 +295,7 @@ nonisolated struct PlaybackProbeLease: Sendable {
     private var lease: PlaybackProbeLease?
     private var sourceObservers = Set<AnyCancellable>()
     static func canRefreshForPressure(last: Date?, now: Date) -> Bool {
-        last.map { now.timeIntervalSince($0) >= 10 * 60 } ?? true
+        SharedPlaybackRefreshPolicy.isPressureCooldownElapsed(last: last, now: now)
     }
     private let failedProbeRetryInterval: TimeInterval = 15 * 60
     private init() {}
@@ -396,15 +396,14 @@ nonisolated struct PlaybackProbeLease: Sendable {
     }
     func refreshForPlaybackPressure(libraryStore: LibraryStore, owner: VideoDetailViewModel? = nil) {
         let now = Date()
-        guard libraryStore.playbackCDNPreference == .automatic,
-              NetworkPathSnapshot.shared.networkUnavailable != true,
-              Self.canRefreshForPressure(last: lastPressureRefreshAt, now: now)
-        else { return }
+        guard SharedPlaybackRefreshPolicy.canStartCDNPressureProbe(
+            usesAutomaticCDN: libraryStore.playbackCDNPreference == .automatic,
+            isNetworkUnavailable: NetworkPathSnapshot.shared.networkUnavailable == true,
+            last: lastPressureRefreshAt, now: now) else { return }
         let effectiveURLs = resolvedPlaybackURLs(libraryStore, owner: owner)
-        if refreshTask != nil {
-            guard !refreshUsesPlaybackURLs, !effectiveURLs.isEmpty else { return }
-            cancelRefresh()
-        }
+        guard SharedPlaybackRefreshPolicy.canStartCDNProbe(isRunning: refreshTask != nil,
+            runningUsesPlaybackURLs: refreshUsesPlaybackURLs, hasPlaybackURLs: !effectiveURLs.isEmpty) else { return }
+        if refreshTask != nil { cancelRefresh() }
         lastPressureRefreshAt = now
         PlayerMetricsLog.signpostEvent(
             "PlaybackCDNRefresh",
@@ -419,11 +418,12 @@ nonisolated struct PlaybackProbeLease: Sendable {
         let liveHint = libraryStore.activePlaybackCDNProbeHint(now: now)
         let hasVerified = liveHint != nil
         let isHintDegraded = liveHint != nil && libraryStore.automaticPlaybackCDNHostHint(now: now).preference == nil
-        guard !hasVerified || isHintDegraded || shouldRefresh(libraryStore: libraryStore) else { return }
-        if refreshTask != nil {
-            guard !refreshUsesPlaybackURLs else { return }
-            cancelRefresh()
-        }
+        guard SharedPlaybackRefreshPolicy.canProbeAfterFirstFrame(
+            usesAutomaticCDN: true, hasPlaybackURLs: true, hasVerifiedHint: hasVerified,
+            isHintDegraded: isHintDegraded, isRefreshDue: shouldRefresh(libraryStore: libraryStore)),
+            SharedPlaybackRefreshPolicy.canStartCDNProbe(isRunning: refreshTask != nil,
+                runningUsesPlaybackURLs: refreshUsesPlaybackURLs, hasPlaybackURLs: true) else { return }
+        if refreshTask != nil { cancelRefresh() }
         PlayerMetricsLog.signpostEvent(
             "PlaybackCDNRefresh", message: "trigger=postFirstFrame mode=realURL urls=\(playbackURLs.count)")
         startRefresh(libraryStore: libraryStore, playbackURLs: playbackURLs)

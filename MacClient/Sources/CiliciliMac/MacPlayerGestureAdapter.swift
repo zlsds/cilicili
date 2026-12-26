@@ -13,6 +13,42 @@ struct MacPlayerGestureContext {
     let position: Double
     let duration: Double
     let surfaceWidth: CGFloat
+    let isPlaying: Bool
+    let isLiveStream: Bool
+    let isTerminated: Bool
+    let currentRate: Double
+
+    init(
+        activationID: UUID,
+        scope: MacPlaybackInputScope,
+        windowIsKey: Bool,
+        videoSurfaceEligible: Bool,
+        canSeek: Bool,
+        canPinchFullscreen: Bool,
+        isPlayerFullscreen: Bool,
+        position: Double,
+        duration: Double,
+        surfaceWidth: CGFloat,
+        isPlaying: Bool = false,
+        isLiveStream: Bool = false,
+        isTerminated: Bool = false,
+        currentRate: Double = 1.0
+    ) {
+        self.activationID = activationID
+        self.scope = scope
+        self.windowIsKey = windowIsKey
+        self.videoSurfaceEligible = videoSurfaceEligible
+        self.canSeek = canSeek
+        self.canPinchFullscreen = canPinchFullscreen
+        self.isPlayerFullscreen = isPlayerFullscreen
+        self.position = position
+        self.duration = duration
+        self.surfaceWidth = surfaceWidth
+        self.isPlaying = isPlaying
+        self.isLiveStream = isLiveStream
+        self.isTerminated = isTerminated
+        self.currentRate = currentRate
+    }
 
     var acceptsSurfaceInput: Bool { windowIsKey && videoSurfaceEligible && scope.mediaID != nil }
 }
@@ -59,21 +95,41 @@ struct MacPlayerScrollSample {
     }
 }
 
+enum MacPlayerSpeedBoostEvent: Equatable {
+    case began(rate: Double, baselineRate: Double)
+    case tierChanged(rate: Double)
+    case lockHighlightChanged(Bool)
+    case locked(rate: Double, baselineRate: Double)
+    case restored(rate: Double, didCommitLockedMetadata: Bool)
+    case clearedForExplicitRateChange
+    case rejected(PlayerSpeedBoostPolicy.RejectionReason)
+}
+
 struct MacPlayerGestureUpdate: Equatable {
     var consumed = false
     var previewSeconds: Double? = nil
     var committedSeconds: Double? = nil
     var clearPreview = false
     var fullscreenDirection: PlayerSurfaceFullscreenSwipeDirection? = nil
+    var speedBoostEvents: [MacPlayerSpeedBoostEvent] = []
 }
 
 /// Input-only adapter. The caller owns presentation, seek preview and the one playback engine.
 /// Preview is local; never issue a decoder seek until committedSeconds is returned.
+/// Long-press speed boost strictly reuses the shared `PlayerSpeedBoostStateMachine`.
 struct MacPlayerGestureAdapter {
     private struct Identity: Equatable {
         let activationID: UUID
         let scope: MacPlaybackInputScope
         init(_ c: MacPlayerGestureContext) { activationID = c.activationID; scope = c.scope }
+    }
+    private struct PlaybackIdentity: Equatable {
+        let activationID: UUID
+        let mediaID: String?
+        let cid: Int?
+        init(_ c: MacPlayerGestureContext) {
+            activationID = c.activationID; mediaID = c.scope.mediaID; cid = c.scope.cid
+        }
     }
     private struct Scrub {
         var translation = CGSize.zero
@@ -87,22 +143,84 @@ struct MacPlayerGestureAdapter {
     }
 
     private var identity: Identity?
+    private var lastPlaybackIdentity: PlaybackIdentity?
     private var scrub: Scrub?
     private var pinch = PlayerSurfacePinchFullscreenGate()
+    private var speedBoost = PlayerSpeedBoostStateMachine()
+    private var pressStartLocation: CGPoint?
     private var ownedMomentum = false
 
+    var isSpeedBoostActive: Bool { speedBoost.phase == .boosting }
+    var speedBoostPhase: PlayerSpeedBoostPhase { speedBoost.phase }
+    var speedBoostRate: Double { speedBoost.activeBoostRate }
+    var speedBoostBaselineRate: Double? { speedBoost.restoredRate }
+    var isSpeedBoostLockHighlighted: Bool { speedBoost.isLockTargetHighlighted }
+    var isPinchActive: Bool { pinch.isActive }
+    var isScrubEngaged: Bool { scrub?.engaged == true }
+
     /// Call also on window resign, detach, source replacement, lock, and overlay interruptions.
-    mutating func reset() -> MacPlayerGestureUpdate {
+    /// Transient interruptions cancel active boosting while preserving a locked boost (matching iOS).
+    /// Pass `.playerChanged` or `.terminated` to end even a locked boost.
+    mutating func reset(reason: PlayerSpeedBoostEndReason = .systemInterrupted) -> MacPlayerGestureUpdate {
         let hadPreview = scrub?.engaged == true
-        identity = nil; scrub = nil; pinch.reset(); ownedMomentum = false
-        return .init(clearPreview: hadPreview)
+        identity = nil; scrub = nil; pinch.reset(); pressStartLocation = nil; ownedMomentum = false
+        var update = MacPlayerGestureUpdate(clearPreview: hadPreview)
+        if reason.endsLockedBoost {
+            lastPlaybackIdentity = nil
+        }
+        let boostResult = speedBoost.end(reason: reason, isTerminated: reason == .terminated)
+        appendSpeedBoostEnd(boostResult, to: &update)
+        return update
+    }
+
+    mutating func unlockSpeedBoost(isTerminated: Bool = false) -> MacPlayerGestureUpdate {
+        var update = MacPlayerGestureUpdate()
+        let result = speedBoost.end(reason: .lockTapped, isTerminated: isTerminated)
+        appendSpeedBoostEnd(result, to: &update)
+        return update
+    }
+
+    mutating func clearSpeedBoostForExplicitRateChange() -> MacPlayerGestureUpdate {
+        var update = MacPlayerGestureUpdate()
+        if speedBoost.restoredRate != nil || speedBoost.phase != .idle {
+            pressStartLocation = nil
+            speedBoost.clearForExplicitRateChange()
+            update.speedBoostEvents.append(.clearedForExplicitRateChange)
+        }
+        return update
+    }
+
+    private func appendSpeedBoostEnd(
+        _ result: PlayerSpeedBoostStateMachine.EndResult, to update: inout MacPlayerGestureUpdate
+    ) {
+        switch result {
+        case .locked(let rate, let baseline):
+            update.speedBoostEvents.append(.locked(rate: rate, baselineRate: baseline))
+        case .restored(let rate, let didCommit, let skipped):
+            if !skipped {
+                update.speedBoostEvents.append(.restored(rate: rate, didCommitLockedMetadata: didCommit))
+            }
+        case .preservedLocked, .ignored:
+            break
+        }
     }
 
     private mutating func validate(_ context: MacPlayerGestureContext) -> MacPlayerGestureUpdate {
-        guard context.acceptsSurfaceInput else { return reset() }
+        if context.isTerminated { return reset(reason: .terminated) }
+        guard context.acceptsSurfaceInput else {
+            return reset(reason: context.scope.mediaID == nil ? .playerChanged : .systemInterrupted)
+        }
+        let nextPlayback = PlaybackIdentity(context)
+        if let prev = lastPlaybackIdentity, prev != nextPlayback {
+            let update = reset(reason: .playerChanged)
+            lastPlaybackIdentity = nextPlayback
+            identity = Identity(context)
+            return update
+        }
+        lastPlaybackIdentity = nextPlayback
         let next = Identity(context)
         if identity != next {
-            let update = reset()
+            let update = reset(reason: .systemInterrupted)
             identity = next
             return update
         }
@@ -119,6 +237,12 @@ struct MacPlayerGestureAdapter {
     mutating func scroll(_ sample: MacPlayerScrollSample, context c: MacPlayerGestureContext) -> MacPlayerGestureUpdate {
         var update = validate(c)
         guard c.acceptsSurfaceInput else { return update }
+        if isSpeedBoostActive {
+            if scrub?.engaged == true { update.clearPreview = true }
+            scrub = nil; ownedMomentum = false
+            update.consumed = true
+            return update
+        }
         guard c.canSeek, c.scope.isReady, !pinch.isActive else {
             if scrub?.engaged == true { update.clearPreview = true }
             scrub = nil; ownedMomentum = false
@@ -204,6 +328,11 @@ struct MacPlayerGestureAdapter {
         context c: MacPlayerGestureContext) -> MacPlayerGestureUpdate {
         var update = validate(c)
         guard c.acceptsSurfaceInput, c.canPinchFullscreen else { pinch.reset(); return update }
+        if isSpeedBoostActive {
+            pinch.reset()
+            update.consumed = true
+            return update
+        }
         switch phase {
         case .began:
             guard scrub?.engaged != true else { return update }
@@ -220,6 +349,80 @@ struct MacPlayerGestureAdapter {
             update.consumed = pinch.isActive
             pinch.reset()
         default: break
+        }
+        return update
+    }
+
+    /// Install NSPressGestureRecognizer only on the native video surface.
+    /// Supports both trackpad click-hold and mouse button long-press.
+    mutating func press(_ recognizer: NSPressGestureRecognizer,
+        context: MacPlayerGestureContext) -> MacPlayerGestureUpdate {
+        let phase: MacPlayerGesturePhase
+        switch recognizer.state {
+        case .began: phase = .began
+        case .changed: phase = .changed
+        case .ended: phase = .ended
+        case .cancelled, .failed: phase = .cancelled
+        default: phase = .none
+        }
+        let location = recognizer.view.map { recognizer.location(in: $0) } ?? .zero
+        return press(phase: phase, location: location, context: context)
+    }
+
+    mutating func press(phase: MacPlayerGesturePhase, location: CGPoint,
+        context c: MacPlayerGestureContext) -> MacPlayerGestureUpdate {
+        var update = validate(c)
+        guard c.acceptsSurfaceInput else { return update }
+        switch phase {
+        case .began:
+            guard c.scope.isReady, !c.isTerminated, !isSpeedBoostActive,
+                scrub?.engaged != true, !pinch.isActive,
+                location.x.isFinite, location.y.isFinite,
+                PlayerSpeedBoostPolicy.allowsGestureStart(at: location.x, containerWidth: c.surfaceWidth)
+            else { return update }
+            switch speedBoost.begin(
+                isTerminated: c.isTerminated, isLiveStream: c.isLiveStream,
+                isPlaying: c.isPlaying, currentRate: c.currentRate
+            ) {
+            case .began(let rate, let baseline, _, _):
+                pressStartLocation = location
+                if scrub?.engaged == true { update.clearPreview = true }
+                scrub = nil; ownedMomentum = false
+                update.consumed = true
+                update.speedBoostEvents.append(.began(rate: rate, baselineRate: baseline))
+            case .rejected(let reason):
+                update.speedBoostEvents.append(.rejected(reason))
+            case .alreadyBoosting:
+                break
+            }
+        case .changed:
+            guard isSpeedBoostActive, let start = pressStartLocation,
+                location.x.isFinite, location.y.isFinite else { return update }
+            update.consumed = true
+            if let change = speedBoost.updateOffset(
+                horizontalOffset: location.x - start.x, verticalOffset: location.y - start.y
+            ) {
+                if change.lockHighlightChanged {
+                    update.speedBoostEvents.append(.lockHighlightChanged(change.isLockTargetHighlighted))
+                }
+                if change.rateChanged {
+                    update.speedBoostEvents.append(.tierChanged(rate: change.activeBoostRate))
+                }
+            }
+        case .ended:
+            guard isSpeedBoostActive else { return update }
+            pressStartLocation = nil
+            update.consumed = true
+            appendSpeedBoostEnd(
+                speedBoost.end(reason: .gestureEnded, isTerminated: c.isTerminated), to: &update)
+        case .cancelled:
+            guard isSpeedBoostActive else { return update }
+            pressStartLocation = nil
+            update.consumed = true
+            appendSpeedBoostEnd(
+                speedBoost.end(reason: .systemInterrupted, isTerminated: c.isTerminated), to: &update)
+        default:
+            break
         }
         return update
     }

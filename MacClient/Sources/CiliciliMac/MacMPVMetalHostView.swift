@@ -106,18 +106,42 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
         }
         return drawable
     }
+
+    // Match iOS MPVMetalLayer: MoltenVK may request .resize on swapchain creation, which stretches
+    // a stale drawable across fullscreen/exit bounds transitions. Always keep aspect fit.
+    override var contentsGravity: CALayerContentsGravity {
+        get { super.contentsGravity }
+        set { super.contentsGravity = newValue == .resize ? .resizeAspect : newValue }
+    }
+
+    override var drawableSize: CGSize {
+        get { super.drawableSize }
+        set {
+            guard newValue.width.isFinite, newValue.height.isFinite,
+                  Int(newValue.width) > 1, Int(newValue.height) > 1
+            else { return }
+            super.drawableSize = newValue
+        }
+    }
+
+    // Suppress implicit Core Animation transitions on bounds/position/contents during fullscreen resize.
+    override func action(forKey event: String) -> (any CAAction)? { NSNull() }
 }
 
 /// Native backing surface for the future shared libmpv lifecycle. The layer stays owned by the
 /// view; a runtime owner must retain it until mpv has stopped and acknowledged detach.
 /// This is deliberately not connected to the AVKit compatibility player.
-@MainActor final class MacMPVMetalHostView: NSView {
+@MainActor final class MacMPVMetalHostView: NSView, NSGestureRecognizerDelegate {
     var onDrawableChange: ((CGSize) -> Void)?
     var onWindowAttachment: ((Bool) -> Void)?
     var onPlaybackInput: ((MacPlaybackInputCommand) -> Bool)?
     var onPointerActivity: (() -> Void)?
     var onGesturePreview: ((Double?) -> Void)?
+    var onSpeedBoostEvent: ((MacPlayerSpeedBoostEvent) -> Void)?
     var gestureContextProvider: (() -> MacPlayerGestureContext?)?
+    var speedBoostPhase: PlayerSpeedBoostPhase { gestureAdapter.speedBoostPhase }
+    var speedBoostRate: Double { gestureAdapter.speedBoostRate }
+    var isSpeedBoostLockHighlighted: Bool { gestureAdapter.isSpeedBoostLockHighlighted }
     private var _playbackInputActivationID: UUID?
     private var _playbackInputScope: MacPlaybackInputScope?
     var playbackInputActivationID: UUID? {
@@ -125,28 +149,36 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
         set {
             guard _playbackInputActivationID != newValue else { return }
             _playbackInputActivationID = newValue
-            resetGestures()
+            resetGestures(reason: .playerChanged)
         }
     }
     var playbackInputScope: MacPlaybackInputScope? {
         get { _playbackInputScope }
         set {
             guard _playbackInputScope != newValue else { return }
+            let playbackChanged = _playbackInputScope?.mediaID != newValue?.mediaID
+                || _playbackInputScope?.cid != newValue?.cid
             _playbackInputScope = newValue
-            resetGestures()
+            resetGestures(reason: playbackChanged ? .playerChanged : .systemInterrupted)
         }
     }
     func updateGestureBinding(activationID: UUID, scope: MacPlaybackInputScope, overlayBlocked: Bool) {
-        let changed = _playbackInputActivationID != activationID || _playbackInputScope != scope
+        let playbackChanged = _playbackInputActivationID != activationID
+            || _playbackInputScope?.mediaID != scope.mediaID
+            || _playbackInputScope?.cid != scope.cid
+        let changed = playbackChanged || _playbackInputScope != scope
         _playbackInputActivationID = activationID
         _playbackInputScope = scope
-        if changed || overlayBlocked {
-            resetGestures(deferPreviewClear: true)
+        if playbackChanged {
+            resetGestures(reason: .playerChanged, deferPreviewClear: true)
+        } else if changed || overlayBlocked {
+            resetGestures(reason: .systemInterrupted, deferPreviewClear: true)
         }
     }
     private var pointerTracking: NSTrackingArea?
     private var gestureAdapter = MacPlayerGestureAdapter()
     private var magnificationRecognizer: NSMagnificationGestureRecognizer?
+    private var pressRecognizer: NSPressGestureRecognizer?
     nonisolated(unsafe) private var resignKeyObserver: NSObjectProtocol?
     nonisolated(unsafe) private var appResignObserver: NSObjectProtocol?
     nonisolated(unsafe) private var screenLockObserver: NSObjectProtocol?
@@ -160,8 +192,8 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
     }
 
     private var previewRevision: UInt64 = 0
-    func resetGestures(deferPreviewClear: Bool = false) {
-        let update = gestureAdapter.reset()
+    func resetGestures(reason: PlayerSpeedBoostEndReason = .systemInterrupted, deferPreviewClear: Bool = false) {
+        let update = gestureAdapter.reset(reason: reason)
         if deferPreviewClear {
             if update.clearPreview, let callback = onGesturePreview {
                 previewRevision &+= 1
@@ -171,24 +203,41 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
                     callback(nil)
                 }
             }
+            for event in update.speedBoostEvents { onSpeedBoostEvent?(event) }
         } else {
             applyGestureUpdate(update)
         }
     }
 
+    func unlockSpeedBoost(isTerminated: Bool = false) {
+        applyGestureUpdate(gestureAdapter.unlockSpeedBoost(isTerminated: isTerminated))
+    }
+
+    func clearSpeedBoostForExplicitRateChange() {
+        applyGestureUpdate(gestureAdapter.clearSpeedBoostForExplicitRateChange())
+    }
+
     private func setupGestures() {
         let recognizer = NSMagnificationGestureRecognizer(target: self, action: #selector(handleMagnification(_:)))
+        recognizer.delegate = self
         addGestureRecognizer(recognizer)
         magnificationRecognizer = recognizer
+        let press = NSPressGestureRecognizer(target: self, action: #selector(handlePress(_:)))
+        press.minimumPressDuration = PlayerSpeedBoostPolicy.minimumPressDuration
+        press.allowableMovement = PlayerSpeedBoostPolicy.allowableMovement
+        press.buttonMask = 0x1
+        press.delegate = self
+        addGestureRecognizer(press)
+        pressRecognizer = press
         appResignObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.resetGestures() }
+            MainActor.assumeIsolated { self?.resetGestures(reason: .background) }
         }
         screenLockObserver = DistributedNotificationCenter.default().addObserver(
             forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.resetGestures() }
+            MainActor.assumeIsolated { self?.resetGestures(reason: .systemInterrupted) }
         }
     }
 
@@ -219,7 +268,11 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
             isPlayerFullscreen: base.isPlayerFullscreen,
             position: base.position,
             duration: base.duration,
-            surfaceWidth: bounds.width
+            surfaceWidth: bounds.width,
+            isPlaying: base.isPlaying,
+            isLiveStream: base.isLiveStream,
+            isTerminated: base.isTerminated,
+            currentRate: base.currentRate
         )
     }
 
@@ -241,12 +294,47 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
             case .exitFullscreen: _ = onPlaybackInput?(.exitPlayerFullscreen)
             }
         }
+        for event in update.speedBoostEvents {
+            onSpeedBoostEvent?(event)
+        }
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: NSGestureRecognizer) -> Bool {
+        if gestureRecognizer === pressRecognizer {
+            guard !gestureAdapter.isSpeedBoostActive,
+                !gestureAdapter.isPinchActive,
+                !gestureAdapter.isScrubEngaged
+            else { return false }
+            let local = gestureRecognizer.location(in: self)
+            let windowPoint = convert(local, to: nil)
+            guard let context = resolvedGestureContext(windowPoint: windowPoint),
+                context.acceptsSurfaceInput, context.scope.isReady, !context.isTerminated,
+                PlayerSpeedBoostPolicy.allowsGestureStart(at: local.x, containerWidth: bounds.width)
+            else { return false }
+            return PlayerSpeedBoostPolicy.rejectionReason(
+                isTerminated: context.isTerminated, isLiveStream: context.isLiveStream,
+                isPlaying: context.isPlaying, currentRate: context.currentRate
+            ) == nil
+        }
+        if gestureRecognizer === magnificationRecognizer {
+            return !gestureAdapter.isSpeedBoostActive
+        }
+        return true
+    }
+
+    @objc private func handlePress(_ recognizer: NSPressGestureRecognizer) {
+        let windowPoint = convert(recognizer.location(in: self), to: nil)
+        guard let context = resolvedGestureContext(windowPoint: windowPoint) else {
+            resetGestures(reason: .systemInterrupted)
+            return
+        }
+        applyGestureUpdate(gestureAdapter.press(recognizer, context: context))
     }
 
     @objc private func handleMagnification(_ recognizer: NSMagnificationGestureRecognizer) {
         let windowPoint = convert(recognizer.location(in: self), to: nil)
         guard let context = resolvedGestureContext(windowPoint: windowPoint) else {
-            resetGestures()
+            resetGestures(reason: .systemInterrupted)
             return
         }
         applyGestureUpdate(gestureAdapter.magnify(recognizer, context: context))
@@ -297,17 +385,22 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
+        layerContentsRedrawPolicy = .duringViewResize
+        layerContentsPlacement = .scaleProportionallyToFit
         setupGestures()
     }
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         wantsLayer = true
+        layerContentsRedrawPolicy = .duringViewResize
+        layerContentsPlacement = .scaleProportionallyToFit
         setupGestures()
     }
     override func makeBackingLayer() -> CALayer {
         let layer = MacMeasuredMetalLayer()
         layer.device = MTLCreateSystemDefaultDevice()
         layer.isOpaque = true
+        layer.contentsGravity = .resizeAspect
         layer.framebufferOnly = true
         layer.maximumDrawableCount = 3
         layer.presentsWithTransaction = false
@@ -328,13 +421,13 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
             resignKeyObserver = NotificationCenter.default.addObserver(
                 forName: NSWindow.didResignKeyNotification, object: window, queue: .main
             ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.resetGestures() }
+                MainActor.assumeIsolated { self?.resetGestures(reason: .systemInterrupted) }
             }
         }
         let attached = window != nil
         if lastAttached != attached {
             lastAttached = attached
-            if !attached { lastSize = nil; resetGestures() }
+            if !attached { lastSize = nil; resetGestures(reason: .disappear) }
             onWindowAttachment?(attached)
         }
         synchronizeSurface()
@@ -347,10 +440,14 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
         guard let window, let metal = layer as? CAMetalLayer else { return }
         let rect = convertToBacking(bounds)
         guard let pixels = Self.pixelSize(width:rect.width,height:rect.height) else { return }
+        let scale = window.backingScaleFactor
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        metal.contentsScale = window.backingScaleFactor
-        if metal.drawableSize != pixels { metal.drawableSize = pixels }
+        if metal.contentsScale != scale { metal.contentsScale = scale }
+        let currentSize = metal.drawableSize
+        if abs(currentSize.width - pixels.width) > 0.5 || abs(currentSize.height - pixels.height) > 0.5 {
+            metal.drawableSize = pixels
+        }
         CATransaction.commit()
         if lastSize != pixels {
             lastSize = pixels

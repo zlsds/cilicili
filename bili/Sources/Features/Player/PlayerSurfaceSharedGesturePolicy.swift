@@ -104,3 +104,197 @@ nonisolated struct PlayerSurfacePinchFullscreenGate {
     mutating func markTriggered() { didTrigger = true }
     mutating func reset() { isActive = false; didTrigger = false }
 }
+
+nonisolated enum PlayerSpeedBoostPhase: Equatable, Sendable { case idle, boosting, locked, restoring }
+
+nonisolated enum PlayerSpeedBoostEndReason: String, Sendable {
+    case gestureEnded, lockTapped, supersededBySeek, systemInterrupted
+    case background, disappear, playerChanged, terminated
+    var isInterruption: Bool { self != .gestureEnded && self != .lockTapped }
+    var endsLockedBoost: Bool {
+        switch self {
+        case .lockTapped, .playerChanged, .terminated: true
+        case .gestureEnded, .supersededBySeek, .systemInterrupted, .background, .disappear: false
+        }
+    }
+    var shouldShowPlaybackControls: Bool { false }
+}
+
+nonisolated enum PlayerSpeedBoostPolicy {
+    enum RejectionReason: String, Equatable, Sendable { case terminated, live, paused, alreadyAtMaximumRate }
+    static let defaultBoostRate: Double = 2.0
+    static let minimumPressDuration: TimeInterval = 0.20
+    static let allowableMovement: CGFloat = 32
+    static let stepHorizontalDistance: CGFloat = 36
+    static let hysteresisMargin: CGFloat = 6
+    static let lockTriggerVerticalOffset: CGFloat = -40
+    static let lockReleaseVerticalOffset: CGFloat = -28
+    static let phaseAnimationDuration: TimeInterval = 0.09
+    static func defaultBoostRate(forBaseline baselineRate: Double) -> Double {
+        baselineRate >= 2.0 ? 3.0 : 2.0
+    }
+    static func releaseDecelerationSteps(from _: Double, to targetRate: Double) -> [Double] { [targetRate] }
+    static func rejectionReason(
+        isTerminated: Bool, isLiveStream: Bool, isPlaying: Bool, currentRate: Double
+    ) -> RejectionReason? {
+        if isTerminated { return .terminated }
+        if isLiveStream { return .live }
+        if !isPlaying { return .paused }
+        return currentRate >= 3.0 ? .alreadyAtMaximumRate : nil
+    }
+    static func allowsGestureStart(at locationX: CGFloat, containerWidth: CGFloat) -> Bool {
+        guard containerWidth > 0 else { return true }
+        let edgeGuard = min(max(containerWidth * 0.05, 14), 24)
+        return locationX >= edgeGuard && locationX <= containerWidth - edgeGuard
+    }
+    static func availableBoostRates(forBaseline baselineRate: Double) -> [Double] {
+        if baselineRate >= 2.0 { return [3.0] }
+        if baselineRate >= 1.5 { return [2.0, 3.0] }
+        return [1.5, 2.0, 3.0]
+    }
+    static func resolvedBoostRate(
+        forHorizontalOffset deltaX: CGFloat, baselineRate: Double, currentRate: Double
+    ) -> Double {
+        let tiers = availableBoostRates(forBaseline: baselineRate)
+        let startRate = defaultBoostRate(forBaseline: baselineRate)
+        guard let defaultIndex = tiers.firstIndex(of: startRate) else { return startRate }
+        let currentIndex = tiers.firstIndex(of: currentRate) ?? defaultIndex
+        let rawStep = Int((deltaX / stepHorizontalDistance).rounded(.towardZero))
+        let targetIndex = min(max(defaultIndex + rawStep, 0), tiers.count - 1)
+        if targetIndex == currentIndex { return currentRate }
+        if targetIndex > currentIndex {
+            let threshold: CGFloat = currentIndex < defaultIndex
+                ? CGFloat(currentIndex - defaultIndex) * stepHorizontalDistance + hysteresisMargin
+                : CGFloat(currentIndex + 1 - defaultIndex) * stepHorizontalDistance
+            if deltaX < threshold { return currentRate }
+        } else {
+            let threshold: CGFloat = currentIndex > defaultIndex
+                ? CGFloat(currentIndex - defaultIndex) * stepHorizontalDistance - hysteresisMargin
+                : CGFloat(currentIndex - 1 - defaultIndex) * stepHorizontalDistance
+            if deltaX > threshold { return currentRate }
+        }
+        return tiers[targetIndex]
+    }
+    static func isLockTargetHighlighted(forVerticalOffset deltaY: CGFloat, currentlyHighlighted: Bool) -> Bool {
+        abs(deltaY) >= abs(currentlyHighlighted ? lockReleaseVerticalOffset : lockTriggerVerticalOffset)
+    }
+    static func formattedRateTitle(_ rate: Double) -> String {
+        "\(rate.formatted(.number.precision(.fractionLength(0...2))))x"
+    }
+}
+
+/// Shared pure state machine for long-press speed boost (iOS & macOS).
+/// Owners apply the returned rate changes to their playback engine and handle haptics/UI/timers.
+nonisolated struct PlayerSpeedBoostStateMachine: Equatable, Sendable {
+    enum BeginResult: Equatable, Sendable {
+        case began(rate: Double, baselineRate: Double, isReboostFromLocked: Bool, didCommitLockedMetadata: Bool)
+        case alreadyBoosting
+        case rejected(PlayerSpeedBoostPolicy.RejectionReason)
+    }
+    struct OffsetUpdate: Equatable, Sendable {
+        let lockHighlightChanged: Bool
+        let isLockTargetHighlighted: Bool
+        let rateChanged: Bool
+        let activeBoostRate: Double
+    }
+    enum EndResult: Equatable, Sendable {
+        case locked(rate: Double, baselineRate: Double)
+        case restored(rate: Double, didCommitLockedMetadata: Bool, skippedDueToTermination: Bool)
+        case preservedLocked
+        case ignored
+    }
+
+    private(set) var phase: PlayerSpeedBoostPhase = .idle
+    private(set) var restoredRate: Double?
+    private(set) var activeBoostRate: Double = PlayerSpeedBoostPolicy.defaultBoostRate
+    private(set) var isLockTargetHighlighted = false
+    private(set) var didCommitLockedMetadata = false
+
+    mutating func begin(
+        isTerminated: Bool, isLiveStream: Bool, isPlaying: Bool, currentRate: Double
+    ) -> BeginResult {
+        let baselineRate: Double
+        let isReboostFromLocked: Bool
+        let lockedMetadata: Bool
+        if let existingBaseline = restoredRate {
+            guard phase == .locked else { return phase == .boosting ? .alreadyBoosting : .rejected(.terminated) }
+            baselineRate = existingBaseline
+            isReboostFromLocked = true
+            lockedMetadata = didCommitLockedMetadata
+        } else {
+            baselineRate = currentRate
+            isReboostFromLocked = false
+            lockedMetadata = false
+        }
+        if let rejection = PlayerSpeedBoostPolicy.rejectionReason(
+            isTerminated: isTerminated, isLiveStream: isLiveStream,
+            isPlaying: isPlaying, currentRate: baselineRate
+        ) {
+            return .rejected(rejection)
+        }
+        let initialBoostRate = PlayerSpeedBoostPolicy.defaultBoostRate(forBaseline: baselineRate)
+        restoredRate = baselineRate
+        activeBoostRate = initialBoostRate
+        didCommitLockedMetadata = lockedMetadata
+        isLockTargetHighlighted = false
+        phase = .boosting
+        return .began(
+            rate: initialBoostRate, baselineRate: baselineRate,
+            isReboostFromLocked: isReboostFromLocked, didCommitLockedMetadata: lockedMetadata)
+    }
+
+    mutating func updateOffset(horizontalOffset: CGFloat, verticalOffset: CGFloat) -> OffsetUpdate? {
+        guard phase == .boosting, let baselineRate = restoredRate else { return nil }
+        let nextLockHighlighted = PlayerSpeedBoostPolicy.isLockTargetHighlighted(
+            forVerticalOffset: verticalOffset, currentlyHighlighted: isLockTargetHighlighted)
+        let lockHighlightChanged = nextLockHighlighted != isLockTargetHighlighted
+        isLockTargetHighlighted = nextLockHighlighted
+        let nextRate = PlayerSpeedBoostPolicy.resolvedBoostRate(
+            forHorizontalOffset: horizontalOffset, baselineRate: baselineRate, currentRate: activeBoostRate)
+        let rateChanged = nextRate != activeBoostRate
+        activeBoostRate = nextRate
+        return OffsetUpdate(
+            lockHighlightChanged: lockHighlightChanged, isLockTargetHighlighted: nextLockHighlighted,
+            rateChanged: rateChanged, activeBoostRate: nextRate)
+    }
+
+    mutating func end(reason: PlayerSpeedBoostEndReason, isTerminated: Bool) -> EndResult {
+        guard let baselineRate = restoredRate else { return .ignored }
+        if phase == .boosting, reason == .gestureEnded, isLockTargetHighlighted {
+            didCommitLockedMetadata = true
+            isLockTargetHighlighted = false
+            phase = .locked
+            return .locked(rate: activeBoostRate, baselineRate: baselineRate)
+        }
+        if phase == .locked, !reason.endsLockedBoost { return .preservedLocked }
+        let hadLockedMetadata = didCommitLockedMetadata
+        restoredRate = nil
+        didCommitLockedMetadata = false
+        isLockTargetHighlighted = false
+        activeBoostRate = baselineRate
+        phase = .restoring
+        return .restored(
+            rate: baselineRate, didCommitLockedMetadata: hadLockedMetadata,
+            skippedDueToTermination: isTerminated)
+    }
+
+    mutating func restoreLockedState(restoredRate: Double, activeBoostRate: Double) {
+        self.restoredRate = restoredRate
+        self.activeBoostRate = activeBoostRate
+        didCommitLockedMetadata = true
+        isLockTargetHighlighted = false
+        phase = .locked
+    }
+
+    mutating func markIdle() {
+        guard restoredRate == nil, phase == .restoring else { return }
+        phase = .idle
+    }
+
+    mutating func clearForExplicitRateChange() {
+        restoredRate = nil
+        didCommitLockedMetadata = false
+        isLockTargetHighlighted = false
+        phase = .idle
+    }
+}

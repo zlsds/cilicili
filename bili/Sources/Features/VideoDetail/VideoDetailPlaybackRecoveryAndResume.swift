@@ -965,8 +965,9 @@ extension VideoDetailViewModel {
                 extraParts: ["resume=\(String(format: "%.2fs", savedResume))"])
             return false
         }
-        guard playbackRecoveryAttemptCount < Self.playbackRecoveryReloadAttemptLimit, !playURLState.isLoading,
-            !isPlaybackInvalidatedForNavigation
+        guard SharedPlaybackRefreshPolicy.hasPlayURLBudget(
+            attemptCount: playbackRecoveryAttemptCount, limit: Self.playbackRecoveryReloadAttemptLimit,
+            isLoading: playURLState.isLoading), !isPlaybackInvalidatedForNavigation
         else { return false }
         playbackRecoveryAttemptCount += 1
         let attempt = playbackRecoveryAttemptCount

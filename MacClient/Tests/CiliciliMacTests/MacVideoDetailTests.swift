@@ -1,0 +1,324 @@
+import Foundation
+import XCTest
+@testable import CiliciliMac
+
+final class MacVideoDetailTests: XCTestCase {
+    private let aid = 170001
+    private let bvid = "BV17x411w7KC"
+
+    @MainActor func testInteractionStateMapsServerValuesToButtonsAndCoinLimit() async throws {
+        let catalog = try makeCatalog(responses: [
+            "/x/web-interface/archive/relation": #"{"code":0,"data":{"like":1,"coin":1,"favorite":true,"attention":true}}"#
+        ])
+        let auth = catalog.snapshot(.interaction)
+        let state = try await catalog.videoInteractionState(aid: aid, bvid: bvid, expectedAuth: auth)
+
+        XCTAssertTrue(state.isLiked)
+        XCTAssertTrue(state.isFavorited)
+        XCTAssertEqual(state.coinCount, 1)
+        XCTAssertEqual(MacVideoAction.like.appearance(for: state).symbol, "hand.thumbsup.fill")
+        XCTAssertEqual(MacVideoAction.coin.appearance(for: state).title, "已投币")
+        XCTAssertEqual(MacVideoAction.favorite.appearance(for: state).symbol, "star.fill")
+        XCTAssertFalse(MacVideoAction.like.appearance(for: nil).isSelected)
+        XCTAssertEqual(MacVideoAction.availableCoinCounts(for: .init()), [1, 2])
+        XCTAssertEqual(MacVideoAction.availableCoinCounts(for: state), [1])
+        XCTAssertEqual(MacVideoAction.availableCoinCounts(for: .init(coinCount: 2)), [])
+        XCTAssertEqual(InteractionURLProtocol.requests.first?.query, ["aid": String(aid), "bvid": bvid])
+    }
+
+    @MainActor func testIncompleteRelationFallsBackToAllThreeReadEndpoints() async throws {
+        let catalog = try makeCatalog(responses: [
+            "/x/web-interface/archive/relation": #"{"code":0,"data":{}}"#,
+            "/x/web-interface/archive/has/like": #"{"code":0,"data":0}"#,
+            "/x/web-interface/archive/coins": #"{"code":0,"data":{"multiply":"2"}}"#,
+            "/x/v2/fav/video/favoured": #"{"code":0,"data":{"favoured":1}}"#
+        ])
+        let auth = catalog.snapshot(.interaction)
+        let state = try await catalog.videoInteractionState(aid: aid, bvid: bvid, expectedAuth: auth)
+        XCTAssertEqual(state, .init(isLiked: false, coinCount: 2, isFavorited: true))
+        XCTAssertEqual(InteractionURLProtocol.requests.count, 4)
+        XCTAssertTrue(InteractionURLProtocol.requests.allSatisfy { $0.method == "GET" && $0.usesFixtureAccount })
+    }
+
+    @MainActor func testConfirmedLikeCoinAndFavoriteUseMobileWebContracts() async throws {
+        let catalog = try makeCatalog(responses: [
+            "/x/web-interface/archive/like": #"{"code":0}"#,
+            "/x/web-interface/coin/add": #"{"code":0,"data":{"like":true}}"#,
+            "/x/v3/fav/folder/created/list-all":
+                #"{"code":0,"data":{"list":[{"id":7,"title":"收藏一","fav_state":1},{"id":19,"title":"收藏二","fav_state":0}]}}"#,
+            "/x/v3/fav/resource/deal": #"{"code":0,"data":null}"#
+        ])
+        let auth = catalog.snapshot(.interaction)
+        try await catalog.setVideoLike(aid: aid, liked: true, expectedAuth: auth)
+        try await catalog.setVideoLike(aid: aid, liked: false, expectedAuth: auth)
+        let liked = try await catalog.addVideoCoin(aid: aid, count: 2, selectLike: true, expectedAuth: auth)
+        XCTAssertEqual(liked, true)
+
+        let folders = try await catalog.favoriteFolders(aid: aid, expectedAuth: auth)
+        XCTAssertEqual(folders.map(\.isFavorited), [true, false])
+        try await catalog.setVideoFavorite(aid: aid, added: [19], removed: [7], expectedAuth: auth)
+        try await catalog.setVideoFavorite(aid: aid, added: [], removed: [], expectedAuth: auth)
+
+        let requests = InteractionURLProtocol.requests
+        XCTAssertEqual(requests.map(\.method), ["POST", "POST", "POST", "GET", "POST"])
+        XCTAssertEqual(requests[0].form["like"], "1")
+        XCTAssertEqual(requests[1].form["like"], "2")
+        XCTAssertEqual(requests[2].form["multiply"], "2")
+        XCTAssertEqual(requests[2].form["select_like"], "1")
+        XCTAssertEqual(requests[3].query, ["up_mid": "31001", "type": "2", "rid": String(aid)])
+        XCTAssertEqual(requests[4].form["add_media_ids"], "19")
+        XCTAssertEqual(requests[4].form["del_media_ids"], "7")
+        XCTAssertTrue(requests.allSatisfy { $0.usesFixtureAccount })
+        XCTAssertTrue(requests.filter { $0.method == "POST" }.allSatisfy { $0.hasFixtureCSRF })
+    }
+
+    @MainActor func testCoinVerificationIsReportedWithoutReplay() async throws {
+        let catalog = try makeCatalog(responses: [
+            "/x/web-interface/coin/add": #"{"code":-401,"data":{"ga_data":{"decisions":["verify_captcha_level2"]}}}"#
+        ])
+        do {
+            _ = try await catalog.addVideoCoin(aid: aid, count: 1, selectLike: false,
+                expectedAuth: catalog.snapshot(.interaction))
+            XCTFail("Expected the server's verification failure")
+        } catch BiliAPIError.api(let code, let message) {
+            XCTAssertEqual(code, -401)
+            XCTAssertTrue(message?.contains("安全验证") == true)
+        }
+        XCTAssertEqual(InteractionURLProtocol.requests.count, 1)
+    }
+
+    @MainActor func testGuestMissingCSRFForeignScopeAndInvalidCoinCountFailBeforeSending() async throws {
+        let guest = try makeCatalog(responses: [:], login: .guest)
+        let guestAuth = guest.snapshot(.interaction)
+        XCTAssertNotNil(MacDetailInteractionContext(aid: aid, bvid: bvid, auth: guestAuth).mutationIssue)
+        do {
+            try await guest.setVideoLike(aid: aid, liked: true, expectedAuth: guestAuth)
+            XCTFail("Guest mutation must not proceed")
+        } catch BiliAPIError.missingSESSDATA {}
+
+        let noCSRF = try makeCatalog(responses: [:], login: .missingCSRF)
+        do {
+            try await noCSRF.setCommentLike(aid: aid, rpid: 31, liked: true,
+                expectedAuth: noCSRF.snapshot(.interaction))
+            XCTFail("Missing CSRF must block the action")
+        } catch BiliAPIError.missingCSRF {}
+
+        let catalog = try makeCatalog(responses: [:])
+        let old = catalog.snapshot(.interaction)
+        do {
+            _ = try await catalog.addVideoCoin(aid: aid, count: 3, selectLike: false, expectedAuth: old)
+            XCTFail("Invalid coin quantity must not proceed")
+        } catch CatalogError.rejected {}
+
+        try catalog.account.saveLoginCookies(["SESSDATA": "fixture-other", "bili_jct": "fixture-csrf",
+            "DedeUserID": "31002"], credentialKind: .web)
+        try catalog.account.selectInteractionAccount(mid: 31002)
+        do {
+            try await catalog.setVideoLike(aid: aid, liked: false, expectedAuth: old)
+            XCTFail("Stale credential scope must not proceed")
+        } catch CatalogError.changedScope {}
+        XCTAssertTrue(InteractionURLProtocol.requests.isEmpty)
+    }
+
+    @MainActor func testCommentSortRefreshThreadAndMutationsUseTheSameAccount() async throws {
+        let catalog = try makeCatalog(responses: [
+            "/x/v2/reply/main": #"{"code":0,"data":{"replies":[{"rpid_str":"21","action":1,"like":4}],"cursor":{"pagination_reply":{"next_offset":"opaque +"}}}}"#,
+            "/x/v2/reply/reply":
+                #"{"code":0,"data":{"root":{"rpid":21,"rcount":25},"page":{"num":2,"size":20,"count":25},"replies":[{"rpid":33}]}}"#,
+            "/x/v2/reply/action": #"{"code":0}"#,
+            "/x/v2/reply/add": #"{"code":0,"data":{"reply":{"rpid":34}}}"#
+        ])
+        let auth = catalog.snapshot(.interaction)
+        let hot = try await catalog.commentsPage(aid: aid, sort: .hot, expectedAuth: auth)
+        let latest = try await catalog.commentsPage(aid: aid, sort: .time, expectedAuth: auth)
+        _ = try await catalog.commentsPage(aid: aid, sort: .time, expectedAuth: auth)
+        _ = try await catalog.commentsPage(aid: aid, sort: .time,
+            cursor: try XCTUnwrap(latest.cursor?.effectiveNext), expectedAuth: auth)
+        let thread = try await catalog.commentReplies(aid: aid, rootID: 21, page: 2, expectedAuth: auth)
+        XCTAssertEqual(thread.root?.id, 21)
+        XCTAssertEqual(thread.replies?.map(\.id), [33])
+        XCTAssertFalse(thread.hasMoreReplies(requestedPage: 2, mergedCount: 21, addedCount: 1))
+        var comment = try XCTUnwrap(hot.items.first)
+        XCTAssertTrue(comment.isLiked)
+        try await catalog.setCommentLike(aid: aid, rpid: comment.id, liked: false, expectedAuth: auth)
+        comment.confirmLike(false)
+        XCTAssertFalse(comment.isLiked)
+        XCTAssertEqual(comment.like, 3)
+        try await catalog.addComment(aid: aid, message: "  回复 + &  ", rootID: 21, parentID: 33, expectedAuth: auth)
+        try await catalog.addComment(aid: aid, message: "评论", rootID: nil, parentID: nil, expectedAuth: auth)
+
+        let requests = InteractionURLProtocol.requests
+        XCTAssertEqual(requests.prefix(4).map { $0.query["mode"] }, ["3", "2", "2", "2"])
+        XCTAssertEqual(requests[1].query, requests[2].query, "Refreshing starts at page one without changing the sort")
+        XCTAssertEqual(requests[3].query["pagination_str"], #"{"offset":"opaque +"}"#)
+        XCTAssertEqual(requests[4].query["root"], "21")
+        XCTAssertEqual(requests[4].query["pn"], "2")
+        XCTAssertEqual(requests[5].form["action"], "0")
+        XCTAssertEqual(requests[6].form["root"], "21")
+        XCTAssertEqual(requests[6].form["parent"], "33")
+        XCTAssertEqual(requests[6].form["message"], "回复 + &")
+        XCTAssertNil(requests[7].form["root"])
+        XCTAssertNil(requests[7].form["parent"])
+        XCTAssertTrue(requests.allSatisfy { $0.usesFixtureAccount })
+    }
+
+    @MainActor func testSignedOutCanReadCommentsAndClosedResponseIsAnError() async throws {
+        let guest = try makeCatalog(responses: [
+            "/x/v2/reply/main": #"{"code":0,"data":{"control":{"input_disable":1},"replies":[]}}"#,
+            "/x/v2/reply/reply": #"{"code":12002,"message":"评论区已关闭"}"#
+        ], login: .guest)
+        let auth = guest.snapshot(.interaction)
+        let page = try await guest.commentsPage(aid: aid, sort: .hot, expectedAuth: auth)
+        XCTAssertTrue(page.items.isEmpty)
+        XCTAssertTrue(page.inputDisabled)
+        do {
+            _ = try await guest.commentReplies(aid: aid, rootID: 21, page: 1, expectedAuth: auth)
+            XCTFail("A closed thread must be distinguishable from an empty thread")
+        } catch BiliAPIError.api(let code, let message) {
+            XCTAssertEqual(code, 12002)
+            XCTAssertEqual(message, "评论区已关闭")
+        }
+        XCTAssertTrue(InteractionURLProtocol.requests.allSatisfy { $0.method == "GET" && !$0.usesFixtureAccount })
+    }
+
+    func testHeadingDecodesFullAuthorMetadataAndOlderHistory() throws {
+        let json = #"{"cid":123,"title":"标题","owner":{"mid":"31001","name":"作者","face":"https://i0.hdslb.com/avatar.png"},"stat":{"view":4321,"like":57}}"#
+        let details = try JSONDecoder.bili.decode(DesktopCatalog.Details.self, from: Data(json.utf8))
+        XCTAssertEqual(details.title, "标题")
+        XCTAssertEqual(details.owner?.name, "作者")
+        XCTAssertEqual(details.owner?.face, "https://i0.hdslb.com/avatar.png")
+        XCTAssertEqual(details.stat?.view, 4321)
+        let old = #"{"bvid":"BV17x411w7KC","title":"历史","owner":{"name":"作者"}}"#
+        let movie = try JSONDecoder.bili.decode(Movie.self, from: Data(old.utf8))
+        XCTAssertEqual(movie.owner?.name, "作者")
+        XCTAssertNil(movie.owner?.face)
+    }
+
+    func testBackIsInsideContentAtThePlayersLeadingEdgeAndHiddenInFullscreen() throws {
+        let size = CGSize(width: 1081, height: 680)
+        let split = MacPlayerDetailGeometry.resolve(size: size, fullscreen: false, tab: .overview)
+        XCTAssertTrue(split.split)
+        XCTAssertEqual(split.back.origin, .zero)
+        XCTAssertEqual(split.back.minX, split.player.minX)
+        XCTAssertLessThan(split.back.maxY, split.player.minY)
+        XCTAssertEqual(split.comments.minY, split.player.minY)
+        let compact = MacPlayerDetailGeometry.resolve(size: CGSize(width: 620, height: 510),
+            fullscreen: false, tab: .comments)
+        XCTAssertFalse(compact.split)
+        XCTAssertEqual(compact.back.minX, compact.player.minX)
+        XCTAssertGreaterThan(compact.comments.minY, compact.player.maxY)
+        let fullscreen = MacPlayerDetailGeometry.resolve(size: size, fullscreen: true, tab: .overview)
+        XCTAssertTrue(fullscreen.back.isEmpty)
+        XCTAssertEqual(fullscreen.player, CGRect(origin: .zero, size: size))
+
+        let desktop = try source("Desktop.swift")
+        let detail = try block(in: desktop, after: "var detail: some View", before: "private var detailTabs")
+        XCTAssertTrue(detail.contains("onBack: state.close"))
+        XCTAssertFalse(detail.contains(".toolbar"))
+    }
+
+    func testCommentHeaderKeepsSortAndCircularRefreshTogetherAndRelatedHasOnlyRetry() throws {
+        let comments = try source("MacVideoComments.swift")
+        let header = try block(in: comments, after: "struct MacCommentHeader", before: "final class MacCommentLikes")
+        let row = try block(in: String(header), after: "HStack(spacing: 8)", before: ".accessibilityIdentifier(\"ui.mac.player.comments.header\")")
+        XCTAssertTrue(row.contains("Picker(\"排序\""))
+        XCTAssertTrue(row.contains("MacRefreshButton(title: \"刷新评论\""))
+        let desktop = try source("Desktop.swift")
+        let related = try block(in: desktop, after: "private var relatedContent", before: "private func commentsPane")
+        XCTAssertFalse(related.contains("刷新"))
+        XCTAssertFalse(related.contains("arrow.clockwise"))
+        XCTAssertFalse(related.contains("MacRefreshButton"))
+        XCTAssertTrue(related.contains("Button(\"重试\")"))
+    }
+
+    private enum Login { case guest, missingCSRF, full }
+
+    @MainActor private func makeCatalog(responses: [String: String], login: Login = .full) throws -> DesktopCatalog {
+        InteractionURLProtocol.install(responses)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [InteractionURLProtocol.self]
+        let account = SessionStore(keychain: .inMemoryOnly(service: "MacVideoDetailTests.\(UUID())"))
+        if login != .guest {
+            var cookies = ["SESSDATA": "fixture-interaction", "DedeUserID": "31001"]
+            if login == .full { cookies["bili_jct"] = "fixture-csrf" }
+            try account.saveLoginCookies(cookies, credentialKind: .web)
+        }
+        return DesktopCatalog(account: account, configuration: configuration)
+    }
+
+    private func source(_ name: String) throws -> String {
+        let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        return try String(contentsOf: package.appending(path: "Sources/CiliciliMac/\(name)"), encoding: .utf8)
+    }
+
+    private func block(in source: String, after start: String, before end: String) throws -> Substring {
+        let begin = try XCTUnwrap(source.range(of: start)?.upperBound)
+        let finish = try XCTUnwrap(source[begin...].range(of: end)?.lowerBound)
+        return source[begin..<finish]
+    }
+}
+
+private final class InteractionURLProtocol: URLProtocol, @unchecked Sendable {
+    struct Request {
+        let method: String
+        let query, form: [String: String]
+        let usesFixtureAccount, hasFixtureCSRF: Bool
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var responses: [String: String] = [:]
+    nonisolated(unsafe) private static var observed: [Request] = []
+
+    static var requests: [Request] { lock.withLock { observed } }
+
+    static func install(_ fixture: [String: String]) {
+        lock.withLock { responses = fixture; observed = [] }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        var formComponents = URLComponents()
+        formComponents.percentEncodedQuery = formBody()
+        let form = Self.fields(formComponents.queryItems)
+        let event = Request(method: request.httpMethod ?? "", query: Self.fields(query), form: form,
+            usesFixtureAccount: request.value(forHTTPHeaderField: "Cookie")?.contains("SESSDATA=fixture-interaction") == true,
+            hasFixtureCSRF: form["csrf"] == "fixture-csrf")
+        let payload = Self.lock.withLock {
+            Self.observed.append(event)
+            return Self.responses[url.path]
+        }
+        guard let payload, let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(payload.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    private func formBody() -> String? {
+        if let data = request.httpBody { return String(decoding: data, as: UTF8.self) }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 1024)
+        while true {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            guard count > 0 else { break }
+            data.append(contentsOf: buffer.prefix(count))
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func fields(_ items: [URLQueryItem]?) -> [String: String] {
+        Dictionary((items ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { first, _ in first })
+    }
+}

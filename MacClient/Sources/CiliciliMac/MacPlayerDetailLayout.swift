@@ -12,12 +12,14 @@ enum MacPlayerDetailTab: String, CaseIterable {
 }
 
 struct MacPlayerDetailGeometry: Equatable {
+    let back: CGRect
     let player: CGRect
     let overview: CGRect
     let comments: CGRect
     let split: Bool
 
     static let spacing: CGFloat = 16
+    static let backRowHeight = MacPlayerChromeMetrics.rowHeight + 8
 
     func separatorFrame(displayScale: CGFloat) -> CGRect {
         guard split, !comments.isEmpty else { return .zero }
@@ -29,23 +31,26 @@ struct MacPlayerDetailGeometry: Equatable {
     static func resolve(size: CGSize, fullscreen: Bool, tab: MacPlayerDetailTab) -> Self {
         let width = max(size.width, 0), height = max(size.height, 0)
         let bounds = CGRect(x: 0, y: 0, width: width, height: height)
-        if fullscreen { return Self(player: bounds, overview: .zero, comments: .zero, split: false) }
+        if fullscreen { return Self(back: .zero, player: bounds, overview: .zero, comments: .zero, split: false) }
 
         let split = width >= 700 && height >= 460 && width > height
         let right = split ? min(max((width * 0.34).rounded(), 320), 420) : 0
         let left = max(width - (split ? right + spacing : 0), 0)
         // One 16:9 stage, with the native controls overlaid on the picture.
         // The detail area stays available even at minimum window height.
+        let stageTop = min(backRowHeight, height)
+        let back = CGRect(x: 0, y: 0, width: MacPlayerChromeMetrics.rowHeight,
+            height: min(MacPlayerChromeMetrics.rowHeight, stageTop))
         let playerHeight = min(left * 9 / 16,
-            max(height - min(160, height * 0.33) - spacing, 0))
-        let player = CGRect(x: 0, y: 0, width: left, height: playerHeight)
+            max(height - stageTop - min(160, height * 0.33) - spacing, 0))
+        let player = CGRect(x: 0, y: stageTop, width: left, height: playerHeight)
         let below = CGRect(x: 0, y: player.maxY + spacing, width: left,
             height: max(height - player.maxY - spacing, 0))
         if split {
-            return Self(player: player, overview: below,
-                comments: CGRect(x: left + spacing, y: 0, width: right, height: height), split: true)
+            return Self(back: back, player: player, overview: below,
+                comments: CGRect(x: left + spacing, y: stageTop, width: right, height: height - stageTop), split: true)
         }
-        return Self(player: player, overview: tab == .overview ? below : .zero,
+        return Self(back: back, player: player, overview: tab == .overview ? below : .zero,
             comments: tab == .comments ? below : .zero, split: false)
     }
 }
@@ -115,6 +120,7 @@ enum MacPlayerChromeMetrics {
 struct MacPlayerDetailLayout<Player: View, Overview: View, Comments: View>: View {
     let fullscreen: Bool
     let tab: MacPlayerDetailTab
+    let onBack: () -> Void
     @ViewBuilder let player: (Bool) -> Player
     @ViewBuilder let overview: (Bool) -> Overview
     @ViewBuilder let comments: (Bool) -> Comments
@@ -124,6 +130,12 @@ struct MacPlayerDetailLayout<Player: View, Overview: View, Comments: View>: View
         GeometryReader { proxy in
             let geometry = MacPlayerDetailGeometry.resolve(size: proxy.size, fullscreen: fullscreen, tab: tab)
             ZStack(alignment: .topLeading) {
+                if !geometry.back.isEmpty {
+                    MacPlayerGlassIcon(symbol: "chevron.backward", title: "返回", respectsReducedTransparency: true, action: onBack)
+                        .accessibilityIdentifier("ui.mac.player.detail.back")
+                        .position(x: geometry.back.midX, y: geometry.back.midY)
+                        .zIndex(3)
+                }
                 player(fullscreen)
                     .frame(width: geometry.player.width, height: geometry.player.height)
                     .position(x: geometry.player.midX, y: geometry.player.midY)
@@ -156,22 +168,30 @@ struct MacPlayerDetailLayout<Player: View, Overview: View, Comments: View>: View
 
 struct MacPlayerNativeGlassControl: ViewModifier {
     var circle = true
+    var usesCircularFallback = false
+    var reduceTransparency = false
 
     @ViewBuilder func body(content: Content) -> some View {
-        if #available(macOS 26, *) {
+        if #available(macOS 26, *), !reduceTransparency {
             if circle {
                 content.controlSize(.regular).buttonStyle(.glass).buttonBorderShape(.circle)
             } else {
                 content.controlSize(.regular).buttonStyle(.glass).buttonBorderShape(.capsule)
             }
         } else {
-            content.controlSize(.regular).buttonStyle(.bordered).buttonBorderShape(.capsule)
+            if circle && usesCircularFallback {
+                content.controlSize(.regular).buttonStyle(.bordered).buttonBorderShape(.circle)
+            } else {
+                content.controlSize(.regular).buttonStyle(.bordered).buttonBorderShape(.capsule)
+            }
         }
     }
 }
 
 struct MacPlayerGlassIcon: View {
     let symbol, title: String
+    var respectsReducedTransparency = false
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let action: () -> Void
     var body: some View {
         Button(action: action) {
@@ -179,9 +199,21 @@ struct MacPlayerGlassIcon: View {
                 .font(.system(size: MacPlayerChromeMetrics.iconSize, weight: .medium))
                 .frame(width: MacPlayerChromeMetrics.iconLabelSize, height: MacPlayerChromeMetrics.iconLabelSize)
         }
-        .modifier(MacPlayerNativeGlassControl())
+        .modifier(MacPlayerNativeGlassControl(usesCircularFallback: respectsReducedTransparency,
+            reduceTransparency: respectsReducedTransparency && reduceTransparency))
         .frame(width: MacPlayerChromeMetrics.rowHeight, height: MacPlayerChromeMetrics.rowHeight)
         .accessibilityLabel(title)
         .help(title)
+    }
+}
+
+struct MacRefreshButton: View {
+    var title = "刷新"
+    let isRefreshing: Bool
+    let action: () -> Void
+
+    var body: some View {
+        MacPlayerGlassIcon(symbol: "arrow.clockwise", title: title, respectsReducedTransparency: true, action: action)
+            .disabled(isRefreshing)
     }
 }

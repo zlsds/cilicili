@@ -156,12 +156,12 @@ actor BiliAPIClientState {
         UserDefaults.standard.removeObject(forKey: persistedWBIKeysKey)
     }
     private func isWBICoolingDown(epoch: UInt64, now: Date, cooldown: TimeInterval = 5) -> Bool {
-        guard lastWBIRiskControlRefreshEpoch == epoch, let last = lastWBIRiskControlRefreshAt else { return false }
-        return now.timeIntervalSince(last) < cooldown
+        SharedWBIRefreshPolicy.isCoolingDown(epoch: epoch, lastEpoch: lastWBIRiskControlRefreshEpoch,
+            lastRefresh: lastWBIRiskControlRefreshAt, now: now, cooldown: cooldown)
     }
     func shouldForceWBIRefreshAfterRiskControl(epoch: UInt64, now: Date = Date(), cooldown: TimeInterval = 5) -> Bool {
-        guard epoch >= lastWBIRiskControlRefreshEpoch,
-            !isWBICoolingDown(epoch: epoch, now: now, cooldown: cooldown)
+        guard SharedWBIRefreshPolicy.canRefresh(epoch: epoch, lastEpoch: lastWBIRiskControlRefreshEpoch,
+            lastRefresh: lastWBIRiskControlRefreshAt, now: now, cooldown: cooldown)
         else { return false }
         lastWBIRiskControlRefreshEpoch = epoch
         lastWBIRiskControlRefreshAt = now
@@ -624,8 +624,7 @@ nonisolated extension BiliAPIClient {
         _ = try? await fetchWBIKeys(priority: priority)
     }
     nonisolated static func isWBIRiskControlError(_ error: Error) -> Bool {
-        if case BiliAPIError.api(let code, _) = error, code == -352 { return true }
-        return false
+        SharedWBIRefreshPolicy.isRiskControlError(error)
     }
     func refreshPlaybackSigningKeys() async throws -> WBIKeys {
         try await fetchWBIKeys(priority: URLSessionTask.highPriority, forcesNetworkRefresh: true)

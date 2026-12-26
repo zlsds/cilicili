@@ -1,6 +1,25 @@
 # 开发接续状态
 
-更新于 2026-12-22（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+更新于 2026-12-26（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+
+## 2026-12-26 · `2.2.3 (1106)` 收口集成（分支 `release/1106-rc`）
+
+- **已合入范围**（基于 `d420ba64`，顺序合入 3 份补丁并接入 `MacClient/WIRING.md` 长按 `2×` 钩子）：
+  1. 任务 B（`374bc98b`）：共享倍速/时钟/路由 ABI 适配器，保留 stock `MPVKit 1.1.1` 兼容路径。
+  2. 包 1（`d420ba64`）：内容、账号角色、本地历史 v3 读写作用域、关注目录与评论共享契约。
+  3. `cili-1105-mac-longpress-fs.patch`：Mac 长按 `2×` 倍速、全屏防闪层修复，并在 `Desktop.swift` 接入 `onSpeedBoostEvent`、播放状态上下文、`readControls` 保护、`setSpeed` 清理及顶中倍速胶囊。
+  4. `cili-1105-c2-playback-core.patch`：C2 共享播放代数、恢复策略与启动预热策略。
+  5. `cili-1105-mac-detail-ui.patch`：Mac 播放页返回键位置、互动（赞/币/藏/分享）、评论区与共享刷新按钮。
+- **隔离说明**：**`nonref-equiv-v2` 新内核保持隔离未进入 `1106`**；iOS 沿用既有已验证 `1104` patched `Libmpv-ios-arm64`（`1dfcffa2…`，`5/5` 符号），Mac 沿用 stock `MPVKit 1.1.1`（`CILI_MAC_ENABLE_MPV=1`，未设 `CILI_MAC_PATCHED_LIBMPV`）。
+- **版本号**：`bili.xcodeproj/project.pbxproj` 6 处 `CURRENT_PROJECT_VERSION` 与 `MacClient/Info.plist` `CFBundleVersion` 同步升至 `1106`（`MARKETING_VERSION = 2.2.3`）。
+- **已验证（集成回归）**：24 个改动/新增独特 Swift 文件通过 `xcrun swiftc -parse`；`swift test --package-path MacClient -j 4` **41/41 通过**（`ContentAccountPolicyTests` 5、`MacVideoDetailTests` 10、`SharedPlaybackCoreTests` 9、`ShortcutTests` 10、`SpeedBoostAndFullscreenLayerTests` 7）；`Scripts/tests/test_test_provenance.py` **6/6 OK**；新增 `#if targetEnvironment(simulator)` 桩为 0。
+- **待验（device-pending / `not measured`）**：真机 iOS 装机验收、Mac `1106` 真 App 实播与全屏/长按/详情截图、官网会话只读与写操作实测。
+
+## 2026-12-26 · Mac 播放页互动与评论
+
+- **已实现**　隔离工作树 `/private/tmp/cili-1105-mac-detail-ui`，detached HEAD，基线 `d420ba64`，代码提交 `5e84e04e`。返回按钮放到播放器左上方。详情使用共享标题和正文字阶，展示完整 UP 主头像、名称和播放量。接入 Web 点赞、投币、收藏夹与收藏状态，提供系统分享和复制链接。评论区把排序和圆形刷新放在同一行，接入评论点赞、回复分页和文本发布。推荐、热门、动态、我的和搜索结果共用圆形刷新，相关推荐只在加载失败时提供重试。
+- **已验证**　MacClient `swift test -j 4` 共 25 项通过。新增 10 项覆盖互动映射、账号与 CSRF 保护、投币数量和验证失败、收藏夹变更、评论排序与刷新、回复、返回位置和详情数据解码。provenance 6 项通过，改动的 Swift 文件通过 `xcrun swiftc -parse`，新共享模型通过 Swift 6 默认 MainActor 隔离类型检查。账号动作全经 URLProtocol mock。
+- **待验收（`not measured`）**　真 App 宽窗、窄窗、深色和浅色截图，官网会话下的只读状态查询，以及 iOS 全量构建。Mac 互动使用 Web 登录，写操作需要当前互动账号的 CSRF。补丁见 `/private/tmp/cili-1105-mac-detail-ui.patch`。
 
 ## 2026-12-26 · 1105+ 包 1 内容与账号
 
@@ -4255,3 +4274,10 @@
   - 真机编译与装机（`ios-18pm-install` 无签名 Release 构建 + 原包名保留重签，Build `2.1.1 (912)`，复用共享 `Xcode-27` 缓存）：签名校验通过（`CFBundleIdentifier: nsk-1695.v-team.cn`，Profile App ID `G933USCY46.app.bamboo2779.brussels691`），已无线安装并成功拉起至真机 `RCe2027`（`00008160-001C311028434036`）。
 - **待真机实测确认**：
   - 待用户在真机 `RCe2027`（Build `912`）实测：系统浅色模式下视频流内的评论、播放设置、收藏夹、投币、弹幕设置、发评论/发弹幕弹窗全部为官方暗色（退出后恢复浅色），且上下滑切换视频跟手顺滑、到帧不顿、顶/底栏不闪烁。
+
+## 2026-12-26 独立 C2 共享播放器核心（1105 合流候选）
+
+- **分支与提交**　隔离分支 `c2/playback-core`，基线 `3b523c43`，核心提交 `a5ba6d8b`。
+- **已实现**　共享预热键、在途领用与完成回执、typed seek 和缓存代次，以及 PlayURL 刷新、WBI 冷却和 CDN 探测资格。iOS 引用抽出的回执和门禁条件。Mac 共享文件入口已登记两条 symlink。
+- **已验证**　Mac 无 Libmpv SwiftPM 套件 19/19，含 C2 专项和等价性测试 9/9。provenance 6/6。改动 Swift 文件均通过语法检查，共享核心及实际依赖通过 macOS Swift 6 strict concurrency 和默认 MainActor 类型检查。
+- **待接入与实测（not measured）**　包 1 和任务 B 合完后按 [C2_WIRING.md](../C2_WIRING.md) 接 Mac 生产调用点，再验原生 seek 事件归属、真实播放恢复和网络切换。iOS App 全量编译、播放和设备验证待跑。

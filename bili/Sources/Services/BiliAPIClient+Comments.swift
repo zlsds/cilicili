@@ -89,16 +89,6 @@ private nonisolated struct DynamicCommentPanelEmote: Decodable, Sendable {
     }
 }
 
-nonisolated enum CommentSort: String, CaseIterable, Identifiable, Hashable, Sendable {
-    case hot, time
-    var id: Self { self }
-    var title: String { self == .hot ? "最热" : "最新" }
-    var shortSortLabel: String { self == .hot ? "热度" : "时间" }
-    var menuItemTitle: String { self == .hot ? "按热度排序" : "按时间排序" }
-    var symbolName: String { self == .hot ? "flame" : "clock" }
-    var toggled: CommentSort { self == .hot ? .time : .hot }
-}
-
 nonisolated private struct CommentPaginationRequest: Encodable { let offset: String }
 
 nonisolated struct DanmakuRequestContext: Sendable {
@@ -177,19 +167,6 @@ nonisolated struct DanmakuPostResponse: Decodable, Equatable, Sendable {
         if let dmidStr, !dmidStr.isEmpty { return dmidStr }
         if let dmid, dmid > 0 { return String(dmid) }
         return UUID().uuidString
-    }
-}
-
-private nonisolated struct VideoCoinResponseData: Decodable, Sendable {
-    private struct GaiaData: Decodable, Sendable { let decisions: [String]? }
-    let requiresVerification: Bool
-    let like: Bool?
-    private enum CodingKeys: String, CodingKey { case gaData = "ga_data", like }
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let gaData: GaiaData? = c.soft(.gaData)
-        requiresVerification = gaData?.decisions?.contains("verify_captcha_level2") == true
-        like = c.lossyBool(.like)
     }
 }
 

@@ -76,7 +76,10 @@ enum MacPlaybackDiagLogger{
     @Published var submittedSearch=""
     @Published var canLoadMore=false
     @Published var comments=[MacCommentPreview]()
-    @Published var hotComments=true
+    @Published var selectedCommentSort: CommentSort = .hot
+    @Published private(set) var commentInputDisabled = false
+    @Published private(set) var commentsClosed = false
+    @Published private(set) var detailInteractionEpoch = 0
     @Published var commentsLoading=false
     @Published var commentsIssue:String?
     @Published var relatedLoading=false
@@ -91,6 +94,9 @@ enum MacPlaybackDiagLogger{
     @Published var duration:Double=0
     @Published var playbackPaused=false
     @Published var speed:Double=1
+    @Published var speedBoostPhase: PlayerSpeedBoostPhase = .idle
+    @Published var speedBoostRate: Double = PlayerSpeedBoostPolicy.defaultBoostRate
+    @Published var isSpeedBoostLockHighlighted = false
     @Published var volume:Double=100
     @Published var sliderValue:Double=0
     @Published var editingSeek=false
@@ -125,7 +131,7 @@ enum MacPlaybackDiagLogger{
     private var commentRequestID=UUID()
     private var relatedRequestID=UUID()
     private var commentSubject:Int?
-    private var commentSort:Bool?
+    private var loadedCommentSort: CommentSort?
     private var commentCursor:String?
     private var commentsFetched=false
     private var relatedFetched=false
@@ -690,6 +696,13 @@ enum MacPlaybackDiagLogger{
         loadComments()
         loadRelated()
     }
+    var detailAID: Int? {
+        currentDetail?.aid.flatMap { $0 > 0 ? $0 : nil } ?? current?.aid.flatMap { $0 > 0 ? $0 : nil }
+    }
+    var detailInteractionContext: MacDetailInteractionContext? {
+        guard let current, let aid = detailAID else { return nil }
+        return MacDetailInteractionContext(aid: aid, bvid: current.bvid, auth: catalog.snapshot(.interaction))
+    }
     func loadComments(force:Bool=false){
         requestComments(append:false,force:force)
     }
@@ -698,17 +711,16 @@ enum MacPlaybackDiagLogger{
         requestComments(append:true,force:false)
     }
     private func requestComments(append:Bool,force:Bool){
-        guard let movie=current else{return}
-        let aid=(currentDetail?.aid).flatMap{$0>0 ? $0:nil} ?? movie.aid.flatMap{$0>0 ? $0:nil}
-        guard let aid else{
+        guard current != nil else { return }
+        guard let aid = detailAID else {
             // The feed may omit AID. Detail hydration calls ensureDetailContentLoaded;
             // CID is never substituted for the comment subject.
             commentsLoading=loadingPlayback
             if !loadingPlayback{commentsIssue=CatalogError.rejected.localizedDescription}
             return
         }
-        let hot=hotComments
-        let changedSubject=commentSubject != aid || commentSort != hot
+        let sort = selectedCommentSort
+        let changedSubject = commentSubject != aid || loadedCommentSort != sort
         if append && changedSubject{return}
         if !force && !changedSubject{
             if commentTask != nil || (!append && commentsFetched){return}
@@ -717,25 +729,36 @@ enum MacPlaybackDiagLogger{
         if append && cursor==nil{return}
         commentTask?.cancel();commentRequestID=UUID()
         let request=commentRequestID,id=generation,auth=catalog.snapshot(BiliRequestAccountUse.commentWeb.purpose)
-        if !append{comments=[];commentCursor=nil;canLoadMoreComments=false;commentsFetched=false}
-        commentSubject=aid;commentSort=hot;commentsIssue=nil;commentsLoading=true
+        if !append {
+            if changedSubject { comments = []; commentInputDisabled = false; commentsClosed = false }
+            commentCursor = nil; canLoadMoreComments = false; commentsFetched = false
+        }
+        commentSubject = aid; loadedCommentSort = sort; commentsIssue = nil; commentsLoading = true
         commentTask=Task(priority:.utility){[weak self] in
             do{
                 guard let self else{return}
-                let result=try await self.catalog.commentsPage(aid:aid,hot:hot,cursor:cursor ?? "",expectedAuth:auth)
+                let result=try await self.catalog.commentsPage(aid: aid, sort: sort, cursor: cursor ?? "", expectedAuth: auth)
                 try Task.checkCancellation()
                 guard self.generation==id,self.commentRequestID==request,self.catalog.snapshot(BiliRequestAccountUse.commentWeb.purpose)==auth else{return}
                 let existing=append ? self.comments:[]
                 var seen=Set(existing.map(\.id))
                 let added=result.items.filter{seen.insert($0.id).inserted}
-                self.comments=existing+added
-                let next=result.cursor?.effectiveNext
+                self.comments = existing + added
+                if !append { self.commentInputDisabled = result.inputDisabled; self.commentsClosed = false }
+                let next = result.nextOffset
                 self.commentCursor=(!added.isEmpty && next != cursor) ? next:nil
                 self.canLoadMoreComments=self.commentCursor != nil
                 self.commentsFetched=true;self.commentsLoading=false;self.commentTask=nil
             }catch{
                 guard let self,!Task.isCancelled,self.generation==id,self.commentRequestID==request,self.catalog.snapshot(BiliRequestAccountUse.commentWeb.purpose)==auth else{return}
-                self.commentsIssue=error.localizedDescription;self.commentsLoading=false;self.commentTask=nil
+                if case BiliAPIError.api(code: 12002, message: let message) = error {
+                    self.comments = []; self.canLoadMoreComments = false; self.commentCursor = nil
+                    self.commentsClosed = true; self.commentInputDisabled = true; self.commentsFetched = true
+                    self.commentsIssue = message?.trimmedNil ?? "UP 主已关闭评论区"
+                } else {
+                    self.commentsIssue = MacDetailInteractionContext.message(for: error)
+                }
+                self.commentsLoading = false; self.commentTask = nil
             }
         }
     }
@@ -778,8 +801,8 @@ enum MacPlaybackDiagLogger{
     private func resetComments(){
         commentTask?.cancel();commentTask=nil;commentRequestID=UUID()
         comments=[];commentsIssue=nil;commentsLoading=false
-        commentSubject=nil;commentSort=nil;commentCursor=nil;canLoadMoreComments=false
-        commentsFetched=false
+        commentSubject = nil; loadedCommentSort = nil; commentCursor = nil; canLoadMoreComments = false
+        commentsFetched = false; commentInputDisabled = false; commentsClosed = false
     }
     private func resetRelated(){
         relatedTask?.cancel();relatedTask=nil;relatedRequestID=UUID()
@@ -798,6 +821,7 @@ enum MacPlaybackDiagLogger{
         let playbackChanged=previous[.playback] != current[.playback]
         let mainChanged=previous[.main] != current[.main]
         let interactionChanged=previous[.interaction] != current[.interaction]
+        if interactionChanged { detailInteractionEpoch &+= 1 }
         let activeBrowsePurpose:BiliAccountPurpose?=switch section{
         case .dynamic:.dynamicFeed
         case .history:nil
@@ -843,6 +867,7 @@ enum MacPlaybackDiagLogger{
 #endif
         historyWriteScope=nil
         resetDetailContent();shelfPanel=nil;position=0;duration=0;playbackPaused=false;controlsPending=false;editingSeek=false;sliderValue=0;gesturePreviewSeconds=nil
+        speedBoostPhase = .idle; speedBoostRate = PlayerSpeedBoostPolicy.defaultBoostRate; isSpeedBoostLockHighlighted = false
 #if canImport(Libmpv)
         stopRelay();nativeSurface?.metalLayer.clear()
 #endif
@@ -1004,7 +1029,7 @@ enum MacPlaybackDiagLogger{
             guard let self,self.nativeGeneration==observed else{return};self.controlsPending=false
             guard let values else{return}
             if let v=values.position,abs(v-self.position)>0.08 {self.position=max(0,v)};if let v=values.duration,abs(v-self.duration)>0.01 {self.duration=max(0,v)}
-            if let v=values.speed,v != self.speed {self.speed=v};if let v=values.volume,v != self.volume {self.volume=v};if let v=values.paused,v != self.playbackPaused {self.playbackPaused=v}
+            if let v=values.speed,self.speedBoostPhase != .boosting,v != self.speed {self.speed=v};if let v=values.volume,v != self.volume {self.volume=v};if let v=values.paused,v != self.playbackPaused {self.playbackPaused=v}
             self.diagVODrop=values.voDrop;self.diagDecDrop=values.decDrop
             if let pfc=values.pausedForCache {
                 if pfc && !self.diagPausedForCache { self.diagCacheStallCount += 1 }
@@ -1075,7 +1100,45 @@ enum MacPlaybackDiagLogger{
     }
     func setSpeed(_ rate:Double){
 #if canImport(Libmpv)
-        guard ready,rate.isFinite,(0.5...3).contains(rate) else{return};native.setSpeed(rate);speed=rate
+        guard ready,rate.isFinite,(0.5...3).contains(rate) else{return}
+        nativeSurface?.clearSpeedBoostForExplicitRateChange()
+        native.setSpeed(rate);speed=rate
+#endif
+    }
+    func applySpeedBoostEvent(_ event: MacPlayerSpeedBoostEvent) {
+#if canImport(Libmpv)
+        switch event {
+        case .began(let rate, _):
+            speedBoostPhase = .boosting
+            speedBoostRate = rate
+            isSpeedBoostLockHighlighted = false
+            native.setSpeed(rate)
+        case .tierChanged(let rate):
+            speedBoostRate = rate
+            native.setSpeed(rate)
+        case .lockHighlightChanged(let highlighted):
+            isSpeedBoostLockHighlighted = highlighted
+        case .locked(let rate, _):
+            speedBoostPhase = .locked
+            speedBoostRate = rate
+            isSpeedBoostLockHighlighted = false
+            speed = rate
+        case .restored(let rate, let didCommitLockedMetadata):
+            speedBoostPhase = .idle
+            isSpeedBoostLockHighlighted = false
+            if ready { native.setSpeed(rate) }
+            if didCommitLockedMetadata { speed = rate }
+        case .clearedForExplicitRateChange:
+            speedBoostPhase = .idle
+            isSpeedBoostLockHighlighted = false
+        case .rejected:
+            break
+        }
+#endif
+    }
+    func unlockSpeedBoost() {
+#if canImport(Libmpv)
+        nativeSurface?.unlockSpeedBoost(isTerminated: !ready)
 #endif
     }
     func setVolume(_ value:Double){
@@ -1150,7 +1213,8 @@ struct BrowserWindow: View {
             List(selection:Binding(get:{Optional(state.section)},set:{if let value=$0{state.browse(value)}})){
                 Section("浏览") {ForEach([WindowState.Section.recommend,.popular,.dynamic,.search]){item in Label(item.rawValue,systemImage:item.icon).tag(item)}}
                 Section("资料库") {ForEach([WindowState.Section.history,.profile]){item in Label(item.rawValue,systemImage:item.icon).tag(item)}}
-            }.listStyle(.sidebar).navigationTitle("Cilicili").navigationSplitViewColumnWidth(min:160,ideal:205,max:260)
+            }.listStyle(.sidebar).navigationTitle(state.current == nil && state.fileTitle == nil ? "Cilicili" : "")
+                .navigationSplitViewColumnWidth(min:160,ideal:205,max:260)
         } detail:{
             if state.current != nil || state.fileTitle != nil {detail}
             else if state.section == .profile {profile}
@@ -1251,7 +1315,9 @@ struct BrowserWindow: View {
                     HStack(alignment:.firstTextBaseline){
                         VStack(alignment:.leading,spacing:4){Text(state.section.rawValue).font(.largeTitle.bold());if state.section == .search && !state.submittedSearch.isEmpty{Text(state.submittedSearch).font(.subheadline).foregroundStyle(.secondary)}}
                         Spacer()
-                        if state.section.isFeed{Button("刷新",systemImage:"arrow.clockwise"){Task{await state.refresh()}}.labelStyle(.iconOnly).modifier(DesktopGlassControls()).disabled(state.loading)}
+                        if state.section == .search, !state.submittedSearch.isEmpty {
+                            MacRefreshButton(isRefreshing: state.loading) { Task { await state.refresh() } }
+                        }
                     }
                 }
                 if state.section == .search && state.submittedSearch.isEmpty{ContentUnavailableView("输入关键词或视频链接",systemImage:"magnifyingglass",description:Text("在窗口上方的搜索框搜索。"))}
@@ -1320,6 +1386,29 @@ struct BrowserWindow: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 #if canImport(Libmpv)
+                if state.speedBoostPhase != .idle {
+                    Button {
+                        if state.speedBoostPhase == .locked { state.unlockSpeedBoost() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: state.speedBoostPhase == .locked || state.isSpeedBoostLockHighlighted ? "lock.fill" : "forward.fill")
+                                .font(.caption.weight(.semibold))
+                            Text(PlayerSpeedBoostPolicy.formattedRateTitle(state.speedBoostRate))
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.white)
+                    .background(Capsule().fill(.black.opacity(state.isSpeedBoostLockHighlighted ? 0.78 : 0.62)))
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .padding(.top, fullscreen ? 18 : 12)
+                    .allowsHitTesting(state.speedBoostPhase == .locked)
+                    .accessibilityLabel(state.speedBoostPhase == .locked ? "已锁定倍速 \(PlayerSpeedBoostPolicy.formattedRateTitle(state.speedBoostRate))，点击恢复" : "倍速播放 \(PlayerSpeedBoostPolicy.formattedRateTitle(state.speedBoostRate))")
+                    .environment(\.colorScheme, .dark)
+                }
                 if blockingError {
                     // A short/narrow player must never put its disabled transport
                     // over the error text or the actual Retry hit target.
@@ -1473,15 +1562,11 @@ struct BrowserWindow: View {
     }
     var detail: some View {
         MacPlayerDetailLayout(fullscreen: state.isPlayerFullscreen, tab: detailTab,
+            onBack: state.close,
             player: { fullscreen in playerPane(fullscreen: fullscreen) },
             overview: { split in overviewPane(split: split) },
             comments: { split in commentsPane(split: split) })
             .padding(state.isPlayerFullscreen ? 0 : 16)
-            .toolbar {
-                if !state.isPlayerFullscreen {
-                    Button("返回", systemImage: "chevron.backward") { state.close() }
-                }
-            }
             .onChange(of: state.shelfPanel) { old, next in
                 if next == .comments { detailTab = .comments }
                 else if old == .comments { detailTab = .overview }
@@ -1522,14 +1607,12 @@ struct BrowserWindow: View {
             if !split, state.current != nil { detailTabs }
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(state.current?.title ?? state.fileTitle ?? "").font(.headline)
-                            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                        if let m = state.current {
-                            Text([m.owner?.name, m.viewCount.map { DesktopFeedCard.count($0) + " 播放" }]
-                                .compactMap { $0 }.joined(separator: " · "))
-                                .font(.subheadline).foregroundStyle(.secondary)
-                        }
+                    MacVideoDetailHeading(movie: state.current, detail: state.currentDetail, fileTitle: state.fileTitle)
+                    if let movie = state.current, let url = DesktopCatalog.watchPage(movie) {
+                        MacVideoActions(url: url, movie: movie, catalog: state.catalog,
+                            context: state.detailInteractionContext, stat: state.currentDetail?.stat)
+                            .id(MacDetailInteractionIdentity(bvid: movie.bvid, aid: state.detailAID,
+                                accountEpoch: state.detailInteractionEpoch))
                     }
                     if state.current != nil {
                         if let desc = state.currentDetail?.desc, !desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1762,12 +1845,7 @@ struct BrowserWindow: View {
 
     private var relatedContent: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("相关推荐").font(.headline)
-                Spacer()
-                Button("刷新", systemImage: "arrow.clockwise") { state.loadRelated(force: true) }
-                    .labelStyle(.iconOnly).modifier(DesktopGlassControls())
-            }
+            Text("相关推荐").font(.headline).accessibilityAddTraits(.isHeader)
             if state.relatedLoading && state.related.isEmpty {
                 ProgressView("正在加载相关推荐").frame(maxWidth: .infinity).padding(.vertical, 20)
             } else if let error = state.relatedIssue, state.related.isEmpty {
@@ -1798,62 +1876,11 @@ struct BrowserWindow: View {
     }
 
     private func commentsPane(split: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             if !split, state.current != nil { detailTabs }
-            HStack(spacing: 8) {
-                Text("评论").font(.headline)
-                Spacer()
-                Picker("排序", selection: $state.hotComments) {
-                    Text("热度").tag(true)
-                    Text("最新").tag(false)
-                }.pickerStyle(.menu)
-                    .onChange(of: state.hotComments) { _, _ in state.loadComments(force: true) }
-                Button("刷新", systemImage: "arrow.clockwise") { state.loadComments(force: true) }
-                    .labelStyle(.iconOnly).buttonStyle(.borderless).help("刷新评论")
-            }.controlSize(.small)
-            if state.current == nil {
-                ContentUnavailableView("本地视频", systemImage: "bubble.left.and.bubble.right")
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        if state.commentsLoading && state.comments.isEmpty {
-                            ProgressView("正在加载评论").frame(maxWidth: .infinity).padding(.vertical, 20)
-                        } else if let error = state.commentsIssue, state.comments.isEmpty {
-                            Text(error).foregroundStyle(.secondary)
-                            Button("重试") { state.loadComments(force: true) }.modifier(DesktopGlassControls())
-                        } else if state.comments.isEmpty {
-                            Text("暂无评论").foregroundStyle(.secondary)
-                        }
-                        ForEach(state.comments) { comment in
-                            HStack(alignment: .top, spacing: 8) {
-                                if let raw = comment.member?.avatar, let url = URL(string: raw.normalizedBiliURL()),
-                                    url.scheme == "https" {
-                                    AsyncImage(url: url) { phase in
-                                        if let image = phase.image { image.resizable().scaledToFill() }
-                                        else { Image(systemName: "person.crop.circle").resizable() }
-                                    }.frame(width: 26, height: 26).clipShape(Circle())
-                                } else {
-                                    Image(systemName: "person.crop.circle")
-                                        .font(.system(size: 24)).foregroundStyle(.secondary)
-                                }
-                                VStack(alignment: .leading, spacing: 5) {
-                                    Text(comment.member?.uname ?? "用户").font(.subheadline.weight(.medium))
-                                    Text(comment.content?.message ?? "").font(.callout)
-                                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                                    Text("\(comment.like ?? 0) 赞 · \(comment.rcount ?? 0) 回复")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }.frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            Divider()
-                        }
-                        if state.canLoadMoreComments {
-                            Button("加载更多") { state.loadMoreComments() }
-                                .modifier(DesktopGlassControls()).disabled(state.commentsLoading)
-                                .frame(maxWidth: .infinity)
-                        }
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
+            MacVideoComments(state: state, context: state.detailInteractionContext)
+                .id(MacDetailInteractionIdentity(bvid: state.current?.bvid, aid: state.detailAID,
+                    accountEpoch: state.detailInteractionEpoch))
         }.accessibilityIdentifier("ui.mac.player.comments")
     }
 
@@ -1920,6 +1947,7 @@ struct MacNativePlayerView:NSViewRepresentable {
     private func bindInput(to view: MacMPVMetalHostView) {
         view.onPointerActivity = onPointerActivity
         view.onGesturePreview = { [weak model] seconds in model?.updateGesturePreview(seconds) }
+        view.onSpeedBoostEvent = { [weak model] event in model?.applySpeedBoostEvent(event) }
         view.updateGestureBinding(
             activationID: model.playbackInputActivationID,
             scope: MacPlaybackInputScope(
@@ -1939,7 +1967,11 @@ struct MacNativePlayerView:NSViewRepresentable {
                 isPlayerFullscreen: model.isPlayerFullscreen,
                 position: model.position,
                 duration: model.duration,
-                surfaceWidth: view.bounds.width
+                surfaceWidth: view.bounds.width,
+                isPlaying: model.ready && !model.playbackPaused,
+                isLiveStream: false,
+                isTerminated: !model.ready,
+                currentRate: model.speed
             )
         }
         view.onPlaybackInput = { [weak model] command in
@@ -1978,7 +2010,7 @@ private struct MacStartupIntentButtonStyle:ButtonStyle{
         configuration.label.onChange(of:configuration.isPressed){_,pressed in if pressed{onPress()}}
     }
 }
-private struct DesktopFeedCard:View{
+struct DesktopFeedCard:View{
     let movie:Movie
     static func count(_ value:Int)->String{value>=10000 ? String(format:"%.1f万",Double(value)/10000):String(value)}
     var body:some View{VStack(alignment:.leading,spacing:6){

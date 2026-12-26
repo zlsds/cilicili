@@ -13,14 +13,25 @@ struct Movie: Codable, Identifiable, Hashable, Sendable {
     let aid: Int?
     let reason: String?
     var id: String { bvid }
-    struct Owner: Codable, Hashable, Sendable { let name: String? }
+    struct Owner: Codable, Hashable, Sendable {
+        let name: String?
+        var mid: Int? = nil
+        var face: String? = nil
+
+        init(name: String?, mid: Int? = nil, face: String? = nil) {
+            self.name = name; self.mid = mid; self.face = face
+        }
+
+        init(_ owner: VideoOwner) {
+            self.init(name: owner.name, mid: owner.mid > 0 ? owner.mid : nil, face: owner.face)
+        }
+    }
     init(bvid:String,title:String,pic:String?,owner:Owner?,duration:Int?=nil,viewCount:Int?=nil,aid:Int?=nil,reason:String?=nil){
         self.bvid=bvid;self.title=title;self.pic=pic;self.owner=owner;self.duration=duration;self.viewCount=viewCount;self.aid=aid;self.reason=reason
     }
-    init(_ video:VideoItem){self.init(bvid:video.bvid,title:video.title,pic:video.pic,owner:video.owner.map{Owner(name:$0.name)},duration:video.duration,viewCount:video.stat?.view,aid:video.aid,reason:video.recommendReason)}
+    init(_ video:VideoItem){self.init(bvid:video.bvid,title:video.title,pic:video.pic,owner:video.owner.map(Owner.init),duration:video.duration,viewCount:video.stat?.view,aid:video.aid,reason:video.recommendReason)}
 }
-// Desktop-specific read-only projections of rich iPad feed/comment models. They are
-// deliberately not an independent transport or playback policy: unsupported cards remain omitted.
+// Desktop-specific projection of rich dynamic feed cards. Unsupported cards remain omitted.
 struct MacDynamicVideoPage:Decodable,Sendable{
     let items:[Item]?; let offset:String?; let hasMore:Bool?
     enum CodingKeys:String,CodingKey{case items,offset,hasMore="has_more"}
@@ -41,31 +52,64 @@ struct MacDynamicVideoPage:Decodable,Sendable{
         return (items ?? []).compactMap{item in
             guard let a=item.modules?.dynamic?.major?.archive,let b=a.bvid,let t=a.title,
                 BiliVideoID.extractBVID(from:b)==b,seen.insert(b).inserted else{return nil}
-            return Movie(bvid:b,title:t,pic:a.cover,owner:item.modules?.author.map{.init(name:$0.name)},duration:parseColonDurationSeconds(a.durationText),aid:a.aid)
+            return Movie(bvid:b,title:t,pic:a.cover,owner:item.modules?.author.map(Movie.Owner.init),duration:parseColonDurationSeconds(a.durationText),aid:a.aid)
         }
     }
 }
-// Read-only projections of the shared iPad web comment contract. Reuse the
-// shared lossy decoders and preserve opaque cursor offsets; do not invent IDs.
-struct MacCommentPreview:Decodable,Identifiable,Sendable{
-    let rpid:Int;let member:Member?;let content:Content?;let like:Int?;let rcount:Int?;let ctime:Int?
-    var id:Int{rpid}
-    enum CodingKeys:String,CodingKey{case rpid,rpidString="rpid_str",member,content,like,rcount,ctime}
-    init(from decoder:Decoder)throws {
-        let c=try decoder.container(keyedBy:CodingKeys.self)
-        guard let id=c.lossyInt(.rpid,.rpidString),id>0 else{throw CatalogError.rejected}
-        rpid=id;member=c.soft(.member);content=c.soft(.content)
-        like=c.lossyInt(.like);rcount=c.lossyInt(.rcount);ctime=c.lossyInt(.ctime)
+// The AppKit row projects the fields used by the mobile Web comment row.
+struct MacCommentPreview: Decodable, Identifiable, Sendable {
+    let rpid: Int
+    let member: Member?
+    let content: Content?
+    var like: Int?
+    var rcount: Int?
+    let ctime: Int?
+    var likeState: Int?
+    var isPinned: Bool
+    var id: Int { rpid }
+    var isLiked: Bool { likeState == 1 }
+
+    enum CodingKeys: String, CodingKey {
+        case rpid, rpidString = "rpid_str", member, content, like, rcount, ctime
+        case action, likeState = "like_state", isPinned = "is_pinned"
     }
-    struct Member:Decodable,Sendable{
-        let uname,avatar:String?
-        enum CodingKeys:String,CodingKey{case uname,avatar}
-        init(from decoder:Decoder)throws{let c=try decoder.container(keyedBy:CodingKeys.self);uname=c.lossyStr(.uname);avatar=c.lossyStr(.avatar)}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        guard let id = c.lossyInt(.rpid, .rpidString), id > 0 else { throw CatalogError.rejected }
+        rpid = id
+        member = c.soft(.member)
+        content = c.soft(.content)
+        like = c.lossyInt(.like)
+        rcount = c.lossyInt(.rcount)
+        ctime = c.lossyInt(.ctime)
+        likeState = c.lossyInt(.action, .likeState)
+        isPinned = c.lossyBool(.isPinned) ?? false
     }
-    struct Content:Decodable,Sendable{
-        let message:String?
-        enum CodingKeys:String,CodingKey{case message}
-        init(from decoder:Decoder)throws{let c=try decoder.container(keyedBy:CodingKeys.self);message=c.lossyStr(.message)}
+
+    mutating func confirmLike(_ liked: Bool) {
+        if isLiked != liked, let like {
+            self.like = liked ? (like == Int.max ? like : max(like + 1, 0)) : max(like, 1) - 1
+        }
+        likeState = liked ? 1 : 0
+    }
+
+    struct Member: Decodable, Sendable {
+        let uname, avatar: String?
+        enum CodingKeys: String, CodingKey { case uname, avatar }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            uname = c.lossyStr(.uname)
+            avatar = c.lossyStr(.avatar)
+        }
+    }
+
+    struct Content: Decodable, Sendable {
+        let message: String?
+        enum CodingKeys: String, CodingKey { case message }
+        init(from decoder: Decoder) throws {
+            message = try decoder.container(keyedBy: CodingKeys.self).lossyStr(.message)
+        }
     }
 }
 private struct MacContentRow<Value:Decodable>:Decodable{
@@ -74,37 +118,47 @@ private struct MacContentRow<Value:Decodable>:Decodable{
 }
 struct MacCommentPage:Decodable,Sendable{
     let replies,topReplies:[MacCommentPreview]?
-    let cursor:Cursor?
-    enum CodingKeys:String,CodingKey{case replies,cursor,topReplies="top_replies"}
-    struct Cursor:Decodable,Sendable{
-        let next,nextOffset:String?
-        let isEnd:Bool?
-        enum CodingKeys:String,CodingKey{case next,nextOffset="next_offset",isEnd="is_end",paginationReply="pagination_reply"}
-        struct PaginationReply:Decodable,Sendable{
-            let nextOffset:String?;let isEnd:Bool?
-            enum CodingKeys:String,CodingKey{case nextOffset="next_offset",isEnd="is_end"}
-            init(from decoder:Decoder)throws{let c=try decoder.container(keyedBy:CodingKeys.self);nextOffset=c.lossyStr(.nextOffset);isEnd=c.lossyBool(.isEnd)}
+    let cursor: CommentCursor?
+    let root: MacCommentPreview?
+    let page: CommentReplyPagination?
+    let inputDisabled: Bool
+    enum CodingKeys:String,CodingKey{case replies,cursor,root,page,control,topReplies="top_replies"}
+    private struct Control: Decodable {
+        let inputDisabled: Bool?
+        enum CodingKeys: String, CodingKey { case inputDisabled = "input_disable" }
+        init(from decoder: Decoder) throws {
+            inputDisabled = try decoder.container(keyedBy: CodingKeys.self).lossyBool(.inputDisabled)
         }
-        init(from decoder:Decoder)throws{
-            let c=try decoder.container(keyedBy:CodingKeys.self)
-            let nested:PaginationReply?=c.soft(.paginationReply)
-            next=c.lossyStr(.next);nextOffset=c.lossyStr(.nextOffset) ?? nested?.nextOffset
-            isEnd=c.lossyBool(.isEnd) ?? nested?.isEnd
-        }
-        var effectiveNext:String?{isEnd == true ? nil:(nextOffset?.trimmedNil ?? next?.trimmedNil)}
     }
-    init(replies:[MacCommentPreview]?=nil,topReplies:[MacCommentPreview]?=nil,cursor:Cursor?=nil){
+    var nextOffset: String? { cursor?.isEnd == true ? nil : cursor?.effectiveNext }
+    init(replies:[MacCommentPreview]?=nil,topReplies:[MacCommentPreview]?=nil,cursor: CommentCursor?=nil){
         self.replies=replies;self.topReplies=topReplies;self.cursor=cursor
+        self.root = nil; self.page = nil; self.inputDisabled = false
     }
     init(from decoder:Decoder)throws{
         let c=try decoder.container(keyedBy:CodingKeys.self)
         let rows=try c.decodeIfPresent([MacContentRow<MacCommentPreview>].self,forKey:.replies)
         let tops=try c.decodeIfPresent([MacContentRow<MacCommentPreview>].self,forKey:.topReplies)
-        replies=rows?.compactMap(\.value);topReplies=tops?.compactMap(\.value)
-        cursor=c.soft(.cursor)
+        replies = rows?.compactMap(\.value)
+        topReplies = tops?.compactMap(\.value).map { reply in
+            var pinned = reply
+            pinned.isPinned = true
+            return pinned
+        }
+        cursor = c.soft(.cursor)
+        root = c.soft(.root)
+        page = c.soft(.page)
+        inputDisabled = (c.soft(.control) as Control?)?.inputDisabled ?? false
         if (rows?.count ?? 0)+(tops?.count ?? 0)>0, (replies?.isEmpty ?? true) && (topReplies?.isEmpty ?? true){throw CatalogError.rejected}
     }
     var items:[MacCommentPreview]{var seen=Set<Int>();return ((topReplies ?? [])+(replies ?? [])).filter{seen.insert($0.id).inserted}}
+    func hasMoreReplies(requestedPage: Int, mergedCount: Int, addedCount: Int) -> Bool {
+        guard addedCount > 0 else { return false }
+        if let total = root?.rcount, total >= 0, mergedCount >= total { return false }
+        if let hasMore = page?.hasMore(requestedPage: requestedPage) { return hasMore }
+        return (replies?.count ?? 0) >= 20
+    }
+
 }
 private struct MacRelatedPage:Decodable{
     let items:[VideoItem]
@@ -242,11 +296,38 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     private var accountObserver:AnyCancellable?
     private let apiBase=URL(string:"https://api.bilibili.com")!
     private let passportBase=URL(string:"https://passport.bilibili.com")!
-    struct Details:Decodable,Sendable{
-        let cid:Int; let desc:String?; let pages:[VideoPage]?; let dimension:VideoDimension?; let aid:Int?; let ugcSeason:UgcSeason?
-        enum CodingKeys:String,CodingKey{case cid,desc,pages,dimension,aid,ugcSeason="ugc_season"}
-        init(cid:Int,desc:String?,pages:[VideoPage]?,dimension:VideoDimension?,aid:Int?,ugcSeason:UgcSeason?=nil){
-            self.cid=cid;self.desc=desc;self.pages=pages;self.dimension=dimension;self.aid=aid;self.ugcSeason=ugcSeason
+    struct Details: Decodable, Sendable {
+        let cid: Int
+        let desc: String?
+        let pages: [VideoPage]?
+        let dimension: VideoDimension?
+        let aid: Int?
+        let ugcSeason: UgcSeason?
+        let title: String?
+        let owner: VideoOwner?
+        let stat: VideoStat?
+
+        enum CodingKeys: String, CodingKey {
+            case cid, desc, pages, dimension, aid, ugcSeason = "ugc_season", title, owner, stat
+        }
+
+        init(cid: Int, desc: String?, pages: [VideoPage]?, dimension: VideoDimension?, aid: Int?,
+             ugcSeason: UgcSeason? = nil, title: String? = nil, owner: VideoOwner? = nil, stat: VideoStat? = nil) {
+            self.cid = cid; self.desc = desc; self.pages = pages; self.dimension = dimension; self.aid = aid
+            self.ugcSeason = ugcSeason; self.title = title; self.owner = owner; self.stat = stat
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            cid = try c.decode(Int.self, forKey: .cid)
+            desc = try c.decodeIfPresent(String.self, forKey: .desc)
+            pages = try c.decodeIfPresent([VideoPage].self, forKey: .pages)
+            dimension = try c.decodeIfPresent(VideoDimension.self, forKey: .dimension)
+            aid = try c.decodeIfPresent(Int.self, forKey: .aid)
+            ugcSeason = try c.decodeIfPresent(UgcSeason.self, forKey: .ugcSeason)
+            title = c.lossyStr(.title)
+            owner = c.soft(.owner)
+            stat = c.soft(.stat)
         }
     }
     // One speculative ordinary startup package. Never retains a player, URL
@@ -456,16 +537,153 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let purpose=BiliRequestAccountUse.dynamic.purpose,auth=expectedAuth ?? snapshot(purpose);guard auth.isLoggedIn else{throw BiliAPIError.missingSESSDATA}
         return try await get(BiliContentEndpoint.dynamicPath,BiliContentEndpoint.dynamicQuery(type:type,hostMID:hostMID,offset:offset),DynamicFeedData.self,auth:auth,purpose:purpose).0
     }
-    func commentsPage(aid:Int,hot:Bool,cursor:String="",expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws -> MacCommentPage {
-        guard aid>0 else{throw CatalogError.rejected}
-        let purpose=BiliRequestAccountUse.commentWeb.purpose,auth=expectedAuth ?? snapshot(purpose)
-        let pagination=String(decoding:try JSONEncoder().encode(MacCommentPaginationRequest(offset:cursor)),as:UTF8.self)
-        let query=["oid":String(aid),"type":"1","mode":hot ? "3":"2","plat":"1","pagination_str":pagination]
-        return try await get(BiliContentEndpoint.commentsPath,query,MacCommentPage.self,auth:auth,purpose:purpose,emptyPayload:MacCommentPage()).0
+    func commentsPage(aid: Int, sort: CommentSort, cursor: String = "",
+                      expectedAuth: BiliAccountCredentialSnapshot? = nil) async throws -> MacCommentPage {
+        guard aid > 0 else { throw CatalogError.rejected }
+        let auth = expectedAuth ?? snapshot(.interaction)
+        let pagination = String(decoding: try JSONEncoder().encode(MacCommentPaginationRequest(offset: cursor)), as: UTF8.self)
+        let query = ["oid": String(aid), "type": "1", "mode": sort == .hot ? "3" : "2",
+                     "plat": "1", "pagination_str": pagination]
+        return try await get(BiliContentEndpoint.commentsPath, query, MacCommentPage.self,
+            auth: auth, purpose: .interaction, emptyPayload: MacCommentPage()).0
     }
-    func comments(aid:Int,hot:Bool,expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws -> [MacCommentPreview] {
-        try await commentsPage(aid:aid,hot:hot,expectedAuth:expectedAuth).items
+    func comments(aid: Int, hot: Bool, expectedAuth: BiliAccountCredentialSnapshot? = nil) async throws -> [MacCommentPreview] {
+        try await commentsPage(aid: aid, sort: hot ? .hot : .time, expectedAuth: expectedAuth).items
     }
+
+    func commentReplies(aid: Int, rootID: Int, page: Int, expectedAuth: BiliAccountCredentialSnapshot)
+        async throws -> MacCommentPage {
+        guard aid > 0, rootID > 0, page > 0 else { throw CatalogError.rejected }
+        let query = ["oid": String(aid), "type": "1", "root": String(rootID), "pn": String(page), "ps": "20"]
+        return try await get("/x/v2/reply/reply", query, MacCommentPage.self,
+            auth: expectedAuth, purpose: .interaction, emptyPayload: MacCommentPage()).0
+    }
+
+    func videoInteractionState(aid: Int, bvid: String, expectedAuth auth: BiliAccountCredentialSnapshot)
+        async throws -> VideoInteractionState {
+        guard aid > 0 else { throw CatalogError.rejected }
+        guard auth.isLoggedIn else { throw BiliAPIError.missingSESSDATA }
+        let query = ["aid": String(aid)]
+        do {
+            let (relation, _) = try await get("/x/web-interface/archive/relation",
+                ["aid": String(aid), "bvid": bvid], VideoArchiveRelationState.self, auth: auth, purpose: .interaction)
+            if relation.hasInteractionFields {
+                var state = relation.interactionState
+                state.isFollowing = false
+                return state
+            }
+        } catch {
+            try Task.checkCancellation()
+            guard snapshot(.interaction) == auth else { throw CatalogError.changedScope }
+        }
+        async let like = get("/x/web-interface/archive/has/like", query, Int.self, auth: auth, purpose: .interaction)
+        async let coin = get("/x/web-interface/archive/coins", query, VideoCoinState.self, auth: auth, purpose: .interaction)
+        async let favorite = get("/x/v2/fav/video/favoured", query, VideoFavoriteState.self, auth: auth, purpose: .interaction)
+        let (liked, coins, favorited) = try await (like.0, coin.0, favorite.0)
+        guard let count = coins.multiply, let saved = favorited.favoured else { throw BiliAPIError.missingPayload }
+        return VideoInteractionState(isLiked: liked == 1, coinCount: count, isFavorited: saved)
+    }
+
+    func setVideoLike(aid: Int, liked: Bool, expectedAuth auth: BiliAccountCredentialSnapshot) async throws {
+        guard aid > 0 else { throw CatalogError.rejected }
+        let body = ["aid": String(aid), "like": liked ? "1" : "2", "cross_domain": "true",
+                    "source": "web_normal", "ga": "1"]
+        try await postInteraction("/x/web-interface/archive/like", body, EmptyBiliPayload.self, auth: auth).checkCode()
+    }
+
+    func addVideoCoin(aid: Int, count: Int, selectLike: Bool, expectedAuth auth: BiliAccountCredentialSnapshot)
+        async throws -> Bool? {
+        guard aid > 0, (1...2).contains(count) else { throw CatalogError.rejected }
+        let body = ["aid": String(aid), "multiply": String(count), "select_like": selectLike ? "1" : "0",
+                    "cross_domain": "true", "source": "web_normal", "ga": "1"]
+        let response = try await postInteraction("/x/web-interface/coin/add", body, VideoCoinResponseData.self, auth: auth)
+        if response.code == -401, response.payload?.requiresVerification == true {
+            throw BiliAPIError.api(code: response.code, message: "B站要求安全验证，请在官方页面验证并确认投币状态")
+        }
+        try response.checkCode()
+        return response.payload?.like
+    }
+
+    func favoriteFolders(aid: Int, expectedAuth auth: BiliAccountCredentialSnapshot) async throws -> [FavoriteFolder] {
+        guard aid > 0 else { throw CatalogError.rejected }
+        guard auth.isLoggedIn else { throw BiliAPIError.missingSESSDATA }
+        guard let mid = auth.accountMID, mid > 0 else { throw BiliAPIError.missingPayload }
+        let query = ["up_mid": String(mid), "type": "2", "rid": String(aid)]
+        let (data, _) = try await get("/x/v3/fav/folder/created/list-all", query, FavoriteFolderListData.self,
+            auth: auth, purpose: .interaction)
+        return (data.list ?? []).filter { $0.id > 0 }
+    }
+
+    func setVideoFavorite(aid: Int, added: Set<Int>, removed: Set<Int>, expectedAuth auth: BiliAccountCredentialSnapshot)
+        async throws {
+        guard aid > 0, added.isDisjoint(with: removed), added.union(removed).allSatisfy({ $0 > 0 })
+        else { throw CatalogError.rejected }
+        guard !added.isEmpty || !removed.isEmpty else { return }
+        let body = ["rid": String(aid), "type": "2", "add_media_ids": added.sorted().map(String.init).joined(separator: ","),
+                    "del_media_ids": removed.sorted().map(String.init).joined(separator: ","),
+                    "platform": "web", "gaia_source": "web_normal", "ga": "1"]
+        try await postInteraction("/x/v3/fav/resource/deal", body, EmptyBiliPayload.self, auth: auth).checkCode()
+    }
+
+    func setCommentLike(aid: Int, rpid: Int, liked: Bool, expectedAuth auth: BiliAccountCredentialSnapshot) async throws {
+        guard aid > 0, rpid > 0 else { throw CatalogError.rejected }
+        let body = ["oid": String(aid), "type": "1", "rpid": String(rpid), "action": liked ? "1" : "0"]
+        try await postInteraction("/x/v2/reply/action", body, EmptyBiliPayload.self, auth: auth).checkCode()
+    }
+
+    func addComment(aid: Int, message: String, rootID: Int?, parentID: Int?,
+                    expectedAuth auth: BiliAccountCredentialSnapshot) async throws {
+        guard aid > 0, let message = message.trimmedNil, (rootID == nil) == (parentID == nil),
+              rootID.map({ $0 > 0 }) ?? true, parentID.map({ $0 > 0 }) ?? true
+        else { throw CatalogError.rejected }
+        var body = ["oid": String(aid), "type": "1", "message": message, "plat": "1"]
+        if let rootID, let parentID {
+            body["root"] = String(rootID)
+            body["parent"] = String(parentID)
+        }
+        try await postInteraction("/x/v2/reply/add", body, EmptyBiliPayload.self, auth: auth,
+            referer: "https://t.bilibili.com/").checkCode()
+    }
+
+    private func postInteraction<T: Decodable>(
+        _ route: String, _ body: [String: String], _: T.Type, auth: BiliAccountCredentialSnapshot,
+        referer: String = "https://www.bilibili.com/"
+    ) async throws -> BiliResponse<T> {
+        guard auth.isLoggedIn else { throw BiliAPIError.missingSESSDATA }
+        guard let csrf = auth.csrfToken?.trimmedNil else { throw BiliAPIError.missingCSRF }
+        let epoch = try context(for: auth, purpose: .interaction)
+        let url = try BiliContentEndpoint.resolvedURL(base: apiBase, path: route, query: [:])
+        guard url.scheme == "https", url.host == apiBase.host else { throw CatalogError.rejected }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        req.httpMethod = "POST"
+        req.httpShouldHandleCookies = false
+        req.setValue(auth.cookieHeader, forHTTPHeaderField: "Cookie")
+        req.setValue(referer, forHTTPHeaderField: "Referer")
+        req.setValue("https://www.bilibili.com", forHTTPHeaderField: "Origin")
+        req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        let fields = body.merging(["csrf": csrf]) { _, verified in verified }
+        req.httpBody = try Data(fields.sorted(by: { $0.key < $1.key }).map { key, value in
+            guard let encoded = value.addingPercentEncoding(withAllowedCharacters: allowed)
+            else { throw CatalogError.rejected }
+            return "\(key)=\(encoded)"
+        }.joined(separator: "&").utf8)
+        let fence = await risk.checkCooldownAndEpoch(for: req)
+        try validate(epoch)
+        if fence.decision.isCoolingDown {
+            throw BiliAPIError.api(code: fence.decision.reasonCode, message: "接口冷却中，请稍后重试。")
+        }
+        // A timed-out submission may have succeeded. No automatic POST replay.
+        let (bytes, response) = try await send(req, epoch: epoch)
+        try validate(epoch)
+        guard let http = response as? HTTPURLResponse else { throw CatalogError.unavailable }
+        await risk.recordHTTPResponse(http, for: req, expectedEpoch: fence.epoch)
+        try validate(epoch)
+        guard http.statusCode == 200 else { throw BiliAPIError.api(code: http.statusCode, message: nil) }
+        return try JSONDecoder.bili.decode(BiliResponse<T>.self, from: bytes)
+    }
+
     func relatedScope(for auth:BiliAccountCredentialSnapshot,purpose:BiliAccountPurpose = .main)->SharedRelatedScope{
         let identifiable = !auth.isLoggedIn || (auth.accountMID ?? 0) > 0
         let identity:String
