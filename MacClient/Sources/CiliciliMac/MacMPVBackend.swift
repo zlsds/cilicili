@@ -137,6 +137,8 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     private var resizeWork: DispatchWorkItem?
     private var cropRestoreWork: DispatchWorkItem?
     private var resizeCrop: ResizeCrop?
+    /// Owned by `queue`; never reset, so it stays strictly above every per-handle C generation.
+    private var speedGeneration = MPVSpeedGenerationState()
 
     private struct ResizeCrop {
         let size: CGSize
@@ -356,7 +358,22 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     func command(_ args:[String]){
         queue.async{[self] in
             if args.first=="seek"{backupProbeLease?.dispose();backupProbeLease=nil;initialPrimaryAbortRequested=false}
-            guard let handle else{return};_ = MPVSharedCommands.runCommand(handle,args)
+            guard let handle else{return}
+            // Same as iOS: a seek gates older speed commands without touching the audio route.
+            if args.first=="seek"{MPVNativeSpeedABI.gate(handle,generation:&speedGeneration)}
+            _ = MPVSharedCommands.runCommand(handle,args)
+        }
+    }
+    /// Patched libmpv: cili_speed_cmd (generation-gated, continuous clock) + iOS framedrop policy.
+    /// Stock MPVKit: unchanged raw `set speed`, no framedrop change.
+    func setSpeed(_ rate:Double){
+        queue.async{[self] in
+            guard let handle else{return}
+            let result=MPVNativeSpeedABI.setSpeed(handle,rate:rate,generation:&speedGeneration)
+            if result.capability == .patchedNonrefEquivV2,
+               let mode=MPVFrameDropPolicy.mode(for:rate,speedStatus:result.status){
+                _ = mpv_set_property_string(handle,"framedrop",mode)
+            }
         }
     }
     struct Controls:Sendable {
@@ -366,6 +383,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         let pausedForCache:Bool?
         let cacheBuffering,cacheDuration,avsyncMs,containerFps,estimatedVfFps:Double?
         let hwdecCurrent:String?
+        let nonref:MPVNonrefDebugSnapshot
     }
     func readControls(expected:UUID,callback:@escaping @Sendable(UUID,Controls?)->Void){
         queue.async{[self] in
@@ -379,7 +397,8 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 position:number("time-pos"),duration:number("duration"),speed:number("speed"),volume:number("volume"),paused:flag("pause"),
                 voDrop:integer("frame-drop-count"),decDrop:integer("decoder-frame-drop-count"),pausedForCache:flag("paused-for-cache"),
                 cacheBuffering:number("cache-buffering-state"),cacheDuration:number("demuxer-cache-duration"),
-                avsyncMs:avsyncMs,containerFps:number("container-fps"),estimatedVfFps:number("estimated-vf-fps"),hwdecCurrent:hwdec))
+                avsyncMs:avsyncMs,containerFps:number("container-fps"),estimatedVfFps:number("estimated-vf-fps"),hwdecCurrent:hwdec,
+                nonref:MPVNativeSpeedABI.nonrefDebugState(handle)))
         }
     }
     func stop(){queue.async{[self] in destroy()}}

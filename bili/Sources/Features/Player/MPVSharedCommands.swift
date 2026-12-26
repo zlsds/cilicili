@@ -47,6 +47,154 @@ nonisolated enum MPVSurfaceResizePolicy {
     }
 }
 
+// MARK: - Shared speed / clock / route C ABI (nonref-equiv-v2)
+//
+// One source of truth for iOS and macOS. Capability is decided at compile time:
+//   * `CILICILI_HAS_PATCHED_LIBMPV`  -> the binary links the patched libmpv that
+//     exports cili_speed_cmd / cili_speed_gate / cili_route_revalidate /
+//     cili_nonref_debug_state. Linking stock MPVKit with this flag fails at link
+//     time (undefined `_cili_*`), never silently.
+//   * iOS keeps its existing contract (always patched) unless
+//     `CILICILI_STOCK_LIBMPV` is set explicitly.
+//   * Otherwise (macOS stock MPVKit 1.1.1) no `_cili_*` symbol is referenced,
+//     speed goes through the pre-existing raw `set speed` command and the
+//     capability reports `unsupported_stock_libmpv`.
+
+/// Which libmpv speed/clock/route ABI this binary was compiled against.
+nonisolated enum MPVNativeSpeedCapability: String, Sendable {
+    case patchedNonrefEquivV2 = "patched_nonref_equiv_v2"
+    case unsupportedStockLibmpv = "unsupported_stock_libmpv"
+    case noLibmpv = "no_libmpv"
+
+    nonisolated static var current: MPVNativeSpeedCapability {
+        #if canImport(Libmpv)
+            #if CILICILI_HAS_PATCHED_LIBMPV || (os(iOS) && !CILICILI_STOCK_LIBMPV)
+                return .patchedNonrefEquivV2
+            #else
+                return .unsupportedStockLibmpv
+            #endif
+        #else
+            return .noLibmpv
+        #endif
+    }
+}
+
+/// libmpv `mpv_error` values the patched ABI returns (include/mpv/client.h).
+nonisolated enum MPVNativeErrorCode {
+    static let uninitialized: Int32 = -3      // MPV_ERROR_UNINITIALIZED
+    static let invalidParameter: Int32 = -4   // MPV_ERROR_INVALID_PARAMETER
+    static let command: Int32 = -12           // MPV_ERROR_COMMAND (stale generation)
+}
+
+/// Per-mpv_handle speed-command generation. Never reset by media load/seek.
+/// Only touch it on the serial queue that owns the mpv handle.
+nonisolated struct MPVSpeedGenerationState: Sendable {
+    private(set) var value: UInt64 = 0
+
+    mutating func next() -> UInt64 {
+        value &+= 1
+        if value == 0 { value = 1 }
+        return value
+    }
+}
+
+nonisolated enum MPVFrameDropPolicy {
+    static func mode(for rate: Double, speedStatus: Int32) -> String? {
+        guard speedStatus >= 0 else { return nil }
+        // Let mpv skip non-reference frames only when high-speed playback falls behind.
+        return rate >= 2 ? "decoder+vo" : "vo"
+    }
+}
+
+/// Result of one speed request. `status` is the raw C/mpv return value.
+nonisolated struct MPVNativeSpeedResult: Equatable, Sendable {
+    nonisolated enum Outcome: Equatable, Sendable {
+        /// Patched core accepted the rate. `continuousClock` mirrors `*used == 1`
+        /// (continuous audio timeline admitted); false means the patched core
+        /// applied the rate with stock timing (paused, no AO, underrun, ...).
+        case applied(continuousClock: Bool)
+        /// `generation <= last accepted` on this handle: status -12, `*used == -1`.
+        /// The speed property was not touched.
+        case staleGeneration
+        /// Patched core returned another error (< 0): -4 bad rate/generation,
+        /// -3 uninitialized core, or a translated property error.
+        case rejected(status: Int32)
+        /// Stock MPVKit: pre-existing raw `set speed` command, no clock ABI.
+        case stockRaw(status: Int32)
+    }
+
+    let status: Int32
+    let used: Int32
+    /// 0 when no generation was consumed (stock).
+    let generation: UInt64
+    let capability: MPVNativeSpeedCapability
+
+    var outcome: Outcome {
+        Self.classify(status: status, used: used, capability: capability)
+    }
+
+    var didApply: Bool {
+        switch outcome {
+        case .applied: return true
+        case .stockRaw(let status): return status >= 0
+        case .staleGeneration, .rejected: return false
+        }
+    }
+
+    static func classify(status: Int32, used: Int32, capability: MPVNativeSpeedCapability) -> Outcome {
+        guard capability == .patchedNonrefEquivV2 else { return .stockRaw(status: status) }
+        // client.c setproperty_fn writes -1 only on the stale-generation path.
+        if used == -1 && status == MPVNativeErrorCode.command { return .staleGeneration }
+        if status < 0 { return .rejected(status: status) }
+        return .applied(continuousClock: used == 1)
+    }
+}
+
+/// Snapshot from `cili_nonref_debug_state`. Negative return values are errors
+/// and never a latch state; non-negative values are a bitmask.
+nonisolated enum MPVNonrefDebugSnapshot: Equatable, Sendable {
+    static let latchedFlag: Int32 = 1       // CILI_NONREF_DEBUG_FLAG_LATCHED
+    static let ineffectiveFlag: Int32 = 2   // CILI_NONREF_DEBUG_FLAG_INEFFECTIVE
+
+    case state(flags: Int32, score: Int32)
+    /// -3 uninitialized core, -4 invalid parameter, or any other negative code.
+    case error(code: Int32)
+    case unsupportedStockLibmpv
+
+    static func classify(returnValue: Int32, score: Int32) -> MPVNonrefDebugSnapshot {
+        returnValue < 0 ? .error(code: returnValue) : .state(flags: returnValue, score: score)
+    }
+
+    var isLatched: Bool {
+        if case .state(let flags, _) = self { return flags & Self.latchedFlag != 0 }
+        return false
+    }
+
+    var isIneffective: Bool {
+        if case .state(let flags, _) = self { return flags & Self.ineffectiveFlag != 0 }
+        return false
+    }
+
+    /// Key/value pairs for diagnostics; keys stay compatible with run-device-bench.py.
+    var diagnosticPairs: [(String, String)] {
+        switch self {
+        case .state(let flags, let score):
+            var pairs = [("nonrefLatch", flags & Self.latchedFlag != 0 ? "1" : "0"), ("nonrefScore", String(score))]
+            if flags & Self.ineffectiveFlag != 0 { pairs.append(("nonrefIneffective", "1")) }
+            return pairs
+        case .error(let code):
+            return [("nonrefLatch", "err"), ("nonrefScore", "-"), ("nonrefErr", String(code))]
+        case .unsupportedStockLibmpv:
+            return [("nonrefLatch", "unsupported"), ("nonrefScore", "-"),
+                    ("mpvSpeedABI", MPVNativeSpeedCapability.unsupportedStockLibmpv.rawValue)]
+        }
+    }
+
+    var logFields: String {
+        diagnosticPairs.map { "\($0.0)=\($0.1)" }.joined(separator: " ")
+    }
+}
+
 #if canImport(Libmpv)
 import Libmpv
 nonisolated enum MPVSharedCommands {
@@ -157,5 +305,96 @@ nonisolated enum MPVSharedCommands {
                mpv_get_property(handle,"audio-params/samplerate",MPV_FORMAT_DOUBLE,&samplerate)>=0 && samplerate>0
     }
 
+}
+
+#if CILICILI_HAS_PATCHED_LIBMPV || (os(iOS) && !CILICILI_STOCK_LIBMPV)
+    // Exact C ABI of the patched libmpv (player/client.c, nonref-equiv-v2).
+    // Note argument order: rate BEFORE generation.
+    //   int     cili_speed_cmd(mpv_handle *, double rate, uint64_t generation, int *used);
+    //   void    cili_speed_gate(mpv_handle *, uint64_t generation);
+    //   void    cili_route_revalidate(mpv_handle *, uint64_t generation);
+    //   int32_t cili_nonref_debug_state(mpv_handle *, int32_t *score);
+    @_silgen_name("cili_speed_cmd")
+    nonisolated private func ciliSpeedCmd(
+        _ ctx: OpaquePointer?, _ rate: Double, _ generation: UInt64,
+        _ used: UnsafeMutablePointer<Int32>?
+    ) -> Int32
+
+    @_silgen_name("cili_speed_gate")
+    nonisolated private func ciliSpeedGate(_ ctx: OpaquePointer?, _ generation: UInt64)
+
+    @_silgen_name("cili_route_revalidate")
+    nonisolated private func ciliRouteRevalidate(_ ctx: OpaquePointer?, _ generation: UInt64)
+
+    @_silgen_name("cili_nonref_debug_state")
+    nonisolated private func ciliNonrefState(_ handle: OpaquePointer?, _ score: UnsafeMutablePointer<Int32>?) -> Int32
+#endif
+
+/// Safe wrappers over the four patched symbols. Every call must run on the
+/// serial queue that owns `handle` and destroys it; never from an mpv wakeup or
+/// render callback (the C side takes the core dispatch lock).
+nonisolated enum MPVNativeSpeedABI {
+    static var capability: MPVNativeSpeedCapability { MPVNativeSpeedCapability.current }
+
+    /// Patched: strictly newer generation + `cili_speed_cmd`.
+    /// Stock: the pre-existing raw `set speed <rate>` command, reported as `.stockRaw`.
+    static func setSpeed(
+        _ handle: OpaquePointer, rate: Double, generation: inout MPVSpeedGenerationState
+    ) -> MPVNativeSpeedResult {
+        #if CILICILI_HAS_PATCHED_LIBMPV || (os(iOS) && !CILICILI_STOCK_LIBMPV)
+            let next = generation.next()
+            var used: Int32 = 0
+            let status = ciliSpeedCmd(handle, rate, next, &used)
+            return MPVNativeSpeedResult(status: status, used: used, generation: next, capability: .patchedNonrefEquivV2)
+        #else
+            let status = MPVSharedCommands.runCommand(handle, ["set", "speed", String(rate)])
+            return MPVNativeSpeedResult(status: status, used: 0, generation: 0, capability: .unsupportedStockLibmpv)
+        #endif
+    }
+
+    /// Generation-only gate for load/seek. Never marks the audio route invalid
+    /// and never rebuilds the AO (no MPV_EVENT_AUDIO_RECONFIG). Returns the
+    /// generation, or nil on stock (nothing to gate).
+    @discardableResult
+    static func gate(_ handle: OpaquePointer, generation: inout MPVSpeedGenerationState) -> UInt64? {
+        #if CILICILI_HAS_PATCHED_LIBMPV || (os(iOS) && !CILICILI_STOCK_LIBMPV)
+            let next = generation.next()
+            ciliSpeedGate(handle, next)
+            return next
+        #else
+            return nil
+        #endif
+    }
+
+    /// iOS only: call from a real AVAudioSession route change. Advances the
+    /// generation, marks the route invalid, reloads the AO and queues an exact
+    /// refresh seek. macOS ao_coreaudio already reloads the AO itself on a
+    /// default-device change (hotplug_cb -> ao_request_reload), so calling this
+    /// there would only add an extra exact seek.
+    @available(macOS, unavailable, message: "macOS relies on ao_coreaudio hotplug reload; see CONTRACT.md")
+    @discardableResult
+    static func revalidateAudioRoute(_ handle: OpaquePointer, generation: inout MPVSpeedGenerationState) -> UInt64? {
+        #if CILICILI_HAS_PATCHED_LIBMPV || (os(iOS) && !CILICILI_STOCK_LIBMPV)
+            let next = generation.next()
+            ciliRouteRevalidate(handle, next)
+            return next
+        #else
+            return nil
+        #endif
+    }
+
+    /// Diagnostics only. Poll from the handle-owning serial queue and stop
+    /// before `mpv_terminate_destroy` (clear the handle first, then destroy, on
+    /// that same queue). Negative values are surfaced as `.error`, never as a
+    /// latch state.
+    static func nonrefDebugState(_ handle: OpaquePointer) -> MPVNonrefDebugSnapshot {
+        #if CILICILI_HAS_PATCHED_LIBMPV || (os(iOS) && !CILICILI_STOCK_LIBMPV)
+            var score: Int32 = 0
+            let value = ciliNonrefState(handle, &score)
+            return MPVNonrefDebugSnapshot.classify(returnValue: value, score: score)
+        #else
+            return .unsupportedStockLibmpv
+        #endif
+    }
 }
 #endif

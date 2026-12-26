@@ -12,9 +12,12 @@ let macSDKLinkerSettings: [LinkerSetting] = [
     .unsafeFlags(["-Xlinker", "-platform_version", "-Xlinker", "macos", "-Xlinker", "15.0", "-Xlinker", "27.3"])
 ]
 // Keep Swift 5 language mode for now; Swift 6 concurrency migration is tracked separately.
+// Opt-in only after the MPVKit macOS Libmpv slice is replaced by the patched
+// nonref-equiv-v2 archive; with stock MPVKit this flag fails at link time on `_cili_*`.
+let patchedLibmpv = native && ProcessInfo.processInfo.environment["CILI_MAC_PATCHED_LIBMPV"] == "1"
 let macSwiftSettings: [SwiftSetting] = [
     .swiftLanguageMode(.v5)
-]
+] + (patchedLibmpv ? [.define("CILICILI_HAS_PATCHED_LIBMPV")] : [])
 var executableProducts:[Product]=[.executable(name:"CiliciliMac",targets:["CiliciliMac"])]
 var targets:[Target]=[
     .executableTarget(

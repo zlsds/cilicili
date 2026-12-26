@@ -1058,6 +1058,8 @@ enum MacPlaybackDiagLogger{
                 if let v=values.containerFps{payload["srcFps"]=v}
                 if let v=values.estimatedVfFps{payload["estVfFps"]=v}
                 if let v=values.hwdecCurrent{payload["hwdec"]=v}
+                payload["mpvSpeedABI"]=MPVNativeSpeedCapability.current.rawValue
+                for (key,value) in values.nonref.diagnosticPairs{payload[key]=value}
                 if let s=stats{
                     payload["presFps"]=s.fps;payload["presCount"]=s.presented;payload["presWinMs"]=s.windowMs
                     if let v=s.p50Ms{payload["p50Ms"]=v}
@@ -1079,7 +1081,7 @@ enum MacPlaybackDiagLogger{
     }
     func setSpeed(_ rate:Double){
 #if canImport(Libmpv)
-        guard ready,rate.isFinite,(0.5...3).contains(rate) else{return};native.command(["set","speed",String(rate)]);speed=rate
+        guard ready,rate.isFinite,(0.5...3).contains(rate) else{return};native.setSpeed(rate);speed=rate
 #endif
     }
     func setVolume(_ value:Double){

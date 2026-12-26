@@ -10,20 +10,7 @@ import os
 
 #if canImport(Libmpv)
     import Libmpv
-
-    @_silgen_name("cili_nonref_debug_state") nonisolated private func ciliNonrefState(_ handle: OpaquePointer, _ score: UnsafeMutablePointer<Int32>) -> Int32
-
-    @_silgen_name("cili_speed_cmd")
-    nonisolated private func ciliSpeedCmd(
-        _ ctx: OpaquePointer?, _ rate: Double, _ generation: UInt64,
-        _ used: UnsafeMutablePointer<Int32>?
-    ) -> Int32
-
-    @_silgen_name("cili_speed_gate")
-    nonisolated private func ciliSpeedGate(_ ctx: OpaquePointer?, _ generation: UInt64)
-
-    @_silgen_name("cili_route_revalidate")
-    nonisolated private func ciliRouteRevalidate(_ ctx: OpaquePointer?, _ generation: UInt64)
+    // cili_* C ABI wrappers live in the shared MPVSharedCommands.swift (MPVNativeSpeedABI).
 #endif
 
 // MARK: - Pure Configuration Helpers
@@ -39,24 +26,7 @@ nonisolated struct MPVVideoAspectConfiguration: Equatable, Sendable {
     let panscan: Double
 }
 
-/// Per-mpv_handle speed-command generation. Never reset by media load/seek.
-nonisolated struct MPVSpeedGenerationState: Sendable {
-    private(set) var value: UInt64 = 0
-
-    mutating func next() -> UInt64 {
-        value &+= 1
-        if value == 0 { value = 1 }
-        return value
-    }
-}
-
-nonisolated enum MPVFrameDropPolicy {
-    static func mode(for rate: Double, speedStatus: Int32) -> String? {
-        guard speedStatus >= 0 else { return nil }
-        // Let mpv skip non-reference frames only when high-speed playback falls behind.
-        return rate >= 2 ? "decoder+vo" : "vo"
-    }
-}
+// MPVSpeedGenerationState and MPVFrameDropPolicy moved to the shared MPVSharedCommands.swift.
 
 nonisolated struct MPVDemuxerBufferConfiguration: Equatable, Sendable {
     let maxBytes: Int
@@ -1648,8 +1618,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     guard Self.pacingEnabled else { return self.disablePacing(handle) }
                     if let line = self.pacing?.sample(at: CACurrentMediaTime(), drawable: layer.drawableSize,
                                                      property: { Self.stringProperty(handle, $0) }) {
-                        var score: Int32 = 0
-                        PlayerMetricsLog.diagnostic(line + " nonrefLatch=\(ciliNonrefState(handle, &score)) nonrefScore=\(score)")
+                        PlayerMetricsLog.diagnostic(line + " " + MPVNativeSpeedABI.nonrefDebugState(handle).logFields)
                     }
                 }
                 pacingTimer = timer
@@ -1686,8 +1655,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             guard Self.pacingEnabled else { return disablePacing(handle) }
             if let closing = pacing?.transition(boundary, at: CACurrentMediaTime(), drawable: layer.drawableSize,
                                                 property: { Self.stringProperty(handle, $0) }) {
-                var score: Int32 = 0
-                PlayerMetricsLog.diagnostic(closing + " nonrefLatch=\(ciliNonrefState(handle, &score)) nonrefScore=\(score)")
+                PlayerMetricsLog.diagnostic(closing + " " + MPVNativeSpeedABI.nonrefDebugState(handle).logFields)
             }
             guard let segment = pacing?.segment, segment != previous else { return }
             if case .stop = boundary {
@@ -1911,22 +1879,18 @@ nonisolated private struct MPVLoadRequest: Sendable {
         func revalidateAudioRoute() {
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
-                let generation = self.speedGeneration.next()
-                ciliRouteRevalidate(handle, generation)
+                MPVNativeSpeedABI.revalidateAudioRoute(handle, generation: &self.speedGeneration)
             }
         }
 
         /// Generation-only gate for load/seek; does not mark a route invalid.
         private func gateSpeedLocked(_ handle: OpaquePointer) {
-            let generation = self.speedGeneration.next()
-            ciliSpeedGate(handle, generation)
+            MPVNativeSpeedABI.gate(handle, generation: &self.speedGeneration)
         }
 
         @discardableResult
         private func applySpeedLocked(_ handle: OpaquePointer, rate: Double) -> Int32 {
-            let generation = self.speedGeneration.next()
-            var used: Int32 = 0
-            let status = ciliSpeedCmd(handle, rate, generation, &used)
+            let status = MPVNativeSpeedABI.setSpeed(handle, rate: rate, generation: &self.speedGeneration).status
             self.lastRequestedSpeed = rate
             self.lastSpeedStatus = status
             // Keep this on the speed queue, including the paused setup before loadfile.
