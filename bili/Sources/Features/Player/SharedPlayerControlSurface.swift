@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 private struct PlayerNativeControlMetricsKey: EnvironmentKey { static let defaultValue =
