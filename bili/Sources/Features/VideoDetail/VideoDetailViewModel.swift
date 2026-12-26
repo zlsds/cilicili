@@ -552,6 +552,7 @@ extension UIApplication {
     var hasCompletedNavigationExitTransition = false
     var shouldResumePlaybackAfterCancelledNavigation = false
     var pendingNavigationResumeTime: TimeInterval?
+    var evictedNavigationIntent: EvictedNavigationPlaybackIntent?
     var hasPendingNavigationInterruption = false
     var isExitingVideoDetailRoute = false
     var didTransferToSystemMiniPlayer = false
@@ -799,12 +800,24 @@ extension UIApplication {
         beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: false)
         if !hasResolvedDetailMetadata { scheduleFullDetailLoadIfNeeded(priority: .utility, waitsForFirstFrame: false) }
         guard stablePlayerViewModel == nil else { return }
+        if evictedNavigationIntent != nil, currentEvictedNavigationIntent == nil {
+            // Even an offline selection must be resolved for the current page/account.
+            currentPlayURLData = nil
+            clearVideoListenAudioVariants()
+            selectedPlayVariant = nil
+            playVariants = []
+            playURLState = .idle
+        }
         if selectedPlayVariant?.isPlayable == true {
             guard !isPlaybackInvalidatedForNavigation else { return }
             let navigationReturn = consumePendingNavigationReturnState()
             updateStablePlayerViewModelIfNeeded(
                 resumeTimeOverride: navigationReturn.resumeTime,
-                shouldResumePlayback: navigationReturn.shouldResumePlayback)
+                shouldResumePlayback: navigationReturn.shouldResumePlayback,
+                playbackRateOverride: navigationReturn.playbackRate)
+        } else if evictedNavigationIntent != nil, !playURLState.isLoading {
+            // The original part is already selected; do not apply a cloud-history CID redirect.
+            await loadPlayURL(skipsHistoryRedirect: true)
         } else {
             await loadPlayURLIfNeeded()
         }

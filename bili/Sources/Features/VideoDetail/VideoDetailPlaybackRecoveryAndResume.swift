@@ -1373,7 +1373,8 @@ extension VideoDetailViewModel {
             let navigationReturn = consumePendingNavigationReturnState()
             updateStablePlayerViewModelIfNeeded(
                 resumeTimeOverride: navigationReturn.resumeTime ?? resumeTime,
-                shouldResumePlayback: navigationReturn.shouldResumePlayback)
+                shouldResumePlayback: navigationReturn.shouldResumePlayback,
+                playbackRateOverride: navigationReturn.playbackRate)
             return
         }
         guard isCurrentRecoveryLoad else { return }

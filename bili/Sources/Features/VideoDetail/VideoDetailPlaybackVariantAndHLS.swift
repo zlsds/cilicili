@@ -370,7 +370,7 @@ extension VideoDetailViewModel {
         SharedPlaybackQualityPreference.target(preferred: libraryStore.preferredVideoQuality,
             cellular: libraryStore.cellularPreferredVideoQuality, networkClass: PlaybackEnvironment.current.networkClass)
     }
-    var adaptiveStartupPreferredQuality: Int? { targetPlaybackPreferredQuality }
+    var adaptiveStartupPreferredQuality: Int? { currentEvictedRenditionIntent?.quality ?? targetPlaybackPreferredQuality }
     func playVariants(from data: PlayURLData) -> [PlayVariant] {
         let usesDeclaredAutomaticMPV = libraryStore.playbackEnginePreference == .mpv
             && libraryStore.playbackCDNPreference == .automatic
@@ -409,14 +409,17 @@ extension VideoDetailViewModel {
         SharedPlaybackVariantSelection.variantFrameRate(variant)
     }
     var requestedPlaybackQuality: Int? {
-        didSelectPlayVariantManually ? manuallySelectedPlayVariantQuality : targetPlaybackPreferredQuality
+        currentEvictedRenditionIntent?.quality
+            ?? (didSelectPlayVariantManually ? manuallySelectedPlayVariantQuality : targetPlaybackPreferredQuality)
     }
     func hasRequestedPlayableVariant(in variants: [PlayVariant]) -> Bool {
         guard let requestedPlaybackQuality else { return true }
         return variants.contains { $0.satisfiesPreferredQuality(requestedPlaybackQuality) }
     }
     func preferredDefaultVariant(in variants: [PlayVariant], preferredQuality: Int? = nil) -> PlayVariant? {
-        SharedPlaybackVariantSelection.preferredDefaultVariant(in: variants,
+        if preferredQuality == nil, let intent = currentEvictedRenditionIntent,
+           let exact = variants.first(where: intent.matchesRendition) { return exact }
+        return SharedPlaybackVariantSelection.preferredDefaultVariant(in: variants,
             requestedQuality: preferredQuality ?? requestedPlaybackQuality,
             shouldPreferEfficientVideo: PlaybackEnvironment.current.shouldPreferConservativePlayback)
     }

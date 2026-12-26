@@ -392,6 +392,27 @@ enum VideoPlaybackCompletionResolver {
     }
 }
 
+/// Per-page logical intent only: no signed URL or new cache/TTL.
+struct EvictedNavigationPlaybackIntent {
+    let bvid: String
+    let cid: Int?
+    let scope: PlaybackSourceContextScope
+    let rate: BiliPlaybackRate?
+    let quality: Int?
+    let codec: String?
+    let dynamicRange: BiliVideoDynamicRange?
+    let resolution, frameRate: String?
+
+    func matchesPage(bvid: String, cid: Int?, scope: PlaybackSourceContextScope) -> Bool {
+        self.bvid == bvid && self.cid == cid && self.scope.accountScope == scope.accountScope
+    }
+
+    func matchesRendition(_ variant: PlayVariant) -> Bool {
+        variant.isPlayable && variant.quality == quality && variant.codec == codec
+            && variant.dynamicRange == dynamicRange && variant.resolution == resolution && variant.frameRate == frameRate
+    }
+}
+
 extension VideoDetailViewModel {
     func updateStablePlayerViewModelIfNeeded(
         resumeTimeOverride: TimeInterval? = nil, shouldResumePlayback: Bool? = nil,
@@ -1087,16 +1108,29 @@ extension VideoDetailViewModel {
         if best > 0.25 { return best }
         return currentPositionIsKnown ? 0 : nil
     }
-    func consumePendingNavigationReturnState() -> (resumeTime: TimeInterval?, shouldResumePlayback: Bool?) {
-        let resumeTime = pendingNavigationResumeTime
+    var currentEvictedNavigationIntent: EvictedNavigationPlaybackIntent? {
+        guard let intent = evictedNavigationIntent,
+              intent.matchesPage(bvid: detail.bvid, cid: selectedCID, scope: currentPlaybackSourceContextScope())
+        else { return nil }
+        return intent
+    }
+    var currentEvictedRenditionIntent: EvictedNavigationPlaybackIntent? {
+        guard let intent = currentEvictedNavigationIntent, intent.scope == currentPlaybackSourceContextScope() else { return nil }
+        return intent
+    }
+    func consumePendingNavigationReturnState() -> (resumeTime: TimeInterval?, shouldResumePlayback: Bool?, playbackRate: BiliPlaybackRate?) {
+        let intent = currentEvictedNavigationIntent
+        let acceptsResume = evictedNavigationIntent == nil || intent != nil
+        let resumeTime = acceptsResume ? pendingNavigationResumeTime : nil
         let shouldResume = Self.resolveNavigationReturnPlaybackIntent(
             isAwaitingRelatedVideoReturnPlayback: isAwaitingRelatedVideoReturnPlayback,
             shouldResumePlaybackAfterCancelledNavigation: shouldResumePlaybackAfterCancelledNavigation,
             hasPendingNavigationInterruption: hasPendingNavigationInterruption)
         pendingNavigationResumeTime = nil
+        evictedNavigationIntent = nil
         shouldResumePlaybackAfterCancelledNavigation = false
         hasPendingNavigationInterruption = false
-        return (resumeTime, shouldResume)
+        return (resumeTime, acceptsResume ? shouldResume : nil, intent?.rate)
     }
     func resumePlaybackAfterCoveredNavigationIfNeeded() async {
         guard isPlaybackInvalidatedForNavigation || isPlaybackTerminatedForNavigation else { return }
@@ -1359,6 +1393,7 @@ extension VideoDetailViewModel {
         cancelPlaybackWorkForNavigation()
         currentPlayURLData = nil
         currentPlayURLContextScope = nil
+        evictedNavigationIntent = nil
         clearVideoListenAudioVariants()
         selectedPlayVariant = nil
         if state.isLoading { state = .idle }
@@ -1373,7 +1408,24 @@ extension VideoDetailViewModel {
             let resumeTime = currentPlaybackResumeTime()
             if resumeTime > 0.25 { pendingNavigationResumeTime = resumeTime }
         }
+        let variant = selectedPlayVariant
+        if evictedNavigationIntent == nil {
+            evictedNavigationIntent = .init(bvid: detail.bvid, cid: selectedCID,
+                scope: currentPlayURLContextScope ?? currentPlaybackSourceContextScope(),
+                rate: stablePlayerViewModel?.playbackRateForCrossVideoCarryOver, quality: variant?.quality, codec: variant?.codec,
+                dynamicRange: variant?.dynamicRange, resolution: variant?.resolution, frameRate: variant?.frameRate)
+        }
         stopAndClearStablePlayer()
+        // An old selected URL is not a cache receipt. Return through the existing
+        // identity- and expiry-checked startup broker; preserve global caches and
+        // page metadata. A local offline variant has no signed URL to renew.
+        if variant?.videoURL?.isFileURL != true {
+            currentPlayURLData = nil
+            clearVideoListenAudioVariants()
+            selectedPlayVariant = nil
+            playVariants = []
+            playURLState = .idle
+        }
     }
     func stopPlaybackForDeallocation() {
         RelatedVideoSuspendedPlaybackRegistry.shared.unregister(self)

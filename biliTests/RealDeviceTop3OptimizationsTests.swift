@@ -196,10 +196,14 @@ final class RealDeviceTop3OptimizationsTests: XCTestCase {
         let (b, eb, _) = makeDetailViewModel(bvid: "BV1Ygy7zvEBj")
         let (c, ec, _) = makeDetailViewModel(bvid: "BV1J7UXzHEmh")
         defer { a.stopPlaybackForDeallocation(); b.stopPlaybackForDeallocation(); c.stopPlaybackForDeallocation() }
+        a.stablePlayerViewModel?.setPlaybackRate(.x20)
         a.markRelatedVideoNavigation(); a.stopPlaybackForNavigation(); a.finishPlaybackStopAfterNavigationTransition()
         b.markRelatedVideoNavigation(); b.stopPlaybackForNavigation(); b.finishPlaybackStopAfterNavigationTransition()
         XCTAssertNil(a.stablePlayerViewModel)
         XCTAssertEqual(ea.stopCallCount, 1)
+        XCTAssertEqual(a.evictedNavigationIntent?.rate, .x20)
+        XCTAssertNil(a.selectedPlayVariant)
+        XCTAssertNil(a.currentPlayURLData)
         c.markRelatedVideoNavigation(); c.stopPlaybackForNavigation(); c.finishPlaybackStopAfterNavigationTransition()
         XCTAssertNil(b.stablePlayerViewModel)
         XCTAssertEqual(eb.stopCallCount, 1)
@@ -214,6 +218,23 @@ final class RealDeviceTop3OptimizationsTests: XCTestCase {
         c.libraryStore.setAutoPictureInPictureOnExitEnabled(false)
         c.markExitingVideoDetailRoute(); c.stopPlaybackForNavigation(); c.finishPlaybackStopAfterNavigationTransition()
         XCTAssertNil(c.stablePlayerViewModel); XCTAssertEqual(ec.stopCallCount, 1)
+    }
+
+    @MainActor func testEvictedRelatedPageWithoutPlayerStillRetainsLogicalIntent() {
+        let (vm, _, _) = makeDetailViewModel(bvid: "BV157ydz5ELt")
+        RelatedVideoSuspendedPlaybackRegistry.shared.reset()
+        defer { vm.stopPlaybackForDeallocation(); RelatedVideoSuspendedPlaybackRegistry.shared.reset() }
+        vm.stopAndClearStablePlayer()
+        vm.markRelatedVideoNavigation()
+        vm.pendingNavigationResumeTime = 18
+        vm.evictSuspendedPlayerForDeepNavigationStack()
+        XCTAssertEqual(vm.evictedNavigationIntent?.bvid, vm.detail.bvid)
+        XCTAssertEqual(vm.evictedNavigationIntent?.cid, vm.selectedCID)
+        XCTAssertNil(vm.evictedNavigationIntent?.rate)
+        let originalScope = vm.evictedNavigationIntent?.scope
+        vm.evictSuspendedPlayerForDeepNavigationStack()
+        XCTAssertEqual(vm.evictedNavigationIntent?.scope, originalScope)
+        XCTAssertEqual(vm.pendingNavigationResumeTime, 18)
     }
 
     @MainActor func testActuallyRemovedCoveredPageDoesNotKeepSuspendedSlot() {
