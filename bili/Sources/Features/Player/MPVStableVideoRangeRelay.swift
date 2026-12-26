@@ -676,6 +676,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         let disposition: RelayURLProbeDisposition
         let reason: String
         let statusCode: Int?
+        var elapsedMilliseconds: Int? = nil
     }
 
     /// Returns per-URL probe evidence recorded during this relay start only.
@@ -806,13 +807,13 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         url: URL,
         disposition: RelayURLProbeDisposition,
         reason: String,
-        statusCode: Int?, error: Error? = nil
+        statusCode: Int?, error: Error? = nil, elapsedMilliseconds: Int? = nil
     ) {
         if let redirect = error as? HLSRemoteDisallowedRedirectError {
             Self.emitLog(metricsID: metricsID, message: "relayPolicyReject kind=disallowedRedirect status=\(redirect.statusCode) source=\(Self.strictCDNHostLabel(for: url.host)) target=\(redirect.targetHostLabel ?? "unknown")")
         }
         let entry = RelayStartCandidateEvidence(
-            url: url, disposition: disposition, reason: reason, statusCode: statusCode)
+            url: url, disposition: disposition, reason: reason, statusCode: statusCode, elapsedMilliseconds: elapsedMilliseconds)
         stateLock.withLock { $0.candidateEvidence[url] = entry }
     }
 
@@ -1398,9 +1399,10 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             : primaryBudget
         let primaryStart = CACurrentMediaTime()
         let primaryOutcome = await probeSingle(url: primaryURL, timeoutSeconds: primaryTimeout)
+        let primaryElapsedMs = Int(((CACurrentMediaTime() - primaryStart) * 1_000).rounded())
         switch primaryOutcome {
         case .success(let descriptor):
-            recordCandidateEvidence(url: primaryURL, disposition: .confirmedPlayable, reason: "ok", statusCode: 206)
+            recordCandidateEvidence(url: primaryURL, disposition: .confirmedPlayable, reason: "ok", statusCode: 206, elapsedMilliseconds: primaryElapsedMs)
             let elapsedMs = Int(((CACurrentMediaTime() - primaryStart) * 1_000).rounded())
             if let leg = transport.probeLeg(url: primaryURL, requiresDelivery: true) {
                 recordRouteHealth(leg, .delivered, isStartup: true, startupMilliseconds: elapsedMs)
@@ -1414,7 +1416,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             let primaryClass = Self.classifyProbeError(error, isDeterministicIdentity: isDeterministicIdentity)
             recordCandidateEvidence(
                 url: primaryURL, disposition: primaryClass.disposition,
-                reason: primaryClass.reason, statusCode: primaryClass.statusCode, error: error)
+                reason: primaryClass.reason, statusCode: primaryClass.statusCode, error: error, elapsedMilliseconds: primaryElapsedMs)
             if isDeterministicIdentity {
                 stateLock.withLock { $0.telemetry.validatorRejects += 1 }
             }
@@ -1446,6 +1448,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             let backupHostLabel = Self.strictCDNHostLabel(for: backupURL.host)
             let backupStart = CACurrentMediaTime()
             let backupOutcome = await probeSingle(url: backupURL, timeoutSeconds: remaining)
+            let backupElapsedMs = Int(((CACurrentMediaTime() - backupStart) * 1_000).rounded())
             guard case .success(let backupDescriptor) = backupOutcome else {
                 var backupReason: String?
                 var backupStatusCode: Int?
@@ -1457,7 +1460,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                     backupURLErrorCode = Self.redactedURLErrorCode(for: backupError)
                     recordCandidateEvidence(
                         url: backupURL, disposition: backupClass.disposition,
-                        reason: backupClass.reason, statusCode: backupClass.statusCode, error: backupError)
+                        reason: backupClass.reason, statusCode: backupClass.statusCode, error: backupError, elapsedMilliseconds: backupElapsedMs)
                     if !backupDeterministic, let leg = transport.probeLeg(url: backupURL, requiresDelivery: false) {
                         recordRouteHealth(leg, .upstreamError(backupError), isStartup: true)
                     }
@@ -1472,8 +1475,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                     backupStatusCode: backupStatusCode,
                     backupURLErrorCode: backupURLErrorCode)
             }
-            recordCandidateEvidence(url: backupURL, disposition: .confirmedPlayable, reason: "ok", statusCode: 206)
-            let backupElapsedMs = Int(((CACurrentMediaTime() - backupStart) * 1_000).rounded())
+            recordCandidateEvidence(url: backupURL, disposition: .confirmedPlayable, reason: "ok", statusCode: 206, elapsedMilliseconds: backupElapsedMs)
             if let leg = transport.probeLeg(url: backupURL, requiresDelivery: true) {
                 recordRouteHealth(leg, .delivered, isStartup: true, startupMilliseconds: backupElapsedMs)
             }
