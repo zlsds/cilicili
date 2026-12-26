@@ -16,12 +16,13 @@ private enum MacAudioPrecheckAdapter{
     static func run(_ plan:MacDeclaredPlaybackPlan) async -> MacAudioPrecheckResult{
         let config=SharedPlaybackTransport.makeEphemeralConfig(maxConnections:3,serviceType:.responsiveData,requestTimeout:MPVAudioStartupPrecheck.budgetSeconds,resourceTimeout:MPVAudioStartupPrecheck.budgetSeconds)
         config.httpShouldSetCookies=false;config.httpCookieStorage=nil
-        let session=URLSession(configuration:config,delegate:MacAPIRedirectFence(),delegateQueue:nil);defer{session.invalidateAndCancel()}
+        let session=URLSession(configuration:config,delegate:SharedMediaProbeRedirectFence(),delegateQueue:nil);defer{session.invalidateAndCancel()}
         let headers=DASHAudioRecovery.mediaHeaders(SharedPlaybackTransport.playbackHeaders(referer:"https://www.bilibili.com/",cookieHeader:nil))
         let evidence=MacAudioPrecheckEvidence()
-        let outcome=await MPVAudioStartupPrecheck.run(runnableURLs:plan.audioCandidates,knownFailedURLs:plan.knownFailedAudioCandidates,probe:{url in
-            let req=MPVAudioStartupPrecheck.request(url:url,headers:headers)
-            do{let result=try await SharedBoundedPrefixProbe.read(req,limit:1,session:session);return MPVAudioStartupPrecheck.classify(statusCode:result.response.statusCode,count:result.count,host:url.host)}
+        let firstByteEvidence=plan.audioProbePrefixBytes>1 ? MPVAudioStartupPrecheck.FirstByteEvidence():nil
+        let outcome=await MPVAudioStartupPrecheck.run(runnableURLs:plan.audioCandidates,knownFailedURLs:plan.knownFailedAudioCandidates,firstByteEvidence:firstByteEvidence,probe:{url in
+            let req=MPVAudioStartupPrecheck.request(url:url,headers:headers,prefixBytes:plan.audioProbePrefixBytes)
+            do{let result=try await SharedBoundedPrefixProbe.read(req,limit:plan.audioProbePrefixBytes,requireExactPrefix:plan.audioProbePrefixBytes>1,onVerifiedFirstByte:{firstByteEvidence?.record(url)},session:session);return MPVAudioStartupPrecheck.classify(response:result.response,count:result.count,requestedURL:url,requiredPrefixBytes:plan.audioProbePrefixBytes)}
             catch{return MPVAudioStartupPrecheck.classify(error:error,host:url.host)}
         },onTransportFailure:{host,reason in evidence.record(host,reason)})
         return .init(outcome:outcome,transportFailures:evidence.snapshot())
@@ -275,6 +276,7 @@ enum MacPlaybackDiagLogger{
                 guard let self,let view,!Task.isCancelled,self.generation==mediaID,self.nativeGeneration==attempt,self.nativeSurface===view else{return}
                 guard self.catalog.isCurrent(plan) else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;self.stopRelay();return}
                 audioPrecheckMilliseconds=result.outcome.elapsedMs
+                MacPlaybackDiagLogger.write(["event":"audioPrecheck","bvid":self.current?.bvid ?? "local","prefixBytes":plan.audioProbePrefixBytes,"selection":result.outcome.allConfirmedUnavailable ? "exhausted" : (result.outcome.audioFiles.isEmpty ? "deferred" : (result.outcome.lastFailureReason=="initializerUnconfirmedLegacySync" ? "legacySync":"sync")),"elapsedMs":result.outcome.elapsedMs,"probed":result.outcome.probedCount])
                 if !plan.scope.isUnknown,NetworkPathSnapshot.shared.networkUnavailable != true{
                     for (host,reason) in result.transportFailures{MPVExternalAudioHostAvoidance.shared.markAvoided(host:host,scope:plan.scope,reason:reason,isConfirmedTransportFailure:true)}
                 }

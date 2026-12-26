@@ -269,12 +269,13 @@ nonisolated enum BiliURLSessionFactory {
             maxConnections: 2, serviceType: .responsiveData, requestTimeout: 4, resourceTimeout: 8),
         delegate: nil, delegateQueue: nil)
     static func makePlaybackProbeSession() -> URLSession {
-        URLSession(
-            configuration: makeEphemeralConfig(
-                maxConnections: 8, serviceType: .responsiveData, requestTimeout: 0.8, resourceTimeout: 2, headers: [
-                    "User-Agent": mobileUserAgent, "Accept": "*/*", "Accept-Encoding": responseCompressionHeader,
-                    "Accept-Language": "zh-CN,zh;q=0.9", "Referer": "https://www.bilibili.com/", ]),
-            delegate: nil, delegateQueue: nil)
+        let configuration=makeEphemeralConfig(
+            maxConnections:8,serviceType:.responsiveData,requestTimeout:0.8,resourceTimeout:2,headers:[
+                "User-Agent":mobileUserAgent,"Accept":"*/*","Accept-Encoding":responseCompressionHeader,
+                "Accept-Language":"zh-CN,zh;q=0.9","Referer":"https://www.bilibili.com/"])
+        configuration.httpShouldSetCookies=false
+        configuration.httpCookieStorage=nil
+        return URLSession(configuration:configuration,delegate:SharedMediaProbeRedirectFence(),delegateQueue:nil)
     }
     private static func makeEphemeralConfig(maxConnections:Int,waits:Bool=false,
         serviceType:NSURLRequest.NetworkServiceType,requestTimeout:TimeInterval,resourceTimeout:TimeInterval,

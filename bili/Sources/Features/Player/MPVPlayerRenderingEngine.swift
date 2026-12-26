@@ -3540,6 +3540,9 @@ nonisolated struct MPVStartupMilestones {
         } ?? false
         let shouldRunAutoAudioPrecheck = preliminaryAutoAudioPrecheck && (audioURLAcceptsDirect || hasPlannerAudioCandidates)
         let audioCandidatePlan: MPVDeclaredAudioCandidatePlanner.Plan? = shouldRunAutoAudioPrecheck ? rawAudioCandidatePlan : nil
+        let audioProbePrefixBytes = MPVAudioStartupPrecheck.initializationProbeLimit(
+            selectedStream:source.audioStream,advertised:source.advertisedAudio,
+            runnableURLs:audioCandidatePlan?.runnableURLs ?? [])
         let manualRecoveryTracks: [DASHAudioRecovery.Track] = (!shouldRunAutoAudioPrecheck && !isAudioOnly && !source.isLiveStream)
             ? source.audioRecoveryTracks
             : []
@@ -3679,18 +3682,21 @@ nonisolated struct MPVStartupMilestones {
             if shouldRunAutoAudioPrecheck, let plan = audioCandidatePlan, !plan.runnableURLs.isEmpty || !plan.knownFailedURLs.isEmpty {
                 let probeHeaders = DASHAudioRecovery.mediaHeaders(source.httpHeaders)
                 let capturedScope = audioRecoveryScope
+                let firstByteEvidence=audioProbePrefixBytes>1 ? MPVAudioStartupPrecheck.FirstByteEvidence():nil
                 audioPrecheckTask = Task.detached(priority: .userInitiated) {
                     await MPVAudioStartupPrecheck.run(
                         runnableURLs: plan.runnableURLs,
-                        knownFailedURLs: plan.knownFailedURLs,
+                        knownFailedURLs:plan.knownFailedURLs,firstByteEvidence:firstByteEvidence,
                         probe: { candidateURL in
-                            let req = MPVAudioStartupPrecheck.request(url: candidateURL, headers: probeHeaders)
+                            let req = MPVAudioStartupPrecheck.request(url: candidateURL, headers: probeHeaders, prefixBytes:audioProbePrefixBytes)
                             do {
-                                let sample = try await PlaybackBoundedPrefixProbe.read(req, limit: 1)
+                                let sample = try await PlaybackBoundedPrefixProbe.read(req,limit:audioProbePrefixBytes,requireExactPrefix:audioProbePrefixBytes>1,
+                                    onVerifiedFirstByte:{firstByteEvidence?.record(candidateURL)})
                                 return MPVAudioStartupPrecheck.classify(
-                                    statusCode: sample.response.statusCode,
+                                    response: sample.response,
                                     count: sample.count,
-                                    host: candidateURL.host)
+                                    requestedURL: candidateURL,
+                                    requiredPrefixBytes: audioProbePrefixBytes)
                             } catch {
                                 return MPVAudioStartupPrecheck.classify(error: error, host: candidateURL.host)
                             }
@@ -3915,7 +3921,7 @@ nonisolated struct MPVStartupMilestones {
                     && currentContextToken == capturedAudioProbeContextToken
                 PlayerMetricsLog.record(
                     .manifestStage, metricsID: source.metricsID, title: source.title,
-                    message: "audioPrecheck elapsedMs=\(String(format: "%.1f", outcome.elapsedMs)) skippedDead=\(outcome.skippedDeadCount) probed=\(outcome.probedCount) winner=\(outcome.audioFiles.first.map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0) } ?? "none") fallbackCount=\(outcome.fallbackAudio?.count ?? 0) exhausted=\(outcome.allConfirmedUnavailable ? 1 : 0) scopeCurrent=\(precheckScopeIsCurrent ? 1 : 0)")
+                    message: "audioPrecheck prefixBytes=\(audioProbePrefixBytes) selection=\(outcome.allConfirmedUnavailable ? "exhausted" : (outcome.audioFiles.isEmpty ? "deferred" : (outcome.lastFailureReason=="initializerUnconfirmedLegacySync" ? "legacySync":"sync"))) elapsedMs=\(String(format: "%.1f", outcome.elapsedMs)) skippedDead=\(outcome.skippedDeadCount) probed=\(outcome.probedCount) winner=\(outcome.audioFiles.first.map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0) } ?? "none") fallbackCount=\(outcome.fallbackAudio?.count ?? 0) exhausted=\(outcome.allConfirmedUnavailable ? 1 : 0) scopeCurrent=\(precheckScopeIsCurrent ? 1 : 0)")
                 if !precheckScopeIsCurrent {
                     // Scope changed (account/credential/network/protocol/settings) during precheck:
                     // never apply stale precheck results or spend the new context's refresh budget.

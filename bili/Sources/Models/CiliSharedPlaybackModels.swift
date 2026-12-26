@@ -646,7 +646,13 @@ nonisolated extension PlayURLData {
         for q in orderedQualities {
             let support = supportByQuality[q]
             let candidates = (videosByQuality[q] ?? []).filter(\.isHardwareDecodingCompatibleVideo)
-            guard let stream = DashStreamDispatcher.selectBestStream(from: candidates, preference: codecPreference),
+            guard let stream = DashStreamDispatcher.selectBestStream(
+                from: candidates, preference: codecPreference, canPromoteHighFrameRate: { candidate in
+                    guard let url = candidate.playURL(cdnPreference: cdnPreference),
+                          url.scheme?.lowercased() == "https",
+                          BiliDeclaredMediaPolicy.isUsableDeclaredURL(url) else { return false }
+                    return !cdnPreference.isManualHost || cdnPreference.matchesHost(url.host)
+                }),
                 let streamURL = stream.playURL(cdnPreference: cdnPreference), let bestAudio
             else { continue }
             let rawTitle = support?.title ?? descriptions[q]
@@ -1044,14 +1050,28 @@ enum VideoCodecFamily: Int, CaseIterable, Codable, Identifiable, Sendable {
 
 nonisolated enum DashStreamDispatcher {
     static func selectBestStream(from streams: [DashStream], preference: VideoCodecPreference,
-        supportsAV1HardwareDecode: Bool = PlaybackCodecPolicy.canDecodeAV1) -> DashStream? {
+        supportsAV1HardwareDecode: Bool = PlaybackCodecPolicy.canDecodeAV1,
+        canPromoteHighFrameRate: (DashStream) -> Bool = { _ in true }) -> DashStream? {
         let enabledFamilies = Set(preference.codecOrder)
         let playableStreams = streams.enumerated().filter { _, stream in
             stream.url != nil && (stream.videoCodecFamily != .av1 || supportsAV1HardwareDecode)
                 && enabledFamilies.contains(stream.videoCodecFamily)
         }
         let codecOrder = preference.codecOrder
-        return playableStreams.min { lhs, rhs in
+        // The two HFR qualities use >=50 fps for exact startup acceptance. Prefer a
+        // confirmed HFR representation within the same quality and enabled codec set,
+        // before codec preference/bitrate ranking hides it. Keep the original order
+        // when every advertised candidate is slower or has unknown FPS.
+        let confirmedHFR = playableStreams.first?.element.id.flatMap { quality -> [(offset: Int, element: DashStream)]? in
+            guard [116, 74].contains(quality), playableStreams.allSatisfy({ $0.element.id == quality }) else { return nil }
+            return playableStreams.filter { _, stream in
+                guard let fps = DASHStream.numericFrameRate(from: stream.frameRate), fps.isFinite, fps >= 50,
+                      let url = stream.url, url.scheme?.lowercased() == "https" else { return false }
+                return BiliDeclaredMediaPolicy.isUsableDeclaredURL(url) && canPromoteHighFrameRate(stream)
+            }
+        } ?? []
+        let candidates = confirmedHFR.isEmpty ? playableStreams : confirmedHFR
+        return candidates.min { lhs, rhs in
             rankingKey(for: lhs.element, originalIndex: lhs.offset, codecOrder: codecOrder)
                 < rankingKey(for: rhs.element, originalIndex: rhs.offset, codecOrder: codecOrder)
         }?.element

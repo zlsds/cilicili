@@ -442,11 +442,11 @@ nonisolated struct RelatedPlaybackEarlyPlayURLPrefetchTrace: Sendable {
 
 // Probes count a bounded prefix; never accumulate the response body. The playback data path is unchanged.
 nonisolated enum PlaybackBoundedPrefixProbe {
-    static func read(_ request: URLRequest, limit: Int, smallBareHostLimit: Int = 0) async throws -> (response:HTTPURLResponse,count:Int) {
+    static func read(_ request: URLRequest, limit: Int, smallBareHostLimit: Int = 0, requireExactPrefix:Bool=false,onVerifiedFirstByte:(@Sendable()->Void)?=nil) async throws -> (response:HTTPURLResponse,count:Int) {
         try Task.checkCancellation()
         let lease=BiliPlaybackNetworkSessionPool.shared.playbackProbeSessionLease()
         defer{withExtendedLifetime(lease){}}
-        return try await SharedBoundedPrefixProbe.read(request,limit:limit,smallBareHostLimit:smallBareHostLimit,session:lease.session)
+        return try await SharedBoundedPrefixProbe.read(request,limit:limit,smallBareHostLimit:smallBareHostLimit,requireExactPrefix:requireExactPrefix,onVerifiedFirstByte:onVerifiedFirstByte,session:lease.session)
     }
 }
 

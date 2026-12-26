@@ -219,6 +219,17 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
 nonisolated struct MPVRelayHealthLeg: Sendable {
     let url: URL
     let scope: PlaybackCDNRouteHealthScope
+    enum ResponderEvidence: Sendable, Equatable { case notObserved, sameEndpoint, differentOrUnknown }
+    var responderEvidence: ResponderEvidence = .notObserved
+
+    static func sameEndpoint(_ requested:URL,_ observed:URL?)->Bool {
+        guard let observed,let requestedHost=requested.host?.lowercased().trimmingCharacters(in:CharacterSet(charactersIn:".")),
+              let observedHost=observed.host?.lowercased().trimmingCharacters(in:CharacterSet(charactersIn:".")),
+              !requestedHost.isEmpty,requestedHost==observedHost,
+              let scheme=requested.scheme?.lowercased(),scheme==observed.scheme?.lowercased() else{return false}
+        let defaultPort=scheme=="https" ? 443 : 80
+        return (requested.port ?? defaultPort)==(observed.port ?? defaultPort)
+    }
 
     enum Outcome: Sendable {
         case delivered
@@ -228,13 +239,22 @@ nonisolated struct MPVRelayHealthLeg: Sendable {
     func verdict(
         _ outcome: Outcome, current: PlaybackCDNRouteHealthScope, offline: Bool, cancelled: Bool
     ) -> Bool? {
-        guard !cancelled, !offline, scope == current else { return nil }
+        // This verdict feeds a host-level store, not the exact requested-URL
+        // route state. A valid redirect may succeed as a route but is not proof
+        // that the source host served (or failed to serve) this media.
+        guard !cancelled,!offline,scope==current,responderEvidence != .differentOrUnknown else{return nil}
         switch outcome {
-        case .delivered: return true
+        case .delivered: return responderEvidence == .sameEndpoint ? true:nil
         case .upstreamError(let error):
             guard !(error is MPVRelayAnchorBodyProofTimeout),
                   !(error is MPVRelayAnchorEmptyBodyEOF),
                   let urlError = error as? URLError else { return nil }
+            let failingURL = urlError.failingURL ?? urlError.failingURLString.flatMap(URL.init(string:))
+            if let failingURL {
+                guard Self.sameEndpoint(url, failingURL) else { return nil }
+            } else {
+                guard responderEvidence == .sameEndpoint else { return nil }
+            }
             switch urlError.code {
             case .timedOut,
                  .cannotFindHost,
@@ -260,6 +280,13 @@ nonisolated final class MPVRelayHealthTransport: HLSRemoteRangeTransport {
     private struct Attempt: Sendable {
         let leg: MPVRelayHealthLeg
         let probeBytes = OSAllocatedUnfairLock(initialState: 0)
+        let responder = OSAllocatedUnfairLock(initialState:MPVRelayHealthLeg.ResponderEvidence.notObserved)
+        func observe(_ response:URLResponse){
+            responder.withLock{$0=MPVRelayHealthLeg.sameEndpoint(leg.url,response.url) ? .sameEndpoint:.differentOrUnknown}
+        }
+        func observedLeg()->MPVRelayHealthLeg{
+            var snapshot=leg;snapshot.responderEvidence=responder.withLock{$0};return snapshot
+        }
     }
     private let active = OSAllocatedUnfairLock<Attempt?>(initialState: nil)
     private let record: (@Sendable (MPVRelayHealthLeg, MPVRelayHealthLeg.Outcome) -> Void)?
@@ -275,8 +302,9 @@ nonisolated final class MPVRelayHealthTransport: HLSRemoteRangeTransport {
         active.withLock { $0 = attempt }
         let stream = upstream.start(request: request)
         guard let attempt else { return stream }
-        return Stream(upstream: stream, probeBytes: record == nil ? attempt.probeBytes : nil,
-                      failure: { [record] in record?(attempt.leg, .upstreamError($0)) })
+        return Stream(upstream:stream,probeBytes:record==nil ? attempt.probeBytes:nil,
+                      observeResponse:{attempt.observe($0)},
+                      failure:{[record] in record?(attempt.observedLeg(),.upstreamError($0))})
     }
 
     // Anchor attempts are sequential. A validated header alone cannot establish delivery:
@@ -284,22 +312,30 @@ nonisolated final class MPVRelayHealthTransport: HLSRemoteRangeTransport {
     func probeLeg(url: URL, requiresDelivery: Bool) -> MPVRelayHealthLeg? {
         guard let attempt = active.withLock({ $0 }), attempt.leg.url == url,
               !requiresDelivery || attempt.probeBytes.withLock({ $0 == 1 }) else { return nil }
-        return attempt.leg
+        // Keep the exact URL and its actual network generation available for
+        // anchor evidence and epoch guards even when host scoring is suppressed.
+        return attempt.observedLeg()
     }
 
     func verifiedDelivery(url: URL, epoch: UInt64) {
-        guard let leg = active.withLock({ $0?.leg }), leg.url == url, leg.scope.networkGeneration == epoch else { return }
-        record?(leg, .delivered)
+        guard let attempt=active.withLock({$0}),attempt.leg.url==url,
+              attempt.leg.scope.networkGeneration==epoch else{return}
+        record?(attempt.observedLeg(),.delivered)
     }
 
     private struct Stream: HLSRemoteRangeTransportStream {
         let upstream: any HLSRemoteRangeTransportStream
         let probeBytes: OSAllocatedUnfairLock<Int>?
         let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let observeResponse:@Sendable(URLResponse)->Void
         let failure: @Sendable (Error) -> Void
 
         func response() async throws -> URLResponse {
-            do { return try await upstream.response() }
+            do {
+                let response=try await upstream.response()
+                observeResponse(response)
+                return response
+            }
             catch {
                 if !cancelled.withLock({ $0 }) { failure(error) }
                 throw error

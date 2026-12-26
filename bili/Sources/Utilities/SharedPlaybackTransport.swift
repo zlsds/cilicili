@@ -33,6 +33,54 @@ nonisolated enum SharedPlaybackTransport {
     }
 }
 
+/// Probe-only media redirect policy. Never use this delegate for credentialed APIs.
+/// Bilibili media redirects use the existing relay allowlist, bounded to five hops;
+/// other explicitly selected origins (e.g. custom/signed hosts) may only stay on
+/// exactly the same HTTPS host and port. No URL is constructed/re-signed here.
+nonisolated final class SharedMediaProbeRedirectFence:NSObject,URLSessionTaskDelegate,@unchecked Sendable {
+    static let maximumRedirects=5
+    private static let maximumTrackedTasks=128
+    private let lock=NSLock()
+    private var redirects:[Int:Int]=[:]
+
+    static func permitsRedirect(original:URL?,target:URL?)->Bool {
+        guard let original,let target,
+              original.scheme?.lowercased()=="https",target.scheme?.lowercased()=="https",
+              original.user==nil,original.password==nil,target.user==nil,target.password==nil,
+              let originalHost=original.host?.lowercased(),!originalHost.isEmpty,
+              let targetHost=target.host?.lowercased(),!targetHost.isEmpty else{return false}
+        if BiliDeclaredMediaPolicy.acceptsRelay(original),BiliDeclaredMediaPolicy.acceptsRelay(target),
+           (original.port ?? 443)==443,(target.port ?? 443)==443{return true}
+        return originalHost==targetHost && (original.port ?? 443)==(target.port ?? 443)
+    }
+
+    static func sanitized(_ request:URLRequest)->URLRequest {
+        var result=request
+        result.httpShouldHandleCookies=false
+        for name in ["Cookie","Authorization","Proxy-Authorization"]{result.setValue(nil,forHTTPHeaderField:name)}
+        return result
+    }
+
+    func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,
+                    newRequest request:URLRequest,completionHandler:@escaping @Sendable(URLRequest?)->Void){
+        guard Self.permitsRedirect(original:task.originalRequest?.url,target:request.url) else{completionHandler(nil);return}
+        let allowed=lock.withLock{()->Bool in
+            let key=task.taskIdentifier,count=redirects[key] ?? 0
+            guard count<Self.maximumRedirects else{return false}
+            if redirects[key]==nil,redirects.count>=Self.maximumTrackedTasks {
+                let overflow=redirects.count-Self.maximumTrackedTasks+1
+                for oldest in redirects.keys.sorted().prefix(overflow){redirects.removeValue(forKey:oldest)}
+            }
+            redirects[key]=count+1;return true
+        }
+        completionHandler(allowed ? Self.sanitized(request):nil)
+    }
+
+    func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError error:Error?){
+        lock.withLock{_ = redirects.removeValue(forKey:task.taskIdentifier)}
+    }
+}
+
 nonisolated enum SharedHTTPIdentity {
     nonisolated static func normalizedStrongIfRangeETag(_ rawETag: String?) -> String? {
         guard let trimmed = rawETag?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -117,42 +165,68 @@ nonisolated enum SharedRelayHostLabel {
 /// Shared bounded, strict Content-Range validation. Each platform supplies its own existing
 /// request session lease; no response semantics or health attribution are platform-specific.
 nonisolated enum SharedBoundedPrefixProbe {
-    static func read(_ request:URLRequest,limit:Int,smallBareHostLimit:Int=0,session:URLSession) async throws -> (response:HTTPURLResponse,count:Int){
-        try Task.checkCancellation()
-        let (bytes, response) = try await session.bytes(for: request)
-        let task = bytes.task
-        defer { task.cancel() }
-        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        let expected: Int
-        if http.statusCode == 206,
-           let value = http.value(forHTTPHeaderField: "Content-Range")?.lowercased(),
+    /// Legacy one-byte and throughput probes keep their existing short-read behavior.
+    /// Audio initializer proof additionally needs full strict-range bytes and clean EOF.
+    static func expectedPrefixByteCount(_ http:HTTPURLResponse,limit:Int,smallBareHostLimit:Int=0,requireExactPrefix:Bool=false)->Int? {
+        if requireExactPrefix {
+            guard http.statusCode==206,limit>0 else{return nil}
+            if let encoding=http.value(forHTTPHeaderField:"Content-Encoding")?.trimmingCharacters(in:.whitespacesAndNewlines).lowercased(),
+               !encoding.isEmpty,encoding != "identity" {return nil}
+        }
+        let expected:Int
+        if http.statusCode==206,
+           let value=http.value(forHTTPHeaderField:"Content-Range")?.lowercased(),
            value.hasPrefix("bytes ") {
-            let parts = value.dropFirst(6).split(separator: "/", omittingEmptySubsequences: false)
-            guard parts.count == 2 else { return (http, 0) }
-            let bounds = parts[0].split(separator: "-", omittingEmptySubsequences: false)
-            guard bounds.count == 2, bounds[0] == "0", let end = Int(bounds[1]),
-                  end >= 0, end < limit else { return (http, 0) }
-            expected = end + 1
-            if parts[1] == "*" {
-                guard expected == limit else { return (http, 0) }
+            let parts=value.dropFirst(6).split(separator:"/",omittingEmptySubsequences:false)
+            guard parts.count==2 else{return nil}
+            let bounds=parts[0].split(separator:"-",omittingEmptySubsequences:false)
+            guard bounds.count==2,bounds[0]=="0",let end=Int(bounds[1]),
+                  end>=0,end<limit else{return nil}
+            expected=end+1
+            if requireExactPrefix,
+               (!bounds[1].utf8.allSatisfy({$0>=0x30 && $0<=0x39}) || !parts[1].utf8.allSatisfy({$0>=0x30 && $0<=0x39})) {return nil}
+            if parts[1]=="*" {
+                guard !requireExactPrefix,expected==limit else{return nil}
             } else {
-                guard let total = Int(parts[1]), total > end, expected == min(total, limit) else { return (http, 0) }
+                guard let total=Int(parts[1]),total>end,expected==min(total,limit) else{return nil}
             }
-            if http.expectedContentLength >= 0, http.expectedContentLength != Int64(expected) { return (http, 0) }
-        } else if http.statusCode == 200, smallBareHostLimit > 0,
-                  http.expectedContentLength > 0, http.expectedContentLength <= Int64(smallBareHostLimit) {
-            expected = Int(http.expectedContentLength)
-        } else { return (http, 0) }
+            if http.expectedContentLength>=0,http.expectedContentLength != Int64(expected){return nil}
+        } else if http.statusCode==200,smallBareHostLimit>0,
+                  http.expectedContentLength>0,http.expectedContentLength<=Int64(smallBareHostLimit){
+            expected=Int(http.expectedContentLength)
+        } else{return nil}
+        if requireExactPrefix {
+            guard expected==limit else{return nil}
+            if let length=http.value(forHTTPHeaderField:"Content-Length")?.trimmingCharacters(in:.whitespacesAndNewlines),
+               (length.isEmpty || !length.utf8.allSatisfy({$0>=0x30 && $0<=0x39}) || Int(length) != expected){return nil}
+        }
+        return expected
+    }
+
+    static func countPrefix<S:AsyncSequence>(_ bytes:S,expected:Int,requireExactPrefix:Bool=false,onVerifiedFirstByte:(@Sendable()->Void)?=nil) async throws->Int where S.Element==UInt8 {
+        try Task.checkCancellation()
+        var count=0
+        for try await _ in bytes {
+            count += 1
+            if count==1,requireExactPrefix{try Task.checkCancellation();onVerifiedFirstByte?()}
+            if count>expected{try Task.checkCancellation();return 0}
+            if count==expected && !requireExactPrefix{break}
+            if count % 4096 == 0 {try Task.checkCancellation()}
+        }
+        try Task.checkCancellation()
+        return count==expected ? count:0
+    }
+
+    static func read(_ request:URLRequest,limit:Int,smallBareHostLimit:Int=0,requireExactPrefix:Bool=false,onVerifiedFirstByte:(@Sendable()->Void)?=nil,session:URLSession) async throws -> (response:HTTPURLResponse,count:Int){
+        try Task.checkCancellation()
+        let (bytes,response)=try await session.bytes(for:request)
+        let task=bytes.task
+        defer{task.cancel()}
+        guard let http=response as? HTTPURLResponse else{throw URLError(.badServerResponse)}
+        guard let expected=expectedPrefixByteCount(http,limit:limit,smallBareHostLimit:smallBareHostLimit,requireExactPrefix:requireExactPrefix) else{return (http,0)}
         return try await withTaskCancellationHandler {
-            var count = 0
-            for try await _ in bytes {
-                count += 1
-                if count == expected { break }
-                if count % 4096 == 0 { try Task.checkCancellation() }
-            }
-            try Task.checkCancellation()
-            return (http, count == expected ? count : 0)
-        } onCancel: { task.cancel() }
+            (http,try await countPrefix(bytes,expected:expected,requireExactPrefix:requireExactPrefix,onVerifiedFirstByte:onVerifiedFirstByte))
+        } onCancel:{task.cancel()}
     }
 }
 

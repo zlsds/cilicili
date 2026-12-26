@@ -6,11 +6,84 @@ import Foundation
 nonisolated enum MPVAudioStartupPrecheck {
     static let budgetSeconds: TimeInterval = 0.42
     static let maxConcurrency = 3
-    static func request(url:URL,headers:[String:String])->URLRequest{
+    static let maxInitializationProbeBytes = 4 * 1024
+
+    /// Stronger *current-URL* evidence before choosing a synchronous audio-files open.
+    /// Use one comparable bounded prefix for every candidate in this exact declared
+    /// audio group; otherwise keep the legacy one-byte probe for the entire group.
+    /// No extra request, new address, codec priority, or remembered host penalty.
+    static func initializationProbeLimit(selectedStream:DASHStream?,advertised:[DASHStream],runnableURLs:[URL])->Int {
+        guard let selectedStream,selectedStream.codecs?.lowercased().hasPrefix("mp4a.")==true,
+              runnableURLs.count>=2,Set(runnableURLs).count==runnableURLs.count else{return 1}
+        let compatible=advertised.contains(selectedStream) ? advertised.filter{
+            $0.id != selectedStream.id && $0.codecs?.lowercased().hasPrefix("mp4a.")==true && ($0.bandwidth ?? 0)>0
+        } : []
+        let streams=Set([selectedStream]+compatible)
+        var limit=1
+        for url in runnableURLs {
+            guard DASHAudioRecovery.accepts(url) else{return 1}
+            let matches=streams.filter{stream in
+                URL(string:stream.baseURL)==url || stream.backupPlayURLs.contains(url)
+            }
+            guard matches.count==1,let stream=matches.first,
+                  let segment=stream.segmentBase,let initialization=segment.initializationByteRange,
+                  initialization.start==0,initialization.endInclusive>0,
+                  initialization.endInclusive<Int64(maxInitializationProbeBytes) else{return 1}
+            var end=initialization.endInclusive
+            if let index=segment.indexByteRange,index.start==end+1,
+               index.endInclusive>=index.start,index.endInclusive<Int64(maxInitializationProbeBytes){
+                end=index.endInclusive
+            }
+            limit=max(limit,Int(end+1))
+        }
+        return limit
+    }
+
+    /// Attempt-local evidence used only in multi-route initializer probing. A
+    /// complete strict 206 prefix remains preferred. If none qualifies, retain
+    /// the first observed valid first-byte route just as a legacy 1B probe would,
+    /// unless an already confirmed exact failure disqualifies it. Never persist.
+    nonisolated final class FirstByteEvidence:@unchecked Sendable {
+        private let lock=NSLock()
+        private var first:[URL:ContinuousClock.Instant]=[:]
+        private var complete:[URL:ContinuousClock.Instant]=[:]
+        private var unavailable=Set<URL>()
+        func record(_ url:URL,at:ContinuousClock.Instant=ContinuousClock.now){
+            guard !Task.isCancelled else{return}
+            lock.withLock{if !unavailable.contains(url),first[url]==nil{first[url]=at}}
+        }
+        func observe(_ url:URL,disposition:ProbeDisposition,at:ContinuousClock.Instant=ContinuousClock.now){
+            lock.withLock{
+                switch disposition{
+                case .transportFailure,.httpFailure:
+                    unavailable.insert(url);first.removeValue(forKey:url);complete.removeValue(forKey:url)
+                case .playable:
+                    if !unavailable.contains(url),complete[url]==nil{complete[url]=at}
+                case .unconfirmed:break
+                }
+            }
+        }
+        func isUnavailable(_ url:URL)->Bool{lock.withLock{unavailable.contains(url)}}
+        func preferred(in ordered:[URL],from start:ContinuousClock.Instant,through deadline:ContinuousClock.Instant,requiresComplete:Bool=false)->URL?{
+            lock.withLock{
+                let observed=requiresComplete ? complete:first
+                var best:(URL,ContinuousClock.Instant)?
+                for url in ordered {
+                    guard !unavailable.contains(url),let time=observed[url],time>=start,time<=deadline else{continue}
+                    if best==nil || time<best!.1 {best=(url,time)}
+                }
+                return best?.0
+            }
+        }
+    }
+
+    static func request(url:URL,headers:[String:String],prefixBytes:Int=1)->URLRequest{
+        let limit=max(1,min(prefixBytes,maxInitializationProbeBytes))
         var req=URLRequest(url:url);req.httpMethod="GET";req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         req.timeoutInterval=budgetSeconds;req.networkServiceType = .responsiveData
-        req.setValue("bytes=0-0",forHTTPHeaderField:"Range");req.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
-        for (k,v) in headers{req.setValue(v,forHTTPHeaderField:k)};return req
+        for (k,v) in headers{req.setValue(v,forHTTPHeaderField:k)}
+        req.setValue("bytes=0-\(limit-1)",forHTTPHeaderField:"Range");req.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
+        return req
     }
 
 
@@ -33,8 +106,25 @@ nonisolated enum MPVAudioStartupPrecheck {
         let probedCount: Int
     }
 
-    static func classify(statusCode: Int, count: Int, host: String?) -> ProbeDisposition {
-        if count > 0, (200...299).contains(statusCode) {
+    static func classify(response:HTTPURLResponse,count:Int,requestedURL:URL,requiredPrefixBytes:Int=1)->ProbeDisposition {
+        // Only an explicit blocked destination is a per-URL policy rejection.
+        // A terminal allowed redirect (e.g. hop budget), absent Location, and
+        // ordinary 3xx responses stay unconfirmed rather than killing audio.
+        if [301,302,303,307,308].contains(response.statusCode),
+           let location=response.value(forHTTPHeaderField:"Location")?.trimmingCharacters(in:.whitespacesAndNewlines),
+           !location.isEmpty,let destination=URL(string:location,relativeTo:response.url ?? requestedURL)?.absoluteURL,
+           !SharedMediaProbeRedirectFence.permitsRedirect(original:requestedURL,target:destination){
+            return .httpFailure(host:requestedURL.host?.lowercased() ?? "unknown",statusCode:response.statusCode)
+        }
+        return classify(statusCode:response.statusCode,count:count,host:requestedURL.host,requiredPrefixBytes:requiredPrefixBytes)
+    }
+
+    static func classify(statusCode: Int, count: Int, host: String?,requiredPrefixBytes:Int=1) -> ProbeDisposition {
+        if requiredPrefixBytes>1 {
+            // A valid header or partial body isn't a decoded audio track. Missing
+            // initialization bytes are *unconfirmed*, never a route/codec failure.
+            if statusCode==206,count==requiredPrefixBytes{return .playable}
+        } else if count>0,(200...299).contains(statusCode) {
             return .playable
         }
         if (400...599).contains(statusCode) || statusCode == 959 {
@@ -65,10 +155,13 @@ nonisolated enum MPVAudioStartupPrecheck {
         runnableURLs: [URL],
         knownFailedURLs: [URL],
         budgetSeconds: TimeInterval = budgetSeconds,
+        firstByteEvidence:FirstByteEvidence?=nil,
         probe: @escaping @Sendable (URL) async -> ProbeDisposition,
         onTransportFailure: (@Sendable (String, String) -> Void)? = nil
     ) async -> Outcome {
         let start = ContinuousClock.now
+        let budgetDuration=Duration.milliseconds(max(50,Int((budgetSeconds*1_000).rounded())))
+        let deadline=start.advanced(by:budgetDuration)
         func elapsedMs() -> Double {
             let d = ContinuousClock.now - start
             return Double(d.components.seconds) * 1_000.0 + Double(d.components.attoseconds) / 1e15
@@ -88,13 +181,14 @@ nonisolated enum MPVAudioStartupPrecheck {
         }
 
         enum Step: Sendable {
-            case probed(index: Int, url: URL, disposition: ProbeDisposition)
+            case probed(index:Int,url:URL,disposition:ProbeDisposition,completedAt:ContinuousClock.Instant)
             case budgetExpired
         }
 
-        return await withTaskGroup(of: Step.self) { group in
+        let result=await withTaskGroup(of:Step.self) { group in
             group.addTask {
-                try? await Task.sleep(for: .milliseconds(max(50, Int((budgetSeconds * 1_000).rounded()))))
+                if firstByteEvidence != nil {try? await Task.sleep(until:deadline,clock:.continuous)}
+                else{try? await Task.sleep(for:budgetDuration)}
                 return .budgetExpired
             }
 
@@ -116,8 +210,12 @@ nonisolated enum MPVAudioStartupPrecheck {
                         activeCleanIndices.insert(idx)
                     }
                     group.addTask {
-                        let disposition = await probe(url)
-                        return .probed(index: idx, url: url, disposition: disposition)
+                        let disposition=await probe(url)
+                        // Record a definitive result before yielding to the group;
+                        // the winner/deadline may otherwise race this queued step.
+                        let completedAt=ContinuousClock.now
+                        firstByteEvidence?.observe(url,disposition:disposition,at:completedAt)
+                        return .probed(index:idx,url:url,disposition:disposition,completedAt:completedAt)
                     }
                 }
             }
@@ -135,29 +233,31 @@ nonisolated enum MPVAudioStartupPrecheck {
                 urls.reserveCapacity(maxCount)
                 for (idx, url) in runnableURLs.enumerated() {
                     if let winnerIndex, idx == winnerIndex { continue }
-                    if deadIndices.contains(idx) { continue }
+                    if deadIndices.contains(idx) || firstByteEvidence?.isUnavailable(url)==true {continue}
                     urls.append(url.absoluteString)
                     if urls.count >= maxCount { break }
                 }
                 return urls
             }
 
+            func unresolvedOutcome(reason:String?)->Outcome {
+                let fallback=remainingCandidates(excluding:nil,maxCount:3)
+                return Outcome(audioFiles:[],fallbackAudio:fallback.isEmpty ? nil:fallback,
+                    allConfirmedUnavailable:firstByteEvidence != nil && fallback.isEmpty && !Task.isCancelled,
+                    lastFailedAudioHost:lastFailedHost,lastFailedStatusCode:lastFailedStatus,lastFailureReason:reason,
+                    elapsedMs:elapsedMs(),skippedDeadCount:knownFailedURLs.count,probedCount:probedCount)
+            }
+
             while let step = await group.next() {
                 switch step {
                 case .budgetExpired:
                     group.cancelAll()
-                    let fallback = remainingCandidates(excluding: nil, maxCount: 3)
-                    return Outcome(
-                        audioFiles: [],
-                        fallbackAudio: fallback.isEmpty ? nil : fallback,
-                        allConfirmedUnavailable: false,
-                        lastFailedAudioHost: lastFailedHost,
-                        lastFailedStatusCode: lastFailedStatus,
-                        lastFailureReason: "precheckBudgetExpired",
-                        elapsedMs: elapsedMs(),
-                        skippedDeadCount: knownFailedURLs.count,
-                        probedCount: probedCount)
-                case let .probed(index, url, disposition):
+                    return unresolvedOutcome(reason:"precheckBudgetExpired")
+                case let .probed(index,url,disposition,completedAt):
+                    if firstByteEvidence != nil,completedAt>deadline{
+                        group.cancelAll()
+                        return unresolvedOutcome(reason:"precheckBudgetExpired")
+                    }
                     inFlight -= 1
                     activeCleanIndices.remove(index)
                     probedCount += 1
@@ -196,17 +296,7 @@ nonisolated enum MPVAudioStartupPrecheck {
                         group.cancelAll()
                         let hasUnconfirmed = unconfirmedCount > 0 || Task.isCancelled
                         if hasUnconfirmed {
-                            let fallback = remainingCandidates(excluding: nil, maxCount: 3)
-                            return Outcome(
-                                audioFiles: [],
-                                fallbackAudio: fallback.isEmpty ? nil : fallback,
-                                allConfirmedUnavailable: false,
-                                lastFailedAudioHost: lastFailedHost,
-                                lastFailedStatusCode: lastFailedStatus,
-                                lastFailureReason: lastReason,
-                                elapsedMs: elapsedMs(),
-                                skippedDeadCount: knownFailedURLs.count,
-                                probedCount: probedCount)
+                            return unresolvedOutcome(reason:lastReason)
                         }
                         return Outcome(
                             audioFiles: [],
@@ -221,18 +311,27 @@ nonisolated enum MPVAudioStartupPrecheck {
                     }
                 }
             }
-            let fallback = remainingCandidates(excluding: nil, maxCount: 3)
-            return Outcome(
-                audioFiles: [],
-                fallbackAudio: fallback.isEmpty ? nil : fallback,
-                allConfirmedUnavailable: false,
-                lastFailedAudioHost: lastFailedHost,
-                lastFailedStatusCode: lastFailedStatus,
-                lastFailureReason: lastReason,
-                elapsedMs: elapsedMs(),
-                skippedDeadCount: knownFailedURLs.count,
-                probedCount: probedCount)
+            return unresolvedOutcome(reason:lastReason)
         }
+        // The structured group is fully drained here. A pending probe can no
+        // longer publish a confirmed failure after a legacy winner is selected.
+        // Keep complete winners preferred, including a completion that beat the
+        // absolute deadline but raced the timer event. None of this runs for 1B.
+        guard let firstByteEvidence,!Task.isCancelled else{return result}
+        let eligible=runnableURLs.filter{!firstByteEvidence.isUnavailable($0)}
+        let consumedWinner=result.audioFiles.first.flatMap{raw in eligible.first{ $0.absoluteString==raw }}
+        let completeWinner=consumedWinner ?? firstByteEvidence.preferred(in:eligible,from:start,through:deadline,requiresComplete:true)
+        let legacyWinner=completeWinner==nil ? firstByteEvidence.preferred(in:eligible,from:start,through:deadline):nil
+        if let winner=completeWinner ?? legacyWinner{
+            return Outcome(audioFiles:[winner.absoluteString],fallbackAudio:eligible.filter{$0 != winner}.prefix(2).map(\.absoluteString),
+                allConfirmedUnavailable:false,lastFailedAudioHost:nil,lastFailedStatusCode:nil,
+                lastFailureReason:legacyWinner==nil ? nil:"initializerUnconfirmedLegacySync",elapsedMs:elapsedMs(),
+                skippedDeadCount:knownFailedURLs.count,probedCount:result.probedCount)
+        }
+        let fallback=eligible.prefix(3).map(\.absoluteString)
+        return Outcome(audioFiles:[],fallbackAudio:fallback.isEmpty ? nil:fallback,allConfirmedUnavailable:eligible.isEmpty,
+            lastFailedAudioHost:result.lastFailedAudioHost,lastFailedStatusCode:result.lastFailedStatusCode,
+            lastFailureReason:result.lastFailureReason,elapsedMs:elapsedMs(),skippedDeadCount:knownFailedURLs.count,probedCount:result.probedCount)
     }
 }
 
