@@ -811,7 +811,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         now: Date = Date()
     ) -> [PlayVariant] {
-        let bestAudio = data.dash?.bestAudioStream
+        let rankedAudio = data.dash?.rankedAudioStreams ?? []
         let videosByQuality = Dictionary(grouping: data.dash?.video ?? [], by: { $0.id ?? 0 })
         let descriptions = zip(data.acceptQuality ?? [], data.acceptDescription ?? []).reduce(into: [Int: String]()) { result, pair in
             if result[pair.0] == nil { result[pair.0] = pair.1 }
@@ -842,25 +842,26 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                     healthSummary: healthSummary,
                     isCellularNetwork: isCellularNetwork,
                     now: now).primaryURL,
-                  let bestAudio,
-                  let audioURL = resolveAudioURL(
-                    for: bestAudio,
-                    hint: hint,
-                    scope: scope,
-                    prefersBackupAudioURL: prefersBackupAudioURL,
-                    avoidedHosts: avoidedAudioHosts,
-                    liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
-                    preferredHealthyVideoHost: videoURL.host,
-                    healthSummary: healthSummary,
-                    isCellularNetwork: isCellularNetwork,
-                    now: now)
+                  let bestAudio = DASHInfo.firstRoutableAudio(in: rankedAudio, resolveURL: { audio in
+                    resolveAudioURL(
+                        for: audio,
+                        hint: hint,
+                        scope: scope,
+                        prefersBackupAudioURL: prefersBackupAudioURL,
+                        avoidedHosts: avoidedAudioHosts,
+                        liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
+                        preferredHealthyVideoHost: videoURL.host,
+                        healthSummary: healthSummary,
+                        isCellularNetwork: isCellularNetwork,
+                        now: now)
+                  })
             else { continue }
             let rawTitle = support?.title ?? descriptions[q]
             variants.append(
                 PlayVariant(
                     quality: q, title: rawTitle ?? BiliVideoQuality.title(for: q),
-                    videoURL: videoURL, audioURL: audioURL,
-                    videoStream: stream, audioStream: bestAudio,
+                    videoURL: videoURL, audioURL: bestAudio.url,
+                    videoStream: stream, audioStream: bestAudio.stream,
                     codec: stream.codecLabel ?? support?.codecLabel,
                     resolution: stream.resolutionLabel, frameRate: stream.frameRate, bandwidth: stream.bandwidth,
                     isHDR: isHDR(quality: q, title: rawTitle), badge: support?.badge))

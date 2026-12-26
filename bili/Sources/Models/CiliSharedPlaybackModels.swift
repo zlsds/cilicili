@@ -260,11 +260,35 @@ nonisolated struct PlayDURL: Decodable, Sendable {
 nonisolated struct DASHInfo: Sendable {
     let duration: Int?
     let video, audio: [DASHStream]?
-    nonisolated var bestAudioStream: DASHStream? {
-        audio?.filter(\.isHardwareDecodingCompatibleAudio).sorted {
+    nonisolated var rankedAudioStreams: [DASHStream] {
+        (audio ?? []).filter(\.isHardwareDecodingCompatibleAudio).sorted {
             $0.audioPlaybackRank != $1.audioPlaybackRank
                 ? $0.audioPlaybackRank < $1.audioPlaybackRank : ($0.bandwidth ?? 0) > ($1.bandwidth ?? 0)
-        }.first
+        }
+    }
+    /// Preserve audio codec/bitrate order, testing only the caller’s existing CDN URL
+    /// resolver. This is syntactic eligibility, not a network probe or decoded-audio claim.
+    nonisolated static func firstRoutableAudio(
+        in ranked: [DASHStream], fallbackAllowed: (URL) -> Bool = { _ in true },
+        resolveURL: (DASHStream) -> URL?
+    ) -> (stream: DASHStream, url: URL)? {
+        for (index, stream) in ranked.enumerated() {
+            guard let url = resolveURL(stream), url.scheme?.lowercased() == "https",
+                BiliDeclaredMediaPolicy.isUsableDeclaredURL(url) else { continue }
+            // The original first-choice route keeps its existing policy. A *new* lower-track
+            // promotion may use only its own declared address, never manufacture a host or
+            // silently bypass an explicitly selected manual CDN.
+            if index > 0 {
+                let declared = BiliDeclaredMediaPolicy.candidates(
+                    primary: URL(string: stream.baseURL), backups: stream.backupPlayURLs)
+                guard declared.contains(url), fallbackAllowed(url) else { continue }
+            }
+            return (stream, url)
+        }
+        return nil
+    }
+    nonisolated var bestAudioStream: DASHStream? {
+        Self.firstRoutableAudio(in: rankedAudioStreams) { $0.playURL(cdnPreference: .automatic) }?.stream
     }
     nonisolated func mergingStreams(from other: DASHInfo?) -> DASHInfo {
         DASHInfo(
@@ -601,7 +625,12 @@ nonisolated extension PlayURLData {
     nonisolated func playVariants(cdnPreference: PlaybackCDNPreference, codecPreference: VideoCodecPreference,
         requiresHardwareDecode: Bool = PlaybackHardwareDecodePolicy.defaultValue,
         prefersBackupAudioURL: Bool = PlaybackAudioURLPolicy.stored()) -> [PlayVariant] {
-        let bestAudio = dash?.bestAudioStream
+        let bestAudio = DASHInfo.firstRoutableAudio(
+            in: dash?.rankedAudioStreams ?? [],
+            fallbackAllowed: { url in
+                !cdnPreference.isManualHost || cdnPreference.matchesHost(url.host)
+            },
+            resolveURL: { $0.playURL(cdnPreference: cdnPreference, prefersBackup: prefersBackupAudioURL) })
         let videosByQuality = Dictionary(grouping: dash?.video ?? [], by: { $0.id ?? 0 })
         let descriptions = Dictionary(uniqueKeysWithValues: zip(acceptQuality ?? [], acceptDescription ?? []))
         let supportByQuality = (supportFormats ?? []).reduce(into: [Int: PlaySupportFormat]()) { result, format in
@@ -618,15 +647,14 @@ nonisolated extension PlayURLData {
             let support = supportByQuality[q]
             let candidates = (videosByQuality[q] ?? []).filter(\.isHardwareDecodingCompatibleVideo)
             guard let stream = DashStreamDispatcher.selectBestStream(from: candidates, preference: codecPreference),
-                let streamURL = stream.playURL(cdnPreference: cdnPreference), let bestAudio,
-                let audioURL = bestAudio.playURL(cdnPreference: cdnPreference, prefersBackup: prefersBackupAudioURL)
+                let streamURL = stream.playURL(cdnPreference: cdnPreference), let bestAudio
             else { continue }
             let rawTitle = support?.title ?? descriptions[q]
             variants.append(
                 PlayVariant(
                     quality: q, title: rawTitle ?? BiliVideoQuality.title(for: q), videoURL: streamURL,
-                        audioURL: audioURL,
-                    videoStream: stream, audioStream: bestAudio, codec: stream.codecLabel ?? support?.codecLabel,
+                        audioURL: bestAudio.url,
+                    videoStream: stream, audioStream: bestAudio.stream, codec: stream.codecLabel ?? support?.codecLabel,
                     resolution: stream.resolutionLabel, frameRate: stream.frameRate, bandwidth: stream.bandwidth,
                     isHDR: Self.isHDR(quality: q, title: rawTitle), badge: support?.badge))
         }
