@@ -99,7 +99,10 @@ enum MacPlaybackDiagLogger{
     let followingDirectory=MacFollowingDirectory()
     @Published var dynamicHostMID:Int?
     @Published var browseAccountEpoch=0
-    var browseFilterKey:String{"\(browseAccountEpoch)|\(section.rawValue)|\(dynamicHostMID.map(String.init) ?? "all")"}
+    var browseFilterKey:String{
+        guard section == .dynamic else{return section.rawValue}
+        return "\(browseAccountEpoch)|\(section.rawValue)|\(dynamicHostMID.map(String.init) ?? "all")"
+    }
     func chooseDynamicCreator(_ mid:Int?){guard dynamicHostMID != mid else{return};dynamicHostMID=mid}
     private var controlsPending=false
     private var commentTask:Task<Void,Never>?
@@ -326,7 +329,7 @@ enum MacPlaybackDiagLogger{
         startupStage("loadSubmittedMs")
         selectedAudioHost=(deferredInitialPrimary ?? audio)?.host
         native.start(url:url,audioURL:audio,fallbackAudio:fallback,deferredInitialPrimary:deferredInitialPrimary,backupProbeLease:backupProbeLease,declaredAudio:activePlan?.audioCandidates ?? [],
-                    resumeTime:nativeResumeTime,paused:nativeResumePaused,relay:relay,layer:view.metalLayer,generation:attempt,observeStartupVideo:startupTapAttempt != nil){[weak self] resultID,status in
+                    resumeTime:nativeResumeTime,paused:nativeResumePaused,forceHardwareDecode:activePlan?.requiresHardwareDecode ?? true,relay:relay,layer:view.metalLayer,generation:attempt,observeStartupVideo:startupTapAttempt != nil){[weak self] resultID,status in
             Task { @MainActor [weak self] in
                 guard let self,self.generation==mediaID,self.nativeGeneration==resultID else{return}
                 if let plan=self.activePlan,!self.catalog.isCurrent(plan){self.close();return}
@@ -431,9 +434,12 @@ enum MacPlaybackDiagLogger{
     private var loadTask: Task<Void,Never>?
     private var observation: NSKeyValueObservation?
     private var generation = UUID()
+    // Local v3 history remains playback-account scoped until a separate schema migration.
     private func historyKey(account:Int?)->String{"mac.viewingHistory.v3."+(account.map(String.init) ?? "guest")}
     private var historyKey:String {historyKey(account:catalog.snapshot().accountMID)}
+    private var accountScopes:[BiliAccountPurpose:BiliAccountCredentialSnapshot]=[:]
     init(){
+        accountScopes=Dictionary(uniqueKeysWithValues:BiliAccountPurpose.allCases.map{($0,catalog.snapshot($0))})
         reloadHistory()
         #if DEBUG
         if MacDynamicRailFixture.enabled { section = .dynamic }
@@ -447,7 +453,8 @@ enum MacPlaybackDiagLogger{
         let section=self.section
         if append && (loading || !canLoadMore){return}
         if !append{listGeneration=UUID();page=1;dynamicOffset=nil;canLoadMore=false}
-        let id=listGeneration,auth=catalog.snapshot(),hostMID=dynamicHostMID;loading=true;listIssue=nil
+        let purpose:BiliAccountPurpose=section == .dynamic ? .dynamicFeed:.main
+        let id=listGeneration,auth=catalog.snapshot(purpose),hostMID=dynamicHostMID;loading=true;listIssue=nil
         let query=submittedSearch
         defer{if listGeneration==id{loading=false}}
         do{
@@ -464,7 +471,7 @@ enum MacPlaybackDiagLogger{
                 if let context=snapshotContext,!append,listing.isEmpty,
                     let restored=await HomeFeedSnapshotStorage.shared.loadForColdStart(context:context){
                     try Task.checkCancellation()
-                    guard listGeneration==id,self.section==section,catalog.snapshot()==auth,
+                    guard listGeneration==id,self.section==section,catalog.snapshot(purpose)==auth,
                         catalog.recommendationSnapshotContext()==context else{return}
                     let restoredVideos=restored.restore.videos.filter{DesktopCatalog.watchPage(Movie($0)) != nil}
                     listing=restoredVideos.map(Movie.init)
@@ -488,7 +495,7 @@ enum MacPlaybackDiagLogger{
             default:return
             }
             try Task.checkCancellation()
-            guard listGeneration==id,self.section==section,catalog.snapshot()==auth,submittedSearch==query,section != .dynamic || dynamicHostMID==hostMID else{return}
+            guard listGeneration==id,self.section==section,catalog.snapshot(purpose)==auth,submittedSearch==query,section != .dynamic || dynamicHostMID==hostMID else{return}
             if let context=snapshotContext,let raw=rawRecommendation {
                 guard catalog.recommendationSnapshotContext()==context else{return}
                 if restoredRecommendation {
@@ -516,7 +523,7 @@ enum MacPlaybackDiagLogger{
             if section == .recommend{recommendIndex+=1}
             canLoadMore=more && (!unique.isEmpty || section == .dynamic)
         }catch{
-            if !Task.isCancelled,listGeneration==id,self.section==section,catalog.snapshot()==auth{listIssue=error.localizedDescription}
+            if !Task.isCancelled,listGeneration==id,self.section==section,catalog.snapshot(purpose)==auth{listIssue=error.localizedDescription}
         }
     }
     func submitSearch(){
@@ -562,7 +569,7 @@ enum MacPlaybackDiagLogger{
         let cursor=append ? commentCursor:nil
         if append && cursor==nil{return}
         commentTask?.cancel();commentRequestID=UUID()
-        let request=commentRequestID,id=generation,auth=catalog.snapshot()
+        let request=commentRequestID,id=generation,auth=catalog.snapshot(BiliRequestAccountUse.commentWeb.purpose)
         if !append{comments=[];commentCursor=nil;canLoadMoreComments=false;commentsFetched=false}
         commentSubject=aid;commentSort=hot;commentsIssue=nil;commentsLoading=true
         commentTask=Task(priority:.utility){[weak self] in
@@ -570,7 +577,7 @@ enum MacPlaybackDiagLogger{
                 guard let self else{return}
                 let result=try await self.catalog.commentsPage(aid:aid,hot:hot,cursor:cursor ?? "",expectedAuth:auth)
                 try Task.checkCancellation()
-                guard self.generation==id,self.commentRequestID==request,self.catalog.snapshot()==auth else{return}
+                guard self.generation==id,self.commentRequestID==request,self.catalog.snapshot(BiliRequestAccountUse.commentWeb.purpose)==auth else{return}
                 let existing=append ? self.comments:[]
                 var seen=Set(existing.map(\.id))
                 let added=result.items.filter{seen.insert($0.id).inserted}
@@ -580,7 +587,7 @@ enum MacPlaybackDiagLogger{
                 self.canLoadMoreComments=self.commentCursor != nil
                 self.commentsFetched=true;self.commentsLoading=false;self.commentTask=nil
             }catch{
-                guard let self,!Task.isCancelled,self.generation==id,self.commentRequestID==request,self.catalog.snapshot()==auth else{return}
+                guard let self,!Task.isCancelled,self.generation==id,self.commentRequestID==request,self.catalog.snapshot(BiliRequestAccountUse.commentWeb.purpose)==auth else{return}
                 self.commentsIssue=error.localizedDescription;self.commentsLoading=false;self.commentTask=nil
             }
         }
@@ -589,31 +596,67 @@ enum MacPlaybackDiagLogger{
         guard let movie=current else{return}
         if !force && (relatedTask != nil || relatedFetched){return}
         relatedTask?.cancel();relatedRequestID=UUID()
-        let request=relatedRequestID,id=generation,auth=catalog.snapshot()
+        let request=relatedRequestID,id=generation,auth=catalog.snapshot(.main)
         relatedIssue=nil;relatedLoading=true
         relatedTask=Task(priority:.utility){[weak self] in
             do{
                 guard let self else{return}
                 let result=try await self.catalog.related(movie,expectedAuth:auth)
                 try Task.checkCancellation()
-                guard self.generation==id,self.relatedRequestID==request,self.catalog.snapshot()==auth else{return}
+                guard self.generation==id,self.relatedRequestID==request,self.catalog.snapshot(.main)==auth else{return}
                 self.related=result;self.relatedFetched=true;self.relatedLoading=false;self.relatedTask=nil
             }catch{
-                guard let self,!Task.isCancelled,self.generation==id,self.relatedRequestID==request,self.catalog.snapshot()==auth else{return}
+                guard let self,!Task.isCancelled,self.generation==id,self.relatedRequestID==request,self.catalog.snapshot(.main)==auth else{return}
                 self.relatedIssue=error.localizedDescription;self.relatedLoading=false;self.relatedTask=nil
             }
         }
     }
-    private func resetDetailContent(){
+    private func resetComments(){
         commentTask?.cancel();commentTask=nil;commentRequestID=UUID()
-        relatedTask?.cancel();relatedTask=nil;relatedRequestID=UUID()
-        comments=[];related=[];commentsIssue=nil;relatedIssue=nil;commentsLoading=false;relatedLoading=false
+        comments=[];commentsIssue=nil;commentsLoading=false
         commentSubject=nil;commentSort=nil;commentCursor=nil;canLoadMoreComments=false
-        commentsFetched=false;relatedFetched=false
+        commentsFetched=false
     }
-    func accountDidChange(){
-        followingDirectory.reset();dynamicHostMID=nil;browseAccountEpoch &+= 1
-        clearCardStartup();close();listGeneration=UUID();listing=[];listIssue=nil;loading=false;recommendIndex=0;recommendSnapshotVideos=[];reloadHistory()
+    private func resetRelated(){
+        relatedTask?.cancel();relatedTask=nil;relatedRequestID=UUID()
+        related=[];relatedIssue=nil;relatedLoading=false
+        relatedFetched=false
+    }
+    private func resetDetailContent(){
+        resetComments()
+        resetRelated()
+    }
+    func accountDidChange()->Bool{
+        let current=Dictionary(uniqueKeysWithValues:BiliAccountPurpose.allCases.map{($0,catalog.snapshot($0))})
+        let previous=accountScopes
+        accountScopes=current
+        let playbackChanged=previous[.playback] != current[.playback]
+        let mainChanged=previous[.main] != current[.main]
+        let interactionChanged=previous[.interaction] != current[.interaction]
+        let activeBrowsePurpose:BiliAccountPurpose?=switch section{
+        case .dynamic:.dynamicFeed
+        case .history:nil
+        case .recommend,.popular,.search,.profile:.main
+        }
+        let browseChanged=activeBrowsePurpose.map{previous[$0] != current[$0]} ?? false
+        if mainChanged{recommendIndex=0;recommendSnapshotVideos=[]}
+        if previous[.dynamicFeed] != current[.dynamicFeed]{
+            followingDirectory.reset();dynamicHostMID=nil;browseAccountEpoch &+= 1
+        }
+        if playbackChanged{clearCardStartup();close();reloadHistory()}
+        else if mainChanged || interactionChanged{
+            if interactionChanged{resetComments()}
+            if mainChanged{resetRelated()}
+            if self.current != nil{
+                if interactionChanged{loadComments()}
+                if mainChanged{loadRelated()}
+            }
+        }
+        if browseChanged{
+            listGeneration=UUID();listing=[];listIssue=nil;loading=false;canLoadMore=false
+            return true
+        }
+        return false
     }
     func close() {
         closePlayback(preservingStartupWarmFor: nil)
@@ -957,8 +1000,11 @@ struct BrowserWindow: View {
             }
         }
         .task(id:state.ready){while state.ready && !Task.isCancelled{state.readControls();try? await Task.sleep(for:.milliseconds(250))}}
-        .onReceive(DesktopCatalog.shared.account.$playbackAccountCredentialVersion.dropFirst()){_ in
-            Task{@MainActor in dynamicScrollAnchor=nil;state.accountDidChange()}
+        .onChange(of:state.browseAccountEpoch){_,_ in dynamicScrollAnchor=nil}
+        .onReceive(DesktopCatalog.shared.account.$accountConfigurationVersion.dropFirst()){_ in
+            Task{@MainActor in
+                if state.accountDidChange(),state.section != .dynamic{await state.refresh()}
+            }
         }.onDisappear{state.close()}
     }
     private var profile:some View {
@@ -1541,7 +1587,7 @@ private struct MovieCover:View {
             guard let self else{return}
             defer {if !Task.isCancelled{self.running=false}}
             do{
-                let auth=DesktopCatalog.shared.snapshot()
+                let auth=DesktopCatalog.shared.snapshot(.main)
                 let code=try await DesktopCatalog.shared.generateLogin(expectedAuth:auth)
                 try Task.checkCancellation()
                 guard let u=URL(string:code.url),u.scheme=="https",let host=u.host,

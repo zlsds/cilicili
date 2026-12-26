@@ -90,7 +90,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             queue.async{orphan.dispose()}
         }
     }
-    func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, deferredInitialPrimary:URL? = nil, backupProbeLease lease:MPVAudioStartupPrecheck.BackupProbeLease? = nil, outerAudioBudgetSeconds:TimeInterval = 6.7, declaredAudio:[URL] = [], resumeTime:Double=0, paused:Bool=false, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, generation:UUID, observeStartupVideo:Bool=false, callback:@escaping Handler){
+    func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, deferredInitialPrimary:URL? = nil, backupProbeLease lease:MPVAudioStartupPrecheck.BackupProbeLease? = nil, outerAudioBudgetSeconds:TimeInterval = 6.7, declaredAudio:[URL] = [], resumeTime:Double=0, paused:Bool=false, forceHardwareDecode:Bool=true, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, generation:UUID, observeStartupVideo:Bool=false, callback:@escaping Handler){
         let box=SurfaceBox(layer)
         queue.async {[self,box] in
             destroy()
@@ -119,7 +119,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             var wid=Int64(Int(bitPattern:Unmanaged.passUnretained(box.layer).toOpaque()))
             let w=mpv_set_option(mpv,"wid",MPV_FORMAT_INT64,&wid)
             guard w>=0 else {fail(w);return}
-            let required=[("config","no"),("vo","gpu-next"),("gpu-api","vulkan"),("gpu-context","moltenvk"),("hwdec","videotoolbox"),("ao","coreaudio"),("ytdl","no"),("load-scripts","no"),("input-default-bindings","no"),("input-vo-keyboard","no"),("osc","no"),("terminal","no"),("idle","yes"),("tls-verify","yes"),("pause",(paused || audioGate) ? "yes":"no")]
+            let required=[("config","no"),("vo","gpu-next"),("gpu-api","vulkan"),("gpu-context","moltenvk"),("hwdec",forceHardwareDecode ? "videotoolbox":"auto"),("ao","coreaudio"),("ytdl","no"),("load-scripts","no"),("input-default-bindings","no"),("input-vo-keyboard","no"),("osc","no"),("terminal","no"),("idle","yes"),("tls-verify","yes"),("pause",(paused || audioGate) ? "yes":"no")]
             for (k,v) in required {
                 let status=mpv_set_option_string(mpv,k,v)
                 guard status >= 0 else {fail(status);return}

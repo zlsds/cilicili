@@ -421,26 +421,22 @@ extension VideoDetailViewModel {
         return detail.pages?.first(where: { $0.cid == selectedCID }) ?? detail.pages?.first
     }
     var targetPlaybackPreferredQuality: Int? {
-        libraryStore.effectivePreferredVideoQuality ?? LibraryStore.defaultPreferredVideoQuality
+        SharedPlaybackQualityPreference.target(preferred: libraryStore.preferredVideoQuality,
+            cellular: libraryStore.cellularPreferredVideoQuality, networkClass: PlaybackEnvironment.current.networkClass)
     }
     var adaptiveStartupPreferredQuality: Int? { targetPlaybackPreferredQuality }
     func playVariants(from data: PlayURLData) -> [PlayVariant] {
-        if libraryStore.playbackEnginePreference == .mpv, libraryStore.playbackCDNPreference == .automatic {
-            return MPVDeclaredAutoVariantBuilder.playVariants(
-                from: data,
-                hint: libraryStore.automaticPlaybackCDNHostHint(),
-                scope: .current(),
-                codecPreference: libraryStore.videoCodecPreference,
-                requiresHardwareDecode: libraryStore.forceHardwareDecodeEnabled,
-                prefersBackupAudioURL: libraryStore.prefersBackupAudioURL,
-                avoidedAudioHosts: libraryStore.liveFailedRealProbeHosts(),
-                liveHealthyUPOSRescueHosts: libraryStore.liveHealthyUPOSRescueHosts())
-        }
-        return data.playVariants(
-            cdnPreference: libraryStore.effectivePlaybackCDNPreference,
+        let usesDeclaredAutomaticMPV = libraryStore.playbackEnginePreference == .mpv
+            && libraryStore.playbackCDNPreference == .automatic
+        return SharedPlaybackVariantSelection.variants(
+            from: data, usesDeclaredAutomaticMPV: usesDeclaredAutomaticMPV,
+            cdnPreference: usesDeclaredAutomaticMPV ? .automatic : libraryStore.effectivePlaybackCDNPreference,
             codecPreference: libraryStore.videoCodecPreference,
             requiresHardwareDecode: libraryStore.forceHardwareDecodeEnabled,
-            prefersBackupAudioURL: libraryStore.prefersBackupAudioURL)
+            prefersBackupAudioURL: libraryStore.prefersBackupAudioURL,
+            hint: usesDeclaredAutomaticMPV ? libraryStore.automaticPlaybackCDNHostHint() : .none, scope: .current(),
+            avoidedAudioHosts: usesDeclaredAutomaticMPV ? libraryStore.liveFailedRealProbeHosts() : [],
+            liveHealthyUPOSRescueHosts: usesDeclaredAutomaticMPV ? libraryStore.liveHealthyUPOSRescueHosts() : [])
     }
     func shouldRefetchForPreferredQuality(_ data: PlayURLData) -> Bool {
         guard let preferredQuality = targetPlaybackPreferredQuality else { return false }
@@ -464,13 +460,7 @@ extension VideoDetailViewModel {
         )
     }
     func variantFrameRate(_ variant: PlayVariant) -> Double {
-        if let frameRate = DASHStream.numericFrameRate(from: variant.frameRate) { return frameRate }
-        if [116, 74].contains(variant.quality) || variant.title.contains("高帧") || variant.title.contains("60")
-            || variant.badge?.contains("高帧") == true || variant.badge?.contains("60") == true
-        {
-            return 60
-        }
-        return 0
+        SharedPlaybackVariantSelection.variantFrameRate(variant)
     }
     var requestedPlaybackQuality: Int? {
         didSelectPlayVariantManually ? manuallySelectedPlayVariantQuality : targetPlaybackPreferredQuality
@@ -480,50 +470,21 @@ extension VideoDetailViewModel {
         return variants.contains { $0.satisfiesPreferredQuality(requestedPlaybackQuality) }
     }
     func preferredDefaultVariant(in variants: [PlayVariant], preferredQuality: Int? = nil) -> PlayVariant? {
-        let playableVariants = sortedPlayVariants(variants).filter(\.isPlayable)
-        guard let requestedQuality = preferredQuality ?? requestedPlaybackQuality else {
-            return playableVariants.first ?? variants.first
-        }
-        return Self.preferredPlayableVariant(in: playableVariants, preferredQuality: requestedQuality)
+        SharedPlaybackVariantSelection.preferredDefaultVariant(in: variants,
+            requestedQuality: preferredQuality ?? requestedPlaybackQuality,
+            shouldPreferEfficientVideo: PlaybackEnvironment.current.shouldPreferConservativePlayback)
     }
     nonisolated static func preferredPlayableVariant(in sortedPlayableVariants: [PlayVariant], preferredQuality: Int)
         -> PlayVariant?
     {
-        if let exact = sortedPlayableVariants.first(where: { $0.satisfiesPreferredQuality(preferredQuality) }) {
-            return exact
-        }
-        guard let idx = LibraryStore.supportedVideoQualities.firstIndex(of: preferredQuality) else { return nil }
-        for quality in LibraryStore.supportedVideoQualities.dropFirst(idx + 1) {
-            if let variant = sortedPlayableVariants.first(where: { $0.quality == quality }) { return variant }
-        }
-        return nil
+        SharedPlaybackVariantSelection.preferredPlayableVariant(in: sortedPlayableVariants, preferredQuality: preferredQuality)
     }
     func variant(_ candidate: PlayVariant, isBetterThan current: PlayVariant) -> Bool {
-        if candidate.isProgressiveFastStart != current.isProgressiveFastStart {
-            return !candidate.isProgressiveFastStart && current.isProgressiveFastStart
-        }
-        if candidate.quality != current.quality { return candidate.quality > current.quality }
-        let (candidateFPS, currentFPS) = (variantFrameRate(candidate), variantFrameRate(current))
-        return candidateFPS != currentFPS
-            ? candidateFPS > currentFPS : (candidate.bandwidth ?? 0) > (current.bandwidth ?? 0)
+        SharedPlaybackVariantSelection.variant(candidate, isBetterThan: current)
     }
     func sortedPlayVariants(_ variants: [PlayVariant]) -> [PlayVariant] {
-        let shouldPreferEfficientVideo = PlaybackEnvironment.current.shouldPreferConservativePlayback
-        return variants.sorted { lhs, rhs in
-            if lhs.isPlayable != rhs.isPlayable { return lhs.isPlayable && !rhs.isPlayable }
-            let (lhsFPS, rhsFPS) = (variantFrameRate(lhs), variantFrameRate(rhs))
-            if shouldPreferEfficientVideo {
-                if lhs.isHardwareDecodingCompatible != rhs.isHardwareDecodingCompatible {
-                    return lhs.isHardwareDecodingCompatible && !rhs.isHardwareDecodingCompatible
-                }
-                if (lhsFPS >= 50) != (rhsFPS >= 50) { return lhsFPS < 50 }
-            }
-            if lhs.isProgressiveFastStart != rhs.isProgressiveFastStart {
-                return !lhs.isProgressiveFastStart && rhs.isProgressiveFastStart
-            }
-            if lhs.quality != rhs.quality { return lhs.quality > rhs.quality }
-            return lhsFPS != rhsFPS ? lhsFPS > rhsFPS : (lhs.bandwidth ?? 0) > (rhs.bandwidth ?? 0)
-        }
+        SharedPlaybackVariantSelection.sortedPlayVariants(variants,
+            shouldPreferEfficientVideo: PlaybackEnvironment.current.shouldPreferConservativePlayback)
     }
     nonisolated static func qualitySummary(_ variants: [PlayVariant]) -> String {
         let summary = variants.filter(\.isPlayable).map { "\($0.quality)\($0.isProgressiveFastStart ? "p" : "d")" }

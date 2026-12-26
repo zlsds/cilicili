@@ -489,8 +489,8 @@ nonisolated final class BiliAPIClient: @unchecked Sendable {
         let settings = libraryStore.threadSafeRequestSettings()
         let preferred = settings.preferredVideoQuality
         let cellular = settings.cellularPreferredVideoQuality
-        let account = sessionStore.threadSafeCredentialSnapshot(
-            for: purpose, multiAccountEnabled: settings.multiAccountEnabled)
+        let account = sessionStore.requestAccountScope(for: purpose, multiAccountEnabled: settings.multiAccountEnabled,
+            guestModeEnabled: settings.guestModeEnabled).credential
         return RequestSnapshot(
             cookieHeader: account.cookieHeader, anonymousCookieHeader: account.anonymousCookieHeader,
             appAccessKey: account.accessKey, homeRecommendIdentityKey: sessionStore.threadSafeRecommendCacheIdentityKey(
@@ -683,17 +683,17 @@ nonisolated extension BiliAPIClient {
             csrfToken: s.csrfToken, guestModeEnabled: s.guestModeEnabled)
     }
     func playbackHistoryRequestContext() async -> PlaybackHistoryRequestContext {
-        let s = requestSnapshot(purpose: .historyWrite)
+        let s = requestSnapshot(purpose: BiliRequestAccountUse.historyWrite.purpose)
         return PlaybackHistoryRequestContext(cookieHeader: s.cookieHeader, appAccessKey: s.appAccessKey,
             isLoggedIn: s.isLoggedIn, csrfToken: s.csrfToken, isAccountPurposeEnabled: s.isAccountPurposeEnabled)
     }
     func videoListenPlaylistRequestContext() async -> VideoListenPlaylistRequestContext {
-        let s = requestSnapshot(purpose: .playback)
+        let s = requestSnapshot(purpose: BiliRequestAccountUse.playback.purpose)
         return VideoListenPlaylistRequestContext(
             cookieHeader: s.cookieHeader, anonymousCookieHeader: s.anonymousCookieHeader, appAccessKey: s.appAccessKey,
             guestModeEnabled: s.guestModeEnabled)
     }
-    func interactionRequestContext(purpose: BiliAccountPurpose = .interaction) async -> InteractionRequestContext {
+    func interactionRequestContext(purpose: BiliAccountPurpose = BiliRequestAccountUse.commentWeb.purpose) async -> InteractionRequestContext {
         let s = requestSnapshot(purpose: purpose)
         return InteractionRequestContext(cookieHeader: s.cookieHeader, appAccessKey: s.appAccessKey,
             isLoggedIn: s.isLoggedIn, csrfToken: s.csrfToken, currentUserMID: s.currentUserMID)
@@ -706,7 +706,7 @@ nonisolated extension BiliAPIClient {
         return (csrf, context)
     }
     func playbackAPIRequestContext() async -> PlaybackAPIRequestContext {
-        let s = requestSnapshot(purpose: .playback)
+        let s = requestSnapshot(purpose: BiliRequestAccountUse.playback.purpose)
         return PlaybackAPIRequestContext(cookieHeader: s.cookieHeader, anonymousCookieHeader: s.anonymousCookieHeader,
             appAccessKey: s.appAccessKey, effectivePreferredVideoQuality: s.effectivePreferredVideoQuality,
             playbackStreamSourcePreference: s.playbackStreamSourcePreference, isLoggedIn: s.isLoggedIn,
@@ -743,7 +743,7 @@ nonisolated extension BiliAPIClient {
         let currentUserMID: Int?
     }
     nonisolated func dynamicFeedAuthSnapshot() -> DynamicFeedAuthSnapshot {
-        let s = requestSnapshot(purpose: .dynamicFeed)
+        let s = requestSnapshot(purpose: BiliRequestAccountUse.dynamic.purpose)
         let identityKey =
             "\(BiliAccountPurpose.dynamicFeed.rawValue)|mid-\(s.currentUserMID ?? 0)|credential-\(s.playbackCredentialVersion)|enabled-\(s.isAccountPurposeEnabled)"
         return DynamicFeedAuthSnapshot(

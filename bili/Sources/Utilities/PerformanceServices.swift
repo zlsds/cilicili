@@ -2102,22 +2102,10 @@ actor VideoPreloadCenter {
         -> PlayVariant? {
         let playable = sortedPlayableVariants(variants)
         guard let preferredQuality else { return playable.first }
-        if let exact = playable.first(where: { $0.satisfiesPreferredQuality(preferredQuality) }) { return exact }
-        guard let idx = LibraryStore.supportedVideoQualities.firstIndex(of: preferredQuality) else { return nil }
-        for quality in LibraryStore.supportedVideoQualities.dropFirst(idx + 1) {
-            if let variant = playable.first(where: { $0.quality == quality }) { return variant }
-        }
-        return nil
+        return SharedPlaybackVariantSelection.preferredPlayableVariant(in: playable, preferredQuality: preferredQuality)
     }
     private nonisolated static func sortedPlayableVariants(_ variants: [PlayVariant]) -> [PlayVariant] {
-        variants.filter(\.isPlayable).sorted { lhs, rhs in
-            if lhs.isProgressiveFastStart != rhs.isProgressiveFastStart {
-                return !lhs.isProgressiveFastStart && rhs.isProgressiveFastStart
-            }
-            if lhs.quality != rhs.quality { return lhs.quality > rhs.quality }
-            let (lhsFPS, rhsFPS) = (playbackFrameRate(lhs), playbackFrameRate(rhs))
-            return lhsFPS != rhsFPS ? lhsFPS > rhsFPS : (lhs.bandwidth ?? 0) > (rhs.bandwidth ?? 0)
-        }
+        SharedPlaybackVariantSelection.sortedPlayVariants(variants.filter(\.isPlayable), shouldPreferEfficientVideo: false)
     }
     private nonisolated static func videoCodecFamily(_ variant: PlayVariant) -> String? {
         switch variant.videoStream?.codecid {
@@ -2134,11 +2122,7 @@ actor VideoPreloadCenter {
         return codec.contains("av01") ? "av1" : nil
     }
     private nonisolated static func playbackFrameRate(_ variant: PlayVariant) -> Double {
-        if let fps = DASHStream.numericFrameRate(from: variant.frameRate) { return fps }
-        if [116, 74].contains(variant.quality) || variant.title.contains("高帧") || variant.title.contains("60")
-            || variant.badge?.contains("高帧") == true || variant.badge?.contains("60") == true
-        { return 60 }
-        return 0
+        SharedPlaybackVariantSelection.variantFrameRate(variant)
     }
     private nonisolated static func qualitySummary(_ variants: [PlayVariant]) -> String {
         let summary = variants.filter(\.isPlayable).map { "\($0.quality)\($0.isProgressiveFastStart ? "p" : "d")" }

@@ -163,26 +163,31 @@ final class AccountFenceFixture:URLProtocol,@unchecked Sendable{
         if case .success=result{fatalError("stale request unexpectedly succeeded")}
         test(AccountFenceFixture.counts().0==1,"account switch did not launch stale followup")
         test(AccountFenceFixture.counts().1>=1,"in-flight old account request cancelled")
-        let a=DesktopCredentialEpoch(before);let b=DesktopCredentialEpoch(after)
+        let a=DesktopCredentialEpoch(.init(purpose:.main,credential:after,multiAccountEnabled:true,guestModeEnabled:false))
+        let b=DesktopCredentialEpoch(.init(purpose:.playback,credential:after,multiAccountEnabled:true,guestModeEnabled:false))
         a.signingKeys=WBIKeys(imgKey:"fixtureA",subKey:"fixtureB")
-        test(a.snapshot != b.snapshot && b.signingKeys==nil,"WBI cache isolated")
+        test(a.scope != b.scope && b.signingKeys==nil,"WBI cache isolated")
         // Verify expectedAuth prevents old video panel/stream requests firing after account switch
         let switchAccount=SessionStore(keychain:.inMemory(service:"CiliSwitchFence."+UUID().uuidString))
         try! switchAccount.saveLoginCookies(["SESSDATA":"fixture-A","DedeUserID":"101"])
         let switchConfig=URLSessionConfiguration.ephemeral
         switchConfig.protocolClasses=[AccountFenceFixture.self]
         let switchCatalog=DesktopCatalog(account:switchAccount,configuration:switchConfig)
-        let capturedA=switchCatalog.snapshot()
+        let capturedComments=switchCatalog.snapshot(.interaction)
+        let capturedRelated=switchCatalog.snapshot(.main)
+        let capturedPlayback=switchCatalog.snapshot(.playback)
         try! switchAccount.saveLoginCookies(["SESSDATA":"fixture-B","DedeUserID":"202"])
         try! switchAccount.selectPlaybackAccount(mid:202)
-        test(switchCatalog.snapshot() != capturedA,"account switch fixture changed playback snapshot")
+        try! switchAccount.selectInteractionAccount(mid:202)
+        test(switchCatalog.snapshot(.interaction) != capturedComments && switchCatalog.snapshot(.main) != capturedRelated
+            && switchCatalog.snapshot(.playback) != capturedPlayback,"account switch fixture changed each request scope")
         let startsBeforeSwitchCalls=AccountFenceFixture.counts().0
         var commentsRejected=false
-        do{_ = try await switchCatalog.comments(aid:12345,hot:true,expectedAuth:capturedA)}catch CatalogError.changedScope{commentsRejected=true}catch{}
+        do{_ = try await switchCatalog.comments(aid:12345,hot:true,expectedAuth:capturedComments)}catch CatalogError.changedScope{commentsRejected=true}catch{}
         var relatedRejected=false
-        do{_ = try await switchCatalog.related(v,expectedAuth:capturedA)}catch CatalogError.changedScope{relatedRejected=true}catch{}
+        do{_ = try await switchCatalog.related(v,expectedAuth:capturedRelated)}catch CatalogError.changedScope{relatedRejected=true}catch{}
         var streamRejected=false
-        do{_ = try await switchCatalog.stream(v,selectedCID:123,expectedAuth:capturedA)}catch CatalogError.changedScope{streamRejected=true}catch{}
+        do{_ = try await switchCatalog.stream(v,selectedCID:123,expectedAuth:capturedPlayback)}catch CatalogError.changedScope{streamRejected=true}catch{}
         test(commentsRejected && relatedRejected && streamRejected,"expectedAuth rejects old video calls after account switch")
         test(AccountFenceFixture.counts().0==startsBeforeSwitchCalls,"account switch sends zero stale comments/related/stream requests")
 #endif

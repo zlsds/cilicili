@@ -42,7 +42,7 @@ struct MacBrowseFilterKey: Hashable {
     }
 
     func load(using catalog: DesktopCatalog, next: Bool = false, retry: Bool = false) async {
-        let auth = catalog.snapshot()
+        let auth = catalog.snapshot(.dynamicFeed)
         var scope = "\(auth.accountMID ?? 0):\(auth.version)", loggedIn = auth.isLoggedIn
         #if DEBUG
         if MacDynamicRailFixture.enabled { scope = "offline-fixture"; loggedIn = true }
@@ -61,11 +61,11 @@ struct MacBrowseFilterKey: Hashable {
         do {
             let page = try await catalog.followingPage(number: token.page, auth: auth)
             try Task.checkCancellation()
-            guard ticket == owned, catalog.snapshot() == auth else { return }
+            guard ticket == owned, catalog.snapshot(.dynamicFeed) == auth else { return }
             _ = engine.applyPage(token: token, rawItems: page.list, total: page.total, currentAccountIdentityKey: scope)
             rows = engine.entries; hasMore = engine.hasMore
         } catch {
-            guard ticket == owned, !Task.isCancelled, catalog.snapshot() == auth else { return }
+            guard ticket == owned, !Task.isCancelled, catalog.snapshot(.dynamicFeed) == auth else { return }
             issue = error.localizedDescription
         }
     }

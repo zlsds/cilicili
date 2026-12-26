@@ -49,6 +49,67 @@ nonisolated struct BiliAccountCredentialSnapshot: Equatable, Sendable {
     let isPurposeEnabled: Bool
 }
 
+/// Request purpose is the identity of the operation, even when two roles currently
+/// resolve to identical account credentials. Keep the full snapshot in memory only.
+nonisolated enum BiliRequestAccountUse: Sendable {
+    case content, playback, dynamic, commentWeb, commentGRPC, historyRead, historyWrite
+    var purpose: BiliAccountPurpose {
+        switch self {
+        case .content: .main
+        case .playback, .commentGRPC: .playback
+        case .dynamic: .dynamicFeed
+        case .commentWeb: .interaction
+        case .historyRead: .historyRead
+        case .historyWrite: .historyWrite
+        }
+    }
+}
+nonisolated struct BiliRequestAccountScope: Equatable, Sendable {
+    let purpose: BiliAccountPurpose
+    let credential: BiliAccountCredentialSnapshot
+    let multiAccountEnabled: Bool
+    let guestModeEnabled: Bool
+}
+/// The request owner is retired only within its own purpose. The caller must
+/// capture current credentials again immediately before request start and commit.
+@MainActor final class BiliRequestEpochTable<Owner: AnyObject> {
+    private struct Entry {
+        let scope: BiliRequestAccountScope
+        let owner: Owner
+    }
+    private var entries: [BiliAccountPurpose: Entry] = [:]
+    func acquire(
+        _ expected: BiliRequestAccountScope, current: BiliRequestAccountScope,
+        make: () -> Owner, retire: (Owner) -> Void
+    ) -> Owner? {
+        guard expected == current else { return nil }
+        if let prior = entries[expected.purpose] {
+            if prior.scope == expected { return prior.owner }
+            entries.removeValue(forKey: expected.purpose)
+            retire(prior.owner)
+        }
+        let owner = make()
+        entries[expected.purpose] = Entry(scope: expected, owner: owner)
+        return owner
+    }
+    func isCurrent(_ expected: BiliRequestAccountScope, owner: Owner, current: BiliRequestAccountScope) -> Bool {
+        guard expected == current, let entry = entries[expected.purpose] else { return false }
+        return entry.scope == expected && entry.owner === owner
+    }
+    func invalidateChanged(current: (BiliAccountPurpose) -> BiliRequestAccountScope, retire: (Owner) -> Void) {
+        for purpose in Array(entries.keys) {
+            guard let entry = entries[purpose], entry.scope != current(purpose) else { continue }
+            entries.removeValue(forKey: purpose)
+            retire(entry.owner)
+        }
+    }
+    func invalidateAll(retire: (Owner) -> Void) {
+        let old = Array(entries.values)
+        entries.removeAll()
+        old.forEach { retire($0.owner) }
+    }
+}
+
 nonisolated enum MultiAccountSessionError: LocalizedError {
     case missingSession, missingUserID, accountNotFound, cannotRemoveMainAccount
     var errorDescription: String? {
@@ -241,6 +302,12 @@ nonisolated struct StoredBiliAccountCredentials: Codable, Equatable, Sendable {
             return "mid-\(mid)|\(credentialSuffix)"
         }
         return isLoggedIn ? "auth-cookie|\(credentialSuffix)" : "anon-\(buvid3())"
+    }
+    nonisolated func requestAccountScope(for purpose: BiliAccountPurpose, multiAccountEnabled: Bool,
+        guestModeEnabled: Bool) -> BiliRequestAccountScope {
+        BiliRequestAccountScope(purpose: purpose,
+            credential: threadSafeCredentialSnapshot(for: purpose, multiAccountEnabled: multiAccountEnabled),
+            multiAccountEnabled: multiAccountEnabled, guestModeEnabled: guestModeEnabled)
     }
     nonisolated func threadSafeCredentialSnapshot(for purpose: BiliAccountPurpose, multiAccountEnabled: Bool)
         -> BiliAccountCredentialSnapshot

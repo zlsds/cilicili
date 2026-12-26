@@ -375,8 +375,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let appTintColorPreviousDefaultMigrationKey = "cc.bili.appearance.tintColorPreviousDefaultMigration.v3"
     private static let defaultPlaybackRateKey = "cc.bili.playback.defaultPlaybackRate.v1"
     private static let playbackHistorySyncThresholdSecondsKey = "cc.bili.playback.historySyncThresholdSeconds.v1"
-    private static let preferredVideoQualityKey = "cc.bili.playback.preferredVideoQuality.v1"
-    private static let cellularPreferredVideoQualityKey = "cc.bili.playback.cellularPreferredVideoQuality.v1"
+    private static let preferredVideoQualityKey = SharedPlaybackQualityPreference.preferredKey
+    private static let cellularPreferredVideoQualityKey = SharedPlaybackQualityPreference.cellularKey
     private static let preferredLiveQualityKey = "cc.bili.playback.preferredLiveQuality.v1"
     private static let cellularPreferredLiveQualityKey = "cc.bili.playback.cellularPreferredLiveQuality.v1"
     private static let playbackStreamSourcePreferenceKey = "cc.bili.playback.streamSourcePreference.v1"
@@ -580,8 +580,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     static let supportedCommentInlineReplyExpandThresholds = CommentInlineReplyExpandPolicy.supportedThresholds
     nonisolated static let defaultCommentReplySheetViewMode: CommentReplySheetViewMode = .tree
     private static let supportedPlaybackRates = [0.75, 1.0, 1.25, 1.5, 2.0]
-    nonisolated static let defaultPreferredVideoQuality = 112
-    nonisolated static let defaultCellularPreferredVideoQuality = 64
+    nonisolated static let defaultPreferredVideoQuality = SharedPlaybackQualityPreference.defaultPreferred
+    nonisolated static let defaultCellularPreferredVideoQuality = SharedPlaybackQualityPreference.defaultCellular
     nonisolated static let defaultPreferredLiveQuality = LiveStreamQuality.defaultPreferredQN
     nonisolated static let defaultCellularPreferredLiveQuality = LiveStreamQuality.defaultCellularPreferredQN
     nonisolated static let defaultAppTintColorHex = AppThemeTintColor.defaultHex
@@ -775,8 +775,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         userDefaults.string(forKey: key).flatMap(T.init(rawValue:)) ?? fallback
     }
     private func readVideoQuality(_ key: String, default fallback: Int?) -> Int? {
-        guard let stored = userDefaults.object(forKey: key) as? Int else { return fallback }
-        return stored == 0 ? nil : Self.normalizedVideoQuality(stored)
+        SharedPlaybackQualityPreference.read(key, default: fallback, in: userDefaults)
     }
     private func readLiveQuality(_ key: String, default fallback: Int?) -> Int? {
         guard let stored = userDefaults.object(forKey: key) as? Int else { return fallback }
@@ -1265,10 +1264,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     }
     nonisolated static func effectivePreferredVideoQuality(
         preferred: Int?, cellular: Int?, networkClass: PlaybackEnvironment.NetworkClass) -> Int? {
-        switch networkClass {
-        case .cellular, .constrained: cellular ?? preferred
-        case .wifi, .unknown: preferred
-        }
+        SharedPlaybackQualityPreference.effective(preferred: preferred, cellular: cellular, networkClass: networkClass)
     }
     func effectivePreferredLiveQuality(for networkClass: PlaybackEnvironment.NetworkClass) -> Int? {
         Self.effectivePreferredLiveQuality(
@@ -2351,8 +2347,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             ? seconds : defaultPlaybackHistorySyncThresholdSeconds
     }
     private static func normalizedVideoQuality(_ quality: Int?) -> Int? {
-        guard let quality, supportedVideoQualities.contains(quality) else { return nil }
-        return quality
+        SharedPlaybackQualityPreference.normalized(quality)
     }
     private static func normalizedLiveQuality(_ quality: Int?) -> Int? {
         guard let quality, supportedLiveQualities.contains(quality) else { return nil }
