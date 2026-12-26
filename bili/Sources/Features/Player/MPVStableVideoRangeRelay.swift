@@ -40,6 +40,43 @@ nonisolated enum MPVStableVideoRangeRelayPolicy {
     }
 }
 
+/// A strict bytes=0-0 object proof needs exactly one received byte and normal
+/// EOF, not merely a successful Content-Range/ETag header. The existing bounded
+/// deadline remains a soft timeout; it is not a deterministic identity rejection.
+nonisolated enum MPVRelayAnchorBodyVerifier {
+    enum Evidence:Sendable,Equatable { case exactByteEOF,emptyEOF,invalidLength,timedOut }
+    static func verify(_ chunks:AsyncThrowingStream<Data,Error>,deadlineAt:CFTimeInterval) async throws -> Evidence {
+        try Task.checkCancellation()
+        let now=CACurrentMediaTime()
+        let bodyDeadline=min(deadlineAt,now+0.35)
+        guard bodyDeadline>now else{return .timedOut}
+        let nanoseconds=UInt64((bodyDeadline-now)*1_000_000_000)
+        let evidence=try await PendingTaskDeadline.value(within:nanoseconds){
+            var received=0
+            for try await chunk in chunks{
+                try Task.checkCancellation()
+                guard chunk.count<=1-received else{return Evidence.invalidLength}
+                received+=chunk.count
+            }
+            try Task.checkCancellation()
+            return received==1 ? Evidence.exactByteEOF:Evidence.emptyEOF
+        }
+        try Task.checkCancellation()
+        // PendingTaskDeadline uses relative waiters; do not accept evidence
+        // delivered after the original absolute deadline if scheduling races.
+        guard CACurrentMediaTime()<=bodyDeadline else{return .timedOut}
+        return evidence ?? .timedOut
+    }
+}
+
+/// Local proof deadline expired after strict response headers were validated.
+/// This is not a CFNetwork request timeout or evidence of a failed CDN host.
+nonisolated struct MPVRelayAnchorBodyProofTimeout: Error, Sendable {}
+
+/// Strict 206 bytes=0-0 headers followed by a normal, byte-empty EOF.
+/// Evidence against this exact URL for the attempt, never an entire CDN host.
+nonisolated struct MPVRelayAnchorEmptyBodyEOF: Error, Sendable {}
+
 /// Explicit representation and session scope bound to a single relay instance.
 /// Approved URLs come strictly from the selected `DASHStream` representation.
 nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
@@ -195,7 +232,9 @@ nonisolated struct MPVRelayHealthLeg: Sendable {
         switch outcome {
         case .delivered: return true
         case .upstreamError(let error):
-            guard let urlError = error as? URLError else { return nil }
+            guard !(error is MPVRelayAnchorBodyProofTimeout),
+                  !(error is MPVRelayAnchorEmptyBodyEOF),
+                  let urlError = error as? URLError else { return nil }
             switch urlError.code {
             case .timedOut,
                  .cannotFindHost,
@@ -489,6 +528,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     static func fallbackReasonCategory(for error: Error?) -> String {
         guard let error else { return "preflightEmpty" }
         if error is CancellationError { return "cancelled" }
+        if error is MPVRelayAnchorBodyProofTimeout { return "anchorBodyTimeout" }
+        if error is MPVRelayAnchorEmptyBodyEOF { return "anchorBodyEmptyEOF" }
         if error is HLSRemoteDeterministicIdentityError { return "deterministicIdentity" }
         if let failure = error as? HLSBridgeRemoteFailure {
             switch failure.category {
@@ -512,6 +553,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             || error is HLSRemoteDisallowedRedirectError
             || error is CancellationError
             || error is HLSBridgeRemoteFailure
+            || error is MPVRelayAnchorBodyProofTimeout
+            || error is MPVRelayAnchorEmptyBodyEOF
         { return nil }
         let ns = error as NSError
         guard ns.domain == NSURLErrorDomain else { return nil }
@@ -634,6 +677,12 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         if error is CancellationError {
             return (.cancelled, "cancelled", nil)
         }
+        if error is MPVRelayAnchorBodyProofTimeout {
+            return (.timedOut, "anchorBodyTimeout", nil)
+        }
+        if error is MPVRelayAnchorEmptyBodyEOF {
+            return (.confirmedUnplayable, "anchorBodyEmptyEOF", 206)
+        }
         if let failure = error as? HLSBridgeRemoteFailure {
             let reason = fallbackReasonCategory(for: failure)
             if failure.category == .rangeUnsupported {
@@ -691,6 +740,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
     private struct ProbeResult: Sendable {
         var descriptor: PinnedObjectDescriptor?
         var rejectedPrimaryURL: URL?
+        var rejectedPrimaryEpoch: UInt64? = nil
         var failureCategory: String = "none"
         var backupState: String = "none"
         var primaryStatusCode: Int? = nil
@@ -818,6 +868,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             throw PlayerEngineError.unsupportedMedia
         }
         let rejectedPrimaryURL = probeResult.rejectedPrimaryURL
+        let rejectedPrimaryEpoch = probeResult.rejectedPrimaryEpoch
         let remainingNanoseconds = UInt64(max(0.05, wholeStartDeadlineAt - CACurrentMediaTime()) * 1_000_000_000)
 
         let port: NWEndpoint.Port
@@ -838,7 +889,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                         state.stickyURL = descriptor.anchorURL
                         state.stickyEpoch = NetworkPathSnapshot.shared.networkGeneration
                         state.budgetEpoch = state.stickyEpoch
-                        if let rejectedPrimaryURL, rejectedPrimaryURL != descriptor.anchorURL {
+                        if let rejectedPrimaryURL, rejectedPrimaryURL != descriptor.anchorURL,
+                           rejectedPrimaryEpoch.map({ $0 == state.stickyEpoch }) ?? true {
                             state.invalidCandidateEpochs[rejectedPrimaryURL] = state.stickyEpoch
                         }
                         if let existingError = state.listenerError {
@@ -1288,9 +1340,12 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             let primaryCategory = isDeterministicIdentity ? "deterministicIdentity" : Self.fallbackReasonCategory(for: error)
             let primaryStatusCode = primaryClass.statusCode
             let primaryURLErrorCode = Self.redactedURLErrorCode(for: error)
-            if !isDeterministicIdentity, let leg = transport.probeLeg(url: primaryURL, requiresDelivery: false) {
-                recordRouteHealth(leg, .upstreamError(error), isStartup: true)
+            let primaryLeg = transport.probeLeg(url: primaryURL, requiresDelivery: false)
+            if !isDeterministicIdentity, let primaryLeg {
+                recordRouteHealth(primaryLeg, .upstreamError(error), isStartup: true)
             }
+            let emptyBodyPrimaryEpoch = error is MPVRelayAnchorEmptyBodyEOF
+                ? primaryLeg?.scope.networkGeneration : nil
             let isClosed = stateLock.withLock { $0.isClosed }
             let remaining = deadlineAt - CACurrentMediaTime()
             guard scope.isAutomaticSelection,
@@ -1343,7 +1398,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             }
             return ProbeResult(
                 descriptor: backupDescriptor,
-                rejectedPrimaryURL: isDeterministicIdentity ? primaryURL : nil,
+                rejectedPrimaryURL: isDeterministicIdentity || emptyBodyPrimaryEpoch != nil ? primaryURL : nil,
+                rejectedPrimaryEpoch: emptyBodyPrimaryEpoch,
                 failureCategory: "none",
                 backupState: "ok",
                 primaryStatusCode: primaryStatusCode,
@@ -1385,28 +1441,25 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             // Drain the 1-byte `bytes=0-0` body to clean EOF so CFNetwork returns the
             // keep-alive socket / HTTP/2 stream to the shared pool instead of tearing it down
             // via unread-body cancellation (TCP RST / HTTP/2 RST_STREAM).
-            let drainRemaining = probeDeadlineAt - CACurrentMediaTime()
-            if drainRemaining > 0.02 {
-                let drainBudgetNanos = UInt64(min(drainRemaining, 0.35) * 1_000_000_000)
-                let drainedCleanly = try await PendingTaskDeadline.value(within: drainBudgetNanos) {
-                    var receivedBytes = 0
-                    for try await chunk in leg.chunks {
-                        receivedBytes += chunk.count
-                        if receivedBytes > 1 {
-                            return false
-                        }
-                    }
-                    return true
-                }
-                if drainedCleanly == true {
-                    shouldCancelLeg = false
-                } else if drainedCleanly == false {
-                    return .failure(
-                        error: HLSRemoteDeterministicIdentityError(
-                            underlying: .invalidRangeResponse(statusCode: validated.statusCode, url: response.url ?? url, range: probeRange)),
-                        isDeterministicIdentity: true)
-                }
-                // On nil (drain deadline expired), `shouldCancelLeg` stays true so defer cancels the leg.
+            switch try await MPVRelayAnchorBodyVerifier.verify(leg.chunks, deadlineAt: probeDeadlineAt) {
+            case .exactByteEOF:
+                // Only a clean one-byte EOF allows recycling the connection.
+                shouldCancelLeg = false
+            case .emptyEOF:
+                // A clean EOF with no bytes contradicts the strict 206 range.
+                // Never retry this exact empty URL blindly in automatic mode.
+                return .failure(error: MPVRelayAnchorEmptyBodyEOF(), isDeterministicIdentity: false)
+            case .invalidLength:
+                // Extra bytes contradict the strict
+                // Content-Range. Reject this anchor, not its whole host.
+                return .failure(
+                    error: HLSRemoteDeterministicIdentityError(
+                        underlying: .invalidRangeResponse(statusCode: validated.statusCode, url: response.url ?? url, range: probeRange)),
+                    isDeterministicIdentity: true)
+            case .timedOut:
+                // A missing/late body is unconfirmed, not proof of a bad signed
+                // object. Preserve the existing soft timeout + backup budget.
+                return .failure(error: MPVRelayAnchorBodyProofTimeout(), isDeterministicIdentity: false)
             }
             return .success(
                 PinnedObjectDescriptor(
@@ -1427,6 +1480,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         remainingBudget: TimeInterval = MPVStableVideoRangeRelayPolicy.minimumBackupProbeRemainingSeconds
     ) -> Bool {
         if isCancelled || error is CancellationError { return false }
+        if error is MPVRelayAnchorBodyProofTimeout || error is MPVRelayAnchorEmptyBodyEOF {
+            return remainingBudget >= MPVStableVideoRangeRelayPolicy.minimumBackupProbeRemainingSeconds
+        }
         if error is HLSRemoteDeterministicIdentityError { return true }
         if error is HLSRemoteDisallowedRedirectError { return true }
         if let failure = error as? HLSBridgeRemoteFailure {

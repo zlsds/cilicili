@@ -330,33 +330,82 @@ struct DailyPicksView: View {
     }
 
     private var preloadContext: HomeFeedPreloadContext {
-        let store = dependencies.libraryStore
-        return HomeFeedPreloadContext(
-            api: dependencies.api,
-            preferredQuality: store.effectivePreferredVideoQuality,
-            cdnPreference: store.effectivePlaybackCDNPreference)
+        HomeFeedPreloadContext.current(from: dependencies)
     }
 
-    private var cardActions: HomeFeedContentActions {
-        let context = preloadContext
+    private var preloadEnabled: Bool {
+        let session = dependencies.sessionStore
+        let account = session.isLoggedIn ? (session.user?.mid ?? session.mainAccountMID) : nil
+        let snapshotMatches = viewModel.displayedSnapshot.map {
+            $0.isSignedIn == dependencies.sessionStore.isLoggedIn && $0.accountMID == account
+        } ?? false
+        return DailyPicksPreloadLifecycle.maySpeculate(
+            active: isPagerPageActive, atRoot: detailPath.isEmpty,
+            refreshing: isPullRefreshInFlight || viewModel.isRefreshing, snapshotMatches: snapshotMatches)
+    }
+    private var preloadBatchKey: String {
+        guard let snapshot = viewModel.displayedSnapshot else { return "-" }
+        return "\(snapshot.dayKey)|\(snapshot.batchIndex)|\(snapshot.generatedAt.timeIntervalSinceReferenceDate)"
+    }
+    private var preloadScopeKey: String {
+        let c = preloadContext
+        return "\(c.accountScope ?? "-")|\(c.preferredQuality ?? 0)|\(c.cdnPreference.cacheKey)"
+    }
+    private var visiblePreloadBVIDs: [String] {
+        viewModel.isPoolSearchActive ? [] : viewModel.todayPickCells.map { $0.video.bvid }
+    }
+    private func syncPreloadLifecycle() {
+        if preloadEnabled {
+            actionStore.preload.resumeVisiblePreloadIfNeeded(context: preloadContext)
+        } else {
+            actionStore.preload.pauseVisiblePreload()
+        }
+    }
+    private func cardActions(preloadsVisibleCards: Bool = false) -> HomeFeedContentActions {
+        let dependencies = self.dependencies
+        let viewModel = self.viewModel
+        let preloader = actionStore.preload
+        let select = launchConfiguration.onVideoSelect
         return HomeFeedContentActions(
-            onVideoSelect: launchConfiguration.onVideoSelect,
+            // Both button and context-menu taps use this path. RootTab's onVideoSelect already
+            // performs demand promotion; do not launch a second confirmed preload beside it.
+            onVideoSelect: nil,
             onVideoTap: { video in
+                StartupTapMeasurementLedger.shared.begin(bvid: video.bvid, cid: video.cid, source: "dailyPicksCard")
+                preloader.pauseVisiblePreload(preserving: video.bvid)
                 viewModel.markVideoOpened(video)
-                actionStore.preload.beginPressedPreloadIfNeeded(for: video, context: context, confirmed: true)
-                actionStore.mode.openDetail(
-                    for: video,
-                    onVideoSelect: launchConfiguration.onVideoSelect,
-                    appendDetailPath: { detailPath.append($0) })
+                if let select {
+                    select(video)
+                } else {
+                    preloader.beginPressedPreloadIfNeeded(for: video,
+                        context: HomeFeedPreloadContext.current(from: dependencies), confirmed: true)
+                    detailPath.append(video)
+                }
             },
             onVideoPress: { video in
-                actionStore.preload.beginPressedPreloadIfNeeded(for: video, context: context)
+                // Equatable card bodies retain closures. Consult the live controller and stores,
+                // never a captured isPagerPageActive/preloadEnabled value from a hidden render.
+                let session = dependencies.sessionStore
+                let account = session.isLoggedIn ? (session.user?.mid ?? session.mainAccountMID) : nil
+                guard !preloader.isPaused, !viewModel.isRefreshing,
+                    let snapshot = viewModel.displayedSnapshot,
+                    snapshot.isSignedIn == session.isLoggedIn, snapshot.accountMID == account else { return }
+                preloader.beginPressedPreloadIfNeeded(for: video,
+                    context: HomeFeedPreloadContext.current(from: dependencies))
             },
             onCardAppear: { video, index in
-                actionStore.preload.recordVisibleCard(video, index: index, context: context)
+                let session = dependencies.sessionStore
+                let account = session.isLoggedIn ? (session.user?.mid ?? session.mainAccountMID) : nil
+                guard preloadsVisibleCards, !viewModel.isPoolSearchActive,
+                    let snapshot = viewModel.displayedSnapshot,
+                    snapshot.isSignedIn == session.isLoggedIn, snapshot.accountMID == account,
+                    viewModel.todayPickCells.contains(where: { $0.video.bvid == video.bvid }) else { return }
+                preloader.recordVisibleCard(video, index: index,
+                    context: HomeFeedPreloadContext.current(from: dependencies))
             },
             onCardDisappear: { video in
-                actionStore.preload.recordCardDisappearance(video)
+                guard preloadsVisibleCards else { return }
+                preloader.recordCardDisappearance(video)
             },
             onLoadMore: { _ in },
             onRefreshFromLastSeenMarker: {},
@@ -555,7 +604,7 @@ struct DailyPicksView: View {
                                 watchedBVIDs: viewModel.locallyWatchedBVIDs,
                                 metrics: metrics,
                                 trailingChromeClearance: trailingChromeClearance,
-                                actions: cardActions)
+                                actions: cardActions())
                                 .padding(.bottom, DailyPicksPresentationPolicy.sectionSpacing)
                         }
                     } else {
@@ -582,7 +631,7 @@ struct DailyPicksView: View {
                                 watchedBVIDs: viewModel.locallyWatchedBVIDs,
                                 metrics: metrics,
                                 trailingChromeClearance: trailingChromeClearance,
-                                actions: cardActions)
+                                actions: cardActions(preloadsVisibleCards: true), tracksVisibleCards: true)
                                 .padding(.bottom, DailyPicksPresentationPolicy.sectionSpacing)
                         }
 
@@ -611,7 +660,7 @@ struct DailyPicksView: View {
                                 watchedBVIDs: viewModel.locallyWatchedBVIDs,
                                 metrics: metrics,
                                 trailingChromeClearance: trailingChromeClearance,
-                                actions: cardActions)
+                                actions: cardActions())
                                 .padding(.bottom, DailyPicksPresentationPolicy.sectionSpacing)
                         }
 
@@ -634,7 +683,7 @@ struct DailyPicksView: View {
                                 watchedBVIDs: viewModel.locallyWatchedBVIDs,
                                 metrics: metrics,
                                 trailingChromeClearance: trailingChromeClearance,
-                                actions: cardActions)
+                                actions: cardActions())
                                 .padding(.bottom, DailyPicksPresentationPolicy.sectionSpacing)
                         }
 
@@ -765,6 +814,23 @@ struct DailyPicksView: View {
         .onAppear {
             runtimeSettings.bind(dependencies.libraryStore)
             viewModel.syncLocalWatchedState()
+            syncPreloadLifecycle()
+        }
+        .onDisappear { actionStore.preload.pauseVisiblePreload() }
+        .onChange(of: preloadEnabled) { _, _ in syncPreloadLifecycle() }
+        .onChange(of: preloadScopeKey) { _, _ in
+            actionStore.preload.invalidateDailyPicksVisibility(eligibleBVIDs: [], context: preloadContext, resetsBudget: true)
+            syncPreloadLifecycle()
+        }
+        .onChange(of: preloadBatchKey) { _, _ in
+            actionStore.preload.invalidateDailyPicksVisibility(
+                eligibleBVIDs: Set(visiblePreloadBVIDs), context: preloadContext, resetsBudget: true)
+            syncPreloadLifecycle()
+        }
+        .onChange(of: visiblePreloadBVIDs) { _, next in
+            actionStore.preload.invalidateDailyPicksVisibility(
+                eligibleBVIDs: Set(next), context: preloadContext, resetsBudget: false)
+            syncPreloadLifecycle()
         }
         .onChange(of: isPagerPageActive) { _, isActive in
             guard isActive else { return }
@@ -792,7 +858,12 @@ struct DailyPicksView: View {
         else { return }
         lastPullRefreshAcceptedAt = now
         isPullRefreshInFlight = true
-        defer { isPullRefreshInFlight = false }
+        actionStore.preload.invalidateDailyPicksVisibility(
+            eligibleBVIDs: Set(visiblePreloadBVIDs), context: preloadContext, resetsBudget: true)
+        defer {
+            isPullRefreshInFlight = false
+            syncPreloadLifecycle()
+        }
         let startedAt = ContinuousClock.now
         await viewModel.refreshByRotatingBatch(playHaptic: playHaptic)
         let elapsed = startedAt.duration(to: .now)
@@ -807,6 +878,7 @@ struct DailyPicksView: View {
         guard let route = viewModel.makePortraitFeedRoute() else { return }
         Haptics.light()
         viewModel.markVideoOpened(route.startVideo)
+        actionStore.preload.pauseVisiblePreload(preserving: route.startVideo.bvid)
         actionStore.preload.beginPressedPreloadIfNeeded(for: route.startVideo, context: preloadContext, confirmed: true)
         detailPath.append(route)
     }
@@ -1287,6 +1359,7 @@ private struct DailyPicksVideoGroupGrid: View {
     let metrics: HomeFeedLayoutMetrics
     let trailingChromeClearance: CGFloat
     let actions: HomeFeedContentActions
+    var tracksVisibleCards = false
 
     var body: some View {
         if metrics.mode.isDoubleColumn {
@@ -1327,8 +1400,16 @@ private struct DailyPicksVideoGroupGrid: View {
 
     @ViewBuilder
     private func cardView(for cell: HomeVideoCellModel) -> some View {
+        if tracksVisibleCards {
+            cardVisual(for: cell).homeFeedCardLifecycle(cell: cell, isLoadMoreTrigger: false, actions: actions)
+        } else {
+            cardVisual(for: cell)
+        }
+    }
+
+    private func cardVisual(for cell: HomeVideoCellModel) -> some View {
         let isWatched = watchedBVIDs.contains(cell.video.bvid)
-        HomeFeedVideoCardButton(
+        return HomeFeedVideoCardButton(
             metrics: metrics, video: cell.video, display: cell.display, actions: actions,
             showsRecommendReason: true
         )

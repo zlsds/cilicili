@@ -340,10 +340,13 @@ struct HomeFeedLaunchConfiguration {
 }
 
 @MainActor struct HomeFeedScreenActionStore {
-    let preload = HomeFeedPreloadActions()
+    let preload: HomeFeedPreloadActions
     let mode = HomeFeedModeSwitcher()
     let scroll = HomeFeedScrollActions()
     let nativeRefresh = HomeNativeRefreshActionStore()
+    init(preload: HomeFeedPreloadActions = HomeFeedPreloadActions()) {
+        self.preload = preload
+    }
 }
 
 struct HomeView: View {
@@ -366,6 +369,8 @@ struct HomeView: View {
     @StateObject private var liveFeedHolder = LiveViewModelHolder()
     @StateObject private var dailyPicksHolder = DailyPicksViewModelHolder()
     @State private var secondaryActionStore = HomeFeedScreenActionStore()
+    @State private var dailyPicksActionStore = HomeFeedScreenActionStore(
+        preload: HomeFeedPreloadActions(sourcePrefix: "dailyPicks", startsPaused: true))
     @State private var observedPrimaryMode: HomeFeedMode
     @State private var channelMotion: PagerIndicatorMotion
     init(
@@ -475,7 +480,7 @@ struct HomeView: View {
                             DailyPicksScreenContent(
                                 holder: dailyPicksHolder,
                                 detailPath: $detailPath,
-                                actionStore: actionStore,
+                                actionStore: dailyPicksActionStore,
                                 launchConfiguration: launchConfiguration
                             )
                             .environment(\.feedChromeTitleState, dailyPicksTitleState)
@@ -490,7 +495,7 @@ struct HomeView: View {
                     switch pageSelection {
                     case .dailyPicks:
                         DailyPicksScreenContent(
-                            holder: dailyPicksHolder, detailPath: $detailPath, actionStore: actionStore,
+                            holder: dailyPicksHolder, detailPath: $detailPath, actionStore: dailyPicksActionStore,
                             launchConfiguration: launchConfiguration)
                             .environment(\.feedChromeTitleState, dailyPicksTitleState)
                     case .feed, .live:

@@ -430,6 +430,21 @@ struct VideoRotationFrameReportFloatingWindow: View {
     let rotationCoordinator: PlaybackRotationCoordinator
     let contentUpdateGate: VideoDetailContentUpdateGate
     let contentState = VideoDetailShellContentView.State()
+    private let initialVideoBVID: String
+    @Published private var initialBlackEligible: Bool
+    private var placeholderIdentity: VideoDetailInitialPlaybackCoverPolicy.Identity
+    private static func identity(for video: VideoItem) -> VideoDetailInitialPlaybackCoverPolicy.Identity {
+        .init(bvid: video.bvid, episodeID: video.pgcEpisodeID, seasonID: video.pgcSeasonID,
+            usesPGCPlaceholder: video.usesPGCPlaceholderPresentation)
+    }
+    var usesBlackInitialPlaybackPlaceholder: Bool {
+        VideoDetailInitialPlaybackCoverPolicy.keepsBlack(
+            initialChoice: initialBlackEligible,
+            sameVideo: viewModel.detail.bvid == initialVideoBVID,
+            hasPresentedFirstFrame: viewModel.playbackStartupRelease == .firstFrame,
+            hasPlaybackTransition: viewModel.playbackTransitionPlayerViewModel != nil,
+            isPGC: viewModel.detail.usesPGCPlaceholderPresentation)
+    }
     @Published private(set) var activePlayerViewModel: PlayerStateViewModel?
     @Published private(set) var surfacePlayerViewModel: PlayerStateViewModel?
     @Published private(set) var isTransferredToSystemMiniPlayer = false
@@ -504,6 +519,17 @@ struct VideoRotationFrameReportFloatingWindow: View {
         self.runtimeSettings = runtimeSettings
         self.rotationCoordinator = rotationCoordinator
         contentUpdateGate = VideoDetailContentUpdateGate()
+        initialVideoBVID = initialVideo.bvid
+        placeholderIdentity = Self.identity(for: viewModel.detail)
+        initialBlackEligible = VideoDetailInitialPlaybackCoverPolicy.prefersBlack(
+            isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+            autoplay: !viewModel.isAwaitingInitialManualPlayback,
+            hasStableBVID: initialVideo.bvid.hasPrefix("BV"),
+            isPGC: initialVideo.usesPGCPlaceholderPresentation || viewModel.detail.usesPGCPlaceholderPresentation,
+            isPortraitFeed: viewModel.isPortraitFeedPresentationActive,
+            hasRetainedSession: viewModel.playbackSession.activePlayer != nil
+                || viewModel.didTransferToSystemMiniPlayer
+                || viewModel.isSurfaceBindingSuppressedForExit)
         let isTransferred = viewModel.didTransferToSystemMiniPlayer
         let suppressesSurfaceBinding = viewModel.isSurfaceBindingSuppressedForExit
         let initialPlayerViewModel = suppressesSurfaceBinding ? nil : viewModel.playbackSession.activePlayer
@@ -1087,6 +1113,16 @@ struct VideoRotationFrameReportFloatingWindow: View {
             if !skipsHiddenDetailGate {
                 self.contentUpdateGate.receiveUpdate()
             }
+            let nextIdentity = Self.identity(for: detail)
+            if self.placeholderIdentity != nextIdentity {
+                self.placeholderIdentity = nextIdentity
+                // Identity updates must invalidate the placeholder even when the video aspect is unchanged.
+                if self.initialBlackEligible {
+                    self.initialBlackEligible = false
+                } else {
+                    self.objectWillChange.send()
+                }
+            }
             let ratio =
                 VideoDetailInitialVideoGeometry.metadataAspectRatio(for: detail)
                 ?? self.surfacePlayerViewModel?.videoAspectRatio
@@ -1270,6 +1306,15 @@ struct VideoRotationFrameReportFloatingWindow: View {
         guard let player else {
             updatePlaybackActivity(false)
             return
+        }
+        if initialBlackEligible, viewModel.detail.bvid == initialVideoBVID {
+            if player.hasPresentedPlayback {
+                initialBlackEligible = false
+            } else {
+                player.hasPresentedPlaybackPublisher.filter { $0 }.prefix(1).sink { [weak self] _ in
+                    self?.initialBlackEligible = false
+                }.store(in: &playbackStateCancellables)
+            }
         }
         let updatePlaybackState: (Bool, Bool) -> Void = { [weak self] isPlaying, isUserSeeking in
             self?.updatePlaybackActivity(isPlaying || isUserSeeking)
@@ -1614,6 +1659,53 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
 }
 
+/// The no-player phase observes only the existing placeholder snapshot, not the
+/// full playback model or non-published startup waiter bookkeeping.
+@MainActor private struct VideoDetailBlackInitialPlaybackPlaceholder: View {
+    @ObservedObject var store: VideoDetailPlayerPlaceholderRenderStore
+    let viewModel: VideoDetailViewModel
+    @State private var retryRevision = 0
+    @State private var retrying = false
+
+    private var failure: String? {
+        VideoDetailInitialPlaybackCoverPolicy.failure(
+            detailFailure: store.failedMessage, playURLState: store.playURLState)
+    }
+
+    var body: some View {
+        ZStack {
+            PlayerLoadingPlaceholder(
+                progress: 0.08, message: "加载视频信息", isFinishing: false,
+                showsProgress: VideoDetailInitialPlaybackCoverPolicy.showsProgress(
+                    isDetailLoading: store.isDetailLoading, playURLState: store.playURLState, failure: failure)
+            ).allowsHitTesting(false)
+            if let failure {
+                VStack(spacing: 10) {
+                    Text(failure).font(.footnote).foregroundStyle(.white)
+                        .multilineTextAlignment(.center).lineLimit(3)
+                    Button(retrying ? "重试中…" : "重试") {
+                        guard !retrying else { return }
+                        retrying = true
+                        retryRevision += 1
+                    }
+                    .buttonStyle(.bordered)
+                    .frame(minHeight: 44)
+                    .disabled(retrying)
+                    .accessibilityIdentifier("video.detail.initial.retry")
+                }.padding(16).environment(\.colorScheme, .dark)
+            }
+        }.task(id: retryRevision) {
+            guard retryRevision > 0 else { return }
+            defer { retrying = false }
+            if store.failedMessage != nil {
+                await viewModel.load()
+            } else if case .failed = store.playURLState {
+                await viewModel.retryPlayURL()
+            }
+        }
+    }
+}
+
 @MainActor private struct VideoDetailInteractivePlayerLayer: View {
     @Environment(\.appContentColorScheme) private var appContentColorScheme
     @Environment(\.colorScheme) private var inheritedColorScheme
@@ -1703,22 +1795,27 @@ struct VideoRotationFrameReportFloatingWindow: View {
                     x: layout.playerFrame.midX, y: layout.playerFrame.midY
                 ).allowsHitTesting(false).disablingRotationTransaction(suppressesRotationAnimation).zIndex(2)
             } else {
-                let transitionCoverURL =
-                    viewModel.playbackTransitionFallbackCoverURL ?? viewModel.playbackTransitionCoverURL()
                 Group {
                     if let episodeID = viewModel.detail.pgcEpisodeID {
                         VideoDetailPgcResolutionPlaceholder(
                             store: viewModel.playbackRenderStore.placeholderStore, episodeID: episodeID,
                             retry: { await viewModel.load() })
-                    } else if viewModel.detail.pic != nil || transitionCoverURL != nil {
-                        VideoDetailTransitionCoverPlaceholder(
-                            rawCoverURL: viewModel.detail.pic, fallbackURL: transitionCoverURL,
-                            showsChromeSkeleton: false, showsProgress: false
-                        ).allowsHitTesting(false)
+                    } else if model.usesBlackInitialPlaybackPlaceholder {
+                        VideoDetailBlackInitialPlaybackPlaceholder(
+                            store: viewModel.playbackRenderStore.placeholderStore, viewModel: viewModel)
                     } else {
-                        PlayerLoadingPlaceholder(
-                            progress: 0.08, message: "加载视频信息", isFinishing: false, showsProgress: false
-                        ).allowsHitTesting(false)
+                        let transitionCoverURL =
+                            viewModel.playbackTransitionFallbackCoverURL ?? viewModel.playbackTransitionCoverURL()
+                        if viewModel.detail.pic != nil || transitionCoverURL != nil {
+                            VideoDetailTransitionCoverPlaceholder(
+                                rawCoverURL: viewModel.detail.pic, fallbackURL: transitionCoverURL,
+                                showsChromeSkeleton: false, showsProgress: false
+                            ).allowsHitTesting(false)
+                        } else {
+                            PlayerLoadingPlaceholder(
+                                progress: 0.08, message: "加载视频信息", isFinishing: false, showsProgress: false
+                            ).allowsHitTesting(false)
+                        }
                     }
                 }.frame(width: layout.playerFrame.width, height: layout.playerFrame.height).position(
                     x: layout.playerFrame.midX, y: layout.playerFrame.midY

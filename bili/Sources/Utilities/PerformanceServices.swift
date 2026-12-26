@@ -133,7 +133,7 @@ actor VideoPreloadCenter {
     private var codecKey = VideoCodecPreference.stored().rawValue
     private var audioPolicy = PlaybackAudioURLPolicy.stored()
     private var protocolKey = PlaybackCDNRouteHealthScope.current().protocolFamily
-    private var speculativeCandidate: (bvid: String, pressed: Bool, startedAt: Date)?
+    private var speculativeCandidate: (bvid: String, pressed: Bool, startedAt: Date, owner: UUID?)?
     private var speculationPressureUntil: Date?
     private var playURLCache: [PlayURLCacheKey: CachedPlayURL] = [:]
     private var detailCache: [String: CachedVideoDetail] = [:]
@@ -227,13 +227,16 @@ actor VideoPreloadCenter {
     // or cancel the demand owner's work. One ordinary candidate at a time.
     func preloadSpeculativeStartup(_ video: VideoItem, api: BiliAPIClient,
         preferredQuality: Int?, cdnPreference: PlaybackCDNPreference,
-        pressed: Bool, expectedAccountScope: String?, source: String, relatedPrefetchID: String? = nil) async {
+        pressed: Bool, expectedAccountScope: String?, source: String, relatedPrefetchID: String? = nil,
+        speculationOwner: UUID? = nil) async {
         guard !Task.isCancelled, !video.bvid.isEmpty, !video.bvid.hasPrefix("av"), !video.isPGCEpisode else { return }
         let live = await MainActor.run {
             (PlaybackAccountScopeIdentity.make(libraryStore: api.libraryStore, sessionStore: api.sessionStore),
-                api.libraryStore.effectivePlaybackCDNPreference.cacheKey, UIApplication.shared.applicationState == .active)
+                api.libraryStore.effectivePlaybackCDNPreference.cacheKey, UIApplication.shared.applicationState == .active,
+                api.libraryStore.effectivePreferredVideoQuality)
         }
         guard !Task.isCancelled, live.2, live.0 == expectedAccountScope, live.1 == cdnPreference.cacheKey,
+            (!source.hasPrefix("dailyPicks") || live.3 == preferredQuality),
             let scope = admissionScope(for: expectedAccountScope, cdnPreference: cdnPreference)
         else { return }
         let environment = PlaybackEnvironment.current
@@ -249,7 +252,10 @@ actor VideoPreloadCenter {
             cancelOrdinarySpeculation(for: existing.bvid)
         }
         if speculativeCandidate?.bvid != video.bvid || (pressed && speculativeCandidate?.pressed != true) {
-            speculativeCandidate = (video.bvid, pressed, now)
+            speculativeCandidate = (video.bvid, pressed, now, speculationOwner)
+        } else if let existing = speculativeCandidate {
+            // The same candidate has a new visible owner; retain its in-flight fetch.
+            speculativeCandidate = (existing.bvid, existing.pressed, existing.startedAt, speculationOwner)
         }
         // Known CID: PlayURL and metadata can proceed together. Unknown CID:
         // existing detail owner resolves it once, then starts the same PlayURL path.
@@ -264,8 +270,15 @@ actor VideoPreloadCenter {
             }
         }
     }
-    func cancelOrdinarySpeculation(for bvid: String) {
-        guard speculativeCandidate?.bvid == bvid else { return }
+    func cancelOrdinarySpeculation(ownedBy owner: UUID, preserving bvid: String? = nil) {
+        guard let candidate = speculativeCandidate,
+            DailyPicksPreloadLifecycle.ownsCancellableCandidate(candidateOwner: candidate.owner,
+                requestedOwner: owner, candidateBVID: candidate.bvid, preserving: bvid) else { return }
+        cancelOrdinarySpeculation(for: candidate.bvid, owner: owner)
+    }
+    func cancelOrdinarySpeculation(for bvid: String, owner: UUID? = nil) {
+        guard let candidate = speculativeCandidate, candidate.bvid == bvid,
+            DailyPicksPreloadLifecycle.mayCancel(candidateOwner: candidate.owner, requestedOwner: owner) else { return }
         speculativeCandidate = nil
         let prefix = "\(bvid)|"
         for key in Array(tasks.keys) where key.hasPrefix(prefix) && taskUserInitiatedFlags[key] != true {
@@ -598,7 +611,7 @@ actor VideoPreloadCenter {
                     return nil
                 }
                 let pendingReq = self.pendingMediaWarmupRequests.removeValue(forKey: key)
-                let isSpeculative=["homeInitial","homeVisible","homePress","routePress","dynamicPress","dynamicVisible","relatedRow","portraitFeed","portraitFeedLookahead","relatedStartup"].contains(preloadSource)
+                let isSpeculative=["homeInitial","homeVisible","homePress","dailyPicksVisible","dailyPicksPress","routePress","dynamicPress","dynamicVisible","relatedRow","portraitFeed","portraitFeedLookahead","relatedStartup"].contains(preloadSource)
                 let provenance=isSpeculative ? StartupTapWarmProvenance(source:preloadSource,begunAt:start,completedAt:CACurrentMediaTime()):nil
                 self.store(data, bvid: bvid, cid: cid, page: page, preferredQuality: effectivePreferredQuality,
                     targetPreferredQuality: pendingReq?.targetPreferredQuality ?? effectiveTargetPreferredQuality,

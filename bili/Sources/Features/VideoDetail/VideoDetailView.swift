@@ -163,12 +163,42 @@ struct VideoDetailTransitionCoverPlaceholder: View {
     }
 }
 
+/// Ordinary autoplay starts on the player's existing black canvas. This avoids
+/// briefly showing the route cover only to replace it with the same black canvas
+/// when a player is installed before its first frame is ready.
+nonisolated enum VideoDetailInitialPlaybackCoverPolicy {
+    struct Identity: Equatable {
+        let bvid: String
+        let episodeID: Int?
+        let seasonID: Int?
+        let usesPGCPlaceholder: Bool
+    }
+
+    static func prefersBlack(isPhone: Bool, autoplay: Bool, hasStableBVID: Bool,
+        isPGC: Bool, isPortraitFeed: Bool, hasRetainedSession: Bool) -> Bool {
+        isPhone && autoplay && hasStableBVID && !isPGC && !isPortraitFeed && !hasRetainedSession
+    }
+    static func keepsBlack(initialChoice: Bool, sameVideo: Bool, hasPresentedFirstFrame: Bool,
+        hasPlaybackTransition: Bool, isPGC: Bool) -> Bool {
+        initialChoice && sameVideo && !hasPresentedFirstFrame && !hasPlaybackTransition && !isPGC
+    }
+    static func failure(detailFailure: String?, playURLState: LoadingState) -> String? {
+        if let detailFailure { return detailFailure }
+        if case .failed(let message) = playURLState { return message }
+        return nil
+    }
+    static func showsProgress(isDetailLoading: Bool, playURLState: LoadingState, failure: String?) -> Bool {
+        failure == nil && (isDetailLoading || playURLState.isLoading)
+    }
+}
+
 private struct VideoDetailInitialContent: View {
     @Environment(\.videoDetailStandardHorizontalInset) private var standardHorizontalInset
     let seedVideo: VideoItem
     @Binding var selectedContentTab: VideoDetailContentTab
     let runtimeSettings: VideoDetailRuntimeSettingsSnapshot
     let portraitVideoDefaultStandardAspectEnabled: Bool
+    let prefersBlackInitialPlayback: Bool
     var body: some View {
         GeometryReader { proxy in
             let aspectRatio =
@@ -213,16 +243,22 @@ private struct VideoDetailInitialContent: View {
                 }
             } player: {
                 PlaybackDetailPlayerSurface(width: width, height: playerHeight) {
-                    let coverURL = VideoDetailTransitionCoverResolver.resolvedTransitionCoverURL(for: seedVideo.pic)
                     Group {
-                        if seedVideo.pic != nil || coverURL != nil {
-                            VideoDetailTransitionCoverPlaceholder(
-                                rawCoverURL: seedVideo.pic, fallbackURL: coverURL,
-                                showsChromeSkeleton: true, showsProgress: false)
-                        } else {
+                        if prefersBlackInitialPlayback {
                             PlayerLoadingPlaceholder(
-                                progress: 0.08, message: "加载视频信息", isFinishing: false, showsChromeSkeleton: true,
-                                showsProgress: false)
+                                progress: 0.08, message: "加载视频信息", isFinishing: false,
+                                showsChromeSkeleton: true, showsProgress: true)
+                        } else {
+                            let coverURL = VideoDetailTransitionCoverResolver.resolvedTransitionCoverURL(for: seedVideo.pic)
+                            if seedVideo.pic != nil || coverURL != nil {
+                                VideoDetailTransitionCoverPlaceholder(
+                                    rawCoverURL: seedVideo.pic, fallbackURL: coverURL,
+                                    showsChromeSkeleton: true, showsProgress: false)
+                            } else {
+                                PlayerLoadingPlaceholder(
+                                    progress: 0.08, message: "加载视频信息", isFinishing: false,
+                                    showsChromeSkeleton: true, showsProgress: false)
+                            }
                         }
                     }.overlay(alignment: .bottom) {
                         if runtimeSettings.bottomProgressBarMode != .never {
@@ -1548,7 +1584,14 @@ struct VideoDetailView: View {
                         runtimeSettings: runtimeSettings.snapshot,
                         portraitVideoDefaultStandardAspectEnabled: runtimeSettings.isBound
                             ? runtimeSettings.portraitVideoDefaultStandardAspectEnabled
-                            : dependencies.libraryStore.videoDetailPortraitDefaultStandardAspectEnabled
+                            : dependencies.libraryStore.videoDetailPortraitDefaultStandardAspectEnabled,
+                        prefersBlackInitialPlayback: VideoDetailInitialPlaybackCoverPolicy.prefersBlack(
+                            isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+                            autoplay: dependencies.libraryStore.videoDetailAutoplayEnabled,
+                            hasStableBVID: resolvedSeed.bvid.hasPrefix("BV"),
+                            isPGC: resolvedSeed.usesPGCPlaceholderPresentation, isPortraitFeed: false,
+                            hasRetainedSession: InAppMiniPlayerCoordinator.shared.hasRetainedSession(for: resolvedSeed)
+                                || SystemMiniPlayerCoordinator.shared.hasRetainedSession(for: resolvedSeed))
                     ).environment(
                         \.videoDetailStandardHorizontalInset, dependencies.libraryStore.standardPageHorizontalInset
                     ).environment(
