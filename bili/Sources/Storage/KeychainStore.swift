@@ -116,6 +116,41 @@ import Security
     /// access, zero Data Protection stripping or failure fallback.
     /// Uses `SecItemCopyMatching(kSecReturnRef)` + `SecKeychainItemDelete` for delete to avoid
     /// macOS `SecItemDelete` `-25244` across rebuilds while keeping default self-only ACLs.
+    static func inMemoryOnly(service: String = "cc.bili.desktop.FixtureInMemory.v1") -> KeychainStore {
+        var memory: [String: Data] = [:]
+        func slot(_ query: [String: Any]) -> String {
+            let svc = (query[kSecAttrService as String] as? String) ?? service
+            let acct = (query[kSecAttrAccount as String] as? String) ?? ""
+            return "\(svc)|\(acct)"
+        }
+        return KeychainStore(
+            macLoginService: service,
+            operations: KeychainOperations(
+                update: { query, attrs in
+                    let key = slot(query)
+                    guard memory[key] != nil else { return errSecItemNotFound }
+                    if let data = attrs[kSecValueData as String] as? Data { memory[key] = data }
+                    return errSecSuccess
+                },
+                add: { query in
+                    let key = slot(query)
+                    if let data = query[kSecValueData as String] as? Data { memory[key] = data }
+                    return errSecSuccess
+                },
+                read: { query in
+                    let key = slot(query)
+                    guard let data = memory[key] else { return (errSecItemNotFound, nil) }
+                    return (errSecSuccess, data)
+                },
+                delete: { query in
+                    let key = slot(query)
+                    return memory.removeValue(forKey: key) != nil ? errSecSuccess : errSecItemNotFound
+                }
+            ),
+            requiresStrictDeleteVerification: false
+        )
+    }
+
     static func macLoginKeychain(service: String = "cc.bili.desktop.LocalSession.v1") -> KeychainStore {
         let loginKeychain: () -> (SecKeychain?, OSStatus) = {
             var kc: SecKeychain?

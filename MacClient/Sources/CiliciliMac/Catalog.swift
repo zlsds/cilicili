@@ -269,8 +269,14 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
 
     init(account injectedAccount:SessionStore?=nil,configuration injectedConfiguration:URLSessionConfiguration?=nil){
         // Persistent macOS file-based login Keychain (TN3137/TN3125), isolated service namespace,
-        // non-syncable, zero UserDefaults/DP fallback. Not memory-only.
-        account=injectedAccount ?? SessionStore(keychain:KeychainStore.macLoginKeychain(service:"cc.bili.desktop.LocalSession.v1"))
+        // non-syncable, zero UserDefaults/DP fallback. Fail-closed to in-memory for any fixture or
+        // non-official bundle ID so ad-hoc QA/test builds can NEVER trigger login Keychain ACL prompts.
+        let isFixtureLaunch = ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("--fixture") }
+        let isOfficialDesktopBundle = Bundle.main.bundleIdentifier == "local.cilicili.desktop.development"
+        let defaultKeychain: KeychainStore = (isFixtureLaunch || !isOfficialDesktopBundle)
+            ? KeychainStore.inMemoryOnly(service: "cc.bili.desktop.FixtureInMemory.v1")
+            : KeychainStore.macLoginKeychain(service: "cc.bili.desktop.LocalSession.v1")
+        account = injectedAccount ?? SessionStore(keychain: defaultKeychain)
         let config=injectedConfiguration ?? URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies=false;config.httpCookieStorage=nil
         config.urlCache=nil;config.httpMaximumConnectionsPerHost=4
@@ -374,19 +380,50 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let (data,_)=try await get(BiliContentEndpoint.popularPath,BiliContentEndpoint.popularQuery(page:page),BiliPage<VideoItem>.self,auth:snapshot())
         return movies(data.list ?? [])
     }
-    func recommended(index:Int=0) async throws->[Movie]{
-        let auth=snapshot();let keys=try await wbi(auth)
+    func recommendedVideos(index:Int=0,expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws->[VideoItem]{
+        let auth=expectedAuth ?? snapshot();let keys=try await wbi(auth)
         let (data,_)=try await get(BiliContentEndpoint.recommendPath,WBISigner.sign(BiliContentEndpoint.recommendQuery(freshIndex:index,pageSize:20),keys:keys),RecommendFeedData.self,auth:auth)
-        return movies(data.feedItems.compactMap{$0.asVideoItem()})
+        var seen=Set<String>()
+        return data.feedItems.compactMap{$0.asVideoItem()}.filter{
+            Self.watchPage(Movie($0)) != nil && seen.insert($0.bvid).inserted
+        }
+    }
+    func recommended(index:Int=0) async throws->[Movie]{
+        try await recommendedVideos(index:index).map(Movie.init)
+    }
+    // The actual desktop transport still uses web. Do not key web results as app results.
+    func recommendationSnapshotContext(expectedAuth:BiliAccountCredentialSnapshot?=nil)->HomeFeedSnapshotContext{
+        // This API currently uses the playback-purpose credential snapshot, not necessarily
+        // the registry's main account. Never place those results under the main account key.
+        let auth=expectedAuth ?? snapshot()
+        let identity:String
+        if auth.isLoggedIn,let mid=auth.accountMID,mid>0{
+            identity="mid-\(mid)|login-\(auth.credentialKind.rawValue)"
+        }else if !auth.isLoggedIn,!account.isLoggedIn{
+            identity=account.recommendCacheIdentityKey(guestModeEnabled:false)
+        }else{
+            identity="unverified"
+        }
+        return HomeFeedSnapshotContext(mode:.recommend,guestModeEnabled:false,recommendSource:.web,
+            accountIdentityKey:identity)
     }
     func search(_ keyword:String,page:Int=1) async throws->[Movie]{
         let auth=snapshot();let keys=try await wbi(auth)
         let (data,_)=try await get(BiliContentEndpoint.searchPath,WBISigner.sign(BiliContentEndpoint.searchQuery(keyword:keyword,searchType:"video",page:page,order:nil),keys:keys),SearchTypeData<SearchVideoItem>.self,auth:auth)
         return movies((data.result ?? []).map{$0.asVideoItem()})
     }
-    func dynamic(offset:String?=nil) async throws -> MacDynamicVideoPage {
-        let auth=snapshot();guard auth.isLoggedIn else{throw BiliAPIError.missingSESSDATA}
-        return try await get(BiliContentEndpoint.dynamicPath,BiliContentEndpoint.dynamicQuery(type:"video",hostMID:nil,offset:offset),MacDynamicVideoPage.self,auth:auth).0
+    func followingPage(number:Int,auth:BiliAccountCredentialSnapshot) async throws -> MacFollowingPage {
+        #if DEBUG
+        if MacDynamicRailFixture.enabled { return MacDynamicRailFixture.page(number) }
+        #endif
+        guard auth.isLoggedIn, let mid=auth.accountMID, mid>0 else { throw BiliAPIError.missingSESSDATA }
+        return try await get("/x/relation/followings",
+            ["vmid":String(mid),"pn":String(max(1,number)),"ps":"50","order":"desc","order_type":"attention"],
+            MacFollowingPage.self,auth:auth).0
+    }
+    func dynamic(hostMID:Int?=nil,offset:String?=nil,expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws -> MacDynamicVideoPage {
+        let auth=expectedAuth ?? snapshot();guard auth.isLoggedIn else{throw BiliAPIError.missingSESSDATA}
+        return try await get(BiliContentEndpoint.dynamicPath,BiliContentEndpoint.dynamicQuery(type:"video",hostMID:hostMID,offset:offset),MacDynamicVideoPage.self,auth:auth).0
     }
     func commentsPage(aid:Int,hot:Bool,cursor:String="",expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws -> MacCommentPage {
         guard aid>0 else{throw CatalogError.rejected}

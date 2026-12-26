@@ -194,6 +194,7 @@ struct PlayerEngineDiagnostics: Equatable, Sendable {
 nonisolated enum PlayerStartupWaitReason: String, Equatable, Sendable {
     case none
     case preFileLoad
+    case initialExternalAudioOpen
     case externalAudio
     case pausedForCache
 }

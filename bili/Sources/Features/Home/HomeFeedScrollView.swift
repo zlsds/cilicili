@@ -198,12 +198,18 @@ struct HomeFeedScrollView<FeedContent: View>: View {
     @Environment(\.isPagerPageActive) private var isPagerPageActive
     @State private var isAtTop = true
     @State private var trailingChromeClearance: CGFloat = 0
+    @State private var paginationGate = HomeFeedScrollPaginationGate()
     @ObservedObject var viewModel: HomeViewModel
     @Binding var viewportState: HomeFeedViewportState
     @ObservedObject var scrollActions: HomeFeedScrollActions
     let nativeRefreshActionStore: HomeNativeRefreshActionStore
     let layout: HomeFeedLayout
     var horizontalSwipeConfiguration: HomeFeedHorizontalSwipeConfiguration? = nil
+    var allowsPagination = true
+    private struct PaginationSample: Equatable {
+        let offset: Double
+        let nearBottom: Bool
+    }
     @ViewBuilder let feedContent: () -> FeedContent
     var body: some View {
         ScrollViewReader { proxy in
@@ -263,6 +269,28 @@ struct HomeFeedScrollView<FeedContent: View>: View {
                         scrollSum: sample.sum, insetsTop: sample.insetsTop,
                         isRefreshing: viewModel.isRefreshing || viewModel.isUserRefreshing)
                 }
+            }.onScrollPhaseChange { _, phase in
+                paginationGate.setUserMotion(isPagerPageActive && allowsPagination
+                    && (phase == .interacting || phase == .decelerating))
+            }.onScrollGeometryChange(for: PaginationSample.self) { geometry in
+                let offset = Double(geometry.contentOffset.y + geometry.contentInsets.top)
+                let remaining = geometry.contentSize.height + geometry.contentInsets.bottom
+                    - geometry.contentOffset.y - geometry.containerSize.height
+                return PaginationSample(offset: (offset / 8).rounded(.down) * 8,
+                    nearBottom: remaining <= max(144, geometry.containerSize.height * 0.6))
+            } action: { _, sample in
+                let enabled = isPagerPageActive && allowsPagination && !viewModel.isRefreshing
+                    && !viewModel.isUserRefreshing && !viewModel.state.isLoading
+                    && viewModel.loadMoreErrorMessage == nil
+                guard paginationGate.observe(offset: sample.offset, nearBottom: sample.nearBottom, enabled: enabled),
+                    let tail = viewModel.videos.last else { return }
+                viewModel.triggerLoadMore(current: tail)
+            }.onChange(of: isPagerPageActive && allowsPagination) { _, enabled in
+                paginationGate.reset()
+                if !enabled { viewModel.cancelPagination() }
+            }.onDisappear {
+                paginationGate.reset()
+                viewModel.cancelPagination()
             }.onChange(of: rootTabScrollRequest) { _, request in
                 guard request != nil, isPagerPageActive else { return }
                 if isAtTop {

@@ -38,7 +38,13 @@ private enum RecommendationUndoRecord {
     var hiddenRecommendationIDs = Set<String>()
     let libraryStore: LibraryStore
     let sessionStore: SessionStore
-    var requestRevision = 0
+    var requestRevision = 0 {
+        didSet {
+            if requestRevision != oldValue { cancelPagination() }
+        }
+    }
+    private var paginationTask: Task<Void, Never>?
+    private var paginationAdmission = HomeFeedTailAdmission()
     private var userRefreshRevision = 0
     var lastUserRefreshDate: Date?
     var modeSwitchRefreshPending = false
@@ -105,6 +111,7 @@ private enum RecommendationUndoRecord {
         }
     }
     deinit {
+        paginationTask?.cancel()
         recommendMetadataLookaheadTask?.cancel()
         recommendMetadataHydrationTasks.values.forEach { $0.cancel() }
     }
@@ -356,7 +363,7 @@ private enum RecommendationUndoRecord {
         hiddenRecommendationIDs.removeAll()
         retainedRecommendVideos.removeAll()
         retainedRecommendLastSeenMarkerIndex = nil
-        guard mode == .recommend else { return }
+        guard mode == .recommend else { cancelPagination(); return }
         updateLastSeenMarkerIndex(nil)
         updateFeed([])
         requestRevision += 1
@@ -368,38 +375,67 @@ private enum RecommendationUndoRecord {
         guard revision == requestRevision, !Task.isCancelled else { return }
         await refresh(resetCursor: true)
     }
-    func loadMoreIfNeeded(current video: VideoItem?, prefetchWindow: Int = HomeViewModel.paginationPrefetchWindow) async {
-        let effectiveWindow = max(Self.paginationPrefetchWindow, prefetchWindow)
-        guard let video, !state.isLoading, !isRefreshing, let index = videos.lastIndex(where: { $0.id == video.id }),
-            index >= max(0, videos.count - effectiveWindow)
-        else { return }
-        await performLoadMore()
+    func loadMoreIfNeeded(current video: VideoItem?, prefetchWindow _: Int = HomeViewModel.paginationPrefetchWindow) async {
+        await triggerLoadMore(current: video)?.value
+    }
+    @discardableResult func triggerLoadMore(current video: VideoItem?) -> Task<Void, Never>? {
+        guard let video, video.id == videos.last?.id, loadMoreErrorMessage == nil else { return nil }
+        return startPagination(explicitRetry: false)
     }
     func retryLoadMore() async {
-        guard !state.isLoading, !isRefreshing, !videos.isEmpty else { return }
-        await performLoadMore()
+        await startPagination(explicitRetry: true)?.value
     }
-    private func performLoadMore() async {
+    func cancelPagination() {
+        let hadPagination = paginationTask != nil
+        paginationTask?.cancel()
+        paginationTask = nil
+        paginationAdmission.reset()
+        if hadPagination, state.isLoading, !videos.isEmpty { state = .loaded }
+    }
+    private func startPagination(explicitRetry: Bool) -> Task<Void, Never>? {
+        guard !state.isLoading, !isRefreshing, !isUserRefreshing, let tail = videos.last?.id,
+            let id = paginationAdmission.begin(tail: tail, explicitRetry: explicitRetry)
+        else { return nil }
         let revision = requestRevision
+        let requestedMode = mode
+        let scope = snapshotCoordinator.context(mode: requestedMode)
+        let credentialVersion = sessionStore.playbackCredentialVersion
         loadMoreErrorMessage = nil
         state = .loading
-        pageCoordinator.advanceCursor(for: mode)
-        do {
-            let moreVideos = try await pageCoordinator.fetchCurrentPage(for: mode, existingIDs: Set(videos.map(\.id)))
-            guard revision == requestRevision else { return }
-            appendUnique(moreVideos)
-            loadMoreErrorMessage = nil
-            state = .loaded
-        } catch {
-            guard revision == requestRevision else { return }
-            pageCoordinator.rollbackCursor(for: mode)
-            if videos.isEmpty {
-                state = .failed(error.localizedDescription)
-            } else {
-                loadMoreErrorMessage = error.localizedDescription
-                state = .loaded
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let current = {
+                !Task.isCancelled && self.paginationAdmission.isCurrent(id)
+                    && revision == self.requestRevision && self.mode == requestedMode
+                    && self.sessionStore.playbackCredentialVersion == credentialVersion
+                    && self.snapshotCoordinator.context(mode: requestedMode) == scope
+            }
+            defer {
+                if self.paginationAdmission.isCurrent(id) {
+                    self.paginationAdmission.finish(id, consumeTail: current())
+                    self.paginationTask = nil
+                    if self.state.isLoading { self.state = .loaded }
+                }
+            }
+            guard current() else { return }
+            do {
+                let page = try await self.pageCoordinator.fetchNextHomePage(for: requestedMode,
+                    existingIDs: Set(self.videos.map(\.id)), isCurrent: current)
+                guard current() else { return }
+                self.pageCoordinator.commitNextHomePage(page)
+                let added = self.appendUnique(page.videos)
+                if added == 0 {
+                    self.loadMoreErrorMessage = "暂无更多新内容，点击重试"
+                }
+                self.state = .loaded
+            } catch {
+                guard current() else { return }
+                self.loadMoreErrorMessage = error.localizedDescription
+                self.state = .loaded
             }
         }
+        paginationTask = task
+        return task
     }
     func replaceVideos(
         _ newVideos: [VideoItem], previousVideos: [VideoItem],
@@ -417,9 +453,9 @@ private enum RecommendationUndoRecord {
         mediaPreloadCoordinator.schedulePlaybackPreload(for: newVideos, initialDelay: 0.75)
         scheduleRecommendMetadataHydration(for: mergedFeed.videos, revision: requestRevision, reason: "refresh")
     }
-    func appendUnique(_ more: [VideoItem]) {
-        let unique = HomeFeedMergePolicy.uniqueAppendVideos(more, to: videos)
-        guard !unique.isEmpty else { return }
+    @discardableResult func appendUnique(_ more: [VideoItem]) -> Int {
+        let unique = HomeFeedMergePolicy.uniqueAppendVideos(filteredIncomingVideos(more, for: mode), to: videos)
+        guard !unique.isEmpty else { return 0 }
         updateFeed(videos + unique)
         recordGuestExposureIfNeeded(unique)
         updateLastSeenMarkerIndex(lastSeenMarkerIndex)
@@ -427,6 +463,7 @@ private enum RecommendationUndoRecord {
         mediaPreloadCoordinator.scheduleImagePrefetch(for: Array(unique.prefix(8)))
         mediaPreloadCoordinator.schedulePlaybackPreload(for: unique, initialDelay: 1.2)
         scheduleRecommendMetadataHydration(for: unique, revision: requestRevision, reason: "append")
+        return unique.count
     }
     func restoreCachedVideosIfAvailable() async {
         guard videos.isEmpty else { return }

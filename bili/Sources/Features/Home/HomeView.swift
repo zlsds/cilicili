@@ -245,16 +245,6 @@ nonisolated enum HomeFloatingRefreshPolicy {
     }
 }
 
-nonisolated enum HomeFeedMode: String, CaseIterable, Hashable, Identifiable, Sendable {
-    case recommend, popular
-    var id: String { rawValue }
-    var title: String { self == .recommend ? "推荐" : "热门" }
-    var systemImage: String { self == .recommend ? "wand.and.stars.inverse" : "chart.line.uptrend.xyaxis" }
-    func requiresRefreshAfterSwitch(from previousMode: HomeFeedMode, restoredContent: Bool) -> Bool {
-        !(previousMode == .popular && self == .recommend && restoredContent)
-    }
-}
-
 nonisolated enum HomePagerPage: Hashable, Identifiable, Sendable {
     case feed(HomeFeedMode)
     case dailyPicks
@@ -607,7 +597,7 @@ struct HomeFeedScreenContent: View {
             configuredLayout, restrictsToAdaptiveGrid: restrictsHomeFeedLayoutToAdaptiveGrid)
         return HomeFeedLayoutMetrics.cardLayout(base, dynamicTypeSize: dynamicTypeSize)
     }
-    private func contentActions(loadMoreWindow: Int) -> HomeFeedContentActions {
+    private func contentActions() -> HomeFeedContentActions {
         let dependencies = self.dependencies
         let feedVideoSelect: ((VideoItem) -> Void)? = launchConfiguration.onFeedVideoSelect.map { select in
             { [viewModel, actionStore] video in
@@ -645,7 +635,7 @@ struct HomeFeedScreenContent: View {
                 let liveContext = HomeFeedPreloadContext.current(from: dependencies)
                 actionStore.preload.recordVisibleCard(video, index: index, context: liveContext)
             }, onCardDisappear: { video in actionStore.preload.recordCardDisappearance(video) },
-            onLoadMore: { video in await viewModel.loadMoreIfNeeded(current: video, prefetchWindow: loadMoreWindow) },
+            onLoadMore: { _ in },
             onRetryLoadMore: { await viewModel.retryLoadMore() },
             onRefreshFromLastSeenMarker: { actionStore.scroll.requestProgrammaticRefresh() },
             cardMenuActions: HomeVideoCardMenuActions(
@@ -697,17 +687,16 @@ struct HomeFeedScreenContent: View {
                     onSelectPage(.feed(targetMode))
                 })
         }
-        let loadMoreWindow = max(6, metrics.cardColumnCount * 3)
         HomeFeedScrollView(
             viewModel: viewModel, viewportState: $viewportState, scrollActions: actionStore.scroll,
             nativeRefreshActionStore: actionStore.nativeRefresh, layout: layout,
-            horizontalSwipeConfiguration: swipeConfiguration
+            horizontalSwipeConfiguration: swipeConfiguration, allowsPagination: detailPath.isEmpty
         ) {
             HomeFeedContentSection(
                 metrics: metrics, cells: viewModel.videoCells, lastSeenMarkerIndex: visibleLastSeenMarkerIndex,
                 isLoadingMore: viewModel.state.isLoading && !viewModel.isRefreshing && !viewModel.isUserRefreshing,
                 loadMoreErrorMessage: viewModel.loadMoreErrorMessage,
-                actions: contentActions(loadMoreWindow: loadMoreWindow), viewportHeight: viewportState.viewportHeight)
+                actions: contentActions(), viewportHeight: viewportState.viewportHeight)
         }.frame(maxWidth: .infinity, maxHeight: .infinity).onChange(of: prefetchIdentity, initial: true) { _, _ in
             viewModel.updateImagePrefetchProfile(prefetchProfile)
         }.background(layout.homeFeedBackground).overlay(alignment: .top) { topBannerOverlay }

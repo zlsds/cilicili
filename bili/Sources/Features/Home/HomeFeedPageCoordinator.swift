@@ -33,8 +33,7 @@ enum HomeFeedMergePolicy {
         return HomeFeedRefreshMergeResult(videos: fresh + retainedTail, lastSeenMarkerIndex: nil)
     }
     static func uniqueAppendVideos(_ more: [VideoItem], to videos: [VideoItem]) -> [VideoItem] {
-        let existing = Set(videos.map(\.id))
-        return more.filter { !existing.contains($0.id) }
+        HomeFeedIncrementalPolicy.uniqueAppend(more: more, existing: videos, id: { $0.id })
     }
 }
 
@@ -113,17 +112,56 @@ nonisolated enum HomeFeedVisibleChangeDetector {
         case .popular: popularPage = max(1, popularPage - 1)
         }
     }
-    func fetchCurrentPage(for mode: HomeFeedMode, existingIDs: Set<String>) async throws -> [VideoItem] {
+    func fetchCurrentPage(for mode: HomeFeedMode, existingIDs: Set<String>,
+        isCurrent: @MainActor () -> Bool = { true }) async throws -> [VideoItem] {
+        guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
         switch mode {
         case .recommend:
             if !usesNativeAppRecommendSource(for: mode) && usesGuestRecommendDiversity(for: mode) {
                 return filterFeedRecommendations(
-                    try await fetchGuestRecommendPage(excluding: existingIDs, minimumFreshCount: 10, maximumAttempts: 4)
+                    try await fetchGuestRecommendPage(excluding: existingIDs, minimumFreshCount: 10, maximumAttempts: 4,
+                        isCurrent: isCurrent)
                 )
             }
             return filterFeedRecommendations(
                 try await api.fetchRecommendFeed(freshIndex: freshIndex, cursorScope: recommendCursorScope))
         case .popular: return try await api.fetchPopularVideos(page: popularPage)
+        }
+    }
+    struct NextHomePage {
+        let videos: [VideoItem]
+        var cursor: HomeFeedPaginationCursor
+        let storesGuestCursor: Bool
+    }
+    func fetchNextHomePage(for mode: HomeFeedMode, existingIDs: Set<String>,
+        isCurrent: @MainActor () -> Bool) async throws -> NextHomePage {
+        guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
+        let guestWeb = mode == .recommend && !usesNativeAppRecommendSource(for: mode)
+            && usesGuestRecommendDiversity(for: mode)
+        var cursor = HomeFeedPaginationCursor(freshIndex: freshIndex, popularPage: popularPage)
+            .next(isRecommend: mode == .recommend,
+                guestFloor: guestWeb ? HomeGuestRecommendState.nextFreshIndex() : nil)
+        let videos: [VideoItem]
+        if guestWeb {
+            let page = try await fetchGuestRecommendPageCandidate(
+                startingAt: cursor.freshIndex, excluding: existingIDs, minimumFreshCount: 10,
+                maximumFreshCount: nil, maximumAttempts: 4, isCurrent: isCurrent)
+            cursor.freshIndex = page.index
+            videos = filterFeedRecommendations(page.videos)
+        } else if mode == .recommend {
+            videos = filterFeedRecommendations(try await api.fetchRecommendFeed(
+                freshIndex: cursor.freshIndex, cursorScope: recommendCursorScope))
+        } else {
+            videos = try await api.fetchPopularVideos(page: cursor.popularPage)
+        }
+        guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
+        return NextHomePage(videos: videos, cursor: cursor, storesGuestCursor: guestWeb)
+    }
+    func commitNextHomePage(_ page: NextHomePage) {
+        freshIndex = page.cursor.freshIndex
+        popularPage = page.cursor.popularPage
+        if page.storesGuestCursor, recommendCursorScope == .home {
+            HomeGuestRecommendState.storeNextFreshIndex(after: freshIndex)
         }
     }
     func fetchFreshPage(
@@ -210,23 +248,37 @@ nonisolated enum HomeFeedVisibleChangeDetector {
         }
     }
     func fetchGuestRecommendPage(
-        excluding excludedIDs: Set<String>, minimumFreshCount: Int, maximumFreshCount: Int? = nil, maximumAttempts: Int
+        excluding excludedIDs: Set<String>, minimumFreshCount: Int, maximumFreshCount: Int? = nil, maximumAttempts: Int,
+        isCurrent: @MainActor () -> Bool = { true }
     ) async throws -> [VideoItem] {
+        let page = try await fetchGuestRecommendPageCandidate(
+            startingAt: freshIndex, excluding: excludedIDs, minimumFreshCount: minimumFreshCount,
+            maximumFreshCount: maximumFreshCount, maximumAttempts: maximumAttempts, isCurrent: isCurrent)
+        guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
+        freshIndex = page.index
+        if recommendCursorScope == .home { HomeGuestRecommendState.storeNextFreshIndex(after: freshIndex) }
+        return page.videos
+    }
+    private func fetchGuestRecommendPageCandidate(startingAt startIndex: Int, excluding excludedIDs: Set<String>,
+        minimumFreshCount: Int, maximumFreshCount: Int?, maximumAttempts: Int,
+        isCurrent: @MainActor () -> Bool) async throws -> (videos: [VideoItem], index: Int) {
         var accumulator = HomeGuestRecommendPageAccumulator(
             excludedIDs: excludedIDs, recentExposureIDs: HomeGuestRecommendState.recentExposureIDs(),
             minimumFreshCount: minimumFreshCount, maximumFreshCount: maximumFreshCount)
         var lastRawPage = [VideoItem]()
+        var candidateIndex = startIndex
         for attempt in 0..<maximumAttempts {
-            if attempt > 0 { freshIndex += 1 }
+            guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
+            if attempt > 0 { candidateIndex += 1 }
             let page = try await api.fetchRecommendFeed(
-                freshIndex: freshIndex, limit: maximumFreshCount, cursorScope: recommendCursorScope)
+                freshIndex: candidateIndex, limit: maximumFreshCount, cursorScope: recommendCursorScope)
+            guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
             lastRawPage = page
             accumulator.append(page)
             if accumulator.hasEnoughFreshVideos { break }
         }
-        // Only the home feed advances the shared guest cursor; another stream reads it but never moves it.
-        if recommendCursorScope == .home { HomeGuestRecommendState.storeNextFreshIndex(after: freshIndex) }
-        return accumulator.resolvedPage(lastRawPage: lastRawPage)
+        guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
+        return (accumulator.resolvedPage(lastRawPage: lastRawPage), candidateIndex)
     }
     func fetchUniqueRecommendRefreshPage(
         excluding excludedIDs: Set<String>, minimumFreshCount: Int, maximumFreshCount: Int? = nil, maximumAttempts: Int

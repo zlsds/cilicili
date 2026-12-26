@@ -1,4 +1,24 @@
 import Foundation
+
+nonisolated enum MPVSharedHTTPPolicy {
+    static let networkTimeoutOption = "15"
+
+    /// Shared HTTP/lavf weak-network tuning for both iOS and macOS libmpv playback.
+    /// Intentionally excludes HTTP 429 from retries and never weakens TLS verification.
+    static func weakNetworkStreamLavfOptionPairs() -> [(String, String)] {
+        [
+            ("reconnect", "1"),
+            ("reconnect_streamed", "1"),
+            ("reconnect_on_network_error", "1"),
+            ("reconnect_on_http_error", "408,5xx"),
+            ("reconnect_delay_max", "5"),
+            ("rw_timeout", "6000000"),
+            ("tcp_nodelay", "1"),
+            ("http_persistent", "1"),
+        ]
+    }
+}
+
 #if canImport(Libmpv)
 import Libmpv
 nonisolated enum MPVSharedCommands {
@@ -26,6 +46,47 @@ nonisolated enum MPVSharedCommands {
                     rootNode.format = MPV_FORMAT_NODE_ARRAY
                     rootNode.u.list = listPointer
                     return mpv_set_property(mpv, name, MPV_FORMAT_NODE, &rootNode)
+                }
+            }
+        }
+
+        @discardableResult
+        static func setStringMap(
+            _ mpv: OpaquePointer,
+            name: String,
+            entries: [(String, String)],
+            asOption: Bool = false
+        ) -> Int32 {
+            var cKeys: [UnsafeMutablePointer<CChar>?] = entries.map { strdup($0.0) }
+            var cValues: [UnsafeMutablePointer<CChar>?] = entries.map { strdup($0.1) }
+            defer {
+                for pointer in cKeys where pointer != nil { free(pointer) }
+                for pointer in cValues where pointer != nil { free(pointer) }
+            }
+            guard !cKeys.contains(where: { $0 == nil }), !cValues.contains(where: { $0 == nil }) else {
+                return Int32(MPV_ERROR_NOMEM.rawValue)
+            }
+            var childNodes: [mpv_node] = cValues.map { pointer in
+                var node = mpv_node()
+                node.format = MPV_FORMAT_STRING
+                node.u.string = pointer
+                return node
+            }
+            return cKeys.withUnsafeMutableBufferPointer { keyBuffer in
+                childNodes.withUnsafeMutableBufferPointer { valueBuffer in
+                    var list = mpv_node_list()
+                    list.num = Int32(valueBuffer.count)
+                    list.values = valueBuffer.baseAddress
+                    list.keys = keyBuffer.baseAddress
+                    return withUnsafeMutablePointer(to: &list) { listPointer in
+                        var rootNode = mpv_node()
+                        rootNode.format = MPV_FORMAT_NODE_MAP
+                        rootNode.u.list = listPointer
+                        if asOption {
+                            return mpv_set_option(mpv, name, MPV_FORMAT_NODE, &rootNode)
+                        }
+                        return mpv_set_property(mpv, name, MPV_FORMAT_NODE, &rootNode)
+                    }
                 }
             }
         }

@@ -114,7 +114,56 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
 @MainActor final class MacMPVMetalHostView: NSView {
     var onDrawableChange: ((CGSize) -> Void)?
     var onWindowAttachment: ((Bool) -> Void)?
+    var onPlaybackInput: ((MacPlaybackInputCommand) -> Bool)?
+    var onPointerActivity: (() -> Void)?
+    var canConsumePlaybackSeek: (() -> Bool)?
+    var playbackInputScope: MacPlaybackInputScope? {
+        didSet { if oldValue != playbackInputScope { scrub.reset() } }
+    }
+    private var pointerTracking: NSTrackingArea?
+    private var scrub = MacTrackpadScrubAccumulator()
     override var isOpaque: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let pointerTracking { removeTrackingArea(pointerTracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect, .mouseMoved, .mouseEnteredAndExited],
+            owner: self, userInfo: nil)
+        addTrackingArea(area)
+        pointerTracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { onPointerActivity?() }
+    override func mouseMoved(with event: NSEvent) { onPointerActivity?() }
+
+    override func mouseDown(with event: NSEvent) {
+        // Focus only after a deliberate click in the video, never on a search
+        // field, a menu, or a window activation. Native titlebar double-click is separate.
+        window?.makeFirstResponder(self)
+        onPointerActivity?()
+        if event.clickCount == 2, onPlaybackInput?(.toggleFullscreen) == true { return }
+        super.mouseDown(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let modified = !event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
+        guard let command = MacPlaybackKeyPolicy.command(keyCode: event.keyCode, modified: modified, repeated: event.isARepeat),
+            onPlaybackInput?(command) == true else { super.keyDown(with: event); return }
+        onPointerActivity?()
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard canConsumePlaybackSeek?() == true else {
+            scrub.reset()
+            super.scrollWheel(with: event)
+            return
+        }
+        let result = scrub.handle(event)
+        if result.consumed { onPointerActivity?() }
+        if let seek = result.seek { _ = onPlaybackInput?(.seek(seek)) }
+        if !result.consumed { super.scrollWheel(with: event) }
+    }
     private var lastSize: CGSize?
     private var lastAttached = false
     var metalLayer: MacMeasuredMetalLayer { layer as! MacMeasuredMetalLayer } // supplied exclusively in makeBackingLayer
@@ -146,7 +195,7 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
         let attached = window != nil
         if lastAttached != attached {
             lastAttached = attached
-            if !attached { lastSize = nil }
+            if !attached { lastSize = nil; scrub.reset() }
             onWindowAttachment?(attached)
         }
         synchronizeSurface()

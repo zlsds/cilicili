@@ -223,15 +223,6 @@ struct HomeFeedContentSection: View {
     var loadMoreErrorMessage: String? = nil
     let actions: HomeFeedContentActions
     var viewportHeight: CGFloat? = nil
-    private var loadMoreTriggerCellID: String? {
-        guard !cells.isEmpty else { return nil }
-        let window = max(6, metrics.cardColumnCount * 3)
-        return cells[max(0, cells.count - window)].id
-    }
-    private var loadMoreLastCellID: String? { cells.last?.id }
-    private func isLoadMoreTrigger(_ cell: HomeVideoCellModel) -> Bool {
-        cell.id == loadMoreTriggerCellID || cell.id == loadMoreLastCellID
-    }
     private var visibleLastSeenMarkerIndex: Int? {
         guard let lastSeenMarkerIndex, lastSeenMarkerIndex > 0, lastSeenMarkerIndex < cells.count else { return nil }
         return lastSeenMarkerIndex
@@ -246,7 +237,7 @@ struct HomeFeedContentSection: View {
                         HomeFeedLastSeenMarkerCard(metrics: metrics, action: actions.onRefreshFromLastSeenMarker)
                     }
                     HomeFeedDoubleColumnCard(
-                        metrics: metrics, cell: cell, isLoadMoreTrigger: isLoadMoreTrigger(cell), actions: actions
+                        metrics: metrics, cell: cell, isLoadMoreTrigger: false, actions: actions
                     ).equatable()
                 }
                 if isLoadingMore {
@@ -290,7 +281,7 @@ struct HomeFeedContentSection: View {
                         }
                         HomeFeedSingleColumnCard(
                             metrics: metrics, cell: cell, isFirstCell: cell.id == cells.first?.id,
-                            isLoadMoreTrigger: isLoadMoreTrigger(cell), actions: actions
+                            isLoadMoreTrigger: false, actions: actions
                         ).equatable()
                     }
                     if isLoadingMore {
@@ -310,7 +301,7 @@ struct HomeFeedContentSection: View {
             ForEach(gridCells) { cell in
                 HomeFeedSingleColumnCard(
                     metrics: metrics, cell: cell, isFirstCell: cell.id == cells.first?.id,
-                    isLoadMoreTrigger: isLoadMoreTrigger(cell), actions: actions
+                    isLoadMoreTrigger: false, actions: actions
                 ).equatable()
             }
             if includesLoadingMore {

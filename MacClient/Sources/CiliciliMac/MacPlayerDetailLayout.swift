@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 /// The shared iPad detail geometry (AdaptiveLayoutPolicy.videoDetailSplitColumnWidths)
 /// expressed without UIKit size classes. Mac keeps the same 34% discussion column,
@@ -17,7 +18,13 @@ struct MacPlayerDetailGeometry: Equatable {
     let split: Bool
 
     static let spacing: CGFloat = 16
-    static let toolbarHeight: CGFloat = 102
+
+    func separatorFrame(displayScale: CGFloat) -> CGRect {
+        guard split, !comments.isEmpty else { return .zero }
+        let width = 1 / max(displayScale, 1)
+        return CGRect(x: comments.minX - Self.spacing / 2 - width / 2,
+            y: comments.minY, width: width, height: comments.height)
+    }
 
     static func resolve(size: CGSize, fullscreen: Bool, tab: MacPlayerDetailTab) -> Self {
         let width = max(size.width, 0), height = max(size.height, 0)
@@ -27,9 +34,9 @@ struct MacPlayerDetailGeometry: Equatable {
         let split = width >= 700 && height >= 460 && width > height
         let right = split ? min(max((width * 0.34).rounded(), 320), 420) : 0
         let left = max(width - (split ? right + spacing : 0), 0)
-        // A fixed 16:9 stage + transport, capped to keep the information region
-        // visible at minimum desktop window height. The source itself stays aspect-fit.
-        let playerHeight = min(left * 9 / 16 + toolbarHeight,
+        // One 16:9 stage, with the native controls overlaid on the picture.
+        // The detail area stays available even at minimum window height.
+        let playerHeight = min(left * 9 / 16,
             max(height - min(160, height * 0.33) - spacing, 0))
         let player = CGRect(x: 0, y: 0, width: left, height: playerHeight)
         let below = CGRect(x: 0, y: player.maxY + spacing, width: left,
@@ -44,14 +51,65 @@ struct MacPlayerDetailGeometry: Equatable {
 }
 
 enum MacPlayerChromeMetrics {
-    // Match the compact landscape iPad row: 36-point visible control,
-    // padded to a 44-point target, with the progress bar above it.
-    static let controlHeight: CGFloat = 36
-    static let hitTarget: CGFloat = 44
+    // Desktop pointer density, matching the iPad symbol weight without
+    // enclosing an already large 36-point label in another bordered button.
+    static let rowHeight: CGFloat = 36
     static let iconSize: CGFloat = 15
-    static let spacing: CGFloat = 8
+    static let iconLabelSize: CGFloat = 18
+    static let spacing: CGFloat = 6
     static let cornerRadius: CGFloat = 12
-    static let cardHeight: CGFloat = 78
+    static let overlayMaxWidth: CGFloat = 860
+}
+
+@MainActor final class MacPlayerChromeVisibility: ObservableObject {
+    @Published private(set) var isVisible = true
+    private var pinned = false
+    private var deadline = ContinuousClock.now
+    private var timer: Task<Void, Never>?
+
+    func activity() {
+        deadline = ContinuousClock.now.advanced(by: .milliseconds(2600))
+        if !isVisible { isVisible = true }
+        schedule()
+    }
+
+    func setPinned(_ value: Bool) {
+        guard value != pinned else { return }
+        pinned = value
+        if pinned {
+            timer?.cancel(); timer = nil
+            if !isVisible { isVisible = true }
+        } else {
+            activity()
+        }
+    }
+
+    func reset() {
+        timer?.cancel(); timer = nil
+        pinned = false
+        if !isVisible { isVisible = true }
+    }
+
+    private func schedule() {
+        guard !pinned, timer == nil else { return }
+        // Pointer motion only updates a non-published deadline; one pending
+        // sleeper rather than a new task or SwiftUI update for every event.
+        timer = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let remaining = self.map({ ContinuousClock.now.duration(to: $0.deadline) }) else { return }
+                if remaining > .zero {
+                    do { try await Task.sleep(for: remaining) } catch { return }
+                    continue
+                }
+                guard let self, !self.pinned, !Task.isCancelled else { return }
+                self.timer = nil
+                self.isVisible = false
+                return
+            }
+        }
+    }
+
+    deinit { timer?.cancel() }
 }
 
 struct MacPlayerDetailLayout<Player: View, Overview: View, Comments: View>: View {
@@ -60,6 +118,7 @@ struct MacPlayerDetailLayout<Player: View, Overview: View, Comments: View>: View
     @ViewBuilder let player: (Bool) -> Player
     @ViewBuilder let overview: (Bool) -> Overview
     @ViewBuilder let comments: (Bool) -> Comments
+    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
         GeometryReader { proxy in
@@ -72,11 +131,14 @@ struct MacPlayerDetailLayout<Player: View, Overview: View, Comments: View>: View
                 pane(overview(geometry.split), in: geometry.overview)
                 pane(comments(geometry.split), in: geometry.comments)
                 if geometry.split {
-                    Divider()
-                        .frame(height: proxy.size.height)
-                        .position(x: geometry.comments.minX - MacPlayerDetailGeometry.spacing / 2,
-                            y: proxy.size.height / 2)
+                    let separator = geometry.separatorFrame(displayScale: displayScale)
+                    // Divider outside HStack renders horizontally. Draw the
+                    // actual physical-pixel vertical separator in this ZStack.
+                    Rectangle().fill(Color(nsColor: .separatorColor))
+                        .frame(width: separator.width, height: separator.height)
+                        .position(x: separator.midX, y: separator.midY)
                         .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
             }.clipped()
         }
@@ -92,6 +154,22 @@ struct MacPlayerDetailLayout<Player: View, Overview: View, Comments: View>: View
     }
 }
 
+struct MacPlayerNativeGlassControl: ViewModifier {
+    var circle = true
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(macOS 26, *) {
+            if circle {
+                content.controlSize(.regular).buttonStyle(.glass).buttonBorderShape(.circle)
+            } else {
+                content.controlSize(.regular).buttonStyle(.glass).buttonBorderShape(.capsule)
+            }
+        } else {
+            content.controlSize(.regular).buttonStyle(.bordered).buttonBorderShape(.capsule)
+        }
+    }
+}
+
 struct MacPlayerGlassIcon: View {
     let symbol, title: String
     let action: () -> Void
@@ -99,11 +177,10 @@ struct MacPlayerGlassIcon: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: MacPlayerChromeMetrics.iconSize, weight: .medium))
-                .frame(width: MacPlayerChromeMetrics.controlHeight, height: MacPlayerChromeMetrics.controlHeight)
-                .contentShape(Circle())
+                .frame(width: MacPlayerChromeMetrics.iconLabelSize, height: MacPlayerChromeMetrics.iconLabelSize)
         }
-        .modifier(DesktopGlassControls())
-        .frame(minWidth: MacPlayerChromeMetrics.hitTarget, minHeight: MacPlayerChromeMetrics.hitTarget)
+        .modifier(MacPlayerNativeGlassControl())
+        .frame(width: MacPlayerChromeMetrics.rowHeight, height: MacPlayerChromeMetrics.rowHeight)
         .accessibilityLabel(title)
         .help(title)
     }

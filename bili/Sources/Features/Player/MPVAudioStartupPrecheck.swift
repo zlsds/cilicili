@@ -1,8 +1,9 @@
 import Foundation
 
 /// Single bounded parallel first-link precheck for external DASH audio candidates in automatic mode.
-/// Runs overlapped with video relay preflight + mpv init using a 420ms soft cancellation budget
-/// (structured task-group cancellation may wait briefly for an in-flight URLSession child to unwind).
+/// Uses unstructured child tasks owned by `BackupProbeLease` so a strict primary winner returns in
+/// 0ms while already-in-flight same-track signed alternates keep probing inside the remaining 420ms
+/// budget to supply an already-verified backup if primary later fails during demux.
 nonisolated enum MPVAudioStartupPrecheck {
     static let budgetSeconds: TimeInterval = 0.42
     static let maxConcurrency = 3
@@ -12,29 +13,30 @@ nonisolated enum MPVAudioStartupPrecheck {
     /// Use one comparable bounded prefix for every candidate in this exact declared
     /// audio group; otherwise keep the legacy one-byte probe for the entire group.
     /// No extra request, new address, codec priority, or remembered host penalty.
-    static func initializationProbeLimit(selectedStream:DASHStream?,advertised:[DASHStream],runnableURLs:[URL])->Int {
-        guard let selectedStream,selectedStream.codecs?.lowercased().hasPrefix("mp4a.")==true,
-              runnableURLs.count>=2,Set(runnableURLs).count==runnableURLs.count else{return 1}
-        let compatible=advertised.contains(selectedStream) ? advertised.filter{
-            $0.id != selectedStream.id && $0.codecs?.lowercased().hasPrefix("mp4a.")==true && ($0.bandwidth ?? 0)>0
+    static func initializationProbeLimit(selectedStream: DASHStream?, advertised: [DASHStream], runnableURLs: [URL]) -> Int {
+        guard let selectedStream, selectedStream.codecs?.lowercased().hasPrefix("mp4a.") == true,
+              runnableURLs.count >= 2, Set(runnableURLs).count == runnableURLs.count else { return 1 }
+        let compatible = advertised.contains(selectedStream) ? advertised.filter {
+            $0.id != selectedStream.id && $0.codecs?.lowercased().hasPrefix("mp4a.") == true && ($0.bandwidth ?? 0) > 0
         } : []
-        let streams=Set([selectedStream]+compatible)
-        var limit=1
+        let streams = Set([selectedStream] + compatible)
+        var limit = 1
         for url in runnableURLs {
-            guard DASHAudioRecovery.accepts(url) else{return 1}
-            let matches=streams.filter{stream in
-                URL(string:stream.baseURL)==url || stream.backupPlayURLs.contains(url)
+            guard DASHAudioRecovery.accepts(url) else { return 1 }
+            let matches = streams.filter { stream in
+                URL(string: stream.baseURL) == url || stream.backupPlayURLs.contains(url)
             }
-            guard matches.count==1,let stream=matches.first,
-                  let segment=stream.segmentBase,let initialization=segment.initializationByteRange,
-                  initialization.start==0,initialization.endInclusive>0,
-                  initialization.endInclusive<Int64(maxInitializationProbeBytes) else{return 1}
-            var end=initialization.endInclusive
-            if let index=segment.indexByteRange,index.start==end+1,
-               index.endInclusive>=index.start,index.endInclusive<Int64(maxInitializationProbeBytes){
-                end=index.endInclusive
+            guard matches.count == 1, let stream = matches.first,
+                  let segment = stream.segmentBase, let initialization = segment.initializationByteRange,
+                  initialization.start == 0, initialization.endInclusive > 0,
+                  initialization.endInclusive < Int64(maxInitializationProbeBytes) else { return 1 }
+            var end = initialization.endInclusive
+            if let index = segment.indexByteRange, index.start == end + 1,
+               index.endInclusive >= index.start, index.endInclusive < Int64(maxInitializationProbeBytes)
+            {
+                end = index.endInclusive
             }
-            limit=max(limit,Int(end+1))
+            limit = max(limit, Int(end + 1))
         }
         return limit
     }
@@ -43,49 +45,174 @@ nonisolated enum MPVAudioStartupPrecheck {
     /// complete strict 206 prefix remains preferred. If none qualifies, retain
     /// the first observed valid first-byte route just as a legacy 1B probe would,
     /// unless an already confirmed exact failure disqualifies it. Never persist.
-    nonisolated final class FirstByteEvidence:@unchecked Sendable {
-        private let lock=NSLock()
-        private var first:[URL:ContinuousClock.Instant]=[:]
-        private var complete:[URL:ContinuousClock.Instant]=[:]
-        private var unavailable=Set<URL>()
-        func record(_ url:URL,at:ContinuousClock.Instant=ContinuousClock.now){
-            guard !Task.isCancelled else{return}
-            lock.withLock{if !unavailable.contains(url),first[url]==nil{first[url]=at}}
+    nonisolated final class FirstByteEvidence: @unchecked Sendable {
+        private let lock = NSLock()
+        private var first: [URL: ContinuousClock.Instant] = [:]
+        private var complete: [URL: ContinuousClock.Instant] = [:]
+        private var unavailable = Set<URL>()
+        func record(_ url: URL, at: ContinuousClock.Instant = ContinuousClock.now) {
+            guard !Task.isCancelled else { return }
+            lock.withLock { if !unavailable.contains(url), first[url] == nil { first[url] = at } }
         }
-        func observe(_ url:URL,disposition:ProbeDisposition,at:ContinuousClock.Instant=ContinuousClock.now){
-            lock.withLock{
-                switch disposition{
-                case .transportFailure,.httpFailure:
-                    unavailable.insert(url);first.removeValue(forKey:url);complete.removeValue(forKey:url)
+        func observe(_ url: URL, disposition: ProbeDisposition, at: ContinuousClock.Instant = ContinuousClock.now) {
+            lock.withLock {
+                switch disposition {
+                case .transportFailure, .httpFailure:
+                    unavailable.insert(url); first.removeValue(forKey: url); complete.removeValue(forKey: url)
                 case .playable:
-                    if !unavailable.contains(url),complete[url]==nil{complete[url]=at}
-                case .unconfirmed:break
+                    if !unavailable.contains(url), complete[url] == nil { complete[url] = at }
+                case .unconfirmed: break
                 }
             }
         }
-        func isUnavailable(_ url:URL)->Bool{lock.withLock{unavailable.contains(url)}}
-        func preferred(in ordered:[URL],from start:ContinuousClock.Instant,through deadline:ContinuousClock.Instant,requiresComplete:Bool=false)->URL?{
-            lock.withLock{
-                let observed=requiresComplete ? complete:first
-                var best:(URL,ContinuousClock.Instant)?
+        func isUnavailable(_ url: URL) -> Bool { lock.withLock { unavailable.contains(url) } }
+        func preferred(in ordered: [URL], from start: ContinuousClock.Instant, through deadline: ContinuousClock.Instant, requiresComplete: Bool = false) -> URL? {
+            lock.withLock {
+                let observed = requiresComplete ? complete : first
+                var best: (URL, ContinuousClock.Instant)?
                 for url in ordered {
-                    guard !unavailable.contains(url),let time=observed[url],time>=start,time<=deadline else{continue}
-                    if best==nil || time<best!.1 {best=(url,time)}
+                    guard !unavailable.contains(url), let time = observed[url], time >= start, time <= deadline else { continue }
+                    if best == nil || time < best!.1 { best = (url, time) }
                 }
                 return best?.0
             }
         }
     }
 
-    static func request(url:URL,headers:[String:String],prefixBytes:Int=1)->URLRequest{
-        let limit=max(1,min(prefixBytes,maxInitializationProbeBytes))
-        var req=URLRequest(url:url);req.httpMethod="GET";req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        req.timeoutInterval=budgetSeconds;req.networkServiceType = .responsiveData
-        for (k,v) in headers{req.setValue(v,forHTTPHeaderField:k)}
-        req.setValue("bytes=0-\(limit-1)",forHTTPHeaderField:"Range");req.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
-        return req
+    /// Attempt-local owner for in-flight same-track background probes and optional Mac ephemeral URLSession.
+    /// iOS must never pass a shared `URLSession` here. `dispose()` is idempotent and runs on `deinit`.
+    nonisolated final class BackupProbeLease: @unchecked Sendable {
+        private let lock = NSLock()
+        private var tasks: [Int: Task<Void, Never>] = [:]
+        private var deadlineTask: Task<Void, Never>?
+        private var verifiedBackupURL: String?
+        private var isDisposed = false
+        private var probesFinished = false
+        private var ownedSession: URLSession?
+        private var onSessionRelease: (@Sendable () -> Void)?
+        private var scopeValidator: (@Sendable () -> Bool)?
+
+        init(
+            ownedSession: URLSession? = nil,
+            scopeValidator: (@Sendable () -> Bool)? = nil,
+            onSessionRelease: (@Sendable () -> Void)? = nil
+        ) {
+            self.ownedSession = ownedSession
+            self.scopeValidator = scopeValidator
+            self.onSessionRelease = onSessionRelease
+        }
+
+        deinit {
+            dispose()
+        }
+
+        func verifiedBackupIfCurrent() -> String? {
+            let snapshot: (backup: String?, validator: (@Sendable () -> Bool)?, disposed: Bool) = lock.withLock {
+                (verifiedBackupURL, scopeValidator, isDisposed)
+            }
+            guard !snapshot.disposed, let backup = snapshot.backup else { return nil }
+            if let validator = snapshot.validator, !validator() {
+                dispose()
+                return nil
+            }
+            return backup
+        }
+
+        func isActiveDisposed() -> Bool {
+            lock.withLock { isDisposed }
+        }
+
+        fileprivate func registerTask(_ task: Task<Void, Never>, forIndex index: Int) {
+            let shouldCancel = lock.withLock { () -> Bool in
+                if isDisposed || probesFinished { return true }
+                tasks[index] = task
+                return false
+            }
+            if shouldCancel { task.cancel() }
+        }
+
+        fileprivate func removeTask(forIndex index: Int) {
+            lock.withLock { _ = tasks.removeValue(forKey: index) }
+        }
+
+        fileprivate func registerDeadlineTask(_ task: Task<Void, Never>) {
+            let shouldCancel = lock.withLock { () -> Bool in
+                if isDisposed || probesFinished { return true }
+                deadlineTask = task
+                return false
+            }
+            if shouldCancel { task.cancel() }
+        }
+
+        fileprivate func cancelTasks(excludingIndices keep: Set<Int>) {
+            let toCancel: [Task<Void, Never>] = lock.withLock {
+                var removed: [Task<Void, Never>] = []
+                for key in Array(tasks.keys) where !keep.contains(key) {
+                    if let task = tasks.removeValue(forKey: key) {
+                        removed.append(task)
+                    }
+                }
+                return removed
+            }
+            for task in toCancel { task.cancel() }
+        }
+
+        fileprivate func finishProbes(keepVerifiedBackup backup: String?) {
+            let cleanup: (tasks: [Task<Void, Never>], deadline: Task<Void, Never>?, session: URLSession?, onRelease: (@Sendable () -> Void)?) = lock.withLock {
+                if let backup, !isDisposed, verifiedBackupURL == nil {
+                    verifiedBackupURL = backup
+                }
+                probesFinished = true
+                let existingTasks = Array(tasks.values)
+                tasks.removeAll(keepingCapacity: false)
+                let existingDeadline = deadlineTask
+                deadlineTask = nil
+                let session = ownedSession
+                ownedSession = nil
+                let release = onSessionRelease
+                onSessionRelease = nil
+                return (existingTasks, existingDeadline, session, release)
+            }
+            cleanup.deadline?.cancel()
+            for task in cleanup.tasks { task.cancel() }
+            cleanup.session?.invalidateAndCancel()
+            cleanup.onRelease?()
+        }
+
+        func dispose() {
+            let cleanup: (tasks: [Task<Void, Never>], deadline: Task<Void, Never>?, session: URLSession?, onRelease: (@Sendable () -> Void)?) = lock.withLock {
+                if isDisposed {
+                    return ([], nil, nil, nil)
+                }
+                isDisposed = true
+                probesFinished = true
+                verifiedBackupURL = nil
+                scopeValidator = nil
+                let existingTasks = Array(tasks.values)
+                tasks.removeAll(keepingCapacity: false)
+                let existingDeadline = deadlineTask
+                deadlineTask = nil
+                let session = ownedSession
+                ownedSession = nil
+                let release = onSessionRelease
+                onSessionRelease = nil
+                return (existingTasks, existingDeadline, session, release)
+            }
+            cleanup.deadline?.cancel()
+            for task in cleanup.tasks { task.cancel() }
+            cleanup.session?.invalidateAndCancel()
+            cleanup.onRelease?()
+        }
     }
 
+    static func request(url: URL, headers: [String: String], prefixBytes: Int = 1) -> URLRequest {
+        let limit = max(1, min(prefixBytes, maxInitializationProbeBytes))
+        var req = URLRequest(url: url); req.httpMethod = "GET"; req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        req.timeoutInterval = budgetSeconds; req.networkServiceType = .responsiveData
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        req.setValue("bytes=0-\(limit - 1)", forHTTPHeaderField: "Range"); req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        return req
+    }
 
     enum ProbeDisposition: Sendable, Equatable {
         case playable
@@ -94,7 +221,7 @@ nonisolated enum MPVAudioStartupPrecheck {
         case unconfirmed
     }
 
-    struct Outcome: Sendable, Equatable {
+    struct Outcome: @unchecked Sendable {
         let audioFiles: [String]
         let fallbackAudio: [String]?
         let allConfirmedUnavailable: Bool
@@ -104,27 +231,56 @@ nonisolated enum MPVAudioStartupPrecheck {
         let elapsedMs: Double
         let skippedDeadCount: Int
         let probedCount: Int
-    }
+        /// Non-nil only when `audioProbePrefixBytes > 1`, strict primary won (not
+        /// `initializerUnconfirmedLegacySync`), and >= 1 same-track declared signed alternate
+        /// is already 206-init verified or still in-flight inside `backupProbeLease`.
+        let deferredInitialPrimary: String?
+        /// Active lease owning background same-track probes (if still running) and/or
+        /// the already-verified backup URL + scope validator + optional Mac URLSession.
+        let backupProbeLease: BackupProbeLease?
 
-    static func classify(response:HTTPURLResponse,count:Int,requestedURL:URL,requiredPrefixBytes:Int=1)->ProbeDisposition {
-        // Only an explicit blocked destination is a per-URL policy rejection.
-        // A terminal allowed redirect (e.g. hop budget), absent Location, and
-        // ordinary 3xx responses stay unconfirmed rather than killing audio.
-        if [301,302,303,307,308].contains(response.statusCode),
-           let location=response.value(forHTTPHeaderField:"Location")?.trimmingCharacters(in:.whitespacesAndNewlines),
-           !location.isEmpty,let destination=URL(string:location,relativeTo:response.url ?? requestedURL)?.absoluteURL,
-           !SharedMediaProbeRedirectFence.permitsRedirect(original:requestedURL,target:destination){
-            return .httpFailure(host:requestedURL.host?.lowercased() ?? "unknown",statusCode:response.statusCode)
+        init(
+            audioFiles: [String],
+            fallbackAudio: [String]?,
+            allConfirmedUnavailable: Bool,
+            lastFailedAudioHost: String?,
+            lastFailedStatusCode: Int?,
+            lastFailureReason: String?,
+            elapsedMs: Double,
+            skippedDeadCount: Int,
+            probedCount: Int,
+            deferredInitialPrimary: String? = nil,
+            backupProbeLease: BackupProbeLease? = nil
+        ) {
+            self.audioFiles = audioFiles
+            self.fallbackAudio = fallbackAudio
+            self.allConfirmedUnavailable = allConfirmedUnavailable
+            self.lastFailedAudioHost = lastFailedAudioHost
+            self.lastFailedStatusCode = lastFailedStatusCode
+            self.lastFailureReason = lastFailureReason
+            self.elapsedMs = elapsedMs
+            self.skippedDeadCount = skippedDeadCount
+            self.probedCount = probedCount
+            self.deferredInitialPrimary = deferredInitialPrimary
+            self.backupProbeLease = backupProbeLease
         }
-        return classify(statusCode:response.statusCode,count:count,host:requestedURL.host,requiredPrefixBytes:requiredPrefixBytes)
     }
 
-    static func classify(statusCode: Int, count: Int, host: String?,requiredPrefixBytes:Int=1) -> ProbeDisposition {
-        if requiredPrefixBytes>1 {
-            // A valid header or partial body isn't a decoded audio track. Missing
-            // initialization bytes are *unconfirmed*, never a route/codec failure.
-            if statusCode==206,count==requiredPrefixBytes{return .playable}
-        } else if count>0,(200...299).contains(statusCode) {
+    static func classify(response: HTTPURLResponse, count: Int, requestedURL: URL, requiredPrefixBytes: Int = 1) -> ProbeDisposition {
+        if [301, 302, 303, 307, 308].contains(response.statusCode),
+           let location = response.value(forHTTPHeaderField: "Location")?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !location.isEmpty, let destination = URL(string: location, relativeTo: response.url ?? requestedURL)?.absoluteURL,
+           !SharedMediaProbeRedirectFence.permitsRedirect(original: requestedURL, target: destination)
+        {
+            return .httpFailure(host: requestedURL.host?.lowercased() ?? "unknown", statusCode: response.statusCode)
+        }
+        return classify(statusCode: response.statusCode, count: count, host: requestedURL.host, requiredPrefixBytes: requiredPrefixBytes)
+    }
+
+    static func classify(statusCode: Int, count: Int, host: String?, requiredPrefixBytes: Int = 1) -> ProbeDisposition {
+        if requiredPrefixBytes > 1 {
+            if statusCode == 206, count == requiredPrefixBytes { return .playable }
+        } else if count > 0, (200...299).contains(statusCode) {
             return .playable
         }
         if (400...599).contains(statusCode) || statusCode == 959 {
@@ -151,22 +307,480 @@ nonisolated enum MPVAudioStartupPrecheck {
         }
     }
 
-    static func run(
-        runnableURLs: [URL],
-        knownFailedURLs: [URL],
-        budgetSeconds: TimeInterval = budgetSeconds,
-        firstByteEvidence:FirstByteEvidence?=nil,
-        probe: @escaping @Sendable (URL) async -> ProbeDisposition,
-        onTransportFailure: (@Sendable (String, String) -> Void)? = nil
-    ) async -> Outcome {
-        let start = ContinuousClock.now
-        let budgetDuration=Duration.milliseconds(max(50,Int((budgetSeconds*1_000).rounded())))
-        let deadline=start.advanced(by:budgetDuration)
+    private final class RunState: @unchecked Sendable {
+        let lock = NSLock()
+        let runnableURLs: [URL]
+        let knownFailedURLs: [URL]
+        let start: ContinuousClock.Instant
+        let deadline: ContinuousClock.Instant
+        let firstByteEvidence: FirstByteEvidence?
+        let sameTrackBackupURLs: Set<URL>
+        let lease: BackupProbeLease
+        let limit: Int
+        let probe: @Sendable (URL) async -> ProbeDisposition
+        let onTransportFailure: (@Sendable (String, String) -> Void)?
+
+        var continuation: CheckedContinuation<Outcome, Never>?
+        var winnerResumed = false
+        var winnerFrozen = false
+        var frozenWinner: (index: Int, url: URL, completedAt: ContinuousClock.Instant)?
+        var nextIndex = 0
+        var inFlight = 0
+        var activeCleanIndices = Set<Int>()
+        var inFlightURLs: [Int: URL] = [:]
+        var inFlightSameTrackIndices = Set<Int>()
+        var deadIndices = Set<Int>()
+        var unconfirmedCount = 0
+        var probedCount = 0
+        var lastFailedHost: String?
+        var lastFailedStatus: Int?
+        var lastReason: String?
+        var deadlineExpired = false
+        var probesCompleted = false
+        var isDeferred = false
+
+        init(
+            runnableURLs: [URL],
+            knownFailedURLs: [URL],
+            start: ContinuousClock.Instant,
+            deadline: ContinuousClock.Instant,
+            firstByteEvidence: FirstByteEvidence?,
+            sameTrackBackupURLs: Set<URL>,
+            lease: BackupProbeLease,
+            probe: @escaping @Sendable (URL) async -> ProbeDisposition,
+            onTransportFailure: (@Sendable (String, String) -> Void)?
+        ) {
+            self.runnableURLs = runnableURLs
+            self.knownFailedURLs = knownFailedURLs
+            self.start = start
+            self.deadline = deadline
+            self.firstByteEvidence = firstByteEvidence
+            self.sameTrackBackupURLs = sameTrackBackupURLs
+            self.lease = lease
+            self.limit = max(1, min(maxConcurrency, runnableURLs.count))
+            self.probe = probe
+            self.onTransportFailure = onTransportFailure
+        }
+
         func elapsedMs() -> Double {
             let d = ContinuousClock.now - start
             return Double(d.components.seconds) * 1_000.0 + Double(d.components.attoseconds) / 1e15
         }
+
+        private func remainingCandidatesLocked(excluding winnerIndex: Int?, maxCount: Int) -> [String] {
+            var urls: [String] = []
+            urls.reserveCapacity(maxCount)
+            for (idx, url) in runnableURLs.enumerated() {
+                if let winnerIndex, idx == winnerIndex { continue }
+                if deadIndices.contains(idx) || firstByteEvidence?.isUnavailable(url) == true { continue }
+                urls.append(url.absoluteString)
+                if urls.count >= maxCount { break }
+            }
+            return urls
+        }
+
+        private func verifiedBackupCandidateLocked(excluding winnerIndex: Int, winnerURL: URL) -> String? {
+            guard let evidence = firstByteEvidence,
+                  sameTrackBackupURLs.contains(winnerURL)
+            else { return nil }
+            let others = runnableURLs.enumerated().compactMap { offset, candidate -> URL? in
+                guard offset != winnerIndex,
+                      candidate != winnerURL,
+                      !deadIndices.contains(offset),
+                      !evidence.isUnavailable(candidate),
+                      sameTrackBackupURLs.contains(candidate)
+                else { return nil }
+                return candidate
+            }
+            return evidence.preferred(in: others, from: start, through: deadline, requiresComplete: true)?.absoluteString
+        }
+
+        func unresolvedOutcomeLocked(reason: String?, callerCancelled: Bool) -> Outcome {
+            if let evidence = firstByteEvidence, !callerCancelled {
+                let eligible = runnableURLs.filter { !evidence.isUnavailable($0) }
+                if let completeWinner = evidence.preferred(in: eligible, from: start, through: deadline, requiresComplete: true) {
+                    let fallback = eligible.filter { $0 != completeWinner }.prefix(2).map(\.absoluteString)
+                    return Outcome(
+                        audioFiles: [completeWinner.absoluteString],
+                        fallbackAudio: fallback,
+                        allConfirmedUnavailable: false,
+                        lastFailedAudioHost: nil,
+                        lastFailedStatusCode: nil,
+                        lastFailureReason: nil,
+                        elapsedMs: elapsedMs(),
+                        skippedDeadCount: knownFailedURLs.count,
+                        probedCount: probedCount)
+                }
+                if let legacyWinner = evidence.preferred(in: eligible, from: start, through: deadline, requiresComplete: false) {
+                    let fallback = eligible.filter { $0 != legacyWinner }.prefix(2).map(\.absoluteString)
+                    return Outcome(
+                        audioFiles: [legacyWinner.absoluteString],
+                        fallbackAudio: fallback,
+                        allConfirmedUnavailable: false,
+                        lastFailedAudioHost: nil,
+                        lastFailedStatusCode: nil,
+                        lastFailureReason: "initializerUnconfirmedLegacySync",
+                        elapsedMs: elapsedMs(),
+                        skippedDeadCount: knownFailedURLs.count,
+                        probedCount: probedCount)
+                }
+                let fallback = eligible.prefix(3).map(\.absoluteString)
+                return Outcome(
+                    audioFiles: [],
+                    fallbackAudio: fallback.isEmpty ? nil : fallback,
+                    allConfirmedUnavailable: eligible.isEmpty,
+                    lastFailedAudioHost: lastFailedHost,
+                    lastFailedStatusCode: lastFailedStatus,
+                    lastFailureReason: reason,
+                    elapsedMs: elapsedMs(),
+                    skippedDeadCount: knownFailedURLs.count,
+                    probedCount: probedCount)
+            }
+            let fallback = remainingCandidatesLocked(excluding: nil, maxCount: 3)
+            return Outcome(
+                audioFiles: [],
+                fallbackAudio: fallback.isEmpty ? nil : fallback,
+                allConfirmedUnavailable: false,
+                lastFailedAudioHost: lastFailedHost,
+                lastFailedStatusCode: lastFailedStatus,
+                lastFailureReason: reason,
+                elapsedMs: elapsedMs(),
+                skippedDeadCount: knownFailedURLs.count,
+                probedCount: probedCount)
+        }
+
+        func launchNext() {
+            var toLaunch: [(index: Int, url: URL)] = []
+            lock.withLock {
+                guard !winnerFrozen, !probesCompleted, !deadlineExpired, !lease.isActiveDisposed() else { return }
+                while inFlight < limit, nextIndex < runnableURLs.count {
+                    let url = runnableURLs[nextIndex]
+                    if url.isPCDNOrMCDNURL, inFlight > 0, !activeCleanIndices.isEmpty { break }
+                    let idx = nextIndex
+                    nextIndex += 1
+                    inFlight += 1
+                    inFlightURLs[idx] = url
+                    if !url.isPCDNOrMCDNURL {
+                        activeCleanIndices.insert(idx)
+                    }
+                    toLaunch.append((idx, url))
+                }
+            }
+            for item in toLaunch {
+                let task = Task.detached(priority: .userInitiated) {
+                    let disposition = await self.probe(item.url)
+                    let completedAt = ContinuousClock.now
+                    self.handleProbeCompletion(index: item.index, url: item.url, disposition: disposition, completedAt: completedAt)
+                }
+                lease.registerTask(task, forIndex: item.index)
+            }
+        }
+
+        private func handleProbeCompletion(index: Int, url: URL, disposition: ProbeDisposition, completedAt: ContinuousClock.Instant) {
+            lease.removeTask(forIndex: index)
+            if firstByteEvidence != nil, completedAt <= deadline {
+                // Only write positive/local evidence after winner freezes; never pollute avoidance.
+                let allowObserve = lock.withLock { !winnerFrozen && !probesCompleted && !lease.isActiveDisposed() }
+                if allowObserve || disposition == .playable {
+                    firstByteEvidence?.observe(url, disposition: disposition, at: completedAt)
+                }
+            }
+
+            var resumeTarget: (CheckedContinuation<Outcome, Never>, Outcome)?
+            var transportFailureToEmit: (String, String)?
+            var shouldFinishAll = false
+            var keepVerifiedBackup: String?
+            var shouldDisposeLease = false
+            var keepOnlyInFlightIndices: Set<Int>?
+            var shouldLaunchMore = false
+
+            lock.withLock {
+                guard !probesCompleted, !lease.isActiveDisposed() else { return }
+
+                // Late completion past absolute 420ms deadline is strictly ignored.
+                if completedAt > deadline {
+                    if isDeferred {
+                        inFlightSameTrackIndices.remove(index)
+                        if inFlightSameTrackIndices.isEmpty {
+                            probesCompleted = true
+                            shouldFinishAll = true
+                        }
+                    }
+                    return
+                }
+
+                // Background completion AFTER strict primary winner already froze.
+                // NEVER call onTransportFailure or write MPVExternalAudioHostAvoidance!
+                if winnerFrozen {
+                    guard isDeferred, let frozen = frozenWinner else { return }
+                    inFlightSameTrackIndices.remove(index)
+                    if disposition == .playable, url != frozen.url, sameTrackBackupURLs.contains(url) {
+                        probesCompleted = true
+                        shouldFinishAll = true
+                        keepVerifiedBackup = url.absoluteString
+                    } else if inFlightSameTrackIndices.isEmpty {
+                        probesCompleted = true
+                        shouldFinishAll = true
+                    }
+                    return
+                }
+
+                inFlight -= 1
+                inFlightURLs.removeValue(forKey: index)
+                activeCleanIndices.remove(index)
+                probedCount += 1
+
+                switch disposition {
+                case .playable:
+                    winnerFrozen = true
+                    winnerResumed = true
+                    frozenWinner = (index, url, completedAt)
+                    let cont = continuation
+                    continuation = nil
+
+                    if let evidence = firstByteEvidence,
+                       sameTrackBackupURLs.contains(url)
+                    {
+                        _ = evidence
+                        let existingBackup = verifiedBackupCandidateLocked(excluding: index, winnerURL: url)
+                        let eligibleInFlight = Set(inFlightURLs.compactMap { offset, candidate -> Int? in
+                            guard offset != index,
+                                  candidate != url,
+                                  !deadIndices.contains(offset),
+                                  firstByteEvidence?.isUnavailable(candidate) != true,
+                                  sameTrackBackupURLs.contains(candidate)
+                            else { return nil }
+                            return offset
+                        })
+                        let fallback = remainingCandidatesLocked(excluding: index, maxCount: 2)
+                        if let existingBackup {
+                            // Backup already passed 206 init: immediately cancel remaining probes & release Mac URLSession.
+                            isDeferred = true
+                            probesCompleted = true
+                            shouldFinishAll = true
+                            keepVerifiedBackup = existingBackup
+                            if let cont {
+                                let outcome = Outcome(
+                                    audioFiles: [],
+                                    fallbackAudio: fallback,
+                                    allConfirmedUnavailable: false,
+                                    lastFailedAudioHost: nil,
+                                    lastFailedStatusCode: nil,
+                                    lastFailureReason: nil,
+                                    elapsedMs: elapsedMs(),
+                                    skippedDeadCount: knownFailedURLs.count,
+                                    probedCount: probedCount,
+                                    deferredInitialPrimary: url.absoluteString,
+                                    backupProbeLease: lease)
+                                resumeTarget = (cont, outcome)
+                            }
+                        } else if !eligibleInFlight.isEmpty {
+                            // 0ms return: hand off active in-flight same-track probe(s) to BackupProbeLease.
+                            isDeferred = true
+                            inFlightSameTrackIndices = eligibleInFlight
+                            keepOnlyInFlightIndices = eligibleInFlight
+                            if let cont {
+                                let outcome = Outcome(
+                                    audioFiles: [],
+                                    fallbackAudio: fallback,
+                                    allConfirmedUnavailable: false,
+                                    lastFailedAudioHost: nil,
+                                    lastFailedStatusCode: nil,
+                                    lastFailureReason: nil,
+                                    elapsedMs: elapsedMs(),
+                                    skippedDeadCount: knownFailedURLs.count,
+                                    probedCount: probedCount,
+                                    deferredInitialPrimary: url.absoluteString,
+                                    backupProbeLease: lease)
+                                resumeTarget = (cont, outcome)
+                            }
+                        } else {
+                            // No same-track alternate in-flight or verified: stay legacy sync.
+                            probesCompleted = true
+                            shouldDisposeLease = true
+                            if let cont {
+                                let outcome = Outcome(
+                                    audioFiles: [url.absoluteString],
+                                    fallbackAudio: fallback,
+                                    allConfirmedUnavailable: false,
+                                    lastFailedAudioHost: nil,
+                                    lastFailedStatusCode: nil,
+                                    lastFailureReason: nil,
+                                    elapsedMs: elapsedMs(),
+                                    skippedDeadCount: knownFailedURLs.count,
+                                    probedCount: probedCount)
+                                resumeTarget = (cont, outcome)
+                            }
+                        }
+                    } else {
+                        // Legacy 1B probe or non-same-track URL: immediate sync return, no lease.
+                        probesCompleted = true
+                        shouldDisposeLease = true
+                        let fallback = remainingCandidatesLocked(excluding: index, maxCount: 2)
+                        if let cont {
+                            let outcome = Outcome(
+                                audioFiles: [url.absoluteString],
+                                fallbackAudio: fallback,
+                                allConfirmedUnavailable: false,
+                                lastFailedAudioHost: nil,
+                                lastFailedStatusCode: nil,
+                                lastFailureReason: nil,
+                                elapsedMs: elapsedMs(),
+                                skippedDeadCount: knownFailedURLs.count,
+                                probedCount: probedCount)
+                            resumeTarget = (cont, outcome)
+                        }
+                    }
+                    return
+
+                case let .transportFailure(host, reason):
+                    deadIndices.insert(index)
+                    lastFailedHost = host
+                    lastFailedStatus = nil
+                    lastReason = reason
+                    transportFailureToEmit = (host, reason)
+
+                case let .httpFailure(host, statusCode):
+                    deadIndices.insert(index)
+                    lastFailedHost = host
+                    lastFailedStatus = statusCode
+                    lastReason = "http=\(statusCode)"
+
+                case .unconfirmed:
+                    unconfirmedCount += 1
+                }
+
+                if nextIndex < runnableURLs.count {
+                    shouldLaunchMore = true
+                }
+                if inFlight == 0 && !shouldLaunchMore {
+                    probesCompleted = true
+                    winnerResumed = true
+                    shouldDisposeLease = true
+                    let cont = continuation
+                    continuation = nil
+                    if let cont {
+                        if unconfirmedCount > 0 {
+                            resumeTarget = (cont, unresolvedOutcomeLocked(reason: lastReason, callerCancelled: false))
+                        } else {
+                            let outcome = Outcome(
+                                audioFiles: [],
+                                fallbackAudio: nil,
+                                allConfirmedUnavailable: true,
+                                lastFailedAudioHost: lastFailedHost ?? knownFailedURLs.first?.host?.lowercased(),
+                                lastFailedStatusCode: lastFailedStatus,
+                                lastFailureReason: lastReason ?? "allProbesFailed",
+                                elapsedMs: elapsedMs(),
+                                skippedDeadCount: knownFailedURLs.count,
+                                probedCount: probedCount)
+                            resumeTarget = (cont, outcome)
+                        }
+                    }
+                }
+            }
+
+            if let (host, reason) = transportFailureToEmit {
+                onTransportFailure?(host, reason)
+            }
+            if let keep = keepOnlyInFlightIndices {
+                lease.cancelTasks(excludingIndices: keep)
+            }
+            if shouldFinishAll {
+                lease.finishProbes(keepVerifiedBackup: keepVerifiedBackup)
+            }
+            if shouldDisposeLease {
+                lease.dispose()
+            }
+            if let (cont, outcome) = resumeTarget {
+                cont.resume(returning: outcome)
+                return
+            }
+            if shouldLaunchMore {
+                launchNext()
+            }
+        }
+
+        func handleDeadlineExpired() {
+            var resumeTarget: (CheckedContinuation<Outcome, Never>, Outcome)?
+            var shouldFinishProbes = false
+            var shouldDisposeLease = false
+            lock.withLock {
+                guard !probesCompleted, !lease.isActiveDisposed() else { return }
+                deadlineExpired = true
+                probesCompleted = true
+                if winnerResumed {
+                    // Preserve any already-captured verifiedBackupURL; stop remaining probes & release Mac URLSession.
+                    shouldFinishProbes = true
+                    return
+                }
+                winnerResumed = true
+                winnerFrozen = true
+                shouldDisposeLease = true
+                let cont = continuation
+                continuation = nil
+                if let cont {
+                    resumeTarget = (cont, unresolvedOutcomeLocked(reason: "precheckBudgetExpired", callerCancelled: false))
+                }
+            }
+            if shouldFinishProbes {
+                lease.finishProbes(keepVerifiedBackup: nil)
+            }
+            if shouldDisposeLease {
+                lease.dispose()
+            }
+            if let (cont, outcome) = resumeTarget {
+                cont.resume(returning: outcome)
+            }
+        }
+
+        func handleCallerCancelled() {
+            var resumeTarget: (CheckedContinuation<Outcome, Never>, Outcome)?
+            var shouldDisposeLease = false
+            lock.withLock {
+                // Do not dispose an already-returned active lease owned by the caller!
+                guard !winnerResumed, !probesCompleted else { return }
+                winnerResumed = true
+                winnerFrozen = true
+                probesCompleted = true
+                shouldDisposeLease = true
+                let cont = continuation
+                continuation = nil
+                if let cont {
+                    resumeTarget = (cont, unresolvedOutcomeLocked(reason: "precheckBudgetExpired", callerCancelled: true))
+                }
+            }
+            if shouldDisposeLease {
+                lease.dispose()
+            }
+            if let (cont, outcome) = resumeTarget {
+                cont.resume(returning: outcome)
+            }
+        }
+    }
+
+    static func run(
+        runnableURLs: [URL],
+        knownFailedURLs: [URL],
+        budgetSeconds: TimeInterval = budgetSeconds,
+        firstByteEvidence: FirstByteEvidence? = nil,
+        sameTrackBackupURLs: Set<URL> = [],
+        ownedSession: URLSession? = nil,
+        scopeValidator: (@Sendable () -> Bool)? = nil,
+        onSessionRelease: (@Sendable () -> Void)? = nil,
+        probe: @escaping @Sendable (URL) async -> ProbeDisposition,
+        onTransportFailure: (@Sendable (String, String) -> Void)? = nil
+    ) async -> Outcome {
+        let start = ContinuousClock.now
+        let budgetDuration = Duration.milliseconds(max(50, Int((budgetSeconds * 1_000).rounded())))
+        let deadline = start.advanced(by: budgetDuration)
+        let lease = BackupProbeLease(
+            ownedSession: ownedSession,
+            scopeValidator: scopeValidator,
+            onSessionRelease: onSessionRelease)
         if runnableURLs.isEmpty {
+            lease.dispose()
+            let d = ContinuousClock.now - start
+            let ms = Double(d.components.seconds) * 1_000.0 + Double(d.components.attoseconds) / 1e15
             let failedHost = knownFailedURLs.first?.host?.lowercased()
             return Outcome(
                 audioFiles: [],
@@ -175,172 +789,72 @@ nonisolated enum MPVAudioStartupPrecheck {
                 lastFailedAudioHost: failedHost,
                 lastFailedStatusCode: nil,
                 lastFailureReason: knownFailedURLs.isEmpty ? nil : "allKnownFailed",
-                elapsedMs: elapsedMs(),
+                elapsedMs: ms,
+                skippedDeadCount: knownFailedURLs.count,
+                probedCount: 0)
+        }
+        if Task.isCancelled {
+            lease.dispose()
+            let d = ContinuousClock.now - start
+            let ms = Double(d.components.seconds) * 1_000.0 + Double(d.components.attoseconds) / 1e15
+            return Outcome(
+                audioFiles: [],
+                fallbackAudio: runnableURLs.prefix(3).map(\.absoluteString),
+                allConfirmedUnavailable: false,
+                lastFailedAudioHost: nil,
+                lastFailedStatusCode: nil,
+                lastFailureReason: "precheckBudgetExpired",
+                elapsedMs: ms,
                 skippedDeadCount: knownFailedURLs.count,
                 probedCount: 0)
         }
 
-        enum Step: Sendable {
-            case probed(index:Int,url:URL,disposition:ProbeDisposition,completedAt:ContinuousClock.Instant)
-            case budgetExpired
-        }
+        let state = RunState(
+            runnableURLs: runnableURLs,
+            knownFailedURLs: knownFailedURLs,
+            start: start,
+            deadline: deadline,
+            firstByteEvidence: firstByteEvidence,
+            sameTrackBackupURLs: sameTrackBackupURLs,
+            lease: lease,
+            probe: probe,
+            onTransportFailure: onTransportFailure)
 
-        let result=await withTaskGroup(of:Step.self) { group in
-            group.addTask {
-                if firstByteEvidence != nil {try? await Task.sleep(until:deadline,clock:.continuous)}
-                else{try? await Task.sleep(for:budgetDuration)}
-                return .budgetExpired
-            }
-
-            var nextIndex = 0
-            var inFlight = 0
-            var activeCleanIndices = Set<Int>()
-            let limit = max(1, min(maxConcurrency, runnableURLs.count))
-            func launchNext() {
-                while inFlight < limit, nextIndex < runnableURLs.count {
-                    let url = runnableURLs[nextIndex]
-                    // Never let an unproven MCDN probe race ahead of still-unprobed/in-flight clean URLs.
-                    if url.isPCDNOrMCDNURL, inFlight > 0 {
-                        if !activeCleanIndices.isEmpty { break }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let earlyOutcome: Outcome? = state.lock.withLock {
+                    if state.winnerResumed || state.probesCompleted {
+                        return state.unresolvedOutcomeLocked(reason: "precheckBudgetExpired", callerCancelled: true)
                     }
-                    let idx = nextIndex
-                    nextIndex += 1
-                    inFlight += 1
-                    if !url.isPCDNOrMCDNURL {
-                        activeCleanIndices.insert(idx)
-                    }
-                    group.addTask {
-                        let disposition=await probe(url)
-                        // Record a definitive result before yielding to the group;
-                        // the winner/deadline may otherwise race this queued step.
-                        let completedAt=ContinuousClock.now
-                        firstByteEvidence?.observe(url,disposition:disposition,at:completedAt)
-                        return .probed(index:idx,url:url,disposition:disposition,completedAt:completedAt)
-                    }
+                    state.continuation = continuation
+                    return nil
+                }
+                if let earlyOutcome {
+                    continuation.resume(returning: earlyOutcome)
+                    return
+                }
+                let deadlineTask = Task.detached(priority: .userInitiated) {
+                    try? await Task.sleep(until: deadline, clock: .continuous)
+                    guard !Task.isCancelled else { return }
+                    state.handleDeadlineExpired()
+                }
+                lease.registerDeadlineTask(deadlineTask)
+                state.launchNext()
+                if Task.isCancelled {
+                    state.handleCallerCancelled()
                 }
             }
-            launchNext()
-
-            var deadIndices = Set<Int>()
-            var unconfirmedCount = 0
-            var probedCount = 0
-            var lastFailedHost: String?
-            var lastFailedStatus: Int?
-            var lastReason: String?
-
-            func remainingCandidates(excluding winnerIndex: Int?, maxCount: Int) -> [String] {
-                var urls: [String] = []
-                urls.reserveCapacity(maxCount)
-                for (idx, url) in runnableURLs.enumerated() {
-                    if let winnerIndex, idx == winnerIndex { continue }
-                    if deadIndices.contains(idx) || firstByteEvidence?.isUnavailable(url)==true {continue}
-                    urls.append(url.absoluteString)
-                    if urls.count >= maxCount { break }
-                }
-                return urls
-            }
-
-            func unresolvedOutcome(reason:String?)->Outcome {
-                let fallback=remainingCandidates(excluding:nil,maxCount:3)
-                return Outcome(audioFiles:[],fallbackAudio:fallback.isEmpty ? nil:fallback,
-                    allConfirmedUnavailable:firstByteEvidence != nil && fallback.isEmpty && !Task.isCancelled,
-                    lastFailedAudioHost:lastFailedHost,lastFailedStatusCode:lastFailedStatus,lastFailureReason:reason,
-                    elapsedMs:elapsedMs(),skippedDeadCount:knownFailedURLs.count,probedCount:probedCount)
-            }
-
-            while let step = await group.next() {
-                switch step {
-                case .budgetExpired:
-                    group.cancelAll()
-                    return unresolvedOutcome(reason:"precheckBudgetExpired")
-                case let .probed(index,url,disposition,completedAt):
-                    if firstByteEvidence != nil,completedAt>deadline{
-                        group.cancelAll()
-                        return unresolvedOutcome(reason:"precheckBudgetExpired")
-                    }
-                    inFlight -= 1
-                    activeCleanIndices.remove(index)
-                    probedCount += 1
-                    switch disposition {
-                    case .playable:
-                        group.cancelAll()
-                        let fallback = remainingCandidates(excluding: index, maxCount: 2)
-                        return Outcome(
-                            audioFiles: [url.absoluteString],
-                            fallbackAudio: fallback,
-                            allConfirmedUnavailable: false,
-                            lastFailedAudioHost: nil,
-                            lastFailedStatusCode: nil,
-                            lastFailureReason: nil,
-                            elapsedMs: elapsedMs(),
-                            skippedDeadCount: knownFailedURLs.count,
-                            probedCount: probedCount)
-                    case let .transportFailure(host, reason):
-                        deadIndices.insert(index)
-                        lastFailedHost = host
-                        lastFailedStatus = nil
-                        lastReason = reason
-                        onTransportFailure?(host, reason)
-                    case let .httpFailure(host, statusCode):
-                        deadIndices.insert(index)
-                        lastFailedHost = host
-                        lastFailedStatus = statusCode
-                        lastReason = "http=\(statusCode)"
-                    case .unconfirmed:
-                        unconfirmedCount += 1
-                    }
-                    if !Task.isCancelled {
-                        launchNext()
-                    }
-                    if inFlight == 0 {
-                        group.cancelAll()
-                        let hasUnconfirmed = unconfirmedCount > 0 || Task.isCancelled
-                        if hasUnconfirmed {
-                            return unresolvedOutcome(reason:lastReason)
-                        }
-                        return Outcome(
-                            audioFiles: [],
-                            fallbackAudio: nil,
-                            allConfirmedUnavailable: true,
-                            lastFailedAudioHost: lastFailedHost ?? knownFailedURLs.first?.host?.lowercased(),
-                            lastFailedStatusCode: lastFailedStatus,
-                            lastFailureReason: lastReason ?? "allProbesFailed",
-                            elapsedMs: elapsedMs(),
-                            skippedDeadCount: knownFailedURLs.count,
-                            probedCount: probedCount)
-                    }
-                }
-            }
-            return unresolvedOutcome(reason:lastReason)
+        } onCancel: {
+            state.handleCallerCancelled()
         }
-        // The structured group is fully drained here. A pending probe can no
-        // longer publish a confirmed failure after a legacy winner is selected.
-        // Keep complete winners preferred, including a completion that beat the
-        // absolute deadline but raced the timer event. None of this runs for 1B.
-        guard let firstByteEvidence,!Task.isCancelled else{return result}
-        let eligible=runnableURLs.filter{!firstByteEvidence.isUnavailable($0)}
-        let consumedWinner=result.audioFiles.first.flatMap{raw in eligible.first{ $0.absoluteString==raw }}
-        let completeWinner=consumedWinner ?? firstByteEvidence.preferred(in:eligible,from:start,through:deadline,requiresComplete:true)
-        let legacyWinner=completeWinner==nil ? firstByteEvidence.preferred(in:eligible,from:start,through:deadline):nil
-        if let winner=completeWinner ?? legacyWinner{
-            return Outcome(audioFiles:[winner.absoluteString],fallbackAudio:eligible.filter{$0 != winner}.prefix(2).map(\.absoluteString),
-                allConfirmedUnavailable:false,lastFailedAudioHost:nil,lastFailedStatusCode:nil,
-                lastFailureReason:legacyWinner==nil ? nil:"initializerUnconfirmedLegacySync",elapsedMs:elapsedMs(),
-                skippedDeadCount:knownFailedURLs.count,probedCount:result.probedCount)
-        }
-        let fallback=eligible.prefix(3).map(\.absoluteString)
-        return Outcome(audioFiles:[],fallbackAudio:fallback.isEmpty ? nil:fallback,allConfirmedUnavailable:eligible.isEmpty,
-            lastFailedAudioHost:result.lastFailedAudioHost,lastFailedStatusCode:result.lastFailedStatusCode,
-            lastFailureReason:result.lastFailureReason,elapsedMs:elapsedMs(),skippedDeadCount:knownFailedURLs.count,probedCount:result.probedCount)
     }
 }
 
-
 /// Shared 1095 external-audio recovery timing, from original mobile runtime.
 nonisolated enum MPVAudioRecoveryTiming {
-    static let totalFromLoad:TimeInterval=6.5
-    static let primaryVerification:TimeInterval=0.65
-    static let attachCommandTimeout:TimeInterval=1.7
-    static let backupVerification:TimeInterval=0.45
-    static func minimumPostFileLoadedGrace(hasBackup:Bool)->TimeInterval{hasBackup ? 2.5:0.9}
+    static let totalFromLoad: TimeInterval = 6.5
+    static let primaryVerification: TimeInterval = 0.65
+    static let attachCommandTimeout: TimeInterval = 1.7
+    static let backupVerification: TimeInterval = 0.45
+    static func minimumPostFileLoadedGrace(hasBackup: Bool) -> TimeInterval { hasBackup ? 2.5 : 0.9 }
 }

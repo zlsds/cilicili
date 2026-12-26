@@ -130,6 +130,18 @@ nonisolated enum PlaybackRecoveryWatchdogPolicy {
                     reason: "preFileLoadWait")
             }
             return .proceed
+        case .initialExternalAudioOpen:
+            // P0-1: Reuse preFileLoadWaitStartedAt & maxPreFileLoadDeferralSeconds = 5.0;
+            // never short-circuit to surface recovery on !isSurfaceHealthy.
+            let start = preFileLoadWaitStartedAt ?? now
+            let remaining = (start + maxPreFileLoadDeferralSeconds) - now
+            if remaining > 0.01 {
+                let pollSeconds = min(max(remaining, 0.05), maxPollSeconds)
+                return .deferCheck(
+                    nanoseconds: UInt64((pollSeconds * 1_000_000_000).rounded(.up)),
+                    reason: "initialExternalAudioOpenWait")
+            }
+            return .proceed
         case .externalAudio:
             let start = externalAudioWaitStartedAt ?? now
             let hardDeadline: CFTimeInterval
@@ -168,6 +180,7 @@ nonisolated enum PlaybackRecoveryWatchdogPolicy {
     ) -> String {
         switch waitState.reason {
         case .preFileLoad: return "preFileLoadTimeout"
+        case .initialExternalAudioOpen: return "initialExternalAudioOpenTimeout"
         case .externalAudio: return "externalAudioWaitTimeout"
         case .pausedForCache: return "pausedForCacheTimeout"
         case .none: return reason == .firstFrame ? "firstFrameTimeout" : "stallTimeout"
@@ -2645,7 +2658,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             guard self.recoveryAttemptCount == baselineAttempt else { return }
             let waitState = self.engine.startupWaitState
             let now = CACurrentMediaTime()
-            if waitState.reason == .preFileLoad, self.preFileLoadWaitStartedAt == nil {
+            if (waitState.reason == .preFileLoad || waitState.reason == .initialExternalAudioOpen), self.preFileLoadWaitStartedAt == nil {
                 self.preFileLoadWaitStartedAt = now
             } else if waitState.reason == .externalAudio, self.externalAudioWaitStartedAt == nil {
                 self.externalAudioWaitStartedAt = now
@@ -2913,7 +2926,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             return
         }
         let waitState = engine.startupWaitState
-        if (waitState.reason == .preFileLoad || waitState.reason == .externalAudio), !engine.needsMediaRecovery {
+        if (waitState.reason == .preFileLoad || waitState.reason == .initialExternalAudioOpen || waitState.reason == .externalAudio), !engine.needsMediaRecovery {
             // Neither a stuck pre-FILE_LOADED open nor an expired external-audio wait
             // can be healed by `recoverSurface()`. Fail closed with explicit failureType.
             playbackRecoveryWatchdogTask = nil
@@ -2981,6 +2994,10 @@ enum PlayerScrubInteractionSource: String, Sendable {
         case .preFileLoad:
             message = "播放地址打开超时"
             category = .timeout
+        case .initialExternalAudioOpen:
+            // P1-2: Emit typed audio exhaustion so VM never triggers video codec recovery / failedPlayVariantIDs.
+            message = DASHAudioRecovery.exhausted
+            category = .externalAudioExhausted
         case .externalAudio:
             message = "音轨加载超时"
             category = .timeout
@@ -2993,11 +3010,14 @@ enum PlayerScrubInteractionSource: String, Sendable {
         }
         // Keep layer=.local so local watchdog/open/audio-wait timeouts are never
         // misrecorded as CDN/source failures when actual network input is unknown.
+        let failureHost = waitState.reason == .initialExternalAudioOpen
+            ? streamSource.audioURL?.host?.lowercased()
+            : streamSource.videoURL?.host?.lowercased()
         let failureReason = HLSBridgeFailureReason(
             layer: .local,
             category: category,
             statusCode: nil,
-            urlHost: streamSource.videoURL?.host?.lowercased(),
+            urlHost: failureHost,
             rangeDescription: nil,
             underlyingDescription: PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(
                 "\(failureType): \(message)"))
@@ -5568,7 +5588,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
     private func applyImmediateResumeTimeIfNeeded() {
         guard !didApplyResumeTime, resumeTime > 0.25 else { return }
         didApplyResumeTime = true
-        if isUsingMPVEngine, engine.startupWaitState.reason == .preFileLoad {
+        if isUsingMPVEngine, (engine.startupWaitState.reason == .preFileLoad || engine.startupWaitState.reason == .initialExternalAudioOpen) {
             // MPV already received `start=<resumeTime>` in prepare(source:); never issue an early seek pre-FILE_LOADED.
             scheduleImmediateResumeCorrectionIfNeeded()
             return
@@ -5591,7 +5611,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
                     guard let self, !Task.isCancelled, !self.isTerminated,
                         self.startupResumeRetryGeneration == retryGeneration, self.canActivatePlayback()
                     else { return }
-                    if self.engine.startupWaitState.reason == .preFileLoad { continue }
+                    if self.engine.startupWaitState.reason == .preFileLoad || self.engine.startupWaitState.reason == .initialExternalAudioOpen { continue }
                     let currentPlaybackTime = max(
                         self.engine.snapshot(durationHint: self.durationHint).currentTime ?? 0, self.currentTime)
                     let clearlyUnresumed = targetTime > 5.0
