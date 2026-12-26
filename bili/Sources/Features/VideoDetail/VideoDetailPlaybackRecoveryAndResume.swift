@@ -1090,7 +1090,7 @@ extension VideoDetailViewModel {
                 account: account, bvid: bvid, cid: cid, generation: generation,
                 autoplay: shouldResumePlayback, resumeTime: resumeTime, rate: playbackRate.rawValue)
             await PlaybackRecoveryLoad.$request.withValue(request) {
-                await self.loadPlayURL(mode: .playbackRecovery)
+                await self.loadPlayURL(entryIntent: .recovery)
             }
             guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation,
                 self.playbackRecoveryReloadGeneration == generation, self.isCurrentVideoContext(aid: aid, bvid: bvid),
@@ -1118,12 +1118,20 @@ extension VideoDetailViewModel {
         _ data: PlayURLData, cid: Int, allowsCIDRedirect: Bool = true
     ) async -> Bool {
         guard stablePlayerViewModel == nil, playbackOptions.resumesPlaybackHistory else { return false }
-        let allowsCIDRedirect = allowsCIDRedirect && evictedNavigationIntent == nil
+        let allowsCIDRedirect = allowsCIDRedirect && !hasEvictedNavigationPage
+        let staleEvictedAccount = hasEvictedNavigationPage && currentEvictedNavigationIntent == nil
         discardPendingCloudHistoryIfStale()
+        if staleEvictedAccount {
+            // The retained page is still authoritative, but prior account progress
+            // (including history embedded in its old detail seed) is not.
+            pendingPlaybackHistoryResumeTime = nil
+            pendingPlaybackHistoryResumeCID = nil
+            didResolveCloudHistoryResume = false
+        }
         if VideoDetailPlaybackHistorySelectionPolicy.preservesManualPage(
             manuallySelectedCID: manuallySelectedPageCID, currentCID: cid)
         {
-            if pendingPlaybackHistoryResumeTime == nil,
+            if !staleEvictedAccount, pendingPlaybackHistoryResumeTime == nil,
                 let resumeTime = libraryStore.localPlaybackResumeTime(
                     for: detail, cid: cid, duration: resumeDurationHint(for: cid))
             {
@@ -1145,7 +1153,8 @@ extension VideoDetailViewModel {
                 return true
             }
         }
-        if let resumeTime = libraryStore.localPlaybackResumeTime(for: detail, cid: cid, duration: durationHint) {
+        if !staleEvictedAccount,
+            let resumeTime = libraryStore.localPlaybackResumeTime(for: detail, cid: cid, duration: durationHint) {
             setPendingPlaybackHistoryResumeTime(resumeTime, cid: cid)
             return false
         }
@@ -1155,7 +1164,7 @@ extension VideoDetailViewModel {
             setPendingPlaybackHistoryResumeTime(resumeTime, cid: cid)
             return false
         }
-        if usesMainHistory, let resumeTime = detail.historyResumeTime, resumeTime >= minimumProgress,
+        if !staleEvictedAccount, usesMainHistory, let resumeTime = detail.historyResumeTime, resumeTime >= minimumProgress,
             detail.historyCID == nil || detail.historyCID == cid
         {
             setPendingPlaybackHistoryResumeTime(resumeTime, cid: cid)
@@ -1180,22 +1189,24 @@ extension VideoDetailViewModel {
         if let converted = BiliVideoID.bvToAV(detail.bvid), converted > 0 { return converted }
         return nil
     }
-    private func canUseHistoryProgress(lastPlayCID: Int?, currentCID: Int, allowsCIDRedirect: Bool) -> Bool {
-        guard !allowsCIDRedirect, let lastPlayCID else { return true }
-        return lastPlayCID == currentCID
+    func canUseHistoryProgress(lastPlayCID: Int?, currentCID: Int, allowsCIDRedirect: Bool) -> Bool {
+        guard let lastPlayCID, lastPlayCID > 0 else { return true }
+        guard let matchedCID = matchingHistoryCID(lastPlayCID) else { return false }
+        return allowsCIDRedirect || matchedCID == currentCID
     }
     private func prepareCloudHistoryResumeIfNeeded(currentCID: Int, allowsCIDRedirect: Bool) async {
         guard manuallySelectedPageCID == nil, !didResolveCloudHistoryResume, let aid = resolvedCloudHistoryAID,
             let request = api.cloudHistoryReadRequest()
         else { return }
+        let hadEvictedIntent = currentEvictedNavigationIntent != nil
+        let hasExactNavigationResume = hadEvictedIntent && pendingNavigationResumeTime != nil
+        guard !hasExactNavigationResume else { return }
         let bvid = detail.bvid
         beginCloudHistoryResumeFetchIfNeeded()
-        didResolveCloudHistoryResume = true
         guard let fetch = cloudHistoryResumeFetch, fetch.aid == aid, fetch.identity == request.identity else { return }
+        didResolveCloudHistoryResume = true
         let task = fetch.task
         let loadStartedAt = playURLLoadStartTime
-        let hadEvictedIntent = evictedNavigationIntent != nil
-        let hasExactNavigationResume = hadEvictedIntent && pendingNavigationResumeTime != nil
         let grace = PlaybackEnvironment.current.preferredCloudHistoryStartupGrace
         let finishedInTime = await PendingTaskDeadline.finishes(task, within: grace)
         if cloudHistoryResumeFetch?.id == fetch.id { cloudHistoryResumeFetch = nil }
@@ -1203,7 +1214,8 @@ extension VideoDetailViewModel {
         if finishedInTime {
             let history = await task.value
             guard let history, !Task.isCancelled, playURLLoadStartTime == loadStartedAt,
-                (evictedNavigationIntent != nil) == hadEvictedIntent,
+                (currentEvictedNavigationIntent != nil) == hadEvictedIntent,
+                !(hadEvictedIntent && pendingNavigationResumeTime != nil),
                 canApplyCloudHistoryResume(identity: fetch.identity, currentCID: currentCID, bvid: bvid),
                 canUseHistoryProgress(lastPlayCID: history.lastPlayCid, currentCID: currentCID,
                     allowsCIDRedirect: allowsCIDRedirect)
@@ -1221,8 +1233,9 @@ extension VideoDetailViewModel {
                 "cloudHistoryResumeDeferred graceMs=\(grace / 1_000_000) aid=\(aid, privacy: .public)")
             Task { @MainActor [weak self] in
                 let history = await task.value
-                guard let self, !hasExactNavigationResume, self.playURLLoadStartTime == loadStartedAt,
-                      hadEvictedIntent || self.evictedNavigationIntent == nil else { return }
+                guard let self, self.playURLLoadStartTime == loadStartedAt,
+                      !(hadEvictedIntent && self.pendingNavigationResumeTime != nil),
+                      hadEvictedIntent || !self.hasEvictedNavigationPage else { return }
                 self.applyLateCloudHistory(history, identity: fetch.identity, currentCID: currentCID, bvid: bvid,
                     allowsCIDRedirect: allowsCIDRedirect)
             }
@@ -1235,7 +1248,7 @@ extension VideoDetailViewModel {
     func applyLateCloudHistory(_ history: VideoHistoryProgress?, identity: CloudHistoryReadIdentity,
         currentCID: Int, bvid: String, allowsCIDRedirect: Bool = true
     ) {
-        let allowsCIDRedirect = allowsCIDRedirect && evictedNavigationIntent == nil
+        let allowsCIDRedirect = allowsCIDRedirect && !hasEvictedNavigationPage
         guard let history, canApplyCloudHistoryResume(identity: identity, currentCID: currentCID, bvid: bvid),
               canUseHistoryProgress(lastPlayCID: history.lastPlayCid, currentCID: currentCID,
                   allowsCIDRedirect: allowsCIDRedirect) else {
@@ -1256,7 +1269,7 @@ extension VideoDetailViewModel {
                     guard let self, self.playURLLoadStartTime == loadStartedAt,
                         self.canApplyCloudHistoryResume(identity: identity, currentCID: targetCID, bvid: bvid)
                     else { return }
-                    await self.loadPlayURL()
+                    await self.loadPlayURL(entryIntent: .historyContinuation)
                 }
             }
             return
@@ -1388,9 +1401,10 @@ extension VideoDetailViewModel {
 
     func applyPlayerForLoadedPlayURL(resumeTime: TimeInterval?) {
         guard let request = PlaybackRecoveryLoad.request else {
+            let staleEvictedAccount = hasEvictedNavigationPage && currentEvictedNavigationIntent == nil
             let navigationReturn = consumePendingNavigationReturnState()
             updateStablePlayerViewModelIfNeeded(
-                resumeTimeOverride: navigationReturn.resumeTime ?? resumeTime,
+                resumeTimeOverride: navigationReturn.resumeTime ?? resumeTime ?? (staleEvictedAccount ? 0 : nil),
                 shouldResumePlayback: navigationReturn.shouldResumePlayback,
                 playbackRateOverride: navigationReturn.playbackRate)
             return

@@ -1108,6 +1108,10 @@ extension VideoDetailViewModel {
         if best > 0.25 { return best }
         return currentPositionIsKnown ? 0 : nil
     }
+    var hasEvictedNavigationPage: Bool {
+        guard let intent = evictedNavigationIntent else { return false }
+        return intent.bvid == detail.bvid && intent.cid == selectedCID
+    }
     var currentEvictedNavigationIntent: EvictedNavigationPlaybackIntent? {
         guard let intent = evictedNavigationIntent,
               intent.matchesPage(bvid: detail.bvid, cid: selectedCID, scope: currentPlaybackSourceContextScope())

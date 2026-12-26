@@ -140,7 +140,7 @@ actor VideoPreloadCenter {
     private var codecKey = VideoCodecPreference.stored().rawValue
     private var audioPolicy = PlaybackAudioURLPolicy.stored()
     private var protocolKey = PlaybackCDNRouteHealthScope.current().protocolFamily
-    private var speculativeCandidate: (bvid: String, pressed: Bool, startedAt: Date, owner: UUID?)?
+    private var speculativeCandidate: (bvid: String, intent: PlaybackEntryIntent, startedAt: Date, owner: UUID?)?
     private var speculationPressureUntil: Date?
     private var detailCache: [String: CachedVideoDetail] = [:]
     private var relatedEarlyPlayURLPrefetchTraces: [String: RelatedPlaybackEarlyPlayURLPrefetchTrace] = [:]
@@ -233,7 +233,8 @@ actor VideoPreloadCenter {
 
     func admitRootPlaybackDemand(_ video: VideoItem, api: BiliAPIClient, preferredQuality: Int?,
         cdnPreference: PlaybackCDNPreference, historyRequest: CloudHistoryReadRequest?,
-        accountScope: String, lease: RootPlaybackDemandFence.Lease) {
+        accountScope: String, lease: RootPlaybackDemandFence.Lease, source: String = "manual") {
+        let intent = PlaybackEntryIntent.confirmedDemand
         lease.performIfCurrent {
             guard admissionScope(for: accountScope, cdnPreference: cdnPreference) != nil else { return }
             updatePlaybackPreferences(preferredQuality: preferredQuality, cdnPreference: cdnPreference,
@@ -243,8 +244,8 @@ actor VideoPreloadCenter {
                 prefetchCloudHistoryProgress(aid: aid, request: historyRequest, api: api)
             }
             preloadPlayInfo(video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
-                priority: .userInitiated, warmsMedia: true, mediaWarmupMode: .full, mediaWarmupDelay: 0,
-                preloadSource: "manual", expectedAccountScope: accountScope, rootDemandLease: lease)
+                priority: intent.priority, warmsMedia: intent.warmsMedia, mediaWarmupMode: .full, mediaWarmupDelay: 0,
+                preloadSource: source, expectedAccountScope: accountScope, rootDemandLease: lease)
         }
     }
 
@@ -253,9 +254,10 @@ actor VideoPreloadCenter {
     // or cancel the demand owner's work. One ordinary candidate at a time.
     func preloadSpeculativeStartup(_ video: VideoItem, api: BiliAPIClient,
         preferredQuality: Int?, cdnPreference: PlaybackCDNPreference,
-        pressed: Bool, expectedAccountScope: String?, source: String, relatedPrefetchID: String? = nil,
+        intent: PlaybackEntryIntent, expectedAccountScope: String?, source: String, relatedPrefetchID: String? = nil,
         speculationOwner: UUID? = nil) async {
-        guard !Task.isCancelled, !video.bvid.isEmpty, !video.bvid.hasPrefix("av"), !video.isPGCEpisode else { return }
+        guard intent.isSpeculative, !Task.isCancelled, !video.bvid.isEmpty,
+              !video.bvid.hasPrefix("av"), !video.isPGCEpisode else { return }
         let live = await MainActor.run {
             (PlaybackAccountScopeIdentity.make(libraryStore: api.libraryStore, sessionStore: api.sessionStore),
                 api.libraryStore.effectivePlaybackCDNPreference.cacheKey, UIApplication.shared.applicationState == .active,
@@ -273,20 +275,20 @@ actor VideoPreloadCenter {
             focusedOther: !shouldAllowPreload(bvid: video.bvid, priority: .utility),
             pressureUntil: speculationPressureUntil, now: now) else { return }
         if let existing = speculativeCandidate, existing.bvid != video.bvid {
-            guard StartupSpeculationPolicy.mayReplace(currentIsPressed: existing.pressed,
-                nextIsPressed: pressed, currentAge: now.timeIntervalSince(existing.startedAt)) else { return }
+            guard StartupSpeculationPolicy.mayReplace(currentIsPressed: existing.intent.isPressed,
+                nextIsPressed: intent.isPressed, currentAge: now.timeIntervalSince(existing.startedAt)) else { return }
             cancelOrdinarySpeculation(for: existing.bvid)
         }
-        if speculativeCandidate?.bvid != video.bvid || (pressed && speculativeCandidate?.pressed != true) {
-            speculativeCandidate = (video.bvid, pressed, now, speculationOwner)
+        if speculativeCandidate?.bvid != video.bvid || (intent.isPressed && speculativeCandidate?.intent.isPressed != true) {
+            speculativeCandidate = (video.bvid, intent, now, speculationOwner)
         } else if let existing = speculativeCandidate {
             // The same candidate has a new visible owner; retain its in-flight fetch.
-            speculativeCandidate = (existing.bvid, existing.pressed, existing.startedAt, speculationOwner)
+            speculativeCandidate = (existing.bvid, existing.intent, existing.startedAt, speculationOwner)
         }
         // Known CID: PlayURL and metadata can proceed together. Unknown CID:
         // existing detail owner resolves it once, then starts the same PlayURL path.
         preloadPlayInfo(video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
-            priority: .utility, warmsMedia: false, mediaWarmupMode: .routePlanOnly,
+            priority: intent.priority, warmsMedia: intent.warmsMedia, mediaWarmupMode: .routePlanOnly,
             relatedPrefetchID: relatedPrefetchID, preloadSource: source, expectedAccountScope: expectedAccountScope)
         if video.cid != nil {
             Task(priority: .utility) {

@@ -457,7 +457,7 @@ private struct VideoDetailRelatedRow: View, Equatable {
         #endif
         await VideoPreloadCenter.shared.preloadSpeculativeStartup(
             video, api: api, preferredQuality: preferredQuality,
-            cdnPreference: runtimeSettings.effectivePlaybackCDNPreference, pressed: false,
+            cdnPreference: runtimeSettings.effectivePlaybackCDNPreference, intent: .visibleCandidate,
             expectedAccountScope: PlaybackAccountScopeIdentity.make(libraryStore: api.libraryStore, sessionStore: api.sessionStore),
             source: "relatedRow", relatedPrefetchID: relatedPrefetchID)
     }

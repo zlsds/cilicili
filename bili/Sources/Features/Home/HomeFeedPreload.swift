@@ -258,7 +258,7 @@ struct HomeFeedImageLookaheadRequest: Equatable {
                 guard !Task.isCancelled else { return }
                 await VideoPreloadCenter.shared.preloadSpeculativeStartup(
                     video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
-                    pressed: false, expectedAccountScope: accountScope, source: "homeInitial")
+                    intent: .visibleCandidate, expectedAccountScope: accountScope, source: "homeInitial")
                 if index < candidates.count - 1 { try? await Task.sleep(nanoseconds: 280_000_000) }
             }
         }
@@ -287,6 +287,8 @@ struct HomeFeedImageLookaheadRequest: Equatable {
     private var stableVisibleFeedRootBVID = ""
     private var latestContext: HomeFeedPreloadContext?
     private var speculativeOwner = UUID()
+    // Only standalone navigation owns this admission. RootTab owns its routed taps.
+    private let localPlaybackDemandGate = RecentPlaybackPreloadGate()
     private let sourcePrefix: String
     private var unconfirmedPressTask: Task<Void, Never>?
     private(set) var isPaused: Bool
@@ -321,6 +323,7 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         // The view rechecks active/path/scope before resuming.
     }
     func resumeVisiblePreloadIfNeeded(context: HomeFeedPreloadContext? = nil) {
+        localPlaybackDemandGate.cancelAdmission()
         isPaused = false
         if let context {
             latestContext = context
@@ -328,7 +331,10 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         guard let activeContext = context ?? latestContext else { return }
         scheduleStableVisiblePreload(context: activeContext)
     }
-    func beginPressedPreloadIfNeeded(for video: VideoItem, context: HomeFeedPreloadContext, confirmed: Bool = false) {
+    func beginPressedPreloadIfNeeded(for video: VideoItem, context: HomeFeedPreloadContext,
+        intent: PlaybackEntryIntent = .pressedCandidate) {
+        guard intent != .visibleCandidate else { return }
+        let confirmed = !intent.isSpeculative
         let bvid = video.bvid
         guard !bvid.isEmpty, !bvid.hasPrefix("av"), confirmed || !isPaused else { return }
         let now = CACurrentMediaTime()
@@ -347,26 +353,24 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             libraryStore: context.api.libraryStore, sessionStore: context.api.sessionStore)
         let owner = speculativeOwner
         let prefix = sourcePrefix
-        let job = Task(priority: confirmed ? .userInitiated : .utility) {
-            guard !Task.isCancelled else { return }
-            if confirmed {
-                await VideoPreloadCenter.shared.updatePlaybackPreferences(
+        if confirmed {
+            let identity = RootPlaybackDemandFence.Identity(bvid: bvid, cid: video.cid,
+                accountScope: accountScope, quality: context.preferredQuality, cdnKey: context.cdnPreference.cacheKey)
+            let historyRequest = context.api.cloudHistoryReadRequest()
+            _ = localPlaybackDemandGate.admit(identity: identity) { lease in
+                await VideoPreloadCenter.shared.admitRootPlaybackDemand(video, api: context.api,
                     preferredQuality: context.preferredQuality, cdnPreference: context.cdnPreference,
-                    expectedAccountScope: accountScope)
-                await VideoPreloadCenter.shared.prioritizePlayback(for: video, expectedAccountScope: accountScope)
-                await VideoPreloadCenter.shared.preloadPlayInfo(video, api: context.api,
-                    preferredQuality: context.preferredQuality, cdnPreference: context.cdnPreference,
-                    priority: .userInitiated, warmsMedia: true, mediaWarmupDelay: 0,
-                    preloadSource: "\(prefix)Commit", expectedAccountScope: accountScope)
-            } else {
+                    historyRequest: historyRequest, accountScope: accountScope, lease: lease,
+                    source: "\(prefix)Commit")
+            }
+        } else {
+            unconfirmedPressTask?.cancel()
+            unconfirmedPressTask = Task(priority: intent.priority) {
+                guard !Task.isCancelled else { return }
                 await VideoPreloadCenter.shared.preloadSpeculativeStartup(video, api: context.api,
                     preferredQuality: context.preferredQuality, cdnPreference: context.cdnPreference,
-                    pressed: true, expectedAccountScope: accountScope, source: "\(prefix)Press", speculationOwner: owner)
+                    intent: intent, expectedAccountScope: accountScope, source: "\(prefix)Press", speculationOwner: owner)
             }
-        }
-        if !confirmed {
-            unconfirmedPressTask?.cancel()
-            unconfirmedPressTask = job
         }
     }
     func recordVisibleCard(_ video: VideoItem, index: Int, context: HomeFeedPreloadContext) {
@@ -456,7 +460,7 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             guard self.stableVisibleBudget.record(candidateBVID) else { return }
             await VideoPreloadCenter.shared.preloadSpeculativeStartup(
                 candidate.video, api: context.api, preferredQuality: context.preferredQuality,
-                cdnPreference: context.cdnPreference, pressed: false, expectedAccountScope: accountScope,
+                cdnPreference: context.cdnPreference, intent: .visibleCandidate, expectedAccountScope: accountScope,
                 source: "\(prefix)Visible", speculationOwner: owner)
         }
     }

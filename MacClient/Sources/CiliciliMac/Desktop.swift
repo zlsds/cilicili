@@ -830,16 +830,16 @@ enum MacPlaybackDiagLogger{
     let catalog = DesktopCatalog.shared
     private var startupHoverTask:Task<Void,Never>?
     private var startupHoverID:String?
-    func prepareCardStartup(_ movie:Movie,pressed:Bool){
+    func prepareCardStartup(_ movie:Movie,intent:PlaybackEntryIntent){
         // During current-source startup the active playback owns resources.
-        guard NSApp.isActive,!loadingPlayback, current?.bvid != movie.bvid else{return}
+        guard intent.isSpeculative,NSApp.isActive,!loadingPlayback, current?.bvid != movie.bvid else{return}
         startupHoverTask?.cancel();startupHoverTask=nil;startupHoverID=nil
-        if pressed{catalog.prewarmStartup(movie);return}
+        if intent.isPressed{catalog.prewarmStartup(movie,intent:intent);return}
         startupHoverID=movie.bvid
-        startupHoverTask=Task(priority:.utility){[weak self] in
+        startupHoverTask=Task(priority:intent.priority){[weak self] in
             do{try await Task.sleep(nanoseconds:350_000_000)}catch{return}
             guard let self,!Task.isCancelled,NSApp.isActive,self.startupHoverID==movie.bvid,!self.loadingPlayback else{return}
-            self.catalog.prewarmStartup(movie)
+            self.catalog.prewarmStartup(movie,intent:intent)
         }
     }
     func endCardStartupHover(_ movie:Movie){
@@ -1296,7 +1296,7 @@ enum MacPlaybackDiagLogger{
         let auth=catalog.snapshot()
         let historyReadScope=(resume || accountResume != nil) ? catalog.snapshot(.historyRead) : nil
         historyWriteScope=localHistory.writeScope
-        loadTask = Task { [weak self, catalog] in
+        loadTask = Task(priority: PlaybackEntryIntent.confirmedDemand.priority) { [weak self, catalog] in
             do {
                 await closing?.value
                 try Task.checkCancellation()
@@ -1689,7 +1689,7 @@ struct BrowserWindow: View {
                                     #endif
                                     guard let archive=item.archive?.asVideoItem(author:item.author) ?? item.original?.archive?.asVideoItem(author:item.original?.author) else{return}
                                     let movie=Movie(archive)
-                                    if hovering { state.prepareCardStartup(movie,pressed:false) }
+                                    if hovering { state.prepareCardStartup(movie,intent:.visibleCandidate) }
                                     else { state.endCardStartupHover(movie) }
                                 }
                             }
@@ -1726,11 +1726,11 @@ struct BrowserWindow: View {
                             state.open(m,resume:state.section == .history,userTap:state.section != .history)
                         }label:{DesktopFeedCard(movie:m)}
                             .buttonStyle(MacStartupIntentButtonStyle {
-                                if state.section != .history { state.prepareCardStartup(m,pressed:true) }
+                                if state.section != .history { state.prepareCardStartup(m,intent:.pressedCandidate) }
                             })
                             .onHover { hovering in
                                 if state.section != .history {
-                                    if hovering { state.prepareCardStartup(m,pressed:false) }
+                                    if hovering { state.prepareCardStartup(m,intent:.visibleCandidate) }
                                     else { state.endCardStartupHover(m) }
                                 }
                             }.accessibilityLabel(m.title + "，" + (m.owner?.name ?? ""))
@@ -2349,9 +2349,9 @@ struct BrowserWindow: View {
                 ForEach(state.related) { movie in
                     Button { state.open(movie,userTap:true) } label: {
                         DesktopFeedCard(movie: movie)
-                    }.buttonStyle(MacStartupIntentButtonStyle { state.prepareCardStartup(movie,pressed:true) })
+                    }.buttonStyle(MacStartupIntentButtonStyle { state.prepareCardStartup(movie,intent:.pressedCandidate) })
                         .onHover { hovering in
-                            if hovering { state.prepareCardStartup(movie,pressed:false) }
+                            if hovering { state.prepareCardStartup(movie,intent:.visibleCandidate) }
                             else { state.endCardStartupHover(movie) }
                         }.accessibilityLabel(movie.title)
                 }

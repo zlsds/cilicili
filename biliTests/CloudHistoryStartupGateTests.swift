@@ -216,8 +216,8 @@ import XCTest
         let identity = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
         let history = try makeHistory(progress: 300, cid: 88)
 
-        for source in ["cache", "memoryPlayableCacheAfterNetworkFailure"] {
-            let aid = Int.random(in: 1_000_000...9_000_000)
+        for (index, source) in ["cache", "memoryPlayableCacheAfterNetworkFailure"].enumerated() {
+            let aid = 910_000 + index
             let vm = try makeDetailVM(api: api, aid: aid, cid: 88, secondCID: 99)
             vm.selectedCID = 99
             vm.markRelatedVideoNavigation()
@@ -229,9 +229,9 @@ import XCTest
             _ = await VideoPreloadCenter.shared.cloudHistoryProgress(for: aid, identity: identity,
                 isCurrent: { api.cloudHistoryReadRequest()?.identity == identity }, fetch: { history })
 
-            let applied = await vm.applyPlayURLData(data, cid: 99, page: 2, source: source,
+            let applied = await vm.applyPlayURLDataResult(data, cid: 99, page: 2, source: source,
                 allowsHistoryCIDRedirect: false)
-            XCTAssertTrue(applied, source)
+            XCTAssertEqual(applied, .failed, source)
             XCTAssertEqual(vm.selectedCID, 99, source)
             XCTAssertNil(vm.pendingPlaybackHistoryResumeTime, source)
             XCTAssertNil(vm.pendingPlaybackHistoryResumeCID, source)
@@ -244,6 +244,84 @@ import XCTest
             XCTAssertNil(vm.pendingPlaybackHistoryResumeTime, source)
             XCTAssertNil(vm.pendingPlaybackHistoryResumeCID, source)
         }
+    }
+
+    func testCanUseHistoryProgressRejectsUnknownCIDAndAcceptsZeroCID() throws {
+        let api = try makeAPI(blocksNetwork: true)
+        let vm = try makeDetailVM(api: api, aid: 910_100, cid: 88, secondCID: 99)
+
+        XCTAssertTrue(vm.canUseHistoryProgress(lastPlayCID: nil, currentCID: 88, allowsCIDRedirect: false))
+        XCTAssertTrue(vm.canUseHistoryProgress(lastPlayCID: 0, currentCID: 88, allowsCIDRedirect: false))
+        XCTAssertTrue(vm.canUseHistoryProgress(lastPlayCID: 88, currentCID: 88, allowsCIDRedirect: false))
+        XCTAssertFalse(vm.canUseHistoryProgress(lastPlayCID: 99, currentCID: 88, allowsCIDRedirect: false))
+        XCTAssertTrue(vm.canUseHistoryProgress(lastPlayCID: 99, currentCID: 88, allowsCIDRedirect: true))
+        XCTAssertFalse(vm.canUseHistoryProgress(lastPlayCID: 777, currentCID: 88, allowsCIDRedirect: true))
+        XCTAssertFalse(vm.canUseHistoryProgress(lastPlayCID: 777, currentCID: 88, allowsCIDRedirect: false))
+    }
+
+    func testExactNavigationResumeBlocksFastCloudHistoryOverride() async throws {
+        let api = try makeAPI(blocksNetwork: true)
+        let identity = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
+        let aid = 910_101
+        let vm = try makeDetailVM(api: api, aid: aid, cid: 88, secondCID: 99)
+        vm.selectedCID = 99
+        vm.markRelatedVideoNavigation()
+        vm.pendingNavigationResumeTime = 42
+        vm.evictSuspendedPlayerForDeepNavigationStack()
+        vm.isAwaitingRelatedVideoReturnPlayback = false
+        let history = try makeHistory(progress: 300, cid: 99)
+        _ = await VideoPreloadCenter.shared.cloudHistoryProgress(for: aid, identity: identity,
+            isCurrent: { api.cloudHistoryReadRequest()?.identity == identity }, fetch: { history })
+
+        let redirected = await vm.prepareHistoryResumeBeforeApplyingPlayURL(
+            emptyPlayURLData(), cid: 99, allowsCIDRedirect: false)
+        XCTAssertFalse(redirected)
+        XCTAssertNil(vm.pendingPlaybackHistoryResumeTime)
+        XCTAssertEqual(vm.pendingNavigationResumeTime, 42)
+    }
+
+    func testStaleEvictedIntentFromOldAccountKeepsPageButDropsOldResume() async throws {
+        let api = try makeAPI(blocksNetwork: true)
+        let aid = 910_102
+        let vm = try makeDetailVM(api: api, aid: aid, cid: 88, secondCID: 99)
+        vm.selectedCID = 99
+        vm.markRelatedVideoNavigation()
+        vm.pendingNavigationResumeTime = 18
+        vm.evictSuspendedPlayerForDeepNavigationStack()
+        vm.isAwaitingRelatedVideoReturnPlayback = false
+
+        try api.sessionStore.saveLoginCookies(loginCookies(mid: 222))
+        let newIdentity = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
+        let history = try makeHistory(progress: 300, cid: 88)
+        _ = await VideoPreloadCenter.shared.cloudHistoryProgress(for: aid, identity: newIdentity,
+            isCurrent: { api.cloudHistoryReadRequest()?.identity == newIdentity }, fetch: { history })
+
+        let redirected = await vm.prepareHistoryResumeBeforeApplyingPlayURL(
+            emptyPlayURLData(), cid: 99, allowsCIDRedirect: true)
+        XCTAssertFalse(redirected)
+        XCTAssertEqual(vm.selectedCID, 99)
+        XCTAssertTrue(vm.hasEvictedNavigationPage)
+        XCTAssertNil(vm.currentEvictedNavigationIntent)
+        XCTAssertNil(vm.pendingPlaybackHistoryResumeCID)
+        XCTAssertNil(vm.pendingPlaybackHistoryResumeTime)
+    }
+
+    func testApplyPlayURLDataReturnsRedirectedResultOnHistoryCIDRedirect() async throws {
+        let api = try makeAPI(blocksNetwork: true)
+        let identity = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
+        let aid = 910_103
+        let vm = try makeDetailVM(api: api, aid: aid, cid: 88, secondCID: 99)
+        let history = try makeHistory(progress: 300, cid: 99)
+        _ = await VideoPreloadCenter.shared.cloudHistoryProgress(for: aid, identity: identity,
+            isCurrent: { api.cloudHistoryReadRequest()?.identity == identity }, fetch: { history })
+        let data = PlayURLData(code: 0, message: nil, durl: [], dash: nil, quality: 80, acceptQuality: [80],
+            acceptDescription: nil, supportFormats: [], lastPlayTime: 300, lastPlayCID: 99)
+
+        let result = await vm.applyPlayURLDataResult(data, cid: 88, page: 1, source: "cache",
+            allowsHistoryCIDRedirect: true)
+        XCTAssertEqual(result, .redirected)
+        XCTAssertEqual(vm.selectedCID, 99)
+        XCTAssertNil(vm.currentPlayURLData)
     }
 
     func testOldAccountPlayURLCannotCommitOrEnterNewAccountCache() async throws {
@@ -264,9 +342,9 @@ import XCTest
         let newScope = vm.currentPlaybackSourceContextScope()
         XCTAssertNotEqual(newScope.accountScope, oldScope.accountScope)
         let newToken = await center.currentScopeToken(accountScope: newScope.accountScope)
-        let applied = await vm.applyPlayURLData(data, cid: 99, page: 2, source: "network",
+        let applied = await vm.applyPlayURLDataResult(data, cid: 99, page: 2, source: "network",
             skipsHistoryResumeCheck: true, capturedContextScope: oldScope)
-        XCTAssertFalse(applied)
+        XCTAssertEqual(applied, .discarded)
         XCTAssertNil(vm.currentPlayURLData)
         XCTAssertNil(vm.selectedPlayVariant)
         XCTAssertNil(vm.stablePlayerViewModel)

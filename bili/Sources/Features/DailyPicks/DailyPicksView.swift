@@ -378,7 +378,7 @@ struct DailyPicksView: View {
                     select(video)
                 } else {
                     preloader.beginPressedPreloadIfNeeded(for: video,
-                        context: HomeFeedPreloadContext.current(from: dependencies), confirmed: true)
+                        context: HomeFeedPreloadContext.current(from: dependencies), intent: .confirmedDemand)
                     detailPath.append(video)
                 }
             },
@@ -879,7 +879,7 @@ struct DailyPicksView: View {
         Haptics.light()
         viewModel.markVideoOpened(route.startVideo)
         actionStore.preload.pauseVisiblePreload(preserving: route.startVideo.bvid)
-        actionStore.preload.beginPressedPreloadIfNeeded(for: route.startVideo, context: preloadContext, confirmed: true)
+        actionStore.preload.beginPressedPreloadIfNeeded(for: route.startVideo, context: preloadContext, intent: .confirmedDemand)
         detailPath.append(route)
     }
 }

@@ -500,10 +500,8 @@ extension UIApplication {
     var backgroundTasks = [UUID: Task<Void, Never>]()
     var pageLoadingTask, detailLoadingTask, playVariantSwitchTask, commentsLoadingTask, commentMediaPrefetchTask: Task<Void, Never>?
     var pageLoadingToken, detailLoadingToken, commentsLoadingToken, playVariantSwitchToken: UUID?
-    var startupPlayURLTask: Task<PlayURLData, Error>?
-    var startupPlayURLTaskKey: String?
-    var startupPlayURLTaskOwnerScope: PlaybackSourceContextScope?
-    var startupPlayURLRequestLease: StartupPlayURLRequestLease?
+    var playURLLoadCoordinator = PlayURLLoadCoordinator()
+    var startupPlayURLRequest: StartupPlayURLRequest?
     var startupPlayURLGeneration = 0
     nonisolated struct CloudHistoryResumeFetch: Sendable {
         let id = UUID()
@@ -641,8 +639,7 @@ extension UIApplication {
         detailLoadingTask?.cancel()
         playVariantSwitchTask?.cancel()
         commentsLoadingTask?.cancel()
-        startupPlayURLRequestLease?.invalidate()
-        startupPlayURLTask?.cancel()
+        startupPlayURLRequest?.cancel()
         cloudHistoryResumeFetch?.task.cancel()
         hlsRenditionPrebuildTask?.cancel()
         playbackRecoveryReloadTask?.cancel()
@@ -817,7 +814,7 @@ extension UIApplication {
                 playbackRateOverride: navigationReturn.playbackRate)
         } else if evictedNavigationIntent != nil, !playURLState.isLoading {
             // The original part is already selected; do not apply a cloud-history CID redirect.
-            await loadPlayURL(skipsHistoryRedirect: true)
+            await loadPlayURL(entryIntent: .evictedReturn)
         } else {
             await loadPlayURLIfNeeded()
         }

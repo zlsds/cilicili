@@ -1225,9 +1225,9 @@ struct RootTabView: View {
         let store = dependencies.libraryStore, api = dependencies.api
         let preferred = store.effectivePreferredVideoQuality, cdn = store.effectivePlaybackCDNPreference
         let accountScope = PlaybackAccountScopeIdentity.make(libraryStore: store, sessionStore: dependencies.sessionStore)
-        Task(priority: .utility) {
+        Task(priority: PlaybackEntryIntent.pressedCandidate.priority) {
             await VideoPreloadCenter.shared.preloadSpeculativeStartup(video, api: api,
-                preferredQuality: preferred, cdnPreference: cdn, pressed: true,
+                preferredQuality: preferred, cdnPreference: cdn, intent: .pressedCandidate,
                 expectedAccountScope: accountScope, source: "routePress")
         }
     }
@@ -1341,7 +1341,7 @@ struct RootTabView: View {
         let admission = fence.begin(identity)
         if !admission.isNew { return pending }
         pending?.cancel()
-        let task = Task.detached(priority: .userInitiated) {
+        let task = Task.detached(priority: PlaybackEntryIntent.confirmedDemand.priority) {
             guard !Task.isCancelled else { return }
             await operation(admission.lease)
         }

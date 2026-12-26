@@ -619,7 +619,11 @@ struct HomeFeedScreenContent: View {
                 StartupTapMeasurementLedger.shared.begin(bvid:video.bvid,cid:video.cid,source:"homeCard")
                 actionStore.preload.pauseVisiblePreload()
                 let liveContext = HomeFeedPreloadContext.current(from: dependencies)
-                actionStore.preload.beginPressedPreloadIfNeeded(for: video, context: liveContext, confirmed: true)
+                // The root callback already owns confirmed demand; standalone navigation admits locally.
+                if launchConfiguration.onVideoSelect == nil {
+                    actionStore.preload.beginPressedPreloadIfNeeded(for: video, context: liveContext,
+                        intent: .confirmedDemand)
+                }
                 viewModel.recordRecommendClick(video)
                 actionStore.mode.openDetail(
                     for: video, onVideoSelect: launchConfiguration.onVideoSelect,

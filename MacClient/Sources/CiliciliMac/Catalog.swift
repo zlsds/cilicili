@@ -901,8 +901,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     func cancelStartupWarmup(preserving bvid:String){
         for key in startupBroker.allKeys where key.bvid != bvid { startupBroker.remove(key) }
     }
-    func prewarmStartup(_ movie:Movie){
-        guard Self.watchPage(movie) != nil else{return}
+    func prewarmStartup(_ movie:Movie,intent:PlaybackEntryIntent){
+        guard intent.isSpeculative, Self.watchPage(movie) != nil else{return}
         let env=PlaybackEnvironment.current
         guard StartupSpeculationPolicy.allowsMetadata(wifi:env.networkClass == .wifi,
             lowPower:env.isLowPowerModeEnabled,thermal:env.isThermallyElevated,
@@ -914,7 +914,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         }
         cancelStartupWarmup()
         let id=UUID()
-        let task=Task(priority:.utility){[weak self] () throws -> StartupData in
+        let task=Task(priority:intent.priority){[weak self] () throws -> StartupData in
             guard let self else{throw CancellationError()}
             do{
                 let value=try await self.fetchStartupData(movie,selectedCID:nil,auth:auth,key:key)

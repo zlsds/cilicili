@@ -1,5 +1,26 @@
 import Foundation
 
+/// The entry signal, not the visible card's UI state, decides resource priority.
+/// Confirmed navigation alone may promote a request or warm media.
+nonisolated enum PlaybackEntryIntent: Equatable, Sendable {
+    case visibleCandidate, pressedCandidate, confirmedDemand
+    var isSpeculative: Bool { self != .confirmedDemand }
+    var isPressed: Bool { self == .pressedCandidate }
+    var priority: TaskPriority { isSpeculative ? .utility : .userInitiated }
+    var warmsMedia: Bool { !isSpeculative }
+}
+
+/// Logical playback entry is independent of speculation priority. Only a new
+/// open may follow another part's history; recovery/return preserve the page.
+nonisolated enum PlaybackLoadEntryIntent: Equatable, Sendable {
+    case newOpen, manualPage, evictedReturn, historyContinuation, recovery
+    var allowsHistoryCIDRedirect: Bool { self == .newOpen }
+    var allowsStartupCache: Bool { self != .recovery }
+    var allowsNetworkFailureCacheFallback: Bool { self != .recovery }
+    var resetsStartupTiming: Bool { self != .evictedReturn && self != .historyContinuation }
+    var startMessage: String { self == .recovery ? "start recovery" : "start" }
+}
+
 nonisolated struct StartupPlayURLLookupIdentity: Hashable, Sendable {
     let bvid: String
     let cid: Int

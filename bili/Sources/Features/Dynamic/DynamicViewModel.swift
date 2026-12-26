@@ -341,7 +341,7 @@ private struct DynamicImageLookaheadRequest: Equatable {
             libraryStore: libraryStore, sessionStore: api.sessionStore)
         Task(priority: .utility) {
             await VideoPreloadCenter.shared.preloadSpeculativeStartup(video, api: api,
-                preferredQuality: preferredQuality, cdnPreference: cdnPreference, pressed: true,
+                preferredQuality: preferredQuality, cdnPreference: cdnPreference, intent: .pressedCandidate,
                 expectedAccountScope: accountScope, source: "dynamicPress")
         }
     }
@@ -549,7 +549,7 @@ private struct DynamicImageLookaheadRequest: Equatable {
                 expectedAccountScope: accountScope)
             guard let candidate = candidates.first else { return }
             await VideoPreloadCenter.shared.preloadSpeculativeStartup(candidate, api: api,
-                preferredQuality: preferredQuality, cdnPreference: cdnPreference, pressed: false,
+                preferredQuality: preferredQuality, cdnPreference: cdnPreference, intent: .visibleCandidate,
                 expectedAccountScope: accountScope, source: "dynamicVisible")
         }
     }
