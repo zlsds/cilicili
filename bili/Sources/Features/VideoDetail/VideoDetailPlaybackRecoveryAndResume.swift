@@ -1118,6 +1118,7 @@ extension VideoDetailViewModel {
         _ data: PlayURLData, cid: Int, allowsCIDRedirect: Bool = true
     ) async -> Bool {
         guard stablePlayerViewModel == nil, playbackOptions.resumesPlaybackHistory else { return false }
+        let allowsCIDRedirect = allowsCIDRedirect && evictedNavigationIntent == nil
         discardPendingCloudHistoryIfStale()
         if VideoDetailPlaybackHistorySelectionPolicy.preservesManualPage(
             manuallySelectedCID: manuallySelectedPageCID, currentCID: cid)
@@ -1148,7 +1149,9 @@ extension VideoDetailViewModel {
             setPendingPlaybackHistoryResumeTime(resumeTime, cid: cid)
             return false
         }
-        if let resumeTime = data.resumeTime(duration: durationHint, minimumProgress: minimumProgress) {
+        if canUseHistoryProgress(lastPlayCID: data.lastPlayCID, currentCID: cid, allowsCIDRedirect: allowsCIDRedirect),
+           let resumeTime = data.resumeTime(duration: durationHint, minimumProgress: minimumProgress)
+        {
             setPendingPlaybackHistoryResumeTime(resumeTime, cid: cid)
             return false
         }
@@ -1177,7 +1180,11 @@ extension VideoDetailViewModel {
         if let converted = BiliVideoID.bvToAV(detail.bvid), converted > 0 { return converted }
         return nil
     }
-    private func prepareCloudHistoryResumeIfNeeded(currentCID: Int, allowsCIDRedirect: Bool = true) async {
+    private func canUseHistoryProgress(lastPlayCID: Int?, currentCID: Int, allowsCIDRedirect: Bool) -> Bool {
+        guard !allowsCIDRedirect, let lastPlayCID else { return true }
+        return lastPlayCID == currentCID
+    }
+    private func prepareCloudHistoryResumeIfNeeded(currentCID: Int, allowsCIDRedirect: Bool) async {
         guard manuallySelectedPageCID == nil, !didResolveCloudHistoryResume, let aid = resolvedCloudHistoryAID,
             let request = api.cloudHistoryReadRequest()
         else { return }
@@ -1186,24 +1193,27 @@ extension VideoDetailViewModel {
         didResolveCloudHistoryResume = true
         guard let fetch = cloudHistoryResumeFetch, fetch.aid == aid, fetch.identity == request.identity else { return }
         let task = fetch.task
+        let loadStartedAt = playURLLoadStartTime
+        let hadEvictedIntent = evictedNavigationIntent != nil
+        let hasExactNavigationResume = hadEvictedIntent && pendingNavigationResumeTime != nil
         let grace = PlaybackEnvironment.current.preferredCloudHistoryStartupGrace
         let finishedInTime = await PendingTaskDeadline.finishes(task, within: grace)
         if cloudHistoryResumeFetch?.id == fetch.id { cloudHistoryResumeFetch = nil }
+        guard playURLLoadStartTime == loadStartedAt else { return }
         if finishedInTime {
             let history = await task.value
-            guard let history, !Task.isCancelled,
-                canApplyCloudHistoryResume(identity: fetch.identity, currentCID: currentCID, bvid: bvid)
+            guard let history, !Task.isCancelled, playURLLoadStartTime == loadStartedAt,
+                (evictedNavigationIntent != nil) == hadEvictedIntent,
+                canApplyCloudHistoryResume(identity: fetch.identity, currentCID: currentCID, bvid: bvid),
+                canUseHistoryProgress(lastPlayCID: history.lastPlayCid, currentCID: currentCID,
+                    allowsCIDRedirect: allowsCIDRedirect)
             else { return }
-            let targetCID = allowsCIDRedirect ? (matchingHistoryCID(history.lastPlayCid) ?? currentCID) : currentCID
+            let targetCID = matchingHistoryCID(history.lastPlayCid) ?? currentCID
             if let resumeTime = history.resumeTime(
                 duration: detail.duration.map(TimeInterval.init),
                 minimumProgress: TimeInterval(libraryStore.playbackHistorySyncThresholdSeconds))
             {
-                if allowsCIDRedirect || matchingHistoryCID(history.lastPlayCid) == nil
-                    || matchingHistoryCID(history.lastPlayCid) == currentCID
-                {
-                    setPendingPlaybackHistoryResumeTime(resumeTime, cid: targetCID, cloudIdentity: fetch.identity)
-                }
+                setPendingPlaybackHistoryResumeTime(resumeTime, cid: targetCID, cloudIdentity: fetch.identity)
             }
             if allowsCIDRedirect, targetCID != currentCID { selectedCID = targetCID }
         } else {
@@ -1211,7 +1221,10 @@ extension VideoDetailViewModel {
                 "cloudHistoryResumeDeferred graceMs=\(grace / 1_000_000) aid=\(aid, privacy: .public)")
             Task { @MainActor [weak self] in
                 let history = await task.value
-                self?.applyLateCloudHistory(history, identity: request.identity, currentCID: currentCID, bvid: bvid)
+                guard let self, !hasExactNavigationResume, self.playURLLoadStartTime == loadStartedAt,
+                      hadEvictedIntent || self.evictedNavigationIntent == nil else { return }
+                self.applyLateCloudHistory(history, identity: fetch.identity, currentCID: currentCID, bvid: bvid,
+                    allowsCIDRedirect: allowsCIDRedirect)
             }
         }
     }
@@ -1220,12 +1233,16 @@ extension VideoDetailViewModel {
             && manuallySelectedPageCID == nil && api.cloudHistoryReadRequest()?.identity == identity
     }
     func applyLateCloudHistory(_ history: VideoHistoryProgress?, identity: CloudHistoryReadIdentity,
-        currentCID: Int, bvid: String
+        currentCID: Int, bvid: String, allowsCIDRedirect: Bool = true
     ) {
-        guard let history, canApplyCloudHistoryResume(identity: identity, currentCID: currentCID, bvid: bvid) else {
+        let allowsCIDRedirect = allowsCIDRedirect && evictedNavigationIntent == nil
+        guard let history, canApplyCloudHistoryResume(identity: identity, currentCID: currentCID, bvid: bvid),
+              canUseHistoryProgress(lastPlayCID: history.lastPlayCid, currentCID: currentCID,
+                  allowsCIDRedirect: allowsCIDRedirect) else {
             return
         }
         let targetCID = matchingHistoryCID(history.lastPlayCid) ?? currentCID
+        let loadStartedAt = playURLLoadStartTime
         let durationHint = detail.duration.map(TimeInterval.init)
         let resumeTime = history.resumeTime(
             duration: durationHint, minimumProgress: TimeInterval(libraryStore.playbackHistorySyncThresholdSeconds))
@@ -1233,10 +1250,10 @@ extension VideoDetailViewModel {
             if let resumeTime {
                 setPendingPlaybackHistoryResumeTime(resumeTime, cid: targetCID, cloudIdentity: identity)
             }
-            if targetCID != currentCID {
+            if allowsCIDRedirect, targetCID != currentCID {
                 selectedCID = targetCID
                 Task { @MainActor [weak self] in
-                    guard let self,
+                    guard let self, self.playURLLoadStartTime == loadStartedAt,
                         self.canApplyCloudHistoryResume(identity: identity, currentCID: targetCID, bvid: bvid)
                     else { return }
                     await self.loadPlayURL()
@@ -1257,6 +1274,7 @@ extension VideoDetailViewModel {
                 try? await Task.sleep(for: .milliseconds(50))
             }
             guard let self, let player, !player.isTerminated, self.stablePlayerViewModel === player,
+                self.playURLLoadStartTime == loadStartedAt,
                 self.canApplyCloudHistoryResume(identity: identity, currentCID: currentCID, bvid: bvid),
                 player.lastUserSeekAt == nil, player.currentTime < resumeTime
             else { return }

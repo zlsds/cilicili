@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 
 @testable import bili
@@ -210,17 +211,87 @@ import XCTest
         XCTAssertEqual(manual.selectedCID, 88)
         XCTAssertNil(manual.pendingPlaybackHistoryResumeTime)
     }
+    func testEvictedP2KeepsItsPartForCachedFallbackAndLateP1History() async throws {
+        let api = try makeAPI(blocksNetwork: true)
+        let identity = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
+        let history = try makeHistory(progress: 300, cid: 88)
+
+        for source in ["cache", "memoryPlayableCacheAfterNetworkFailure"] {
+            let aid = Int.random(in: 1_000_000...9_000_000)
+            let vm = try makeDetailVM(api: api, aid: aid, cid: 88, secondCID: 99)
+            vm.selectedCID = 99
+            vm.markRelatedVideoNavigation()
+            vm.pendingNavigationResumeTime = 18
+            vm.evictSuspendedPlayerForDeepNavigationStack()
+            vm.isAwaitingRelatedVideoReturnPlayback = false
+            let data = PlayURLData(code: 0, message: nil, durl: [], dash: nil, quality: 80, acceptQuality: [80],
+                acceptDescription: nil, supportFormats: [], lastPlayTime: 300, lastPlayCID: 88)
+            _ = await VideoPreloadCenter.shared.cloudHistoryProgress(for: aid, identity: identity,
+                isCurrent: { api.cloudHistoryReadRequest()?.identity == identity }, fetch: { history })
+
+            let applied = await vm.applyPlayURLData(data, cid: 99, page: 2, source: source,
+                allowsHistoryCIDRedirect: false)
+            XCTAssertTrue(applied, source)
+            XCTAssertEqual(vm.selectedCID, 99, source)
+            XCTAssertNil(vm.pendingPlaybackHistoryResumeTime, source)
+            XCTAssertNil(vm.pendingPlaybackHistoryResumeCID, source)
+            XCTAssertEqual(vm.consumePendingNavigationReturnState().resumeTime, 18, source)
+
+            // The delayed callback carries the return policy after the intent has been consumed.
+            vm.applyLateCloudHistory(history, identity: identity, currentCID: 99, bvid: vm.detail.bvid,
+                allowsCIDRedirect: false)
+            XCTAssertEqual(vm.selectedCID, 99, source)
+            XCTAssertNil(vm.pendingPlaybackHistoryResumeTime, source)
+            XCTAssertNil(vm.pendingPlaybackHistoryResumeCID, source)
+        }
+    }
+
+    func testOldAccountPlayURLCannotCommitOrEnterNewAccountCache() async throws {
+        let api = try makeAPI(blocksNetwork: true)
+        let vm = try makeDetailVM(api: api, aid: 506, cid: 88, secondCID: 99)
+        vm.selectedCID = 99
+        let bvid = vm.detail.bvid
+        let oldScope = vm.currentPlaybackSourceContextScope()
+        let center = VideoPreloadCenter()
+        let oldToken = await center.currentScopeToken(accountScope: oldScope.accountScope)
+        let data = PlayURLData(code: 0, message: nil,
+            durl: [.init(url: "https://upos-sz-mirrorcos.bilivideo.com/old-account.mp4", backupURL: nil)],
+            dash: nil, quality: 80, acceptQuality: [80], acceptDescription: nil, supportFormats: [],
+            lastPlayTime: nil, lastPlayCID: nil)
+        XCTAssertTrue(data.hasPlayableStreamPayload)
+
+        try api.sessionStore.saveLoginCookies(loginCookies(mid: 222))
+        let newScope = vm.currentPlaybackSourceContextScope()
+        XCTAssertNotEqual(newScope.accountScope, oldScope.accountScope)
+        let newToken = await center.currentScopeToken(accountScope: newScope.accountScope)
+        let applied = await vm.applyPlayURLData(data, cid: 99, page: 2, source: "network",
+            skipsHistoryResumeCheck: true, capturedContextScope: oldScope)
+        XCTAssertFalse(applied)
+        XCTAssertNil(vm.currentPlayURLData)
+        XCTAssertNil(vm.selectedPlayVariant)
+        XCTAssertNil(vm.stablePlayerViewModel)
+        XCTAssertEqual(vm.selectedCID, 99)
+
+        await center.store(data, bvid: bvid, cid: 99, page: 2, warmsMedia: false, scopeToken: oldToken)
+        let leaked = await center.cachedPlayURL(for: bvid, cid: 99, page: 2, scopeToken: newToken)
+        XCTAssertNil(leaked)
+        // Retry fixture: hold A's response, switch to B on P2, then release A. Expect one B/P2
+        // refetch. Switching again while B is held exhausts that retry and discards B's response.
+    }
+
     private func loginCookies(mid: Int) -> [String: String] {
         ["DedeUserID": String(mid), "SESSDATA": "history-test-session-\(mid)",
             "bili_jct": "history-test-csrf-\(mid)", "buvid3": "history-test-buvid"]
     }
-    private func makeAPI() throws -> BiliAPIClient {
+    private func makeAPI(blocksNetwork: Bool = false) throws -> BiliAPIClient {
         let name = "cc.bili.tests.cloud-history.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         let library = LibraryStore(userDefaults: defaults)
         let session = SessionStore(keychain: .inMemory(service: name))
         try session.saveLoginCookies(loginCookies(mid: 111))
-        return BiliAPIClient(session: URLSession(configuration: .ephemeral), sessionStore: session, libraryStore: library,
+        let configuration = URLSessionConfiguration.ephemeral
+        if blocksNetwork { configuration.protocolClasses = [CloudHistoryNoNetworkURLProtocol.self] }
+        return BiliAPIClient(session: URLSession(configuration: configuration), sessionStore: session, libraryStore: library,
             homeRecommendDiagnosticsStore: .shared)
     }
     private func makeDetailVM(api: BiliAPIClient, aid: Int, cid: Int, secondCID: Int? = nil) throws -> VideoDetailViewModel {
@@ -268,4 +339,11 @@ private actor HistoryResponseGate {
         response?.resume(returning: value)
         response = nil
     }
+}
+
+private final class CloudHistoryNoNetworkURLProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() { client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet)) }
+    override func stopLoading() {}
 }
