@@ -2,6 +2,14 @@
 
 更新于 2026-12-22（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-26 后端同源 Batch 1（Build 1104 基线）
+
+- **已实现**　隔离工作树 `/private/tmp/cili-1105-backend` 使用 detached HEAD。基线 `4ae0a80e`，本地代码提交 `ee6a955d`。合入 P0 请求作用域和 Patch A 共享选流。推荐请求和快照使用 `.main`；动态列表、UP 主筛选和关注目录使用 `.dynamicFeed`。Mac 选流读取现有偏好，默认 Wi-Fi 为 q112，受限网络为 q64。保留 HTTPS 准入，低档请求不会升档。
+- **已验证**　Swift 6 的 `RequestScopeIsolationChecks` 26/26、`RequestScopeChecks` 28/28、选流夹具 29/29。作用域夹具编译了本提交的 `SessionStore`，窗口和预热逻辑使用夹具模拟。Mac `ModelSmoke` 106/106，覆盖实际 `DesktopCatalog` 的离线请求取消和旧凭据拒绝。`swift test -j 4` 按包配置编译并通过 1/1。使用本机 Libmpv 头文件完成 Mac 原生分支类型检查。额外验证了 q112/q64 不写偏好和 Mac CDN 的 HTTPS 准入。
+- **基线比对**　`KeychainStore.inMemoryOnly` 守卫逐字一致。Mac 原生播放段只多传硬解偏好，Libmpv 后端只接收并使用该偏好。保留 `BackupProbeLease`、`deferredInitialPrimary`、`audioPrecheckTask` 早退取消、1.7 秒 abort、`initialExternalAudioOpen` 和 20 秒 `startupFileLoaded` 门禁。
+- **补丁**　`/private/tmp/cili-1105-backend-batch1.patch`，SHA-256 `6dca40a757559b788850b2bba011e0eb27f7ad7f4144b4ce5e77fbb00384103c`。用独立索引从 `4ae0a80e` 重放后，文件树与代码提交一致。
+- **待接入**　建议依次做 Mac 账号角色、目录和历史拆分（含 `/view` 与预热双凭据校验）→ shared-dynamic → shared-related V3 → Mac gRPC → CI provenance。本轮 iOS 仅做 Swift 语法检查。iOS 构建、真机和 Mac 原生播放待验证。
+
 ## 2026-12-22 播放器双指双击开关弹幕与自定义弹幕 SF Symbol 统一接入（Build 1079，分支 `feat/lilite-polish-and-core-upgrades`）
 
 - **改动范围**（基于 `2e028e6e` Build `1078`，合入 `cilicili-20261222-012327.patch` 14 文件，手动三方合并 `BiliPlayerSurfaceGestureLayer.swift` 完整保留 Build 1075 按需音量 HUD 抑制与 `PlayerDialHUDOverlay`，并修复 2 路独立 Gemini Helium High 审计及编译检查发现的问题，6 处目标同步升至 `2.2.3 (1079)`）：
