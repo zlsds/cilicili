@@ -1,0 +1,58 @@
+import Foundation
+
+/// One native launch phase, owned serially by WindowState. No runtime/Metal
+/// dependency; actual relay and task release stays with the window adapter.
+nonisolated struct MacNativeLaunchOwnership<Payload> {
+    enum RestingPhase { case idle, waitingForSurface, terminal }
+    private enum Phase {
+        case resting(RestingPhase), preparing(UUID), prepared(UUID, Payload), submitted(UUID), capturing(UUID)
+    }
+    private var phase: Phase = .resting(.idle)
+    var attempt: UUID? {
+        switch phase {
+        case .preparing(let id), .prepared(let id, _), .submitted(let id): return id
+        default: return nil
+        }
+    }
+    var submittedAttempt: UUID? {
+        if case .submitted(let id) = phase { return id }
+        return nil
+    }
+    var canStart: Bool {
+        switch phase {
+        case .resting(.terminal), .capturing: return false
+        default: return true
+        }
+    }
+    var waitingForSurface: Bool {
+        if case .resting(.waitingForSurface) = phase { return true }
+        return false
+    }
+    mutating func begin(_ id: UUID) -> Bool {
+        switch phase {
+        case .resting(.idle), .resting(.waitingForSurface):
+            phase = .preparing(id); return true
+        default: return false
+        }
+    }
+    mutating func prepare(_ payload: Payload, for id: UUID) -> Bool {
+        guard case .preparing(let owner) = phase, owner == id else { return false }
+        phase = .prepared(id, payload)
+        return true
+    }
+    mutating func take(for id: UUID, surfaceReady: Bool) -> Payload? {
+        guard surfaceReady, case .prepared(let owner, let payload) = phase, owner == id else { return nil }
+        phase = .submitted(id)
+        return payload
+    }
+    mutating func beginCapture() -> UUID? {
+        guard let owner = submittedAttempt else { return nil }
+        phase = .capturing(owner)
+        return owner
+    }
+    func ownsCapture(_ id: UUID) -> Bool {
+        guard case .capturing(let owner) = phase else { return false }
+        return owner == id
+    }
+    mutating func reset(to resting: RestingPhase) { phase = .resting(resting) }
+}

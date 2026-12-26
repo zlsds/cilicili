@@ -2,6 +2,12 @@
 
 更新于 2026-12-26（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-26 · 1112 源码集成（`feat/1112-refactor`）
+
+- **已合入**　基线 `814e3d91`。本节随集成提交记录 Mac 会话状态重构 V1、双端共享音频启动状态 V2 及测试夹具、弹幕并发限制 V1。Mac Audio HTTP Diag 与双端 Audio Readiness Wakeup V1 保留。共享源码软链接和 Mac 原生文件已在 provenance 合同登记。
+- **已验证**　6 个输入文件的 SHA-256 一致，补丁顺序应用且无需手工解冲突。10 个 Swift 路径通过 `xcrun swiftc -parse`（含 1 条软链接），provenance 6/6 通过。
+- **待验（`not measured`）**　完整编译、测试目标运行、设备与 Mac 实播均待另行验证。本轮停在源码集成，构建号仍为 `1111`。
+
 ## 2026-12-26 · `2.2.3 (1106)` 收口集成（分支 `release/1106-rc`）
 
 - **已合入范围**（基于 `d420ba64`，顺序合入 3 份补丁并接入 `MacClient/WIRING.md` 长按 `2×` 钩子）：

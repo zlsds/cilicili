@@ -762,3 +762,69 @@ final class ResourceLoadingServicesTests: XCTestCase {
             data: data, contentLength: Int64(data.count), mimeType: "video/mp4", isByteRangeAccessSupported: true)
     }
 }
+
+
+private actor DanmakuConcurrencyProbe {
+    private(set) var active = 0
+    private(set) var peak = 0
+    private(set) var entries = 0
+    func enter() { active += 1; peak = max(peak, active); entries += 1 }
+    func leave() { active -= 1 }
+    func occupied() -> Bool { active == 3 }
+}
+
+extension ResourceLoadingServicesTests {
+    func testDanmakuLimiterHandoffAndNewArrivalsDoNotExceedCap() async throws {
+        let limiter=ResourceRequestLimiter(), probe=DanmakuConcurrencyProbe()
+        try await withThrowingTaskGroup(of:Void.self) { group in
+            for i in 0..<150 {
+                group.addTask {
+                    if i%3==0 { try await Task.sleep(for:.milliseconds(1)) }
+                    try await limiter.runDanmaku {
+                        await probe.enter()
+                        await Task.yield()
+                        try? await Task.sleep(for:.milliseconds(1))
+                        await probe.leave()
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+        let peak=await probe.peak, entries=await probe.entries, active=await probe.active
+        XCTAssertLessThanOrEqual(peak,3)
+        XCTAssertEqual(entries,150)
+        XCTAssertEqual(active,0)
+    }
+
+    func testDanmakuLimiterCancelledQueuedTaskDoesNotEnterOperation() async throws {
+        let limiter=ResourceRequestLimiter(), probe=DanmakuConcurrencyProbe()
+        let holders=(0..<3).map { _ in Task {
+            try await limiter.runDanmaku {
+                await probe.enter()
+                do { try await Task.sleep(for:.seconds(10)) }
+                catch { await probe.leave(); throw error }
+                await probe.leave()
+            }
+        }}
+        defer { holders.forEach { $0.cancel() } }
+        let deadline=ContinuousClock.now.advanced(by:.seconds(2))
+        while !(await probe.occupied()) && ContinuousClock.now<deadline { await Task.yield() }
+        let occupied=await probe.occupied()
+        XCTAssertTrue(occupied)
+        let queued=Task {
+            try await limiter.runDanmaku { await probe.enter(); await probe.leave() }
+        }
+        // Ensure the task has a chance to reach the occupied limiter.
+        try await Task.sleep(for:.milliseconds(20))
+        queued.cancel()
+        // Releasing active operations via cancellation also tests permit recovery.
+        holders.forEach { $0.cancel() }
+        for task in holders { _ = await task.result }
+        let result=await queued.result
+        if case .success = result { XCTFail("Cancelled queued operation entered") }
+        try await limiter.runDanmaku { await probe.enter(); await probe.leave() }
+        let entries=await probe.entries, active=await probe.active
+        XCTAssertEqual(entries,4)
+        XCTAssertEqual(active,0)
+    }
+}

@@ -1638,16 +1638,42 @@ actor ResourceRequestLimiter {
     static let shared = ResourceRequestLimiter()
     private let maxConcurrentDanmakuLoads = 3
     private var activeDanmakuLoads = 0
-    private var danmakuWaiters: [CheckedContinuation<Void, Never>] = []
+    private var danmakuWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+
+    private func acquireDanmaku() async throws {
+        try Task.checkCancellation()
+        if activeDanmakuLoads < maxConcurrentDanmakuLoads {
+            activeDanmakuLoads += 1
+            return
+        }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled { continuation.resume(throwing: CancellationError()) }
+                else { danmakuWaiters.append((id, continuation)) }
+            }
+        } onCancel: {
+            Task { await self.cancelDanmakuWaiter(id) }
+        }
+    }
+
+    private func cancelDanmakuWaiter(_ id: UUID) {
+        guard let index = danmakuWaiters.firstIndex(where: { $0.id == id }) else { return }
+        danmakuWaiters.remove(at: index).continuation.resume(throwing: CancellationError())
+    }
+
+    private func releaseDanmaku() {
+        // Transfer the existing permit directly. New arrivals cannot claim the
+        // same permit while the resumed waiter is waiting for the actor.
+        if danmakuWaiters.isEmpty { activeDanmakuLoads -= 1 }
+        else { danmakuWaiters.removeFirst().continuation.resume() }
+    }
+
     func runDanmaku<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
-        if activeDanmakuLoads >= maxConcurrentDanmakuLoads {
-            await withCheckedContinuation { danmakuWaiters.append($0) }
-        }
-        activeDanmakuLoads += 1
-        defer {
-            activeDanmakuLoads = max(0, activeDanmakuLoads - 1)
-            if !danmakuWaiters.isEmpty { danmakuWaiters.removeFirst().resume() }
-        }
+        try await acquireDanmaku()
+        defer { releaseDanmaku() }
+        // The waiter may have been cancelled after acquiring / receiving a permit.
+        try Task.checkCancellation()
         return try await operation()
     }
 }

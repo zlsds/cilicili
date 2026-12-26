@@ -2,6 +2,51 @@ import XCTest
 @testable import CiliciliMac
 
 final class SharedPlaybackCoreTests: XCTestCase {
+
+    func testNativeLaunchOwnershipFencesPrepareSubmitAndCapture() {
+        var state=MacNativeLaunchOwnership<Int>()
+        let a=UUID(), b=UUID()
+        XCTAssertTrue(state.begin(a))
+        XCTAssertFalse(state.begin(b))
+        XCTAssertFalse(state.prepare(1,for:b))
+        XCTAssertTrue(state.prepare(2,for:a))
+        XCTAssertFalse(state.prepare(3,for:a))
+        XCTAssertNil(state.take(for:a,surfaceReady:false))
+        XCTAssertNil(state.take(for:b,surfaceReady:true))
+        XCTAssertEqual(state.take(for:a,surfaceReady:true),2)
+        XCTAssertNil(state.take(for:a,surfaceReady:true))
+        XCTAssertEqual(state.submittedAttempt,a)
+        XCTAssertEqual(state.beginCapture(),a)
+        XCTAssertNil(state.attempt)
+        XCTAssertFalse(state.canStart)
+        XCTAssertTrue(state.ownsCapture(a))
+        XCTAssertFalse(state.ownsCapture(b))
+        XCTAssertNil(state.beginCapture())
+        XCTAssertFalse(state.begin(b))
+        state.reset(to:.idle)
+        XCTAssertFalse(state.ownsCapture(a))
+        XCTAssertTrue(state.begin(b))
+        XCTAssertFalse(state.prepare(4,for:a))
+    }
+
+    func testNativeLaunchOwnershipWaitForSurfaceAndTerminalReattachment() {
+        var state=MacNativeLaunchOwnership<Int>()
+        let a=UUID(),b=UUID()
+        XCTAssertTrue(state.begin(a))
+        XCTAssertTrue(state.prepare(1,for:a))
+        state.reset(to:.waitingForSurface)
+        XCTAssertTrue(state.waitingForSurface)
+        XCTAssertNil(state.attempt)
+        XCTAssertTrue(state.canStart)
+        XCTAssertTrue(state.begin(b))
+        XCTAssertFalse(state.waitingForSurface)
+        XCTAssertFalse(state.prepare(2,for:a))
+        state.reset(to:.terminal)
+        XCTAssertFalse(state.canStart)
+        XCTAssertFalse(state.begin(a))
+        state.reset(to:.idle)
+        XCTAssertTrue(state.begin(a))
+    }
     private typealias Startup = SharedPlaybackStartupPolicy
     private typealias Refresh = SharedPlaybackRefreshPolicy
     private let now = Date(timeIntervalSince1970: 1_800_000_000)

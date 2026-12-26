@@ -1346,29 +1346,15 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var cacheObservationWorkItem: DispatchWorkItem?
         private var didScheduleAudioOutputSample = false
         private var audioOutputPauseFence: UInt64 = 0
-        private var audioRecoveryURL: String?
-        private var expectedAudioURL: String?
+        private var audioStartup = SharedAudioStartupState()
         private var recordedFailureAudioURL: String?
         private var audioRecoveryScope: PlaybackCDNRouteHealthScope?
-        private var lastAudioFailureReason: String?
         private var audioRecoveryEpoch: UInt64 = 0
-        private var audioRecoveryLoadStart: DispatchTime?
         private var audioStartupTrace:MPVAudioStartupTrace?
-        private var audioRecoveryDeadline: DispatchTime?
-        private var audioVerificationDeadline: DispatchTime?
         private var audioRecoveryTimer: DispatchWorkItem?
         private var exhaustedAudioRecovery = false
-        private var remainingAudio: [String] = []
         private var recoveryHeaders: MPVHTTPHeaderConfiguration?
-        private var audioRecoveryIsPrimary = false
-        private var deferredInitialPrimary: String?
         private var backupProbeLease: MPVAudioStartupPrecheck.BackupProbeLease?
-        private var initialExternalAudioPending = false
-        private var initialPrimaryAbortRequested = false
-        private var initialPrimaryCommandID: UInt64?
-        private var outerAudioBudgetSeconds: TimeInterval = 6.7
-        private var pendingAudioCommand: UInt64?
-        private var nextAudioCommand: UInt64 = 1024
         private var speedGeneration = MPVSpeedGenerationState()
         private var lastRequestedSpeed: Double = 1.0
         private var lastSpeedStatus: Int32 = 0
@@ -1714,22 +1700,17 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 self.startPacingIfEnabled(handle, rate: request.playbackRate)
                 self.cancelAudioRecovery(handle)
                 let hasDeferredPrimary = request.deferredInitialPrimary != nil
-                self.deferredInitialPrimary = request.deferredInitialPrimary
                 self.backupProbeLease = request.backupProbeLease
-                self.outerAudioBudgetSeconds = request.outerAudioBudgetSeconds
-                self.initialExternalAudioPending = hasDeferredPrimary
-                self.initialPrimaryAbortRequested = false
-                self.initialPrimaryCommandID = nil
-                self.audioRecoveryURL = (request.fallbackAudio == nil && !hasDeferredPrimary) ? nil : request.primaryURL
-                self.expectedAudioURL = request.deferredInitialPrimary ?? (request.fallbackAudio == nil ? nil : request.audioFiles.first)
+                let verifiesExternalAudio = request.fallbackAudio != nil || hasDeferredPrimary
+                self.audioStartup.begin(mediaURL: verifiesExternalAudio ? request.primaryURL : nil,
+                    primary: request.fallbackAudio == nil ? nil : request.audioFiles.first,
+                    deferred: request.deferredInitialPrimary, fallback: request.fallbackAudio ?? [],
+                    outerBudget: request.outerAudioBudgetSeconds,
+                    isPrimary: hasDeferredPrimary || !request.audioFiles.isEmpty)
                 self.recordedFailureAudioURL = nil
-                self.audioRecoveryScope = (request.fallbackAudio == nil && !hasDeferredPrimary) ? nil : request.audioRecoveryScope
-                self.lastAudioFailureReason = nil
+                self.audioRecoveryScope = verifiesExternalAudio ? request.audioRecoveryScope : nil
                 self.exhaustedAudioRecovery = false
-                let expectedPrimary = self.expectedAudioURL
-                self.remainingAudio = (request.fallbackAudio ?? []).filter { !hasDeferredPrimary || $0 != expectedPrimary }
                 self.recoveryHeaders = request.recoveryHeaders
-                self.audioRecoveryIsPrimary = hasDeferredPrimary || !request.audioFiles.isEmpty
                 self.playlistLoadEpoch.beginLoad(
                     generation: request.generation,
                     expectedPath: request.primaryURL,
@@ -1778,8 +1759,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 Self.setPropertyString(handle, "video-crop", "")
 
                 let loadSubmittedAt = CACurrentMediaTime()
-                self.audioRecoveryLoadStart = self.audioRecoveryURL == nil ? nil : DispatchTime.now()
-                if self.audioRecoveryURL != nil,request.isVideoEnabled {
+                self.audioStartup.loadStart = self.audioStartup.active ? DispatchTime.now() : nil
+                if self.audioStartup.active,request.isVideoEnabled {
                     self.audioStartupTrace=MPVAudioStartupTrace(generation:request.generation,seekEpoch:0,loadAt:loadSubmittedAt)
                 }
                 let loadStatus = Self.runCommand(handle, ["loadfile", request.primaryURL, "replace"])
@@ -1887,7 +1868,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         func setPaused(_ paused: Bool) {
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
-                guard paused || (self.audioRecoveryURL == nil && !self.exhaustedAudioRecovery) else { return }
+                guard paused || (!self.audioStartup.active && !self.exhaustedAudioRecovery) else { return }
                 if !paused, self.lastSpeedStatus < 0 {
                     _ = self.applySpeedLocked(handle, rate: self.lastRequestedSpeed)
                 }
@@ -2097,26 +2078,14 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
         private func cancelAudioRecovery(_ handle: OpaquePointer,preservesStartupTrace:Bool=false) {
             if !preservesStartupTrace{audioStartupTrace=nil}
-            if let pendingAudioCommand { mpv_abort_async_command(handle, pendingAudioCommand) }
-            self.pendingAudioCommand = nil
+            if let pendingAudioCommand=audioStartup.pendingCommand { mpv_abort_async_command(handle, pendingAudioCommand) }
+            audioStartup.reset()
             audioRecoveryTimer?.cancel()
             audioRecoveryTimer = nil
             audioRecoveryEpoch &+= 1
-            audioRecoveryLoadStart = nil
-            audioRecoveryDeadline = nil
-            audioVerificationDeadline = nil
-            audioRecoveryURL = nil
-            expectedAudioURL = nil
             recordedFailureAudioURL = nil
             audioRecoveryScope = nil
-            lastAudioFailureReason = nil
-            remainingAudio.removeAll(keepingCapacity: false)
             recoveryHeaders = nil
-            audioRecoveryIsPrimary = false
-            deferredInitialPrimary = nil
-            initialExternalAudioPending = false
-            initialPrimaryAbortRequested = false
-            initialPrimaryCommandID = nil
             backupProbeLease?.dispose()
             backupProbeLease = nil
         }
@@ -2407,7 +2376,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             reason: String? = nil,
             into batch: inout [MPVRuntimeEvent]
         ) {
-            let targetURL = audioURL ?? expectedAudioURL
+            let targetURL = audioURL ?? audioStartup.expectedURL
             if status == .primaryReady || status == .attached {
                 clearAudioHostAvoidance(targetURL)
             } else if status == .exhausted {
@@ -2432,24 +2401,21 @@ nonisolated private struct MPVLoadRequest: Sendable {
         }
 
         private func checkExternalAudioRecoveryIfNeeded(_ handle: OpaquePointer, into batch: inout [MPVRuntimeEvent]) {
-            guard let media = audioRecoveryURL, let deadline = audioRecoveryDeadline else { return }
             let now = DispatchTime.now()
-            guard now < deadline else {
-                finishAudioRecovery(
-                    handle, status: .exhausted, audioURL: expectedAudioURL,
-                    reason: lastAudioFailureReason ?? "timeout", into: &batch)
-                return
+            guard let deadline=audioStartup.deadline,audioStartup.active else { return }
+            let mediaMatches=now<deadline && audioStartup.canInspect && Self.stringProperty(handle, "path")==audioStartup.mediaURL
+            let ready=mediaMatches && (audioStartup.expectedURL.map { Self.externalAudioIsReady(handle,expected:$0) } ?? false)
+            let selected=audioStartup.needsFailureSelection(now:now,mediaMatches:mediaMatches,exactReady:ready) && Self.stringProperty(handle,"current-tracks/audio/selected")=="yes"
+            let failedURL:String?,failureReason:String
+            switch audioStartup.reduce(.check(now:now,mediaMatches:mediaMatches,exactReady:ready,selected:selected)) {
+            case .exhausted(let url,let reason):
+                finishAudioRecovery(handle,status:.exhausted,audioURL:url,reason:reason,into:&batch);return
+            case .ready(let url,let primary):
+                finishAudioRecovery(handle,status:primary ? .primaryReady:.attached,audioURL:url,into:&batch);return
+            case .retry(let url,let reason):
+                failedURL=url;failureReason=reason
+            default: return
             }
-            guard pendingAudioCommand == nil, Self.stringProperty(handle, "path") == media else { return }
-            if let expectedAudioURL, Self.externalAudioIsReady(handle, expected: expectedAudioURL) {
-                let status: MPVAudioRecoveryEvent = audioRecoveryIsPrimary ? .primaryReady : .attached
-                finishAudioRecovery(handle, status: status, audioURL: expectedAudioURL, into: &batch)
-                return
-            }
-            if let audioVerificationDeadline, now < audioVerificationDeadline { return }
-            let failedURL = expectedAudioURL
-            let failureReason = lastAudioFailureReason
-                ?? (Self.stringProperty(handle, "current-tracks/audio/selected") == "yes" ? "noSampleRate" : "noTrack")
             if let failedURL {
                 if audioStartupTrace != nil,activeAudioStartupTrace() != nil {
                     logAudioStartup("verificationFailed",fields:Self.audioStartupReadinessFields(handle,expected:failedURL)
@@ -2457,7 +2423,6 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 }
                 recordAudioHostFailure(failedURL, reason: failureReason)
             }
-            lastAudioFailureReason = nil
             if let headers = recoveryHeaders {
                 guard Self.setPropertyString(handle, "referrer", headers.referrer ?? "") >= 0,
                       Self.setStringArray(handle, name: "http-header-fields", values: headers.headerFields) >= 0 else {
@@ -2468,30 +2433,28 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 recoveryHeaders = nil
             }
             var diagnosticSubmitFailures:[String]=[]
-            promoteVerifiedBackupIfAvailable()
-            let attachment=MPVSharedCommands.attachNextAudio(handle,candidates:&remainingAudio,nextID:&nextAudioCommand,onSubmitFailure:{candidate,rc in
+            audioStartup.promote(backupProbeLease?.verifiedBackupIfCurrent())
+            var candidates=audioStartup.remaining,nextID=audioStartup.nextCommandID
+            let attachment=MPVSharedCommands.attachNextAudio(handle,candidates:&candidates,nextID:&nextID,onSubmitFailure:{candidate,rc in
                 recordAudioHostFailure(candidate,reason:"err=\(rc)")
                 if audioStartupTrace != nil{diagnosticSubmitFailures.append("candidateHost=\(Self.diagnosticAudioHost(candidate)) rc=\(rc)")}
             })
+            audioStartup.commitBackup(remaining:candidates,nextID:nextID,attachedURL:attachment?.url,command:attachment?.id)
             for fields in diagnosticSubmitFailures{logAudioStartup("attachSubmitError",fields:fields,into:&batch)}
             if let attachment {
                 backupProbeLease?.dispose()
                 backupProbeLease = nil
                 let candidate=attachment.url,id=attachment.id
-                expectedAudioURL = candidate
                 recordedFailureAudioURL = nil
-                audioRecoveryIsPrimary = false
-                pendingAudioCommand = id
-                audioVerificationDeadline = nil
                 if activeAudioStartupTrace() != nil{
                     audioStartupTrace?.submit(id:id,at:CACurrentMediaTime())
                     logAudioStartup("attachSubmitted",fields:"cmd=\(id) candidateHost=\(Self.diagnosticAudioHost(candidate))",into:&batch)
                 }
                 batch.append(.audioRecovery(MPVAudioRecoveryReport(.trying, url: candidate)))
                 queue.asyncAfter(deadline: .now() + MPVAudioRecoveryTiming.attachCommandTimeout) { [weak self] in
-                    guard let self, self.pendingAudioCommand == id, !self.isShutDown, let handle = self.mpv else { return }
-                    self.lastAudioFailureReason = "timeout"
-                    self.recordAudioHostFailure(self.expectedAudioURL, reason: "timeout")
+                    guard let self,!self.isShutDown,let handle=self.mpv,
+                          case .abort(_,_,let failed)=self.audioStartup.reduce(.backupTimeout(id:id)) else { return }
+                    self.recordAudioHostFailure(failed, reason: "timeout")
                     if let trace=self.activeAudioStartupTrace(),trace.ownsCommand(id){
                         let now=CACurrentMediaTime()
                         self.eventHandler(self.currentGeneration,[.audioStartupDiagnostic(
@@ -2505,52 +2468,23 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 handle, status: .exhausted, audioURL: failedURL, reason: failureReason, into: &batch)
         }
 
-        private func promoteVerifiedBackupIfAvailable() {
-            guard let verified = backupProbeLease?.verifiedBackupIfCurrent(),
-                  verified != expectedAudioURL
-            else { return }
-            remainingAudio.removeAll { $0 == verified }
-            remainingAudio.insert(verified, at: 0)
+        private func publishAudioDeadline(_ deadline: DispatchTime?, now: DispatchTime, into batch: inout [MPVRuntimeEvent]) {
+            guard let deadline else { return }
+            let remaining = deadline.uptimeNanoseconds >= now.uptimeNanoseconds
+                ? deadline.uptimeNanoseconds - now.uptimeNanoseconds : 0
+            batch.append(.externalAudioWaitDeadline(CACurrentMediaTime() + Double(remaining) / 1_000_000_000))
         }
-
-        private func armAudioRecoveryDeadlineIfNeeded(
-            now: DispatchTime,
-            deferredStageFloor: DispatchTime? = nil,
-            into batch: inout [MPVRuntimeEvent]
-        ) {
-            guard audioRecoveryDeadline == nil else { return }
-            let baseStart = audioRecoveryLoadStart ?? now
-            let targetDeadline = baseStart + MPVAudioRecoveryTiming.totalFromLoad
-            let minGraceSeconds = MPVPlayerRenderingEngine.postFileLoadedAudioMinimumGrace(
-                hasBackup: !remainingAudio.isEmpty)
-            let minimumGrace = now + minGraceSeconds
-            let resolvedDeadline: DispatchTime
-            if let deferredStageFloor {
-                let outerCap = baseStart + outerAudioBudgetSeconds
-                resolvedDeadline = max(min(max(targetDeadline, minimumGrace), outerCap), deferredStageFloor)
-            } else {
-                resolvedDeadline = max(targetDeadline, minimumGrace)
-            }
-            audioRecoveryDeadline = resolvedDeadline
-            let remainingSeconds = Double(
-                resolvedDeadline.uptimeNanoseconds >= now.uptimeNanoseconds
-                    ? resolvedDeadline.uptimeNanoseconds - now.uptimeNanoseconds : 0
-            ) / 1_000_000_000
-            batch.append(.externalAudioWaitDeadline(CACurrentMediaTime() + remainingSeconds))
+        private func applyAudioReceipt(_ effect: SharedAudioStartupState.Effect, now: DispatchTime, into batch: inout [MPVRuntimeEvent]) {
+            guard case let .receipt(url,reason,dispose,deadline)=effect else { return }
+            if let reason { recordAudioHostFailure(url,reason:reason) }
+            if dispose { backupProbeLease?.dispose();backupProbeLease=nil }
+            publishAudioDeadline(deadline,now:now,into:&batch)
         }
 
         private func scheduleAudioRecoveryDeadlineCheck(epoch: UInt64) {
             audioRecoveryTimer?.cancel()
             audioRecoveryTimer = nil
-            guard audioRecoveryEpoch == epoch, audioRecoveryURL != nil, let hardDeadline = audioRecoveryDeadline else {
-                return
-            }
-            let nextDeadline: DispatchTime
-            if pendingAudioCommand == nil, let verifyDeadline = audioVerificationDeadline, verifyDeadline < hardDeadline {
-                nextDeadline = verifyDeadline
-            } else {
-                nextDeadline = hardDeadline
-            }
+            guard audioRecoveryEpoch == epoch,let nextDeadline=audioStartup.nextCheck else { return }
             let now = DispatchTime.now()
             let fireAt = nextDeadline > now ? nextDeadline : now + .milliseconds(5)
             let work = DispatchWorkItem { [weak self] in
@@ -2559,7 +2493,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 var batch: [MPVRuntimeEvent] = []
                 self.checkExternalAudioRecoveryIfNeeded(handle, into: &batch)
                 if !batch.isEmpty { self.eventHandler(self.currentGeneration, batch) }
-                if self.audioRecoveryEpoch == epoch, self.audioRecoveryURL != nil {
+                if self.audioRecoveryEpoch == epoch, self.audioStartup.active {
                     self.scheduleAudioRecoveryDeadlineCheck(epoch: epoch)
                 }
             }
@@ -2636,164 +2570,85 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         batch.append(.openedVideoURLHost(host))
                     }
                     batch.append(.fileLoaded)
-                    if audioRecoveryURL != nil,fileLoadedGeneration==currentGeneration,activeAudioStartupTrace() != nil,
+                    if audioStartup.active,fileLoadedGeneration==currentGeneration,activeAudioStartupTrace() != nil,
                        audioStartupTrace?.fileLoaded(at:CACurrentMediaTime()) == true{
-                        logAudioStartup("fileLoaded",fields:Self.audioStartupReadinessFields(handle,expected:expectedAudioURL),into:&batch)
+                        logAudioStartup("fileLoaded",fields:Self.audioStartupReadinessFields(handle,expected:audioStartup.expectedURL),into:&batch)
                     }
-                    if audioRecoveryURL != nil, let deferredPrimary = deferredInitialPrimary, initialExternalAudioPending, initialPrimaryCommandID == nil {
-                        deferredInitialPrimary = nil
+                    let now=DispatchTime.now()
+                    let effect=audioStartup.reduce(.fileLoaded(selected:audioStartup.needsFileLoadedSelection && Self.stringProperty(handle,"current-tracks/audio/selected")=="yes",now:now))
+                    switch effect {
+                    case .attachDeferred(let deferredPrimary):
                         if let headers = recoveryHeaders {
-                            guard Self.setPropertyString(handle, "referrer", headers.referrer ?? "") >= 0,
-                                  Self.setStringArray(handle, name: "http-header-fields", values: headers.headerFields) >= 0 else {
-                                finishAudioRecovery(
-                                    handle, status: .exhausted, audioURL: deferredPrimary, reason: "headerErr", into: &batch)
+                            guard Self.setPropertyString(handle,"referrer",headers.referrer ?? "") >= 0,
+                                  Self.setStringArray(handle,name:"http-header-fields",values:headers.headerFields) >= 0 else {
+                                finishAudioRecovery(handle,status:.exhausted,audioURL:deferredPrimary,reason:"headerErr",into:&batch)
                                 continue
                             }
                             recoveryHeaders = nil
                         }
-                        nextAudioCommand &+= 1
-                        let id = nextAudioCommand
-                        let rc = MPVSharedCommands.runCommand(handle, ["audio-add", deferredPrimary, "select"], asyncID: id)
+                        let id=audioStartup.nextCommand()
+                        let rc=MPVSharedCommands.runCommand(handle,["audio-add",deferredPrimary,"select"],asyncID:id)
                         if activeAudioStartupTrace() != nil {
-                            audioStartupTrace?.submit(id: id, at: CACurrentMediaTime())
-                            logAudioStartup("attachSubmitted", fields: "cmd=\(id) candidateHost=\(Self.diagnosticAudioHost(deferredPrimary)) initialPrimary=1", into: &batch)
+                            audioStartupTrace?.submit(id:id,at:CACurrentMediaTime())
+                            logAudioStartup("attachSubmitted",fields:"cmd=\(id) candidateHost=\(Self.diagnosticAudioHost(deferredPrimary)) initialPrimary=1",into:&batch)
                         }
-                        if rc < 0 {
-                            recordAudioHostFailure(deferredPrimary, reason: "err=\(rc)")
-                            lastAudioFailureReason = "err=\(rc)"
-                            initialExternalAudioPending = false
-                            promoteVerifiedBackupIfAvailable()
-                            backupProbeLease?.dispose()
-                            backupProbeLease = nil
-                            let now = DispatchTime.now()
-                            let stageFloor = !remainingAudio.isEmpty
-                                ? (now + MPVAudioRecoveryTiming.attachCommandTimeout + MPVAudioRecoveryTiming.backupVerification)
-                                : now
-                            armAudioRecoveryDeadlineIfNeeded(now: now, deferredStageFloor: stageFloor, into: &batch)
-                            checkExternalAudioRecoveryIfNeeded(handle, into: &batch)
-                            if audioRecoveryURL != nil {
-                                scheduleAudioRecoveryDeadlineCheck(epoch: audioRecoveryEpoch)
-                            }
+                        let submitted=DispatchTime.now()
+                        let receipt=audioStartup.reduce(.deferredSubmit(id:id,status:rc,now:submitted,
+                            verifiedBackup:rc<0 ? backupProbeLease?.verifiedBackupIfCurrent():nil))
+                        if rc<0 {
+                            applyAudioReceipt(receipt,now:submitted,into:&batch)
+                            checkExternalAudioRecoveryIfNeeded(handle,into:&batch)
+                            if audioStartup.active{scheduleAudioRecoveryDeadlineCheck(epoch:audioRecoveryEpoch)}
                         } else {
-                            pendingAudioCommand = id
-                            initialPrimaryCommandID = id
-                            audioRecoveryIsPrimary = true
-                            audioRecoveryDeadline = nil
-                            let epoch = audioRecoveryEpoch
-                            let gen = currentGeneration
-                            let seekEpoch = positionCacheLock.withLock { $0.seekGeneration }
-                            let lease = backupProbeLease
-                            queue.asyncAfter(deadline: .now() + MPVAudioRecoveryTiming.attachCommandTimeout) { [weak self] in
-                                guard let self,
-                                      !self.isShutDown,
-                                      self.audioRecoveryEpoch == epoch,
-                                      self.currentGeneration == gen,
-                                      self.positionCacheLock.withLock({ $0.seekGeneration == seekEpoch }),
-                                      self.pendingAudioCommand == id,
-                                      self.initialExternalAudioPending,
-                                      let handle = self.mpv
-                                else { return }
-                                guard let verifiedBackup = lease?.verifiedBackupIfCurrent(),
-                                      verifiedBackup != self.expectedAudioURL
-                                else { return }
-                                // Do NOT record primary failure yet; COMMAND_REPLY decides whether rc < 0 or rc >= 0 won.
-                                self.initialPrimaryAbortRequested = true
-                                self.remainingAudio.removeAll { $0 == verifiedBackup }
-                                self.remainingAudio.insert(verifiedBackup, at: 0)
-                                var abortBatch: [MPVRuntimeEvent] = []
-                                let nowDispatch = DispatchTime.now()
-                                let stageFloor = nowDispatch + MPVAudioRecoveryTiming.attachCommandTimeout + MPVAudioRecoveryTiming.backupVerification
-                                self.armAudioRecoveryDeadlineIfNeeded(
-                                    now: nowDispatch,
-                                    deferredStageFloor: stageFloor,
-                                    into: &abortBatch)
-                                if let trace = self.activeAudioStartupTrace(), trace.ownsCommand(id) {
-                                    let now = CACurrentMediaTime()
+                            let epoch=audioRecoveryEpoch,gen=currentGeneration
+                            let seekEpoch=positionCacheLock.withLock{$0.seekGeneration}
+                            let lease=backupProbeLease
+                            queue.asyncAfter(deadline:.now()+MPVAudioRecoveryTiming.attachCommandTimeout){[weak self] in
+                                guard let self,!self.isShutDown,self.audioRecoveryEpoch==epoch,self.currentGeneration==gen,
+                                      self.positionCacheLock.withLock({$0.seekGeneration==seekEpoch}),
+                                      self.audioStartup.awaitingInitial(id),let handle=self.mpv else{return}
+                                let now=DispatchTime.now()
+                                guard case .abort(_,let deadline,_)=self.audioStartup.reduce(.initialTimeout(id:id,now:now,
+                                    verifiedBackup:lease?.verifiedBackupIfCurrent())) else{return}
+                                var abortBatch:[MPVRuntimeEvent]=[]
+                                self.publishAudioDeadline(deadline,now:now,into:&abortBatch)
+                                if let trace=self.activeAudioStartupTrace(),trace.ownsCommand(id){
+                                    let clock=CACurrentMediaTime()
                                     abortBatch.append(.audioStartupDiagnostic(
-                                        "phase=initialPrimaryAbortTimeout cmd=\(id) commandMs=\(MPVAudioStartupTrace.milliseconds(from: trace.submittedAt, to: now)) \(trace.fields(at: now))",
-                                        trace.seekEpoch))
+                                        "phase=initialPrimaryAbortTimeout cmd=\(id) commandMs=\(MPVAudioStartupTrace.milliseconds(from:trace.submittedAt,to:clock)) \(trace.fields(at:clock))",trace.seekEpoch))
                                 }
-                                if !abortBatch.isEmpty {
-                                    self.eventHandler(self.currentGeneration, abortBatch)
-                                }
-                                mpv_abort_async_command(handle, id)
-                                self.scheduleAudioRecoveryDeadlineCheck(epoch: epoch)
+                                if !abortBatch.isEmpty{self.eventHandler(self.currentGeneration,abortBatch)}
+                                mpv_abort_async_command(handle,id)
+                                self.scheduleAudioRecoveryDeadlineCheck(epoch:epoch)
                             }
                         }
-                    } else if audioRecoveryURL != nil, !initialExternalAudioPending, audioRecoveryDeadline == nil {
-                        let now = DispatchTime.now()
-                        armAudioRecoveryDeadlineIfNeeded(now: now, into: &batch)
-                        // No selected track is a definitive failure after opening
-                        // the demuxer. An open track gets a short decode grace.
-                        if Self.stringProperty(handle, "current-tracks/audio/selected") == "yes" {
-                            audioVerificationDeadline = now + MPVAudioRecoveryTiming.primaryVerification
-                            lastAudioFailureReason = nil
-                        } else {
-                            lastAudioFailureReason = "noTrack"
-                        }
-                        checkExternalAudioRecoveryIfNeeded(handle, into: &batch)
-                        if audioRecoveryURL != nil {
-                            scheduleAudioRecoveryDeadlineCheck(epoch: audioRecoveryEpoch)
-                        }
+                    case .armDeadline(let deadline):
+                        publishAudioDeadline(deadline,now:now,into:&batch)
+                        checkExternalAudioRecoveryIfNeeded(handle,into:&batch)
+                        if audioStartup.active{scheduleAudioRecoveryDeadlineCheck(epoch:audioRecoveryEpoch)}
+                    default: break
                     }
                 case MPV_EVENT_COMMAND_REPLY:
-                    if let pendingAudioCommand, event.reply_userdata == pendingAudioCommand {
-                        let wasInitialPrimary = (initialPrimaryCommandID == pendingAudioCommand)
-                        self.pendingAudioCommand = nil
-                        self.initialPrimaryCommandID = nil
-                        if let trace=activeAudioStartupTrace(),trace.ownsCommand(pendingAudioCommand){
-                            let now=CACurrentMediaTime()
-                            logAudioStartup("attachReturned",fields:"cmd=\(pendingAudioCommand) rc=\(event.error) commandMs=\(MPVAudioStartupTrace.milliseconds(from:trace.submittedAt,to:now))",into:&batch)
-                            audioStartupTrace?.returned(id:pendingAudioCommand)
+                    let id=event.reply_userdata
+                    if audioStartup.owns(id) {
+                        if let trace=activeAudioStartupTrace(),trace.ownsCommand(id) {
+                            let clock=CACurrentMediaTime()
+                            logAudioStartup("attachReturned",fields:"cmd=\(id) rc=\(event.error) commandMs=\(MPVAudioStartupTrace.milliseconds(from:trace.submittedAt,to:clock))",into:&batch)
+                            audioStartupTrace?.returned(id:id)
                         }
-                        if wasInitialPrimary {
-                            initialExternalAudioPending = false
-                            let didAbort = initialPrimaryAbortRequested
-                            let now = DispatchTime.now()
-                            let stageFloor: DispatchTime
-                            if event.error < 0 {
-                                let reason = didAbort ? "timeout" : "err=\(event.error)"
-                                initialPrimaryAbortRequested = false
-                                lastAudioFailureReason = reason
-                                recordAudioHostFailure(expectedAudioURL, reason: reason)
-                                promoteVerifiedBackupIfAvailable()
-                                backupProbeLease?.dispose()
-                                backupProbeLease = nil
-                                audioVerificationDeadline = nil
-                                stageFloor = (didAbort || !remainingAudio.isEmpty)
-                                    ? (now + MPVAudioRecoveryTiming.attachCommandTimeout + MPVAudioRecoveryTiming.backupVerification)
-                                    : now
-                            } else {
-                                initialPrimaryAbortRequested = false
-                                lastAudioFailureReason = nil
-                                audioRecoveryIsPrimary = true
-                                audioVerificationDeadline = now + MPVAudioRecoveryTiming.primaryVerification
-                                stageFloor = now + MPVAudioRecoveryTiming.primaryVerification
-                            }
-                            armAudioRecoveryDeadlineIfNeeded(
-                                now: now,
-                                deferredStageFloor: stageFloor,
-                                into: &batch)
-                        } else if event.error < 0 {
-                            let reason = self.lastAudioFailureReason == "timeout" ? "timeout" : "err=\(event.error)"
-                            self.lastAudioFailureReason = reason
-                            self.recordAudioHostFailure(self.expectedAudioURL, reason: reason)
-                            audioVerificationDeadline = nil
-                        } else {
-                            self.lastAudioFailureReason = nil
-                            audioVerificationDeadline = .now() + MPVAudioRecoveryTiming.backupVerification
-                        }
-                        checkExternalAudioRecoveryIfNeeded(handle, into: &batch)
-                        if audioRecoveryURL != nil {
-                            scheduleAudioRecoveryDeadlineCheck(epoch: audioRecoveryEpoch)
-                        }
+                        let now=DispatchTime.now()
+                        let backup=event.error<0 && audioStartup.awaitingInitial(id) ? backupProbeLease?.verifiedBackupIfCurrent():nil
+                        applyAudioReceipt(audioStartup.reduce(.commandReply(id:id,status:event.error,now:now,
+                            verifiedBackup:backup,policy:.preserveTimeoutOnly)),now:now,into:&batch)
+                        checkExternalAudioRecoveryIfNeeded(handle,into:&batch)
+                        if audioStartup.active{scheduleAudioRecoveryDeadlineCheck(epoch:audioRecoveryEpoch)}
                     }
                 case MPV_EVENT_VIDEO_RECONFIG:
                     batch.append(.videoReconfig)
                 case MPV_EVENT_SEEK:
                     backupProbeLease?.dispose()
                     backupProbeLease = nil
-                    initialPrimaryAbortRequested = false
+                    audioStartup.clearAbortIntent()
                     positionCacheLock.withLock { state in
                         guard state.generation == currentGeneration else { return }
                         state.seekStarted()
@@ -2834,14 +2689,14 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     }
                 case MPV_EVENT_AUDIO_RECONFIG:
                     if MPVAudioReadinessObserver.shouldWake(propertyID:nil, audioReconfigured:true,
-                        active:audioRecoveryURL != nil && audioRecoveryDeadline != nil,
-                        fileLoaded:fileLoadedGeneration == currentGeneration,attachPending:pendingAudioCommand != nil) {
+                        active:audioStartup.active && audioStartup.deadline != nil,
+                        fileLoaded:fileLoadedGeneration == currentGeneration,attachPending:audioStartup.pendingCommand != nil) {
                         checkExternalAudioRecoveryIfNeeded(handle, into: &batch)
                     }
                 case MPV_EVENT_PROPERTY_CHANGE:
                     if MPVAudioReadinessObserver.shouldWake(propertyID:event.reply_userdata,
-                        active:audioRecoveryURL != nil && audioRecoveryDeadline != nil,
-                        fileLoaded:fileLoadedGeneration == currentGeneration,attachPending:pendingAudioCommand != nil) {
+                        active:audioStartup.active && audioStartup.deadline != nil,
+                        fileLoaded:fileLoadedGeneration == currentGeneration,attachPending:audioStartup.pendingCommand != nil) {
                         checkExternalAudioRecoveryIfNeeded(handle, into: &batch)
                     } else if event.reply_userdata == Self.pacingSpeedID,
                        let property = event.data?.assumingMemoryBound(to: mpv_event_property.self).pointee,
