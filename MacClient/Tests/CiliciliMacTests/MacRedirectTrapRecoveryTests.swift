@@ -13,8 +13,11 @@ final class MacRedirectTrapRecoveryTests: XCTestCase {
         let data = try JSONDecoder.bili.decode(PlayURLData.self, from: bytes)
         let scope = PlaybackCDNRouteHealthScope(networkClass: "wifi", networkGeneration: 7)
         let codec = VideoCodecPreference(codecOrder: [.hevc, .av1])
+        let manifest = MacRenditionManifest(bvid: "BV1test12345", cid: 42, data: data,
+            expiresAt: .distantFuture, backup: false, cellular: false)
         let plan = try XCTUnwrap(MacDeclaredPlaybackPlan.resolve(data: data, scope: scope, credentialVersion: 7,
             accountMID: 1, codec: codec, preferredQuality: 116, health: { host,_ in .empty(host: host) }))
+            .retaining(manifest)
         let clean = try XCTUnwrap(plan.sameQualityCleanRedirectAlternative(
             health: { host,_ in .empty(host: host) }, currentScope: scope, currentCodec: codec, isAutomaticSelection: true))
         XCTAssertEqual(plan.variant.quality, clean.variant.quality)
@@ -24,6 +27,14 @@ final class MacRedirectTrapRecoveryTests: XCTestCase {
         XCTAssertEqual(clean.variant.videoStream?.videoCodecFamily, .av1)
         XCTAssertEqual(clean.videoCandidates.first?.host, "upos-sz-mirrorcoso1.bilivideo.com")
         XCTAssertNil(clean.redirectTrapContext)
+        XCTAssertEqual(clean.manualManifest?.bvid, "BV1test12345")
+        XCTAssertEqual(clean.manualManifest?.cid, 42)
+        XCTAssertEqual(clean.manualManifest?.data.dash?.video?.count, manifest.data.dash?.video?.count)
+        let exactKey = try XCTUnwrap(MacRenditionKey(clean.variant))
+        let exactPlan = try XCTUnwrap(MacDeclaredPlaybackPlan.resolve(data: try XCTUnwrap(manifest.exactData(for: exactKey)),
+            scope: scope, credentialVersion: 7, accountMID: 1, codec: .init(codecOrder: [exactKey.codec]),
+            preferredQuality: exactKey.quality, exactRendition: exactKey, health: { host,_ in .empty(host: host) }))
+        XCTAssertNil(exactPlan.redirectTrapContext)
         XCTAssertNil(clean.sameQualityCleanRedirectAlternative(currentScope: scope, currentCodec: codec, isAutomaticSelection: true))
         XCTAssertNil(plan.sameQualityCleanRedirectAlternative(currentScope: scope, currentCodec: codec, isAutomaticSelection: false))
         XCTAssertNil(plan.sameQualityCleanRedirectAlternative(currentScope: .init(networkClass: "wifi", networkGeneration: 8),

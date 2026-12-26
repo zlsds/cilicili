@@ -189,7 +189,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             queue.async{orphan.dispose()}
         }
     }
-    func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, deferredInitialPrimary:URL? = nil, backupProbeLease lease:MPVAudioStartupPrecheck.BackupProbeLease? = nil, outerAudioBudgetSeconds:TimeInterval = 6.7, declaredAudio:[URL] = [], resumeTime:Double=0, paused:Bool=false, forceHardwareDecode:Bool=true, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, drawableSize:CGSize?, generation:UUID, observeStartupVideo:Bool=false, callback:@escaping Handler){
+    func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, deferredInitialPrimary:URL? = nil, backupProbeLease lease:MPVAudioStartupPrecheck.BackupProbeLease? = nil, outerAudioBudgetSeconds:TimeInterval = 6.7, declaredAudio:[URL] = [], resumeTime:Double=0, paused:Bool=false, restoreControls:(rate:Double,volume:Double)?=nil, forceHardwareDecode:Bool=true, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, drawableSize:CGSize?, generation:UUID, observeStartupVideo:Bool=false, callback:@escaping Handler){
         let box=SurfaceBox(layer)
         queue.async {[self,box] in
             destroy()
@@ -235,6 +235,17 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             }
             let status=mpv_initialize(mpv)
             guard status >= 0 else {fail(status);return}
+            // All MPV property/ABI writes require an initialized handle. Perform one
+            // restoration before loadfile (never inside the required options loop).
+            if let restore=restoreControls {
+                guard restore.rate.isFinite,(0.5...3).contains(restore.rate),restore.volume.isFinite else {
+                    fail(-4,message:"invalid restored controls");return
+                }
+                let rateStatus=applyRate(restore.rate,to:mpv)
+                guard rateStatus>=0 else {fail(rateStatus,message:"cannot restore playback speed");return}
+                let volumeStatus=mpv_set_property_string(mpv,"volume",String(min(100,max(0,restore.volume))))
+                guard volumeStatus>=0 else {fail(volumeStatus,message:"cannot restore volume");return}
+            }
             let wake=Unmanaged.passRetained(WakeBox(self)).toOpaque()
             token=wake
             mpv_set_wakeup_callback(mpv,{ctx in
@@ -369,12 +380,16 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     func setSpeed(_ rate:Double){
         queue.async{[self] in
             guard let handle else{return}
-            let result=MPVNativeSpeedABI.setSpeed(handle,rate:rate,generation:&speedGeneration)
-            if result.capability == .patchedNonrefEquivV2,
-               let mode=MPVFrameDropPolicy.mode(for:rate,speedStatus:result.status){
-                _ = mpv_set_property_string(handle,"framedrop",mode)
-            }
+            applyRate(rate,to:handle)
         }
+    }
+    @discardableResult private func applyRate(_ rate:Double,to handle:OpaquePointer) -> Int32 {
+        let result=MPVNativeSpeedABI.setSpeed(handle,rate:rate,generation:&speedGeneration)
+        if result.capability == .patchedNonrefEquivV2,
+           let mode=MPVFrameDropPolicy.mode(for:rate,speedStatus:result.status){
+            _ = mpv_set_property_string(handle,"framedrop",mode)
+        }
+        return result.status
     }
     struct Controls:Sendable {
         let position,duration,speed,volume:Double?

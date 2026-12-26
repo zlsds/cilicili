@@ -244,20 +244,25 @@ struct MacDeclaredPlaybackPlan:Sendable {
     var expectsExternalAudio:Bool{variant.audioStream != nil}
     let variant:PlayVariant
     var redirectTrapContext: MacRedirectTrapContext? = nil
+    // Epoch-scoped, memory only. Menu construction is deferred until explicit interaction.
+    var manualManifest: MacRenditionManifest? = nil
+    func retaining(_ source:MacRenditionManifest) -> Self { var copy=self;copy.manualManifest=source;return copy }
     static func resolve(data:PlayURLData,scope:PlaybackCDNRouteHealthScope,credentialVersion:Int,accountMID:Int?,
         codec:VideoCodecPreference,preferredQuality:Int=SharedPlaybackQualityPreference.defaultPreferred,
         requiresHardwareDecode:Bool=PlaybackHardwareDecodePolicy.defaultValue,
         prefersBackupAudioURL:Bool=PlaybackAudioURLPolicy.defaultValue,shouldPreferEfficientVideo:Bool=false,
         isCellularNetwork:Bool=CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
-        health:((String,PlaybackCDNRouteHealthScope)->PlaybackCDNRouteHealthSummary)?=nil) -> Self? {
+        exactRendition: MacRenditionKey? = nil, health:((String,PlaybackCDNRouteHealthScope)->PlaybackCDNRouteHealthSummary)?=nil) -> Self? {
         // Same variant/quality/codec/HFR policy as mobile; only native admission differs.
         // Do not treat one fragment of a multipart durl as the entire video.
         var variants=SharedPlaybackVariantSelection.variants(from:data,usesDeclaredAutomaticMPV:true,
             cdnPreference:.automatic,codecPreference:codec,requiresHardwareDecode:requiresHardwareDecode,
             prefersBackupAudioURL:prefersBackupAudioURL,scope:scope,health:health,isCellularNetwork:isCellularNetwork)
             .filter(\.isPlayable)
-        while let v=SharedPlaybackVariantSelection.preferredDefaultVariant(in:variants,requestedQuality:preferredQuality,
-            shouldPreferEfficientVideo:shouldPreferEfficientVideo){
+        if let key=exactRendition { variants=variants.filter { MacRenditionKey($0) == key } }
+        while let v = exactRendition != nil ? variants.first
+            : SharedPlaybackVariantSelection.preferredDefaultVariant(in:variants,requestedQuality:preferredQuality,
+                shouldPreferEfficientVideo:shouldPreferEfficientVideo) {
             // A renderer-rejected candidate is skipped, never replaced by a higher quality than requested.
             variants.removeAll{$0.id==v.id}
             guard let selected=v.videoURL,BiliDeclaredMediaPolicy.acceptsRelay(selected) else{continue}
@@ -271,7 +276,7 @@ struct MacDeclaredPlaybackPlan:Sendable {
                 guard !video.isEmpty,!plan.runnableURLs.isEmpty || !plan.knownFailedURLs.isEmpty else{continue}
                 let prefix=MPVAudioStartupPrecheck.initializationProbeLimit(selectedStream:audioStream,advertised:data.dash?.audio ?? [],runnableURLs:plan.runnableURLs)
                 return .init(scope:scope,credentialVersion:credentialVersion,accountMID:accountMID,videoCandidates:Array(video.prefix(3)),audioCandidates:plan.runnableURLs,knownFailedAudioCandidates:plan.knownFailedURLs,audioProbePrefixBytes:prefix,requiresHardwareDecode:requiresHardwareDecode,variant:v,
-                    redirectTrapContext:MacRedirectTrapContext(data:data,codec:codec,isCellularNetwork:isCellularNetwork))
+                    redirectTrapContext:exactRendition == nil ? MacRedirectTrapContext(data:data,codec:codec,isCellularNetwork:isCellularNetwork) : nil)
             } else if data.durl?.count==1,let d=data.durl?.first {
                 let video=BiliDeclaredMediaPolicy.candidates(primary:URL(string:d.url),backups:(d.backupURL ?? []).compactMap(URL.init(string:)))
                 guard video.contains(selected) else{continue}
@@ -446,6 +451,24 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         }
         Task{await relatedBroker.invalidate()}
         credentialEpochs.invalidateChanged(current:{self.requestScope($0)},retire:{$0.cancelAll()})
+    }
+    func exactManualPlan(movie:Movie, cid:Int, original:MacDeclaredPlaybackPlan, requested:MacRenditionKey) async throws -> MacDeclaredPlaybackPlan {
+        guard isCurrent(original), let stored=original.manualManifest, stored.bvid==movie.bvid,stored.cid==cid else { throw CatalogError.changedScope }
+        let auth=snapshot(), key=startupKey(movie,auth:auth)
+        // Use the currently advertised same-CID result, or refresh through the authenticated normal path.
+        var source=stored
+        if !PlayURLMediaExpiration.isReusable(expirationDate:source.expiresAt) {
+            let fresh=try await fetchStartupData(movie,selectedCID:cid,auth:auth,key:key)
+            source=MacRenditionManifest(bvid:movie.bvid,cid:fresh.cid,data:fresh.raw,expiresAt:fresh.expiresAt,backup:key.backupAudio,cellular:key.isCellularNetwork)
+        }
+        try Task.checkCancellation()
+        guard source.cid==cid,isCurrent(original),startupKey(movie,auth:auth)==key else { throw CatalogError.changedScope }
+        guard let data=source.exactData(for:requested),PlayURLMediaExpiration.isReusable(expirationDate:source.expiresAt),
+              var next=MacDeclaredPlaybackPlan.resolve(data:data,scope:key.network,credentialVersion:auth.version,accountMID:auth.accountMID,
+            codec:.init(codecOrder:[requested.codec]),preferredQuality:requested.quality,requiresHardwareDecode:key.requiresHardwareDecode,
+            prefersBackupAudioURL:key.backupAudio,isCellularNetwork:key.isCellularNetwork,exactRendition:requested) else { throw CatalogError.unsupported }
+        next.redirectTrapContext = nil
+        return next.retaining(source)
     }
     func isCurrent(_ plan:MacDeclaredPlaybackPlan)->Bool{
         let auth=snapshot();return auth.version==plan.credentialVersion && auth.accountMID==plan.accountMID && plan.scope.isCurrent()
@@ -975,7 +998,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 requiresHardwareDecode:key.requiresHardwareDecode,prefersBackupAudioURL:key.backupAudio,
                 shouldPreferEfficientVideo:PlaybackEnvironment.current.shouldPreferConservativePlayback,isCellularNetwork:key.isCellularNetwork) else{throw CatalogError.unsupported}
             recordStartupTapData(startupTapIntent,movie:movie,value:fresh,cache:"unusableFallback")
-            return(plan,fresh.details,fresh.cid)
+            return(plan.retaining(.init(bvid:movie.bvid,cid:fresh.cid,data:fresh.raw,expiresAt:fresh.expiresAt,backup:key.backupAudio,cellular:key.isCellularNetwork)),fresh.details,fresh.cid)
         }
         SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,message:"startupWarm consume=\(warmUse)")
         let measuredCache:String
@@ -983,7 +1006,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             measuredCache=value.completedAt<=intent.at ? "ready":"joined"
         }else{measuredCache=warmUse}
         recordStartupTapData(startupTapIntent,movie:movie,value:value,cache:measuredCache)
-        return(plan,value.details,value.cid)
+        return(plan.retaining(.init(bvid:movie.bvid,cid:value.cid,data:value.raw,expiresAt:value.expiresAt,backup:key.backupAudio,cellular:key.isCellularNetwork)),value.details,value.cid)
     }
     private func recordStartupTapData(_ intent:StartupTapIntent?,movie:Movie,value:StartupData,cache:String){
         guard let intent,StartupTapMeasurementLedger.shared.bind(intent,bvid:movie.bvid,cid:value.cid) else{return}

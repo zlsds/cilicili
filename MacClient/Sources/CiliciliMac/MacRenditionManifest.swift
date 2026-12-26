@@ -1,0 +1,58 @@
+import Foundation
+
+/// A representation, never a CDN or a signed media URL. Two equal menu labels cannot secretly select a lower quality.
+struct MacRenditionKey: Hashable, Identifiable, Sendable {
+    let quality:Int
+    let codec:VideoCodecFamily
+    let width,height:Int?
+    let fps:String?
+    let range:BiliVideoDynamicRange
+    var id:Self { self }
+    init?(_ variant:PlayVariant) {
+        guard variant.isPlayable, let video=variant.videoStream, video.videoCodecFamily != .unknown else { return nil }
+        quality=variant.quality; codec=video.videoCodecFamily; width=video.width; height=video.height
+        fps=video.frameRate; range=variant.dynamicRange
+    }
+    var title:String {
+        [BiliVideoQuality.title(for:quality), codec.title, fps.map { $0 + " fps" }].compactMap { $0 }.joined(separator:" · ")
+    }
+    var testIdentifier:String { ["q"+String(quality),codec.storageToken,"\(width ?? 0)x\(height ?? 0)",fps ?? "unknown",range.rawValue].joined(separator:".") }
+}
+struct MacRenditionManifest:Sendable {
+    let bvid:String
+    let cid:Int
+    let data:PlayURLData
+    let expiresAt:Date
+    let backup,cellular:Bool
+    /// Selection only narrows the server-declared video set, never rewrites an address,
+    /// admits denied quality, nor synthesizes an entitlement. All audio/format metadata is unchanged.
+    static func withDeclaredVideo(_ video:[DASHStream],in data:PlayURLData) -> PlayURLData? {
+        guard !video.isEmpty, let dash=data.dash else{return nil}
+        return .init(code:data.code,message:data.message,durl:nil,dash:.init(duration:dash.duration,video:video,audio:dash.audio),
+            quality:data.quality,acceptQuality:data.acceptQuality,acceptDescription:data.acceptDescription,supportFormats:data.supportFormats,
+            lastPlayTime:data.lastPlayTime,lastPlayCID:data.lastPlayCID)
+    }
+    func exactData(for key:MacRenditionKey)->PlayURLData? {
+        let streams=(data.dash?.video ?? []).filter { $0.id==key.quality && $0.videoCodecFamily==key.codec &&
+            $0.width==key.width && $0.height==key.height && $0.frameRate==key.fps }
+        return Self.withDeclaredVideo(streams,in:data)
+    }
+    func options(plan:MacDeclaredPlaybackPlan) -> [MacRenditionKey] {
+        var seen=Set<MacRenditionKey>()
+        // Filter both the actual manifest and the mobile selector result; never expose supportFormats placeholders.
+        return (data.dash?.video ?? []).flatMap { stream -> [MacRenditionKey] in
+            guard let frozen=Self.withDeclaredVideo([stream], in:data),stream.videoCodecFamily != .unknown else {return []}
+            return SharedPlaybackVariantSelection.variants(from:frozen,usesDeclaredAutomaticMPV:true,cdnPreference:.automatic,
+                codecPreference:.init(codecOrder:[stream.videoCodecFamily]),requiresHardwareDecode:plan.requiresHardwareDecode,
+                prefersBackupAudioURL:backup,scope:plan.scope,isCellularNetwork:cellular).compactMap { variant -> MacRenditionKey? in
+                guard let choice=MacRenditionKey(variant),choice.codec==stream.videoCodecFamily,!seen.contains(choice),
+                      MacDeclaredPlaybackPlan.resolve(data:frozen,scope:plan.scope,credentialVersion:plan.credentialVersion,
+                        accountMID:plan.accountMID,codec:.init(codecOrder:[choice.codec]),preferredQuality:choice.quality,
+                        requiresHardwareDecode:plan.requiresHardwareDecode,prefersBackupAudioURL:backup,
+                        isCellularNetwork:cellular,exactRendition:choice) != nil else{return nil}
+                seen.insert(choice)
+                return choice
+            }
+        }.sorted { a,b in a.quality == b.quality ? a.codec.rawValue < b.codec.rawValue : a.quality > b.quality }
+    }
+}

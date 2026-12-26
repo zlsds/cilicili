@@ -228,6 +228,65 @@ enum MacPlaybackDiagLogger{
     private var relayStartTask:Task<Void,Never>?
     private var nativeRelay:MPVStableVideoRangeRelay?
     private var nativeResumePaused=false
+    private struct ManualRenditionTrace {
+        let id:UUID
+        let start:CFTimeInterval
+        let to:MacRenditionKey
+    }
+    private var manualRenditionTrace: ManualRenditionTrace?
+    private var manualCapturePending=false
+    private var manualRestoreControls:(rate:Double,volume:Double)?
+    private var manualSwitchTask:Task<Void,Never>?
+    @Published private(set) var manualSwitchPending=false
+    @Published private(set) var manualVariantIssue:String?
+    var currentManualChoice:MacRenditionKey? { activePlan.flatMap { MacRenditionKey($0.variant) } }
+    func manualChoices()->[MacRenditionKey] {
+        guard let plan=activePlan,catalog.isCurrent(plan),let source=plan.manualManifest,source.bvid==current?.bvid,source.cid==currentCID else {return []}
+        return source.options(plan:plan)
+    }
+    func selectManual(_ requested:MacRenditionKey) {
+        guard ready,!editingSeek,speedBoostPhase == .idle, !manualSwitchPending,let original=activePlan,
+              let movie=current,let cid=currentCID,requested != currentManualChoice,catalog.isCurrent(original) else{return}
+        let mediaID=generation, trace=ManualRenditionTrace(id:UUID(),start:CACurrentMediaTime(),to:requested)
+        MacPlaybackDiagLogger.write(["event":"manualRenditionRequested","id":trace.id.uuidString,"to":requested.testIdentifier,"cid":cid])
+        manualSwitchPending=true;manualVariantIssue=nil
+        manualSwitchTask=Task { @MainActor [weak self] in
+            guard let self else{return}
+            do {
+                let next=try await self.catalog.exactManualPlan(movie:movie,cid:cid,original:original,requested:requested)
+                try Task.checkCancellation()
+                guard self.generation==mediaID,self.current?.bvid==movie.bvid,self.currentCID==cid,self.ready,
+                      self.speedBoostPhase == .idle,!self.editingSeek,self.catalog.isCurrent(next),let url=next.videoCandidates.first else {throw CatalogError.changedScope}
+                self.invalidateStartupTap("manualRendition")
+                let restore=(rate:self.speed,volume:self.volume)
+                let priorPos=self.position,priorPause=self.playbackPaused,oldKey=self.currentManualChoice
+                self.manualCapturePending=true;self.nativeGeneration=nil;self.controlsPending=false;self.ready=false;self.loadingPlayback=true
+                self.native.snapshotStateAndStop { [weak self] pos,_,paused in
+                    Task { @MainActor [weak self] in
+                        guard let self,self.generation==mediaID,self.current?.bvid==movie.bvid,self.currentCID==cid else{return}
+                        self.manualCapturePending=false;self.manualSwitchPending=false
+                        guard self.catalog.isCurrent(next) else {self.close();return}
+                        self.stopRelay()
+                        self.nativeResumeTime=pos.flatMap { $0.isFinite && $0>=0 ? $0 : nil } ?? priorPos
+                        self.nativeResumePaused=paused ?? priorPause
+                        self.manualRestoreControls=restore;self.manualRenditionTrace=trace
+                        self.recoveryCoordinator.reset();self.routeRetryBudget.resetForExplicitUserChange();self.chainFailedVideoURLMemory.clear()
+                        self.confirmedUnplayableVideoURLs.removeAll();self.recoveryAttemptCount=0
+                        self.restartMilliseconds=nil;self.rawRestartMilliseconds=nil;self.drawableMilliseconds=nil
+                        self.fileLoadedMilliseconds=nil;self.audioReadyMilliseconds=nil;self.playbackIssue=nil
+                        self.activePlan=next;self.pendingNativeURL=url;self.selectedRoute = .selected(url:url)
+                        MacPlaybackDiagLogger.write(["event":"manualRenditionCommitted","id":trace.id.uuidString,"from":oldKey?.testIdentifier ?? "unknown",
+                            "to":requested.testIdentifier,"cid":cid,"resume":self.nativeResumeTime,"paused":self.nativeResumePaused,"rate":restore.rate])
+                        self.startNativeIfReady()
+                    }
+                }
+            } catch {
+                guard self.generation==mediaID,!Task.isCancelled else{return}
+                self.manualSwitchPending=false;self.manualVariantIssue=error.localizedDescription
+                MacPlaybackDiagLogger.write(["event":"manualRenditionRejected","id":trace.id.uuidString,"to":requested.testIdentifier,"cid":cid])
+            }
+        }
+    }
     private var confirmedUnplayableVideoURLs=Set<URL>()
     @Published var relayStage=""
     @Published var nativeStage = ""
@@ -268,7 +327,7 @@ enum MacPlaybackDiagLogger{
         relayStartTask?.cancel();relayStartTask=nil;audioPrecheckTask?.cancel();audioPrecheckTask=nil;audioLaunchTask?.cancel();audioLaunchTask=nil;nativeRelay?.stop();nativeRelay=nil
     }
     private func startNativeIfReady(){
-        guard let view=nativeSurface,view.window != nil,let url=pendingNativeURL,nativeGeneration==nil else{return}
+        guard !manualCapturePending,let view=nativeSurface,view.window != nil,let url=pendingNativeURL,nativeGeneration==nil else{return}
         if let plan=activePlan,!catalog.isCurrent(plan){playbackIssue="登录或网络已改变，请重试。";loadingPlayback=false;return}
         let mediaID=generation,attempt=UUID()
         nativeGeneration=attempt;nativeStage="打开媒体"
@@ -401,7 +460,7 @@ enum MacPlaybackDiagLogger{
         view.synchronizeSurface()
         let drawableSize = view.window == nil ? nil : view.metalLayer.drawableSize
         native.start(url:url,audioURL:audio,fallbackAudio:fallback,deferredInitialPrimary:deferredInitialPrimary,backupProbeLease:backupProbeLease,declaredAudio:activePlan?.audioCandidates ?? [],
-                    resumeTime:nativeResumeTime,paused:nativeResumePaused,forceHardwareDecode:activePlan?.requiresHardwareDecode ?? true,relay:relay,layer:view.metalLayer,
+                    resumeTime:nativeResumeTime,paused:nativeResumePaused,restoreControls:manualRestoreControls,forceHardwareDecode:activePlan?.requiresHardwareDecode ?? true,relay:relay,layer:view.metalLayer,
                     drawableSize:drawableSize,generation:attempt,observeStartupVideo:startupTapAttempt != nil){[weak self] resultID,status in
             Task { @MainActor [weak self] in
                 guard let self,self.generation==mediaID,self.nativeGeneration==resultID else{return}
@@ -415,6 +474,7 @@ enum MacPlaybackDiagLogger{
                     self.startupStage("restartMarkerMs")
                     if let submitted=self.mpvSubmitClock{self.rawRestartMilliseconds=(CACurrentMediaTime()-submitted)*1000}
                 case .advancing:
+                    self.manualRestoreControls=nil
                     if !self.ready {self.recordHistory()}
                     self.ready=true;self.loadingPlayback=false;self.nativeStage="MPV"
                     if self.restartMilliseconds==nil,let submitted=self.mpvSubmitClock{
@@ -426,6 +486,12 @@ enum MacPlaybackDiagLogger{
                                 guard let self,self.generation==mediaID,self.nativeGeneration==observedID,
                                       let opened=self.mediaOpenClock,presentedAt>=opened else{return}
                                 self.drawableMilliseconds=(presentedAt-opened)*1000
+                                if let trace=self.manualRenditionTrace, presentedAt>=trace.start {
+                                    self.manualRenditionTrace=nil
+                                    MacPlaybackDiagLogger.write(["event":"manualRenditionDrawable","id":trace.id.uuidString,
+                                        "scope":"first observed CAMetal drawable after restart (not PTS-verified)","to":trace.to.testIdentifier,
+                                        "tapToDrawableMs":(presentedAt-trace.start)*1000,"cid":self.currentCID ?? 0])
+                                }
                             }
                         }
                     }
@@ -964,6 +1030,7 @@ enum MacPlaybackDiagLogger{
         }
         if !preservingPlayerFullscreen { exitPlayerFullscreen() }
 #if canImport(Libmpv)
+        manualSwitchTask?.cancel();manualSwitchTask=nil;manualRenditionTrace=nil;manualCapturePending=false;manualSwitchPending=false;manualRestoreControls=nil;manualVariantIssue=nil
         let closingID=generation
         let closingHistoryScope=historyWriteScope
 #endif
@@ -1314,6 +1381,8 @@ struct BrowserWindow: View {
     @StateObject private var playerChrome = MacPlayerChromeVisibility()
     @State private var playerControlsHovered = false
     @State private var speedPopover = false
+    @State private var manualMenu=false
+    @State private var choices:[MacRenditionKey]=[]
     @State private var playerShelf: VideoDetailFullscreenShelfSection?
     @State private var volumePopover = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1466,7 +1535,7 @@ struct BrowserWindow: View {
     }
     private var pinsPlayerChrome: Bool {
         !state.ready || state.playbackPaused || state.editingSeek || state.gesturePreviewSeconds != nil
-            || playerControlsHovered || speedPopover || volumePopover || presentedPlayerShelf != nil || voiceOverEnabled
+            || playerControlsHovered || manualMenu || speedPopover || volumePopover || presentedPlayerShelf != nil || voiceOverEnabled
     }
 
     private func playerPane(fullscreen: Bool) -> some View {
@@ -1474,7 +1543,7 @@ struct BrowserWindow: View {
             let radius = fullscreen ? 0 : MacPlayerChromeMetrics.cornerRadius
             let blockingError = !state.ready && !state.loadingPlayback && state.playbackIssue != nil
             let gestureOverlayBlocked = blockingError || state.loadingPlayback || state.editingSeek
-                || speedPopover || volumePopover || presentedPlayerShelf != nil || playerControlsHovered
+                || manualMenu || speedPopover || volumePopover || presentedPlayerShelf != nil || playerControlsHovered
             ZStack(alignment: .bottom) {
                 // One persistent black canvas, one centered native host. The controller
                 // floats over its picture instead of reserving a white external row.
@@ -1576,7 +1645,7 @@ struct BrowserWindow: View {
             .onChange(of: fullscreen) { _, _ in playerChrome.activity() }
             .onAppear { playerChrome.activity(); playerChrome.setPinned(pinsPlayerChrome) }
             .onDisappear {
-                playerControlsHovered = false; speedPopover = false; volumePopover = false; playerShelf = nil
+                playerControlsHovered = false; manualMenu=false; choices=[]; speedPopover = false; volumePopover = false; playerShelf = nil
                 playerChrome.reset()
             }
         }
@@ -1599,6 +1668,23 @@ struct BrowserWindow: View {
                     }, onClose: { playerShelf = nil })
             ),
             controlsAccessory: AnyView(HStack(spacing: PlayerNativeControlMetrics.desktop.controlSpacing) {
+                if let current = state.currentManualChoice {
+                    Button {
+                        choices=state.manualChoices(); manualMenu=true; speedPopover=false; volumePopover=false
+                    } label: { Text(BiliVideoQuality.title(for:current.quality)).font(.caption.weight(.medium)) }
+                    .modifier(MacPlayerNativeGlassControl(circle:false)).accessibilityLabel("清晰度与编码").accessibilityIdentifier("ui.mac.player.rendition")
+                    .disabled(!state.ready || state.manualSwitchPending)
+                    .popover(isPresented:$manualMenu,arrowEdge:.bottom) {
+                        ScrollView { VStack(alignment:.leading,spacing:5) {
+                            ForEach(choices) { choice in
+                                Button { state.selectManual(choice); manualMenu=false } label: {
+                                    HStack { Text(choice.title);Spacer();if choice==current { Image(systemName:"checkmark") } }
+                                }.accessibilityIdentifier("ui.mac.player.rendition."+choice.testIdentifier)
+                            }
+                        }.padding(10) }.frame(width:310,height:min(310,max(52,CGFloat(choices.count)*34+20)))
+                        .environment(\.colorScheme,windowColorScheme)
+                    }
+                }
                 Button {
                     volumePopover = false; speedPopover.toggle()
                 } label: {
@@ -1644,6 +1730,10 @@ struct BrowserWindow: View {
             }, onTogglePlayback: { if isCurrent() { state.togglePlayback(); playerChrome.activity() } },
             onToggleDanmaku: {}, onToggleFullscreen: { state.togglePlayerFullscreen(); playerChrome.activity() }))
             .environment(\.playerControlsBottomAccessory, presentedPlayerShelf.map { AnyView(desktopShelfContent($0)) })
+            .overlay(alignment:.top) {
+                if let issue=state.manualVariantIssue { Text("切换未执行："+issue).font(.caption).foregroundStyle(.white)
+                    .padding(6).background(.black.opacity(0.7),in:Capsule()).fixedSize().offset(y:-30).allowsHitTesting(false) }
+            }
             .id(attempt)
             .environment(\.playerBottomEdgeButtonRowInsets, EdgeInsets())
             .accessibilityIdentifier("ui.mac.player.transport")
@@ -1750,13 +1840,13 @@ struct BrowserWindow: View {
                 else if old == .comments { detailTab = .overview }
             }
             .onChange(of: state.currentCID) { _, _ in
-                playerShelf = nil
+                playerShelf = nil; manualMenu=false; choices=[]
                 speedPopover = false; volumePopover = false
                 collectionPopover = false; episodesPopover = false
                 playerChrome.activity()
             }
             .task(id: state.current?.id) {
-                playerShelf = nil
+                playerShelf = nil; manualMenu=false; choices=[]
                 speedPopover = false; volumePopover = false
                 collectionPopover = false; episodesPopover = false
                 isDescriptionExpanded = false

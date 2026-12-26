@@ -63,6 +63,7 @@ extension MacDeclaredPlaybackPlan {
         return MacDeclaredPlaybackPlan(scope: scope, credentialVersion: credentialVersion, accountMID: accountMID,
             videoCandidates: Array(candidates.prefix(3)), audioCandidates: audioCandidates,
             knownFailedAudioCandidates: knownFailedAudioCandidates, audioProbePrefixBytes: audioProbePrefixBytes,
-            requiresHardwareDecode: requiresHardwareDecode, variant: alternate, redirectTrapContext: nil)
+            requiresHardwareDecode: requiresHardwareDecode, variant: alternate, redirectTrapContext: nil,
+            manualManifest: manualManifest)
     }
 }

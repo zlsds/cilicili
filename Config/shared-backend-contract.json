@@ -53,6 +53,7 @@
   },
   "native_adapter_allowlist": {
     "MacFeedHeader.swift": "native SwiftUI feed header consuming shared layout and typography semantics",
+    "MacRenditionManifest.swift": "native rendition-menu adapter over server-declared DASH and shared mobile candidate/route/audio admission; does not own playback ranking",
     "MacLocalHistory.swift": "macOS v3 history persistence using shared account roles and history threshold",
     "MacMPVMetalHostView.swift": "AppKit/Metal surface lifecycle",
     "MacPlayerDetailLayout.swift": "native window layout",
