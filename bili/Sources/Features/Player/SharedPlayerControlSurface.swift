@@ -310,6 +310,7 @@ struct PlayerNativePlaybackControls: View {
     @Environment(\.playerControlsProgressLeadingAccessory) private var progressLeadingAccessory
     @Environment(\.playerControlsBottomAccessory) private var bottomAccessory
     @Environment(\.playerBottomEdgeButtonRowInsets) private var bottomEdgeButtonRowInsets
+    @Environment(\.playerTransportContentWidth) private var transportContentWidth
     @Environment(\.playerScrubProgressOnlyActive) private var isScrubProgressOnlyActive
     @Environment(\.playerShowsControlButtonRow) private var showsControlButtonRowEnvironment
     @Environment(\.playerHidesControlButtonRow) private var hidesControlButtonRow
@@ -441,7 +442,9 @@ struct PlayerNativePlaybackControls: View {
                             .allowsHitTesting(!isScrubProgressOnlyActive)
                             .accessibilityHidden(isScrubProgressOnlyActive)
                     }
-                }.frame(maxWidth: metrics.maxTransportChromeWidth ?? .infinity).frame(maxWidth: .infinity, alignment: .center)
+                }.frame(maxWidth: metrics.maxTransportChromeWidth ?? .infinity)
+                    .frame(width: metrics.alignsWideEmbeddedTransportToContainer ? transportContentWidth : nil)
+                    .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.leading, bottomEdgeButtonRowInsets.leading)
                     .padding(.trailing, bottomEdgeButtonRowInsets.trailing)
                     .padding(.bottom, bottomEdgeButtonRowInsets.bottom).frame(maxWidth: .infinity)

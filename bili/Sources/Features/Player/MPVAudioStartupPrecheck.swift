@@ -221,6 +221,55 @@ nonisolated enum MPVAudioStartupPrecheck {
         case unconfirmed
     }
 
+    /// One snapshot of the existing probes. No raw URL, Location, headers or error
+    /// descriptions leave this attempt; do not perform new probes for diagnostics.
+    nonisolated final class RouteAudit: @unchecked Sendable {
+        private let lock = NSLock()
+        private var observations: [URL: String] = [:]
+
+        private static func kind(_ disposition: ProbeDisposition) -> String {
+            switch disposition {
+            case .playable: "playable"
+            case .transportFailure: "transportFailure"
+            case .httpFailure: "httpFailure"
+            case .unconfirmed: "unconfirmed"
+            }
+        }
+
+        func finish(_ url: URL, disposition: ProbeDisposition,
+                    response: HTTPURLResponse? = nil, bytes: Int? = nil,
+                    prefix: Int, error: Error? = nil) {
+            var fields = [Self.kind(disposition)]
+            if let response {
+                fields.append("http=\(response.statusCode)")
+                fields.append("bytes=\(bytes ?? 0)")
+                fields.append("validPrefix=\(SharedBoundedPrefixProbe.expectedPrefixByteCount(response,limit:prefix,requireExactPrefix:prefix>1) != nil ? 1 : 0)")
+                if [301,302,303,307,308].contains(response.statusCode) {
+                    if let location=response.value(forHTTPHeaderField:"Location"),
+                       let target=URL(string:location,relativeTo:response.url ?? url)?.absoluteURL {
+                        let permitted=SharedMediaProbeRedirectFence.permitsRedirect(original:url,target:target)
+                        fields.append("redirect=\(permitted ? "permittedNotFollowed":"disallowed")")
+                        fields.append("targetHost=\(MPVStableVideoRangeRelay.strictCDNHostLabel(for:target.host))")
+                    } else { fields.append("redirect=invalidLocation") }
+                }
+            }
+            if let code=(error as? URLError)?.code.rawValue { fields.append("urle=\(code)") }
+            lock.withLock { observations[url]=fields.joined(separator:",") }
+        }
+
+        func snapshot(runnable:[URL],knownFailed:[URL]) -> String {
+            let known=Set(knownFailed)
+            let urls=(runnable+knownFailed).removingDuplicates()
+            return lock.withLock {
+                urls.prefix(32).enumerated().map { index,url in
+                    let host=MPVStableVideoRangeRelay.strictCDNHostLabel(for:url.host)
+                    let state=known.contains(url) ? "knownFailedHost" : observations[url] ?? "notObserved"
+                    return "\(index):\(host):\(state)"
+                }.joined(separator:";") + (urls.count>32 ? ";capped=\(urls.count-32)" : "")
+            }
+        }
+    }
+
     struct Outcome: @unchecked Sendable {
         let audioFiles: [String]
         let fallbackAudio: [String]?

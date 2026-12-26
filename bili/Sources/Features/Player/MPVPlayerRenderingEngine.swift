@@ -3079,6 +3079,11 @@ nonisolated struct MPVStartupMilestones {
     private var liveFailedAudioProbeHostsProvider: (() -> Set<String>)?
     private var liveAudioProbeContextTokenProvider: (() -> String)?
 
+    private var oneFreshAudioRecheck: (previous:DASHStream,scope:PlaybackCDNRouteHealthScope,context:String)?
+    func configureOneFreshAudioRecheck(previous:DASHStream?,scope:PlaybackCDNRouteHealthScope) {
+        oneFreshAudioRecheck=previous.map{($0,scope,liveAudioProbeContextTokenProvider?() ?? "")}
+    }
+
     func configureLiveAudioProbeScope(
         failedHostsProvider: @escaping () -> Set<String>,
         contextTokenProvider: @escaping () -> String
@@ -3745,7 +3750,9 @@ nonisolated struct MPVStartupMilestones {
         let softDemotedAudioHosts = preliminaryAutoAudioPrecheck
             ? MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope: audioRecoveryScope)
             : []
-        let rawAudioCandidatePlan: MPVDeclaredAudioCandidatePlanner.Plan? = preliminaryAutoAudioPrecheck
+        let freshAudioRecheck=oneFreshAudioRecheck
+        oneFreshAudioRecheck=nil
+        var rawAudioCandidatePlan: MPVDeclaredAudioCandidatePlanner.Plan? = preliminaryAutoAudioPrecheck
             ? MPVDeclaredAudioCandidatePlanner.plan(
                 selectedStream: source.audioStream,
                 selectedURL: source.audioURL,
@@ -3756,6 +3763,11 @@ nonisolated struct MPVStartupMilestones {
                 softDemotedHosts: softDemotedAudioHosts,
                 preferredHealthyVideoHost: primaryURL.host)
             : nil
+        if let retry=freshAudioRecheck,let current=source.audioStream,let plan=rawAudioCandidatePlan,
+            retry.scope==audioRecoveryScope, retry.context==capturedAudioProbeContextToken,
+            audioRecoveryScope.isCurrent() {
+            rawAudioCandidatePlan=plan.recheckingOneFreshExactURL(previous:retry.previous,current:current)
+        }
         let hasPlannerAudioCandidates = rawAudioCandidatePlan.map {
             !$0.runnableURLs.isEmpty || !$0.knownFailedURLs.isEmpty
         } ?? false
@@ -3893,6 +3905,7 @@ nonisolated struct MPVStartupMilestones {
             var startedRelay: MPVStableVideoRangeRelay?
             var relayStartTask: Task<(url: URL?, elapsedMs: Double), Never>?
             var audioPrecheckTask: Task<MPVAudioStartupPrecheck.Outcome, Never>?
+            let audioRouteAudit = MPVAudioStartupPrecheck.RouteAudit()
             var precheckLease: MPVAudioStartupPrecheck.BackupProbeLease?
             var leaseCommitted = false
             var relayCommitted = false
@@ -3932,13 +3945,19 @@ nonisolated struct MPVStartupMilestones {
                             do {
                                 let sample = try await PlaybackBoundedPrefixProbe.read(req,limit:audioProbePrefixBytes,requireExactPrefix:audioProbePrefixBytes>1,
                                     onVerifiedFirstByte:{firstByteEvidence?.record(candidateURL)})
-                                return MPVAudioStartupPrecheck.classify(
+                                let disposition=MPVAudioStartupPrecheck.classify(
                                     response: sample.response,
                                     count: sample.count,
                                     requestedURL: candidateURL,
                                     requiredPrefixBytes: audioProbePrefixBytes)
+                                audioRouteAudit.finish(candidateURL,disposition:disposition,
+                                    response:sample.response,bytes:sample.count,prefix:audioProbePrefixBytes)
+                                return disposition
                             } catch {
-                                return MPVAudioStartupPrecheck.classify(error: error, host: candidateURL.host)
+                                let disposition=MPVAudioStartupPrecheck.classify(error: error, host: candidateURL.host)
+                                audioRouteAudit.finish(candidateURL,disposition:disposition,
+                                    prefix:audioProbePrefixBytes,error:error)
+                                return disposition
                             }
                         },
                         onTransportFailure: { host, reason in
@@ -4206,6 +4225,10 @@ nonisolated struct MPVStartupMilestones {
                         userInfo: [NSLocalizedDescriptionKey: message])
                 }
                 if outcome.allConfirmedUnavailable {
+                    if let plan=audioCandidatePlan {
+                        PlayerMetricsLog.record(.manifestStage,metricsID:source.metricsID,title:source.title,
+                            message:"audioPrecheckExhausted gen=\(generation) audioID=\(source.audioStream?.id ?? -1) audioBandwidth=\(source.audioStream?.bandwidth ?? -1) routes=\(audioRouteAudit.snapshot(runnable:plan.runnableURLs,knownFailed:plan.knownFailedURLs))")
+                    }
                     isWaitingForExternalAudio = false
                     isWaitingForInitialExternalAudioOpen = false
                     externalAudioWaitDeadline = nil

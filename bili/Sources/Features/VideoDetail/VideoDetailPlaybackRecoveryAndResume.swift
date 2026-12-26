@@ -372,6 +372,8 @@ nonisolated enum PlaybackRecoveryLoad {
         let autoplay: Bool
         let resumeTime: TimeInterval
         let rate: Double
+        var audioExhaustionStream: DASHStream? = nil
+        var audioExhaustionScope: PlaybackSourceContextScope? = nil
     }
     @TaskLocal static var request: Request?
 }
@@ -1017,6 +1019,9 @@ extension VideoDetailViewModel {
         preserveRecoveryResumeTime(resumeTime)
         let shouldResumePlayback = preservedPlaybackIntent ?? currentPlaybackIntent()
         let account = playbackAccountScope
+        let audioExhaustionStream = reason?.category == .externalAudioExhausted && noDeclaredCandidatesToken != nil
+            ? failedVariant.audioStream : nil
+        let audioExhaustionScope = audioExhaustionStream != nil ? currentPlaybackSourceContextScope() : nil
         let playbackRate = stablePlayerViewModel?.playbackRate ?? .x10
         let (aid, bvid, cid, failedVariantID) = (detail.aid, detail.bvid, selectedCID, failedVariant.id)
         cancelPlaybackRecoveryReloadTask(advancesGeneration: false)
@@ -1088,7 +1093,8 @@ extension VideoDetailViewModel {
                 "playURLReloadStart", status: "started", attempt: attempt, failedVariant: failedVariant, reason: reason)
             let request = PlaybackRecoveryLoad.Request(
                 account: account, bvid: bvid, cid: cid, generation: generation,
-                autoplay: shouldResumePlayback, resumeTime: resumeTime, rate: playbackRate.rawValue)
+                autoplay: shouldResumePlayback, resumeTime: resumeTime, rate: playbackRate.rawValue,
+                audioExhaustionStream:audioExhaustionStream,audioExhaustionScope:audioExhaustionScope)
             await PlaybackRecoveryLoad.$request.withValue(request) {
                 await self.loadPlayURL(entryIntent: .recovery)
             }

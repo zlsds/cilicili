@@ -2962,8 +2962,13 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 for: layout.playerSize, horizontalSizeClass: horizontalSizeClass, verticalSizeClass: verticalSizeClass,
                 isFullscreen: fullscreenMode != nil || render.context.configuration.isFullscreenActive,
                 isLandscapeFullscreen: fullscreenMode?.isLandscape == true, isLive: false)
-        dynamicMetrics.alignsWideEmbeddedTransportToContainer = layoutSpec.mode == .wideEmbedded
-            && !render.context.configuration.isFullscreenActive && !isFullscreenOverlayActive
+        dynamicMetrics.alignsWideEmbeddedTransportToContainer =
+            PlayerControlBarLayoutPolicy.alignsEmbeddedTransportToContainer(
+                containerWidth: layout.playerSize.width, mode: layoutSpec.mode,
+                isPad: UIDevice.current.userInterfaceIdiom == .pad,
+                isFullscreen: render.context.configuration.isFullscreenActive || isFullscreenOverlayActive,
+                isAudioOnly: isAudioOnlyPlayback, isPortraitFeed: isPortraitFeedChromeActive,
+                isLive: viewModel.isLiveStream)
         let chromeContentInsets: EdgeInsets = (isPortraitFullscreen && !isPortraitFeedChromeActive)
             ? EdgeInsets(
                 top: layout.videoInsets.top, leading: 0, bottom: layout.videoInsets.bottom,
@@ -3360,7 +3365,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             allowsProgressOnlyOverlay: renderContext.configuration.showsPlaybackControls,
             fullscreenSafeAreaOverride: fullscreenSafeAreaOverride,
             idleBottomProgressBar: AnyView(idleProgressBar),
-            showsIdleBottomProgressBar: showsIdleBottomProgressBar, fullscreenSupplementalShelf: shelf
+            showsIdleBottomProgressBar: showsIdleBottomProgressBar, fullscreenSupplementalShelf: shelf,
+            playerContainerWidth: layout.playerSize.width
         ).environment(\.playerNativeControlMetrics, dynamicMetrics)
             .environment(\.playerFullscreenToggleOverride, portraitFeedFullscreenToggleOverride)
             .environment(\.playerPortraitFeedEntry, portraitFeedEntry)

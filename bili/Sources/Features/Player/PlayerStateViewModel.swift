@@ -2436,7 +2436,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
         }
     }
     @discardableResult func prepareStoppedPlaybackAfterAppBackgroundIfNeeded() -> Bool {
-        guard isPlaybackStoppedForAppBackground else { return false }
+        guard isPlaybackStoppedForAppBackground,
+            lastFailureReason?.category != .externalAudioExhausted else { return false }
         setAppInBackgroundForNowPlaying(false)
         guard !isTerminated, ActivePlaybackCoordinator.shared.isActive(self) else { return false }
         syncPictureInPictureState()
@@ -3224,7 +3225,9 @@ enum PlayerScrubInteractionSource: String, Sendable {
         mediaPreparationTask = nil
     }
     private func rebuildMediaAfterPlaybackInterruption(allowsDetachedSurface: Bool = false) {
-        guard !isTerminated else { return }
+        // Terminal exact-track exhaustion is owned by the bounded PlayURL recovery,
+        // not surface/background rebuild. Explicit Retry clears the reason first.
+        guard !isTerminated,lastFailureReason?.category != .externalAudioExhausted else { return }
         guard mediaPreparationTask == nil else { return }
         cancelAppBackgroundResumeRecovery()
         let baselineSurfaceGeneration = surfaceAttachmentGeneration

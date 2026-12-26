@@ -1,11 +1,18 @@
 import SwiftUI
 
+extension EnvironmentValues {
+    /// Actual mobile embedded player canvas minus its outer edge insets.
+    /// Fullscreen and the existing desktop adapter keep their own layout.
+    @Entry var playerTransportContentWidth: CGFloat? = nil
+}
+
 /// Composition extracted from PlayerNativeControlButtonRow. Keep each native player's
 /// command bindings and hit testing, but never fork the control layout by platform.
 struct SharedPlayerTransportRow<Leading: View, Trailing: View, Center: View>: View {
     let spacing, height: CGFloat
     var yieldsWidth = false
     var usesContainerWidth = false
+    @Environment(\.playerTransportContentWidth) private var transportContentWidth
     var gapAccessory: AnyView? = nil
     var gapAccessoryMinimumWidth: CGFloat = 0
     var onGapWidthChanged: ((CGFloat) -> Void)? = nil
@@ -31,15 +38,18 @@ struct SharedPlayerTransportRow<Leading: View, Trailing: View, Center: View>: Vi
                         }
                     }
                 trailing()
-            }
+            }.frame(width: usesContainerWidth ? transportContentWidth : nil)
             center()
         }.frame(maxWidth: .infinity).frame(height: height)
     }
     var body: some View {
-        if usesContainerWidth {
-            // The glass container may size around the visible rings. Explicitly
-            // propose the full available row width so the real Spacer, including
-            // its measured seek-undo gap, separates the two existing groups.
+        if usesContainerWidth, let transportContentWidth {
+            // The actual parent canvas width is supplied before glass performs
+            // its own measurement. Fix the HStack itself to that width so its
+            // existing measured Spacer separates the two real action groups.
+            row.frame(width: transportContentWidth, height: height)
+        } else if usesContainerWidth {
+            // Desktop retains its existing adapter behavior.
             GeometryReader { proxy in
                 row.frame(width: max(0, proxy.size.width), height: height)
             }.frame(height: height)

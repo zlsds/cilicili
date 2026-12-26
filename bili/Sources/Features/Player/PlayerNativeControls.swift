@@ -166,6 +166,28 @@ nonisolated enum PlayerControlBarLayoutPolicy {
     /// Below this width on iPad (Slide Over / narrow split), always fall back to compact inline 1B layout.
     static let slideOverCompactMaxWidth: CGFloat = 500
 
+    /// Density and placement are independent. An iPad split player may be
+    /// 480–559 pt wide while its compact actions still fit at opposite edges.
+    static let padEmbeddedEdgeAlignmentMinWidth: CGFloat = 480
+    static func alignsEmbeddedTransportToContainer(containerWidth: CGFloat, mode: PlayerControlBarLayoutMode,
+        isPad: Bool, isFullscreen: Bool, isAudioOnly: Bool, isPortraitFeed: Bool, isLive: Bool) -> Bool {
+        guard containerWidth.isFinite, containerWidth > 0, !isFullscreen, !isAudioOnly, !isPortraitFeed, !isLive
+        else { return false }
+        return mode == .wideEmbedded || (isPad && mode == .compactInline
+            && containerWidth >= padEmbeddedEdgeAlignmentMinWidth)
+    }
+
+    /// Subtract exactly the same edge insets applied outside the controls.
+    /// The measured canvas width is authoritative, never the picture aspect
+    /// ratio or a proposal originating inside GlassEffectContainer.
+    static func embeddedTransportContentWidth(containerWidth: CGFloat?, leadingPad: CGFloat,
+        trailingPad: CGFloat, alignsToContainer: Bool) -> CGFloat? {
+        guard alignsToContainer, let containerWidth, containerWidth.isFinite,
+              leadingPad.isFinite, trailingPad.isFinite, leadingPad >= 0, trailingPad >= 0,
+              containerWidth > leadingPad + trailingPad else { return nil }
+        return containerWidth - leadingPad - trailingPad
+    }
+
     static func resolveMode(
         containerWidth: CGFloat,
         isFullscreen: Bool,

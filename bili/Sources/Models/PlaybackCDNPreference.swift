@@ -1176,6 +1176,21 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         func compatibilityFallbackStreamID(for url: URL) -> Int? {
             compatibilityFallbackStreamIDs[url]
         }
+
+        /// A fresh signed address from the *same* representation may recheck
+        /// one old host-level transport exclusion in the existing probe budget.
+        /// Never retry an old exact address or change the shared host evidence.
+        func recheckingOneFreshExactURL(previous: DASHStream, current: DASHStream) -> Self {
+            guard let id=previous.id,current.id==id,
+                previous.codecs?.lowercased()==current.codecs?.lowercased(),
+                previous.bandwidth==current.bandwidth,previous.codecid==current.codecid
+            else { return self }
+            let oldURLs=Set([URL(string:previous.baseURL)].compactMap{$0}+previous.backupPlayURLs)
+            let newURLs=Set([URL(string:current.baseURL)].compactMap{$0}+current.backupPlayURLs)
+            let eligible=knownFailedURLs.filter{newURLs.contains($0) && !oldURLs.contains($0)}
+            guard let retry=eligible.first(where:{!$0.isPCDNOrMCDNURL}) ?? eligible.first else{return self}
+            return .init(runnableURLs:runnableURLs+[retry],knownFailedURLs:knownFailedURLs.filter{$0 != retry})
+        }
     }
 
     static func plan(

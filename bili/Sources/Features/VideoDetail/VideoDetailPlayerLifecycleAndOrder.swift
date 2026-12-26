@@ -662,6 +662,11 @@ extension VideoDetailViewModel {
                     avoidedHosts: liveFailedHosts,
                     preferredHealthyVideoHost: nil)
             }
+            let exactFreshAudioRecheck: DASHStream? = {
+                guard let request=PlaybackRecoveryLoad.request,isCurrentRecoveryLoad,
+                      request.audioExhaustionScope==currentPlaybackSourceContextScope() else{return nil}
+                return request.audioExhaustionStream
+            }()
             if let mpvEngine = resolvedEngine as? MPVPlayerRenderingEngine {
                 mpvEngine.configureDeclaredAutoVideoPlan(approvedVideoPlan)
                 mpvEngine.configureLiveAudioProbeScope(
@@ -672,6 +677,7 @@ extension VideoDetailViewModel {
                         guard let libraryStore else { return "" }
                         return "\(libraryStore.currentPlaybackCDNProbeContextKey)|\(libraryStore.currentPlaybackCDNProbeAccountScope)|\(libraryStore.currentPlaybackCDNProbeSettingsConfigToken)"
                     })
+                mpvEngine.configureOneFreshAudioRecheck(previous:exactFreshAudioRecheck,scope:scope)
                 mpvEngine.configureRedirectTrapCleanAlternative { [weak self] in
                     self?.cleanRedirectTrapAlternative(excluding: variant) != nil
                 }
@@ -688,6 +694,7 @@ extension VideoDetailViewModel {
                         guard let libraryStore else { return "" }
                         return "\(libraryStore.currentPlaybackCDNProbeContextKey)|\(libraryStore.currentPlaybackCDNProbeAccountScope)|\(libraryStore.currentPlaybackCDNProbeSettingsConfigToken)"
                     })
+                engine.configureOneFreshAudioRecheck(previous:exactFreshAudioRecheck,scope:scope)
                 engine.configureRedirectTrapCleanAlternative { [weak self] in
                     self?.cleanRedirectTrapAlternative(excluding: variant) != nil
                 }
