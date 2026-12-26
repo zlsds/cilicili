@@ -115,8 +115,6 @@ actor VideoPreloadCenter {
     private let maxCachedPlayURLCount = 64
     private let cachedDetailTTL: TimeInterval = 240
     private let maxCachedDetailCount = 64
-    private let cachedRelatedTTL: TimeInterval = 10 * 60
-    private let maxCachedRelatedCount = 64
     private let relatedTraceTTL: TimeInterval = 20 * 60
     private let maxRelatedTraceCount = 32
     private let mediaWarmupTTL: TimeInterval = 180
@@ -132,7 +130,7 @@ actor VideoPreloadCenter {
     private var detailTasks: [String: Task<VideoItem, Error>] = [:]
     private var detailOwnerIDs: [String: UUID] = [:]
     private var detailTaskUserInitiatedFlags: [String: Bool] = [:]
-    private var relatedTasks: [String: Task<[VideoItem], Error>] = [:]
+    private let relatedBroker = SharedRelatedVideoBroker<VideoItem>(identity: { $0.bvid })
     private var mediaWarmupTasks: [String: Task<Void, Never>] = [:]
     private nonisolated struct CloudHistoryKey: Hashable, Sendable {
         let aid: Int
@@ -164,8 +162,6 @@ actor VideoPreloadCenter {
     private var speculationPressureUntil: Date?
     private var playURLCache: [PlayURLCacheKey: CachedPlayURL] = [:]
     private var detailCache: [String: CachedVideoDetail] = [:]
-    private var relatedCache: [String: CachedRelatedVideos] = [:]
-    private var recentRelatedCandidates: [VideoItem] = []
     private var relatedEarlyPlayURLPrefetchTraces: [String: RelatedPlaybackEarlyPlayURLPrefetchTrace] = [:]
     private var relatedStartupPackageWarmupTraces: [String: RelatedPlaybackStartupPackageWarmupTrace] = [:]
     #if DEBUG
@@ -884,54 +880,44 @@ actor VideoPreloadCenter {
         trimDetailCacheIfNeeded()
     }
     static let freshRelatedCacheTTL: TimeInterval = 90
-    func cachedRelatedVideos(for bvid: String, limit: Int? = nil) -> [VideoItem]? {
-        trimExpiredRelated()
-        guard let cached = relatedCache[bvid]?.videos, !cached.isEmpty else { return nil }
-        return Self.limitedRelatedVideos(cached, limit: limit)
+    private nonisolated static func relatedScope(_ api: BiliAPIClient) -> SharedRelatedScope {
+        // fetchVideoRelated uses videoContentRequestContext -> default .main or guest anonymous.
+        let snapshot = api.requestSnapshot(purpose: .main)
+        let identifiable = snapshot.guestModeEnabled || !snapshot.isLoggedIn || (snapshot.currentUserMID ?? 0) > 0
+        return SharedRelatedScope(purpose: "main", identity: identifiable ? snapshot.homeRecommendIdentityKey
+            : "opaque-client-\(ObjectIdentifier(api))", credentialVersion: snapshot.playbackCredentialVersion,
+            guest: snapshot.guestModeEnabled, networkGeneration: NetworkPathSnapshot.shared.networkGeneration,
+            cacheable: identifiable)
     }
-    func hasFreshCachedRelatedVideos(for bvid: String, maxAge: TimeInterval = freshRelatedCacheTTL) -> Bool {
-        trimExpiredRelated()
-        guard let entry = relatedCache[bvid], !entry.videos.isEmpty else { return false }
-        return Date().timeIntervalSince(entry.date) <= maxAge
+    func cachedRelatedVideos(for bvid: String, api: BiliAPIClient, limit: Int? = nil) async -> [VideoItem]? {
+        let scope = Self.relatedScope(api)
+        let videos = await relatedBroker.cached(SharedRelatedKey(scope: scope, mediaID: bvid), limit: limit)
+        return Self.relatedScope(api) == scope && !Task.isCancelled ? videos : nil
     }
-    func fallbackRelatedVideos(excluding bvid: String, limit: Int? = nil) -> [VideoItem] {
-        trimExpiredRelated()
-        return Self.limitedRelatedVideos(
-            recentRelatedCandidates.filter { !$0.bvid.isEmpty && $0.bvid != bvid }, limit: limit)
+    func hasFreshCachedRelatedVideos(for bvid: String, api: BiliAPIClient, maxAge: TimeInterval = freshRelatedCacheTTL) async -> Bool {
+        let scope = Self.relatedScope(api)
+        let fresh = await relatedBroker.isFresh(SharedRelatedKey(scope: scope, mediaID: bvid), maxAge: maxAge)
+        return fresh && Self.relatedScope(api) == scope && !Task.isCancelled
+    }
+    func fallbackRelatedVideos(excluding bvid: String, api: BiliAPIClient, limit: Int? = nil) async -> [VideoItem] {
+        let scope = Self.relatedScope(api)
+        let videos = await relatedBroker.fallback(scope: scope, excluding: bvid, limit: limit)
+        return Self.relatedScope(api) == scope && !Task.isCancelled ? videos : []
     }
     func relatedVideos(for bvid: String, api: BiliAPIClient, priority: TaskPriority = .utility, limit: Int? = nil)
         async throws -> [VideoItem] {
-        if let cached = cachedRelatedVideos(for: bvid, limit: limit) { return cached }
-        return try await refreshRelatedVideos(
-            for: bvid, api: api, priority: priority, limit: limit, forceRefresh: false)
+        try await refreshRelatedVideos(for: bvid, api: api, priority: priority, limit: limit, forceRefresh: false)
     }
     func refreshRelatedVideos(for bvid: String, api: BiliAPIClient, priority: TaskPriority = .utility,
         limit: Int? = nil, forceRefresh: Bool = true) async throws -> [VideoItem] {
-        if let task = relatedTasks[bvid] { return Self.limitedRelatedVideos(try await task.value, limit: limit) }
-        let task = Task(priority: priority) { [bvid] in
-            defer { self.finishRelated(bvid) }
-            let rawVideos = try await api.fetchVideoRelated(bvid: bvid, forceRefresh: forceRefresh)
-            var seen = Set<String>()
-            let deduplicated = rawVideos.filter {
-                guard let id = $0.bvid.trimmedNil else { return false }
-                return seen.insert(id).inserted
-            }
-            try Task.checkCancellation()
-            self.storeRelatedVideos(deduplicated, for: bvid)
-            return deduplicated
-        }
-        relatedTasks[bvid] = task
-        return Self.limitedRelatedVideos(try await task.value, limit: limit)
+        let scope = Self.relatedScope(api)
+        return try await relatedBroker.load(SharedRelatedKey(scope: scope, mediaID: bvid),
+            forceRefresh: forceRefresh, limit: limit, priority: priority,
+            isCurrent: { Self.relatedScope(api) == scope },
+            fetch: { try await api.fetchVideoRelated(bvid: bvid, forceRefresh: forceRefresh, sharedBrokerOwnsCache: true) })
     }
-    func storeRelatedVideos(_ videos: [VideoItem], for bvid: String) {
-        guard !bvid.isEmpty, !videos.isEmpty else { return }
-        relatedCache[bvid] = CachedRelatedVideos(videos: videos, date: Date())
-        rememberRelatedCandidates(videos, excluding: bvid)
-        trimRelatedCacheIfNeeded()
-    }
-    private nonisolated static func limitedRelatedVideos(_ videos: [VideoItem], limit: Int?) -> [VideoItem] {
-        guard let limit else { return videos }
-        return limit > 0 ? Array(videos.prefix(limit)) : []
+    func storeRelatedVideos(_ videos: [VideoItem], for bvid: String, api: BiliAPIClient) async {
+        await relatedBroker.store(videos, for: SharedRelatedKey(scope: Self.relatedScope(api), mediaID: bvid))
     }
     private func ownedCachedPlayURL(for bvid:String,cid:Int,page:Int?,preferredQuality:Int?,scopeToken:ScopeToken?,playableOnly:Bool)->StartupOwnedPlayURL?{
         guard let scope=validatedScope(scopeToken) else{return nil}
@@ -1264,14 +1250,12 @@ actor VideoPreloadCenter {
         cancelMediaWarmups(clearCache: false)
         mediaWarmupCache.removeAll()
     }
-    func clearAll() {
-        clearMemoryCache()
+    func clearAll() async {
+        await clearMemoryCache()
     }
-    func clearMemoryCache() {
+    func clearMemoryCache() async {
         speculationPressureUntil = Date().addingTimeInterval(StartupSpeculationPolicy.pressureCooldown)
         clearPlayURLCache(clearsDetails: true)
-        relatedCache.removeAll()
-        recentRelatedCandidates.removeAll()
         cloudHistoryResults.removeAll()
         relatedEarlyPlayURLPrefetchTraces.removeAll()
         relatedStartupPackageWarmupTraces.removeAll()
@@ -1279,6 +1263,7 @@ actor VideoPreloadCenter {
             relatedRowPlayURLPrefetchAttempts.removeAll()
             relatedRowPlayURLPrefetchAttemptOrder.removeAll()
         #endif
+        await relatedBroker.invalidate()
     }
     private func clearPlayURLTasksAndState() {
         tasks.values.forEach { $0.cancel() }
@@ -1306,15 +1291,12 @@ actor VideoPreloadCenter {
         playURLCache = playURLCache.filter { !$0.key.request.hasPrefix(prefix) }
         tasks.keys.filter { $0.hasPrefix(prefix) }.forEach { cancelPlayURLTask($0) }
     }
-    func invalidatePerformanceTestCaches(for bvid: String) {
+    func invalidatePerformanceTestCaches(for bvid: String) async {
         guard !bvid.isEmpty else { return }
         invalidatePlayURLCache(for: bvid)
         detailTasks[bvid]?.cancel()
         finishDetail(bvid)
-        relatedTasks[bvid]?.cancel()
-        relatedTasks[bvid] = nil
         detailCache[bvid] = nil
-        relatedCache[bvid] = nil
         for key in mediaWarmupRecords.filter({ $0.value.bvid == bvid }).map(\.key) {
             mediaWarmupTasks[key]?.cancel()
             mediaWarmupTasks[key] = nil
@@ -1325,6 +1307,7 @@ actor VideoPreloadCenter {
             focusedPlaybackBVID = nil
             focusedPlaybackUntil = nil
         }
+        await relatedBroker.invalidate(mediaID: bvid)
     }
     func performanceTestMediaURLs(for bvid: String) -> Set<String> {
         let prefix = "\(bvid)|"
@@ -1953,27 +1936,6 @@ actor VideoPreloadCenter {
         let expiry = Date().addingTimeInterval(-cachedDetailTTL)
         Self.trimTimedMap(&detailCache, maxCount: maxCachedDetailCount, keep: { $0.date >= expiry }, date: \.date)
     }
-    private func finishRelated(_ bvid: String) { relatedTasks[bvid] = nil }
-    private func rememberRelatedCandidates(_ videos: [VideoItem], excluding bvid: String) {
-        var seen = Set<String>()
-        recentRelatedCandidates = Array(
-            (videos.filter { !$0.bvid.isEmpty && $0.bvid != bvid } + recentRelatedCandidates)
-                .filter { seen.insert($0.bvid).inserted }.prefix(24))
-    }
-    private func trimExpiredRelated() {
-        let expiry = Date().addingTimeInterval(-cachedRelatedTTL)
-        relatedCache = relatedCache.filter { $0.value.date >= expiry }
-        pruneRecentRelatedCandidates()
-    }
-    private func trimRelatedCacheIfNeeded() {
-        let expiry = Date().addingTimeInterval(-cachedRelatedTTL)
-        Self.trimTimedMap(&relatedCache, maxCount: maxCachedRelatedCount, keep: { $0.date >= expiry }, date: \.date)
-        pruneRecentRelatedCandidates()
-    }
-    private func pruneRecentRelatedCandidates() {
-        let cachedBVIDs = Set(relatedCache.values.flatMap { $0.videos.map(\.bvid) })
-        recentRelatedCandidates = recentRelatedCandidates.filter { cachedBVIDs.contains($0.bvid) }
-    }
     private func trimExpiredMediaWarmups() {
         let expiry = Date().addingTimeInterval(-mediaWarmupTTL)
         mediaWarmupCache = mediaWarmupCache.filter { $0.value >= expiry }
@@ -2004,10 +1966,6 @@ actor VideoPreloadCenter {
     }
     private struct CachedVideoDetail {
         let detail: VideoItem
-        let date: Date
-    }
-    private struct CachedRelatedVideos {
-        let videos: [VideoItem]
         let date: Date
     }
     private struct CachedCloudHistoryProgress {

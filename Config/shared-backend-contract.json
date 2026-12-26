@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "canonical_shared": {
+    "MacClient/Sources/CiliciliMac/ArticleContentParser.swift": "bili/Sources/Features/Dynamic/ArticleContentParser.swift",
+    "MacClient/Sources/CiliciliMac/BiliAPIRiskControl.swift": "bili/Sources/Services/BiliAPIRiskControl.swift",
+    "MacClient/Sources/CiliciliMac/CiliSharedCatalogModels.swift": "bili/Sources/Models/CiliSharedCatalogModels.swift",
+    "MacClient/Sources/CiliciliMac/CiliSharedDynamicFeedPolicy.swift": "bili/Sources/Models/CiliSharedDynamicFeedPolicy.swift",
+    "MacClient/Sources/CiliciliMac/CiliSharedDynamicModels.swift": "bili/Sources/Models/CiliSharedDynamicModels.swift",
+    "MacClient/Sources/CiliciliMac/CiliSharedPlaybackModels.swift": "bili/Sources/Models/CiliSharedPlaybackModels.swift",
+    "MacClient/Sources/CiliciliMac/CiliSharedPrimitives.swift": "bili/Sources/Models/CiliSharedPrimitives.swift",
+    "MacClient/Sources/CiliciliMac/DASHAudioRecovery.swift": "bili/Sources/Features/Player/DASHAudioRecovery.swift",
+    "MacClient/Sources/CiliciliMac/DolbyVisionCodecConfiguration.swift": "bili/Sources/Features/Player/DolbyVisionCodecConfiguration.swift",
+    "MacClient/Sources/CiliciliMac/DynamicFollowingListCore.swift": "bili/Sources/Features/Dynamic/DynamicFollowingListCore.swift",
+    "MacClient/Sources/CiliciliMac/HLSPlaybackTransferScheduler.swift": "bili/Sources/Features/Player/HLSPlaybackTransferScheduler.swift",
+    "MacClient/Sources/CiliciliMac/HLSRemoteRangeStreaming.swift": "bili/Sources/Features/Player/HLSRemoteRangeStreaming.swift",
+    "MacClient/Sources/CiliciliMac/KeychainStore.swift": "bili/Sources/Storage/KeychainStore.swift",
+    "MacClient/Sources/CiliciliMac/MPVAudioStartupPrecheck.swift": "bili/Sources/Features/Player/MPVAudioStartupPrecheck.swift",
+    "MacClient/Sources/CiliciliMac/MPVSharedCommands.swift": "bili/Sources/Features/Player/MPVSharedCommands.swift",
+    "MacClient/Sources/CiliciliMac/MPVStableVideoRangeRelay.swift": "bili/Sources/Features/Player/MPVStableVideoRangeRelay.swift",
+    "MacClient/Sources/CiliciliMac/PlaybackCDNPreference.swift": "bili/Sources/Models/PlaybackCDNPreference.swift",
+    "MacClient/Sources/CiliciliMac/PlaybackCDNProbeIsolation.swift": "bili/Sources/Services/PlaybackCDNProbeIsolation.swift",
+    "MacClient/Sources/CiliciliMac/PlaybackCDNRouteHealth.swift": "bili/Sources/Services/PlaybackCDNRouteHealth.swift",
+    "MacClient/Sources/CiliciliMac/RecommendationSnapshotIdentity.swift": "bili/Sources/Utilities/RecommendationSnapshotIdentity.swift",
+    "MacClient/Sources/CiliciliMac/SessionStore.swift": "bili/Sources/Services/SessionStore.swift",
+    "MacClient/Sources/CiliciliMac/SharedHomeFeedSnapshotStorage.swift": "bili/Sources/Utilities/SharedHomeFeedSnapshotStorage.swift",
+    "MacClient/Sources/CiliciliMac/SharedPlaybackEnvironment.swift": "bili/Sources/Utilities/SharedPlaybackEnvironment.swift",
+    "MacClient/Sources/CiliciliMac/SharedPlaybackTransport.swift": "bili/Sources/Utilities/SharedPlaybackTransport.swift",
+    "MacClient/Sources/CiliciliMac/SharedPlaybackVariantSelection.swift": "bili/Sources/Models/SharedPlaybackVariantSelection.swift",
+    "MacClient/Sources/CiliciliMac/SharedRelatedPaginationEngine.swift": "bili/Sources/Utilities/SharedRelatedPaginationEngine.swift",
+    "MacClient/Sources/CiliciliMac/SharedRelatedVideoBroker.swift": "bili/Sources/Utilities/SharedRelatedVideoBroker.swift",
+    "MacClient/Sources/CiliciliMac/SharedVideoRangeCache.swift": "bili/Sources/Utilities/SharedVideoRangeCache.swift"
+  },
+  "native_adapter_allowlist": {
+    "MacMPVMetalHostView.swift": "AppKit/Metal surface lifecycle",
+    "MacPlayerDetailLayout.swift": "native window layout",
+    "Shortcut.swift": "keyboard routing",
+    "Trackpad.swift": "native input"
+  },
+  "unshared_backend_blockers": {
+    "Catalog.swift": "Independent request/endpoint, stream selection, recommendation and startup cache implementation.",
+    "Desktop.swift": "Independent feed/detail/preload/fallback orchestration mixed with UI.",
+    "MacMPVBackend.swift": "Platform output mixed with playback/recovery/state policy; not yet an output-only adapter.",
+    "MacDynamicCreatorRail.swift": "Mac-specific following-directory request and account orchestration around shared pagination."
+  },
+  "required_unified_behaviors": [
+    "stream request/quality/codec selection",
+    "CDN health and fallback",
+    "startup preload and caches",
+    "recommendation and related pagination",
+    "account/network scope and diagnostics"
+  ]
+}

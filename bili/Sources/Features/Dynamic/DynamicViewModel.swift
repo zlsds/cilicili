@@ -32,10 +32,7 @@ struct DynamicFeedContentFilter {
     let libraryStore: LibraryStore
     func displayable(_ items: [DynamicFeedItem]?) -> [DynamicFeedItem] {
         (items ?? []).filter { item in
-            let isDisplayable =
-                item.displayText?.isEmpty == false || item.archive != nil || item.live != nil || item.paidContent != nil
-                || !item.imageItems.isEmpty || item.original?.hasDisplayableContent == true || item.pgc != nil
-                || item.article != nil
+            let isDisplayable = DynamicFeedSharedPolicy.isDisplayable(item)
             #if DEBUG
                 if !isDisplayable, item.author != nil {
                     dynamicContentFilterLogger.debug(
@@ -46,23 +43,12 @@ struct DynamicFeedContentFilter {
         }
     }
     func filtered(_ items: [DynamicFeedItem]) -> [DynamicFeedItem] {
-        let blocksAds = libraryStore.blocksAdDynamics
-        let blocksGoods = libraryStore.blocksGoodsDynamics
-        let blocksCharging = libraryStore.blocksChargingVideos
-        let keywordMatcher = DynamicKeywordMatcher(keywords: libraryStore.blockedDynamicKeywords)
-        let checksKeywords = !keywordMatcher.isEmpty
-        guard blocksAds || blocksGoods || blocksCharging || checksKeywords else { return items }
-        return items.filter { item in
-            if blocksAds && item.containsDynamicAdPromotion { return false }
-            if blocksGoods && item.containsGoodsPromotion { return false }
-            if blocksCharging && item.isChargingVideo { return false }
-            if checksKeywords && item.matchesBlockedDynamicKeywords(using: keywordMatcher) { return false }
-            return true
-        }
+        DynamicFeedSharedPolicy.filtered(items,blocksAds:libraryStore.blocksAdDynamics,
+            blocksGoods:libraryStore.blocksGoodsDynamics,blocksCharging:libraryStore.blocksChargingVideos,
+            blockedKeywords:libraryStore.blockedDynamicKeywords)
     }
     func uniqueAppendItems(_ more: [DynamicFeedItem], to items: [DynamicFeedItem]) -> [DynamicFeedItem] {
-        var existing = Set(items.map(\.id))
-        return items + more.filter { existing.insert($0.id).inserted }
+        DynamicFeedSharedPolicy.uniqueAppendItems(more,to:items)
     }
 }
 
@@ -764,15 +750,15 @@ private struct DynamicImageLookaheadRequest: Equatable {
         if !cursor.isEmpty { visited.insert(cursor) }
         var page = first
         var more = false
-        for attempt in 0..<3 {
+        for attempt in 0..<DynamicFeedSharedPolicy.maximumFilteredEmptyPageRequests {
             try validate(generation)
             accumulated = contentFilter.uniqueAppendItems(contentFilter.displayable(page.items), to: accumulated)
-            let next = page.offset ?? ""
-            more = page.hasMore == true && !next.isEmpty && visited.insert(next).inserted
-            cursor = next
+            let next=DynamicFeedSharedPolicy.advanceCursor(page,visited:&visited)
+            more=next.hasMore
+            cursor=next.cursor
             let visibleNew = contentFilter.filtered(
                 accumulated.filter { !baseIDs.contains($0.id) && feedKind.includes($0) })
-            guard visibleNew.isEmpty, more, attempt < 2 else { break }
+            guard visibleNew.isEmpty, more, attempt < DynamicFeedSharedPolicy.maximumFilteredEmptyPageRequests-1 else { break }
             page = try await api.fetchDynamicFeed(offset: cursor, kind: feedKind, hostMID: hostMID)
         }
         try validate(generation)

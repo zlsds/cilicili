@@ -56,9 +56,53 @@ private final class SpeedTestURLProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
+// Hold the first response without blocking URLSession's protocol queue. This
+// exercises the app's actual BiliAPIClient.get/readData/retry stack through
+// URLProtocol, not a broker-only fake fetch.
+private final class RelatedEpochURLProtocol: URLProtocol, @unchecked Sendable {
+    private struct State {
+        var starts = 0
+        var pending: [Int: RelatedEpochURLProtocol] = [:]
+    }
+    private static let state = SpeedTestLockedBox(State())
+    static var starts: Int { state.withLock { $0.starts } }
+    static func reset() { state.withLock { $0 = State() } }
+    static func release(_ id: Int, bvid: String) {
+        let held = state.withLock { $0.pending.removeValue(forKey: id) }
+        guard let held else { return }
+        let payload = #"{"code":0,"data":[{"bvid":"\#(bvid)","aid":42,"cid":42,"title":"Fixture","duration":120}]}"#
+        held.respond(payload)
+    }
+    private func respond(_ payload: String) {
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(payload.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        guard request.url?.path == "/x/web-interface/archive/related" else {
+            respond(#"{"code":0,"data":{}}"#)
+            return
+        }
+        Self.state.withLock {
+            $0.starts += 1
+            $0.pending[$0.starts] = self
+        }
+    }
+    override func stopLoading() {
+        Self.state.withLock {
+            if let id = $0.pending.first(where: { $0.value === self })?.key { $0.pending[id] = nil }
+        }
+    }
+}
+
 final class VideoDetailLoadingSpeedTests: XCTestCase {
     @MainActor
-    private func makeMockAPI(cookieHeader: String? = "SESSDATA=s1; DedeUserID=1001; bili_jct=csrf1") throws -> (
+    private func makeMockAPI(cookieHeader: String? = "SESSDATA=s1; DedeUserID=1001; bili_jct=csrf1",
+        protocolClass: URLProtocol.Type = SpeedTestURLProtocol.self) throws -> (
         api: BiliAPIClient, sessionStore: SessionStore, libraryStore: LibraryStore
     ) {
         let suiteName = "cc.bili.tests.detail-speed.\(UUID().uuidString)"
@@ -82,7 +126,7 @@ final class VideoDetailLoadingSpeedTests: XCTestCase {
             if cookies["DedeUserID"] != nil { try sessionStore.saveLoginCookies(cookies, credentialKind: .web) }
             let libraryStore = LibraryStore(userDefaults: defaults)
             let config = URLSessionConfiguration.ephemeral
-            config.protocolClasses = [SpeedTestURLProtocol.self]
+            config.protocolClasses = [protocolClass]
             config.urlCache = nil
             config.httpCookieStorage = nil
             config.httpShouldSetCookies = false
@@ -96,7 +140,7 @@ final class VideoDetailLoadingSpeedTests: XCTestCase {
         let sessionStore = SessionStore(keychain: keychain)
         let libraryStore = LibraryStore(userDefaults: defaults)
         let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [SpeedTestURLProtocol.self]
+        config.protocolClasses = [protocolClass]
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
@@ -132,7 +176,7 @@ final class VideoDetailLoadingSpeedTests: XCTestCase {
 
         // Seed only 3 cached related items (< minimumExpandedRelatedCount == 6) into preload cache.
         let shortItems = (1...3).map { makeVideo(bvid: "BV1s\($0)", aid: $0, cid: $0, mid: 700 + $0) }
-        await VideoPreloadCenter.shared.storeRelatedVideos(shortItems, for: bvid)
+        await VideoPreloadCenter.shared.storeRelatedVideos(shortItems, for: bvid, api: api)
 
         let requestCountBox = SpeedTestLockedBox(0)
         SpeedTestURLProtocol.install { request in
@@ -174,6 +218,43 @@ final class VideoDetailLoadingSpeedTests: XCTestCase {
         XCTAssertEqual(
             vm.related.map(\.bvid),
             ["BV1s1", "BV1s2", "BV1s3", "BV1fresh1", "BV1fresh2", "BV1fresh3"])
+    }
+
+    @MainActor
+    func testRelatedForceRefreshStartsSecondTransportWhileOldRequestIsPending() async throws {
+        RelatedEpochURLProtocol.reset()
+        defer { RelatedEpochURLProtocol.reset() }
+        let (api, _, _) = try makeMockAPI(protocolClass: RelatedEpochURLProtocol.self)
+        let bvid = "BV1refreshfixture\(UUID().uuidString.prefix(8))"
+        let center = VideoPreloadCenter.shared
+        let ordinary = Task { try await center.relatedVideos(for: bvid, api: api) }
+        defer { ordinary.cancel() }
+        func waitForStarts(_ expected: Int) async -> Bool {
+            for _ in 0..<100 {
+                if RelatedEpochURLProtocol.starts >= expected { return true }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            return false
+        }
+        let didStartOrdinary = await waitForStarts(1)
+        guard didStartOrdinary else { XCTFail("ordinary request never reached URLProtocol"); return }
+        let fresh = Task { try await center.refreshRelatedVideos(for: bvid, api: api, forceRefresh: true) }
+        defer { fresh.cancel() }
+        let didStartFresh = await waitForStarts(2)
+        guard didStartFresh else {
+            RelatedEpochURLProtocol.release(1, bvid: "BV1obsolete")
+            XCTFail("force refresh joined the still-held ordinary transport")
+            return
+        }
+        RelatedEpochURLProtocol.release(2, bvid: "BV1fresh")
+        let freshResult = try await fresh.value
+        XCTAssertEqual(freshResult.map(\.bvid), ["BV1fresh"])
+        RelatedEpochURLProtocol.release(1, bvid: "BV1obsolete")
+        let oldResult = try await ordinary.value
+        XCTAssertEqual(oldResult.map(\.bvid), ["BV1obsolete"])
+        let cache = await center.cachedRelatedVideos(for: bvid, api: api)
+        XCTAssertEqual(cache?.map(\.bvid), ["BV1fresh"])
+        XCTAssertEqual(RelatedEpochURLProtocol.starts, 2)
     }
 
     func testFavoriteFoldersReloadObserverSkipsEagerStartupAndPreservesDeferredMutations() {
@@ -376,16 +457,17 @@ final class VideoDetailLoadingSpeedTests: XCTestCase {
         XCTAssertEqual(vm.uploaderProfile?.visibleFollowerCount, 22222)
     }
 
-    func testRelatedFreshCacheThresholdReportsFreshWithinTTL() async {
+    @MainActor func testRelatedFreshCacheThresholdReportsFreshWithinTTL() async throws {
+        let (api, _, _) = try makeMockAPI()
         let bvid = "BV1freshcachetest\(UUID().uuidString.prefix(8))"
         let item = VideoItem(
             bvid: "BV1rel1", aid: nil, title: "Rel 1", pic: nil, desc: nil, duration: 60,
             pubdate: nil, owner: nil, stat: nil, cid: nil, pages: nil, dimension: nil, ugcSeason: nil)
-        await VideoPreloadCenter.shared.storeRelatedVideos([item], for: bvid)
-        let isFresh = await VideoPreloadCenter.shared.hasFreshCachedRelatedVideos(for: bvid, maxAge: 90)
+        await VideoPreloadCenter.shared.storeRelatedVideos([item], for: bvid, api: api)
+        let isFresh = await VideoPreloadCenter.shared.hasFreshCachedRelatedVideos(for: bvid, api: api, maxAge: 90)
         XCTAssertTrue(isFresh)
         let isStaleUnderZeroWindow = await VideoPreloadCenter.shared.hasFreshCachedRelatedVideos(
-            for: bvid, maxAge: -1)
+            for: bvid, api: api, maxAge: -1)
         XCTAssertFalse(isStaleUnderZeroWindow)
     }
 }

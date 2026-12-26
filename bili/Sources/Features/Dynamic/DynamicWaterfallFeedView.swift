@@ -40,8 +40,7 @@ private struct DynamicWaterfallCardPressStyle: ButtonStyle {
 }
 
 @MainActor final class DynamicWaterfallLayoutPlanner: ObservableObject {
-    private var assignedColumnByID: [String: Int] = [:]
-    private var columnHeights: [CGFloat] = []
+    private var assignment = DynamicFeedColumnAssignment()
     private var lastColumnCount = 0
     private var lastCardWidth: CGFloat = 0
     private var lastFirstItemID: String?
@@ -110,7 +109,7 @@ private struct DynamicWaterfallCardPressStyle: ButtonStyle {
         let firstID = entries.first.map(id)
         if lastColumnCount != count || lastDynamicTypeSize != dynamicTypeSize
             || lastVideoCoverAspectRatio != videoCoverAspectRatio || abs(lastCardWidth - cardWidth) > 2
-            || (lastFirstItemID != nil && lastFirstItemID != firstID) || entries.count < assignedColumnByID.count
+            || (lastFirstItemID != nil && lastFirstItemID != firstID) || entries.count < assignment.assignedCount
         {
             reset(
                 columnCount: count, cardWidth: cardWidth, firstItemID: firstID, dynamicTypeSize: dynamicTypeSize,
@@ -118,33 +117,13 @@ private struct DynamicWaterfallCardPressStyle: ButtonStyle {
         } else if lastFirstItemID == nil {
             lastFirstItemID = firstID
         }
-        var buckets = Array(repeating: [Entry](), count: count)
-        if columnHeights.count != count { columnHeights = Array(repeating: 0, count: count) }
-        var activeIDs = Set<String>(minimumCapacity: entries.count)
-        for entry in entries {
-            let entryID = id(entry)
-            activeIDs.insert(entryID)
-            let columnIndex: Int
-            if let existing = assignedColumnByID[entryID], existing >= 0, existing < count {
-                columnIndex = existing
-            } else {
-                columnIndex = columnHeights.enumerated().min(by: { $0.element < $1.element })?.offset ?? 0
-                assignedColumnByID[entryID] = columnIndex
-                columnHeights[columnIndex] += height(entry) + rowSpacing
-            }
-            buckets[columnIndex].append(entry)
-        }
-        if assignedColumnByID.count > activeIDs.count {
-            assignedColumnByID = assignedColumnByID.filter { activeIDs.contains($0.key) }
-        }
-        return buckets
+        return assignment.columns(entries:entries,columnCount:count,rowSpacing:rowSpacing,id:id,height:height)
     }
     private func reset(
         columnCount: Int, cardWidth: CGFloat, firstItemID: String?, dynamicTypeSize: DynamicTypeSize = .large,
         videoCoverAspectRatio: VideoCoverAspectRatio = .defaultValue
     ) {
-        assignedColumnByID.removeAll(keepingCapacity: true)
-        columnHeights = Array(repeating: 0, count: columnCount)
+        assignment.reset(columnCount:columnCount)
         lastColumnCount = columnCount
         lastDynamicTypeSize = dynamicTypeSize
         lastVideoCoverAspectRatio = videoCoverAspectRatio

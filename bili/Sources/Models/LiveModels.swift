@@ -33,47 +33,7 @@ nonisolated struct LiveArea: Identifiable, Decodable, Hashable {
     }
 }
 
-nonisolated struct LiveRoom: Identifiable, Hashable {
-    var id: Int { roomID }
-    let roomID: Int
-    let title, uname: String
-    let uid: Int?
-    let face, cover, keyframe: String?
-    let online: Int?
-    let areaName, parentAreaName: String?
-    let liveStatus: Int?
-    var displayCover: String? { coverCandidates.first }
-    var coverCandidates: [String] {
-        var seen = Set<String>()
-        return [keyframe, cover].compactMap { $0?.trimmedNil?.normalizedBiliURL() }.filter { seen.insert($0).inserted }
-    }
-    var isLive: Bool { liveStatus == nil || liveStatus == 1 }
-    var anchorOwner: VideoOwner { VideoOwner(mid: uid ?? 0, name: uname, face: face?.normalizedBiliURL()) }
-}
 
-nonisolated extension LiveRoom: Decodable {
-    enum CodingKeys: String, CodingKey {
-        case title, uname, uid, face, cover, keyframe, online, roomID = "roomid", roomIDAlt = "room_id"
-        case liveStatus = "live_status", areaName = "area_v2_name", parentAreaName = "area_v2_parent_name"
-        case areaNameAlt = "area_name", parentAreaNameAlt = "parent_area_name"
-        case parentAreaNameV2 = "parent_area_v2_name", userCover = "user_cover", roomCover = "room_cover"
-        case systemCover = "system_cover"
-    }
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        roomID = c.lossyInt(.roomID, .roomIDAlt) ?? 0
-        title = try c.opt(.title) ?? "Untitled"
-        uname = try c.opt(.uname) ?? "Unknown"
-        uid = c.lossyInt(.uid)
-        face = try c.opt(.face)
-        cover = try c.firstOpt(.cover, .userCover, .roomCover)
-        keyframe = try c.firstOpt(.keyframe, .systemCover)
-        online = c.lossyInt(.online)
-        liveStatus = c.lossyInt(.liveStatus)
-        areaName = try c.firstOpt(.areaName, .areaNameAlt)
-        parentAreaName = try c.firstOpt(.parentAreaName, .parentAreaNameV2, .parentAreaNameAlt)
-    }
-}
 
 nonisolated struct LiveRoomInfo: Decodable, Hashable {
     let roomID: Int

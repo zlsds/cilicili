@@ -246,48 +246,6 @@ nonisolated struct PgcPlayURLResult: Decodable, Sendable {
     enum CodingKeys: String, CodingKey { case videoInfo = "video_info" }
 }
 
-nonisolated struct DynamicPGC: Decodable, Hashable, Sendable {
-    let title: String
-    let cover: String?
-    let episodeID, seasonID: Int?
-    let jumpURL: URL?
-    let badgeText, durationText, playText, danmakuText: String?
-    init(from decoder: Decoder) throws {
-        guard let object = try DynamicJSONValue(from: decoder).objectValueForDynamicParsing, !object.isEmpty else {
-            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Empty PGC media"))
-        }
-        func text(_ value: DynamicJSONValue?) -> String? { value?.textValueForDynamicParsing?.trimmedNil }
-        func positiveID(_ value: DynamicJSONValue?) -> Int? {
-            guard let raw = text(value), let id = Int(raw), id > 0 else { return nil }
-            return id
-        }
-        title = text(object["title"])?.removingHTMLTags() ?? "番剧更新"
-        cover = text(object["cover"])?.normalizedBiliURL()
-        jumpURL = text(object["jump_url"]).flatMap { URL(string: $0.normalizedBiliURL()) }.flatMap { url in
-            ["https", "http"].contains(url.scheme?.lowercased() ?? "") && url.host != nil ? url : nil
-        }
-        episodeID = positiveID(object["epid"]) ?? PgcSeasonRoute.routeID(in: jumpURL, prefix: "ep")
-        seasonID = positiveID(object["season_id"]) ?? PgcSeasonRoute.routeID(in: jumpURL, prefix: "ss")
-        badgeText = text(object["badge"]?.objectValueForDynamicParsing?["text"])
-        durationText = text(object["duration_text"])
-        let stat = object["stat"]?.objectValueForDynamicParsing
-        playText = text(stat?["play"])
-        danmakuText = text(stat?["danmaku"])
-        guard text(object["title"]) != nil || cover != nil || episodeID != nil || seasonID != nil || jumpURL != nil else {
-            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Missing PGC content"))
-        }
-    }
-    var playbackRoute: PgcSeasonRoute? {
-        if let episodeID { return PgcSeasonRoute(episodeID: episodeID, seasonID: seasonID, title: title, cover: cover) }
-        return seasonID.map { PgcSeasonRoute(seasonID: $0, title: title, cover: cover) }
-    }
-    func bodyImages(from images: [DynamicImageItem]) -> [DynamicImageItem] {
-        images.filter { image in
-            guard let url = image.normalizedURL else { return false }
-            return url.biliImageOriginalURL() != cover?.biliImageOriginalURL()
-        }
-    }
-}
 
 nonisolated enum UploaderSpaceSection: String, CaseIterable, Identifiable {
     case home, dynamics, videos, favorites, bangumi

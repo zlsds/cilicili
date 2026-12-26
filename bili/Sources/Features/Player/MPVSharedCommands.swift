@@ -19,6 +19,34 @@ nonisolated enum MPVSharedHTTPPolicy {
     }
 }
 
+nonisolated enum MPVSurfaceResizePolicy {
+    static func isValidDrawableSize(_ size: CGSize) -> Bool {
+        size.width.isFinite && size.height.isFinite && size.width > 1 && size.height > 1
+    }
+
+    static func needsDrawableReconfig(_ size: CGSize, since lastSize: CGSize, pending: Bool = false) -> Bool {
+        isValidDrawableSize(size)
+            && (pending || abs(size.width - lastSize.width) > 1 || abs(size.height - lastSize.height) > 1)
+    }
+
+    static func needsLegacyCrop(nativeResizeEvents: Bool, canRenderOnPlaybackFrame: Bool) -> Bool {
+        !nativeResizeEvents || !canRenderOnPlaybackFrame
+    }
+
+    static func cropOption(videoWidth: Int, videoHeight: Int, useAlternateCrop: Bool) -> String {
+        guard useAlternateCrop, videoWidth > 2, videoHeight > 2 else { return "" }
+        return "\(videoWidth - 1)x\(videoHeight)+0+0"
+    }
+
+    static func temporaryCropOption(videoWidth: Int, videoHeight: Int, original: String) -> String? {
+        let alternate = cropOption(videoWidth: videoWidth, videoHeight: videoHeight, useAlternateCrop: true)
+        guard !alternate.isEmpty else { return nil }
+        return alternate == original
+            ? cropOption(videoWidth: videoWidth, videoHeight: videoHeight, useAlternateCrop: false)
+            : alternate
+    }
+}
+
 #if canImport(Libmpv)
 import Libmpv
 nonisolated enum MPVSharedCommands {

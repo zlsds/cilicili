@@ -50,6 +50,19 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     private var startupVideoQualification=StartupDrawableQualification()
     private var observesStartupVideo=false
     private var startupFileLoaded=false
+    private var drawableSize: CGSize?
+    private var lastResizeSize = CGSize.zero
+    private var resizeWork: DispatchWorkItem?
+    private var cropRestoreWork: DispatchWorkItem?
+    private var resizeCrop: ResizeCrop?
+
+    private struct ResizeCrop {
+        let size: CGSize
+        let original: String
+        let temporary: String
+        let previousOutputCrop: CGRect?
+    }
+
     private final class WakeBox: @unchecked Sendable {
         weak var owner:MacMPVBackend?
         private let lock=NSLock()
@@ -85,16 +98,20 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     }
     deinit {
         loadDeadline?.cancel()
+        resizeWork?.cancel()
+        cropRestoreWork?.cancel()
         if handle != nil || token != nil {
             let orphan=Orphan(handle,token,surface)
             queue.async{orphan.dispose()}
         }
     }
-    func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, deferredInitialPrimary:URL? = nil, backupProbeLease lease:MPVAudioStartupPrecheck.BackupProbeLease? = nil, outerAudioBudgetSeconds:TimeInterval = 6.7, declaredAudio:[URL] = [], resumeTime:Double=0, paused:Bool=false, forceHardwareDecode:Bool=true, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, generation:UUID, observeStartupVideo:Bool=false, callback:@escaping Handler){
+    func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, deferredInitialPrimary:URL? = nil, backupProbeLease lease:MPVAudioStartupPrecheck.BackupProbeLease? = nil, outerAudioBudgetSeconds:TimeInterval = 6.7, declaredAudio:[URL] = [], resumeTime:Double=0, paused:Bool=false, forceHardwareDecode:Bool=true, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, drawableSize:CGSize?, generation:UUID, observeStartupVideo:Bool=false, callback:@escaping Handler){
         let box=SurfaceBox(layer)
         queue.async {[self,box] in
             destroy()
             self.generation=generation;self.handler=callback;self.observesStartupVideo=observeStartupVideo
+            self.drawableSize = drawableSize
+            lastResizeSize = drawableSize ?? .zero
             // Avoid MPVKit's patched insecure TLS default. GnuTLS needs an explicit CA file.
             let isLocal=url.isFileURL
             let ownedLoopback=relay?.authorizesLocalPlaybackURL(url)==true
@@ -155,6 +172,8 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             if audioGate {
                 let obs=mpv_observe_property(mpv,2,"audio-params/samplerate",MPV_FORMAT_DOUBLE);guard obs>=0 else{fail(obs);return}
             }
+            // Retry a pending resize after a cache stall clears.
+            mpv_observe_property(mpv, 4, "paused-for-cache", MPV_FORMAT_FLAG)
             // Diagnostic only: never fail playback if this observer is unavailable.
             if observesStartupVideo,mpv_observe_property(mpv,3,"time-pos",MPV_FORMAT_DOUBLE)<0{observesStartupVideo=false}
             if !isLocal,resumeTime.isFinite,resumeTime>0 {
@@ -173,6 +192,85 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             loadDeadline=deadline;queue.asyncAfter(deadline:.now()+20,execute:deadline)
         }
     }
+    func drawableSizeChanged(_ size: CGSize?, expected generation: UUID) {
+        queue.async { [weak self] in
+            guard let self, self.generation == generation, self.drawableSize != size else { return }
+            self.drawableSize = size
+            self.resizeWork?.cancel()
+            self.resizeWork = nil
+            self.scheduleSurfaceResize()
+        }
+    }
+
+    private func scheduleSurfaceResize() {
+        guard startupFileLoaded, sawRestart, !audioGate,
+              resizeWork == nil, resizeCrop == nil, let generation, let size = drawableSize,
+              MPVSurfaceResizePolicy.needsDrawableReconfig(size, since: lastResizeSize)
+        else { return }
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == generation, self.drawableSize == size else { return }
+            self.resizeWork = nil
+            self.applySurfaceResize(size)
+        }
+        resizeWork = work
+        queue.asyncAfter(deadline: .now() + .milliseconds(120), execute: work)
+    }
+
+    private func applySurfaceResize(_ size: CGSize) {
+        guard let handle,
+              stringProperty(handle, "idle-active") == "no",
+              stringProperty(handle, "vo-configured") == "yes",
+              stringProperty(handle, "current-tracks/video/selected") == "yes",
+              !isWaitingForResizeFrame(handle),
+              let width = stringProperty(handle, "video-out-params/w").flatMap(Int.init),
+              let height = stringProperty(handle, "video-out-params/h").flatMap(Int.init),
+              let original = stringProperty(handle, "video-crop"),
+              let temporary = MPVSurfaceResizePolicy.temporaryCropOption(
+                  videoWidth: width, videoHeight: height, original: original)
+        else { return }
+
+        let previousOutputCrop = outputCrop(handle)
+        // mpv's crop change also refreshes the current frame while paused.
+        guard mpv_set_property_string(handle, "video-crop", temporary) >= 0 else { return }
+        resizeCrop = ResizeCrop(
+            size: size, original: original, temporary: temporary, previousOutputCrop: previousOutputCrop)
+
+        let generation = self.generation
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == generation, let handle = self.handle else { return }
+            self.restoreResizeCrop(handle, didReconfigure: false)
+        }
+        cropRestoreWork = work
+        queue.asyncAfter(deadline: .now() + .seconds(1), execute: work)
+    }
+
+    private func isWaitingForResizeFrame(_ handle: OpaquePointer) -> Bool {
+        stringProperty(handle, "paused-for-cache") == "yes" || stringProperty(handle, "seeking") == "yes"
+    }
+
+    private func outputCrop(_ handle: OpaquePointer) -> CGRect? {
+        guard let width = stringProperty(handle, "video-out-params/crop-w").flatMap(Int.init),
+              let height = stringProperty(handle, "video-out-params/crop-h").flatMap(Int.init),
+              let x = stringProperty(handle, "video-out-params/crop-x").flatMap(Int.init),
+              let y = stringProperty(handle, "video-out-params/crop-y").flatMap(Int.init)
+        else { return nil }
+        return CGRect(x: x, y: y, width: width, height: height)
+    }
+
+    private func restoreResizeCrop(_ handle: OpaquePointer, didReconfigure: Bool) {
+        guard let crop = resizeCrop else { return }
+        cropRestoreWork?.cancel()
+        cropRestoreWork = nil
+        resizeCrop = nil
+        // Leave a stalled resize pending for the next playback restart or cache recovery.
+        if didReconfigure || !isWaitingForResizeFrame(handle) { lastResizeSize = crop.size }
+        if stringProperty(handle, "video-crop") == crop.temporary {
+            mpv_set_property_string(handle, "video-crop", crop.original)
+        }
+        scheduleSurfaceResize()
+    }
+
     func command(_ args:[String]){
         queue.async{[self] in
             if args.first=="seek"{backupProbeLease?.dispose();backupProbeLease=nil;initialPrimaryAbortRequested=false}
@@ -256,7 +354,9 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         if let expectedAudio,MPVSharedCommands.externalAudioIsReady(h,expected:expectedAudio){
             audioGate=false;audioTimer?.cancel();audioTimer=nil;backupProbeLease?.dispose();backupProbeLease=nil
             if let host=host(expectedAudio),let generation,let handler{handler(generation,.audioReady(host))}
-            _=mpv_set_property_string(h,"pause",pausedIntent ? "yes":"no");reportReadyIfPossible(h);return
+            _=mpv_set_property_string(h,"pause",pausedIntent ? "yes":"no");reportReadyIfPossible(h)
+            scheduleSurfaceResize()
+            return
         }
         if let verifyDeadline,now<verifyDeadline{scheduleAudioCheck();return}
         let reason=lastAudioFailure ?? (stringProperty(h,"current-tracks/audio/selected")=="yes" ? "noSampleRate":"noTrack")
@@ -351,8 +451,19 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                     if stringProperty(h,"current-tracks/audio/selected")=="yes"{verifyDeadline=now+MPVAudioRecoveryTiming.primaryVerification}else{lastAudioFailure="noTrack"}
                     checkAudio(h);if handle==nil{return}
                 }
+                scheduleSurfaceResize()
             }else if event.event_id==MPV_EVENT_PLAYBACK_RESTART{
                 if !sawRestart,let generation,let handler{handler(generation,.restart)};sawRestart=true;checkAudio(h);if handle==nil{return};reportReadyIfPossible(h)
+                scheduleSurfaceResize()
+            }else if event.event_id==MPV_EVENT_VIDEO_RECONFIG{
+                // Wait for the VO to consume the temporary crop before restoring it.
+                if let crop = resizeCrop, outputCrop(h) != crop.previousOutputCrop {
+                    restoreResizeCrop(h, didReconfigure: true)
+                } else {
+                    scheduleSurfaceResize()
+                }
+            }else if event.event_id==MPV_EVENT_PROPERTY_CHANGE,event.reply_userdata==4{
+                scheduleSurfaceResize()
             }else if event.event_id==MPV_EVENT_PROPERTY_CHANGE,event.reply_userdata==2{
                 checkAudio(h);if handle==nil{return};reportReadyIfPossible(h)
             }else if event.event_id==MPV_EVENT_PROPERTY_CHANGE,event.reply_userdata==3,observesStartupVideo{
@@ -383,6 +494,13 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         if let generation,let handler{handler(generation,.advancing)}
     }
     private func destroy(){
+        resizeWork?.cancel()
+        resizeWork = nil
+        cropRestoreWork?.cancel()
+        cropRestoreWork = nil
+        resizeCrop = nil
+        drawableSize = nil
+        lastResizeSize = .zero
         loadDeadline?.cancel();loadDeadline=nil;audioTimer?.cancel();audioTimer=nil
         if let handle,let pendingAudio{mpv_abort_async_command(handle,pendingAudio)}
         backupProbeLease?.dispose();backupProbeLease=nil

@@ -2,12 +2,6 @@ import Foundation
 import SwiftUI
 import UIKit
 
-extension String {
-    var nilIfEmpty: String? {
-        let value = trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? nil : value
-    }
-}
 
 struct LiveView: View {
     @StateObject private var holder = LiveViewModelHolder()

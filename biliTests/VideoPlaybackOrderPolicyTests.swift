@@ -250,12 +250,13 @@ final class VideoPlaybackOrderPolicyTests: XCTestCase {
         store.setIncognitoModeEnabled(true)
         XCTAssertTrue(store.watchedVideoBVIDs().isEmpty)
     }
-    func testVideoPreloadCenterRetainsFullRelatedCandidatePool() async {
+    @MainActor func testVideoPreloadCenterRetainsFullRelatedCandidatePool() async {
+        let api = AppDependencies().api
         let bvid = "BVRelatedPoolTest\(UUID().uuidString.prefix(6))"
         let candidates = (1...12).map { index in makeVideo(bvid: "BVCandidate\(index)", aid: index, cid: index * 10) }
-        await VideoPreloadCenter.shared.storeRelatedVideos(candidates, for: bvid)
-        let fullCached = await VideoPreloadCenter.shared.cachedRelatedVideos(for: bvid, limit: nil)
-        let limitedCached = await VideoPreloadCenter.shared.cachedRelatedVideos(for: bvid, limit: 5)
+        await VideoPreloadCenter.shared.storeRelatedVideos(candidates, for: bvid, api: api)
+        let fullCached = await VideoPreloadCenter.shared.cachedRelatedVideos(for: bvid, api: api, limit: nil)
+        let limitedCached = await VideoPreloadCenter.shared.cachedRelatedVideos(for: bvid, api: api, limit: 5)
         XCTAssertEqual(fullCached?.count, 12)
         XCTAssertEqual(limitedCached?.count, 5)
     }

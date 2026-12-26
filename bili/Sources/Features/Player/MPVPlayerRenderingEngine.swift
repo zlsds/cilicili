@@ -3650,7 +3650,8 @@ nonisolated struct MPVStartupMilestones {
     nonisolated static func surfaceResizeNeedsLegacyCrop(
         nativeResizeEvents: Bool, canRenderOnPlaybackFrame: Bool
     ) -> Bool {
-        !nativeResizeEvents || !canRenderOnPlaybackFrame
+        MPVSurfaceResizePolicy.needsLegacyCrop(
+            nativeResizeEvents: nativeResizeEvents, canRenderOnPlaybackFrame: canRenderOnPlaybackFrame)
     }
 
     // Only enable in builds separately linked to the patched MoltenVK backend.
@@ -3668,8 +3669,8 @@ nonisolated struct MPVStartupMilestones {
         videoHeight: Int,
         useAlternateCrop: Bool
     ) -> String {
-        guard useAlternateCrop, videoWidth > 2, videoHeight > 2 else { return "" }
-        return "\(videoWidth - 1)x\(videoHeight)+0+0"
+        MPVSurfaceResizePolicy.cropOption(
+            videoWidth: videoWidth, videoHeight: videoHeight, useAlternateCrop: useAlternateCrop)
     }
 
     static func resolveDecodePath(
@@ -4414,9 +4415,7 @@ nonisolated struct MPVStartupMilestones {
                 generation: generation)
 
             let currentDrawableSize = hostView.currentDrawablePixelSize
-            if currentDrawableSize.width.isFinite, currentDrawableSize.height.isFinite,
-               currentDrawableSize.width > 1, currentDrawableSize.height > 1
-            {
+            if MPVSurfaceResizePolicy.isValidDrawableSize(currentDrawableSize) {
                 lastReconfiguredDrawableSize = currentDrawableSize
                 pendingSurfaceResizeReconfig = false
             }
@@ -5122,9 +5121,7 @@ nonisolated struct MPVStartupMilestones {
                 usesAlternateResizeCrop = false
                 if !pendingSurfaceResizeReconfig {
                     let currentSize = hostView.currentDrawablePixelSize
-                    if currentSize.width.isFinite, currentSize.height.isFinite,
-                       currentSize.width > 1, currentSize.height > 1
-                    {
+                    if MPVSurfaceResizePolicy.isValidDrawableSize(currentSize) {
                         lastReconfiguredDrawableSize = currentSize
                     }
                 }
@@ -5400,13 +5397,9 @@ nonisolated struct MPVStartupMilestones {
     }
 
     private func handleMetalDrawableSizeChanged(_ size: CGSize) {
-        guard size.width.isFinite, size.height.isFinite, size.width > 1, size.height > 1 else { return }
-        if !pendingSurfaceResizeReconfig,
-           abs(size.width - lastReconfiguredDrawableSize.width) <= 1.0,
-           abs(size.height - lastReconfiguredDrawableSize.height) <= 1.0
-        {
-            return
-        }
+        guard MPVSurfaceResizePolicy.needsDrawableReconfig(
+            size, since: lastReconfiguredDrawableSize, pending: pendingSurfaceResizeReconfig)
+        else { return }
 
         guard hasFileLoaded,
               !isVideoSurfaceSuspendedForBackgroundPlayback,
@@ -5449,14 +5442,9 @@ nonisolated struct MPVStartupMilestones {
         else { return }
 
         let currentSize = hostView.currentDrawablePixelSize
-        guard currentSize.width.isFinite, currentSize.height.isFinite,
-              currentSize.width > 1, currentSize.height > 1
+        guard MPVSurfaceResizePolicy.needsDrawableReconfig(
+            currentSize, since: lastReconfiguredDrawableSize, pending: pendingSurfaceResizeReconfig)
         else { return }
-
-        let differsFromLastReconfig =
-            abs(currentSize.width - lastReconfiguredDrawableSize.width) > 1.0
-            || abs(currentSize.height - lastReconfiguredDrawableSize.height) > 1.0
-        guard pendingSurfaceResizeReconfig || differsFromLastReconfig else { return }
         handleMetalDrawableSizeChanged(currentSize)
     }
 

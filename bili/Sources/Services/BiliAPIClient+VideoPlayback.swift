@@ -576,15 +576,21 @@ extension BiliAPIClient {
             priority: priority <= URLSessionTask.lowPriority ? .utility : .userInitiated, query: ["aid": String(aid)],
             cookieHeader: context.cookieHeader, urlPriority: priority)
     }
-    func fetchVideoRelated(bvid: String, forceRefresh: Bool = false) async throws -> [VideoItem] {
+    func fetchVideoRelated(bvid: String, forceRefresh: Bool = false, sharedBrokerOwnsCache: Bool = false)
+        async throws -> [VideoItem] {
         let context = await videoContentRequestContext()
         let idParam = BiliVideoID.webViewIdentifierQueryItem(for: bvid)
         let response: BiliResponse<[VideoItem]> = try await get(
             base: baseURL, path: BiliContentEndpoint.relatedPath,
             query: [idParam.key: idParam.value, "pn": "1", "ps": "40"], userAgent: Self.webUserAgent,
             cookieHeader: context.guestModeCookieHeader,
-            cachePolicy: forceRefresh ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy,
-            responseCachePolicy: .short)
+            cachePolicy: forceRefresh || sharedBrokerOwnsCache ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy,
+            // The shared broker owns the scoped cache and refresh epochs. A
+            // retired request must not populate an unversioned API cache.
+            responseCachePolicy: sharedBrokerOwnsCache ? nil : .short,
+            // Broker owners already coalesce within one refresh epoch. Rejoining
+            // a generic request by URL here would resurrect a hung older epoch.
+            coalesceRead: !sharedBrokerOwnsCache)
         try response.checkCode()
         return response.payload ?? []
     }

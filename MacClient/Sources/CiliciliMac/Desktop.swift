@@ -196,7 +196,12 @@ enum MacPlaybackDiagLogger{
     func attachNativeSurface(_ view:MacMPVMetalHostView){
         guard view.window != nil else{return}
         if nativeSurface === view { startNativeIfReady();return }
+        nativeSurface?.onDrawableChange = nil
         nativeSurface=view
+        view.onDrawableChange = { [weak self, weak view] pixels in
+            guard let self, let view, self.nativeSurface === view, let attempt = self.nativeGeneration else { return }
+            self.native.drawableSizeChanged(pixels, expected: attempt)
+        }
         // Reattachment of the same NSView retains the exact handle/layer; only a truly new
         // layer requires teardown. Preserve current media and paused intent before replacing it.
         if nativeGeneration != nil{
@@ -217,7 +222,8 @@ enum MacPlaybackDiagLogger{
     func detachNativeSurface(_ view:MacMPVMetalHostView){
         // A transient detach (window toolbar/full-screen/layout) does not own media lifetime.
         // Explicit close()/window disappearance owns termination and pending task cancellation.
-        guard nativeSurface===view else{return}
+        guard nativeSurface === view, let attempt = nativeGeneration else { return }
+        native.drawableSizeChanged(nil, expected: attempt)
     }
     private func stopRelay(){
         disposeActiveBackupProbeLease()
@@ -328,8 +334,11 @@ enum MacPlaybackDiagLogger{
         mpvSubmitClock=CACurrentMediaTime();view.metalLayer.clear();controlsPending=false
         startupStage("loadSubmittedMs")
         selectedAudioHost=(deferredInitialPrimary ?? audio)?.host
+        view.synchronizeSurface()
+        let drawableSize = view.window == nil ? nil : view.metalLayer.drawableSize
         native.start(url:url,audioURL:audio,fallbackAudio:fallback,deferredInitialPrimary:deferredInitialPrimary,backupProbeLease:backupProbeLease,declaredAudio:activePlan?.audioCandidates ?? [],
-                    resumeTime:nativeResumeTime,paused:nativeResumePaused,forceHardwareDecode:activePlan?.requiresHardwareDecode ?? true,relay:relay,layer:view.metalLayer,generation:attempt,observeStartupVideo:startupTapAttempt != nil){[weak self] resultID,status in
+                    resumeTime:nativeResumeTime,paused:nativeResumePaused,forceHardwareDecode:activePlan?.requiresHardwareDecode ?? true,relay:relay,layer:view.metalLayer,
+                    drawableSize:drawableSize,generation:attempt,observeStartupVideo:startupTapAttempt != nil){[weak self] resultID,status in
             Task { @MainActor [weak self] in
                 guard let self,self.generation==mediaID,self.nativeGeneration==resultID else{return}
                 if let plan=self.activePlan,!self.catalog.isCurrent(plan){self.close();return}

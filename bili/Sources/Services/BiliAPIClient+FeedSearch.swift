@@ -26,42 +26,6 @@ nonisolated struct AppRecommendHydrationPolicy: Equatable, Sendable {
     }
 }
 
-nonisolated enum DynamicFeedKind: String, CaseIterable, Hashable, Sendable {
-    case all, video, pgc, article, up
-    private var meta: (title: String, pageTitle: String, icon: String) {
-        switch self {
-        case .all: ("全部", "动态", "line.3.horizontal.decrease")
-        case .video: ("投稿", "投稿", "play.rectangle")
-        case .pgc: ("番剧", "番剧", "tv")
-        case .article: ("专栏", "专栏", "doc.richtext")
-        case .up: ("UP", "UP", "person.crop.circle")
-        }
-    }
-    var title: String { meta.title }
-    var pageTitle: String { meta.pageTitle }
-    var systemImage: String { meta.icon }
-    static let defaultOrder: [DynamicFeedKind] = allCases
-    static func normalizedVisibleKinds(_ stored: [String]?) -> [DynamicFeedKind] {
-        guard let stored, !stored.isEmpty else { return defaultOrder }
-        var seen = Set<DynamicFeedKind>()
-        let kinds = stored.compactMap { raw -> DynamicFeedKind? in
-            guard let kind = DynamicFeedKind(rawValue: raw), seen.insert(kind).inserted else { return nil }
-            return kind
-        }
-        return kinds.isEmpty ? defaultOrder : kinds
-    }
-    static func pagerFeedKinds(from visibleKinds: [DynamicFeedKind]) -> [DynamicFeedKind] {
-        let filtered = visibleKinds.filter { $0 != .up }
-        return filtered.isEmpty ? [.all] : filtered
-    }
-    func includes(_ item: DynamicFeedItem) -> Bool {
-        switch self {
-        case .all, .up, .article: true
-        case .video: item.type == "DYNAMIC_TYPE_AV" && item.archive != nil && item.original == nil
-        case .pgc: item.pgc != nil && item.original == nil
-        }
-    }
-}
 
 nonisolated struct LiveDanmakuPostRequest: Equatable, Sendable {
     let roomID: Int

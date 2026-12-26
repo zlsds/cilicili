@@ -100,12 +100,13 @@ final class PortraitFeedContinuationTests: XCTestCase {
     }
     @MainActor func testRelatedListIsOfferedAgainAfterAnAbandonedLoad() async throws {
         let anchor = "BVportraitRelated\(UUID().uuidString.prefix(8))"
-        await VideoPreloadCenter.shared.storeRelatedVideos(videos(["RA", "RB", "RC"]), for: anchor)
+        let api = AppDependencies().api
+        await VideoPreloadCenter.shared.storeRelatedVideos(videos(["RA", "RB", "RC"]), for: anchor, api: api)
         let suite = "PortraitFeedContinuationTests.related.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let provider = PortraitFeedRelatedProvider(
-            anchorBVID: anchor, api: AppDependencies().api, libraryStore: LibraryStore(userDefaults: defaults))
+            anchorBVID: anchor, api: api, libraryStore: LibraryStore(userDefaults: defaults))
         // Collapsing to the detail page abandons the load that was asking for the related list.
         let abandoned = Task { @MainActor in try await provider.nextPortraitFeedPage(excluding: []) }
         abandoned.cancel()

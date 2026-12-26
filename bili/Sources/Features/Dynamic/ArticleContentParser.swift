@@ -207,7 +207,7 @@ nonisolated struct DynamicArticle: Hashable {
     }
 }
 
-extension DynamicFeedItem {
+nonisolated extension DynamicFeedItem {
     var article: DynamicArticle? {
         if let article = modules?.moduleDynamic?.major?.article { return article }
         return type == "DYNAMIC_TYPE_ARTICLE" ? opusArticle : nil

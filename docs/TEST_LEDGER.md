@@ -10,6 +10,14 @@
 4. 分开写 `通过`、`失败`、`未测`、`仅编译`、`已安装/启动`。模拟器 MPV 逻辑通过不等于真机观感；模拟弱网不等于真实地铁；编译或启动成功不等于功能过关。
 5. 每次追加只需：日期｜版本/commit/patch｜产物或依赖哈希｜条件｜测试 ID/结论｜回执/未测。大日志可清理，保留这里的结论和小回执；不要复制整份构建/播放日志。
 
+## 三端可比性与产物回执
+
+- `Config/shared-backend-contract.json` 列明 canonical Swift 源及 tracked symlink、允许的纯原生 adapter，以及仍须统一的 backend 文件。结构通过不等于后端一致；存在任何 blocker，三端横向性能结论一律 **HOLD**。
+- 每轮先在确切 checkout、依赖就绪后生成 `python3 Scripts/test-provenance.py snapshot --output /private/tmp/<run>/prebuild.json`；正式横向比较加 `--require-parity`。其 SHA 输入覆盖 tracked 和未忽略 untracked 的生产源码、测试、配置、脚本、vendor；只有哈希、不复制源码。
+- Mac 使用 `bash Scripts/verify-mac-native-provenance.sh /private/tmp/<run>` 生成真正 native SwiftPM MPVKit-enabled App 编译回执（只编译，不启动、不装机）。直接 Swift CLI、no-MPV、CiliMPVBench 一律不能充当产品 App 测试。
+- iPhone/iPad 同一 Xcode universal app target；对实际配置/平台收集 `xcodebuild -showBuildSettings -json`、完整 build log 与已解析依赖 lock。实际运行时另收集二进制对应的 App 播放路径/设备/OS/engine、测试编号与条件、固定夹具 SHA，以及结果日志；`receipt` 要求 prebuild snapshot 与当前源完全匹配、真正 .app、Mach-O 平台及 MPV 符号证据。用 `python3 Scripts/test-provenance.py receipt --help` 查询字段。
+- receipt 记录的是来源及报告证据的哈希，不能自行证明 runtime log 属于该二进制；独立复核须核对实际启动/装机记录。任何 CLI、仅编译、模拟器或未经过完整 backend parity 的数据都不得当作三端相同后端性能结论。不要只记录构建号。
+
 ## 已有结果
 
 | 版本或候选 | 可复用测试 / 条件 | 实际结果 | 尚不能推出 |

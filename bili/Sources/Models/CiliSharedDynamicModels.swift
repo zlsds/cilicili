@@ -1,0 +1,2970 @@
+import Foundation
+import CoreGraphics
+import os
+
+// Shared mobile/desktop decoder. Existing dynamic parsing, fallback and filters
+// are moved from BiliModels without duplicating the service schema.
+nonisolated private func firstNonBlankDynamicText(_ values: [String?]) -> String? {
+    values.compactMap { $0?.removingHTMLTags().trimmedNil }.first
+}
+
+nonisolated private func joinedDynamicText(_ values: [String?], separator: String = "") -> String? {
+    values.compactMap { $0?.removingHTMLTags().trimmedNil }.joined(separator: separator).emptyToNil
+}
+
+nonisolated private func extractLooseBVID(_ text: String?) -> String? {
+    guard let text, let regex = BiliModelCompiledRegex.looseBVIDRegex,
+        let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+        let range = Range(match.range, in: text)
+    else { return nil }
+    return String(text[range])
+}
+
+nonisolated struct BiliMention: Hashable, Sendable {
+    let text: String
+    let mid: Int?
+    let url: String?
+    init?(text: String?, mid: Int? = nil, url: String? = nil) {
+        guard let raw = text?.removingHTMLTags().trimmedNil?.trimmingCharacters(in: CharacterSet(charactersIn: "：:")),
+            !raw.isEmpty
+        else { return nil }
+        self.text = raw.hasPrefix("@") ? raw : "@\(raw)"
+        self.mid = mid ?? Self.userMID(in: url)
+        self.url = url?.trimmedNil
+    }
+    var name: String { text.hasPrefix("@") ? String(text.dropFirst()) : text }
+    var destinationURL: URL? {
+        if let mid, mid > 0 {
+            var components = URLComponents()
+            components.scheme = "https"
+            components.host = "space.bilibili.com"
+            components.path = "/\(mid)"
+            if !name.isEmpty { components.queryItems = [URLQueryItem(name: "name", value: name)] }
+            return components.url
+        }
+        guard let normalized = url?.normalizedBiliURL() else { return nil }
+        if let mid = Self.userMID(in: normalized), mid > 0 { return URL(string: "https://space.bilibili.com/\(mid)") }
+        return URL(string: normalized)
+    }
+    static func userMID(in rawURL: String?) -> Int? {
+        guard let normalized = rawURL?.trimmedNil?.normalizedBiliURL() else { return nil }
+        if let components = URLComponents(string: normalized) {
+            if let queryMID = components.queryItems?.first(where: {
+                ["mid", "uid", "vmid"].contains($0.name.lowercased())
+            })?.value.flatMap(Int.init) { return queryMID }
+            let host = components.host?.lowercased()
+            if host == "space.bilibili.com" || host == "space" {
+                return components.path.split(separator: "/").compactMap { Int($0) }.first
+            }
+        }
+        let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+        for regex in BiliModelCompiledRegex.spaceMIDRegexes {
+            if let match = regex.firstMatch(in: normalized, range: range),
+                let matchRange = Range(match.range(at: 1), in: normalized), let mid = Int(normalized[matchRange])
+            { return mid }
+        }
+        return nil
+    }
+}
+
+nonisolated enum BiliMentionExtractor {
+    static func commentMentions(raw: DynamicJSONValue?, message _: String?, jumpURLs: DynamicJSONValue?)
+        -> [BiliMention]
+    { unique(mentions(in: raw, context: .commentRoot) + mentions(in: jumpURLs, context: .jumpURLs)) }
+    static func richTextMention(object: [String: DynamicJSONValue], type: String?, text: String?) -> BiliMention? {
+        guard type?.uppercased().contains("AT") == true else { return nil }
+        let url = object.firstText("jump_url", "jumpUrl", "url", "uri", "link")
+        let mid = object.firstInt("rid", "mid", "uid", "user_id", "user_mid", "vmid") ?? BiliMention.userMID(in: url)
+        let mentionText = firstNonBlankDynamicText([text, object.firstText("orig_text", "text", "name", "uname")])
+        return BiliMention(text: mentionText, mid: mid, url: url)
+    }
+    private enum Context { case commentRoot, jumpURLs, memberList, nested }
+    private static func mentions(in value: DynamicJSONValue?, context: Context) -> [BiliMention] {
+        guard let value else { return [] }
+        switch value {
+        case .array(let values):
+            return unique(values.flatMap { mentions(in: $0, context: context == .jumpURLs ? .jumpURLs : .memberList) })
+        case .object(let object):
+            var result = ["at_name_to_mid", "atNameToMid", "at_name_to_mid_map", "atNameToMidMap"].flatMap { key -> [BiliMention] in
+                guard case .object(let map)? = object[key] else { return [] }
+                return map.compactMap { BiliMention(text: $0.key, mid: $0.value.intValueForDynamicParsing) }
+            }
+            for (key, child) in object where key.trimmedNil?.hasPrefix("@") == true {
+                let url = firstNavigationalText(in: child)
+                let mid = firstMID(in: child) ?? BiliMention.userMID(in: url)
+                if let mention = BiliMention(text: key, mid: mid, url: url) { result.append(mention) }
+            }
+            if context == .memberList, let mention = mentionObject(object) { result.append(mention) }
+            for key in ["members", "member", "at_members", "atMembers", "users", "user", "jump_url", "jump_urls",
+                "jumpURL", "jumpURLs"] {
+                guard let child = object[key] else { continue }
+                result.append(contentsOf: mentions(in: child, context: key.lowercased().contains("jump") ? .jumpURLs : .memberList))
+            }
+            if context == .jumpURLs || context == .nested {
+                for child in object.values { result.append(contentsOf: mentions(in: child, context: .nested)) }
+            }
+            return unique(result)
+        case .string, .number, .bool, .null: return []
+        }
+    }
+    private static func mentionObject(_ object: [String: DynamicJSONValue]) -> BiliMention? {
+        let url = object.firstText("jump_url", "jumpUrl", "space_url", "spaceUrl", "url", "uri", "link")
+        let mid = object.firstInt("mid", "uid", "user_id", "user_mid", "vmid", "rid") ?? BiliMention.userMID(in: url)
+        let text = object.firstText("uname", "name", "nickname", "text", "orig_text")
+        guard mid != nil || text?.hasPrefix("@") == true || BiliMention.userMID(in: url) != nil else { return nil }
+        return BiliMention(text: text, mid: mid, url: url)
+    }
+    private static func firstMID(in value: DynamicJSONValue) -> Int? {
+        switch value {
+        case .object(let object):
+            object.firstInt("mid", "uid", "user_id", "user_mid", "vmid", "rid")
+                ?? BiliMention.userMID(in: firstNavigationalText(in: value))
+        case .array(let values): values.lazy.compactMap(firstMID).first
+        case .string(let s), .number(let s): BiliMention.userMID(in: s)
+        case .bool, .null: nil
+        }
+    }
+    private static func firstNavigationalText(in value: DynamicJSONValue) -> String? {
+        switch value {
+        case .string(let s), .number(let s): s
+        case .array(let values): values.lazy.compactMap(firstNavigationalText).first
+        case .object(let object):
+            object.firstText(
+                "jump_url", "jumpUrl", "space_url", "spaceUrl", "url", "uri", "link", "native_url", "raw_url")
+                ?? object.values.lazy.compactMap(firstNavigationalText).first
+        case .bool, .null: nil
+        }
+    }
+    private static func unique(_ mentions: [BiliMention]) -> [BiliMention] {
+        var seen = Set<String>()
+        return mentions.filter { seen.insert("\($0.text)|\($0.mid.map(String.init) ?? "")|\($0.url ?? "")").inserted }
+    }
+}
+
+nonisolated enum DynamicTextSegment: Hashable {
+    case text(String)
+    case emoji(text: String, url: String?)
+    case link(title: String, url: String)
+    case mention(text: String, mid: Int?, url: String?)
+    var displayText: String {
+        switch self {
+        case .text(let text), .emoji(let text, _), .mention(let text, _, _): text
+        case .link: "查看链接"
+        }
+    }
+    static func displayText(from segments: [DynamicTextSegment]) -> String? {
+        firstNonBlankDynamicText([segments.map(\.displayText).joined()])
+    }
+}
+
+nonisolated private func firstNonEmptyDynamicSegments(_ values: [[DynamicTextSegment]]) -> [DynamicTextSegment] {
+    guard let segments = values.first(where: { DynamicTextSegment.displayText(from: $0)?.isEmpty == false }) else {
+        return []
+    }
+    return normalizedDynamicSegments(segments)
+}
+
+nonisolated private func normalizedDynamicSegments(_ segments: [DynamicTextSegment]) -> [DynamicTextSegment] {
+    var result = [DynamicTextSegment]()
+    for segment in segments {
+        switch segment {
+        case .text(let value) where !value.isEmpty:
+            if case .text(let previous) = result.last {
+                result[result.count - 1] = .text(previous + value)
+            } else { result.append(.text(value)) }
+        case .emoji(let text, let url) where !text.isEmpty: result.append(.emoji(text: text, url: url))
+        case .link(let title, let url) where !url.isEmpty:
+            result.append(.link(title: title.isEmpty ? "查看链接" : title, url: url))
+        case .mention(let text, let mid, let url) where !text.isEmpty:
+            result.append(.mention(text: text, mid: mid, url: url))
+        default: break
+        }
+    }
+    while case .text(let value)? = result.first {
+        if let trimmed = value.trimmedNil {
+            result[0] = .text(trimmed)
+            break
+        }
+        result.removeFirst()
+    }
+    while case .text(let value)? = result.last {
+        if let trimmed = value.trimmedNil {
+            result[result.count - 1] = .text(trimmed)
+            break
+        }
+        result.removeLast()
+    }
+    return result
+}
+
+nonisolated private func dynamicPlainTextSegments(_ text: String?) -> [DynamicTextSegment] {
+    guard let text, !text.isEmpty else { return [] }
+    let normalizedText = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    guard normalizedText.contains("//"), let regex = BiliModelCompiledRegex.dynamicPlainTextURLRegex else {
+        return [.text(normalizedText)]
+    }
+    let matches = regex.matches(
+        in: normalizedText, range: NSRange(normalizedText.startIndex..<normalizedText.endIndex, in: normalizedText))
+    guard !matches.isEmpty else { return [.text(normalizedText)] }
+    var result = [DynamicTextSegment]()
+    var cursor = normalizedText.startIndex
+    let punctuation = CharacterSet(charactersIn: ".,，。!！?？;；:：、)]}）】》\"'")
+    for match in matches {
+        guard let range = Range(match.range, in: normalizedText), range.lowerBound >= cursor else { continue }
+        if range.lowerBound > cursor { result.append(.text(String(normalizedText[cursor..<range.lowerBound]))) }
+        let rawURL = String(normalizedText[range])
+        var urlPart = rawURL
+        var trailing = ""
+        while let last = urlPart.last, let scalar = String(last).unicodeScalars.first, punctuation.contains(scalar) {
+            trailing.insert(last, at: trailing.startIndex)
+            urlPart.removeLast()
+        }
+        if let url = normalizedOpenDynamicURL(urlPart) {
+            result.append(.link(title: "查看链接", url: url))
+        } else { result.append(.text(rawURL)) }
+        if !trailing.isEmpty { result.append(.text(trailing)) }
+        cursor = range.upperBound
+    }
+    if cursor < normalizedText.endIndex { result.append(.text(String(normalizedText[cursor...]))) }
+    return normalizedDynamicSegments(result)
+}
+
+nonisolated private func normalizedOpenDynamicURL(_ raw: String?) -> String? {
+    guard let normalized = raw?.trimmedNil?.normalizedBiliURL(),
+        let components = URLComponents(string: normalized), let scheme = components.scheme?.lowercased(),
+        (scheme == "http" || scheme == "https"), components.host?.isEmpty == false
+    else { return nil }
+    return normalized
+}
+
+nonisolated private func shouldRenderDynamicLinkNode(type: String?, url: String?) -> Bool {
+    let upper = (type ?? "").uppercased()
+    if ["AT", "TOPIC", "EMOJI"].contains(where: upper.contains) { return false }
+    if ["WEB", "LINK", "URL", "ARTICLE", "GOODS", "VOTE", "LOTTERY"].contains(where: upper.contains) { return true }
+    return normalizedOpenDynamicURL(url) != nil
+}
+
+nonisolated private func uniqueDynamicImages(_ groups: [[DynamicImageItem]]) -> [DynamicImageItem] {
+    var seen = Set<String>()
+    return groups.flatMap { $0 }.filter { item in
+        let key = item.normalizedURL ?? item.url
+        return !key.isEmpty && seen.insert(key).inserted
+    }
+}
+
+nonisolated struct PinnedDynamicLinkTargets: Equatable, Sendable {
+    let dynamicIDs: [String]
+    let shortURLs: [URL]
+    var hasAnyCandidate: Bool { !dynamicIDs.isEmpty || !shortURLs.isEmpty }
+}
+
+enum BiliContentFilter {
+    nonisolated static let goodsURLPrefix = "https://gaoneng.bilibili.com/tetris"
+    nonisolated static let dynamicAdKeywords = ["领券", "满减", "美团", "清仓", "热卖", "闪购", "神券", "手淘", "淘宝", "推广", "下单", "转转",
+        "按摩仪", "拼多多", "优惠券", "百亿补贴", "长按复制", "全网最低", "券后价格", "手机京东", "长按copy", "长按Fu制", "全网zui低"]
+    private nonisolated static let pinnedLotteryDrawCountRegex = try? NSRegularExpression(
+        pattern: #"(?:抽\s*(?:取|选|送)?|揪)\s*[0-9一二三四五六七八九十两俩几]+\s*(?:位|名|个|份|人)"#,
+        options: [.caseInsensitive])
+    private nonisolated static let pinnedLotteryActionContextRegex = try? NSRegularExpression(
+        pattern: #"(?:转发|评论|关注|点赞|三连|预约|点击).{0,12}(?:抽|开奖|中奖)"#,
+        options: [.caseInsensitive])
+    private nonisolated static let strictPinnedLotteryActionRegex = try? NSRegularExpression(
+        pattern: #"(?:评论区?|动态|转发|关注|三连|预约|点赞).{0,14}(?:抽奖|开奖|中奖)"#,
+        options: [.caseInsensitive])
+    private nonisolated static let strictPinnedLotteryResultRegex = try? NSRegularExpression(
+        pattern: #"(?:开奖|中奖).{0,12}(?:动态|评论|私信|公布|抽)"#,
+        options: [.caseInsensitive])
+    private nonisolated static let dynamicIDLinkRegex = try? NSRegularExpression(
+        pattern: #"(?i)(?:t\.bilibili\.com/|m\.bilibili\.com/dynamic/|(?:www\.)?bilibili\.com/opus/|bilibili://(?:opus/detail|following/detail|dynamic)/)(\d{6,})"#)
+    private nonisolated static let shortBiliLinkRegex = try? NSRegularExpression(
+        pattern: #"(?i)(?:https?:)?//(?:b23\.tv|bili2233\.cn|bili22\.cn|bili23\.cn|bili33\.cn)/[0-9A-Za-z_-]+"#)
+    private nonisolated static let goodsSubstringBytes = Array("goods".utf8)
+    private nonisolated static let mallSubstringBytes = Array("mall".utf8)
+    private nonisolated static let lotterySubstringBytes = Array("lottery".utf8)
+    private nonisolated static let biliSubstringBytes = Array("bili".utf8)
+    private nonisolated static let goodsWithGoodsKeywordBytes: [[UInt8]] = [
+        "additional_type_goods", "desc_type_goods", "goods_cm_control", "goods_item_id", "goods_prefetched_cache",
+    ].map { Array($0.utf8) }
+    private nonisolated static let goodsWithMallKeywordBytes: [[UInt8]] = [
+        "mall.bilibili.com", "b23.tv/mall", "bilibili.com/mall",
+    ].map { Array($0.utf8) }
+    private nonisolated static let goodsOtherASCIIBytes: [[UInt8]] = [
+        "gaoneng.bilibili.com/tetris", "small_shop",
+    ].map { Array($0.utf8) }
+    private nonisolated static let goodsCJKBytes: [[UInt8]] = ["会员购", "小黄车"].map { Array($0.utf8) }
+    private nonisolated static let lotteryASCIIBytes: [[UInt8]] = [
+        "rich_text_node_type_lottery", "richtext_node_type_lottery", "additional_type_lottery",
+        "additional_type_upower_lottery", "upower_lottery", "lottery_svr", "/lottery/", "lottery_id=",
+        "bilibili://lottery", "gift_lottery", "dynamic_lottery",
+    ].map { Array($0.utf8) }
+    private nonisolated static let jiangUTF8Bytes = Array("奖".utf8)
+    private nonisolated static let chouUTF8Bytes = Array("抽".utf8)
+    private nonisolated static let jiuUTF8Bytes = Array("揪".utf8)
+    private nonisolated static let yuYueYouLiUTF8Bytes = Array("预约有礼".utf8)
+    private nonisolated static let lotteryMetadataJiangCJKBytes: [[UInt8]] = [
+        "互动抽奖", "预约抽奖", "充电抽奖", "抽奖动态", "中奖名单", "抽奖结果", "转发抽奖", "评论抽奖", "评论区抽奖", "动态抽奖",
+    ].map { Array($0.utf8) }
+    private nonisolated static let pinnedLotteryLinkContextCJKBytes: [[UInt8]] = [
+        "抽奖", "开奖", "中奖", "奖品", "抽一位", "抽个", "转发抽", "评论抽", "关注抽", "三连抽", "预约抽", "大抽奖",
+    ].map { Array($0.utf8) }
+    private nonisolated static let strictPinnedLotteryCJKBytes: [[UInt8]] = [
+        "参与抽奖", "抽奖活动", "已开奖", "来抽奖", "去抽奖",
+    ].map { Array($0.utf8) }
+    private nonisolated static let goodsAdditionalTypeBytes = Array("additional_type_goods".utf8)
+    private nonisolated static let lotteryAdditionalTypeBytes = Array("additional_type_lottery".utf8)
+    private nonisolated static let upowerLotteryAdditionalTypeBytes = Array("additional_type_upower_lottery".utf8)
+    private nonisolated static let goodsKeyBytes: [[UInt8]] = [
+        "goods", "commodity", "commerce", "shop", "mall",
+    ].map { Array($0.utf8) }
+    private nonisolated static let dynamicAdCandidateDrawBytes = Array("dynamic_type_draw".utf8)
+    private nonisolated static let dynamicAdCandidateWordBytes = Array("dynamic_type_word".utf8)
+    private nonisolated static let dynamicAdCandidateArticleBytes = Array("dynamic_type_article".utf8)
+    private nonisolated static let pureCJKDynamicAdBytes: [[UInt8]] = [
+        "领券", "满减", "美团", "清仓", "热卖", "闪购", "神券", "手淘", "淘宝", "推广",
+        "下单", "转转", "按摩仪", "拼多多", "优惠券", "百亿补贴", "长按复制", "全网最低", "券后价格", "手机京东",
+    ].map { Array($0.utf8) }
+    private nonisolated static let mixedDynamicAdKeywords = ["长按copy", "长按Fu制", "全网zui低"]
+    private nonisolated static let mixedDynamicAdPrefixBytes: [[UInt8]] = ["长按", "全网"].map { Array($0.utf8) }
+    private nonisolated static let pureCJKDynamicAdBuckets: [[[UInt8]]] = {
+        var buckets = Array(repeating: [[UInt8]](), count: 64)
+        for pattern in pureCJKDynamicAdBytes { buckets[Int(pattern[1] & 0x3F)].append(pattern) }
+        return buckets
+    }()
+    private nonisolated static let mixedDynamicAdPrefixBuckets: [[[UInt8]]] = {
+        var buckets = Array(repeating: [[UInt8]](), count: 64)
+        for pattern in mixedDynamicAdPrefixBytes { buckets[Int(pattern[1] & 0x3F)].append(pattern) }
+        return buckets
+    }()
+
+    @inline(__always) private nonisolated static func foldASCII(_ byte: UInt8) -> UInt8 {
+        (byte >= 0x41 && byte <= 0x5A) ? (byte + 32) : byte
+    }
+    @inline(__always) private nonisolated static func withUTF8Bytes(
+        _ text: String, _ body: (UnsafeBufferPointer<UInt8>) -> Bool
+    ) -> Bool {
+        if let result = text.utf8.withContiguousStorageIfAvailable(body) { return result }
+        var copy = text
+        copy.makeContiguousUTF8()
+        return copy.utf8.withContiguousStorageIfAvailable(body) ?? false
+    }
+    private nonisolated static func equalsASCIIFolded(_ buf: UnsafeBufferPointer<UInt8>, _ lowerNeedle: [UInt8]) -> Bool {
+        let count = lowerNeedle.count
+        guard buf.count == count else { return false }
+        for i in 0..<count where foldASCII(buf[i]) != lowerNeedle[i] { return false }
+        return true
+    }
+    private nonisolated static func containsASCIIFolded(
+        _ buf: UnsafeBufferPointer<UInt8>, _ lowerNeedle: [UInt8]
+    ) -> Bool {
+        let needleCount = lowerNeedle.count
+        guard needleCount > 0, buf.count >= needleCount else { return false }
+        let first = lowerNeedle[0]
+        let limit = buf.count - needleCount
+        var i = 0
+        while i <= limit {
+            if foldASCII(buf[i]) == first {
+                var j = 1
+                while j < needleCount, foldASCII(buf[i + j]) == lowerNeedle[j] { j += 1 }
+                if j == needleCount { return true }
+            }
+            i += 1
+        }
+        return false
+    }
+    private nonisolated static func containsExactUTF8(_ buf: UnsafeBufferPointer<UInt8>, _ needle: [UInt8]) -> Bool {
+        let needleCount = needle.count
+        guard needleCount > 0, buf.count >= needleCount else { return false }
+        let first = needle[0]
+        let limit = buf.count - needleCount
+        var i = 0
+        while i <= limit {
+            if buf[i] == first {
+                var j = 1
+                while j < needleCount, buf[i + j] == needle[j] { j += 1 }
+                if j == needleCount { return true }
+            }
+            i += 1
+        }
+        return false
+    }
+    @inline(__always) private nonisolated static func matchesBytesAt(
+        _ buf: UnsafeBufferPointer<UInt8>, index: Int, pattern: [UInt8]
+    ) -> Bool {
+        let len = pattern.count
+        guard index + len <= buf.count else { return false }
+        for offset in 0..<len where buf[index + offset] != pattern[offset] { return false }
+        return true
+    }
+    private nonisolated static func scanScriptFlags(
+        _ buf: UnsafeBufferPointer<UInt8>
+    ) -> (hasASCIIAlpha: Bool, hasNonASCII: Bool) {
+        var hasASCIIAlpha = false
+        var hasNonASCII = false
+        for byte in buf {
+            if byte >= 0x80 {
+                hasNonASCII = true
+                if hasASCIIAlpha { return (true, true) }
+            } else if (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A) {
+                hasASCIIAlpha = true
+                if hasNonASCII { return (true, true) }
+            }
+        }
+        return (hasASCIIAlpha, hasNonASCII)
+    }
+    private nonisolated static func containsSlash(_ buf: UnsafeBufferPointer<UInt8>) -> Bool {
+        for byte in buf where byte == 0x2F { return true }
+        return false
+    }
+    private nonisolated static func containsDoubleSlash(_ buf: UnsafeBufferPointer<UInt8>) -> Bool {
+        guard buf.count >= 2 else { return false }
+        var prev: UInt8 = 0
+        for byte in buf {
+            if byte == 0x2F && prev == 0x2F { return true }
+            prev = byte
+        }
+        return false
+    }
+
+    nonisolated static func isGoodsDynamicAdditionalType(_ type: String?) -> Bool {
+        guard let type, type.utf8.count >= goodsAdditionalTypeBytes.count else { return false }
+        return withUTF8Bytes(type) { containsASCIIFolded($0, goodsAdditionalTypeBytes) }
+    }
+    nonisolated static func isLotteryDynamicAdditionalType(_ type: String?) -> Bool {
+        guard let type, type.utf8.count >= lotteryAdditionalTypeBytes.count else { return false }
+        return withUTF8Bytes(type) {
+            containsASCIIFolded($0, lotteryAdditionalTypeBytes)
+                || containsASCIIFolded($0, upowerLotteryAdditionalTypeBytes)
+        }
+    }
+    nonisolated static func isGoodsKey(_ key: String) -> Bool {
+        guard key.utf8.count >= 4 else { return false }
+        return withUTF8Bytes(key) { buf in
+            for pattern in goodsKeyBytes where containsASCIIFolded(buf, pattern) { return true }
+            return false
+        }
+    }
+    nonisolated static func isLotteryKey(_ key: String) -> Bool {
+        guard key.utf8.count >= lotterySubstringBytes.count else { return false }
+        return withUTF8Bytes(key) { containsASCIIFolded($0, lotterySubstringBytes) }
+    }
+    nonisolated static func isGoodsText(_ text: String) -> Bool {
+        guard text.utf8.count >= 9 else { return false } // min pattern length: "会员购"/"小黄车" = 9 UTF-8 bytes, "small_shop" = 10
+        return withUTF8Bytes(text) { buf in
+            let flags = scanScriptFlags(buf)
+            if flags.hasASCIIAlpha {
+                if containsASCIIFolded(buf, goodsSubstringBytes) {
+                    for pattern in goodsWithGoodsKeywordBytes where containsASCIIFolded(buf, pattern) { return true }
+                }
+                if containsASCIIFolded(buf, mallSubstringBytes) {
+                    for pattern in goodsWithMallKeywordBytes where containsASCIIFolded(buf, pattern) { return true }
+                }
+                for pattern in goodsOtherASCIIBytes where containsASCIIFolded(buf, pattern) { return true }
+            }
+            if flags.hasNonASCII {
+                for pattern in goodsCJKBytes where containsExactUTF8(buf, pattern) { return true }
+            }
+            return false
+        }
+    }
+    nonisolated static func isLotteryMetadataText(_ text: String) -> Bool {
+        guard text.utf8.count >= 9 else { return false } // min pattern length: "/lottery/" = 9 bytes, CJK 4-char = 12 bytes
+        return withUTF8Bytes(text) { buf in
+            let flags = scanScriptFlags(buf)
+            if flags.hasASCIIAlpha, containsASCIIFolded(buf, lotterySubstringBytes) {
+                for pattern in lotteryASCIIBytes where containsASCIIFolded(buf, pattern) { return true }
+            }
+            if flags.hasNonASCII {
+                if containsExactUTF8(buf, jiangUTF8Bytes) {
+                    for pattern in lotteryMetadataJiangCJKBytes where containsExactUTF8(buf, pattern) { return true }
+                }
+                if containsExactUTF8(buf, yuYueYouLiUTF8Bytes) { return true }
+            }
+            return false
+        }
+    }
+    nonisolated static func isPinnedLotteryLinkContextText(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        if isLotteryMetadataText(text) { return true }
+        let matchedOrNeedsRegex: (matched: Bool, needsRegex: Bool) = {
+            var matched = false
+            var needsRegex = false
+            _ = withUTF8Bytes(text) { buf in
+                let hasChou = containsExactUTF8(buf, chouUTF8Bytes)
+                let hasJiang = containsExactUTF8(buf, jiangUTF8Bytes)
+                if hasChou || hasJiang {
+                    for pattern in pinnedLotteryLinkContextCJKBytes where containsExactUTF8(buf, pattern) {
+                        matched = true
+                        return true
+                    }
+                    needsRegex = true
+                    return false
+                }
+                if containsExactUTF8(buf, jiuUTF8Bytes) {
+                    needsRegex = true
+                }
+                return false
+            }
+            return (matched, needsRegex)
+        }()
+        if matchedOrNeedsRegex.matched { return true }
+        guard matchedOrNeedsRegex.needsRegex else { return false }
+        return matchesRegex(pinnedLotteryDrawCountRegex, in: text)
+            || matchesRegex(pinnedLotteryActionContextRegex, in: text)
+    }
+    nonisolated static func isStrictPinnedLotteryText(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        if isLotteryMetadataText(text) { return true }
+        let matchedOrNeedsRegex: (matched: Bool, needsRegex: Bool) = {
+            var matched = false
+            var needsRegex = false
+            _ = withUTF8Bytes(text) { buf in
+                let hasJiang = containsExactUTF8(buf, jiangUTF8Bytes)
+                if hasJiang {
+                    for pattern in strictPinnedLotteryCJKBytes where containsExactUTF8(buf, pattern) {
+                        matched = true
+                        return true
+                    }
+                    needsRegex = true
+                    return false
+                }
+                if containsExactUTF8(buf, chouUTF8Bytes) || containsExactUTF8(buf, jiuUTF8Bytes) {
+                    needsRegex = true
+                }
+                return false
+            }
+            return (matched, needsRegex)
+        }()
+        if matchedOrNeedsRegex.matched { return true }
+        guard matchedOrNeedsRegex.needsRegex else { return false }
+        return matchesRegex(pinnedLotteryDrawCountRegex, in: text)
+            || matchesRegex(strictPinnedLotteryActionRegex, in: text)
+            || matchesRegex(strictPinnedLotteryResultRegex, in: text)
+    }
+    nonisolated static func extractDynamicIDs(from text: String) -> [String] {
+        guard let regex = dynamicIDLinkRegex, text.utf8.count >= 20 else { return [] }
+        let mayContainLink = withUTF8Bytes(text) { containsSlash($0) && containsASCIIFolded($0, biliSubstringBytes) }
+        guard mayContainLink else { return [] }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        var seen = Set<String>()
+        var ids: [String] = []
+        for match in regex.matches(in: text, range: range) {
+            guard match.numberOfRanges > 1, let captureRange = Range(match.range(at: 1), in: text) else { continue }
+            let id = String(text[captureRange])
+            if seen.insert(id).inserted { ids.append(id) }
+        }
+        return ids
+    }
+    #if os(iOS)
+    nonisolated static func extractDynamicLinkTargets(from content: CommentContent?) -> PinnedDynamicLinkTargets {
+        guard let content else { return PinnedDynamicLinkTargets(dynamicIDs: [], shortURLs: []) }
+        var rawStrings: [String] = []
+        if let message = content.message?.trimmedNil { rawStrings.append(message) }
+        collectJSONStrings(in: content.jumpURLs, into: &rawStrings)
+        var seenIDs = Set<String>()
+        var dynamicIDs: [String] = []
+        var seenShortURLs = Set<String>()
+        var shortURLs: [URL] = []
+        for text in rawStrings {
+            for id in extractDynamicIDs(from: text) where seenIDs.insert(id).inserted {
+                dynamicIDs.append(id)
+            }
+            if let regex = shortBiliLinkRegex, text.utf8.count >= 10,
+                withUTF8Bytes(text, containsDoubleSlash)
+            {
+                let range = NSRange(text.startIndex..<text.endIndex, in: text)
+                for match in regex.matches(in: text, range: range) {
+                    guard let matchRange = Range(match.range, in: text) else { continue }
+                    let raw = String(text[matchRange])
+                    let normalized = raw.hasPrefix("//") ? "https:\(raw)" : raw
+                    if let url = URL(string: normalized), seenShortURLs.insert(url.absoluteString).inserted {
+                        shortURLs.append(url)
+                    }
+                }
+            }
+        }
+        return PinnedDynamicLinkTargets(dynamicIDs: dynamicIDs, shortURLs: shortURLs)
+    }
+    #endif
+    nonisolated static func jumpURLTitles(in value: DynamicJSONValue?) -> [String] {
+        var titles: [String] = []
+        collectJumpURLTitles(in: value, into: &titles)
+        return titles
+    }
+    private nonisolated static func matchesRegex(_ regex: NSRegularExpression?, in text: String) -> Bool {
+        guard let regex, !text.isEmpty else { return false }
+        return regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) != nil
+    }
+    private nonisolated static func collectJSONStrings(in value: DynamicJSONValue?, into result: inout [String]) {
+        guard let value else { return }
+        switch value {
+        case .string(let s), .number(let s):
+            if let trimmed = s.trimmedNil { result.append(trimmed) }
+        case .array(let values):
+            for child in values { collectJSONStrings(in: child, into: &result) }
+        case .object(let object):
+            if case .bool(true) = object["is_word_search"] { return }
+            for (key, child) in object {
+                if let trimmedKey = key.trimmedNil { result.append(trimmedKey) }
+                collectJSONStrings(in: child, into: &result)
+            }
+        case .bool, .null:
+            break
+        }
+    }
+    private nonisolated static func collectJumpURLTitles(in value: DynamicJSONValue?, into titles: inout [String]) {
+        guard let value else { return }
+        switch value {
+        case .array(let values):
+            for child in values { collectJumpURLTitles(in: child, into: &titles) }
+        case .object(let object):
+            if case .bool(true) = object["is_word_search"] { return }
+            for key in ["title", "orig_text"] {
+                if let text = object[key]?.textValueForDynamicParsing?.trimmedNil { titles.append(text) }
+            }
+            for child in object.values { collectJumpURLTitles(in: child, into: &titles) }
+        case .string, .number, .bool, .null:
+            break
+        }
+    }
+    nonisolated static func isDynamicAdCandidateType(_ type: String?) -> Bool {
+        guard let type else { return false }
+        let len = type.utf8.count
+        guard len == 17 || len == 20 else { return false }
+        return withUTF8Bytes(type) { buf in
+            if len == 17 {
+                return equalsASCIIFolded(buf, dynamicAdCandidateDrawBytes)
+                    || equalsASCIIFolded(buf, dynamicAdCandidateWordBytes)
+            }
+            return equalsASCIIFolded(buf, dynamicAdCandidateArticleBytes)
+        }
+    }
+    nonisolated static func isDynamicAdText(_ text: String?) -> Bool {
+        guard let text, text.utf8.count >= 6 else { return false }
+        var needsMixedCheck = false
+        let matchedPureCJK = withUTF8Bytes(text) { buf in
+            let count = buf.count
+            guard count >= 6 else { return false }
+            let limit = count - 5
+            var i = 0
+            while i < limit {
+                let b0 = buf[i]
+                if b0 >= 0xE4 && b0 <= 0xE9 {
+                    let slot = Int(buf[i + 1] & 0x3F)
+                    let candidates = pureCJKDynamicAdBuckets[slot]
+                    if !candidates.isEmpty {
+                        for pattern in candidates where matchesBytesAt(buf, index: i, pattern: pattern) {
+                            return true
+                        }
+                    }
+                    if !needsMixedCheck {
+                        let prefixCandidates = mixedDynamicAdPrefixBuckets[slot]
+                        if !prefixCandidates.isEmpty {
+                            for prefix in prefixCandidates where matchesBytesAt(buf, index: i, pattern: prefix) {
+                                needsMixedCheck = true
+                                break
+                            }
+                        }
+                    }
+                    i += 3
+                } else if b0 < 0x80 {
+                    i += 1
+                } else if b0 < 0xE0 {
+                    i += 2
+                } else if b0 < 0xF0 {
+                    i += 3
+                } else {
+                    i += 4
+                }
+            }
+            return false
+        }
+        if matchedPureCJK { return true }
+        guard needsMixedCheck else { return false }
+        return mixedDynamicAdKeywords.contains { text.range(of: $0, options: [.caseInsensitive, .widthInsensitive]) != nil }
+    }
+}
+
+nonisolated struct DynamicCodingKey: CodingKey {
+    let stringValue: String
+    let intValue: Int?
+    init?(stringValue: String) {
+        self.stringValue = stringValue
+        self.intValue = nil
+    }
+    init?(intValue: Int) {
+        self.stringValue = String(intValue)
+        self.intValue = intValue
+    }
+}
+
+nonisolated enum DynamicJSONValue: Codable, Hashable, Sendable {
+    case string(String), number(String), bool(Bool), array([DynamicJSONValue]), object([String: DynamicJSONValue]), null
+    private static let textLookupKeys = ["text", "orig_text", "raw_text", "content", "summary", "desc", "title"]
+    private static let majorFallbackKeys = ["common", "article", "pgc", "courses", "music", "medialist", "ugc_season"]
+    init(from decoder: Decoder) throws {
+        if let object = try? decoder.container(keyedBy: DynamicCodingKey.self) {
+            let keys = object.allKeys
+            var values = [String: DynamicJSONValue](minimumCapacity: keys.count)
+            for key in keys {
+                values[key.stringValue] = try? object.decode(DynamicJSONValue.self, forKey: key)
+            }
+            self = .object(values)
+            return
+        }
+        if var array = try? decoder.unkeyedContainer() {
+            var values = [DynamicJSONValue]()
+            if let count = array.count { values.reserveCapacity(count) }
+            while !array.isAtEnd {
+                if let value = try? array.decode(DynamicJSONValue.self) {
+                    values.append(value)
+                } else { _ = try? array.decode(DynamicDiscardedValue.self) }
+            }
+            self = .array(values)
+            return
+        }
+        guard let single = try? decoder.singleValueContainer() else {
+            self = .null
+            return
+        }
+        if single.decodeNil() {
+            self = .null
+        } else if let value = try? single.decode(String.self) {
+            self = .string(value)
+        } else if let value = try? single.decode(Bool.self) {
+            self = .bool(value)
+        } else if let value = try? single.decode(Int.self) {
+            self = .number(String(value))
+        } else if let value = try? single.decode(Double.self) {
+            self = .number(BiliFormatters.fixedDecimal(value, fractionDigits: 3))
+        } else {
+            self = .null
+        }
+    }
+    func encode(to encoder: Encoder) throws {
+        switch self {
+        case .string(let value), .number(let value):
+            var c = encoder.singleValueContainer()
+            try c.encode(value)
+        case .bool(let value):
+            var c = encoder.singleValueContainer()
+            try c.encode(value)
+        case .array(let values):
+            var c = encoder.unkeyedContainer()
+            for value in values { try c.encode(value) }
+        case .object(let object):
+            var c = encoder.container(keyedBy: DynamicCodingKey.self)
+            for (key, value) in object {
+                if let codingKey = DynamicCodingKey(stringValue: key) { try c.encode(value, forKey: codingKey) }
+            }
+        case .null:
+            var c = encoder.singleValueContainer()
+            try c.encodeNil()
+        }
+    }
+    var textValue: String? {
+        switch self {
+        case .string(let value), .number(let value): value
+        case .bool, .array, .object, .null: nil
+        }
+    }
+    var dynamicDisplayText: String? {
+        switch self {
+        case .string(let value), .number(let value): value
+        case .array(let values): joinedDynamicText(values.map(\.dynamicDisplayText))
+        case .object(let object):
+            object["rich_text_nodes"]?.richTextNodesDisplayText
+                ?? firstNonBlankDynamicText(Self.textLookupKeys.map { object[$0]?.dynamicDisplayText })
+        case .bool, .null: nil
+        }
+    }
+    var dynamicTextSegments: [DynamicTextSegment] {
+        switch self {
+        case .string(let value), .number(let value): return dynamicPlainTextSegments(value)
+        case .array(let values): return normalizedDynamicSegments(values.flatMap(\.dynamicTextSegments))
+        case .object(let object):
+            if let richText = object["rich_text_nodes"]?.richTextNodesSegments, !richText.isEmpty { return richText }
+            return firstNonEmptyDynamicSegments(Self.textLookupKeys.map { object[$0]?.dynamicTextSegments ?? [] })
+        case .bool, .null: return []
+        }
+    }
+    var richTextNodesDisplayText: String? { DynamicTextSegment.displayText(from: richTextNodesSegments) }
+    var richTextNodesSegments: [DynamicTextSegment] {
+        switch self {
+        case .array(let values): normalizedDynamicSegments(values.flatMap(\.richTextNodeSegments))
+        case .object: richTextNodeSegments
+        case .string(let value), .number(let value): dynamicPlainTextSegments(value)
+        case .bool, .null: []
+        }
+    }
+    var richTextNodeSegments: [DynamicTextSegment] {
+        switch self {
+        case .object(let object):
+            let type = object["type"]?.textValue
+            let emojiObj = object["emoji"]?.objectValue
+            let text = firstNonBlankDynamicText([object.firstText("text", "orig_text", "raw_text"), emojiObj?["text"]?.textValue])
+            let emojiText = firstNonBlankDynamicText([emojiObj?["text"]?.textValue, object["emoji"]?.textValue, text])
+            let emojiURL = firstNonBlankDynamicText([
+                emojiObj?.firstText("icon_url", "url", "gif_url", "image_url", "img_url", "webp_url"),
+                object.firstText("icon_url", "emoji_url"), ])?.normalizedBiliURL()
+            if emojiObj != nil || (type ?? "").uppercased().contains("EMOJI"), let emojiText, !emojiText.isEmpty {
+                return [.emoji(text: emojiText, url: emojiURL)]
+            }
+            if let mention = BiliMentionExtractor.richTextMention(object: object, type: type, text: text) {
+                return [.mention(text: mention.text, mid: mention.mid, url: mention.url)]
+            }
+            let linkCandidate = object.firstText("jump_url", "url", "uri", "link")
+            if shouldRenderDynamicLinkNode(type: type, url: linkCandidate),
+                let url = normalizedOpenDynamicURL(linkCandidate ?? text)
+            { return [.link(title: "查看链接", url: url)] }
+            return dynamicPlainTextSegments(text)
+        case .string(let value), .number(let value): return dynamicPlainTextSegments(value)
+        case .array, .bool, .null: return []
+        }
+    }
+    var dynamicImageItems: [DynamicImageItem] {
+        switch self {
+        case .array(let values): return values.flatMap(\.dynamicImageItems)
+        case .object(let object):
+            let head = imageItem(from: object).map { [[$0]] } ?? []
+            return uniqueDynamicImages(head + ["pics", "images", "items", "covers"].map { object[$0]?.dynamicImageItems ?? [] })
+        case .string, .number, .bool, .null: return []
+        }
+    }
+    var dynamicMajorFallbackDisplayText: String? {
+        switch self {
+        case .object(let object): firstNonBlankDynamicText(
+            Self.majorFallbackKeys.map { object[$0]?.dynamicDisplayText })
+        case .array(let values): firstNonBlankDynamicText(values.map(\.dynamicMajorFallbackDisplayText))
+        case .string, .number, .bool, .null: nil
+        }
+    }
+    var dynamicMajorFallbackTextSegments: [DynamicTextSegment] {
+        switch self {
+        case .object(let object): firstNonEmptyDynamicSegments(
+            Self.majorFallbackKeys.map { object[$0]?.dynamicTextSegments ?? [] })
+        case .array(let values): firstNonEmptyDynamicSegments(values.map(\.dynamicMajorFallbackTextSegments))
+        case .string, .number, .bool, .null: []
+        }
+    }
+    var dynamicMajorFallbackImageItems: [DynamicImageItem] {
+        switch self {
+        case .object(let object): uniqueDynamicImages(Self.majorFallbackKeys.map { object[$0]?.dynamicImageItems
+            ?? [] })
+        case .array(let values): uniqueDynamicImages(values.map(\.dynamicMajorFallbackImageItems))
+        case .string, .number, .bool, .null: []
+        }
+    }
+    var dynamicMajorFallbackArchive: DynamicArchive? {
+        switch self {
+        case .object(let object):
+            for key in ["common", "ugc_season", "medialist", "archive", "video"] {
+                if let archive = object[key]?.dynamicVideoArchiveCandidate { return archive }
+            }
+            return dynamicVideoArchiveCandidate
+        case .array(let values): return values.lazy.compactMap(\.dynamicMajorFallbackArchive).first
+        case .string, .number, .bool, .null: return nil
+        }
+    }
+    var dynamicMajorFallbackLive: DynamicLive? {
+        switch self {
+        case .object(let object):
+            for key in ["live", "live_rcmd", "common", "additional"] {
+                if let value = object[key] {
+                    let live = DynamicLive(raw: value)
+                    if live.hasLiveIdentity { return live }
+                }
+            }
+            return nil
+        case .array(let values): return values.lazy.compactMap(\.dynamicMajorFallbackLive).first
+        case .string, .number, .bool, .null: return nil
+        }
+    }
+    var containsGoodsMetadata: Bool {
+        switch self {
+        case .string(let value), .number(let value): return BiliContentFilter.isGoodsText(value)
+        case .bool, .null: return false
+        case .array(let values): return values.contains(where: \.containsGoodsMetadata)
+        case .object(let object):
+            return object.contains { key, value in
+                (BiliContentFilter.isGoodsKey(key) && !value.isEmptyMetadataValue)
+                    || BiliContentFilter.isGoodsText(key) || value.containsGoodsMetadata
+            }
+        }
+    }
+    var containsLotteryMetadata: Bool {
+        switch self {
+        case .string(let value), .number(let value): return BiliContentFilter.isLotteryMetadataText(value)
+        case .bool, .null: return false
+        case .array(let values): return values.contains(where: \.containsLotteryMetadata)
+        case .object(let object):
+            if case .bool(true) = object["is_word_search"] { return false }
+            return object.contains { key, value in
+                (BiliContentFilter.isLotteryKey(key) && value.isTruthyLotteryMetadataValue)
+                    || BiliContentFilter.isLotteryMetadataText(key) || value.containsLotteryMetadata
+            }
+        }
+    }
+    #if os(iOS)
+    var accountVideoEntries: [AccountVideoEntry] {
+        switch self {
+        case .array(let values): return values.compactMap(\.accountVideoEntry)
+        case .object(let object):
+            for key in ["list", "medias", "items", "archives"] {
+                let entries = object[key]?.accountVideoEntries ?? []
+                if !entries.isEmpty { return entries }
+            }
+            return accountVideoEntry.map { [$0] } ?? []
+        case .string, .number, .bool, .null: return []
+        }
+    }
+    #endif
+    var intValueForDynamicParsing: Int? { intValue }
+    var textValueForDynamicParsing: String? { textValue }
+    var objectValueForDynamicParsing: [String: DynamicJSONValue]? { objectValue }
+    private var dynamicVideoArchiveCandidate: DynamicArchive? {
+        objectValue.flatMap(DynamicArchive.init(fallbackObject:))
+    }
+    #if os(iOS)
+    private var accountVideoEntry: AccountVideoEntry? {
+        guard case .object(let object) = self else { return nil }
+        let history = object["history"]?.objectValue
+        let upper = object["upper"]?.objectValue
+        let ownerObject = object["owner"]?.objectValue
+        let statObject = object.firstObject("stat", "cnt_info")
+        let routeURL = object.firstText("uri", "url", "link")
+        let isPGCHistory = history?["business"]?.textValue?.lowercased().contains("pgc") == true
+        let routePGCEpisodeID = Self.pgcID(from: routeURL, prefix: "ep")
+        let rawPGCEpisodeID = Self.positiveID(history?.firstInt("epid", "ep_id") ?? object.firstInt("epid", "ep_id"))
+            ?? (isPGCHistory ? Self.positiveID(history?["oid"]?.intValue) : nil)
+        let isPGC = routePGCEpisodeID != nil || rawPGCEpisodeID != nil || isPGCHistory
+            || routeURL?.contains("/bangumi/play/") == true
+        let pgcEpisodeID = isPGC ? (routePGCEpisodeID ?? rawPGCEpisodeID) : nil
+        let pgcSeasonID = isPGC ? (Self.positiveID(object["season_id"]?.intValue ?? history?["season_id"]?.intValue)
+                ?? Self.pgcID(from: routeURL, prefix: "ss")) : nil
+        let routeBVID = firstNonBlankDynamicText([
+            object["bvid"]?.textValue, history?["bvid"]?.textValue, object["bvid_str"]?.textValue,
+        ]) ?? extractLooseBVID(routeURL)
+        guard let bvid = (routeBVID ?? pgcEpisodeID.map { "ep\($0)" } ?? pgcSeasonID.map { "ss\($0)" })?.emptyToNil else {
+            return nil
+        }
+        let aid = object["aid"]?.intValue ?? history?["aid"]?.intValue
+            ?? (!isPGC ? (object.firstInt("id", "rid") ?? history?["oid"]?.intValue) : nil)
+        let title = object.firstText("title", "long_title", "name") ?? "未命名视频"
+        let pic = object.firstText("pic", "cover", "cover_url", "thumbnail")?.normalizedBiliURL()
+        let duration = object["duration"]?.intValue
+        let cid =
+            object["cid"]?.intValue ?? object["ugc"]?.objectValue?["first_cid"]?.intValue
+            ?? history?["cid"]?.intValue
+        let ownerMID = upper?["mid"]?.intValue ?? ownerObject?["mid"]?.intValue ?? object.firstInt("author_mid", "mid")
+        let ownerName = firstNonBlankDynamicText([
+            upper?["name"]?.textValue, ownerObject?["name"]?.textValue,
+            object.firstText("author_name", "author", "owner_name"), ])
+        let ownerFace = firstNonBlankDynamicText([
+            upper?["face"]?.textValue, ownerObject?["face"]?.textValue, object.firstText("author_face", "owner_face"),
+        ])?.normalizedBiliURL()
+        let owner = (ownerMID != nil || ownerName != nil || ownerFace != nil)
+            ? VideoOwner(mid: ownerMID ?? 0, name: ownerName ?? "", face: ownerFace) : nil
+        let stat = VideoStat(view: statObject?.firstInt("play", "view"), danmaku: statObject?["danmaku"]?.intValue,
+            reply: statObject?["reply"]?.intValue, like: statObject?["like"]?.intValue,
+            coin: statObject?["coin"]?.intValue, favorite: statObject?.firstInt("collect", "favorite"))
+        let timestamp = ["view_at", "fav_time", "add_at", "mtime", "ctime"].lazy.compactMap { object[$0]?.doubleValue }.first
+        let playbackTime = object["progress"]?.doubleValue.map { $0 < 0 ? TimeInterval(duration ?? 0) : TimeInterval($0) }
+        let historyBusiness = history?["business"]?.textValue?.trimmedNil
+        let historyOID = Self.positiveID(history?["oid"]?.textValue.flatMap(Int.init))
+        let historyBadge = object.firstText("badge", "tag_name")?.trimmedNil
+        let historyRawKID = (object["kid"] ?? history?["kid"]).map { $0.textValue ?? "" }
+        let prefersPGCPlaceholder = isPGC || VideoItem.matchesPGCHistoryHint(badge: historyBadge, ownerName: ownerName)
+        return AccountVideoEntry(
+            bvid: bvid, aid: aid, title: title, pic: pic, duration: duration, owner: owner, stat: stat, cid: cid,
+            savedAt: timestamp.map { Date(timeIntervalSince1970: $0) } ?? Date(), playbackTime: playbackTime,
+            playbackDuration: duration.map(TimeInterval.init), pgcSeasonID: pgcSeasonID, pgcEpisodeID: pgcEpisodeID,
+            prefersPGCPlaceholder: prefersPGCPlaceholder, historyBusiness: historyBusiness, historyOID: historyOID,
+            historyBadge: historyBadge, historyRawKID: historyRawKID)
+    }
+    #endif
+    private func imageItem(from object: [String: DynamicJSONValue]) -> DynamicImageItem? {
+        guard let url = object.firstText("src", "url", "img_src", "raw_url", "image_url", "cover", "cover_url", "pic",
+            "thumb", "thumbnail", "gif_url", "gifUrl", "animated_url", "animatedUrl")?.emptyToNil
+        else { return nil }
+        let livePhotoValue = object["live_photo"] ?? object["livePhoto"]
+        let isExplicitLive = dynamicTruthy(object["is_live_photo"]) || dynamicTruthy(object["isLivePhoto"])
+        let livePhotoFlag = isExplicitLive ? "live-photo"
+            : (livePhotoValue.map { dynamicTruthy($0) ? "live-photo" : $0.textValue } ?? nil)
+        let livePhotoObjectURL = livePhotoValue?.objectValue?.firstText(
+            "video_url", "video_src", "live_video_url", "liveVideoUrl", "videoUrl", "url", "src")
+        return DynamicImageItem(
+            url: url, width: object.firstInt("width", "img_width", "image_width", "w"),
+            height: object.firstInt("height", "img_height", "image_height", "h"),
+            size: ["size", "img_size", "image_size"].lazy.compactMap { object[$0]?.doubleValue }.first,
+            mediaType: firstNonBlankDynamicText([
+                object.firstText("media_type", "mediaType", "mime_type", "mimeType", "image_type", "imageType",
+                    "img_type", "picture_type", "type", "format"),
+                livePhotoFlag, ]),
+            isLivePhoto: isExplicitLive || dynamicTruthy(livePhotoValue), liveVideoURL: firstNonBlankDynamicText([
+                object.firstText("live_video_url", "liveVideoUrl", "video_url", "videoUrl", "video_src", "videoSrc",
+                    "live_url", "liveUrl"),
+                livePhotoObjectURL, ]),
+            isAnimatedGIF: dynamicTruthy(object["is_gif"]) || dynamicTruthy(object["isGif"]),
+            animatedImageURL: object.firstText("gif_url", "gifUrl", "animated_url", "animatedUrl"))
+    }
+    private func dynamicTruthy(_ value: DynamicJSONValue?) -> Bool {
+        switch value {
+        case .bool(let flag): return flag
+        case .number(let s), .string(let s):
+            return ["1", "true", "yes", "on", "live", "live-photo", "livephoto"].contains(s.trimmedNil?.lowercased() ?? "")
+        default: return false
+        }
+    }
+    private var intValue: Int? {
+        switch self {
+        case .number(let s), .string(let s): Int(s)
+        case .bool(let flag): flag ? 1 : 0
+        case .array, .object, .null: nil
+        }
+    }
+    private var doubleValue: Double? {
+        switch self {
+        case .number(let s), .string(let s): Double(s)
+        case .bool, .array, .object, .null: nil
+        }
+    }
+    private var objectValue: [String: DynamicJSONValue]? {
+        if case .object(let object) = self { return object }
+        return nil
+    }
+    fileprivate var exactStringValue: String? {
+        if case .string(let value) = self { return value }
+        return nil
+    }
+    fileprivate var exactLossyIntValue: Int? {
+        switch self {
+        case .number(let s): return Int(s) ?? Double(s).map(Int.init)
+        case .string(let s): return Int(s)
+        case .bool, .array, .object, .null: return nil
+        }
+    }
+    fileprivate var exactLossyDoubleValue: Double? {
+        switch self {
+        case .number(let s), .string(let s): return Double(s)
+        case .bool, .array, .object, .null: return nil
+        }
+    }
+    fileprivate var exactLossyBoolValue: Bool? {
+        switch self {
+        case .bool(let flag): return flag
+        case .number(let s):
+            guard let value = Int(s) else { return nil }
+            return value != 0
+        case .string(let s):
+            switch s.lowercased() {
+            case "true", "1", "yes": return true
+            case "false", "0", "no": return false
+            default: return nil
+            }
+        case .array, .object, .null: return nil
+        }
+    }
+    private var isEmptyMetadataValue: Bool {
+        switch self {
+        case .null: true
+        case .string(let s), .number(let s): s.trimmedNil == nil
+        case .bool: false
+        case .array(let values): values.isEmpty
+        case .object(let object): object.isEmpty
+        }
+    }
+    private var isTruthyLotteryMetadataValue: Bool {
+        switch self {
+        case .null:
+            return false
+        case .bool(let v):
+            return v
+        case .number(let s):
+            return (Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) > 0
+        case .string(let s):
+            guard let trimmed = s.trimmedNil?.lowercased() else { return false }
+            return !["0", "false", "no", "null", "none"].contains(trimmed)
+        case .array(let values):
+            return !values.isEmpty
+        case .object(let object):
+            return !object.isEmpty
+        }
+    }
+    private static func pgcID(from text: String?, prefix: String) -> Int? {
+        guard let text, !text.isEmpty else { return nil }
+        var searchStart = text.startIndex
+        while let prefixRange = text.range(of: prefix, range: searchStart..<text.endIndex) {
+            var cursor = prefixRange.upperBound
+            if cursor < text.endIndex, text[cursor] == "/" { cursor = text.index(after: cursor) }
+            let digitStart = cursor
+            while cursor < text.endIndex, text[cursor].isASCII, text[cursor].isNumber {
+                cursor = text.index(after: cursor)
+            }
+            if cursor > digitStart, let parsed = positiveID(Int(text[digitStart..<cursor])) { return parsed }
+            searchStart = prefixRange.upperBound
+        }
+        return nil
+    }
+    private static func positiveID(_ value: Int?) -> Int? { (value ?? 0) > 0 ? value : nil }
+}
+
+nonisolated private struct DynamicDiscardedValue: Decodable {}
+
+nonisolated struct DynamicFeedData: Decodable, Hashable {
+    let items: [DynamicFeedItem]?
+    let hasMore: Bool?
+    let offset: String?
+    enum CodingKeys: String, CodingKey { case items, offset, hasMore = "has_more" }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = try Self.decodeItems(from: c)
+        hasMore = c.lossyBool(.hasMore)
+        offset = c.lossyStr(.offset)
+    }
+    private static func decodeItems(from container: KeyedDecodingContainer<CodingKeys>) throws -> [DynamicFeedItem]? {
+        // Keep the normal homogeneous-page decoder on its existing fast path.
+        do { return try container.opt(.items) }
+        catch let original as DecodingError {
+            var entries = try container.nestedUnkeyedContainer(forKey: .items)
+            var retained: [DynamicFeedItem] = []
+            while !entries.isAtEnd {
+                // Advance before decoding: malformed items must not stall the cursor.
+                let beforeIndex = entries.currentIndex
+                let decoder = try entries.superDecoder()
+                guard entries.currentIndex > beforeIndex else { throw original }
+                do { retained.append(try DynamicFeedItem(from: decoder)) }
+                catch is DecodingError { continue }
+            }
+            // An unexpected page schema is not a successful, empty feed.
+            guard !retained.isEmpty else { throw original }
+            return retained
+        }
+    }
+}
+
+nonisolated struct DynamicDetailData: Decodable, Hashable { let item: DynamicFeedItem? }
+
+nonisolated struct DynamicPortalData: Decodable, Hashable {
+    let liveUsers: DynamicPortalLiveUsers?
+    let upList: DynamicPortalUpList?
+    enum CodingKeys: String, CodingKey { case liveUsers = "live_users", upList = "up_list" }
+}
+
+nonisolated struct DynamicPortalLiveUsers: Decodable, Hashable {
+    let count: Int?
+    let items: [DynamicPortalLiveUser]
+    enum CodingKeys: String, CodingKey { case count, items }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        count = c.lossyInt(.count)
+        items = try c.opt(.items) ?? []
+    }
+}
+
+nonisolated struct DynamicPortalUpList: Decodable, Hashable {
+    let items: [DynamicPortalUpItem]
+    let hasMore: Bool?
+    let offset: String?
+    enum CodingKeys: String, CodingKey { case items, offset, hasMore = "has_more" }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = try c.opt(.items) ?? []
+        hasMore = c.lossyBool(.hasMore)
+        offset = c.lossyStr(.offset)
+    }
+}
+
+nonisolated struct DynamicPortalUpItem: Decodable, Hashable {
+    let mid: Int
+    let uname: String
+    let face: String?
+    let hasUpdate: Bool?
+    enum CodingKeys: String, CodingKey { case mid, uname, name, face, hasUpdate = "has_update" }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mid = c.lossyInt(.mid) ?? 0
+        uname = c.lossyStr(.uname, .name) ?? ""
+        face = c.lossyStr(.face)?.normalizedBiliURL()
+        hasUpdate = c.lossyBool(.hasUpdate)
+    }
+    var owner: VideoOwner { VideoOwner(mid: mid, name: uname, face: face) }
+}
+
+nonisolated struct DynamicPortalLiveUser: Decodable, Hashable {
+    let mid: Int
+    let uname: String
+    let face: String?
+    let roomID: Int?
+    let title: String?
+    enum CodingKeys: String, CodingKey {
+        case mid, uname, name, face, title, roomID = "room_id", roomIDAlt = "roomid", roomIDCamel = "roomId"
+        case jumpURL = "jump_url"
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mid = c.lossyInt(.mid) ?? 0
+        uname = c.lossyStr(.uname, .name) ?? ""
+        face = c.lossyStr(.face)?.normalizedBiliURL()
+        title = c.lossyStr(.title)
+        roomID = c.lossyInt(.roomID, .roomIDAlt, .roomIDCamel)
+            ?? c.lossyStr(.jumpURL).flatMap(Self.firstPositiveInteger(in:))
+    }
+    private static func firstPositiveInteger(in text: String) -> Int? {
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            if text[cursor].isASCII, text[cursor].isNumber {
+                let start = cursor
+                while cursor < text.endIndex, text[cursor].isASCII, text[cursor].isNumber {
+                    cursor = text.index(after: cursor)
+                }
+                if let parsed = Int(text[start..<cursor]) { return parsed }
+            } else {
+                cursor = text.index(after: cursor)
+            }
+        }
+        return nil
+    }
+    var owner: VideoOwner { VideoOwner(mid: mid, name: uname, face: face) }
+    var liveRoom: LiveRoom? {
+        guard let roomID, roomID > 0 else { return nil }
+        return LiveRoom(roomID: roomID, title: title?.trimmedNil ?? uname, uname: uname, uid: mid > 0 ? mid : nil,
+            face: face, cover: nil, keyframe: nil, online: nil, areaName: nil, parentAreaName: nil, liveStatus: 1)
+    }
+}
+
+nonisolated protocol DynamicModularCard {
+    var type: String? { get }
+    var modules: DynamicModules? { get }
+}
+
+nonisolated extension DynamicModularCard {
+    var author: DynamicAuthor? { modules?.moduleAuthor }
+    var displayText: String? {
+        firstNonBlankDynamicText([modules?.moduleDynamic?.desc?.displayText,
+            modules?.moduleDynamic?.major?.displayText])
+    }
+    var textSegments: [DynamicTextSegment] {
+        firstNonEmptyDynamicSegments([modules?.moduleDynamic?.desc?.segments ?? [],
+            modules?.moduleDynamic?.major?.segments ?? []])
+    }
+    var pgc: DynamicPGC? {
+        (type == "DYNAMIC_TYPE_PGC" || type == "DYNAMIC_TYPE_PGC_UNION") ? modules?.moduleDynamic?.major?.pgc : nil
+    }
+    var archive: DynamicArchive? { modules?.moduleDynamic?.major?.resolvedArchive }
+    var live: DynamicLive? { modules?.moduleDynamic?.major?.live }
+    var paidContent: DynamicPaidContent? { modules?.moduleDynamic?.paidContent }
+    var imageItems: [DynamicImageItem] {
+        uniqueDynamicImages([modules?.moduleDynamic?.major?.imageItems ?? [],
+            modules?.moduleDynamic?.desc?.imageItems ?? []])
+    }
+    fileprivate var keywordFilterTextSources: [String] {
+        [
+            displayText, DynamicTextSegment.displayText(from: textSegments), archive?.title, archive?.desc,
+            live?.displayTitle, paidContent?.title, paidContent?.subtitle,
+        ].compactMap { $0?.trimmedNil }
+    }
+    fileprivate func containsBlockedDynamicKeywordMatch(using matcher: DynamicKeywordMatcher) -> Bool {
+        let primaryText = displayText?.trimmedNil
+        if let primaryText, matcher.matches(in: primaryText) { return true }
+        if let segText = DynamicTextSegment.displayText(from: textSegments)?.trimmedNil,
+            segText != primaryText, matcher.matches(in: segText)
+        {
+            return true
+        }
+        if let value = archive?.title?.trimmedNil, matcher.matches(in: value) { return true }
+        if let value = archive?.desc?.trimmedNil, matcher.matches(in: value) { return true }
+        if let value = live?.displayTitle.trimmedNil, matcher.matches(in: value) { return true }
+        if let value = paidContent?.title.trimmedNil, matcher.matches(in: value) { return true }
+        if let value = paidContent?.subtitle?.trimmedNil, matcher.matches(in: value) { return true }
+        return false
+    }
+}
+
+nonisolated struct DynamicFeedItem: Identifiable, Decodable, Hashable, DynamicModularCard {
+    nonisolated var id: String { idStr }
+    let idStr: String
+    let type: String?
+    let basic: DynamicBasic?
+    let modules: DynamicModules?
+    let original: DynamicOriginalItem?
+    var isForward: Bool { type == "DYNAMIC_TYPE_FORWARD" }
+    var containsGoodsPromotion: Bool {
+        modules?.moduleDynamic?.containsGoodsPromotion == true || original?.containsGoodsPromotion == true
+    }
+    var containsLotteryPromotion: Bool {
+        modules?.moduleDynamic?.containsLotteryPromotion == true || original?.containsLotteryPromotion == true
+    }
+    var containsDynamicAdPromotion: Bool {
+        (BiliContentFilter.isDynamicAdCandidateType(type) && modules?.moduleDynamic?.containsDynamicAdPromotion == true)
+            || original?.containsDynamicAdPromotion == true
+    }
+    var isChargingVideo: Bool {
+        func hasChargingSignal(paid: DynamicPaidContent?, archive: DynamicArchive?, pubAction: String?, tag: String?
+        ) -> Bool {
+            if let paid, paid.isChargeExclusive, !paid.isChargeArticleLike, paid.kind != .article,
+                paid.kind != .course {
+                return true
+            }
+            return archive?.isChargingExclusive == true
+                || VideoItem.isChargingBadgeText(pubAction) || VideoItem.isChargingBadgeText(tag)
+        }
+        return hasChargingSignal(
+            paid: paidContent, archive: archive, pubAction: author?.pubAction, tag: modules?.moduleTag?.content)
+            || hasChargingSignal(paid: original?.paidContent, archive: original?.archive,
+                pubAction: original?.author?.pubAction, tag: original?.modules?.moduleTag?.content)
+    }
+    var replyCount: Int? {
+        modules?.moduleStat?.comment?.count ?? modules?.moduleStat?.reply?.count ?? modules?.moduleStat?.comments?.count
+    }
+    var repostCount: Int? { modules?.moduleStat?.forward?.count ?? modules?.moduleStat?.repost?.count }
+    var likeCount: Int? { modules?.moduleStat?.like?.count }
+    var isLiked: Bool { modules?.moduleStat?.like?.status == true }
+    var commentOID: String? { firstNonBlankDynamicText([basic?.commentIDStr, basic?.ridStr, idStr]) }
+    var commentType: Int? { basic?.commentType }
+    var contentDiagnosticSummary: String {
+        let majorKeys = modules?.moduleDynamic?.major?.diagnosticKeys.joined(separator: ",") ?? "-"
+        let additional = modules?.moduleDynamic?.additional
+        let additionalKeys = additional?.diagnosticKeys.joined(separator: ",") ?? "-"
+        return "id=\(idStr) type=\(type ?? "-") major=[\(majorKeys)] additionalType=\(additional?.type ?? "-") additional=[\(additionalKeys)] originalType=\(original?.type ?? "-")"
+    }
+    enum CodingKeys: String, CodingKey {
+        case type, basic, modules, idStr = "id_str", idValue = "id", original = "orig"
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        idStr = c.lossyStr(.idStr, .idValue) ?? UUID().uuidString
+        type = try c.opt(.type)
+        basic = c.soft(.basic)
+        modules = try c.opt(.modules)
+        original = c.soft(.original)
+    }
+    func matchesBlockedDynamicKeywords(_ keywords: [String]) -> Bool {
+        let matcher = DynamicKeywordMatcher(keywords: keywords)
+        guard !matcher.isEmpty else { return false }
+        return matchesBlockedDynamicKeywords(using: matcher)
+    }
+    func matchesBlockedDynamicKeywords(using matcher: DynamicKeywordMatcher) -> Bool {
+        guard !matcher.isEmpty else { return false }
+        if containsBlockedDynamicKeywordMatch(using: matcher) { return true }
+        if let original, original.containsBlockedDynamicKeywordMatch(using: matcher) { return true }
+        return false
+    }
+}
+
+nonisolated struct DynamicKeywordMatcher: Sendable {
+    private enum Kind: Sendable {
+        case pureCJK
+        case pureASCIIAlnum
+        case cjkAndASCIIAlnum
+        case unicode
+    }
+    private struct Entry: Sendable {
+        let raw: String
+        let bytes: [UInt8]
+        let kind: Kind
+    }
+    private let entries: [Entry]
+    var isEmpty: Bool { entries.isEmpty }
+    init(keywords: [String]) {
+        var prepared: [Entry] = []
+        prepared.reserveCapacity(keywords.count)
+        for keyword in keywords {
+            guard let trimmed = keyword.trimmedNil else { continue }
+            var hasCJK = false
+            var hasASCII = false
+            var hasOther = false
+            var loweredBytes: [UInt8] = []
+            loweredBytes.reserveCapacity(trimmed.utf8.count)
+            for scalar in trimmed.unicodeScalars {
+                let v = scalar.value
+                if v >= 0x30 && v <= 0x39 || v >= 0x61 && v <= 0x7A {
+                    hasASCII = true
+                    loweredBytes.append(UInt8(v))
+                } else if v >= 0x41 && v <= 0x5A {
+                    hasASCII = true
+                    loweredBytes.append(UInt8(v | 0x20))
+                } else if v >= 0x4E00 && v <= 0x9FFF {
+                    hasCJK = true
+                    for b in String(scalar).utf8 { loweredBytes.append(b) }
+                } else {
+                    hasOther = true
+                    break
+                }
+            }
+            if !hasOther && !loweredBytes.isEmpty {
+                let kind: Kind = hasCJK && hasASCII ? .cjkAndASCIIAlnum : (hasCJK ? .pureCJK : .pureASCIIAlnum)
+                prepared.append(Entry(raw: trimmed, bytes: loweredBytes, kind: kind))
+            } else {
+                prepared.append(Entry(raw: trimmed, bytes: [], kind: .unicode))
+            }
+        }
+        self.entries = prepared
+    }
+    func matches(in text: String) -> Bool {
+        guard !entries.isEmpty, !text.isEmpty else { return false }
+        var fallbackStartIndex: Int?
+        var trackedHasCombiningOrCompat = false
+        var trackedHasASCIILookalike = false
+        if let contiguousResult = text.utf8.withContiguousStorageIfAvailable({ buf -> Bool in
+            let count = buf.count
+            guard let base = buf.baseAddress else { return false }
+            var hasCombiningOrCompat = false
+            var hasASCIILookalike = false
+            var hasASCIIUpper = false
+            var i = 0
+            while i < count {
+                let b = base[i]
+                if b < 0x80 {
+                    if b >= 0x41 && b <= 0x5A { hasASCIIUpper = true }
+                    i += 1
+                    continue
+                }
+                if b >= 0xC2 && b <= 0xDF {
+                    hasASCIILookalike = true
+                    if b == 0xCC || b == 0xCD { hasCombiningOrCompat = true }
+                    i += 2
+                } else if b >= 0xE0 && b <= 0xE2 {
+                    hasASCIILookalike = true
+                    if b == 0xE1 || b == 0xE2 { hasCombiningOrCompat = true }
+                    i += 3
+                } else if b == 0xE3 {
+                    if i + 2 < count {
+                        let b1 = base[i + 1]
+                        let b2 = base[i + 2]
+                        if (b1 == 0x80 && b2 >= 0xAA && b2 <= 0xAF) || (b1 == 0x82 && (b2 == 0x99 || b2 == 0x9A)) {
+                            hasCombiningOrCompat = true
+                            hasASCIILookalike = true
+                        }
+                    }
+                    i += 3
+                } else if b >= 0xE4 && b <= 0xE9 {
+                    i += 3
+                } else if b == 0xEF {
+                    if i + 2 < count {
+                        let b1 = base[i + 1]
+                        let b2 = base[i + 2]
+                        if b1 == 0xBC && (b2 == 0x81 || b2 == 0x88 || b2 == 0x89 || b2 == 0x8C || b2 == 0x9A || b2 == 0x9F) {
+                            // Common fullwidth CJK punctuation cannot match CJK ideographs or ASCII alphanumerics.
+                        } else {
+                            hasASCIILookalike = true
+                            if (b1 >= 0xA4 && b1 <= 0xAB)
+                                || (b1 == 0xB8 && ((b2 >= 0x80 && b2 <= 0x8F) || (b2 >= 0xA0 && b2 <= 0xAF)))
+                                || (b1 == 0xBB && b2 == 0xBF) {
+                                hasCombiningOrCompat = true
+                            }
+                        }
+                    } else {
+                        hasASCIILookalike = true
+                        hasCombiningOrCompat = true
+                    }
+                    i += 3
+                } else if b >= 0xF0 {
+                    if b == 0xF0, i + 3 < count, base[i + 1] == 0x9F, base[i + 2] >= 0x8C {
+                        // Standard emoji pictographs (U+1F300...U+1FAFF range).
+                    } else {
+                        hasASCIILookalike = true
+                        hasCombiningOrCompat = true
+                    }
+                    i += 4
+                } else {
+                    hasASCIILookalike = true
+                    i += 3
+                }
+            }
+            trackedHasCombiningOrCompat = hasCombiningOrCompat
+            trackedHasASCIILookalike = hasASCIILookalike
+            var loweredStorage: [UInt8]?
+            if hasASCIIUpper {
+                loweredStorage = [UInt8](unsafeUninitializedCapacity: count) { out, initialized in
+                    for idx in 0..<count {
+                        let b = base[idx]
+                        out[idx] = (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+                    }
+                    initialized = count
+                }
+            }
+            for index in entries.indices {
+                let entry = entries[index]
+                switch entry.kind {
+                case .pureCJK:
+                    if Self.containsMemmem(entry.bytes, in: base, count: count) { return true }
+                    if hasCombiningOrCompat, fallbackStartIndex == nil { fallbackStartIndex = index }
+                case .pureASCIIAlnum:
+                    if let loweredStorage {
+                        let matched = loweredStorage.withUnsafeBufferPointer { lb in
+                            guard let lbase = lb.baseAddress else { return false }
+                            return Self.containsMemmem(entry.bytes, in: lbase, count: count)
+                        }
+                        if matched { return true }
+                    } else if Self.containsMemmem(entry.bytes, in: base, count: count) {
+                        return true
+                    }
+                    if hasASCIILookalike, fallbackStartIndex == nil { fallbackStartIndex = index }
+                case .cjkAndASCIIAlnum:
+                    if let loweredStorage {
+                        let matched = loweredStorage.withUnsafeBufferPointer { lb in
+                            guard let lbase = lb.baseAddress else { return false }
+                            return Self.containsMemmem(entry.bytes, in: lbase, count: count)
+                        }
+                        if matched { return true }
+                    } else if Self.containsMemmem(entry.bytes, in: base, count: count) {
+                        return true
+                    }
+                    if (hasCombiningOrCompat || hasASCIILookalike), fallbackStartIndex == nil {
+                        fallbackStartIndex = index
+                    }
+                case .unicode:
+                    if fallbackStartIndex == nil { fallbackStartIndex = index }
+                }
+            }
+            return false
+        }) {
+            if contiguousResult { return true }
+            guard let start = fallbackStartIndex else { return false }
+            for index in start..<entries.count {
+                let entry = entries[index]
+                switch entry.kind {
+                case .pureCJK where !trackedHasCombiningOrCompat:
+                    continue
+                case .pureASCIIAlnum where !trackedHasASCIILookalike:
+                    continue
+                case .cjkAndASCIIAlnum where !(trackedHasCombiningOrCompat || trackedHasASCIILookalike):
+                    continue
+                default:
+                    if text.range(of: entry.raw, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) != nil {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+        return entries.contains {
+            text.range(of: $0.raw, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) != nil
+        }
+    }
+    @inline(__always) private static func containsMemmem(
+        _ needle: [UInt8], in haystack: UnsafePointer<UInt8>, count: Int
+    ) -> Bool {
+        let needleCount = needle.count
+        guard needleCount > 0, count >= needleCount else { return false }
+        return needle.withUnsafeBufferPointer { nb in
+            guard let nbase = nb.baseAddress else { return false }
+            return memmem(haystack, count, nbase, needleCount) != nil
+        }
+    }
+}
+
+nonisolated struct DynamicBasic: Decodable, Hashable {
+    let commentIDStr: String?
+    let commentType: Int?
+    let ridStr: String?
+    enum CodingKeys: String, CodingKey {
+        case commentIDStr = "comment_id_str", commentType = "comment_type", ridStr = "rid_str"
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        commentIDStr = c.lossyStr(.commentIDStr)
+        commentType = c.lossyInt(.commentType)
+        ridStr = c.lossyStr(.ridStr)
+    }
+}
+
+nonisolated struct DynamicOriginalItem: Identifiable, Decodable, Hashable, DynamicModularCard {
+    var id: String { idStr }
+    let idStr: String
+    let type: String?
+    let modules: DynamicModules?
+    let visible: Bool?
+    var hasDisplayableContent: Bool {
+        displayText?.isEmpty == false || DynamicTextSegment.displayText(from: textSegments)?.isEmpty == false
+            || archive != nil || live != nil || paidContent != nil || !imageItems.isEmpty
+    }
+    var containsGoodsPromotion: Bool { modules?.moduleDynamic?.containsGoodsPromotion == true }
+    var containsLotteryPromotion: Bool { modules?.moduleDynamic?.containsLotteryPromotion == true }
+    var containsDynamicAdPromotion: Bool {
+        BiliContentFilter.isDynamicAdCandidateType(type) && modules?.moduleDynamic?.containsDynamicAdPromotion == true
+    }
+    enum CodingKeys: String, CodingKey { case type, modules, visible, idStr = "id_str", idValue = "id" }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        idStr = c.lossyStr(.idStr, .idValue) ?? UUID().uuidString
+        type = try c.opt(.type)
+        modules = try c.opt(.modules)
+        visible = c.lossyBool(.visible)
+    }
+}
+
+nonisolated struct DynamicModules: Decodable, Hashable {
+    let moduleAuthor: DynamicAuthor?
+    let moduleDynamic: DynamicModuleDynamic?
+    let moduleStat: DynamicModuleStat?
+    let moduleTag: RecommendFeedReason?
+    enum CodingKeys: String, CodingKey {
+        case moduleAuthor = "module_author", moduleDynamic = "module_dynamic", moduleStat = "module_stat"
+        case moduleTag = "module_tag"
+    }
+}
+
+nonisolated struct DynamicAuthor: Decodable, Hashable {
+    let mid: Int?
+    let name, face, pubTime: String?
+    let pubTS: Int?
+    let pubAction: String?
+    enum CodingKeys: String, CodingKey {
+        case mid, name, face, pubTime = "pub_time", pubTS = "pub_ts", pubAction = "pub_action"
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mid = c.lossyInt(.mid)
+        name = try c.opt(.name)
+        face = try c.opt(.face)
+        pubTime = try c.opt(.pubTime)
+        pubTS = c.lossyInt(.pubTS)
+        pubAction = try c.opt(.pubAction)
+    }
+    var owner: VideoOwner { VideoOwner(mid: mid ?? 0, name: name ?? "", face: face) }
+}
+
+nonisolated struct DynamicModuleDynamic: Decodable, Hashable {
+    let desc: DynamicText?
+    let major: DynamicMajor?
+    let additional: DynamicAdditional?
+    enum CodingKeys: String, CodingKey { case desc, major, additional }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        desc = c.soft(.desc)
+        major = c.soft(.major)
+        additional = c.soft(.additional)
+    }
+    var paidContent: DynamicPaidContent? { major?.paidContent ?? additional?.paidContent }
+    var containsGoodsPromotion: Bool {
+        additional?.containsGoodsPromotion == true || desc?.containsGoodsPromotion == true
+            || major?.containsGoodsPromotion == true
+    }
+    var containsLotteryPromotion: Bool {
+        additional?.containsLotteryPromotion == true || desc?.containsLotteryMetadata == true
+            || major?.containsLotteryMetadata == true
+    }
+    var containsDynamicAdPromotion: Bool {
+        desc?.containsDynamicAdPromotion == true || major?.containsDynamicAdPromotion == true
+    }
+}
+
+nonisolated struct DynamicText: Decodable, Hashable {
+    let text: String?
+    let segments: [DynamicTextSegment]
+    let imageItems: [DynamicImageItem]
+    let containsGoodsPromotion: Bool
+    let containsLotteryMetadata: Bool
+    var displayText: String? { firstNonBlankDynamicText([DynamicTextSegment.displayText(from: segments), text]) }
+    init(raw: DynamicJSONValue) {
+        text = raw.dynamicDisplayText
+        segments = raw.dynamicTextSegments
+        imageItems = raw.dynamicImageItems
+        containsGoodsPromotion = raw.containsGoodsMetadata
+        containsLotteryMetadata = raw.containsLotteryMetadata
+    }
+    init(from decoder: Decoder) throws {
+        self.init(raw: try DynamicJSONValue(from: decoder))
+    }
+    var containsDynamicAdPromotion: Bool { BiliContentFilter.isDynamicAdText(displayText) }
+}
+
+nonisolated struct DynamicAdditional: Decodable, Hashable {
+    let type: String?
+    let raw: DynamicJSONValue
+    enum CodingKeys: String, CodingKey { case type }
+    init(from decoder: Decoder) throws {
+        raw = try DynamicJSONValue(from: decoder)
+        type = raw.objectValueForDynamicParsing?["type"]?.textValueForDynamicParsing
+    }
+    var containsGoodsPromotion: Bool {
+        BiliContentFilter.isGoodsDynamicAdditionalType(type) || raw.containsGoodsMetadata
+    }
+    var containsLotteryPromotion: Bool {
+        BiliContentFilter.isLotteryDynamicAdditionalType(type) || raw.containsLotteryMetadata
+    }
+    var paidContent: DynamicPaidContent? { DynamicPaidContent(raw: raw, sourceKey: type, preferredKind: nil) }
+    var diagnosticKeys: [String] { raw.objectValueForDynamicParsing?.keys.sorted() ?? [] }
+}
+
+nonisolated struct DynamicMajor: Decodable, Hashable {
+    let article: DynamicArticle?
+    let pgc: DynamicPGC?
+    let archive: DynamicArchive?
+    let opus: DynamicOpus?
+    let draw: DynamicDraw?
+    let live: DynamicLive?
+    let paidContent: DynamicPaidContent?
+    private let fallbackArchive: DynamicArchive?
+    let fallbackDisplayText: String?
+    let fallbackSegments: [DynamicTextSegment]
+    let fallbackImageItems: [DynamicImageItem]
+    let diagnosticKeys: [String]
+    let containsLotteryMetadata: Bool
+    var resolvedArchive: DynamicArchive? {
+        (archive?.bvid?.isEmpty == false) ? archive : (fallbackArchive ?? archive)
+    }
+    var displayText: String? { firstNonBlankDynamicText([draw?.displayText, opus?.displayText, fallbackDisplayText]) }
+    var segments: [DynamicTextSegment] {
+        firstNonEmptyDynamicSegments([draw?.segments ?? [], opus?.segments ?? [], fallbackSegments])
+    }
+    var imageItems: [DynamicImageItem] {
+        uniqueDynamicImages([draw?.items ?? [], opus?.pics ?? [], fallbackImageItems])
+    }
+    var containsGoodsPromotion: Bool { draw?.containsGoodsPromotion == true || opus?.containsGoodsPromotion == true }
+    var containsDynamicAdPromotion: Bool {
+        draw?.containsDynamicAdPromotion == true || opus?.containsDynamicAdPromotion == true
+            || BiliContentFilter.isDynamicAdText(fallbackDisplayText)
+            || BiliContentFilter.isDynamicAdText(DynamicTextSegment.displayText(from: fallbackSegments))
+    }
+    enum CodingKeys: String, CodingKey { case archive, opus, draw, live, pgc, common, liveRcmd = "live_rcmd" }
+    init(from decoder: Decoder) throws {
+        let raw = try DynamicJSONValue(from: decoder)
+        let rawObject = raw.objectValueForDynamicParsing
+        article = DynamicArticle(raw: rawObject?["article"])
+        archive = rawObject?["archive"]?.objectValueForDynamicParsing.map(DynamicArchive.init(exactObject:))
+        opus = rawObject?["opus"]?.objectValueForDynamicParsing.map(DynamicOpus.init(exactObject:))
+        draw = rawObject?["draw"]?.objectValueForDynamicParsing.map(DynamicDraw.init(exactObject:))
+        var decodedLive: DynamicLive?
+        if let rawObject {
+            for key in ["live", "live_rcmd", "common"] {
+                if let value = rawObject[key], value != .null {
+                    decodedLive = DynamicLive(raw: value)
+                    break
+                }
+            }
+        }
+        live = decodedLive ?? raw.dynamicMajorFallbackLive
+        if let pgcValue = rawObject?["pgc"], pgcValue != .null,
+            let c = try? decoder.container(keyedBy: CodingKeys.self)
+        {
+            pgc = c.soft(.pgc)
+        } else {
+            pgc = nil
+        }
+        paidContent = DynamicPaidContent(raw: raw, sourceKey: nil, preferredKind: nil)
+        fallbackArchive = raw.dynamicMajorFallbackArchive
+        fallbackDisplayText = raw.dynamicMajorFallbackDisplayText
+        fallbackSegments = raw.dynamicMajorFallbackTextSegments
+        fallbackImageItems = raw.dynamicMajorFallbackImageItems
+        diagnosticKeys = rawObject?.keys.sorted() ?? []
+        containsLotteryMetadata = raw.containsLotteryMetadata
+    }
+}
+
+nonisolated struct DynamicPaidContent: Hashable {
+    enum Kind: String, Hashable { case video, article, course, collection, unknown }
+    let kind: Kind
+    let title: String
+    let subtitle, cover, jumpURL, bvid: String?
+    let aid, cvid: Int?
+    let badgeText: String
+    let isChargeExclusive, isLocked: Bool
+    init?(raw: DynamicJSONValue, sourceKey: String?, preferredKind: Kind?) {
+        guard case .object(let rootObject) = raw else { return nil }
+        let rootType = rootObject["type"]?.textValueForDynamicParsing
+        for candidate in Self.candidateObjects(from: rootObject, sourceKey: sourceKey) {
+            if let content = Self.content(
+                from: candidate.object, sourceKey: candidate.key, rootType: rootType, preferredKind: preferredKind) {
+                self = content
+                return
+            }
+        }
+        return nil
+    }
+    private init(kind: Kind, title: String, subtitle: String?, cover: String?, jumpURL: String?, bvid: String?,
+        aid: Int?, cvid: Int?, badgeText: String, isChargeExclusive: Bool, isLocked: Bool) {
+        self.kind = kind
+        self.title = title
+        self.subtitle = subtitle
+        self.cover = cover
+        self.jumpURL = jumpURL
+        self.bvid = bvid
+        self.aid = aid
+        self.cvid = cvid
+        self.badgeText = badgeText
+        self.isChargeExclusive = isChargeExclusive
+        self.isLocked = isLocked
+    }
+    var normalizedCoverURL: String? { cover?.normalizedBiliURL() }
+    var normalizedJumpURL: URL? {
+        if let jumpURL, let url = URL(string: jumpURL.normalizedBiliURL()) { return url }
+        if let bvid, !bvid.isEmpty { return URL(string: "https://www.bilibili.com/video/\(bvid)") }
+        return (cvid ?? 0) > 0 ? URL(string: "https://www.bilibili.com/read/cv\(cvid!)") : nil
+    }
+    var isChargeArticleLike: Bool {
+        guard isChargeExclusive else { return false }
+        if kind == .article || cvid != nil { return true }
+        let corpus = [title, subtitle, badgeText].compactMap { $0?.trimmedNil }.joined(separator: " ").lowercased()
+        return corpus.contains("专栏") || corpus.contains("article")
+    }
+    func chargePageURL(author: DynamicAuthor?) -> URL? {
+        if let mid = author?.mid, mid > 0 { return URL(string: "https://www.bilibili.com/h5/upower/index?mid=\(mid)") }
+        guard let url = normalizedJumpURL, url.absoluteString.lowercased().contains("upower") else { return nil }
+        return url
+    }
+    func asVideoItem(author: DynamicAuthor?) -> VideoItem? {
+        guard kind == .video, let bvid, !bvid.isEmpty else { return nil }
+        return VideoItem(bvid: bvid, aid: aid, title: title, pic: normalizedCoverURL, desc: subtitle, duration: nil,
+            pubdate: author?.pubTS, owner: author?.owner, stat: nil, cid: nil, pages: nil, dimension: nil,
+            isChargingExclusive: isChargeExclusive)
+    }
+    private static func candidateObjects(from root: [String: DynamicJSONValue], sourceKey: String?) -> [(
+        key: String, object: [String: DynamicJSONValue]
+    )] {
+        var result = [(key: String, object: [String: DynamicJSONValue])]()
+        var seenKeys = Set<String>()
+        func append(_ key: String, value: DynamicJSONValue?) {
+            guard let value else { return }
+            switch value {
+            case .object(let object):
+                guard seenKeys.insert("\(key)#\(object.keys.sorted().joined(separator: ","))").inserted else { return }
+                result.append((key, object))
+                for nestedKey in ["content", "card", "item", "resource", "source", "sketch", "desc", "badge", "button",
+                    "cover_info"] {
+                    if let nested = object[nestedKey]?.objectValueForDynamicParsing {
+                        append("\(key).\(nestedKey)", value: .object(nested))
+                    }
+                }
+            case .array(let values):
+                for (index, item) in values.enumerated() { append("\(key).\(index)", value: item) }
+            case .string(let text):
+                if Self.looksLikeJSONContainer(text), let data = text.data(using: .utf8),
+                    let decoded = try? JSONDecoder.bili.decode(DynamicJSONValue.self, from: data)
+                { append(key, value: decoded) }
+            case .number, .bool, .null: return
+            }
+        }
+        if let sourceKey { append(sourceKey, value: .object(root)) }
+        for key in [
+            "upower_common", "upower_lottery", "charge", "paid", "blocked", "common", "article", "courses", "course",
+            "pgc", "ugc_season", "medialist", "subscription", "subscription_new", "archive", "video",
+        ] { append(key, value: root[key]) }
+        append("root", value: .object(root))
+        return result
+    }
+    private static func looksLikeJSONContainer(_ text: String) -> Bool {
+        for byte in text.utf8 {
+            if byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D { continue }
+            return byte == 0x7B || byte == 0x5B  // '{' or '['
+        }
+        return false
+    }
+    private static func content(from object: [String: DynamicJSONValue], sourceKey: String, rootType: String?,
+        preferredKind: Kind?) -> DynamicPaidContent? {
+        let objectType = object["type"]?.textValueForDynamicParsing
+        let objectSubtype = object["sub_type"]?.textValueForDynamicParsing
+        let chargeSignalCorpus = [
+            sourceKey, rootType, objectType, objectSubtype,
+            object["badge_text"]?.dynamicDisplayText, object["type_name"]?.dynamicDisplayText,
+            object["hint_message"]?.dynamicDisplayText,
+            object["badge"]?.objectValueForDynamicParsing?["text"]?.dynamicDisplayText,
+            object["badge"]?.objectValueForDynamicParsing?["title"]?.dynamicDisplayText,
+            object["button"]?.objectValueForDynamicParsing?["text"]?.dynamicDisplayText,
+        ].compactMap { $0?.trimmedNil }
+        let lowerSource = "\(sourceKey) \(rootType ?? "") \(objectType ?? "") \(objectSubtype ?? "")".lowercased()
+        let isChargeExclusive = hasTruthyChargeFlag(in: object) || chargeSignalCorpus.contains(where: isChargeMarker)
+        guard isChargeExclusive else { return nil }
+        let kind = preferredKind ?? inferredKind(source: lowerSource, object: object)
+        let jumpURLText = normalizedJumpURLString(
+            object.firstText("jump_url", "jumpUrl", "url", "uri", "link", "web_url", "schema"))
+        let bvid = firstNonBlankDynamicText([object.firstText("bvid", "bvid_str"), extractLooseBVID(jumpURLText)])
+        let cvid = object.firstInt("cvid", "cv_id") ?? Self.cvid(from: jumpURLText)
+            ?? (kind == .article ? object.firstInt("id", "rid") : nil)
+        let resolvedKind: Kind = (kind == .unknown && bvid != nil) ? .video
+            : ((kind == .unknown && cvid != nil) ? .article : kind)
+        let title = object.firstDisplayText(
+            "title", "name", "long_title", "headline", "desc", "summary", "content", "message", "hint_message")
+            ?? defaultLabel(kind: resolvedKind, isChargeExclusive: true, fallbackSuffix: "内容")
+        guard title.trimmedNil != nil else { return nil }
+        let subtitle = firstNonBlankDynamicText([
+            object.firstDisplayText("sub_title", "subtitle"),
+            object["desc"]?.dynamicDisplayText == title ? nil : object["desc"]?.dynamicDisplayText,
+            object["summary"]?.dynamicDisplayText == title ? nil : object["summary"]?.dynamicDisplayText,
+            object["hint_message"]?.dynamicDisplayText == title ? nil : object["hint_message"]?.dynamicDisplayText, ])
+        let badgeCandidate = firstNonBlankDynamicText([
+            object.firstDisplayText("badge_text", "type_name", "label", "tag"),
+            object["badge"]?.objectValueForDynamicParsing?.firstDisplayText("text", "title"),
+            object["button"]?.objectValueForDynamicParsing?["text"]?.dynamicDisplayText, ])
+        let badge = (badgeCandidate.map(isChargeMarker) == true ? badgeCandidate : nil)
+            ?? defaultLabel(kind: resolvedKind, isChargeExclusive: true, fallbackSuffix: "")
+        let isLocked = lowerSource.contains("blocked") || chargeSignalCorpus.contains { text in
+            let lower = text.lowercased()
+            return ["不可见", "暂不可见", "需充电", "解锁", "locked"].contains(where: lower.contains)
+        }
+        return DynamicPaidContent(
+            kind: resolvedKind, title: title, subtitle: subtitle, cover: firstImageURL(from: object),
+            jumpURL: jumpURLText, bvid: bvid, aid: object.firstInt("aid", "id", "rid"), cvid: cvid,
+            badgeText: badge, isChargeExclusive: true, isLocked: isLocked)
+    }
+    private static func inferredKind(source: String, object: [String: DynamicJSONValue]) -> Kind {
+        if source.contains("article") || source.contains("read") || cvid(from: source) != nil { return .article }
+        if source.contains("course") { return .course }
+        if ["pgc", "season", "medialist", "subscription"].contains(where: source.contains) { return .collection }
+        if ["archive", "video", "ugc"].contains(where: source.contains) || object["bvid"] != nil || object["bvid_str"] != nil {
+            return .video
+        }
+        return (object["cvid"] != nil || object["cv_id"] != nil) ? .article : .unknown
+    }
+    private static func hasTruthyChargeFlag(in object: [String: DynamicJSONValue]) -> Bool {
+        [
+            "is_upower_exclusive", "is_upower_play", "is_charge", "is_charged",
+            "need_charge", "need_pay", "is_paid", "pay_only", "locked",
+        ].contains { key in
+            switch object[key] {
+            case .bool(let v): v
+            case .number(let v): v != "0"
+            case .string(let v): ["1", "true", "yes"].contains(v.trimmedNil?.lowercased() ?? "")
+            default: false
+            }
+        }
+    }
+    private static func isChargeMarker(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return ["upower", "charge", "paid", "exclusive", "充电", "付费", "专属"].contains(where: lower.contains)
+    }
+    private static func firstImageURL(from object: [String: DynamicJSONValue]) -> String? {
+        for key in ["cover", "cover_url", "pic", "image", "image_url", "img_src", "thumbnail", "thumb", "bg_img",
+            "background", "poster"] {
+            if let value = object[key] {
+                if let normalized = value.textValueForDynamicParsing?.trimmedNil?.normalizedBiliURL(),
+                    normalized.hasPrefix("http://") || normalized.hasPrefix("https://")
+                { return normalized }
+                if let nested = value.objectValueForDynamicParsing, let url = firstImageURL(from: nested) { return url }
+            }
+        }
+        for key in ["covers", "pics", "images", "items"] {
+            if let url = object[key]?.dynamicImageItems.first?.normalizedURL { return url }
+        }
+        for key in ["cover_info", "image", "pic", "content", "card", "item", "resource"] {
+            if let nested = object[key]?.objectValueForDynamicParsing,
+                let url = firstImageURL(from: nested) { return url }
+        }
+        return nil
+    }
+    private static func defaultLabel(kind: Kind, isChargeExclusive: Bool, fallbackSuffix: String) -> String {
+        if isChargeExclusive {
+            switch kind {
+            case .video: return "充电视频"
+            case .article: return "充电专栏"
+            case .course: return "充电课程"
+            case .collection, .unknown: return "充电专属\(fallbackSuffix)"
+            }
+        }
+        switch kind {
+        case .video: return "视频"
+        case .article: return "专栏"
+        case .course: return "课程"
+        case .collection: return "合集"
+        case .unknown: return "动态内容"
+        }
+    }
+    private static func normalizedJumpURLString(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmedNil else { return nil }
+        if let bvid = extractLooseBVID(trimmed) { return "https://www.bilibili.com/video/\(bvid)" }
+        if let cvid = cvid(from: trimmed) { return "https://www.bilibili.com/read/cv\(cvid)" }
+        let normalized = trimmed.normalizedBiliURL()
+        return (normalized.hasPrefix("http://") || normalized.hasPrefix("https://")) ? normalized : nil
+    }
+    private static func cvid(from text: String?) -> Int? {
+        guard let text else { return nil }
+        let fullRange = NSRange(text.startIndex..., in: text)
+        for regex in BiliModelCompiledRegex.cvidRegexes {
+            if let match = regex.firstMatch(in: text, range: fullRange), match.numberOfRanges >= 2,
+                let range = Range(match.range(at: 1), in: text), let value = Int(text[range])
+            { return value }
+        }
+        return nil
+    }
+}
+
+nonisolated struct DynamicLive: Decodable, Hashable {
+    let title, cover: String?
+    let roomID, uid: Int?
+    let link: String?
+    let online: Int?
+    let areaName, watchedText: String?
+    let liveStatus: Int?
+    let badgeText: String?
+    init(raw: DynamicJSONValue) {
+        if case .string(let value) = raw, Self.looksLikeJSONContainer(value), let data = value.data(using: .utf8),
+            let decoded = try? JSONDecoder.bili.decode(DynamicLive.self, from: data)
+        {
+            self = decoded
+            return
+        }
+        let rawObject = raw.objectValueForDynamicParsing ?? [:]
+        let embeddedObject = Self.embeddedContentObject(from: rawObject) ?? [:]
+        let object = rawObject.merging(embeddedObject) { current, _ in current }
+        let source = embeddedObject["live_play_info"]?.objectValueForDynamicParsing
+            ?? rawObject["live_play_info"]?.objectValueForDynamicParsing
+            ?? object["live_play_info"]?.objectValueForDynamicParsing ?? object
+        let watchedShow = source["watched_show"]?.objectValueForDynamicParsing
+        let pendants = source["pendants"]?.objectValueForDynamicParsing ?? object["pendants"]?.objectValueForDynamicParsing
+        title = firstNonBlankDynamicText([source["title"]?.textValue, object.firstText("title", "desc")])
+        cover = Self.firstImageURL(from: [source, object, embeddedObject, rawObject])
+        let linkValue = firstNonBlankDynamicText([
+            source.firstText("link", "jump_url", "url"), object.firstText("link", "jump_url"), ])?.normalizedBiliURL()
+        roomID = source.firstInt("room_id", "roomid") ?? Self.roomID(from: linkValue) ?? object.firstInt("room_id", "roomid")
+        uid = source["uid"]?.intValueForDynamicParsing ?? object["uid"]?.intValueForDynamicParsing
+        link = linkValue
+        online = source.firstInt("online", "watched_show") ?? watchedShow?.firstInt("num", "watched_num")
+        areaName = firstNonBlankDynamicText([source.firstText("area_name", "area"), object["area_name"]?.textValue])
+        watchedText = firstNonBlankDynamicText([
+            watchedShow?.firstText("text_large", "text_small", "text", "watched_show_text"),
+            source["watched_show"]?.textValue, ])
+        liveStatus = source.firstInt("live_status", "status") ?? object["live_status"]?.intValueForDynamicParsing
+        badgeText = firstNonBlankDynamicText([
+            source["badge_text"]?.textValue, object["badge_text"]?.textValue,
+            pendants?.values.compactMap(\.objectValueForDynamicParsing).compactMap { $0.firstText("text", "content", "name") }.first,
+        ])
+    }
+    init(from decoder: Decoder) throws {
+        self.init(raw: try DynamicJSONValue(from: decoder))
+    }
+    private static func roomID(from link: String?) -> Int? {
+        guard let link, !link.isEmpty else { return nil }
+        if let components = URLComponents(string: link) {
+            for key in ["room_id", "roomid"] {
+                if let roomID = components.queryItems?.first(where: { $0.name == key })?.value.flatMap(Int.init) {
+                    return roomID
+                }
+            }
+            if let roomID = components.path.split(separator: "/").reversed().compactMap({ Int($0) }).first {
+                return roomID
+            }
+        }
+        var searchStart = link.startIndex
+        while let hostRange = link.range(of: "live.bilibili.com/", range: searchStart..<link.endIndex) {
+            var rest = link[hostRange.upperBound...]
+            if rest.hasPrefix("h5/") { rest = rest.dropFirst(3) }
+            var digitsEnd = rest.startIndex
+            while digitsEnd < rest.endIndex, rest[digitsEnd].isASCII, rest[digitsEnd].isNumber {
+                digitsEnd = rest.index(after: digitsEnd)
+            }
+            if digitsEnd > rest.startIndex, let roomID = Int(rest[..<digitsEnd]) {
+                return roomID
+            }
+            searchStart = hostRange.upperBound
+        }
+        return nil
+    }
+    private static func embeddedContentObject(from object: [String: DynamicJSONValue]) -> [String: DynamicJSONValue]? {
+        for key in ["content", "card", "live_play_info"] {
+            guard let value = object[key] else { continue }
+            if let nested = value.objectValueForDynamicParsing { return nested }
+            if let text = value.textValueForDynamicParsing, looksLikeJSONContainer(text),
+                let data = text.data(using: .utf8),
+                let nested = (try? JSONDecoder.bili.decode(DynamicJSONValue.self,
+                    from: data))?.objectValueForDynamicParsing
+            { return nested }
+        }
+        return nil
+    }
+    private static func looksLikeJSONContainer(_ text: String) -> Bool {
+        for byte in text.utf8 {
+            if byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D { continue }
+            return byte == 0x7B || byte == 0x5B  // '{' or '['
+        }
+        return false
+    }
+    private static func firstImageURL(from objects: [[String: DynamicJSONValue]]) -> String? {
+        let keys = ["cover", "cover_url", "keyframe", "live_cover", "room_cover", "user_cover", "system_cover", "pic",
+            "image", "image_url", "img_src", "thumbnail", "thumb"]
+        for object in objects {
+            for key in keys { if let url = imageURL(from: object[key]) { return url } }
+        }
+        for object in objects {
+            for key in ["cover_info", "image", "pic", "room_info", "live_play_info"] {
+                if let nested = object[key]?.objectValueForDynamicParsing, let url = firstImageURL(from: [nested]) {
+                    return url
+                }
+            }
+        }
+        return nil
+    }
+    private static func imageURL(from value: DynamicJSONValue?) -> String? {
+        if let normalized = value?.textValueForDynamicParsing?.trimmedNil?.normalizedBiliURL(),
+            normalized.hasPrefix("https://") || normalized.hasPrefix("http://"), let url = URL(string: normalized),
+            normalized.contains("hdslb.com") || normalized.contains("biliimg.com")
+                || ["jpg", "jpeg", "png", "webp", "gif", "avif"].contains(url.pathExtension.lowercased())
+        { return normalized }
+        return value?.objectValueForDynamicParsing.flatMap { firstImageURL(from: [$0]) }
+    }
+    var normalizedCoverURL: String? { cover?.normalizedBiliURL() }
+    var normalizedLinkURL: URL? { link?.emptyToNil.flatMap { URL(string: $0.normalizedBiliURL()) } }
+    var displayTitle: String { title?.trimmedNil != nil ? title! : "直播中" }
+    var statusText: String { badgeText?.emptyToNil ?? ((liveStatus == 1 || liveStatus == nil) ? "直播中" : "直播") }
+    var viewerText: String? {
+        if let watched = watchedText?.emptyToNil { return watched }
+        return (online ?? 0) > 0 ? "\(BiliFormatters.compactCount(online!)) 人看过" : nil
+    }
+    var hasLiveIdentity: Bool {
+        roomID != nil || uid != nil || normalizedLinkURL != nil || normalizedCoverURL != nil || title?.trimmedNil != nil
+    }
+    func asLiveRoom(author: DynamicAuthor?) -> LiveRoom? {
+        let parsedRoomID = roomID ?? Self.roomID(from: link)
+        let anchorUID = uid ?? author?.mid
+        guard (parsedRoomID ?? 0) > 0 || (anchorUID ?? 0) > 0 else { return nil }
+        return LiveRoom(roomID: parsedRoomID ?? 0, title: displayTitle, uname: author?.name ?? "Unknown",
+            uid: anchorUID, face: author?.face, cover: cover, keyframe: cover, online: online, areaName: areaName,
+            parentAreaName: nil, liveStatus: liveStatus)
+    }
+}
+
+nonisolated struct DynamicOpus: Decodable, Hashable {
+    let opusID, jumpURL, title: String?
+    let summary, content, desc: DynamicText?
+    let pics: [DynamicImageItem]?
+    enum CodingKeys: String, CodingKey {
+        case title, summary, content, desc, pics, images, items, opusID = "opus_id", jumpURL = "jump_url"
+    }
+    var displayText: String? { firstNonBlankDynamicText([summary?.displayText, content?.displayText, desc?.displayText,
+        title]) }
+    var segments: [DynamicTextSegment] {
+        firstNonEmptyDynamicSegments([
+            summary?.segments ?? [], content?.segments ?? [], desc?.segments ?? [], dynamicPlainTextSegments(title),
+        ])
+    }
+    init(exactObject object: [String: DynamicJSONValue]) {
+        opusID = object.exactLossyStr("opus_id")
+        jumpURL = object.exactLossyStr("jump_url")
+        title = object.exactLossyStr("title")
+        summary = object["summary"].flatMap { $0 == .null ? nil : DynamicText(raw: $0) }
+        content = object["content"].flatMap { $0 == .null ? nil : DynamicText(raw: $0) }
+        desc = object["desc"].flatMap { $0 == .null ? nil : DynamicText(raw: $0) }
+        pics = object.exactImageItems("pics", "images", "items")
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        opusID = c.lossyStr(.opusID)
+        jumpURL = c.lossyStr(.jumpURL)
+        title = c.lossyStr(.title)
+        summary = c.soft(.summary)
+        content = c.soft(.content)
+        desc = c.soft(.desc)
+        pics = c.soft(.pics, .images, .items)
+    }
+    var containsGoodsPromotion: Bool {
+        summary?.containsGoodsPromotion == true || content?.containsGoodsPromotion == true
+            || desc?.containsGoodsPromotion == true
+    }
+    var containsDynamicAdPromotion: Bool {
+        summary?.containsDynamicAdPromotion == true || content?.containsDynamicAdPromotion == true
+            || desc?.containsDynamicAdPromotion == true || BiliContentFilter.isDynamicAdText(title)
+    }
+}
+
+nonisolated struct DynamicDraw: Decodable, Hashable {
+    let items: [DynamicImageItem]?
+    let title: String?
+    let summary, desc: DynamicText?
+    var displayText: String? { firstNonBlankDynamicText([summary?.displayText, desc?.displayText, title]) }
+    var segments: [DynamicTextSegment] {
+        firstNonEmptyDynamicSegments([summary?.segments ?? [], desc?.segments ?? [], dynamicPlainTextSegments(title)])
+    }
+    enum CodingKeys: String, CodingKey { case items, title, summary, desc, pics, images }
+    init(exactObject object: [String: DynamicJSONValue]) {
+        items = object.exactImageItems("items", "pics", "images")
+        title = object.exactLossyStr("title")
+        summary = object["summary"].flatMap { $0 == .null ? nil : DynamicText(raw: $0) }
+        desc = object["desc"].flatMap { $0 == .null ? nil : DynamicText(raw: $0) }
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = c.soft(.items, .pics, .images)
+        title = c.lossyStr(.title)
+        summary = c.soft(.summary)
+        desc = c.soft(.desc)
+    }
+    var containsGoodsPromotion: Bool { summary?.containsGoodsPromotion == true || desc?.containsGoodsPromotion == true }
+    var containsDynamicAdPromotion: Bool {
+        summary?.containsDynamicAdPromotion == true || desc?.containsDynamicAdPromotion == true
+            || BiliContentFilter.isDynamicAdText(title)
+    }
+}
+
+nonisolated struct DynamicImageItem: Decodable, Hashable, Sendable {
+    var originalPixelSize: CGSize? {
+        guard let width, let height, width > 0, height > 0 else { return nil }
+        return CGSize(width: width, height: height)
+    }
+    let url: String
+    let width, height: Int?
+    let size: Double?
+    let mediaType: String?
+    let isLivePhotoFlag: Bool
+    let liveVideoURL: String?
+    let isAnimatedGIFFlag: Bool
+    let animatedImageURL: String?
+    enum CodingKeys: String, CodingKey {
+        case src, url, width, height, size, type, format, mediaType = "media_type", mimeType = "mime_type"
+        case imageType = "image_type", imgType = "img_type", pictureType = "picture_type", livePhoto = "live_photo"
+        case livePhotoCamel = "livePhoto", isLivePhoto = "is_live_photo", isLivePhotoCamel = "isLivePhoto"
+        case liveVideoURL = "live_video_url", liveVideoURLCamel = "liveVideoUrl", videoURL = "video_url"
+        case videoURLCamel = "videoUrl", videoSrc = "video_src", videoSrcCamel = "videoSrc", gifURL = "gif_url"
+        case gifURLCamel = "gifUrl", animatedURL = "animated_url", animatedURLCamel = "animatedUrl", isGIF = "is_gif"
+        case isGIFCamel = "isGif", imgSrc = "img_src", imgWidth = "img_width", imgHeight = "img_height"
+        case imgSize = "img_size", rawURL = "raw_url", imageURL = "image_url", imageWidth = "image_width"
+        case imageHeight = "image_height", originalWidth = "orig_width", originalHeight = "orig_height"
+        case widthShort = "w", heightShort = "h"
+    }
+    init(url: String, width: Int?, height: Int?, size: Double?, mediaType: String? = nil, isLivePhoto: Bool = false,
+        liveVideoURL: String? = nil, isAnimatedGIF: Bool = false, animatedImageURL: String? = nil) {
+        self.url = url
+        self.width = width
+        self.height = height
+        self.size = size
+        self.mediaType = mediaType
+        self.isLivePhotoFlag = isLivePhoto
+        self.liveVideoURL = liveVideoURL
+        self.isAnimatedGIFFlag = isAnimatedGIF
+        self.animatedImageURL = animatedImageURL
+    }
+    init(exactObject object: [String: DynamicJSONValue]) {
+        url = object.exactLossyStr("src", "url", "img_src", "raw_url", "image_url") ?? ""
+        width = object.exactLossyInt("width", "img_width", "image_width", "orig_width", "w")
+        height = object.exactLossyInt("height", "img_height", "image_height", "orig_height", "h")
+        size = object.exactLossyDouble("size", "img_size")
+        let decodedMediaType = [
+            "media_type", "mime_type", "image_type", "img_type", "picture_type", "type", "format",
+        ].compactMap { object[$0]?.textValueForDynamicParsing?.trimmedNil }.first
+        let livePhotoValue = object["live_photo"].flatMap { $0 == .null ? nil : $0 }
+            ?? object["livePhoto"].flatMap { $0 == .null ? nil : $0 }
+        let isLivePhoto = object.exactLossyBool("is_live_photo") == true
+            || object.exactLossyBool("isLivePhoto") == true
+        let isGIF = object.exactLossyBool("is_gif") == true || object.exactLossyBool("isGif") == true
+        animatedImageURL = object.exactLossyStr("gif_url", "gifUrl", "animated_url", "animatedUrl")
+        let liveObject = livePhotoValue?.objectValueForDynamicParsing
+        let hasLivePhotoObject = liveObject?.isEmpty == false
+        liveVideoURL = object.exactLossyStr(
+            "live_video_url", "liveVideoUrl", "video_url", "videoUrl", "video_src", "videoSrc")
+            ?? liveObject?.firstText("video_url", "video_src", "live_video_url", "liveVideoUrl", "videoUrl", "url", "src")
+        let liveFlag = object.exactLossyStr("live_photo", "livePhoto")
+        let liveFlagValue = object.exactLossyBool("live_photo", "livePhoto") == true
+        mediaType = decodedMediaType ?? liveFlag
+            ?? ((isLivePhoto || liveFlagValue || hasLivePhotoObject) ? "live-photo" : nil)
+        isLivePhotoFlag = isLivePhoto || liveFlagValue || hasLivePhotoObject || liveVideoURL != nil
+        isAnimatedGIFFlag = isGIF || animatedImageURL != nil
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        url = c.lossyStr(.src, .url, .imgSrc, .rawURL, .imageURL) ?? ""
+        width = c.lossyInt(.width, .imgWidth, .imageWidth, .originalWidth, .widthShort)
+        height = c.lossyInt(.height, .imgHeight, .imageHeight, .originalHeight, .heightShort)
+        size = c.soft(.size, .imgSize) ?? c.lossyStr(.size).flatMap(Double.init)
+            ?? c.lossyStr(.imgSize).flatMap(Double.init)
+        let decodedMediaType = ([.mediaType, .mimeType, .imageType, .imgType, .pictureType, .type,
+            .format] as [CodingKeys])
+            .compactMap { c.lossyStr($0)?.trimmedNil }.first
+        let livePhotoValue: DynamicJSONValue? = c.soft(.livePhoto, .livePhotoCamel)
+        let isLivePhoto = c.lossyBool(.isLivePhoto) == true || c.lossyBool(.isLivePhotoCamel) == true
+        let isGIF = c.lossyBool(.isGIF) == true || c.lossyBool(.isGIFCamel) == true
+        animatedImageURL = c.lossyStr(.gifURL, .gifURLCamel, .animatedURL, .animatedURLCamel)
+        let liveObject = livePhotoValue?.objectValueForDynamicParsing
+        let hasLivePhotoObject = liveObject?.isEmpty == false
+        liveVideoURL = c.lossyStr(.liveVideoURL, .liveVideoURLCamel, .videoURL, .videoURLCamel, .videoSrc,
+            .videoSrcCamel)
+            ?? liveObject?.firstText("video_url", "video_src", "live_video_url", "liveVideoUrl", "videoUrl", "url", "src")
+        let liveFlag = c.lossyStr(.livePhoto, .livePhotoCamel)
+        let liveFlagValue = c.lossyBool(.livePhoto, .livePhotoCamel) == true
+        mediaType = decodedMediaType ?? liveFlag ?? ((isLivePhoto || liveFlagValue || hasLivePhotoObject) ? "live-photo" : nil)
+        isLivePhotoFlag = isLivePhoto || liveFlagValue || hasLivePhotoObject || liveVideoURL != nil
+        isAnimatedGIFFlag = isGIF || animatedImageURL != nil
+    }
+    var normalizedURL: String? { url.trimmedNil?.normalizedBiliURL().emptyToNil }
+    var aspectRatio: Double {
+        if let width, let height, width > 0, height > 0 { return Double(width) / Double(height) }
+        return normalizedURL?.biliImageURLAspectRatio ?? 1
+    }
+    var normalizedLiveVideoURL: String? { liveVideoURL?.trimmedNil?.normalizedBiliURL().emptyToNil }
+    var normalizedAnimatedImageURL: String? { animatedImageURL?.trimmedNil?.normalizedBiliURL().emptyToNil }
+    var isLongImage: Bool {
+        let text = (mediaType ?? "").lowercased().replacingOccurrences(of: "_", with: "").replacingOccurrences(of: "-", with: "")
+        return text.contains("long") || text.contains("长图") || aspectRatio < 0.62
+    }
+    var isAnimatedGIF: Bool {
+        let raw = "\(mediaType ?? "") \(normalizedAnimatedImageURL ?? "") \(normalizedURL ?? url)".lowercased()
+        let text = raw.removingPercentEncoding ?? raw
+        return isAnimatedGIFFlag || text.contains("gif") || text.contains("image/gif")
+    }
+    var isLiveImage: Bool {
+        let text = (mediaType ?? "").lowercased()
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: "-", with: "")
+        return isLivePhotoFlag || text.contains("live") || text.contains("实况") || normalizedLiveVideoURL != nil
+    }
+    var mediaBadgeText: String? { isLiveImage ? "LIVE" : (isAnimatedGIF ? "GIF" : nil) }
+}
+
+nonisolated struct DynamicModuleStat: Decodable, Hashable {
+    let like, reply, comment, comments, repost, forward: DynamicStatItem?
+}
+
+nonisolated struct DynamicStatItem: Decodable, Hashable {
+    let count: Int?
+    let status: Bool?
+    enum CodingKeys: String, CodingKey { case count, status, text, countText = "count_text", countStr = "count_str" }
+    init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer() {
+            if let value = try? single.decode(Int.self) {
+                count = value
+                status = nil
+                return
+            }
+            if let value = try? single.decode(String.self), let parsed = Self.parseCount(value) {
+                count = parsed
+                status = nil
+                return
+            }
+            if let value = try? single.decode(Bool.self) {
+                count = nil
+                status = value
+                return
+            }
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        count = c.lossyInt(.count)
+            ?? ([.countText, .countStr,
+                .text] as [CodingKeys]).lazy.compactMap { Self.parseCount(c.lossyStr($0)) }.first
+        status = c.lossyBool(.status)
+    }
+    private static func parseCount(_ value: String?) -> Int? {
+        guard let text = value?.trimmedNil?.replacingOccurrences(of: ",", with: "") else { return nil }
+        if let value = Int(text) { return value }
+        for (suffix, multiplier) in [("亿", 100_000_000.0), ("万", 10_000.0)] where text.hasSuffix(suffix) {
+            if let number = Double(text.dropLast(suffix.count)) { return Int(number * multiplier) }
+        }
+        return nil
+    }
+}
+
+nonisolated struct DynamicArchive: Decodable, Hashable {
+    let aid: Int?
+    let bvid, title, cover, desc, durationText: String?
+    let duration: Int?
+    let stat: DynamicArchiveStat?
+    let isChargingExclusive: Bool
+    enum CodingKeys: String, CodingKey {
+        case aid, bvid, title, cover, desc, stat, duration, length, badge, type, durationText, coverRightText
+        case badgeText = "badge_text", isUpowerExclusive = "is_upower_exclusive", isUpowerPlay = "is_upower_play"
+        case isChargeVideo = "is_charge_video", chargingPay = "charging_pay", elecArcType = "elec_arc_type"
+        case durationTextSnake = "duration_text", durationStr = "duration_str", durationString = "duration_string"
+        case durationSecond = "duration_second", durationSeconds = "duration_seconds", durationTime = "duration_time"
+        case durationMS = "duration_ms", durationMillis = "duration_millis", coverRightTextSnake = "cover_right_text"
+    }
+    init(exactObject object: [String: DynamicJSONValue]) {
+        aid = object.exactLossyInt("aid")
+        bvid = object["bvid"]?.exactStringValue
+        title = object["title"]?.exactStringValue
+        cover = object["cover"]?.exactStringValue
+        desc = object["desc"]?.exactStringValue
+        durationText = firstNonBlankDynamicText([
+            "duration_text", "durationText", "duration_str", "duration_string",
+            "length", "cover_right_text", "coverRightText", "duration",
+        ].map { object[$0]?.textValueForDynamicParsing })
+        duration = Self.durationSeconds(text: durationText,
+            seconds: object.exactLossyInt("duration", "duration_second", "duration_seconds", "duration_time"),
+            milliseconds: object.exactLossyInt("duration_ms", "duration_millis"))
+        stat = object["stat"]?.objectValueForDynamicParsing.map(DynamicArchiveStat.init(exactObject:))
+        let badgeStr: String? = {
+            if let badge = object["badge"], badge != .null {
+                if let str = badge.exactStringValue { return str }
+                if let obj = badge.objectValueForDynamicParsing {
+                    return obj.exactLossyStr("content", "text", "reason")
+                }
+            }
+            return object.exactLossyStr("badge", "badge_text")
+        }()
+        isChargingExclusive = object.exactAnyTruthy(
+            "is_upower_exclusive", "is_upower_play", "is_charge_video", "charging_pay")
+            || (object.exactLossyInt("elec_arc_type") ?? 0) > 0
+            || object.exactLossyInt("type") == 2 || VideoItem.isChargingBadgeText(badgeStr)
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        aid = c.lossyInt(.aid)
+        bvid = try c.opt(.bvid)
+        title = try c.opt(.title)
+        cover = try c.opt(.cover)
+        desc = try c.opt(.desc)
+        durationText = firstNonBlankDynamicText(
+            ([
+                .durationTextSnake, .durationText, .durationStr, .durationString,
+                .length, .coverRightTextSnake, .coverRightText, .duration,
+            ] as [CodingKeys]).map { c.lossyStr($0) })
+        duration = Self.durationSeconds(text: durationText,
+            seconds: c.lossyInt(.duration, .durationSecond, .durationSeconds, .durationTime),
+            milliseconds: c.lossyInt(.durationMS, .durationMillis))
+        stat = try c.opt(.stat)
+        let badgeStr = (c.soft(.badge) as RecommendFeedReason?)?.content ?? c.lossyStr(.badge, .badgeText)
+        isChargingExclusive = c.anyTruthy(.isUpowerExclusive, .isUpowerPlay, .isChargeVideo, .chargingPay)
+            || (c.lossyInt(.elecArcType) ?? 0) > 0
+            || c.lossyInt(.type) == 2 || VideoItem.isChargingBadgeText(badgeStr)
+    }
+    init?(fallbackObject object: [String: DynamicJSONValue]) {
+        let jumpURL = object.firstText("jump_url", "url", "uri", "link", "jumpUrl")
+        guard let bvid = firstNonBlankDynamicText([object.firstText("bvid", "bvid_str"), extractLooseBVID(jumpURL)])?.emptyToNil
+        else { return nil }
+        let durationText = object.firstText("duration_text", "durationText", "duration_str", "duration_string",
+            "length", "cover_right_text", "coverRightText", "duration")
+        self.aid = object.firstInt("aid", "id", "rid")
+        self.bvid = bvid
+        self.title = object.firstText("title", "long_title", "name", "desc")
+        self.cover = object.firstText("cover", "cover_url", "pic", "image_url", "thumbnail", "thumb")?.normalizedBiliURL()
+        self.desc = object["desc"]?.textValueForDynamicParsing
+        self.durationText = durationText
+        self.duration = Self.durationSeconds(text: durationText,
+            seconds: object.firstInt("duration", "duration_second", "duration_seconds", "duration_time"),
+            milliseconds: object.firstInt("duration_ms", "duration_millis"))
+        self.stat = DynamicArchiveStat(fallbackObject: object.firstObject("stat", "cnt_info"))
+        let badgeStr = firstNonBlankDynamicText([
+            object["badge"]?.objectValueForDynamicParsing?["text"]?.textValue,
+            object.firstText("badge", "badge_text"), ])
+        let flagKeys = ["is_upower_exclusive", "is_upower_play", "is_charge_video", "charging_pay", "elec_arc_type"]
+        self.isChargingExclusive = flagKeys.contains { (object[$0]?.intValueForDynamicParsing ?? 0) > 0 }
+            || object["type"]?.intValueForDynamicParsing == 2 || VideoItem.isChargingBadgeText(badgeStr)
+    }
+    func asVideoItem(author: DynamicAuthor?) -> VideoItem? {
+        guard let bvid, !bvid.isEmpty else { return nil }
+        return VideoItem(
+            bvid: bvid, aid: aid, title: title ?? "视频", pic: cover?.normalizedBiliURL(), desc: desc, duration: duration,
+            pubdate: author?.pubTS, owner: author?.owner, stat: VideoStat(
+                view: stat?.play, danmaku: stat?.danmaku, reply: stat?.reply, like: stat?.like, coin: stat?.coin,
+                favorite: stat?.favorite),
+            cid: nil, pages: nil, dimension: nil, isChargingExclusive: isChargingExclusive)
+    }
+    nonisolated private static func durationSeconds(text: String?, seconds: Int?, milliseconds: Int?) -> Int? {
+        if let parsed = text.flatMap(durationSeconds) { return parsed }
+        if let normalized = normalizedSeconds(seconds) { return normalized }
+        return (milliseconds ?? 0) > 0 ? max(milliseconds! / 1000, 1) : nil
+    }
+    nonisolated private static func durationSeconds(_ value: String) -> Int? {
+        guard let trimmed = value.trimmedNil, trimmed != "--:--" else { return nil }
+        if let seconds = Int(trimmed), let normalized = normalizedSeconds(seconds) { return normalized }
+        let normalizedText = trimmed.replacingOccurrences(of: "：", with: ":").replacingOccurrences(of: " ", with: "")
+        if let colon = parseColonDurationSeconds(normalizedText), colon > 0 { return colon }
+        guard let regex = BiliModelCompiledRegex.chineseDurationRegex,
+            let match = regex.firstMatch(in: normalizedText, range: NSRange(normalizedText.startIndex...,
+                in: normalizedText)),
+            match.range.length > 0
+        else { return nil }
+        func part(_ index: Int) -> Int {
+            guard match.range(at: index).location != NSNotFound,
+                let range = Range(match.range(at: index), in: normalizedText)
+            else { return 0 }
+            return Int(normalizedText[range]) ?? 0
+        }
+        let total = part(1) * 3600 + part(2) * 60 + part(3)
+        return total > 0 ? total : nil
+    }
+    nonisolated private static func normalizedSeconds(_ value: Int?) -> Int? {
+        guard let value, value > 0 else { return nil }
+        return value > 100_000 ? max(value / 1000, 1) : value
+    }
+}
+
+nonisolated struct DynamicArchiveStat: Decodable, Hashable {
+    let play, danmaku, reply, like, coin, favorite: Int?
+    enum CodingKeys: String, CodingKey { case play, danmaku, reply, like, coin, favorite }
+    init(exactObject object: [String: DynamicJSONValue]) {
+        play = VideoStat.parseCoverCount(object["play"]?.textValueForDynamicParsing)
+        danmaku = VideoStat.parseCoverCount(object["danmaku"]?.textValueForDynamicParsing)
+        reply = object.exactLossyInt("reply")
+        like = object.exactLossyInt("like")
+        coin = object.exactLossyInt("coin")
+        favorite = object.exactLossyInt("favorite")
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        play = VideoStat.parseCoverCount(c.lossyStr(.play))
+        danmaku = VideoStat.parseCoverCount(c.lossyStr(.danmaku))
+        reply = c.lossyInt(.reply)
+        like = c.lossyInt(.like)
+        coin = c.lossyInt(.coin)
+        favorite = c.lossyInt(.favorite)
+    }
+    init?(fallbackObject object: [String: DynamicJSONValue]?) {
+        guard let object else { return nil }
+        play = object.firstInt("play", "view", "view_count")
+            ?? VideoStat.parseCoverCount(object["play"]?.textValueForDynamicParsing)
+        danmaku = VideoStat.parseCoverCount(object["danmaku"]?.textValueForDynamicParsing)
+        reply = object.firstInt("reply", "comment")
+        like = object["like"]?.intValueForDynamicParsing
+        coin = object["coin"]?.intValueForDynamicParsing
+        favorite = object.firstInt("favorite", "collect")
+    }
+}
+
+nonisolated enum BiliModelCompiledRegex {
+    static let spaceMIDRegexes: [NSRegularExpression] = [
+        #"(?i)space\.bilibili\.com/(\d+)"#, #"(?i)bilibili://space/(\d+)"#, #"(?i)(?:^|[?&])(?:mid|uid|vmid)=(\d+)"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+    static let dynamicPlainTextURLRegex = try? NSRegularExpression(pattern: #"(?i)(?:https?:)?//[^\s<>"']+"#)
+    static let looseBVIDRegex = try? NSRegularExpression(pattern: #"BV[A-Za-z0-9]{10,}"#)
+    static let cvidRegexes: [NSRegularExpression] = [#"cv(\d+)"#, #"read/(?:mobile/)?(\d+)"#].compactMap {
+        try? NSRegularExpression(pattern: $0, options: .caseInsensitive)
+    }
+    static let chineseDurationRegex = try? NSRegularExpression(
+        pattern: #"(?:(\d+)(?:小时|时|h))?(?:(\d+)(?:分钟|分|m))?(?:(\d+)(?:秒|s))?"#)
+    static let fit0eWebpSuffixRegex = try? NSRegularExpression(pattern: #"@\d+w_\d+h_0e\.webp$"#)
+    static let atWidthResizeRegex = try? NSRegularExpression(pattern: #"@\d+w"#)
+    static let aspectRatioCandidateRegexes: [NSRegularExpression] = [
+        #"(?i)@(\d{2,5})w_(\d{2,5})h"#, #"(?i)[@_/?&](?:w|width)[_=/:-]?(\d{2,5}).{0,18}(?:h|height)[_=/:-]?(\d{2,5})"#,
+        #"(?i)[@_/?&](?:h|height)[_=/:-]?(\d{2,5}).{0,18}(?:w|width)[_=/:-]?(\d{2,5})"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+    static let pixelBucketWidthRegex = try? NSRegularExpression(pattern: #"(\d{2,5})w"#)
+    static let pixelBucketHeightRegex = try? NSRegularExpression(pattern: #"(\d{2,5})h"#)
+    static let htmlTagRegex = try? NSRegularExpression(pattern: #"<[^>]+>"#)
+}
+
+nonisolated extension Dictionary where Key == String, Value == DynamicJSONValue {
+    func firstText(_ keys: String...) -> String? { firstNonBlankDynamicText(keys.map { self[$0]?.textValue }) }
+    func firstDisplayText(_ keys: String...) -> String? {
+        firstNonBlankDynamicText(keys.map { self[$0]?.dynamicDisplayText })
+    }
+    func firstInt(_ keys: String...) -> Int? {
+        for key in keys { if let value = self[key]?.intValueForDynamicParsing { return value } }
+        return nil
+    }
+    func firstObject(_ keys: String...) -> [String: DynamicJSONValue]? {
+        for key in keys { if let value = self[key]?.objectValueForDynamicParsing { return value } }
+        return nil
+    }
+    fileprivate func exactLossyStr(_ keys: String...) -> String? {
+        for key in keys {
+            if let value = self[key]?.textValueForDynamicParsing { return value }
+        }
+        return nil
+    }
+    fileprivate func exactLossyInt(_ keys: String...) -> Int? {
+        for key in keys {
+            if let value = self[key]?.exactLossyIntValue { return value }
+        }
+        return nil
+    }
+    fileprivate func exactLossyDouble(_ keys: String...) -> Double? {
+        for key in keys {
+            if let value = self[key]?.exactLossyDoubleValue { return value }
+        }
+        return nil
+    }
+    fileprivate func exactLossyBool(_ keys: String...) -> Bool? {
+        for key in keys {
+            if let value = self[key]?.exactLossyBoolValue { return value }
+        }
+        return nil
+    }
+    fileprivate func exactAnyTruthy(_ keys: String...) -> Bool {
+        for key in keys {
+            guard let value = self[key] else { continue }
+            switch value {
+            case .bool(let flag):
+                if flag { return true }
+                continue
+            case .number(let s):
+                if let i = Int(s) {
+                    if i > 0 { return true }
+                } else if let d = Double(s), Int(d) > 0 {
+                    return true
+                }
+            case .string(let s):
+                if let i = Int(s), i > 0 { return true }
+                if ["true", "1", "yes"].contains(s.trimmedNil?.lowercased() ?? "") { return true }
+            case .array, .object, .null:
+                continue
+            }
+        }
+        return false
+    }
+    fileprivate func exactImageItems(_ keys: String...) -> [DynamicImageItem]? {
+        for key in keys {
+            guard case .array(let array) = self[key] else { continue }
+            var items: [DynamicImageItem] = []
+            items.reserveCapacity(array.count)
+            var valid = true
+            for element in array {
+                guard let object = element.objectValueForDynamicParsing else {
+                    valid = false
+                    break
+                }
+                items.append(DynamicImageItem(exactObject: object))
+            }
+            if valid { return items }
+        }
+        return nil
+    }
+}
+
+nonisolated extension String {
+    func biliImageOriginalURL() -> String {
+        let normalized = normalizedBiliURL()
+        return normalized.contains("hdslb.com") ? normalized.biliImageBaseURL() : normalized
+    }
+    struct ParsedAtResizeSuffix {
+        var hasAtWidthSuffix = false
+        var isFit0eWebp = false
+        var width: Int?
+        var height: Int?
+        var aspectRatio: Double?
+        var pixelBucket: Int?
+    }
+    static func parseAtResizeSuffix(in text: String, atIndex: String.Index) -> ParsedAtResizeSuffix {
+        var result = ParsedAtResizeSuffix()
+        let utf8 = text.utf8
+        let afterAt = utf8.index(after: atIndex)
+        guard afterAt < utf8.endIndex else { return result }
+
+        @inline(__always) func parseDigits(
+            from start: String.UTF8View.Index, limit: String.UTF8View.Index
+        ) -> (value: Int, count: Int, next: String.UTF8View.Index) {
+            var idx = start
+            var value = 0
+            var digits = 0
+            while idx < limit {
+                let b = utf8[idx]
+                if b >= 0x30 && b <= 0x39 {
+                    if digits < 9 { value = value * 10 + Int(b - 0x30) }
+                    digits += 1
+                    utf8.formIndex(after: &idx)
+                } else {
+                    break
+                }
+            }
+            return (value, digits, idx)
+        }
+
+        // Check leading @<digits>w[_<digits>h[_0e.webp]]
+        let firstNum = parseDigits(from: afterAt, limit: utf8.endIndex)
+        if firstNum.count >= 1, firstNum.next < utf8.endIndex {
+            let unitByte = utf8[firstNum.next]
+            if unitByte == 0x77 || unitByte == 0x57 {  // 'w' or 'W'
+                if unitByte == 0x77 { result.hasAtWidthSuffix = true }
+                if firstNum.count >= 2 && firstNum.count <= 5 && firstNum.value > 0 {
+                    result.width = firstNum.value
+                }
+                let afterW = utf8.index(after: firstNum.next)
+                if afterW < utf8.endIndex && utf8[afterW] == 0x5F {  // '_'
+                    let secondStart = utf8.index(after: afterW)
+                    let secondNum = parseDigits(from: secondStart, limit: utf8.endIndex)
+                    if secondNum.count >= 1, secondNum.next < utf8.endIndex {
+                        let secondUnit = utf8[secondNum.next]
+                        if secondUnit == 0x68 || secondUnit == 0x48 {  // 'h' or 'H'
+                            if secondNum.count >= 2 && secondNum.count <= 5 && secondNum.value > 0 {
+                                result.height = secondNum.value
+                                if let w = result.width {
+                                    let ratio = Double(w) / Double(secondNum.value)
+                                    if ratio >= 0.05 && ratio <= 20 { result.aspectRatio = ratio }
+                                }
+                            }
+                            if unitByte == 0x77 && secondUnit == 0x68 {
+                                let afterH = utf8.index(after: secondNum.next)
+                                if text[afterH...] == "_0e.webp" { result.isFit0eWebp = true }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Scan remaining tokens in suffix for any (\d{2,5})w / (\d{2,5})h if still missing
+        if result.width == nil || result.height == nil {
+            var cursor = afterAt
+            while cursor < utf8.endIndex {
+                let b = utf8[cursor]
+                if b == 0x3F || b == 0x23 { break }  // '?' or '#'
+                if b >= 0x30 && b <= 0x39 {
+                    let parsed = parseDigits(from: cursor, limit: utf8.endIndex)
+                    if parsed.count >= 2 && parsed.count <= 5 && parsed.value > 0 && parsed.next < utf8.endIndex {
+                        let u = utf8[parsed.next]
+                        if u == 0x77 && result.width == nil {
+                            result.width = parsed.value
+                        } else if u == 0x68 && result.height == nil {
+                            result.height = parsed.value
+                        }
+                        cursor = utf8.index(after: parsed.next)
+                        continue
+                    }
+                    cursor = parsed.next
+                    continue
+                }
+                utf8.formIndex(after: &cursor)
+            }
+        }
+
+        let maxSide = Swift.max(result.width ?? 0, result.height ?? 0)
+        if maxSide > 0 { result.pixelBucket = ((maxSide + 159) / 160) * 160 }
+        return result
+    }
+    var biliImageURLAspectRatio: Double? {
+        let normalized = normalizedBiliURL()
+        if let atIndex = normalized.firstIndex(of: "@") {
+            let parsed = Self.parseAtResizeSuffix(in: normalized, atIndex: atIndex)
+            if let ratio = parsed.aspectRatio { return ratio }
+        }
+        let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+        for (index, regex) in BiliModelCompiledRegex.aspectRatioCandidateRegexes.enumerated() {
+            guard let match = regex.firstMatch(in: normalized, range: range), match.numberOfRanges >= 3,
+                let firstRange = Range(match.range(at: 1), in: normalized),
+                let secondRange = Range(match.range(at: 2), in: normalized),
+                let first = Double(normalized[firstRange]), let second = Double(normalized[secondRange]),
+                first > 0, second > 0
+            else { continue }
+            let ratio = index == 0 ? first / second : second / first
+            if ratio >= 0.05, ratio <= 20 { return ratio }
+        }
+        return nil
+    }
+    func biliImageBaseURL() -> String {
+        let queryBound = firstIndex(of: "?") ?? endIndex
+        let slice = self[..<queryBound]
+        let lastSlash = slice.lastIndex(of: "/") ?? slice.startIndex
+        if let suffixStart = slice[lastSlash...].firstIndex(of: "@") {
+            return String(slice[..<suffixStart])
+        }
+        return queryBound == endIndex ? self : String(slice)
+    }
+}
+nonisolated struct DynamicPGC: Decodable, Hashable, Sendable {
+    let title: String
+    let cover: String?
+    let episodeID, seasonID: Int?
+    let jumpURL: URL?
+    let badgeText, durationText, playText, danmakuText: String?
+    init(from decoder: Decoder) throws {
+        guard let object = try DynamicJSONValue(from: decoder).objectValueForDynamicParsing, !object.isEmpty else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Empty PGC media"))
+        }
+        func text(_ value: DynamicJSONValue?) -> String? { value?.textValueForDynamicParsing?.trimmedNil }
+        func positiveID(_ value: DynamicJSONValue?) -> Int? {
+            guard let raw = text(value), let id = Int(raw), id > 0 else { return nil }
+            return id
+        }
+        title = text(object["title"])?.removingHTMLTags() ?? "番剧更新"
+        cover = text(object["cover"])?.normalizedBiliURL()
+        jumpURL = text(object["jump_url"]).flatMap { URL(string: $0.normalizedBiliURL()) }.flatMap { url in
+            ["https", "http"].contains(url.scheme?.lowercased() ?? "") && url.host != nil ? url : nil
+        }
+        episodeID = positiveID(object["epid"]) ?? BiliSharedPGCRoute.routeID(in: jumpURL, prefix: "ep")
+        seasonID = positiveID(object["season_id"]) ?? BiliSharedPGCRoute.routeID(in: jumpURL, prefix: "ss")
+        badgeText = text(object["badge"]?.objectValueForDynamicParsing?["text"])
+        durationText = text(object["duration_text"])
+        let stat = object["stat"]?.objectValueForDynamicParsing
+        playText = text(stat?["play"])
+        danmakuText = text(stat?["danmaku"])
+        guard text(object["title"]) != nil || cover != nil || episodeID != nil || seasonID != nil || jumpURL != nil else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Missing PGC content"))
+        }
+    }
+    #if os(iOS)
+    var playbackRoute: PgcSeasonRoute? {
+        if let episodeID { return PgcSeasonRoute(episodeID: episodeID, seasonID: seasonID, title: title, cover: cover) }
+        return seasonID.map { PgcSeasonRoute(seasonID: $0, title: title, cover: cover) }
+    }
+    #endif
+    func bodyImages(from images: [DynamicImageItem]) -> [DynamicImageItem] {
+        images.filter { image in
+            guard let url = image.normalizedURL else { return false }
+            return url.biliImageOriginalURL() != cover?.biliImageOriginalURL()
+        }
+    }
+}
+
+nonisolated struct LiveRoom: Identifiable, Hashable {
+    var id: Int { roomID }
+    let roomID: Int
+    let title, uname: String
+    let uid: Int?
+    let face, cover, keyframe: String?
+    let online: Int?
+    let areaName, parentAreaName: String?
+    let liveStatus: Int?
+    var displayCover: String? { coverCandidates.first }
+    var coverCandidates: [String] {
+        var seen = Set<String>()
+        return [keyframe, cover].compactMap { $0?.trimmedNil?.normalizedBiliURL() }.filter { seen.insert($0).inserted }
+    }
+    var isLive: Bool { liveStatus == nil || liveStatus == 1 }
+    var anchorOwner: VideoOwner { VideoOwner(mid: uid ?? 0, name: uname, face: face?.normalizedBiliURL()) }
+}
+
+nonisolated extension LiveRoom: Decodable {
+    enum CodingKeys: String, CodingKey {
+        case title, uname, uid, face, cover, keyframe, online, roomID = "roomid", roomIDAlt = "room_id"
+        case liveStatus = "live_status", areaName = "area_v2_name", parentAreaName = "area_v2_parent_name"
+        case areaNameAlt = "area_name", parentAreaNameAlt = "parent_area_name"
+        case parentAreaNameV2 = "parent_area_v2_name", userCover = "user_cover", roomCover = "room_cover"
+        case systemCover = "system_cover"
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        roomID = c.lossyInt(.roomID, .roomIDAlt) ?? 0
+        title = try c.opt(.title) ?? "Untitled"
+        uname = try c.opt(.uname) ?? "Unknown"
+        uid = c.lossyInt(.uid)
+        face = try c.opt(.face)
+        cover = try c.firstOpt(.cover, .userCover, .roomCover)
+        keyframe = try c.firstOpt(.keyframe, .systemCover)
+        online = c.lossyInt(.online)
+        liveStatus = c.lossyInt(.liveStatus)
+        areaName = try c.firstOpt(.areaName, .areaNameAlt)
+        parentAreaName = try c.firstOpt(.parentAreaName, .parentAreaNameV2, .parentAreaNameAlt)
+    }
+}
+
+nonisolated enum BiliFormatters {
+    private static let calendarLock = NSLock()
+    private static let gregorianCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .autoupdatingCurrent
+        return calendar
+    }()
+    private nonisolated(unsafe) static var cachedCurrentYear: Int?
+    private nonisolated(unsafe) static var cachedCurrentYearTimestamp: TimeInterval = -.infinity
+    private static let twoDigitTable: [String] = (0..<60).map { $0 < 10 ? "0\($0)" : "\($0)" }
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+    static func lowercaseHex<B: ContiguousBytes>(_ bytes: B) -> String {
+        bytes.withUnsafeBytes { rawBuffer in
+            let count = rawBuffer.count
+            guard count > 0 else { return "" }
+            let src = rawBuffer.bindMemory(to: UInt8.self)
+            return String(unsafeUninitializedCapacity: count * 2) { dst in
+                var writeIndex = 0
+                for i in 0..<count {
+                    let byte = src[i]
+                    dst[writeIndex] = hexDigits[Int(byte >> 4)]
+                    dst[writeIndex + 1] = hexDigits[Int(byte & 0x0F)]
+                    writeIndex += 2
+                }
+                return writeIndex
+            }
+        }
+    }
+    @inline(__always) private static func twoDigits(_ value: Int) -> String {
+        if value >= 0 && value < 60 { return twoDigitTable[value] }
+        if value >= 0 && value < 10 { return "0\(value)" }
+        return String(value)
+    }
+    @inline(__always) private static func fourDigits(_ value: Int) -> String {
+        if value >= 1000 { return String(value) }
+        if value >= 100 { return "0\(value)" }
+        if value >= 10 { return "00\(value)" }
+        if value >= 0 { return "000\(value)" }
+        return String(value)
+    }
+    static func compactCount(_ value: Int?) -> String {
+        guard let value else { return "-" }
+        if value >= 100_000_000 {
+            let tenths = Int((Double(value) / 10_000_000.0).rounded(.toNearestOrEven))
+            return "\(tenths / 10).\(tenths % 10)亿"
+        }
+        if value >= 10_000 {
+            let tenths = Int((Double(value) / 1_000.0).rounded(.toNearestOrEven))
+            return "\(tenths / 10).\(tenths % 10)万"
+        }
+        return String(value)
+    }
+    static func duration(_ seconds: Int?) -> String {
+        guard let seconds, seconds > 0 else { return "--:--" }
+        return clockDuration(seconds, padLeadingMinutes: true)
+    }
+    static func clockDuration(_ seconds: Int, padLeadingMinutes: Bool = true) -> String {
+        let clamped = max(0, seconds)
+        let h = clamped / 3600
+        let m = (clamped % 3600) / 60
+        let s = clamped % 60
+        if h > 0 { return "\(h):\(twoDigits(m)):\(twoDigits(s))" }
+        return padLeadingMinutes ? "\(twoDigits(m)):\(twoDigits(s))" : "\(m):\(twoDigits(s))"
+    }
+    static func fixedDecimal(_ value: Double, fractionDigits: Int) -> String {
+        BiliSharedFormatting.fixedDecimal(value, fractionDigits:fractionDigits)
+    }
+    static func relativeTime(_ timestamp: Int?) -> String {
+        guard let timestamp, timestamp > 0 else { return "" }
+        let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+        let now = Date()
+        let seconds = max(0, Int(now.timeIntervalSince(date)))
+        if seconds < 60 { return "刚刚" }
+        if seconds < 3600 { return "\(seconds / 60)分钟前" }
+        if seconds < 86_400 { return "\(seconds / 3600)小时前" }
+        if seconds < 604_800 { return "\(seconds / 86_400)天前" }
+        return formatDate(date, relativeTo: now)
+    }
+    static func publishDate(_ timestamp: Int?) -> String {
+        guard let timestamp, timestamp > 0 else { return "-" }
+        return formatDate(Date(timeIntervalSince1970: TimeInterval(timestamp)), relativeTo: Date())
+    }
+    static func accountMessageDateTime(_ date: Date?) -> String? {
+        guard let date else { return nil }
+        let comps = calendarLock.withLock {
+            gregorianCalendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        }
+        guard let y = comps.year, let m = comps.month, let d = comps.day, let h = comps.hour, let min = comps.minute
+        else { return nil }
+        return "\(fourDigits(y))-\(twoDigits(m))-\(twoDigits(d)) \(twoDigits(h)):\(twoDigits(min))"
+    }
+    private static func formatDate(_ date: Date, relativeTo now: Date) -> String {
+        let nowReference = now.timeIntervalSinceReferenceDate
+        let (comps, nowYear) = calendarLock.withLock {
+            let comps = gregorianCalendar.dateComponents([.year, .month, .day], from: date)
+            let currentYear: Int
+            if let cachedCurrentYear, abs(nowReference - cachedCurrentYearTimestamp) < 60 {
+                currentYear = cachedCurrentYear
+            } else {
+                let resolved = gregorianCalendar.component(.year, from: now)
+                cachedCurrentYear = resolved
+                cachedCurrentYearTimestamp = nowReference
+                currentYear = resolved
+            }
+            return (comps, currentYear)
+        }
+        guard let year = comps.year, let month = comps.month, let day = comps.day else { return "-" }
+        return year == nowYear ? "\(month)月\(day)日" : "\(year)年\(month)月\(day)日"
+    }
+}
+
+nonisolated enum DynamicFeedKind: String, CaseIterable, Hashable, Sendable {
+    case all, video, pgc, article, up
+    private var meta: (title: String, pageTitle: String, icon: String) {
+        switch self {
+        case .all: ("全部", "动态", "line.3.horizontal.decrease")
+        case .video: ("投稿", "投稿", "play.rectangle")
+        case .pgc: ("番剧", "番剧", "tv")
+        case .article: ("专栏", "专栏", "doc.richtext")
+        case .up: ("UP", "UP", "person.crop.circle")
+        }
+    }
+    var title: String { meta.title }
+    var pageTitle: String { meta.pageTitle }
+    var systemImage: String { meta.icon }
+    static let defaultOrder: [DynamicFeedKind] = allCases
+    static func normalizedVisibleKinds(_ stored: [String]?) -> [DynamicFeedKind] {
+        guard let stored, !stored.isEmpty else { return defaultOrder }
+        var seen = Set<DynamicFeedKind>()
+        let kinds = stored.compactMap { raw -> DynamicFeedKind? in
+            guard let kind = DynamicFeedKind(rawValue: raw), seen.insert(kind).inserted else { return nil }
+            return kind
+        }
+        return kinds.isEmpty ? defaultOrder : kinds
+    }
+    static func pagerFeedKinds(from visibleKinds: [DynamicFeedKind]) -> [DynamicFeedKind] {
+        let filtered = visibleKinds.filter { $0 != .up }
+        return filtered.isEmpty ? [.all] : filtered
+    }
+    func includes(_ item: DynamicFeedItem) -> Bool {
+        switch self {
+        case .all, .up, .article: true
+        case .video: item.type == "DYNAMIC_TYPE_AV" && item.archive != nil && item.original == nil
+        case .pgc: item.pgc != nil && item.original == nil
+        }
+    }
+}
+
+nonisolated extension String {
+    var nilIfEmpty: String? {
+        let value = trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+}
