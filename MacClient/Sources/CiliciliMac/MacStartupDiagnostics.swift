@@ -14,9 +14,67 @@ nonisolated enum MacAudioCandidateDiagnostics {
         case .unconfirmed: .unconfirmed
         }
     }
+    /// Fixed-shape, response-only evidence from the existing GET; no extra
+    /// network work and no Location / header values / URLs / arbitrary error strings.
+    struct ProbeDetail: Sendable {
+        let elapsedMs: Double
+        let status: Int?
+        let bytes: Int?
+        let urlErrorCode: Int?
+        let rangeHeaderPresent: Bool?
+        let validPrefixHeaders: Bool?
+        let encoding: String?
+        let redirectResult: String?
+        let targetHost: String?
+        let targetScheme: String?
+        let responseHost: String?
+
+        static func response(_ response: HTTPURLResponse, requestedURL: URL, bytes: Int,
+                             prefix: Int, elapsedMs: Double) -> Self {
+            let rawEncoding=response.value(forHTTPHeaderField:"Content-Encoding")?.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+            let encoding = (rawEncoding == nil || rawEncoding == "" || rawEncoding == "identity") ? "identityOrAbsent":"other"
+            var redirectResult:String?,targetHost:String?,targetScheme:String?
+            if [301,302,303,307,308].contains(response.statusCode) {
+                if let rawLocation=response.value(forHTTPHeaderField:"Location")?.trimmingCharacters(in:.whitespacesAndNewlines),
+                   !rawLocation.isEmpty,let target=URL(string:rawLocation,relativeTo:response.url ?? requestedURL)?.absoluteURL {
+                    redirectResult=SharedMediaProbeRedirectFence.permitsRedirect(original:requestedURL,target:target)
+                        ? "permittedTargetNotFollowed":"disallowedTarget"
+                    targetHost=MPVStableVideoRangeRelay.strictCDNHostLabel(for:target.host)
+                    switch target.scheme?.lowercased() {case "https":targetScheme="https";case "http":targetScheme="http";default:targetScheme="other"}
+                } else {redirectResult="missingOrInvalidLocation"}
+            }
+            return .init(elapsedMs:elapsedMs,status:response.statusCode,bytes:bytes,urlErrorCode:nil,
+                rangeHeaderPresent:response.value(forHTTPHeaderField:"Content-Range") != nil,
+                validPrefixHeaders:SharedBoundedPrefixProbe.expectedPrefixByteCount(response,limit:prefix,requireExactPrefix:prefix>1) != nil,
+                encoding:encoding,redirectResult:redirectResult,targetHost:targetHost,targetScheme:targetScheme,
+                responseHost:MPVStableVideoRangeRelay.strictCDNHostLabel(for:response.url?.host))
+        }
+        static func failure(_ error: Error, elapsedMs: Double) -> Self {
+            .init(elapsedMs:elapsedMs,status:nil,bytes:nil,urlErrorCode:(error as? URLError)?.code.rawValue,
+                  rangeHeaderPresent:nil,validPrefixHeaders:nil,encoding:nil,redirectResult:nil,targetHost:nil,targetScheme:nil,responseHost:nil)
+        }
+        var payload:[String:Any]{
+            var values:[String:Any]=["probeMs":elapsedMs]
+            if let status{values["httpStatus"]=status};if let bytes{values["readBytes"]=bytes}
+            if let urlErrorCode{values["urlErrorCode"]=urlErrorCode}
+            if let rangeHeaderPresent{values["hasContentRange"]=rangeHeaderPresent}
+            if let validPrefixHeaders{values["validPrefixHeaders"]=validPrefixHeaders}
+            if let encoding{values["encodingKind"]=encoding}
+            if let redirectResult{values["redirectResult"]=redirectResult}
+            if let targetHost{values["redirectTargetHost"]=targetHost}
+            if let targetScheme{values["redirectTargetScheme"]=targetScheme}
+            if let responseHost{values["responseHost"]=responseHost}
+            return values
+        }
+    }
     struct Candidate: Sendable {
         let index: Int, host: String, kind: String, role: String, probe: String
-        var payload: [String: Any] { ["index":index,"host":host,"kind":kind,"role":role,"probe":probe] }
+        let detail: ProbeDetail?
+        var payload: [String: Any] {
+            var row:[String:Any]=["index":index,"host":host,"kind":kind,"role":role,"probe":probe]
+            if let detail {row.merge(detail.payload){_,new in new}}
+            return row
+        }
     }
     struct Summary: Sendable {
         let rows: [Candidate]
@@ -27,7 +85,7 @@ nonisolated enum MacAudioCandidateDiagnostics {
         }
     }
     static func summarize(runnable: [URL], knownFailed: [URL], observations: [URL: ProbeState],
-                          selected: String?, fallback: [String]) -> Summary {
+                          selected: String?, fallback: [String], details:[URL:ProbeDetail]=[:]) -> Summary {
         let urls = (runnable + knownFailed).removingDuplicates()
         let known = Set(knownFailed)
         let fallbackSet = Set(fallback)
@@ -45,7 +103,7 @@ nonisolated enum MacAudioCandidateDiagnostics {
                 }
             }
             return Candidate(index:index,host:MPVStableVideoRangeRelay.strictCDNHostLabel(for:url.host),
-                kind:isMCDN ? "mcdnOrPCDN":"clean",role:role,probe:known.contains(url) ? "knownFailedHost" : observations[url]?.rawValue ?? "notStartedAtSnapshot")
+                kind:isMCDN ? "mcdnOrPCDN":"clean",role:role,probe:known.contains(url) ? "knownFailedHost" : observations[url]?.rawValue ?? "notStartedAtSnapshot",detail:details[url])
         }
         return Summary(rows:Array(rows.prefix(32)),cleanCount:clean,mcdnCount:mcdn,knownFailedCount:known.count,
             cleanNotInNativeOutcome:omittedClean,unresolvedCleanNotInNativeOutcome:unresolvedOmittedClean,cappedCount:max(0,rows.count-32))

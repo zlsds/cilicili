@@ -13,19 +13,25 @@ private final class MacAudioPrecheckEvidence:@unchecked Sendable{
     // ONE raw probe disposition map per precheck attempt, fed by the single probe callback.
     // Pending entries exist only for diagnostics; they never count as confirmed failures.
     private enum Observation{
-        case pending,finished(MPVAudioStartupPrecheck.ProbeDisposition)
+        case pending,finished(MPVAudioStartupPrecheck.ProbeDisposition,MacAudioCandidateDiagnostics.ProbeDetail)
         var diagnosticState:MacAudioCandidateDiagnostics.ProbeState{
-            switch self{case .pending:return .pendingAtSnapshot;case .finished(let disposition):return MacAudioCandidateDiagnostics.state(disposition)}
+            switch self{case .pending:return .pendingAtSnapshot;case .finished(let disposition,_):return MacAudioCandidateDiagnostics.state(disposition)}
         }
         var isConfirmedFailure:Bool{
-            if case .finished(let disposition)=self{return MacAudioRefreshFailureEvidence.isConfirmedProbeFailure(disposition)};return false
+            if case .finished(let disposition,_)=self{return MacAudioRefreshFailureEvidence.isConfirmedProbeFailure(disposition)};return false
         }
     }
     private var observations=[URL:Observation]()
     func begin(_ url:URL){lock.withLock{observations[url] = .pending}}
-    func finish(_ url:URL,_ disposition:MPVAudioStartupPrecheck.ProbeDisposition){lock.withLock{observations[url] = .finished(disposition)}}
-    func observed()->[URL:MacAudioCandidateDiagnostics.ProbeState]{lock.withLock{observations.mapValues(\.diagnosticState)}}
-    func confirmedFailures()->Set<URL>{lock.withLock{Set(observations.compactMap{$0.value.isConfirmedFailure ? $0.key:nil})}}
+    func finish(_ url:URL,_ disposition:MPVAudioStartupPrecheck.ProbeDisposition,detail:MacAudioCandidateDiagnostics.ProbeDetail){lock.withLock{observations[url] = .finished(disposition,detail)}}
+    func observed()->(states:[URL:MacAudioCandidateDiagnostics.ProbeState],details:[URL:MacAudioCandidateDiagnostics.ProbeDetail],confirmedFailed:Set<URL>){
+        lock.withLock{
+            let details=observations.compactMapValues{observation -> MacAudioCandidateDiagnostics.ProbeDetail? in
+                if case .finished(_,let detail)=observation{return detail};return nil
+            }
+            return (observations.mapValues(\.diagnosticState),details,Set(observations.compactMap{$0.value.isConfirmedFailure ? $0.key:nil}))
+        }
+    }
     func record(_ host:String,_ reason:String){lock.withLock{failures[host]=reason}}
     func snapshot()->[String:String]{lock.withLock{failures}}
 }
@@ -46,13 +52,23 @@ private enum MacAudioPrecheckAdapter{
             evidence.begin(url)
             let req=MPVAudioStartupPrecheck.request(url:url,headers:headers,prefixBytes:plan.audioProbePrefixBytes)
             let disposition:MPVAudioStartupPrecheck.ProbeDisposition
-            do{let result=try await SharedBoundedPrefixProbe.read(req,limit:plan.audioProbePrefixBytes,requireExactPrefix:plan.audioProbePrefixBytes>1,onVerifiedFirstByte:{firstByteEvidence?.record(url)},session:session);disposition=MPVAudioStartupPrecheck.classify(response:result.response,count:result.count,requestedURL:url,requiredPrefixBytes:plan.audioProbePrefixBytes)}
-            catch{disposition=MPVAudioStartupPrecheck.classify(error:error,host:url.host)}
-            evidence.finish(url,disposition);return disposition
+            let detail:MacAudioCandidateDiagnostics.ProbeDetail
+            let began=ContinuousClock.now
+            func elapsedMs()->Double{let d=ContinuousClock.now-began;return Double(d.components.seconds)*1000+Double(d.components.attoseconds)/1e15}
+            do{
+                let result=try await SharedBoundedPrefixProbe.read(req,limit:plan.audioProbePrefixBytes,requireExactPrefix:plan.audioProbePrefixBytes>1,onVerifiedFirstByte:{firstByteEvidence?.record(url)},session:session)
+                disposition=MPVAudioStartupPrecheck.classify(response:result.response,count:result.count,requestedURL:url,requiredPrefixBytes:plan.audioProbePrefixBytes)
+                detail = .response(result.response,requestedURL:url,bytes:result.count,prefix:plan.audioProbePrefixBytes,elapsedMs:elapsedMs())
+            }catch{
+                disposition=MPVAudioStartupPrecheck.classify(error:error,host:url.host)
+                detail = .failure(error,elapsedMs:elapsedMs())
+            }
+            evidence.finish(url,disposition,detail:detail);return disposition
         },onTransportFailure:{host,reason in evidence.record(host,reason)})
+        let observed=evidence.observed()
         let candidates=MacAudioCandidateDiagnostics.summarize(runnable:plan.audioCandidates,knownFailed:plan.knownFailedAudioCandidates,
-            observations:evidence.observed(),selected:outcome.deferredInitialPrimary ?? outcome.audioFiles.first,fallback:outcome.fallbackAudio ?? [])
-        return .init(outcome:outcome,transportFailures:evidence.snapshot(),candidates:candidates,confirmedFailedURLs:evidence.confirmedFailures())
+            observations:observed.states,selected:outcome.deferredInitialPrimary ?? outcome.audioFiles.first,fallback:outcome.fallbackAudio ?? [],details:observed.details)
+        return .init(outcome:outcome,transportFailures:evidence.snapshot(),candidates:candidates,confirmedFailedURLs:observed.confirmedFailed)
     }
 }
 // Redacted playback diagnostics sidecar (zero URLs, cookies, tokens, or account IDs).
@@ -537,7 +553,7 @@ enum MacPlaybackDiagLogger{
                 let selectionLabel=result.outcome.allConfirmedUnavailable ? "exhausted" : (result.outcome.deferredInitialPrimary != nil ? "deferredInitialPrimary" : (result.outcome.audioFiles.isEmpty ? "deferred" : (result.outcome.lastFailureReason=="initializerUnconfirmedLegacySync" ? "legacySync":"sync")))
                 var fields=result.candidates.payload
                 fields.merge(["event":"audioPrecheck","bvid":self.current?.bvid ?? "local","nativeAttemptID":attempt.uuidString,"tapID":self.startupTapIntent?.id.uuidString ?? "-","tapAttemptID":self.startupTapAttempt?.uuidString ?? "-",
-                    "prefixBytes":plan.audioProbePrefixBytes,"selection":selectionLabel,"elapsedMs":result.outcome.elapsedMs,
+                    "prefixBytes":plan.audioProbePrefixBytes,"requestProfile":"declaredGETRangeFromZeroIdentityMobileUABiliOriginRefererNoCredentials","selection":selectionLabel,"elapsedMs":result.outcome.elapsedMs,
                     "probed":result.outcome.probedCount,"skippedDead":result.outcome.skippedDeadCount,
                     "fallbackCount":result.outcome.fallbackAudio?.count ?? 0,"outcomeReason":result.outcome.allConfirmedUnavailable ? "allConfirmedUnavailable" : (selectionLabel == "deferred" ? "unresolved" : "selected")]){_,new in new}
                 MacPlaybackDiagLogger.write(fields)
@@ -549,7 +565,7 @@ enum MacPlaybackDiagLogger{
                 let fallback=(result.outcome.fallbackAudio ?? []).compactMap(URL.init(string:))
                 guard !result.outcome.allConfirmedUnavailable,deferredPrimary != nil || audio != nil || !fallback.isEmpty else{
                     result.outcome.backupProbeLease?.dispose()
-                    self.handleExternalAudioExhaustion(plan:plan,mediaID:mediaID,attempt:attempt,source:"precheck",failedURLCount:result.confirmedFailedURLs.count)
+                    self.handleExternalAudioExhaustion(plan:plan,mediaID:mediaID,attempt:attempt,source:"precheck",failedURLs:result.confirmedFailedURLs)
                     return
                 }
                 self.activeBackupProbeLease=result.outcome.backupProbeLease
@@ -592,7 +608,7 @@ enum MacPlaybackDiagLogger{
         launchNativeEngine(url:launch.url,relay:launch.relay,view:view,mediaID:launch.mediaID,attempt:launch.attempt,
             audio:launch.audio,fallback:launch.fallback,deferredInitialPrimary:launch.deferredPrimary,backupProbeLease:launch.lease)
     }
-    private func handleExternalAudioExhaustion(plan:MacDeclaredPlaybackPlan,mediaID:UUID,attempt:UUID,source:String,failedURLCount:Int){
+    private func handleExternalAudioExhaustion(plan:MacDeclaredPlaybackPlan,mediaID:UUID,attempt:UUID,source:String,failedURLs:Set<URL>){
         guard generation==mediaID,nativeGeneration==attempt else{return}
         let movie=current,cid=currentCID
         let exact=MacRenditionKey(plan.variant)
@@ -611,7 +627,8 @@ enum MacPlaybackDiagLogger{
         MacPlaybackDiagLogger.write(["event":"audioExhausted","bvid":movie?.bvid ?? "local",
             "nativeAttemptID":attempt.uuidString,"mediaGeneration":mediaID.uuidString,
             "videoHost":selectedRoute?.displayText ?? "unknown","audioSwitchCount":audioSwitchCount,
-            "failureSource":source,"exactFailedCount":failedURLCount,"declaredCandidateCount":plan.audioCandidates.count,
+            "failureSource":source,"exactFailedCount":failedURLs.intersection(plan.audioCandidates).count,"declaredCandidateCount":plan.audioCandidates.count,
+            "failedCandidateIndices":plan.audioCandidates.enumerated().compactMap{failedURLs.contains($0.element) ? $0.offset:nil},
             "chainExcludedExactCount":audioRecoveryFailedURLs.count,
             "decision":decision.action == .reloadPlayURL ? "refreshExactRendition":"terminal"])
         if decision.action == .reloadPlayURL, let movie,let cid,exact != nil {
@@ -756,7 +773,7 @@ enum MacPlaybackDiagLogger{
                     // independent per-route MainActor callbacks may arrive out of order.
                     self.audioRecoveryFailedURLs.formUnion(MacAudioRefreshFailureEvidence.eligibleFailures(failedURLs,declared:exhaustedPlan.audioCandidates))
                     self.handleExternalAudioExhaustion(plan:exhaustedPlan,mediaID:mediaID,attempt:resultID,source:"native",
-                        failedURLCount:MacAudioRefreshFailureEvidence.eligibleFailures(failedURLs,declared:exhaustedPlan.audioCandidates).count)
+                        failedURLs:MacAudioRefreshFailureEvidence.eligibleFailures(failedURLs,declared:exhaustedPlan.audioCandidates))
                 case .failed(let code,let reason):
                     let activeVariantID=self.activePlan?.variant.id ?? "local"
                     let decision=MacMPVRecoveryPolicy.recoveryDecision(
