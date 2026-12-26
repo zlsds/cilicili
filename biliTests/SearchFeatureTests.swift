@@ -11,6 +11,16 @@ import XCTest
         XCTAssertTrue(SearchScope.video.supportsOrder)
         XCTAssertEqual(SearchSortOrder.comprehensive.title, "综合排序")
     }
+    @MainActor func testRecentPlaybackPreloadGateReopeningPriorVideoIsNewDemand() {
+        let gate = RecentPlaybackPreloadGate()
+        let now = Date()
+        XCTAssertTrue(gate.shouldBeginPreload(for: "A", now: now))
+        XCTAssertTrue(gate.shouldBeginPreload(for: "B", now: now.addingTimeInterval(0.1)))
+        XCTAssertTrue(gate.shouldBeginPreload(for: "A", now: now.addingTimeInterval(0.2)))
+        gate.cancelAdmission()
+        XCTAssertTrue(gate.shouldBeginPreload(for: "A", now: now.addingTimeInterval(0.3)))
+    }
+
     func testRecentPlaybackPreloadGateSuppressesImmediateDuplicates() {
         let gate = RecentPlaybackPreloadGate()
         let start = Date(timeIntervalSince1970: 1_000)

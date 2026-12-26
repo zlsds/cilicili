@@ -785,7 +785,10 @@ private struct DynamicWaterfallCard: View, Equatable {
     }
     private func openCardDestination() {
         if let video = display.video ?? display.paidVideo {
-            openVideoAction?(video)
+            if let openVideoAction {
+                StartupTapMeasurementLedger.shared.begin(bvid: video.bvid, cid: video.cid, source: "dynamicWaterfallCard")
+                openVideoAction(video)
+            }
             return
         }
         if let liveRoom = display.liveRoom {

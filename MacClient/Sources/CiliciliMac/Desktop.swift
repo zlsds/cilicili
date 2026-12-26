@@ -7,13 +7,25 @@ import QuartzCore
 
 // Native adapter around the exact shared 1095 planner and classifier. Evidence writes
 // are returned to the calling account/generation owner; no detached task changes health.
-private struct MacAudioPrecheckResult:Sendable{let outcome:MPVAudioStartupPrecheck.Outcome;let transportFailures:[String:String];let candidates:MacAudioCandidateDiagnostics.Summary}
+private struct MacAudioPrecheckResult:Sendable{let outcome:MPVAudioStartupPrecheck.Outcome;let transportFailures:[String:String];let candidates:MacAudioCandidateDiagnostics.Summary;let confirmedFailedURLs:Set<URL>}
 private final class MacAudioPrecheckEvidence:@unchecked Sendable{
     private let lock=NSLock();private var failures=[String:String]()
-    private var observations=[URL:MacAudioCandidateDiagnostics.ProbeState]()
-    func begin(_ url:URL){lock.withLock{observations[url] = .pendingAtSnapshot}}
-    func finish(_ url:URL,_ disposition:MPVAudioStartupPrecheck.ProbeDisposition){lock.withLock{observations[url] = MacAudioCandidateDiagnostics.state(disposition)}}
-    func observed()->[URL:MacAudioCandidateDiagnostics.ProbeState]{lock.withLock{observations}}
+    // ONE raw probe disposition map per precheck attempt, fed by the single probe callback.
+    // Pending entries exist only for diagnostics; they never count as confirmed failures.
+    private enum Observation{
+        case pending,finished(MPVAudioStartupPrecheck.ProbeDisposition)
+        var diagnosticState:MacAudioCandidateDiagnostics.ProbeState{
+            switch self{case .pending:return .pendingAtSnapshot;case .finished(let disposition):return MacAudioCandidateDiagnostics.state(disposition)}
+        }
+        var isConfirmedFailure:Bool{
+            if case .finished(let disposition)=self{return MacAudioRefreshFailureEvidence.isConfirmedProbeFailure(disposition)};return false
+        }
+    }
+    private var observations=[URL:Observation]()
+    func begin(_ url:URL){lock.withLock{observations[url] = .pending}}
+    func finish(_ url:URL,_ disposition:MPVAudioStartupPrecheck.ProbeDisposition){lock.withLock{observations[url] = .finished(disposition)}}
+    func observed()->[URL:MacAudioCandidateDiagnostics.ProbeState]{lock.withLock{observations.mapValues(\.diagnosticState)}}
+    func confirmedFailures()->Set<URL>{lock.withLock{Set(observations.compactMap{$0.value.isConfirmedFailure ? $0.key:nil})}}
     func record(_ host:String,_ reason:String){lock.withLock{failures[host]=reason}}
     func snapshot()->[String:String]{lock.withLock{failures}}
 }
@@ -40,7 +52,7 @@ private enum MacAudioPrecheckAdapter{
         },onTransportFailure:{host,reason in evidence.record(host,reason)})
         let candidates=MacAudioCandidateDiagnostics.summarize(runnable:plan.audioCandidates,knownFailed:plan.knownFailedAudioCandidates,
             observations:evidence.observed(),selected:outcome.deferredInitialPrimary ?? outcome.audioFiles.first,fallback:outcome.fallbackAudio ?? [])
-        return .init(outcome:outcome,transportFailures:evidence.snapshot(),candidates:candidates)
+        return .init(outcome:outcome,transportFailures:evidence.snapshot(),candidates:candidates,confirmedFailedURLs:evidence.confirmedFailures())
     }
 }
 // Redacted playback diagnostics sidecar (zero URLs, cookies, tokens, or account IDs).
@@ -233,6 +245,10 @@ enum MacPlaybackDiagLogger{
     private weak var nativeSurface:MacMPVMetalHostView?
     private var pendingNativeURL:URL?
     private var audioPrecheckTask:Task<MacAudioPrecheckResult,Never>?
+    private var audioRecoveryRefreshTask: Task<Void,Never>?
+    private var audioRecoveryFailedURLs = Set<URL>()
+    private var audioRecoveryRefreshAttempts = 0
+    private var audioRecoveryCDNConfiguration:MacAudioRecoveryCDNConfiguration?
     private var audioLaunchTask:Task<Void,Never>?
     private var activeBackupProbeLease:MPVAudioStartupPrecheck.BackupProbeLease?
     private var nativeResumeTime:Double=0
@@ -301,6 +317,8 @@ enum MacPlaybackDiagLogger{
                         self.manualRestoreControls=restore;self.manualRenditionTrace=trace
                         self.recoveryCoordinator.reset();self.routeRetryBudget.resetForExplicitUserChange();self.chainFailedVideoURLMemory.clear()
                         self.confirmedUnplayableVideoURLs.removeAll();self.recoveryAttemptCount=0
+                        self.audioRecoveryRefreshTask?.cancel();self.audioRecoveryRefreshTask=nil
+                        self.audioRecoveryFailedURLs.removeAll();self.audioRecoveryRefreshAttempts=0;self.audioRecoveryCDNConfiguration=nil
                         self.restartMilliseconds=nil;self.rawRestartMilliseconds=nil;self.drawableMilliseconds=nil
                         self.fileLoadedMilliseconds=nil;self.audioReadyMilliseconds=nil;self.playbackIssue=nil
                         self.activePlan=next;self.pendingNativeURL=url;self.selectedRoute = .selected(url:url)
@@ -368,8 +386,19 @@ enum MacPlaybackDiagLogger{
         disposeActiveBackupProbeLease()
         relayStartTask?.cancel();relayStartTask=nil;audioPrecheckTask?.cancel();audioPrecheckTask=nil;audioLaunchTask?.cancel();audioLaunchTask=nil;nativeRelay?.stop();nativeRelay=nil
     }
+    // A surface may attach after refresh finished; revalidate again at actual start.
+    private func validateAudioRecoveryCDN()->Bool{
+        guard let configuration=audioRecoveryCDNConfiguration else{return true}
+        guard configuration.permits(.current()) else{
+            invalidateStartupTap("audioRefreshCDNChanged");nativeGeneration=nil;pendingNativeURL=nil
+            stopRelay();ready=false;loadingPlayback=false;playbackIssue=CatalogError.changedScope.localizedDescription
+            return false
+        }
+        return true
+    }
     private func startNativeIfReady(){
-        guard !manualCapturePending,!surfaceReplacementPending else { return }
+        guard audioRecoveryRefreshTask==nil,!manualCapturePending,!surfaceReplacementPending else { return }
+        guard validateAudioRecoveryCDN() else { return }
         if nativeGeneration != nil {
             submitPreparedNativeIfReady()
             return
@@ -499,6 +528,7 @@ enum MacPlaybackDiagLogger{
                     result.outcome.backupProbeLease?.dispose()
                     self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;self.stopRelay();return
                 }
+                self.audioRecoveryFailedURLs.formUnion(MacAudioRefreshFailureEvidence.eligibleFailures(result.confirmedFailedURLs,declared:plan.audioCandidates))
                 audioPrecheckMilliseconds=result.outcome.elapsedMs
                 let selectionLabel=result.outcome.allConfirmedUnavailable ? "exhausted" : (result.outcome.deferredInitialPrimary != nil ? "deferredInitialPrimary" : (result.outcome.audioFiles.isEmpty ? "deferred" : (result.outcome.lastFailureReason=="initializerUnconfirmedLegacySync" ? "legacySync":"sync")))
                 var fields=result.candidates.payload
@@ -515,7 +545,8 @@ enum MacPlaybackDiagLogger{
                 let fallback=(result.outcome.fallbackAudio ?? []).compactMap(URL.init(string:))
                 guard !result.outcome.allConfirmedUnavailable,deferredPrimary != nil || audio != nil || !fallback.isEmpty else{
                     result.outcome.backupProbeLease?.dispose()
-                    self.loadingPlayback=false;self.ready=false;self.nativeStage="音频不可用";self.playbackIssue=DASHAudioRecovery.exhausted;self.stopRelay();return
+                    self.handleExternalAudioExhaustion(plan:plan,mediaID:mediaID,attempt:attempt)
+                    return
                 }
                 self.activeBackupProbeLease=result.outcome.backupProbeLease
                 // Preserve non-nil fallback sentinel even for a single playable primary: decoded audio must be verified.
@@ -544,7 +575,7 @@ enum MacPlaybackDiagLogger{
         }
     }
     private func submitPreparedNativeIfReady(){
-        guard !manualCapturePending,!surfaceReplacementPending,let attempt=nativeGeneration,
+        guard audioRecoveryRefreshTask==nil,!manualCapturePending,!surfaceReplacementPending,let attempt=nativeGeneration,
               let view=nativeSurface,view.window != nil else { return }
         let rect=view.convertToBacking(view.bounds)
         guard MacMPVMetalHostView.pixelSize(width:rect.width,height:rect.height) != nil,
@@ -557,7 +588,61 @@ enum MacPlaybackDiagLogger{
         launchNativeEngine(url:launch.url,relay:launch.relay,view:view,mediaID:launch.mediaID,attempt:launch.attempt,
             audio:launch.audio,fallback:launch.fallback,deferredInitialPrimary:launch.deferredPrimary,backupProbeLease:launch.lease)
     }
+    private func handleExternalAudioExhaustion(plan:MacDeclaredPlaybackPlan,mediaID:UUID,attempt:UUID){
+        guard generation==mediaID,nativeGeneration==attempt else{return}
+        let movie=current,cid=currentCID
+        let exact=MacRenditionKey(plan.variant)
+        let cdnConfiguration=MacAudioRecoveryCDNConfiguration.current()
+        let eligible=MacAudioRefreshRecoveryBudget.allows(attempts:audioRecoveryRefreshAttempts,
+            isLoading:audioRecoveryRefreshTask != nil,current:catalog.isCurrent(plan),
+            automatic:cdnConfiguration.isAutomatic,networkUnavailable:NetworkPathSnapshot.shared.networkUnavailable == true,
+            hasExactRepresentation:exact != nil && movie != nil && cid != nil && plan.manualManifest != nil)
+        let decision=MacMPVRecoveryPolicy.recoveryDecision(
+            message:DASHAudioRecovery.exhausted,reason:MacMPVRecoveryPolicy.externalAudioExhaustedReason(),
+            failedVariantID:plan.variant.id,selectedVariantID:activePlan?.variant.id,hasFallbackVariant:false,
+            playURLIsLoading:audioRecoveryRefreshTask != nil,recoveryAttemptCount:audioRecoveryRefreshAttempts,
+            maxRecoveryReloadAttempts:1,isPlaybackInvalidatedForNavigation:false,hasPendingNavigationInterruption:false,
+            canRequestBoundedPlayURLRefresh:eligible,coordinator:&recoveryCoordinator)
+        guard decision.shouldHandleFailure else{return}
+        MacPlaybackDiagLogger.write(["event":"audioExhausted","bvid":movie?.bvid ?? "local",
+            "videoHost":selectedRoute?.displayText ?? "unknown","audioSwitchCount":audioSwitchCount])
+        if decision.action == .reloadPlayURL, let movie,let cid,exact != nil {
+            // Reserve the single budget synchronously, before any suspension.
+            audioRecoveryRefreshAttempts += 1
+            let excluded=audioRecoveryFailedURLs
+            let priorRate=speed,priorVolume=volume
+            nativeGeneration=nil;pendingNativeURL=nil
+            stopRelay();ready=false;loadingPlayback=true;playbackIssue=nil
+            nativeStage="音频线路失败，刷新同画质播放地址"
+            MacPlaybackDiagLogger.write(["event":"audioRefreshRequested","bvid":movie.bvid,"cid":cid,"attempt":audioRecoveryRefreshAttempts])
+            audioRecoveryRefreshTask=Task{@MainActor [weak self] in
+                guard let self else{return}
+                do{
+                    let next=try await self.catalog.freshAudioRecoveryPlan(movie:movie,cid:cid,original:plan,excludedAudioURLs:excluded,cdnConfiguration:cdnConfiguration)
+                    try Task.checkCancellation()
+                    guard self.generation==mediaID,self.current?.bvid==movie.bvid,self.currentCID==cid,
+                          self.catalog.isCurrent(next),cdnConfiguration.permits(.current()),self.activePlan?.variant.id==plan.variant.id,
+                          let url=next.videoCandidates.first else{throw CatalogError.changedScope}
+                    self.audioRecoveryRefreshTask=nil;self.audioRecoveryCDNConfiguration=cdnConfiguration
+                    self.activePlan=next;self.pendingNativeURL=url;self.selectedRoute = .selected(url:url)
+                    self.manualRestoreControls=(rate:priorRate,volume:priorVolume)
+                    MacPlaybackDiagLogger.write(["event":"audioRefreshCommitted","bvid":movie.bvid,"cid":cid,"attempt":self.audioRecoveryRefreshAttempts])
+                    self.startNativeIfReady()
+                }catch{
+                    guard !Task.isCancelled,self.generation==mediaID,self.current?.bvid==movie.bvid,self.currentCID==cid else{return}
+                    self.audioRecoveryRefreshTask=nil;self.invalidateStartupTap("audioRefreshFailed")
+                    self.ready=false;self.loadingPlayback=false;self.nativeStage="独立音频不可用";self.playbackIssue=DASHAudioRecovery.exhausted
+                    MacPlaybackDiagLogger.write(["event":"audioRefreshFailed","bvid":movie.bvid,"cid":cid,"attempt":self.audioRecoveryRefreshAttempts])
+                }
+            }
+            return
+        }
+        invalidateStartupTap("audioExhausted");ready=false;loadingPlayback=false;nativeStage="独立音频不可用"
+        playbackIssue=DASHAudioRecovery.exhausted;nativeGeneration=nil;pendingNativeURL=nil;stopRelay()
+    }
+
     private func launchNativeEngine(url:URL,relay:MPVStableVideoRangeRelay?,view:MacMPVMetalHostView,mediaID:UUID,attempt:UUID,audio:URL?,fallback:[URL]?,deferredInitialPrimary:URL?,backupProbeLease:MPVAudioStartupPrecheck.BackupProbeLease?){
+        guard validateAudioRecoveryCDN() else{backupProbeLease?.dispose();return}
         mpvSubmitClock=CACurrentMediaTime();view.metalLayer.clear();controlsPending=false
         startupStage("loadSubmittedMs")
         selectedAudioHost=(deferredInitialPrimary ?? audio)?.host
@@ -632,26 +717,12 @@ enum MacPlaybackDiagLogger{
                 case .audioFailed(let host,let reason):
                     MacPlaybackDiagLogger.write(["event":"audioFailed","bvid":self.current?.bvid ?? "local","audioHost":MPVStableVideoRangeRelay.strictCDNHostLabel(for:host),"reason":reason])
                     if let plan=self.activePlan,plan.scope.isCurrent(),!plan.scope.isUnknown{MPVExternalAudioHostAvoidance.shared.markAvoided(host:host,scope:plan.scope,reason:reason)}
-                case .audioExhausted:
-                    self.invalidateStartupTap("audioExhausted")
-                    if let plan=self.activePlan{
-                        let decision=MacMPVRecoveryPolicy.recoveryDecision(
-                            message:DASHAudioRecovery.exhausted,
-                            reason:MacMPVRecoveryPolicy.externalAudioExhaustedReason(),
-                            failedVariantID:plan.variant.id,
-                            selectedVariantID:plan.variant.id,
-                            hasFallbackVariant:false,
-                            playURLIsLoading:false,
-                            recoveryAttemptCount:self.recoveryAttemptCount,
-                            maxRecoveryReloadAttempts:self.maxRecoveryReloadAttempts,
-                            isPlaybackInvalidatedForNavigation:false,
-                            hasPendingNavigationInterruption:false,
-                            canRequestBoundedPlayURLRefresh:false,
-                            coordinator:&self.recoveryCoordinator)
-                        assert(!decision.shouldMarkFailedVariant && !decision.shouldRefreshCDN)
-                    }
-                    MacPlaybackDiagLogger.write(["event":"audioExhausted","bvid":self.current?.bvid ?? "local","videoHost":self.selectedRoute?.displayText ?? "unknown","audioSwitchCount":self.audioSwitchCount])
-                    self.ready=false;self.loadingPlayback=false;self.nativeStage="独立音频不可用";self.playbackIssue=DASHAudioRecovery.exhausted;self.stopRelay()
+                case .audioExhausted(let failedURLs):
+                    guard let exhaustedPlan=self.activePlan else{return}
+                    // Atomically consume the terminal attempt's immutable evidence;
+                    // independent per-route MainActor callbacks may arrive out of order.
+                    self.audioRecoveryFailedURLs.formUnion(MacAudioRefreshFailureEvidence.eligibleFailures(failedURLs,declared:exhaustedPlan.audioCandidates))
+                    self.handleExternalAudioExhaustion(plan:exhaustedPlan,mediaID:mediaID,attempt:resultID)
                 case .failed(let code,let reason):
                     let activeVariantID=self.activePlan?.variant.id ?? "local"
                     let decision=MacMPVRecoveryPolicy.recoveryDecision(
@@ -1134,6 +1205,7 @@ enum MacPlaybackDiagLogger{
         }
         if !preservingPlayerFullscreen { exitPlayerFullscreen() }
 #if canImport(Libmpv)
+        audioRecoveryRefreshTask?.cancel();audioRecoveryRefreshTask=nil;audioRecoveryFailedURLs.removeAll();audioRecoveryRefreshAttempts=0;audioRecoveryCDNConfiguration=nil
         manualSwitchTask?.cancel();manualSwitchTask=nil;manualRenditionTrace=nil;manualCapturePending=false;manualSwitchPending=false;manualRestoreControls=nil;manualVariantIssue=nil
         let closingID=generation
         let closingHistoryScope=historyWriteScope

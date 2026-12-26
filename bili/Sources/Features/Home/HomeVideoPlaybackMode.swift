@@ -174,7 +174,11 @@ nonisolated enum HomePortraitPlaybackPolicy {
         pending = nil
         return true
     }
-    func cancel() { pending = nil }
+    @discardableResult func cancel() -> Bool {
+        let hadPending = pending != nil
+        pending = nil
+        return hadPending
+    }
 }
 
 /// The portrait player reads the loaded recommendations and never pages the home feed: its own stream continues

@@ -111,3 +111,67 @@ nonisolated enum SharedWBIRefreshPolicy {
             epoch: epoch, lastEpoch: lastEpoch, lastRefresh: lastRefresh, now: now, cooldown: cooldown)
     }
 }
+
+/// A speculative seed is only a request hint. It must never select the played CID.
+nonisolated enum SharedStartupSeedCID {
+    static let maximumSpeculativeJoinNanoseconds: UInt64 = 350_000_000
+    static func requestHint(bvid: String, seedCID: Int?, selectedCID: Int?) -> Int? {
+        guard BiliVideoID.extractBVID(from: bvid) == bvid,
+              let seedCID, seedCID > 0,
+              selectedCID.map({ $0 == seedCID }) ?? true else { return nil }
+        return seedCID
+    }
+    static func canConsume(hint: Int?, bvid: String, authoritativeBVID: String?, authoritativeCID: Int) -> Bool {
+        hint != nil && hint == authoritativeCID && authoritativeBVID == bvid
+    }
+}
+
+nonisolated final class RootPlaybackDemandFence: @unchecked Sendable {
+    struct Identity: Equatable, Sendable {
+        let bvid: String
+        let cid: Int?
+        let accountScope: String
+        let quality: Int?
+        let cdnKey: String
+    }
+    struct Lease: Sendable {
+        fileprivate let fence: RootPlaybackDemandFence
+        fileprivate let generation: UInt64
+        // The closure must be synchronous: no waiting for another actor while holding this lock.
+        @discardableResult func performIfCurrent(_ body: () -> Void) -> Bool {
+            fence.lock.withLock {
+                guard fence.generation == generation, fence.current != nil, !Task.isCancelled else { return false }
+                body()
+                return true
+            }
+        }
+    }
+    struct Admission: Sendable {
+        let lease: Lease
+        let isNew: Bool
+    }
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var current: Identity?
+    private var lastAccepted: Date?
+
+    func begin(_ identity: Identity, now: Date = Date()) -> Admission {
+        lock.withLock {
+            if current == identity, let lastAccepted, now.timeIntervalSince(lastAccepted) >= 0,
+                now.timeIntervalSince(lastAccepted) < 1.2 {
+                return Admission(lease: Lease(fence: self, generation: generation), isNew: false)
+            }
+            generation &+= 1
+            current = identity
+            lastAccepted = now
+            return Admission(lease: Lease(fence: self, generation: generation), isNew: true)
+        }
+    }
+    func invalidate() {
+        lock.withLock {
+            generation &+= 1
+            current = nil
+            lastAccepted = nil
+        }
+    }
+}

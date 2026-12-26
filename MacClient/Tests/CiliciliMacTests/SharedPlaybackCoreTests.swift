@@ -6,6 +6,56 @@ final class SharedPlaybackCoreTests: XCTestCase {
     private typealias Refresh = SharedPlaybackRefreshPolicy
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
+    func testStartupSeedRequiresExactBVAndAuthoritativeCID() {
+        let bv = "BV17x411w7KC"
+        XCTAssertEqual(SharedStartupSeedCID.requestHint(bvid: bv, seedCID: 42, selectedCID: nil), 42)
+        XCTAssertEqual(SharedStartupSeedCID.requestHint(bvid: bv, seedCID: 42, selectedCID: 42), 42)
+        XCTAssertNil(SharedStartupSeedCID.requestHint(bvid: bv, seedCID: 42, selectedCID: 43))
+        XCTAssertNil(SharedStartupSeedCID.requestHint(bvid: bv, seedCID: 0, selectedCID: nil))
+        XCTAssertNil(SharedStartupSeedCID.requestHint(bvid: "https://www.bilibili.com/video/" + bv, seedCID: 42, selectedCID: nil))
+        XCTAssertTrue(SharedStartupSeedCID.canConsume(hint: 42, bvid: bv, authoritativeBVID: bv, authoritativeCID: 42))
+        XCTAssertFalse(SharedStartupSeedCID.canConsume(hint: 42, bvid: bv, authoritativeBVID: bv, authoritativeCID: 43))
+        XCTAssertFalse(SharedStartupSeedCID.canConsume(hint: 42, bvid: bv, authoritativeBVID: nil, authoritativeCID: 42))
+        XCTAssertFalse(SharedStartupSeedCID.canConsume(hint: 42, bvid: bv, authoritativeBVID: "BV1J7UXzHEmh", authoritativeCID: 42))
+        XCTAssertEqual(SharedStartupSeedCID.maximumSpeculativeJoinNanoseconds, 350_000_000)
+    }
+
+    func testLatestRootDemandRejectsReorderedAdmissionsAndTabCancellation() {
+        let fence = RootPlaybackDemandFence()
+        func identity(_ bv: String, scope: String = "acct") -> RootPlaybackDemandFence.Identity {
+            .init(bvid: bv, cid: 42, accountScope: scope, quality: 112, cdnKey: "automatic")
+        }
+        let a = identity("BV17x411w7KC"), b = identity("BV1J7UXzHEmh")
+        let tapA = fence.begin(a, now: now)
+        let tapB = fence.begin(b, now: now.addingTimeInterval(0.1))
+        var enqueued = [String]()
+        XCTAssertTrue(tapA.isNew)
+        XCTAssertTrue(tapB.isNew)
+        XCTAssertTrue(tapB.lease.performIfCurrent { enqueued.append("B") })
+        XCTAssertFalse(tapA.lease.performIfCurrent { enqueued.append("stale A") })
+        let duplicateB = fence.begin(b, now: now.addingTimeInterval(0.2))
+        XCTAssertFalse(duplicateB.isNew)
+        XCTAssertTrue(tapB.lease.performIfCurrent { enqueued.append("B detail continuation") })
+        let returnA = fence.begin(a, now: now.addingTimeInterval(0.3))
+        XCTAssertTrue(returnA.isNew)
+        XCTAssertFalse(tapB.lease.performIfCurrent { enqueued.append("stale B") })
+        XCTAssertTrue(returnA.lease.performIfCurrent { enqueued.append("A new") })
+        let switchAccount = fence.begin(identity(a.bvid, scope: "other"), now: now.addingTimeInterval(0.4))
+        XCTAssertTrue(switchAccount.isNew)
+        XCTAssertFalse(returnA.lease.performIfCurrent { enqueued.append("old account") })
+        fence.invalidate()
+        XCTAssertFalse(switchAccount.lease.performIfCurrent { enqueued.append("stale after tab switch") })
+        XCTAssertEqual(enqueued, ["B", "B detail continuation", "A new"])
+    }
+
+    func testStartupMovieProjectionKeepsCIDAndOldSnapshotsDecode() throws {
+        let data = Data(#"{"bvid":"BV17x411w7KC","title":"sample","cid":42}"#.utf8)
+        let video = try JSONDecoder.bili.decode(VideoItem.self, from: data)
+        XCTAssertEqual(Movie(video).startupCID, 42)
+        let old = try JSONDecoder.bili.decode(Movie.self, from: Data(#"{"bvid":"BV17x411w7KC","title":"sample"}"#.utf8))
+        XCTAssertNil(old.startupCID)
+    }
+
     private func key(
         contentMID: Int = 1, contentVersion: Int = 3, playbackMID: Int = 2, playbackVersion: Int = 4,
         accountGeneration: UInt64 = 1, networkGeneration: UInt64 = 7, bvid: String = "BV1",

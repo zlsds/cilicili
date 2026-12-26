@@ -233,6 +233,23 @@ actor VideoPreloadCenter {
         defaultTargetPreferredQuality = targetPreferredQuality ?? preferredQuality
     }
 
+    func admitRootPlaybackDemand(_ video: VideoItem, api: BiliAPIClient, preferredQuality: Int?,
+        cdnPreference: PlaybackCDNPreference, historyRequest: CloudHistoryReadRequest?,
+        accountScope: String, lease: RootPlaybackDemandFence.Lease) {
+        lease.performIfCurrent {
+            guard admissionScope(for: accountScope, cdnPreference: cdnPreference) != nil else { return }
+            updatePlaybackPreferences(preferredQuality: preferredQuality, cdnPreference: cdnPreference,
+                expectedAccountScope: accountScope)
+            prioritizePlayback(for: video, expectedAccountScope: accountScope, rootDemandLease: lease)
+            if let historyRequest, let aid = video.aid, aid > 0 {
+                prefetchCloudHistoryProgress(aid: aid, request: historyRequest, api: api)
+            }
+            preloadPlayInfo(video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
+                priority: .userInitiated, warmsMedia: true, mediaWarmupMode: .full, mediaWarmupDelay: 0,
+                preloadSource: "manual", expectedAccountScope: accountScope, rootDemandLease: lease)
+        }
+    }
+
     // A visible/pressed card is speculative until navigation is committed. It may
     // share metadata and PlayURL work, but cannot promote a player, fetch media,
     // or cancel the demand owner's work. One ordinary candidate at a time.
@@ -329,7 +346,7 @@ actor VideoPreloadCenter {
         priority: TaskPriority = .utility, warmsMedia: Bool = false,
         mediaWarmupMode: VideoPreloadMediaWarmupMode = .full, mediaWarmupDelay: TimeInterval = 0,
         relatedPrefetchID: String? = nil, preloadSource: String = "other",
-        expectedAccountScope: String? = nil) {
+        expectedAccountScope: String? = nil, rootDemandLease: RootPlaybackDemandFence.Lease? = nil) {
         guard !Task.isCancelled else { return }
         guard admissionScope(for: expectedAccountScope, cdnPreference: cdnPreference) != nil else {
             PlayerMetricsLog.logger.info(
@@ -374,7 +391,8 @@ actor VideoPreloadCenter {
             preloadDetailAndPlayback(video, api: api, preferredQuality: effectivePreferredQuality,
                 targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference,
                 warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay,
-                priority: priority, preloadSource: preloadSource, expectedAccountScope: expectedAccountScope)
+                priority: priority, preloadSource: preloadSource, expectedAccountScope: expectedAccountScope,
+                rootDemandLease: rootDemandLease)
             return
         }
         preloadPlayURL(bvid: video.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality,
@@ -684,7 +702,7 @@ actor VideoPreloadCenter {
         targetPreferredQuality: Int? = nil, cdnPreference: PlaybackCDNPreference? = nil, warmsMedia: Bool = true,
         mediaWarmupMode: VideoPreloadMediaWarmupMode = .full, mediaWarmupDelay: TimeInterval = 1.25,
         priority: TaskPriority = .utility, preloadSource: String = "other",
-        expectedAccountScope: String? = nil) {
+        expectedAccountScope: String? = nil, rootDemandLease: RootPlaybackDemandFence.Lease? = nil) {
         guard !Task.isCancelled, shouldAllowPreload(bvid: video.bvid, priority: priority) else { return }
         guard let scope = admissionScope(for: expectedAccountScope, cdnPreference: cdnPreference) else { return }
         let effectivePreferredQuality = Self.effectiveStartupQuality(preferredQuality ?? defaultPreferredQuality)
@@ -714,7 +732,8 @@ actor VideoPreloadCenter {
             preloadPlayURLAfterDetail(detailTask, api: api, preferredQuality: effectivePreferredQuality,
                 targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference,
                 warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay,
-                priority: priority, preloadSource: preloadSource, expectedAccountScope: expectedAccountScope)
+                priority: priority, preloadSource: preloadSource, expectedAccountScope: expectedAccountScope,
+                rootDemandLease: rootDemandLease)
             return
         }
         detailTaskUserInitiatedFlags[video.bvid] = priority == .userInitiated
@@ -731,12 +750,15 @@ actor VideoPreloadCenter {
                 if let cid = detail.cid ?? detail.pages?.first?.cid {
                     // Resolve CID from metadata before starting PlayURL. Its CID-bound API
                     // pipeline already hedges/falls back to the webpage when WBI cannot play.
-                    self.preloadPlayURL(
-                        bvid: detail.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality,
-                        targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference,
-                        api: api, warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode,
-                        mediaWarmupDelay: mediaWarmupDelay, priority: priority, preloadSource: preloadSource,
-                        expectedAccountScope: expectedAccountScope)
+                    let enqueue = {
+                        self.preloadPlayURL(
+                            bvid: detail.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality,
+                            targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference,
+                            api: api, warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode,
+                            mediaWarmupDelay: mediaWarmupDelay, priority: priority, preloadSource: preloadSource,
+                            expectedAccountScope: expectedAccountScope)
+                    }
+                    if let rootDemandLease { rootDemandLease.performIfCurrent(enqueue) } else { enqueue() }
                 }
                 return detail
             } catch {
@@ -748,16 +770,20 @@ actor VideoPreloadCenter {
     private func preloadPlayURLAfterDetail(_ detailTask: Task<VideoItem, Error>, api: BiliAPIClient,
         preferredQuality: Int?, targetPreferredQuality: Int?, cdnPreference: PlaybackCDNPreference?, warmsMedia: Bool,
         mediaWarmupMode: VideoPreloadMediaWarmupMode, mediaWarmupDelay: TimeInterval, priority: TaskPriority,
-        preloadSource: String = "other", expectedAccountScope: String? = nil) {
+        preloadSource: String = "other", expectedAccountScope: String? = nil,
+        rootDemandLease: RootPlaybackDemandFence.Lease? = nil) {
         let scope = currentScopeToken()
         Task(priority: priority) {
             do {
                 let detail = try await detailTask.value
                 guard self.validatedScope(scope) != nil, let cid = detail.cid ?? detail.pages?.first?.cid else { return }
-                self.preloadPlayURL(bvid: detail.bvid, cid: cid, page: nil, preferredQuality: preferredQuality,
-                    targetPreferredQuality: targetPreferredQuality, cdnPreference: cdnPreference, api: api,
-                    warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay,
-                    priority: priority, preloadSource: preloadSource, expectedAccountScope: expectedAccountScope)
+                let enqueue = {
+                    self.preloadPlayURL(bvid: detail.bvid, cid: cid, page: nil, preferredQuality: preferredQuality,
+                        targetPreferredQuality: targetPreferredQuality, cdnPreference: cdnPreference, api: api,
+                        warmsMedia: warmsMedia, mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay,
+                        priority: priority, preloadSource: preloadSource, expectedAccountScope: expectedAccountScope)
+                }
+                if let rootDemandLease { rootDemandLease.performIfCurrent(enqueue) } else { enqueue() }
             } catch {
                 guard !Task.isCancelled else { return }
                 PlayerMetricsLog.logger.info(
@@ -1321,7 +1347,8 @@ actor VideoPreloadCenter {
         mediaWarmupTasks = mediaWarmupTasks.filter { $0.key == keepKey || $0.key.hasPrefix(keepPrefix) }
         mediaWarmupRecords = mediaWarmupRecords.filter { $0.key == keepKey || $0.key.hasPrefix(keepPrefix) }
     }
-    func prioritizePlayback(for video: VideoItem, expectedAccountScope: String? = nil) {
+    func prioritizePlayback(for video: VideoItem, expectedAccountScope: String? = nil,
+        rootDemandLease: RootPlaybackDemandFence.Lease? = nil) {
         guard !video.bvid.isEmpty, admissionScope(for: expectedAccountScope) != nil else { return }
         if let candidate = speculativeCandidate, candidate.bvid != video.bvid { cancelOrdinarySpeculation(for: candidate.bvid) }
         speculativeCandidate = nil
@@ -1335,9 +1362,9 @@ actor VideoPreloadCenter {
             finishDetail(key)
         }
         cancelMediaWarmups(except: video)
-        promoteStartupWarmupIfPossible(for: video)
+        promoteStartupWarmupIfPossible(for: video, rootDemandLease: rootDemandLease)
     }
-    private func promoteStartupWarmupIfPossible(for video: VideoItem) {
+    private func promoteStartupWarmupIfPossible(for video: VideoItem, rootDemandLease: RootPlaybackDemandFence.Lease? = nil) {
         guard let cid = video.cid else { return }
         let preferredQuality = defaultPreferredQuality
         let targetQuality = defaultTargetPreferredQuality ?? preferredQuality
@@ -1350,9 +1377,12 @@ actor VideoPreloadCenter {
         let scope = currentScopeToken()
         Task(priority: .userInitiated) { [task, bvid = video.bvid] in
             guard await task.value != nil, self.validatedScope(scope) != nil else { return }
-            self.promoteCachedStartupWarmupIfPossible(
-                bvid: bvid, cid: cid, page: nil, preferredQuality: preferredQuality,
-                targetPreferredQuality: targetQuality, cdnPreference: cdn, source: "focusPending")
+            let promote = {
+                self.promoteCachedStartupWarmupIfPossible(
+                    bvid: bvid, cid: cid, page: nil, preferredQuality: preferredQuality,
+                    targetPreferredQuality: targetQuality, cdnPreference: cdn, source: "focusPending")
+            }
+            if let rootDemandLease { rootDemandLease.performIfCurrent(promote) } else { promote() }
         }
     }
     private func promoteCachedStartupWarmupIfPossible(

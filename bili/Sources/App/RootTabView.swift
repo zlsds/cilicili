@@ -387,17 +387,22 @@ struct RootTabView: View {
                 repairSelectedTabIfNeeded(visibleTabs: tabs)
                 hostedRootTabs = tabs
             }.onChange(of: activeRootNavigationPathCount) { _, count in
-                homePortraitFeedOpenGate.cancel()
+                if homePortraitFeedOpenGate.cancel() || count == 0 {
+                    recentPlaybackPreloadGate.cancelAdmission()
+                }
                 if count == 0 {
                     repairSelectedTabIfNeeded(visibleTabs: visibleRootTabs)
                     hostedRootTabs = visibleRootTabs
                 }
             }.onChange(of: selectedTab) { oldTab, tab in
                 homePortraitFeedOpenGate.cancel()
+                recentPlaybackPreloadGate.cancelAdmission()
                 if tab != .search { isRootSearchFocused = false }
                 if tab != .mine { isMineSearchFocused = false }
                 dependencies.libraryStore.syncDynamicFeedLayoutModeOnTabSelectionChange(
                     from: oldTab, to: tab, isDynamicDetailPresented: !dynamicNavigationPath.isEmpty)
+            }.onChange(of: homePageSelection) { _, _ in
+                if homePortraitFeedOpenGate.cancel() { recentPlaybackPreloadGate.cancelAdmission() }
             }.onChange(of: rootSearchActivationRequestID) { _, _ in
                 if selectedTab == .search, searchNavigationPath.isEmpty { isRootSearchFocused = true }
             }.onChange(of: searchNavigationPath.count) { _, count in if count > 0 { isRootSearchFocused = false } }
@@ -406,7 +411,10 @@ struct RootTabView: View {
             }.onChange(of: searchViewModelHolder.viewModel?.query) { _, query in rootSearchQueryBuffer = query ?? "" }
             .onChange(of: runtimeSettings.appIconStyle) { _, style in AppIconController.apply(style) }
             .onChange(of: scenePhase) { _, phase in
-                if phase != .active { homePortraitFeedOpenGate.cancel() }
+                if phase != .active {
+                    homePortraitFeedOpenGate.cancel()
+                    recentPlaybackPreloadGate.cancelAdmission()
+                }
                 switch phase {
                 case .active:
                     refreshSystemColorScheme()
@@ -912,6 +920,7 @@ struct RootTabView: View {
     }
     func selectRootPageFromPortraitFeed(_ tab: AppTab) {
         homePortraitFeedOpenGate.cancel()
+        recentPlaybackPreloadGate.cancelAdmission()
         AppOrientationLock.restorePortrait()
         ActivePlaybackCoordinator.shared.stopActivePlayback()
         var transaction = Transaction()
@@ -1029,7 +1038,17 @@ struct RootTabView: View {
         let gate = homePortraitFeedOpenGate
         guard let token = gate.begin(video.bvid) else { return }
         let preferredQuality = dependencies.libraryStore.effectivePreferredVideoQuality
+        // At this point the card action has committed, not merely been pressed.
+        // Existing 1.2s gate coalesces the later openVideoPayload admission.
+        let admission = InAppMiniPlayerCoordinator.shared.hasRetainedSession(for: video)
+            || SystemMiniPlayerCoordinator.shared.hasRetainedSession(for: video)
+            ? nil : schedulePlaybackPreload(for: video)
+        // Retained B (or an ineligible target) opens no new demand: invalidate any stale A lease
+        // now so it cannot enqueue during the ratio wait. Retained playback itself is untouched.
+        if admission == nil { recentPlaybackPreloadGate.cancelAdmission() }
         Task { @MainActor in
+            // Wait only until the actor enqueues the chosen target. No network result is awaited here.
+            await admission?.value
             let ratio = await HomePortraitPlaybackPolicy.resolvedAspectRatio(
                 for: video, preferredQuality: preferredQuality)
             guard gate.consume(token), selectedTab == .home, homeNavigationPath.isEmpty,
@@ -1064,6 +1083,7 @@ struct RootTabView: View {
             onComplete?()
             return
         }
+        recentPlaybackPreloadGate.cancelAdmission()
         let blockedMIDs = libraryStore.blockedHomeRecommendationUPMIDs
         let filterConfiguration = libraryStore.videoRecommendationFilterConfiguration
         let api = dependencies.api
@@ -1184,6 +1204,7 @@ struct RootTabView: View {
             InAppMiniPlayerCoordinator.shared.hasRetainedSession(for: video)
             || SystemMiniPlayerCoordinator.shared.hasRetainedSession(for: video)
         if !hasRetainedMiniPlayer { beginPlaybackPreload(for: video) }
+        else { recentPlaybackPreloadGate.cancelAdmission() }
         if !activeRootNavigationPathIsEmpty, !hasRetainedMiniPlayer {
             ActivePlaybackCoordinator.shared.pauseActivePlaybackForNavigation()
         }
@@ -1211,25 +1232,24 @@ struct RootTabView: View {
         }
     }
     func beginPlaybackPreload(for video: VideoItem) {
-        guard !video.bvid.isEmpty, !video.bvid.hasPrefix("av"), !video.isPGCEpisode,
-            recentPlaybackPreloadGate.shouldBeginPreload(for: video.bvid)
-        else { return }
+        _ = schedulePlaybackPreload(for: video)
+    }
+    private func schedulePlaybackPreload(for video: VideoItem) -> Task<Void, Never>? {
+        guard !video.bvid.isEmpty, !video.bvid.hasPrefix("av"), !video.isPGCEpisode else {
+            recentPlaybackPreloadGate.cancelAdmission()
+            return nil
+        }
         let preferredQuality = dependencies.libraryStore.effectivePreferredVideoQuality
         let cdnPreference = dependencies.libraryStore.effectivePlaybackCDNPreference
         let api = dependencies.api
         let historyRequest = api.cloudHistoryReadRequest()
         let accountScope = PlaybackAccountScopeIdentity.make(libraryStore: dependencies.libraryStore, sessionStore: dependencies.sessionStore)
-        Task.detached(priority: .userInitiated) {
-            await VideoPreloadCenter.shared.updatePlaybackPreferences(
-                preferredQuality: preferredQuality, cdnPreference: cdnPreference, expectedAccountScope: accountScope)
-            await VideoPreloadCenter.shared.prioritizePlayback(for: video, expectedAccountScope: accountScope)
-            if let historyRequest, let aid = video.aid, aid > 0 {
-                await VideoPreloadCenter.shared.prefetchCloudHistoryProgress(aid: aid, request: historyRequest, api: api)
-            }
-            await VideoPreloadCenter.shared.preloadPlayInfo(
-                video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
-                priority: .userInitiated, warmsMedia: true, mediaWarmupMode: .full, mediaWarmupDelay: 0,
-                preloadSource: "manual", expectedAccountScope: accountScope)
+        let identity = RootPlaybackDemandFence.Identity(bvid: video.bvid, cid: video.cid,
+            accountScope: accountScope, quality: preferredQuality, cdnKey: cdnPreference.cacheKey)
+        return recentPlaybackPreloadGate.admit(identity: identity) { lease in
+            await VideoPreloadCenter.shared.admitRootPlaybackDemand(video, api: api,
+                preferredQuality: preferredQuality, cdnPreference: cdnPreference,
+                historyRequest: historyRequest, accountScope: accountScope, lease: lease)
         }
     }
     func restoreFromInAppMiniPlayer(_ video: VideoItem) {
@@ -1310,16 +1330,28 @@ struct RootTabView: View {
 }
 
 @MainActor final class RecentPlaybackPreloadGate {
-    private var recentTimes: [String: Date] = [:]
+    private let fence = RootPlaybackDemandFence()
+    private var pending: Task<Void, Never>?
+    // Existing standalone gate call used by fixtures: same identity only within debounce.
     func shouldBeginPreload(for bvid: String, now: Date = Date()) -> Bool {
-        if let lastPreload = recentTimes[bvid], now.timeIntervalSince(lastPreload) < 1.2 { return false }
-        recentTimes[bvid] = now
-        recentTimes = recentTimes.filter { now.timeIntervalSince($0.value) < 8 }
-        if recentTimes.count > 16 {
-            let keptKeys = Set(recentTimes.sorted { $0.value > $1.value }.prefix(16).map(\.key))
-            recentTimes = recentTimes.filter { keptKeys.contains($0.key) }
+        fence.begin(.init(bvid: bvid, cid: nil, accountScope: "", quality: nil, cdnKey: ""), now: now).isNew
+    }
+    func admit(identity: RootPlaybackDemandFence.Identity,
+        operation: @escaping @Sendable (RootPlaybackDemandFence.Lease) async -> Void) -> Task<Void, Never>? {
+        let admission = fence.begin(identity)
+        if !admission.isNew { return pending }
+        pending?.cancel()
+        let task = Task.detached(priority: .userInitiated) {
+            guard !Task.isCancelled else { return }
+            await operation(admission.lease)
         }
-        return true
+        pending = task
+        return task
+    }
+    func cancelAdmission() {
+        fence.invalidate()
+        pending?.cancel()
+        pending = nil
     }
 }
 

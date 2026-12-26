@@ -52,6 +52,7 @@
     "MacClient/Sources/CiliciliMac/SharedVideoRangeCache.swift": "bili/Sources/Utilities/SharedVideoRangeCache.swift"
   },
   "native_adapter_allowlist": {
+    "MacAudioRefreshRecovery.swift": "macOS one-shot exact-representation audio refresh adapter: exact failed-URL exclusion, single fresh budget and manual CDN snapshot guard over shared refresh policy",
     "MacFeedHeader.swift": "native SwiftUI feed header consuming shared layout and typography semantics",
     "MacLocalHistory.swift": "macOS v3 history persistence using shared account roles and history threshold",
     "MacMPVMetalHostView.swift": "AppKit/Metal surface lifecycle",
