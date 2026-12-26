@@ -213,7 +213,13 @@ struct BiliPlayerNativeControlsActionBuilder {
                 viewModel.seekAfterSliderCommit(to: progress)
                 resetPreparedScrubProgress()
                 visibilityActions.markInteraction()
-            }, onScrubCancelled: { seekPreviewModel.endScrub() }, onFineScrubScaleChanged: { scale in
+            }, onScrubCancelled: {
+                seekPreviewModel.endScrub()
+                resetPreparedScrubProgress()
+                guard !viewModel.isTerminated else { return }
+                viewModel.cancelUserScrubInteraction()
+                visibilityActions.markInteraction()
+            }, onFineScrubScaleChanged: { scale in
                 seekPreviewModel.updateFineScrubScale(scale)
             }, onTogglePlayback: {
                 guard !viewModel.isTerminated else { return }
