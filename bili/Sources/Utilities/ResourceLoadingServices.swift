@@ -167,7 +167,7 @@ nonisolated enum BiliURLSessionFactory {
     static let webUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     static let imageUserAgent = mobileUserAgent
-    static let responseCompressionHeader = "zstd, br, gzip, deflate"
+    static let responseCompressionHeader = SharedBiliImageTransport.responseCompressionHeader
     static let preconnectImageURL = URL(string: "https://i0.hdslb.com/bfs/static/jinkela/long/images/favicon.ico")!
     static let preconnectAPIURL = URL(string: "https://api.bilibili.com/")!
     static let preconnectAppAPIURL = URL(string: "https://app.bilibili.com/")!
@@ -230,16 +230,7 @@ nonisolated enum BiliURLSessionFactory {
     }
     static func makeImageSession() -> URLSession { URLSession(configuration: makeImageConfiguration()) }
     static func makeImageConfiguration() -> URLSessionConfiguration {
-        let config = URLSessionConfiguration.default
-        config.requestCachePolicy = .returnCacheDataElseLoad
-        config.urlCache = imageURLCache
-        config.httpMaximumConnectionsPerHost = 12
-        config.waitsForConnectivity = true
-        config.networkServiceType = .responsiveData
-        config.timeoutIntervalForRequest = 10
-        config.timeoutIntervalForResource = 24
-        config.httpAdditionalHeaders = imageHeaders()
-        return config
+        SharedBiliImageTransport.configuration(cache: imageURLCache)
     }
     static func makePlaybackResourceSession(delegateQueue: OperationQueue? = nil) -> URLSession {
         URLSession(
@@ -301,8 +292,7 @@ nonisolated enum BiliURLSessionFactory {
             "Accept-Encoding": responseCompressionHeader, "Cookie": cookieHeader]
     }
     static func imageHeaders() -> [String: String] {
-        ["Referer": "https://www.bilibili.com/", "User-Agent": imageUserAgent,
-            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8", "Accept-Language": "zh-CN,zh;q=0.9"]
+        SharedBiliImageTransport.headers
     }
     static func playbackHeaders(referer:String,cookieHeader:String?)->[String:String]{
         SharedPlaybackTransport.playbackHeaders(referer:referer,cookieHeader:cookieHeader)

@@ -1577,7 +1577,7 @@ nonisolated struct DynamicOriginalItem: Identifiable, Decodable, Hashable, Dynam
     let visible: Bool?
     var hasDisplayableContent: Bool {
         displayText?.isEmpty == false || DynamicTextSegment.displayText(from: textSegments)?.isEmpty == false
-            || archive != nil || live != nil || paidContent != nil || !imageItems.isEmpty
+            || archive != nil || live != nil || paidContent != nil || !imageItems.isEmpty || article != nil || pgc != nil
     }
     var containsGoodsPromotion: Bool { modules?.moduleDynamic?.containsGoodsPromotion == true }
     var containsLotteryPromotion: Bool { modules?.moduleDynamic?.containsLotteryPromotion == true }

@@ -10,9 +10,6 @@ struct MacFeedHeader: View {
     var body: some View {
         Color.clear.frame(height: 0)
             .toolbar {
-                ToolbarItem(placement: .navigation) {
-                    Text(page.rawValue).font(.headline).lineLimit(1).accessibilityAddTraits(.isHeader)
-                }
                 ToolbarItemGroup(placement: .primaryAction) {
                     if page.allowsColumnDensity, let density { MacFeedDensityMenu(density: density) }
                     MacRefreshButton(isRefreshing: isRefreshing, action: onRefresh)

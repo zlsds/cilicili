@@ -775,41 +775,49 @@ private struct MineAccountLibrarySection: View {
 }
 
 private struct MineSettingsSection: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.restrictsHomeFeedLayoutToAdaptiveGrid) private var restrictsHomeFeedLayoutToAdaptiveGrid
     @ObservedObject var libraryStore: LibraryStore
     let onOpenRoute: (MineOverlayRoute) -> Void
     var body: some View {
-        Section("体验与浏览") {
-            settingsLink(.interfaceSettings, "外观与显示", interfaceSettingsSummary, "paintpalette.fill", .blue)
-                .accessibilityIdentifier("mine.settings.interface")
-            settingsLink(.homeAndSearchSettings, "首页、动态与搜索", homeAndSearchSummary, "newspaper.fill", .pink)
-                .accessibilityIdentifier("mine.settings.homeAndSearch")
-            settingsLink(
-                .detailAndCommentSettings, "详情与评论", detailAndCommentSummary, "bubble.left.and.bubble.right.fill",
-                .purple
-            ).accessibilityIdentifier("mine.settings.detailAndComment")
-            settingsLink(.playbackSettings, "播放设置", playbackSettingsSummary, "play.rectangle.fill", .green)
-        }
-        Section("内容与隐私") {
-            settingsLink(
-                .contentFilterSettings, "内容过滤", contentFilterSummary, "line.3.horizontal.decrease.circle.fill", .orange)
-            settingsLink(.privacySettings, "隐私设置", privacySummary, "hand.raised.fill", .blue)
-        }
-        Section("存储与高级") {
-            settingsLink(.cacheSettings, "缓存管理", "查看占用并清理可重新获取的内容", "internaldrive.fill", .secondary)
-            settingsLink(.settingsBackup, "设置备份与恢复", "导出或导入不含登录凭证的本地偏好配置", "arrow.up.arrow.down.circle.fill", .teal)
-                .accessibilityIdentifier("mine.settings.backup")
-            settingsLink(.developerDiagnostics, "开发者诊断", "诊断、实验和高级播放工具", "wrench.and.screwdriver.fill", .secondary)
+        CiliSettingsSections { entry in
+            MineOverlayNavigationButton {
+                onOpenRoute(route(for: entry))
+            } label: {
+                if horizontalSizeClass == .regular {
+                    CiliSettingsEntryLabel(entry: entry, subtitle: summary(for: entry))
+                        .frame(minHeight: 44, alignment: .leading)
+                } else {
+                    SettingsNavigationRow(title: entry.title, subtitle: summary(for: entry),
+                        systemImage: entry.symbol, iconBackgroundColor: entry.color)
+                }
+            }
         }
     }
-    private func settingsLink(
-        _ route: MineOverlayRoute, _ title: String, _ subtitle: String, _ systemImage: String, _ color: Color
-    ) -> some View {
-        MineOverlayNavigationButton {
-            onOpenRoute(route)
-        } label: {
-            SettingsNavigationRow(
-                title: title, subtitle: subtitle, systemImage: systemImage, iconBackgroundColor: color)
+    private func route(for entry: CiliSettingsDestination) -> MineOverlayRoute {
+        switch entry {
+        case .interfaceSettings: .interfaceSettings
+        case .homeAndSearchSettings: .homeAndSearchSettings
+        case .detailAndCommentSettings: .detailAndCommentSettings
+        case .playbackSettings: .playbackSettings
+        case .contentFilterSettings: .contentFilterSettings
+        case .privacySettings: .privacySettings
+        case .cacheSettings: .cacheSettings
+        case .settingsBackup: .settingsBackup
+        case .developerDiagnostics: .developerDiagnostics
+        }
+    }
+    private func summary(for entry: CiliSettingsDestination) -> String {
+        switch entry {
+        case .interfaceSettings: interfaceSettingsSummary
+        case .homeAndSearchSettings: homeAndSearchSummary
+        case .detailAndCommentSettings: detailAndCommentSummary
+        case .playbackSettings: playbackSettingsSummary
+        case .contentFilterSettings: contentFilterSummary
+        case .privacySettings: privacySummary
+        case .cacheSettings: "查看占用并清理可重新获取的内容"
+        case .settingsBackup: "导出或导入不含登录凭证的本地偏好配置"
+        case .developerDiagnostics: "诊断、实验和高级播放工具"
         }
     }
     private var interfaceSettingsSummary: String {

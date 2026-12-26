@@ -567,6 +567,13 @@ enum MacPlaybackDiagLogger{
         #endif
     }
     func reloadHistory(){history=localHistory.entries}
+    private func filteredDynamicPage(_ feed: DynamicFeedData) -> [DynamicFeedItem] {
+        DynamicFeedSharedPolicy.filtered((feed.items ?? []).filter(DynamicFeedSharedPolicy.isDisplayable),
+            blocksAds: UserDefaults.standard.object(forKey: CiliDynamicFilterStorage.ads) as? Bool ?? true,
+            blocksGoods: UserDefaults.standard.object(forKey: CiliDynamicFilterStorage.goods) as? Bool ?? true,
+            blocksCharging: UserDefaults.standard.bool(forKey: CiliDynamicFilterStorage.charging),
+            blockedKeywords: UserDefaults.standard.stringArray(forKey: CiliDynamicFilterStorage.keywords) ?? [])
+    }
     func refresh(append:Bool=false) async {
         let section=self.section
         if append && (loading || !canLoadMore){return}
@@ -619,7 +626,7 @@ enum MacPlaybackDiagLogger{
                 #if DEBUG
                 if MacDynamicRailFixture.enabled {
                     let feed = MacDynamicRailFixture.feedData(hostMID)
-                    let eligible = (feed.items ?? []).filter(DynamicFeedSharedPolicy.isDisplayable)
+                    let eligible = filteredDynamicPage(feed)
                     dynamicAllItems = eligible
                     dynamicVisibleWindow.reset()
                     dynamicVisibleWindow.appendFetched(eligible)
@@ -630,24 +637,34 @@ enum MacPlaybackDiagLogger{
                     return
                 }
                 #endif
-                let feed=try await catalog.dynamicFeed(hostMID:hostMID,offset:dynamicOffset,expectedAuth:auth)
-                try Task.checkCancellation()
-                guard listGeneration==id,self.section==section,catalog.snapshot(purpose)==auth,dynamicHostMID==hostMID else{return}
-                let eligible = (feed.items ?? []).filter(DynamicFeedSharedPolicy.isDisplayable)
-                let filtered = DynamicFeedSharedPolicy.filtered(
-                    eligible, blocksAds: false, blocksGoods: false, blocksCharging: false, blockedKeywords: [])
-                let previousIDs = Set(dynamicAllItems.map(\.id))
-                let merged = DynamicFeedSharedPolicy.uniqueAppendItems(filtered, to: append ? dynamicAllItems : [])
-                let newlyAdded = merged.filter { !previousIDs.contains($0.id) || !append }
-                dynamicAllItems = merged
+                // Advance past a page containing only filtered or duplicate posts exactly as on iPad.
+                // Commit entries and cursor together, after the last validated response.
+                let previous = append ? dynamicAllItems : []
+                let previousIDs = Set(previous.map(\.id))
+                var cursor = dynamicOffset, visited = dynamicVisitedCursors, more = false
+                var accumulated = previous
+                for _ in 0..<DynamicFeedSharedPolicy.maximumFilteredEmptyPageRequests {
+                    let feed = try await catalog.dynamicFeed(hostMID: hostMID, offset: cursor, expectedAuth: auth)
+                    try Task.checkCancellation()
+                    guard listGeneration == id, self.section == section, catalog.snapshot(purpose) == auth,
+                          dynamicHostMID == hostMID else { return }
+                    let filtered = filteredDynamicPage(feed)
+                    accumulated = DynamicFeedSharedPolicy.uniqueAppendItems(filtered, to: accumulated)
+                    let next = DynamicFeedSharedPolicy.advanceCursor(feed, visited: &visited)
+                    cursor = next.cursor.isEmpty ? nil : next.cursor
+                    more = next.hasMore
+                    if accumulated.count > previous.count || !more { break }
+                }
+                let newlyAdded = accumulated.filter { !previousIDs.contains($0.id) }
+                dynamicAllItems = accumulated
                 if !append { dynamicVisibleWindow.reset() }
                 dynamicVisibleWindow.appendFetched(newlyAdded)
                 _ = dynamicVisibleWindow.revealNext()
                 dynamicItems = dynamicVisibleWindow.visible
-                let advanced = DynamicFeedSharedPolicy.advanceCursor(feed, visited: &dynamicVisitedCursors)
-                dynamicOffset = advanced.cursor.isEmpty ? nil : advanced.cursor
-                dynamicServerHasMore = advanced.hasMore
-                canLoadMore = dynamicVisibleWindow.hasBacklog || dynamicServerHasMore
+                dynamicVisitedCursors = visited
+                dynamicOffset = cursor
+                dynamicServerHasMore = more
+                canLoadMore = dynamicVisibleWindow.hasBacklog || more
                 return
             default:return
             }
@@ -1219,15 +1236,11 @@ extension FocusedValues { var ciliWindow: CommandTarget? { get {self[WindowConte
 @main struct CiliDesktop: App {
     @StateObject var shortcuts = Shortcuts()
     var body:some Scene {
-        WindowGroup("Cilicili") { BrowserWindow().environmentObject(shortcuts) }
+        WindowGroup("") { BrowserWindow().environmentObject(shortcuts) }
           .defaultSize(width:1120,height:730)
           .commands { SidebarCommands(); DesktopCommands(shortcuts:shortcuts) }
         Settings {
-            TabView {
-                MacCommentSettings().tabItem { Label("评论", systemImage: "text.bubble") }
-                AccountSettings().tabItem {Label("账号",systemImage:"person.crop.circle")}
-                KeysSettings().tabItem {Label("快捷键",systemImage:"keyboard")}
-            }.frame(width:500,height:390).environmentObject(shortcuts)
+            MacSettingsWindow().environmentObject(shortcuts)
         }
     }
 }
@@ -1256,6 +1269,14 @@ struct DesktopCommands: Commands {
 struct BrowserWindow: View {
     @StateObject var state=WindowState()
     @AppStorage("mac.feed.density.v1") private var density=1
+    @AppStorage(CiliDynamicFilterStorage.ads) private var filterAds = true
+    @AppStorage(CiliDynamicFilterStorage.goods) private var filterGoods = true
+    @AppStorage(CiliDynamicFilterStorage.charging) private var filterCharging = false
+    private var browseTaskKey: String {
+        state.section == .dynamic
+            ? "\(state.browseFilterKey)|\(filterAds)|\(filterGoods)|\(filterCharging)"
+            : state.browseFilterKey
+    }
     @State private var didConsumeStartBVID=false
     @State private var dynamicScrollAnchor:String?
     @State private var detailTab: MacPlayerDetailTab = .overview
@@ -1278,8 +1299,8 @@ struct BrowserWindow: View {
                 .navigationSplitViewColumnWidth(min:160,ideal:205,max:260)
         } detail:{
             if state.current != nil || state.fileTitle != nil {detail}
-            else if state.section == .profile {profile}
-            else {browse}
+            else if state.section == .profile {profile.navigationTitle(state.section.rawValue)}
+            else {browse.navigationTitle(state.section.rawValue)}
         }
         .frame(minWidth:740,minHeight:490)
         .searchable(text:$state.searchText,placement:.toolbar,prompt:"搜索视频")
@@ -1289,7 +1310,7 @@ struct BrowserWindow: View {
             Button("好", role: .cancel) { state.searchResolveIssue = nil }
         } message: { Text(state.searchResolveIssue ?? "") }
         .focusedSceneValue(\.ciliWindow,CommandTarget(model:state,canSeek:state.ready,isPlayerFullscreen:state.isPlayerFullscreen))
-        .task(id:state.browseFilterKey){await state.refresh()}
+        .task(id:browseTaskKey){await state.refresh()}
         .onAppear{
             guard !didConsumeStartBVID else{return}
             let args=ProcessInfo.processInfo.arguments
@@ -1534,8 +1555,7 @@ struct BrowserWindow: View {
         let displayedPosition = state.editingSeek ? state.sliderValue : (state.gesturePreviewSeconds ?? state.position)
         return VStack(spacing: 4) {
             HStack(spacing: 8) {
-                Text(Self.clock(displayedPosition))
-                    .font(.caption.monospacedDigit()).foregroundStyle(.white).fixedSize()
+                SharedPlayerEdgeTimeLabel(text: Self.clock(displayedPosition), current: true, emphasized: true, metrics: .desktop)
                 Slider(value: Binding(get: { displayedPosition }, set: { value in
                     if state.editingSeek { state.sliderValue = value } else { state.seekAbsolute(value) }
                 }), in: 0...max(1, state.duration), onEditingChanged: { editing in
@@ -1544,15 +1564,15 @@ struct BrowserWindow: View {
                     playerChrome.activity()
                 }).controlSize(.regular).accessibilityLabel("播放进度")
                     .help("拖动进度；视频内双指横滑也可快进或后退")
-                Text(Self.clock(state.duration)).font(.caption.monospacedDigit())
-                    .foregroundStyle(.white).fixedSize()
+                SharedPlayerEdgeTimeLabel(text: Self.clock(state.duration), current: false, emphasized: false, metrics: .desktop)
             }
             .disabled(!state.ready || state.duration <= 0)
 
-            SharedPlayerTransportRow(spacing: MacPlayerChromeMetrics.spacing, height: MacPlayerChromeMetrics.rowHeight) {
-                MacPlayerGlassIcon(symbol: state.playbackPaused ? "play.fill" : "pause.fill",
-                    title: state.playbackPaused ? "播放" : "暂停") { state.togglePlayback(); playerChrome.activity() }
-                    .disabled(!state.ready)
+            SharedVideoTransportControls(metrics: .desktop, spacing: MacPlayerChromeMetrics.spacing,
+                isPlaying: !state.playbackPaused, showsPlay: true, allowsPlay: state.ready,
+                isFullscreen: state.isPlayerFullscreen, showsFullscreen: true,
+                togglePlay: { state.togglePlayback(); playerChrome.activity() },
+                toggleFullscreen: { state.togglePlayerFullscreen(); playerChrome.activity() }) {
                 MacPlayerGlassIcon(symbol: "gobackward.10", title: "后退 10 秒") { state.seek(-10); playerChrome.activity() }
                     .disabled(!state.ready)
                 MacPlayerGlassIcon(symbol: "goforward.10", title: "前进 10 秒") { state.seek(10); playerChrome.activity() }
@@ -1586,10 +1606,6 @@ struct BrowserWindow: View {
                             Text("\(Int(state.volume))%").font(.caption.monospacedDigit()).frame(width: 40)
                         }.frame(width: 220).padding(12).environment(\.colorScheme, windowColorScheme)
                     }
-                MacPlayerGlassIcon(symbol: state.isPlayerFullscreen ? "arrow.down.right.and.arrow.up.left" :
-                    "arrow.up.left.and.arrow.down.right", title: state.isPlayerFullscreen ? "退出播放器全屏" : "播放器全屏") {
-                    state.togglePlayerFullscreen(); playerChrome.activity()
-                }
             } center: { EmptyView() }
         }
         .accessibilityIdentifier("ui.mac.player.transport")
@@ -1633,10 +1649,18 @@ struct BrowserWindow: View {
             .navigationTitle("")
             .toolbar {
                 if !state.isPlayerFullscreen {
-                    ToolbarItemGroup(placement: .navigation) {
+                    ToolbarItem(placement: .navigation) {
                         Button(action: state.close) { Image(systemName: "chevron.backward") }
                             .accessibilityLabel("返回").accessibilityIdentifier("ui.mac.player.detail.back")
-                        MacVideoDetailHeading(movie: state.current, detail: state.currentDetail, fileTitle: state.fileTitle)
+                    }
+                    if #available(macOS 26, *) {
+                        ToolbarItem(placement: .navigation) {
+                            MacVideoDetailHeading(movie: state.current, detail: state.currentDetail, fileTitle: state.fileTitle)
+                        }.sharedBackgroundVisibility(.hidden)
+                    } else {
+                        ToolbarItem(placement: .navigation) {
+                            MacVideoDetailHeading(movie: state.current, detail: state.currentDetail, fileTitle: state.fileTitle)
+                        }
                     }
                 }
             }
@@ -1980,7 +2004,7 @@ struct KeysSettings: View {
             if !editor.message.isEmpty {Text(editor.message).foregroundStyle(.secondary)}
             Button("恢复默认快捷键"){shortcuts.map=KeyMap();shortcuts.save();editor.editing=nil;editor.message=""}
         }
-    }.formStyle(.grouped).frame(width:460,height:350) }
+    }.formStyle(.grouped) }
 }
 struct KeyCapture:NSViewRepresentable {
     let action:(NSEvent)->Void
@@ -2343,7 +2367,7 @@ private struct MacDynamicFeedCard: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 if let face = item.author?.face, let url = URL(string: face.normalizedBiliURL()), url.scheme == "https" {
-                    AsyncImage(url: url) { phase in
+                    MacPublicMediaImage(url: url, pixelLimit: 96) { phase in
                         if let image = phase.image { image.resizable().scaledToFill() }
                         else { Circle().fill(.quaternary) }
                     }.frame(width: 28, height: 28).clipShape(Circle())
@@ -2361,13 +2385,18 @@ private struct MacDynamicFeedCard: View {
                 }
                 Spacer(minLength: 0)
             }
-            if let text = item.displayText?.trimmedNil {
+            if let article = item.article { articleBody(article, showsCover: item.imageItems.isEmpty) }
+            if let text = item.displayText?.trimmedNil, text != item.article?.summary, text != item.article?.title {
                 Text(text).font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
             if !item.imageItems.isEmpty {
                 dynamicImages(item.imageItems)
+            }
+            otherMedia(pgc: item.pgc, live: item.live, paid: item.paidContent)
+            if item.isForward && (item.original == nil || item.original?.visible == false) {
+                DynamicForwardUnavailableView()
             }
             if let video = item.archive?.asVideoItem(author: item.author), DesktopCatalog.watchPage(Movie(video)) != nil {
                 Button { onOpenVideo(Movie(video)) } label: {
@@ -2376,18 +2405,20 @@ private struct MacDynamicFeedCard: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(video.title)
             }
-            if let original = item.original {
+            if let original = item.original, original.visible != false {
                 VStack(alignment: .leading, spacing: 8) {
                     if let origAuthor = original.author?.name, !origAuthor.isEmpty {
                         Text(origAuthor).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                     }
-                    if let origText = original.displayText?.trimmedNil {
+                    if let article = original.article { articleBody(article, showsCover: original.imageItems.isEmpty) }
+                    if let origText = original.displayText?.trimmedNil, origText != original.article?.summary, origText != original.article?.title {
                         Text(origText).font(.callout).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     if !original.imageItems.isEmpty {
                         dynamicImages(original.imageItems)
                     }
+                    otherMedia(pgc: original.pgc, live: original.live, paid: original.paidContent)
                     if let origVideo = original.archive?.asVideoItem(author: original.author),
                        DesktopCatalog.watchPage(Movie(origVideo)) != nil
                     {
@@ -2408,23 +2439,71 @@ private struct MacDynamicFeedCard: View {
         .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    @ViewBuilder private func dynamicImages(_ images: [DynamicImageItem]) -> some View {
-        let cols = max(1, SharedContentLayout.dynamicImageColumnCount(imageCount: images.count))
-        let grid = Array(repeating: GridItem(.flexible(minimum: 1), spacing: 6), count: cols)
-        LazyVGrid(columns: grid, spacing: 6) {
-            ForEach(Array(images.prefix(9).enumerated()), id: \.offset) { _, image in
-                if let url = URL(string: image.url.normalizedBiliURL()), url.scheme == "https" {
-                    Color.secondary.opacity(0.1).aspectRatio(cols == 1 ? 16/9 : 1, contentMode: .fit)
-                        .overlay {
-                            AsyncImage(url: url) { phase in
-                                if let img = phase.image { img.resizable().scaledToFill() }
-                                else { Color.clear }
-                            }
-                        }
-                        .clipped()
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                }
-            }
+    @ViewBuilder private func otherMedia(pgc: DynamicPGC?, live: DynamicLive?, paid: DynamicPaidContent?) -> some View {
+        if let pgc {
+            mediaSummary(title: pgc.title, subtitle: pgc.badgeText, cover: pgc.cover)
+        } else if let live {
+            mediaSummary(title: live.displayTitle, subtitle: live.areaName, cover: live.normalizedCoverURL)
+        } else if let paid {
+            mediaSummary(title: paid.title, subtitle: paid.subtitle ?? paid.badgeText, cover: paid.normalizedCoverURL)
         }
+    }
+    @ViewBuilder private func mediaSummary(title: String, subtitle: String?, cover: String?) -> some View {
+        Text(title).font(.headline).lineLimit(2)
+        if let subtitle, !subtitle.isEmpty { Text(subtitle).font(.subheadline).foregroundStyle(.secondary) }
+        if let cover { dynamicImages([DynamicImageItem(url: cover, width: nil, height: nil, size: nil)]) }
+    }
+    private func dynamicImages(_ images: [DynamicImageItem]) -> some View {
+        CommentImageButton(images: images, transitionScope: item.id)
+    }
+    @ViewBuilder private func articleBody(_ article: DynamicArticle, showsCover: Bool) -> some View {
+        SharedArticlePreviewText(article: article)
+        if showsCover, let cover = article.cover {
+            dynamicImages([DynamicImageItem(url: cover, width: nil, height: nil, size: nil)])
+        }
+    }
+}
+
+private enum MacPreferencesPage: Hashable {
+    case shared(CiliSettingsDestination), account, shortcuts
+}
+private struct MacSettingsWindow: View {
+    @State private var page: MacPreferencesPage? = .shared(.homeAndSearchSettings)
+    @AppStorage("mac.feed.density.v1") private var density = 1
+    @AppStorage(CiliDynamicFilterStorage.ads) private var ads = true
+    @AppStorage(CiliDynamicFilterStorage.goods) private var goods = true
+    @AppStorage(CiliDynamicFilterStorage.charging) private var charging = false
+    var body: some View {
+        NavigationSplitView {
+            List(selection: $page) {
+                CiliSettingsSections(includes: { [.homeAndSearchSettings, .detailAndCommentSettings, .contentFilterSettings].contains($0) }) { entry in
+                    CiliSettingsEntryLabel(entry: entry).tag(MacPreferencesPage.shared(entry))
+                }
+                Section("账号与本机") {
+                    Label("账号", systemImage: "person.crop.circle").tag(MacPreferencesPage.account)
+                    Label("快捷键", systemImage: "keyboard").tag(MacPreferencesPage.shortcuts)
+                }
+            }.navigationSplitViewColumnWidth(min: 165, ideal: 185, max: 235)
+        } detail: {
+            switch page {
+            case .shared(.homeAndSearchSettings):
+                Form { Section("推荐与热门") {
+                    Picker("列密度", selection: $density) {
+                        Text("宽松").tag(0); Text("标准").tag(1); Text("紧凑").tag(2)
+                    }
+                } }.formStyle(.grouped).navigationTitle(CiliSettingsDestination.homeAndSearchSettings.title)
+            case .shared(.detailAndCommentSettings):
+                MacCommentSettings().navigationTitle(CiliSettingsDestination.detailAndCommentSettings.title)
+            case .shared(.contentFilterSettings):
+                Form { Section("动态") {
+                    Toggle("屏蔽广告动态", isOn: $ads)
+                    Toggle("屏蔽带货动态", isOn: $goods)
+                    Toggle("屏蔽充电视频", isOn: $charging)
+                } }.formStyle(.grouped).navigationTitle(CiliSettingsDestination.contentFilterSettings.title)
+            case .account: Form { AccountSettings() }.formStyle(.grouped).navigationTitle("账号")
+            case .shortcuts: KeysSettings().navigationTitle("快捷键")
+            default: Text("请选择设置项目").foregroundStyle(.secondary)
+            }
+        }.frame(minWidth: 620, idealWidth: 720, minHeight: 390, idealHeight: 470)
     }
 }

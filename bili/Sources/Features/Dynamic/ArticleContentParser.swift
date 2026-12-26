@@ -727,3 +727,16 @@ nonisolated enum ArticleContentParser {
         return output
     }
 }
+
+nonisolated extension DynamicOriginalItem {
+    var article: DynamicArticle? {
+        let major = modules?.moduleDynamic?.major
+        if let explicit = major?.article { return explicit }
+        return type == "DYNAMIC_TYPE_ARTICLE" ? originalOpus : nil
+    }
+    // Native mobile navigation may open the Opus reader for a non-article;
+    // that does not make its feed presentation an article.
+    var originalOpus: DynamicArticle? {
+        modules?.moduleDynamic?.major?.opus.map { DynamicArticle(opus: $0, dynamicID: idStr) }
+    }
+}

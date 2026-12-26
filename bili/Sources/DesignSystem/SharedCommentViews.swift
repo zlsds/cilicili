@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(macOS)
+import ImageIO
+#endif
 
 enum CommentHeaderMetrics {
     static let controlMinHeight: CGFloat = 44
@@ -666,28 +669,250 @@ struct CommentImageButton: View {
 }
 
 
+struct ZoomyImagePreviewItem: Identifiable, Equatable {
+    let id: String
+    let thumbnailURL, fallbackURL, viewerURL: URL?
+    let mediaBadgeText: String?
+    let liveVideoURL: URL?
+    let aspectRatio: CGFloat?
+    let originalPixelSize: CGSize?
+    init(
+        id: String, thumbnailURL: URL? = nil, fallbackURL: URL? = nil, viewerURL: URL? = nil,
+        mediaBadgeText: String? = nil, liveVideoURL: URL? = nil, aspectRatio: CGFloat? = nil,
+        originalPixelSize: CGSize? = nil
+    ) {
+        self.id = id
+        self.thumbnailURL = thumbnailURL
+        self.fallbackURL = fallbackURL
+        self.viewerURL = viewerURL
+        self.mediaBadgeText = mediaBadgeText
+        self.liveVideoURL = liveVideoURL
+        self.aspectRatio = aspectRatio
+        self.originalPixelSize = originalPixelSize.flatMap { $0.width > 0 && $0.height > 0 ? $0 : nil }
+    }
+    private var preferredURL: URL? { viewerURL ?? fallbackURL ?? thumbnailURL }
+    var displayURL: URL? {
+        guard let preferredURL else { return nil }
+        return URL(string: preferredURL.absoluteString.biliImageOriginalURL()) ?? preferredURL
+    }
+    func loadingURL(targetPixelSize: Int, requestsOriginal: Bool = false) -> URL? {
+        guard let originalURL = displayURL else { return nil }
+        guard !requestsOriginal, !needsOriginalMedia,
+            originalPixelSize.map({ max($0.width, $0.height) > CGFloat(targetPixelSize) }) != false,
+            let host = originalURL.host?.lowercased(), host == "hdslb.com" || host.hasSuffix(".hdslb.com")
+        else { return originalURL }
+        let limit = max(targetPixelSize, 1)
+        return URL(string: originalURL.absoluteString + "@\(limit)w_\(limit)h_0e.webp") ?? originalURL
+    }
+    var resolvedAspectRatio: CGFloat? {
+        if let aspectRatio, aspectRatio > 0 { return aspectRatio }
+        guard let ratio = preferredURL?.absoluteString.biliImageURLAspectRatio, ratio > 0 else { return nil }
+        return CGFloat(ratio)
+    }
+    var isAnimatedGIF: Bool {
+        mediaBadgeText?.caseInsensitiveCompare("GIF") == .orderedSame
+            || preferredURL?.absoluteString.lowercased().contains(".gif") == true
+    }
+    var isLiveImage: Bool { mediaBadgeText?.caseInsensitiveCompare("LIVE") == .orderedSame || liveVideoURL != nil }
+    var needsOriginalMedia: Bool { isAnimatedGIF || isLiveImage }
+}
+
+struct CompactDynamicImageDisplayItem: Identifiable {
+    let id: String
+    let index: Int
+    let image: DynamicImageItem
+    let aspectRatio: CGFloat
+    var isLongImage: Bool { image.isLongImage || aspectRatio < 0.62 }
+}
+
+enum CompactDynamicImageDisplayItems {
+    static func make(from images: [DynamicImageItem], limit: Int? = nil) -> [CompactDynamicImageDisplayItem] {
+        let source = limit.map { Array(images.prefix($0)) } ?? images
+        var seenIDs = [String: Int]()
+        return source.enumerated().map { index, image in
+            let normalized = image.normalizedURL
+            let trimmed = image.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            let baseID = normalized ?? (!trimmed.isEmpty ? trimmed : "compact-image-\(index)")
+            let occurrence = seenIDs[baseID, default: 0]
+            seenIDs[baseID] = occurrence + 1
+            let ratio: CGFloat = {
+                if let width = image.width, let height = image.height, width > 0, height > 0 {
+                    return max(CGFloat(width) / CGFloat(height), 0.1)
+                }
+                if let parsed = normalized?.biliImageURLAspectRatio { return max(CGFloat(parsed), 0.1) }
+                return 1
+            }()
+            return CompactDynamicImageDisplayItem(
+                id: occurrence == 0 ? baseID : "\(baseID)#\(occurrence)", index: index, image: image, aspectRatio: ratio
+            )
+        }
+    }
+    static func previewItems(from displayItems: [CompactDynamicImageDisplayItem]) -> [ZoomyImagePreviewItem] {
+        displayItems.compactMap { item in
+            guard let normalized = item.image.normalizedURL, let url = URL(string: normalized) else { return nil }
+            return ZoomyImagePreviewItem(
+                id: item.id, fallbackURL: url,
+                viewerURL: item.image.normalizedAnimatedImageURL.flatMap(URL.init(string:)) ?? url,
+                mediaBadgeText: item.image.mediaBadgeText,
+                liveVideoURL: item.image.normalizedLiveVideoURL.flatMap(URL.init(string:)),
+                aspectRatio: item.aspectRatio, originalPixelSize: item.image.originalPixelSize)
+        }
+    }
+}
+
 #if os(macOS)
-/// AppKit image preview adapter for the existing compact comment media entry point.
-/// Images and sizing stay in the shared DynamicImageItem and mobile mosaic metrics.
+/// AppKit presentation only. Use the same URL/cache/headers as the mobile image loader
+/// rather than AsyncImage's implicit session. Never retain account credentials.
+private enum MacPublicImageStore {
+    static let session = URLSession(configuration: SharedBiliImageTransport.configuration(
+        cache: URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 0, directory: nil)))
+    static func image(at url: URL, limit: Int) async throws -> CGImage {
+        guard url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil else {
+            throw URLError(.unsupportedURL)
+        }
+        let (data, response) = try await session.data(from: url)
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+            let source = CGImageSourceCreateWithData(data as CFData, nil),
+            let result = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: limit] as CFDictionary) else { throw URLError(.cannotDecodeContentData) }
+        return result
+    }
+}
+
+struct MacPublicMediaImage<Content: View>: View {
+    let url: URL?
+    var fallback: URL? = nil
+    let pixelLimit: Int
+    @ViewBuilder let content: (AsyncImagePhase) -> Content
+    @State private var phase = AsyncImagePhase.empty
+    private struct Key: Hashable { let url, fallback: URL?; let limit: Int }
+    var body: some View {
+        content(phase).task(id: Key(url: url, fallback: fallback, limit: pixelLimit)) {
+            phase = .empty
+            do {
+                let bitmap: CGImage
+                do {
+                    guard let url else { throw URLError(.badURL) }
+                    bitmap = try await MacPublicImageStore.image(at: url, limit: pixelLimit)
+                } catch {
+                    try Task.checkCancellation()
+                    guard let fallback, fallback != url else { throw error }
+                    bitmap = try await MacPublicImageStore.image(at: fallback, limit: pixelLimit)
+                }
+                try Task.checkCancellation()
+                phase = .success(Image(decorative: bitmap, scale: 1))
+            } catch {
+                if !Task.isCancelled { phase = .failure(error) }
+            }
+        }
+    }
+}
+
+/// Same preview item identity, fallback and paging input as the mobile Zoomy viewer.
+/// Only the presentation surface differs: AppKit window sheet instead of a UIKit controller.
 private struct MacCommentImageMosaic: View {
     let images: [DynamicImageItem]
+    @State private var selected: ZoomyImagePreviewItem?
+    private var all: [ZoomyImagePreviewItem] {
+        CompactDynamicImageDisplayItems.previewItems(from: CompactDynamicImageDisplayItems.make(from: images))
+            .filter { $0.displayURL?.scheme?.lowercased() == "https" }
+    }
     var body: some View {
-        let count = min(images.count, 9)
+        let items = all
+        let count = min(items.count, 9)
         let columns = count == 1 ? 1 : count <= 4 ? 2 : 3
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: CompactDynamicImageMosaicMetrics.spacing), count: columns),
             alignment: .leading, spacing: CompactDynamicImageMosaicMetrics.spacing) {
-            ForEach(0..<count, id: \.self) { index in
-                if let raw = images[index].normalizedURL, let url = URL(string: raw), url.scheme == "https" {
-                    Link(destination: url) {
-                        AsyncImage(url: url) { phase in
-                            if let image = phase.image { image.resizable().scaledToFit() }
-                            else { Color.secondary.opacity(0.12).overlay(Image(systemName: "photo")) }
-                        }.frame(maxWidth: .infinity).frame(height: count == 1 ? 144 : 82)
-                            .clipShape(RoundedRectangle(cornerRadius: CompactDynamicImageMosaicMetrics.groupCornerRadius))
-                    }.buttonStyle(.plain).accessibilityLabel("图片 \(index + 1)")
-                }
+            ForEach(Array(items.prefix(9))) { item in
+                Button {
+                    selected = item
+                } label: {
+                    MacPublicMediaImage(url: item.loadingURL(targetPixelSize: 320), fallback: item.displayURL, pixelLimit: 320) { phase in
+                        switch phase {
+                        case .success(let image): image.resizable().scaledToFit()
+                        case .failure: Label("图片加载失败", systemImage: "exclamationmark.triangle").font(.caption)
+                        default: Color.secondary.opacity(0.12).overlay(Image(systemName: "photo"))
+                        }
+                    }.frame(maxWidth: .infinity).frame(height: count == 1 ? 144 : 82)
+                        .clipShape(RoundedRectangle(cornerRadius: CompactDynamicImageMosaicMetrics.groupCornerRadius))
+                }.buttonStyle(.plain).accessibilityLabel("查看图片")
             }
         }.frame(maxWidth: CompactDynamicImageMosaicMetrics.maxMultiImageWidth, alignment: .leading)
+        .sheet(item: $selected) { item in
+            MacCommentImageViewer(items: items, start: item)
+        }
+    }
+}
+
+private struct MacCommentImageViewer: View {
+    @Environment(\.dismiss) var dismiss
+    let items: [ZoomyImagePreviewItem]
+    let start: ZoomyImagePreviewItem
+    @State private var page = 0
+    @State private var zoom = false
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack {
+                Button { page -= 1 } label: { Image(systemName: "chevron.left") }.disabled(page == 0).accessibilityLabel("上一张")
+                Text("\(page + 1) / \(items.count)").monospacedDigit()
+                Button { page += 1 } label: { Image(systemName: "chevron.right") }.disabled(page + 1 >= items.count).accessibilityLabel("下一张")
+                Spacer()
+                Button(zoom ? "适合窗口" : "放大") { zoom.toggle() }
+                if #available(macOS 26, *) {
+                    Button("完成") { dismiss() }.buttonStyle(.glass).buttonBorderShape(.capsule).keyboardShortcut(.cancelAction)
+                } else {
+                    Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+                }
+            }
+            if items.indices.contains(page) {
+                let item = items[page]
+                GeometryReader { proxy in
+                    ScrollView([.horizontal, .vertical]) {
+                        MacPublicMediaImage(url: item.displayURL, pixelLimit: 4096) { phase in
+                            switch phase {
+                            case .success(let image): image.resizable().scaledToFit()
+                            case .failure: ContentUnavailableView("图片加载失败", systemImage: "photo")
+                            default: ProgressView()
+                            }
+                        }.frame(width: proxy.size.width * (zoom ? 2 : 1), height: proxy.size.height * (zoom ? 2 : 1))
+                    }
+                }
+            }
+        }.padding().frame(minWidth: 380, idealWidth: 640, minHeight: 280, idealHeight: 480)
+        .onAppear { page = items.firstIndex(where: { $0.id == start.id }) ?? 0 }
+        .onChange(of: page) { _, _ in zoom = false }
     }
 }
 #endif
+
+struct SharedArticlePreviewText: View {
+    let article: DynamicArticle
+    var body: some View {
+        Group {
+            Text(article.title).font(.headline).foregroundStyle(.primary).lineLimit(2)
+            if let summary = article.summary, summary != article.title {
+                Text(summary).font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
+            }
+        }
+    }
+}
+
+struct DynamicForwardUnavailableView: View {
+    private var surface: Color {
+        #if os(macOS)
+        Color(nsColor: .controlBackgroundColor)
+        #else
+        Color(.tertiarySystemGroupedBackground)
+        #endif
+    }
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.circle").font(.caption.weight(.semibold))
+            Text("原动态不可见或已删除").font(.footnote)
+        }.foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(9).background(
+            surface
+        ).clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+    }
+}

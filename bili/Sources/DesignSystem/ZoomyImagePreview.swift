@@ -2,54 +2,6 @@ import Combine
 import SwiftUI
 import UIKit
 
-struct ZoomyImagePreviewItem: Identifiable, Equatable {
-    let id: String
-    let thumbnailURL, fallbackURL, viewerURL: URL?
-    let mediaBadgeText: String?
-    let liveVideoURL: URL?
-    let aspectRatio: CGFloat?
-    let originalPixelSize: CGSize?
-    init(
-        id: String, thumbnailURL: URL? = nil, fallbackURL: URL? = nil, viewerURL: URL? = nil,
-        mediaBadgeText: String? = nil, liveVideoURL: URL? = nil, aspectRatio: CGFloat? = nil,
-        originalPixelSize: CGSize? = nil
-    ) {
-        self.id = id
-        self.thumbnailURL = thumbnailURL
-        self.fallbackURL = fallbackURL
-        self.viewerURL = viewerURL
-        self.mediaBadgeText = mediaBadgeText
-        self.liveVideoURL = liveVideoURL
-        self.aspectRatio = aspectRatio
-        self.originalPixelSize = originalPixelSize.flatMap { $0.width > 0 && $0.height > 0 ? $0 : nil }
-    }
-    private var preferredURL: URL? { viewerURL ?? fallbackURL ?? thumbnailURL }
-    var displayURL: URL? {
-        guard let preferredURL else { return nil }
-        return URL(string: preferredURL.absoluteString.biliImageOriginalURL()) ?? preferredURL
-    }
-    func loadingURL(targetPixelSize: Int, requestsOriginal: Bool = false) -> URL? {
-        guard let originalURL = displayURL else { return nil }
-        guard !requestsOriginal, !needsOriginalMedia,
-            originalPixelSize.map({ max($0.width, $0.height) > CGFloat(targetPixelSize) }) != false,
-            let host = originalURL.host?.lowercased(), host == "hdslb.com" || host.hasSuffix(".hdslb.com")
-        else { return originalURL }
-        let limit = max(targetPixelSize, 1)
-        return URL(string: originalURL.absoluteString + "@\(limit)w_\(limit)h_0e.webp") ?? originalURL
-    }
-    var resolvedAspectRatio: CGFloat? {
-        if let aspectRatio, aspectRatio > 0 { return aspectRatio }
-        guard let ratio = preferredURL?.absoluteString.biliImageURLAspectRatio, ratio > 0 else { return nil }
-        return CGFloat(ratio)
-    }
-    var isAnimatedGIF: Bool {
-        mediaBadgeText?.caseInsensitiveCompare("GIF") == .orderedSame
-            || preferredURL?.absoluteString.lowercased().contains(".gif") == true
-    }
-    var isLiveImage: Bool { mediaBadgeText?.caseInsensitiveCompare("LIVE") == .orderedSame || liveVideoURL != nil }
-    var needsOriginalMedia: Bool { isAnimatedGIF || isLiveImage }
-}
-
 enum ZoomyImageContentMode {
     case fit, fill
     fileprivate var uiViewContentMode: UIView.ContentMode { self == .fit ? .scaleAspectFit : .scaleAspectFill }

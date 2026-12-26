@@ -44,6 +44,8 @@
     "MacClient/Sources/CiliciliMac/SharedPlayerTransportRow.swift": "bili/Sources/Features/Player/SharedPlayerTransportRow.swift",
     "MacClient/Sources/CiliciliMac/SharedRelatedPaginationEngine.swift": "bili/Sources/Utilities/SharedRelatedPaginationEngine.swift",
     "MacClient/Sources/CiliciliMac/SharedRelatedVideoBroker.swift": "bili/Sources/Utilities/SharedRelatedVideoBroker.swift",
+    "MacClient/Sources/CiliciliMac/SharedBiliImageTransport.swift": "bili/Sources/Utilities/SharedBiliImageTransport.swift",
+    "MacClient/Sources/CiliciliMac/SharedSettingsHierarchy.swift": "bili/Sources/DesignSystem/SharedSettingsHierarchy.swift",
     "MacClient/Sources/CiliciliMac/SharedTypographySemantics.swift": "bili/Sources/DesignSystem/SharedTypographySemantics.swift",
     "MacClient/Sources/CiliciliMac/SharedVideoRangeCache.swift": "bili/Sources/Utilities/SharedVideoRangeCache.swift"
   },

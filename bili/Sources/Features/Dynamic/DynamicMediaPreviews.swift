@@ -65,17 +65,6 @@ struct DynamicVideoTitleText: View {
     }
 }
 
-struct DynamicForwardUnavailableView: View {
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.circle").font(.caption.weight(.semibold))
-            Text("原动态不可见或已删除").font(.footnote)
-        }.foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(9).background(
-            Color(.tertiarySystemGroupedBackground)
-        ).clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-    }
-}
-
 // MARK: - Original Forwarded Preview
 
 struct DynamicOriginalPreview: View {
@@ -267,10 +256,7 @@ struct DynamicArticlePreview: View {
                     }.frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
                 }.videoCoverSurface(cornerRadius: 16, shadowLevel: .control)
             }
-            Text(article.title).font(.headline).foregroundStyle(.primary).lineLimit(2)
-            if let summary = article.summary, summary != article.title {
-                Text(summary).font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
-            }
+            SharedArticlePreviewText(article: article)
             Label("查看专栏", systemImage: "doc.text").font(.caption).foregroundStyle(.secondary)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }

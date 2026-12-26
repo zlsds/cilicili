@@ -3310,12 +3310,12 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         let offersShelf = canOfferFullscreenShelf && layout.split == nil
         let shelfHeight = min(max(layout.playerSize.height * 0.30, 104), 156)
         let shelf: AnyView? = offersShelf && fullscreenShelfSelection != nil && !isUserProgressScrubbing
-            ? AnyView(fullscreenShelfContent(height: shelfHeight, width: layout.playerSize.width, render: render)) : nil
+            ? AnyView(fullscreenShelfContent(height: shelfHeight, render: render)) : nil
         // Place collapsed shelf chips on the exact same horizontal row as the right-side controls
         // (via playerControlsLeadingAccessory) instead of adding a second bottom row.
         let shelfLeadingChips: AnyView? = offersShelf && fullscreenShelfSelection == nil && !isUserProgressScrubbing
             ? AnyView(fullscreenShelfContent(
-                height: shelfHeight, width: layout.playerSize.width, render: render, showsCards: false)) : nil
+                height: shelfHeight, render: render, showsCards: false)) : nil
         let chapterRowChip: AnyView? = if case .controlsRow(let maxWidth) = chapterPlacement {
             chapterControl(render.timeline, picker: render.picker, maxWidth: maxWidth, commit: render.nativeActions.onScrubEnded)
         } else { nil }
@@ -3854,7 +3854,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { fullscreenShelfSelection = section }
     }
     private func fullscreenShelfContent(
-        height: CGFloat, width: CGFloat, render: PlaybackCanvasRender, showsCards: Bool = true
+        height: CGFloat, render: PlaybackCanvasRender, showsCards: Bool = true
     ) -> some View {
         let timeline = render.picker == nil ? nil : render.timeline
         let sourceBVID = overlaySnapshot.historyVideo.bvid
@@ -3864,7 +3864,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         return VideoDetailFullscreenShelf(
             detail: overlaySnapshot.historyVideo, selectedCID: overlaySnapshot.selectedCID,
             relatedStore: detailViewModel.relatedRenderStore, selection: fullscreenShelfSelection,
-            height: height, chapterChipMaxWidth: min(max(width * 0.15, 78), 140),
+            height: height,
             chapterTimeline: timeline, clock: viewModel.playbackClock,
             previewContext: previewContext, showsCards: showsCards, onSelect: selectFullscreenShelf,
             onChapter: { chapter in
@@ -5740,7 +5740,6 @@ private struct VideoDetailFullscreenShelf: View {
     @ObservedObject var relatedStore: VideoDetailRelatedRenderStore
     let selection: VideoDetailFullscreenShelfSection?
     let height: CGFloat
-    let chapterChipMaxWidth: CGFloat
     let chapterTimeline: VideoChapterTimeline?
     let clock: PlayerPlaybackClock
     let previewContext: PlayerSeekPreviewContext?
@@ -5799,16 +5798,9 @@ private struct VideoDetailFullscreenShelf: View {
                             let isSelected = section == selection
                             let title = section == .chapters ? (currentChapter?.title ?? section.rawValue) : section.rawValue
                             Button { onSelect(section) } label: {
-                                Group {
-                                    if section == .chapters {
-                                        Text(title).lineLimit(1).truncationMode(.tail)
-                                            .frame(maxWidth: chapterChipMaxWidth)
-                                    } else {
-                                        Text(title).fixedSize()
-                                    }
-                                }.font(.footnote.weight(.medium))
+                                Text(title).lineLimit(1).fixedSize(horizontal: true, vertical: false).font(.footnote.weight(.medium))
                                     .foregroundStyle(.white)
-                                    .padding(.horizontal, 11).frame(minWidth: 36).frame(height: 36)
+                                    .padding(.horizontal, 11).frame(minWidth: 36, minHeight: 36)
                                     // A selected section gets a stable black surface instead of
                                     // an extra checkmark or background-dependent translucent tint.
                                     .background {
@@ -5825,8 +5817,11 @@ private struct VideoDetailFullscreenShelf: View {
                     }
                 }
             }
-            .frame(height: 44)
-            .padding(.vertical, -4)
+            .scrollClipDisabled()
+            // Keep scrolled-off labels out of neighboring controls; only the press halo
+            // gets a little extra paint space, without expanding the scroll hit region.
+            .clipShape(Rectangle().inset(by: -8))
+            .frame(minHeight: 44)
             if showsCards, let selection, availableSections.contains(selection) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 12) {

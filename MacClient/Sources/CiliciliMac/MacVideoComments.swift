@@ -296,7 +296,11 @@ private struct MacCommentThread: View {
                     likes.clearConfirmedActions()
                     request(reset: true)
                 }
-                Button("完成") { close() }.keyboardShortcut(.cancelAction)
+                if #available(macOS 26, *) {
+                    Button("完成", action: close).buttonStyle(.glass).buttonBorderShape(.capsule).keyboardShortcut(.cancelAction)
+                } else {
+                    Button("完成", action: close).buttonStyle(.bordered).keyboardShortcut(.cancelAction)
+                }
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {

@@ -397,8 +397,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         label: "cc.bili.cdn-probe-persistence", qos: .utility)
     private static let playbackProgressByBVIDKey = "cc.bili.playback.progressByBVID.v1"
     private static let pgcIdentityByBVIDKey = "cc.bili.playback.pgcIdentityByBVID.v1"
-    private static let blocksAdDynamicsKey = "cc.bili.content.blocksAdDynamics.v1"
-    private static let blocksGoodsDynamicsKey = "cc.bili.content.blocksGoodsDynamics.v1"
+    private static let blocksAdDynamicsKey = CiliDynamicFilterStorage.ads
+    private static let blocksGoodsDynamicsKey = CiliDynamicFilterStorage.goods
     private static let blocksGoodsCommentsKey = "cc.bili.content.blocksGoodsComments.v1"
     private static let blocksPinnedLotteryCommentsKey = "cc.bili.content.blocksPinnedLotteryComments.v1"
     private static let blocksAtOnlyCommentsKey = "cc.bili.content.blocksAtOnlyComments.v1"
@@ -410,8 +410,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let commentBodyCollapseLineLimitKey = "cc.bili.comments.bodyCollapseLineLimit.v1"
     private static let commentInlineReplyExpandThresholdKey = CommentInlineReplyExpandPolicy.storageKey
     private static let defaultCommentReplySheetViewModeKey = "cc.bili.comments.replySheetDefaultViewMode.v1"
-    private static let blocksChargingVideosKey = "cc.bili.content.blocksChargingVideos.v1"
-    private static let blockedDynamicKeywordsKey = "cc.bili.content.blockedDynamicKeywords.v1"
+    private static let blocksChargingVideosKey = CiliDynamicFilterStorage.charging
+    private static let blockedDynamicKeywordsKey = CiliDynamicFilterStorage.keywords
     private static let recommendMinimumDurationSecondsKey = "cc.bili.content.recommendMinimumDurationSeconds.v1"
     private static let recommendMinimumViewCountKey = "cc.bili.content.recommendMinimumViewCount.v1"
     private static let recommendMinimumLikeRatioPercentKey = "cc.bili.content.recommendMinimumLikeRatioPercent.v1"

@@ -20,3 +20,54 @@ struct SharedPlayerTransportRow<Leading: View, Trailing: View, Center: View>: Vi
         }.frame(maxWidth: .infinity).frame(height: height)
     }
 }
+
+/// Replaces the bottom-right fullscreen button, e.g. the portrait player's rotate button for landscape videos.
+struct PlayerFullscreenToggleOverride {
+    let systemName, accessibilityLabel, accessibilityIdentifier: String
+    let action: () -> Void
+}
+
+
+struct SharedVideoTransportControls<Leading: View, Trailing: View, Center: View>: View {
+    let metrics: PlayerNativeControlMetrics
+    let spacing: CGFloat
+    var yieldsWidth = false
+    let isPlaying, showsPlay, allowsPlay, isFullscreen, showsFullscreen: Bool
+    var fullscreenOverride: PlayerFullscreenToggleOverride? = nil
+    let togglePlay, toggleFullscreen: () -> Void
+    @ViewBuilder let leading: () -> Leading
+    @ViewBuilder let trailing: () -> Trailing
+    @ViewBuilder let center: () -> Center
+    var body: some View {
+        SharedPlayerTransportRow(spacing: spacing, height: metrics.controlHeight, yieldsWidth: yieldsWidth) {
+            if showsPlay {
+                PlayerNativeGlassIconButton(systemName: isPlaying ? "pause.fill" : "play.fill",
+                    accessibilityLabel: isPlaying ? "暂停" : "播放", accessibilityIdentifier: "ui.player.playback.toggle",
+                    usesSymbolReplaceTransition: true, metrics: metrics, action: togglePlay).disabled(!allowsPlay)
+            }
+            leading()
+        } trailing: {
+            trailing()
+            if showsFullscreen {
+                PlayerNativeGlassIconButton(systemName: fullscreenOverride?.systemName ?? (isFullscreen
+                        ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"),
+                    accessibilityLabel: fullscreenOverride?.accessibilityLabel ?? (isFullscreen ? "退出全屏" : "全屏"),
+                    accessibilityIdentifier: fullscreenOverride?.accessibilityIdentifier ?? "ui.player.fullscreen.toggle",
+                    metrics: metrics, action: fullscreenOverride?.action ?? toggleFullscreen)
+            }
+        } center: { center() }
+    }
+}
+
+struct SharedPlayerEdgeTimeLabel: View {
+    let text: String
+    let current, emphasized: Bool
+    let metrics: PlayerNativeControlMetrics
+    var body: some View {
+        Text(text).font(metrics.timeFont.weight(emphasized ? .semibold : .medium))
+            .foregroundStyle(Color.white.opacity(emphasized ? 1.0 : 0.88))
+            .shadow(color: .black.opacity(0.45), radius: 2, y: 1).lineLimit(1).fixedSize(horizontal: true,
+                vertical: false)
+            .allowsHitTesting(false).accessibilityLabel(current ? "当前时间 \(text)" : "总时长 \(text)")
+    }
+}

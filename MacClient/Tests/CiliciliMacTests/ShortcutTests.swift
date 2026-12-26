@@ -90,6 +90,30 @@ final class ShortcutTests:XCTestCase {
         XCTAssertEqual(MacDynamicFeedLayoutPolicy.resolve(containerWidth: 1400, isAccessibilitySize: true).columns, 1)
     }
 
+    func testOrdinaryForwardedOpusIsNotPresentedAsAnArticle() throws {
+        for type in ["DYNAMIC_TYPE_WORD", "DYNAMIC_TYPE_DRAW", "DYNAMIC_TYPE_ARTICLE"] {
+            let raw = #"{"id_str":"original","type":"\#(type)","modules":{"module_dynamic":{"major":{"type":"MAJOR_TYPE_OPUS","opus":{"title":"标题","summary":{"text":"完整原文"},"pics":[{"url":"https://i0.hdslb.com/bfs/test.png","width":10,"height":10}]}}}}}"#
+            let original = try JSONDecoder.bili.decode(DynamicOriginalItem.self, from: Data(raw.utf8))
+            XCTAssertNotNil(original.originalOpus, "existing original navigation must still work")
+            XCTAssertEqual(original.article != nil, type == "DYNAMIC_TYPE_ARTICLE")
+            XCTAssertEqual(original.imageItems.count, 1)
+            XCTAssertTrue(original.hasDisplayableContent)
+        }
+    }
+
+    @MainActor func testCanonicalSettingsGroupsAndPublicImageSession() {
+        XCTAssertEqual(CiliSettingsGroup.allCases.map(\.rawValue), ["体验与浏览", "内容与隐私", "存储与高级"])
+        XCTAssertEqual(CiliSettingsDestination.allCases.count, 9)
+        XCTAssertEqual(CiliSettingsDestination.detailAndCommentSettings.group, .experience)
+        XCTAssertEqual(CiliSettingsDestination.contentFilterSettings.group, .content)
+        let configuration = SharedBiliImageTransport.configuration(cache: URLCache(memoryCapacity: 1024, diskCapacity: 0, directory: nil))
+        XCTAssertEqual(configuration.httpAdditionalHeaders?["Referer"] as? String, "https://www.bilibili.com/")
+        XCTAssertFalse(configuration.httpShouldSetCookies)
+        XCTAssertNil(configuration.httpCookieStorage)
+        XCTAssertNil(configuration.urlCredentialStorage)
+        XCTAssertEqual(configuration.requestCachePolicy, .returnCacheDataElseLoad)
+    }
+
     func testDynamicFeedMixedItemsAndVisibleWindow() throws {
         let json = """
         {

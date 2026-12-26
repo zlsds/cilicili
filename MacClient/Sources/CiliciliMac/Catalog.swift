@@ -489,6 +489,10 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         req.setValue("https://www.bilibili.com",forHTTPHeaderField:"Origin")
         req.setValue("application/json, text/plain, */*",forHTTPHeaderField:"Accept")
         req.setValue("zh-CN,zh;q=0.9",forHTTPHeaderField:"Accept-Language")
+        if route == BiliContentEndpoint.dynamicPath {
+            req.setValue(SharedPlaybackTransport.mobileUserAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue(SharedBiliImageTransport.responseCompressionHeader, forHTTPHeaderField: "Accept-Encoding")
+        }
         let epoch=try context(for:auth,purpose:purpose)
         let fence=await risk.checkCooldownAndEpoch(for:req)
         try validate(epoch)

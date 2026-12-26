@@ -214,7 +214,9 @@ final class MacVideoDetailTests: XCTestCase {
 
         let desktop = try source("Desktop.swift")
         let detail = try block(in: desktop, after: "var detail: some View", before: "private var detailTabs")
-        XCTAssertTrue(detail.contains("ToolbarItemGroup(placement: .navigation)"))
+        XCTAssertFalse(detail.contains("ToolbarItemGroup(placement: .navigation)"))
+        XCTAssertTrue(detail.contains("sharedBackgroundVisibility(.hidden)"))
+        XCTAssertTrue(detail.contains("MacVideoDetailHeading("))
         XCTAssertTrue(detail.contains("Button(action: state.close)"))
     }
 

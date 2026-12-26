@@ -226,9 +226,7 @@ struct DynamicFeedCard: View {
             guard original.visible != false, original.hasDisplayableContent,
                 DynamicFeedCardDisplayModel.supportsDetailNavigation(original: original)
             else { return }
-            let major = original.modules?.moduleDynamic?.major
-            let originalArticle =
-                major?.article ?? major?.opus.map { DynamicArticle(opus: $0, dynamicID: original.idStr) }
+            let originalArticle = original.article ?? original.originalOpus
             if let route = originalArticle?.route(from: nil), route.supportsNativeReader {
                 let enrichedRoute = ArticleRoute(
                     source: route.source, title: route.title, coverURL: route.coverURL,

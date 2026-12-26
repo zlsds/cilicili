@@ -34,49 +34,6 @@ nonisolated enum CommentMediaThumbnailSizing {
     }
 }
 
-struct CompactDynamicImageDisplayItem: Identifiable {
-    let id: String
-    let index: Int
-    let image: DynamicImageItem
-    let aspectRatio: CGFloat
-    var isLongImage: Bool { image.isLongImage || aspectRatio < 0.62 }
-}
-
-enum CompactDynamicImageDisplayItems {
-    static func make(from images: [DynamicImageItem], limit: Int? = nil) -> [CompactDynamicImageDisplayItem] {
-        let source = limit.map { Array(images.prefix($0)) } ?? images
-        var seenIDs = [String: Int]()
-        return source.enumerated().map { index, image in
-            let normalized = image.normalizedURL
-            let trimmed = image.url.trimmingCharacters(in: .whitespacesAndNewlines)
-            let baseID = normalized ?? (!trimmed.isEmpty ? trimmed : "compact-image-\(index)")
-            let occurrence = seenIDs[baseID, default: 0]
-            seenIDs[baseID] = occurrence + 1
-            let ratio: CGFloat = {
-                if let width = image.width, let height = image.height, width > 0, height > 0 {
-                    return max(CGFloat(width) / CGFloat(height), 0.1)
-                }
-                if let parsed = normalized?.biliImageURLAspectRatio { return max(CGFloat(parsed), 0.1) }
-                return 1
-            }()
-            return CompactDynamicImageDisplayItem(
-                id: occurrence == 0 ? baseID : "\(baseID)#\(occurrence)", index: index, image: image, aspectRatio: ratio
-            )
-        }
-    }
-    static func previewItems(from displayItems: [CompactDynamicImageDisplayItem]) -> [ZoomyImagePreviewItem] {
-        displayItems.compactMap { item in
-            guard let normalized = item.image.normalizedURL, let url = URL(string: normalized) else { return nil }
-            return ZoomyImagePreviewItem(
-                id: item.id, fallbackURL: url,
-                viewerURL: item.image.normalizedAnimatedImageURL.flatMap(URL.init(string:)) ?? url,
-                mediaBadgeText: item.image.mediaBadgeText,
-                liveVideoURL: item.image.normalizedLiveVideoURL.flatMap(URL.init(string:)),
-                aspectRatio: item.aspectRatio, originalPixelSize: item.image.originalPixelSize)
-        }
-    }
-}
-
 struct CompactDynamicImageMosaicGrid: View {
     @Environment(\.isOffscreenCommentHeightMeasurement) private var isOffscreenMeasurement
     private let imageCount: Int

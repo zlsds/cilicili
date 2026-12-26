@@ -202,18 +202,8 @@ struct PlayerNativeEdgeTimestampLabel: View {
         }
     }
     var body: some View {
-        Text(displayText).font(metrics.timeFont.weight(isEmphasized ? .semibold : .medium))
-            .foregroundStyle(Color.white.opacity(isEmphasized ? 1.0 : 0.88))
-            .shadow(color: .black.opacity(0.45), radius: 2, y: 1).lineLimit(1).fixedSize(horizontal: true,
-                vertical: false)
-            .allowsHitTesting(false).accessibilityLabel(kind == .current ? "当前时间 \(displayText)" : "总时长 \(displayText)")
+        SharedPlayerEdgeTimeLabel(text: displayText, current: kind == .current, emphasized: isEmphasized, metrics: metrics)
     }
-}
-
-/// Replaces the bottom-right fullscreen button, e.g. the portrait player's rotate button for landscape videos.
-struct PlayerFullscreenToggleOverride {
-    let systemName, accessibilityLabel, accessibilityIdentifier: String
-    let action: () -> Void
 }
 
 extension EnvironmentValues {
@@ -427,17 +417,12 @@ struct PlayerNativeControlButtonRow: View {
         canToggleFullscreen && !isFullscreenActive && portraitFeedEntry != nil
     }
     var body: some View {
-        SharedPlayerTransportRow(spacing: PlayerPortraitFeedEntryLayoutPolicy.rowSpacing(
+        SharedVideoTransportControls(metrics: metrics, spacing: PlayerPortraitFeedEntryLayoutPolicy.rowSpacing(
             controlSpacing: metrics.controlSpacing, showsEntry: showsPortraitFeedEntry),
-            height: metrics.controlHeight, yieldsWidth: leadingAccessoryYieldsWidth) {
-                if layout.showsPlaybackToggle {
-                    PlayerNativeGlassIconButton(systemName: isPlaying ? "pause.fill" : "play.fill",
-                        accessibilityLabel: isPlaying ? "暂停" : "播放",
-                        accessibilityIdentifier: "ui.player.playback.toggle",
-                        usesSymbolReplaceTransition: true,
-                        metrics: metrics,
-                        action: actions.onTogglePlayback)
-                }
+            yieldsWidth: leadingAccessoryYieldsWidth, isPlaying: isPlaying, showsPlay: layout.showsPlaybackToggle,
+            allowsPlay: true, isFullscreen: isFullscreenActive, showsFullscreen: canToggleFullscreen && !hidesFullscreenToggle,
+            fullscreenOverride: fullscreenToggleOverride, togglePlay: actions.onTogglePlayback,
+            toggleFullscreen: actions.onToggleFullscreen) {
                 if let leading = controlsLeadingAccessory ?? envControlsLeadingAccessory {
                     let hitVerticalOverflow = max((44 - metrics.controlHeight) / 2, 0)
                     leading
@@ -462,20 +447,6 @@ struct PlayerNativeControlButtonRow: View {
                 }
                 if showsPortraitFeedEntry, let portraitFeedEntry {
                     PlayerPortraitFeedEntryButton(metrics: metrics, action: portraitFeedEntry.action)
-                }
-                let effectiveCanToggleFullscreen = canToggleFullscreen && !hidesFullscreenToggle
-                if effectiveCanToggleFullscreen, let fullscreenToggleOverride {
-                    PlayerNativeGlassIconButton(
-                        systemName: fullscreenToggleOverride.systemName,
-                        accessibilityLabel: fullscreenToggleOverride.accessibilityLabel,
-                        accessibilityIdentifier: fullscreenToggleOverride.accessibilityIdentifier, metrics: metrics,
-                        action: fullscreenToggleOverride.action)
-                } else if effectiveCanToggleFullscreen {
-                    PlayerNativeGlassIconButton(systemName: isFullscreenActive
-                            ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                        accessibilityLabel: isFullscreenActive ? "退出全屏" : "全屏",
-                        accessibilityIdentifier: "ui.player.fullscreen.toggle", metrics: metrics,
-                        action: actions.onToggleFullscreen)
                 }
             } center: {
                 if let controlsCenterAccessory { controlsCenterAccessory.frame(height: metrics.controlHeight) }
