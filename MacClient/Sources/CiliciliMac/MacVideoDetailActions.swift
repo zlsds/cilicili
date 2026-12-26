@@ -109,49 +109,33 @@ struct MacVideoDetailHeading: View {
     let fileTitle: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        HStack(spacing: 7) {
+            if movie != nil {
+                MacDetailAvatar(rawURL: detail?.owner?.face ?? movie?.owner?.face, size: 26)
+            }
+            VStack(alignment: .leading, spacing: 1) {
             Text(detail?.title?.trimmedNil ?? movie?.title ?? fileTitle ?? "")
-                .font(MacDetailType.font(.videoDetailTitle, weight: .semibold))
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+                .font(.headline).lineLimit(1).truncationMode(.tail)
                 .accessibilityAddTraits(.isHeader)
-            if let movie {
-                let owner = detail?.owner
-                let name = owner?.name.trimmedNil.flatMap { $0 == "Unknown" ? nil : $0 } ?? movie.owner?.name?.trimmedNil
-                let avatar = owner?.face?.trimmedNil ?? movie.owner?.face?.trimmedNil
-                let mid = owner.flatMap { $0.mid > 0 ? $0.mid : nil } ?? movie.owner?.mid
-                let viewCount = detail?.stat?.view ?? movie.viewCount
-                if let name {
-                    if let mid, mid > 0, let url = URL(string: "https://space.bilibili.com/\(mid)") {
-                        Link(destination: url) { author(name: name, avatar: avatar, viewCount: viewCount) }
-                            .buttonStyle(.plain)
-                            .accessibilityHint("打开 UP 主主页")
-                    } else {
-                        author(name: name, avatar: avatar, viewCount: viewCount)
-                    }
-                } else if let viewCount {
-                    plays(viewCount)
+            HStack(spacing: 6) {
+            if let name = detail?.owner?.name.trimmedNil.flatMap({ $0 == "Unknown" ? nil : $0 }) ?? movie?.owner?.name?.trimmedNil {
+                if let mid = detail?.owner?.mid ?? movie?.owner?.mid, mid > 0,
+                   let url = URL(string: "https://space.bilibili.com/\(mid)") {
+                    Link(name, destination: url).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                } else {
+                    Text(name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
+            }
+            if let count = detail?.stat?.view ?? movie?.viewCount {
+                Text("\(DesktopFeedCard.count(count)) 播放").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            }.lineLimit(1)
             }
         }
         .accessibilityIdentifier("ui.mac.player.detail.heading")
     }
 
-    private func author(name: String, avatar: String?, viewCount: Int?) -> some View {
-        HStack(spacing: 8) {
-            MacDetailAvatar(rawURL: avatar, size: 34)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(name).font(MacDetailType.font(.videoDetailMetaAuthor, weight: .semibold))
-                if let viewCount { plays(viewCount) }
-            }
-        }
-    }
 
-    private func plays(_ count: Int) -> some View {
-        Text("\(DesktopFeedCard.count(count)) 播放")
-            .font(MacDetailType.font(.metadata)).monospacedDigit().foregroundStyle(.secondary)
-            .accessibilityLabel("\(count) 次播放")
-    }
 }
 
 struct MacVideoActions: View {

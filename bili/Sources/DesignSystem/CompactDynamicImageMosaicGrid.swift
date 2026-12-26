@@ -34,15 +34,6 @@ nonisolated enum CommentMediaThumbnailSizing {
     }
 }
 
-enum CompactDynamicImageMosaicMetrics {
-    static let spacing: CGFloat = 6
-    static let compactWidth: CGFloat = 270
-    /// 评论区多图缩略图最大宽度上限：防止在 Duo 内屏竖屏（~585pt）或 iPad 宽屏上按整栏宽度等比放大至占满半屏，
-    /// 同时保证在窄栏/普通竖屏下按可用宽度自适应收缩。
-    static let maxMultiImageWidth: CGFloat = 300
-    static let groupCornerRadius: CGFloat = 8
-}
-
 struct CompactDynamicImageDisplayItem: Identifiable {
     let id: String
     let index: Int

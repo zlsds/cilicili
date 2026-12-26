@@ -8,31 +8,30 @@ struct MacFeedHeader: View {
     let onRefresh: () -> Void
 
     var body: some View {
-        HStack(spacing: SharedFeedHeaderLayout.itemSpacing) {
-            Text(page.rawValue)
-                .font(.system(
-                    size: AppTypography.MacPointSizes(preference: typography)
-                        .pointSize(for: SharedFeedHeaderLayout.titleRole),
-                    weight: .semibold
-                ))
-                .lineLimit(1)
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 0)
-            if page.allowsColumnDensity, let density {
-                Picker("列密度", selection: density) {
-                    Text("宽松").tag(0)
-                    Text("标准").tag(1)
-                    Text("紧凑").tag(2)
+        Color.clear.frame(height: 0)
+            .toolbar {
+                ToolbarItem(placement: .navigation) {
+                    Text(page.rawValue).font(.headline).lineLimit(1).accessibilityAddTraits(.isHeader)
                 }
-                .pickerStyle(.menu)
-                .frame(height: SharedFeedHeaderLayout.macRefreshDiameter)
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if page.allowsColumnDensity, let density { MacFeedDensityMenu(density: density) }
+                    MacRefreshButton(isRefreshing: isRefreshing, action: onRefresh)
+                }
             }
-            MacRefreshButton(isRefreshing: isRefreshing, action: onRefresh)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, SharedFeedHeaderLayout.horizontalInset)
-        .padding(.vertical, SharedFeedHeaderLayout.verticalInset)
-        .frame(maxWidth: SharedFeedHeaderLayout.maxWidth)
-        .frame(maxWidth: .infinity)
+    }
+}
+
+struct MacFeedDensityMenu: View {
+    @Binding var density: Int
+    var body: some View {
+        // Toolbar supplies the native glass group; do not place glass on glass.
+        Menu {
+            Picker("列密度", selection: $density) {
+                Text("宽松").tag(0)
+                Text("标准").tag(1)
+                Text("紧凑").tag(2)
+            }
+        } label: { Label("列密度", systemImage: "square.grid.2x2") }
+        .menuIndicator(.hidden).accessibilityLabel("列密度")
     }
 }

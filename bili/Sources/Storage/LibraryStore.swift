@@ -405,10 +405,10 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let blockedCommentAtLimitKey = "cc.bili.content.blockedCommentAtLimit.v1"
     private static let blockedCommentKeywordsKey = "cc.bili.content.blockedCommentKeywords.v1"
     private static let blockedCommentAuthorMIDsKey = "cc.bili.content.blockedCommentAuthorMIDs.v1"
-    private static let defaultCommentSortKey = "cc.bili.comments.defaultSort.v1"
+    private static let defaultCommentSortKey = CommentSort.storageKey
     private static let defaultCommentReplySortKey = "cc.bili.comments.defaultReplySort.v1"
     private static let commentBodyCollapseLineLimitKey = "cc.bili.comments.bodyCollapseLineLimit.v1"
-    private static let commentInlineReplyExpandThresholdKey = "cc.bili.comments.inlineReplyExpandThreshold.v1"
+    private static let commentInlineReplyExpandThresholdKey = CommentInlineReplyExpandPolicy.storageKey
     private static let defaultCommentReplySheetViewModeKey = "cc.bili.comments.replySheetDefaultViewMode.v1"
     private static let blocksChargingVideosKey = "cc.bili.content.blocksChargingVideos.v1"
     private static let blockedDynamicKeywordsKey = "cc.bili.content.blockedDynamicKeywords.v1"

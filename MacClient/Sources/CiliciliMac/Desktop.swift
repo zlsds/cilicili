@@ -72,11 +72,14 @@ enum MacPlaybackDiagLogger{
     @Published var section:Section = .recommend
     @Published var listing=[Movie]()
     @Published var history=[MacHistoryEntry]()
-    @Published var searchText=""
+    @Published var searchText="" { didSet { if oldValue != searchText, searchResolveTask != nil { cancelSearchResolution() } } }
+    private var searchResolveTask: Task<Void, Never>?
+    private var searchResolveID = UUID()
+    @Published var searchResolveIssue: String?
     @Published var submittedSearch=""
     @Published var canLoadMore=false
     @Published var comments=[MacCommentPreview]()
-    @Published var selectedCommentSort: CommentSort = .hot
+    @Published var selectedCommentSort: CommentSort = CommentSort.readDefault()
     @Published private(set) var commentInputDisabled = false
     @Published private(set) var commentsClosed = false
     @Published private(set) var detailInteractionEpoch = 0
@@ -132,6 +135,7 @@ enum MacPlaybackDiagLogger{
     private var relatedRequestID=UUID()
     private var commentSubject:Int?
     private var loadedCommentSort: CommentSort?
+    private let previewHydrator = CommentReplyPreviewHydrator()
     private var commentCursor:String?
     private var commentsFetched=false
     private var relatedFetched=false
@@ -679,10 +683,40 @@ enum MacPlaybackDiagLogger{
             if !Task.isCancelled,listGeneration==id,self.section==section,catalog.snapshot(purpose)==auth{listIssue=error.localizedDescription}
         }
     }
+    private func cancelSearchResolution() {
+        searchResolveTask?.cancel(); searchResolveTask = nil; searchResolveID = UUID()
+        searchResolveIssue = nil
+    }
+
     func submitSearch(){
         let q=searchText.trimmingCharacters(in:.whitespacesAndNewlines);guard !q.isEmpty else{return}
-        let changed=section != .search;submittedSearch=q
-        if changed{browse(.search)}else{close();Task{await refresh()}}
+        cancelSearchResolution()
+        let submission = BiliSearchSubmission.classify(q)
+        if submission == .keyword {
+            let changed=section != .search;submittedSearch=q
+            if changed{browse(.search)}else{close();Task{await refresh()}}
+            return
+        }
+        let requestID = searchResolveID, auth = catalog.snapshot()
+        searchResolveTask = Task { [weak self, catalog] in
+            do {
+                let target: BiliSearchSubmission
+                if case .short(let url) = submission { target = try await BiliSearchSubmission.resolveShort(url) }
+                else { target = submission }
+                guard case .video(let bvid, let aid, let page, let cid) = target else { throw CatalogError.rejected }
+                let (movie, selectedCID) = try await catalog.resolveSearchVideo(bvid: bvid, aid: aid,
+                    page: page, cid: cid, expectedAuth: auth)
+                try Task.checkCancellation()
+                guard let self, self.searchResolveID == requestID, self.catalog.snapshot() == auth else { return }
+                self.searchResolveTask = nil
+                self.open(movie, preferredCID: selectedCID, userTap: true)
+            } catch {
+                guard let self, !Task.isCancelled, self.searchResolveID == requestID,
+                      self.catalog.snapshot() == auth else { return }
+                self.searchResolveTask = nil
+                self.searchResolveIssue = "无法打开此视频链接：" + error.localizedDescription
+            }
+        }
     }
     // Independent content lanes. Their lifetimes follow current media/account, not
     // the fullscreen shelf; tab toggles neither cancel nor duplicate valid requests.
@@ -705,6 +739,26 @@ enum MacPlaybackDiagLogger{
     }
     func loadComments(force:Bool=false){
         requestComments(append:false,force:force)
+    }
+    func hydratePreview(_ row: MacCommentPreview, threshold: Int) {
+        guard let context = detailInteractionContext,
+              CommentInlineReplyExpandPolicy.needsPreviewHydration(embeddedReplyCount: row.replies.count,
+                visibleReplyCount: row.rcount ?? row.replies.count, threshold: threshold) else { return }
+        let playbackGeneration = generation, sort = selectedCommentSort
+        previewHydrator.enqueue(rootID: row.id) { [weak self] in
+            guard let self, !Task.isCancelled, self.detailAID == context.aid,
+                  self.catalog.snapshot(.interaction) == context.auth else { return }
+            guard let page = try? await self.catalog.commentReplies(aid: context.aid, rootID: row.id,
+                page: 1, expectedAuth: context.auth), !Task.isCancelled,
+                self.generation == playbackGeneration, self.selectedCommentSort == sort, self.commentSubject == context.aid,
+                self.detailAID == context.aid, self.catalog.snapshot(.interaction) == context.auth,
+                let index = self.comments.firstIndex(where: { $0.id == row.id }) else { return }
+            var seen = Set<Int>()
+            let children = (page.replies ?? []).filter { $0.id != row.id && seen.insert($0.id).inserted }
+            if children.count > self.comments[index].replies.count {
+                self.comments[index].replies = Array(children.prefix(CommentInlineReplyExpandPolicy.maximumEmbeddedPreviewCount))
+            }
+        }
     }
     func loadMoreComments(){
         guard canLoadMoreComments,commentTask==nil else{return}
@@ -730,6 +784,7 @@ enum MacPlaybackDiagLogger{
         commentTask?.cancel();commentRequestID=UUID()
         let request=commentRequestID,id=generation,auth=catalog.snapshot(BiliRequestAccountUse.commentWeb.purpose)
         if !append {
+            previewHydrator.reset()
             if changedSubject { comments = []; commentInputDisabled = false; commentsClosed = false }
             commentCursor = nil; canLoadMoreComments = false; commentsFetched = false
         }
@@ -799,6 +854,8 @@ enum MacPlaybackDiagLogger{
         canLoadMoreRelated = relatedPagination.hasMore
     }
     private func resetComments(){
+        selectedCommentSort = CommentSort.readDefault()
+        previewHydrator.reset()
         commentTask?.cancel();commentTask=nil;commentRequestID=UUID()
         comments=[];commentsIssue=nil;commentsLoading=false
         commentSubject = nil; loadedCommentSort = nil; commentCursor = nil; canLoadMoreComments = false
@@ -815,6 +872,7 @@ enum MacPlaybackDiagLogger{
         resetRelated()
     }
     func accountDidChange()->Bool{
+        cancelSearchResolution()
         let current=Dictionary(uniqueKeysWithValues:BiliAccountPurpose.allCases.map{($0,catalog.snapshot($0))})
         let previous=accountScopes
         accountScopes=current
@@ -850,6 +908,7 @@ enum MacPlaybackDiagLogger{
         return false
     }
     func close() {
+        cancelSearchResolution()
         closePlayback(preservingStartupWarmFor: nil)
     }
     private func closePlayback(preservingStartupWarmFor bvid: String?) {
@@ -893,8 +952,9 @@ enum MacPlaybackDiagLogger{
 #endif
         activePlan=nil;apiMilliseconds=nil;fileLoadedMilliseconds=nil;restartMilliseconds=nil;rawRestartMilliseconds=nil;drawableMilliseconds=nil;audioReadyMilliseconds=nil;audioPrecheckMilliseconds=nil;audioSwitchCount=0;selectedAudioHost=nil;diagVODrop=nil;diagDecDrop=nil;diagPausedForCache=false;diagCacheStallCount=0;diagCacheBuffering=nil;diagCacheDuration=nil;diagAvsyncMs=nil;diagMaxAvsyncMs=nil;diagContainerFps=nil;diagEstimatedVfFps=nil;diagHwdecCurrent=nil;diagPresentStats=nil;lastDiagLogClock=0;mediaOpenClock=nil;mpvSubmitClock=nil;selectedRoute = nil; currentDetail=nil;currentCID=nil;current = nil; fileTitle = nil; playbackIssue = nil; loadingPlayback = false; ready = false
     }
-    func browse(_ s:Section) { clearCardStartup();if s==section{if current != nil || fileTitle != nil{close()};return};close();listGeneration=UUID();listing=[];dynamicAllItems=[];dynamicVisibleWindow.reset();dynamicVisitedCursors=[];dynamicServerHasMore=false;dynamicItems=[];listIssue=nil;loading=false;recommendSnapshotVideos=[];section=s;if s == .history{reloadHistory()} }
+    func browse(_ s:Section) { cancelSearchResolution();clearCardStartup();if s==section{if current != nil || fileTitle != nil{close()};return};close();listGeneration=UUID();listing=[];dynamicAllItems=[];dynamicVisibleWindow.reset();dynamicVisitedCursors=[];dynamicServerHasMore=false;dynamicItems=[];listIssue=nil;loading=false;recommendSnapshotVideos=[];section=s;if s == .history{reloadHistory()} }
     func open(_ movie: Movie,preferredCID:Int?=nil,resume:Bool=false,userTap:Bool=false) {
+        cancelSearchResolution()
         let tapAt=CACurrentMediaTime()
         invalidateStartupTap("navigation")
         closePlayback(preservingStartupWarmFor: movie.bvid)
@@ -1164,6 +1224,7 @@ extension FocusedValues { var ciliWindow: CommandTarget? { get {self[WindowConte
           .commands { SidebarCommands(); DesktopCommands(shortcuts:shortcuts) }
         Settings {
             TabView {
+                MacCommentSettings().tabItem { Label("评论", systemImage: "text.bubble") }
                 AccountSettings().tabItem {Label("账号",systemImage:"person.crop.circle")}
                 KeysSettings().tabItem {Label("快捷键",systemImage:"keyboard")}
             }.frame(width:500,height:390).environmentObject(shortcuts)
@@ -1211,9 +1272,9 @@ struct BrowserWindow: View {
     var body:some View{
         NavigationSplitView(columnVisibility:state.playerColumnVisibility){
             List(selection:Binding(get:{Optional(state.section)},set:{if let value=$0{state.browse(value)}})){
-                Section("浏览") {ForEach([WindowState.Section.recommend,.popular,.dynamic,.search]){item in Label(item.rawValue,systemImage:item.icon).tag(item)}}
+                Section("浏览") {ForEach([WindowState.Section.recommend,.popular,.dynamic]){item in Label(item.rawValue,systemImage:item.icon).tag(item)}}
                 Section("资料库") {ForEach([WindowState.Section.history,.profile]){item in Label(item.rawValue,systemImage:item.icon).tag(item)}}
-            }.listStyle(.sidebar).navigationTitle(state.current == nil && state.fileTitle == nil ? "Cilicili" : "")
+            }.listStyle(.sidebar).navigationTitle("")
                 .navigationSplitViewColumnWidth(min:160,ideal:205,max:260)
         } detail:{
             if state.current != nil || state.fileTitle != nil {detail}
@@ -1223,6 +1284,10 @@ struct BrowserWindow: View {
         .frame(minWidth:740,minHeight:490)
         .searchable(text:$state.searchText,placement:.toolbar,prompt:"搜索视频")
         .onSubmit(of:.search){state.submitSearch()}
+        .alert("无法打开视频", isPresented: Binding(get: { state.searchResolveIssue != nil },
+            set: { if !$0 { state.searchResolveIssue = nil } })) {
+            Button("好", role: .cancel) { state.searchResolveIssue = nil }
+        } message: { Text(state.searchResolveIssue ?? "") }
         .focusedSceneValue(\.ciliWindow,CommandTarget(model:state,canSeek:state.ready,isPlayerFullscreen:state.isPlayerFullscreen))
         .task(id:state.browseFilterKey){await state.refresh()}
         .onAppear{
@@ -1347,7 +1412,7 @@ struct BrowserWindow: View {
             }.frame(maxWidth:SharedFeedHeaderLayout.maxWidth,alignment:.leading).padding(24).frame(maxWidth:.infinity,alignment:.center)
         }
         }
-        }.toolbar{if state.section == .search || state.section == .history{ToolbarItem{Picker("列密度",selection:$density){Text("宽松").tag(0);Text("标准").tag(1);Text("紧凑").tag(2)}.pickerStyle(.menu)}}}
+        }.toolbar{if state.section == .search || state.section == .history{ToolbarItem{MacFeedDensityMenu(density: $density)}}}
     }
     private var pinsPlayerChrome: Bool {
         !state.ready || state.playbackPaused || state.editingSeek || state.gesturePreviewSeconds != nil
@@ -1484,7 +1549,7 @@ struct BrowserWindow: View {
             }
             .disabled(!state.ready || state.duration <= 0)
 
-            HStack(spacing: MacPlayerChromeMetrics.spacing) {
+            SharedPlayerTransportRow(spacing: MacPlayerChromeMetrics.spacing, height: MacPlayerChromeMetrics.rowHeight) {
                 MacPlayerGlassIcon(symbol: state.playbackPaused ? "play.fill" : "pause.fill",
                     title: state.playbackPaused ? "播放" : "暂停") { state.togglePlayback(); playerChrome.activity() }
                     .disabled(!state.ready)
@@ -1492,7 +1557,7 @@ struct BrowserWindow: View {
                     .disabled(!state.ready)
                 MacPlayerGlassIcon(symbol: "goforward.10", title: "前进 10 秒") { state.seek(10); playerChrome.activity() }
                     .disabled(!state.ready)
-                Spacer(minLength: 0)
+            } trailing: {
                 Button {
                     volumePopover = false; speedPopover.toggle()
                 } label: {
@@ -1525,8 +1590,7 @@ struct BrowserWindow: View {
                     "arrow.up.left.and.arrow.down.right", title: state.isPlayerFullscreen ? "退出播放器全屏" : "播放器全屏") {
                     state.togglePlayerFullscreen(); playerChrome.activity()
                 }
-            }
-            .frame(height: MacPlayerChromeMetrics.rowHeight)
+            } center: { EmptyView() }
         }
         .accessibilityIdentifier("ui.mac.player.transport")
     }
@@ -1562,11 +1626,20 @@ struct BrowserWindow: View {
     }
     var detail: some View {
         MacPlayerDetailLayout(fullscreen: state.isPlayerFullscreen, tab: detailTab,
-            onBack: state.close,
             player: { fullscreen in playerPane(fullscreen: fullscreen) },
             overview: { split in overviewPane(split: split) },
             comments: { split in commentsPane(split: split) })
             .padding(state.isPlayerFullscreen ? 0 : 16)
+            .navigationTitle("")
+            .toolbar {
+                if !state.isPlayerFullscreen {
+                    ToolbarItemGroup(placement: .navigation) {
+                        Button(action: state.close) { Image(systemName: "chevron.backward") }
+                            .accessibilityLabel("返回").accessibilityIdentifier("ui.mac.player.detail.back")
+                        MacVideoDetailHeading(movie: state.current, detail: state.currentDetail, fileTitle: state.fileTitle)
+                    }
+                }
+            }
             .onChange(of: state.shelfPanel) { old, next in
                 if next == .comments { detailTab = .comments }
                 else if old == .comments { detailTab = .overview }
@@ -1607,7 +1680,6 @@ struct BrowserWindow: View {
             if !split, state.current != nil { detailTabs }
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    MacVideoDetailHeading(movie: state.current, detail: state.currentDetail, fileTitle: state.fileTitle)
                     if let movie = state.current, let url = DesktopCatalog.watchPage(movie) {
                         MacVideoActions(url: url, movie: movie, catalog: state.catalog,
                             context: state.detailInteractionContext, stat: state.currentDetail?.stat)

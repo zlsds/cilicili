@@ -57,9 +57,11 @@ struct MacDynamicVideoPage:Decodable,Sendable{
     }
 }
 // The AppKit row projects the fields used by the mobile Web comment row.
-struct MacCommentPreview: Decodable, Identifiable, Sendable {
+nonisolated struct MacCommentPreview: Decodable, Identifiable, Equatable, Sendable {
     let rpid: Int
+    let rootID, parentID, dialogID: Int?
     let member: Member?
+    var replies: [MacCommentPreview]
     let content: Content?
     var like: Int?
     var rcount: Int?
@@ -70,7 +72,8 @@ struct MacCommentPreview: Decodable, Identifiable, Sendable {
     var isLiked: Bool { likeState == 1 }
 
     enum CodingKeys: String, CodingKey {
-        case rpid, rpidString = "rpid_str", member, content, like, rcount, ctime
+        case rootID = "root", parentID = "parent", dialogID = "dialog"
+        case rpid, rpidString = "rpid_str", member, replies, content, like, rcount, ctime
         case action, likeState = "like_state", isPinned = "is_pinned"
     }
 
@@ -78,6 +81,8 @@ struct MacCommentPreview: Decodable, Identifiable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         guard let id = c.lossyInt(.rpid, .rpidString), id > 0 else { throw CatalogError.rejected }
         rpid = id
+        rootID = c.lossyInt(.rootID); parentID = c.lossyInt(.parentID); dialogID = c.lossyInt(.dialogID)
+        replies = ((try? c.decode([MacContentRow<MacCommentPreview>].self, forKey: .replies)) ?? []).compactMap(\.value)
         member = c.soft(.member)
         content = c.soft(.content)
         like = c.lossyInt(.like)
@@ -87,6 +92,12 @@ struct MacCommentPreview: Decodable, Identifiable, Sendable {
         isPinned = c.lossyBool(.isPinned) ?? false
     }
 
+    init(placeholderID: Int, rootID: Int, parentID: Int, dialogID: Int, author: String?, time: Int) {
+        self.rpid = placeholderID; self.rootID = rootID; self.parentID = parentID; self.dialogID = dialogID
+        self.member = author.map { Member(name: $0) }; self.content = nil; self.replies = []
+        self.ctime = time; self.isPinned = false
+    }
+
     mutating func confirmLike(_ liked: Bool) {
         if isLiked != liked, let like {
             self.like = liked ? (like == Int.max ? like : max(like + 1, 0)) : max(like, 1) - 1
@@ -94,21 +105,26 @@ struct MacCommentPreview: Decodable, Identifiable, Sendable {
         likeState = liked ? 1 : 0
     }
 
-    struct Member: Decodable, Sendable {
-        let uname, avatar: String?
-        enum CodingKeys: String, CodingKey { case uname, avatar }
+    struct Member: Decodable, Equatable, Sendable {
+        let uname, avatar, mid: String?
+        init(name: String) { uname = name; avatar = nil; mid = nil }
+        enum CodingKeys: String, CodingKey { case uname, avatar, mid }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
+            mid = c.lossyStr(.mid)
             uname = c.lossyStr(.uname)
             avatar = c.lossyStr(.avatar)
         }
     }
 
-    struct Content: Decodable, Sendable {
+    struct Content: Decodable, Equatable, Sendable {
         let message: String?
-        enum CodingKeys: String, CodingKey { case message }
+        let pictures: [DynamicImageItem]
+        enum CodingKeys: String, CodingKey { case message, pictures, pics, images }
         init(from decoder: Decoder) throws {
-            message = try decoder.container(keyedBy: CodingKeys.self).lossyStr(.message)
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            message = c.lossyStr(.message)
+            pictures = c.soft(.pictures) ?? c.soft(.pics) ?? c.soft(.images) ?? []
         }
     }
 }
@@ -848,6 +864,29 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         return StartupData(details:details,cid:cid,raw:data,
             expiresAt:PlayURLMediaExpiration.expirationDate(for:data,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL),
             detailWorkMs:detailWorkMs,playURLWorkMs:(CACurrentMediaTime()-playURLStart)*1000,completedAt:CACurrentMediaTime())
+    }
+    func resolveSearchVideo(bvid: String?, aid: Int?, page: Int?, cid: Int?,
+        expectedAuth auth: BiliAccountCredentialSnapshot) async throws -> (Movie, Int?) {
+        guard snapshot() == auth else { throw CatalogError.changedScope }
+        // Ordinary BV opens already fetch detail through the playback pipeline.
+        if let bvid, page == nil, cid == nil {
+            return (Movie(bvid: bvid, title: bvid, pic: nil, owner: nil), nil)
+        }
+        guard let query = bvid.map({ ["bvid": $0] }) ?? aid.map({ ["aid": String($0)] }) else { throw CatalogError.rejected }
+        let (item, _) = try await get(BiliContentEndpoint.detailPath, query, VideoItem.self, auth: auth, purpose: .playback)
+        try Task.checkCancellation()
+        guard snapshot() == auth else { throw CatalogError.changedScope }
+        let movie = Movie(item)
+        guard Self.watchPage(movie) != nil else { throw CatalogError.rejected }
+        if let cid {
+            guard item.cid == cid || item.pages?.contains(where: { $0.cid == cid }) == true else { throw CatalogError.rejected }
+            return (movie, cid)
+        }
+        if let page {
+            guard let selected = item.pages?.first(where: { $0.page == page })?.cid ?? (page == 1 ? item.cid : nil) else { throw CatalogError.rejected }
+            return (movie, selected)
+        }
+        return (movie, nil)
     }
     func stream(_ movie:Movie,selectedCID:Int? = nil,expectedAuth:BiliAccountCredentialSnapshot?=nil,startupTapIntent:StartupTapIntent?=nil) async throws->(MacDeclaredPlaybackPlan,Details,Int){
         guard Self.watchPage(movie) != nil else{throw CatalogError.rejected}

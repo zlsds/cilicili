@@ -130,6 +130,10 @@ nonisolated struct VideoCoinResponseData: Decodable, Sendable {
 
 nonisolated enum CommentSort: String, CaseIterable, Identifiable, Hashable, Sendable {
     case hot, time
+    static let storageKey = "cc.bili.comments.defaultSort.v1"
+    static func readDefault(_ defaults: UserDefaults = .standard) -> Self {
+        defaults.string(forKey: storageKey).flatMap(Self.init(rawValue:)) ?? .hot
+    }
     var id: Self { self }
     var title: String { self == .hot ? "最热" : "最新" }
     var shortSortLabel: String { self == .hot ? "热度" : "时间" }

@@ -1,33 +1,5 @@
 import SwiftUI
 
-struct MacCommentHeader: View {
-    @Binding var sort: CommentSort
-    let isRefreshing: Bool
-    let canRefresh: Bool
-    let refresh: () -> Void
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Text("评论").font(MacDetailType.font(.sectionTitle, weight: .semibold))
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 0)
-            Picker("排序", selection: $sort) {
-                ForEach(CommentSort.allCases) { sort in
-                    Label(sort.title, systemImage: sort.symbolName).tag(sort)
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .controlSize(.small)
-            .disabled(!canRefresh)
-            .accessibilityIdentifier("ui.mac.player.comments.sort")
-            MacRefreshButton(title: "刷新评论", isRefreshing: isRefreshing || !canRefresh, action: refresh)
-                .accessibilityIdentifier("ui.mac.player.comments.refresh")
-        }
-        .accessibilityIdentifier("ui.mac.player.comments.header")
-    }
-}
-
 @MainActor private final class MacCommentLikes: ObservableObject {
     private struct Confirmation {
         let liked: Bool
@@ -84,6 +56,7 @@ struct MacVideoComments: View {
     @ObservedObject var state: WindowState
     let context: MacDetailInteractionContext?
 
+    @AppStorage(CommentInlineReplyExpandPolicy.storageKey) private var previewLimit = CommentInlineReplyExpandPolicy.defaultThreshold
     @StateObject private var likes = MacCommentLikes()
     @State private var presentation: Presentation?
 
@@ -103,10 +76,24 @@ struct MacVideoComments: View {
         context != nil && context?.mutationIssue == nil && !state.commentInputDisabled && !state.commentsClosed
     }
 
-    var body: some View {
+    private var contentOwnerMID: Int? {
+        state.currentDetail?.owner?.mid ?? state.current?.owner?.mid
+    }
+
+    private var rootList: some View {
         VStack(alignment: .leading, spacing: 8) {
-            MacCommentHeader(sort: $state.selectedCommentSort, isRefreshing: state.commentsLoading || !likes.pending.isEmpty,
-                canRefresh: context != nil && likes.pending.isEmpty, refresh: refresh)
+            HStack {
+                Text("评论").font(MacDetailType.font(.sectionTitle, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                Spacer()
+                MacRefreshButton(title: "刷新评论", isRefreshing: state.commentsLoading, action: refresh)
+                    .disabled(context == nil || !likes.pending.isEmpty)
+            }
+            CommentHeaderBar(selectedSort: state.selectedCommentSort,
+                replyCountText: state.currentDetail?.stat?.reply.map(String.init),
+                isInteractive: context != nil && likes.pending.isEmpty,
+                canCompose: canWrite, isInputDisabled: state.commentInputDisabled || state.commentsClosed,
+                onOpenCommentComposer: { presentation = .composer(nil) },
+                selectSort: { state.selectedCommentSort = $0 })
                 .onChange(of: state.selectedCommentSort) { _, _ in
                     likes.clearConfirmedActions()
                     state.loadComments(force: true)
@@ -131,21 +118,25 @@ struct MacVideoComments: View {
 
                         ForEach(state.comments) { row in
                             MacCommentRow(row: likes.display(row),
+                                contentOwnerMID: contentOwnerMID,
                                 likeEnabled: context != nil && context?.mutationIssue == nil &&
                                     !state.commentsLoading && !likes.pending.contains(row.id),
                                 likeHelp: context?.mutationIssue,
                                 onLike: { likes.toggle(row, context: context, catalog: state.catalog) },
                                 onReplies: { presentation = .thread(row) },
                                 onReply: canWrite ? { presentation = .composer(row) } : nil)
+                                .task(id: previewLimit) { if presentation == nil { state.hydratePreview(row, threshold: previewLimit) } }
                         }
 
                         if let issue = state.commentsIssue, !state.comments.isEmpty {
                             Text(issue).font(MacDetailType.font(.metadata)).foregroundStyle(.secondary)
                         }
                         if state.canLoadMoreComments {
-                            Button(state.commentsIssue == nil ? "加载更多" : "重试") { state.loadMoreComments() }
-                                .modifier(DesktopGlassControls()).disabled(state.commentsLoading)
-                                .frame(maxWidth: .infinity)
+                            if state.commentsIssue != nil {
+                                Button("重试") { state.loadMoreComments() }.disabled(state.commentsLoading)
+                            } else {
+                                CommentVisibleTail(token: state.comments.last?.id, canLoad: !state.commentsLoading && presentation == nil) { state.loadMoreComments() }.id(state.comments.last?.id)
+                            }
                         } else if state.commentsIssue != nil, !state.comments.isEmpty {
                             Button("重试", action: refresh).modifier(DesktopGlassControls())
                         }
@@ -154,22 +145,24 @@ struct MacVideoComments: View {
                 if let issue = likes.issue {
                     Text(issue).font(MacDetailType.font(.metadata)).foregroundStyle(.secondary)
                 }
-                if !state.commentsClosed {
-                    Button("发评论", systemImage: "square.and.pencil") { presentation = .composer(nil) }
-                        .disabled(!canWrite || (state.commentsLoading && state.comments.isEmpty))
-                        .help(context?.mutationIssue ?? (state.commentInputDisabled ? "评论输入已关闭" : "发评论"))
-                }
             }
         }
-        .sheet(item: $presentation) { item in
-            if let context {
-                switch item {
+    }
+
+    var body: some View {
+        ZStack {
+            // Keep the scrolled root alive while the inspector hosts its thread or editor.
+            rootList.opacity(presentation == nil ? 1 : 0)
+                .allowsHitTesting(presentation == nil).accessibilityHidden(presentation != nil)
+            if let context, let presentation {
+                switch presentation {
                 case .composer(let parent):
                     MacCommentComposer(catalog: state.catalog, context: context, rootID: parent?.id,
-                        parentID: parent?.id, recipient: parent?.member?.uname, onPosted: refresh)
+                        parentID: parent?.id, recipient: parent?.member?.uname, close: { self.presentation = nil }, onPosted: refresh)
                 case .thread(let row):
                     MacCommentThread(catalog: state.catalog, context: context, originalRoot: row,
-                        canWrite: canWrite, likes: likes, onPosted: refresh)
+                        contentOwnerMID: contentOwnerMID,
+                        canWrite: canWrite, likes: likes, close: { self.presentation = nil }, onPosted: refresh)
                 }
             }
         }
@@ -183,68 +176,92 @@ struct MacVideoComments: View {
 
 private struct MacCommentRow: View {
     let row: MacCommentPreview
+    let contentOwnerMID: Int?
     let likeEnabled: Bool
     let likeHelp: String?
     let onLike: () -> Void
     let onReplies: (() -> Void)?
     let onReply: (() -> Void)?
 
-    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage(CommentInlineReplyExpandPolicy.storageKey) private var threshold = CommentInlineReplyExpandPolicy.defaultThreshold
 
+    private var owner: VideoOwner? {
+        guard let member = row.member, let mid = member.mid.flatMap(Int.init), mid > 0, let name = member.uname else { return nil }
+        return VideoOwner(mid: mid, name: name, face: member.avatar)
+    }
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            MacDetailAvatar(rawURL: row.member?.avatar, size: 28)
-            VStack(alignment: .leading, spacing: 4) {
-                author
-                if let message = row.content?.message?.trimmedNil {
-                    Text(message)
-                        .font(MacDetailType.font(.commentBody))
-                        .lineSpacing(MacDetailType.bodyLineSpacing)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+        CommentRowLayout(fullRowReplyAction: onReply, fullRowReplyAccessibilityLabel: "回复评论") {
+            CommentAvatar(urlString: row.member?.avatar, owner: owner, size: CommentRowMetrics.avatarSize)
+        } header: {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                CommentAuthorIdentity(contentOwnerMID: contentOwnerMID, name: row.member?.uname?.trimmedNil ?? "用户", owner: owner)
+                if row.isPinned { CommentPinnedBadge() }
+                if let ctime = row.ctime, ctime > 0 {
+                    Text(Date(timeIntervalSince1970: TimeInterval(ctime)), format: .dateTime.year().month().day())
+                        .font(MacDetailType.font(.commentMeta)).foregroundStyle(.secondary)
                 }
-                actions
-            }.frame(maxWidth: .infinity, alignment: .leading)
+                Spacer(minLength: 8)
+                Button(action: onLike) {
+                    Label(row.like.map(DesktopFeedCard.count) ?? "点赞",
+                        systemImage: row.isLiked ? "hand.thumbsup.fill" : "hand.thumbsup")
+                }
+                .font(MacDetailType.font(.commentMeta)).buttonStyle(.borderless)
+                .disabled(!likeEnabled).help(likeHelp ?? (row.isLiked ? "取消点赞" : "点赞"))
+                .accessibilityLabel(row.isLiked ? "取消评论点赞" : "评论点赞")
+                .accessibilityValue(row.like.map(String.init) ?? "")
+                .accessibilityAddTraits(row.isLiked ? .isSelected : [])
+            }
+        } bodyContent: {
+            if let message = row.content?.message?.trimmedNil {
+                SharedMacCommentText(content: message, typographyRole: .commentBody).lineSpacing(MacDetailType.bodyLineSpacing)
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+        } media: {
+            CommentImageButton(images: row.content?.pictures ?? [], transitionScope: String(row.id))
+        } reply: {
+            if let onReplies {
+                let count = max(row.rcount ?? 0, row.replies.count)
+                let resolution = CommentInlineReplyExpandPolicy.resolve(
+                    embeddedReplies: row.replies, visibleReplyCount: count, threshold: threshold)
+                if count > 0 {
+                    CommentReplyPreviewContainer(replyCount: count, showsPreview: !resolution.visibleReplies.isEmpty,
+                        showsReplyCountAction: resolution.showsReplyCountAction, showReplies: onReplies) {
+                        ForEach(resolution.visibleReplies) { reply in
+                            ReplyPreviewRow(contentOwnerMID: contentOwnerMID, reply: reply, isFullyExpandedInline: resolution.isFullyExpandedInline,
+                                replyToComment: nil, showReplies: onReplies)
+                        }
+                    }
+                }
+            } else if let onReply { Button("回复", action: onReply).buttonStyle(.borderless) }
         }
     }
+}
 
-    private var author: some View {
-        HStack(spacing: 6) {
-            Text(row.member?.uname?.trimmedNil ?? "用户")
-                .font(MacDetailType.font(.commentAuthor, weight: .semibold))
-                .lineLimit(1)
-            if row.isPinned {
-                Text("置顶").font(MacDetailType.font(.commentMeta))
-                    .foregroundStyle(Color.macDetailAccent(for: colorScheme))
-            }
-        }
+struct MacCommentThreadRequestGate {
+    private(set) var activeID: UUID?
+    private(set) var isLoading = false
+
+    mutating func begin(reset: Bool) -> UUID? {
+        if !reset, isLoading || activeID != nil { return nil }
+        let id = UUID()
+        activeID = id
+        isLoading = true
+        return id
     }
 
-    private var actions: some View {
-        HStack(spacing: 10) {
-            if let ctime = row.ctime, ctime > 0 {
-                Text(Date(timeIntervalSince1970: TimeInterval(ctime)), format: .dateTime.year().month().day())
-                    .font(MacDetailType.font(.time)).monospacedDigit()
-            }
-            Button(action: onLike) {
-                Label(row.like.map(DesktopFeedCard.count) ?? "点赞",
-                    systemImage: row.isLiked ? "hand.thumbsup.fill" : "hand.thumbsup")
-                    .foregroundStyle(row.isLiked ? Color.macDetailAccent(for: colorScheme) : .secondary)
-            }
-            .disabled(!likeEnabled).help(likeHelp ?? (row.isLiked ? "取消点赞" : "点赞"))
-            .accessibilityLabel(row.isLiked ? "取消评论点赞" : "评论点赞")
-            .accessibilityValue(row.like.map(String.init) ?? "")
-            .accessibilityAddTraits(row.isLiked ? .isSelected : [])
+    func isCurrent(_ id: UUID) -> Bool {
+        activeID == id
+    }
 
-            if let onReplies, let count = row.rcount, count > 0 {
-                Button("\(DesktopFeedCard.count(count)) 条回复", action: onReplies)
-            } else if let onReply {
-                Button("回复", action: onReply)
-            }
-        }
-        .font(MacDetailType.font(.commentMeta)).monospacedDigit()
-        .buttonStyle(.borderless)
-        .foregroundStyle(.secondary)
+    mutating func finish(_ id: UUID) {
+        guard activeID == id else { return }
+        activeID = nil
+        isLoading = false
+    }
+
+    mutating func cancel() {
+        activeID = nil
+        isLoading = false
     }
 }
 
@@ -252,16 +269,18 @@ private struct MacCommentThread: View {
     let catalog: DesktopCatalog
     let context: MacDetailInteractionContext
     let originalRoot: MacCommentPreview
+    let contentOwnerMID: Int?
     let canWrite: Bool
     @ObservedObject var likes: MacCommentLikes
+    let close: () -> Void
     let onPosted: () -> Void
 
-    @Environment(\.dismiss) private var dismiss
     @State private var root: MacCommentPreview?
     @State private var replies: [MacCommentPreview] = []
+    @State private var collapsed = Set<Int>()
     @State private var nextPage = 1
     @State private var hasMore = false
-    @State private var loading = false
+    @State private var requestGate = MacCommentThreadRequestGate()
     @State private var issue: String?
     @State private var inputDisabled = false
     @State private var loadTask: Task<Void, Never>?
@@ -270,21 +289,20 @@ private struct MacCommentThread: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Text("回复").font(MacDetailType.font(.sectionTitle, weight: .semibold))
+                Text("回复 · \(max(root?.rcount ?? originalRoot.rcount ?? 0, replies.count))").font(MacDetailType.font(.sectionTitle, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
-                MacRefreshButton(title: "刷新回复", isRefreshing: loading || !likes.pending.isEmpty) {
+                MacRefreshButton(title: "刷新回复", isRefreshing: requestGate.isLoading || !likes.pending.isEmpty) {
                     likes.clearConfirmedActions()
                     request(reset: true)
                 }
-                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("完成") { close() }.keyboardShortcut(.cancelAction)
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     comment(root ?? originalRoot)
                     Divider()
-                    VStack(alignment: .leading, spacing: 14) {
-                        if loading && replies.isEmpty {
+                    if requestGate.isLoading && replies.isEmpty {
                             ProgressView("正在加载回复").controlSize(.small)
                         } else if let issue {
                             Text(issue).font(MacDetailType.font(.body)).foregroundStyle(.secondary)
@@ -292,31 +310,44 @@ private struct MacCommentThread: View {
                         } else if replies.isEmpty {
                             Text("暂无回复").font(MacDetailType.font(.body)).foregroundStyle(.secondary)
                         }
-                        ForEach(replies, id: \.id, content: comment)
-                        if hasMore, issue == nil {
-                            Button("加载更多") { request(reset: false) }.disabled(loading)
+                        ForEach(CommentReplyTreeBuilder.buildVisibleNodes(replies: replies,
+                            rootID: originalRoot.id, collapsedNodeIDs: collapsed)) { node in
+                            VStack(alignment: .leading, spacing: 2) {
+                                if let reason = node.placeholderReason {
+                                    Text(reason.localizedTitle).font(.caption).foregroundStyle(.secondary)
+                                } else { comment(node.comment) }
+                                if node.hasChildren {
+                                    Button(collapsed.contains(node.id) ? "展开 \(node.collapsedChildCount) 条回复" : "收起回复") {
+                                        if !collapsed.insert(node.id).inserted { collapsed.remove(node.id) }
+                                    }.font(.caption).buttonStyle(.borderless)
+                                }
+                            }.padding(.leading, 16 + CGFloat(min(3, node.depth)) * 10)
                         }
-                    }.padding(.leading, 16)
+                        if hasMore, issue == nil {
+                            CommentVisibleTail(token: nextPage, canLoad: !requestGate.isLoading && loadTask == nil && replyTarget == nil) { request(reset: false) }.id(nextPage)
+                        }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
             if let issue = likes.issue {
                 Text(issue).font(MacDetailType.font(.metadata)).foregroundStyle(.secondary)
             }
         }
-        .padding(16).frame(minWidth: 380, idealWidth: 470, minHeight: 320, idealHeight: 490)
-        .task { await load(reset: true) }
-        .onDisappear { loadTask?.cancel(); loadTask = nil }
-        .sheet(item: $replyTarget) { parent in
+        .padding(8).frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task { request(reset: true) }
+        .onDisappear { requestGate.cancel(); loadTask?.cancel(); loadTask = nil }
+        .accessibilityHidden(replyTarget != nil)
+        .overlay { if let parent = replyTarget {
             MacCommentComposer(catalog: catalog, context: context, rootID: originalRoot.id, parentID: parent.id,
-                recipient: parent.member?.uname) {
+                recipient: parent.member?.uname, close: { replyTarget = nil }) {
                     onPosted()
                     request(reset: true)
-                }
-        }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity).background(.background)
+        } }
     }
 
     private func comment(_ row: MacCommentPreview) -> some View {
         MacCommentRow(row: likes.display(row),
+            contentOwnerMID: contentOwnerMID,
             likeEnabled: context.mutationIssue == nil && !likes.pending.contains(row.id),
             likeHelp: context.mutationIssue,
             onLike: { likes.toggle(row, context: context, catalog: catalog) },
@@ -325,25 +356,32 @@ private struct MacCommentThread: View {
     }
 
     private func request(reset: Bool) {
-        guard !loading, loadTask == nil else { return }
+        if reset {
+            loadTask?.cancel()
+            loadTask = nil
+        }
+        guard let requestID = requestGate.begin(reset: reset) else { return }
+        if reset { nextPage = 1; hasMore = false }
+        issue = nil
         loadTask = Task { @MainActor in
-            await load(reset: reset)
-            if !Task.isCancelled { loadTask = nil }
+            await load(reset: reset, requestID: requestID)
         }
     }
 
-    private func load(reset: Bool) async {
-        guard !loading else { return }
-        loading = true
-        issue = nil
-        if reset { nextPage = 1; hasMore = false }
+    private func load(reset: Bool, requestID: UUID) async {
+        guard requestGate.isCurrent(requestID) else { return }
         let pageNumber = nextPage
-        defer { loading = false }
+        defer {
+            if requestGate.isCurrent(requestID) {
+                requestGate.finish(requestID)
+                loadTask = nil
+            }
+        }
         do {
             let page = try await catalog.commentReplies(aid: context.aid, rootID: originalRoot.id,
                 page: pageNumber, expectedAuth: context.auth)
             try Task.checkCancellation()
-            guard context.auth == catalog.snapshot(.interaction) else { return }
+            guard requestGate.isCurrent(requestID), context.auth == catalog.snapshot(.interaction) else { return }
             if let refreshedRoot = page.root { root = refreshedRoot }
             if reset { inputDisabled = page.inputDisabled }
             let existing = reset ? [] : replies
@@ -353,7 +391,7 @@ private struct MacCommentThread: View {
             hasMore = page.hasMoreReplies(requestedPage: pageNumber, mergedCount: replies.count, addedCount: added.count)
             nextPage += 1
         } catch {
-            guard !Task.isCancelled, context.auth == catalog.snapshot(.interaction) else { return }
+            guard !Task.isCancelled, requestGate.isCurrent(requestID), context.auth == catalog.snapshot(.interaction) else { return }
             if case BiliAPIError.api(code: 12002, message: _) = error { inputDisabled = true }
             issue = MacDetailInteractionContext.message(for: error)
         }
@@ -365,9 +403,9 @@ private struct MacCommentComposer: View {
     let context: MacDetailInteractionContext
     let rootID, parentID: Int?
     let recipient: String?
+    let close: () -> Void
     let onPosted: () -> Void
 
-    @Environment(\.dismiss) private var dismiss
     @FocusState private var editorFocused: Bool
     @State private var draft = ""
     @State private var issue: String?
@@ -388,11 +426,11 @@ private struct MacCommentComposer: View {
             if let issue { Text(issue).font(MacDetailType.font(.metadata)).foregroundStyle(.secondary) }
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction).disabled(task != nil)
+                Button("取消") { close() }.keyboardShortcut(.cancelAction).disabled(task != nil)
                 Button("发送", action: submit)
                     .disabled(draft.trimmedNil == nil || task != nil || context.mutationIssue != nil)
             }
-        }.padding(16).frame(width: 360)
+        }.padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .interactiveDismissDisabled(task != nil)
             .onAppear { editorFocused = true }
             .onDisappear { task?.cancel(); task = nil }
@@ -410,11 +448,31 @@ private struct MacCommentComposer: View {
                 try Task.checkCancellation()
                 guard catalog.snapshot(.interaction) == context.auth else { return }
                 onPosted()
-                dismiss()
+                close()
             } catch {
                 guard !Task.isCancelled, catalog.snapshot(.interaction) == context.auth else { return }
                 issue = MacDetailInteractionContext.message(for: error)
             }
         }
+    }
+}
+
+private struct MacCommentThresholdForm: View {
+    @AppStorage(CommentInlineReplyExpandPolicy.storageKey) var threshold = CommentInlineReplyExpandPolicy.defaultThreshold
+    var body: some View {
+        Picker("评论默认展示回复数", selection: $threshold) {
+            ForEach(CommentInlineReplyExpandPolicy.supportedThresholds, id: \.self) { n in Text("前 \(n) 条").tag(n) }
+        }
+    }
+}
+struct MacCommentSettings: View {
+    @AppStorage(CommentSort.storageKey) var sort = CommentSort.hot
+    var body: some View {
+        Form {
+            Picker("默认评论排序", selection: $sort) {
+                ForEach(CommentSort.allCases) { Text($0.title).tag($0) }
+            }
+            MacCommentThresholdForm()
+        }.formStyle(.grouped)
     }
 }

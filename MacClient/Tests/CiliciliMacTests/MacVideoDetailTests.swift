@@ -194,13 +194,14 @@ final class MacVideoDetailTests: XCTestCase {
         XCTAssertNil(movie.owner?.face)
     }
 
-    func testBackIsInsideContentAtThePlayersLeadingEdgeAndHiddenInFullscreen() throws {
+    func testBackAndHeadingLiveInTheToolbarWithoutTakingPlayerHeight() throws {
         let size = CGSize(width: 1081, height: 680)
         let split = MacPlayerDetailGeometry.resolve(size: size, fullscreen: false, tab: .overview)
         XCTAssertTrue(split.split)
         XCTAssertEqual(split.back.origin, .zero)
         XCTAssertEqual(split.back.minX, split.player.minX)
-        XCTAssertLessThan(split.back.maxY, split.player.minY)
+        XCTAssertTrue(split.back.isEmpty)
+        XCTAssertEqual(split.player.minY, 0)
         XCTAssertEqual(split.comments.minY, split.player.minY)
         let compact = MacPlayerDetailGeometry.resolve(size: CGSize(width: 620, height: 510),
             fullscreen: false, tab: .comments)
@@ -213,22 +214,95 @@ final class MacVideoDetailTests: XCTestCase {
 
         let desktop = try source("Desktop.swift")
         let detail = try block(in: desktop, after: "var detail: some View", before: "private var detailTabs")
-        XCTAssertTrue(detail.contains("onBack: state.close"))
-        XCTAssertFalse(detail.contains(".toolbar"))
+        XCTAssertTrue(detail.contains("ToolbarItemGroup(placement: .navigation)"))
+        XCTAssertTrue(detail.contains("Button(action: state.close)"))
     }
 
     func testCommentHeaderKeepsSortAndCircularRefreshTogetherAndRelatedHasOnlyRetry() throws {
         let comments = try source("MacVideoComments.swift")
-        let header = try block(in: comments, after: "struct MacCommentHeader", before: "final class MacCommentLikes")
-        let row = try block(in: String(header), after: "HStack(spacing: 8)", before: ".accessibilityIdentifier(\"ui.mac.player.comments.header\")")
-        XCTAssertTrue(row.contains("Picker(\"排序\""))
-        XCTAssertTrue(row.contains("MacRefreshButton(title: \"刷新评论\""))
+        XCTAssertTrue(comments.contains("CommentHeaderBar("))
+        XCTAssertTrue(comments.contains("MacRefreshButton(title: \"刷新评论\""))
+        XCTAssertFalse(comments.contains(".sheet(item:"))
+        XCTAssertFalse(comments.contains("加载更多"))
+        XCTAssertTrue(comments.contains("CommentReplyTreeBuilder.buildVisibleNodes"))
         let desktop = try source("Desktop.swift")
         let related = try block(in: desktop, after: "private var relatedContent", before: "private func commentsPane")
         XCTAssertFalse(related.contains("刷新"))
         XCTAssertFalse(related.contains("arrow.clockwise"))
         XCTAssertFalse(related.contains("MacRefreshButton"))
         XCTAssertTrue(related.contains("Button(\"重试\")"))
+    }
+
+    func testPaginationWaitsForActualTailAndRequestsEachPageOnlyOnce() {
+        var gate = SharedCommentPageGate<Int>()
+        XCTAssertFalse(gate.requestIfVisible(false, token: 2, canLoad: true))
+        XCTAssertFalse(gate.requestIfVisible(true, token: 2, canLoad: false))
+        XCTAssertTrue(gate.requestIfVisible(true, token: 2, canLoad: true))
+        XCTAssertFalse(gate.requestIfVisible(true, token: 2, canLoad: true))
+        XCTAssertFalse(gate.requestIfVisible(false, token: 3, canLoad: true))
+        XCTAssertTrue(gate.requestIfVisible(true, token: 3, canLoad: true))
+        XCTAssertFalse(gate.requestIfVisible(true, token: 3, canLoad: true))
+    }
+
+    func testSharedPreviewAndThreadHandleRealEmbeddedPayloadAndMissingParent() throws {
+        let bytes = Data(#"{"rpid":1,"rcount":4,"replies":[{"rpid":2,"parent":1},{"rpid":3,"parent":2},{"rpid":4,"parent":99}]}"#.utf8)
+        let row = try JSONDecoder.bili.decode(MacCommentPreview.self, from: bytes)
+        let display = CommentInlineReplyExpandPolicy.resolve(embeddedReplies: row.replies, visibleReplyCount: 4, threshold: 2)
+        XCTAssertEqual(display.visibleReplies.map(\.id), [2, 3])
+        XCTAssertTrue(display.showsReplyCountAction)
+        let tree = CommentReplyTreeBuilder.buildVisibleNodes(replies: row.replies, rootID: 1)
+        XCTAssertEqual(tree.first { $0.id == 3 }?.depth, 1)
+        XCTAssertEqual(tree.first { $0.id == 99 }?.placeholderReason, .deleted)
+        XCTAssertEqual(tree.first { $0.id == 4 }?.parentID, 99)
+    }
+
+    func testCommentOwnerMIDIsForwardedToAuthorAndReplyPreview() throws {
+        let comments = try source("MacVideoComments.swift")
+        XCTAssertTrue(comments.contains("state.currentDetail?.owner?.mid ?? state.current?.owner?.mid"))
+        XCTAssertTrue(comments.contains("CommentAuthorIdentity(contentOwnerMID: contentOwnerMID,"))
+        XCTAssertTrue(comments.contains("ReplyPreviewRow(contentOwnerMID: contentOwnerMID,"))
+        XCTAssertTrue(comments.contains("contentOwnerMID: contentOwnerMID,"))
+    }
+
+    func testComposeResetSupersedesPendingThreadPagination() {
+        var gate = MacCommentThreadRequestGate()
+        guard let page2 = gate.begin(reset: false) else { return XCTFail("Expected pagination request") }
+        XCTAssertNil(gate.begin(reset: false))
+        guard let refresh = gate.begin(reset: true) else { return XCTFail("Expected reset request to supersede pagination") }
+        XCTAssertNotEqual(page2, refresh)
+        XCTAssertFalse(gate.isCurrent(page2))
+        XCTAssertTrue(gate.isCurrent(refresh))
+        gate.finish(page2)
+        XCTAssertTrue(gate.isLoading)
+        XCTAssertTrue(gate.isCurrent(refresh))
+        gate.finish(refresh)
+        XCTAssertFalse(gate.isLoading)
+        XCTAssertNotNil(gate.begin(reset: false))
+    }
+
+    func testSearchSubmissionAcceptsOnlyVideoRoutes() {
+        let bv = "BV1LuUyzREoJ"
+        let expected = BiliSearchSubmission.video(bvid: bv, aid: nil, page: nil, cid: nil)
+        let samples: [(String, BiliSearchSubmission)] = [
+            (bv, expected), (" bv1LuUyzREoJ ", expected),
+            ("https://www.bilibili.com/video/" + bv, expected),
+            ("【测试视频】 https://www.bilibili.com/video/" + bv + "。", expected),
+            ("哔哩哔哩分享 www.bilibili.com/video/" + bv + "】", expected),
+            ("m.bilibili.com/video/" + bv + "?p=3", .video(bvid: bv, aid: nil, page: 3, cid: nil)),
+            ("av12345", .video(bvid: nil, aid: 12345, page: nil, cid: nil)),
+            ("https://www.bilibili.com/video/av12345?p=2&cid=543", .video(bvid: nil, aid: 12345, page: 2, cid: 543)),
+            ("https://b23.tv/AbCdEf", .short(URL(string: "https://b23.tv/AbCdEf")!)),
+            ("F1 车手", .keyword), ("BV1LuUyzREoJ 解析视频", .keyword),
+            ("https://evilexample.com/video/" + bv, .keyword),
+            ("https://www.bilibili.com.evil.example/video/" + bv, .keyword),
+            ("https://www.bilibili.com/search?bvid=" + bv, .keyword),
+            ("https://www.bilibili.com/video/invalid?bvid=" + bv, .keyword),
+            ("av0", .keyword), ("av12345 字幕", .keyword), ("xwww.bilibili.com/video/" + bv, .keyword),
+            ("https://www.bilibili.com:8080/video/" + bv, .keyword)
+        ]
+        for (input, expectation) in samples {
+            XCTAssertEqual(BiliSearchSubmission.classify(input), expectation, "unexpected classification: \(input)")
+        }
     }
 
     private enum Login { case guest, missingCSRF, full }

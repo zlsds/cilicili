@@ -482,7 +482,7 @@ import XCTest
         XCTAssertTrue(threeOfFive.showsReplyCountAction)
         // threshold = 2, count = 1, embedded = 0 -> 保留「共 1 条回复」入口
         let emptyEmbedded = CommentInlineReplyExpandPolicy.resolve(
-            embeddedReplies: [], visibleReplyCount: 1, threshold: 2)
+            embeddedReplies: [Comment](), visibleReplyCount: 1, threshold: 2)
         XCTAssertTrue(emptyEmbedded.visibleReplies.isEmpty)
         XCTAssertFalse(emptyEmbedded.isFullyExpandedInline)
         XCTAssertTrue(emptyEmbedded.showsReplyCountAction)

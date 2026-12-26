@@ -19,21 +19,6 @@ struct VideoDetailToolbarCommentAction: View {
     }
 }
 
-struct CommentImageButton: View {
-    private let visibleImages: [DynamicImageItem]
-    init(images: [DynamicImageItem], transitionScope: String) {
-        self.visibleImages = images.filter { $0.normalizedURL != nil }
-        _ = transitionScope
-    }
-    var body: some View {
-        if !visibleImages.isEmpty {
-            CompactDynamicImageMosaicGrid(
-                images: visibleImages, accessibilityName: "图片", placeholderFill: VideoDetailTheme.secondarySurface
-            ).padding(.top, 2)
-        }
-    }
-}
-
 struct CommentSkeletonColumnMetrics: Equatable {
     let nameWidth: CGFloat
     let metaWidth: CGFloat
@@ -315,27 +300,6 @@ struct VideoDetailCommentsSectionActions {
         }
     }
     @MainActor func loadFoldedCommentsAction() { Task { await loadFoldedComments() } }
-}
-
-private struct ReplyPreviewRow: View {
-    @Environment(\.commentContentOwnerMID) private var contentOwnerMID
-    let reply: Comment
-    var isFullyExpandedInline = false
-    var longPressActionsEnabled = false
-    let replyToComment: ((Comment) -> Void)?
-    let showReplies: () -> Void
-    var body: some View {
-        let isOwner = (contentOwnerMID ?? 0) > 0 && reply.member?.videoOwner?.mid == contentOwnerMID
-        let replyAction = replyToComment.map { action in { action(reply) } }
-        CommentBodyText(
-            content: reply.content, font: .caption, textColor: CommentPalette.bodyText, emoteSize: 18,
-            leadingName: reply.member?.uname ?? "未知用户", leadingNameColor: CommentPalette.previewAuthorName,
-            showsLeadingUPBadge: isOwner, showsLinkButtons: false, typographyRole: .metadata,
-            leadingNameTypographyRole: .commentPreviewAuthor, onNonLinkTap: showReplies
-        ).lineLimit(isFullyExpandedInline ? nil : 2).fixedSize(horizontal: false, vertical: true).commentActionsMenu(
-            longPressEnabled: longPressActionsEnabled, text: reply.content?.message, copyTitle: "复制评论",
-            replyAction: replyAction, comment: reply)
-    }
 }
 
 struct CommentRow: View, Equatable {

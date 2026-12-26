@@ -38,7 +38,7 @@ struct MacPlayerDetailGeometry: Equatable {
         let left = max(width - (split ? right + spacing : 0), 0)
         // One 16:9 stage, with the native controls overlaid on the picture.
         // The detail area stays available even at minimum window height.
-        let stageTop = min(backRowHeight, height)
+        let stageTop: CGFloat = 0 // Native toolbar owns back/title/author.
         let back = CGRect(x: 0, y: 0, width: MacPlayerChromeMetrics.rowHeight,
             height: min(MacPlayerChromeMetrics.rowHeight, stageTop))
         let playerHeight = min(left * 9 / 16,
@@ -58,10 +58,10 @@ struct MacPlayerDetailGeometry: Equatable {
 enum MacPlayerChromeMetrics {
     // Desktop pointer density, matching the iPad symbol weight without
     // enclosing an already large 36-point label in another bordered button.
-    static let rowHeight: CGFloat = 36
-    static let iconSize: CGFloat = 15
+    static let rowHeight: CGFloat = PlayerNativeControlMetrics.desktop.controlHeight
+    static let iconSize: CGFloat = PlayerNativeControlMetrics.desktop.iconSize
     static let iconLabelSize: CGFloat = 18
-    static let spacing: CGFloat = 6
+    static let spacing: CGFloat = PlayerNativeControlMetrics.desktop.controlSpacing
     static let cornerRadius: CGFloat = 12
     static let overlayMaxWidth: CGFloat = 860
 }
@@ -120,7 +120,6 @@ enum MacPlayerChromeMetrics {
 struct MacPlayerDetailLayout<Player: View, Overview: View, Comments: View>: View {
     let fullscreen: Bool
     let tab: MacPlayerDetailTab
-    let onBack: () -> Void
     @ViewBuilder let player: (Bool) -> Player
     @ViewBuilder let overview: (Bool) -> Overview
     @ViewBuilder let comments: (Bool) -> Comments
@@ -130,12 +129,6 @@ struct MacPlayerDetailLayout<Player: View, Overview: View, Comments: View>: View
         GeometryReader { proxy in
             let geometry = MacPlayerDetailGeometry.resolve(size: proxy.size, fullscreen: fullscreen, tab: tab)
             ZStack(alignment: .topLeading) {
-                if !geometry.back.isEmpty {
-                    MacPlayerGlassIcon(symbol: "chevron.backward", title: "返回", respectsReducedTransparency: true, action: onBack)
-                        .accessibilityIdentifier("ui.mac.player.detail.back")
-                        .position(x: geometry.back.midX, y: geometry.back.midY)
-                        .zIndex(3)
-                }
                 player(fullscreen)
                     .frame(width: geometry.player.width, height: geometry.player.height)
                     .position(x: geometry.player.midX, y: geometry.player.midY)
@@ -194,16 +187,8 @@ struct MacPlayerGlassIcon: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let action: () -> Void
     var body: some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: MacPlayerChromeMetrics.iconSize, weight: .medium))
-                .frame(width: MacPlayerChromeMetrics.iconLabelSize, height: MacPlayerChromeMetrics.iconLabelSize)
-        }
-        .modifier(MacPlayerNativeGlassControl(usesCircularFallback: respectsReducedTransparency,
-            reduceTransparency: respectsReducedTransparency && reduceTransparency))
-        .frame(width: MacPlayerChromeMetrics.rowHeight, height: MacPlayerChromeMetrics.rowHeight)
-        .accessibilityLabel(title)
-        .help(title)
+        PlayerNativeGlassIconButton(systemName: symbol, accessibilityLabel: title,
+            metrics: .desktop, action: action).help(title)
     }
 }
 
