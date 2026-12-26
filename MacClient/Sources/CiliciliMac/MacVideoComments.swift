@@ -410,6 +410,7 @@ private struct MacCommentComposer: View {
     let close: () -> Void
     let onPosted: () -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
     @FocusState private var editorFocused: Bool
     @State private var draft = ""
     @State private var issue: String?
@@ -418,6 +419,7 @@ private struct MacCommentComposer: View {
     var body: some View {
         let replyTitle = (recipient?.trimmedNil).map { "回复 \($0)" } ?? "回复"
         let title = rootID == nil ? "发评论" : replyTitle
+        let canSend = draft.trimmedNil != nil && task == nil && context.mutationIssue == nil
         VStack(alignment: .leading, spacing: 12) {
             Text(title).font(MacDetailType.font(.sectionTitle, weight: .semibold))
             TextEditor(text: $draft)
@@ -430,9 +432,15 @@ private struct MacCommentComposer: View {
             if let issue { Text(issue).font(MacDetailType.font(.metadata)).foregroundStyle(.secondary) }
             HStack {
                 Spacer()
-                Button("取消") { close() }.keyboardShortcut(.cancelAction).disabled(task != nil)
-                Button("发送", action: submit)
-                    .disabled(draft.trimmedNil == nil || task != nil || context.mutationIssue != nil)
+                Button(action: close) {
+                    Text("取消").foregroundStyle(CommentControlForegroundPolicy.color(isEnabled: task == nil, colorScheme: colorScheme))
+                }.modifier(DesktopGlassControls()).buttonBorderShape(.capsule)
+                    .keyboardShortcut(.cancelAction).disabled(task != nil)
+                Button(action: submit) {
+                    Text("发送").fontWeight(.semibold)
+                        .foregroundStyle(CommentControlForegroundPolicy.color(isEnabled: canSend, colorScheme: colorScheme))
+                }.modifier(DesktopGlassControls()).buttonBorderShape(.capsule)
+                    .keyboardShortcut(.return, modifiers: .command).disabled(!canSend)
             }
         }.padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .interactiveDismissDisabled(task != nil)

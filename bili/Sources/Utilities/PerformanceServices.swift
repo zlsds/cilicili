@@ -203,6 +203,20 @@ actor VideoPreloadCenter {
         }
         return currentScopeToken(accountScope: accountScope)
     }
+    // Foreground detail work is a consumer of an authoritative account/CDN
+    // binding, not an authority to rebind it after a different navigation wins.
+    func foregroundScopeSnapshot(accountScope expected: String, cdnPreference: PlaybackCDNPreference) -> ScopeToken {
+        if accountScope == nil {
+            return currentScopeToken(accountScope: expected, cdnPreference: cdnPreference)
+        }
+        return currentScopeToken()
+    }
+    func updateOwnedPlaybackPreferences(preferredQuality: Int?, targetPreferredQuality: Int?,
+        scopeToken: ScopeToken) {
+        guard validatedScope(scopeToken) != nil else { return }
+        defaultPreferredQuality = Self.effectiveStartupQuality(preferredQuality)
+        defaultTargetPreferredQuality = targetPreferredQuality ?? preferredQuality
+    }
     private func admissionScope(
         for expectedAccountScope: String?, cdnPreference: PlaybackCDNPreference? = nil
     ) -> ScopeToken? {

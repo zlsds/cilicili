@@ -69,6 +69,7 @@ enum MacPlayerChromeMetrics {
 @MainActor final class MacPlayerChromeVisibility: ObservableObject {
     @Published private(set) var isVisible = true
     private var pinned = false
+    private var seekUndoHeld = false
     private var deadline = ContinuousClock.now
     private var timer: Task<Void, Never>?
 
@@ -89,14 +90,20 @@ enum MacPlayerChromeMetrics {
         }
     }
 
+    func setSeekUndoHold(_ value: Bool) {
+        guard value != seekUndoHeld else { return }
+        seekUndoHeld = value
+        if value { timer?.cancel(); timer = nil; if !isVisible { isVisible = true } }
+        else { activity() }
+    }
     func reset() {
         timer?.cancel(); timer = nil
-        pinned = false
+        pinned = false; seekUndoHeld = false
         if !isVisible { isVisible = true }
     }
 
     private func schedule() {
-        guard !pinned, timer == nil else { return }
+        guard !pinned, !seekUndoHeld, timer == nil else { return }
         // Pointer motion only updates a non-published deadline; one pending
         // sleeper rather than a new task or SwiftUI update for every event.
         timer = Task { @MainActor [weak self] in
@@ -106,7 +113,7 @@ enum MacPlayerChromeMetrics {
                     do { try await Task.sleep(for: remaining) } catch { return }
                     continue
                 }
-                guard let self, !self.pinned, !Task.isCancelled else { return }
+                guard let self, !self.pinned, !self.seekUndoHeld, !Task.isCancelled else { return }
                 self.timer = nil
                 self.isVisible = false
                 return
@@ -198,7 +205,8 @@ struct MacRefreshButton: View {
     let action: () -> Void
 
     var body: some View {
-        MacPlayerGlassIcon(symbol: "arrow.clockwise", title: title, respectsReducedTransparency: true, action: action)
-            .disabled(isRefreshing)
+        PlayerNativeGlassIconButton(systemName:"arrow.clockwise",accessibilityLabel:title,
+            usesRegularGlassOnMac:true,metrics:.desktop,action:action)
+            .help(title).disabled(isRefreshing)
     }
 }

@@ -28,31 +28,6 @@ nonisolated struct VideoDetailCacheApplyContext:Equatable,Sendable {
             && scope.prefersBackupAudioURL == prefersBackupAudioURL && scope.networkProtocolKey == networkProtocolKey
     }
 }
-nonisolated enum PlayURLRestartReason: UInt8, Sendable {
-    case pageHydration = 1, scopeChange = 2
-}
-/// A fresh load replaces the previous owner. Owned continuations carry the same
-/// bounded restart budget; no stale caller can start or spend one.
-nonisolated struct PlayURLLoadCoordinator: Sendable {
-    private(set) var activeLoadID: UInt64 = 0
-    private var spent: UInt8 = 0
-    mutating func begin(continuing loadID: UInt64? = nil) -> UInt64? {
-        if let loadID {
-            guard owns(loadID) else { return nil }
-        } else {
-            spent = 0
-        }
-        activeLoadID &+= 1
-        if activeLoadID == 0 { activeLoadID = 1 }
-        return activeLoadID
-    }
-    func owns(_ loadID: UInt64) -> Bool { loadID != 0 && loadID == activeLoadID }
-    mutating func consumeRestart(_ reason: PlayURLRestartReason, for loadID: UInt64) -> Bool {
-        guard owns(loadID), spent & reason.rawValue == 0 else { return false }
-        spent |= reason.rawValue
-        return true
-    }
-}
 nonisolated struct ScopedPlayURLPayload: Sendable {
     let data: PlayURLData
     let owner: PlayURLLoadOwner
@@ -220,7 +195,7 @@ extension VideoDetailViewModel {
         continuingLoadID: UInt64? = nil
     ) async {
         guard !isPlaybackInvalidatedForNavigation, !Task.isCancelled,
-              let loadID = playURLLoadCoordinator.begin(continuing: continuingLoadID) else { return }
+              let loadID = playURLLoadCoordinator.begin(entryIntent: entryIntent, continuing: continuingLoadID) else { return }
         // A new logical owner never inherits a cancellable per-load request.
         // API/preload brokers still coalesce independently by exact signed scope.
         if startupPlayURLRequest != nil { cancelStartupPlayURLTask() }
@@ -289,14 +264,21 @@ extension VideoDetailViewModel {
         let rootOwner = PlayURLLoadOwner(bvid: loadBVID, cid: cid, page: pageNumber,
             context: cacheContext, generation: cacheLookupGeneration, loadID: loadID, entryIntent: entryIntent)
         var requestGeneration = cacheLookupGeneration
+        func discardStagedHistoryOnAccountChange() {
+            guard cacheContext.playbackScope.accountScope != currentPlaybackSourceContextScope().accountScope else { return }
+            pendingPlaybackHistoryResumeTime = nil
+            pendingPlaybackHistoryResumeCID = nil
+            didResolveCloudHistoryResume = false
+        }
         func discardIfScopeChanged(_ capturedScope: PlaybackSourceContextScope?, generation: Int) async -> Bool {
             guard let capturedScope,
                   capturedScope != currentPlaybackSourceContextScope() || currentCacheApplyContext() != cacheContext
             else { return false }
-            guard playURLLoadCoordinator.owns(loadID), !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
+            guard playURLLoadCoordinator.owns(loadID, entryIntent: entryIntent), !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
                   playURLLoadStartTime == now, startupPlayURLGeneration == generation,
                   isCurrentRecoveryLoad, isCurrentPlaybackContext(bvid: loadBVID, cid: cid, page: pageNumber)
             else { return true }
+            discardStagedHistoryOnAccountChange()
             signpostMessage = "bvid=\(loadBVID) playback scope changed"
             guard playURLLoadCoordinator.consumeRestart(.scopeChange, for: loadID) else {
                 resetPlayURLStateForFailure("播放环境或账号已变更，请重试")
@@ -306,10 +288,11 @@ extension VideoDetailViewModel {
                     continuingLoadID: loadID)
             return true
         }
-        func restartIfPageHydrated() async -> Bool {
-            guard playURLLoadCoordinator.owns(loadID), !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
-                  playURLLoadStartTime == now, startupPlayURLGeneration == cacheLookupGeneration,
+        func restartIfPageHydrated(_ generation: Int) async -> Bool {
+            guard playURLLoadCoordinator.owns(loadID, entryIntent: entryIntent), !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
+                  isCurrentRecoveryLoad, playURLLoadStartTime == now, startupPlayURLGeneration == generation,
                   selectedCID == cid, detail.bvid == loadBVID, selectedPageNumber != pageNumber else { return false }
+            discardStagedHistoryOnAccountChange()
             guard playURLLoadCoordinator.consumeRestart(.pageHydration, for: loadID) else {
                 resetPlayURLStateForFailure("视频分P信息已变更，请重试")
                 return true
@@ -347,15 +330,15 @@ extension VideoDetailViewModel {
         let targetPreferredQuality = targetPlaybackPreferredQuality
         let cdnPreference = libraryStore.effectivePlaybackCDNPreference
         guard ownsPlayURLLoad(rootOwner) else {
-            if !(await restartIfPageHydrated()) {
+            if !(await restartIfPageHydrated(cacheLookupGeneration)) {
                 _ = await discardIfScopeChanged(cacheContext.playbackScope, generation: cacheLookupGeneration)
             }
             return
         }
-        let preloadScopeToken = await VideoPreloadCenter.shared.currentScopeToken(
+        let preloadScopeToken = await VideoPreloadCenter.shared.foregroundScopeSnapshot(
             accountScope: cacheContext.playbackScope.accountScope, cdnPreference: cdnPreference)
         guard ownsPlayURLLoad(rootOwner) else {
-            if !(await restartIfPageHydrated()) {
+            if !(await restartIfPageHydrated(cacheLookupGeneration)) {
                 _ = await discardIfScopeChanged(cacheContext.playbackScope, generation: cacheLookupGeneration)
             }
             return
@@ -363,9 +346,10 @@ extension VideoDetailViewModel {
         do {
             trackBackgroundTask(
                 Task(priority: .utility) {
-                    await VideoPreloadCenter.shared.updatePlaybackPreferences(
+                    guard cacheContext.matches(preloadScopeToken) else { return }
+                    await VideoPreloadCenter.shared.updateOwnedPlaybackPreferences(
                         preferredQuality: preferredQuality, targetPreferredQuality: targetPreferredQuality,
-                        cdnPreference: cdnPreference, expectedAccountScope: cacheContext.playbackScope.accountScope)
+                        scopeToken: preloadScopeToken)
                 })
             if let cachedMessage = await resolveCachedPlayURLForStartup(
                 cid:cid,page:pageNumber,scopeToken:preloadScopeToken,cacheContext:cacheContext,
@@ -374,19 +358,15 @@ extension VideoDetailViewModel {
                 signpostMessage = cachedMessage
                 return
             }
-            guard playURLLoadStartTime==now,startupPlayURLGeneration==cacheLookupGeneration,
+            guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation, isCurrentRecoveryLoad,
+                  playURLLoadCoordinator.owns(loadID, entryIntent: entryIntent), playURLLoadStartTime==now,
+                  startupPlayURLGeneration==cacheLookupGeneration,
                   isCurrentPlaybackContext(bvid:loadBVID,cid:cid) else {
                 signpostMessage="bvid=\(loadBVID) superseded cache load"
                 return
             }
-            if selectedPageNumber != pageNumber {
+            if await restartIfPageHydrated(cacheLookupGeneration) {
                 signpostMessage="bvid=\(loadBVID) page hydrated before cold request"
-                guard playURLLoadCoordinator.consumeRestart(.pageHydration, for: loadID) else{
-                    resetPlayURLStateForFailure("视频分P信息已变更，请重试")
-                    return
-                }
-                await loadPlayURL(entryIntent: entryIntent, startupTraceID: startupTraceID, relatedClickContext: relatedClickContext,
-                    continuingLoadID: loadID)
                 return
             }
             if await discardIfScopeChanged(cacheContext.playbackScope, generation: cacheLookupGeneration) { return }
@@ -408,23 +388,19 @@ extension VideoDetailViewModel {
             #endif
             let resolved = try await requestScopedPlayURL(owner: rootOwner, scopeToken: preloadScopeToken,
                 timeout: effectiveStartupPlayURLLoadTimeoutNanoseconds, didAdmit: { requestGeneration = $0 })
-            guard playURLLoadStartTime == now, startupPlayURLGeneration == resolved.owner.generation,
+            let networkGeneration = resolved.owner.generation
+            let networkOwner = resolved.owner
+            guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation, isCurrentRecoveryLoad,
+                  playURLLoadCoordinator.owns(loadID, entryIntent: entryIntent), playURLLoadStartTime == now,
+                  startupPlayURLGeneration == networkGeneration,
                   isCurrentPlaybackContext(bvid: loadBVID, cid: cid) else {
                 signpostMessage="bvid=\(loadBVID) superseded network load"
                 return
             }
-            if selectedPageNumber != pageNumber {
+            if await restartIfPageHydrated(networkGeneration) {
                 signpostMessage="bvid=\(loadBVID) page hydrated during cold request"
-                guard playURLLoadCoordinator.consumeRestart(.pageHydration, for: loadID) else{
-                    resetPlayURLStateForFailure("视频分P信息已变更，请重试")
-                    return
-                }
-                await loadPlayURL(entryIntent: entryIntent, startupTraceID: startupTraceID, relatedClickContext: relatedClickContext,
-                    continuingLoadID: loadID)
                 return
             }
-            let networkGeneration = resolved.owner.generation
-            let networkOwner = resolved.owner
             if await discardIfScopeChanged(networkOwner.context.playbackScope, generation: networkGeneration) { return }
             guard ownsPlayURLLoad(networkOwner) else { return }
             let data = resolved.data
@@ -433,41 +409,46 @@ extension VideoDetailViewModel {
                     signpostMessage = await handleMPVNoDeclaredCandidatesDuringLoad(
                         cid: cid, page: pageNumber, startupTraceID: startupTraceID,
                         relatedClickContext: relatedClickContext, loadOwner: networkOwner, scopeToken: preloadScopeToken,
-                        discardIfScopeChanged: discardIfScopeChanged)
+                        cdnPreference: cdnPreference, discardIfScopeChanged: discardIfScopeChanged,
+                        restartIfPageHydrated: restartIfPageHydrated)
                     return
                 }
                 throw BiliAPIError.emptyPlayURL
             }
             recordPlayURLResolution(data, bvid: loadBVID, source: "network")
-            playURLElapsedMilliseconds = elapsedMilliseconds(since: playURLLoadStartTime)
+            let networkResolvedElapsed = elapsedMilliseconds(since: playURLLoadStartTime)
             let historyGateStart = CACurrentMediaTime()
             let redirected = await prepareHistoryResumeBeforeApplyingPlayURL(
                 data, cid: cid, allowsCIDRedirect: entryIntent.allowsHistoryCIDRedirect)
             let historyGateElapsedMs = max(0, Int(((CACurrentMediaTime() - historyGateStart) * 1_000).rounded()))
-            guard !Task.isCancelled, playURLLoadStartTime == now, startupPlayURLGeneration == networkGeneration,
-                  detail.bvid == loadBVID, !isPlaybackInvalidatedForNavigation else { return }
-            if await discardIfScopeChanged(networkOwner.context.playbackScope, generation: networkGeneration) { return }
+            guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation, isCurrentRecoveryLoad,
+                  playURLLoadCoordinator.owns(loadID, entryIntent: entryIntent), playURLLoadStartTime == now,
+                  startupPlayURLGeneration == networkGeneration, detail.bvid == loadBVID else { return }
             if redirected {
+                if restoreOriginalCIDAfterStaleHistoryRedirect(networkOwner) {
+                    if !(await restartIfPageHydrated(networkGeneration)) {
+                        _ = await discardIfScopeChanged(networkOwner.context.playbackScope, generation: networkGeneration)
+                    }
+                    return
+                }
+                recordPlayURLApplyOutcome(.redirected, owner: networkOwner, source: "network")
                 signpostMessage = "bvid=\(detail.bvid) history cid"
                 await loadPlayURL(entryIntent: .historyContinuation, startupTraceID: startupTraceID, relatedClickContext: relatedClickContext,
                     continuingLoadID: loadID)
                 return
             }
             guard selectedCID == cid else { return }
-            if selectedPageNumber != pageNumber {
-                guard playURLLoadCoordinator.consumeRestart(.pageHydration, for: loadID) else{
-                    resetPlayURLStateForFailure("视频分P信息已变更，请重试")
-                    return
-                }
-                await loadPlayURL(entryIntent: entryIntent, startupTraceID: startupTraceID, relatedClickContext: relatedClickContext,
-                    continuingLoadID: loadID)
+            if await restartIfPageHydrated(networkGeneration) {
+                signpostMessage = "bvid=\(loadBVID) page hydrated after history gate"
                 return
             }
+            if await discardIfScopeChanged(networkOwner.context.playbackScope, generation: networkGeneration) { return }
+            guard ownsPlayURLLoad(networkOwner) else { return }
+            playURLElapsedMilliseconds = networkResolvedElapsed
             if historyGateElapsedMs > 0 {
                 Self.recordStartupHistoryGateElapsed(historyGateElapsedMs, for: self)
             }
-            switch await applyNetworkPlayURLData(
-                resolved)
+            switch await applyNetworkPlayURLData(resolved, cdnPreference: cdnPreference)
             {
             case .applied:
                 signpostMessage = "bvid=\(loadBVID) network applied"
@@ -476,25 +457,22 @@ extension VideoDetailViewModel {
             case .failed:
                 signpostMessage = "bvid=\(loadBVID) network unplayable"
             case .discarded:
-                if !(await discardIfScopeChanged(networkOwner.context.playbackScope, generation: networkGeneration)) {
+                if await restartIfPageHydrated(networkGeneration) {
+                    signpostMessage = "bvid=\(loadBVID) network page hydrated"
+                } else if !(await discardIfScopeChanged(networkOwner.context.playbackScope, generation: networkGeneration)) {
                     signpostMessage = "bvid=\(loadBVID) network discarded"
                 }
             }
         } catch {
-            guard !Task.isCancelled, playURLLoadCoordinator.owns(loadID) else {
+            guard !Task.isCancelled, playURLLoadCoordinator.owns(loadID, entryIntent: entryIntent) else {
                 signpostMessage = "bvid=\(loadBVID) cancelled"
                 return
             }
-            guard !isPlaybackInvalidatedForNavigation, playURLLoadStartTime == now,
+            guard !isPlaybackInvalidatedForNavigation, isCurrentRecoveryLoad, playURLLoadStartTime == now,
                   startupPlayURLGeneration == requestGeneration, isCurrentPlaybackContext(bvid: loadBVID, cid: cid)
             else { return }
-            if selectedPageNumber != pageNumber {
-                guard playURLLoadCoordinator.consumeRestart(.pageHydration, for: loadID) else{
-                    resetPlayURLStateForFailure("视频分P信息已变更，请重试")
-                    return
-                }
-                await loadPlayURL(entryIntent: entryIntent, startupTraceID: startupTraceID, relatedClickContext: relatedClickContext,
-                    continuingLoadID: loadID)
+            if await restartIfPageHydrated(requestGeneration) {
+                signpostMessage = "bvid=\(loadBVID) page hydrated after error"
                 return
             }
             if await discardIfScopeChanged(cacheContext.playbackScope, generation: requestGeneration) { return }
@@ -506,8 +484,10 @@ extension VideoDetailViewModel {
             guard ownsPlayURLLoad(errorOwner) else { return }
             signpostMessage = await handlePlayURLLoadingError(
                 error,owner:errorOwner,scopeToken:preloadScopeToken,
+                cdnPreference: cdnPreference,
                 deferredPlayableFallback:deferredPlayableFallback,
-                discardIfScopeChanged: discardIfScopeChanged)
+                discardIfScopeChanged: discardIfScopeChanged,
+                restartIfPageHydrated: restartIfPageHydrated)
         }
     }
     #if DEBUG
@@ -526,13 +506,24 @@ extension VideoDetailViewModel {
     }
     private func ownsPlayURLLoad(_ owner: PlayURLLoadOwner) -> Bool {
         !Task.isCancelled && !isPlaybackInvalidatedForNavigation && isCurrentRecoveryLoad
-            && playURLLoadCoordinator.owns(owner.loadID) && owner.matches(bvid: detail.bvid, cid: selectedCID, page: selectedPageNumber,
+            && playURLLoadCoordinator.owns(owner.loadID, entryIntent: owner.entryIntent) && owner.matches(bvid: detail.bvid, cid: selectedCID, page: selectedPageNumber,
                 context: currentCacheApplyContext(), generation: startupPlayURLGeneration)
     }
     // After commit a navigation resume may have been consumed, changing derived quality.
     // The immutable payload still belongs to the captured cache key, never to a fresh scope.
+    private func restoreOriginalCIDAfterStaleHistoryRedirect(_ owner: PlayURLLoadOwner) -> Bool {
+        guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation, isCurrentRecoveryLoad,
+              playURLLoadCoordinator.owns(owner.loadID, entryIntent: owner.entryIntent), detail.bvid == owner.bvid,
+              playURLLoadStartTime == owner.context.loadStartedAt,
+              startupPlayURLGeneration == owner.generation,
+              currentCacheApplyContext() != owner.context else { return false }
+        selectedCID = owner.cid
+        pendingPlaybackHistoryResumeTime = nil
+        pendingPlaybackHistoryResumeCID = nil
+        return true
+    }
     private func ownsCommittedPlayURL(_ owner: PlayURLLoadOwner) -> Bool {
-        !Task.isCancelled && !isPlaybackInvalidatedForNavigation && playURLLoadCoordinator.owns(owner.loadID)
+        !Task.isCancelled && !isPlaybackInvalidatedForNavigation && playURLLoadCoordinator.owns(owner.loadID, entryIntent: owner.entryIntent)
             && detail.bvid == owner.bvid
             && selectedCID == owner.cid && selectedPageNumber == owner.page
             && playURLLoadStartTime == owner.context.loadStartedAt && startupPlayURLGeneration == owner.generation
@@ -577,7 +568,8 @@ extension VideoDetailViewModel {
         cid:Int,page:Int?,scopeToken:VideoPreloadCenter.ScopeToken,cacheContext:VideoDetailCacheApplyContext,
         loadOwner: PlayURLLoadOwner, deferredFallback:inout VideoDetailPlayURLFallback?
     ) async -> String? {
-        guard ownsPlayURLLoad(loadOwner), playbackOptions.usesStartupCaches, loadOwner.entryIntent.allowsStartupCache else { return nil }
+        guard ownsPlayURLLoad(loadOwner), cacheContext.matches(scopeToken),
+              playbackOptions.usesStartupCaches, loadOwner.entryIntent.allowsStartupCache else { return nil }
         let bvid = detail.bvid
         let quality = adaptiveStartupPreferredQuality
         let lookup = await VideoPreloadCenter.shared.startupPlayURLCacheLookup(
@@ -664,19 +656,28 @@ extension VideoDetailViewModel {
         guard isCurrentPlaybackContext(bvid:detail.bvid,cid:cid,page:page) else{return "bvid=\(detail.bvid) invalidated"}
         let applyResult = await applyPlayURLDataResult(data, cid: cid, page: page, source: loadedSource,
             cacheOwner: owner, loadOwner: loadOwner)
-        recordPlayURLApplyOutcome(applyResult, owner: loadOwner, source: loadedSource)
+        if applyResult != .redirected {
+            recordPlayURLApplyOutcome(applyResult, owner: loadOwner, source: loadedSource)
+        }
         switch applyResult {
         case .redirected:
             return "bvid=\(detail.bvid) history cid"
         case .failed:
             return "bvid=\(detail.bvid) startup cache unplayable"
         case .discarded:
-            guard ownsPlayURLLoad(loadOwner) else{
-                return "bvid=\(detail.bvid) superseded cache apply"
+            let stillActiveOwner = !Task.isCancelled && !isPlaybackInvalidatedForNavigation && isCurrentRecoveryLoad
+                && playURLLoadCoordinator.owns(loadOwner.loadID, entryIntent: loadOwner.entryIntent)
+                && playURLLoadStartTime == loadOwner.context.loadStartedAt
+                && startupPlayURLGeneration == loadOwner.generation
+                && isCurrentPlaybackContext(bvid: loadOwner.bvid, cid: cid)
+            guard stillActiveOwner else {
+                return "bvid=\(loadOwner.bvid) superseded cache apply"
             }
-            PlayerMetricsLog.record(.manifestStage,metricsID:detail.bvid,title:detail.title,message:"startupCacheReceipt state=invalidated source=\(loadedSource)")
-            startupTapCacheDisposition="miss"
-            return isCurrentPlaybackContext(bvid:detail.bvid,cid:cid,page:page) ? nil : "bvid=\(detail.bvid) invalidated"
+            if ownsPlayURLLoad(loadOwner) {
+                PlayerMetricsLog.record(.manifestStage,metricsID:detail.bvid,title:detail.title,message:"startupCacheReceipt state=invalidated source=\(loadedSource)")
+                startupTapCacheDisposition="miss"
+            }
+            return nil
         case .applied:
             break
         }
@@ -717,7 +718,7 @@ extension VideoDetailViewModel {
     }
     private func recordPlayURLApplyOutcome(_ result: PlayURLApplyResult, owner: PlayURLLoadOwner, source: String) {
         // Outcome is not the URL resolution clock and cannot overwrite a newer attempt's metrics.
-        guard playURLLoadCoordinator.owns(owner.loadID), detail.bvid == owner.bvid,
+        guard playURLLoadCoordinator.owns(owner.loadID, entryIntent: owner.entryIntent), detail.bvid == owner.bvid,
               playURLLoadStartTime == owner.context.loadStartedAt,
               startupPlayURLGeneration == owner.generation else { return }
         PlayerMetricsLog.record(.manifestStage, metricsID: owner.bvid,
@@ -734,13 +735,14 @@ extension VideoDetailViewModel {
                 cdnPreference: cdnPreference, warmsMedia: false, mediaWarmupDelay: 0, scopeToken: payload.scopeToken)
         })
     }
-    private func applyNetworkPlayURLData(_ payload: ScopedPlayURLPayload) async -> PlayURLApplyResult {
+    private func applyNetworkPlayURLData(
+        _ payload: ScopedPlayURLPayload, cdnPreference: PlaybackCDNPreference
+    ) async -> PlayURLApplyResult {
         let owner = payload.owner
         guard ownsPlayURLLoad(owner) else { return .discarded }
-        let cdnPreference = libraryStore.effectivePlaybackCDNPreference
         let result = await applyPlayURLDataResult(payload.data, cid: owner.cid, page: owner.page, source: "network",
             skipsHistoryResumeCheck: true, capturedContextScope: owner.context.playbackScope, loadOwner: owner)
-        recordPlayURLApplyOutcome(result, owner: owner, source: "network")
+        if result != .redirected { recordPlayURLApplyOutcome(result, owner: owner, source: "network") }
         if result == .applied { storeVerifiedPlayURLInPreloadCenter(payload, cdnPreference: cdnPreference) }
         return result
     }
@@ -763,7 +765,7 @@ extension VideoDetailViewModel {
                 && (capturedContextScope == nil || currentPlaybackSourceContextScope() == capturedContextScope)
                 && (requiredCacheContext==nil || currentCacheApplyContext()==requiredCacheContext)
                 && (cacheOwner==nil || currentCacheApplyContext()==cacheOwner?.context)
-                && (loadOwner.map { playURLLoadCoordinator.owns($0.loadID) && currentCacheApplyContext() == $0.context } ?? true)
+                && (loadOwner.map { playURLLoadCoordinator.owns($0.loadID, entryIntent: $0.entryIntent) && currentCacheApplyContext() == $0.context } ?? true)
         }
         let validate: @MainActor () async -> Bool = { [self] in
             guard stillOwnsLoad(),isCurrentPlaybackContext(bvid:bvid,cid:cid,page:page),
@@ -787,8 +789,8 @@ extension VideoDetailViewModel {
                 allowsCIDRedirect: loadOwner?.entryIntent.allowsHistoryCIDRedirect ?? allowsHistoryCIDRedirect)
             historyGateElapsedMs=max(0,Int(((CACurrentMediaTime()-applyStageStart)*1_000).rounded()))
             if redirected {
-                // A history redirect owns only its newly selected CID, never the stale
-                // playURL. If a newer load started while history awaited, do nothing.
+                // A scope change invalidates a history redirect as well as the URL.
+                if let loadOwner, restoreOriginalCIDAfterStaleHistoryRedirect(loadOwner) { return .discarded }
                 guard stillOwnsLoad() else{return .discarded}
                 if let loadOwner {
                     recordPlayURLApplyOutcome(.redirected, owner: loadOwner, source: source)
@@ -1096,7 +1098,9 @@ extension VideoDetailViewModel {
         cid: Int, page: Int?, startupTraceID: String,
         relatedClickContext: PlayerMetricsLog.RelatedCandidateClickContext?,
         loadOwner: PlayURLLoadOwner, scopeToken: VideoPreloadCenter.ScopeToken,
-        discardIfScopeChanged: @MainActor (PlaybackSourceContextScope?, Int) async -> Bool
+        cdnPreference: PlaybackCDNPreference,
+        discardIfScopeChanged: @MainActor (PlaybackSourceContextScope?, Int) async -> Bool,
+        restartIfPageHydrated: @MainActor (Int) async -> Bool
     ) async -> String {
         let bvid = loadOwner.bvid
         guard ownsPlayURLLoad(loadOwner) else { return "bvid=\(bvid) noDeclaredCandidates stale" }
@@ -1126,6 +1130,9 @@ extension VideoDetailViewModel {
 
         switch outcome {
         case .refreshed(let payload, let consumedKey):
+            if await restartIfPageHydrated(payload.owner.generation) {
+                return "bvid=\(bvid) noDeclaredCandidates page hydrated"
+            }
             if await discardIfScopeChanged(payload.owner.context.playbackScope, payload.owner.generation) {
                 return "bvid=\(bvid) noDeclaredCandidates scope changed"
             }
@@ -1136,34 +1143,50 @@ extension VideoDetailViewModel {
                 return "bvid=\(bvid) noDeclaredCandidates stale"
             }
             recordPlayURLResolution(payload.data, bvid: bvid, source: "network")
-            playURLElapsedMilliseconds = elapsedMilliseconds(since: playURLLoadStartTime)
+            let networkResolvedElapsed = elapsedMilliseconds(since: playURLLoadStartTime)
             let historyGateStart = CACurrentMediaTime()
             let redirected = await prepareHistoryResumeBeforeApplyingPlayURL(
                 payload.data, cid: cid, allowsCIDRedirect: payload.owner.entryIntent.allowsHistoryCIDRedirect)
             let historyGateElapsedMs = max(0, Int(((CACurrentMediaTime() - historyGateStart) * 1_000).rounded()))
-            guard startupPlayURLGeneration == payload.owner.generation, !Task.isCancelled, !isPlaybackInvalidatedForNavigation,
-                  detail.bvid == bvid, playURLLoadStartTime == loadOwner.context.loadStartedAt,
-                  noDeclaredCandidatesAttemptOwner.activeKey == consumedKey
+            guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation, isCurrentRecoveryLoad,
+                  playURLLoadCoordinator.owns(loadOwner.loadID, entryIntent: loadOwner.entryIntent),
+                  startupPlayURLGeneration == payload.owner.generation,
+                  detail.bvid == bvid, playURLLoadStartTime == loadOwner.context.loadStartedAt
             else {
                 return "bvid=\(bvid) noDeclaredCandidates stale"
             }
-            if await discardIfScopeChanged(payload.owner.context.playbackScope, payload.owner.generation) {
-                return "bvid=\(bvid) noDeclaredCandidates scope changed"
-            }
             if redirected {
+                if restoreOriginalCIDAfterStaleHistoryRedirect(payload.owner) {
+                    if !(await restartIfPageHydrated(payload.owner.generation)) {
+                        _ = await discardIfScopeChanged(payload.owner.context.playbackScope, payload.owner.generation)
+                    }
+                    return "bvid=\(bvid) noDeclaredCandidates stale history"
+                }
+                guard noDeclaredCandidatesAttemptOwner.activeKey == consumedKey else {
+                    return "bvid=\(bvid) noDeclaredCandidates stale"
+                }
+                recordPlayURLApplyOutcome(.redirected, owner: payload.owner, source: "network")
                 await loadPlayURL(entryIntent: .historyContinuation, startupTraceID: startupTraceID, relatedClickContext: relatedClickContext,
                     continuingLoadID: loadOwner.loadID)
                 return "bvid=\(bvid) history cid"
             }
-            if historyGateElapsedMs > 0 {
-                Self.recordStartupHistoryGateElapsed(historyGateElapsedMs, for: self)
+            if await restartIfPageHydrated(payload.owner.generation) {
+                return "bvid=\(bvid) noDeclaredCandidates page hydrated"
             }
-            guard isCurrentPlaybackContext(bvid: bvid, cid: cid, page: page),
+            if await discardIfScopeChanged(payload.owner.context.playbackScope, payload.owner.generation) {
+                return "bvid=\(bvid) noDeclaredCandidates scope changed"
+            }
+            guard ownsPlayURLLoad(payload.owner),
+                  isCurrentPlaybackContext(bvid: bvid, cid: cid, page: page),
                   currentNoDeclaredCandidatesAttemptKey(cid: cid) == consumedKey
             else {
                 return "bvid=\(bvid) noDeclaredCandidates stale"
             }
-            switch await applyNetworkPlayURLData(payload)
+            playURLElapsedMilliseconds = networkResolvedElapsed
+            if historyGateElapsedMs > 0 {
+                Self.recordStartupHistoryGateElapsed(historyGateElapsedMs, for: self)
+            }
+            switch await applyNetworkPlayURLData(payload, cdnPreference: cdnPreference)
             {
             case .applied:
                 return "bvid=\(bvid) noDeclaredCandidates applied"
@@ -1172,12 +1195,21 @@ extension VideoDetailViewModel {
             case .failed:
                 return "bvid=\(bvid) noDeclaredCandidates unplayable"
             case .discarded:
+                if await restartIfPageHydrated(payload.owner.generation) {
+                    return "bvid=\(bvid) noDeclaredCandidates page hydrated"
+                }
                 if await discardIfScopeChanged(payload.owner.context.playbackScope, payload.owner.generation) {
                     return "bvid=\(bvid) noDeclaredCandidates scope changed"
                 }
                 return "bvid=\(bvid) noDeclaredCandidates discarded"
             }
         case .exhausted(let terminalError):
+            if await restartIfPageHydrated(expectedGeneration) {
+                return "bvid=\(bvid) noDeclaredCandidates page hydrated"
+            }
+            if await discardIfScopeChanged(loadOwner.context.playbackScope, expectedGeneration) {
+                return "bvid=\(bvid) noDeclaredCandidates scope changed"
+            }
             guard ownsPlayURLLoad(loadOwner.replacingGeneration(expectedGeneration)) else { return "bvid=\(bvid) noDeclaredCandidates stale" }
             PlayerMetricsLog.record(
                 .manifestStage, metricsID: bvid, title: detail.title,
@@ -1186,9 +1218,18 @@ extension VideoDetailViewModel {
             playbackFallbackMessage = terminalError.localizedDescription
             return "bvid=\(bvid) noDeclaredCandidates exhausted"
         case .cancelled:
+            if await restartIfPageHydrated(expectedGeneration) {
+                return "bvid=\(bvid) noDeclaredCandidates page hydrated"
+            }
             _ = await discardIfScopeChanged(loadOwner.context.playbackScope, expectedGeneration)
             return "bvid=\(bvid) noDeclaredCandidates cancelled"
         case .failed(let refreshError):
+            if await restartIfPageHydrated(expectedGeneration) {
+                return "bvid=\(bvid) noDeclaredCandidates page hydrated"
+            }
+            if await discardIfScopeChanged(loadOwner.context.playbackScope, expectedGeneration) {
+                return "bvid=\(bvid) noDeclaredCandidates scope changed"
+            }
             guard ownsPlayURLLoad(loadOwner.replacingGeneration(expectedGeneration)) else { return "bvid=\(bvid) noDeclaredCandidates stale" }
             if case BiliAPIError.api(let code, _) = refreshError, code == -351 || code == -352 {
                 playbackFallbackMessage = "播放接口被临时限制，请稍后重试"
@@ -1199,8 +1240,10 @@ extension VideoDetailViewModel {
     }
     private func handlePlayURLLoadingError(
         _ error: Error, owner: PlayURLLoadOwner, scopeToken:VideoPreloadCenter.ScopeToken,
+        cdnPreference: PlaybackCDNPreference,
         deferredPlayableFallback:VideoDetailPlayURLFallback?,
-        discardIfScopeChanged: @MainActor (PlaybackSourceContextScope?, Int) async -> Bool
+        discardIfScopeChanged: @MainActor (PlaybackSourceContextScope?, Int) async -> Bool,
+        restartIfPageHydrated: @MainActor (Int) async -> Bool
     ) async -> String {
         let loadBVID = owner.bvid
         let cid = owner.cid, page = owner.page, cacheContext = owner.context
@@ -1212,7 +1255,7 @@ extension VideoDetailViewModel {
             playbackFallbackMessage = noCandidatesError.localizedDescription
             return "bvid=\(loadBVID) noDeclaredCandidates exhausted"
         }
-        if owner.entryIntent.allowsNetworkFailureCacheFallback,ownsPlayURLLoad(owner) {
+        if owner.entryIntent.allowsNetworkFailureCacheFallback, ownsPlayURLLoad(owner), cacheContext.matches(scopeToken) {
             if let fallback=deferredPlayableFallback,
                let data=await VideoPreloadCenter.shared.reopenStartupPlayURL(fallback.owner.receipt,
                    expected:.init(bvid:loadBVID,cid:cid,page:page)),isPlayablePlayURLData(data),
@@ -1228,11 +1271,13 @@ extension VideoDetailViewModel {
                let handled=await applyPlayableFallbackPlayURLData(memory,error:error,cid:cid,page:page,source:"memoryPlayableCacheAfterNetworkFailure",
                    note:"networkFailureMemoryCache",playbackFallbackMessage:"播放地址接口临时失败，已使用内存可播放线路",signpostMessage:"bvid=\(loadBVID) memory playable cache after failure",loadOwner:owner){return handled}
         }
+        if await restartIfPageHydrated(owner.generation) { return "bvid=\(loadBVID) page hydrated" }
         if await discardIfScopeChanged(owner.context.playbackScope, owner.generation) { return "bvid=\(loadBVID) scope changed" }
         guard ownsPlayURLLoad(owner) else { return "bvid=\(loadBVID) recovery discarded" }
         let terminalOwner: PlayURLLoadOwner
         switch await recoverPlayURLAfterFailure(
-            error, owner: owner, scopeToken: scopeToken, discardIfScopeChanged: discardIfScopeChanged)
+            error, owner: owner, scopeToken: scopeToken, cdnPreference: cdnPreference,
+            discardIfScopeChanged: discardIfScopeChanged, restartIfPageHydrated: restartIfPageHydrated)
         {
         case .recovered:
             return "bvid=\(loadBVID) recovered after failure"
@@ -1265,7 +1310,9 @@ extension VideoDetailViewModel {
         let applyResult = await applyPlayURLDataResult(data, cid: cid, page: page, source: source,
             cacheOwner: cacheOwner,
             requiredCacheContext: loadOwner.context, loadOwner: loadOwner, resolutionNote: note, resolutionError: error)
-        recordPlayURLApplyOutcome(applyResult, owner: loadOwner, source: source)
+        if applyResult != .redirected {
+            recordPlayURLApplyOutcome(applyResult, owner: loadOwner, source: source)
+        }
         switch applyResult {
         case .applied:
             if let message, ownsCommittedPlayURL(loadOwner) { playbackFallbackMessage = message }
@@ -1280,12 +1327,18 @@ extension VideoDetailViewModel {
     }
     private func recoverPlayURLAfterFailure(
         _ error: Error, owner: PlayURLLoadOwner, scopeToken: VideoPreloadCenter.ScopeToken,
-        discardIfScopeChanged: @MainActor (PlaybackSourceContextScope?, Int) async -> Bool
+        cdnPreference: PlaybackCDNPreference,
+        discardIfScopeChanged: @MainActor (PlaybackSourceContextScope?, Int) async -> Bool,
+        restartIfPageHydrated: @MainActor (Int) async -> Bool
     ) async -> PlayURLRecoveryOutcome {
         let loadBVID = owner.bvid
         let cid = owner.cid, page = owner.page
         var expectedGeneration = owner.generation
         func stillOwnsRecovery() -> Bool { ownsPlayURLLoad(owner.replacingGeneration(expectedGeneration)) }
+        func checkInterrupted(_ generation: Int) async -> Bool {
+            if await restartIfPageHydrated(generation) { return true }
+            return await discardIfScopeChanged(owner.context.playbackScope, generation)
+        }
         guard stillOwnsRecovery() else { return .discarded }
         if isMPVAutoDeclaredMode,
            noDeclaredCandidatesAttemptOwner.hasSpent(for: currentNoDeclaredCandidatesAttemptKey(cid: cid))
@@ -1303,13 +1356,13 @@ extension VideoDetailViewModel {
         PlayerMetricsLog.record(
             .network, metricsID: loadBVID, title: detail.title, message: "retry after failure \(message)")
         await PlayURLCache.shared.invalidate(bvid: loadBVID)
-        if await discardIfScopeChanged(owner.context.playbackScope, expectedGeneration) { return .discarded }
+        if await checkInterrupted(expectedGeneration) { return .discarded }
         guard stillOwnsRecovery() else { return .discarded }
         await VideoPreloadCenter.shared.invalidatePlayURLCache(for: loadBVID)
-        if await discardIfScopeChanged(owner.context.playbackScope, expectedGeneration) { return .discarded }
+        if await checkInterrupted(expectedGeneration) { return .discarded }
         guard stillOwnsRecovery() else { return .discarded }
         await api.clearCachedPlayURLFailures(bvid: loadBVID)
-        if await discardIfScopeChanged(owner.context.playbackScope, expectedGeneration) { return .discarded }
+        if await checkInterrupted(expectedGeneration) { return .discarded }
         guard stillOwnsRecovery() else { return .discarded }
         cancelStartupPlayURLTask()
         expectedGeneration = startupPlayURLGeneration
@@ -1317,16 +1370,16 @@ extension VideoDetailViewModel {
             let payload = try await requestScopedPlayURL(owner: owner.replacingGeneration(expectedGeneration),
                 scopeToken: scopeToken, timeout: playURLRecoveryTimeoutNanoseconds,
                 didAdmit: { expectedGeneration = $0 })
-            if await discardIfScopeChanged(payload.owner.context.playbackScope, payload.owner.generation) { return .discarded }
+            if await checkInterrupted(payload.owner.generation) { return .discarded }
             guard stillOwnsRecovery(), payload.owner.generation == expectedGeneration else { return .discarded }
-            switch await applyRecoveredPlayURLData(payload, source: "startupRecovery")
+            switch await applyRecoveredPlayURLData(payload, source: "startupRecovery", cdnPreference: cdnPreference)
             {
             case .applied, .redirected:
                 return .recovered
             case .failed:
                 guard stillOwnsRecovery() else { return .discarded }
             case .discarded:
-                if await discardIfScopeChanged(payload.owner.context.playbackScope, payload.owner.generation) { return .discarded }
+                if await checkInterrupted(payload.owner.generation) { return .discarded }
                 guard stillOwnsRecovery() else { return .discarded }
             }
             if isMPVAutoDeclaredMode, !isPlayablePlayURLData(payload.data),
@@ -1337,21 +1390,20 @@ extension VideoDetailViewModel {
                 return .failed(owner.replacingGeneration(expectedGeneration))
             }
         } catch {
-            if await discardIfScopeChanged(owner.context.playbackScope, expectedGeneration) { return .discarded }
+            if await checkInterrupted(expectedGeneration) { return .discarded }
             guard stillOwnsRecovery(), !Self.isExpectedPlayURLCancellation(error) else { return .discarded }
             PlayerMetricsLog.record(
                 .failed, metricsID: loadBVID, title: detail.title,
                 message: "startupPlayURLRecovery failed \(error.localizedDescription)")
         }
-        if await discardIfScopeChanged(owner.context.playbackScope, expectedGeneration) { return .discarded }
+        if await checkInterrupted(expectedGeneration) { return .discarded }
         guard stillOwnsRecovery() else { return .discarded }
         await api.clearCachedPlayURLFailures(bvid: loadBVID)
-        if await discardIfScopeChanged(owner.context.playbackScope, expectedGeneration) { return .discarded }
+        if await checkInterrupted(expectedGeneration) { return .discarded }
         guard stillOwnsRecovery() else { return .discarded }
         cancelStartupPlayURLTask()
         expectedGeneration = startupPlayURLGeneration
         do {
-            let fullScope = owner.context.playbackScope
             let fullGeneration = expectedGeneration
             let pgc = detail.isPGCEpisode, seasonID = detail.pgcSeasonID, episodeID = detail.pgcEpisodeID
             let requestedQuality = owner.context.preferredQuality
@@ -1367,11 +1419,11 @@ extension VideoDetailViewModel {
                 return try await api.fetchPlayURL(
                     bvid: loadBVID, cid: cid, page: page, preferredQuality: requestedQuality)
             }
-            if await discardIfScopeChanged(fullScope, fullGeneration) { return .discarded }
+            if await checkInterrupted(fullGeneration) { return .discarded }
             guard stillOwnsRecovery(), fullGeneration == expectedGeneration else { return .discarded }
             switch await applyRecoveredPlayURLData(
                 .init(data: fullData, owner: owner.replacingGeneration(fullGeneration), scopeToken: scopeToken),
-                source: "networkRecovery")
+                source: "networkRecovery", cdnPreference: cdnPreference)
             {
             case .applied, .redirected:
                 return .recovered
@@ -1379,12 +1431,12 @@ extension VideoDetailViewModel {
                 guard stillOwnsRecovery() else { return .discarded }
                 throw BiliAPIError.emptyPlayURL
             case .discarded:
-                if await discardIfScopeChanged(fullScope, fullGeneration) { return .discarded }
+                if await checkInterrupted(fullGeneration) { return .discarded }
                 guard stillOwnsRecovery() else { return .discarded }
                 throw BiliAPIError.emptyPlayURL
             }
         } catch {
-            if await discardIfScopeChanged(owner.context.playbackScope, expectedGeneration) { return .discarded }
+            if await checkInterrupted(expectedGeneration) { return .discarded }
             guard stillOwnsRecovery(), !Self.isExpectedPlayURLCancellation(error) else { return .discarded }
             PlayerMetricsLog.record(
                 .failed, metricsID: loadBVID, title: detail.title,
@@ -1393,15 +1445,14 @@ extension VideoDetailViewModel {
         }
     }
     private func applyRecoveredPlayURLData(
-        _ payload: ScopedPlayURLPayload, source: String
+        _ payload: ScopedPlayURLPayload, source: String, cdnPreference: PlaybackCDNPreference
     ) async -> PlayURLApplyResult {
         let owner = payload.owner, data = payload.data
         guard ownsPlayURLLoad(owner) else { return .discarded }
         guard isPlayablePlayURLData(data) else { return .failed }
-        let cdnPreference = libraryStore.effectivePlaybackCDNPreference
         let result = await applyPlayURLDataResult(data, cid: owner.cid, page: owner.page, source: source,
             capturedContextScope: owner.context.playbackScope, loadOwner: owner, resolutionNote: "recovered")
-        recordPlayURLApplyOutcome(result, owner: owner, source: source)
+        if result != .redirected { recordPlayURLApplyOutcome(result, owner: owner, source: source) }
         if result == .applied {
             storeVerifiedPlayURLInPreloadCenter(payload, cdnPreference: cdnPreference)
         }
@@ -1496,11 +1547,17 @@ extension VideoDetailViewModel {
             return data
         }
         startupPlayURLRequest = .init(task: task, key: key, owner: admittedOwner, lease: lease)
+        var succeeded = false
         defer {
+            if !succeeded {
+                lease.invalidate()
+                task.cancel()
+            }
             if startupPlayURLRequest?.owner == admittedOwner { startupPlayURLRequest = nil }
         }
         let data = try await waitForStartupPlayURLTask(task, requestLease: lease)
         guard ownsPlayURLLoad(admittedOwner), lease.isActive else { throw CancellationError() }
+        succeeded = true
         return .init(data: data, owner: admittedOwner, scopeToken: scopeToken)
     }
     private func waitForStartupPlayURLTask(_ task: Task<PlayURLData, Error>, requestLease: StartupPlayURLRequestLease?)

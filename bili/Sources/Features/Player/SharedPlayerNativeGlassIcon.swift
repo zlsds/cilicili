@@ -56,19 +56,32 @@ struct PlayerNativeControlMetrics: Equatable {
         controlHeight: 36, progressControlHeight: 28, sliderVisualScale: 0.96, iconSize: 15,
         timeFont: .caption.monospacedDigit(), stackSpacing: 8, groupSpacing: 10, controlSpacing: 6,
         timeLabelWidth: 96, qualityButtonMaxWidth: 112, qualityHorizontalPadding: 9, horizontalEdgeInset: 20, maxChromeWidth: 960)
+    nonisolated static func adaptiveDesktop(for containerSize: CGSize, isFullscreen: Bool) -> Self {
+        let inset: CGFloat = containerSize.width >= 960 ? 32 : containerSize.width >= 840 ? 28 : 20
+        return adaptiveCore(for: containerSize, verticalCompact: false, adaptiveInset: inset,
+            isFullscreen: isFullscreen, isLandscapeFullscreen: isFullscreen && containerSize.width >= containerSize.height,
+            isLive: false)
+    }
     #else
     nonisolated static func adaptive(for containerSize: CGSize, horizontalSizeClass: UserInterfaceSizeClass? = nil,
         verticalSizeClass: UserInterfaceSizeClass? = nil, isFullscreen: Bool = false,
         isLandscapeFullscreen: Bool = false, isLive: Bool = false) -> PlayerNativeControlMetrics {
+        let height = containerSize.height > 0 ? containerSize.height : 900
+        let inset = containerSize.width > 0 ? AdaptiveLayoutPolicy.horizontalInset(
+            for: containerSize.width, horizontalSizeClass: horizontalSizeClass, containerHeight: height,
+            adaptiveEnabled: true) : 20
+        return adaptiveCore(for: containerSize, verticalCompact: verticalSizeClass == .compact,
+            adaptiveInset: inset, isFullscreen: isFullscreen, isLandscapeFullscreen: isLandscapeFullscreen, isLive: isLive)
+    }
+    #endif
+    private nonisolated static func adaptiveCore(for containerSize: CGSize, verticalCompact: Bool,
+        adaptiveInset: CGFloat, isFullscreen: Bool, isLandscapeFullscreen: Bool, isLive: Bool) -> Self {
         let width = containerSize.width
         guard width > 0 else {
-            if isLandscapeFullscreen || verticalSizeClass == .compact { return .landscape }
+            if isLandscapeFullscreen || verticalCompact { return .landscape }
             if isLive { return .livePortrait }
             return isFullscreen ? .mediumFullscreenFallback : .portrait
         }
-        let height = containerSize.height > 0 ? containerSize.height : 900
-        let adaptiveInset = AdaptiveLayoutPolicy.horizontalInset(
-            for: width, horizontalSizeClass: horizontalSizeClass, containerHeight: height, adaptiveEnabled: true)
         if (width >= 1120 && (isFullscreen || isLandscapeFullscreen)) || (!isFullscreen && width >= 960) {
             return PlayerNativeControlMetrics(
                 controlHeight: isLandscapeFullscreen && !isLive ? 36 : 44,
@@ -78,7 +91,7 @@ struct PlayerNativeControlMetrics: Equatable {
                 timeLabelWidth: 104, qualityButtonMaxWidth: 96, qualityHorizontalPadding: 10,
                 horizontalEdgeInset: max(adaptiveInset, 32), maxChromeWidth: 960)
         }
-        if isLandscapeFullscreen || verticalSizeClass == .compact {
+        if isLandscapeFullscreen || verticalCompact {
             return PlayerNativeControlMetrics(
                 controlHeight: isLandscapeFullscreen && !isLive ? 36 : 40, progressControlHeight: 28,
                 sliderVisualScale: 0.96, iconSize: isLandscapeFullscreen && !isLive ? 15 : 17,
@@ -104,7 +117,6 @@ struct PlayerNativeControlMetrics: Equatable {
             timeFont: .caption2.monospacedDigit(), stackSpacing: 6, groupSpacing: 10, controlSpacing: 12,
             timeLabelWidth: 104, qualityButtonMaxWidth: 68, qualityHorizontalPadding: 8, horizontalEdgeInset: 16)
     }
-    #endif
     func sized(controlHeight: CGFloat, iconSize: CGFloat) -> PlayerNativeControlMetrics {
         PlayerNativeControlMetrics(controlHeight: controlHeight, progressControlHeight: progressControlHeight,
             sliderVisualScale: sliderVisualScale, iconSize: iconSize, timeFont: timeFont, stackSpacing: stackSpacing,
@@ -120,6 +132,11 @@ struct PlayerNativeGlassIconButton: View {
     var assetImageName: String? = nil
     var accessibilityIdentifier: String? = nil
     var usesSymbolReplaceTransition = false
+#if os(macOS)
+    // Non-video feed/comment refresh controls retain their established
+    // regular glass instead of inheriting the player-overlay recipe.
+    var usesRegularGlassOnMac = false
+#endif
     let metrics: PlayerNativeControlMetrics
     let action: () -> Void
     @ViewBuilder var body: some View {
@@ -140,19 +157,27 @@ struct PlayerNativeGlassIconButton: View {
                 icon
             }
         }.contentShape(Circle().inset(by: hitInset))
-            .biliPlayerCompactGlassCircle(metrics: metrics).accessibilityLabel(accessibilityLabel)
-        if let accessibilityIdentifier { btn.accessibilityIdentifier(accessibilityIdentifier) } else { btn }
+        let styled = glassStyle(btn).accessibilityLabel(accessibilityLabel)
+        if let accessibilityIdentifier { styled.accessibilityIdentifier(accessibilityIdentifier) } else { styled }
     }
-}
 
-
+    @ViewBuilder private func glassStyle<Content: View>(_ content: Content) -> some View {
 #if os(macOS)
-extension View {
-    func biliPlayerCompactGlassCircle(metrics: PlayerNativeControlMetrics) -> some View {
-        modifier(SharedMacPlayerGlassCircle(metrics: metrics))
+        if usesRegularGlassOnMac {
+            content.modifier(SharedMacPlayerRegularGlassCircle(metrics: metrics))
+        } else {
+            content.biliPlayerCompactGlassCircle(metrics: metrics)
+        }
+#else
+        content.biliPlayerCompactGlassCircle(metrics: metrics)
+#endif
     }
 }
-private struct SharedMacPlayerGlassCircle: ViewModifier {
+
+// The pre-migration Mac regular-glass circle; intentionally only selected by
+// non-video actions whose context is not the clear player overlay.
+#if os(macOS)
+private struct SharedMacPlayerRegularGlassCircle: ViewModifier {
     let metrics: PlayerNativeControlMetrics
     @Environment(\.accessibilityReduceTransparency) private var reducedTransparency
     func body(content: Content) -> some View {
@@ -168,3 +193,148 @@ private struct SharedMacPlayerGlassCircle: ViewModifier {
     }
 }
 #endif
+
+
+extension View {
+    @ViewBuilder func biliPlayerCompactGlassCircle(metrics: PlayerNativeControlMetrics, isEnabled: Bool = true)
+        -> some View {
+        buttonStyle(.plain).contentShape(Circle())
+            .biliPlayerClearGlass(interactive: true, in: Circle(), isEnabled: isEnabled)
+            .biliPlayerExpandedHitTarget(metrics: metrics)
+    }
+    @ViewBuilder func biliPlayerCompactGlassCapsule(metrics: PlayerNativeControlMetrics, isEnabled: Bool = true)
+        -> some View {
+        buttonStyle(.plain).contentShape(Capsule())
+            .biliPlayerClearGlass(interactive: true, in: Capsule(), isEnabled: isEnabled)
+            .biliPlayerExpandedHitTarget(metrics: metrics)
+    }
+    @ViewBuilder func biliPlayerClearGlass<S: Shape>(interactive: Bool, in shape: S, isEnabled: Bool = true)
+        -> some View {
+        if isEnabled { modifier(BiliPlayerClearGlassModifier(interactive: interactive, shape: shape, addsDimmingBacking: false)) } else { self }
+    }
+    @ViewBuilder func biliPlayerLegibleClearGlass<S: Shape>(interactive: Bool, in shape: S, isEnabled: Bool = true)
+        -> some View {
+        if isEnabled { modifier(BiliPlayerClearGlassModifier(interactive: interactive, shape: shape, addsDimmingBacking: true)) } else { self }
+    }
+    func biliPlayerExpandedHitTarget(horizontal: CGFloat = 4, vertical: CGFloat = 8) -> some View {
+        padding(.horizontal, horizontal).padding(.vertical, vertical).contentShape(Rectangle())
+            .padding(.horizontal, -horizontal).padding(.vertical, -vertical)
+    }
+    @ViewBuilder func biliPlayerExpandedHitTarget(metrics: PlayerNativeControlMetrics) -> some View {
+        let verticalInset = max((44 - metrics.controlHeight) / 2, 0)
+        let horizontalInset = min(verticalInset, max(metrics.controlSpacing / 2, 0))
+        if verticalInset == 0 && horizontalInset == 0 {
+            self
+        } else {
+            biliPlayerExpandedHitTarget(horizontal: horizontalInset, vertical: verticalInset)
+        }
+    }
+    func biliPlayerShadowedOverlayText(shadowOpacity: Double = 0.45) -> some View {
+        foregroundStyle(.white.opacity(0.98))
+            .shadow(color: .black.opacity(shadowOpacity), radius: 3, y: 1)
+    }
+}
+
+nonisolated enum PlayerClearGlassLegibilityPolicy {
+    /// Apple HIG `liquid-glass.md › Which variant`: 35% dark dimming layer behind clear glass over bright media.
+    static let dimmingBackingOpacity: Double = 0.35
+    static let reducedTransparencyBackingOpacity: Double = 0.82
+    static let reducedTransparencyBorderOpacity: Double = 0.36
+}
+
+private struct BiliPlayerClearGlassModifier<GlassShape: Shape>: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+#if os(iOS)
+    @Environment(\.liquidGlassStylePreference) private var liquidGlassStylePreference
+#endif
+    private var prefersOpaqueGlass: Bool {
+#if os(iOS)
+        liquidGlassStylePreference == .opaqueHighContrast
+#else
+        false
+#endif
+    }
+    let interactive: Bool
+    let shape: GlassShape
+    var addsDimmingBacking = false
+    @ViewBuilder func body(content: Content) -> some View {
+        if prefersOpaqueGlass || reduceTransparency || colorSchemeContrast == .increased {
+            content.background(
+                Color.black.opacity(PlayerClearGlassLegibilityPolicy.reducedTransparencyBackingOpacity), in: shape
+            ).overlay {
+                shape.stroke(
+                    Color.white.opacity(PlayerClearGlassLegibilityPolicy.reducedTransparencyBorderOpacity),
+                    lineWidth: 0.75)
+            }
+        } else if #available(macOS 26, iOS 26, *) {
+            if addsDimmingBacking {
+                content
+                    .background(Color.black.opacity(PlayerClearGlassLegibilityPolicy.dimmingBackingOpacity), in: shape)
+                    .glassEffect(.clear.interactive(interactive), in: shape)
+            } else {
+                content.glassEffect(.clear.interactive(interactive), in: shape)
+            }
+        } else {
+            content.background(.regularMaterial, in: shape)
+                .overlay { shape.stroke(.white.opacity(0.24), lineWidth: 0.75) }
+        }
+    }
+}
+
+/// The iPad wide/immersive top row. Platform callers supply real navigation and
+/// available actions; unsupported controls are not rendered.
+struct PlayerNativeTopBar<Leading: View, Trailing: View>: View {
+    let title: String
+    let metrics: PlayerNativeControlMetrics
+    @ViewBuilder let leading: () -> Leading
+    @ViewBuilder let trailing: () -> Trailing
+    var body: some View {
+        HStack(spacing: 10) {
+            leading()
+            if !title.isEmpty {
+                Text(title).font(.subheadline.weight(.semibold))
+                    .biliPlayerShadowedOverlayText(shadowOpacity: 0.45)
+                    .lineLimit(1).truncationMode(.tail).allowsHitTesting(false)
+            }
+            Spacer(minLength: 8)
+            trailing()
+        }
+        .frame(maxWidth: metrics.maxChromeWidth ?? .infinity)
+        .frame(maxWidth: .infinity, alignment: .center)
+        .biliLiquidGlassForeground(shadowOpacity: 0.20)
+    }
+}
+
+struct PlayerNativeNavigationGlyph: View {
+    let symbol: String
+    let diameter: CGFloat
+    let iconSize: CGFloat
+    var horizontalOffset: CGFloat = 0
+    var body: some View {
+        Image(systemName: symbol).font(.system(size: iconSize, weight: .semibold))
+            .foregroundStyle(.white).offset(x: horizontalOffset)
+            .frame(width: diameter, height: diameter).fixedSize().contentShape(Circle())
+    }
+}
+
+nonisolated enum PlayerNativeSelectorPresentation {
+    static func fontSize(iconSize: CGFloat) -> CGFloat { max(iconSize - 2, 12) }
+    static func speedTitle(rate: Double) -> String {
+        rate == 1 ? "倍速" : "\(rate.formatted(.number.precision(.fractionLength(0...2))))x"
+    }
+}
+
+/// Shared original iPad selector surface. UIKit menus on mobile and native
+/// desktop popovers remain platform actions; the pill's geometry/glass is one.
+struct PlayerNativeSelectorPill<Content: View>: View {
+    let metrics: PlayerNativeControlMetrics
+    var standalone = true
+    @ViewBuilder let content: () -> Content
+    var body: some View {
+        let button = content().fixedSize(horizontal: true, vertical: false).frame(height: metrics.controlHeight)
+        if standalone {
+            button.biliPlayerClearGlass(interactive: true, in: Capsule()).biliPlayerExpandedHitTarget(metrics: metrics)
+        } else { button }
+    }
+}

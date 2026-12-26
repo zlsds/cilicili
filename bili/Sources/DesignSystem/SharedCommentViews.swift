@@ -38,10 +38,64 @@ nonisolated enum CommentComposerAccessPolicy {
     }
 }
 
+/// Active comment actions use the same neutral, high-contrast ink on all
+/// three Apple platforms. Disabled input stays visibly disabled.
+enum CommentControlForegroundPolicy {
+    static func color(isEnabled: Bool, colorScheme: ColorScheme) -> Color {
+        guard isEnabled else { return .secondary }
+        return colorScheme == .dark ? .white : .black
+    }
+}
+
+/// Canonical label content reused by the mobile table, the iPad split
+/// toolbar and the Mac comment inspector, while each host owns its glass.
+struct CommentComposerTriggerLabel: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let placeholderText: String
+    var isInteractive = true
+    var isInputDisabled = false
+    var showsComposeIcon = false
+
+    var body: some View {
+        HStack(spacing: showsComposeIcon ? 8 : 6) {
+            if isInputDisabled {
+                Image(systemName: "lock.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            if isInputDisabled {
+                Text(placeholderText)
+                    .font(.subheadline)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            } else {
+                Text(placeholderText)
+                    .font(.subheadline)
+                    .foregroundStyle(CommentControlForegroundPolicy.color(isEnabled: isInteractive, colorScheme: colorScheme))
+                    .monospacedDigit()
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            if showsComposeIcon {
+                Spacer(minLength: 4)
+                if !isInputDisabled {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(CommentControlForegroundPolicy.color(isEnabled: isInteractive, colorScheme: colorScheme))
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+    }
+}
+
 struct CommentComposerTriggerButton: View {
     nonisolated static let placeholder = "加入评论大军……"
     static let minHeight: CGFloat = CommentHeaderMetrics.controlMinHeight
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var replyCountText: String? = nil
     var isInteractive = true
     var isInputDisabled = false
@@ -53,29 +107,8 @@ struct CommentComposerTriggerButton: View {
     }
     var body: some View {
         Button(action: action) {
-            Group {
-                if isInputDisabled {
-                    HStack(spacing: 6) {
-                        Image(systemName: "lock.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                            .accessibilityHidden(true)
-                        Text(displayPlaceholder)
-                            .font(.subheadline)
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                } else {
-                    Text(displayPlaceholder)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                        .contentTransition(reduceMotion ? .identity : .numericText())
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-            }
+            CommentComposerTriggerLabel(placeholderText: displayPlaceholder,
+                isInteractive: isInteractive, isInputDisabled: isInputDisabled)
             .padding(.horizontal, CommentHeaderMetrics.composerHorizontalPadding)
             .padding(.vertical, CommentHeaderMetrics.controlVerticalPadding)
             .frame(maxWidth: .infinity, minHeight: Self.minHeight, alignment: .leading)
@@ -115,6 +148,7 @@ struct CommentHeaderBar: View {
 struct CommentSortControl: View {
     enum Style { case standard, compact }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     let selectedSort: CommentSort
     var isInteractive = true
     var style: Style = .standard
@@ -126,11 +160,11 @@ struct CommentSortControl: View {
             { ForEach(CommentSort.allCases) { Label($0.menuItemTitle, systemImage: $0.symbolName).tag($0) } }
         } label: {
             Label {
-                Text(selectedSort.shortSortLabel).contentTransition(.numericText())
+                Text(selectedSort.shortSortLabel).contentTransition(reduceMotion ? .identity : .numericText())
             } icon: {
                 Image(systemName: "arrow.up.arrow.down").imageScale(.small)
             }.font(style == .compact ? .caption.weight(.medium) : .subheadline.weight(.medium)).foregroundStyle(
-                .secondary
+                CommentControlForegroundPolicy.color(isEnabled: isInteractive, colorScheme: colorScheme)
             ).fixedSize().padding(.horizontal, style == .compact ? 10 : CommentHeaderMetrics.sortHorizontalPadding)
                 .padding(.vertical, style == .compact ? 5 : CommentHeaderMetrics.controlVerticalPadding).frame(
                     minHeight: style == .compact ? 28 : CommentHeaderMetrics.controlMinHeight

@@ -3136,8 +3136,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             ).environment(\.playerNativeControlMetrics, dynamicMetrics).zIndex(4.5)
             PlayerEndedRecommendationOverlayHost(
                 controller: detailViewModel.endedOverlayController,
-                playerSize: layout.playerSize,
-                safeAreaInsets: layout.videoInsets,
+                playerViewportSize: layout.containerSize,
+                deviceSafeAreaInsets: layout.fullscreenInsets,
                 isSuppressed: isEndedOverlaySuppressed,
                 isFullscreen: isFullscreenOverlayActive,
                 onReplay: {
@@ -3273,6 +3273,9 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             onScrubStart: { progress in
                 guard !viewModel.isTerminated else { return }
                 let duration = viewModel.playbackClock.duration ?? viewModel.displayDuration ?? 0
+                if let scope = viewModel.seekUndoScope {
+                    viewModel.playbackClock.seekUndo.begin(time: viewModel.playbackClock.currentTime, scope: scope)
+                }
                 renderContext.seekPreviewModel.beginScrub(
                     api: renderContext.seekPreviewAPI, context: renderContext.seekPreviewContext,
                     source: .pinnedProgress, progress: progress, duration: duration)
@@ -3292,12 +3295,20 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                     lastPreparedScrubProgress = -1
                     return
                 }
+                if let scope = viewModel.seekUndoScope, let duration = viewModel.playbackClock.duration {
+                    viewModel.playbackClock.seekUndo.commit(progress: progress, duration: duration, scope: scope)
+                } else { viewModel.playbackClock.seekUndo.cancel() }
                 prepareUserSeekWarmupIfNeeded(progress, force: true)
                 holdCurrentFrameForSeek()
                 viewModel.seekAfterSliderCommit(to: progress)
                 lastPreparedScrubProgress = -1
+                if viewModel.playbackClock.seekUndo.state.entry != nil {
+                    playbackControlsVisibility.showAndSchedule(
+                        showsPlaybackControls: keepsChromeMounted, isLayoutTransitioning: isBareSurfaceTransitionActive)
+                }
             },
             onScrubCancelled: {
+                viewModel.playbackClock.seekUndo.cancel()
                 renderContext.seekPreviewModel.endScrub()
                 viewModel.cancelUserScrubInteraction()
             },
@@ -4755,13 +4766,12 @@ private struct VideoDetailTrailingVODControlsGroup: View {
                     usesInlineMenu: usesInlineMenus, usesStandaloneGlass: true,
                     onPress: onQualityPress, onMenuWillOpen: onMenuWillOpen, onMenuDidClose: onMenuDidClose,
                     selectPlayVariant: selectPlayVariant)
-                VideoDetailPlaybackSpeedMenuButton(
-                    playbackRate: viewModel.playbackRate, metrics: metrics,
-                    onMenuWillOpen: onMenuWillOpen, onMenuDidClose: onMenuDidClose,
-                    onSelectRate: onSelectPlaybackRate
-                ).fixedSize(horizontal: true, vertical: false).frame(height: metrics.controlHeight)
-                    .biliPlayerClearGlass(interactive: true, in: Capsule())
-                    .biliPlayerExpandedHitTarget(metrics: metrics)
+                PlayerNativeSelectorPill(metrics: metrics) {
+                    VideoDetailPlaybackSpeedMenuButton(
+                        playbackRate: viewModel.playbackRate, metrics: metrics,
+                        onMenuWillOpen: onMenuWillOpen, onMenuDidClose: onMenuDidClose,
+                        onSelectRate: onSelectPlaybackRate)
+                }
             } else if layoutSpec.showsInlineSpeed && layoutSpec.showsInlineQualityOnTrailing && qualityStore.hasQualityMenu {
                 HStack(spacing: 2) {
                     VideoDetailInlineQualityMenuControl(
@@ -4780,15 +4790,12 @@ private struct VideoDetailTrailingVODControlsGroup: View {
                 .biliPlayerClearGlass(interactive: true, in: Capsule())
                 .biliPlayerExpandedHitTarget(metrics: metrics)
             } else if layoutSpec.showsInlineSpeed {
-                VideoDetailPlaybackSpeedMenuButton(
-                    playbackRate: viewModel.playbackRate, metrics: metrics,
-                    onMenuWillOpen: onMenuWillOpen, onMenuDidClose: onMenuDidClose,
-                    onSelectRate: onSelectPlaybackRate
-                )
-                .fixedSize(horizontal: true, vertical: false)
-                .frame(height: metrics.controlHeight)
-                .biliPlayerClearGlass(interactive: true, in: Capsule())
-                .biliPlayerExpandedHitTarget(metrics: metrics)
+                PlayerNativeSelectorPill(metrics: metrics) {
+                    VideoDetailPlaybackSpeedMenuButton(
+                        playbackRate: viewModel.playbackRate, metrics: metrics,
+                        onMenuWillOpen: onMenuWillOpen, onMenuDidClose: onMenuDidClose,
+                        onSelectRate: onSelectPlaybackRate)
+                }
             } else if layoutSpec.showsInlineQualityOnTrailing && qualityStore.hasQualityMenu {
                 VideoDetailInlineQualityMenuControl(
                     store: qualityStore, metrics: metrics, isLandscape: usesInlineMenus,
@@ -4971,7 +4978,7 @@ private struct VideoDetailWideEmbeddedTopBarView: View {
     var onReturnToOrigin: (() -> Void)? = nil
     var body: some View {
         let controlHeight = max(metrics.controlHeight - 4, 32)
-        HStack(spacing: 10) {
+        PlayerNativeTopBar(title: title, metrics: metrics) {
             if let onNavigateBack {
                 VideoDetailIPadPlayerBackButton(
                     diameter: controlHeight,
@@ -4980,15 +4987,7 @@ private struct VideoDetailWideEmbeddedTopBarView: View {
                     onExitFullscreen: onExitFullscreen ?? onNavigateBack,
                     onReturnToOrigin: onReturnToOrigin)
             }
-            if !title.isEmpty {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .biliPlayerShadowedOverlayText(shadowOpacity: 0.45)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .allowsHitTesting(false)
-            }
-            Spacer(minLength: 8)
+        } trailing: {
             VideoDetailTopTrailingActionCluster(
                 diameter: controlHeight,
                 showsListenButton: showsListenButton,
@@ -5000,9 +4999,7 @@ private struct VideoDetailWideEmbeddedTopBarView: View {
                 onMorePressEnded: onMorePressEnded,
                 onMoreAction: onMoreAction)
         }
-        .frame(maxWidth: metrics.maxChromeWidth ?? .infinity)
-        .frame(maxWidth: .infinity, alignment: .center)
-        .biliLiquidGlassForeground(shadowOpacity: 0.20)
+
     }
 }
 
@@ -5016,11 +5013,7 @@ private struct VideoDetailFullscreenCloseButton: View {
             Haptics.light()
             action()
         } label: {
-            Image(systemName: "xmark")
-                .font(.system(size: iconSize, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: diameter, height: diameter)
-                .contentShape(Circle())
+            PlayerNativeNavigationGlyph(symbol:"xmark",diameter:diameter,iconSize:iconSize)
         }
         .frame(width: diameter, height: diameter)
         .fixedSize()
@@ -5100,13 +5093,8 @@ struct VideoDetailIPadPlayerBackButton: View {
 
     var body: some View {
         let hitInset = max((44 - resolvedDiameter) / 2, 0)
-        Image(systemName: "chevron.backward")
-            .font(.system(size: iconSize, weight: .semibold))
-            .foregroundStyle(Color.white)
-            .offset(x: -0.5)
-            .frame(width: resolvedDiameter, height: resolvedDiameter)
-            .fixedSize()
-            .contentShape(Circle())
+        PlayerNativeNavigationGlyph(symbol:"chevron.backward",diameter:resolvedDiameter,
+            iconSize:iconSize,horizontalOffset:-0.5)
             .biliPlayerClearGlass(interactive: true, in: Circle())
             .biliPlayerExpandedHitTarget(horizontal: hitInset, vertical: hitInset)
             .gesture(
@@ -5139,7 +5127,7 @@ private struct VideoDetailFullscreenStatusBarView: View {
     var onReturnToOrigin: (() -> Void)? = nil
     var body: some View {
         let controlHeight = max(metrics.controlHeight, 44)
-        HStack(spacing: 10) {
+        PlayerNativeTopBar(title: title, metrics: metrics) {
             if VideoDetailIPadPlayerBackButtonPolicy.showsFullscreenStatusBarBackButton(
                 userInterfaceIdiom: UIDevice.current.userInterfaceIdiom,
                 hasBackAction: onNavigateBack != nil
@@ -5153,15 +5141,7 @@ private struct VideoDetailFullscreenStatusBarView: View {
             } else if let onExitFullscreen {
                 VideoDetailFullscreenCloseButton(diameter: controlHeight, action: onExitFullscreen)
             }
-            if !title.isEmpty {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .biliPlayerShadowedOverlayText(shadowOpacity: 0.45)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .allowsHitTesting(false)
-            }
-            Spacer(minLength: 8)
+        } trailing: {
             HStack(spacing: 12) {
                 VideoDetailTopTrailingActionCluster(
                     diameter: controlHeight, usesIndependentGlass: true,
@@ -5174,8 +5154,7 @@ private struct VideoDetailFullscreenStatusBarView: View {
                     onMorePressEnded: onMorePressEnded,
                     onMoreAction: onMoreAction)
             }
-        }.frame(maxWidth: metrics.maxChromeWidth ?? .infinity).frame(maxWidth: .infinity, alignment: .center)
-            .biliLiquidGlassForeground(shadowOpacity: 0.20)
+        }
     }
 }
 

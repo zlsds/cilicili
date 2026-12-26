@@ -21,6 +21,45 @@ nonisolated enum PlaybackLoadEntryIntent: Equatable, Sendable {
     var startMessage: String { self == .recovery ? "start recovery" : "start" }
 }
 
+nonisolated enum PlayURLRestartReason: UInt8, Sendable {
+    case pageHydration = 1, scopeChange = 2
+}
+/// A fresh load replaces the previous owner. Owned continuations carry the same
+/// bounded restart budget; no stale caller can start or spend one.
+nonisolated struct PlayURLLoadCoordinator: Sendable {
+    private(set) var activeLoadID: UInt64 = 0
+    private(set) var activeEntryIntent: PlaybackLoadEntryIntent?
+    private var spent: UInt8 = 0
+    mutating func begin(entryIntent: PlaybackLoadEntryIntent = .newOpen, continuing loadID: UInt64? = nil) -> UInt64? {
+        if let loadID {
+            guard owns(loadID) else { return nil }
+        } else {
+            spent = 0
+        }
+        activeLoadID &+= 1
+        if activeLoadID == 0 { activeLoadID = 1 }
+        activeEntryIntent = entryIntent
+        return activeLoadID
+    }
+    /// Retire the current load without reusing IDs. A cancelled continuation
+    /// cannot consume the budget or overwrite a later playback.
+    mutating func invalidate() {
+        activeEntryIntent = nil
+        spent = 0
+    }
+    func owns(_ loadID: UInt64) -> Bool {
+        loadID != 0 && loadID == activeLoadID && activeEntryIntent != nil
+    }
+    func owns(_ loadID: UInt64, entryIntent: PlaybackLoadEntryIntent) -> Bool {
+        owns(loadID) && activeEntryIntent == entryIntent
+    }
+    mutating func consumeRestart(_ reason: PlayURLRestartReason, for loadID: UInt64) -> Bool {
+        guard owns(loadID), spent & reason.rawValue == 0 else { return false }
+        spent |= reason.rawValue
+        return true
+    }
+}
+
 nonisolated struct StartupPlayURLLookupIdentity: Hashable, Sendable {
     let bvid: String
     let cid: Int

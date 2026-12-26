@@ -713,17 +713,12 @@ struct VideoDetailInlineQualityMenuControl: View {
     let selectPlayVariant: (PlayVariant) -> Void
     var body: some View {
         if store.hasQualityMenu {
-            let button = VideoDetailInlineQualityMenuButton(
-                store: store, title: store.qualityInlineButtonTitle, metrics: metrics,
-                isLandscape: usesInlineMenu ?? isLandscape,
-                onPress: onPress, onMenuWillOpen: onMenuWillOpen, onMenuDidClose: onMenuDidClose,
-                selectPlayVariant: selectPlayVariant
-            ).fixedSize(horizontal: true, vertical: false).frame(height: metrics.controlHeight)
-            if usesStandaloneGlass {
-                button.biliPlayerClearGlass(interactive: true, in: Capsule()).biliPlayerExpandedHitTarget(
-                    metrics: metrics)
-            } else {
-                button
+            PlayerNativeSelectorPill(metrics:metrics,standalone:usesStandaloneGlass) {
+                VideoDetailInlineQualityMenuButton(
+                    store: store, title: store.qualityInlineButtonTitle, metrics: metrics,
+                    isLandscape: usesInlineMenu ?? isLandscape,
+                    onPress: onPress, onMenuWillOpen: onMenuWillOpen, onMenuDidClose: onMenuDidClose,
+                    selectPlayVariant: selectPlayVariant)
             }
         }
     }
@@ -765,7 +760,7 @@ private struct VideoDetailInlineQualityMenuButton: UIViewRepresentable {
         coordinator.onMenuWillOpen = onMenuWillOpen
         coordinator.onMenuDidClose = onMenuDidClose
         coordinator.selectPlayVariant = selectPlayVariant
-        let fontSize = max(metrics.iconSize - 2, 12)
+        let fontSize = PlayerNativeSelectorPresentation.fontSize(iconSize:metrics.iconSize)
         var config = UIButton.Configuration.plain()
         config.baseForegroundColor = .white
         config.titleLineBreakMode = .byClipping
@@ -829,7 +824,7 @@ struct VideoDetailPlaybackSpeedMenuButton: UIViewRepresentable {
     let onMenuDidClose: () -> Void
     let onSelectRate: (BiliPlaybackRate) -> Void
     private var displayTitle: String {
-        playbackRate == .x10 ? "倍速" : playbackRate.title
+        PlayerNativeSelectorPresentation.speedTitle(rate:playbackRate.rawValue)
     }
     func makeCoordinator() -> Coordinator {
         Coordinator(onMenuWillOpen: onMenuWillOpen, onMenuDidClose: onMenuDidClose, onSelectRate: onSelectRate)
@@ -858,7 +853,7 @@ struct VideoDetailPlaybackSpeedMenuButton: UIViewRepresentable {
         coordinator.onMenuWillOpen = onMenuWillOpen
         coordinator.onMenuDidClose = onMenuDidClose
         coordinator.onSelectRate = onSelectRate
-        let fontSize = max(metrics.iconSize - 2, 12)
+        let fontSize = PlayerNativeSelectorPresentation.fontSize(iconSize:metrics.iconSize)
         var config = UIButton.Configuration.plain()
         config.baseForegroundColor = .white
         config.titleLineBreakMode = .byClipping

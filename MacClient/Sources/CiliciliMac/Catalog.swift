@@ -467,8 +467,10 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     /// Audio exhaustion is allowed one fresh request by the window owner. Ask
     /// for the exact current representation, not the global default quality.
     func freshAudioRecoveryPlan(movie: Movie, cid: Int, original: MacDeclaredPlaybackPlan,
-        excludedAudioURLs: Set<URL>, cdnConfiguration: MacAudioRecoveryCDNConfiguration) async throws -> MacDeclaredPlaybackPlan {
-        guard isCurrent(original), let stored = original.manualManifest,
+        excludedAudioURLs: Set<URL>, cdnConfiguration: MacAudioRecoveryCDNConfiguration,
+        entryIntent: PlaybackLoadEntryIntent) async throws -> MacDeclaredPlaybackPlan {
+        // Recovery uses an authoritative fresh signed PlayURL for this exact representation.
+        guard entryIntent == .recovery, !entryIntent.allowsStartupCache, isCurrent(original), let stored = original.manualManifest,
               stored.bvid == movie.bvid, stored.cid == cid,
               let requested = MacRenditionKey(original.variant),
               cdnConfiguration.permits(.current()) else { throw CatalogError.changedScope }
@@ -1008,7 +1010,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         }
         return (movie, nil)
     }
-    func stream(_ movie:Movie,selectedCID:Int? = nil,expectedAuth:BiliAccountCredentialSnapshot?=nil,startupTapIntent:StartupTapIntent?=nil) async throws->(MacDeclaredPlaybackPlan,Details,Int){
+    func stream(_ movie:Movie,selectedCID:Int? = nil,entryIntent:PlaybackLoadEntryIntent = .newOpen,expectedAuth:BiliAccountCredentialSnapshot?=nil,startupTapIntent:StartupTapIntent?=nil) async throws->(MacDeclaredPlaybackPlan,Details,Int){
+        try Task.checkCancellation()
         guard Self.watchPage(movie) != nil else{throw CatalogError.rejected}
         let auth=expectedAuth ?? snapshot(),key=startupKey(movie,auth:auth)
         guard snapshot()==auth else{throw CatalogError.changedScope}
@@ -1016,7 +1019,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         var warmUse="miss"
         // Consume exactly this package; all other speculative owners become cancellable.
         let claimed: StartupBroker.Claim
-        if selectedCID==nil {
+        if entryIntent.allowsStartupCache, selectedCID==nil {
             claimed=startupBroker.claim(key,now:Date(),maximumPendingAge:StartupSpeculationPolicy.maximumPendingAge)
         } else { claimed = .miss }
         cancelStartupWarmup()

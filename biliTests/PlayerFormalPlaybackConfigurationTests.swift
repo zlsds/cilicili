@@ -229,7 +229,7 @@ final class PlayerFormalPlaybackConfigurationTests: XCTestCase {
                     onScrubStart: { _ in }, onScrubChanged: { _ in }, onScrubEnded: { _ in }, onScrubCancelled: {},
                     onTogglePlayback: {}, onToggleDanmaku: {}, onToggleFullscreen: {})
                 let controls = PlayerNativePlaybackControls(
-                    clock: clock, metrics: .portrait, layout: .standard, canSeek: true, isPlaying: true,
+                    clock: clock, seekUndo: clock.seekUndo, metrics: .portrait, layout: .standard, canSeek: true, isPlaying: true,
                     isDanmakuEnabled: true, showsDanmakuButton: false, canToggleFullscreen: true,
                     isFullscreenActive: false,
                     controlsAccessory: AnyView(ScrubButtonRowUIKitProbe(identifier: probeID)),

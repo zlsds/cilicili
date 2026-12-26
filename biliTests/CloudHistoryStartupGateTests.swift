@@ -306,6 +306,93 @@ import XCTest
         XCTAssertNil(vm.pendingPlaybackHistoryResumeTime)
     }
 
+    func testStaleEvictedIntentAppliesNewAccountSlowCloudHistoryOnSamePart() async throws {
+        let api = try makeAPI(blocksNetwork: true)
+        let aid = Int.random(in: 1_000_000...9_000_000)
+        let vm = try makeDetailVM(api: api, aid: aid, cid: 88, secondCID: 99)
+        vm.selectedCID = 99
+        vm.markRelatedVideoNavigation()
+        vm.pendingNavigationResumeTime = 18
+        vm.evictSuspendedPlayerForDeepNavigationStack()
+        XCTAssertTrue(vm.hasEvictedNavigationPage)
+        XCTAssertNotNil(vm.currentEvictedNavigationIntent)
+        vm.isAwaitingRelatedVideoReturnPlayback = false
+
+        try api.sessionStore.saveLoginCookies(loginCookies(mid: 222))
+        let newIdentity = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
+        let historyOnSamePart = try makeHistory(progress: 420, cid: 99)
+        let gate = HistoryResponseGate()
+        _ = await VideoPreloadCenter.shared.prefetchCloudHistoryProgress(aid: aid, identity: newIdentity,
+            isCurrent: { api.cloudHistoryReadRequest()?.identity == newIdentity }) {
+            await gate.result()
+        }
+        await gate.waitUntilStarted()
+        defer { Task { await gate.complete(historyOnSamePart) } }
+
+        let redirected = await vm.prepareHistoryResumeBeforeApplyingPlayURL(
+            emptyPlayURLData(), cid: 99, allowsCIDRedirect: true)
+        XCTAssertFalse(redirected)
+        XCTAssertEqual(vm.selectedCID, 99)
+        XCTAssertTrue(vm.hasEvictedNavigationPage)
+        XCTAssertNil(vm.currentEvictedNavigationIntent)
+        XCTAssertNil(vm.pendingPlaybackHistoryResumeTime)
+        XCTAssertNil(vm.pendingPlaybackHistoryResumeCID)
+
+        await gate.complete(historyOnSamePart)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while vm.pendingPlaybackHistoryResumeTime == nil || vm.pendingPlaybackHistoryResumeCID == nil,
+            ContinuousClock.now < deadline
+        {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(vm.pendingPlaybackHistoryResumeTime, 420)
+        XCTAssertEqual(vm.pendingPlaybackHistoryResumeCID, 99)
+    }
+
+    func testSameAccountEvictedReturnWithoutExactResumeAppliesLateCloudHistoryAfterIntentConsumed() async throws {
+        let api = try makeAPI(blocksNetwork: true)
+        let aid = Int.random(in: 1_000_000...9_000_000)
+        let identity = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)
+        let vm = try makeDetailVM(api: api, aid: aid, cid: 88, secondCID: 99)
+        vm.selectedCID = 99
+        vm.markRelatedVideoNavigation()
+        vm.pendingNavigationResumeTime = nil
+        vm.evictSuspendedPlayerForDeepNavigationStack()
+        XCTAssertTrue(vm.hasEvictedNavigationPage)
+        XCTAssertNotNil(vm.currentEvictedNavigationIntent)
+        vm.isAwaitingRelatedVideoReturnPlayback = false
+
+        let historyOnSamePart = try makeHistory(progress: 420, cid: 99)
+        let gate = HistoryResponseGate()
+        _ = await VideoPreloadCenter.shared.prefetchCloudHistoryProgress(aid: aid, identity: identity,
+            isCurrent: { api.cloudHistoryReadRequest()?.identity == identity }) {
+            await gate.result()
+        }
+        await gate.waitUntilStarted()
+        defer { Task { await gate.complete(historyOnSamePart) } }
+
+        let redirected = await vm.prepareHistoryResumeBeforeApplyingPlayURL(
+            emptyPlayURLData(), cid: 99, allowsCIDRedirect: false)
+        XCTAssertFalse(redirected)
+        XCTAssertNil(vm.pendingPlaybackHistoryResumeTime)
+        XCTAssertNil(vm.pendingPlaybackHistoryResumeCID)
+
+        // Simulate playback startup consuming the evicted intent before slow cloud history returns.
+        let consumed = vm.consumePendingNavigationReturnState()
+        XCTAssertNil(consumed.resumeTime)
+        XCTAssertNil(vm.currentEvictedNavigationIntent)
+
+        await gate.complete(historyOnSamePart)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while vm.pendingPlaybackHistoryResumeTime == nil || vm.pendingPlaybackHistoryResumeCID == nil,
+            ContinuousClock.now < deadline
+        {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(vm.pendingPlaybackHistoryResumeTime, 420)
+        XCTAssertEqual(vm.pendingPlaybackHistoryResumeCID, 99)
+    }
+
     func testApplyPlayURLDataReturnsRedirectedResultOnHistoryCIDRedirect() async throws {
         let api = try makeAPI(blocksNetwork: true)
         let identity = try XCTUnwrap(api.cloudHistoryReadRequest()?.identity)

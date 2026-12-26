@@ -797,7 +797,7 @@ extension UIApplication {
         beginInitialCommentsLoadIfNeeded(waitForPlaybackStart: false)
         if !hasResolvedDetailMetadata { scheduleFullDetailLoadIfNeeded(priority: .utility, waitsForFirstFrame: false) }
         guard stablePlayerViewModel == nil else { return }
-        if evictedNavigationIntent != nil, currentEvictedNavigationIntent == nil {
+        if hasEvictedNavigationPage, currentEvictedNavigationIntent == nil, !playURLState.isLoading {
             // Even an offline selection must be resolved for the current page/account.
             currentPlayURLData = nil
             clearVideoListenAudioVariants()
@@ -812,7 +812,7 @@ extension UIApplication {
                 resumeTimeOverride: navigationReturn.resumeTime,
                 shouldResumePlayback: navigationReturn.shouldResumePlayback,
                 playbackRateOverride: navigationReturn.playbackRate)
-        } else if evictedNavigationIntent != nil, !playURLState.isLoading {
+        } else if hasEvictedNavigationPage, !playURLState.isLoading {
             // The original part is already selected; do not apply a cloud-history CID redirect.
             await loadPlayURL(entryIntent: .evictedReturn)
         } else {

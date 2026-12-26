@@ -170,6 +170,7 @@ struct PlayerSurfaceSnapshot: Equatable {
     private var isUserHiddenInPinnedMode = false
     /// The portrait player's expanded title: the controls stay while it is being read.
     private var isReadingHoldActive = false
+    private var isSeekUndoHoldActive = false
     private var autoHideTask, hideCompletionTask: Task<Void, Never>?
     /// The portrait feed reuses the same player surface when entering and leaving fullscreen.
     /// Set all three groups together, including their hit targets, and cancel work from the previous mode.
@@ -205,6 +206,12 @@ struct PlayerSurfaceSnapshot: Equatable {
         }
     }
     var isReadingHeld: Bool { isReadingHoldActive }
+    func setSeekUndoHold(_ held: Bool, showsPlaybackControls: Bool, isLayoutTransitioning: Bool) {
+        guard isSeekUndoHoldActive != held else { return }
+        isSeekUndoHoldActive = held
+        if held { cancelAutoHide() }
+        else { scheduleAutoHide(showsPlaybackControls: showsPlaybackControls, isLayoutTransitioning: isLayoutTransitioning) }
+    }
     func showAndSchedule(showsPlaybackControls: Bool, isLayoutTransitioning: Bool) {
         show(scheduleAutoHide: true, animated: !isLayoutTransitioning, showsPlaybackControls: showsPlaybackControls,
             isLayoutTransitioning: isLayoutTransitioning)
@@ -300,7 +307,7 @@ struct PlayerSurfaceSnapshot: Equatable {
     }
     func scheduleAutoHide(showsPlaybackControls: Bool, isLayoutTransitioning: Bool) {
         guard mode != .pinned, showsPlaybackControls, isVisible, !isLayoutTransitioning, !isAutoHideSuspended,
-            !isReadingHoldActive
+            !isReadingHoldActive, !isSeekUndoHoldActive
         else { return }
         cancelAutoHide()
         if UIAccessibility.isVoiceOverRunning || UIAccessibility.isSwitchControlRunning { return }
@@ -314,7 +321,7 @@ struct PlayerSurfaceSnapshot: Equatable {
         autoHideTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard let self, !Task.isCancelled, self.mode != .pinned, !self.isAutoHideSuspended,
-                !self.isReadingHoldActive, !UIAccessibility.isVoiceOverRunning, !UIAccessibility.isSwitchControlRunning
+                !self.isReadingHoldActive, !self.isSeekUndoHoldActive, !UIAccessibility.isVoiceOverRunning, !UIAccessibility.isSwitchControlRunning
             else { return }
             self.autoHideTask = nil
             self.hide(animated: true)
@@ -361,6 +368,10 @@ struct BiliPlayerPlaybackControlsVisibilityActions {
             isLayoutTransitioning: configuration.isLayoutTransitioning)
     }
     func cancelAutoHide() { playbackControlsVisibility.cancelAutoHide() }
+    func setSeekUndoHold(_ held: Bool) {
+        playbackControlsVisibility.setSeekUndoHold(held, showsPlaybackControls: configuration.showsPlaybackControls,
+            isLayoutTransitioning: configuration.isLayoutTransitioning)
+    }
     func hideForRotation() { playbackControlsVisibility.hideForRotation() }
     func afterTouch(_ change: @escaping @MainActor () -> Void) {
         PlayerPlaybackControlsVisibilityModel.afterTouch(change)

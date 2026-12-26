@@ -2052,7 +2052,6 @@ struct VideoDetailSplitCommentsPane: View {
 }
 
 struct VideoDetailSplitColumnBottomToolbar: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var commentsStore: VideoDetailCommentsRenderStore
     let navigationHistory: NavigationHistoryContext?
     let onNavigateBack: () -> Void
@@ -2085,27 +2084,9 @@ struct VideoDetailSplitColumnBottomToolbar: View {
                 if let onOpenCommentComposer {
                     let isInputDisabled = commentsStore.inputDisable
                     Button(action: onOpenCommentComposer) {
-                        HStack(spacing: 8) {
-                            if isInputDisabled {
-                                Image(systemName: "lock.fill")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                                    .accessibilityHidden(true)
-                            }
-                            Text(composerPlaceholder)
-                                .font(.subheadline)
-                                .foregroundStyle(isInputDisabled ? .tertiary : .secondary)
-                                .monospacedDigit()
-                                .contentTransition(reduceMotion ? .identity : .numericText())
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            Spacer(minLength: 4)
-                            if !isInputDisabled {
-                                Image(systemName: "square.and.pencil")
-                                    .font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(.primary)
-                            }
-                        }
+                        CommentComposerTriggerLabel(placeholderText: composerPlaceholder,
+                            isInteractive: !isInputDisabled, isInputDisabled: isInputDisabled,
+                            showsComposeIcon: true)
                         .padding(.horizontal, 14)
                         .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
                         .contentShape(Capsule())

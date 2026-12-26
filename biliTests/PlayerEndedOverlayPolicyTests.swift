@@ -73,6 +73,30 @@ final class PlayerEndedOverlayPolicyTests: XCTestCase {
         XCTAssertEqual(ipadFullscreen.columns, 3)
     }
 
+    @MainActor func testLandscapeEndedOverlayUsesDeviceSafeAreaNotPortraitPictureInsets() {
+        let size = CGSize(width: 844, height: 390)
+        let deviceInsets = UIEdgeInsets(top: 0, left: 59, bottom: 21, right: 59)
+        let host = PlayerEndedRecommendationOverlayHost(
+            controller: PlayerEndedOverlayController(),
+            playerViewportSize: size, deviceSafeAreaInsets: deviceInsets,
+            isSuppressed: false, isFullscreen: true, onReplay: {},
+            onSelectCandidate: { _ in }, onCancelCountdown: {}, onDismiss: {})
+        let portraitPicture = DanmakuVideoViewport.fullscreenContentInsets(
+            in: size, videoAspectRatio: 9.0 / 16.0, isPortraitFullscreen: false)
+        let safe = host.overlaySafeAreaInsets
+        let overlayWidth = size.width - 2 * max(safe.leading, safe.trailing, 20)
+        let oldPictureWidth = size.width - 2 * max(portraitPicture.leading, portraitPicture.trailing, 20)
+        XCTAssertEqual(host.playerViewportSize, size)
+        XCTAssertEqual(safe.leading, 59)
+        XCTAssertEqual(safe.trailing, 59)
+        XCTAssertEqual(safe.bottom, 21)
+        XCTAssertEqual(overlayWidth, 726, accuracy: 0.01)
+        XCTAssertEqual(oldPictureWidth, 219.375, accuracy: 0.01)
+        XCTAssertGreaterThan(overlayWidth, oldPictureWidth * 3)
+        XCTAssertEqual(PlayerEndedOverlayPolicy.layout(
+            for: host.playerViewportSize, verticalSizeClass: .compact).columns, 3)
+    }
+
     func testShouldShowSuppressionGuards() {
         XCTAssertTrue(
             PlayerEndedOverlayPolicy.shouldShow(

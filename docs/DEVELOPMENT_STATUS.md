@@ -1,6 +1,13 @@
 # 开发接续状态
 
-更新于 2026-12-26（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+更新于 2026-12-27（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
+
+## 2026-12-27 · `2.2.3 (1113)` 最终候选（`feat/1113-final-candidate`）
+
+- **已合入**　基于 `934995317e8ac8cb6a1db5f7d3864cab0f906b94`，本提交依次合入 external2、Mac 播放入口、external2 最终修正、Mac 入口取消、Mac/iPad 播放 UI、常规刷新作用域、评论对比度、播完推荐和 seek undo V2。新夹具只进入测试目标，评论对比度夹具留在工作树外。
+- **版本**　正式装机基线为 `1108`。`1109–1112` 已用于候选或重构，iOS 的 6 项构建配置和 Mac bundle 统一用 `1113`。
+- **已验证**　14 个输入的 SHA-256 一致。补丁按顺序合入，无手工冲突处理。`git diff --check`、29 个 Swift 文件语法检查、provenance 6 项通过。
+- **待验（`not measured`）**　Mac 定向测试与原生签名构建、评论对比度独立夹具、iOS/iPadOS 模拟器定向测试和 Mac 实播。验证日志写入本轮候选产物目录。真机安装不在本轮验证范围。
 
 ## 2026-12-26 · 1112 源码集成（`feat/1112-refactor`）
 

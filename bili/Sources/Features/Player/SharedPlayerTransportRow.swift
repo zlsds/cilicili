@@ -5,6 +5,9 @@ import SwiftUI
 struct SharedPlayerTransportRow<Leading: View, Trailing: View, Center: View>: View {
     let spacing, height: CGFloat
     var yieldsWidth = false
+    var gapAccessory: AnyView? = nil
+    var gapAccessoryMinimumWidth: CGFloat = 0
+    var onGapWidthChanged: ((CGFloat) -> Void)? = nil
     @ViewBuilder let leading: () -> Leading
     @ViewBuilder let trailing: () -> Trailing
     @ViewBuilder let center: () -> Center
@@ -14,6 +17,18 @@ struct SharedPlayerTransportRow<Leading: View, Trailing: View, Center: View>: Vi
             HStack(spacing: spacing) {
                 leading()
                 Spacer(minLength: 0).layoutPriority(yieldsWidth ? -2 : 0)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
+                        onGapWidthChanged?($0)
+                    }
+                    .overlay {
+                        if let gapAccessory {
+                            GeometryReader { proxy in
+                                if proxy.size.width >= gapAccessoryMinimumWidth {
+                                    gapAccessory.frame(width: proxy.size.width, height: proxy.size.height)
+                                }
+                            }
+                        }
+                    }
                 trailing()
             }
             center()
@@ -32,6 +47,9 @@ struct SharedVideoTransportControls<Leading: View, Trailing: View, Center: View>
     let metrics: PlayerNativeControlMetrics
     let spacing: CGFloat
     var yieldsWidth = false
+    var gapAccessory: AnyView? = nil
+    var gapAccessoryMinimumWidth: CGFloat = 0
+    var onGapWidthChanged: ((CGFloat) -> Void)? = nil
     let isPlaying, showsPlay, allowsPlay, isFullscreen, showsFullscreen: Bool
     var fullscreenOverride: PlayerFullscreenToggleOverride? = nil
     let togglePlay, toggleFullscreen: () -> Void
@@ -39,7 +57,9 @@ struct SharedVideoTransportControls<Leading: View, Trailing: View, Center: View>
     @ViewBuilder let trailing: () -> Trailing
     @ViewBuilder let center: () -> Center
     var body: some View {
-        SharedPlayerTransportRow(spacing: spacing, height: metrics.controlHeight, yieldsWidth: yieldsWidth) {
+        SharedPlayerTransportRow(spacing: spacing, height: metrics.controlHeight, yieldsWidth: yieldsWidth,
+            gapAccessory: gapAccessory, gapAccessoryMinimumWidth: gapAccessoryMinimumWidth,
+            onGapWidthChanged: onGapWidthChanged) {
             if showsPlay {
                 PlayerNativeGlassIconButton(systemName: isPlaying ? "pause.fill" : "play.fill",
                     accessibilityLabel: isPlaying ? "暂停" : "播放", accessibilityIdentifier: "ui.player.playback.toggle",

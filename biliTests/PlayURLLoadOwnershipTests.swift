@@ -6,7 +6,7 @@ import XCTest
 // No real API or sleep-based ordering: a request enters the gate, the test
 // changes ownership, and only then can the old response complete.
 private actor PlayURLFetchGate<Value: Sendable> {
-    private var continuation: CheckedContinuation<Value, Never>?
+    private var waiters: [CheckedContinuation<Value, Never>] = []
     private var releasedValue: Value?
     private(set) var requestCount = 0
 
@@ -16,8 +16,7 @@ private actor PlayURLFetchGate<Value: Sendable> {
             if let releasedValue {
                 waiter.resume(returning: releasedValue)
             } else {
-                precondition(continuation == nil, "A FetchGate represents one request")
-                continuation = waiter
+                waiters.append(waiter)
             }
             started.fulfill()
         }
@@ -25,8 +24,11 @@ private actor PlayURLFetchGate<Value: Sendable> {
 
     func release(_ value: Value) {
         releasedValue = value
-        continuation?.resume(returning: value)
-        continuation = nil
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume(returning: value)
+        }
     }
 }
 
@@ -295,6 +297,67 @@ private actor PlayURLFetchGate<Value: Sendable> {
         vm.evictSuspendedPlayerForDeepNavigationStack()
         vm.selectedCID = 88
         XCTAssertFalse(vm.hasEvictedNavigationPage, "Another CID is not the evicted P2")
+    }
+
+    func testLatePlayableApplyWithHistoryCheckEnabledDiscardsWithoutMutatingNewLoad() async throws {
+        let (vm, _, namespace) = try makeVM()
+        defer { UserDefaults(suiteName: namespace)?.removePersistentDomain(forName: namespace) }
+        vm.selectedCID = 99
+        vm.playURLLoadStartTime = 1
+        vm.startupPlayURLGeneration = 11
+        let oldID = try XCTUnwrap(vm.playURLLoadCoordinator.begin())
+        let old = captureOwner(vm, loadID: oldID)
+        vm.playURLLoadStartTime = 2
+        vm.startupPlayURLGeneration = 12
+        let newerID = try XCTUnwrap(vm.playURLLoadCoordinator.begin())
+        vm.playURLState = .loading
+
+        let playableURL = try XCTUnwrap(media("stale-playable").durl?.first?.url)
+        let playableWithRedirect = PlayURLData(code: 0, message: nil,
+            durl: [.init(url: playableURL, backupURL: nil)],
+            dash: nil, quality: 80, acceptQuality: [80], acceptDescription: nil, supportFormats: [],
+            lastPlayTime: 300, lastPlayCID: 88)
+        XCTAssertTrue(playableWithRedirect.hasPlayableStreamPayload)
+
+        let result = await vm.applyPlayURLDataResult(playableWithRedirect, cid: 99, page: 2,
+            source: "cache", skipsHistoryResumeCheck: false, allowsHistoryCIDRedirect: true, loadOwner: old)
+        XCTAssertEqual(result, .discarded)
+        XCTAssertTrue(vm.playURLState.isLoading)
+        XCTAssertEqual(vm.selectedCID, 99, "Stale owner must be rejected before history redirect can mutate CID")
+        XCTAssertEqual(vm.playURLLoadStartTime, 2)
+        XCTAssertEqual(vm.startupPlayURLGeneration, 12)
+        XCTAssertTrue(vm.playURLLoadCoordinator.owns(newerID))
+        XCTAssertNil(vm.pendingPlaybackHistoryResumeTime)
+        XCTAssertNil(vm.pendingPlaybackHistoryResumeCID)
+        XCTAssertNil(vm.currentPlayURLData)
+        XCTAssertNil(vm.selectedPlayVariant)
+        XCTAssertNil(vm.stablePlayerViewModel)
+    }
+
+    func testResumeLoadedDetailOnDifferentCIDDoesNotResetStateFromOldEviction() async throws {
+        let (vm, _, namespace) = try makeVM()
+        defer { UserDefaults(suiteName: namespace)?.removePersistentDomain(forName: namespace) }
+        vm.state = .loaded
+        vm.selectedCID = 99
+        vm.markRelatedVideoNavigation()
+        vm.pendingNavigationResumeTime = 18
+        vm.evictSuspendedPlayerForDeepNavigationStack()
+        XCTAssertTrue(vm.hasEvictedNavigationPage)
+        XCTAssertNotNil(vm.currentEvictedNavigationIntent)
+        vm.isAwaitingRelatedVideoReturnPlayback = false
+        vm.selectedCID = 88
+        XCTAssertFalse(vm.hasEvictedNavigationPage)
+        XCTAssertNil(vm.currentEvictedNavigationIntent)
+
+        let activeID = try XCTUnwrap(vm.playURLLoadCoordinator.begin())
+        vm.playURLState = .loading
+        await vm.load()
+        XCTAssertEqual(vm.state, .loaded)
+        XCTAssertEqual(vm.selectedCID, 88)
+        XCTAssertEqual(vm.pendingNavigationResumeTime, 18)
+        XCTAssertTrue(vm.playURLState.isLoading, "Evicted intent for P2 must not reset P1 loading state")
+        XCTAssertTrue(vm.playURLLoadCoordinator.owns(activeID),
+            "Evicted intent for P2 must not launch an .evictedReturn load on P1")
     }
 
     private func makeVM() throws -> (VideoDetailViewModel, SessionStore, String) {

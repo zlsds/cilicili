@@ -1233,9 +1233,9 @@ extension VideoDetailViewModel {
                 "cloudHistoryResumeDeferred graceMs=\(grace / 1_000_000) aid=\(aid, privacy: .public)")
             Task { @MainActor [weak self] in
                 let history = await task.value
-                guard let self, self.playURLLoadStartTime == loadStartedAt,
-                      !(hadEvictedIntent && self.pendingNavigationResumeTime != nil),
-                      hadEvictedIntent || !self.hasEvictedNavigationPage else { return }
+                guard let self, !task.isCancelled, self.playURLLoadStartTime == loadStartedAt,
+                      (hadEvictedIntent || self.currentEvictedNavigationIntent == nil),
+                      !(hadEvictedIntent && self.pendingNavigationResumeTime != nil) else { return }
                 self.applyLateCloudHistory(history, identity: fetch.identity, currentCID: currentCID, bvid: bvid,
                     allowsCIDRedirect: allowsCIDRedirect)
             }

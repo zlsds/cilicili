@@ -27,6 +27,93 @@ extension EnvironmentValues {
     }
 }
 
+/// A timeline undo belongs to the same concrete media attempt and network scope.
+nonisolated enum PlayerSeekUndoScope: Equatable, Sendable {
+    case mobile(generation: Int, network: UInt64)
+    case desktop(attempt: UUID, network: UInt64)
+}
+
+nonisolated struct PlayerSeekUndoState: Equatable, Sendable {
+    struct Entry: Equatable, Sendable {
+        let originalTime: Double
+        let scope: PlayerSeekUndoScope
+        let expiresAt: ContinuousClock.Instant
+    }
+    private(set) var entry: Entry?
+    private struct Start: Equatable, Sendable {
+        let time: Double
+        let scope: PlayerSeekUndoScope
+    }
+    private var start: Start?
+    mutating func begin(time: Double, scope: PlayerSeekUndoScope, now: ContinuousClock.Instant) {
+        if entry.map({ $0.scope != scope || $0.expiresAt <= now }) == true { entry = nil }
+        if start?.scope != scope { start = nil }
+        guard time.isFinite, time >= 0, start == nil else { return }
+        start = .init(time: time, scope: scope)
+    }
+    mutating func commit(progress: Double, duration: Double, scope: PlayerSeekUndoScope, now: ContinuousClock.Instant) {
+        defer { start = nil }
+        if entry.map({ $0.scope != scope || $0.expiresAt <= now }) == true { entry = nil }
+        guard let start, start.scope == scope, progress.isFinite, duration.isFinite, duration > 0 else { return }
+        let target = min(max(progress, 0), 1) * duration
+        guard abs(target - start.time) >= 0.25 else { return }
+        let original = entry.flatMap { $0.scope == scope && $0.expiresAt > now ? $0.originalTime : nil } ?? start.time
+        entry = .init(originalTime: original, scope: scope, expiresAt: now.advanced(by: .seconds(8)))
+    }
+    mutating func cancel() { start = nil }
+    mutating func expire(now: ContinuousClock.Instant) {
+        if entry.map({ $0.expiresAt <= now }) == true { entry = nil }
+    }
+    mutating func take(duration: Double, scope: PlayerSeekUndoScope, now: ContinuousClock.Instant) -> Double? {
+        defer { self = .init() }
+        guard let entry, entry.scope == scope, entry.expiresAt > now, duration.isFinite, duration > 0 else { return nil }
+        return min(max(entry.originalTime, 0), duration) / duration
+    }
+}
+
+@MainActor final class PlayerSeekUndoController: ObservableObject {
+    @Published private(set) var state = PlayerSeekUndoState()
+    private var expiryTask: Task<Void, Never>?
+    func begin(time: Double, scope: PlayerSeekUndoScope) {
+        state.begin(time: time, scope: scope, now: .now)
+    }
+    func commit(progress: Double, duration: Double, scope: PlayerSeekUndoScope) {
+        let previous = state.entry
+        state.commit(progress: progress, duration: duration, scope: scope, now: .now)
+        guard state.entry != previous, let entry = state.entry else { return }
+        expiryTask?.cancel()
+        expiryTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(until: entry.expiresAt, clock: .continuous) } catch { return }
+            guard let self, !Task.isCancelled, self.state.entry == entry else { return }
+            self.state.expire(now: .now)
+            self.expiryTask = nil
+        }
+    }
+    func cancel() { state.cancel() }
+    func reset() {
+        expiryTask?.cancel(); expiryTask = nil
+        if state != .init() { state = .init() }
+    }
+    func take(duration: Double, scope: PlayerSeekUndoScope) -> Double? {
+        expiryTask?.cancel(); expiryTask = nil
+        return state.take(duration: duration, scope: scope, now: .now)
+    }
+}
+
+/// The existing row remains unchanged in size. A full touch target fits only
+/// within a measured free gap, clear of neighboring buttons and the slider.
+nonisolated enum PlayerSeekUndoPlacementPolicy {
+    static let pillWidth: CGFloat = 132
+    static let touchHeight: CGFloat = 44
+    static let minimumGapWidth: CGFloat = pillWidth + 16
+    static let fallbackClearance: CGFloat = 16
+    static func canUseControlRowGap(width: CGFloat, hasCenterAccessory: Bool, rowHeight: CGFloat,
+        verticalSpacing: CGFloat, sliderBottomHitOverflow: CGFloat) -> Bool {
+        !hasCenterAccessory && width >= minimumGapWidth
+            && verticalSpacing >= max(0, (touchHeight - rowHeight) / 2) + sliderBottomHitOverflow
+    }
+}
+
 struct PlayerNativePlaybackControlsActions {
     let onScrubStart: (Double) -> Void
     let onScrubChanged: (Double) -> Void
@@ -36,6 +123,9 @@ struct PlayerNativePlaybackControlsActions {
     let onTogglePlayback: () -> Void
     let onToggleDanmaku: () -> Void
     let onToggleFullscreen: () -> Void
+    var seekUndoScope: (() -> PlayerSeekUndoScope?)? = nil
+    var onUndoSeek: ((Double) -> Void)? = nil
+    var onSeekUndoVisibilityChanged: ((Bool) -> Void)? = nil
 }
 
 
@@ -167,6 +257,8 @@ struct PlayerNativeControlButtonRow: View {
     let isPlaying, isDanmakuEnabled, showsDanmakuButton, canToggleFullscreen, isFullscreenActive: Bool
     var controlsLeadingAccessory: AnyView? = nil
     let controlsAccessory, controlsCenterAccessory: AnyView?
+    var gapAccessory: AnyView? = nil
+    var onGapWidthChanged: ((CGFloat) -> Void)? = nil
     var hidesTimeLabel = false
     let actions: PlayerNativePlaybackControlsActions
     private var showsPortraitFeedEntry: Bool {
@@ -175,7 +267,9 @@ struct PlayerNativeControlButtonRow: View {
     var body: some View {
         SharedVideoTransportControls(metrics: metrics, spacing: PlayerPortraitFeedEntryLayoutPolicy.rowSpacing(
             controlSpacing: metrics.controlSpacing, showsEntry: showsPortraitFeedEntry),
-            yieldsWidth: leadingAccessoryYieldsWidth, isPlaying: isPlaying, showsPlay: layout.showsPlaybackToggle,
+            yieldsWidth: leadingAccessoryYieldsWidth, gapAccessory: gapAccessory,
+            gapAccessoryMinimumWidth: PlayerSeekUndoPlacementPolicy.minimumGapWidth, onGapWidthChanged: onGapWidthChanged,
+            isPlaying: isPlaying, showsPlay: layout.showsPlaybackToggle,
             allowsPlay: allowsPlay, isFullscreen: isFullscreenActive, showsFullscreen: canToggleFullscreen && !hidesFullscreenToggle,
             fullscreenOverride: fullscreenToggleOverride, togglePlay: actions.onTogglePlayback,
             toggleFullscreen: actions.onToggleFullscreen) {
@@ -218,7 +312,10 @@ struct PlayerNativePlaybackControls: View {
     @Environment(\.playerScrubProgressOnlyActive) private var isScrubProgressOnlyActive
     @Environment(\.playerShowsControlButtonRow) private var showsControlButtonRowEnvironment
     @Environment(\.playerHidesControlButtonRow) private var hidesControlButtonRow
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let clock: NativeControlClock
+    @ObservedObject var seekUndo: PlayerSeekUndoController
+    @State private var seekUndoControlRowGap: CGFloat = 0
     let metrics: PlayerNativeControlMetrics
     let layout: BiliPlayerControlLayout
     var allowsPlay = true
@@ -233,12 +330,63 @@ struct PlayerNativePlaybackControls: View {
             ? PlayerNativeProgressSlider.bottomEdgeLayoutHeight : metrics.progressControlHeight
         return PlayerNativeProgressSlider(
             clock: clock, canSeek: canSeek, sliderVisualScale: metrics.sliderVisualScale, style: progressStyle,
-            onScrubStart: actions.onScrubStart, onScrubChanged: actions.onScrubChanged,
-            onScrubEnded: actions.onScrubEnded, onScrubCancelled: actions.onScrubCancelled,
+            onScrubStart: { progress in
+                if let scope = actions.seekUndoScope?(), canSeek {
+                    seekUndo.begin(time: clock.nativeSeekActualTime, scope: scope)
+                }
+                actions.onScrubStart(progress)
+            }, onScrubChanged: actions.onScrubChanged,
+            onScrubEnded: { progress in
+                if let scope = actions.seekUndoScope?(), canSeek, let duration = clock.nativeControlDuration {
+                    seekUndo.commit(progress: progress, duration: duration, scope: scope)
+                } else { seekUndo.cancel() }
+                actions.onScrubEnded(progress)
+            }, onScrubCancelled: { seekUndo.cancel(); actions.onScrubCancelled() },
             onFineScrubScaleChanged: actions.onFineScrubScaleChanged
         ).frame(maxWidth: .infinity).frame(height: height)
             .anchorPreference(key: PlayerProgressBoundsPreferenceKey.self, value: .bounds) { $0 }
             .accessibilityIdentifier("ui.player.progress").id(ObjectIdentifier(clock))
+    }
+    private var seekUndoEntry: PlayerSeekUndoState.Entry? {
+        guard canSeek, let entry = seekUndo.state.entry, entry.scope == actions.seekUndoScope?() else { return nil }
+        return entry
+    }
+    private var showsSeekUndoPill: Bool {
+        layout.showsProgress && seekUndoEntry != nil && !isScrubProgressOnlyActive && actions.onUndoSeek != nil
+    }
+    private var seekUndoFitsControlRow: Bool {
+        !hidesControlButtonRow && showsControlButtonRow && PlayerSeekUndoPlacementPolicy.canUseControlRowGap(
+            width: seekUndoControlRowGap, hasCenterAccessory: controlsCenterAccessory != nil,
+            rowHeight: metrics.controlHeight,
+            verticalSpacing: progressStyle.usesEdgeToEdgeBottomAlignment ? 8 : metrics.stackSpacing,
+            sliderBottomHitOverflow: progressStyle.usesEdgeToEdgeBottomAlignment ? 2 : 8)
+    }
+    @ViewBuilder private var seekUndoPill: some View {
+        if let entry = seekUndoEntry, !isScrubProgressOnlyActive, let onReturn = actions.onUndoSeek {
+            let timestamp = BiliFormatters.duration(Int(min(entry.originalTime.rounded(), Double(Int32.max))))
+            Button {
+                guard let scope = actions.seekUndoScope?(),
+                      let progress = seekUndo.take(duration: clock.nativeControlDuration ?? 0, scope: scope) else { return }
+                NativePlayerTactile.light()
+                onReturn(progress)
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.uturn.backward")
+                    Text("返回 \(timestamp)").monospacedDigit()
+                }
+                .font(.footnote.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                .padding(.horizontal, 11)
+                .frame(width: PlayerSeekUndoPlacementPolicy.pillWidth, height: 28)
+                .biliLiquidGlassForeground(shadowOpacity: 0.30)
+                .biliPlayerLegibleClearGlass(interactive: true, in: Capsule())
+                .frame(height: PlayerSeekUndoPlacementPolicy.touchHeight)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("ui.player.seekUndo")
+            .accessibilityLabel("返回 \(timestamp)")
+            .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)))
+        }
     }
     private func buttonRow(hidesTimeLabel: Bool) -> some View {
         PlayerNativeControlButtonRow(
@@ -246,6 +394,8 @@ struct PlayerNativePlaybackControls: View {
             showsDanmakuButton: showsDanmakuButton, canToggleFullscreen: canToggleFullscreen,
             isFullscreenActive: isFullscreenActive, controlsLeadingAccessory: controlsLeadingAccessory,
             controlsAccessory: controlsAccessory, controlsCenterAccessory: controlsCenterAccessory,
+            gapAccessory: showsSeekUndoPill && seekUndoFitsControlRow ? AnyView(seekUndoPill) : nil,
+            onGapWidthChanged: { seekUndoControlRowGap = $0 },
             hidesTimeLabel: hidesTimeLabel, actions: actions)
     }
     var body: some View {
@@ -315,6 +465,25 @@ struct PlayerNativePlaybackControls: View {
                 }
             }
         }.frame(maxWidth: .infinity).biliLiquidGlassForeground(shadowOpacity: 0.20).controlSize(.mini)
+            // A compact row with no safe gap places the pill above all existing
+            // controls. Overlay placement never contributes to VStack height.
+            .overlay(alignment: .top) {
+                if showsSeekUndoPill && !seekUndoFitsControlRow {
+                    seekUndoPill.offset(y: -PlayerSeekUndoPlacementPolicy.touchHeight
+                        - PlayerSeekUndoPlacementPolicy.fallbackClearance)
+                }
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: showsSeekUndoPill)
+            .onChange(of: seekUndoEntry != nil, initial: true) { _, active in
+                actions.onSeekUndoVisibilityChanged?(active)
+            }
+            .onChange(of: actions.seekUndoScope?()) { _, scope in
+                if let entry = seekUndo.state.entry, entry.scope != scope { seekUndo.reset() }
+            }
+            .onDisappear {
+                if actions.seekUndoScope?() != nil { seekUndo.reset() }
+                actions.onSeekUndoVisibilityChanged?(false)
+            }
     }
 }
 
@@ -863,7 +1032,11 @@ struct PlayerNativeProgressSlider: View {
     }
     private func finishScrub(at progress: Double) {
         let shouldHaptic = scrubbingState.isEditing && effectiveCanSeek
-        if scrubbingState.isEditing, !hasDeliveredScrubStart { onScrubStart(scrubbingState.editingProgress) }
+        // Some protected timeline taps are admitted only on release. Capture the
+        // actual old time before their first (and only) committed seek.
+        if effectiveCanSeek, !hasDeliveredScrubStart {
+            onScrubStart(scrubbingState.isEditing ? scrubbingState.editingProgress : progress)
+        }
         hasDeliveredScrubStart = false
         slideDetents = nil
         scrubbingState.finishScrub(at: progress, canSeek: effectiveCanSeek, onScrubEnded: onScrubEnded)
@@ -930,6 +1103,7 @@ struct PlayerChapterMarks: View {
 typealias NativeControlClock = WindowState
 extension WindowState {
     var nativeControlDuration: TimeInterval? { duration > 0 && duration.isFinite ? duration : nil }
+    var nativeSeekActualTime: Double { position }
     var displayCurrentTime: Double {
         let time = editingSeek ? sliderValue : (gesturePreviewSeconds ?? position)
         return time.isFinite ? min(max(0,time),nativeControlDuration ?? Double(Int32.max)) : 0
@@ -943,19 +1117,14 @@ extension View {
     func biliLiquidGlassForeground(shadowOpacity: Double = 0.2) -> some View {
         foregroundStyle(.white).shadow(color: .black.opacity(min(max(shadowOpacity,0),1)), radius: 2.5, x: 0, y: 1)
     }
-    @ViewBuilder func biliPlayerClearGlass<S: Shape>(interactive: Bool, in shape: S, isEnabled: Bool = true) -> some View {
-        if !isEnabled { self }
-        else if #available(macOS 26, *) { glassEffect(interactive ? .clear.interactive() : .clear, in: shape) }
-        else { background(.regularMaterial, in: shape) }
-    }
-    func biliPlayerLegibleClearGlass<S: Shape>(interactive: Bool, in shape: S, isEnabled: Bool = true) -> some View {
-        background { if isEnabled { shape.fill(.black.opacity(0.3)) } }
-            .biliPlayerClearGlass(interactive: interactive, in: shape, isEnabled: isEnabled)
-    }
+
 }
 #else
 typealias NativeControlClock = PlayerPlaybackClock
-extension PlayerPlaybackClock { var nativeControlDuration: TimeInterval? { duration } }
+extension PlayerPlaybackClock {
+    var nativeControlDuration: TimeInterval? { duration }
+    var nativeSeekActualTime: Double { currentTime }
+}
 private typealias NativePlayerTactile = Haptics
 #endif
 

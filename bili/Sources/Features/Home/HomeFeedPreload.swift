@@ -354,6 +354,8 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         let owner = speculativeOwner
         let prefix = sourcePrefix
         if confirmed {
+            unconfirmedPressTask?.cancel()
+            unconfirmedPressTask = nil
             let identity = RootPlaybackDemandFence.Identity(bvid: bvid, cid: video.cid,
                 accountScope: accountScope, quality: context.preferredQuality, cdnKey: context.cdnPreference.cacheKey)
             let historyRequest = context.api.cloudHistoryReadRequest()

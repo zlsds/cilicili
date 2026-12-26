@@ -18,8 +18,9 @@ nonisolated enum PlayerEndedOverlayHeaderActionPolicy {
 
 struct PlayerEndedRecommendationOverlayHost: View {
     @ObservedObject var controller: PlayerEndedOverlayController
-    let playerSize: CGSize
-    let safeAreaInsets: EdgeInsets
+    let playerViewportSize: CGSize
+    // Device safe area only; aspect-fit video padding is not an overlay boundary.
+    let deviceSafeAreaInsets: UIEdgeInsets
     let isSuppressed: Bool
     var isFullscreen: Bool = false
     let onReplay: () -> Void
@@ -35,14 +36,19 @@ struct PlayerEndedRecommendationOverlayHost: View {
         !isSuppressed && controller.mode.isVisible && !controller.isDismissedForCurrentEnd
     }
 
+    var overlaySafeAreaInsets: EdgeInsets {
+        EdgeInsets(top: deviceSafeAreaInsets.top, leading: deviceSafeAreaInsets.left,
+            bottom: deviceSafeAreaInsets.bottom, trailing: deviceSafeAreaInsets.right)
+    }
+
     var body: some View {
         ZStack {
             if shouldRender {
                 PlayerEndedRecommendationOverlay(
                     mode: controller.mode,
                     isLoadingCandidates: controller.isLoadingCandidates,
-                    playerSize: playerSize,
-                    safeAreaInsets: safeAreaInsets,
+                    playerSize: playerViewportSize,
+                    safeAreaInsets: overlaySafeAreaInsets,
                     isFullscreen: isFullscreen,
                     onReplay: onReplay,
                     onSelectCandidate: onSelectCandidate,

@@ -497,6 +497,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
 }
 
 @MainActor final class PlayerPlaybackClock: ObservableObject {
+    let seekUndo = PlayerSeekUndoController()
     @Published private(set) var currentTime: TimeInterval = 0
     @Published private(set) var duration: TimeInterval?
     @Published private(set) var seekPreviewProgress: Double?
@@ -536,6 +537,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         }
     }
     func reset() {
+        seekUndo.reset()
         currentTime = 0
         duration = nil
         seekPreviewProgress = nil
@@ -815,7 +817,13 @@ enum PlayerScrubInteractionSource: String, Sendable {
     @ObservationIgnored private var timeObserver: Timer?
     @ObservationIgnored private var didApplyResumeTime = false
     @ObservationIgnored private var mediaPreparationTask: Task<Void, Never>?
-    @ObservationIgnored private var mediaPreparationGeneration = 0
+    @ObservationIgnored private var mediaPreparationGeneration = 0 {
+        didSet { playbackClock.seekUndo.reset() }
+    }
+    var seekUndoScope: PlayerSeekUndoScope? {
+        guard !isTerminated, engine.hasMedia, hasPresentedPlayback, canSeek else { return nil }
+        return .mobile(generation: mediaPreparationGeneration, network: NetworkPathSnapshot.shared.networkGeneration)
+    }
     @ObservationIgnored private var startupMediaWarmupTask: Task<Void, Never>?
     @ObservationIgnored private var scrubSeekTask: Task<Void, Never>?
     @ObservationIgnored private var scrubSeekGeneration = 0
@@ -3972,6 +3980,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
         pauseForNavigation()
     }
     func stop(reason: PlayerStopReason = .navigation) {
+        playbackClock.seekUndo.reset()
         setFullscreenScreenLocked(false)
         recoveryTestRunnerStorage?.cancel(reason: "播放页面离开或播放器停止", pausePlayback: false)
         manualResumeRecoveryTiming = nil

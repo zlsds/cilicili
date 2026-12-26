@@ -95,7 +95,14 @@ struct BiliPlayerNativeControlsActionBuilder {
                 if isFullscreenActiveOverride ?? configuration.isFullscreenActive {
                     configuration.onExitFullscreen?()
                 } else { configuration.onRequestFullscreen?() }
-            })
+            }, seekUndoScope: { viewModel.seekUndoScope }, onUndoSeek: { progress in
+                guard viewModel.seekUndoScope != nil else { return }
+                prepareUserSeekWarmup(progress, true)
+                holdCurrentFrameForSeek()
+                viewModel.seekAfterSliderCommit(to: progress)
+                resetPreparedScrubProgress()
+                visibilityActions.markInteraction()
+            }, onSeekUndoVisibilityChanged: { visibilityActions.setSeekUndoHold($0) })
     }
 }
 
@@ -117,7 +124,7 @@ struct BiliPlayerNativeControlsHost: View {
                 prepareUserSeekWarmup: context.prepareUserSeekWarmup,
                 resetPreparedScrubProgress: context.resetPreparedScrubProgress,
                 isFullscreenActiveOverride: isFullscreenActiveOverride).actions
-        PlayerNativePlaybackControls(clock: context.viewModel.playbackClock,
+        PlayerNativePlaybackControls(clock: context.viewModel.playbackClock, seekUndo: context.viewModel.playbackClock.seekUndo,
             metrics: usesEnvironmentControlMetrics ? environmentControlMetrics : renderState.controlMetrics,
             layout: cfg.controlLayout, canSeek: context.surfaceState.canSeek, isPlaying: context.surfaceState.isPlaying,
             isDanmakuEnabled: cfg.isDanmakuEnabled,
@@ -474,7 +481,9 @@ struct PlayerBottomEdgeIdleProgressBar: View {
     }
     private func finishScrub(at progress: Double) {
         let shouldHaptic = scrubbingState.isEditing && effectiveCanSeek
-        if scrubbingState.isEditing, !hasDeliveredScrubStart { onScrubStart(scrubbingState.editingProgress) }
+        if effectiveCanSeek, !hasDeliveredScrubStart {
+            onScrubStart(scrubbingState.isEditing ? scrubbingState.editingProgress : progress)
+        }
         hasDeliveredScrubStart = false
         slideDetents = nil
         scrubbingState.finishScrub(at: progress, canSeek: effectiveCanSeek, onScrubEnded: onScrubEnded)

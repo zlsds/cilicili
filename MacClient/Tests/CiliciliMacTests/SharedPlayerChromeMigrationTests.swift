@@ -1,0 +1,30 @@
+import XCTest
+import SwiftUI
+@testable import CiliciliMac
+
+func sharedPlayerChromeFixtures(_ check:(Bool,String)->Void) {
+    let testCases:[(CGFloat,CGFloat,Bool,CGFloat,CGFloat)] = [
+        (1200,700,true,36,16),
+        (900,500,true,36,15),
+        (1000,600,false,44,18),
+        (700,400,false,38,16),
+        (400,225,false,32,14)
+    ]
+    for (width,height,fullscreen,control,icon) in testCases {
+        let metrics=PlayerNativeControlMetrics.adaptiveDesktop(for:CGSize(width:width,height:height),isFullscreen:fullscreen)
+        check(metrics.controlHeight==control,"accepted iPad geometry tier")
+        check(metrics.iconSize==icon,"accepted iPad glyph scale")
+        check(metrics.controlSpacing>0 && metrics.progressControlHeight>0,"valid control geometry")
+        check(metrics.maxChromeWidth.map{$0<=960} ?? true,"shared bounded chrome")
+    }
+    check(PlayerNativeSelectorPresentation.speedTitle(rate:1)=="倍速","normal speed matches mobile button")
+    check(PlayerNativeSelectorPresentation.speedTitle(rate:1.25).hasSuffix("x"),"selected speed label")
+    check(PlayerNativeSelectorPresentation.fontSize(iconSize:15)==13,"selector uses mature mobile glyph size")
+    check(PlayerNativeSelectorPresentation.fontSize(iconSize:10)==12,"selector minimum")
+    check(PlayerClearGlassLegibilityPolicy.dimmingBackingOpacity==0.35,"shared original clear glass contrast")
+    check(PlayerClearGlassLegibilityPolicy.reducedTransparencyBackingOpacity==0.82,"shared reduced transparency")
+    check(PlayerClearGlassLegibilityPolicy.reducedTransparencyBorderOpacity==0.36,"shared high-contrast edge")
+}
+final class SharedPlayerChromeMigrationTests:XCTestCase {
+    func testNativeMacAdapterUsesSharedMobileGeometry() { sharedPlayerChromeFixtures { XCTAssertTrue($0,$1) } }
+}
