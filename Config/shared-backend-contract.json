@@ -20,6 +20,7 @@
     "MacClient/Sources/CiliciliMac/PlaybackCDNPreference.swift": "bili/Sources/Models/PlaybackCDNPreference.swift",
     "MacClient/Sources/CiliciliMac/PlaybackCDNProbeIsolation.swift": "bili/Sources/Services/PlaybackCDNProbeIsolation.swift",
     "MacClient/Sources/CiliciliMac/PlaybackCDNRouteHealth.swift": "bili/Sources/Services/PlaybackCDNRouteHealth.swift",
+    "MacClient/Sources/CiliciliMac/PlayerSurfaceSharedGesturePolicy.swift": "bili/Sources/Features/Player/PlayerSurfaceSharedGesturePolicy.swift",
     "MacClient/Sources/CiliciliMac/RecommendationSnapshotIdentity.swift": "bili/Sources/Utilities/RecommendationSnapshotIdentity.swift",
     "MacClient/Sources/CiliciliMac/SessionStore.swift": "bili/Sources/Services/SessionStore.swift",
     "MacClient/Sources/CiliciliMac/SharedHomeFeedSnapshotStorage.swift": "bili/Sources/Utilities/SharedHomeFeedSnapshotStorage.swift",
@@ -33,6 +34,7 @@
   "native_adapter_allowlist": {
     "MacMPVMetalHostView.swift": "AppKit/Metal surface lifecycle",
     "MacPlayerDetailLayout.swift": "native window layout",
+    "MacPlayerGestureAdapter.swift": "AppKit trackpad scrub and pinch gesture adapter",
     "Shortcut.swift": "keyboard routing",
     "Trackpad.swift": "native input"
   },

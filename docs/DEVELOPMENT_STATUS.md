@@ -2,6 +2,17 @@
 
 更新于 2026-12-22（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-26 后端同源 Batch 3（Build 1104 基线 · 共享播放器手势策略）
+
+- **已实现**　隔离工作树 `/private/tmp/cili-1105-backend`（基于 `7c4bcc60`）。合入 `shared-player-gesture-1104.patch` 中的共享策略 `bili/Sources/Features/Player/PlayerSurfaceSharedGesturePolicy.swift`（Mac symlink + `Config/shared-backend-contract.json` 合同登记）与 `MacPlayerGestureAdapter.swift`，保留移动端 pinch one-shot gate 回调等价语义。完成 Mac 实际接线：`WindowState.playbackInputActivationID`（`nativeGeneration ?? generation`）、scope / 位置 / 时长 / 表面宽度 / `keyWindow` / `hitTest` / overlay gate；host 安装 `NSMagnificationGestureRecognizer`，在 resign / screen lock / detach / source 或 scope 切换 / overlay 阻塞时 reset；gesture preview 使用独立 `gesturePreviewSeconds` 状态（不复用 `editingSeek` / `sliderValue`，避免触发二次 seek，唯一 `seekAbsolute` 提交）；显式 `PlayerFullscreenPresentation.enter(hasMedia:)` / `exit()`，不调用 `NSWindow.toggleFullScreen`；删除旧 `MacTrackpadScrubAccumulator` 重复策略并保留键盘（`Space` / `←` / `→` / `Esc`）。
+- **已验证**　`MacPlayerSharedGestureFixture.swift` 直编新树共享源码 + `Trackpad.swift` + `MacPlayerGestureAdapter.swift` 200/200 通过；`MacClient` `swift test -j 4` 4/4 通过；`Scripts/tests/test_test_provenance.py` 6/6 通过（暂存索引后核验）；改动 iOS/macOS 文件 `swiftc -parse` 通过。
+- **未实测（`not measured`，待 HE 小范围原生验收）**　物理触控板 `phase`、natural scrolling 两种设置、momentum / 评论 / 选集区域防误 seek 与真 App 实测；iOS 构建、真机与 Mac `Libmpv` 原生编译按红线未运行。
+- **后续 UI adapter 待办约束（用户 `16:09` / `16:10:51` 最新校正）**：
+  1. **简介展开**：改为小型行内文字按钮紧跟截断简介后（可合并渐隐/ellipsis），不占独立大行、非强制 Liquid Glass（优先于 15:59 fullwidth 要求）。
+  2. **保留成熟移动原生 UI**：保留既有播放器内返回键、移动端底部「简介/评论」switch 及原生位置样式；严禁用 V4 外置 segment 或新空间样式覆盖旧版成熟优化。
+  3. **分 P 与合集必须分两层**：合集选 `BVID`；当前视频多 P 才显示按 `CID` 的独立横向 pill rail（单 P 隐藏），不得平铺混合成超长列表；选中 pill 规则为暗底白 pill 黑字 / 亮底黑 pill 白字、未选同高低强调胶囊、current 自动可见、图标独立圆形。
+- **补丁**　Batch 3 `/private/tmp/cili-1105-backend-batch3-gesture.patch`（基于 `7c4bcc60`）。
+
 ## 2026-12-26 后端同源 Batch 2（Build 1104 基线）
 
 - **已实现**　隔离工作树 `/private/tmp/cili-1105-backend` 使用 detached HEAD。基线 `0a264fc7`，代码提交 `28a60333`。合入 shared-dynamic 和两处 `nonisolated` 修复，以及带 iOS 适配的 shared-related V3。两个 related 夹具从原目录取用。Mac resize 接到既有 Metal 层和 drawable 回调。CI provenance 合同登记全部 28 条 Mac App 源码链接，含两批新增和基线遗漏的 9 条。Mac 动态关注栏仍负责独立请求与账号编排，已列为 blocker。

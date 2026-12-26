@@ -53,6 +53,7 @@ struct KeyMap {
 // App-local presentation state only. Window fullscreen remains AppKit-owned.
 struct PlayerFullscreenPresentation {
     private(set) var isActive=false
+    mutating func enter(hasMedia:Bool){if hasMedia{isActive=true}}
     mutating func toggle(hasMedia:Bool){isActive=hasMedia && !isActive}
     mutating func exit(){isActive=false}
     func effectiveVisibility<T>(normal:T,immersive:T)->T{isActive ? immersive:normal}

@@ -91,6 +91,7 @@ enum MacPlaybackDiagLogger{
     @Published var volume:Double=100
     @Published var sliderValue:Double=0
     @Published var editingSeek=false
+    @Published var gesturePreviewSeconds:Double?
     private var page=1
     private var recommendIndex=0
     // Raw, display-only snapshot inputs; bounded by the shared disk policy, never a playback URL cache.
@@ -133,8 +134,21 @@ enum MacPlaybackDiagLogger{
         Binding(get:{self.playerPresentation.effectiveVisibility(normal:self.visibility,immersive:.detailOnly)},set:{if !self.isPlayerFullscreen{self.visibility=$0}})
     }
     var canTogglePlayerFullscreen:Bool {current != nil || fileTitle != nil}
+    func enterPlayerFullscreen(){playerPresentation.enter(hasMedia:canTogglePlayerFullscreen)}
     func togglePlayerFullscreen(){playerPresentation.toggle(hasMedia:canTogglePlayerFullscreen)}
     func exitPlayerFullscreen(){if isPlayerFullscreen{playerPresentation.exit()}}
+    #if canImport(Libmpv)
+    var playbackInputActivationID:UUID {nativeGeneration ?? generation}
+    #else
+    var playbackInputActivationID:UUID {generation}
+    #endif
+    func updateGesturePreview(_ seconds:Double?){
+        guard let seconds,seconds.isFinite,ready,duration>0 else{
+            if gesturePreviewSeconds != nil{gesturePreviewSeconds=nil}
+            return
+        }
+        gesturePreviewSeconds=max(0,min(seconds,duration))
+    }
     @Published var ready = false
     @Published var loadingPlayback = false
     @Published var apiMilliseconds:Double?
@@ -369,7 +383,7 @@ enum MacPlaybackDiagLogger{
                     guard let intent=self.startupTapIntent,let measurementID=self.startupTapAttempt,
                         StartupTapMeasurementLedger.shared.active(intent,attempt:measurementID),
                         NSApp.isActive,let window=view.window,window.isVisible,window.occlusionState.contains(.visible),
-                        !view.isHiddenOrHasHiddenAncestor,view.alphaValue>0.01,!self.playbackPaused,!self.editingSeek else{return}
+                        !view.isHiddenOrHasHiddenAncestor,view.alphaValue>0.01,!self.playbackPaused,!self.editingSeek,self.gesturePreviewSeconds==nil else{return}
                     let armedAt=CACurrentMediaTime()
                     self.startupStage("videoAdvanceMs")
                     view.metalLayer.armQualified(id:resultID,at:armedAt){[weak self,weak view] observedID,presentedAt,observedAt in
@@ -378,7 +392,7 @@ enum MacPlaybackDiagLogger{
                                 self.startupTapAttempt==measurementID,self.nativeSurface===view,
                                 NSApp.isActive,let window=view.window,window.isVisible,window.occlusionState.contains(.visible),
                                 !view.isHiddenOrHasHiddenAncestor,view.alphaValue>0.01,
-                                !self.playbackPaused,!self.editingSeek else{return}
+                                !self.playbackPaused,!self.editingSeek,self.gesturePreviewSeconds==nil else{return}
                             StartupTapMeasurementLedger.shared.complete(intent,attempt:measurementID,
                                 presentedAt:presentedAt,armedAt:armedAt,observedAt:observedAt)
                             self.startupTapAttempt=nil
@@ -680,7 +694,7 @@ enum MacPlaybackDiagLogger{
         }
         exitPlayerFullscreen()
         let closingID=generation
-        resetDetailContent();shelfPanel=nil;position=0;duration=0;playbackPaused=false;controlsPending=false;editingSeek=false;sliderValue=0
+        resetDetailContent();shelfPanel=nil;position=0;duration=0;playbackPaused=false;controlsPending=false;editingSeek=false;sliderValue=0;gesturePreviewSeconds=nil
 #if canImport(Libmpv)
         stopRelay();nativeSurface?.metalLayer.clear()
 #endif
@@ -1090,21 +1104,24 @@ struct BrowserWindow: View {
         }.toolbar{if state.section != .profile{ToolbarItem{Picker("列密度",selection:$density){Text("宽松").tag(0);Text("标准").tag(1);Text("紧凑").tag(2)}.pickerStyle(.menu)}}}
     }
     private var pinsPlayerChrome: Bool {
-        !state.ready || state.playbackPaused || state.editingSeek || playerControlsHovered
-            || speedPopover || volumePopover || voiceOverEnabled
+        !state.ready || state.playbackPaused || state.editingSeek || state.gesturePreviewSeconds != nil
+            || playerControlsHovered || speedPopover || volumePopover || voiceOverEnabled
     }
 
     private func playerPane(fullscreen: Bool) -> some View {
         GeometryReader { proxy in
             let radius = fullscreen ? 0 : MacPlayerChromeMetrics.cornerRadius
             let blockingError = !state.ready && !state.loadingPlayback && state.playbackIssue != nil
+            let gestureOverlayBlocked = blockingError || state.loadingPlayback || state.editingSeek
+                || speedPopover || volumePopover || playerControlsHovered
             ZStack(alignment: .bottom) {
                 // One persistent black canvas, one centered native host. The controller
                 // floats over its picture instead of reserving a white external row.
                 ZStack {
                     Color.black
 #if canImport(Libmpv)
-                    MacNativePlayerView(model: state, onPointerActivity: { playerChrome.activity() })
+                    MacNativePlayerView(model: state, overlayBlocked: gestureOverlayBlocked,
+                        onPointerActivity: { playerChrome.activity() })
                         .aspectRatio(state.currentDetail?.dimension?.aspectRatio ?? 16/9, contentMode: .fit)
 #else
                     VideoPlayer(player: state.player)
@@ -1180,15 +1197,16 @@ struct BrowserWindow: View {
 
 #if canImport(Libmpv)
     private var transportRow: some View {
-        VStack(spacing: 4) {
+        let displayedPosition = state.editingSeek ? state.sliderValue : (state.gesturePreviewSeconds ?? state.position)
+        return VStack(spacing: 4) {
             HStack(spacing: 8) {
-                Text(Self.clock(state.editingSeek ? state.sliderValue : state.position))
+                Text(Self.clock(displayedPosition))
                     .font(.caption.monospacedDigit()).foregroundStyle(.white).fixedSize()
-                Slider(value: Binding(get: { state.editingSeek ? state.sliderValue : state.position }, set: { value in
+                Slider(value: Binding(get: { displayedPosition }, set: { value in
                     if state.editingSeek { state.sliderValue = value } else { state.seekAbsolute(value) }
                 }), in: 0...max(1, state.duration), onEditingChanged: { editing in
-                    if editing { state.sliderValue = state.position; state.editingSeek = true }
-                    else { state.editingSeek = false; state.seekAbsolute(state.sliderValue) }
+                    if editing { state.gesturePreviewSeconds = nil; state.sliderValue = state.position; state.editingSeek = true }
+                    else { guard state.editingSeek else { return }; state.editingSeek = false; state.seekAbsolute(state.sliderValue) }
                     playerChrome.activity()
                 }).controlSize(.regular).accessibilityLabel("播放进度")
                     .help("拖动进度；视频内双指横滑也可快进或后退")
@@ -1508,6 +1526,7 @@ struct KeyCapture:NSViewRepresentable {
 #if canImport(Libmpv)
 struct MacNativePlayerView:NSViewRepresentable {
     let model:WindowState
+    var overlayBlocked: Bool = false
     var onPointerActivity: () -> Void = {}
     func makeNSView(context:Context)->MacMPVMetalHostView{
         let view=MacMPVMetalHostView()
@@ -1524,9 +1543,29 @@ struct MacNativePlayerView:NSViewRepresentable {
     func updateNSView(_ view:MacMPVMetalHostView,context:Context){bindInput(to: view)}
     private func bindInput(to view: MacMPVMetalHostView) {
         view.onPointerActivity = onPointerActivity
-        view.playbackInputScope = MacPlaybackInputScope(
-            mediaID: model.current?.id ?? model.fileTitle, cid: model.currentCID, isReady: model.ready && model.duration > 0)
-        view.canConsumePlaybackSeek = { [weak model] in model?.ready == true && (model?.duration ?? 0) > 0 }
+        view.onGesturePreview = { [weak model] seconds in model?.updateGesturePreview(seconds) }
+        view.updateGestureBinding(
+            activationID: model.playbackInputActivationID,
+            scope: MacPlaybackInputScope(
+                mediaID: model.current?.id ?? model.fileTitle, cid: model.currentCID, isReady: model.ready && model.duration > 0),
+            overlayBlocked: overlayBlocked
+        )
+        view.gestureContextProvider = { [weak model, weak view] in
+            guard let model, let view else { return nil }
+            return MacPlayerGestureContext(
+                activationID: model.playbackInputActivationID,
+                scope: MacPlaybackInputScope(
+                    mediaID: model.current?.id ?? model.fileTitle, cid: model.currentCID, isReady: model.ready && model.duration > 0),
+                windowIsKey: view.window?.isKeyWindow == true,
+                videoSurfaceEligible: !overlayBlocked,
+                canSeek: model.ready && model.duration > 0,
+                canPinchFullscreen: model.canTogglePlayerFullscreen,
+                isPlayerFullscreen: model.isPlayerFullscreen,
+                position: model.position,
+                duration: model.duration,
+                surfaceWidth: view.bounds.width
+            )
+        }
         view.onPlaybackInput = { [weak model] command in
             guard let model else { return false }
             switch command {
@@ -1537,6 +1576,13 @@ struct MacNativePlayerView:NSViewRepresentable {
             case .seek(let seconds):
                 guard model.ready, model.duration > 0 else { return false }
                 model.seek(seconds)
+            case .seekAbsolute(let seconds):
+                guard model.ready, model.duration > 0, seconds.isFinite else { return false }
+                model.updateGesturePreview(nil)
+                model.seekAbsolute(seconds)
+            case .enterPlayerFullscreen:
+                guard model.canTogglePlayerFullscreen else { return false }
+                model.enterPlayerFullscreen()
             case .toggleFullscreen:
                 guard model.canTogglePlayerFullscreen else { return false }
                 model.togglePlayerFullscreen()

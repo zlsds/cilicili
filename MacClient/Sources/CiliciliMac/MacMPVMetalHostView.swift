@@ -116,14 +116,141 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
     var onWindowAttachment: ((Bool) -> Void)?
     var onPlaybackInput: ((MacPlaybackInputCommand) -> Bool)?
     var onPointerActivity: (() -> Void)?
-    var canConsumePlaybackSeek: (() -> Bool)?
+    var onGesturePreview: ((Double?) -> Void)?
+    var gestureContextProvider: (() -> MacPlayerGestureContext?)?
+    private var _playbackInputActivationID: UUID?
+    private var _playbackInputScope: MacPlaybackInputScope?
+    var playbackInputActivationID: UUID? {
+        get { _playbackInputActivationID }
+        set {
+            guard _playbackInputActivationID != newValue else { return }
+            _playbackInputActivationID = newValue
+            resetGestures()
+        }
+    }
     var playbackInputScope: MacPlaybackInputScope? {
-        didSet { if oldValue != playbackInputScope { scrub.reset() } }
+        get { _playbackInputScope }
+        set {
+            guard _playbackInputScope != newValue else { return }
+            _playbackInputScope = newValue
+            resetGestures()
+        }
+    }
+    func updateGestureBinding(activationID: UUID, scope: MacPlaybackInputScope, overlayBlocked: Bool) {
+        let changed = _playbackInputActivationID != activationID || _playbackInputScope != scope
+        _playbackInputActivationID = activationID
+        _playbackInputScope = scope
+        if changed || overlayBlocked {
+            resetGestures(deferPreviewClear: true)
+        }
     }
     private var pointerTracking: NSTrackingArea?
-    private var scrub = MacTrackpadScrubAccumulator()
+    private var gestureAdapter = MacPlayerGestureAdapter()
+    private var magnificationRecognizer: NSMagnificationGestureRecognizer?
+    nonisolated(unsafe) private var resignKeyObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var appResignObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var screenLockObserver: NSObjectProtocol?
     override var isOpaque: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+
+    deinit {
+        if let resignKeyObserver { NotificationCenter.default.removeObserver(resignKeyObserver) }
+        if let appResignObserver { NotificationCenter.default.removeObserver(appResignObserver) }
+        if let screenLockObserver { DistributedNotificationCenter.default().removeObserver(screenLockObserver) }
+    }
+
+    private var previewRevision: UInt64 = 0
+    func resetGestures(deferPreviewClear: Bool = false) {
+        let update = gestureAdapter.reset()
+        if deferPreviewClear {
+            if update.clearPreview, let callback = onGesturePreview {
+                previewRevision &+= 1
+                let expected = previewRevision
+                DispatchQueue.main.async { [weak self] in
+                    guard self?.previewRevision == expected else { return }
+                    callback(nil)
+                }
+            }
+        } else {
+            applyGestureUpdate(update)
+        }
+    }
+
+    private func setupGestures() {
+        let recognizer = NSMagnificationGestureRecognizer(target: self, action: #selector(handleMagnification(_:)))
+        addGestureRecognizer(recognizer)
+        magnificationRecognizer = recognizer
+        appResignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.resetGestures() }
+        }
+        screenLockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.resetGestures() }
+        }
+    }
+
+    private func isSurfaceHitEligible(windowPoint: NSPoint) -> Bool {
+        guard let window, window.isKeyWindow, window.attachedSheet == nil,
+            !isHiddenOrHasHiddenAncestor, alphaValue > 0.01 else { return false }
+        let local = convert(windowPoint, from: nil)
+        guard bounds.contains(local) else { return false }
+        if let contentView = window.contentView {
+            let superPoint = contentView.superview?.convert(windowPoint, from: nil) ?? windowPoint
+            guard let hit = contentView.hitTest(superPoint), hit === self || hit.isDescendant(of: self) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func resolvedGestureContext(windowPoint: NSPoint) -> MacPlayerGestureContext? {
+        guard let base = gestureContextProvider?() else { return nil }
+        let hitEligible = isSurfaceHitEligible(windowPoint: windowPoint)
+        return MacPlayerGestureContext(
+            activationID: base.activationID,
+            scope: base.scope,
+            windowIsKey: base.windowIsKey && (window?.isKeyWindow == true),
+            videoSurfaceEligible: base.videoSurfaceEligible && hitEligible,
+            canSeek: base.canSeek,
+            canPinchFullscreen: base.canPinchFullscreen,
+            isPlayerFullscreen: base.isPlayerFullscreen,
+            position: base.position,
+            duration: base.duration,
+            surfaceWidth: bounds.width
+        )
+    }
+
+    private func applyGestureUpdate(_ update: MacPlayerGestureUpdate) {
+        if update.consumed { onPointerActivity?() }
+        if let preview = update.previewSeconds {
+            previewRevision &+= 1
+            onGesturePreview?(preview)
+        } else if update.clearPreview {
+            previewRevision &+= 1
+            onGesturePreview?(nil)
+        }
+        if let committed = update.committedSeconds {
+            _ = onPlaybackInput?(.seekAbsolute(committed))
+        }
+        if let direction = update.fullscreenDirection {
+            switch direction {
+            case .enterFullscreen: _ = onPlaybackInput?(.enterPlayerFullscreen)
+            case .exitFullscreen: _ = onPlaybackInput?(.exitPlayerFullscreen)
+            }
+        }
+    }
+
+    @objc private func handleMagnification(_ recognizer: NSMagnificationGestureRecognizer) {
+        let windowPoint = convert(recognizer.location(in: self), to: nil)
+        guard let context = resolvedGestureContext(windowPoint: windowPoint) else {
+            resetGestures()
+            return
+        }
+        applyGestureUpdate(gestureAdapter.magnify(recognizer, context: context))
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -154,15 +281,14 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard canConsumePlaybackSeek?() == true else {
-            scrub.reset()
+        guard let context = resolvedGestureContext(windowPoint: event.locationInWindow) else {
+            resetGestures()
             super.scrollWheel(with: event)
             return
         }
-        let result = scrub.handle(event)
-        if result.consumed { onPointerActivity?() }
-        if let seek = result.seek { _ = onPlaybackInput?(.seek(seek)) }
-        if !result.consumed { super.scrollWheel(with: event) }
+        let update = gestureAdapter.scroll(event, context: context)
+        applyGestureUpdate(update)
+        if !update.consumed { super.scrollWheel(with: event) }
     }
     private var lastSize: CGSize?
     private var lastAttached = false
@@ -171,10 +297,12 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
+        setupGestures()
     }
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         wantsLayer = true
+        setupGestures()
     }
     override func makeBackingLayer() -> CALayer {
         let layer = MacMeasuredMetalLayer()
@@ -192,10 +320,21 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
     }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if let resignKeyObserver {
+            NotificationCenter.default.removeObserver(resignKeyObserver)
+            self.resignKeyObserver = nil
+        }
+        if let window {
+            resignKeyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification, object: window, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.resetGestures() }
+            }
+        }
         let attached = window != nil
         if lastAttached != attached {
             lastAttached = attached
-            if !attached { lastSize = nil; scrub.reset() }
+            if !attached { lastSize = nil; resetGestures() }
             onWindowAttachment?(attached)
         }
         synchronizeSurface()

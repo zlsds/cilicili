@@ -12,56 +12,6 @@ nonisolated enum PlayerDoubleTapGesturePolicy {
     }
 }
 
-enum PlayerHorizontalSeekSensitivity {
-    static func secondsPerFullWidth(duration: TimeInterval?) -> TimeInterval {
-        guard let duration, duration.isFinite, duration > 0 else { return 90 }
-        return seekSpan(forDuration: duration, containerWidth: 1)
-    }
-    /// Progressive full-width horizontal seek span scaled by video duration (LiLite curve):
-    /// short clips stay precise (1:1 under 60s), rising to 100s at 23 min, 120s at 45 min,
-    /// and approaching ~400s for very long videos without endless swiping.
-    nonisolated static func seekSpan(forDuration duration: TimeInterval, containerWidth: CGFloat) -> TimeInterval {
-        guard duration.isFinite, duration > 0, containerWidth.isFinite, containerWidth > 0 else { return 0 }
-        let s = duration
-        let span: Double
-        if s < 60 {
-            span = s
-        } else if s < 1_380 {
-            span = 100 - 40 * pow((s - 1_380) / 1_320, 2)
-        } else if s < 2_700 {
-            span = 100 + 20 * pow((s - 1_380) / 1_320, 2)
-        } else {
-            span = atan((s - 2_700) / 1_000) * 177 + 120
-        }
-        return min(s, max(1, span.rounded(.down)))
-    }
-    static func effectiveSecondsPerFullWidth(duration: TimeInterval?, horizontalVelocity: CGFloat) -> TimeInterval {
-        let base = secondsPerFullWidth(duration: duration)
-        guard horizontalVelocity.isFinite else { return base }
-        // Slow drags are linear. Fast drags smoothly reach at most twice the
-        // duration-aware span. Above six minutes of base span, no boost is added.
-        let t = Double(min(max((abs(horizontalVelocity) - 180) / 820, 0), 1))
-        let cap = max(base, min(duration ?? 360, base * 2, 360))
-        return base + (cap - base) * t * t * (3 - 2 * t)
-    }
-}
-
-/// A new filter per gesture: early or isolated velocity spikes cannot jump the playhead.
-nonisolated struct PlayerSeekVelocityFilter {
-    private var timestamp: TimeInterval?
-    private var velocity: CGFloat = 0
-
-    mutating func update(_ sample: CGFloat, at now: TimeInterval) -> CGFloat {
-        guard sample.isFinite, now.isFinite else { return velocity }
-        defer { timestamp = now }
-        guard let timestamp else { return 0 }
-        let elapsed = min(max(now - timestamp, 0), 0.25)
-        let weight = CGFloat(1 - exp(-elapsed / 0.08))
-        velocity += (min(max(sample, -1_000), 1_000) - velocity) * weight
-        return velocity
-    }
-}
-
 nonisolated enum PlayerVolumeHUDTiming {
     static let holdNanoseconds: UInt64 = 350_000_000
     static let fadeSeconds = 0.15
@@ -78,22 +28,6 @@ enum PlayerSurfaceVerticalAdjustmentTarget: Equatable {
     }
 }
 
-nonisolated enum PlayerSurfaceGestureAxis: Equatable {
-    case horizontal
-    case vertical
-}
-
-nonisolated enum PlayerSurfaceGestureAxisPolicy {
-    static func axis(translation: CGSize, activationDistance: CGFloat, dominanceRatio: CGFloat)
-        -> PlayerSurfaceGestureAxis? {
-        let h = abs(translation.width)
-        let v = abs(translation.height)
-        if h >= activationDistance, h > v * dominanceRatio { return .horizontal }
-        if v >= activationDistance, v > h * dominanceRatio { return .vertical }
-        return nil
-    }
-}
-
 nonisolated enum PlayerSurfaceVerticalZoneAction: Equatable {
     case brightness
     case volume
@@ -105,11 +39,6 @@ nonisolated enum PlayerSurfaceVerticalZoneAction: Equatable {
         case .fullscreenToggle: nil
         }
     }
-}
-
-nonisolated enum PlayerSurfaceFullscreenSwipeDirection: Equatable {
-    case enterFullscreen
-    case exitFullscreen
 }
 
 nonisolated struct PlayerLevelTracker: Equatable, Sendable {
@@ -309,17 +238,6 @@ nonisolated enum PlayerSurfacePortraitFeedZonePolicy {
     /// Touches starting this close to the left edge are left to the navigation back gesture.
     static let systemBackEdgeWidth: CGFloat = 24
     static func reservesSystemBackEdge(touchX: CGFloat) -> Bool { touchX <= systemBackEdgeWidth }
-}
-
-nonisolated enum PlayerSurfacePinchFullscreenPolicy {
-    static let enterFullscreenScaleThreshold: CGFloat = 1.22
-    static let exitFullscreenScaleThreshold: CGFloat = 0.80
-    static func action(scale: CGFloat, isFullscreenActive: Bool) -> PlayerSurfaceFullscreenSwipeDirection? {
-        guard scale.isFinite, scale > 0 else { return nil }
-        if !isFullscreenActive, scale >= enterFullscreenScaleThreshold { return .enterFullscreen }
-        if isFullscreenActive, scale <= exitFullscreenScaleThreshold { return .exitFullscreen }
-        return nil
-    }
 }
 
 @MainActor final class PlayerSystemControlsController: ObservableObject {
@@ -995,8 +913,8 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
         private var isHorizontalSeekCancelPending = false
         private var isSpeedBoostActive = false
         private var speedBoostStartLocation: CGPoint = .zero
-        private var isPinchInteractionActive = false
-        private var didTriggerPinchFullscreen = false
+        private var pinchFullscreenGate = PlayerSurfacePinchFullscreenGate()
+        private var isPinchInteractionActive: Bool { pinchFullscreenGate.isActive }
         private var wasScreenLocked = false
         private var hasRequiredDoubleTapFailure = false
         private var hasRequiredTwoFingerDoubleTapFailure = false
@@ -1093,8 +1011,7 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                 parent.portraitFeedPaging?.onPagingEnded(0, 0, true)
             }
             resetPanState()
-            isPinchInteractionActive = false
-            didTriggerPinchFullscreen = false
+            pinchFullscreenGate.reset()
             if isSpeedBoostActive {
                 isSpeedBoostActive = false
                 parent.onEndSpeedBoost(speedBoostReason)
@@ -1291,9 +1208,9 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                 let stepDX = translation.x - lastHorizontalTranslationX
                 lastHorizontalTranslationX = translation.x
                 let baseProgress = currentSeekProgress ?? parent.clock.progress
-                let effectiveSeconds = PlayerHorizontalSeekSensitivity.effectiveSecondsPerFullWidth(
-                    duration: duration, horizontalVelocity: seekVelocityFilter.update(velocity.x, at: CACurrentMediaTime()))
-                let progress = min(max(baseProgress + Double(stepDX / size.width) * effectiveSeconds / duration, 0), 1)
+                let progress = PlayerHorizontalSeekSensitivity.progress(
+                    from: baseProgress, stepDX: stepDX, width: size.width, duration: duration,
+                    horizontalVelocity: seekVelocityFilter.update(velocity.x, at: CACurrentMediaTime()))
                 currentSeekProgress = progress
                 parent.clock.updateSeekPreview(progress: progress)
                 let cancelPending = Self.horizontalSeekShouldCancel(at: location, size: size)
@@ -1379,20 +1296,18 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
             switch gesture.state {
             case .began:
                 guard parent.pinchFullscreenGestureEnabled, !isSpeedBoostActive, !isPanInteractionActive else { return }
-                isPinchInteractionActive = true
-                didTriggerPinchFullscreen = false
+                pinchFullscreenGate.begin()
                 if case .undecided = panMode { panMode = .ignored }
             case .changed:
-                guard isPinchInteractionActive, parent.pinchFullscreenGestureEnabled, !didTriggerPinchFullscreen,
-                    !isSpeedBoostActive, let direction = PlayerSurfacePinchFullscreenPolicy.action(
+                guard parent.pinchFullscreenGestureEnabled,
+                    !isSpeedBoostActive, let direction = pinchFullscreenGate.candidate(
                         scale: gesture.scale, isFullscreenActive: parent.isFullscreenActive) else { return }
                 let action = direction == .enterFullscreen ? parent.onRequestFullscreen : parent.onExitFullscreen
                 guard let action else { return }
-                didTriggerPinchFullscreen = true
+                pinchFullscreenGate.markTriggered()
                 Haptics.light()
                 action()
-            case .ended, .cancelled, .failed: isPinchInteractionActive = false
-                didTriggerPinchFullscreen = false
+            case .ended, .cancelled, .failed: pinchFullscreenGate.reset()
             default: break
             }
         }
