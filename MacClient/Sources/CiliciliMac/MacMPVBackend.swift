@@ -90,6 +90,36 @@ nonisolated enum MacMPVRecoveryPolicy {
     }
 }
 
+/// Main-actor ownership is supplied by WindowState; no runtime or surface is
+/// created by this value. A prepared object can only be consumed once, by
+/// the matching attempt, while a real surface is attached.
+nonisolated struct MacNativeSurfaceLaunchGate<Payload> {
+    private var attempt: UUID?
+    private var pending: Payload?
+    private(set) var submitted = false
+
+    mutating func begin(_ id: UUID) {
+        clear()
+        attempt = id
+    }
+    mutating func prepare(_ payload: Payload, for id: UUID) -> Bool {
+        guard attempt == id, !submitted, pending == nil else { return false }
+        pending = payload
+        return true
+    }
+    mutating func take(for id: UUID, surfaceReady: Bool) -> Payload? {
+        guard surfaceReady, attempt == id, !submitted, let payload = pending else { return nil }
+        pending = nil
+        submitted = true
+        return payload
+    }
+    mutating func clear() {
+        attempt = nil
+        pending = nil
+        submitted = false
+    }
+}
+
 #if canImport(Libmpv)
 import Libmpv
 

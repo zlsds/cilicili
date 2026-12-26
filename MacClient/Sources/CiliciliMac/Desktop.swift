@@ -240,6 +240,20 @@ enum MacPlaybackDiagLogger{
         activeBackupProbeLease?.dispose();activeBackupProbeLease=nil
     }
     private var nativeGeneration:UUID?
+    private struct PreparedNativeLaunch {
+        let url: URL
+        let relay: MPVStableVideoRangeRelay?
+        let mediaID: UUID
+        let attempt: UUID
+        let audio: URL?
+        let fallback: [URL]?
+        let deferredPrimary: URL?
+        let lease: MPVAudioStartupPrecheck.BackupProbeLease?
+    }
+    private var nativeLaunchGate = MacNativeSurfaceLaunchGate<PreparedNativeLaunch>()
+    private var surfaceReplacementPending = false
+    private var surfaceWaitTask: Task<Void,Never>?
+    private var waitingForSurfaceReprepare = false
     private var relayStartTask:Task<Void,Never>?
     private var nativeRelay:MPVStableVideoRangeRelay?
     private var nativeResumePaused=false
@@ -312,18 +326,27 @@ enum MacPlaybackDiagLogger{
         nativeSurface?.onDrawableChange = nil
         nativeSurface=view
         view.onDrawableChange = { [weak self, weak view] pixels in
-            guard let self, let view, self.nativeSurface === view, let attempt = self.nativeGeneration else { return }
-            self.native.drawableSizeChanged(pixels, expected: attempt)
+            guard let self, let view, self.nativeSurface === view else { return }
+            if self.nativeLaunchGate.submitted, let attempt = self.nativeGeneration {
+                self.native.drawableSizeChanged(pixels, expected: attempt)
+            } else if self.waitingForSurfaceReprepare {
+                self.startNativeIfReady()
+            } else {
+                self.submitPreparedNativeIfReady()
+            }
         }
         // Reattachment of the same NSView retains the exact handle/layer; only a truly new
         // layer requires teardown. Preserve current media and paused intent before replacing it.
-        if nativeGeneration != nil{
+        if nativeGeneration != nil && nativeLaunchGate.submitted {
             let oldID=generation
+            surfaceReplacementPending=true
+            nativeLaunchGate.clear();controlsPending=false
             disposeActiveBackupProbeLease()
             relayStartTask?.cancel();relayStartTask=nil;audioPrecheckTask?.cancel();audioPrecheckTask=nil;audioLaunchTask?.cancel();audioLaunchTask=nil;nativeGeneration=nil
-            native.snapshotStateAndStop{ [weak self,weak view] pos,_,paused in
-                Task{@MainActor [weak self,weak view] in
-                    guard let self,let view,self.generation==oldID,self.nativeSurface===view else{return}
+            native.snapshotStateAndStop{ [weak self] pos,_,paused in
+                Task{@MainActor [weak self] in
+                    guard let self,self.generation==oldID,self.surfaceReplacementPending else{return}
+                    self.surfaceReplacementPending=false
                     self.stopRelay()
                     if let pos,pos.isFinite,pos>=0{self.nativeResumeTime=pos}
                     if let paused{self.nativeResumePaused=paused}
@@ -335,25 +358,39 @@ enum MacPlaybackDiagLogger{
     func detachNativeSurface(_ view:MacMPVMetalHostView){
         // A transient detach (window toolbar/full-screen/layout) does not own media lifetime.
         // Explicit close()/window disappearance owns termination and pending task cancellation.
-        guard nativeSurface === view, let attempt = nativeGeneration else { return }
+        guard nativeSurface === view, nativeLaunchGate.submitted, let attempt = nativeGeneration else { return }
         native.drawableSizeChanged(nil, expected: attempt)
     }
     private func stopRelay(){
+        surfaceWaitTask?.cancel();surfaceWaitTask=nil
+        waitingForSurfaceReprepare=false
+        nativeLaunchGate.clear()
         disposeActiveBackupProbeLease()
         relayStartTask?.cancel();relayStartTask=nil;audioPrecheckTask?.cancel();audioPrecheckTask=nil;audioLaunchTask?.cancel();audioLaunchTask=nil;nativeRelay?.stop();nativeRelay=nil
     }
     private func startNativeIfReady(){
-        guard !manualCapturePending,let view=nativeSurface,view.window != nil,let url=pendingNativeURL,nativeGeneration==nil else{return}
+        guard !manualCapturePending,!surfaceReplacementPending else { return }
+        if nativeGeneration != nil {
+            submitPreparedNativeIfReady()
+            return
+        }
+        if waitingForSurfaceReprepare {
+            guard let view=nativeSurface,view.window != nil else { return }
+            let rect=view.convertToBacking(view.bounds)
+            guard MacMPVMetalHostView.pixelSize(width:rect.width,height:rect.height) != nil else { return }
+            waitingForSurfaceReprepare=false
+        }
+        guard let url=pendingNativeURL else { return }
         if let plan=activePlan,!catalog.isCurrent(plan){playbackIssue="登录或网络已改变，请重试。";loadingPlayback=false;return}
         let mediaID=generation,attempt=UUID()
-        nativeGeneration=attempt;nativeStage="打开媒体"
+        nativeGeneration=attempt;nativeLaunchGate.begin(attempt);nativeStage="打开媒体"
         if let intent=startupTapIntent{
             startupTapAttempt=StartupTapMeasurementLedger.shared.beginAttempt(intent,bvid:current?.bvid ?? "")
             startupStage("prepareMs")
         }
         if let plan=activePlan,plan.expectsExternalAudio,audioPrecheckTask==nil{audioPrecheckTask=Task.detached(priority:.userInitiated){await MacAudioPrecheckAdapter.run(plan)}}
         guard let plan=activePlan,let stream=plan.variant.videoStream else{
-            launchNative(url:url,relay:nil,view:view,mediaID:mediaID,attempt:attempt);return
+            launchNative(url:url,relay:nil,mediaID:mediaID,attempt:attempt);return
         }
         let eligible=plan.videoCandidates.filter{!confirmedUnplayableVideoURLs.contains($0)}
         guard let preferred=eligible.contains(url) ? url : eligible.first else{
@@ -370,7 +407,7 @@ enum MacPlaybackDiagLogger{
             playbackIssue="视频线路未通过中继身份校验。";loadingPlayback=false;nativeGeneration=nil;return
         }
         guard MPVStableVideoRangeRelayPolicy.stored() else{
-            relayStage="中继已关闭 · 直连";launchNative(url:preferred,relay:nil,view:view,mediaID:mediaID,attempt:attempt);return
+            relayStage="中继已关闭 · 直连";launchNative(url:preferred,relay:nil,mediaID:mediaID,attempt:attempt);return
         }
         let scope=MPVStableVideoRangeRelayScope(sessionID:rawScope.sessionID,accountScope:rawScope.accountScope,
             representationID:rawScope.representationID,approvedURLs:rawScope.approvedURLs.filter{!confirmedUnplayableVideoURLs.contains($0)},
@@ -379,12 +416,12 @@ enum MacPlaybackDiagLogger{
         do{
             let relay=try MPVStableVideoRangeRelay(scope:scope,httpHeaders:SharedPlaybackTransport.playbackHeaders(referer:"https://www.bilibili.com/",cookieHeader:nil),metricsID:attempt.uuidString)
             nativeRelay=relay;relayStage="中继探测"
-            relayStartTask=Task{@MainActor [weak self,weak view] in
-                guard let self,let view else{relay.stop();return}
+            relayStartTask=Task{@MainActor [weak self] in
+                guard let self else{relay.stop();return}
                 let localURL:URL?
                 do{localURL=try await relay.start()}catch{localURL=nil}
                 guard !Task.isCancelled,self.generation==mediaID,self.nativeGeneration==attempt,
-                      self.nativeRelay===relay,self.nativeSurface===view else{relay.stop();return}
+                      self.nativeRelay===relay else{relay.stop();return}
                 guard self.catalog.isCurrent(plan) else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;self.stopRelay();return}
                 let elapsed=Int((CACurrentMediaTime()-started)*1000)
                 let observedEvidence=relay.startCandidateEvidenceSnapshot()
@@ -401,7 +438,7 @@ enum MacPlaybackDiagLogger{
                     "probes":probeRows,"relayStarted":localURL != nil])
                 if let localURL {
                     self.relayStage="中继已接管 · \(elapsed) ms"
-                    self.launchNative(url:localURL,relay:relay,view:view,mediaID:mediaID,attempt:attempt)
+                    self.launchNative(url:localURL,relay:relay,mediaID:mediaID,attempt:attempt)
                     return
                 }
                 let evidence=observedEvidence
@@ -442,20 +479,20 @@ enum MacPlaybackDiagLogger{
                 }
                 self.relayStage="直连 · \(elapsed) ms";self.pendingNativeURL=candidate
                 self.selectedRoute = .selected(url:candidate)
-                self.launchNative(url:candidate,relay:nil,view:view,mediaID:mediaID,attempt:attempt)
+                self.launchNative(url:candidate,relay:nil,mediaID:mediaID,attempt:attempt)
             }
         }catch{
             // Listener construction failure is not evidence the media route is bad. Match
             // shared fallback's unknown-primary behavior, not an independent negative vote.
-            relayStage="中继不可用 · 直连";launchNative(url:preferred,relay:nil,view:view,mediaID:mediaID,attempt:attempt)
+            relayStage="中继不可用 · 直连";launchNative(url:preferred,relay:nil,mediaID:mediaID,attempt:attempt)
         }
     }
-    private func launchNative(url:URL,relay:MPVStableVideoRangeRelay?,view:MacMPVMetalHostView,mediaID:UUID,attempt:UUID){
+    private func launchNative(url:URL,relay:MPVStableVideoRangeRelay?,mediaID:UUID,attempt:UUID){
         if let plan=activePlan,plan.expectsExternalAudio{
             guard let precheck=audioPrecheckTask else{playbackIssue=DASHAudioRecovery.exhausted;loadingPlayback=false;stopRelay();return}
-            audioLaunchTask=Task{@MainActor [weak self,weak view] in
+            audioLaunchTask=Task{@MainActor [weak self] in
                 let result=await withTaskCancellationHandler{await precheck.value}onCancel:{precheck.cancel()}
-                guard let self,let view,!Task.isCancelled,self.generation==mediaID,self.nativeGeneration==attempt,self.nativeSurface===view else{
+                guard let self,!Task.isCancelled,self.generation==mediaID,self.nativeGeneration==attempt else{
                     result.outcome.backupProbeLease?.dispose();return
                 }
                 guard self.catalog.isCurrent(plan) else{
@@ -482,9 +519,43 @@ enum MacPlaybackDiagLogger{
                 }
                 self.activeBackupProbeLease=result.outcome.backupProbeLease
                 // Preserve non-nil fallback sentinel even for a single playable primary: decoded audio must be verified.
-                self.launchNativeEngine(url:url,relay:relay,view:view,mediaID:mediaID,attempt:attempt,audio:audio,fallback:fallback,deferredInitialPrimary:deferredPrimary,backupProbeLease:result.outcome.backupProbeLease)
+                self.stagePreparedNative(url:url,relay:relay,mediaID:mediaID,attempt:attempt,audio:audio,fallback:fallback,deferredInitialPrimary:deferredPrimary,backupProbeLease:result.outcome.backupProbeLease)
             }
-        }else{launchNativeEngine(url:url,relay:relay,view:view,mediaID:mediaID,attempt:attempt,audio:nil,fallback:nil,deferredInitialPrimary:nil,backupProbeLease:nil)}
+        }else{stagePreparedNative(url:url,relay:relay,mediaID:mediaID,attempt:attempt,audio:nil,fallback:nil,deferredInitialPrimary:nil,backupProbeLease:nil)}
+    }
+    private func stagePreparedNative(url:URL,relay:MPVStableVideoRangeRelay?,mediaID:UUID,attempt:UUID,audio:URL?,fallback:[URL]?,deferredInitialPrimary:URL?,backupProbeLease:MPVAudioStartupPrecheck.BackupProbeLease?){
+        guard generation==mediaID,nativeGeneration==attempt,
+              nativeLaunchGate.prepare(.init(url:url,relay:relay,mediaID:mediaID,attempt:attempt,
+                  audio:audio,fallback:fallback,deferredPrimary:deferredInitialPrimary,lease:backupProbeLease),for:attempt)
+        else { backupProbeLease?.dispose();return }
+        submitPreparedNativeIfReady()
+        guard nativeGeneration==attempt,!nativeLaunchGate.submitted else { return }
+        // Do not keep a ready relay/listener or audio lease indefinitely for a
+        // detached/zero-size view. Expiry returns to waiting, not a codec failure.
+        surfaceWaitTask=Task { @MainActor [weak self] in
+            do { try await Task.sleep(for:.seconds(3)) } catch { return }
+            guard let self,self.generation==mediaID,self.nativeGeneration==attempt,
+                  !self.nativeLaunchGate.submitted else { return }
+            self.surfaceWaitTask=nil
+            self.stopRelay()
+            self.nativeGeneration=nil
+            self.waitingForSurfaceReprepare=true
+            self.startNativeIfReady()
+        }
+    }
+    private func submitPreparedNativeIfReady(){
+        guard !manualCapturePending,!surfaceReplacementPending,let attempt=nativeGeneration,
+              let view=nativeSurface,view.window != nil else { return }
+        let rect=view.convertToBacking(view.bounds)
+        guard MacMPVMetalHostView.pixelSize(width:rect.width,height:rect.height) != nil,
+              let launch=nativeLaunchGate.take(for:attempt,surfaceReady:true) else { return }
+        guard generation==launch.mediaID,activePlan.map(catalog.isCurrent) ?? true else {
+            stopRelay();nativeGeneration=nil;loadingPlayback=false
+            playbackIssue=CatalogError.changedScope.localizedDescription;return
+        }
+        surfaceWaitTask?.cancel();surfaceWaitTask=nil
+        launchNativeEngine(url:launch.url,relay:launch.relay,view:view,mediaID:launch.mediaID,attempt:launch.attempt,
+            audio:launch.audio,fallback:launch.fallback,deferredInitialPrimary:launch.deferredPrimary,backupProbeLease:launch.lease)
     }
     private func launchNativeEngine(url:URL,relay:MPVStableVideoRangeRelay?,view:MacMPVMetalHostView,mediaID:UUID,attempt:UUID,audio:URL?,fallback:[URL]?,deferredInitialPrimary:URL?,backupProbeLease:MPVAudioStartupPrecheck.BackupProbeLease?){
         mpvSubmitClock=CACurrentMediaTime();view.metalLayer.clear();controlsPending=false
@@ -1091,7 +1162,7 @@ enum MacPlaybackDiagLogger{
                 }
             }
         }else{native.stop()}
-        pendingNativeURL=nil;nativeGeneration=nil;nativeResumeTime=0;nativeResumePaused=false;confirmedUnplayableVideoURLs.removeAll();nativeStage="";relayStage=""
+        pendingNativeURL=nil;nativeGeneration=nil;surfaceReplacementPending=false;nativeResumeTime=0;nativeResumePaused=false;confirmedUnplayableVideoURLs.removeAll();nativeStage="";relayStage=""
 #endif
         activePlan=nil;apiMilliseconds=nil;fileLoadedMilliseconds=nil;restartMilliseconds=nil;rawRestartMilliseconds=nil;drawableMilliseconds=nil;audioReadyMilliseconds=nil;audioPrecheckMilliseconds=nil;audioSwitchCount=0;selectedAudioHost=nil;diagVODrop=nil;diagDecDrop=nil;diagPausedForCache=false;diagCacheStallCount=0;diagCacheBuffering=nil;diagCacheDuration=nil;diagAvsyncMs=nil;diagMaxAvsyncMs=nil;diagContainerFps=nil;diagEstimatedVfFps=nil;diagHwdecCurrent=nil;diagPresentStats=nil;lastDiagLogClock=0;mediaOpenClock=nil;mpvSubmitClock=nil;selectedRoute = nil; currentDetail=nil;currentCID=nil;current = nil; fileTitle = nil; playbackIssue = nil; loadingPlayback = false; ready = false
     }
