@@ -2,6 +2,7 @@ import SwiftUI
 import AVKit
 import CoreImage
 import CoreImage.CIFilterBuiltins
+import CoreText
 import QuartzCore
 
 // Native adapter around the exact shared 1095 planner and classifier. Evidence writes
@@ -1139,6 +1140,8 @@ struct BrowserWindow: View {
     @State private var dynamicScrollAnchor:String?
     @State private var detailTab: MacPlayerDetailTab = .overview
     @State private var isDescriptionExpanded = false
+    @State private var collectionPopover = false
+    @State private var episodesPopover = false
     @StateObject private var playerChrome = MacPlayerChromeVisibility()
     @State private var playerControlsHovered = false
     @State private var speedPopover = false
@@ -1260,7 +1263,7 @@ struct BrowserWindow: View {
                 if state.loading && state.listing.isEmpty{ProgressView().frame(maxWidth:.infinity).padding(28)}
                 if let error=state.listIssue {VStack(alignment:.leading,spacing:8){Text(error).font(.callout).foregroundStyle(.secondary);Button("重试"){Task{await state.refresh()}}.modifier(DesktopGlassControls())}}
                 let minimum:[CGFloat]=[290,230,180]
-                LazyVGrid(columns:[GridItem(.adaptive(minimum:minimum[max(0,min(density,2))]),spacing:18)],alignment:.leading,spacing:24){
+                LazyVGrid(columns:[GridItem(.adaptive(minimum:minimum[max(0,min(density,2))]),spacing:18,alignment:.top)],alignment:.leading,spacing:24){
                     ForEach(state.section == .history ? state.history.map(\.movie):state.listing){m in
                         Button{
                             state.open(m,resume:state.section == .history,userTap:state.section != .history)
@@ -1489,10 +1492,12 @@ struct BrowserWindow: View {
             }
             .onChange(of: state.currentCID) { _, _ in
                 speedPopover = false; volumePopover = false
+                collectionPopover = false; episodesPopover = false
                 playerChrome.activity()
             }
             .task(id: state.current?.id) {
                 speedPopover = false; volumePopover = false
+                collectionPopover = false; episodesPopover = false
                 isDescriptionExpanded = false
                 playerChrome.activity()
                 detailTab = .overview
@@ -1549,28 +1554,94 @@ struct BrowserWindow: View {
 
     @ViewBuilder private var collectionContent: some View {
         if let season = state.currentDetail?.ugcSeason, let currentMovie = state.current {
-            let episodes = season.episodes.filter { $0.isPlayable }
-            if episodes.count > 1 {
+            let entries = MacEpisodeListSelection.playableCollectionEntries(from: season)
+            if entries.count > 1 {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(season.displayTitle.map { "合集 · \($0)" } ?? "合集")
-                        .font(.headline)
-                        .lineLimit(1)
+                    Button {
+                        episodesPopover = false
+                        collectionPopover.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(MacEpisodeListSelection.collectionHeaderTitle(for: season))
+                                .font(.headline)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("打开合集完整列表")
+                    .accessibilityIdentifier("ui.mac.player.collection.header")
+                    .popover(isPresented: $collectionPopover, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(MacEpisodeListSelection.collectionHeaderTitle(for: season))
+                                .font(.headline)
+                                .lineLimit(1)
+                                .padding(.horizontal, 4)
+                            ScrollViewReader { proxy in
+                                ScrollView {
+                                    LazyVStack(alignment: .leading, spacing: 2) {
+                                        ForEach(entries, id: \.item.bvid) { entry in
+                                            let selected = MacEpisodeListSelection.isCollectionSelected(
+                                                episodeBVID: entry.item.bvid, currentBVID: currentMovie.bvid)
+                                            Button {
+                                                collectionPopover = false
+                                                if !selected { state.open(Movie(entry.item), userTap: true) }
+                                            } label: {
+                                                HStack(spacing: 8) {
+                                                    Text(entry.title)
+                                                        .font(.callout.weight(selected ? .semibold : .regular))
+                                                        .lineLimit(2)
+                                                        .multilineTextAlignment(.leading)
+                                                    Spacer(minLength: 8)
+                                                    if selected {
+                                                        Image(systemName: "checkmark")
+                                                            .font(.caption.weight(.semibold))
+                                                            .foregroundStyle(.secondary)
+                                                    }
+                                                }
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 6)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .background(
+                                                    selected ? Color.secondary.opacity(0.14) : Color.clear,
+                                                    in: RoundedRectangle(cornerRadius: 6))
+                                                .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .accessibilityAddTraits(selected ? .isSelected : [])
+                                            .id(entry.item.bvid)
+                                        }
+                                    }
+                                }
+                                .frame(maxHeight: 340)
+                                .onAppear {
+                                    proxy.scrollTo(currentMovie.bvid, anchor: .center)
+                                }
+                            }
+                        }
+                        .padding(12)
+                        .frame(width: 320)
+                        .environment(\.colorScheme, windowColorScheme)
+                        .accessibilityIdentifier("ui.mac.player.collection.list")
+                    }
                     ScrollViewReader { proxy in
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
-                                ForEach(episodes, id: \.self) { episode in
-                                    if let item = episode.videoItem(in: season) {
-                                        let selected = item.bvid == currentMovie.bvid
-                                        Button {
-                                            if !selected { state.open(Movie(item), userTap: true) }
-                                        } label: {
-                                            Text(episode.displayTitle.isEmpty ? "第 1 集" : episode.displayTitle)
-                                                .lineLimit(1)
-                                        }
-                                        .buttonStyle(MacSelectionPillButtonStyle(selected: selected))
-                                        .accessibilityAddTraits(selected ? .isSelected : [])
-                                        .id(item.bvid)
+                                ForEach(entries, id: \.item.bvid) { entry in
+                                    let selected = MacEpisodeListSelection.isCollectionSelected(
+                                        episodeBVID: entry.item.bvid, currentBVID: currentMovie.bvid)
+                                    Button {
+                                        if !selected { state.open(Movie(entry.item), userTap: true) }
+                                    } label: {
+                                        Text(entry.title)
+                                            .lineLimit(1)
                                     }
+                                    .buttonStyle(MacSelectionPillButtonStyle(selected: selected))
+                                    .accessibilityAddTraits(selected ? .isSelected : [])
+                                    .id(entry.item.bvid)
                                 }
                             }.padding(.vertical, 2)
                         }
@@ -1590,18 +1661,86 @@ struct BrowserWindow: View {
     }
 
     @ViewBuilder private var episodesContent: some View {
-        if let pages = state.currentDetail?.pages, pages.count > 1, let movie = state.current {
+        let pages = MacEpisodeListSelection.multiPageItems(from: state.currentDetail?.pages)
+        if !pages.isEmpty, let movie = state.current {
             VStack(alignment: .leading, spacing: 6) {
-                Text("分P").font(.headline)
+                Button {
+                    collectionPopover = false
+                    episodesPopover.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("分P").font(.headline)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("打开分P完整列表")
+                .accessibilityIdentifier("ui.mac.player.episodes.header")
+                .popover(isPresented: $episodesPopover, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("分P")
+                            .font(.headline)
+                            .padding(.horizontal, 4)
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 2) {
+                                    ForEach(pages) { page in
+                                        let selected = MacEpisodeListSelection.isPageSelected(
+                                            pageCID: page.cid, currentCID: state.currentCID)
+                                        Button {
+                                            episodesPopover = false
+                                            if !selected { state.open(movie, preferredCID: page.cid) }
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                Text(MacEpisodeListSelection.pageTitle(page))
+                                                    .font(.callout.weight(selected ? .semibold : .regular))
+                                                    .lineLimit(2)
+                                                    .multilineTextAlignment(.leading)
+                                                Spacer(minLength: 8)
+                                                if selected {
+                                                    Image(systemName: "checkmark")
+                                                        .font(.caption.weight(.semibold))
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 6)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .background(
+                                                selected ? Color.secondary.opacity(0.14) : Color.clear,
+                                                in: RoundedRectangle(cornerRadius: 6))
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityAddTraits(selected ? .isSelected : [])
+                                        .id(page.cid)
+                                    }
+                                }
+                            }
+                            .frame(maxHeight: 340)
+                            .onAppear {
+                                if let cid = state.currentCID { proxy.scrollTo(cid, anchor: .center) }
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .frame(width: 300)
+                    .environment(\.colorScheme, windowColorScheme)
+                    .accessibilityIdentifier("ui.mac.player.episodes.list")
+                }
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(pages) { page in
-                                let selected = page.cid == state.currentCID
+                                let selected = MacEpisodeListSelection.isPageSelected(
+                                    pageCID: page.cid, currentCID: state.currentCID)
                                 Button {
                                     if !selected { state.open(movie, preferredCID: page.cid) }
                                 } label: {
-                                    Text(page.part?.trimmedNil ?? "第 \(page.page ?? 1) 集")
+                                    Text(MacEpisodeListSelection.pageTitle(page))
                                         .lineLimit(1)
                                 }
                                 .buttonStyle(MacSelectionPillButtonStyle(selected: selected))
@@ -1967,45 +2106,131 @@ private struct MacSelectionPillButtonStyle: ButtonStyle {
     }
 }
 
+struct MacEpisodeListSelection {
+    struct CollectionEntry: Equatable, Sendable {
+        let item: VideoItem
+        let title: String
+    }
+
+    static func collectionHeaderTitle(for season: UgcSeason) -> String {
+        season.displayTitle.map { "合集 · \($0)" } ?? "合集"
+    }
+
+    static func playableCollectionEntries(from season: UgcSeason?) -> [CollectionEntry] {
+        guard let season else { return [] }
+        return season.episodes.compactMap { episode in
+            guard episode.isPlayable, let item = episode.videoItem(in: season) else { return nil }
+            let title = episode.displayTitle.isEmpty ? "第 1 集" : episode.displayTitle
+            return CollectionEntry(item: item, title: title)
+        }
+    }
+
+    static func multiPageItems(from pages: [VideoPage]?) -> [VideoPage] {
+        guard let pages, pages.count > 1 else { return [] }
+        return pages
+    }
+
+    static func pageTitle(_ page: VideoPage) -> String {
+        page.part?.trimmedNil ?? "第 \(page.page ?? 1) 集"
+    }
+
+    static func isCollectionSelected(episodeBVID: String, currentBVID: String) -> Bool {
+        episodeBVID == currentBVID
+    }
+
+    static func isPageSelected(pageCID: Int, currentCID: Int?) -> Bool {
+        pageCID == currentCID
+    }
+}
+
 private struct MacCollapsibleDescription: View {
+    private static let toggleURL = URL(string: "cilicili://description-toggle")!
+    private static let maxCollapsedLines = 3
     let text: String
     @Binding var isExpanded: Bool
+    @State private var containerWidth: CGFloat = 0
 
-    private var needsToggle: Bool {
-        text.count > 72 || text.contains("\n")
+    private var collapsedSnippet: (text: String, isTruncated: Bool) {
+        let width = containerWidth > 40 ? containerWidth : 360
+        let font = NSFont.preferredFont(forTextStyle: .callout)
+        let attr = NSAttributedString(string: text, attributes: [.font: font])
+        let typesetter = CTTypesetterCreateWithAttributedString(attr)
+        let length = attr.length
+        var startIndex = 0
+        var lineIndex = 0
+        let suffixReserve: CGFloat = {
+            let suffix = NSAttributedString(
+                string: "… 展开",
+                attributes: [.font: NSFont.systemFont(ofSize: font.pointSize, weight: .medium)])
+            return ceil(CTLineGetTypographicBounds(CTLineCreateWithAttributedString(suffix), nil, nil, nil)) + 6
+        }()
+        while startIndex < length && lineIndex < Self.maxCollapsedLines {
+            let isLastLine = (lineIndex == Self.maxCollapsedLines - 1)
+            let available = isLastLine ? max(40, width - suffixReserve) : width
+            let count = CTTypesetterSuggestLineBreak(typesetter, startIndex, Double(available))
+            if count <= 0 { break }
+            if isLastLine && startIndex + count < length {
+                let ns = text as NSString
+                let end = min(startIndex + count, ns.length)
+                let slice = ns.substring(to: end).trimmingCharacters(in: .whitespacesAndNewlines)
+                return (slice, true)
+            }
+            startIndex += count
+            lineIndex += 1
+        }
+        if startIndex < length {
+            let ns = text as NSString
+            let slice = ns.substring(to: min(startIndex, ns.length)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (slice, true)
+        }
+        return (text, false)
+    }
+
+    private func inlineText(body: String, toggleLabel: String?) -> AttributedString {
+        var result = AttributedString(body)
+        result.font = .callout
+        result.foregroundColor = .primary
+        if let toggleLabel {
+            var toggle = AttributedString(toggleLabel)
+            toggle.link = Self.toggleURL
+            toggle.font = .callout.weight(.medium)
+            toggle.foregroundColor = .secondary
+            result.append(toggle)
+        }
+        return result
     }
 
     var body: some View {
+        let preview = collapsedSnippet
         Group {
-            if !needsToggle {
-                Text(text).font(.callout).textSelection(.enabled)
+            if !preview.isTruncated {
+                Text(text)
+                    .font(.callout)
+                    .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else if isExpanded {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(text).font(.callout).textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button("收起") { isExpanded = false }
-                        .buttonStyle(.plain)
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .accessibilityLabel("收起简介")
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(inlineText(body: text, toggleLabel: " 收起"))
+                    .tint(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAction(named: "收起简介") { isExpanded = false }
             } else {
-                HStack(alignment: .lastTextBaseline, spacing: 4) {
-                    Text(text).font(.callout)
-                        .lineLimit(3)
-                        .truncationMode(.tail)
-                    Button("展开") { isExpanded = true }
-                        .buttonStyle(.plain)
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
-                        .accessibilityLabel("展开简介")
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(inlineText(body: preview.text + "… ", toggleLabel: "展开"))
+                    .tint(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAction(named: "展开简介") { isExpanded = true }
             }
+        }
+        .environment(\.openURL, OpenURLAction { url in
+            guard url == Self.toggleURL else { return .systemAction }
+            isExpanded.toggle()
+            return .handled
+        })
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _, width in
+            if abs(containerWidth - width) > 1 { containerWidth = width }
         }
     }
 }

@@ -283,4 +283,43 @@ final class ShortcutTests:XCTestCase {
         XCTAssertEqual(details.ugcSeason?.displayTitle, "系列合集")
         XCTAssertEqual(details.ugcSeason?.episodes.filter(\.isPlayable).count, 2)
     }
+
+    func testEpisodeListSelectionReusesSharedModels() throws {
+        let json = """
+        {
+          "cid": 1001,
+          "desc": "简介",
+          "aid": 2002,
+          "pages": [{"cid": 1001, "page": 1, "part": "P1"}],
+          "ugc_season": {
+            "id": 99,
+            "title": "系列合集",
+            "sections": [{
+              "id": 1,
+              "title": "正片",
+              "episodes": [
+                {"id": 1, "aid": 2002, "bvid": "BV17x411w7KC", "cid": 1001, "title": "第一集"},
+                {"id": 2, "aid": 2003, "bvid": "BV1H3Swz7ELg", "cid": 1002, "title": ""}
+              ]
+            }]
+          }
+        }
+        """
+        let details = try JSONDecoder.bili.decode(DesktopCatalog.Details.self, from: Data(json.utf8))
+        let entries = MacEpisodeListSelection.playableCollectionEntries(from: details.ugcSeason)
+        XCTAssertEqual(entries.count, 2)
+        XCTAssertEqual(entries[1].title, "第 1 集")
+        XCTAssertTrue(MacEpisodeListSelection.isCollectionSelected(episodeBVID: entries[0].item.bvid, currentBVID: "BV17x411w7KC"))
+        XCTAssertFalse(MacEpisodeListSelection.isCollectionSelected(episodeBVID: entries[1].item.bvid, currentBVID: "BV17x411w7KC"))
+        XCTAssertEqual(MacEpisodeListSelection.collectionHeaderTitle(for: details.ugcSeason!), "合集 · 系列合集")
+        XCTAssertTrue(MacEpisodeListSelection.multiPageItems(from: details.pages).isEmpty)
+        let twoPages = [
+            VideoPage(cid: 1001, page: 1, part: "上篇", duration: 60, dimension: nil),
+            VideoPage(cid: 1002, page: 2, part: nil, duration: 90, dimension: nil)
+        ]
+        XCTAssertEqual(MacEpisodeListSelection.multiPageItems(from: twoPages).count, 2)
+        XCTAssertEqual(MacEpisodeListSelection.pageTitle(twoPages[1]), "第 2 集")
+        XCTAssertTrue(MacEpisodeListSelection.isPageSelected(pageCID: 1002, currentCID: 1002))
+        XCTAssertFalse(MacEpisodeListSelection.isPageSelected(pageCID: 1001, currentCID: 1002))
+    }
 }
