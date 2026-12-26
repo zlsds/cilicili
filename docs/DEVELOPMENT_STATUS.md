@@ -2,6 +2,14 @@
 
 更新于 2026-12-22（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-26 后端同源 Batch 2（Build 1104 基线）
+
+- **已实现**　隔离工作树 `/private/tmp/cili-1105-backend` 使用 detached HEAD。基线 `0a264fc7`，代码提交 `28a60333`。合入 shared-dynamic 和两处 `nonisolated` 修复，以及带 iOS 适配的 shared-related V3。两个 related 夹具从原目录取用。Mac resize 接到既有 Metal 层和 drawable 回调。CI provenance 合同登记全部 28 条 Mac App 源码链接，含两批新增和基线遗漏的 9 条。Mac 动态关注栏仍负责独立请求与账号编排，已列为 blocker。
+- **已验证**　Mac `swift test -j 4` 1/1、provenance unittest 6/6、related broker/分页 54 项及 URLProtocol 传输夹具、resize 策略 11,121 项。动态共享源码通过 Swift 6 默认 MainActor 隔离类型检查。Mac 原生分支使用本机 Libmpv 头文件通过类型检查。iOS 改动通过 Swift 语法检查。
+- **基线核对**　保留 503 V4.1 的备用音轨探测、延后打开主音轨、1.7 秒中止和 20 秒门禁，以及 Batch 1 的请求作用域和硬解偏好。Keychain 内存守卫逐字一致。`BiliAPIClient.get` 和 `readData` 的 `coalesceRead` 默认仍为 `true`。
+- **待接入与实测**　Mac 的动态和 related 目录适配、gRPC、账号角色和目录/历史拆分、`/view` 和预热双凭据校验、播放器后端编排及 CI 构建产物回执仍待接通。后端同源状态为 HOLD。iOS 编译、设备和本集成树的 Mac App 原生 resize 实测待跑。
+- **补丁**　Batch 2 `/private/tmp/cili-1105-backend-batch2.patch`（基于 `0a264fc7`），全量 `/private/tmp/cili-1105-backend-all.patch`（基于 `4ae0a80e`）。
+
 ## 2026-12-26 后端同源 Batch 1（Build 1104 基线）
 
 - **已实现**　隔离工作树 `/private/tmp/cili-1105-backend` 使用 detached HEAD。基线 `4ae0a80e`，本地代码提交 `ee6a955d`。合入 P0 请求作用域和 Patch A 共享选流。推荐请求和快照使用 `.main`；动态列表、UP 主筛选和关注目录使用 `.dynamicFeed`。Mac 选流读取现有偏好，默认 Wi-Fi 为 q112，受限网络为 q64。保留 HTTPS 准入，低档请求不会升档。
