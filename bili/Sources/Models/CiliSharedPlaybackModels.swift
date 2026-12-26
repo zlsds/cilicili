@@ -547,7 +547,310 @@ nonisolated struct WBIImage: Decodable, Sendable {
 }
 
 
-nonisolated enum BiliSharedHistoryPolicy { static let defaultPlaybackHistorySyncThresholdSeconds = 5 }
+nonisolated struct CloudHistoryReadIdentity: Hashable, Sendable {
+    let accountMID, credentialVersion, privacyGeneration: Int
+    let multiAccountEnabled: Bool
+}
+nonisolated struct CloudHistoryReadRequest: Equatable, Sendable {
+    let identity: CloudHistoryReadIdentity
+    let cookieHeader: String
+}
+
+nonisolated struct VideoHistoryProgress: Decodable, Hashable, Sendable {
+    let progress: TimeInterval?
+    let lastPlayCid: Int?
+    enum CodingKeys: String, CodingKey { case progress, cid, lastPlayCid = "last_play_cid" }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        progress = c.lossyDouble(.progress)
+        lastPlayCid = c.lossyInt(.lastPlayCid, .cid)
+    }
+    func resumeTime(duration: TimeInterval?,
+        minimumProgress: TimeInterval = TimeInterval(BiliSharedHistoryPolicy.defaultPlaybackHistorySyncThresholdSeconds)
+    ) -> TimeInterval? {
+        SharedCloudHistoryResumePolicy.eligibleTime(progress,duration:duration,minimumProgress:minimumProgress)
+    }
+}
+
+nonisolated extension CloudHistoryReadRequest {
+    static func make(scope: BiliRequestAccountScope, privacyGeneration: Int, incognito: Bool) -> Self? {
+        let auth=scope.credential
+        guard scope.purpose == .historyRead, !incognito, auth.isLoggedIn, auth.isPurposeEnabled,
+              let mid=auth.accountMID, mid>0 else{return nil}
+        return .init(identity:.init(accountMID:mid,credentialVersion:auth.version,privacyGeneration:privacyGeneration,
+            multiAccountEnabled:scope.multiAccountEnabled),cookieHeader:auth.cookieHeader)
+    }
+}
+
+nonisolated enum SharedCloudHistoryResumePolicy {
+    enum Scheduling:Sendable { case boundedGrace, readyAtPlayURL }
+    static func grace(_ existing: UInt64, scheduling: Scheduling) -> UInt64 {
+        switch scheduling { case .boundedGrace: existing; case .readyAtPlayURL: 0 }
+    }
+    static func matchingCID(_ rawCID:Int?, pages:[Int]?) -> Int? {
+        guard let rawCID,rawCID>0 else{return nil}
+        guard let pages,!pages.isEmpty else{return rawCID}
+        return pages.contains(rawCID) ? rawCID : nil
+    }
+    static func canUse(lastPlayCID:Int?, currentCID:Int, pages:[Int]?, allowsCIDRedirect:Bool)->Bool {
+        guard let lastPlayCID,lastPlayCID>0 else{return true}
+        guard let matched=matchingCID(lastPlayCID,pages:pages) else{return false}
+        return allowsCIDRedirect || matched==currentCID
+    }
+    static func eligibleTime(_ progress:TimeInterval?,duration:TimeInterval?,minimumProgress:TimeInterval)->TimeInterval? {
+        guard let progress,progress.isFinite,progress>=minimumProgress else{return nil}
+        if let duration,duration>0,duration-progress<=15 || progress/duration>=0.96{return nil}
+        return progress
+    }
+    /// A delayed same-part seek never guesses an unknown part in a multipart video.
+    /// The original mobile pre-start redirect rule is still canUse(...).
+    static func isExactSamePart(lastPlayCID:Int?,currentCID:Int,pages:[Int]?)->Bool {
+        if (pages?.count ?? 0)>1 && (lastPlayCID ?? 0)<=0{return false}
+        return canUse(lastPlayCID:lastPlayCID,currentCID:currentCID,pages:pages,allowsCIDRedirect:false)
+    }
+    static func sameCIDResume(_ history:VideoHistoryProgress,currentCID:Int,pages:[Int]?,duration:TimeInterval?,
+        threshold:Int)->TimeInterval? {
+        guard isExactSamePart(lastPlayCID:history.lastPlayCid,currentCID:currentCID,pages:pages) else{return nil}
+        return history.resumeTime(duration:duration,minimumProgress:TimeInterval(threshold))
+    }
+    static func canApplyLate(targetCID:Int,currentCID:Int,resumeTime:TimeInterval,currentTime:TimeInterval,
+        userInteracted:Bool)->Bool {
+        !userInteracted && targetCID==currentCID && currentTime<resumeTime
+    }
+}
+
+/// Same AID/account/privacy broker on the existing mobile actor and desktop
+/// main actor. No new actor hop or duplicate ownership maps.
+nonisolated struct SharedCloudHistoryReadBroker: Sendable {
+    private struct Key:Hashable,Sendable { let aid:Int;let identity:CloudHistoryReadIdentity }
+    private struct Pending:Sendable { let id:UUID;let task:Task<VideoHistoryProgress?,Never> }
+    private struct Cached:Sendable { let data:VideoHistoryProgress;let at:TimeInterval }
+    private var pending:[Key:Pending]=[:]
+    private var ready:[Key:Cached]=[:]
+    private let ttl:TimeInterval=120
+    private let capacity=32
+    func cached(aid:Int,identity:CloudHistoryReadIdentity,now:TimeInterval)->VideoHistoryProgress? {
+        let key=Key(aid:aid,identity:identity)
+        guard let value=ready[key],now-value.at<ttl else{return nil}
+        return value.data
+    }
+    mutating func claim(aid:Int,identity:CloudHistoryReadIdentity,now:TimeInterval,
+        make:(UUID)->Task<VideoHistoryProgress?,Never>)->Task<VideoHistoryProgress?,Never>? {
+        guard aid>0 else{return nil}
+        let key=Key(aid:aid,identity:identity)
+        if let prior=pending[key]{return prior.task}
+        if cached(aid:aid,identity:identity,now:now) != nil{return nil}
+        let id=UUID(),task=make(id)
+        pending[key]=Pending(id:id,task:task)
+        return task
+    }
+    mutating func finish(aid:Int,identity:CloudHistoryReadIdentity,id:UUID,progress:VideoHistoryProgress?,
+        isCurrent:Bool,now:TimeInterval)->VideoHistoryProgress? {
+        let key=Key(aid:aid,identity:identity)
+        guard pending[key]?.id==id else{return nil}
+        pending[key]=nil
+        guard isCurrent,let progress else{return nil}
+        ready[key]=Cached(data:progress,at:now)
+        if ready.count>capacity,let oldest=ready.min(by:{$0.value.at<$1.value.at}){ready[oldest.key]=nil}
+        return progress
+    }
+    mutating func clearReady(){ready.removeAll()}
+    mutating func cancelAll(){
+        for entry in pending.values{entry.task.cancel()}
+        pending.removeAll();ready.removeAll()
+    }
+}
+
+nonisolated enum BiliSharedHistoryPolicy {
+    static let thresholdKey = "cc.bili.playback.historySyncThresholdSeconds.v1"
+    static let defaultPlaybackHistorySyncThresholdSeconds = 5
+    static let supportedThresholdSeconds = [5, 10, 30]
+    static let reportInterval: TimeInterval = 5
+    static func normalizedThreshold(_ seconds: Int?) -> Int {
+        seconds.flatMap { supportedThresholdSeconds.contains($0) ? $0 : nil }
+            ?? defaultPlaybackHistorySyncThresholdSeconds
+    }
+    static func isEligible(progress: TimeInterval, threshold: Int, incognito: Bool) -> Bool {
+        !incognito && progress.isFinite && progress >= TimeInterval(normalizedThreshold(threshold))
+    }
+}
+
+/// Captured at the caller before an asynchronous upload can be enqueued.
+nonisolated struct SharedPlaybackHistoryWriteOwner: Equatable, Sendable {
+    let scope: BiliRequestAccountScope
+    let privacyGeneration: Int
+    init?(scope: BiliRequestAccountScope, privacyGeneration: Int, incognito: Bool) {
+        guard scope.purpose == .historyWrite, !scope.guestModeEnabled, !incognito,
+              scope.credential.isPurposeEnabled, scope.credential.isLoggedIn,
+              (scope.credential.accountMID ?? 0) > 0 else { return nil }
+        self.scope = scope
+        self.privacyGeneration = privacyGeneration
+    }
+}
+
+nonisolated struct SharedPlaybackHistoryReport: Sendable {
+    let aid, cid: Int?
+    let progress: TimeInterval
+    let duration: TimeInterval?
+    let bvid: String?
+    let pgcSeasonID, pgcEpisodeID: Int?
+    init(aid: Int?, cid: Int?, progress: TimeInterval, duration: TimeInterval?, bvid: String?,
+         pgcSeasonID: Int?, pgcEpisodeID: Int?) {
+        self.aid = aid; self.cid = cid; self.progress = progress; self.duration = duration
+        self.bvid = bvid?.trimmedNil
+        self.pgcSeasonID = (pgcSeasonID ?? 0) > 0 ? pgcSeasonID : nil
+        self.pgcEpisodeID = (pgcEpisodeID ?? 0) > 0 ? pgcEpisodeID : nil
+    }
+    private var isPGC: Bool { pgcSeasonID != nil || pgcEpisodeID != nil }
+    private func commonFields(timeKey: String) throws -> [String: String] {
+        guard progress.isFinite, progress < Double(Int.max) else { throw BiliAPIError.missingPayload }
+        var body = [timeKey: String(Int(max(0, progress))), "type": isPGC ? "4" : "3"]
+        if let cid, cid > 0 { body["cid"] = String(cid) }
+        if let pgcEpisodeID { body["epid"] = String(pgcEpisodeID) }
+        if let pgcSeasonID { body["sid"] = String(pgcSeasonID) }
+        return body
+    }
+    func heartbeat(csrf: String) throws -> (body: [String: String], referer: String) {
+        var body = try commonFields(timeKey: "played_time")
+        body["csrf"] = csrf
+        let referer: String
+        if isPGC {
+            if let aid, aid > 0 { body["aid"] = String(aid) }
+            if let bvid, !bvid.hasPrefix("ep"), !bvid.hasPrefix("ss") { body["bvid"] = bvid }
+            referer = pgcEpisodeID.map { "https://www.bilibili.com/bangumi/play/ep\($0)" }
+                ?? pgcSeasonID.map { "https://www.bilibili.com/bangumi/play/ss\($0)" }
+                ?? "https://www.bilibili.com/bangumi/play/"
+        } else if let bvid {
+            body["bvid"] = bvid
+            referer = "https://www.bilibili.com/video/\(bvid)"
+        } else if let aid, aid > 0 {
+            body["aid"] = String(aid)
+            referer = "https://www.bilibili.com/video/av\(aid)"
+        } else { throw BiliAPIError.missingPayload }
+        return (body, referer)
+    }
+    func reportFields(csrf: String? = nil, accessKey: String? = nil) throws -> [String: String] {
+        guard let aid, aid > 0 else { throw BiliAPIError.missingPayload }
+        var body = try commonFields(timeKey: "progress")
+        body["aid"] = String(aid)
+        if let duration, duration.isFinite, duration > 0, duration < Double(Int.max) { body["duration"] = String(Int(duration)) }
+        if let csrf {
+            body["csrf"] = csrf; body["gaia_source"] = "web_normal"; body["ga"] = "1"
+        } else if let accessKey {
+            body["access_key"] = accessKey; body["gaia_source"] = "app_normal"
+        }
+        return body
+    }
+}
+
+nonisolated struct SharedPlaybackHistorySubmission: Sendable {
+    enum Route: Sendable, Equatable { case heartbeat, webHistory, appHistory }
+    let route: Route
+    let fields: [String: String]
+    let referer: String
+    var path: String { route == .heartbeat ? "/x/click-interface/web/heartbeat" : "/x/v2/history/report" }
+    var profile: BiliAppSigner.Profile? { route == .appHistory ? .androidLogin : nil }
+    func encodedBody() throws -> Data {
+        let signed = profile.map { BiliAppSigner.sign(fields, profile: $0) } ?? fields
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        return try Data(signed.sorted(by: { $0.key < $1.key }).map { key, value in
+            guard let k = key.addingPercentEncoding(withAllowedCharacters: allowed),
+                  let v = value.addingPercentEncoding(withAllowedCharacters: allowed) else { throw BiliAPIError.invalidURL }
+            return "\(k)=\(v)"
+        }.joined(separator: "&").utf8)
+    }
+}
+
+nonisolated extension SharedPlaybackHistoryReport {
+    /// Same bounded submission sequence for any authenticated platform adapter.
+    /// Adapters still must validate the captured owner at the actual transport
+    /// admission and after completion, not just at this control-flow boundary.
+    func submit(owner: SharedPlaybackHistoryWriteOwner,
+        validate: @Sendable () async throws -> Void,
+        send: @Sendable (SharedPlaybackHistorySubmission) async throws -> Void) async throws {
+        try await validate()
+        let auth = owner.scope.credential
+        var webError: Error?
+        if let csrf = auth.csrfToken, !csrf.isEmpty {
+            do {
+                let request = try heartbeat(csrf: csrf)
+                try await send(.init(route: .heartbeat, fields: request.body, referer: request.referer))
+                return
+            } catch {
+                try await validate()
+                guard Self.permitsEndpointFallback(error) else { throw error }
+                webError = error
+                if let aid, aid > 0 {
+                    do {
+                        try await send(.init(route: .webHistory, fields: reportFields(csrf: csrf),
+                            referer: "https://www.bilibili.com"))
+                        return
+                    } catch {
+                        try await validate()
+                        guard Self.permitsEndpointFallback(error) else { throw error }
+                        webError = error
+                    }
+                }
+            }
+        }
+        if let aid, aid > 0, let accessKey = auth.accessKey, !accessKey.isEmpty {
+            try await validate()
+            try await send(.init(route: .appHistory, fields: reportFields(accessKey: accessKey),
+                referer: "https://space.bilibili.com"))
+            return
+        }
+        throw webError ?? BiliAPIError.missingSESSDATA
+    }
+
+    private static func permitsEndpointFallback(_ error: Error) -> Bool {
+        // Never replay an uncertain POST or work around risk/auth rejection.
+        guard case BiliAPIError.api(let code, _) = error else { return false }
+        return [-1, -404, -500, -502, -503, -504, 404, 405, 500, 502, 503, 504].contains(code)
+    }
+}
+/// One latest progress upload per visible playback coordinator/window, without
+/// a timer or a task per native controls poll. Logical media identity is part of the gate.
+@MainActor final class SharedPlaybackHistoryProgressLane {
+    private struct Last {
+        let owner: SharedPlaybackHistoryWriteOwner
+        let aid, cid, pgcSeasonID, pgcEpisodeID: Int?
+        let bvid: String?
+        let seconds, at: TimeInterval
+        func matches(_ report: SharedPlaybackHistoryReport, owner: SharedPlaybackHistoryWriteOwner) -> Bool {
+            self.owner == owner && aid == report.aid && cid == report.cid && bvid == report.bvid
+                && pgcSeasonID == report.pgcSeasonID && pgcEpisodeID == report.pgcEpisodeID
+        }
+    }
+    private var last: Last?
+    private var task: Task<Void, Never>?
+
+    @discardableResult func submit(_ report: SharedPlaybackHistoryReport, owner: SharedPlaybackHistoryWriteOwner,
+        threshold: Int, at now: TimeInterval = ProcessInfo.processInfo.systemUptime, force: Bool = false,
+        send: @escaping @Sendable (SharedPlaybackHistoryReport, SharedPlaybackHistoryWriteOwner) async -> Void) -> Bool {
+        guard BiliSharedHistoryPolicy.isEligible(progress: report.progress, threshold: threshold, incognito: false),
+              now.isFinite else { return false }
+        let seconds = report.progress.rounded(.down)
+        if let last, last.matches(report, owner: owner) {
+            guard seconds != last.seconds,
+                  force || now - last.at >= BiliSharedHistoryPolicy.reportInterval else { return false }
+        }
+        last = Last(owner: owner, aid: report.aid, cid: report.cid, pgcSeasonID: report.pgcSeasonID,
+            pgcEpisodeID: report.pgcEpisodeID, bvid: report.bvid, seconds: seconds, at: now)
+        task?.cancel()
+        task = Task.detached(priority: .utility) {
+            guard !Task.isCancelled else { return }
+            await send(report, owner)
+        }
+        return true
+    }
+
+    func cancel(preservingLast: Bool = false) {
+        task?.cancel(); task = nil
+        if !preservingLast { last = nil }
+    }
+    deinit { task?.cancel() }
+}
+
 nonisolated extension PlayURLData {
     nonisolated func mergingPlayableStreams(from other: PlayURLData) -> PlayURLData {
         PlayURLData(code: code ?? other.code, message: message ?? other.message, durl: durl ?? other.durl,
@@ -655,13 +958,32 @@ nonisolated extension PlayURLData {
     }
     nonisolated func playVariants(cdnPreference: PlaybackCDNPreference, codecPreference: VideoCodecPreference,
         requiresHardwareDecode: Bool = PlaybackHardwareDecodePolicy.defaultValue,
-        prefersBackupAudioURL: Bool = PlaybackAudioURLPolicy.stored()) -> [PlayVariant] {
+        prefersBackupAudioURL: Bool = PlaybackAudioURLPolicy.stored(),
+        declaredNetwork: SharedDeclaredPlaybackNetworkSelection? = nil,
+        isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork) -> [PlayVariant] {
+        // The shared variant builder supports a signed-only manual route resolver.
+        // Existing callers retain legacy behavior until explicitly migrated.
+        func videoURL(_ stream: DASHStream) -> URL? {
+            if let declaredNetwork {
+                return declaredNetwork.declaredManualURL(primary: URL(string: stream.baseURL),
+                    backups: stream.backupPlayURLs, isCellularNetwork: isCellularNetwork)
+            }
+            return stream.playURL(cdnPreference: cdnPreference)
+        }
+        func audioURL(_ stream: DASHStream) -> URL? {
+            if let declaredNetwork {
+                return declaredNetwork.declaredManualURL(primary: URL(string: stream.baseURL),
+                    backups: stream.backupPlayURLs, prefersBackup: prefersBackupAudioURL,
+                    isCellularNetwork: isCellularNetwork)
+            }
+            return stream.playURL(cdnPreference: cdnPreference, prefersBackup: prefersBackupAudioURL)
+        }
         let bestAudio = DASHInfo.firstRoutableAudio(
             in: dash?.rankedAudioStreams ?? [],
             fallbackAllowed: { url in
-                !cdnPreference.isManualHost || cdnPreference.matchesHost(url.host)
+                declaredNetwork != nil || !cdnPreference.isManualHost || cdnPreference.matchesHost(url.host)
             },
-            resolveURL: { $0.playURL(cdnPreference: cdnPreference, prefersBackup: prefersBackupAudioURL) })
+            resolveURL: audioURL)
         let videosByQuality = Dictionary(grouping: dash?.video ?? [], by: { $0.id ?? 0 })
         let descriptions = Dictionary(uniqueKeysWithValues: zip(acceptQuality ?? [], acceptDescription ?? []))
         let supportByQuality = (supportFormats ?? []).reduce(into: [Int: PlaySupportFormat]()) { result, format in
@@ -679,12 +1001,12 @@ nonisolated extension PlayURLData {
             let candidates = (videosByQuality[q] ?? []).filter(\.isHardwareDecodingCompatibleVideo)
             guard let stream = DashStreamDispatcher.selectBestStream(
                 from: candidates, preference: codecPreference, canPromoteHighFrameRate: { candidate in
-                    guard let url = candidate.playURL(cdnPreference: cdnPreference),
+                    guard let url = videoURL(candidate),
                           url.scheme?.lowercased() == "https",
                           BiliDeclaredMediaPolicy.isUsableDeclaredURL(url) else { return false }
-                    return !cdnPreference.isManualHost || cdnPreference.matchesHost(url.host)
+                    return declaredNetwork != nil || !cdnPreference.isManualHost || cdnPreference.matchesHost(url.host)
                 }),
-                let streamURL = stream.playURL(cdnPreference: cdnPreference), let bestAudio
+                let streamURL = videoURL(stream), let bestAudio
             else { continue }
             let rawTitle = support?.title ?? descriptions[q]
             variants.append(
@@ -701,7 +1023,13 @@ nonisolated extension PlayURLData {
             let rawTitle = support?.title ?? descriptions[q]
             let title = rawTitle ?? BiliVideoQuality.title(for: q)
             for item in durl {
-                guard let streamURL = item.playURL(cdnPreference: cdnPreference),
+                let selectedURL: URL?
+                if let declaredNetwork {
+                    selectedURL = declaredNetwork.declaredManualURL(primary: URL(string: item.url),
+                        backups: item.backupURL?.compactMap(URL.init(string:)) ?? [],
+                        isCellularNetwork: isCellularNetwork)
+                } else { selectedURL = item.playURL(cdnPreference: cdnPreference) }
+                guard let streamURL = selectedURL,
                     !variants.contains(where: { $0.videoURL == streamURL })
                 else { continue }
                 variants.append(
@@ -1267,7 +1595,7 @@ nonisolated enum PlayURLMediaExpiration {
         }
         return earliest.map(Date.init(timeIntervalSince1970:))
     }
-    private static func expirationTimestamp(in urlString: String) -> TimeInterval? {
+    static func expirationTimestamp(in urlString: String) -> TimeInterval? {
         guard let qIndex = urlString.firstIndex(of: "?") else { return nil }
         let queryStart = urlString.index(after: qIndex)
         let queryEnd = urlString[queryStart...].firstIndex(of: "#") ?? urlString.endIndex
@@ -1429,7 +1757,141 @@ nonisolated enum PlayURLCodecPreference: String, CaseIterable {
 }
 
 
+nonisolated struct SharedPlayURLTargetUnavailableError: LocalizedError, Sendable {
+    let requestedQuality: Int
+    let fallbackQuality: Int?
+    let fallbackData: PlayURLData?
+    init(requestedQuality: Int, fallbackQuality: Int?, fallbackData: PlayURLData? = nil) {
+        self.requestedQuality = requestedQuality
+        self.fallbackQuality = fallbackQuality
+        self.fallbackData = fallbackData
+    }
+    var errorDescription: String? { "目标清晰度 \(requestedQuality) 明确不可用" }
+}
+
+nonisolated struct PiliPlusWBIQualityAttempt: Sendable {
+    let queryQuality: Int
+    let selectedQuality: Int?
+    let data: PlayURLData?
+    let elapsedMilliseconds: Double
+    let selectionElapsedMilliseconds: Double?
+    let responseDiagnostic: String?
+    let error: Error?
+    var isSuccessful: Bool { error == nil && data != nil && selectedQuality != nil }
+}
+
+/// Shared bounded V18 target-first WBI transaction. Both platforms supply the
+/// existing credential-owned transport and diagnostic adapter; no task races here.
+nonisolated enum SharedPiliPlusWBIStartupPolicy {
+    struct Outcome:Sendable {
+        let initial:PiliPlusWBIQualityAttempt
+        let rescue:PiliPlusWBIQualityAttempt?
+        var selected:PiliPlusWBIQualityAttempt {
+            if let rescue,rescue.isSuccessful {return rescue}
+            return initial
+        }
+        var finalError:Error { rescue?.error ?? initial.error ?? BiliAPIError.emptyPlayURL }
+    }
+    static func primaryProbeQuality(requestedQuality:Int)->Int {
+        requestedQuality == 116 ? 112 : requestedQuality
+    }
+    static func compatibilityRescueQuality(requestedQuality:Int,baseQuality:Int)->Int? {
+        (requestedQuality > 80 && baseQuality > 80) ? 80 : nil
+    }
+    static func shouldRescue(after error:Error)->Bool {
+        if error is SharedPlayURLTargetUnavailableError { return true }
+        if case .emptyPlayURL = error as? BiliAPIError { return true }
+        return false
+    }
+    static func run(requestedQuality:Int,keys:WBIKeys,
+        request:@Sendable (Int,WBIKeys) async -> PiliPlusWBIQualityAttempt,
+        refreshKeys:@Sendable () async throws -> WBIKeys,
+        onStage:@Sendable (String) -> Void = {_ in}) async throws -> Outcome {
+        try Task.checkCancellation()
+        let primary=primaryProbeQuality(requestedQuality:requestedQuality)
+        var activeKeys=keys
+        onStage("baseRequest")
+        var initial=await request(primary,activeKeys)
+        if !initial.isSuccessful,let error=initial.error,SharedWBIRefreshPolicy.isRiskControlError(error) {
+            try Task.checkCancellation()
+            onStage("riskControlRefreshKeys")
+            activeKeys=try await refreshKeys()
+            try Task.checkCancellation()
+            onStage("baseRetryAfter352")
+            initial=await request(primary,activeKeys)
+        }
+        var rescue:PiliPlusWBIQualityAttempt?
+        if !initial.isSuccessful,let error=initial.error,shouldRescue(after:error),
+           let quality=compatibilityRescueQuality(requestedQuality:requestedQuality,baseQuality:primary) {
+            try Task.checkCancellation()
+            onStage("rescueRequest")
+            rescue=await request(quality,activeKeys)
+        }
+        return Outcome(initial:initial,rescue:rescue)
+    }
+}
+
 nonisolated enum SharedPlayURLCodecPolicy {
+    static func preferredPlayURLCandidate(_ lhs: PlayURLData?, _ rhs: PlayURLData, requestedQuality: Int)
+        -> PlayURLData {
+        guard let lhs else { return rhs }
+        let lhsMatches = lhs.hasPlayableMediaQuality(requestedQuality)
+        let rhsMatches = rhs.hasPlayableMediaQuality(requestedQuality)
+        if lhsMatches != rhsMatches { return rhsMatches ? rhs : lhs }
+        guard let rhsQuality = Self.startupCandidateQuality(in: rhs, requestedQuality: requestedQuality) else {
+            return lhs
+        }
+        guard let lhsQuality = Self.startupCandidateQuality(in: lhs, requestedQuality: requestedQuality) else {
+            return rhs
+        }
+        return rhsQuality > lhsQuality ? rhs : lhs
+    }
+
+    static func canUseUnavailablePreferredStartupFallback(
+        _ data: PlayURLData, requestedQuality: Int, isAuthoritativeSource: Bool) -> Bool {
+        guard isAuthoritativeSource, data.hasPlayableStreamPayload,
+            !data.shouldRefetchForPreferredQuality(requestedQuality)
+        else { return false }
+        if data.hasExplicitlyUnavailableQuality(requestedQuality) {
+            guard
+                let fallbackQuality = BiliVideoQuality.supportedQualities.first(where: {
+                    $0 < requestedQuality && data.advertisedQualities.contains($0)
+                })
+            else { return false }
+            return data.hasPlayableMediaQuality(fallbackQuality)
+                || hasPlayableAdvertisedHFRFallback(in: data, quality: fallbackQuality)
+        }
+        guard let fallbackQuality = BiliVideoQuality.supportedQualities.first(where: { $0 < requestedQuality }) else { return true }
+        return data.hasPlayableMediaQuality(fallbackQuality)
+    }
+    static func canUsePiliPlusCompatibilityResponse(_ data: PlayURLData, requestedQuality: Int) -> Bool {
+        data.hasPlayableMediaQuality(requestedQuality) || canUseUnavailablePreferredStartupFallback(
+                data, requestedQuality: requestedQuality, isAuthoritativeSource: true)
+    }
+    /// Preserve the existing response validation; this neither requests nor rewrites media.
+    static func requirePlayablePayload(_ data:PlayURLData,required:Bool=true)throws->PlayURLData {
+        if let code=data.code,code != 0 {throw BiliAPIError.api(code:code,message:data.message)}
+        if required,data.playVariants.isEmpty {
+            if data.hasAnyPlayURLPayload {
+                throw BiliAPIError.unsupportedHardwarePlayback(
+                    "播放接口已返回地址，但没有可用的 HEVC/AAC 硬解组合（\(data.rawPlayURLSummary)）")
+            }
+            throw BiliAPIError.emptyPlayURL
+        }
+        return data
+    }
+    /// CID proof is minted only from the caller's actual signed CID request.
+    static func validatedPiliPlusResponse(_ data:PlayURLData,selectedQuality:Int?,requestedQuality:Int,
+        bvid:String,cid:Int)throws->(data:PlayURLData,quality:Int){
+        let selected=selectedQuality
+        guard let selected,canUsePiliPlusCompatibilityResponse(data,requestedQuality:requestedQuality) else{
+            throw SharedPlayURLTargetUnavailableError(requestedQuality:requestedQuality,fallbackQuality:selected,fallbackData:data)
+        }
+        var bound=data
+        bound.startupCIDBoundIdentity = .init(bvid:bvid,cid:cid)
+        return (bound,selected)
+    }
+
     static func hasPlayableAdvertisedHFRFallback(in data: PlayURLData, quality: Int,
         codecFamily: VideoCodecFamily? = nil) -> Bool {
         guard quality == 116 || quality == 74 else { return false }
@@ -1513,7 +1975,7 @@ nonisolated enum SharedPlayURLCodecPolicy {
 nonisolated enum BiliSharedPGCRequest {
     static let seasonPath="/pgc/view/web/season"
     static let playURLPath="/pgc/player/web/v2/playurl"
-    static let webUserAgent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    static let webUserAgent=BiliSharedPlayURLQuery.webUserAgent
     static func referer(seasonID:Int?,epID:Int?)->String {
         epID.map{"https://www.bilibili.com/bangumi/play/ep\($0)"}
         ?? seasonID.map{"https://www.bilibili.com/bangumi/play/ss\($0)"}
@@ -1633,5 +2095,141 @@ nonisolated enum StartupMediaPrefetchBudgetPolicy {
         case .unknown:
             return .disabled(reason: "unknownNetwork")
         }
+    }
+}
+
+/// One ordered codec negotiation loop for WBI and legacy requests. Transport
+/// adapters keep validation/caching, keys and credential ownership; this owns
+/// all quality/codec retry and best-candidate decisions.
+nonisolated enum SharedPlayURLCodecFallbackTransaction {
+    struct WBIState:Sendable{
+        var keys:WBIKeys
+        var didRefreshRiskControl=false
+    }
+    static func run<State:Sendable>(requestedQuality:Int,codecPreference:VideoCodecPreference,
+        ordered:[PlayURLCodecPreference],initialState:State,allowsCodecFallbackAfterAnyError:Bool=false,
+        terminalErrorsStayTerminal:Bool=false,
+        request:@Sendable (PlayURLCodecPreference,State) async throws->(PlayURLData,State)) async throws->PlayURLData {
+        var state=initialState
+        var lastError:Error?,best:PlayURLData?
+        for codec in ordered{
+            try Task.checkCancellation()
+            do{
+                let (data,next)=try await request(codec,state)
+                state=next
+                try Task.checkCancellation()
+                let family=codec == .automatic ? codecPreference.codecOrder.first:codec.selectionCodecFamily
+                if SharedPlayURLCodecPolicy.shouldContinueCodecFallback(for:data,requestedQuality:requestedQuality,
+                    requestedCodecFamily:family,allowsUnavailableQualityFallback:codec.allowsUnavailableQualityFallback){
+                    best=SharedPlayURLCodecPolicy.preferredStartupCandidate(best,data,requestedQuality:requestedQuality)
+                    continue
+                }
+                return data
+            }catch{
+                if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled{throw CancellationError()}
+                lastError=error
+                guard allowsCodecFallbackAfterAnyError || SharedPlayURLCodecPolicy.shouldTryAlternatePlayURLCodec(after:error) else{
+                    if terminalErrorsStayTerminal{throw error}
+                    break
+                }
+            }
+        }
+        if let best{return best}
+        throw lastError ?? BiliAPIError.emptyPlayURL
+    }
+}
+/// Canonical existing full fallback stage order. The desktop's authenticated-only
+/// admission deliberately excludes legacy cross-credential DASH merges and
+/// extra webpage GET; the established mobile path keeps its original stages.
+nonisolated enum SharedFullPlayURLFallbackTransaction {
+    enum Stage:String,Sendable,CaseIterable {
+        case configuredWBI="wbiPrimary",webWBI="wbiWebQualityProbe",configuredLegacy="legacyPrimary"
+        case anonymousMetadata,anonymousLegacy="legacyAnonymousFallback",webpage="webpagePlayInfo"
+        var usesAuthenticatedCookie:Bool {
+            self != .anonymousMetadata && self != .anonymousLegacy
+        }
+        func source(configured:PlaybackStreamSourcePreference)->PlaybackStreamSourcePreference{
+            self == .webWBI ? .web:configured
+        }
+    }
+    enum Admission:Sendable { case establishedMobile,authenticatedOnly }
+    enum Disposition:Sendable{case target,qualityMiss,observed,webpage,webpageMerged,failed,bestFallback}
+    struct Feedback:Sendable{
+        let stage:Stage
+        let disposition:Disposition
+        let data:PlayURLData?
+        let error:Error?
+    }
+    static func stages(source:PlaybackStreamSourcePreference,admission:Admission)->[Stage]{
+        var ordered:[Stage]=[.configuredWBI]
+        if source != .web{ordered.append(.webWBI)}
+        ordered.append(.configuredLegacy)
+        if case .establishedMobile=admission{ordered += [.anonymousMetadata,.anonymousLegacy,.webpage]}
+        return ordered
+    }
+    /// Mac only continues on typed compatibility or locally unavailable page
+    /// authority. Risk/auth/region/rate/TLS/transport/cancellation/unknown
+    /// failures never trigger another full fallback request.
+    static func permitsAuthenticatedContinuation(after error:Error)->Bool{
+        if error is SharedStartupWebpageIdentityUnavailableError{return true}
+        return SharedPiliPlusWBIStartupPolicy.shouldRescue(after:error)
+            || SharedPlayURLCodecPolicy.shouldTryAlternatePlayURLCodec(after:error)
+    }
+    static func run(source:PlaybackStreamSourcePreference,requestedQuality:Int,admission:Admission,
+        initialBest:PlayURLData?=nil,request:@Sendable (Stage) async throws->PlayURLData,
+        onFeedback:@Sendable (Feedback)->Void={_ in}) async throws->PlayURLData{
+        var best=initialBest,lastError:Error?
+        for stage in stages(source:source,admission:admission){
+            try Task.checkCancellation()
+            do{
+                let data=try await request(stage)
+                try Task.checkCancellation()
+                switch stage{
+                case .configuredWBI,.webWBI,.configuredLegacy:
+                    if data.hasPlayableMediaQuality(requestedQuality){
+                        onFeedback(.init(stage:stage,disposition:.target,data:data,error:nil))
+                        return data
+                    }
+                    best=SharedPlayURLCodecPolicy.preferredPlayURLCandidate(best,data,requestedQuality:requestedQuality)
+                    onFeedback(.init(stage:stage,disposition:.qualityMiss,data:data,error:nil))
+                case .anonymousMetadata:
+                    if !data.playVariants.isEmpty{
+                        let merged=best?.mergingPlayableStreams(from:data) ?? data
+                        if merged.highestPlayableQuality >= (best?.highestPlayableQuality ?? 0){best=merged}
+                    }
+                    onFeedback(.init(stage:stage,disposition:.observed,data:data,error:nil))
+                case .anonymousLegacy:
+                    if let existing=best{
+                        let merged=existing.mergingPlayableStreams(from:data)
+                        if merged.highestPlayableQuality>existing.highestPlayableQuality || data.durl?.isEmpty==false{best=merged}
+                    }else if data.highestPlayableQuality>0{best=data}
+                    onFeedback(.init(stage:stage,disposition:.observed,data:data,error:nil))
+                case .webpage:
+                    if let best{
+                        let merged=best.mergingPlayableStreams(from:data)
+                        onFeedback(.init(stage:stage,disposition:.webpageMerged,data:merged,error:nil))
+                        return merged
+                    }
+                    onFeedback(.init(stage:stage,disposition:.webpage,data:data,error:nil))
+                    return data
+                }
+            }catch{
+                if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled{throw CancellationError()}
+                onFeedback(.init(stage:stage,disposition:.failed,data:nil,error:error))
+                if case .authenticatedOnly=admission,!permitsAuthenticatedContinuation(after:error){throw error}
+                // Existing mobile preserves the prior last error when its final
+                // webpage request fails, unless it already has a usable fallback.
+                if stage == .webpage{
+                    if let best{
+                        onFeedback(.init(stage:stage,disposition:.bestFallback,data:best,error:error))
+                        return best
+                    }
+                    throw lastError ?? error
+                }
+                lastError=error
+            }
+        }
+        if let best{return best}
+        throw lastError ?? BiliAPIError.emptyPlayURL
     }
 }

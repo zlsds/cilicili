@@ -5,181 +5,10 @@ import SwiftUI
 import UIKit
 import os
 
-enum VideoSubtitlePreference: String, CaseIterable, Identifiable, Sendable {
-    case off, preferNonAI, withoutAI, autoWhenMuted
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .off: "关闭"
-        case .preferNonAI: "优先非AI字幕"
-        case .withoutAI: "跳过AI字幕"
-        case .autoWhenMuted: "静音时自动"
-        }
-    }
-    var subtitle: String {
-        switch self {
-        case .off: "默认不显示字幕，可在播放器字幕按钮中手动开启"
-        case .preferNonAI: "优先选择非自动生成（AI）字幕"
-        case .withoutAI: "跳过自动生成（AI）字幕；首选轨是 AI 时不显示字幕"
-        case .autoWhenMuted: "静音时等同「优先非AI」，非静音时等同「跳过AI」"
-        }
-    }
-    var systemImage: String {
-        switch self {
-        case .off, .withoutAI: "captions.bubble"
-        case .preferNonAI: "captions.bubble.fill"
-        case .autoWhenMuted: "speaker.slash.fill"
-        }
-    }
-    func preferredTrack(in tracks: [VideoSubtitleTrack], isMuted: Bool) -> VideoSubtitleTrack? {
-        guard let first = tracks.first else { return nil }
-        return switch self {
-        case .off: nil
-        case .preferNonAI: first
-        case .withoutAI: first.isAI ? nil : first
-        case .autoWhenMuted: (!first.isAI || isMuted) ? first : nil
-        }
-    }
-    static func sortedTracks(_ tracks: [VideoSubtitleTrack]) -> [VideoSubtitleTrack] {
-        tracks.enumerated().sorted { lhs, rhs in
-            let leftIsChinese = lhs.element.lan.contains("zh")
-            let rightIsChinese = rhs.element.lan.contains("zh")
-            if leftIsChinese != rightIsChinese { return leftIsChinese }
-            if lhs.element.isAI != rhs.element.isAI { return !lhs.element.isAI }
-            return lhs.offset < rhs.offset
-        }.map(\.element)
-    }
-}
-
-@MainActor final class VideoDetailSubtitleStore: ObservableObject {
-    @MainActor final class CueState: ObservableObject { @Published fileprivate(set) var currentCue: VideoSubtitleCue? }
-    @Published private(set) var tracks: [VideoSubtitleTrack] = []
-    @Published private(set) var selectableTracksCID: Int?
-    @Published private(set) var selectedLan: String?
-    @Published private(set) var isLoadingTracks = false
-    private var loadingTracksCID: Int?
-    private var trackLoadToken: UUID?
-    private(set) var trackContentGeneration = 0
-    @Published private(set) var loadErrorMessage: String?
-    let cueState = CueState()
-    var currentCue: VideoSubtitleCue? { cueState.currentCue }
-    private var cuesByLan: [String: [VideoSubtitleCue]] = [:]
-    private var activeCues: [VideoSubtitleCue] = []
-    private var lastCueIndex = 0
-    var hasTracks: Bool { !tracks.isEmpty }
-    func setTracks(_ tracks: [VideoSubtitleTrack], forCID cid: Int? = nil) {
-        let sortedTracks = VideoSubtitlePreference.sortedTracks(tracks)
-        if self.tracks != sortedTracks { self.tracks = sortedTracks }
-        let nextSelectableCID = sortedTracks.isEmpty ? nil : cid
-        if selectableTracksCID != nextSelectableCID { selectableTracksCID = nextSelectableCID }
-        if sortedTracks.isEmpty { setSelectedLan(nil) }
-    }
-    func beginTrackLoad(forCID cid: Int) -> UUID? {
-        guard loadingTracksCID != cid else { return nil }
-        let token = UUID()
-        trackLoadToken = token
-        loadingTracksCID = cid
-        if !isLoadingTracks { isLoadingTracks = true }
-        return token
-    }
-    func ownsTrackLoad(_ token: UUID) -> Bool { trackLoadToken == token }
-    func finishTrackLoad(_ token: UUID) {
-        if ownsTrackLoad(token) { clearTrackLoad() }
-    }
-    func invalidateTrackLoad() {
-        trackContentGeneration &+= 1
-        clearTrackLoad()
-    }
-    private func clearTrackLoad() {
-        trackLoadToken = nil
-        loadingTracksCID = nil
-        if isLoadingTracks { isLoadingTracks = false }
-    }
-    func setLoadErrorMessage(_ message: String?) { if loadErrorMessage != message { loadErrorMessage = message } }
-    func cues(for lan: String) -> [VideoSubtitleCue]? { cuesByLan[lan] }
-    var primaryLoadedCuesForSponsorBlock: [VideoSubtitleCue]? {
-        if !activeCues.isEmpty { return activeCues }
-        return cuesByLan.values.first { !$0.isEmpty }
-    }
-    func storeCues(_ cues: [VideoSubtitleCue], for lan: String) {
-        let normalizedCues = cues.map { cue in
-            guard cue.content.contains("\n") else { return cue }
-            return VideoSubtitleCue(
-                from: cue.from, to: cue.to, content: cue.content.replacingOccurrences(of: "\n", with: " "))
-        }
-        cuesByLan[lan] = normalizedCues
-        if selectedLan == lan {
-            activeCues = normalizedCues
-            lastCueIndex = 0
-            if cueState.currentCue != nil { cueState.currentCue = nil }
-        }
-    }
-    func setSelectedLan(_ lan: String?) {
-        if selectedLan != lan { selectedLan = lan }
-        activeCues = lan.flatMap { cuesByLan[$0] } ?? []
-        lastCueIndex = 0
-        if cueState.currentCue != nil { cueState.currentCue = nil }
-    }
-    func updateCurrentCue(at time: TimeInterval) {
-        let cues = activeCues
-        guard !cues.isEmpty else {
-            if cueState.currentCue != nil { cueState.currentCue = nil }
-            return
-        }
-        let count = cues.count
-        let idx = lastCueIndex < count ? lastCueIndex : 0
-        let current = cues[idx]
-        let match: VideoSubtitleCue?
-        if time >= current.from && time < current.to {
-            match = current
-        } else if time >= current.to {
-            let nextIndex = idx + 1
-            if nextIndex < count {
-                let next = cues[nextIndex]
-                if time < next.from {
-                    match = nil
-                } else if time < next.to {
-                    lastCueIndex = nextIndex
-                    match = next
-                } else {
-                    match = binarySearchCue(at: time, in: cues, low: nextIndex + 1, high: count - 1)
-                }
-            } else {
-                match = nil
-            }
-        } else if idx == 0 {
-            match = nil
-        } else {
-            match = binarySearchCue(at: time, in: cues, low: 0, high: idx - 1)
-        }
-        if match != cueState.currentCue { cueState.currentCue = match }
-    }
-    private func binarySearchCue(
-        at time: TimeInterval, in cues: [VideoSubtitleCue], low startLow: Int, high startHigh: Int
-    ) -> VideoSubtitleCue? {
-        var low = startLow
-        var high = startHigh
-        while low <= high {
-            let mid = (low + high) >> 1
-            let cue = cues[mid]
-            if time < cue.from {
-                high = mid - 1
-            } else if time >= cue.to {
-                low = mid + 1
-            } else {
-                lastCueIndex = mid
-                return cue
-            }
-        }
-        if high >= 0 && high < cues.count { lastCueIndex = high }
-        return nil
-    }
-}
-
 private let subtitleLogger = Logger(subsystem: "cc.bili", category: "Subtitle")
 
 extension VideoDetailViewModel {
-    func loadSubtitleTracksForCurrentVideo() async {
+    func loadSubtitleTracksForCurrentVideo(forceReload:Bool=false) async {
         #if DEBUG
             if await loadSubtitleFixtureIfRequested() { return }
         #endif
@@ -190,16 +19,34 @@ extension VideoDetailViewModel {
             )
             return
         }
-        await loadSubtitleTracks(aid: detail.aid, cid: cid, bvid: detail.bvid)
+        await loadSubtitleTracks(aid:detail.aid,cid:cid,bvid:detail.bvid,forceReload:forceReload)
     }
-    func loadSubtitleTracks(aid: Int?, cid: Int, bvid: String?) async {
-        let store = subtitleRenderStore
-        guard !Task.isCancelled, selectedCID == cid, let token = store.beginTrackLoad(forCID: cid) else { return }
+    func loadSubtitleTracks(aid:Int?,cid:Int,bvid:String?,forceReload:Bool=false) async {
+        let store=subtitleRenderStore
+        guard !Task.isCancelled,selectedCID==cid else{return}
+        let purpose=BiliRequestAccountUse.commentWeb.purpose
+        let auth=api.requestSnapshot(purpose:purpose),scope=PlaybackCDNRouteHealthScope.current()
+        let contextKey="\(bvid ?? "")|\(cid)|\(auth.currentUserMID.map(String.init) ?? "guest")|\(auth.playbackCredentialVersion)|\(auth.isAccountPurposeEnabled)|\(auth.guestModeEnabled)|\(scope.key)"
+        func currentContext()->Bool{
+            let now=api.requestSnapshot(purpose:purpose)
+            return scope.isCurrent() && now.currentUserMID==auth.currentUserMID
+                && now.playbackCredentialVersion==auth.playbackCredentialVersion
+                && now.isAccountPurposeEnabled==auth.isAccountPurposeEnabled
+                && now.guestModeEnabled==auth.guestModeEnabled && now.cookieHeader==auth.cookieHeader
+                && selectedCID==cid && detail.bvid==bvid
+        }
+        if store.supplementalContext != contextKey{
+            store.invalidateTrackLoad();chapterStore.reset();markDanmakuMaskUnavailable(forCID:cid)
+            store.setSupplementalContext(contextKey,cueScope:VideoSubtitleCacheScope(accountMID:auth.currentUserMID,
+                credentialVersion:auth.playbackCredentialVersion,guestMode:auth.guestModeEnabled,network:scope,cid:cid))
+        }
+        guard let token=store.beginTrackLoad(forCID:cid,oncePerContext:!forceReload) else{return}
+        var cancelled=false
         store.setLoadErrorMessage(nil)
-        defer { store.finishTrackLoad(token) }
+        defer {store.finishTrackLoad(token,cancelled:cancelled || Task.isCancelled)}
         do {
             let supplemental = try await api.fetchVideoPlayerSupplementalInfo(aid: aid, cid: cid, bvid: bvid)
-            guard !Task.isCancelled, selectedCID == cid, store.ownsTrackLoad(token) else { return }
+            guard !Task.isCancelled,currentContext(),store.ownsTrackLoad(token) else{cancelled=true;return}
             let tracks = supplemental.subtitles
             store.setTracks(tracks, forCID: cid)
             updateDanmakuMaskInfo(supplemental.dmMask, forCID: cid)
@@ -214,12 +61,22 @@ extension VideoDetailViewModel {
                 "tracks loaded: count=\(tracks.count) lans=\(tracks.map(\.lan), privacy: .public) dmMask=\(supplemental.dmMask?.normalizedURL != nil, privacy: .public)"
             )
             await applySubtitlePreference()
-        } catch is CancellationError { return } catch {
-            guard !Task.isCancelled, selectedCID == cid, store.ownsTrackLoad(token) else { return }
+        } catch is CancellationError {cancelled=true;return} catch {
+            guard !Task.isCancelled,currentContext(),store.ownsTrackLoad(token) else{cancelled=true;return}
             markDanmakuMaskUnavailable(forCID: cid)
             store.setLoadErrorMessage("字幕轨加载失败")
             subtitleLogger.error("track fetch failed: \(String(describing: error), privacy: .public)")
         }
+    }
+    func refreshSubtitleCredentialScopeIfNeeded() async{
+        guard let previous=subtitleRenderStore.subtitleCueScope,let cid=selectedCID else{return}
+        let auth=api.requestSnapshot(purpose:BiliRequestAccountUse.commentWeb.purpose)
+        let now=VideoSubtitleCacheScope(accountMID:auth.currentUserMID,credentialVersion:auth.playbackCredentialVersion,
+            guestMode:auth.guestModeEnabled,network:.current(),cid:cid)
+        guard previous != now else{return}
+        subtitleRenderStore.invalidateTrackLoad()
+        chapterStore.reset();markDanmakuMaskUnavailable(forCID:cid)
+        await loadSubtitleTracksForCurrentVideo()
     }
     func applySubtitlePreference() async {
         let isMuted = stablePlayerViewModel.map { $0.isMuted || $0.volume <= 0 } ?? false
@@ -234,50 +91,41 @@ extension VideoDetailViewModel {
             return
         }
         let selectionCID = selectedCID
+        let auth=api.requestSnapshot(purpose:BiliRequestAccountUse.commentWeb.purpose)
+        let currentScope=VideoSubtitleCacheScope(accountMID:auth.currentUserMID,credentialVersion:auth.playbackCredentialVersion,
+            guestMode:auth.guestModeEnabled,network:.current(),cid:selectionCID ?? 0)
+        let fixtureOnly:Bool
+#if DEBUG
+        fixtureOnly=ProcessInfo.processInfo.arguments.contains("--subtitle-fixture")
+#else
+        fixtureOnly=false
+#endif
+        guard fixtureOnly || store.subtitleCueScope==currentScope else{
+            store.invalidateTrackLoad();chapterStore.reset()
+            if let cid=selectionCID{markDanmakuMaskUnavailable(forCID:cid)}
+            return
+        }
         let selectionGeneration = store.trackContentGeneration
         store.setSelectedLan(lan)
         store.setLoadErrorMessage(nil)
-        if store.cues(for: lan) == nil {
+        if store.cues(for:lan)?.isEmpty != false {
             guard let track = store.tracks.first(where: { $0.lan == lan }) else {
                 subtitleLogger.info("select lan=\(lan, privacy: .public) track missing")
                 return
             }
-            let candidates = [track.subtitleURLV2, track.subtitleURL].compactMap { $0 }.filter { !$0.isEmpty }
-            guard !candidates.isEmpty else {
-                subtitleLogger.info("select lan=\(lan, privacy: .public) has no subtitle url")
-                store.setLoadErrorMessage("该字幕轨没有可用的字幕地址")
-                return
-            }
-            var loaded: [VideoSubtitleCue] = []
-            var lastError: Error?
-            for rawURL in candidates {
-                do {
-                    let cues = try await api.fetchVideoSubtitleCues(subtitleURL: rawURL)
-                    guard !Task.isCancelled, selectedCID == selectionCID,
-                        store.trackContentGeneration == selectionGeneration, store.selectedLan == lan
-                    else { return }
-                    subtitleLogger.info(
-                        "cues loaded: lan=\(lan, privacy: .public) count=\(cues.count) host=\(URL(string: BiliAPIClient.normalizedSubtitleURL(rawURL))?.host ?? "?", privacy: .public)"
-                    )
-                    if !cues.isEmpty {
-                        loaded = cues
-                        break
-                    }
-                } catch is CancellationError { return } catch {
-                    guard !Task.isCancelled, selectedCID == selectionCID,
-                        store.trackContentGeneration == selectionGeneration, store.selectedLan == lan
-                    else { return }
-                    lastError = error
-                    subtitleLogger.error(
-                        "cue fetch failed lan=\(lan, privacy: .public) host=\(URL(string: BiliAPIClient.normalizedSubtitleURL(rawURL))?.host ?? "?", privacy: .public): \(String(describing: error), privacy: .public)"
-                    )
+            guard let cid=selectionCID else{return}
+            let loaded:[VideoSubtitleCue]
+            do{
+                loaded=try await VideoSubtitleCueTransport.load(track:track){ raw in
+                    try await api.fetchVideoSubtitleCues(subtitleURL:raw,declaredTrack:track,cid:cid,expectedScope:currentScope)
                 }
-            }
-            if loaded.isEmpty, let lastError {
+                guard !Task.isCancelled,selectedCID==selectionCID,store.trackContentGeneration==selectionGeneration,
+                      store.selectedLan==lan else{return}
+            }catch is CancellationError{return}catch{
+                guard !Task.isCancelled,selectedCID==selectionCID,store.trackContentGeneration==selectionGeneration,
+                      store.selectedLan==lan else{return}
                 store.setLoadErrorMessage("字幕内容加载失败")
-                subtitleLogger.error(
-                    "all cue urls failed lan=\(lan, privacy: .public): \(String(describing: lastError), privacy: .public)"
-                )
+                subtitleLogger.error("subtitle cue fetch failed")
                 return
             }
             store.storeCues(loaded, for: lan)
@@ -346,34 +194,20 @@ struct VideoDetailPlayerSurfaceSubtitleLayer: View {
         self.controlsOverlayVideo = controlsOverlayVideo
         self.loadTracks = loadTracks
     }
-    fileprivate enum Layout {
-        static let horizontalPadding: CGFloat = 24
-        static let bottomPadding: CGFloat = 24
-        static let portraitBottomPaddingWithControls: CGFloat = 48
-        static let fullscreenBottomPaddingWithControls: CGFloat = 70
-        static let portraitFontSize: CGFloat = 16
-        static let fullscreenFontScale: CGFloat = 1.5
-        static let backgroundOpacity: Double = 0.67
+    fileprivate typealias Layout=VideoSubtitleCaptionStyle.Layout
+    nonisolated static func shouldObservePlaybackClock(selectedLan:String?)->Bool {
+        selectedLan?.isEmpty==false
     }
-    nonisolated static func shouldObservePlaybackClock(selectedLan: String?) -> Bool {
-        selectedLan?.isEmpty == false
+    static func resolvedBottomPadding(controlsVisible:Bool,isFullscreen:Bool,contentBottomInset:CGFloat,
+        extraControlsClearance:CGFloat=0)->CGFloat{
+        VideoSubtitleCaptionStyle.resolvedBottomPadding(controlsVisible:controlsVisible,isFullscreen:isFullscreen,
+            contentBottomInset:contentBottomInset,extraControlsClearance:extraControlsClearance)
     }
-    static func resolvedBottomPadding(
-        controlsVisible: Bool, isFullscreen: Bool, contentBottomInset: CGFloat, extraControlsClearance: CGFloat = 0
-    ) -> CGFloat {
-        let controlsClearance =
-            isFullscreen ? Layout.fullscreenBottomPaddingWithControls : Layout.portraitBottomPaddingWithControls
-        let base = controlsVisible
-            ? max(Layout.bottomPadding, controlsClearance + max(0, extraControlsClearance)) : Layout.bottomPadding
-        return base + max(0, contentBottomInset)
+    static func resolvedCaptionScale(for relativeCharacterSize:CGFloat)->CGFloat{
+        VideoSubtitleCaptionStyle.resolvedCaptionScale(for:relativeCharacterSize)
     }
-    static func resolvedCaptionScale(for relativeCharacterSize: CGFloat) -> CGFloat {
-        guard relativeCharacterSize.isFinite, relativeCharacterSize > 0 else { return 1.0 }
-        return min(max(relativeCharacterSize, 0.75), 1.75)
-    }
-    static func resolvedFontSize(isFullscreen: Bool, relativeCharacterSize: CGFloat) -> CGFloat {
-        let base = Layout.portraitFontSize * (isFullscreen ? Layout.fullscreenFontScale : 1)
-        return (base * resolvedCaptionScale(for: relativeCharacterSize)).rounded()
+    static func resolvedFontSize(isFullscreen:Bool,relativeCharacterSize:CGFloat)->CGFloat{
+        VideoSubtitleCaptionStyle.resolvedFontSize(isFullscreen:isFullscreen,relativeCharacterSize:relativeCharacterSize)
     }
     var body: some View {
         Group {
@@ -395,44 +229,19 @@ struct VideoDetailPlayerSurfaceSubtitleLayer: View {
 }
 
 private struct VideoDetailActiveSubtitleCueOverlay: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let store: VideoDetailSubtitleStore
-    @ObservedObject var cueState: VideoDetailSubtitleStore.CueState
-    @ObservedObject var controlsVisibility: PlayerPlaybackControlsVisibilityModel
-    let clock: PlayerPlaybackClock
-    let isFullscreen: Bool
-    let contentInsets: EdgeInsets
-    let extraControlsClearance: CGFloat
-    let controlsOverlayVideo: Bool
-    private var fontSize: CGFloat {
-        VideoDetailPlayerSurfaceSubtitleLayer.resolvedFontSize(
-            isFullscreen: isFullscreen, relativeCharacterSize: MACaptionAppearanceGetRelativeCharacterSize(.user, nil))
-    }
-    private var controlsVisibilityAreVisible: Bool {
-        controlsOverlayVideo && controlsVisibility.isVisible && controlsVisibility.opacity > 0.5
-    }
-    private var bottomPadding: CGFloat {
-        VideoDetailPlayerSurfaceSubtitleLayer.resolvedBottomPadding(
-            controlsVisible: controlsVisibilityAreVisible, isFullscreen: isFullscreen,
-            contentBottomInset: contentInsets.bottom, extraControlsClearance: extraControlsClearance)
-    }
-    private var horizontalPadding: CGFloat {
-        VideoDetailPlayerSurfaceSubtitleLayer.Layout.horizontalPadding
-            + max(0, max(contentInsets.leading, contentInsets.trailing))
-    }
-    var body: some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 0)
-            if let cue = cueState.currentCue {
-                Text(cue.content).font(.system(size: fontSize, weight: .semibold)).foregroundStyle(.white)
-                    .multilineTextAlignment(.center).lineLimit(3).padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(
-                        Color.black.opacity(VideoDetailPlayerSurfaceSubtitleLayer.Layout.backgroundOpacity),
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    ).padding(.horizontal, horizontalPadding).shadow(color: .black.opacity(0.55), radius: 3, x: 0, y: 1)
-                    .padding(.bottom, bottomPadding).animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: bottomPadding)
-            }
-        }.onReceive(clock.$currentTime) { time in store.updateCurrentCue(at: time) }
+    let store:VideoDetailSubtitleStore
+    @ObservedObject var cueState:VideoDetailSubtitleStore.CueState
+    @ObservedObject var controlsVisibility:PlayerPlaybackControlsVisibilityModel
+    let clock:PlayerPlaybackClock
+    let isFullscreen:Bool
+    let contentInsets:EdgeInsets
+    let extraControlsClearance:CGFloat
+    let controlsOverlayVideo:Bool
+    var body:some View{
+        SharedVideoSubtitleCueOverlay(cueState:cueState,
+            controlsVisible:controlsOverlayVideo && controlsVisibility.isVisible && controlsVisibility.opacity>0.5,
+            isFullscreen:isFullscreen,contentInsets:contentInsets,extraControlsClearance:extraControlsClearance)
+            .onReceive(clock.$currentTime){store.updateCurrentCue(at:$0)}
     }
 }
 

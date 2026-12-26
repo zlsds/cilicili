@@ -56,14 +56,15 @@ struct MacRenditionManifest:Sendable {
         // Filter both the actual manifest and the mobile selector result; never expose supportFormats placeholders.
         return (data.dash?.video ?? []).flatMap { stream -> [MacRenditionKey] in
             guard let frozen=Self.withDeclaredVideo([stream], in:data),stream.videoCodecFamily != .unknown else {return []}
-            return SharedPlaybackVariantSelection.variants(from:frozen,usesDeclaredAutomaticMPV:true,cdnPreference:.automatic,
+            return SharedPlaybackVariantSelection.variants(from:frozen,usesDeclaredAutomaticMPV:plan.networkSelection.isAutomatic,cdnPreference:plan.networkSelection.preference,
                 codecPreference:.init(codecOrder:[stream.videoCodecFamily]),requiresHardwareDecode:plan.requiresHardwareDecode,
-                prefersBackupAudioURL:backup,scope:plan.scope,isCellularNetwork:cellular).compactMap { variant -> MacRenditionKey? in
+                prefersBackupAudioURL:backup,scope:plan.scope,isCellularNetwork:cellular,
+                declaredNetwork:plan.networkSelection.isAutomatic ? nil:plan.networkSelection).compactMap { variant -> MacRenditionKey? in
                 guard let choice=MacRenditionKey(variant),choice.codec==stream.videoCodecFamily,!seen.contains(choice),
                       MacDeclaredPlaybackPlan.resolve(data:frozen,scope:plan.scope,credentialVersion:plan.credentialVersion,
                         accountMID:plan.accountMID,codec:.init(codecOrder:[choice.codec]),preferredQuality:choice.quality,
                         requiresHardwareDecode:plan.requiresHardwareDecode,prefersBackupAudioURL:backup,
-                        isCellularNetwork:cellular,exactRendition:choice) != nil else{return nil}
+                        isCellularNetwork:cellular,exactRendition:choice,networkSelection:plan.networkSelection,streamSource:plan.streamSource) != nil else{return nil}
                 seen.insert(choice)
                 return choice
             }

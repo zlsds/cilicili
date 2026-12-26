@@ -301,7 +301,12 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             }
         }
     }
-    @Published private(set) var guestModeEnabled = false { didSet { syncThreadSafeRequestSettings() } }
+    @Published private(set) var guestModeEnabled = false {
+        didSet {
+            if oldValue != guestModeEnabled { cloudHistoryPrivacyGeneration &+= 1 }
+            syncThreadSafeRequestSettings()
+        }
+    }
     @Published private(set) var multiAccountEnabled = true { didSet { syncThreadSafeRequestSettings() } }
     @available(*, deprecated, message: "Use multiAccountEnabled") var multiAccountExperimentEnabled: Bool { multiAccountEnabled }
     @Published private(set) var blockedHomeRecommendationUPMIDs: Set<Int64> = []
@@ -310,7 +315,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var accountFavoriteChangeRevision = 0
     @Published private(set) var accountWatchLaterChangeRevision = 0
     @Published private(set) var dynamicCommentHitAreaVisualizationExperimentEnabled = false
-    static let defaultShowsVideoDetailActionCounts = false
+    static let defaultShowsVideoDetailActionCounts = CiliDetailPreferenceStorage.defaultShowsActionCounts
     static let defaultShowsTabBarLabels = true
     @Published private(set) var videoDetailActionButtonStyle: VideoDetailActionButtonStyle = .plain
     @Published private(set) var showsVideoDetailActionCounts: Bool = defaultShowsVideoDetailActionCounts
@@ -374,12 +379,12 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let appTintColorDefaultToneMigrationKey = "cc.bili.appearance.tintColorDefaultToneMigration.v2"
     private static let appTintColorPreviousDefaultMigrationKey = "cc.bili.appearance.tintColorPreviousDefaultMigration.v3"
     private static let defaultPlaybackRateKey = CiliPlaybackPreferenceStorage.defaultRate
-    private static let playbackHistorySyncThresholdSecondsKey = "cc.bili.playback.historySyncThresholdSeconds.v1"
+    private static let playbackHistorySyncThresholdSecondsKey = BiliSharedHistoryPolicy.thresholdKey
     private static let preferredVideoQualityKey = SharedPlaybackQualityPreference.preferredKey
     private static let cellularPreferredVideoQualityKey = SharedPlaybackQualityPreference.cellularKey
     private static let preferredLiveQualityKey = "cc.bili.playback.preferredLiveQuality.v1"
     private static let cellularPreferredLiveQualityKey = "cc.bili.playback.cellularPreferredLiveQuality.v1"
-    private static let playbackStreamSourcePreferenceKey = "cc.bili.playback.streamSourcePreference.v1"
+    private static let playbackStreamSourcePreferenceKey = PlaybackStreamSourcePreference.storageKey
     private static let videoCodecPreferenceKey = VideoCodecPreference.storageKey
     private static let forceHardwareDecodeKey = PlaybackHardwareDecodePolicy.storageKey
     private static let playbackEnginePreferenceKey = PlaybackEnginePreference.storageKey
@@ -399,24 +404,24 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let pgcIdentityByBVIDKey = "cc.bili.playback.pgcIdentityByBVID.v1"
     private static let blocksAdDynamicsKey = CiliDynamicFilterStorage.ads
     private static let blocksGoodsDynamicsKey = CiliDynamicFilterStorage.goods
-    private static let blocksGoodsCommentsKey = "cc.bili.content.blocksGoodsComments.v1"
-    private static let blocksPinnedLotteryCommentsKey = "cc.bili.content.blocksPinnedLotteryComments.v1"
-    private static let blocksAtOnlyCommentsKey = "cc.bili.content.blocksAtOnlyComments.v1"
-    private static let blockedCommentAtLimitKey = "cc.bili.content.blockedCommentAtLimit.v1"
-    private static let blockedCommentKeywordsKey = "cc.bili.content.blockedCommentKeywords.v1"
-    private static let blockedCommentAuthorMIDsKey = "cc.bili.content.blockedCommentAuthorMIDs.v1"
+    private static let blocksGoodsCommentsKey = CommentFilterStorage.goods
+    private static let blocksPinnedLotteryCommentsKey = CommentFilterStorage.pinnedLottery
+    private static let blocksAtOnlyCommentsKey = CommentFilterStorage.atOnly
+    private static let blockedCommentAtLimitKey = CommentFilterStorage.atLimit
+    private static let blockedCommentKeywordsKey = CommentFilterStorage.keywords
+    private static let blockedCommentAuthorMIDsKey = CommentFilterStorage.authorMIDs
     private static let defaultCommentSortKey = CommentSort.storageKey
-    private static let defaultCommentReplySortKey = "cc.bili.comments.defaultReplySort.v1"
-    private static let commentBodyCollapseLineLimitKey = "cc.bili.comments.bodyCollapseLineLimit.v1"
+    private static let defaultCommentReplySortKey = CommentSort.replyStorageKey
+    private static let commentBodyCollapseLineLimitKey = CommentBodyDisplayPreference.storageKey
     private static let commentInlineReplyExpandThresholdKey = CommentInlineReplyExpandPolicy.storageKey
     private static let defaultCommentReplySheetViewModeKey = "cc.bili.comments.replySheetDefaultViewMode.v1"
     private static let blocksChargingVideosKey = CiliDynamicFilterStorage.charging
     private static let blockedDynamicKeywordsKey = CiliDynamicFilterStorage.keywords
-    private static let recommendMinimumDurationSecondsKey = "cc.bili.content.recommendMinimumDurationSeconds.v1"
-    private static let recommendMinimumViewCountKey = "cc.bili.content.recommendMinimumViewCount.v1"
-    private static let recommendMinimumLikeRatioPercentKey = "cc.bili.content.recommendMinimumLikeRatioPercent.v1"
-    private static let blockedRecommendKeywordsKey = "cc.bili.content.blockedRecommendKeywords.v1"
-    private static let appliesRecommendFiltersToRelatedVideosKey = "cc.bili.content.appliesRecommendFiltersToRelatedVideos.v1"
+    private static let recommendMinimumDurationSecondsKey = VideoRecommendationFilterStorage.minimumDuration
+    private static let recommendMinimumViewCountKey = VideoRecommendationFilterStorage.minimumViews
+    private static let recommendMinimumLikeRatioPercentKey = VideoRecommendationFilterStorage.minimumLikeRatio
+    private static let blockedRecommendKeywordsKey = VideoRecommendationFilterStorage.keywords
+    private static let appliesRecommendFiltersToRelatedVideosKey = VideoRecommendationFilterStorage.appliesToRelated
     private static let danmakuEnabledKey = "cc.bili.playback.danmakuEnabled.v1"
     private static let danmakuSettingsKey = "cc.bili.playback.danmakuSettings.v1"
     private static let danmakuSendStyleKey = "cc.bili.playback.danmakuSendStyle.v1"
@@ -440,13 +445,13 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let videoDetailNavigationLatencyDiagnosticsEnabledKey = "cc.bili.videoDetail.navigationLatencyDiagnosticsEnabled.v1"
     nonisolated static let playerControlEdgeScrimEnabledKey = "cc.bili.playback.controlEdgeScrimEnabled.v1"
     private static let showsVideoDetailNetworkDiagnosticsButtonKey = "cc.bili.videoDetail.showsNetworkDiagnosticsButton.v1"
-    nonisolated static let showsVideoDetailPinnedProgressBarKey = "cc.bili.videoDetail.showsPinnedProgressBar.v1"
-    nonisolated static let bottomProgressBarModeKey = "cc.bili.videoDetail.bottomProgressBarMode.v1"
+    nonisolated static let showsVideoDetailPinnedProgressBarKey = PlayerBottomProgressBarMode.legacyPinnedKey
+    nonisolated static let bottomProgressBarModeKey = PlayerBottomProgressBarMode.storageKey
     private static let portraitFeedControlsPinnedKey = "cc.bili.videoDetail.portraitFeedControlsPinned.v1"
     private static let legacyShowsPortraitInteractionCountsKey = "cc.bili.videoDetail.showsPortraitInteractionCounts.v1"
     private static let portraitFeedAutoAdvanceEnabledKey = "cc.bili.videoDetail.portraitFeedAutoAdvanceEnabled.v1"
     private static let portraitFeedVerticalOnlyEnabledKey = "cc.bili.videoDetail.portraitFeedVerticalOnlyEnabled.v1"
-    private static let videoDetailAutoplayEnabledKey = "cc.bili.videoDetail.autoplayEnabled.v1"
+    private static let videoDetailAutoplayEnabledKey = VideoPlaybackPreferenceStorage.autoplayEnabledKey
     private static let videoDetailLandscapeRotationAutoFullscreenEnabledKey = "cc.bili.videoDetail.landscapeRotationAutoFullscreenEnabled.v1"
     private static let videoDetailDefaultExpandDescriptionEnabledKey = CiliDetailPreferenceStorage.expandDescription
     private static let videoDetailSwipeTabSwitchEnabledKey = "cc.bili.videoDetail.swipeTabSwitchEnabled.v1"
@@ -455,16 +460,16 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let liveRoomPortraitDefaultStandardAspectEnabledKey =
         "cc.bili.live.portraitDefaultStandardAspectEnabled.v1"
     private static let videoDetailDefaultContentTabKey = CiliDetailPreferenceStorage.contentTab
-    private static let videoPlaybackOrderKey = "cc.bili.playback.videoPlaybackOrder.v1"
+    private static let videoPlaybackOrderKey = VideoPlaybackPreferenceStorage.playbackOrderKey
     private static let videoListenPlaybackOrderKey = "cc.bili.playback.videoListenPlaybackOrder.v1"
     private static let videoListenPlaylistSortOrderKey = "cc.bili.playback.videoListenPlaylistSortOrder.v1"
-    private static let videoSubtitlePreferenceKey = "cc.bili.playback.videoSubtitlePreference.v1"
+    private static let videoSubtitlePreferenceKey = VideoSubtitlePreference.storageKey
     private static let incognitoModeEnabledKey = CiliPrivacyStorage.incognito
     private static let guestModeEnabledKey = "cc.bili.privacy.guestModeEnabled.v1"
     private static let multiAccountExperimentEnabledKey = "cc.bili.account.multiAccountExperimentEnabled.v1"
     private static let dynamicCommentHitAreaVisualizationExperimentEnabledKey = "cc.bili.experimental.dynamicCommentHitAreaVisualization.v1"
-    private static let blockedHomeRecommendationUPNamesKey = "cc.bili.home.blockedUPNames.v1"
-    private static let blockedHomeRecommendationUPMIDsKey = "cc.bili.home.blockedUPMIDs.v1"
+    private static let blockedHomeRecommendationUPNamesKey = VideoRecommendationFilterStorage.blockedUPNames
+    private static let blockedHomeRecommendationUPMIDsKey = VideoRecommendationFilterStorage.blockedUPMIDs
     private static let videoDetailActionButtonStyleKey = "cc.bili.videoDetail.actionButtonStyle.v1"
     private static let showsVideoDetailActionCountsKey = CiliDetailPreferenceStorage.showsActionCounts
     private static let showsTabBarLabelsKey = "cc.bili.display.showsTabBarLabels.v1"
@@ -494,7 +499,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let dynamicFeedDefaultLayoutModeKey = "cc.bili.dynamic.feedLayoutMode.v1"
     private static let homeFeedLayoutKey = "cc.bili.home.feedLayout.v1"
     private static let homeVideoPlaybackModeKey = "cc.bili.home.videoPlaybackMode.v1"
-    private static let homeRecommendFeedSourcePreferenceKey = "cc.bili.home.recommendFeedSourcePreference.v1"
+    private static let homeRecommendFeedSourcePreferenceKey = HomeRecommendFeedSourcePreference.storageKey
     private static let portraitFeedStreamSourcePreferenceKey = "cc.bili.home.portraitFeedStreamSourcePreference.v1"
     private static let showsHotSearchesKey = "cc.bili.search.showsHotSearches.v1"
     private static let retiredExperimentKeys = [
@@ -573,9 +578,9 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         "cc.bili.dailyPicks.reminderMinute.v1",
         CommentInteractionSettings.limitsSheetMaxHeightKey,
     ]
-    static let supportedBlockedCommentAtLimits = [0, 1, 2, 3, 5, 10]
-    static let defaultCommentBodyCollapseLineLimit = 6
-    static let supportedCommentCollapseLineLimits = [0, 3, 4, 6, 8, 12]
+    static let supportedBlockedCommentAtLimits = CommentFilterStorage.supportedAtLimits
+    static let defaultCommentBodyCollapseLineLimit = CommentBodyDisplayPreference.defaultLineLimit
+    static let supportedCommentCollapseLineLimits = CommentBodyDisplayPreference.supportedLineLimits
     static let defaultCommentInlineReplyExpandThreshold = CommentInlineReplyExpandPolicy.defaultThreshold
     static let supportedCommentInlineReplyExpandThresholds = CommentInlineReplyExpandPolicy.supportedThresholds
     nonisolated static let defaultCommentReplySheetViewMode: CommentReplySheetViewMode = .tree
@@ -584,8 +589,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     nonisolated static let defaultPreferredLiveQuality = LiveStreamQuality.defaultPreferredQN
     nonisolated static let defaultCellularPreferredLiveQuality = LiveStreamQuality.defaultCellularPreferredQN
     nonisolated static let defaultAppTintColorHex = AppThemeTintColor.defaultHex
-    nonisolated static let defaultPlaybackStreamSourcePreference: PlaybackStreamSourcePreference = .app
-    nonisolated static let defaultHomeRecommendFeedSourcePreference: HomeRecommendFeedSourcePreference = .app
+    nonisolated static let defaultPlaybackStreamSourcePreference = PlaybackStreamSourcePreference.defaultValue
+    nonisolated static let defaultHomeRecommendFeedSourcePreference: HomeRecommendFeedSourcePreference = HomeRecommendFeedSourcePreference.defaultValue
     nonisolated static let defaultPortraitFeedStreamSourcePreference: PortraitFeedStreamSourcePreference = .story
     nonisolated static let defaultDynamicFeedLayoutMode: DynamicFeedLayoutMode = .uniformGrid
     nonisolated static let defaultHomeFeedLayout: HomeFeedLayout = .doubleColumn
@@ -606,35 +611,22 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             ?? defaultVideoDetailDefaultContentTab
     }
     nonisolated static let defaultPlaybackHistorySyncThresholdSeconds = BiliSharedHistoryPolicy.defaultPlaybackHistorySyncThresholdSeconds
-    nonisolated static let supportedPlaybackHistorySyncThresholdSeconds = [5, 10, 30]
+    nonisolated static let supportedPlaybackHistorySyncThresholdSeconds = BiliSharedHistoryPolicy.supportedThresholdSeconds
     nonisolated static let supportedVideoQualities = BiliVideoQuality.supportedQualities
     nonisolated static let supportedLiveQualities = LiveStreamQuality.supportedQualities
     nonisolated static let playbackCDNProbeRefreshIntervalRange: ClosedRange<Int> = 15...1440
     nonisolated static let defaultPlaybackCDNProbeRefreshIntervalMinutes = 1440
-    nonisolated static let supportedRecommendMinimumDurations = [0, 30, 60, 90, 120]
-    nonisolated static let supportedRecommendMinimumViews = [0, 50, 100, 500, 1000]
-    nonisolated static let supportedRecommendMinimumLikeRatios = [0, 1, 2, 3, 4]
+    nonisolated static let supportedRecommendMinimumDurations = VideoRecommendationFilterStorage.durations
+    nonisolated static let supportedRecommendMinimumViews = VideoRecommendationFilterStorage.views
+    nonisolated static let supportedRecommendMinimumLikeRatios = VideoRecommendationFilterStorage.likeRatios
     private static let maxStoredPlaybackProgressCount = 240
     private static let maxStoredPGCIdentityCount = 400
-    private struct LiveProbeSnapshotRecord {
-        let contextKey: String
-        let networkGeneration: UInt64
-        let accountScope: String
-        let settingsConfigToken: String
-        let monotonicCompletionID: UInt64
-        let snapshot: PlaybackCDNProbeSnapshot
-    }
     private let networkGenerationProvider: () -> UInt64
-    private var lastObservedNetworkGeneration: UInt64
     private var networkTransitionCancellable: AnyCancellable?
     private var playbackCDNProbeSessionScopeToken = "unbound"
-    private(set) var activeProbeHint: ActiveProbeHint?
-    private var liveProbeSnapshotRecord: LiveProbeSnapshotRecord?
-    private var nextProbeIssueID: UInt64 = 0
-    private var highestCommittedProbeID: UInt64 = 0
-    private var nextProbeCompletionID: UInt64 = 0
+    private var liveProbeOwner = SharedPlaybackCDNLiveProbeOwner()
+    var activeProbeHint: ActiveProbeHint? { liveProbeOwner.activeHint }
     private var playbackCDNProbeSnapshotsByContext: [String: PlaybackCDNProbeSnapshot] = [:]
-    private var playbackCDNProbeEpochGate = PlaybackCDNProbeEpochGate()
     private var playbackProgressByBVID: [String: StoredPlaybackProgress] = [:]
     private var pgcIdentityByBVID: [String: StoredPGCIdentity] = [:]
     private var sessionWatchedBVIDs = Set<String>()
@@ -704,7 +696,6 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     ) {
         self.userDefaults = userDefaults
         self.networkGenerationProvider = networkGenerationProvider
-        self.lastObservedNetworkGeneration = networkGenerationProvider()
         self.playbackProgressStorage = PlaybackProgressStorage(defaults: userDefaults,
             key: Self.playbackProgressByBVIDKey)
         self.videoCodecPreference = VideoCodecPreference.stored(in: userDefaults)
@@ -831,17 +822,15 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         prefersBackupAudioURL = PlaybackAudioURLPolicy.stored(in: userDefaults)
         blocksAdDynamics = readBool(Self.blocksAdDynamicsKey, default: true)
         blocksGoodsDynamics = readBool(Self.blocksGoodsDynamicsKey, default: true)
-        blocksGoodsComments = readBool(Self.blocksGoodsCommentsKey, default: true)
-        blocksPinnedLotteryComments = readBool(Self.blocksPinnedLotteryCommentsKey, default: false)
-        blocksAtOnlyComments = readBool(Self.blocksAtOnlyCommentsKey, default: false)
-        blockedCommentAtLimit = Self.normalizedRecommendFilterValue(
-            userDefaults.object(forKey: Self.blockedCommentAtLimitKey) as? Int,
-            supportedValues: Self.supportedBlockedCommentAtLimits)
-        blockedCommentKeywords = Self.normalizedKeywords(
-            userDefaults.stringArray(forKey: Self.blockedCommentKeywordsKey) ?? [])
-        blockedCommentAuthorMIDs = readMIDSet(Self.blockedCommentAuthorMIDsKey)
+        let commentFilter = CommentFilterStorage.stored(in: userDefaults)
+        blocksGoodsComments = commentFilter.blocksGoodsComments
+        blocksPinnedLotteryComments = commentFilter.blocksPinnedLotteryComments
+        blocksAtOnlyComments = commentFilter.blocksAtOnlyComments
+        blockedCommentAtLimit = commentFilter.blockedAtMentionLimit
+        blockedCommentKeywords = commentFilter.blockedKeywords
+        blockedCommentAuthorMIDs = commentFilter.blockedAuthorMIDs
         defaultCommentSort = readRaw(Self.defaultCommentSortKey, default: .hot)
-        defaultCommentReplySort = readRaw(Self.defaultCommentReplySortKey, default: .hot)
+        defaultCommentReplySort = CommentSort.readDefaultReply(userDefaults)
         commentBodyCollapseLineLimit = Self.normalizedCommentCollapseLineLimit(
             userDefaults.object(forKey: Self.commentBodyCollapseLineLimitKey) as? Int)
         commentInlineReplyExpandThreshold = CommentInlineReplyExpandPolicy.normalizedThreshold(
@@ -907,25 +896,14 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         showsVideoDetailNetworkDiagnosticsButton = readBool(
             Self.showsVideoDetailNetworkDiagnosticsButtonKey, default: false)
         showsVideoDetailPinnedProgressBar = readBool(Self.showsVideoDetailPinnedProgressBarKey, default: false)
-        if let rawMode = userDefaults.string(forKey: Self.bottomProgressBarModeKey),
-            let parsedMode = PlayerBottomProgressBarMode(rawValue: rawMode)
-        {
-            bottomProgressBarMode = parsedMode
-        } else if let legacyPinned = Self.boolValue(
-            forKey: Self.showsVideoDetailPinnedProgressBarKey, in: userDefaults)
-        {
-            bottomProgressBarMode = legacyPinned ? .always : .never
-        } else {
-            bottomProgressBarMode = .inlineOnly
-        }
+        bottomProgressBarMode = PlayerBottomProgressBarMode.readStored(in: userDefaults)
         portraitFeedControlsPinned = readBool(
             Self.portraitFeedControlsPinnedKey, default: Self.defaultPortraitFeedControlsPinned)
         portraitFeedAutoAdvanceEnabled = readBool(
             Self.portraitFeedAutoAdvanceEnabledKey, default: Self.defaultPortraitFeedAutoAdvanceEnabled)
         portraitFeedVerticalOnlyEnabled = readBool(
             Self.portraitFeedVerticalOnlyEnabledKey, default: Self.defaultPortraitFeedVerticalOnlyEnabled)
-        videoDetailAutoplayEnabled = Self.boolValue(forKey: Self.videoDetailAutoplayEnabledKey,
-            in: userDefaults) ?? true
+        videoDetailAutoplayEnabled = VideoPlaybackPreferenceStorage.autoplayEnabled(in: userDefaults)
         videoDetailLandscapeRotationAutoFullscreenEnabled = Self.boolValue(
             forKey: Self.videoDetailLandscapeRotationAutoFullscreenEnabledKey, in: userDefaults)
             ?? Self.defaultVideoDetailLandscapeRotationAutoFullscreenEnabled
@@ -942,10 +920,10 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             forKey: Self.liveRoomPortraitDefaultStandardAspectEnabledKey, in: userDefaults)
             ?? Self.defaultLiveRoomPortraitDefaultStandardAspectEnabled
         videoDetailDefaultContentTab = Self.storedVideoDetailDefaultContentTab(in: userDefaults)
-        videoPlaybackOrder = readRaw(Self.videoPlaybackOrderKey, default: .pause)
+        videoPlaybackOrder = VideoPlaybackPreferenceStorage.playbackOrder(in: userDefaults)
         videoListenPlaybackOrder = readRaw(Self.videoListenPlaybackOrderKey, default: .sequential)
         videoListenPlaylistSortOrder = readRaw(Self.videoListenPlaylistSortOrderKey, default: .normal)
-        videoSubtitlePreference = readRaw(Self.videoSubtitlePreferenceKey, default: .off)
+        videoSubtitlePreference = VideoSubtitlePreference.readStored(in:userDefaults)
         incognitoModeEnabled = readBool(Self.incognitoModeEnabledKey, default: false)
         guestModeEnabled = readBool(Self.guestModeEnabledKey, default: false)
         dynamicCommentHitAreaVisualizationExperimentEnabled = readBool(
@@ -1309,218 +1287,50 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         invalidateActiveProbeHintAndEpoch()
     }
     func handlePlaybackNetworkTransition() {
-        lastObservedNetworkGeneration = currentNetworkGeneration()
         invalidateActiveProbeHintAndEpoch()
         let currentSnapshot = playbackCDNProbeSnapshotsByContext[currentPlaybackCDNProbeContextKey]
         if playbackCDNProbeSnapshot != currentSnapshot { playbackCDNProbeSnapshot = currentSnapshot }
     }
+    private var currentLiveProbeContext: SharedPlaybackCDNLiveProbeOwner.Context {
+        .init(scope: currentRouteHealthScope(), accountScope: currentPlaybackCDNProbeAccountScope,
+            settingsConfigToken: currentPlaybackCDNProbeSettingsConfigToken,
+            usesAutomaticCDN: playbackCDNPreference == .automatic)
+    }
     func activePlaybackCDNProbeHint(now: Date = Date()) -> ActiveProbeHint? {
-        invalidateActiveProbeHintIfContextChanged()
-        guard let hint = activeProbeHint,
-              hint.matches(
-                contextKey: currentPlaybackCDNProbeContextKey,
-                networkGeneration: currentNetworkGeneration(),
-                accountScope: currentPlaybackCDNProbeAccountScope,
-                settingsConfigToken: currentPlaybackCDNProbeSettingsConfigToken),
-              hint.isVerifiedRealURL,
-              hint.isFresh(at: now, freshnessInterval: playbackCDNProbeRefreshInterval)
-        else { return nil }
-        return hint
+        let context = currentLiveProbeContext, interval = playbackCDNProbeRefreshInterval
+        return liveProbeOwner.verifiedHint(context:context,now:now,freshnessInterval:interval)
     }
-    /// Read-only live in-memory probe hint strictly for MPV `.automatic` declared-only route selection.
-    /// Persisted `class|family` snapshots are historical/display-only and are never promoted here.
     func automaticPlaybackCDNHostHint(now: Date = Date()) -> MPVDeclaredAutoHostHint {
-        invalidateActiveProbeHintIfContextChanged()
-        guard let hint = activeProbeHint else {
-            return .none
-        }
-        let resolved = hint.declaredAutoHostHint(
-            now: now, freshnessInterval: playbackCDNProbeRefreshInterval)
-        guard resolved.isFresh, resolved.isVerifiedRealURL, let pref = resolved.preference else {
-            return resolved
-        }
-        if let host = pref.host,
-           PlaybackCDNRouteHealthStore.shared.hasDegradedServingEvidence(
-            host: host, scope: currentRouteHealthScope(), now: now)
-        {
-            return MPVDeclaredAutoHostHint(
-                preference: nil, isFresh: true, ageSeconds: resolved.ageSeconds, isVerifiedRealURL: true)
-        }
-        return resolved
+        let context = currentLiveProbeContext, interval = playbackCDNProbeRefreshInterval
+        return liveProbeOwner.automaticHint(context:context,now:now,freshnessInterval:interval)
     }
-    /// Returns lowercased hosts that failed a real-URL probe in the current live network context.
-    /// Persisted historical snapshots are excluded; invalidated whenever networkGeneration or context changes.
     func liveFailedRealProbeHosts(now: Date = Date()) -> Set<String> {
-        invalidateActiveProbeHintIfContextChanged()
-        guard let live = liveProbeSnapshotRecord,
-              !live.snapshot.isExpired(now: now, freshnessInterval: playbackCDNProbeRefreshInterval)
-        else { return [] }
-        var hosts = Set<String>()
-        for result in live.snapshot.results
-        where result.probeMode == .realPlaybackURL && result.isHostLevelTransportFailure {
-            if let probed = result.probedHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               !probed.isEmpty
-            {
-                hosts.insert(probed)
-            }
-            if !result.hostWasRewritten,
-               let prefHost = result.preference.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               !prefHost.isEmpty
-            {
-                hosts.insert(prefHost)
-            }
-        }
-        return hosts
+        let context = currentLiveProbeContext, interval = playbackCDNProbeRefreshInterval
+        return liveProbeOwner.failedHosts(context:context,now:now,freshnessInterval:interval)
     }
-    /// Returns lowercased verified live-healthy Bilibili UPOS mirror hosts (`upos-*.bilivideo.com`)
-    /// from the fresh in-memory real-URL probe snapshot for the current network context (fastest first).
-    /// Persisted historical snapshots and weak/bare-host probes are strictly excluded.
     func liveHealthyRealProbeUPOSHosts(now: Date = Date()) -> [String] {
-        invalidateActiveProbeHintIfContextChanged()
-        guard let live = liveProbeSnapshotRecord,
-              !live.snapshot.isExpired(now: now, freshnessInterval: playbackCDNProbeRefreshInterval)
-        else { return [] }
-        let failed = liveFailedRealProbeHosts(now: now)
-        let scope = currentRouteHealthScope()
-        var bestLatencyByHost: [String: Int] = [:]
-        for result in live.snapshot.results
-        where result.probeMode == .realPlaybackURL
-            && result.didSucceed
-            && !result.isWeakReference
-            && result.isCandidateCompatible
-        {
-            let verifiedAge = now.timeIntervalSince(result.verifiedAt ?? live.snapshot.probedAt)
-            guard verifiedAge >= -120, verifiedAge < playbackCDNProbeRefreshInterval else { continue }
-            guard let host = result.probedHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil
-                    ?? result.preference.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil,
-                  MPVDeclaredAutoRoutePlan.isEligibleUPOSMirrorHost(host),
-                  !failed.contains(host),
-                  !PlaybackCDNRouteHealthStore.shared.hasDegradedServingEvidence(host: host, scope: scope, now: now)
-            else { continue }
-            let latency = result.elapsedMilliseconds ?? Int.max
-            if let existing = bestLatencyByHost[host], existing <= latency { continue }
-            bestLatencyByHost[host] = latency
-        }
-        return bestLatencyByHost.sorted { lhs, rhs in
-            if lhs.value != rhs.value { return lhs.value < rhs.value }
-            return lhs.key < rhs.key
-        }.map(\.key)
+        let context = currentLiveProbeContext, interval = playbackCDNProbeRefreshInterval
+        return liveProbeOwner.healthyRealUPOSHosts(context:context,now:now,freshnessInterval:interval)
     }
-    /// Combines fresh live real-URL probe healthy UPOS hosts (first) with live trusted healthy
-    /// `PlaybackCDNRouteHealthStore` UPOS hosts on the current scope, excluding any failed hosts.
     func liveHealthyUPOSRescueHosts(now: Date = Date()) -> [String] {
-        let failed = liveFailedRealProbeHosts(now: now)
-        let scope = currentRouteHealthScope()
-        var ordered = liveHealthyRealProbeUPOSHosts(now: now)
-        var seen = Set(ordered)
-        for host in PlaybackCDNRouteHealthStore.shared.trustedHealthyUPOSHosts(scope: scope, now: now)
-        where !failed.contains(host) && seen.insert(host).inserted {
-            ordered.append(host)
-        }
-        return ordered
+        let context = currentLiveProbeContext, interval = playbackCDNProbeRefreshInterval
+        return liveProbeOwner.healthyUPOSRescueHosts(context:context,now:now,freshnessInterval:interval)
     }
     func beginPlaybackCDNProbeAttempt() -> PlaybackCDNProbeAttemptToken {
-        invalidateActiveProbeHintIfContextChanged()
-        let contextKey = currentPlaybackCDNProbeContextKey
-        let generation = currentNetworkGeneration()
-        let accountScope = currentPlaybackCDNProbeAccountScope
-        let settingsToken = currentPlaybackCDNProbeSettingsConfigToken
-        let context = playbackCDNProbeEpochGate.makeContext(
-            contextKey: contextKey,
-            networkGeneration: generation)
-        let issueID = allocateProbeIssueID()
-        return PlaybackCDNProbeAttemptToken(
-            context: context,
-            capturedContextKey: contextKey,
-            networkGeneration: generation,
-            accountScope: accountScope,
-            settingsConfigToken: settingsToken,
-            monotonicIssueID: issueID)
+        let context = currentLiveProbeContext
+        return liveProbeOwner.begin(context)
     }
     func isPlaybackCDNProbeAttemptCurrent(_ token: PlaybackCDNProbeAttemptToken) -> Bool {
-        invalidateActiveProbeHintIfContextChanged()
-        let contextKey = currentPlaybackCDNProbeContextKey
-        let generation = currentNetworkGeneration()
-        let accountScope = currentPlaybackCDNProbeAccountScope
-        let settingsToken = currentPlaybackCDNProbeSettingsConfigToken
-        return playbackCDNProbeEpochGate.accepts(
-            token.context,
-            currentContextKey: contextKey,
-            currentNetworkGeneration: generation)
-            && token.capturedContextKey == contextKey
-            && token.networkGeneration == generation
-            && token.accountScope == accountScope
-            && token.settingsConfigToken == settingsToken
-            && token.monotonicIssueID > highestCommittedProbeID
+        let context = currentLiveProbeContext
+        return liveProbeOwner.isCurrent(token,context:context)
     }
     @discardableResult
-    func commitPlaybackCDNProbeSnapshot(
-        _ snapshot: PlaybackCDNProbeSnapshot?,
-        displaySnapshot: PlaybackCDNProbeSnapshot? = nil,
-        token: PlaybackCDNProbeAttemptToken
-    ) -> Bool {
-        guard isPlaybackCDNProbeAttemptCurrent(token) else { return false }
-        return applyPlaybackCDNProbeSnapshot(
-            snapshot,
-            displaySnapshot: displaySnapshot,
-            contextKey: token.capturedContextKey,
-            networkGeneration: token.networkGeneration,
-            accountScope: token.accountScope,
-            settingsConfigToken: token.settingsConfigToken,
-            issueID: token.monotonicIssueID)
-    }
-    private func applyPlaybackCDNProbeSnapshot(
-        _ snapshot: PlaybackCDNProbeSnapshot?,
-        displaySnapshot: PlaybackCDNProbeSnapshot? = nil,
-        contextKey: String,
-        networkGeneration: UInt64,
-        accountScope: String,
-        settingsConfigToken: String,
-        issueID: UInt64
-    ) -> Bool {
-        guard issueID > highestCommittedProbeID else { return false }
-        highestCommittedProbeID = issueID
-        // Never stabilize a live probe completion against disk-rehydrated historical snapshots.
-        let previousLiveSnapshot: PlaybackCDNProbeSnapshot?
-        if let existing = liveProbeSnapshotRecord,
-           existing.contextKey == contextKey,
-           existing.networkGeneration == networkGeneration,
-           existing.accountScope == accountScope,
-           existing.settingsConfigToken == settingsConfigToken
-        {
-            previousLiveSnapshot = existing.snapshot
-        } else {
-            previousLiveSnapshot = nil
-        }
-        let stabilizedRaw = playbackCDNPreference == .automatic
-            ? snapshot?.stabilizedRecommendation(previous: previousLiveSnapshot)
-            : snapshot
-        if let stabilizedRaw {
-            nextProbeCompletionID &+= 1
-            let completionID = nextProbeCompletionID
-            liveProbeSnapshotRecord = LiveProbeSnapshotRecord(
-                contextKey: contextKey,
-                networkGeneration: networkGeneration,
-                accountScope: accountScope,
-                settingsConfigToken: settingsConfigToken,
-                monotonicCompletionID: completionID,
-                snapshot: stabilizedRaw)
-            if let nextHint = makeActiveProbeHint(
-                from: stabilizedRaw,
-                contextKey: contextKey,
-                networkGeneration: networkGeneration,
-                accountScope: accountScope,
-                settingsConfigToken: settingsConfigToken,
-                completionID: completionID)
-            {
-                activeProbeHint = nextHint
-            } else if stabilizedRaw.results.contains(where: { $0.probeMode == .realPlaybackURL }) {
-                activeProbeHint = nil
-            }
-        } else {
-            liveProbeSnapshotRecord = nil
-            activeProbeHint = nil
-        }
+    func commitPlaybackCDNProbeSnapshot(_ snapshot: PlaybackCDNProbeSnapshot?,
+        displaySnapshot: PlaybackCDNProbeSnapshot? = nil, token: PlaybackCDNProbeAttemptToken) -> Bool {
+        let context = currentLiveProbeContext
+        guard let result = liveProbeOwner.commit(snapshot,token:token,context:context) else{return false}
+        let stabilizedRaw = result.snapshot
+        let contextKey = token.capturedContextKey
         let persistedSnapshot = snapshot == nil ? nil : (displaySnapshot ?? stabilizedRaw)
         playbackCDNProbeSnapshot = persistedSnapshot
         playbackCDNProbeSnapshotsByContext[contextKey] = persistedSnapshot
@@ -1544,38 +1354,6 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         }
         return true
     }
-    private func makeActiveProbeHint(
-        from snapshot: PlaybackCDNProbeSnapshot,
-        contextKey: String,
-        networkGeneration: UInt64,
-        accountScope: String,
-        settingsConfigToken: String,
-        completionID: UInt64
-    ) -> ActiveProbeHint? {
-        let verifiedRealURLResults = snapshot.actionableResults.filter {
-            $0.probeMode == .realPlaybackURL && $0.preference.isManualHost
-        }
-        guard !verifiedRealURLResults.isEmpty else { return nil }
-        let winningResult: PlaybackCDNProbeResult?
-        if let recommended = snapshot.recommendedPreference,
-           let matched = verifiedRealURLResults.first(where: { $0.preference == recommended })
-        {
-            winningResult = matched
-        } else {
-            winningResult = verifiedRealURLResults.first
-        }
-        guard let result = winningResult else { return nil }
-        let effectiveProbedAt = result.verifiedAt ?? snapshot.probedAt
-        return ActiveProbeHint(
-            capturedContextKey: contextKey,
-            networkGeneration: networkGeneration,
-            accountScope: accountScope,
-            settingsConfigToken: settingsConfigToken,
-            monotonicCompletionID: completionID,
-            probedAt: effectiveProbedAt,
-            preference: result.preference,
-            isVerifiedRealURL: true)
-    }
     private func currentNetworkGeneration() -> UInt64 {
         networkGenerationProvider()
     }
@@ -1585,46 +1363,11 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             protocolFamily: playbackNetworkAddressFamilyPreference.rawValue,
             networkGeneration: currentNetworkGeneration())
     }
-    private func allocateProbeIssueID() -> UInt64 {
-        nextProbeIssueID &+= 1
-        return nextProbeIssueID
-    }
     private func invalidateActiveProbeHintIfContextChanged() {
-        let generation = currentNetworkGeneration()
-        let contextKey = currentPlaybackCDNProbeContextKey
-        let accountScope = currentPlaybackCDNProbeAccountScope
-        let settingsToken = currentPlaybackCDNProbeSettingsConfigToken
-        var changed = false
-        if lastObservedNetworkGeneration != generation {
-            lastObservedNetworkGeneration = generation
-            changed = true
-        }
-        if let hint = activeProbeHint,
-           !hint.matches(
-            contextKey: contextKey,
-            networkGeneration: generation,
-            accountScope: accountScope,
-            settingsConfigToken: settingsToken)
-        {
-            changed = true
-        }
-        if let live = liveProbeSnapshotRecord,
-           live.contextKey != contextKey
-               || live.networkGeneration != generation
-               || live.accountScope != accountScope
-               || live.settingsConfigToken != settingsToken
-        {
-            changed = true
-        }
-        if changed {
-            invalidateActiveProbeHintAndEpoch()
-        }
+        let context = currentLiveProbeContext
+        liveProbeOwner.synchronize(context)
     }
-    private func invalidateActiveProbeHintAndEpoch() {
-        playbackCDNProbeEpochGate.noteNetworkContextChange()
-        activeProbeHint = nil
-        liveProbeSnapshotRecord = nil
-    }
+    private func invalidateActiveProbeHintAndEpoch() { liveProbeOwner.invalidate() }
     func syncPlaybackCDNProbeSnapshotForCurrentContext() {
         invalidateActiveProbeHintIfContextChanged()
         let currentSnapshot = playbackCDNProbeSnapshotsByContext[currentPlaybackCDNProbeContextKey]
@@ -2343,8 +2086,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         CiliPlaybackPreferenceStorage.normalizedDefaultRate(rate)
     }
     private static func normalizedPlaybackHistorySyncThresholdSeconds(_ seconds: Int) -> Int {
-        supportedPlaybackHistorySyncThresholdSeconds.contains(seconds)
-            ? seconds : defaultPlaybackHistorySyncThresholdSeconds
+        BiliSharedHistoryPolicy.normalizedThreshold(seconds)
     }
     private static func normalizedVideoQuality(_ quality: Int?) -> Int? {
         SharedPlaybackQualityPreference.normalized(quality)
@@ -2373,10 +2115,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         CiliKeywordPreferencePolicy.normalized(keywords)
     }
     private static func normalizedCommentCollapseLineLimit(_ value: Int?) -> Int {
-        guard let value, supportedCommentCollapseLineLimits.contains(value) else {
-            return defaultCommentBodyCollapseLineLimit
-        }
-        return value
+        CommentBodyDisplayPreference.normalized(value)
     }
     private static func normalizedRecommendFilterValue(_ value: Int?, supportedValues: [Int]) -> Int {
         guard let value, supportedValues.contains(value) else { return supportedValues.first ?? 0 }

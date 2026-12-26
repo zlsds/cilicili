@@ -102,7 +102,7 @@ struct MacDetailAvatar: View {
     }
 
     var body: some View {
-        AsyncImage(url: url) { phase in
+        MacPublicMediaImage(url: url, pixelLimit: 240) { phase in
             if let image = phase.image {
                 image.resizable().scaledToFit()
             } else {
@@ -164,7 +164,7 @@ struct MacVideoActions: View {
     }
 
     @Environment(\.colorScheme) private var colorScheme
-    @AppStorage(CiliDetailPreferenceStorage.showsActionCounts) private var showsCounts = true
+    @AppStorage(CiliDetailPreferenceStorage.showsActionCounts) private var showsCounts = CiliDetailPreferenceStorage.defaultShowsActionCounts
     @State private var relation: VideoInteractionState?
     @State private var baseline: VideoInteractionState?
     @State private var issue: String?

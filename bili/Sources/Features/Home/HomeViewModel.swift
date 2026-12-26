@@ -131,9 +131,15 @@ private enum RecommendationUndoRecord {
     }
     func filteredIncomingVideos(_ incomingVideos: [VideoItem], for targetMode: HomeFeedMode) -> [VideoItem] {
         guard targetMode == .recommend else { return incomingVideos }
-        return HomeRecommendationFeedbackPolicy.filtered(
-            incomingVideos, blockedMIDs: libraryStore.blockedHomeRecommendationUPMIDs
-        ).filter { !hiddenRecommendationIDs.contains($0.id) }
+        return pageCoordinator.filterFeedRecommendations(incomingVideos)
+            .filter { !hiddenRecommendationIDs.contains($0.id) }
+    }
+    private func filteredSnapshot(_ snapshot:HomeFeedSnapshotRestore,for mode:HomeFeedMode)->HomeFeedSnapshotRestore{
+        let videos=filteredIncomingVideos(snapshot.videos,for:mode)
+        let marker=snapshot.lastSeenMarkerIndex.map{
+            filteredIncomingVideos(Array(snapshot.videos.prefix(max(0,$0))),for:mode).count
+        }
+        return .init(videos:videos,lastSeenMarkerIndex:marker)
     }
     func updateLastSeenMarkerIndex(_ index: Int?) {
         let resolved = (index != nil && index! > 0 && index! < videos.count) ? index : nil
@@ -176,10 +182,9 @@ private enum RecommendationUndoRecord {
             var resolvedRestore: HomeFeedSnapshotRestore?
             var consumedStandby = false
             if let coldStart {
-                let filtered = self.filteredIncomingVideos(coldStart.restore.videos, for: requestedMode)
-                if !filtered.isEmpty {
-                    resolvedRestore = HomeFeedSnapshotRestore(
-                        videos: filtered, lastSeenMarkerIndex: coldStart.restore.lastSeenMarkerIndex)
+                let filtered = self.filteredSnapshot(coldStart.restore,for:requestedMode)
+                if !filtered.videos.isEmpty {
+                    resolvedRestore = filtered
                     consumedStandby = coldStart.isFromNextLaunchStandby
                 } else if coldStart.isFromNextLaunchStandby {
                     snapshotCoordinator.clearNextLaunchStandby(mode: requestedMode)
@@ -187,10 +192,9 @@ private enum RecommendationUndoRecord {
                         !Task.isCancelled, revision == self.requestRevision,
                         self.mode == requestedMode, self.videos.isEmpty
                     {
-                        let filteredFallback = self.filteredIncomingVideos(fallback.videos, for: requestedMode)
-                        if !filteredFallback.isEmpty {
-                            resolvedRestore = HomeFeedSnapshotRestore(
-                                videos: filteredFallback, lastSeenMarkerIndex: fallback.lastSeenMarkerIndex)
+                        let filteredFallback=self.filteredSnapshot(fallback,for:requestedMode)
+                        if !filteredFallback.videos.isEmpty {
+                            resolvedRestore=filteredFallback
                         }
                     }
                 }
@@ -472,12 +476,14 @@ private enum RecommendationUndoRecord {
         guard let snapshot = await snapshotCoordinator.load(mode: requestedMode), !Task.isCancelled,
             revision == requestRevision, mode == requestedMode, videos.isEmpty, !snapshot.videos.isEmpty
         else { return }
-        updateFeed(snapshot.videos)
-        updateLastSeenMarkerIndex(snapshot.lastSeenMarkerIndex)
+        let filtered=filteredSnapshot(snapshot,for:requestedMode)
+        guard !filtered.videos.isEmpty else{return}
+        updateFeed(filtered.videos)
+        updateLastSeenMarkerIndex(filtered.lastSeenMarkerIndex)
         state = .loaded
         Task { await ResourceLoadingForegroundPriorityGate.shared.beginFirstScreenPriorityWindow(for: .home) }
-        mediaPreloadCoordinator.scheduleImagePrefetch(for: snapshot.videos)
-        scheduleRecommendMetadataHydration(for: snapshot.videos, revision: revision, reason: "restore")
+        mediaPreloadCoordinator.scheduleImagePrefetch(for: filtered.videos)
+        scheduleRecommendMetadataHydration(for: filtered.videos, revision: revision, reason: "restore")
     }
     func performRecommendationFeedback(
         video: VideoItem, kind: RecommendationFeedbackKind, reason: RecommendationFeedbackReason

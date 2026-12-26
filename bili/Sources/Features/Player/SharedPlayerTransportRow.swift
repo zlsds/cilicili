@@ -120,6 +120,7 @@ struct PlayerFullscreenToggleOverride {
 
 
 struct SharedVideoTransportControls<Leading: View, Trailing: View, Center: View>: View {
+    @Environment(\.playerShelfHidesOtherTransportActions) private var shelfHidesOtherActions
     let metrics: PlayerNativeControlMetrics
     let spacing: CGFloat
     var yieldsWidth = false
@@ -142,6 +143,7 @@ struct SharedVideoTransportControls<Leading: View, Trailing: View, Center: View>
                 PlayerNativeGlassIconButton(systemName: isPlaying ? "pause.fill" : "play.fill",
                     accessibilityLabel: isPlaying ? "暂停" : "播放", accessibilityIdentifier: "ui.player.playback.toggle",
                     usesSymbolReplaceTransition: true, metrics: metrics, action: togglePlay).disabled(!allowsPlay)
+                    .opacity(shelfHidesOtherActions ? 0 : 1).allowsHitTesting(!shelfHidesOtherActions).accessibilityHidden(shelfHidesOtherActions)
             }
             leading()
         } trailing: {
@@ -152,8 +154,9 @@ struct SharedVideoTransportControls<Leading: View, Trailing: View, Center: View>
                     accessibilityLabel: fullscreenOverride?.accessibilityLabel ?? (isFullscreen ? "退出全屏" : "全屏"),
                     accessibilityIdentifier: fullscreenOverride?.accessibilityIdentifier ?? "ui.player.fullscreen.toggle",
                     metrics: metrics, action: fullscreenOverride?.action ?? toggleFullscreen)
+                    .opacity(shelfHidesOtherActions ? 0 : 1).allowsHitTesting(!shelfHidesOtherActions).accessibilityHidden(shelfHidesOtherActions)
             }
-        } center: { center() }
+        } center: { center().opacity(shelfHidesOtherActions ? 0 : 1).allowsHitTesting(!shelfHidesOtherActions).accessibilityHidden(shelfHidesOtherActions) }
     }
 }
 

@@ -21,19 +21,3 @@ nonisolated enum DailyPicksPreloadLifecycle {
         requestedOwner == nil || candidateOwner == requestedOwner
     }
 }
-
-// Admission budget, not cache state. Pausing a retained page never refunds admitted work.
-nonisolated struct StableVisiblePreloadBudget {
-    static let dwellNanoseconds: UInt64 = 350_000_000
-    private static let limit = 5
-    private var attempted = Set<String>()
-    func canRecord(_ bvid: String) -> Bool { attempted.count < Self.limit && !attempted.contains(bvid) }
-    @discardableResult mutating func record(_ bvid: String) -> Bool {
-        guard canRecord(bvid) else { return false }
-        attempted.insert(bvid)
-        return true
-    }
-    mutating func invalidate(resetsBudget: Bool) {
-        if resetsBudget { attempted.removeAll() }
-    }
-}

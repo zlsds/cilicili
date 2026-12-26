@@ -61,8 +61,8 @@ nonisolated enum MacPersistedWBIKeyStore {
     }
 }
 
-/// Transparent, deterministic Top-1 visible/hover/press preload ranker for Mac Home and Dynamic feeds.
-/// Reuses mobile `StartupSpeculationPolicy` and `StartupMediaPrefetchBudgetPolicy` without black-box heuristics.
+/// Native geometry adapter for passive visible candidates. Pointer hover/press
+/// are explicit input edges; the shared mobile admission budget owns dwell.
 nonisolated struct MacFeedPreloadCandidate: Equatable, Sendable {
     let bvid: String
     let visibleRatio: Double
@@ -71,8 +71,6 @@ nonisolated struct MacFeedPreloadCandidate: Equatable, Sendable {
     /// Signed vertical offset relative to viewport center (`> 0` below center, `< 0` above center).
     let signedCenterOffsetNormalized: Double
     let firstVisibleAt: TimeInterval
-    let isHovered: Bool
-    let isPressed: Bool
 }
 
 nonisolated struct MacFeedPreloadScrollState: Equatable, Sendable {
@@ -85,9 +83,7 @@ nonisolated struct MacFeedPreloadScrollState: Equatable, Sendable {
 
 nonisolated struct MacFeedPreloadSelection: Equatable, Sendable {
     let bvid: String
-    let intent: PlaybackEntryIntent
     let score: Double
-    let reason: String
 }
 
 nonisolated enum MacFeedPreloadRanker {
@@ -102,31 +98,10 @@ nonisolated enum MacFeedPreloadRanker {
     ) -> MacFeedPreloadSelection? {
         guard !candidates.isEmpty else { return nil }
 
-        // 1. Explicit press always wins immediately (matches mobile TouchDown priority).
-        if let pressed = candidates.first(where: \.isPressed) {
-            return MacFeedPreloadSelection(
-                bvid: pressed.bvid,
-                intent: .pressedCandidate,
-                score: 10_000,
-                reason: "pressed")
-        }
+        // Pause speculative visible selection during fast scrolling.
+        guard abs(scrollState.velocityPointsPerSecond) <= maximumScrollVelocityPointsPerSecond else { return nil }
 
-        // 2. Hover beats passive visible cards when scroll is not actively flinging.
-        let isFastScrolling = abs(scrollState.velocityPointsPerSecond) > maximumScrollVelocityPointsPerSecond
-        if !isFastScrolling, let hovered = candidates.first(where: \.isHovered) {
-            let dwell = max(0, now - hovered.firstVisibleAt)
-            return MacFeedPreloadSelection(
-                bvid: hovered.bvid,
-                intent: .visibleCandidate,
-                score: 5_000 + min(dwell, 5.0),
-                reason: "hover")
-        }
-
-        // 3. During fast scrolling, pause speculative visible selection to avoid churn.
-        guard !isFastScrolling else { return nil }
-
-        // 4. Transparent linear score for stably visible viewport cards:
-        //    closer to viewport center + slight look-ahead in scroll direction + bounded dwell stability.
+        // Closer to the viewport center, with a small look-ahead and bounded dwell bonus.
         var best: MacFeedPreloadSelection?
         for candidate in candidates {
             guard candidate.visibleRatio >= minimumVisibleRatio else { continue }
@@ -150,9 +125,7 @@ nonisolated enum MacFeedPreloadRanker {
             {
                 best = MacFeedPreloadSelection(
                     bvid: candidate.bvid,
-                    intent: .visibleCandidate,
-                    score: totalScore,
-                    reason: "visibleTop1")
+                    score: totalScore)
             }
         }
         return best

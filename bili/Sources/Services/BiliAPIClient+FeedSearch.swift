@@ -82,7 +82,7 @@ nonisolated private struct LiveStreamAttemptOutcome {
 }
 
 extension BiliAPIClient {
-    private static let appRecommendProfiles: [BiliAppSigner.Profile] = [.androidHD, .androidPhone]
+    private static let appRecommendProfiles = BiliAppRecommendRequestPolicy.profiles
     private static let appStoryRecommendProfiles: [BiliAppSigner.Profile] = [.androidPhone, .androidHD]
     private static let primaryAppRecommendProfile: BiliAppSigner.Profile = .androidHD
     private static let recommendLogger = Logger(subsystem: "cc.bili", category: "HomeRecommend")
@@ -205,6 +205,7 @@ extension BiliAPIClient {
                     )
                     fallbackContext = RecommendFallbackContext(fromSource: .app, reason: "app-empty", errorMessage: nil)
                 } catch {
+                    guard BiliAppRecommendRequestPolicy.mayFallback(after:error) else{throw error}
                     Self.recommendLogger.error(
                         "source=app fallback=web reason=error primaryProfile=\(Self.primaryAppRecommendProfile.displayName, privacy: .public) freshIndex=\(freshIndex, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
                     )
@@ -242,7 +243,8 @@ extension BiliAPIClient {
     private func fetchWebRecommendFeed(freshIndex: Int, limit: Int?, fallbackContext: RecommendFallbackContext? = nil)
         async throws -> [VideoItem] {
         let context = await homeRecommendRequestContext()
-        let cookieHeader = context.guestModeEnabled ? context.anonymousCookieHeader : context.cookieHeader
+        let cookieHeader=BiliAppRecommendRequestPolicy.credentials(cookie:context.cookieHeader,
+            anonymousCookie:context.anonymousCookieHeader,accessKey:nil,guestMode:context.guestModeEnabled).cookie
         let authDiagnostics = Self.recommendAuthDiagnostics(
             cookieHeader: cookieHeader, accessKey: nil, isLoggedIn: context.isLoggedIn,
             guestModeEnabled: context.guestModeEnabled)
@@ -293,8 +295,9 @@ extension BiliAPIClient {
         async throws -> [VideoItem]
     {
         let context = await homeRecommendRequestContext()
-        let cookieHeader = context.guestModeEnabled ? context.anonymousCookieHeader : context.cookieHeader
-        let accessKey = context.guestModeEnabled ? nil : context.appAccessKey
+        let credentials=BiliAppRecommendRequestPolicy.credentials(cookie:context.cookieHeader,
+            anonymousCookie:context.anonymousCookieHeader,accessKey:context.appAccessKey,guestMode:context.guestModeEnabled)
+        let cookieHeader=credentials.cookie,accessKey=credentials.accessKey
         let authDiagnostics = Self.recommendAuthDiagnostics(
             cookieHeader: cookieHeader, accessKey: accessKey, isLoggedIn: context.isLoggedIn,
             guestModeEnabled: context.guestModeEnabled)
@@ -316,6 +319,7 @@ extension BiliAPIClient {
                     "source=app profileFallback reason=empty from=\(profile.displayName, privacy: .public) idx=\(requestedIndex, privacy: .public)"
                 )
             } catch {
+                guard BiliAppRecommendRequestPolicy.mayFallback(after:error) else{throw error}
                 lastError = error
                 Self.recommendLogger.error(
                     "source=app profileFallback reason=error from=\(profile.displayName, privacy: .public) idx=\(requestedIndex, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
@@ -416,8 +420,9 @@ extension BiliAPIClient {
     }
     func fetchStoryRecommendFeed(displayID: Int = 1, seedAID: Int? = nil) async throws -> [VideoItem] {
         let context = await homeRecommendRequestContext()
-        let cookieHeader = context.guestModeEnabled ? context.anonymousCookieHeader : context.cookieHeader
-        let accessKey = context.guestModeEnabled ? nil : context.appAccessKey
+        let credentials=BiliAppRecommendRequestPolicy.credentials(cookie:context.cookieHeader,
+            anonymousCookie:context.anonymousCookieHeader,accessKey:context.appAccessKey,guestMode:context.guestModeEnabled)
+        let cookieHeader=credentials.cookie,accessKey=credentials.accessKey
         let authDiagnostics = Self.recommendAuthDiagnostics(
             cookieHeader: cookieHeader, accessKey: accessKey, isLoggedIn: context.isLoggedIn,
             guestModeEnabled: context.guestModeEnabled)
@@ -479,24 +484,7 @@ extension BiliAPIClient {
     }
     private static func piliPlusStyleAppRecommendQuery(
         freshIndex: Int, accessKey: String?, limit: Int?, profile: BiliAppSigner.Profile) -> [String: String] {
-        var query: [String: String] = profile == .androidHD
-            ? ["build": profile.build, "c_locale": "zh_CN", "channel": profile.channel, "column": "4",
-                "device": profile.device, "device_name": "android", "device_type": "0", "disable_rcmd": "0",
-                "flush": "5", "fnval": "976", "fnver": "0", "force_host": "2", "fourk": "1", "guidance": "0",
-                "https_url_req": "0", "idx": String(freshIndex), "login_event": accessKey == nil ? "0" : "1",
-                "mobi_app": profile.mobiApp, "network": "wifi", "platform": profile.platform, "player_net": "1",
-                "pull": freshIndex == 0 ? "true" : "false", "qn": "32", "recsys_mode": "0", "s_locale": "zh_CN",
-                "splash_id": "", "statistics": profile.statistics, "voice_balance": "0"]
-            : ["idx": String(freshIndex), "flush": "5", "pull": freshIndex == 0 ? "true" : "false",
-                "device": profile.device, "login_event": accessKey == nil ? "0" : "1", "network": "wifi",
-                "mobi_app": profile.mobiApp, "platform": profile.platform, "build": profile.build]
-        if let limit {
-            let pageSize = String(recommendRequestPageSize(limit))
-            query["ps"] = pageSize
-            query["page_size"] = pageSize
-        }
-        if let accessKey { query["access_key"] = accessKey }
-        return query
+        BiliAppRecommendRequestPolicy.query(freshIndex:freshIndex,accessKey:accessKey,limit:limit,profile:profile)
     }
     private static func normalizedRecommendLimit(_ limit: Int?) -> Int? { limit.map { max(1, min($0, 50)) } }
     private static func recommendRequestPageSize(_ limit: Int?) -> Int { normalizedRecommendLimit(limit) ?? 20 }
@@ -604,9 +592,8 @@ extension BiliAPIClient {
         let results: [SearchVideoItem] = try await searchTypedResults(
             keyword: keyword, searchType: "video", page: page, order: order)
         let blocksChargingVideos = await MainActor.run { libraryStore.blocksChargingVideos }
-        return results.filter { !$0.bvid.isEmpty }.map { $0.asVideoItem() }.filter {
-            !blocksChargingVideos || !$0.isChargingExclusive
-        }
+        return VideoRecommendationFilter.filteredSearch(
+            results.filter { !$0.bvid.isEmpty }.map { $0.asVideoItem() }, blocksChargingVideos: blocksChargingVideos)
     }
     func searchUsers(keyword: String, page: Int = 1) async throws -> [SearchUserItem] {
         try await searchTypedResults(keyword: keyword, searchType: "bili_user", page: page).filter { $0.mid > 0 }

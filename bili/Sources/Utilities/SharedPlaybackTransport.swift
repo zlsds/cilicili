@@ -21,6 +21,15 @@ nonisolated enum SharedPlaybackTransport {
         if let headers { config.httpAdditionalHeaders = headers }
         return config
     }
+    static func makePlaybackCDNProbeSession() -> URLSession {
+        let configuration=makeEphemeralConfig(maxConnections:8,serviceType:.responsiveData,
+            requestTimeout:0.8,resourceTimeout:2,headers:[
+            "User-Agent":mobileUserAgent,"Accept":"*/*","Accept-Encoding":SharedBiliImageTransport.responseCompressionHeader,
+            "Accept-Language":"zh-CN,zh;q=0.9","Referer":"https://www.bilibili.com/"])
+        configuration.httpShouldSetCookies=false
+        configuration.httpCookieStorage=nil
+        return URLSession(configuration:configuration,delegate:SharedMediaProbeRedirectFence(),delegateQueue:nil)
+    }
     static func makePlaybackStreamingConfiguration() -> URLSessionConfiguration {
         makeEphemeralConfig(maxConnections: 8, serviceType: .video, requestTimeout: 4, resourceTimeout: 180,
             headers: playbackHeaders(referer: "https://www.bilibili.com/", cookieHeader: nil))
@@ -299,6 +308,29 @@ nonisolated struct StartupDrawableQualification:Sendable {
             && presentedAt>=armedAt && presentedAt<=observedAt+0.001
     }
 }
+/// Same qualification and cache labels on all three targets. Counts completed
+/// drawable-qualified taps only, not API calls, bytes, failed opens or resumes.
+nonisolated struct StartupQualifiedCacheOutcomes: Equatable, Sendable {
+    private(set) var ready = 0, joined = 0, miss = 0, other = 0, unknown = 0
+    var total: Int { ready + joined + miss + other + unknown }
+    var knownWarmFraction: Double? {
+        let known = ready + joined + miss
+        return known > 0 ? Double(ready + joined) / Double(known) : nil
+    }
+    var reportText: String {
+        let rate = knownWarmFraction.map { String(format: "%.1f%%", $0 * 100) } ?? "未观测"
+        return "首帧证据合格的打开：\(total)；ready=\(ready) joined=\(joined) miss=\(miss) other=\(other) unknown=\(unknown)；已知来源预热比例：\(rate)"
+    }
+    mutating func record(_ label: String?) {
+        switch label {
+        case "ready": ready += 1
+        case "joined": joined += 1
+        case "miss": miss += 1
+        case "cacheOther", "unusableFallback": other += 1
+        default: unknown += 1
+        }
+    }
+}
 @MainActor final class StartupTapMeasurementLedger {
     static let shared=StartupTapMeasurementLedger()
     private var current:StartupTapIntent?
@@ -307,6 +339,9 @@ nonisolated struct StartupDrawableQualification:Sendable {
     private var attempt:UUID?
     private var data:[String:String]=[:]
     private var finished=false
+    private var qualifiedCacheOutcomes = StartupQualifiedCacheOutcomes()
+    func cacheOutcomeSnapshot() -> StartupQualifiedCacheOutcomes { qualifiedCacheOutcomes }
+    func resetCacheOutcomeSnapshot() { qualifiedCacheOutcomes = .init() }
     @discardableResult func begin(bvid:String,cid:Int?,source:String,at:Double=CACurrentMediaTime())->StartupTapIntent? {
         guard !bvid.isEmpty,at.isFinite,at>=0 else{return nil}
         if let current,!finished{
@@ -354,6 +389,7 @@ nonisolated struct StartupDrawableQualification:Sendable {
             StartupDrawableQualification.acceptsDrawable(presentedAt:presentedAt,armedAt:armedAt,observedAt:observedAt),
             presentedAt>=intent.at else{return}
         finished=true
+        qualifiedCacheOutcomes.record(data["cache"])
         emit(intent,phase:"qualifiedDrawable",extra:[
             "qualifiedDrawableMs":String(format:"%.1f",(presentedAt-intent.at)*1000),
             "presentationEvidence":"postAdvanceMetalDrawableUpperBound","exactVideoPTS":"unknown",
@@ -380,5 +416,226 @@ nonisolated struct StartupDrawableQualification:Sendable {
         fields["platform"]="macOS"
         MacPlaybackDiagLogger.write(fields.reduce(into:[String:Any]()){$0[$1.key]=$1.value})
         #endif
+    }
+}
+
+nonisolated struct BiliWebPagePlayInfoStreamResult: Sendable {
+    let json: String?
+    let fullPageData: Data?
+    let receivedByteCount: Int
+    let expectedByteCount: Int64?
+    let elapsedMilliseconds: Int
+    var response:HTTPURLResponse? = nil
+}
+
+nonisolated struct BiliWebPagePlayInfoStreamParser: Sendable {
+    private static let markers = [Array("window.__playinfo__=".utf8), Array("window.__playinfo__ =".utf8),
+        Array("__playinfo__=".utf8)]
+    private static let maximumMarkerLength = markers.map(\.count).max() ?? 0
+    private(set) var buffer = Data()
+    private var markerSearchStart = 0
+    private var scanIndex, objectStartIndex: Int?
+    private var depth = 0
+    private var isInsideString = false, isEscaped = false
+    private(set) var extractedJSON: String?
+    mutating func append(_ chunk: Data) -> String? {
+        if !chunk.isEmpty { buffer.append(chunk) }
+        if let extractedJSON { return extractedJSON }
+        if scanIndex == nil { locateMarker() }
+        guard var index = scanIndex else { return nil }
+        if objectStartIndex == nil {
+            while index < buffer.count {
+                if buffer[index] == UInt8(ascii: "{") {
+                    objectStartIndex = index
+                    depth = 1
+                    index += 1
+                    break
+                }
+                index += 1
+            }
+            scanIndex = index
+            guard objectStartIndex != nil else { return nil }
+        }
+        while index < buffer.count {
+            let byte = buffer[index]
+            if isInsideString {
+                if isEscaped {
+                    isEscaped = false
+                } else if byte == UInt8(ascii: "\\") {
+                    isEscaped = true
+                } else if byte == UInt8(ascii: "\"") { isInsideString = false }
+            } else if byte == UInt8(ascii: "\"") {
+                isInsideString = true
+            } else if byte == UInt8(ascii: "{") {
+                depth += 1
+            } else if byte == UInt8(ascii: "}") {
+                depth -= 1
+                if depth == 0, let objectStartIndex {
+                    guard let json = String(data: buffer.subdata(in: objectStartIndex..<(index + 1)), encoding: .utf8)
+                    else { return nil }
+                    extractedJSON = json
+                    scanIndex = index + 1
+                    return json
+                }
+            }
+            index += 1
+        }
+        scanIndex = index
+        return nil
+    }
+    private mutating func locateMarker() {
+        for marker in Self.markers where buffer.count >= marker.count {
+            let lastStart = buffer.count - marker.count
+            guard markerSearchStart <= lastStart else { continue }
+            for candidate in markerSearchStart...lastStart {
+                if marker.indices.allSatisfy({ buffer[candidate + $0] == marker[$0] }) {
+                    scanIndex = candidate + marker.count
+                    return
+                }
+            }
+        }
+        markerSearchStart = max(0, buffer.count - Self.maximumMarkerLength + 1)
+    }
+}
+
+nonisolated final class BiliWebPagePlayInfoStreamingSession: @unchecked Sendable {
+#if !os(macOS)
+    static let shared = BiliWebPagePlayInfoStreamingSession(configuration:BiliURLSessionFactory.makeWebPageStreamingConfiguration())
+#endif
+    private let delegate:BiliWebPagePlayInfoStreamingDelegate
+    private let session:URLSession
+    init(configuration:URLSessionConfiguration,strictPageResponse:Bool=false,maxReceivedBytes:Int?=nil,allowsRedirects:Bool=true){
+        let delegate=BiliWebPagePlayInfoStreamingDelegate(strictPageResponse:strictPageResponse,
+            maxReceivedBytes:maxReceivedBytes,allowsRedirects:allowsRedirects)
+        self.delegate=delegate
+        session=URLSession(configuration:configuration,delegate:delegate,delegateQueue:delegate.delegateQueue)
+    }
+    /// Registration without resume: the credential-owning caller atomically
+    /// validates its epoch, registers the task and starts it.
+    func makeSuspendedTask(request:URLRequest,priority:Float=URLSessionTask.highPriority,
+        continuation:CheckedContinuation<BiliWebPagePlayInfoStreamResult,Error>)->URLSessionDataTask{
+        delegate.makeSuspendedTask(session:session,request:request,priority:priority,continuation:continuation)
+    }
+    func fetch(request: URLRequest, priority: Float = URLSessionTask.highPriority) async throws
+        -> BiliWebPagePlayInfoStreamResult
+    { try await delegate.fetch(session: session, request: request, priority: priority) }
+}
+
+private nonisolated final class BiliWebPagePlayInfoStreamingDelegate: NSObject, URLSessionDataDelegate,
+    @unchecked Sendable {
+    let delegateQueue: OperationQueue
+    private let lock = NSLock()
+    private var handlers: [Int: BiliWebPagePlayInfoStreamHandler] = [:]
+    private let strictPageResponse:Bool
+    private let maxReceivedBytes:Int?
+    private let allowsRedirects:Bool
+    init(strictPageResponse:Bool,maxReceivedBytes:Int?,allowsRedirects:Bool){
+        self.strictPageResponse=strictPageResponse;self.maxReceivedBytes=maxReceivedBytes;self.allowsRedirects=allowsRedirects
+        delegateQueue = OperationQueue()
+        delegateQueue.maxConcurrentOperationCount = 1
+        delegateQueue.qualityOfService = .userInitiated
+        super.init()
+    }
+    func fetch(session: URLSession, request: URLRequest, priority: Float) async throws
+        -> BiliWebPagePlayInfoStreamResult {
+        let taskBox = CancellableSessionTaskBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task=makeSuspendedTask(session:session,request:request,priority:priority,continuation:continuation)
+                taskBox.bind(task);task.resume()
+            }
+        } onCancel: { taskBox.cancel() }
+    }
+    func makeSuspendedTask(session:URLSession,request:URLRequest,priority:Float,
+        continuation:CheckedContinuation<BiliWebPagePlayInfoStreamResult,Error>)->URLSessionDataTask{
+        let handler=BiliWebPagePlayInfoStreamHandler(continuation:continuation,
+            strictPageResponse:strictPageResponse,maxReceivedBytes:maxReceivedBytes)
+        let task=session.dataTask(with:request);task.priority=priority
+        lock.withLock{handlers[task.taskIdentifier]=handler}
+        return task
+    }
+    func urlSession(_:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,
+        newRequest request:URLRequest,completionHandler:@escaping @Sendable (URLRequest?)->Void){
+        completionHandler(allowsRedirects ? request:nil)
+    }
+    func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let handler = lock.withLock({ handlers[dataTask.taskIdentifier] }) else {
+            completionHandler(.cancel)
+            return
+        }
+        if handler.receive(response:response){completionHandler(.allow)}
+        else{_ = lock.withLock{handlers.removeValue(forKey:dataTask.taskIdentifier)};completionHandler(.cancel)}
+    }
+    func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard let handler = lock.withLock({ handlers[dataTask.taskIdentifier] }) else { return }
+        if handler.receive(data: data) {
+            _ = lock.withLock { handlers.removeValue(forKey: dataTask.taskIdentifier) }
+            dataTask.cancel()
+        }
+    }
+    func urlSession(_: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.withLock { handlers.removeValue(forKey: task.taskIdentifier) }?.complete(error: error)
+    }
+}
+
+private nonisolated final class BiliWebPagePlayInfoStreamHandler: @unchecked Sendable {
+    private let lock = NSLock()
+    private let startedAt = Date()
+    private var continuation: CheckedContinuation<BiliWebPagePlayInfoStreamResult, Error>?
+    private var parser = BiliWebPagePlayInfoStreamParser()
+    private var response:URLResponse?
+    private let strictPageResponse:Bool
+    private let maxReceivedBytes:Int?
+    init(continuation:CheckedContinuation<BiliWebPagePlayInfoStreamResult,Error>,
+        strictPageResponse:Bool,maxReceivedBytes:Int?){
+        self.continuation=continuation;self.strictPageResponse=strictPageResponse;self.maxReceivedBytes=maxReceivedBytes
+    }
+    func receive(response:URLResponse)->Bool{
+        let resolved:(CheckedContinuation<BiliWebPagePlayInfoStreamResult,Error>,BiliWebPagePlayInfoStreamResult)?=lock.withLock{
+            self.response=response
+            guard strictPageResponse,(response as? HTTPURLResponse)?.statusCode != 200,
+                let continuation else{return nil}
+            self.continuation=nil
+            return (continuation,makeResult(json:nil,fullPageData:nil))
+        }
+        guard let (cont,result)=resolved else{return true}
+        cont.resume(returning:result);return false
+    }
+    func receive(data:Data)->Bool{
+        let resolved:(CheckedContinuation<BiliWebPagePlayInfoStreamResult,Error>,Result<BiliWebPagePlayInfoStreamResult,Error>)?=lock.withLock{
+            guard let continuation else{return nil}
+            let remaining=maxReceivedBytes.map{max(0,$0-parser.buffer.count)}
+            let admitted=remaining.map{Data(data.prefix($0))} ?? data
+            if let json=parser.append(admitted){
+                self.continuation=nil
+                return (continuation,.success(makeResult(json:json,fullPageData:nil)))
+            }
+            if let remaining,data.count>=remaining{
+                self.continuation=nil
+                return (continuation,.failure(URLError(.dataLengthExceedsMaximum)))
+            }
+            return nil
+        }
+        guard let (cont,result)=resolved else{return false}
+        cont.resume(with:result);return true
+    }
+    func complete(error: Error?) {
+        let outcome: (CheckedContinuation<BiliWebPagePlayInfoStreamResult, Error>,
+            Result<BiliWebPagePlayInfoStreamResult, Error>)? =
+            lock.withLock {
+                guard let continuation else { return nil }
+                self.continuation = nil
+                if let error { return (continuation, .failure(error)) }
+                guard response != nil else { return (continuation, .failure(URLError(.badServerResponse))) }
+                return (continuation, .success(makeResult(json: parser.append(Data()), fullPageData: parser.buffer)))
+            }
+        outcome?.0.resume(with: outcome!.1)
+    }
+    private func makeResult(json: String?, fullPageData: Data?) -> BiliWebPagePlayInfoStreamResult {
+        let expected = response?.expectedContentLength ?? NSURLSessionTransferSizeUnknown
+        return BiliWebPagePlayInfoStreamResult(json: json, fullPageData: fullPageData,
+            receivedByteCount: parser.buffer.count, expectedByteCount: expected > 0 ? expected : nil,
+            elapsedMilliseconds: max(0,Int((Date().timeIntervalSince(startedAt)*1_000).rounded())),response:response as? HTTPURLResponse)
     }
 }

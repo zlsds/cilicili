@@ -15,12 +15,6 @@ import os
 
 // MARK: - Pure Configuration Helpers
 
-nonisolated struct MPVHTTPHeaderConfiguration: Equatable, Sendable {
-    let referrer: String?
-    let userAgent: String?
-    let headerFields: [String]
-}
-
 nonisolated struct MPVVideoAspectConfiguration: Equatable, Sendable {
     let keepAspect: Bool
     let panscan: Double
@@ -3424,50 +3418,14 @@ nonisolated struct MPVStartupMilestones {
         referer: String,
         httpHeaders: [String: String]
     ) -> MPVHTTPHeaderConfiguration {
-        buildHTTPHeaderConfiguration(
-            referer: referer,
-            httpHeaders: DASHAudioRecovery.mediaHeaders(httpHeaders))
+        MPVSharedHTTPPolicy.mediaHeaderConfiguration(referer: referer, httpHeaders: httpHeaders)
     }
 
     nonisolated static func buildHTTPHeaderConfiguration(
         referer: String,
         httpHeaders: [String: String]
     ) -> MPVHTTPHeaderConfiguration {
-        func sanitizeHeaderValue(_ raw: String) -> String? {
-            let cleaned = raw
-                .replacingOccurrences(of: "\r", with: "")
-                .replacingOccurrences(of: "\n", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return cleaned.isEmpty ? nil : cleaned
-        }
-
-        var resolvedReferer = sanitizeHeaderValue(referer)
-        var resolvedUserAgent: String?
-        var remaining: [(key: String, value: String)] = []
-
-        for key in httpHeaders.keys.sorted() {
-            guard let cleanKey = sanitizeHeaderValue(key),
-                  let rawValue = httpHeaders[key],
-                  let cleanValue = sanitizeHeaderValue(rawValue)
-            else { continue }
-
-            let lowered = cleanKey.lowercased()
-            if lowered == "referer" || lowered == "referrer" {
-                if resolvedReferer == nil { resolvedReferer = cleanValue }
-                continue
-            }
-            if lowered == "user-agent" {
-                if resolvedUserAgent == nil { resolvedUserAgent = cleanValue }
-                continue
-            }
-            remaining.append((key: cleanKey, value: cleanValue))
-        }
-
-        let headerFields = remaining.map { "\($0.key): \($0.value)" }
-        return MPVHTTPHeaderConfiguration(
-            referrer: resolvedReferer,
-            userAgent: resolvedUserAgent,
-            headerFields: headerFields)
+        MPVSharedHTTPPolicy.buildHeaderConfiguration(referer: referer, httpHeaders: httpHeaders)
     }
 
     nonisolated static func videoAspectConfiguration(

@@ -326,19 +326,9 @@ enum VideoListenQueueBuilder {
                 target: .episode(video))
         }
     }
-    static func contentKey(for video: VideoItem) -> String {
-        if let episodeID = video.pgcEpisodeID, episodeID > 0 { return "episode:\(episodeID)" }
-        let bvid = video.bvid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !bvid.isEmpty { return "bvid:\(bvid)" }
-        if let aid = video.aid, aid > 0 { return "aid:\(aid)" }
-        return ""
-    }
+    static func contentKey(for video: VideoItem) -> String { VideoPlaybackIdentity.contentKey(for: video) }
     static func representsSameVideo(_ lhs: VideoItem, _ rhs: VideoItem) -> Bool {
-        if let l = lhs.pgcEpisodeID, l > 0, let r = rhs.pgcEpisodeID, r > 0 { return l == r }
-        if let l = lhs.aid, l > 0, let r = rhs.aid, r > 0 { return l == r }
-        let lb = lhs.bvid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let rb = rhs.bvid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !lb.isEmpty && lb == rb
+        VideoPlaybackIdentity.representsSameVideo(lhs, rhs)
     }
     private static func videoEntry(_ video: VideoItem, isCurrent: Bool) -> VideoListenQueueEntry {
         let owner = video.owner?.name.trimmingCharacters(in: .whitespacesAndNewlines)

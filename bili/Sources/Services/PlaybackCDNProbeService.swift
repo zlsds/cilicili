@@ -267,6 +267,170 @@ nonisolated struct PlaybackCDNProbeAttemptToken: Equatable, Sendable {
     let monotonicIssueID: UInt64
 }
 
+/// The one live-only CDN recommendation owner. Persisted display snapshots never
+/// enter this state. Both platform adapters supply credential/settings/network context.
+nonisolated struct SharedPlaybackCDNLiveProbeOwner: Sendable {
+    struct Context: Equatable, Sendable {
+        let scope: PlaybackCDNRouteHealthScope
+        let accountScope, settingsConfigToken: String
+        let usesAutomaticCDN: Bool
+        var contextKey: String { scope.persistentKey }
+    }
+    struct Evidence: Equatable, Sendable {
+        let hint: MPVDeclaredAutoHostHint
+        let failedHosts: Set<String>
+        static let empty = Self(hint: .none, failedHosts: [])
+    }
+    struct Commit: Sendable { let snapshot: PlaybackCDNProbeSnapshot? }
+
+    private var boundContext: Context?
+    private(set) var activeHint: ActiveProbeHint?
+    private(set) var snapshot: PlaybackCDNProbeSnapshot?
+    private var epoch = PlaybackCDNProbeEpochGate()
+    private var nextIssueID: UInt64 = 0
+    private var highestCommittedID: UInt64 = 0
+    private var nextCompletionID: UInt64 = 0
+
+    mutating func invalidate() {
+        epoch.noteNetworkContextChange()
+        activeHint = nil
+        snapshot = nil
+        boundContext = nil
+    }
+    mutating func synchronize(_ context: Context) {
+        guard boundContext != context else { return }
+        invalidate()
+        boundContext = context
+    }
+    mutating func begin(_ context: Context) -> PlaybackCDNProbeAttemptToken {
+        synchronize(context)
+        nextIssueID &+= 1
+        return .init(context: epoch.makeContext(contextKey: context.contextKey,
+            networkGeneration: context.scope.networkGeneration),
+            capturedContextKey: context.contextKey, networkGeneration: context.scope.networkGeneration,
+            accountScope: context.accountScope, settingsConfigToken: context.settingsConfigToken,
+            monotonicIssueID: nextIssueID)
+    }
+    mutating func isCurrent(_ token: PlaybackCDNProbeAttemptToken, context: Context) -> Bool {
+        synchronize(context)
+        return epoch.accepts(token.context, currentContextKey: context.contextKey,
+            currentNetworkGeneration: context.scope.networkGeneration)
+            && token.capturedContextKey == context.contextKey
+            && token.networkGeneration == context.scope.networkGeneration
+            && token.accountScope == context.accountScope
+            && token.settingsConfigToken == context.settingsConfigToken
+            && token.monotonicIssueID > highestCommittedID
+    }
+    mutating func commit(_ incoming: PlaybackCDNProbeSnapshot?, token: PlaybackCDNProbeAttemptToken,
+                         context: Context) -> Commit? {
+        guard isCurrent(token, context: context) else { return nil }
+        highestCommittedID = token.monotonicIssueID
+        let stabilized = context.usesAutomaticCDN
+            ? incoming?.stabilizedRecommendation(previous: snapshot) : incoming
+        snapshot = stabilized
+        if let stabilized {
+            nextCompletionID &+= 1
+            let verified = stabilized.actionableResults.filter {
+                $0.probeMode == .realPlaybackURL && $0.preference.isManualHost
+                    && $0.isCandidateCompatible && !$0.hostWasRewritten
+                    && $0.preference.matchesHost($0.probedHost)
+            }
+            let winner = stabilized.recommendedPreference.flatMap { pref in
+                verified.first(where: { $0.preference == pref })
+            } ?? verified.first
+            if let result = winner {
+                activeHint = .init(capturedContextKey: context.contextKey,
+                    networkGeneration: context.scope.networkGeneration, accountScope: context.accountScope,
+                    settingsConfigToken: context.settingsConfigToken, monotonicCompletionID: nextCompletionID,
+                    probedAt: result.verifiedAt ?? stabilized.probedAt,
+                    preference: result.preference, isVerifiedRealURL: true)
+            } else if stabilized.results.contains(where: { $0.probeMode == .realPlaybackURL }) {
+                activeHint = nil
+            }
+        } else { activeHint = nil }
+        return Commit(snapshot: stabilized)
+    }
+    mutating func verifiedHint(context: Context, now: Date, freshnessInterval: TimeInterval) -> ActiveProbeHint? {
+        synchronize(context)
+        guard let hint = activeHint, hint.isVerifiedRealURL,
+            hint.isFresh(at: now, freshnessInterval: freshnessInterval) else { return nil }
+        return hint
+    }
+    mutating func automaticHint(context: Context, now: Date, freshnessInterval: TimeInterval) -> MPVDeclaredAutoHostHint {
+        synchronize(context)
+        guard let hint = activeHint else { return .none }
+        let resolved = hint.declaredAutoHostHint(now: now, freshnessInterval: freshnessInterval)
+        guard resolved.isFresh, resolved.isVerifiedRealURL, let pref = resolved.preference else { return resolved }
+        if let host = pref.host,
+           PlaybackCDNRouteHealthStore.shared.hasDegradedServingEvidence(host: host, scope: context.scope, now: now) {
+            return .init(preference:nil,isFresh:true,ageSeconds:resolved.ageSeconds,isVerifiedRealURL:true)
+        }
+        return resolved
+    }
+    mutating func failedHosts(context: Context, now: Date, freshnessInterval: TimeInterval) -> Set<String> {
+        synchronize(context)
+        guard let snapshot, !snapshot.isExpired(now: now, freshnessInterval: freshnessInterval) else { return [] }
+        var hosts = Set<String>()
+        for result in snapshot.results where result.isHostLevelTransportFailure {
+            if let probed = result.probedHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !probed.isEmpty {
+                hosts.insert(probed)
+            }
+            if !result.hostWasRewritten, let host = result.preference.host?.lowercased(), !host.isEmpty {
+                hosts.insert(host)
+            }
+        }
+        return hosts
+    }
+    mutating func healthyRealUPOSHosts(context: Context, now: Date, freshnessInterval: TimeInterval) -> [String] {
+        synchronize(context)
+        guard let snapshot, !snapshot.isExpired(now: now, freshnessInterval: freshnessInterval) else { return [] }
+        let failed = failedHosts(context: context, now: now, freshnessInterval: freshnessInterval)
+        var bestLatency: [String:Int] = [:]
+        for result in snapshot.results where result.probeMode == .realPlaybackURL
+            && result.didSucceed && !result.isWeakReference && result.isCandidateCompatible {
+            let age = now.timeIntervalSince(result.verifiedAt ?? snapshot.probedAt)
+            guard age >= -120, age < freshnessInterval,
+                  let host = result.probedHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil
+                    ?? result.preference.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil,
+                  MPVDeclaredAutoRoutePlan.isEligibleUPOSMirrorHost(host), !failed.contains(host),
+                  !PlaybackCDNRouteHealthStore.shared.hasDegradedServingEvidence(host:host,scope:context.scope,now:now)
+            else { continue }
+            let latency = result.elapsedMilliseconds ?? Int.max
+            if let existing = bestLatency[host], existing <= latency { continue }
+            bestLatency[host] = latency
+        }
+        return bestLatency.sorted { $0.value != $1.value ? $0.value < $1.value : $0.key < $1.key }.map(\.key)
+    }
+    mutating func healthyUPOSRescueHosts(context: Context, now: Date, freshnessInterval: TimeInterval) -> [String] {
+        let failed = failedHosts(context:context, now:now, freshnessInterval:freshnessInterval)
+        var ordered = healthyRealUPOSHosts(context:context,now:now,freshnessInterval:freshnessInterval)
+        var seen = Set(ordered)
+        for host in PlaybackCDNRouteHealthStore.shared.trustedHealthyUPOSHosts(scope:context.scope,now:now)
+        where !failed.contains(host) && seen.insert(host).inserted { ordered.append(host) }
+        return ordered
+    }
+    mutating func evidence(context: Context, now: Date, freshnessInterval: TimeInterval) -> Evidence {
+        let hint = automaticHint(context:context,now:now,freshnessInterval:freshnessInterval)
+        return Evidence(hint:hint, failedHosts:failedHosts(context:context,now:now,freshnessInterval:freshnessInterval))
+    }
+}
+
+/// Candidate extraction is shared by both adapters; only the declared URLs of
+/// the active variant may be probed under a still-valid playback owner.
+nonisolated enum SharedCDNPlaybackProbeCandidates {
+    static func urls(for variant: PlayVariant?) -> [URL] {
+        guard let variant else { return [] }
+        var urls = [variant.videoURL, variant.audioURL].compactMap { $0 }
+        for stream in [variant.videoStream, variant.audioStream].compactMap({ $0 }) {
+            if let base = URL(string: stream.baseURL) { urls.append(base) }
+            urls += stream.backupPlayURLs
+        }
+        var seen = Set<String>()
+        return urls.filter { seen.insert($0.absoluteString).inserted }
+    }
+}
+
+#if !os(macOS)
 nonisolated struct PlaybackProbeLease: Sendable {
     let scope: PlaybackSourceContextScope
     let expiration: Date
@@ -484,7 +648,12 @@ nonisolated struct PlaybackProbeLease: Sendable {
     }
 }
 
+#endif
+
 nonisolated enum PlaybackCDNProbeService {
+    typealias PrefixReader = @Sendable (URLRequest, Int, Int) async throws -> (response:HTTPURLResponse, count:Int)
+    @TaskLocal static var prefixReader: PrefixReader?
+    @TaskLocal static var allowedPreferences: Set<PlaybackCDNPreference>?
     @TaskLocal static var isAuthorized: (@MainActor @Sendable () -> Bool)?
     private static let probePath = "/upgcxcode/00/00/1/1.m4s"
     private static let timeout: TimeInterval = 2.2
@@ -502,7 +671,7 @@ nonisolated enum PlaybackCDNProbeService {
         depth: PlaybackCDNProbeDepth = .adaptiveThroughput,
         networkServiceType: NSURLRequest.NetworkServiceType = .responsiveData,
         onProgress: (@Sendable (PlaybackCDNProbeResult) async -> Void)? = nil) async -> [PlaybackCDNProbeResult] {
-        let candidates = scope.candidates
+        let candidates = scope.candidates.filter { allowedPreferences?.contains($0) ?? true }
         let hasRealPlaybackURLs = !playbackURLs.isEmpty
         switch depth {
         case .latencyOnly:
@@ -648,6 +817,11 @@ nonisolated enum PlaybackCDNProbeService {
                 failureKind: .offlineOrLocal)
         }
         let probeHost = target.url.host ?? host
+        let authorizedBeforeDNS = await isAuthorized?() ?? true
+        if Task.isCancelled || !authorizedBeforeDNS {
+            return PlaybackCDNProbeResult(preference:preference,elapsedMilliseconds:nil,didSucceed:false,
+                errorDescription:"测速已取消",probeMode:target.mode,failureKind:.cancelled)
+        }
         if let requiredFamily = addressFamilyPreference.requiredFamily {
             do {
                 guard try await resolvedAddressFamilies(for: probeHost).contains(requiredFamily) else {
@@ -672,14 +846,25 @@ nonisolated enum PlaybackCDNProbeService {
         request.networkServiceType = networkServiceType
         request.setValue("bytes=0-\(effectiveRangeBytes - 1)", forHTTPHeaderField: "Range")
         request.setValue("https://www.bilibili.com", forHTTPHeaderField: "Referer")
-        request.setValue(BiliURLSessionFactory.mobileUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(SharedPlaybackTransport.mobileUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         let start = ContinuousClock.now
         do {
             try Task.checkCancellation()
             if let isAuthorized, !(await isAuthorized()) { throw CancellationError() }
-            let sample = try await PlaybackBoundedPrefixProbe.read(request, limit: effectiveRangeBytes,
-                smallBareHostLimit: target.mode == .bareHostFallback ? acceptedSmallBodyLimit : 0)
+            let bareLimit = target.mode == .bareHostFallback ? acceptedSmallBodyLimit : 0
+            let sample: (response: HTTPURLResponse, count: Int)
+            if let prefixReader {
+                sample = try await prefixReader(request,effectiveRangeBytes,bareLimit)
+            } else {
+#if os(macOS)
+                // The desktop adapter must supply its scoped session, never create
+                // an unowned transport or issue a probe after its lease is retired.
+                throw CancellationError()
+#else
+                sample = try await PlaybackBoundedPrefixProbe.read(request,limit:effectiveRangeBytes,smallBareHostLimit:bareLimit)
+#endif
+            }
             try Task.checkCancellation()
             let elapsedDuration = ContinuousClock.now - start
             let elapsedSeconds = Double(elapsedDuration.components.seconds)
@@ -846,6 +1031,7 @@ private nonisolated struct DNSResolutionError: LocalizedError {
     }
 }
 
+#if !os(macOS)
 nonisolated struct PlaybackCDNProbeVideo: Equatable, Sendable {
     let bvid: String
     let cid: Int
@@ -905,3 +1091,5 @@ nonisolated enum PlaybackCDNSettingsProbe {
         return snapshot
     }
 }
+
+#endif

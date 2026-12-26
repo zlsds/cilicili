@@ -973,3 +973,315 @@ nonisolated struct PgcPlayURLResult: Decodable, Sendable {
     let videoInfo: PlayURLData?
     enum CodingKeys: String, CodingKey { case videoInfo = "video_info" }
 }
+
+// Shared standard video completion policy. UI and runtime ownership remain host adapters.
+nonisolated enum VideoPlaybackPreferenceStorage {
+    static let autoplayEnabledKey = "cc.bili.videoDetail.autoplayEnabled.v1"
+    static let playbackOrderKey = "cc.bili.playback.videoPlaybackOrder.v1"
+    static func autoplayEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        if let value = defaults.object(forKey: autoplayEnabledKey) as? Bool { return value }
+        switch (defaults.object(forKey: autoplayEnabledKey) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "1", "true", "yes", "y": return true
+        case "0", "false", "no", "n": return false
+        default: return true
+        }
+    }
+    static func playbackOrder(in defaults: UserDefaults = .standard) -> VideoPlaybackOrder {
+        defaults.string(forKey: playbackOrderKey).flatMap(VideoPlaybackOrder.init(rawValue:)) ?? .pause
+    }
+}
+
+nonisolated enum VideoPlaybackIdentity {
+    static func contentKey(for video: VideoItem) -> String {
+        if let episodeID = video.pgcEpisodeID, episodeID > 0 { return "episode:\(episodeID)" }
+        let bvid = video.bvid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !bvid.isEmpty { return "bvid:\(bvid)" }
+        if let aid = video.aid, aid > 0 { return "aid:\(aid)" }
+        return ""
+    }
+    static func representsSameVideo(_ lhs: VideoItem, _ rhs: VideoItem) -> Bool {
+        if let l = lhs.pgcEpisodeID, l > 0, let r = rhs.pgcEpisodeID, r > 0 { return l == r }
+        if let l = lhs.aid, l > 0, let r = rhs.aid, r > 0 { return l == r }
+        let lb = lhs.bvid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rb = rhs.bvid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !lb.isEmpty && lb == rb
+    }
+}
+
+nonisolated enum VideoPlaybackOrder: String, CaseIterable, Identifiable, Sendable {
+    case pause, listOrder, singleCycle, listCycle, autoPlayRelated
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .pause: "播完暂停"
+        case .listOrder: "顺序播放"
+        case .singleCycle: "单个循环"
+        case .listCycle: "列表循环"
+        case .autoPlayRelated: "自动连播"
+        }
+    }
+    var subtitle: String {
+        switch self {
+        case .pause: "当前视频播完后停在结尾"
+        case .listOrder: "依次播放分 P、合集或番剧下一集，到末尾停止"
+        case .singleCycle: "当前分 P 或视频播完后从头重复播放"
+        case .listCycle: "播完当前列表后从第一集循环，单视频则循环当前"
+        case .autoPlayRelated: "依次播完分 P 与合集后，自动连播相关推荐视频"
+        }
+    }
+    var systemImage: String {
+        switch self {
+        case .pause: "pause.circle"
+        case .listOrder: "list.number"
+        case .singleCycle: "repeat.1"
+        case .listCycle: "repeat"
+        case .autoPlayRelated: "play.square.stack"
+        }
+    }
+}
+
+nonisolated enum VideoPlaybackCompletionAction: Equatable {
+    case pause, replayCurrent
+    case selectPage(VideoPage)
+    case selectUgcSeasonEpisode(VideoItem)
+    case selectPgcEpisode(VideoItem)
+    case selectRelatedVideo(VideoItem)
+}
+
+nonisolated enum VideoPlaybackCompletionResolver {
+    static func resolve(
+        order: VideoPlaybackOrder, detail: VideoItem, selectedCID: Int?, pgcSeasonInfo: PgcSeasonInfo?,
+        relatedVideos: [VideoItem], visitedRelatedKeys: Set<String> = []
+    ) -> VideoPlaybackCompletionAction {
+        switch order {
+        case .pause: return .pause
+        case .singleCycle: return .replayCurrent
+        case .listOrder, .listCycle, .autoPlayRelated: break
+        }
+        if detail.isPGCEpisode {
+            return resolvePgcEpisode(
+                order: order, detail: detail, selectedCID: selectedCID, pgcSeasonInfo: pgcSeasonInfo)
+        }
+        return resolveUgcVideo(
+            order: order, detail: detail, selectedCID: selectedCID, relatedVideos: relatedVideos,
+            visitedRelatedKeys: visitedRelatedKeys)
+    }
+    private static func resolvePgcEpisode(
+        order: VideoPlaybackOrder, detail: VideoItem, selectedCID: Int?, pgcSeasonInfo: PgcSeasonInfo?
+    ) -> VideoPlaybackCompletionAction {
+        let fallback: VideoPlaybackCompletionAction = order == .listCycle ? .replayCurrent : .pause
+        guard let season = pgcSeasonInfo else { return fallback }
+        let playable = season.allPlayableEpisodes
+        guard !playable.isEmpty else { return fallback }
+        let effectiveCID = selectedCID ?? detail.cid
+        let currentEpisodeID = detail.pgcEpisodeID
+        guard
+            let currentIndex = playable.firstIndex(where: { episode in
+                if let currentEpisodeID, episode.epID == currentEpisodeID || episode.idValue == currentEpisodeID {
+                    return true
+                }
+                if let effectiveCID, episode.cid == effectiveCID { return true }
+                if let bvid = episode.bvid?.trimmingCharacters(in: .whitespacesAndNewlines), !bvid.isEmpty,
+                    bvid.caseInsensitiveCompare(detail.bvid) == .orderedSame
+                {
+                    return true
+                }
+                return false
+            })
+        else { return fallback }
+        let nextIndex = currentIndex + 1
+        if playable.indices.contains(nextIndex), let nextVideo = playable[nextIndex].videoItem(in: season) {
+            return .selectPgcEpisode(nextVideo)
+        }
+        guard order == .listCycle else { return .pause }
+        if playable.count == 1 { return .replayCurrent }
+        if let firstVideo = playable.first?.videoItem(in: season) {
+            return VideoPlaybackIdentity.representsSameVideo(firstVideo, detail)
+                ? .replayCurrent : .selectPgcEpisode(firstVideo)
+        }
+        return .replayCurrent
+    }
+    private static func resolveUgcVideo(
+        order: VideoPlaybackOrder, detail: VideoItem, selectedCID: Int?, relatedVideos: [VideoItem],
+        visitedRelatedKeys: Set<String>
+    ) -> VideoPlaybackCompletionAction {
+        let pages = detail.pages ?? []
+        let effectiveCID = selectedCID ?? detail.cid ?? pages.first?.cid
+        if pages.count > 1, let effectiveCID, let currentPageIndex = pages.firstIndex(where: { $0.cid == effectiveCID })
+        {
+            let nextPageIndex = currentPageIndex + 1
+            if pages.indices.contains(nextPageIndex) { return .selectPage(pages[nextPageIndex]) }
+        }
+        if let season = detail.ugcSeason {
+            let seasonVideos = (season.sections ?? []).flatMap { $0.episodes ?? [] }.compactMap {
+                $0.videoItem(in: season)
+            }
+            if !seasonVideos.isEmpty,
+                let currentEpisodeIndex = seasonVideos.firstIndex(where: {
+                    VideoPlaybackIdentity.representsSameVideo($0, detail)
+                })
+            {
+                let nextEpisodeIndex = currentEpisodeIndex + 1
+                if seasonVideos.indices.contains(nextEpisodeIndex) {
+                    return .selectUgcSeasonEpisode(seasonVideos[nextEpisodeIndex])
+                }
+                if order == .listCycle {
+                    if seasonVideos.count == 1 {
+                        if pages.count > 1, let firstPage = pages.first, firstPage.cid != effectiveCID {
+                            return .selectPage(firstPage)
+                        }
+                        return .replayCurrent
+                    }
+                    return .selectUgcSeasonEpisode(seasonVideos[0])
+                }
+                return order == .autoPlayRelated
+                    ? nextRelatedAction(
+                        detail: detail, relatedVideos: relatedVideos, visitedRelatedKeys: visitedRelatedKeys) : .pause
+            }
+        }
+        switch order {
+        case .listCycle:
+            if pages.count > 1, let firstPage = pages.first, firstPage.cid != effectiveCID {
+                return .selectPage(firstPage)
+            }
+            return .replayCurrent
+        case .autoPlayRelated:
+            return nextRelatedAction(
+                detail: detail, relatedVideos: relatedVideos, visitedRelatedKeys: visitedRelatedKeys)
+        case .listOrder, .pause, .singleCycle: return .pause
+        }
+    }
+    private static func nextRelatedAction(
+        detail: VideoItem, relatedVideos: [VideoItem], visitedRelatedKeys: Set<String>
+    ) -> VideoPlaybackCompletionAction {
+        relatedVideos.first { video in
+            let key = VideoPlaybackIdentity.contentKey(for: video)
+            return !key.isEmpty && !VideoPlaybackIdentity.representsSameVideo(video, detail)
+                && !visitedRelatedKeys.contains(key)
+        }.map(VideoPlaybackCompletionAction.selectRelatedVideo) ?? .pause
+    }
+}
+
+
+nonisolated enum VideoRecommendationFilterStorage {
+    static let minimumDuration="cc.bili.content.recommendMinimumDurationSeconds.v1"
+    static let minimumViews="cc.bili.content.recommendMinimumViewCount.v1"
+    static let minimumLikeRatio="cc.bili.content.recommendMinimumLikeRatioPercent.v1"
+    static let keywords="cc.bili.content.blockedRecommendKeywords.v1"
+    static let appliesToRelated="cc.bili.content.appliesRecommendFiltersToRelatedVideos.v1"
+    static let blockedUPMIDs="cc.bili.home.blockedUPMIDs.v1"
+    static let blockedUPNames="cc.bili.home.blockedUPNames.v1"
+    static let durations=[0,30,60,90,120]
+    static let views=[0,50,100,500,1000]
+    static let likeRatios=[0,1,2,3,4]
+    static func normalized(_ value:Int?,supported:[Int])->Int {
+        guard let value,supported.contains(value) else{return supported.first ?? 0}
+        return value
+    }
+    static func blockedMIDs(in defaults:UserDefaults = .standard)->Set<Int64> {
+        Set((defaults.stringArray(forKey:blockedUPMIDs) ?? []).compactMap(Int64.init).filter{$0>0})
+    }
+    static func blockedNames(in defaults:UserDefaults = .standard)->[String:String] {
+        defaults.dictionary(forKey:blockedUPNames) as? [String:String] ?? [:]
+    }
+    @discardableResult static func removeBlockedMID(_ mid:Int64,in defaults:UserDefaults = .standard)->Bool {
+        var mids=blockedMIDs(in:defaults)
+        guard mids.remove(mid) != nil else{return false}
+        var names=blockedNames(in:defaults)
+        names.removeValue(forKey:String(mid))
+        defaults.set(names,forKey:blockedUPNames)
+        defaults.set(mids.sorted().map(String.init),forKey:blockedUPMIDs)
+        return true
+    }
+
+}
+
+nonisolated enum HomeRecommendationFeedbackPolicy {
+    static func isAvailable(mode: HomeFeedMode) -> Bool { mode == .recommend }
+    static func filtered(_ videos: [VideoItem], blockedMIDs: Set<Int64>) -> [VideoItem] {
+        guard !blockedMIDs.isEmpty else { return videos }
+        return videos.filter { video in
+            guard let mid = video.owner?.mid else { return true }
+            return !blockedMIDs.contains(Int64(mid))
+        }
+    }
+}
+
+nonisolated enum VideoRecommendationFilterContext: Sendable { case feed, related }
+
+nonisolated struct VideoRecommendationFilterConfiguration: Equatable, Sendable {
+    let minimumDurationSeconds, minimumViewCount, minimumLikeRatioPercent: Int
+    let blockedKeywords: [String]
+    let normalizedBlockedKeywords: [String]
+    let appliesToRelatedVideos, blocksChargingVideos: Bool
+    init(
+        minimumDurationSeconds: Int, minimumViewCount: Int, minimumLikeRatioPercent: Int, blockedKeywords: [String],
+        appliesToRelatedVideos: Bool, blocksChargingVideos: Bool = false
+    ) {
+        self.minimumDurationSeconds = minimumDurationSeconds
+        self.minimumViewCount = minimumViewCount
+        self.minimumLikeRatioPercent = minimumLikeRatioPercent
+        self.blockedKeywords = blockedKeywords
+        self.normalizedBlockedKeywords = blockedKeywords.map(VideoRecommendationFilter.normalizedKeywordText)
+        self.appliesToRelatedVideos = appliesToRelatedVideos
+        self.blocksChargingVideos = blocksChargingVideos
+    }
+    static func stored(defaults:UserDefaults = .standard)->Self {
+        let keys=VideoRecommendationFilterStorage.self
+        return .init(minimumDurationSeconds:keys.normalized(defaults.object(forKey:keys.minimumDuration) as? Int,supported:keys.durations),
+            minimumViewCount:keys.normalized(defaults.object(forKey:keys.minimumViews) as? Int,supported:keys.views),
+            minimumLikeRatioPercent:keys.normalized(defaults.object(forKey:keys.minimumLikeRatio) as? Int,supported:keys.likeRatios),
+            blockedKeywords:CiliKeywordPreferencePolicy.normalized(defaults.stringArray(forKey:keys.keywords) ?? []),
+            appliesToRelatedVideos:defaults.object(forKey:keys.appliesToRelated) as? Bool ?? false,
+            blocksChargingVideos:defaults.object(forKey:CiliDynamicFilterStorage.charging) as? Bool ?? false)
+    }
+    var isRecommendRuleActive: Bool {
+        minimumDurationSeconds > 0 || minimumViewCount > 0 || minimumLikeRatioPercent > 0 || !blockedKeywords.isEmpty
+    }
+    var isActive: Bool { isRecommendRuleActive || blocksChargingVideos }
+}
+
+nonisolated enum VideoRecommendationFilter {
+    static func filtered(
+        _ videos: [VideoItem], configuration: VideoRecommendationFilterConfiguration,
+        context: VideoRecommendationFilterContext
+    ) -> [VideoItem] {
+        guard configuration.isActive else { return videos }
+        let appliesRecommendRules =
+            configuration.isRecommendRuleActive && (context == .feed || configuration.appliesToRelatedVideos)
+        guard appliesRecommendRules || configuration.blocksChargingVideos else { return videos }
+        return videos.filter { video in
+            if configuration.blocksChargingVideos, video.isChargingExclusive { return false }
+            return appliesRecommendRules ? includes(video, configuration: configuration) : true
+        }
+    }
+    static func includes(_ video: VideoItem, configuration: VideoRecommendationFilterConfiguration) -> Bool {
+        if configuration.blocksChargingVideos, video.isChargingExclusive { return false }
+        if configuration.minimumDurationSeconds > 0, let d = video.duration, d > 0,
+            d < configuration.minimumDurationSeconds
+        {
+            return false
+        }
+        if configuration.minimumViewCount > 0, let v = video.stat?.view, v >= 0, v < configuration.minimumViewCount {
+            return false
+        }
+        if configuration.minimumLikeRatioPercent > 0, let like = video.stat?.like, let view = video.stat?.view,
+            like >= 0, view > 0, like * 100 < configuration.minimumLikeRatioPercent * view
+        {
+            return false
+        }
+        if !configuration.normalizedBlockedKeywords.isEmpty {
+            let title = normalizedKeywordText(video.title)
+            if configuration.normalizedBlockedKeywords.contains(where: { title.contains($0) }) {
+                return false
+            }
+        }
+        return true
+    }
+    static func filteredSearch(_ videos:[VideoItem],blocksChargingVideos:Bool)->[VideoItem] {
+        blocksChargingVideos ? videos.filter{!$0.isChargingExclusive}:videos
+    }
+    static func normalizedKeywordText(_ value: String) -> String {
+        value.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+    }
+}

@@ -238,160 +238,6 @@ nonisolated enum VideoDetailTransitionCoverResolver {
     func reset() { entries.removeAll() }
 }
 
-enum VideoPlaybackOrder: String, CaseIterable, Identifiable, Sendable {
-    case pause, listOrder, singleCycle, listCycle, autoPlayRelated
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .pause: "播完暂停"
-        case .listOrder: "顺序播放"
-        case .singleCycle: "单个循环"
-        case .listCycle: "列表循环"
-        case .autoPlayRelated: "自动连播"
-        }
-    }
-    var subtitle: String {
-        switch self {
-        case .pause: "当前视频播完后停在结尾"
-        case .listOrder: "依次播放分 P、合集或番剧下一集，到末尾停止"
-        case .singleCycle: "当前分 P 或视频播完后从头重复播放"
-        case .listCycle: "播完当前列表后从第一集循环，单视频则循环当前"
-        case .autoPlayRelated: "依次播完分 P 与合集后，自动连播相关推荐视频"
-        }
-    }
-    var systemImage: String {
-        switch self {
-        case .pause: "pause.circle"
-        case .listOrder: "list.number"
-        case .singleCycle: "repeat.1"
-        case .listCycle: "repeat"
-        case .autoPlayRelated: "play.square.stack"
-        }
-    }
-}
-
-enum VideoPlaybackCompletionAction: Equatable {
-    case pause, replayCurrent
-    case selectPage(VideoPage)
-    case selectUgcSeasonEpisode(VideoItem)
-    case selectPgcEpisode(VideoItem)
-    case selectRelatedVideo(VideoItem)
-}
-
-enum VideoPlaybackCompletionResolver {
-    static func resolve(
-        order: VideoPlaybackOrder, detail: VideoItem, selectedCID: Int?, pgcSeasonInfo: PgcSeasonInfo?,
-        relatedVideos: [VideoItem], visitedRelatedKeys: Set<String> = []
-    ) -> VideoPlaybackCompletionAction {
-        switch order {
-        case .pause: return .pause
-        case .singleCycle: return .replayCurrent
-        case .listOrder, .listCycle, .autoPlayRelated: break
-        }
-        if detail.isPGCEpisode {
-            return resolvePgcEpisode(
-                order: order, detail: detail, selectedCID: selectedCID, pgcSeasonInfo: pgcSeasonInfo)
-        }
-        return resolveUgcVideo(
-            order: order, detail: detail, selectedCID: selectedCID, relatedVideos: relatedVideos,
-            visitedRelatedKeys: visitedRelatedKeys)
-    }
-    private static func resolvePgcEpisode(
-        order: VideoPlaybackOrder, detail: VideoItem, selectedCID: Int?, pgcSeasonInfo: PgcSeasonInfo?
-    ) -> VideoPlaybackCompletionAction {
-        let fallback: VideoPlaybackCompletionAction = order == .listCycle ? .replayCurrent : .pause
-        guard let season = pgcSeasonInfo else { return fallback }
-        let playable = season.allPlayableEpisodes
-        guard !playable.isEmpty else { return fallback }
-        let effectiveCID = selectedCID ?? detail.cid
-        let currentEpisodeID = detail.pgcEpisodeID
-        guard
-            let currentIndex = playable.firstIndex(where: { episode in
-                if let currentEpisodeID, episode.epID == currentEpisodeID || episode.idValue == currentEpisodeID {
-                    return true
-                }
-                if let effectiveCID, episode.cid == effectiveCID { return true }
-                if let bvid = episode.bvid?.trimmingCharacters(in: .whitespacesAndNewlines), !bvid.isEmpty,
-                    bvid.caseInsensitiveCompare(detail.bvid) == .orderedSame
-                {
-                    return true
-                }
-                return false
-            })
-        else { return fallback }
-        let nextIndex = currentIndex + 1
-        if playable.indices.contains(nextIndex), let nextVideo = playable[nextIndex].videoItem(in: season) {
-            return .selectPgcEpisode(nextVideo)
-        }
-        guard order == .listCycle else { return .pause }
-        if playable.count == 1 { return .replayCurrent }
-        if let firstVideo = playable.first?.videoItem(in: season) {
-            return VideoListenQueueBuilder.representsSameVideo(firstVideo, detail)
-                ? .replayCurrent : .selectPgcEpisode(firstVideo)
-        }
-        return .replayCurrent
-    }
-    private static func resolveUgcVideo(
-        order: VideoPlaybackOrder, detail: VideoItem, selectedCID: Int?, relatedVideos: [VideoItem],
-        visitedRelatedKeys: Set<String>
-    ) -> VideoPlaybackCompletionAction {
-        let pages = detail.pages ?? []
-        let effectiveCID = selectedCID ?? detail.cid ?? pages.first?.cid
-        if pages.count > 1, let effectiveCID, let currentPageIndex = pages.firstIndex(where: { $0.cid == effectiveCID })
-        {
-            let nextPageIndex = currentPageIndex + 1
-            if pages.indices.contains(nextPageIndex) { return .selectPage(pages[nextPageIndex]) }
-        }
-        if let season = detail.ugcSeason {
-            let seasonVideos = (season.sections ?? []).flatMap { $0.episodes ?? [] }.compactMap {
-                $0.videoItem(in: season)
-            }
-            if !seasonVideos.isEmpty,
-                let currentEpisodeIndex = seasonVideos.firstIndex(where: {
-                    VideoListenQueueBuilder.representsSameVideo($0, detail)
-                })
-            {
-                let nextEpisodeIndex = currentEpisodeIndex + 1
-                if seasonVideos.indices.contains(nextEpisodeIndex) {
-                    return .selectUgcSeasonEpisode(seasonVideos[nextEpisodeIndex])
-                }
-                if order == .listCycle {
-                    if seasonVideos.count == 1 {
-                        if pages.count > 1, let firstPage = pages.first, firstPage.cid != effectiveCID {
-                            return .selectPage(firstPage)
-                        }
-                        return .replayCurrent
-                    }
-                    return .selectUgcSeasonEpisode(seasonVideos[0])
-                }
-                return order == .autoPlayRelated
-                    ? nextRelatedAction(
-                        detail: detail, relatedVideos: relatedVideos, visitedRelatedKeys: visitedRelatedKeys) : .pause
-            }
-        }
-        switch order {
-        case .listCycle:
-            if pages.count > 1, let firstPage = pages.first, firstPage.cid != effectiveCID {
-                return .selectPage(firstPage)
-            }
-            return .replayCurrent
-        case .autoPlayRelated:
-            return nextRelatedAction(
-                detail: detail, relatedVideos: relatedVideos, visitedRelatedKeys: visitedRelatedKeys)
-        case .listOrder, .pause, .singleCycle: return .pause
-        }
-    }
-    private static func nextRelatedAction(
-        detail: VideoItem, relatedVideos: [VideoItem], visitedRelatedKeys: Set<String>
-    ) -> VideoPlaybackCompletionAction {
-        relatedVideos.first { video in
-            let key = VideoListenQueueBuilder.contentKey(for: video)
-            return !key.isEmpty && !VideoListenQueueBuilder.representsSameVideo(video, detail)
-                && !visitedRelatedKeys.contains(key)
-        }.map(VideoPlaybackCompletionAction.selectRelatedVideo) ?? .pause
-    }
-}
-
 /// Per-page logical intent only: no signed URL or new cache/TTL.
 struct EvictedNavigationPlaybackIntent {
     let bvid: String
@@ -1395,16 +1241,15 @@ extension VideoDetailViewModel {
     static func flushPlaybackHistoryProgress(
         video: VideoItem, cid: Int?, resumeTime: TimeInterval, libraryStore: LibraryStore, api: BiliAPIClient
     ) {
-        guard !libraryStore.incognitoModeEnabled, resumeTime.isFinite,
-            resumeTime >= TimeInterval(libraryStore.playbackHistorySyncThresholdSeconds)
-        else { return }
+        guard BiliSharedHistoryPolicy.isEligible(progress: resumeTime,
+            threshold: libraryStore.playbackHistorySyncThresholdSeconds,
+            incognito: libraryStore.incognitoModeEnabled) else { return }
         let duration = video.duration.map(TimeInterval.init)
         libraryStore.recordPlaybackProgress(video: video, cid: cid, progress: resumeTime, duration: duration)
-        Task {
-            try? await api.reportVideoHistory(
-                aid: video.aid, cid: cid, progress: resumeTime, duration: duration, bvid: video.bvid,
-                pgcSeasonID: video.pgcSeasonID, pgcEpisodeID: video.pgcEpisodeID)
-        }
+        guard let owner = api.playbackHistoryWriteOwner() else { return }
+        let report = SharedPlaybackHistoryReport(aid: video.aid, cid: cid, progress: resumeTime, duration: duration,
+            bvid: video.bvid, pgcSeasonID: video.pgcSeasonID, pgcEpisodeID: video.pgcEpisodeID)
+        Task { try? await api.reportVideoHistory(report, owner: owner) }
     }
     func finishPlaybackStopAfterNavigationTransition(expectedGeneration: UInt64? = nil) {
         guard expectedGeneration == nil || expectedGeneration == navigationLifecycleGeneration else { return }
@@ -2025,13 +1870,13 @@ extension VideoDetailViewModel {
             ?? subtitleRenderStore.tracks.first(where: { $0.subtitleURLV2 != nil || $0.subtitleURL != nil })
         else { return }
         let urlCandidates = [track.subtitleURLV2, track.subtitleURL].compactMap { $0 }.filter { !$0.isEmpty }
-        guard !urlCandidates.isEmpty else { return }
+        guard let cueScope=subtitleRenderStore.subtitleCueScope,cueScope.cid==cid,!urlCandidates.isEmpty else { return }
         sponsorBlockSubtitleFetchTask?.cancel()
         sponsorBlockSubtitleFetchTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             for rawURL in urlCandidates {
                 guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation, self.selectedCID == cid else { return }
-                if let cues = try? await self.api.fetchVideoSubtitleCues(subtitleURL: rawURL), !cues.isEmpty {
+                if let cues = try? await self.api.fetchVideoSubtitleCues(subtitleURL:rawURL,declaredTrack:track,cid:cid,expectedScope:cueScope), !cues.isEmpty {
                     guard !Task.isCancelled, !self.isPlaybackInvalidatedForNavigation, self.selectedCID == cid
                     else { return }
                     self.sponsorBlockSubtitleCueCID = cid

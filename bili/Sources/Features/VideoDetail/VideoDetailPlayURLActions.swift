@@ -1076,14 +1076,7 @@ extension VideoDetailViewModel {
         return true
     }
     static func playbackProbeURLs(for variant: PlayVariant?) -> [URL] {
-        guard let variant else { return [] }
-        var urls = [variant.videoURL, variant.audioURL].compactMap { $0 }
-        for stream in [variant.videoStream, variant.audioStream].compactMap({ $0 }) {
-            if let base = URL(string: stream.baseURL) { urls.append(base) }
-            urls += stream.backupPlayURLs
-        }
-        var seen = Set<String>()
-        return urls.filter { seen.insert($0.absoluteString).inserted }
+        SharedCDNPlaybackProbeCandidates.urls(for: variant)
     }
     private func scheduleAutomaticCDNRecommendationAfterFirstFrameIfNeeded(variant: PlayVariant?, cid: Int?, page: Int?)
     {

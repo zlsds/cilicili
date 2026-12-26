@@ -1166,6 +1166,7 @@ struct AccountLibraryListPage: View {
     @ObservedObject var viewModel: MineViewModel
     @EnvironmentObject private var sessionStore: SessionStore
     @Environment(\.isRootTabContent) private var isRootTabContent
+    @Environment(\.isEmbeddedMineRoot) private var isEmbeddedMineRoot
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var titleState = FeedChromeTitleState()
     @StateObject private var libraryRevision = AccountLibraryRevisionObserver()
@@ -1206,7 +1207,9 @@ struct AccountLibraryListPage: View {
             AccountLibraryVideoManagementModifier(
                 controller: viewModel.libraryManagement, enabled: managementEnabled, entries: visibleItems, source: nil,
                 folders: viewModel.favoriteFolders, selection: $selectedIDs, editMode: $editMode, reload: reload,
-                isRootTab: isRootTabContent)
+                // Embedded Mine detail is a root within its rail. It uses the
+                // existing top management actions, not a pushed-page bottom toolbar.
+                isRootTab: isRootTabContent || isEmbeddedMineRoot)
         ).modifier(
             FavoriteFolderManagementModifier(
                 viewModel: viewModel, controller: viewModel.libraryManagement,

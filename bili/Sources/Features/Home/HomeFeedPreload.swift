@@ -283,7 +283,7 @@ struct HomeFeedImageLookaheadRequest: Equatable {
     private var stableVisibleCandidates = [String: StableCandidate]()
     private var stableVisibleBudget = StableVisiblePreloadBudget()
     private var stableVisiblePreloadTask: Task<Void, Never>?
-    private var activeStableVisibleCandidateID: String?
+    private var stableVisibleSelection = StableVisiblePreloadSelection<String>()
     private var stableVisibleFeedRootBVID = ""
     private var latestContext: HomeFeedPreloadContext?
     private var speculativeOwner = UUID()
@@ -426,11 +426,10 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             cancelStableVisiblePreload()
             return
         }
-        guard activeStableVisibleCandidateID != candidate.video.bvid else { return }
-        cancelStableVisiblePreload()
         let candidateBVID = candidate.video.bvid
+        guard let ticket = stableVisibleSelection.select(candidateBVID) else { return }
+        stableVisiblePreloadTask?.cancel()
         let feedRootBVID = stableVisibleFeedRootBVID
-        activeStableVisibleCandidateID = candidateBVID
         let owner = speculativeOwner
         let prefix = sourcePrefix
         let accountScope = context.accountScope ?? PlaybackAccountScopeIdentity.make(
@@ -439,14 +438,13 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             try? await Task.sleep(nanoseconds: StableVisiblePreloadBudget.dwellNanoseconds)
             guard !Task.isCancelled, let self else { return }
             defer {
-                if !Task.isCancelled, self.activeStableVisibleCandidateID == candidateBVID,
-                    self.speculativeOwner == owner {
+                if !Task.isCancelled, self.speculativeOwner == owner,
+                    self.stableVisibleSelection.finish(ticket) {
                     self.stableVisiblePreloadTask = nil
-                    self.activeStableVisibleCandidateID = nil
                 }
             }
             guard !self.isPaused,
-                self.activeStableVisibleCandidateID == candidateBVID,
+                self.stableVisibleSelection.owns(ticket),
                 self.stableVisibleFeedRootBVID == feedRootBVID, self.stableVisibleCandidates[candidateBVID] != nil,
                 !PlaybackEnvironment.current.shouldPreferConservativePlayback,
                 DailyPicksPreloadLifecycle.mayAdmit(cancelled: Task.isCancelled, owner: owner,
@@ -469,6 +467,6 @@ struct HomeFeedImageLookaheadRequest: Equatable {
     private func cancelStableVisiblePreload() {
         stableVisiblePreloadTask?.cancel()
         stableVisiblePreloadTask = nil
-        activeStableVisibleCandidateID = nil
+        stableVisibleSelection.clear()
     }
 }

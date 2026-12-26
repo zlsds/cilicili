@@ -1220,9 +1220,9 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                 let stepDX = translation.x - lastHorizontalTranslationX
                 lastHorizontalTranslationX = translation.x
                 let baseProgress = currentSeekProgress ?? parent.clock.progress
-                let progress = PlayerHorizontalSeekSensitivity.progress(
+                let progress = seekVelocityFilter.progress(
                     from: baseProgress, stepDX: stepDX, width: size.width, duration: duration,
-                    horizontalVelocity: seekVelocityFilter.update(velocity.x, at: CACurrentMediaTime()))
+                    horizontalVelocity: velocity.x, at: CACurrentMediaTime())
                 currentSeekProgress = progress
                 parent.clock.updateSeekPreview(progress: progress)
                 let cancelPending = Self.horizontalSeekShouldCancel(at: location, size: size)

@@ -13,6 +13,7 @@ struct MacPlayerGestureContext {
     let position: Double
     let duration: Double
     let surfaceWidth: CGFloat
+    let surfaceHeight: CGFloat
     let isPlaying: Bool
     let isLiveStream: Bool
     let isTerminated: Bool
@@ -29,6 +30,7 @@ struct MacPlayerGestureContext {
         position: Double,
         duration: Double,
         surfaceWidth: CGFloat,
+        surfaceHeight: CGFloat = .greatestFiniteMagnitude,
         isPlaying: Bool = false,
         isLiveStream: Bool = false,
         isTerminated: Bool = false,
@@ -44,6 +46,7 @@ struct MacPlayerGestureContext {
         self.position = position
         self.duration = duration
         self.surfaceWidth = surfaceWidth
+        self.surfaceHeight = surfaceHeight
         self.isPlaying = isPlaying
         self.isLiveStream = isLiveStream
         self.isTerminated = isTerminated
@@ -51,6 +54,11 @@ struct MacPlayerGestureContext {
     }
 
     var acceptsSurfaceInput: Bool { windowIsKey && videoSurfaceEligible && scope.mediaID != nil }
+    func containsPicture(_ point: CGPoint) -> Bool {
+        point.x.isFinite && point.y.isFinite && surfaceWidth.isFinite && surfaceHeight.isFinite
+            && surfaceWidth > 0 && surfaceHeight > 0
+            && point.x >= 0 && point.x <= surfaceWidth && point.y >= 0 && point.y <= surfaceHeight
+    }
 }
 
 enum MacPlayerGesturePhase: Equatable {
@@ -87,11 +95,50 @@ struct MacPlayerScrollSample {
             timestamp: event.timestamp)
     }
 
-    // Match the original natural-scrolling rightward seek sign in either scroll preference.
-    // The physical direction needs actual built-in and Magic Trackpad verification.
+    // Natural scrolling moves content with the fingers. Reverse the
+    // non-natural event so rightward physical movement always advances.
+    var physicalDirectionSign: CGFloat { invertedFromDevice ? 1 : -1 }
     var translation: CGSize {
-        let sign: CGFloat = invertedFromDevice ? -1 : 1
-        return CGSize(width: sign * deltaX, height: sign * deltaY)
+        CGSize(width: physicalDirectionSign * deltaX, height: physicalDirectionSign * deltaY)
+    }
+}
+
+/// Admission for a native back swipe on the detail canvas, never its player.
+/// No unphased/momentum swipe, no axis switch after vertical/changing ownership.
+struct MacDetailBackSwipeGate {
+    enum Decision: Equatable { case pass, startNativeBack }
+    private var admitted = false
+    private var translation = CGSize.zero
+    private var axis: PlayerSurfaceGestureAxis?
+    mutating func reset() { admitted = false; translation = .zero; axis = nil }
+    mutating func receive(_ sample: MacPlayerScrollSample, eligibleAtStart: Bool) -> Decision {
+        guard sample.momentum == .none else { return .pass }
+        if sample.phase == .ended || sample.phase == .cancelled { reset(); return .pass }
+        guard sample.precise, sample.deltaX.isFinite, sample.deltaY.isFinite else { reset(); return .pass }
+        if sample.phase == .began {
+            reset(); admitted = eligibleAtStart
+        }
+        guard admitted, sample.phase == .began || sample.phase == .changed else { return .pass }
+        translation.width += sample.translation.width; translation.height += sample.translation.height
+        if axis == nil {
+            axis = PlayerSurfaceGestureAxisPolicy.axis(
+                translation: translation, activationDistance: 12, dominanceRatio: 2)
+        }
+        guard let axis else { return .pass }
+        let back = axis == .horizontal && translation.width > 0
+        reset() // either admit one native back or relinquish this sequence
+        // There is no forward stack in WindowState.
+        return back ? .startNativeBack : .pass
+    }
+    static func completesBack(gestureAmount: CGFloat, invertedFromDevice: Bool, cancelled: Bool) -> Bool {
+        !cancelled && gestureAmount.isFinite && gestureAmount * (invertedFromDevice ? 1 : -1) >= 0.99
+    }
+}
+
+enum MacPlayerPressCoordinates {
+    static func location(_ local: CGPoint, bounds: CGRect, isFlipped: Bool) -> CGPoint {
+        CGPoint(x: local.x - bounds.minX,
+            y: isFlipped ? local.y - bounds.minY : bounds.maxY - local.y)
     }
 }
 
@@ -290,11 +337,11 @@ struct MacPlayerGestureAdapter {
         if tracking.engaged {
             let elapsed = sample.timestamp - tracking.lastTimestamp
             let velocity = elapsed > 0 ? movement.width / elapsed : 0
-            let filtered = tracking.velocity.update(velocity, at: sample.timestamp)
             // First accepted movement includes the motion used to decide the axis, as on iOS.
             let step = wasEngaged ? movement.width : tracking.translation.width
-            tracking.progress = PlayerHorizontalSeekSensitivity.progress(from: tracking.progress,
-                stepDX: step, width: tracking.width, duration: tracking.duration, horizontalVelocity: filtered)
+            tracking.progress = tracking.velocity.progress(from: tracking.progress,
+                stepDX: step, width: tracking.width, duration: tracking.duration,
+                horizontalVelocity: velocity, at: sample.timestamp)
             update.consumed = true
             if sample.phase == .ended {
                 update.committedSeconds = tracking.progress * tracking.duration
@@ -311,7 +358,7 @@ struct MacPlayerGestureAdapter {
 
     /// Install NSMagnificationGestureRecognizer only on the native video surface.
     /// AppKit magnification is cumulative relative to 1.0. No NSWindow fullscreen command here.
-    mutating func magnify(_ recognizer: NSMagnificationGestureRecognizer,
+    @MainActor mutating func magnify(_ recognizer: NSMagnificationGestureRecognizer,
         context: MacPlayerGestureContext) -> MacPlayerGestureUpdate {
         let phase: MacPlayerGesturePhase
         switch recognizer.state {
@@ -355,7 +402,7 @@ struct MacPlayerGestureAdapter {
 
     /// Install NSPressGestureRecognizer only on the native video surface.
     /// Supports both trackpad click-hold and mouse button long-press.
-    mutating func press(_ recognizer: NSPressGestureRecognizer,
+    @MainActor mutating func press(_ recognizer: NSPressGestureRecognizer,
         context: MacPlayerGestureContext) -> MacPlayerGestureUpdate {
         let phase: MacPlayerGesturePhase
         switch recognizer.state {
@@ -365,7 +412,11 @@ struct MacPlayerGestureAdapter {
         case .cancelled, .failed: phase = .cancelled
         default: phase = .none
         }
-        let location = recognizer.view.map { recognizer.location(in: $0) } ?? .zero
+        let location = recognizer.view.map { view in
+            let local = recognizer.location(in: view)
+            // Shared gesture coordinates are UIKit-style: positive y is down.
+            return MacPlayerPressCoordinates.location(local, bounds: view.bounds, isFlipped: view.isFlipped)
+        } ?? .zero
         return press(phase: phase, location: location, context: context)
     }
 
@@ -377,8 +428,7 @@ struct MacPlayerGestureAdapter {
         case .began:
             guard c.scope.isReady, !c.isTerminated, !isSpeedBoostActive,
                 scrub?.engaged != true, !pinch.isActive,
-                location.x.isFinite, location.y.isFinite,
-                PlayerSpeedBoostPolicy.allowsGestureStart(at: location.x, containerWidth: c.surfaceWidth)
+                c.containsPicture(location)
             else { return update }
             switch speedBoost.begin(
                 isTerminated: c.isTerminated, isLiveStream: c.isLiveStream,

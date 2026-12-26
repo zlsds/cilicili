@@ -1,5 +1,6 @@
 import Combine
 import SwiftUI
+import MediaAccessibility
 
 private struct PlayerNativeControlMetricsKey: EnvironmentKey { static let defaultValue =
     PlayerNativeControlMetrics.portrait }
@@ -104,9 +105,11 @@ nonisolated struct PlayerSeekUndoState: Equatable, Sendable {
 /// The existing row remains unchanged in size. A full touch target fits only
 /// within a measured free gap, clear of neighboring buttons and the slider.
 nonisolated enum PlayerSeekUndoPlacementPolicy {
-    static let pillWidth: CGFloat = 132
+    // Reserve a conservative gap for long timestamps; the glass itself
+    // follows the actual icon and text width instead of filling this budget.
+    static let reservedPillWidth: CGFloat = 132
     static let touchHeight: CGFloat = 44
-    static let minimumGapWidth: CGFloat = pillWidth + 16
+    static let minimumGapWidth: CGFloat = reservedPillWidth + 16
     static let fallbackClearance: CGFloat = 16
     static func canUseControlRowGap(width: CGFloat, hasCenterAccessory: Bool, rowHeight: CGFloat,
         verticalSpacing: CGFloat, sliderBottomHitOverflow: CGFloat) -> Bool {
@@ -180,6 +183,10 @@ extension EnvironmentValues {
     /// Narrow-window chapter fallback, beside the existing progress track rather than in a new row.
     @Entry var playerControlsProgressLeadingAccessory: AnyView? = nil
     @Entry var playerControlsBottomAccessory: AnyView? = nil
+    /// The fullscreen shelf keeps the existing progress and tab identity while
+    /// the remaining transport buttons fade without reflowing their layout.
+    @Entry var playerShelfHidesOtherTransportActions = false
+    @Entry var playerShelfDisablesProgress = false
     /// Hides the trailing fullscreen/collapse button when collapse already lives in the top-leading bar.
     @Entry var playerHidesFullscreenToggle = false
     /// Hides the entire playback button row (e.g. portrait swipe-feed mode where actions live in top/bottom toolbars).
@@ -251,6 +258,7 @@ struct PlayerNativeControlButtonRow: View {
     @Environment(\.playerFullscreenToggleOverride) private var fullscreenToggleOverride
     @Environment(\.playerPortraitFeedEntry) private var portraitFeedEntry
     @Environment(\.playerHidesFullscreenToggle) private var hidesFullscreenToggle
+    @Environment(\.playerShelfHidesOtherTransportActions) private var shelfHidesOtherActions
     let clock: NativeControlClock
     let metrics: PlayerNativeControlMetrics
     let layout: BiliPlayerControlLayout
@@ -284,10 +292,13 @@ struct PlayerNativeControlButtonRow: View {
                 if layout.showsTimeLabel && !hidesTimeLabel {
                     PlayerNativeTimeLabel(clock: clock, metrics: metrics)
                         .frame(width: metrics.timeLabelWidth, height: metrics.controlHeight)
+                        .opacity(shelfHidesOtherActions ? 0 : 1).accessibilityHidden(shelfHidesOtherActions)
                 }
-                if layout.isLive, let controlsAccessory { controlsAccessory.frame(height: metrics.controlHeight) }
+                if layout.isLive, let controlsAccessory { controlsAccessory.frame(height: metrics.controlHeight)
+                    .opacity(shelfHidesOtherActions ? 0 : 1).allowsHitTesting(!shelfHidesOtherActions).accessibilityHidden(shelfHidesOtherActions) }
             } trailing: {
-                if !layout.isLive, let controlsAccessory { controlsAccessory.frame(height: metrics.controlHeight) }
+                if !layout.isLive, let controlsAccessory { controlsAccessory.frame(height: metrics.controlHeight)
+                    .opacity(shelfHidesOtherActions ? 0 : 1).allowsHitTesting(!shelfHidesOtherActions).accessibilityHidden(shelfHidesOtherActions) }
                 if showsDanmakuButton {
                     PlayerNativeGlassIconButton(
                         systemName: "gear",
@@ -295,9 +306,11 @@ struct PlayerNativeControlButtonRow: View {
                         assetImageName: layout.isLive ? nil : DanmakuControlIconPolicy.visibilityAssetName(isEnabled: isDanmakuEnabled),
                         accessibilityIdentifier: "ui.player.danmaku.toggle", metrics: metrics,
                         action: actions.onToggleDanmaku)
+                        .opacity(shelfHidesOtherActions ? 0 : 1).allowsHitTesting(!shelfHidesOtherActions).accessibilityHidden(shelfHidesOtherActions)
                 }
                 if showsPortraitFeedEntry, let portraitFeedEntry {
                     PlayerPortraitFeedEntryButton(metrics: metrics, action: portraitFeedEntry.action)
+                        .opacity(shelfHidesOtherActions ? 0 : 1).allowsHitTesting(!shelfHidesOtherActions).accessibilityHidden(shelfHidesOtherActions)
                 }
             } center: {
                 if let controlsCenterAccessory { controlsCenterAccessory.frame(height: metrics.controlHeight) }
@@ -313,6 +326,8 @@ struct PlayerNativePlaybackControls: View {
     @Environment(\.playerScrubProgressOnlyActive) private var isScrubProgressOnlyActive
     @Environment(\.playerShowsControlButtonRow) private var showsControlButtonRowEnvironment
     @Environment(\.playerHidesControlButtonRow) private var hidesControlButtonRow
+    @Environment(\.playerShelfHidesOtherTransportActions) private var shelfHidesOtherActions
+    @Environment(\.playerShelfDisablesProgress) private var shelfDisablesProgress
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let clock: NativeControlClock
     @ObservedObject var seekUndo: PlayerSeekUndoController
@@ -347,13 +362,14 @@ struct PlayerNativePlaybackControls: View {
         ).frame(maxWidth: .infinity).frame(height: height)
             .anchorPreference(key: PlayerProgressBoundsPreferenceKey.self, value: .bounds) { $0 }
             .accessibilityIdentifier("ui.player.progress").id(ObjectIdentifier(clock))
+            .allowsHitTesting(!shelfDisablesProgress).accessibilityHidden(shelfDisablesProgress)
     }
     private var seekUndoEntry: PlayerSeekUndoState.Entry? {
         guard canSeek, let entry = seekUndo.state.entry, entry.scope == actions.seekUndoScope?() else { return nil }
         return entry
     }
     private var showsSeekUndoPill: Bool {
-        layout.showsProgress && seekUndoEntry != nil && !isScrubProgressOnlyActive && actions.onUndoSeek != nil
+        layout.showsProgress && seekUndoEntry != nil && !isScrubProgressOnlyActive && !shelfHidesOtherActions && actions.onUndoSeek != nil
     }
     private var seekUndoFitsControlRow: Bool {
         !hidesControlButtonRow && showsControlButtonRow && PlayerSeekUndoPlacementPolicy.canUseControlRowGap(
@@ -377,7 +393,8 @@ struct PlayerNativePlaybackControls: View {
                 }
                 .font(.footnote.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
                 .padding(.horizontal, 11)
-                .frame(width: PlayerSeekUndoPlacementPolicy.pillWidth, height: 28)
+                .frame(minWidth: PlayerSeekUndoPlacementPolicy.touchHeight, minHeight: 28, maxHeight: 28)
+                .fixedSize(horizontal: true, vertical: false)
                 .biliLiquidGlassForeground(shadowOpacity: 0.30)
                 .biliPlayerLegibleClearGlass(interactive: true, in: Capsule())
                 .frame(height: PlayerSeekUndoPlacementPolicy.touchHeight)
@@ -1162,15 +1179,6 @@ struct PlayerNativeShelfTabs: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 NativePlayerGlassGroup(spacing: 8) {
                     HStack(spacing: 8) {
-                        if showsCards && selection != nil {
-                            Button(action: onClose) {
-                                Image(systemName: "chevron.down").font(.system(size: 14, weight: .semibold))
-                                    .frame(width: 36, height: 36)
-                                    .contentShape(Circle().inset(by: -4))
-                            }.buttonStyle(.plain).biliLiquidGlassForeground(shadowOpacity: 0.40)
-                                .biliPlayerLegibleClearGlass(interactive: true, in: Circle())
-                                .accessibilityLabel("收起视频分节").accessibilityIdentifier("ui.player.shelf.close")
-                        }
                         ForEach(availableSections) { section in
                             let isSelected = section == selection
                             let title = section == .chapters ? (chapterTitle ?? section.rawValue) : section.rawValue
@@ -1191,6 +1199,15 @@ struct PlayerNativeShelfTabs: View {
                                 .accessibilityIdentifier(section == .chapters ? "ui.player.chapters.show"
                                     : "ui.player.shelf." + section.rawValue)
                         }
+                        if showsCards && selection != nil {
+                            Button(action: onClose) {
+                                Image(systemName: "chevron.down").font(.system(size: 14, weight: .semibold))
+                                    .frame(width: 36, height: 36)
+                                    .contentShape(Circle().inset(by: -4))
+                            }.buttonStyle(.plain).biliLiquidGlassForeground(shadowOpacity: 0.40)
+                                .biliPlayerLegibleClearGlass(interactive: true, in: Circle())
+                                .accessibilityLabel("收起视频分节").accessibilityIdentifier("ui.player.shelf.close")
+                        }
                     }
                 }
             }
@@ -1202,19 +1219,46 @@ struct PlayerNativeShelfTabs: View {
     }
 }
 
+/// Namespaced scroll identity avoids collisions between UGC episodes, PGC episodes,
+/// and parts. Only selection identity drives scroll, never playback time or scrolling.
+nonisolated enum PlayerShelfEpisodeIdentity: Hashable, Sendable {
+    case part(Int), collection(String), pgc(Int)
+    static func current(detail: VideoItem, selectedCID: Int?, pages: [VideoPage],
+                        seasonItems: [VideoItem], pgcItems: [VideoItem]) -> Self? {
+        if pgcItems.count > 1, let ep = detail.pgcEpisodeID,
+           pgcItems.contains(where: { $0.pgcEpisodeID == ep }) { return .pgc(ep) }
+        if pages.count > 1, let cid = selectedCID, pages.contains(where: { $0.cid == cid }) {
+            return .part(cid)
+        }
+        if seasonItems.count > 1, seasonItems.contains(where: { $0.bvid == detail.bvid }) {
+            return .collection(detail.bvid)
+        }
+        if seasonItems.count <= 1, pgcItems.count <= 1,
+           let cid = selectedCID, pages.contains(where: { $0.cid == cid }) { return .part(cid) }
+        return nil
+    }
+}
+
 struct PlayerNativeShelfCards<Chapters: View, Artwork: View>: View {
     let selection: VideoDetailFullscreenShelfSection
     let detail: VideoItem
     let selectedCID: Int?
     let pages: [VideoPage]
     let seasonItems, nextItems: [VideoItem]
+    var pgcItems: [VideoItem] = []
     let height: CGFloat
     let onComments: (() -> Void)?
     let onPage: (VideoPage) -> Void
     let onSeasonEpisode, onRelated: (VideoItem) -> Void
     @ViewBuilder let chapters: () -> Chapters
     @ViewBuilder let artwork: (String?, Bool) -> Artwork
+    private var currentEpisode: PlayerShelfEpisodeIdentity? {
+        guard selection == .episodes else { return nil }
+        return PlayerShelfEpisodeIdentity.current(detail: detail, selectedCID: selectedCID,
+            pages: pages, seasonItems: seasonItems, pgcItems: pgcItems)
+    }
     var body: some View {
+        ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 12) {
                         switch selection {
@@ -1261,29 +1305,48 @@ struct PlayerNativeShelfCards<Chapters: View, Artwork: View>: View {
                         case .chapters:
                             chapters()
                         case .episodes:
-                            if seasonItems.count > 1 {
-                                ForEach(seasonItems) { video in
-                                    previewCard(video: video, subtitle: video.bvid == detail.bvid ? "正在播放" : "合集") {
-                                        onSeasonEpisode(video)
+                            if pgcItems.count > 1 {
+                                ForEach(pgcItems, id: \.pgcEpisodeID) { video in
+                                    if let episodeID = video.pgcEpisodeID {
+                                        let selected = detail.pgcEpisodeID == episodeID
+                                        previewCard(video: video, subtitle: selected ? "正在播放" : "分集", selected: selected) {
+                                            onSeasonEpisode(video)
+                                        }.id(PlayerShelfEpisodeIdentity.pgc(episodeID))
                                     }
                                 }
+                            } else if seasonItems.count > 1 {
+                                ForEach(seasonItems) { video in
+                                    let selected = video.bvid == detail.bvid
+                                    previewCard(video: video, subtitle: selected ? "正在播放" : "合集", selected: selected) {
+                                        onSeasonEpisode(video)
+                                    }.id(PlayerShelfEpisodeIdentity.collection(video.bvid))
+                                }
                             }
-                            if pages.count > 1 || seasonItems.count <= 1 {
+                            if pages.count > 1 || (seasonItems.count <= 1 && pgcItems.count <= 1) {
                                 ForEach(pages) { page in
-                                    card(width: height * 1.45, action: { onPage(page) }) {
+                                    card(width: height * 1.45, selected: page.cid == selectedCID, action: { onPage(page) }) {
                                         VStack(alignment: .leading, spacing: 5) {
                                             Image(systemName: "play.rectangle").font(.system(size: 28))
                                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                             Text(page.part ?? "P\(page.page ?? 1)").font(.subheadline.weight(.medium)).lineLimit(1)
-                                            Text(page.cid == selectedCID ? "正在播放" : BiliFormatters.duration(page.duration ?? 0))
-                                                .font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
+                                            episodeStatus(page.cid == selectedCID ? "正在播放" : BiliFormatters.duration(page.duration ?? 0),
+                                                selected: page.cid == selectedCID)
                                         }
-                                    }.accessibilityIdentifier("ui.player.shelf.page.\(page.cid)")
+                                    }.accessibilityIdentifier("ui.player.shelf.page.\(page.cid)").id(PlayerShelfEpisodeIdentity.part(page.cid))
                                 }
                             }
                         }
                     }.frame(height: height).padding(.horizontal, 1)
-                }.frame(height: height).id(selection)
+                }.frame(height: height)
+                .task(id: currentEpisode) {
+                    guard let target = currentEpisode else { return }
+                    // On appearance the lazy children register during the next turn;
+                    // don't reset the user's scroll unless the actual target changes.
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    proxy.scrollTo(target, anchor: .center)
+                }
+        }.id(selection)
     }
     private func staticCard<Content: View>(width: CGFloat, @ViewBuilder content: () -> Content) -> some View {
         content().biliLiquidGlassForeground(shadowOpacity: 0.40)
@@ -1291,7 +1354,7 @@ struct PlayerNativeShelfCards<Chapters: View, Artwork: View>: View {
             .biliPlayerLegibleClearGlass(interactive: false,
                 in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
-    private func card<Content: View>(width: CGFloat, action: @escaping () -> Void,
+    private func card<Content: View>(width: CGFloat, selected: Bool = false, action: @escaping () -> Void,
                                       @ViewBuilder content: () -> Content) -> some View {
         Button(action: action) {
             content().biliLiquidGlassForeground(shadowOpacity: 0.40)
@@ -1299,14 +1362,30 @@ struct PlayerNativeShelfCards<Chapters: View, Artwork: View>: View {
                 .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }.buttonStyle(.plain).biliPlayerLegibleClearGlass(interactive: true,
             in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay {
+                if selected {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(.white, lineWidth: 2.5).allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }.accessibilityAddTraits(selected ? .isSelected : [])
     }
-    private func previewCard(video: VideoItem, subtitle: String, action: @escaping () -> Void) -> some View {
-        card(width: height * 1.50, action: action) {
+    @ViewBuilder private func episodeStatus(_ text: String, selected: Bool) -> some View {
+        if selected {
+            Label(text, systemImage: "play.fill").font(.caption.weight(.semibold))
+                .foregroundStyle(.white).lineLimit(1).padding(.horizontal, 6).padding(.vertical, 2)
+                .background(.black, in: Capsule())
+        } else {
+            Text(text).font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
+        }
+    }
+    private func previewCard(video: VideoItem, subtitle: String, selected: Bool = false, action: @escaping () -> Void) -> some View {
+        card(width: height * 1.50, selected: selected, action: action) {
             VStack(alignment: .leading, spacing: 5) {
                 artwork(video.pic, false).frame(width: height * 1.50 - 20, height: max(28, height - 62))
                     .clipped().clipShape(RoundedRectangle(cornerRadius: 8))
                 Text(video.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                Text(subtitle).font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
+                episodeStatus(subtitle, selected: selected)
             }
         }.accessibilityIdentifier("ui.player.shelf.video.\(video.bvid)")
     }
@@ -1345,5 +1424,376 @@ struct PlayerInlineLoadingIndicator: View {
             }.biliLiquidGlassForeground(shadowOpacity: 0.24).padding(.horizontal, 12).padding(.vertical, 8)
                 .frame(height: 30).biliPlayerLegibleClearGlass(interactive: false, in: Capsule()).allowsHitTesting(false)
         }
+    }
+}
+
+// The exact mobile idle bottom bar with host clock/tint/activation adapters.
+nonisolated enum PlayerBottomProgressBarMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case inlineOnly
+    case always
+    case fullscreenOnly
+    case never
+    static let storageKey = "cc.bili.videoDetail.bottomProgressBarMode.v1"
+    static let legacyPinnedKey = "cc.bili.videoDetail.showsPinnedProgressBar.v1"
+    static func readStored(in defaults:UserDefaults = .standard) -> Self {
+        if let raw=defaults.string(forKey:storageKey),let mode=Self(rawValue:raw){return mode}
+        if let value=defaults.object(forKey:legacyPinnedKey) as? Bool{return value ? .always : .never}
+        switch (defaults.object(forKey:legacyPinnedKey) as? String)?.trimmingCharacters(in:.whitespacesAndNewlines).lowercased(){
+        case "1","true","yes","y":return .always
+        case "0","false","no","n":return .never
+        default:return .inlineOnly
+        }
+    }
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .inlineOnly: "仅非全屏"
+        case .always: "始终显示"
+        case .fullscreenOnly: "仅全屏"
+        case .never: "始终隐藏"
+        }
+    }
+    func showsIdleHairline(
+        isFullscreen: Bool,
+        isControlsContainerVisible: Bool,
+        isLive: Bool,
+        isAudioOnly: Bool,
+        isScreenLocked: Bool,
+        isCollapsedChrome: Bool,
+        isLayoutTransitioning: Bool,
+        isPictureInPicture: Bool,
+        hasDuration: Bool
+    ) -> Bool {
+        guard !isControlsContainerVisible, !isLive, !isAudioOnly, !isScreenLocked,
+            !isCollapsedChrome, !isLayoutTransitioning, !isPictureInPicture, hasDuration
+        else { return false }
+        return switch self {
+        case .always: true
+        case .inlineOnly: !isFullscreen
+        case .fullscreenOnly: isFullscreen
+        case .never: false
+        }
+    }
+}
+
+struct PlayerBottomEdgeIdleProgressBar: View {
+    static let hitHeight: CGFloat = 22.0
+    static let idleTrackHeight: CGFloat = 2.5
+    static let highContrastIdleTrackHeight: CGFloat = 3.0
+    static let draggingTrackHeight: CGFloat = 6.0
+    static let thumbDiameter: CGFloat = 14.0
+    static let haloDiameter: CGFloat = 36.0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+#if os(macOS)
+    private var appTintColor:Color { .accentColor }
+#else
+    @Environment(\.appThemeTintColor) private var appTintColor
+#endif
+    @Environment(\.playerChapterStops) private var chapterStops
+    @ObservedObject var clock: NativeControlClock
+    let canSeek: Bool
+    var isFullscreen = false
+    let onScrubStart: (Double) -> Void
+    let onScrubChanged: (Double) -> Void
+    let onScrubEnded: (Double) -> Void
+    let onScrubCancelled: () -> Void
+    var onFineScrubScaleChanged: ((Double) -> Void)? = nil
+    var onDraggingChanged: ((Bool) -> Void)? = nil
+    @State private var scrubbingState = PlayerNativeProgressScrubbingState()
+    @State private var isDragging = false
+    @State private var hasDeliveredScrubStart = false
+    @State private var slideDetents: PlayerSlideDetents?
+    private static var willResignActiveNotification:Notification.Name {
+#if os(macOS)
+        NSApplication.willResignActiveNotification
+#else
+        UIApplication.willResignActiveNotification
+#endif
+    }
+    private var effectiveCanSeek: Bool { canSeek && (clock.nativeControlDuration ?? 0) > 0 }
+    private var highContrast: Bool { reduceTransparency || colorSchemeContrast == .increased }
+    private var displayProgress: Double {
+        PlayerNativeProgressSlider.clampedProgress(
+            scrubbingState.isEditing ? scrubbingState.editingProgress : clock.displayProgress)
+    }
+    private var trackHeight: CGFloat {
+        if isDragging { return Self.draggingTrackHeight }
+        return highContrast ? Self.highContrastIdleTrackHeight : Self.idleTrackHeight
+    }
+    private var trackBottomLift: CGFloat {
+        (isFullscreen && isDragging) ? 14 : 0
+    }
+    var body: some View {
+        GeometryReader { proxy in
+            let width = max(0, proxy.size.width)
+            let clamped = displayProgress
+            let duration = clock.nativeControlDuration ?? 0
+            let height = trackHeight
+            let thumbCenterX = min(
+                max(width * CGFloat(clamped), Self.thumbDiameter / 2),
+                max(Self.thumbDiameter / 2, width - Self.thumbDiameter / 2))
+            let bufferedFill: Color = isFullscreen
+                ? Color.white.opacity(highContrast ? 0.62 : 0.48)
+                : appTintColor.opacity(0.38)
+            let playedFill: Color = isFullscreen
+                ? Color.white.opacity(highContrast ? 1.0 : 0.96)
+                : appTintColor
+            let haloFill: Color = isFullscreen
+                ? Color.white.opacity(highContrast ? 0.30 : 0.24)
+                : appTintColor.opacity(0.24)
+            let thumbFill: Color = isFullscreen ? Color.white : appTintColor
+            let thumbStroke: Color = isFullscreen
+                ? Color.black.opacity(highContrast ? 0.65 : 0.45)
+                : Color.white.opacity(0.92)
+            ZStack(alignment: .bottomLeading) {
+                ZStack(alignment: .leading) {
+                    if isFullscreen {
+                        Capsule()
+                            .fill(Color.black.opacity(highContrast ? 0.40 : 0.26))
+                            .frame(width: width, height: height)
+                    }
+                    Capsule()
+                        .fill(Color.white.opacity(highContrast ? 0.42 : (isFullscreen ? 0.30 : 0.28)))
+                        .frame(width: width, height: height)
+#if !os(macOS)
+                    if duration.isFinite, duration > 0 {
+                        ForEach(Array(clock.bufferedRanges.enumerated()), id: \.offset) { _, range in
+                            let startFraction = min(max(range.start / duration, 0), 1)
+                            let endFraction = min(max(range.end / duration, startFraction), 1)
+                            let segWidth = max(0, width * CGFloat(endFraction - startFraction))
+                            if segWidth > 0.5 {
+                                Capsule()
+                                    .fill(bufferedFill)
+                                    .frame(width: segWidth, height: height)
+                                    .offset(x: width * CGFloat(startFraction))
+                                    .animation(nil, value: startFraction)
+                                    .animation(nil, value: segWidth)
+                            }
+                        }
+                    }
+#endif
+                    Capsule()
+                        .fill(playedFill)
+                        .frame(width: max(0, width * CGFloat(clamped)), height: height)
+                        .opacity(clamped > 0 ? 1 : 0)
+                        .shadow(
+                            color: isFullscreen ? .black.opacity(highContrast ? 0.62 : 0.42) : .clear,
+                            radius: isFullscreen ? 1 : 0,
+                            y: 0)
+                        .animation(nil, value: clamped)
+                }
+                .frame(width: width, height: height, alignment: .leading)
+                .overlay {
+                    PlayerChapterMarks(
+                        stops: chapterStops, isHairline: !isDragging, usesMonochromeHighContrast: isFullscreen)
+                }
+                .overlay(alignment: .leading) {
+                    ZStack {
+                        Circle()
+                            .fill(haloFill)
+                            .frame(width: Self.haloDiameter, height: Self.haloDiameter)
+                        Circle()
+                            .fill(thumbFill)
+                            .frame(width: Self.thumbDiameter, height: Self.thumbDiameter)
+                            .overlay { Circle().stroke(thumbStroke, lineWidth: isFullscreen ? 1.0 : 1.5) }
+                            .shadow(color: .black.opacity(isFullscreen ? 0.38 : 0.28), radius: 3, y: 1)
+                    }
+                    .frame(width: Self.haloDiameter, height: Self.haloDiameter)
+                    .opacity(isDragging ? 1 : 0)
+                    .scaleEffect(isDragging ? 1 : 0.65)
+                    .position(x: thumbCenterX, y: height / 2)
+                }
+                .padding(.bottom, trackBottomLift)
+                .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: isDragging)
+                .allowsHitTesting(false)
+                PlayerNativeProgressGestureCaptureLayer(
+                    isEnabled: effectiveCanSeek,
+                    verticalHitPadding: 0,
+                    usesFineScrubbing: true,
+                    requiresIntentionalDrag: true,
+                    onScrubCancelled: cancelActiveScrub,
+                    onScrubChanged: { updateScrub(at: $0) },
+                    onScrubEnded: { finishScrub(at: $0) },
+                    onFineScrubScaleChanged: onFineScrubScaleChanged)
+            }
+            .frame(width: width, height: proxy.size.height, alignment: .bottomLeading)
+        }
+        .frame(height: Self.hitHeight)
+        .padding(.horizontal, 0)
+        .padding(.bottom, 0)
+        .onChange(of: effectiveCanSeek) { _, enabled in
+            if !enabled { cancelActiveScrub() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Self.willResignActiveNotification)) { _ in
+            if isDragging || scrubbingState.isEditing {
+                cancelActiveScrub()
+            }
+        }
+        .onDisappear {
+            if isDragging || scrubbingState.isEditing {
+                cancelActiveScrub()
+            } else {
+                hasDeliveredScrubStart = false
+                slideDetents = nil
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("播放进度")
+        .accessibilityValue(
+            PlayerProgressAccessibilityFormatter.accessibilityValue(
+                progress: displayProgress, duration: clock.nativeControlDuration))
+        .accessibilityIdentifier("player.bottomIdleProgressBar")
+        .accessibilityAdjustableAction { direction in
+            guard effectiveCanSeek, let duration = clock.nativeControlDuration, duration > 0 else { return }
+            let step = min(max(10.0 / duration, 0.02), 0.10)
+            let delta = direction == .increment ? step : -step
+            let target = min(max(displayProgress + delta, 0), 1)
+            onScrubStart(displayProgress)
+            onScrubChanged(target)
+            onScrubEnded(target)
+        }
+    }
+    private func updateScrub(at progress: Double) {
+        var didBegin = false
+        scrubbingState.beginScrub(at: progress, canSeek: effectiveCanSeek, onScrubStart: { startProgress in
+            didBegin = true
+            isDragging = true
+            onDraggingChanged?(true)
+            slideDetents = PlayerSlideDetents(origin: startProgress)
+            PlayerSlideDetentHaptics.prepare()
+            NativePlayerTactile.light()
+            onScrubStart(startProgress)
+            hasDeliveredScrubStart = true
+        })
+        if !didBegin, hasDeliveredScrubStart, scrubbingState.shouldReportChange(at: progress, minimumDelta: 0.001) {
+            scrubbingState.editingProgress = PlayerNativeProgressSlider.clampedProgress(progress)
+            if var detents = slideDetents {
+                let event = detents.update(progress: progress)
+                slideDetents = detents
+                if event != .none { PlayerSlideDetentHaptics.play(event) }
+            }
+            onScrubChanged(progress)
+        }
+    }
+    private func finishScrub(at progress: Double) {
+        let shouldHaptic = scrubbingState.isEditing && effectiveCanSeek
+        if effectiveCanSeek, !hasDeliveredScrubStart {
+            onScrubStart(scrubbingState.isEditing ? scrubbingState.editingProgress : progress)
+        }
+        hasDeliveredScrubStart = false
+        slideDetents = nil
+        scrubbingState.finishScrub(at: progress, canSeek: effectiveCanSeek, onScrubEnded: onScrubEnded)
+        if isDragging {
+            isDragging = false
+            onDraggingChanged?(false)
+        }
+        if shouldHaptic { NativePlayerTactile.light() }
+    }
+    private func cancelActiveScrub() {
+        let wasEditing = scrubbingState.isEditing
+        hasDeliveredScrubStart = false
+        slideDetents = nil
+        scrubbingState.reset()
+        if isDragging {
+            isDragging = false
+            onDraggingChanged?(false)
+        }
+        if wasEditing { onScrubCancelled() }
+    }
+}
+
+// Shared original mobile chapter card; only the actual image provider is host-specific.
+struct PlayerNativeShelfChapterCard<Thumbnail:View>:View{
+    let chapter:VideoChapterTimeline.Chapter
+    let isCurrent:Bool
+    let height:CGFloat
+    let showsThumbnail:Bool
+    let action:()->Void
+    @ViewBuilder let thumbnail:()->Thumbnail
+    var body:some View{
+        Button(action:action){
+            VStack(alignment:.leading,spacing:5){
+                if showsThumbnail{
+                    thumbnail().frame(width:height*1.50-20,height:max(28,height-62))
+                        .clipped().clipShape(RoundedRectangle(cornerRadius:8))
+                }
+                Text(chapter.title).font(.subheadline.weight(.semibold)).lineLimit(showsThumbnail ? 1 : 2)
+                HStack(spacing:5){
+                    Text(BiliFormatters.duration(Int(chapter.start))).monospacedDigit()
+                    if isCurrent{Text("正在播放")}
+                }.font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
+            }.biliLiquidGlassForeground(shadowOpacity:0.40)
+                .padding(10).frame(width:height*1.50,height:height,alignment:.bottomLeading)
+                .contentShape(RoundedRectangle(cornerRadius:16,style:.continuous))
+        }.buttonStyle(.plain).biliPlayerLegibleClearGlass(interactive:true,
+            in:RoundedRectangle(cornerRadius:16,style:.continuous))
+            .accessibilityAddTraits(isCurrent ? .isSelected : [])
+            .accessibilityIdentifier("ui.player.shelf.chapter.\(chapter.start)")
+    }
+}
+
+
+enum VideoSubtitleCaptionStyle {
+    enum Layout {
+        static let horizontalPadding: CGFloat = 24
+        static let bottomPadding: CGFloat = 24
+        static let portraitBottomPaddingWithControls: CGFloat = 48
+        static let fullscreenBottomPaddingWithControls: CGFloat = 70
+        static let portraitFontSize: CGFloat = 16
+        static let fullscreenFontScale: CGFloat = 1.5
+        static let backgroundOpacity: Double = 0.67
+    }
+    static func resolvedBottomPadding(
+        controlsVisible: Bool, isFullscreen: Bool, contentBottomInset: CGFloat, extraControlsClearance: CGFloat = 0
+    ) -> CGFloat {
+        let controlsClearance =
+            isFullscreen ? Layout.fullscreenBottomPaddingWithControls : Layout.portraitBottomPaddingWithControls
+        let base = controlsVisible
+            ? max(Layout.bottomPadding, controlsClearance + max(0, extraControlsClearance)) : Layout.bottomPadding
+        return base + max(0, contentBottomInset)
+    }
+    static func resolvedCaptionScale(for relativeCharacterSize: CGFloat) -> CGFloat {
+        guard relativeCharacterSize.isFinite, relativeCharacterSize > 0 else { return 1.0 }
+        return min(max(relativeCharacterSize, 0.75), 1.75)
+    }
+    static func resolvedFontSize(isFullscreen: Bool, relativeCharacterSize: CGFloat) -> CGFloat {
+        let base = Layout.portraitFontSize * (isFullscreen ? Layout.fullscreenFontScale : 1)
+        return (base * resolvedCaptionScale(for: relativeCharacterSize)).rounded()
+    }
+}
+
+/// Shared exact caption presentation; host supplies its actual playback clock and visible chrome state.
+struct SharedVideoSubtitleCueOverlay:View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var cueState:VideoDetailSubtitleStore.CueState
+    let controlsVisible:Bool
+    let isFullscreen:Bool
+    var contentInsets=EdgeInsets()
+    var extraControlsClearance:CGFloat=0
+    private var fontSize:CGFloat{
+        VideoSubtitleCaptionStyle.resolvedFontSize(isFullscreen:isFullscreen,
+            relativeCharacterSize:MACaptionAppearanceGetRelativeCharacterSize(.user,nil))
+    }
+    private var bottomPadding:CGFloat{
+        VideoSubtitleCaptionStyle.resolvedBottomPadding(controlsVisible:controlsVisible,isFullscreen:isFullscreen,
+            contentBottomInset:contentInsets.bottom,extraControlsClearance:extraControlsClearance)
+    }
+    private var horizontalPadding:CGFloat{
+        VideoSubtitleCaptionStyle.Layout.horizontalPadding+max(0,max(contentInsets.leading,contentInsets.trailing))
+    }
+    var body:some View{
+        VStack(spacing:0){
+            Spacer(minLength:0)
+            if let cue=cueState.currentCue{
+                Text(cue.content).font(.system(size:fontSize,weight:.semibold)).foregroundStyle(.white)
+                    .multilineTextAlignment(.center).lineLimit(3).padding(.horizontal,10).padding(.vertical,5)
+                    .background(Color.black.opacity(VideoSubtitleCaptionStyle.Layout.backgroundOpacity),
+                        in:RoundedRectangle(cornerRadius:6,style:.continuous))
+                    .padding(.horizontal,horizontalPadding).shadow(color:.black.opacity(0.55),radius:3,x:0,y:1)
+                    .padding(.bottom,bottomPadding).animation(reduceMotion ? nil : .easeOut(duration:0.2),value:bottomPadding)
+            }
+        }.allowsHitTesting(false)
     }
 }

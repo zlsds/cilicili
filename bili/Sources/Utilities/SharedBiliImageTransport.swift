@@ -2,6 +2,7 @@ import Foundation
 
 /// Same public-image request contract on every platform. No login credentials on image requests.
 nonisolated enum SharedBiliImageTransport {
+    static let desktopMemoryCapacity = 32 * 1024 * 1024
     static let responseCompressionHeader = "zstd, br, gzip, deflate"
     static var headers: [String: String] {
         ["Referer": "https://www.bilibili.com/", "User-Agent": SharedPlaybackTransport.mobileUserAgent,

@@ -41,15 +41,6 @@ nonisolated enum StartupMediaWarmupGatePolicy {
     }
 }
 
-nonisolated struct CloudHistoryReadIdentity: Hashable, Sendable {
-    let accountMID, credentialVersion, privacyGeneration: Int
-    let multiAccountEnabled: Bool
-}
-nonisolated struct CloudHistoryReadRequest: Sendable {
-    let identity: CloudHistoryReadIdentity
-    let cookieHeader: String
-}
-
 /// Opaque receipt for one exact existing cache entry and its validated scope.
 nonisolated struct StartupPlayURLCacheReceipt: Hashable, Sendable {
     fileprivate let stamp: SharedPlaybackCacheReceipt<PlaybackRequestIdentity<VideoPreloadCenter.ScopeToken>>
@@ -107,8 +98,6 @@ actor VideoPreloadCenter {
     private let maxRelatedTraceCount = 32
     private let mediaWarmupTTL: TimeInterval = 180
     private let maxMediaWarmupCount = 64
-    private let cloudHistoryResultTTL: TimeInterval = 120
-    private let maxCloudHistoryResultCount = 32
     private var defaultPreferredQuality, defaultTargetPreferredQuality: Int?
     private typealias RequestKey = PlaybackRequestIdentity<ScopeToken>
     private typealias StartupBroker = SharedStartupRequestBroker<RequestKey, PlayURLData?, CachedPlayURLPayload, Never, PendingMediaWarmupRequest>
@@ -117,12 +106,7 @@ actor VideoPreloadCenter {
     private let relatedBroker = SharedRelatedVideoBroker<VideoItem>(identity: { $0.bvid })
     private typealias WarmupKey = PlaybackWarmupIdentity<ScopeToken>
     private var mediaWarmupBroker = SharedStartupRequestBroker<WarmupKey, Void, Void, Never, MediaWarmupRecord>()
-    private nonisolated struct CloudHistoryKey: Hashable, Sendable {
-        let aid: Int
-        let identity: CloudHistoryReadIdentity
-    }
-    private var cloudHistoryTasks: [CloudHistoryKey: Task<VideoHistoryProgress?, Never>] = [:]
-    private var cloudHistoryResults: [CloudHistoryKey: CachedCloudHistoryProgress] = [:]
+    private var cloudHistoryBroker = SharedCloudHistoryReadBroker()
     nonisolated struct ScopeToken: Hashable, Sendable {
         let accountScope: String
         let scopeGeneration, networkEpoch: UInt64
@@ -834,16 +818,13 @@ actor VideoPreloadCenter {
         isCurrent: @escaping @Sendable () -> Bool, fetch: @escaping @Sendable () async -> VideoHistoryProgress?
     ) -> Task<VideoHistoryProgress?, Never>? {
         guard aid > 0, isCurrent() else { return nil }
-        let key = CloudHistoryKey(aid: aid, identity: identity)
-        if let task = cloudHistoryTasks[key] { return task }
-        if let cached = cloudHistoryResults[key], CACurrentMediaTime() - cached.at < cloudHistoryResultTTL { return nil }
-        let task = Task(priority: .userInitiated) { [weak self] in
-            // Cancellation alone cannot prevent a completed/late response from writing back after a switch.
-            let progress = isCurrent() ? await fetch() : nil
-            return await self?.finishCloudHistoryPrefetch(key: key, progress: progress, isCurrent: isCurrent)
+        return cloudHistoryBroker.claim(aid:aid,identity:identity,now:CACurrentMediaTime()){id in
+            Task(priority:.userInitiated){[weak self] in
+                let progress=isCurrent() ? await fetch() : nil
+                return await self?.finishCloudHistoryPrefetch(aid:aid,identity:identity,id:id,
+                    progress:progress,isCurrent:isCurrent)
+            }
         }
-        cloudHistoryTasks[key] = task
-        return task
     }
     func cloudHistoryProgress(for aid: Int, request: CloudHistoryReadRequest, api: BiliAPIClient) async
         -> VideoHistoryProgress? {
@@ -855,26 +836,15 @@ actor VideoPreloadCenter {
         isCurrent: @escaping @Sendable () -> Bool, fetch: @escaping @Sendable () async -> VideoHistoryProgress?
     ) async -> VideoHistoryProgress? {
         guard aid > 0, !Task.isCancelled, isCurrent() else { return nil }
-        let key = CloudHistoryKey(aid: aid, identity: identity)
-        if let cached = cloudHistoryResults[key], CACurrentMediaTime() - cached.at < cloudHistoryResultTTL {
-            return cached.data
-        }
-        let task = prefetchCloudHistoryProgress(aid: aid, identity: identity, isCurrent: isCurrent, fetch: fetch)
-        let progress = await task?.value
+        if let cached=cloudHistoryBroker.cached(aid:aid,identity:identity,now:CACurrentMediaTime()){return cached}
+        let task=prefetchCloudHistoryProgress(aid:aid,identity:identity,isCurrent:isCurrent,fetch:fetch)
+        let progress=await task?.value
         return !Task.isCancelled && isCurrent() ? progress : nil
     }
-    private func finishCloudHistoryPrefetch(key: CloudHistoryKey, progress: VideoHistoryProgress?,
-        isCurrent: @Sendable () -> Bool
-    ) -> VideoHistoryProgress? {
-        // A task only removes its own identity's slot; other identities can load the same aid concurrently.
-        cloudHistoryTasks[key] = nil
-        guard !Task.isCancelled, isCurrent(), let progress else { return nil }
-        cloudHistoryResults[key] = CachedCloudHistoryProgress(data: progress, at: CACurrentMediaTime())
-        if cloudHistoryResults.count > maxCloudHistoryResultCount,
-            let oldest = cloudHistoryResults.min(by: { $0.value.at < $1.value.at }) {
-            cloudHistoryResults[oldest.key] = nil
-        }
-        return progress
+    private func finishCloudHistoryPrefetch(aid:Int,identity:CloudHistoryReadIdentity,id:UUID,
+        progress:VideoHistoryProgress?,isCurrent:@Sendable ()->Bool)->VideoHistoryProgress? {
+        cloudHistoryBroker.finish(aid:aid,identity:identity,id:id,progress:progress,
+            isCurrent:!Task.isCancelled && isCurrent(),now:CACurrentMediaTime())
     }
     func cachedDetail(for bvid: String) -> VideoItem? {
         _ = currentScopeToken()
@@ -1283,7 +1253,7 @@ actor VideoPreloadCenter {
     func clearMemoryCache() async {
         speculationPressureUntil = Date().addingTimeInterval(StartupSpeculationPolicy.pressureCooldown)
         clearPlayURLCache(clearsDetails: true)
-        cloudHistoryResults.removeAll()
+        cloudHistoryBroker.clearReady()
         relatedEarlyPlayURLPrefetchTraces.removeAll()
         relatedStartupPackageWarmupTraces.removeAll()
         #if DEBUG
@@ -1930,10 +1900,6 @@ actor VideoPreloadCenter {
     private struct CachedVideoDetail {
         let detail: VideoItem
         let date: Date
-    }
-    private struct CachedCloudHistoryProgress {
-        let data: VideoHistoryProgress
-        let at: CFTimeInterval
     }
     private nonisolated static func warmAsset(url: URL) async -> Bool {
         let asset = AVURLAsset(url: url)

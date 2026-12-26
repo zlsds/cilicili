@@ -196,7 +196,7 @@ struct MacDynamicCreatorRail: View {
                     if let entry {
                         Image(systemName: "person.fill").foregroundStyle(.secondary)
                         if let face = entry.face, let url = URL(string: face.normalizedBiliURL()), url.scheme == "https" {
-                            AsyncImage(url: url) { phase in
+                            MacPublicMediaImage(url: url, pixelLimit: 160) { phase in
                                 if let image = phase.image { image.resizable().scaledToFill() }
                             }
                         }

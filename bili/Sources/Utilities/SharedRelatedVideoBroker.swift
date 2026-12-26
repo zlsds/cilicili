@@ -190,6 +190,10 @@ actor SharedRelatedVideoBroker<Item: Sendable> {
         saveEpochs(epochs, for: key)
         removed.continuation.resume(throwing: CancellationError())
     }
+    /// User cache management must not cancel active callers or remove their
+    /// authorization. New completed requests may populate this cache again.
+    func clearReadyCache() { cache.removeAll() }
+    func readyCacheCount() -> Int { prune(); return cache.count }
     func invalidate(mediaID: String? = nil) {
         let keys = pending.keys.filter { mediaID == nil || $0.mediaID == mediaID }
         for key in keys {

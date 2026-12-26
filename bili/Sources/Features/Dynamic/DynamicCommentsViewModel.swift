@@ -251,8 +251,8 @@ extension Array where Element == Comment {
                 blockedAuthorMIDs: base.blockedAuthorMIDs))
     }
     convenience init(item: DynamicFeedItem, api: BiliAPIClient, blocksGoodsComments: Bool) {
-        self.init(
-            commentOID: item.commentOID, commentType: item.commentType, api: api,
+        let subject = CommentSubjectIdentity.dynamic(item)
+        self.init(commentOID: subject?.oid, commentType: subject?.type, api: api,
             blocksGoodsComments: blocksGoodsComments)
     }
     private func updateSnapshot(_ transform: (inout DynamicCommentReplyStoreSnapshot) -> Void) {
@@ -723,7 +723,8 @@ private nonisolated struct DynamicPreparedCommentBatch: Sendable {
     }
     deinit { commentMediaPrefetchTask?.cancel() }
     convenience init(item: DynamicFeedItem, api: BiliAPIClient) {
-        self.init(commentOID: item.commentOID, commentType: item.commentType, replyCount: item.replyCount, api: api)
+        let subject = CommentSubjectIdentity.dynamic(item)
+        self.init(commentOID: subject?.oid, commentType: subject?.type, replyCount: item.replyCount, api: api)
     }
     func setBlocksGoodsComments(_ isEnabled: Bool) {
         setFilterPolicy(
@@ -826,7 +827,7 @@ private nonisolated struct DynamicPreparedCommentBatch: Sendable {
         isLoadingFoldedComments = false
         loadMoreState = .idle
         let outcome = await loadPage(
-            emptyPageSkipLimit: 2, generation: generation, cookieHeader: nil, replacesExistingComments: true,
+            emptyPageSkipLimit: CommentRootPaginationPolicy.emptyPageSkipLimit, generation: generation, cookieHeader: nil, replacesExistingComments: true,
             bypassCache: bypassCache)
         if outcome == .failed, generation == loadGeneration, !comments.isEmpty {
             cursor = previousCursor
@@ -842,7 +843,7 @@ private nonisolated struct DynamicPreparedCommentBatch: Sendable {
     }
     func loadMore() async {
         guard !state.isLoading, !loadMoreState.isLoading, !commentsEnd else { return }
-        _ = await loadPage(emptyPageSkipLimit: 2, generation: loadGeneration, replacesExistingComments: false)
+        _ = await loadPage(emptyPageSkipLimit: CommentRootPaginationPolicy.emptyPageSkipLimit, generation: loadGeneration, replacesExistingComments: false)
     }
     func loadFoldedComments() async {
         guard let oid = commentOID, let type = commentType, let foldCard, !isLoadingFoldedComments else { return }
@@ -907,9 +908,9 @@ private nonisolated struct DynamicPreparedCommentBatch: Sendable {
             schedulePinnedLotteryDynamicVerificationIfNeeded(for: filteredPageComments, generation: generation)
             scheduleCommentMediaPrefetch(for: filteredPageComments)
             foldCard = cachedPage.foldCard
-            let nextCursor = cachedPage.cursor?.nextOffset?.trimmedNil ?? cachedPage.cursor?.next?.trimmedNil ?? ""
-            commentsEnd = cachedPage.cursor?.isEnd ?? ((cachedPage.replies ?? []).isEmpty && nextCursor.isEmpty)
-            cursor = commentsEnd ? "" : nextCursor
+            let continuation = CommentRootPaginationPolicy.cursor(after: cachedPage)
+            commentsEnd = continuation.isEnd
+            cursor = continuation.next
             state = .loaded
             loadMoreState = .idle
             if !commentsEnd, cursor.isEmpty || filteredPageComments.isEmpty {
@@ -932,7 +933,7 @@ private nonisolated struct DynamicPreparedCommentBatch: Sendable {
                     oid: oid, type: type, cursor: cursor, sort: sort, cookieHeader: cookieHeader)
                 guard generation == loadGeneration else { return .superseded }
                 try Task.checkCancellation()
-                let pageComments = isInitialPage ? (page.topReplies ?? []) + (page.replies ?? []) : (page.replies ?? [])
+                let pageComments = CommentRootPaginationPolicy.mainRows(page, isInitialPage: isInitialPage)
                 if isInitialPage, cookieHeader == nil, !pageComments.isEmpty || page.cursor?.isEnd == true {
                     BiliCommentFirstPageCache.shared.store(
                         page, oid: oid, type: type, sort: sort, accountIdentity: accountIdentity)
@@ -966,16 +967,16 @@ private nonisolated struct DynamicPreparedCommentBatch: Sendable {
                     scheduleCommentMediaPrefetch(for: filteredPageComments)
                 }
                 if let pageFoldCard = page.foldCard { foldCard = pageFoldCard } else if isInitialPage { foldCard = nil }
-                let nextCursor = page.cursor?.nextOffset?.trimmedNil ?? page.cursor?.next?.trimmedNil ?? ""
-                commentsEnd = page.cursor?.isEnd ?? ((page.replies ?? []).isEmpty && nextCursor.isEmpty)
-                cursor = commentsEnd ? "" : nextCursor
+                let continuation = CommentRootPaginationPolicy.cursor(after: page)
+                commentsEnd = continuation.isEnd
+                cursor = continuation.next
                 state = .loaded
                 loadMoreState = .idle
                 let didAppendComments =
                     replacesExistingComments ? !filteredPageComments.isEmpty : comments.count > previousCount
                 guard
-                    !didAppendComments && !commentsEnd && remainingEmptyPageSkips > 0 && !cursor.isEmpty
-                        && cursor != previousCursor
+                    CommentRootPaginationPolicy.shouldSkipEmptyPage(didAppend: didAppendComments, isEnd: commentsEnd,
+                        next: cursor, previous: previousCursor, remaining: remainingEmptyPageSkips)
                 else {
                     if !commentsEnd, cursor.isEmpty || !didAppendComments {
                         if cursor.isEmpty { cursor = previousCursor }

@@ -1,4 +1,6 @@
 import Foundation
+import QuartzCore
+import os
 
 /// The entry signal, not the visible card's UI state, decides resource priority.
 /// Confirmed navigation alone may promote a request or warm media.
@@ -8,6 +10,46 @@ nonisolated enum PlaybackEntryIntent: Equatable, Sendable {
     var isPressed: Bool { self == .pressedCandidate }
     var priority: TaskPriority { isSpeculative ? .utility : .userInitiated }
     var warmsMedia: Bool { !isSpeculative }
+}
+
+// Admission budget, not cache state. Pausing a retained page never refunds admitted work.
+nonisolated struct StableVisiblePreloadBudget {
+    static let dwellNanoseconds: UInt64 = 350_000_000
+    private static let limit = 5
+    private var attempted = Set<String>()
+    func canRecord(_ bvid: String) -> Bool { attempted.count < Self.limit && !attempted.contains(bvid) }
+    @discardableResult mutating func record(_ bvid: String) -> Bool {
+        guard canRecord(bvid) else { return false }
+        attempted.insert(bvid)
+        return true
+    }
+    mutating func invalidate(resetsBudget: Bool) {
+        if resetsBudget { attempted.removeAll() }
+    }
+}
+
+/// Fixed dwell selection shared by mobile visible rows and desktop viewport geometry.
+/// A same-key geometry update never restarts the timer. The existing platform owner
+/// schedules one task; this value only fences completion against replacement/reset.
+nonisolated struct StableVisiblePreloadSelection<Key: Equatable & Sendable>: Sendable {
+    struct Ticket: Equatable, Sendable {
+        let key: Key
+        fileprivate let id: UUID
+    }
+    private(set) var active: Ticket?
+    mutating func select(_ key: Key) -> Ticket? {
+        guard active?.key != key else { return nil }
+        let ticket = Ticket(key: key, id: UUID())
+        active = ticket
+        return ticket
+    }
+    func owns(_ ticket: Ticket) -> Bool { active == ticket }
+    mutating func finish(_ ticket: Ticket) -> Bool {
+        guard owns(ticket) else { return false }
+        active = nil
+        return true
+    }
+    mutating func clear() { active = nil }
 }
 
 /// Logical playback entry is independent of speculation priority. Only a new
@@ -181,3 +223,638 @@ nonisolated final class RootPlaybackDemandFence: @unchecked Sendable {
         }
     }
 }
+
+nonisolated enum PlaybackStartupRequestSchedulingPolicy {
+    static let staggeredFallbackDelayNanoseconds: UInt64 = 180_000_000
+    static let wbiFailureThreshold = 2
+    static let wbiFailureWindow: TimeInterval = 20
+    static let wbiSuppressionDuration: TimeInterval = 30
+    static let wbiRouteHintDuration: TimeInterval = 2 * 60
+}
+
+nonisolated final class StartupPlayURLRequestLease: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active = true
+    var isActive: Bool { lock.withLock { active } }
+    func invalidate() { lock.withLock { active = false } }
+}
+
+nonisolated enum StartupPlayURLFeedbackEligibility {
+    static func allows(_ lease: StartupPlayURLRequestLease?) -> Bool { lease?.isActive ?? true }
+}
+
+nonisolated enum StartupPlayURLRequestSource: String, Sendable {
+    case foreground, preload
+    var recordsSchedulerFeedback: Bool { self == .foreground }
+}
+
+nonisolated struct StartupWBISuppressionStatus: Equatable, Sendable {
+    let reason: String
+    let remainingMilliseconds: Int
+}
+
+nonisolated enum StartupWBIHealthUpdate: Equatable, Sendable {
+    case observed(consecutiveFailures: Int)
+    case suppressed(StartupWBISuppressionStatus)
+}
+
+actor StartupWBIHealthStore {
+    private let failureThreshold: Int
+    private let failureWindow, suppressionDuration: TimeInterval
+    private var consecutiveFailures = 0
+    private var lastFailureAt, suppressionUntil: TimeInterval?
+    private var suppressionReason: String?
+    init(failureThreshold: Int = PlaybackStartupRequestSchedulingPolicy.wbiFailureThreshold,
+        failureWindow: TimeInterval = PlaybackStartupRequestSchedulingPolicy.wbiFailureWindow,
+        suppressionDuration: TimeInterval = PlaybackStartupRequestSchedulingPolicy.wbiSuppressionDuration) {
+        self.failureThreshold = max(failureThreshold, 1)
+        self.failureWindow = max(failureWindow, 0)
+        self.suppressionDuration = max(suppressionDuration, 1)
+    }
+    func suppressionStatus(now: TimeInterval = Date().timeIntervalSinceReferenceDate) -> StartupWBISuppressionStatus? {
+        guard let suppressionUntil, now < suppressionUntil else {
+            self.suppressionUntil = nil
+            suppressionReason = nil
+            return nil
+        }
+        return StartupWBISuppressionStatus(reason: suppressionReason ?? "unknown",
+            remainingMilliseconds: max(Int(((suppressionUntil - now) * 1000).rounded()), 1))
+    }
+    @discardableResult func recordSuccess() -> Bool {
+        let didReset = consecutiveFailures > 0
+        consecutiveFailures = 0
+        lastFailureAt = nil
+        return didReset
+    }
+    func recordFailure(reason: String, now: TimeInterval = Date().timeIntervalSinceReferenceDate)
+        -> StartupWBIHealthUpdate {
+        if let status = suppressionStatus(now: now) { return .suppressed(status) }
+        if let lastFailureAt, now - lastFailureAt > failureWindow { consecutiveFailures = 0 }
+        consecutiveFailures += 1
+        lastFailureAt = now
+        guard consecutiveFailures >= failureThreshold else {
+            return .observed(consecutiveFailures: consecutiveFailures)
+        }
+        consecutiveFailures = 0
+        lastFailureAt = nil
+        suppressionUntil = now + suppressionDuration
+        suppressionReason = reason
+        return .suppressed(
+            StartupWBISuppressionStatus(
+                reason: reason, remainingMilliseconds: Int((suppressionDuration * 1000).rounded())))
+    }
+}
+
+nonisolated struct StartupWBIRouteHintKey: Hashable, Sendable {
+    let bvid: String
+    let cid, requestedQuality: Int
+    let accountMID: Int?
+    let credentialVersion: Int
+}
+
+nonisolated enum StartupWBIRouteHint: String, Equatable, Sendable {
+    case compatibilityWBI, webpageOnly
+}
+
+actor StartupWBIRouteHintStore {
+    private struct Entry: Sendable {
+        let hint: StartupWBIRouteHint
+        let expiresAt: TimeInterval
+    }
+    private let duration: TimeInterval
+    private let limit: Int
+    private var entries = [StartupWBIRouteHintKey: Entry]()
+    init(duration: TimeInterval = PlaybackStartupRequestSchedulingPolicy.wbiRouteHintDuration, limit: Int = 64) {
+        self.duration = max(duration, 1)
+        self.limit = max(limit, 1)
+    }
+    func hint(for key: StartupWBIRouteHintKey, now: TimeInterval = Date().timeIntervalSinceReferenceDate)
+        -> StartupWBIRouteHint? {
+        guard let entry = entries[key] else { return nil }
+        guard entry.expiresAt > now else {
+            entries[key] = nil
+            return nil
+        }
+        return entry.hint
+    }
+    func store(_ hint: StartupWBIRouteHint, for key: StartupWBIRouteHintKey,
+        now: TimeInterval = Date().timeIntervalSinceReferenceDate) {
+        entries[key] = Entry(hint: hint, expiresAt: now + duration)
+        guard entries.count > limit else { return }
+        entries.sorted { $0.value.expiresAt < $1.value.expiresAt }.prefix(entries.count - limit).forEach {
+            entries[$0.key] = nil
+        }
+    }
+    func clear(containing bvid: String) { entries.keys.filter { $0.bvid == bvid }.forEach { entries[$0] = nil } }
+    func clear() { entries.removeAll() }
+}
+
+nonisolated enum StartupPlayURLRoute: String, CaseIterable, Hashable, Sendable {
+    case webpage, wbi
+}
+
+nonisolated struct StartupPlayURLSchedulingDecision: Equatable, Sendable {
+    let primaryRoute, fallbackRoute: StartupPlayURLRoute?
+    static let race = StartupPlayURLSchedulingDecision(primaryRoute: nil, fallbackRoute: nil)
+    var usesStaggeredFallback: Bool { primaryRoute != nil && fallbackRoute != nil }
+    func preferringWBIForPiliPlus(piliPlusStyleEnabled: Bool, wbiAvailable: Bool) -> StartupPlayURLSchedulingDecision {
+        piliPlusStyleEnabled && wbiAvailable
+            ? StartupPlayURLSchedulingDecision(primaryRoute: .wbi, fallbackRoute: .webpage) : self
+    }
+    var diagnosticMessage: String {
+        guard let primaryRoute, let fallbackRoute else { return "startupScheduler=adaptive mode=race learning" }
+        let delayMilliseconds = PlaybackStartupRequestSchedulingPolicy.staggeredFallbackDelayNanoseconds / 1_000_000
+        return
+            "startupScheduler=adaptive mode=staggered primary=\(primaryRoute.rawValue) fallback=\(fallbackRoute.rawValue) delay=\(delayMilliseconds)ms"
+    }
+    func defersWebpageFallbackUntilWBIFailure(piliPlusStyleEnabled: Bool) -> Bool {
+        piliPlusStyleEnabled && primaryRoute == .wbi && fallbackRoute == .webpage
+    }
+    func diagnosticMessage(piliPlusStyleEnabled: Bool) -> String {
+        guard defersWebpageFallbackUntilWBIFailure(piliPlusStyleEnabled: piliPlusStyleEnabled) else {
+            return diagnosticMessage
+        }
+        let delayMilliseconds = SharedStartupPlayURLRace.webpageHedgeDelayNanoseconds / 1_000_000
+        let startMode = delayMilliseconds == 0 ? "immediate" : "delayed"
+        return
+            "startupScheduler=adaptive mode=hedged primary=wbi fallback=webpage delay=\(delayMilliseconds)ms start=\(startMode) cancel=promptWaiter+underlying"
+    }
+}
+
+nonisolated struct StartupPlayURLRoutingPlan: Equatable, Sendable {
+    let schedulingDecision: StartupPlayURLSchedulingDecision
+    let shouldRaceWBI, defersWebpageFallbackUntilWBIFailure: Bool
+    let allowsWebpage, allowsDelayedHedge:Bool
+    init(schedulingDecision: StartupPlayURLSchedulingDecision, shouldRaceWBI: Bool, piliPlusStyleEnabled: Bool,
+        allowsWebpage:Bool=true,allowsDelayedHedge:Bool=true) {
+        self.schedulingDecision = schedulingDecision
+        self.shouldRaceWBI = shouldRaceWBI
+        self.allowsWebpage=allowsWebpage;self.allowsDelayedHedge=allowsDelayedHedge
+        defersWebpageFallbackUntilWBIFailure = allowsWebpage && schedulingDecision.defersWebpageFallbackUntilWBIFailure(
+            piliPlusStyleEnabled: piliPlusStyleEnabled)
+    }
+    var usesStaggeredFallback: Bool { allowsWebpage && schedulingDecision.usesStaggeredFallback }
+    var startsWebpageHedge: Bool { allowsDelayedHedge && defersWebpageFallbackUntilWBIFailure }
+    func deferredFallbackRoute(forUnacceptableResultFrom route: StartupPlayURLRoute?) -> StartupPlayURLRoute? {
+        defersWebpageFallbackUntilWBIFailure && route == .wbi ? schedulingDecision.fallbackRoute : nil
+    }
+}
+
+actor StartupPlayURLFallbackTracker {
+    enum Status: String, Equatable, Sendable {
+        case waiting, deferred, started, startedAfterWBIFailure, cancelledBeforeStart, notNeeded
+    }
+    private var status: Status
+    init(initialStatus: Status = .waiting) { status = initialStatus }
+    func markStarted() { if status == .waiting { status = .started } }
+    func markCancelledBeforeStart() { if status == .waiting { status = .cancelledBeforeStart } }
+    func markStartedAfterWBIFailure() { if status == .deferred { status = .startedAfterWBIFailure } }
+    func markNotNeeded() { if status == .deferred { status = .notNeeded } }
+    func currentStatus() -> Status { status }
+}
+
+actor StartupPlayURLRoutePerformanceStore {
+    static let shared = StartupPlayURLRoutePerformanceStore()
+    private struct RouteStatistics: Sendable {
+        var acceptedSamples = [Int]()
+        var rejectedCount = 0
+        mutating func record(elapsedMilliseconds: Int, accepted: Bool, sampleLimit: Int) {
+            if accepted {
+                acceptedSamples.append(max(elapsedMilliseconds, 1))
+                rejectedCount = max(rejectedCount - 1, 0)
+                if acceptedSamples.count > sampleLimit {
+                    acceptedSamples.removeFirst(acceptedSamples.count - sampleLimit)
+                }
+            } else { rejectedCount = min(rejectedCount + 1, sampleLimit) }
+        }
+        func medianElapsedMilliseconds() -> Int? {
+            guard !acceptedSamples.isEmpty else { return nil }
+            let sorted = acceptedSamples.sorted()
+            return sorted[sorted.count / 2]
+        }
+    }
+    private let sampleLimit, minimumAcceptedSamples, minimumMedianAdvantageMilliseconds: Int
+    private var statisticsByNetwork = [String: [StartupPlayURLRoute: RouteStatistics]]()
+    init(sampleLimit: Int = 8, minimumAcceptedSamples: Int = 3, minimumMedianAdvantageMilliseconds: Int = 35) {
+        self.sampleLimit = max(sampleLimit, 1)
+        self.minimumAcceptedSamples = max(minimumAcceptedSamples, 1)
+        self.minimumMedianAdvantageMilliseconds = max(minimumMedianAdvantageMilliseconds, 0)
+    }
+    func decision(networkClass: PlaybackEnvironment.NetworkClass, wbiAvailable: Bool)
+        -> StartupPlayURLSchedulingDecision {
+        guard wbiAvailable, let statistics = statisticsByNetwork[networkClass.rawValue] else { return .race }
+        let webpage = statistics[.webpage]
+        let wbi = statistics[.wbi]
+        switch ((webpage?.acceptedSamples.count ?? 0) >= minimumAcceptedSamples,
+            (wbi?.acceptedSamples.count ?? 0) >= minimumAcceptedSamples) {
+        case (false, false): return .race
+        case (true, false): return StartupPlayURLSchedulingDecision(primaryRoute: .webpage, fallbackRoute: .wbi)
+        case (false, true): return StartupPlayURLSchedulingDecision(primaryRoute: .wbi, fallbackRoute: .webpage)
+        case (true, true): break
+        }
+        guard let webpage, let wbi, let webpageMedian = webpage.medianElapsedMilliseconds(),
+            let wbiMedian = wbi.medianElapsedMilliseconds()
+        else { return .race }
+        let webpageScore = webpageMedian + webpage.rejectedCount * minimumMedianAdvantageMilliseconds
+        let wbiScore = wbiMedian + wbi.rejectedCount * minimumMedianAdvantageMilliseconds
+        guard abs(webpageScore - wbiScore) >= minimumMedianAdvantageMilliseconds else { return .race }
+        return wbiScore < webpageScore ? StartupPlayURLSchedulingDecision(primaryRoute: .wbi, fallbackRoute: .webpage)
+            : StartupPlayURLSchedulingDecision(primaryRoute: .webpage, fallbackRoute: .wbi)
+    }
+    @discardableResult func record(route: StartupPlayURLRoute, networkClass: PlaybackEnvironment.NetworkClass,
+        elapsedMilliseconds: Int, accepted: Bool, requestLease: StartupPlayURLRequestLease? = nil) -> Bool {
+        guard StartupPlayURLFeedbackEligibility.allows(requestLease) else { return false }
+        statisticsByNetwork[networkClass.rawValue, default: [:]][route, default: RouteStatistics()].record(
+            elapsedMilliseconds: elapsedMilliseconds, accepted: accepted, sampleLimit: sampleLimit)
+        return true
+    }
+    func reset() { statisticsByNetwork.removeAll() }
+}
+
+nonisolated struct PiliPlusWebpageHedgeReadyState: Equatable, Sendable {
+    let elapsedMilliseconds: Int
+    let selectedQuality: Int?
+    let hasTarget: Bool
+}
+
+nonisolated struct StartupPlayURLAttempt: Sendable {
+    let stage: String
+    let route: StartupPlayURLRoute?
+    let elapsedMilliseconds: Int?
+    let data: PlayURLData?
+    let error: Error?
+    let isAuthoritativePlayURLSource: Bool
+}
+
+nonisolated struct StartupPlayURLRaceResult: Sendable {
+    let data: PlayURLData
+    let isVerifiedUnavailablePreferredFallback: Bool
+}
+
+nonisolated final class NonBlockingAsyncRaceQueue<Element: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tasks: [Task<Void, Never>] = []
+    private var buffered: [Element] = []
+    private var waiter: CheckedContinuation<Element?, Never>?
+    private var activeCount = 0
+    private var isClosed = false
+    func spawn(priority: TaskPriority = .userInitiated, _ operation: @escaping @Sendable () async -> Element) {
+        lock.lock()
+        guard !isClosed else {
+            lock.unlock()
+            return
+        }
+        activeCount += 1
+        lock.unlock()
+        let task = Task(priority: priority) { [weak self] in
+            let value = await operation()
+            self?.finishTask(producing: value)
+        }
+        lock.lock()
+        if isClosed {
+            lock.unlock()
+            task.cancel()
+            return
+        }
+        tasks.append(task)
+        lock.unlock()
+    }
+    func next() async -> Element? {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if !buffered.isEmpty {
+                let first = buffered.removeFirst()
+                lock.unlock()
+                continuation.resume(returning: first)
+                return
+            }
+            if isClosed || activeCount == 0 {
+                lock.unlock()
+                continuation.resume(returning: nil)
+                return
+            }
+            waiter = continuation
+            lock.unlock()
+        }
+    }
+    func finishAndCancelRemaining() {
+        let tasksToCancel: [Task<Void, Never>]
+        let pendingWaiter: CheckedContinuation<Element?, Never>?
+        lock.lock()
+        isClosed = true
+        tasksToCancel = tasks
+        tasks.removeAll()
+        buffered.removeAll()
+        pendingWaiter = waiter
+        waiter = nil
+        lock.unlock()
+        pendingWaiter?.resume(returning: nil)
+        for task in tasksToCancel { task.cancel() }
+    }
+    private func finishTask(producing value: Element) {
+        let pendingWaiter: CheckedContinuation<Element?, Never>?
+        lock.lock()
+        activeCount = max(activeCount - 1, 0)
+        if isClosed {
+            lock.unlock()
+            return
+        }
+        if let waiter {
+            self.waiter = nil
+            pendingWaiter = waiter
+        } else {
+            buffered.append(value)
+            pendingWaiter = nil
+        }
+        lock.unlock()
+        pendingWaiter?.resume(returning: value)
+    }
+}
+
+actor PiliPlusWebpageHedgeDelayGate {
+    private var triggered = false
+    private var cancelled = false
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var timerTask: Task<Void, Never>?
+    func wait(nanoseconds: UInt64) async throws {
+        guard nanoseconds > 0 else { return }
+        try Task.checkCancellation()
+        if triggered { return }
+        if cancelled { throw CancellationError() }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if triggered {
+                    cont.resume()
+                    return
+                }
+                if cancelled || Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                continuation = cont
+                timerTask = Task.detached(priority: .userInitiated) { [weak self] in
+                    try? await Task.sleep(nanoseconds: nanoseconds)
+                    await self?.trigger()
+                }
+            }
+        } onCancel: {
+            Task { await self.cancel() }
+        }
+    }
+    func trigger() {
+        guard !triggered else { return }
+        triggered = true
+        timerTask?.cancel()
+        timerTask = nil
+        let pending = continuation
+        continuation = nil
+        pending?.resume()
+    }
+    private func cancel() {
+        guard !cancelled else { return }
+        cancelled = true
+        timerTask?.cancel()
+        timerTask = nil
+        let pending = continuation
+        continuation = nil
+        pending?.resume(throwing: CancellationError())
+    }
+}
+
+nonisolated struct PiliPlusWebpageHedge: Sendable {
+    let scheduledAt: CFTimeInterval
+    let delayNanoseconds: UInt64
+    let delayGate: PiliPlusWebpageHedgeDelayGate
+    let task: Task<PlayURLData, Error>
+    let readyBox: OSAllocatedUnfairLock<PiliPlusWebpageHedgeReadyState?>
+    var readyState: PiliPlusWebpageHedgeReadyState? { readyBox.withLock { $0 } }
+    func triggerImmediately() async { await delayGate.trigger() }
+}
+
+/// Shared existing startup scheduler: one WBI+one webpage hedge, 280ms
+/// delayed start, 220ms promotion grace, immediate promotion on WBI miss.
+/// The caller owns transport, account/page authority and diagnostic policy.
+nonisolated enum SharedStartupPlayURLRace {
+    static let webpageHedgeDelayNanoseconds:UInt64 = 280_000_000
+    static let webpageHedgePromotionGraceNanoseconds:UInt64 = 220_000_000
+    struct Outcome:Sendable {
+        let best:StartupPlayURLRaceResult?
+        let lastError:Error?
+        var observedErrors:[Error] = []
+    }
+    struct Observation:Sendable {
+        let attempt:StartupPlayURLAttempt
+        let hasRequestedMedia:Bool
+        let accepted:Bool
+        let fallbackStatus:String
+    }
+    enum HedgeEvent:Sendable {
+        case beforeStartCancelled,start,ready(PiliPlusWebpageHedgeReadyState),failed(cancelled:Bool,requestElapsedMilliseconds:Double)
+    }
+    static func makeHedge(delayNanoseconds:UInt64,requestedQuality:Int?,
+        request:@escaping @Sendable () async throws->PlayURLData,
+        onEvent:@escaping @Sendable (HedgeEvent,CFTimeInterval) async->Void={_,_ in}) -> PiliPlusWebpageHedge {
+        let scheduledAt=CACurrentMediaTime()
+        let gate=PiliPlusWebpageHedgeDelayGate()
+        let ready=OSAllocatedUnfairLock<PiliPlusWebpageHedgeReadyState?>(initialState:nil)
+        let task=Task<PlayURLData,Error>(priority:.userInitiated){
+            if delayNanoseconds>0{
+                do{try await gate.wait(nanoseconds:delayNanoseconds)}
+                catch{await onEvent(.beforeStartCancelled,scheduledAt);throw error}
+            }
+            let requestStart=CACurrentMediaTime()
+            await onEvent(.start,scheduledAt)
+            do{
+                try Task.checkCancellation()
+                let data=try await request()
+                try Task.checkCancellation()
+                let state=PiliPlusWebpageHedgeReadyState(
+                    elapsedMilliseconds:Int(((CACurrentMediaTime()-scheduledAt)*1000).rounded()),
+                    selectedQuality:requestedQuality.flatMap{SharedPlayURLCodecPolicy.startupCandidateQuality(in:data,requestedQuality:$0)},
+                    hasTarget:requestedQuality.map{data.hasPlayableMediaQuality($0)} ?? false)
+                ready.withLock{$0=state}
+                await onEvent(.ready(state),scheduledAt)
+                return data
+            }catch{
+                let cancelled=Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
+                await onEvent(.failed(cancelled:cancelled,requestElapsedMilliseconds:(CACurrentMediaTime()-requestStart)*1000),scheduledAt)
+                throw error
+            }
+        }
+        return .init(scheduledAt:scheduledAt,delayNanoseconds:delayNanoseconds,delayGate:gate,task:task,readyBox:ready)
+    }
+    private static func prefer(_ lhs:StartupPlayURLRaceResult?,_ rhs:StartupPlayURLRaceResult,
+                               requestedQuality:Int)->StartupPlayURLRaceResult?{
+        guard let rhsQuality=SharedPlayURLCodecPolicy.startupCandidateQuality(in:rhs.data,requestedQuality:requestedQuality) else{return lhs}
+        guard let lhs,let lhsQuality=SharedPlayURLCodecPolicy.startupCandidateQuality(in:lhs.data,requestedQuality:requestedQuality) else{return rhs}
+        if rhsQuality != lhsQuality{return rhsQuality>lhsQuality ? rhs:lhs}
+        return rhs.isVerifiedUnavailablePreferredFallback ? rhs:lhs
+    }
+    static func wbiHealthFailureReason(for error: Error) -> String? {
+        guard !(error is CancellationError), (error as? URLError)?.code != .cancelled,
+            !(error is SharedPlayURLTargetUnavailableError)
+        else { return nil }
+        if let urlError = error as? URLError { return "network.\(urlError.code.rawValue)" }
+        guard let apiError = error as? BiliAPIError else { return "unknown" }
+        switch apiError {
+        case .unsupportedHardwarePlayback, .emptyPlayURL: return nil
+        case .invalidURL: return "invalidURL"
+        case .emptyData: return "emptyData"
+        case .api(let code, _): return "api.\(code)"
+        case .missingPayload: return "missingPayload"
+        case .missingSESSDATA: return "missingSESSDATA"
+        case .missingCSRF: return "missingCSRF"
+        }
+    }
+
+    static func run(routingPlan:StartupPlayURLRoutingPlan,requestedQuality:Int,
+        startupGrace:UInt64,webpageHedge:PiliPlusWebpageHedge?,
+        hedgePromotionGraceNanoseconds:UInt64=webpageHedgePromotionGraceNanoseconds,
+        staggeredDelayNanoseconds:UInt64=PlaybackStartupRequestSchedulingPolicy.staggeredFallbackDelayNanoseconds,
+        request:@escaping @Sendable (StartupPlayURLRoute,PiliPlusWebpageHedge?) async->StartupPlayURLAttempt,
+        onObservation:@escaping @Sendable (Observation) async->Void={_ in},
+        onGraceExpired:@escaping @Sendable ()->Void={},
+        onCancellation:@escaping @Sendable (String)->Void={_ in}) async->Outcome {
+        let decision=routingPlan.schedulingDecision
+        let fallbackTracker=routingPlan.usesStaggeredFallback
+            ? StartupPlayURLFallbackTracker(initialStatus:routingPlan.defersWebpageFallbackUntilWBIFailure ? .deferred:.waiting):nil
+        let queue=NonBlockingAsyncRaceQueue<StartupPlayURLAttempt>()
+        let startedDeferred=OSAllocatedUnfairLock(initialState:false)
+        defer{webpageHedge?.task.cancel();queue.finishAndCancelRemaining()}
+        let cancelled=StartupPlayURLAttempt(stage:"startupFallbackCancelled",route:nil,elapsedMilliseconds:nil,data:nil,error:nil,isAuthoritativePlayURLSource:false)
+        func status() async->String {
+            guard let route=decision.fallbackRoute else{return "notScheduled"}
+            guard let fallbackTracker else{return "\(route.rawValue):unknown"}
+            return "\(route.rawValue):\(await fallbackTracker.currentStatus().rawValue)"
+        }
+        return await withTaskCancellationHandler{
+            guard !Task.isCancelled else{return Outcome(best:nil,lastError:CancellationError())}
+            if routingPlan.usesStaggeredFallback,let primary=decision.primaryRoute,let fallback=decision.fallbackRoute{
+                queue.spawn(priority:.userInitiated){await request(primary,nil)}
+                if let hedge=webpageHedge,routingPlan.defersWebpageFallbackUntilWBIFailure{
+                    queue.spawn(priority:.utility){
+                        do{
+                            let data=try await hedge.task.value
+                            let elapsed=max(Int(((CACurrentMediaTime()-hedge.scheduledAt)*1000).rounded()),1)
+                            if hedgePromotionGraceNanoseconds>0{try await Task.sleep(nanoseconds:hedgePromotionGraceNanoseconds)}
+                            guard !Task.isCancelled,!startedDeferred.withLock({$0}) else{return cancelled}
+                            return StartupPlayURLAttempt(stage:"startupWebpageHedge",route:.webpage,elapsedMilliseconds:elapsed,
+                                data:data,error:nil,isAuthoritativePlayURLSource:true)
+                        }catch{return cancelled}
+                    }
+                }
+                if !routingPlan.defersWebpageFallbackUntilWBIFailure{
+                    queue.spawn(priority:.utility){
+                        do{try await Task.sleep(nanoseconds:staggeredDelayNanoseconds)}
+                        catch{await fallbackTracker?.markCancelledBeforeStart();return cancelled}
+                        guard !Task.isCancelled else{await fallbackTracker?.markCancelledBeforeStart();return cancelled}
+                        await fallbackTracker?.markStarted()
+                        return await request(fallback,nil)
+                    }
+                }
+            }else{
+                if startupGrace>0 && routingPlan.allowsWebpage{
+                    queue.spawn(priority:.userInitiated){
+                        try? await Task.sleep(nanoseconds:startupGrace)
+                        return StartupPlayURLAttempt(stage:"startupRaceTimeout",route:nil,elapsedMilliseconds:nil,
+                            data:nil,error:nil,isAuthoritativePlayURLSource:false)
+                    }
+                }
+                if routingPlan.allowsWebpage{queue.spawn(priority:.userInitiated){await request(.webpage,nil)}}
+                if routingPlan.shouldRaceWBI{queue.spawn(priority:.userInitiated){await request(.wbi,nil)}}
+            }
+            var best:StartupPlayURLRaceResult?,lastError:Error?
+            var observedErrors:[Error]=[]
+            while let attempt=await queue.next(){
+                guard !Task.isCancelled else{onCancellation("raceLoop");return Outcome(best:nil,lastError:CancellationError())}
+                if attempt.stage=="startupRaceTimeout"{onGraceExpired();continue}
+                if attempt.stage=="startupFallbackCancelled"{continue}
+                if attempt.stage=="startupWebpageHedge",startedDeferred.withLock({$0}){continue}
+                var startDeferred=false
+                if let data=attempt.data{
+                    let result=StartupPlayURLRaceResult(data:data,isVerifiedUnavailablePreferredFallback:
+                        SharedPlayURLCodecPolicy.canUseUnavailablePreferredStartupFallback(data,requestedQuality:requestedQuality,
+                            isAuthoritativeSource:attempt.isAuthoritativePlayURLSource))
+                    let hasRequested=data.hasPlayableMediaQuality(requestedQuality)
+                    let accepted=hasRequested || result.isVerifiedUnavailablePreferredFallback
+                    best=prefer(best,result,requestedQuality:requestedQuality)
+                    if accepted{
+                        if routingPlan.defersWebpageFallbackUntilWBIFailure,attempt.route == .wbi{
+                            await fallbackTracker?.markNotNeeded()
+                            webpageHedge?.task.cancel()
+                        }
+                        queue.finishAndCancelRemaining()
+                        let fallbackStatus=attempt.stage=="startupWebpageHedge" ? "webpage:hedgePromoted":await status()
+                        await onObservation(.init(attempt:attempt,hasRequestedMedia:hasRequested,accepted:true,fallbackStatus:fallbackStatus))
+                        return Outcome(best:result,lastError:lastError,observedErrors:observedErrors)
+                    }
+                    await onObservation(.init(attempt:attempt,hasRequestedMedia:hasRequested,accepted:false,fallbackStatus:await status()))
+                    startDeferred=attempt.route == .wbi
+                }
+                if let error=attempt.error{
+                    lastError=error;observedErrors.append(error)
+                    if attempt.data==nil{await onObservation(.init(attempt:attempt,hasRequestedMedia:false,accepted:false,fallbackStatus:await status()))}
+                    startDeferred=attempt.route == .wbi
+                }
+                if startDeferred,let fallback=routingPlan.deferredFallbackRoute(forUnacceptableResultFrom:attempt.route){
+                    let first=startedDeferred.withLock{value->Bool in if value{return false};value=true;return true}
+                    if first{
+                        await fallbackTracker?.markStartedAfterWBIFailure()
+                        queue.spawn(priority:.userInitiated){await request(fallback,webpageHedge)}
+                    }
+                }
+            }
+            guard !Task.isCancelled else{return Outcome(best:nil,lastError:CancellationError())}
+            return Outcome(best:best,lastError:lastError,observedErrors:observedErrors)
+        }onCancel:{
+            onCancellation("onCancel")
+            webpageHedge?.task.cancel();queue.finishAndCancelRemaining()
+        }
+    }
+}
+
+/// Webpage fallback requires a server-confirmed CID-to-page mapping, not a
+/// speculative card CID or history guess. No proof is minted from HTML alone.
+nonisolated struct SharedStartupWebpageIdentity:Equatable,Sendable{
+    let bvid:String
+    let cid:Int
+    let page:Int?
+    static func resolve(bvid:String,cid:Int,authoritativeBVID:String?,pages:[VideoPage]?)->Self?{
+        guard BiliVideoID.extractBVID(from:bvid)==bvid,authoritativeBVID==bvid,cid>0,
+            let pages else{return nil}
+        let matches=pages.filter{$0.cid==cid}
+        guard matches.count==1,let index=matches.first?.page,index>0,
+            pages.filter({$0.page==index}).count==1 else{return nil}
+        return Self(bvid:bvid,cid:cid,page:index>1 ? index:nil)
+    }
+    var url:URL?{
+        guard var components=URLComponents(string:"https://www.bilibili.com/video/\(BiliVideoID.canonicalPlayableID(bvid))/") else{return nil}
+        if let page{components.queryItems=[.init(name:"p",value:String(page))]}
+        return components.url
+    }
+}
+
+nonisolated enum PlayableFallbackDeadlineExperiment {
+    static let storageKey = "cc.bili.playback.playableFallbackDeadlineExperimentEnabled.v1"
+    static let defaultIsEnabled = false
+    static let strategyKey = "piliPlusPlayableFallbackDeadlineV1"
+    static let fullFallbackGraceNanoseconds: UInt64 = 650_000_000
+    static func stored(in userDefaults: UserDefaults = .standard) -> Bool {
+        userDefaults.object(forKey: storageKey) as? Bool ?? defaultIsEnabled
+    }
+    enum FallbackReason: String, Sendable, Equatable {
+        case verifiedUnavailable
+        case experimentTimeout
+        case automaticCompatibilityFallback
+    }
+    static func allowsEarlyReturn(isEnabled: Bool, hasPlayableFallback: Bool) -> Bool {
+        isEnabled && hasPlayableFallback
+    }
+    static func effectiveFullFallbackDeadlineNanoseconds(isEnabled: Bool, hasPlayableFallback: Bool) -> UInt64? {
+        guard allowsEarlyReturn(isEnabled: isEnabled, hasPlayableFallback: hasPlayableFallback) else { return nil }
+        return fullFallbackGraceNanoseconds
+    }
+}
+
+/// A local missing /view page mapping is not a transport or entitlement denial.
+nonisolated struct SharedStartupWebpageIdentityUnavailableError:Error,Sendable {}

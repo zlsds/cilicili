@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Security
 
 enum BiliVideoQuality {
     nonisolated static let supportedQualities = [129, 127, 126, 125, 120, 116, 112, 80, 74, 64, 32, 16, 6]
@@ -306,6 +307,169 @@ nonisolated enum BiliSharedCrypto {
     }
 }
 
+nonisolated enum BiliAppSigner {
+    enum Profile: Sendable, Equatable {
+        case androidPhone, androidHD, androidLogin, androidTV
+        private var spec:
+            (key: String, secret: String, build: String, ver: String, mobi: String, model: String, dev: String,
+                appId: Int, name: String) {
+            switch self {
+            case .androidPhone:
+                return ("1d8b6e7d45233436", "560c52ccd288fed045859ed18bffd973", "7610300", "7.61.0", "android",
+                    "phone", "phone", 1, "android-phone")
+            case .androidHD:
+                return ("dfca71928277209b", "b5475a8825547a4fc26c7d518eaaa02e", "2001100", "2.0.1", "android_hd",
+                    "android_hd", "pad", 5, "android-hd")
+            case .androidLogin:
+                return ("783bbb7264451d82", "2653583c8873dea268ab9386918b1d65", "8430300", "8.43.0", "android",
+                    "android", "phone", 1, "android-login")
+            case .androidTV:
+                return ("4409e2ce8ffd12b8", "59b43e04ad6965f34319062b478f83dd", "144000", "1.44.0", "android_tv_yst",
+                    "android_tv_yst", "tv", 9, "android-tv")
+            }
+        }
+        var appKey: String { spec.key }
+        var appSecret: String { spec.secret }
+        var build: String { spec.build }
+        var appVersion: String { spec.ver }
+        var mobiApp: String { spec.mobi }
+        var platform: String { "android" }
+        var channel: String { "master" }
+        var statistics: String { #"{"appId":\#(spec.appId),"platform":3,"version":"\#(spec.ver)","abtest":""}"# }
+        var device: String { spec.dev }
+        var appKeyHeader: String { spec.mobi }
+        var displayName: String { spec.name }
+        var userAgent: String {
+            let s = spec
+            return
+                "Mozilla/5.0 BiliDroid/\(s.ver) (bbcallen@gmail.com) os/android model/\(s.model) mobi_app/\(s.mobi) build/\(s.build) channel/master innerVer/\(s.build) osVer/15 network/2"
+        }
+    }
+    private static let allowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
+    static func sign(_ params: [String: String], profile: Profile = .androidHD,
+        timestamp: Int = Int(Date().timeIntervalSince1970)) -> [String: String] {
+        var all = params
+        all["appkey"] = profile.appKey
+        all["ts"] = String(timestamp)
+        let query = all.keys.sorted().map { key in
+            let k = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
+            let v = (all[key] ?? "").addingPercentEncoding(withAllowedCharacters: allowed) ?? (all[key] ?? "")
+            return "\(k)=\(v)"
+        }.joined(separator: "&")
+        all["sign"] = BiliSharedCrypto.md5Hex(query + profile.appSecret)
+        return all
+    }
+}
+
+/// Exact existing mobile app recommendation request shape, reused by both targets.
+/// No account creation, fake login, new profiles or redirect policy.
+nonisolated enum BiliAppRecommendRequestPolicy {
+    struct HeaderContext {
+        let headers: [String: String]
+        let fingerprintSource, sessionSource, appKeyHeader: String
+    }
+    static func headers(cookieHeader: String, profile: BiliAppSigner.Profile)
+        -> HeaderContext {
+        let buvid = BiliSharedCookie.cookieValue(named: "buvid3", in: cookieHeader) ?? BiliSharedCookie.cookieValue(named: "buvid4", in: cookieHeader)
+            ?? "11111111111111111111111111111111"
+        let cookieFingerprint =
+            BiliSharedCookie.cookieValue(named: "buvid_fp", in: cookieHeader) ?? BiliSharedCookie.cookieValue(named: "buvid_fp_plain", in: cookieHeader)
+        let fingerprint = cookieFingerprint ?? stableHexToken(seed: buvid, length: 64)
+        let cookieSession = BiliSharedCookie.cookieValue(named: "b_lsid", in: cookieHeader).map { stableHexToken(seed: $0, length: 8) }
+        let sessionID = cookieSession ?? stableHexToken(seed: buvid, length: 8)
+        let headers = ["buvid": buvid, "fp_local": fingerprint, "fp_remote": fingerprint, "session_id": sessionID,
+            "env": "prod", "app-key": profile.appKeyHeader, "x-bili-trace-id": piliPlusTraceID(),
+            "x-bili-aurora-eid": "", "x-bili-aurora-zone": "", "bili-http-engine": "cronet"]
+        return HeaderContext(
+            headers: headers, fingerprintSource: cookieFingerprint == nil ? "generated" : "cookie",
+            sessionSource: cookieSession == nil ? "generated" : "cookie", appKeyHeader: profile.appKeyHeader)
+    }
+    static func piliPlusTraceID() -> String {
+        "\(stableHexToken(seed: UUID().uuidString, length: 32)):\(stableHexToken(seed: UUID().uuidString, length: 16)):0:0"
+    }
+    static func stableHexToken(seed: String, length: Int) -> String {
+        guard length > 0 else { return "" }
+        let hex: String
+        if seed.isEmpty {
+            hex = "0123456789abcdef"
+        } else {
+            var lowBytes: [UInt8] = []
+            lowBytes.reserveCapacity(min(seed.unicodeScalars.count, (length + 1) / 2))
+            let maxBytes = (length + 1) / 2
+            for scalar in seed.unicodeScalars {
+                lowBytes.append(UInt8(truncatingIfNeeded: scalar.value))
+                if lowBytes.count >= maxBytes { break }
+            }
+            hex = BiliFormatters.lowercaseHex(lowBytes)
+        }
+        if hex.count >= length { return String(hex.prefix(length)) }
+        var value = hex
+        value.reserveCapacity(length)
+        while value.count < length { value += hex }
+        return String(value.prefix(length))
+    }
+    static func query(
+        freshIndex: Int, accessKey: String?, limit: Int?, profile: BiliAppSigner.Profile) -> [String: String] {
+        var query: [String: String] = profile == .androidHD
+            ? ["build": profile.build, "c_locale": "zh_CN", "channel": profile.channel, "column": "4",
+                "device": profile.device, "device_name": "android", "device_type": "0", "disable_rcmd": "0",
+                "flush": "5", "fnval": "976", "fnver": "0", "force_host": "2", "fourk": "1", "guidance": "0",
+                "https_url_req": "0", "idx": String(freshIndex), "login_event": accessKey == nil ? "0" : "1",
+                "mobi_app": profile.mobiApp, "network": "wifi", "platform": profile.platform, "player_net": "1",
+                "pull": freshIndex == 0 ? "true" : "false", "qn": "32", "recsys_mode": "0", "s_locale": "zh_CN",
+                "splash_id": "", "statistics": profile.statistics, "voice_balance": "0"]
+            : ["idx": String(freshIndex), "flush": "5", "pull": freshIndex == 0 ? "true" : "false",
+                "device": profile.device, "login_event": accessKey == nil ? "0" : "1", "network": "wifi",
+                "mobi_app": profile.mobiApp, "platform": profile.platform, "build": profile.build]
+        if let limit {
+            let pageSize = String(max(1,min(limit,50)))
+            query["ps"] = pageSize
+            query["page_size"] = pageSize
+        }
+        if let accessKey { query["access_key"] = accessKey }
+        return query
+    }
+
+    static let path="/x/v2/feed/index"
+    static let profiles:[BiliAppSigner.Profile]=[.androidHD,.androidPhone]
+    static func credentials(cookie:String,anonymousCookie:String,accessKey:String?,guestMode:Bool)->(cookie:String,accessKey:String?) {
+        guestMode ? (anonymousCookie,nil):(cookie,accessKey)
+    }
+    static func credentials(_ account:BiliAccountCredentialSnapshot,guestMode:Bool)->(cookie:String,accessKey:String?) {
+        credentials(cookie:account.cookieHeader,anonymousCookie:account.anonymousCookieHeader,
+            accessKey:account.accessKey,guestMode:guestMode)
+    }
+    // A different profile/source may recover an unavailable endpoint, not a
+    // rate-limit, authentication, CAPTCHA, transport security, or cancellation.
+    static func mayFallback(after error:Error)->Bool {
+        guard !Task.isCancelled,!(error is CancellationError) else{return false}
+        if let api=error as? BiliAPIError {
+            switch api {
+            case .emptyData,.missingPayload:return true
+            case let .api(code,_):return [-404,-500,-502,-503,-504,404,405,500,502,503,504].contains(code)
+            default:return false
+            }
+        }
+        if let urlError=error as? URLError {
+            return [.timedOut,.cannotConnectToHost,.networkConnectionLost].contains(urlError.code)
+        }
+        return false
+    }
+}
+
+nonisolated struct BiliAppRecommendCursor:Sendable,Equatable {
+    private var appIndex:Int?
+    private var fallbackIndex=0
+    func index(defaulting logical:Int)->Int{appIndex ?? logical}
+    mutating func setIndex(_ index:Int?){appIndex=(index ?? 0)>0 ? index:nil}
+    mutating func nextFallbackWebIndex(for logical:Int)->Int{
+        let current=max(fallbackIndex,logical)
+        fallbackIndex=current+1
+        return current
+    }
+}
+
 nonisolated enum BiliContentEndpoint {
     static let recommendPath = "/x/web-interface/wbi/index/top/feed/rcmd"
     static let searchPath = "/x/web-interface/wbi/search/type"
@@ -452,7 +616,51 @@ enum QRCodeLoginPollStatus: Equatable {
 }
 
 
+/// One request query implementation. No transport, cookies, risk bypass or host rewrite.
 nonisolated enum BiliSharedPlayURLQuery {
+    static let mobileUserAgent =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    static let webUserAgent =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    static func userAgent(for source:PlaybackStreamSourcePreference)->String {
+        source == .web ? webUserAgent : mobileUserAgent
+    }
+    static func randomAlphaNumeric(length: Int) -> String {
+        let characters = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        var bytes = [UInt8](repeating: 0, count: length)
+        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) != errSecSuccess {
+            return String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(length))
+        }
+        return String(bytes.map { characters[Int($0) % characters.count] })
+    }
+    static func standard(bvid: String, cid: Int, qn: Int, streamSource: PlaybackStreamSourcePreference,
+        codecPreference: PlayURLCodecPreference = .hevc, tryLook: Bool = true) -> [String: String] {
+        var query = BiliSharedPlayURLQuery.base(bvid:bvid,cid:cid,qn:qn,tryLook:tryLook)
+        query.merge(["platform": streamSource.playURLPlatform, "high_quality": "1", "otype": "json",
+            "gaia_source": "pre-load", "isGaiaAvoided": "true", "web_location": "1315873", "dm_img_list": "[]",
+            "dm_img_str": randomAlphaNumeric(length: 16), "dm_cover_img_str": randomAlphaNumeric(length: 32),
+            "dm_img_inter": #"{"ds":[],"wh":[0,0,0],"of":[0,0,0]}"#] ) { _, new in new }
+        if tryLook { query["try_look"] = "1" }
+        if let videoCodecid = codecPreference.videoCodecid(requestedQuality: qn) {
+            query["video_codecid"] = videoCodecid
+        }
+        return query
+    }
+    static func piliPlusStyle(bvid: String, cid: Int, qn: Int, tryLook: Bool) -> [String:
+        String] {
+        func dmParam(_ range: ClosedRange<Int>) -> String {
+            let bytes = (0..<Int.random(in: range)).map { _ in UInt8.random(in: 0x26...0x7e) }
+            return String(Data(bytes).base64EncodedString().dropLast(2))
+        }
+        let idParam = BiliVideoID.playURLIdentifierQueryItem(for: bvid)
+        var query = [idParam.key: idParam.value, "cid": String(cid), "qn": String(qn), "fnval": "4048", "fourk": "1",
+            "fnver": "0", "voice_balance": "0", "gaia_source": "pre-load", "isGaiaAvoided": "true",
+            "web_location": "1315873", "dm_img_list": "[]", "dm_img_str": dmParam(16...64),
+            "dm_cover_img_str": dmParam(32...128), "dm_img_inter": #"{"ds":[],"wh":[0,0,0],"of":[0,0,0]}"#]
+        if tryLook { query["try_look"] = "1" }
+        return query
+    }
+
     static func base(bvid:String,cid:Int,qn:Int,tryLook:Bool)->[String:String] {
         let identifier=BiliVideoID.playURLIdentifierQueryItem(for:bvid)
         var query=[identifier.key:identifier.value,"cid":String(cid),"qn":String(qn),"fnval":"4048","fnver":"0","fourk":"1"]

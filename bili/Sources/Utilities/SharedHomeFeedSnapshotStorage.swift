@@ -62,6 +62,8 @@ nonisolated struct HomeFeedCachedVideo: Codable, Sendable {
     let cid: Int?
     let recommendReason: String?
     let recommendationFeedback: HomeRecommendationFeedbackMetadata?
+    // nil is an older snapshot without this metadata, not a non-charging video.
+    let isChargingExclusive: Bool?
     init(video: VideoItem) {
         bvid = video.bvid
         aid = video.aid
@@ -75,12 +77,14 @@ nonisolated struct HomeFeedCachedVideo: Codable, Sendable {
         cid = video.cid
         recommendReason = video.recommendReason
         recommendationFeedback = video.recommendationFeedback
+        isChargingExclusive = video.isChargingExclusive
     }
     var videoItem: VideoItem {
         VideoItem(
             bvid: bvid, aid: aid, title: title, pic: pic, desc: desc, duration: duration, pubdate: pubdate,
             owner: owner?.videoOwner, stat: stat?.videoStat, cid: cid, pages: nil, dimension: nil,
-            recommendReason: recommendReason, recommendationFeedback: recommendationFeedback)
+            recommendReason: recommendReason, recommendationFeedback: recommendationFeedback,
+            isChargingExclusive:isChargingExclusive ?? false)
     }
 }
 
@@ -89,6 +93,11 @@ nonisolated enum HomeFeedSnapshotCache {
     static func isReusable(savedAt:Date, now:Date = Date()) -> Bool {
         let age=now.timeIntervalSince(savedAt)
         return age >= 0 && age < maxAge
+    }
+    // One-time recommendation snapshot schema migration. Old rows cannot
+    // survive a restore/re-save as falsely known non-charging entries.
+    static func hasRequiredContentMetadata(_ snapshot:HomeFeedSnapshot,mode:HomeFeedMode)->Bool {
+        mode != .recommend || snapshot.videos.allSatisfy{$0.isChargingExclusive != nil}
     }
     static let pruneInterval: TimeInterval = 60 * 60
     static let maximumStoredVideos = 48
@@ -111,7 +120,8 @@ nonisolated enum HomeFeedSnapshotCache {
         guard mayPersist(mode: mode, guestModeEnabled: guestModeEnabled, accountIdentityKey: accountIdentityKey) else { return nil }
         if let snapshot = loadDiskSnapshot(
             mode: mode, guestModeEnabled: guestModeEnabled, recommendSource: recommendSource,
-            accountIdentityKey: accountIdentityKey)
+            accountIdentityKey: accountIdentityKey),
+            hasRequiredContentMetadata(snapshot,mode:mode)
         {
             logHit(
                 storage: "disk", mode: mode, source: recommendSource, guest: guestModeEnabled,
@@ -167,6 +177,7 @@ nonisolated enum HomeFeedSnapshotCache {
                 mode: mode, guestModeEnabled: guestModeEnabled, recommendSource: recommendSource,
                 accountIdentityKey: accountIdentityKey), options: [.atomic])
         pruneExpiredSnapshotsIfNeeded()
+        enforceDesktopConfiguredLimit()
     }
     static func loadNextLaunchStandby(
         mode: HomeFeedMode, guestModeEnabled: Bool, recommendSource: HomeRecommendFeedSourcePreference,
@@ -183,6 +194,7 @@ nonisolated enum HomeFeedSnapshotCache {
             try? FileManager.default.removeItem(at: url)
             return nil
         }
+        guard hasRequiredContentMetadata(snapshot,mode:mode) else{return nil}
         logHit(
             storage: "nextLaunchStandby", mode: mode, source: recommendSource, guest: guestModeEnabled,
             identity: accountIdentityKey, snapshot: snapshot)
@@ -209,6 +221,7 @@ nonisolated enum HomeFeedSnapshotCache {
                 mode: mode, guestModeEnabled: guestModeEnabled, recommendSource: recommendSource,
                 accountIdentityKey: accountIdentityKey), options: [.atomic])
         pruneExpiredSnapshotsIfNeeded()
+        enforceDesktopConfiguredLimit()
     }
     static func clearNextLaunchStandby(
         mode: HomeFeedMode, guestModeEnabled: Bool, recommendSource: HomeRecommendFeedSourcePreference,
@@ -241,6 +254,48 @@ nonisolated enum HomeFeedSnapshotCache {
     }
     static func legacyKey(mode: HomeFeedMode, guestModeEnabled: Bool) -> String {
         "cc.bili.home.snapshot.\(mode.rawValue).guest-\(guestModeEnabled ? "1" : "0")"
+    }
+    /// Only this app's own regular snapshot JSON files, never directories, links,
+    /// credentials, downloads or history. Logical file bytes, not heap estimates.
+    struct CacheUsage: Equatable, Sendable { let count, bytes: Int }
+    private struct CacheFile { let url: URL; let bytes: Int; let modified: Date }
+    private static func managedFiles(in root: URL) -> [CacheFile] {
+        guard let rootValues = try? root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+            rootValues.isDirectory == true, rootValues.isSymbolicLink == false else { return [] }
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+        let files = (try? FileManager.default.contentsOfDirectory(at: root,
+            includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])) ?? []
+        return files.compactMap { url in
+            let name = url.lastPathComponent
+            guard url.pathExtension == "json", (name.hasPrefix("recommend-") || name.hasPrefix("popular-")
+                || name.hasPrefix("next-recommend-") || name.hasPrefix("next-popular-")),
+                let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true,
+                values.isSymbolicLink == false, let bytes = values.fileSize else { return nil }
+            return CacheFile(url: url, bytes: max(0, bytes), modified: values.contentModificationDate ?? .distantPast)
+        }
+    }
+    static func cacheUsage(in root: URL = directoryURL) -> CacheUsage {
+        let files = managedFiles(in: root)
+        return .init(count: files.count, bytes: files.reduce(0) { $0 + $1.bytes })
+    }
+    @discardableResult static func trimManagedSnapshots(to targetBytes: Int, in root: URL = directoryURL) -> CacheUsage {
+        let target = max(0, targetBytes)
+        let files = managedFiles(in: root).sorted { $0.modified < $1.modified }
+        var bytes = files.reduce(0) { $0 + $1.bytes }
+        for file in files where target == 0 || bytes > target {
+            do { try FileManager.default.removeItem(at: file.url); bytes = max(0, bytes - file.bytes) }
+            catch { continue }
+        }
+        return cacheUsage(in: root)
+    }
+    static func enforceDesktopConfiguredLimit() {
+        #if os(macOS)
+        // Reserve the existing fixed image URLCache capacity, so ordinary image
+        // traffic cannot push owned snapshot+image bytes over the configured cap.
+        if let cap = ResourceCacheLimitSettings.limitBytes {
+            _ = trimManagedSnapshots(to: ResourceCacheLimitPolicy.availableBytes(limitBytes: cap, reservingBytes: SharedBiliImageTransport.desktopMemoryCapacity))
+        }
+        #endif
     }
     static func clearAll() {
         try? FileManager.default.removeItem(at: directoryURL)
@@ -431,6 +486,26 @@ nonisolated final class HomeFeedSnapshotStorage: HomeFeedSnapshotStoring, @unche
     }
     func flushPendingSaves() {
         queue.async { [self] in for context in Array(pending.keys) { flush(context: context) } }
+    }
+    func cacheUsage() async -> HomeFeedSnapshotCache.CacheUsage {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: HomeFeedSnapshotCache.cacheUsage()) }
+        }
+    }
+    func clearManagedSnapshots() async -> HomeFeedSnapshotCache.CacheUsage {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                pending.removeAll()
+                continuation.resume(returning: HomeFeedSnapshotCache.trimManagedSnapshots(to: 0))
+            }
+        }
+    }
+    func enforceDesktopConfiguredLimit() async {
+        await withCheckedContinuation { continuation in
+            // Read current preferences on the serialization queue; a previously
+            // queued settings change cannot apply an obsolete captured limit.
+            queue.async { HomeFeedSnapshotCache.enforceDesktopConfiguredLimit(); continuation.resume() }
+        }
     }
     func waitForPendingOperations() async {
         await withCheckedContinuation { continuation in queue.async { continuation.resume() } }

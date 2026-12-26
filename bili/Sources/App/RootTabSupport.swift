@@ -309,7 +309,8 @@ struct RootMineNavigationDestination: View {
         let content = Group { if route.isSettingsRoute { destinationContent.labelStyle(.titleOnly) } else { destinationContent } }
             .environment(\.isRootTabContent, false).frame(maxWidth: .infinity, maxHeight: .infinity)
         if embedded {
-            content.background(Color(uiColor: .systemBackground))
+            content.environment(\.isEmbeddedMineRoot, true)
+                .background(Color(uiColor: .systemBackground))
         } else {
             content.toolbarVisibility(.visible, for: .navigationBar)
                 .background(Color(uiColor: .systemBackground).ignoresSafeArea())

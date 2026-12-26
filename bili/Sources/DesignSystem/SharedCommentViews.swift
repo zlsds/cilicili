@@ -612,6 +612,45 @@ struct SharedMacCommentText: View {
         (name + badge + message).multilineTextAlignment(.leading)
     }
 }
+
+/// Match the mobile root-comment expansion preference using native SwiftUI
+/// width-aware measurement; the UIKit TextKit renderer remains unchanged.
+struct SharedMacCollapsibleCommentText: View {
+    let content: String
+    @AppStorage(CommentBodyDisplayPreference.storageKey) private var storedLimit = CommentBodyDisplayPreference.defaultLineLimit
+    @State private var isExpanded = false
+    @State private var collapsedSize: CGSize = .zero
+    @State private var fullSize: CGSize = .zero
+
+    private var message: some View {
+        SharedMacCommentText(content: content, typographyRole: .commentBody)
+            .lineSpacing(MacDetailType.bodyLineSpacing)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    var body: some View {
+        if let limit = CommentBodyDisplayPreference.collapsedLineLimit(storedLimit, canExpand: !isExpanded) {
+            VStack(alignment: .leading, spacing: 3) {
+                message.lineLimit(limit).fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .onGeometryChange(for: CGSize.self) { $0.size } action: { collapsedSize = $0 }
+                    .overlay(alignment: .topLeading) {
+                        // Fixed vertical sizing measures the full native text at the visible row width.
+                        // The overlay never affects row height, hit-testing or accessibility.
+                        message.lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                            .onGeometryChange(for: CGSize.self) { $0.size } action: { fullSize = $0 }
+                            .hidden().allowsHitTesting(false).accessibilityHidden(true)
+                    }
+                if CommentBodyDisplayPreference.isTruncated(collapsed: collapsedSize, full: fullSize) {
+                    Button("展开") { isExpanded = true }
+                        .buttonStyle(.plain).foregroundStyle(Color.accentColor)
+                        .font(MacDetailType.font(.commentMeta)).accessibilityLabel("展开完整评论")
+                }
+            }
+        } else {
+            message.fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+        }
+    }
+}
 #endif
 
 struct CommentAvatar: View {
@@ -814,9 +853,16 @@ enum CompactDynamicImageDisplayItems {
 #if os(macOS)
 /// AppKit presentation only. Use the same URL/cache/headers as the mobile image loader
 /// rather than AsyncImage's implicit session. Never retain account credentials.
-private enum MacPublicImageStore {
-    static let session = URLSession(configuration: SharedBiliImageTransport.configuration(
-        cache: URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 0, directory: nil)))
+enum MacPublicImageStore {
+    private static let cache = URLCache(memoryCapacity: SharedBiliImageTransport.desktopMemoryCapacity,
+        diskCapacity: 0, directory: nil)
+    static let session = URLSession(configuration: SharedBiliImageTransport.configuration(cache: cache))
+    static func cacheUsage() -> (memoryBytes: Int, diskBytes: Int) {
+        (cache.currentMemoryUsage, cache.currentDiskUsage)
+    }
+    /// Current visible bitmaps and tasks retain their own ownership, and a new
+    /// authorized image response may populate this cache again after clearing.
+    static func clearCache() { cache.removeAllCachedResponses() }
     static func image(at url: URL, limit: Int) async throws -> CGImage {
         guard url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil else {
             throw URLError(.unsupportedURL)

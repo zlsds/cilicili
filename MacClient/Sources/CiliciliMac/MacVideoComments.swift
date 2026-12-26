@@ -197,7 +197,7 @@ private struct MacCommentHairline: View {
                                 .frame(maxWidth: .infinity).padding(.vertical, 20)
                         } else if let issue = state.commentsIssue, state.comments.isEmpty {
                             Text(issue).font(MacDetailType.font(.body)).foregroundStyle(.secondary)
-                            if !state.commentsClosed {
+                            if !state.commentsClosed && !state.canLoadMoreComments {
                                 Button("重试", action: refresh).modifier(DesktopGlassControls())
                             }
                         } else if state.comments.isEmpty {
@@ -309,8 +309,12 @@ private struct MacCommentRow: View {
     }
     @ViewBuilder private var messageBody: some View {
         if let message = row.content?.message?.trimmedNil {
-            SharedMacCommentText(content: message, typographyRole: .commentBody).lineSpacing(MacDetailType.bodyLineSpacing)
-                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if threadAvatarSize == nil {
+                SharedMacCollapsibleCommentText(content: message).id(row.id)
+            } else {
+                SharedMacCommentText(content: message, typographyRole: .commentBody).lineSpacing(MacDetailType.bodyLineSpacing)
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
     var body: some View {
@@ -392,6 +396,8 @@ private struct MacCommentThread: View {
     @State private var root: MacCommentPreview?
     @State private var replies: [MacCommentPreview] = []
     @State private var collapsed = Set<Int>()
+    // Freeze the server sort for the entire open tree so pages cannot mix after a settings change.
+    @State private var replySort = CommentSort.readDefaultReply()
     @State private var nextPage = 1
     @State private var hasMore = false
     @State private var requestGate = MacCommentThreadRequestGate()
@@ -528,7 +534,7 @@ private struct MacCommentThread: View {
         }
         do {
             let page = try await catalog.commentReplies(target: context.target, rootID: originalRoot.id,
-                page: pageNumber, expectedAuth: context.auth)
+                page: pageNumber, sort: replySort, expectedAuth: context.auth)
             try Task.checkCancellation()
             guard requestGate.isCurrent(requestID), context.auth == catalog.snapshot(.interaction) else { return }
             if let refreshedRoot = page.root { root = refreshedRoot }

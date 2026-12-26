@@ -103,6 +103,9 @@ nonisolated struct BiliRequestAccountScope: Equatable, Sendable {
             retire(entry.owner)
         }
     }
+    func invalidate(_ purpose: BiliAccountPurpose, retire: (Owner) -> Void) {
+        if let entry = entries.removeValue(forKey: purpose) { retire(entry.owner) }
+    }
     func invalidateAll(retire: (Owner) -> Void) {
         let old = Array(entries.values)
         entries.removeAll()

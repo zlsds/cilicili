@@ -1224,9 +1224,8 @@ extension VideoDetailViewModel {
         return nil
     }
     func canUseHistoryProgress(lastPlayCID: Int?, currentCID: Int, allowsCIDRedirect: Bool) -> Bool {
-        guard let lastPlayCID, lastPlayCID > 0 else { return true }
-        guard let matchedCID = matchingHistoryCID(lastPlayCID) else { return false }
-        return allowsCIDRedirect || matchedCID == currentCID
+        SharedCloudHistoryResumePolicy.canUse(lastPlayCID:lastPlayCID,currentCID:currentCID,
+            pages:detail.pages?.map(\.cid),allowsCIDRedirect:allowsCIDRedirect)
     }
     private func prepareCloudHistoryResumeIfNeeded(currentCID: Int, allowsCIDRedirect: Bool) async {
         guard manuallySelectedPageCID == nil, !didResolveCloudHistoryResume, let aid = resolvedCloudHistoryAID,
@@ -1241,7 +1240,8 @@ extension VideoDetailViewModel {
         didResolveCloudHistoryResume = true
         let task = fetch.task
         let loadStartedAt = playURLLoadStartTime
-        let grace = PlaybackEnvironment.current.preferredCloudHistoryStartupGrace
+        let grace = SharedCloudHistoryResumePolicy.grace(PlaybackEnvironment.current.preferredCloudHistoryStartupGrace,
+            scheduling:.boundedGrace)
         let finishedInTime = await PendingTaskDeadline.finishes(task, within: grace)
         if cloudHistoryResumeFetch?.id == fetch.id { cloudHistoryResumeFetch = nil }
         guard playURLLoadStartTime == loadStartedAt else { return }
@@ -1308,7 +1308,8 @@ extension VideoDetailViewModel {
             }
             return
         }
-        guard targetCID == currentCID, let resumeTime, player.lastUserSeekAt == nil, player.currentTime < resumeTime
+        guard let resumeTime, SharedCloudHistoryResumePolicy.canApplyLate(targetCID:targetCID,currentCID:currentCID,
+            resumeTime:resumeTime,currentTime:player.currentTime,userInteracted:player.lastUserSeekAt != nil)
         else {
             PlayerMetricsLog.logger.info(
                 "cloudHistoryLateResumeSkipped bvid=\(bvid, privacy: .public) targetCID=\(targetCID) currentCID=\(currentCID)"
@@ -1353,9 +1354,7 @@ extension VideoDetailViewModel {
         return true
     }
     private func matchingHistoryCID(_ rawCID: Int?) -> Int? {
-        guard let rawCID, rawCID > 0 else { return nil }
-        guard let pages = detail.pages, !pages.isEmpty else { return rawCID }
-        return pages.contains { $0.cid == rawCID } ? rawCID : nil
+        SharedCloudHistoryResumePolicy.matchingCID(rawCID,pages:detail.pages?.map(\.cid))
     }
     private func setPendingPlaybackHistoryResumeTime(_ resumeTime: TimeInterval, cid: Int?,
         cloudIdentity: CloudHistoryReadIdentity? = nil

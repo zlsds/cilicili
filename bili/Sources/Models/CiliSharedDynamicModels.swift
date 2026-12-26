@@ -554,7 +554,6 @@ enum BiliContentFilter {
         }
         return ids
     }
-    #if os(iOS)
     nonisolated static func extractDynamicLinkTargets(from content: CommentContent?) -> PinnedDynamicLinkTargets {
         guard let content else { return PinnedDynamicLinkTargets(dynamicIDs: [], shortURLs: []) }
         var rawStrings: [String] = []
@@ -584,7 +583,6 @@ enum BiliContentFilter {
         }
         return PinnedDynamicLinkTargets(dynamicIDs: dynamicIDs, shortURLs: shortURLs)
     }
-    #endif
     nonisolated static func jumpURLTitles(in value: DynamicJSONValue?) -> [String] {
         var titles: [String] = []
         collectJumpURLTitles(in: value, into: &titles)

@@ -1393,16 +1393,10 @@ extension BiliAPIClient {
                 if !page.webFallbackAllowed(after: .grpc), let lastGrpcError { throw lastGrpcError }
             }
         }
-        let pagination =
-            cursor.isEmpty
-            ? #"{"offset":""}"#
-            : String(decoding: try JSONEncoder.bili.encode(CommentPaginationRequest(offset: cursor)), as: UTF8.self)
+        let query = try CommentWebRequest.mainQuery(oid: oid, type: type, cursor: cursor, sort: sort)
         let resolvedCookieHeader = await resolvedCommentCookieHeader(cookieHeader)
         let response: BiliResponse<CommentPage> = try await get(
-            base: baseURL, path: "/x/v2/reply/main", query: [
-                "oid": oid, "type": String(type), "mode": sort == .hot ? "3" : "2", "plat": "1",
-                "pagination_str": pagination,
-            ], cookieHeader: resolvedCookieHeader, cachePolicy: .reloadIgnoringLocalCacheData,
+            base: baseURL, path: CommentWebRequest.mainPath, query: query, cookieHeader: resolvedCookieHeader, cachePolicy: .reloadIgnoringLocalCacheData,
             priority: isPagination ? URLSessionTask.defaultPriority : URLSessionTask.highPriority)
         if response.code != 0 {
             if response.code == BiliReplyMainListCodec.CodecError.commentsClosedStatusCode {
@@ -1448,10 +1442,9 @@ extension BiliAPIClient {
                 if usesOffsetPagination { throw error }
             }
         }
-        var query = ["oid": oid, "type": String(type), "root": String(root), "pn": String(page), "ps": "20"]
-        if let sort { query["sort"] = sort == .time ? "1" : "2" }
+        let query = CommentWebRequest.repliesQuery(oid: oid, type: type, root: root, page: page, sort: sort)
         let response: BiliResponse<CommentPage> = try await get(
-            base: baseURL, path: "/x/v2/reply/reply", query: query,
+            base: baseURL, path: CommentWebRequest.repliesPath, query: query,
             cookieHeader: await resolvedCommentCookieHeader(cookieHeader), cachePolicy: .reloadIgnoringLocalCacheData,
             priority: URLSessionTask.defaultPriority)
         if response.code == BiliReplyMainListCodec.CodecError.commentsClosedStatusCode {

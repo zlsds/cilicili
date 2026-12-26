@@ -19,8 +19,64 @@ nonisolated enum MPVAudioReadinessObserver: UInt64, CaseIterable {
     }
 }
 
+nonisolated struct MPVHTTPHeaderConfiguration: Equatable, Sendable {
+    let referrer: String?
+    let userAgent: String?
+    let headerFields: [String]
+}
+
 nonisolated enum MPVSharedHTTPPolicy {
     static let networkTimeoutOption = "15"
+
+    /// Use the same sanitized media profile on initial native load, direct or
+    /// relay, and subsequent external audio attachments. No credentials escape.
+    static func mediaHeaderConfiguration(
+        referer: String,
+        httpHeaders: [String: String]
+    ) -> MPVHTTPHeaderConfiguration {
+        buildHeaderConfiguration(referer: referer, httpHeaders: DASHAudioRecovery.mediaHeaders(httpHeaders))
+    }
+
+    static func buildHeaderConfiguration(
+        referer: String,
+        httpHeaders: [String: String]
+    ) -> MPVHTTPHeaderConfiguration {
+        func sanitizeHeaderValue(_ raw: String) -> String? {
+            let cleaned = raw
+                .replacingOccurrences(of: "\r", with: "")
+                .replacingOccurrences(of: "\n", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleaned.isEmpty ? nil : cleaned
+        }
+
+        var resolvedReferer = sanitizeHeaderValue(referer)
+        var resolvedUserAgent: String?
+        var remaining: [(key: String, value: String)] = []
+
+        for key in httpHeaders.keys.sorted() {
+            guard let cleanKey = sanitizeHeaderValue(key),
+                  let rawValue = httpHeaders[key],
+                  let cleanValue = sanitizeHeaderValue(rawValue)
+            else { continue }
+
+            let lowered = cleanKey.lowercased()
+            if lowered == "referer" || lowered == "referrer" {
+                if resolvedReferer == nil { resolvedReferer = cleanValue }
+                continue
+            }
+            if lowered == "user-agent" {
+                if resolvedUserAgent == nil { resolvedUserAgent = cleanValue }
+                continue
+            }
+            remaining.append((key: cleanKey, value: cleanValue))
+        }
+
+        let headerFields = remaining.map { "\($0.key): \($0.value)" }
+        return MPVHTTPHeaderConfiguration(
+            referrer: resolvedReferer,
+            userAgent: resolvedUserAgent,
+            headerFields: headerFields)
+    }
 
     /// Shared HTTP/lavf weak-network tuning for both iOS and macOS libmpv playback.
     /// Intentionally excludes HTTP 429 from retries and never weakens TLS verification.

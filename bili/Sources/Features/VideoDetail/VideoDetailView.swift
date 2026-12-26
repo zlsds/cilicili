@@ -1030,11 +1030,11 @@ private struct VideoDetailSheetHostModifier: ViewModifier {
             onRetry: {
                 Task {
                     if viewModel.subtitleRenderStore.tracks.isEmpty {
-                        await viewModel.loadSubtitleTracksForCurrentVideo()
+                        await viewModel.loadSubtitleTracksForCurrentVideo(forceReload:true)
                     } else if let selectedLan = viewModel.subtitleRenderStore.selectedLan {
                         await viewModel.selectSubtitleTrack(lan: selectedLan)
                     } else {
-                        await viewModel.loadSubtitleTracksForCurrentVideo()
+                        await viewModel.loadSubtitleTracksForCurrentVideo(forceReload:true)
                     }
                 }
             }

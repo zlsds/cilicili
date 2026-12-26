@@ -1156,9 +1156,9 @@ extension UIView {
             let stepDX = translation.x - lastHorizontalTranslationX
             lastHorizontalTranslationX = translation.x
             let baseProgress = currentSeekProgress ?? viewModel.playbackClock.progress
-            let secondsPerWidth = PlayerHorizontalSeekSensitivity.effectiveSecondsPerFullWidth(
-                duration: duration, horizontalVelocity: seekVelocityFilter.update(velocity.x, at: CACurrentMediaTime()))
-            let progress = min(max(baseProgress + Double(stepDX / size.width) * secondsPerWidth / duration, 0), 1)
+            let progress = seekVelocityFilter.progress(
+                from: baseProgress, stepDX: stepDX, width: size.width, duration: duration,
+                horizontalVelocity: velocity.x, at: CACurrentMediaTime())
             currentSeekProgress = progress
             viewModel.playbackClock.updateSeekPreview(progress: progress)
             hudModel.presentation = .seek(progress: progress, duration: duration)

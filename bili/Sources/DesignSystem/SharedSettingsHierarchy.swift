@@ -287,6 +287,7 @@ nonisolated enum CiliDetailPreferenceStorage {
     static let expandDescription = "cc.bili.videoDetail.defaultExpandDescriptionEnabled.v1"
     static let contentTab = "cc.bili.videoDetail.defaultContentTab.v1"
     static let showsActionCounts = "cc.bili.videoDetail.showsActionCounts.v1"
+    static let defaultShowsActionCounts = false
 }
 nonisolated enum CiliDisplayPreferenceStorage {
     static let darkCoverDimming = "cc.bili.display.darkModeCoverDimmingEnabled.v1"

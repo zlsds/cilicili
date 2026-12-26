@@ -54,7 +54,7 @@ private enum MacAudioPrecheckAdapter{
             return Set([URL(string: audioStream.baseURL)].compactMap { $0 } + audioStream.backupPlayURLs)
         }()
         let capturedScope = plan.scope
-        let outcome=await MPVAudioStartupPrecheck.run(runnableURLs:plan.audioCandidates,knownFailedURLs:plan.knownFailedAudioCandidates,firstByteEvidence:firstByteEvidence,sameTrackBackupURLs:sameTrackBackupURLs,ownedSession:session,scopeValidator:{capturedScope.isCurrent()},probe:{url in
+        let outcome=await MPVAudioStartupPrecheck.run(runnableURLs:plan.audioCandidates,knownFailedURLs:plan.knownFailedAudioCandidates,firstByteEvidence:firstByteEvidence,sameTrackBackupURLs:sameTrackBackupURLs,ownedSession:session,scopeValidator:{capturedScope.isCurrent() && plan.networkSelection == .current()},probe:{url in
             evidence.begin(url)
             let req=MPVAudioStartupPrecheck.request(url:url,headers:headers,prefixBytes:plan.audioProbePrefixBytes)
             let disposition:MPVAudioStartupPrecheck.ProbeDisposition
@@ -153,8 +153,44 @@ enum MacPlaybackDiagLogger{
     @Published var gesturePreviewSeconds:Double?
     private var page=1
     private var recommendIndex=0
+    private var recommendCursor=BiliAppRecommendCursor()
+    private var activeRecommendSource=HomeRecommendFeedSourcePreference.stored()
+    @Published private(set) var recommendationActualSource:HomeRecommendFeedSourcePreference?
     // Raw, display-only snapshot inputs; bounded by the shared disk policy, never a playback URL cache.
     private var recommendSnapshotVideos=[VideoItem]()
+    // Current recommendation/search raw pool, including filtered items. It is
+    // scoped to this browse generation; the disk snapshot remains separately capped.
+    private var browseRawVideos=[VideoItem]()
+    private struct SupplementalContext:Equatable {
+        let mediaID:UUID
+        let bvid:String
+        let cid:Int
+        let auth:BiliAccountCredentialSnapshot
+        let network:PlaybackCDNRouteHealthScope
+    }
+    private var supplementalOwnership=VideoSupplementalLoadOwnership<SupplementalContext>()
+    private var supplementalTask:Task<Void,Never>?
+    private var supplementalContext:SupplementalContext?
+    @Published private var supplementalInfo:VideoPlayerSupplementalInfo?
+    private let chapterStore=VideoChapterStore()
+    let subtitleStore=VideoDetailSubtitleStore()
+    private var subtitleTask:Task<Void,Never>?
+    private var subtitleSelectionID=UUID()
+    private var subtitleManualOverride=false
+    private var nativeMuted=false
+    var subtitleContextIsCurrent:Bool{
+        guard let context=supplementalContext,supplementalInfo != nil else{return false}
+        return context.mediaID==generation && context.bvid==current?.bvid && context.cid==currentCID
+            && context.auth==catalog.snapshot(BiliRequestAccountUse.commentWeb.purpose) && context.network.isCurrent()
+    }
+
+    var chapterTimeline:VideoChapterTimeline?{
+        guard let context=supplementalContext,supplementalInfo != nil,
+              context.mediaID==generation,context.bvid==current?.bvid,context.cid==currentCID,
+              context.auth==catalog.snapshot(BiliRequestAccountUse.commentWeb.purpose),
+              context.network.isCurrent() else{return nil}
+        return chapterStore.timeline(forCID:currentCID,duration:nativeControlDuration)
+    }
     private var relatedRawVideos=[VideoItem]()
     private var relatedPagination=VideoDetailRelatedPaginationEngine()
     private var dynamicOffset:String?
@@ -290,6 +326,8 @@ enum MacPlaybackDiagLogger{
     private var relayStartTask:Task<Void,Never>?
     private var nativeRelay:MPVStableVideoRangeRelay?
     private var nativeResumePaused=false
+    private var playbackCompletionTask:Task<Void,Never>?
+    private var playbackCompletionID=UUID()
     private struct ManualRenditionTrace {
         let id:UUID
         let start:CFTimeInterval
@@ -302,13 +340,15 @@ enum MacPlaybackDiagLogger{
     @Published private(set) var manualVariantIssue:String?
     var currentManualChoice:MacRenditionKey? { activePlan.flatMap { MacRenditionKey($0.variant) } }
     func manualChoices()->[MacRenditionKey] {
-        guard let plan=activePlan,catalog.isCurrent(plan),let source=plan.manualManifest,source.bvid==current?.bvid,source.cid==currentCID else {return []}
+        guard let plan=activePlan,catalog.isCurrentSelection(plan),let source=plan.manualManifest,source.bvid==current?.bvid,source.cid==currentCID else {return []}
         return source.options(plan:plan)
     }
     func selectManual(_ requested:MacRenditionKey) {
         guard ready,!editingSeek,speedBoostPhase == .idle, !manualSwitchPending,let original=activePlan,
-              let movie=current,let cid=currentCID,requested != currentManualChoice,catalog.isCurrent(original) else{return}
+              let movie=current,let cid=currentCID,requested != currentManualChoice,catalog.isCurrentSelection(original) else{return}
         let mediaID=generation, trace=ManualRenditionTrace(id:UUID(),start:CACurrentMediaTime(),to:requested)
+        invalidateCloudResume()
+        cancelPlaybackCompletion()
         let retainedAudio=compatibleAudioReceipt.flatMap{receipt in
             receipt.matches(plan:original,bvid:movie.bvid,cid:cid,mediaID:mediaID,nativeAttempt:nativeGeneration) ? receipt:nil
         }
@@ -320,7 +360,7 @@ enum MacPlaybackDiagLogger{
                 let next=try await self.catalog.exactManualPlan(movie:movie,cid:cid,original:original,requested:requested,retainedAudio:retainedAudio)
                 try Task.checkCancellation()
                 guard self.generation==mediaID,self.current?.bvid==movie.bvid,self.currentCID==cid,self.ready,
-                      self.speedBoostPhase == .idle,!self.editingSeek,self.catalog.isCurrent(next),let url=next.videoCandidates.first else {throw CatalogError.changedScope}
+                      self.speedBoostPhase == .idle,!self.editingSeek,self.catalog.isCurrentSelection(next),let url=next.videoCandidates.first else {throw CatalogError.changedScope}
                 if next.audioContinuitySettings != nil {
                     guard let retainedAudio,self.compatibleAudioReceipt==retainedAudio,
                         retainedAudio.matches(plan:original,bvid:movie.bvid,cid:cid,mediaID:mediaID,nativeAttempt:self.nativeGeneration)
@@ -336,7 +376,7 @@ enum MacPlaybackDiagLogger{
                         guard let self,self.generation==mediaID,self.current?.bvid==movie.bvid,self.currentCID==cid,
                               self.nativeSession.ownsCapture(capture) else{return}
                         self.manualSwitchPending=false
-                        guard self.catalog.isCurrent(next),next.audioContinuitySettings?.matchesCurrent() ?? true else {self.close();return}
+                        guard self.catalog.isCurrentSelection(next),next.audioContinuitySettings?.matchesCurrent() ?? true else {self.close();return}
                         self.stopRelay()
                         self.nativeResumeTime=pos.flatMap { $0.isFinite && $0>=0 ? $0 : nil } ?? priorPos
                         self.nativeResumePaused=paused ?? priorPause
@@ -409,6 +449,7 @@ enum MacPlaybackDiagLogger{
         relayStartTask?.cancel();relayStartTask=nil;audioPrecheckTask?.cancel();audioPrecheckTask=nil;audioLaunchTask?.cancel();audioLaunchTask=nil
     }
     private func stopRelay(next:MacNativeLaunchOwnership<PreparedNativeLaunch>.RestingPhase = .idle){
+        if let attempt=nativeGeneration{catalog.cancelLiveCDNProbe(source:attempt)}
         nativeSession.reset(to:next)
         cancelNativePreparation()
         nativeRelay?.stop();nativeRelay=nil
@@ -442,7 +483,7 @@ enum MacPlaybackDiagLogger{
             guard MacMPVMetalHostView.pixelSize(width:rect.width,height:rect.height) != nil else { return }
         }
         guard let url=pendingNativeURL else { return }
-        if let plan=activePlan,!catalog.isCurrent(plan){playbackIssue="登录或网络已改变，请重试。";loadingPlayback=false;nativeSession.reset(to:.terminal);return}
+        if let plan=activePlan,!catalog.isCurrentSelection(plan){playbackIssue=CatalogError.changedScope.localizedDescription;loadingPlayback=false;nativeSession.reset(to:.terminal);return}
         let mediaID=generation,attempt=UUID()
         guard nativeSession.begin(attempt) else{return};nativeStage="打开媒体"
         if let intent=startupTapIntent{
@@ -460,7 +501,7 @@ enum MacPlaybackDiagLogger{
                 accountScope:accountScope,networkGeneration:plan.scope.networkGeneration)
             excluded.formUnion(chainFailedVideoURLMemory.urls(for:key))
         }
-        let eligible=MacMPVRecoveryPolicy.startupRouteCandidates(preferred:url,planned:plan.videoCandidates,
+        let eligible=MacMPVRecoveryPolicy.startupRouteCandidates(preferred:url,planned:plan.networkSelection.isAutomatic ? plan.videoCandidates : plan.videoCandidates.filter{$0==url},
             stream:stream,excluded:excluded)
         guard let preferred=eligible.first else{
             stopRelay(next:.terminal)
@@ -469,7 +510,7 @@ enum MacPlaybackDiagLogger{
         let resolution=MPVStableVideoRangeRelayScope.resolveDeclaredVideo(
             stream:stream,selectedVideoURL:preferred,sessionID:attempt.uuidString,
             accountScope:accountScope,
-            cdnPreference:.automatic,usesAutomaticSelection:true,approvedDeclaredOrder:eligible,
+            cdnPreference:plan.networkSelection.preference,usesAutomaticSelection:plan.networkSelection.isAutomatic,approvedDeclaredOrder:eligible,
             excludedFailedURLs:excluded)
         guard case .success(let rawScope)=resolution else{
             // Exact shared scope disallowed/foreign source: do not silently bypass it.
@@ -480,19 +521,30 @@ enum MacPlaybackDiagLogger{
             relayStage="中继已关闭 · 直连";launchNative(url:preferred,relay:nil,mediaID:mediaID,attempt:attempt);return
         }
         let scope=MPVStableVideoRangeRelayScope(sessionID:rawScope.sessionID,accountScope:rawScope.accountScope,
-            representationID:rawScope.representationID,approvedURLs:rawScope.approvedURLs.filter{!excluded.contains($0)},
+            representationID:rawScope.representationID,approvedURLs:rawScope.approvedURLs.filter{!excluded.contains($0) && (plan.networkSelection.isAutomatic || $0==preferred)},
             isAutomaticSelection:rawScope.isAutomaticSelection,routeSummary:rawScope.routeSummary)
         let started=CACurrentMediaTime()
         do{
             let relay=try MPVStableVideoRangeRelay(scope:scope,httpHeaders:SharedPlaybackTransport.playbackHeaders(referer:"https://www.bilibili.com/",cookieHeader:nil),metricsID:attempt.uuidString)
             nativeRelay=relay;relayStage="中继探测"
+            // Match the mobile committed relay path. The shared pool strips the
+            // signed path/query and reuses its existing origin HEAD cooldown.
+            if let approvedPrimary=scope.approvedURLs.first,BiliDeclaredMediaPolicy.acceptsRelay(approvedPrimary){
+                Task.detached(priority:.utility){[weak self,weak relay] in
+                    guard !Task.isCancelled,let self,let relay,
+                        await MainActor.run(body:{self.generation==mediaID && self.nativeGeneration==attempt &&
+                            self.nativeRelay===relay && self.catalog.isCurrentSelection(plan)}),
+                        plan.scope.isCurrent() else{return}
+                    MPVRelaySharedSessionPool.shared.preconnectOrigins([approvedPrimary])
+                }
+            }
             relayStartTask=Task{@MainActor [weak self] in
                 guard let self else{relay.stop();return}
                 let localURL:URL?
                 do{localURL=try await relay.start()}catch{localURL=nil}
                 guard !Task.isCancelled,self.generation==mediaID,self.nativeGeneration==attempt,
                       self.nativeRelay===relay else{relay.stop();return}
-                guard self.catalog.isCurrent(plan) else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;self.stopRelay(next:.terminal);return}
+                guard self.catalog.isCurrentSelection(plan) else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;self.stopRelay(next:.terminal);return}
                 let elapsed=Int((CACurrentMediaTime()-started)*1000)
                 let observedEvidence=relay.startCandidateEvidenceSnapshot()
                 let probeRows=scope.approvedURLs.enumerated().compactMap { index,url -> [String:Any]? in
@@ -504,7 +556,7 @@ enum MacPlaybackDiagLogger{
                     return row
                 }
                 MacPlaybackDiagLogger.write(["event":"relayPreflightV1","bvid":self.current?.bvid ?? "local",
-                    "nativeAttemptID":attempt.uuidString,"tapID":self.startupTapIntent?.id.uuidString ?? "-","tapAttemptID":self.startupTapAttempt?.uuidString ?? "-","totalMs":elapsed,"approvedCount":scope.approvedURLs.count,
+                    "nativeAttemptID":attempt.uuidString,"tapID":self.startupTapIntent?.id.uuidString ?? "-","tapAttemptID":self.startupTapAttempt?.uuidString ?? "-","totalMs":elapsed,"approvedCount":scope.approvedURLs.count,"cdnMode":plan.networkSelection.mode,
                     "probes":probeRows,"relayStarted":localURL != nil])
                 if let localURL {
                     self.relayStage="中继已接管 · \(elapsed) ms"
@@ -513,23 +565,20 @@ enum MacPlaybackDiagLogger{
                 }
                 let evidence=observedEvidence
                 self.confirmedUnplayableVideoURLs.formUnion(evidence.values.filter{$0.disposition == .confirmedUnplayable}.map(\.url))
-                let candidate=MPVStableVideoRangeRelay.selectDirectFallbackURL(primaryURL:preferred,
+                let candidate=(!scope.isAutomaticSelection && evidence[preferred]?.disposition == .confirmedUnplayable) ? nil : MPVStableVideoRangeRelay.selectDirectFallbackURL(primaryURL:preferred,
                     approvedURLs:scope.approvedURLs,evidence:evidence,excludedURLs:self.confirmedUnplayableVideoURLs,isAutomaticSelection:scope.isAutomaticSelection)
                 relay.stop();self.nativeRelay=nil
-                guard let candidate else{
-                    self.stopRelay(next:.terminal)
-                    self.relayStage="确认节点不可用";self.playbackIssue="已确认不可播放的线路，未盲目重连。"
-                    self.loadingPlayback=false;return
-                }
-                // Same exact trap policy as mobile. Never speculatively switch for
-                // a timeout/validator-only failure, healthy clean URL, or proven MCDN.
-                if !self.ready, self.catalog.isCurrent(plan),
+                // Same exact trap policy as mobile. Never speculatively switch for a
+                // timeout/validator-only failure, healthy clean URL, or proven MCDN.
+                // Exhaustion with no direct candidate can also admit a declared clean
+                // alternate before terminating, without repeating a failed route.
+                if !self.ready, self.catalog.isCurrentSelection(plan),
                    MPVStableVideoRangeRelay.shouldSkipRedirectMCDNTrap(
                     primaryURL: preferred, directURL: candidate, approvedURLs: scope.approvedURLs,
                     evidence: evidence, excludedURLs: self.confirmedUnplayableVideoURLs,
                     isAutomaticSelection: scope.isAutomaticSelection, hasSameQualityCleanAlternative: true),
                    let replacement = plan.sameQualityCleanRedirectAlternative(),
-                   self.catalog.isCurrent(replacement), let alternateURL = replacement.videoCandidates.first
+                   self.catalog.isCurrentSelection(replacement), let alternateURL = replacement.videoCandidates.first
                 {
                     // No native handle was submitted for this attempt. Keep the exact
                     // in-flight original audio precheck and current resume/pause/rate.
@@ -541,11 +590,29 @@ enum MacPlaybackDiagLogger{
                     self.relayStage = "重定向受限 · 同清晰度切换编码"
                     MacPlaybackDiagLogger.write(["event":"relayDirectSkipTrap","bvid":self.current?.bvid ?? "unknown",
                         "reason":"disallowedRedirect","decision":"sameQualityCleanAlternate","mediaGeneration":mediaID.uuidString,
+                        "directCandidate":candidate == nil ? "none" : "unverifiedMCDN",
                         "fromQuality":plan.variant.quality,"toQuality":replacement.variant.quality,
                         "fromCodec":plan.variant.codec ?? "unknown","toCodec":replacement.variant.codec ?? "unknown",
                         "videoHost":MPVStableVideoRangeRelay.strictCDNHostLabel(for: alternateURL.host)])
                     self.startNativeIfReady()
                     return
+                }
+                guard let candidate else{
+                    // No native engine was submitted. End the exact tap/attempt
+                    // as a preflight failure rather than leaving an orphaned timer.
+                    let rejected=evidence[preferred]
+                    var fields:[String:Any]=["event":"videoPreflightRejected","bvid":self.current?.bvid ?? "local",
+                        "nativeAttemptID":attempt.uuidString,"tapID":self.startupTapIntent?.id.uuidString ?? "-",
+                        "tapAttemptID":self.startupTapAttempt?.uuidString ?? "-","reason":rejected?.reason ?? "noEligibleDeclaredRoute",
+                        "disposition":rejected?.disposition.rawValue ?? "unknown","approvedCount":scope.approvedURLs.count,
+                        "confirmedFailedCount":scope.approvedURLs.filter{evidence[$0]?.disposition == .confirmedUnplayable}.count,
+                        "cdnMode":plan.networkSelection.mode,"elapsedMs":elapsed]
+                    if let code=rejected?.statusCode{fields["httpStatus"]=code}
+                    MacPlaybackDiagLogger.write(fields)
+                    self.invalidateStartupTap("videoPreflightRejected")
+                    self.pendingNativeURL=nil;self.stopRelay(next:.terminal)
+                    self.relayStage="确认节点不可用";self.playbackIssue="已确认不可播放的线路，未盲目重连。"
+                    self.ready=false;self.loadingPlayback=false;return
                 }
                 self.relayStage="直连 · \(elapsed) ms";self.pendingNativeURL=candidate
                 self.selectedRoute = .selected(url:candidate)
@@ -565,7 +632,7 @@ enum MacPlaybackDiagLogger{
                 guard let self,!Task.isCancelled,self.generation==mediaID,self.nativeGeneration==attempt else{
                     result.outcome.backupProbeLease?.dispose();return
                 }
-                guard self.catalog.isCurrent(plan) else{
+                guard self.catalog.isCurrentSelection(plan) else{
                     result.outcome.backupProbeLease?.dispose()
                     self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;self.stopRelay(next:.terminal);return
                 }
@@ -625,7 +692,7 @@ enum MacPlaybackDiagLogger{
         let rect=view.convertToBacking(view.bounds)
         guard MacMPVMetalHostView.pixelSize(width:rect.width,height:rect.height) != nil,
               let launch=nativeSession.take(for:attempt,surfaceReady:true) else { return }
-        guard generation==launch.mediaID,activePlan.map(catalog.isCurrent) ?? true else {
+        guard generation==launch.mediaID,activePlan.map(catalog.isCurrentSelection) ?? true else {
             stopRelay(next:.terminal);loadingPlayback=false
             playbackIssue=CatalogError.changedScope.localizedDescription;return
         }
@@ -637,10 +704,10 @@ enum MacPlaybackDiagLogger{
         guard generation==mediaID,nativeGeneration==attempt else{return}
         let movie=current,cid=currentCID
         let exact=MacRenditionKey(plan.variant)
-        let cdnConfiguration=audioRecoveryCDNConfiguration ?? MacAudioRecoveryCDNConfiguration.current()
+        let cdnConfiguration=audioRecoveryCDNConfiguration ?? plan.networkSelection
         audioRecoveryFailedURLs.formUnion(MacAudioRefreshFailureEvidence.eligibleFailures(failedURLs,declared:plan.audioCandidates))
         let eligible=MacAudioRefreshRecoveryBudget.allows(attempts:audioRecoveryRefreshAttempts,
-            isLoading:audioRecoveryRefreshTask != nil,current:catalog.isCurrent(plan),
+            isLoading:audioRecoveryRefreshTask != nil,current:catalog.isCurrentSelection(plan),
             automatic:cdnConfiguration.permits(.current()),networkUnavailable:NetworkPathSnapshot.shared.networkUnavailable == true,
             hasExactRepresentation:exact != nil && movie != nil && cid != nil && plan.manualManifest != nil)
         let decision=MacMPVRecoveryPolicy.recoveryDecision(
@@ -654,7 +721,7 @@ enum MacPlaybackDiagLogger{
             guard decision.action == .exhausted,audioRecoveryRefreshTask==nil,let movie,let cid,
                 (!plan.usesAudioCompatibilityFallback || plan.audioContinuitySettings != nil),MacAudioCompatibilityRecoveryBudget.allows(
                     freshAttempts:audioRecoveryRefreshAttempts,compatibilityAttempts:audioRecoveryCompatibilityAttempts,
-                    current:catalog.isCurrent(plan),automatic:cdnConfiguration.permits(.current()),
+                    current:catalog.isCurrentSelection(plan),automatic:cdnConfiguration.permits(.current()),
                     networkUnavailable:NetworkPathSnapshot.shared.networkUnavailable == true,
                     runnable:plan.audioCandidates,attemptedFailures:audioRecoveryFailedURLs,knownFailed:plan.knownFailedAudioCandidates)
             else{return nil}
@@ -669,7 +736,7 @@ enum MacPlaybackDiagLogger{
             "chainExcludedExactCount":audioRecoveryFailedURLs.count,
             "decision":decision.action == .reloadPlayURL ? "refreshExactRendition":(compatible != nil ? "compatibleAudio":"terminal")])
         if let compatible,let url=pendingNativeURL.flatMap({compatible.videoCandidates.contains($0) ? $0:nil}) ?? compatible.videoCandidates.first,
-            let movie,let cid,cdnConfiguration.permits(.current()),catalog.isCurrent(compatible) {
+            let movie,let cid,cdnConfiguration.permits(.current()),catalog.isCurrentSelection(compatible) {
             audioRecoveryCompatibilityAttempts += 1
             let priorRate=speed,priorVolume=volume
             pendingNativeURL=nil;stopRelay();ready=false;loadingPlayback=true;playbackIssue=nil
@@ -706,7 +773,7 @@ enum MacPlaybackDiagLogger{
                     try Task.checkCancellation()
                     guard self.generation==mediaID,self.playURLLoadCoordinator.owns(loadID,entryIntent:.recovery),
                           self.current?.bvid==movie.bvid,self.currentCID==cid,
-                          self.catalog.isCurrent(next),cdnConfiguration.permits(.current()),self.activePlan?.variant.id==plan.variant.id,
+                          self.catalog.isCurrentSelection(next),cdnConfiguration.permits(.current()),self.activePlan?.variant.id==plan.variant.id,
                           let url=next.videoCandidates.first else{throw CatalogError.changedScope}
                     self.audioRecoveryRefreshTask=nil;self.audioRecoveryCDNConfiguration=cdnConfiguration
                     if next.usesAudioCompatibilityFallback {
@@ -732,7 +799,7 @@ enum MacPlaybackDiagLogger{
                     MacPlaybackDiagLogger.write(["event":"audioRefreshFailed","bvid":movie.bvid,"cid":cid,"attempt":self.audioRecoveryRefreshAttempts,
                         "previousNativeAttemptID":attempt.uuidString,"mediaGeneration":mediaID.uuidString,
                         "elapsedMs":(CACurrentMediaTime()-refreshStart)*1000,
-                        "reason":(!cdnConfiguration.permits(.current()) || !self.catalog.isCurrent(plan)) ? "scopeChanged":"requestOrExactRenditionUnavailable"])
+                        "reason":(!cdnConfiguration.permits(.current()) || !self.catalog.isCurrentSelection(plan)) ? "scopeChanged":"requestOrExactRenditionUnavailable"])
                 }
             }
             return
@@ -750,6 +817,10 @@ enum MacPlaybackDiagLogger{
         view.configureDynamicRange(isHDR: activePlan?.variant.dynamicRange.isHDR == true)
         view.synchronizeSurface()
         let drawableSize = view.window == nil ? nil : view.metalLayer.drawableSize
+        if let receipt=initialCloudResume{
+            if !receipt.lease.isActive || catalog.cloudHistoryReadRequest() != receipt.request {nativeResumeTime=0}
+            initialCloudResume=nil
+        }
         native.start(url:url,audioURL:audio,fallbackAudio:fallback,deferredInitialPrimary:deferredInitialPrimary,backupProbeLease:backupProbeLease,declaredAudio:activePlan?.audioCandidates ?? [],
                     resumeTime:nativeResumeTime,paused:nativeResumePaused,restoreControls:manualRestoreControls,forceHardwareDecode:activePlan?.requiresHardwareDecode ?? true,relay:relay,layer:view.metalLayer,
                     drawableSize:drawableSize,generation:attempt,observeStartupVideo:startupTapAttempt != nil){[weak self] resultID,status in
@@ -768,6 +839,7 @@ enum MacPlaybackDiagLogger{
                     self.manualRestoreControls=nil
                     if !self.ready {self.recordHistory()}
                     self.ready=true;self.loadingPlayback=false;self.nativeStage="MPV"
+                    if self.playbackPaused || self.drawableMilliseconds != nil { self.loadSupplementalIfNeeded() }
                     if self.restartMilliseconds==nil,let submitted=self.mpvSubmitClock{
                         self.restartMilliseconds=(CACurrentMediaTime()-submitted)*1000
                         // A marker is separate from actual presentation. First callback after
@@ -777,6 +849,12 @@ enum MacPlaybackDiagLogger{
                                 guard let self,self.generation==mediaID,self.nativeGeneration==observedID,
                                       let opened=self.mediaOpenClock,presentedAt>=opened else{return}
                                 self.drawableMilliseconds=(presentedAt-opened)*1000
+                                self.loadSupplementalIfNeeded()
+                                if let plan=self.activePlan,let movie=self.current,let cid=self.currentCID,
+                                   NSApp.isActive,view.window?.isVisible==true,
+                                   view.window?.occlusionState.contains(.visible)==true,!self.playbackPaused {
+                                    self.catalog.refreshLiveCDNProbeAfterPresentation(plan:plan,source:observedID,bvid:movie.bvid,cid:cid)
+                                }
                                 if let trace=self.manualRenditionTrace, presentedAt>=trace.start {
                                     self.manualRenditionTrace=nil
                                     MacPlaybackDiagLogger.write(["event":"manualRenditionDrawable","id":trace.id.uuidString,
@@ -807,6 +885,11 @@ enum MacPlaybackDiagLogger{
                     }
                 case .ended:
                     self.invalidateStartupTap("endedBeforeQualifiedDrawable")
+                    self.playbackPaused=true;self.nativeResumePaused=true;self.loadingPlayback=false;self.nativeStage="播放结束"
+                    self.handlePlaybackCompletion(mediaID:mediaID,attempt:resultID)
+                case .closed:
+                    self.cancelPlaybackCompletion()
+                    self.invalidateStartupTap("nativeClosedBeforeQualifiedDrawable")
                     self.ready=false;self.loadingPlayback=false;self.nativeStage="播放结束";self.stopRelay(next:.terminal)
                 case .audioTrying(let host):
                     self.selectedAudioHost=host;self.audioSwitchCount+=1;self.nativeStage="切换独立音频"
@@ -877,7 +960,7 @@ enum MacPlaybackDiagLogger{
                        let cid=self.currentCID,
                        let failedURL=self.pendingNativeURL,
                        decision.shouldMarkFailedVariant,
-                       self.catalog.isCurrent(plan)
+                       self.catalog.isCurrentSelection(plan)
                     {
                         let accountScope=(plan.accountMID.map(String.init) ?? "guest")+"|"+String(plan.credentialVersion)
                         let retryKey=SameRepresentationRouteRetryBudget.Key(
@@ -885,7 +968,7 @@ enum MacPlaybackDiagLogger{
                         let allowsRetry=VideoDetailPlaybackRecoveryCoordinator.allowsSameRepresentationRouteRetry(
                             reason:reason,
                             hasAttemptedBefore:self.routeRetryBudget.hasSpent(for:retryKey),
-                            usesAutomaticCDNSelection:true,
+                            usesAutomaticCDNSelection:plan.networkSelection.isAutomatic,
                             isVideoMode:true,
                             isOffline:false,
                             isLiveStream:false,
@@ -900,7 +983,7 @@ enum MacPlaybackDiagLogger{
                             let excluded=self.confirmedUnplayableVideoURLs.union(self.chainFailedVideoURLMemory.urls(for:memoryKey))
                             let alternate=MacMPVRecoveryPolicy.selectSameRepresentationAlternate(
                                 for:plan.variant,
-                                usesAutomaticCDNSelection:true,
+                                usesAutomaticCDNSelection:plan.networkSelection.isAutomatic,
                                 excludedURLs:excluded,
                                 healthSummary:{host in PlaybackCDNRouteHealthStore.shared.summary(host:host,scope:plan.scope)})
                             if let alternateURL=alternate?.videoURL,BiliDeclaredMediaPolicy.acceptsRelay(alternateURL){
@@ -929,6 +1012,8 @@ enum MacPlaybackDiagLogger{
     private var startupHoverTask:Task<Void,Never>?
     private var startupHoverID:String?
     private var visiblePreloadTask:Task<Void,Never>?
+    private var visiblePreloadSelection=StableVisiblePreloadSelection<DesktopCatalog.StartupWarmKey>()
+    private var stableVisiblePreloadBudget=StableVisiblePreloadBudget()
     private var feedScrollSettleTask:Task<Void,Never>?
     private(set) var visibleFeedGeneration=UUID()
     private var visibleFeedMovies:[String:Movie]=[:]
@@ -936,35 +1021,34 @@ enum MacPlaybackDiagLogger{
     private var feedScrollState:MacFeedPreloadScrollState = .settled
     func prepareCardStartup(_ movie:Movie,intent:PlaybackEntryIntent){
         // During current-source startup the active playback owns resources.
-        guard intent.isSpeculative,NSApp.isActive,!loadingPlayback, current?.bvid != movie.bvid else{return}
+        guard intent.isSpeculative,NSApp.isActive,!loadingPlayback,current?.bvid != movie.bvid,
+            !movie.isPGC,DesktopCatalog.watchPage(movie) != nil else{return}
+        if !intent.isPressed,startupHoverID==movie.bvid{return}
         startupHoverTask?.cancel();startupHoverTask=nil;startupHoverID=nil
-        visiblePreloadTask?.cancel();visiblePreloadTask=nil
+        cancelVisibleTop1Preload()
         if intent.isPressed{
-            // A press is an admission edge, not persistent viewport state. A cancelled press cannot win later ranking.
+            // A press is an admission edge, not persistent viewport state.
             catalog.prewarmStartup(movie,intent:intent,
                 activePlaybackBandwidthConstrained:loadingPlayback || playbackDiagnostics.pausedForCache,
                 isFocusedOtherPlayback:current != nil && !playbackPaused)
             return
         }
         startupHoverID=movie.bvid
-        if let existing=visibleFeedCandidates[movie.bvid]{
-            visibleFeedCandidates[movie.bvid]=MacFeedPreloadCandidate(bvid:existing.bvid,visibleRatio:existing.visibleRatio,centerDistanceNormalized:existing.centerDistanceNormalized,signedCenterOffsetNormalized:existing.signedCenterOffsetNormalized,firstVisibleAt:existing.firstVisibleAt,isHovered:true,isPressed:false)
-        }
+        let owner=visibleFeedGeneration,identity=catalog.startupSpeculationIdentity(movie)
         startupHoverTask=Task(priority:intent.priority){[weak self] in
-            do{try await Task.sleep(nanoseconds:350_000_000)}catch{return}
-            guard let self,!Task.isCancelled,NSApp.isActive,self.startupHoverID==movie.bvid,!self.loadingPlayback else{return}
+            do{try await Task.sleep(nanoseconds:StableVisiblePreloadBudget.dwellNanoseconds)}catch{return}
+            guard let self,!Task.isCancelled,NSApp.isActive,self.visibleFeedGeneration==owner,
+                self.startupHoverID==movie.bvid,!self.loadingPlayback,self.current?.bvid != movie.bvid,
+                self.catalog.startupSpeculationIdentity(movie)==identity else{return}
             self.catalog.prewarmStartup(movie,intent:intent,
                 activePlaybackBandwidthConstrained:self.loadingPlayback || self.playbackDiagnostics.pausedForCache,
                 isFocusedOtherPlayback:self.current != nil && !self.playbackPaused)
         }
     }
     func endCardStartupHover(_ movie:Movie){
-        if let existing=visibleFeedCandidates[movie.bvid]{
-            visibleFeedCandidates[movie.bvid]=MacFeedPreloadCandidate(bvid:existing.bvid,visibleRatio:existing.visibleRatio,centerDistanceNormalized:existing.centerDistanceNormalized,signedCenterOffsetNormalized:existing.signedCenterOffsetNormalized,firstVisibleAt:existing.firstVisibleAt,isHovered:false,isPressed:false)
-        }
         guard startupHoverID==movie.bvid else{return}
         startupHoverTask?.cancel();startupHoverTask=nil;startupHoverID=nil
-        catalog.cancelPendingStartupWarmup(for:movie.bvid)
+        catalog.cancelPendingStartupWarmup(for:movie.bvid,preservingPressed:true)
         scheduleVisibleTop1Preload()
     }
     private var lastFeedScrollOffsetSample:(offsetY:Double,time:CFTimeInterval)?
@@ -984,7 +1068,8 @@ enum MacPlaybackDiagLogger{
     }
     func updateVisibleFeedCard(_ movie:Movie,visibleRatio:Double,centerDistanceNormalized:Double,signedCenterOffsetNormalized:Double){
         guard section == .recommend || section == .popular || section == .dynamic else{return}
-        guard !loadingPlayback, current?.bvid != movie.bvid else{return}
+        guard !loadingPlayback,current?.bvid != movie.bvid,!movie.isPGC,
+            DesktopCatalog.watchPage(movie) != nil else{return}
         let now=CACurrentMediaTime()
         let previous=visibleFeedCandidates[movie.bvid]
         let wasContinuouslyVisible=previous.map{$0.visibleRatio >= MacFeedPreloadRanker.minimumVisibleRatio} == true
@@ -995,16 +1080,14 @@ enum MacPlaybackDiagLogger{
             visibleRatio:visibleRatio,
             centerDistanceNormalized:centerDistanceNormalized,
             signedCenterOffsetNormalized:signedCenterOffsetNormalized,
-            firstVisibleAt:firstVisibleAt,
-            isHovered:startupHoverID == movie.bvid,
-            isPressed:false)
+            firstVisibleAt:firstVisibleAt)
         scheduleVisibleTop1Preload()
     }
     func removeVisibleFeedCard(bvid:String,generation:UUID){
         guard generation==visibleFeedGeneration else{return}
         visibleFeedCandidates.removeValue(forKey:bvid)
         visibleFeedMovies.removeValue(forKey:bvid)
-        catalog.cancelPendingStartupWarmup(for:bvid)
+        catalog.cancelPendingStartupWarmup(for:bvid,preservingPressed:true)
         scheduleVisibleTop1Preload()
     }
     func noteFeedScrollOffset(_ offsetY:Double,generation:UUID){
@@ -1034,71 +1117,60 @@ enum MacPlaybackDiagLogger{
             self.scheduleVisibleTop1Preload()
         }
         if abs(velocityPointsPerSecond) > MacFeedPreloadRanker.maximumScrollVelocityPointsPerSecond {
-            visiblePreloadTask?.cancel();visiblePreloadTask=nil
+            cancelVisibleTop1Preload()
+            startupHoverTask?.cancel();startupHoverTask=nil;startupHoverID=nil
             catalog.cancelPendingStartupWarmup(preservingPressed:true)
         } else {
             scheduleVisibleTop1Preload()
         }
     }
     private func scheduleVisibleTop1Preload(){
-        guard NSApp.isActive, current==nil, fileTitle==nil, !loadingPlayback, !visibleFeedCandidates.isEmpty else{
-            visiblePreloadTask?.cancel();visiblePreloadTask=nil
-            return
-        }
-        let env=PlaybackEnvironment.current
-        let tier:StartupMediaPrefetchBudgetPolicy.NetworkTier = switch env.networkClass {
-        case .wifi: .wifi
-        case .cellular: .cellular
-        case .constrained: .constrained
-        case .unknown: .unknown
-        }
-        let activeBandwidthConstrained=loadingPlayback || playbackDiagnostics.pausedForCache
-        let focusedOtherPlayback=current != nil && !playbackPaused
-        let budget=StartupMediaPrefetchBudgetPolicy.evaluate(
-            network:tier,
-            isLowPowerModeEnabled:env.isLowPowerModeEnabled,
-            isThermallyElevated:env.isThermallyElevated,
-            isLowDataModeEnabled:env.isLowDataModeEnabled,
-            isActivePlaybackBandwidthConstrained:activeBandwidthConstrained,
-            isFocusedOtherPlayback:focusedOtherPlayback,
-            pressureUntil:catalog.activeStartupPressureUntil)
-        guard budget.allowsMetadata else{
-            visiblePreloadTask?.cancel();visiblePreloadTask=nil
-            return
-        }
-        let dwellNs=UInt64((budget.minimumVisibleDwellSeconds * 1_000_000_000).rounded(.up))
-        let owner=visibleFeedGeneration
+        guard NSApp.isActive,current==nil,fileTitle==nil,!loadingPlayback,startupHoverID==nil,
+            catalog.allowsOrdinaryStartupSpeculation(activePlaybackBandwidthConstrained:playbackDiagnostics.pausedForCache,
+                isFocusedOtherPlayback:false) else{cancelVisibleTop1Preload();return}
+        let now=CACurrentMediaTime()
+        let scroll=(now-feedScrollState.lastChangedAt)>0.25 ? MacFeedPreloadScrollState.settled : feedScrollState
+        guard let selection=MacFeedPreloadRanker.selectTop1(
+            candidates:visibleFeedCandidates.values.filter{stableVisiblePreloadBudget.canRecord($0.bvid)},
+            scrollState:scroll,minimumDwellSeconds:0,now:now),
+            let movie=visibleFeedMovies[selection.bvid] else{cancelVisibleTop1Preload();return}
+        let identity=catalog.startupSpeculationIdentity(movie),owner=visibleFeedGeneration
+        guard let ticket=visiblePreloadSelection.select(identity) else{return}
         visiblePreloadTask?.cancel()
         visiblePreloadTask=Task(priority:.utility){[weak self] in
-            if dwellNs > 0 { do{try await Task.sleep(nanoseconds:dwellNs)}catch{return} }
-            guard let self,!Task.isCancelled,NSApp.isActive,self.visibleFeedGeneration==owner,
-                self.current==nil,self.fileTitle==nil,!self.loadingPlayback else{return}
+            do{try await Task.sleep(nanoseconds:StableVisiblePreloadBudget.dwellNanoseconds)}catch{return}
+            guard let self,!Task.isCancelled else{return}
+            defer{
+                if self.visibleFeedGeneration==owner,self.visiblePreloadSelection.finish(ticket){self.visiblePreloadTask=nil}
+            }
             let now=CACurrentMediaTime()
-            let settledScroll=(now - self.feedScrollState.lastChangedAt) > 0.25 ? MacFeedPreloadScrollState.settled : self.feedScrollState
-            guard let selection=MacFeedPreloadRanker.selectTop1(
-                candidates:Array(self.visibleFeedCandidates.values),
-                scrollState:settledScroll,
-                minimumDwellSeconds:budget.minimumVisibleDwellSeconds,
-                now:now),
-                let movie=self.visibleFeedMovies[selection.bvid],
-                self.current?.bvid != movie.bvid else{return}
-            self.catalog.prewarmStartup(
-                movie,
-                intent:selection.intent,
-                activePlaybackBandwidthConstrained:self.loadingPlayback || self.playbackDiagnostics.pausedForCache,
-                isFocusedOtherPlayback:self.current != nil && !self.playbackPaused)
+            guard NSApp.isActive,self.visibleFeedGeneration==owner,self.visiblePreloadSelection.owns(ticket),
+                self.current==nil,self.fileTitle==nil,!self.loadingPlayback,self.startupHoverID==nil,
+                let candidate=self.visibleFeedCandidates[movie.bvid],candidate.visibleRatio>=MacFeedPreloadRanker.minimumVisibleRatio,
+                now-candidate.firstVisibleAt>=Double(StableVisiblePreloadBudget.dwellNanoseconds)/1_000_000_000,
+                (now-self.feedScrollState.lastChangedAt)>0.25 || abs(self.feedScrollState.velocityPointsPerSecond)<=MacFeedPreloadRanker.maximumScrollVelocityPointsPerSecond,
+                let liveMovie=self.visibleFeedMovies[movie.bvid],self.catalog.startupSpeculationIdentity(liveMovie)==identity,
+                self.catalog.allowsOrdinaryStartupSpeculation(activePlaybackBandwidthConstrained:self.playbackDiagnostics.pausedForCache,
+                    isFocusedOtherPlayback:false),self.stableVisiblePreloadBudget.record(movie.bvid) else{return}
+            self.catalog.prewarmStartup(liveMovie,intent:.visibleCandidate,
+                activePlaybackBandwidthConstrained:self.playbackDiagnostics.pausedForCache,isFocusedOtherPlayback:false)
         }
+    }
+    private func cancelVisibleTop1Preload(){
+        visiblePreloadTask?.cancel();visiblePreloadTask=nil;visiblePreloadSelection.clear()
     }
     private func retireViewportStartup(){
         visibleFeedGeneration=UUID()
         startupHoverTask?.cancel();startupHoverTask=nil;startupHoverID=nil
-        visiblePreloadTask?.cancel();visiblePreloadTask=nil
+        cancelVisibleTop1Preload()
         feedScrollSettleTask?.cancel();feedScrollSettleTask=nil
         visibleFeedCandidates.removeAll();visibleFeedMovies.removeAll()
         lastFeedScrollOffsetSample=nil;feedScrollState = .settled
+        // Closing a detail only retires the viewport, not the feed admission budget.
     }
     private func clearCardStartup(){
         retireViewportStartup()
+        stableVisiblePreloadBudget.invalidate(resetsBudget:true)
         catalog.cancelPendingStartupWarmup()
     }
 
@@ -1117,7 +1189,16 @@ enum MacPlaybackDiagLogger{
         return .desktop(attempt: playbackInputActivationID, network: NetworkPathSnapshot.shared.networkGeneration)
     }
     private let localHistory = MacLocalHistory(catalog: DesktopCatalog.shared)
-    private var historyWriteScope: BiliRequestAccountScope?
+    private var historyWriteOwner: SharedPlaybackHistoryWriteOwner?
+    private let historyProgressLane = SharedPlaybackHistoryProgressLane()
+    private var finalizingHistoryPlaybackID: UUID?
+#if canImport(Libmpv)
+    private var cloudResumeTask:Task<Void,Never>?
+    private var cloudResumeLease:StartupPlayURLRequestLease?
+    private var initialCloudResume:(request:CloudHistoryReadRequest,lease:StartupPlayURLRequestLease)?
+    private var lateCloudResume:(request:CloudHistoryReadRequest,lease:StartupPlayURLRequestLease,
+        mediaID:UUID,cid:Int,time:Double,expiresAt:TimeInterval)?
+#endif
     private var accountScopes:[BiliAccountPurpose:BiliAccountCredentialSnapshot]=[:]
     init(){
         accountScopes=Dictionary(uniqueKeysWithValues:BiliAccountPurpose.allCases.map{($0,catalog.snapshot($0))})
@@ -1134,7 +1215,42 @@ enum MacPlaybackDiagLogger{
             blocksCharging: UserDefaults.standard.bool(forKey: CiliDynamicFilterStorage.charging),
             blockedKeywords: CiliKeywordPreferencePolicy.dynamicKeywords())
     }
+    func updateRecommendationSource(_ source:HomeRecommendFeedSourcePreference){
+        guard source != activeRecommendSource else{return}
+        activeRecommendSource=source
+        recommendIndex=0;recommendCursor=BiliAppRecommendCursor()
+        recommendationActualSource=nil;recommendSnapshotVideos=[]
+        if section == .recommend{
+            clearCardStartup();listGeneration=UUID();browseRawVideos=[];listing=[];loading=false;canLoadMore=false
+        }
+    }
+    private func filteredBrowseVideos(_ videos:[VideoItem],section:Section)->[VideoItem]{
+        let configuration=VideoRecommendationFilterConfiguration.stored()
+        switch section {
+        case .recommend:
+            return VideoRecommendationFilter.filtered(
+                HomeRecommendationFeedbackPolicy.filtered(videos,blockedMIDs:VideoRecommendationFilterStorage.blockedMIDs()),
+                configuration:configuration,context:.feed)
+        case .search:
+            return VideoRecommendationFilter.filteredSearch(videos,blocksChargingVideos:configuration.blocksChargingVideos)
+        default:return videos
+        }
+    }
+    private func hasFreshVisibleBrowseVideo(_ videos:[VideoItem],section:Section,existing:Set<String>)->Bool{
+        filteredBrowseVideos(videos,section:section).contains{!existing.contains($0.bvid)}
+    }
+    func reapplyContentFilters(){
+        if section == .recommend || section == .search {
+            let projected=filteredBrowseVideos(browseRawVideos,section:section).map(Movie.init)
+            if projected.map(\.id) != listing.map(\.id){
+                clearCardStartup()
+                listing=projected
+            }
+        }
+        if relatedFetched{applyRelatedFilter()}
+    }
     func refresh(append:Bool=false) async {
+        updateRecommendationSource(HomeRecommendFeedSourcePreference.stored())
         let section=self.section
         if append && (loading || !canLoadMore){return}
         if section == .dynamic && append && dynamicVisibleWindow.hasBacklog {
@@ -1157,32 +1273,94 @@ enum MacPlaybackDiagLogger{
         do{
             if section == .profile{_ = try await catalog.profile();return}
             if section == .history{reloadHistory();return}
-            if section == .search && query.isEmpty {listing=[];return}
+            if section == .search && query.isEmpty {listing=[];browseRawVideos=[];return}
             let result:[Movie];var nextOffset:String?;var more=true
             var rawRecommendation:[VideoItem]?
+            var rawBrowse:[VideoItem]?
+            var nextPageIndex=page+1,nextRecommendIndex=recommendIndex+1
+            let previousBVIDs=Set((append ? browseRawVideos:[]).map(\.bvid))
             var restoredRecommendation=false
-            let snapshotContext = section == .recommend ? catalog.recommendationSnapshotContext(expectedAuth:auth) : nil
+            let requestedSource=activeRecommendSource
+            var nextCursor=recommendCursor
+            var actualSource:HomeRecommendFeedSourcePreference?
+            var allRecommendationPagesMatchSource=true
+            let snapshotContext = section == .recommend ? catalog.recommendationSnapshotContext(expectedAuth:auth,expectedSource:requestedSource) : nil
+            let recommendationOwnerIsCurrent:@MainActor @Sendable ()->Bool={ [weak self] in
+                guard let self else{return false}
+                return self.listGeneration==id && self.section == .recommend &&
+                    self.activeRecommendSource==requestedSource &&
+                    HomeRecommendFeedSourcePreference.stored()==requestedSource
+            }
             switch section{
             case .recommend:
-                async let fetched=catalog.recommendedVideos(index:recommendIndex,expectedAuth:auth)
-                if let context=snapshotContext,!append,listing.isEmpty,
+                let firstIndex=recommendIndex,firstCursor=nextCursor
+                async let fetched=catalog.recommendedPage(index:firstIndex,cursor:firstCursor,
+                    expectedAuth:auth,expectedSource:requestedSource,ownerIsCurrent:recommendationOwnerIsCurrent)
+                if let context=snapshotContext,!append,listing.isEmpty,browseRawVideos.isEmpty,
                     let restored=await HomeFeedSnapshotStorage.shared.loadForColdStart(context:context){
                     try Task.checkCancellation()
-                    guard listGeneration==id,self.section==section,catalog.snapshot(purpose)==auth,
-                        catalog.recommendationSnapshotContext()==context else{return}
+                    guard recommendationOwnerIsCurrent(),catalog.snapshot(purpose)==auth,
+                        catalog.recommendationSnapshotContext(expectedSource:requestedSource)==context else{return}
                     let restoredVideos=restored.restore.videos.filter{DesktopCatalog.watchPage(Movie($0)) != nil}
-                    listing=restoredVideos.map(Movie.init)
+                    browseRawVideos=restoredVideos
+                    listing=filteredBrowseVideos(restoredVideos,section:.recommend).map(Movie.init)
                     recommendSnapshotVideos=restoredVideos
                     restoredRecommendation = !listing.isEmpty
+                    if restoredRecommendation{recommendationActualSource=requestedSource}
                     if restored.isFromNextLaunchStandby,restoredRecommendation{
                         HomeFeedSnapshotStorage.shared.save(videos:restoredVideos,context:context,lastSeenMarkerIndex:nil)
                         HomeFeedSnapshotStorage.shared.clearNextLaunchStandby(context:context)
                     }
                 }
-                let videos=try await fetched
-                rawRecommendation=videos;result=videos.map(Movie.init)
+                let firstPage=try await fetched
+                nextCursor=firstPage.cursor;actualSource=firstPage.actualSource
+                allRecommendationPagesMatchSource=firstPage.actualSource==requestedSource
+                var videos=firstPage.videos
+                more = !videos.isEmpty
+                // Never treat a filtered/duplicate page as end-of-feed. The
+                // same bounded empty-page budget as dynamics keeps API load finite.
+                if !restoredRecommendation{
+                    for _ in 1..<DynamicFeedSharedPolicy.maximumFilteredEmptyPageRequests{
+                        guard more,!hasFreshVisibleBrowseVideo(videos,section:section,existing:previousBVIDs) else{break}
+                        try Task.checkCancellation()
+                        guard recommendationOwnerIsCurrent(),catalog.snapshot(purpose)==auth else{return}
+                        do {
+                            let fresh=try await catalog.recommendedPage(index:nextRecommendIndex,cursor:nextCursor,
+                                expectedAuth:auth,expectedSource:requestedSource,ownerIsCurrent:recommendationOwnerIsCurrent)
+                            nextCursor=fresh.cursor;actualSource=fresh.actualSource
+                            allRecommendationPagesMatchSource = allRecommendationPagesMatchSource && fresh.actualSource==requestedSource
+                            nextRecommendIndex+=1;more = !fresh.videos.isEmpty
+                            videos += fresh.videos
+                        }catch{
+                            try Task.checkCancellation()
+                            // Keep earlier fetched raw entries/cursor; a later
+                            // page failure can be retried without replaying them.
+                            break
+                        }
+                    }
+                }
+                var fetchedIDs=Set<String>()
+                videos=videos.filter{fetchedIDs.insert($0.bvid).inserted}
+                rawRecommendation=videos;rawBrowse=videos
+                result=filteredBrowseVideos(videos,section:section).map(Movie.init)
             case .popular: result=try await catalog.popular(page:page)
-            case .search: result=try await catalog.search(query,page:page)
+            case .search:
+                var videos=try await catalog.searchVideos(query,page:page,expectedAuth:auth)
+                more = !videos.isEmpty
+                for _ in 1..<DynamicFeedSharedPolicy.maximumFilteredEmptyPageRequests{
+                    guard more,!hasFreshVisibleBrowseVideo(videos,section:section,existing:previousBVIDs) else{break}
+                    try Task.checkCancellation()
+                    guard listGeneration==id,self.section==section,catalog.snapshot(purpose)==auth,submittedSearch==query else{return}
+                    do {
+                        let fresh=try await catalog.searchVideos(query,page:nextPageIndex,expectedAuth:auth)
+                        nextPageIndex+=1;more = !fresh.isEmpty
+                        videos += fresh
+                    }catch{
+                        try Task.checkCancellation()
+                        break
+                    }
+                }
+                rawBrowse=videos;result=filteredBrowseVideos(videos,section:section).map(Movie.init)
             case .dynamic:
                 #if DEBUG
                 if MacDynamicRailFixture.enabled {
@@ -1231,32 +1409,49 @@ enum MacPlaybackDiagLogger{
             }
             try Task.checkCancellation()
             guard listGeneration==id,self.section==section,catalog.snapshot(purpose)==auth,submittedSearch==query,section != .dynamic || dynamicHostMID==hostMID else{return}
+            if section == .recommend{
+                guard recommendationOwnerIsCurrent() else{return}
+                recommendCursor=nextCursor
+                if !restoredRecommendation {recommendationActualSource=actualSource}
+            }
             if let context=snapshotContext,let raw=rawRecommendation {
-                guard catalog.recommendationSnapshotContext()==context else{return}
+                guard catalog.recommendationSnapshotContext(expectedSource:requestedSource)==context else{return}
                 if restoredRecommendation {
                     // Same shared standby semantics as the iOS cold-start path: do not
                     // replace a restored, readable first screen with a late network result.
-                    if !raw.isEmpty {HomeFeedSnapshotStorage.shared.saveNextLaunchStandby(videos:raw,context:context)}
-                    recommendIndex+=1
-                    canLoadMore = !raw.isEmpty
+                    if allRecommendationPagesMatchSource,!raw.isEmpty {
+                        HomeFeedSnapshotStorage.shared.saveNextLaunchStandby(videos:raw,context:context)
+                    }
+                    recommendIndex=nextRecommendIndex
+                    canLoadMore=more
                     return
                 }
-                if append{
+                // Do not persist web fallback/mixed pages under the requested app key.
+                if allRecommendationPagesMatchSource,append{
                     var present=Set(recommendSnapshotVideos.map(\.bvid))
                     recommendSnapshotVideos=Array((recommendSnapshotVideos+raw.filter{present.insert($0.bvid).inserted}).prefix(HomeFeedSnapshotCache.maximumStoredVideos))
-                }else{
+                }else if allRecommendationPagesMatchSource{
                     recommendSnapshotVideos=Array(raw.prefix(HomeFeedSnapshotCache.maximumStoredVideos))
                     HomeFeedSnapshotStorage.shared.clearNextLaunchStandby(context:context)
                 }
-                if !recommendSnapshotVideos.isEmpty{
+                if allRecommendationPagesMatchSource,!recommendSnapshotVideos.isEmpty{
                     HomeFeedSnapshotStorage.shared.save(videos:recommendSnapshotVideos,context:context,lastSeenMarkerIndex:nil)
                 }
             }
-            var seen=Set(append ? listing.map(\.id):[])
-            let unique=result.filter{seen.insert($0.id).inserted}
-            listing=(append ? listing:[])+unique;page+=1;dynamicOffset=nextOffset
-            if section == .recommend{recommendIndex+=1}
-            canLoadMore=more && (!unique.isEmpty || section == .dynamic)
+            if let rawBrowse {
+                let previous=append ? browseRawVideos:[]
+                var seen=Set(previous.map(\.bvid))
+                browseRawVideos=previous+rawBrowse.filter{seen.insert($0.bvid).inserted}
+                listing=filteredBrowseVideos(browseRawVideos,section:section).map(Movie.init)
+                canLoadMore=more
+            }else{
+                var seen=Set(append ? listing.map(\.id):[])
+                let unique=result.filter{seen.insert($0.id).inserted}
+                listing=(append ? listing:[])+unique
+                canLoadMore=more && (!unique.isEmpty || section == .dynamic)
+            }
+            page=nextPageIndex;dynamicOffset=nextOffset
+            if section == .recommend{recommendIndex=nextRecommendIndex}
         }catch{
             if !Task.isCancelled,listGeneration==id,self.section==section,catalog.snapshot(purpose)==auth{listIssue=error.localizedDescription}
         }
@@ -1271,7 +1466,9 @@ enum MacPlaybackDiagLogger{
         cancelSearchResolution()
         let submission = BiliSearchSubmission.classify(q)
         if submission == .keyword {
-            let changed=section != .search;submittedSearch=q
+            let changed=section != .search
+            if q != submittedSearch {browseRawVideos=[];listing=[]}
+            submittedSearch=q
             if changed{browse(.search)}else{close();Task{await refresh()}}
             return
         }
@@ -1358,12 +1555,15 @@ enum MacPlaybackDiagLogger{
               CommentInlineReplyExpandPolicy.needsPreviewHydration(embeddedReplyCount: row.replies.count,
                 visibleReplyCount: row.rcount ?? row.replies.count, threshold: threshold) else { return }
         let playbackGeneration = generation, sort = selectedCommentSort
+        let replySort = CommentSort.readDefaultReply()
         previewHydrator.enqueue(rootID: row.id) { [weak self] in
             guard let self, !Task.isCancelled, self.detailAID == context.aid,
-                  self.catalog.snapshot(.interaction) == context.auth else { return }
+                  self.catalog.snapshot(.interaction) == context.auth,
+                  CommentSort.readDefaultReply() == replySort else { return }
             guard let page = try? await self.catalog.commentReplies(aid: context.aid, rootID: row.id,
-                page: 1, expectedAuth: context.auth), !Task.isCancelled,
-                self.generation == playbackGeneration, self.selectedCommentSort == sort, self.commentSubject == context.aid,
+                page: 1, sort: replySort, expectedAuth: context.auth), !Task.isCancelled,
+                self.generation == playbackGeneration, self.selectedCommentSort == sort,
+                CommentSort.readDefaultReply() == replySort, self.commentSubject == context.aid,
                 self.detailAID == context.aid, self.catalog.snapshot(.interaction) == context.auth,
                 let index = self.comments.firstIndex(where: { $0.id == row.id }) else { return }
             var seen = Set<Int>()
@@ -1405,17 +1605,17 @@ enum MacPlaybackDiagLogger{
         commentTask=Task(priority:.utility){[weak self] in
             do{
                 guard let self else{return}
-                let result=try await self.catalog.commentsPage(aid: aid, sort: sort, cursor: cursor ?? "", expectedAuth: auth)
+                guard let target = MacCommentTarget.video(aid) else { throw CatalogError.rejected }
+                let existing = append ? self.comments : []
+                let result = try await self.catalog.commentBatch(target: target, sort: sort, cursor: cursor,
+                    existingIDs: Set(existing.map(\.id)), expectedAuth: auth)
                 try Task.checkCancellation()
                 guard self.generation==id,self.commentRequestID==request,self.catalog.snapshot(BiliRequestAccountUse.commentWeb.purpose)==auth else{return}
-                let existing=append ? self.comments:[]
-                var seen=Set(existing.map(\.id))
-                let added=result.items.filter{seen.insert($0.id).inserted}
-                self.comments = existing + added
+                self.comments = existing + result.items
                 if !append { self.commentInputDisabled = result.inputDisabled; self.commentsClosed = false }
-                let next = result.nextOffset
-                self.commentCursor=(!added.isEmpty && next != cursor) ? next:nil
-                self.canLoadMoreComments=self.commentCursor != nil
+                self.commentCursor = result.next
+                self.canLoadMoreComments = self.commentCursor != nil
+                if result.needsContinue { self.commentsIssue = "暂未加载到更多评论，轻点继续" }
                 self.commentsFetched=true;self.commentsLoading=false;self.commentTask=nil
             }catch{
                 guard let self,!Task.isCancelled,self.generation==id,self.commentRequestID==request,self.catalog.snapshot(BiliRequestAccountUse.commentWeb.purpose)==auth else{return}
@@ -1460,9 +1660,17 @@ enum MacPlaybackDiagLogger{
     }
     func applyRelatedFilter(_ predicate: ((VideoItem) -> Bool)? = nil){
         guard let movie=current else{return}
-        let source = predicate.map { relatedRawVideos.filter($0) } ?? relatedRawVideos
+        let filtered=VideoRecommendationFilter.filtered(relatedRawVideos,
+            configuration:VideoRecommendationFilterConfiguration.stored(),context:.related)
+        let source=predicate.map{filtered.filter($0)} ?? filtered
+        let bvid=BiliVideoID.canonicalPlayableID(movie.bvid)
+        let previousCount=relatedPagination.currentBVID==bvid ? relatedPagination.displayed.count:0
         relatedPagination.reset()
-        relatedPagination.applyInitialPool(source, currentBVID: BiliVideoID.canonicalPlayableID(movie.bvid))
+        relatedPagination.applyInitialPool(source,currentBVID:bvid)
+        // A local filter edit keeps the already-opened window size where possible.
+        while relatedPagination.displayed.count<previousCount,relatedPagination.hasMore{
+            _=relatedPagination.loadNextBatch()
+        }
         related = relatedPagination.displayed.map(Movie.init)
         canLoadMoreRelated = relatedPagination.hasMore
     }
@@ -1480,7 +1688,109 @@ enum MacPlaybackDiagLogger{
         related=[];relatedIssue=nil;relatedLoading=false
         canLoadMoreRelated=false;relatedFetched=false
     }
+    private func resetSupplemental(){
+        supplementalTask?.cancel();supplementalTask=nil;supplementalOwnership.invalidate()
+        supplementalContext=nil;chapterStore.reset();supplementalInfo=nil
+        subtitleTask?.cancel();subtitleTask=nil;subtitleSelectionID=UUID();subtitleManualOverride=false
+        subtitleStore.invalidateTrackLoad()
+    }
+    private func loadSupplementalIfNeeded(){
+        guard ready,let movie=current,let cid=currentCID,let plan=activePlan,catalog.isCurrent(plan) else{return}
+#if canImport(Libmpv)
+        // Actual presented drawable (or explicit paused-ready intent) owns the supplemental release.
+        guard playbackPaused || drawableMilliseconds != nil else{return}
+#endif
+        let purpose=BiliRequestAccountUse.commentWeb.purpose
+        let context=SupplementalContext(mediaID:generation,bvid:movie.bvid,cid:cid,
+            auth:catalog.snapshot(purpose),network:plan.scope)
+        if supplementalContext != context{resetSupplemental();supplementalContext=context}
+        guard let token=supplementalOwnership.begin(for:context,oncePerContext:true) else{return}
+        let aid=detailAID
+        supplementalTask=Task(priority:.utility){ @MainActor [weak self] in
+            guard let self else{return}
+            var submitted=false
+            defer{
+                let released=submitted ? self.supplementalOwnership.finish(token):self.supplementalOwnership.cancel(token)
+                if released{self.supplementalTask=nil}
+            }
+            do {
+                // Existing audio/MPV readiness releases sidecars. Do not compete with a
+                // tracked first presented frame; paused-ready and non-measured starts
+                // need no frame-advance receipt, but still get a small utility delay.
+                try await Task.sleep(for:.milliseconds(250))
+                let deadline=ContinuousClock.now.advanced(by:.seconds(2))
+                while self.startupTapAttempt != nil || self.loadingPlayback {
+                    guard ContinuousClock.now<deadline else{break}
+                    try await Task.sleep(for:.milliseconds(100))
+                    guard self.supplementalOwnership.owns(token),self.generation==context.mediaID else{return}
+                }
+                guard self.ready,!self.loadingPlayback,!Task.isCancelled,self.supplementalOwnership.owns(token),self.generation==context.mediaID,
+                      self.current?.bvid==context.bvid,self.currentCID==context.cid,self.catalog.isCurrent(plan),
+                      self.catalog.snapshot(purpose)==context.auth,context.network.isCurrent() else{return}
+                submitted=true
+                let value=try await self.catalog.fetchVideoSupplemental(aid:aid,cid:cid,bvid:context.bvid,
+                    auth:context.auth,scope:context.network)
+                try Task.checkCancellation()
+                guard self.supplementalOwnership.owns(token),self.generation==context.mediaID,
+                      self.current?.bvid==context.bvid,self.currentCID==context.cid,self.catalog.isCurrent(plan),
+                      self.catalog.snapshot(purpose)==context.auth,context.network.isCurrent() else{return}
+                self.chapterStore.replace(with:value.viewPoints,forCID:cid)
+                // Keep unused signed track/mask addresses in this exact memory-only context.
+                // No CDN cue/mask fetch until the validated consumer is wired.
+                self.supplementalInfo=value
+                self.subtitleStore.setTracks(value.subtitles,forCID:cid)
+                self.applySubtitlePreference()
+            }catch{return}
+        }
+    }
+    func applySubtitlePreference(){
+        guard !subtitleManualOverride,subtitleContextIsCurrent else{return}
+        let target=VideoSubtitlePreference.readStored().preferredTrack(in:subtitleStore.tracks,isMuted:nativeMuted || volume<=0)?.lan
+        guard target != subtitleStore.selectedLan else{return}
+        selectSubtitle(lan:target,manual:false)
+    }
+    func subtitlePreferenceDidChange(){
+        subtitleManualOverride=false;applySubtitlePreference()
+    }
+    private func subtitleSelectionMatches(_ token:UUID,context:SupplementalContext,lan:String)->Bool{
+        subtitleSelectionID==token && subtitleContextIsCurrent && supplementalContext==context && subtitleStore.selectedLan==lan
+    }
+    func selectSubtitle(lan:String?,manual:Bool=true){
+        guard subtitleContextIsCurrent,let context=supplementalContext else{return}
+        if let lan,!subtitleStore.tracks.contains(where:{$0.lan==lan}){return}
+        if manual{subtitleManualOverride=true}
+        subtitleTask?.cancel();subtitleTask=nil;subtitleSelectionID=UUID()
+        let token=subtitleSelectionID
+        subtitleStore.setSelectedLan(lan);subtitleStore.setLoadErrorMessage(nil)
+        guard let lan,let track=subtitleStore.tracks.first(where:{$0.lan==lan}) else{return}
+        if let cues=subtitleStore.cues(for:lan),!cues.isEmpty{subtitleStore.updateCurrentCue(at:position);return}
+        let scope=VideoSubtitleCacheScope(accountMID:context.auth.accountMID,credentialVersion:context.auth.version,
+            guestMode:!context.auth.isLoggedIn,network:context.network,cid:context.cid)
+        subtitleTask=Task(priority:.utility){ @MainActor [weak self] in
+            guard let self else{return}
+            defer{if self.subtitleSelectionID==token{self.subtitleTask=nil}}
+            @MainActor func owns()->Bool {
+                self.subtitleSelectionMatches(token,context:context,lan:lan)
+            }
+            do{
+                let cues=try await VideoSubtitleCueTransport.load(track:track){raw in
+                    try await VideoSubtitleCueTransport.shared.cues(raw:raw,track:track,scope:scope,isCurrent:{[weak self] in
+                        guard let self else{return false}
+                        return await self.subtitleSelectionMatches(token,context:context,lan:lan)
+                    })
+                }
+                guard !Task.isCancelled,owns() else{return}
+                self.subtitleStore.storeCues(cues,for:lan)
+                self.subtitleStore.updateCurrentCue(at:self.position)
+                if cues.isEmpty{self.subtitleStore.setLoadErrorMessage("该字幕轨内容为空")}
+            }catch is CancellationError{return}catch{
+                guard !Task.isCancelled,owns() else{return}
+                self.subtitleStore.setLoadErrorMessage("字幕内容加载失败")
+            }
+        }
+    }
     private func resetDetailContent(){
+        resetSupplemental()
         resetComments()
         resetRelated()
     }
@@ -1499,18 +1809,26 @@ enum MacPlaybackDiagLogger{
         case .recommend,.popular,.search,.profile:.main
         }
         let browseChanged=activeBrowsePurpose.map{previous[$0] != current[$0]} ?? false
-        if mainChanged{recommendIndex=0;recommendSnapshotVideos=[]}
+        if mainChanged{recommendIndex=0;recommendCursor=BiliAppRecommendCursor();recommendationActualSource=nil;recommendSnapshotVideos=[];browseRawVideos=[]}
         if previous[.dynamicFeed] != current[.dynamicFeed]{
             followingDirectory.reset();dynamicHostMID=nil;browseAccountEpoch &+= 1
             dynamicAllItems=[];dynamicVisibleWindow.reset();dynamicVisitedCursors=[];dynamicServerHasMore=false;dynamicItems=[]
         }
-        if previous[.historyRead] != current[.historyRead]{reloadHistory()}
+        if previous[.historyRead] != current[.historyRead]{
+            reloadHistory()
+#if canImport(Libmpv)
+            invalidateCloudResume()
+#endif
+        }
+        if previous[.historyWrite] != current[.historyWrite] {
+            historyWriteOwner=nil; finalizingHistoryPlaybackID=nil; historyProgressLane.cancel()
+        }
         if playbackChanged{clearCardStartup();close()}
         else if mainChanged || interactionChanged{
-            if interactionChanged{resetComments()}
+            if interactionChanged{resetComments();resetSupplemental()}
             if mainChanged{resetRelated()}
             if self.current != nil{
-                if interactionChanged{loadComments()}
+                if interactionChanged{loadComments();loadSupplementalIfNeeded()}
                 if mainChanged{loadRelated()}
             }
         }
@@ -1536,13 +1854,18 @@ enum MacPlaybackDiagLogger{
         }
         if !preservingPlayerFullscreen { exitPlayerFullscreen() }
 #if canImport(Libmpv)
+        invalidateCloudResume()
+        cancelPlaybackCompletion()
         audioRecoveryRefreshTask?.cancel();audioRecoveryRefreshTask=nil;audioRecoveryFailedURLs.removeAll();audioRecoveryRefreshAttempts=0;audioRecoveryCompatibilityAttempts=0;audioRecoveryCDNConfiguration=nil;compatibleAudioReceipt=nil
         manualSwitchTask?.cancel();manualSwitchTask=nil;manualRenditionTrace=nil;manualSwitchPending=false;manualRestoreControls=nil;manualVariantIssue=nil
         let closingID=generation
-        let closingHistoryScope=historyWriteScope
+        let closingHistoryOwner=historyWriteOwner
+        let closingAID=detailAID
 #endif
-        historyWriteScope=nil
-        resetDetailContent();shelfPanel=nil;position=0;duration=0;playbackPaused=false;controlsPending=false;editingSeek=false;sliderValue=0;gesturePreviewSeconds=nil
+        historyWriteOwner=nil
+        finalizingHistoryPlaybackID=nil
+        historyProgressLane.cancel(preservingLast:true)
+        resetDetailContent();nativeMuted=false;shelfPanel=nil;position=0;duration=0;playbackPaused=false;controlsPending=false;editingSeek=false;sliderValue=0;gesturePreviewSeconds=nil
         speedBoostPhase = .idle; speedBoostRate = PlayerSpeedBoostPolicy.defaultBoostRate; isSpeedBoostLockHighlighted = false
 #if canImport(Libmpv)
         stopRelay();nativeSurface?.metalLayer.clear()
@@ -1550,7 +1873,8 @@ enum MacPlaybackDiagLogger{
         generation=UUID();loadTask?.cancel();observation=nil;player.pause();player.replaceCurrentItem(with:nil)
 #if canImport(Libmpv)
         if let plan=activePlan,catalog.isCurrent(plan),let movie=current,let cid=currentCID,
-           let scope=closingHistoryScope,scope==localHistory.writeScope{
+           let owner=closingHistoryOwner,catalog.historyWriteOwner()==owner,owner.scope==localHistory.writeScope{
+            finalizingHistoryPlaybackID=closingID
             // Start the snapshot immediately on runtime queue. The result is tagged with the
             // prior media UUID and will be committed only while that exact scoped entry exists.
             let (result,continuation)=AsyncStream<(Double?,Double?)>.makeStream()
@@ -1559,9 +1883,17 @@ enum MacPlaybackDiagLogger{
             }
             closeCompletion=Task{@MainActor [weak self, catalog, localHistory] in
                 for await (pos,duration) in result {
-                    guard let pos,let duration,catalog.isCurrent(plan) else{return}
+                    guard let pos,let duration,catalog.isCurrent(plan),catalog.historyWriteOwner()==owner else{return}
                     if localHistory.saveProgress(bvid:movie.bvid,cid:cid,playbackID:closingID,
-                                                 elapsed:pos,duration:duration,scope:scope){self?.reloadHistory()}
+                                                 elapsed:pos,duration:duration,scope:owner.scope){
+                        guard let self else{return}
+                        self.reloadHistory()
+                        // This snapshot belongs to exactly the retired media; the
+                        // next startup waits only for native stop, never this POST.
+                        guard self.finalizingHistoryPlaybackID==closingID else{return}
+                        self.submitHistoryProgress(movie:movie,aid:closingAID,cid:cid,pos:pos,duration:duration,
+                            owner:owner,playbackID:closingID,closing:true,force:true)
+                    }
                 }
             }
         }else{native.stop()}
@@ -1569,7 +1901,7 @@ enum MacPlaybackDiagLogger{
 #endif
         activePlan=nil;apiMilliseconds=nil;fileLoadedMilliseconds=nil;restartMilliseconds=nil;rawRestartMilliseconds=nil;drawableMilliseconds=nil;audioReadyMilliseconds=nil;audioReadySinceSubmitMilliseconds=nil;audioPrecheckMilliseconds=nil;audioSwitchCount=0;selectedAudioHost=nil;selectedAudioSpecification=nil;playbackDiagnostics = .init();lastDiagLogClock=0;mediaOpenClock=nil;mpvSubmitClock=nil;selectedRoute = nil; currentDetail=nil;currentCID=nil;current = nil; fileTitle = nil; playbackIssue = nil; loadingPlayback = false; ready = false
     }
-    func browse(_ s:Section) { cancelSearchResolution();clearCardStartup();if s==section{if current != nil || fileTitle != nil{close()};return};close();listGeneration=UUID();listing=[];dynamicAllItems=[];dynamicVisibleWindow.reset();dynamicVisitedCursors=[];dynamicServerHasMore=false;dynamicItems=[];listIssue=nil;loading=false;recommendSnapshotVideos=[];section=s;if s == .history{reloadHistory()} }
+    func browse(_ s:Section) { cancelSearchResolution();if s==section{if current != nil || fileTitle != nil{close()};return};clearCardStartup();close();listGeneration=UUID();listing=[];browseRawVideos=[];dynamicAllItems=[];dynamicVisibleWindow.reset();dynamicVisitedCursors=[];dynamicServerHasMore=false;dynamicItems=[];listIssue=nil;loading=false;recommendSnapshotVideos=[];section=s;if s == .history{reloadHistory()} }
     func retryPlayback() {
         guard let movie=current else { return }
         // Even a request that failed before currentCID was published still
@@ -1578,11 +1910,13 @@ enum MacPlaybackDiagLogger{
     }
     func open(_ movie: Movie, preferredCID: Int? = nil, resume: Bool = false, userTap: Bool = false,
               accountResume: Double? = nil, preservingPlayerFullscreen: Bool = false,
-              entryIntent requestedEntry: PlaybackLoadEntryIntent? = nil) {
+              entryIntent requestedEntry: PlaybackLoadEntryIntent? = nil, playbackIntentOverride:Bool? = nil) {
         let entryIntent=requestedEntry ?? ((resume || accountResume != nil) ? .historyContinuation
             : preferredCID != nil ? .manualPage : .newOpen)
         let readsHistory=entryIntent == .historyContinuation && (resume || accountResume != nil)
-        let nextRate = entryIntent == .recovery ? speed : CiliPlaybackPreferenceStorage.readDefaultRate()
+        let keepsPlaybackIntent=entryIntent == .recovery || (entryIntent == .manualPage && current?.bvid==movie.bvid)
+        let nextWantsPlayback=playbackIntentOverride ?? (keepsPlaybackIntent ? !playbackPaused : VideoPlaybackPreferenceStorage.autoplayEnabled())
+        let nextRate = entryIntent == .recovery || playbackIntentOverride != nil ? speed : CiliPlaybackPreferenceStorage.readDefaultRate()
         cancelSearchResolution()
         let tapAt=CACurrentMediaTime()
         invalidateStartupTap("navigation")
@@ -1590,7 +1924,9 @@ enum MacPlaybackDiagLogger{
                       preservingPlayerFullscreen: preservingPlayerFullscreen)
         guard let loadID=playURLLoadCoordinator.begin(entryIntent:entryIntent) else { return }
         speed = nextRate
+        playbackPaused = !nextWantsPlayback
 #if canImport(Libmpv)
+        nativeResumePaused=playbackPaused
         manualRestoreControls = (rate: nextRate, volume: volume)
 #endif
         requestedPlaybackCID=preferredCID
@@ -1600,7 +1936,7 @@ enum MacPlaybackDiagLogger{
         chainFailedVideoURLMemory.clear()
         recoveryAttemptCount=0
         current=movie;loadingPlayback=true;mediaOpenClock=CACurrentMediaTime()
-        if userTap,entryIntent == .newOpen,preferredCID==nil{
+        if userTap,nextWantsPlayback,entryIntent == .newOpen,preferredCID==nil{
             StartupTapMeasurementLedger.shared.begin(bvid:movie.bvid,cid:nil,source:"macCard",at:tapAt)
             startupTapIntent=StartupTapMeasurementLedger.shared.claim(bvid:movie.bvid,cid:nil)
             noteStartupSubphase("macCloseReturnedMs",at:closeReturnedAt)
@@ -1610,7 +1946,21 @@ enum MacPlaybackDiagLogger{
         let id=generation
         let auth=catalog.snapshot()
         let historyReadScope=readsHistory ? catalog.snapshot(.historyRead) : nil
-        historyWriteScope=localHistory.writeScope
+        historyWriteOwner=catalog.historyWriteOwner()
+#if canImport(Libmpv)
+        // Only a new ordinary video open is allowed to consult cloud history.
+        // Explicit part/history/evicted navigation retain their existing exact intent.
+        let automaticHistoryRequest = entryIntent == .newOpen && preferredCID==nil && !movie.isPGC
+            ? catalog.cloudHistoryReadRequest() : nil
+        let historyAID = movie.aid.flatMap{$0>0 ? $0:nil} ?? BiliVideoID.bvToAV(movie.bvid)
+        let historyFetchTask:Task<VideoHistoryProgress?,Never>?
+        if let automaticHistoryRequest {
+            cloudResumeLease=StartupPlayURLRequestLease()
+            if let historyAID,historyAID>0 {
+                historyFetchTask=catalog.prefetchCloudHistory(aid:historyAID,request:automaticHistoryRequest)
+            }else{historyFetchTask=nil}
+        }else{historyFetchTask=nil}
+#endif
         loadTask = Task(priority: PlaybackEntryIntent.confirmedDemand.priority) { [weak self, catalog] in
             do {
                 await closing?.value
@@ -1629,7 +1979,7 @@ enum MacPlaybackDiagLogger{
                 try Task.checkCancellation()
                 guard self.generation==id,self.playURLLoadCoordinator.owns(loadID,entryIntent:entryIntent) else{return}
                 if let historyReadScope, catalog.snapshot(.historyRead) != historyReadScope {throw CatalogError.changedScope}
-                guard self.catalog.isCurrent(plan),let url=plan.videoCandidates.first else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;return}
+                guard self.catalog.isCurrentSelection(plan),let url=plan.videoCandidates.first else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;return}
                 self.noteStartupSubphase("macAPIResultReceivedMs")
                 self.currentDetail=details;self.currentCID=cid;self.activePlan=plan;self.apiMilliseconds=(CACurrentMediaTime()-apiStarted)*1000
                 self.noteStartupSubphase("macDetailPublishedMs")
@@ -1640,6 +1990,12 @@ enum MacPlaybackDiagLogger{
 #if canImport(Libmpv)
                 if readsHistory,let accountResume, accountResume.isFinite, preferredCID == cid { self.nativeResumeTime = accountResume }
                 else if let saved,saved.cid==cid {self.nativeResumeTime=saved.elapsed ?? 0}
+                else if let request=automaticHistoryRequest,let lease=self.cloudResumeLease,
+                    let aid=details.aid.flatMap({$0>0 ? $0:nil}) ?? historyAID {
+                    self.prepareAutomaticCloudResume(movie:movie,cid:cid,details:details,plan:plan,
+                        request:request,aid:aid,lease:lease,mediaID:id,
+                        prefetch:aid==historyAID ? historyFetchTask:nil)
+                }
                 self.play(url,generation:id)
 #else
                 // The dependency-free prototype does not silently play video-only DASH.
@@ -1663,6 +2019,11 @@ enum MacPlaybackDiagLogger{
         fileTitle = u.lastPathComponent; loadingPlayback = true;mediaOpenClock=CACurrentMediaTime(); play(u,generation:generation)
     }
     private func play(_ u: URL, generation id: UUID) {
+        // Once the successor starts, no deferred final snapshot may initiate or
+        // fall back to a new network POST, even for the same BV/CID.
+        if finalizingHistoryPlaybackID != nil {
+            finalizingHistoryPlaybackID=nil;historyProgressLane.cancel(preservingLast:true)
+        }
         selectedRoute = u.isFileURL ? nil : .selected(url:u)
 #if canImport(Libmpv)
         pendingNativeURL=u
@@ -1676,18 +2037,120 @@ enum MacPlaybackDiagLogger{
                 guard let self,self.generation==id else{return}
                 if let plan=self.activePlan,!self.catalog.isCurrent(plan){self.close();return}
                 if status == .readyToPlay {
-                    self.ready = true; self.loadingPlayback = false; self.player.playImmediately(atRate: Float(self.speed))
+                    self.ready = true; self.loadingPlayback = false
+                    if !self.playbackPaused{self.player.playImmediately(atRate: Float(self.speed))}
                     self.recordHistory()
+                    self.loadSupplementalIfNeeded()
                 } else if status == .failed { self.loadingPlayback = false; self.ready = false; self.playbackIssue = "播放器无法打开这个片源。" }
             }
         }
         player.replaceCurrentItem(with:item)
 #endif
     }
+#if canImport(Libmpv)
+    private func invalidateCloudResume(){
+        cloudResumeLease?.invalidate();cloudResumeLease=nil
+        cloudResumeTask?.cancel();cloudResumeTask=nil;lateCloudResume=nil
+        if initialCloudResume != nil{nativeResumeTime=0;initialCloudResume=nil}
+    }
+    private func prepareAutomaticCloudResume(movie:Movie,cid:Int,details:DesktopCatalog.Details,
+        plan:MacDeclaredPlaybackPlan,request:CloudHistoryReadRequest,aid:Int,
+        lease:StartupPlayURLRequestLease,mediaID:UUID,prefetch:Task<VideoHistoryProgress?,Never>?){
+        guard catalog.cloudHistoryReadRequest()==request,lease.isActive,aid>0 else{return}
+        let pages=details.pages?.map(\.cid) ?? [cid]
+        let durationHint=details.pages?.first(where:{$0.cid==cid})?.duration.map(Double.init) ?? movie.duration.map(Double.init)
+        let threshold=catalog.historySyncThreshold
+        // Preserve same-scope local progress first. An unrelated part cannot
+        // provide progress for this authoritative CID.
+        if let local=localHistory.entries.first(where:{$0.id==movie.bvid && $0.cid==cid}),
+           let time=SharedCloudHistoryResumePolicy.eligibleTime(local.elapsed,duration:durationHint,
+                minimumProgress:Double(threshold)){
+            nativeResumeTime=time;initialCloudResume=(request,lease);return
+        }
+        if catalog.snapshot(.playback).accountMID==request.identity.accountMID,
+           let raw=plan.manualManifest?.data,
+           SharedCloudHistoryResumePolicy.isExactSamePart(lastPlayCID:raw.lastPlayCID,currentCID:cid,pages:pages),
+           let time=raw.resumeTime(duration:durationHint,minimumProgress:Double(threshold)){
+            nativeResumeTime=time;initialCloudResume=(request,lease);return
+        }
+        if let history=catalog.cachedCloudHistory(aid:aid,request:request){
+            if let time=SharedCloudHistoryResumePolicy.sameCIDResume(history,currentCID:cid,pages:pages,
+                duration:durationHint,threshold:threshold){
+                nativeResumeTime=time;initialCloudResume=(request,lease)
+            }
+            return
+        }
+        // Mac overlaps this GET with the existing detail/PlayURL path. The
+        // shared ready-at-PlayURL strategy adds zero wait on the media path.
+        guard SharedCloudHistoryResumePolicy.grace(PlaybackEnvironment.current.preferredCloudHistoryStartupGrace,
+            scheduling:.readyAtPlayURL)==0 else{return}
+        cloudResumeTask=Task{[weak self,catalog] in
+            let history:VideoHistoryProgress?
+            if let prefetch{history=await prefetch.value}
+            else{history=await catalog.cloudHistoryProgress(aid:aid,request:request)}
+            defer{
+                if self?.cloudResumeLease === lease{self?.cloudResumeTask=nil}
+            }
+            guard let self,let history,!Task.isCancelled,lease.isActive,self.generation==mediaID,
+                  self.current?.bvid==movie.bvid,self.currentCID==cid,catalog.cloudHistoryReadRequest()==request,
+                  let time=SharedCloudHistoryResumePolicy.sameCIDResume(history,currentCID:cid,pages:pages,
+                    duration:durationHint,threshold:catalog.historySyncThreshold) else{return}
+            if self.mpvSubmitClock==nil{
+                self.nativeResumeTime=time;self.initialCloudResume=(request,lease)
+            }else{
+                self.lateCloudResume=(request,lease,mediaID,cid,time,
+                    ProcessInfo.processInfo.systemUptime+2)
+            }
+        }
+    }
+    private func applyLateCloudResumeIfNeeded(position:Double,duration:Double,attempt:UUID)->Bool{
+        guard let resume=lateCloudResume else{return false}
+        guard ProcessInfo.processInfo.systemUptime<=resume.expiresAt,resume.lease.isActive,
+              generation==resume.mediaID,currentCID==resume.cid,catalog.cloudHistoryReadRequest()==resume.request
+        else{lateCloudResume=nil;return false}
+        guard ready,!editingSeek,!manualSwitchPending,!playbackPaused,duration>0 else{return false}
+        lateCloudResume=nil
+        guard SharedCloudHistoryResumePolicy.canApplyLate(targetCID:resume.cid,currentCID:currentCID ?? 0,
+            resumeTime:resume.time,currentTime:position,userInteracted:!resume.lease.isActive),
+            let authorization=catalog.cloudHistoryNativeAuthorization(resume.request) else{return false}
+        guard let target=SharedCloudHistoryResumePolicy.eligibleTime(resume.time,duration:duration,
+            minimumProgress:Double(catalog.historySyncThreshold)) else{return false}
+        native.command(["seek",String(target),"absolute+exact"],expected:attempt,
+            authorization:{resume.lease.isActive && authorization()})
+        return true
+    }
+#endif
     private func recordHistory(){
         guard let movie=current,let cid=currentCID,let plan=activePlan,catalog.isCurrent(plan),
-              let scope=historyWriteScope else{return}
-        if localHistory.record(movie:movie,cid:cid,playbackID:generation,scope:scope){reloadHistory()}
+              let owner=historyWriteOwner,catalog.historyWriteOwner()==owner else{return}
+        if localHistory.record(movie:movie,cid:cid,playbackID:generation,scope:owner.scope){reloadHistory()}
+    }
+    private func submitHistoryProgress(movie:Movie,aid:Int?,cid:Int,pos:Double,duration:Double,
+        owner:SharedPlaybackHistoryWriteOwner,playbackID:UUID,closing:Bool=false,force:Bool){
+        guard catalog.historyWriteOwner()==owner else{return}
+        let playbackIsCurrent:@MainActor @Sendable ()->Bool = {[weak self] in
+            guard let self else{return false}
+            if closing {return self.finalizingHistoryPlaybackID==playbackID}
+            return self.generation==playbackID && self.historyWriteOwner==owner &&
+                self.current?.bvid==movie.bvid && self.currentCID==cid && self.ready
+        }
+        guard playbackIsCurrent() else{return}
+        let report=SharedPlaybackHistoryReport(aid:aid ?? movie.aid,cid:cid,progress:pos,
+            duration:duration > 0 && duration.isFinite ? duration : nil,bvid:movie.bvid,
+            pgcSeasonID:movie.pgcSeasonID,pgcEpisodeID:movie.pgcEpisodeID)
+        historyProgressLane.submit(report,owner:owner,threshold:catalog.historySyncThreshold,force:force){[catalog] report,owner in
+            // Captured history owner, not a late lookup of the current main account.
+            try? await catalog.reportVideoHistory(report,owner:owner,playbackIsCurrent:playbackIsCurrent)
+        }
+    }
+    private func sampleHistoryProgress(position:Double,duration:Double,force:Bool){
+        guard ready,let movie=current,let cid=currentCID,let plan=activePlan,catalog.isCurrent(plan),
+              let owner=historyWriteOwner else{return}
+        guard catalog.historyWriteOwner()==owner else{
+            historyWriteOwner=nil;historyProgressLane.cancel();return
+        }
+        submitHistoryProgress(movie:movie,aid:detailAID,cid:cid,pos:position,duration:duration,
+            owner:owner,playbackID:generation,force:force)
     }
     var diagnosticsText:String{
         func ms(_ value:Double?)->String{value.map{String(format:"%.0f ms",$0)} ?? "未观测"}
@@ -1699,7 +2162,7 @@ enum MacPlaybackDiagLogger{
 #else
         let relay="未链接 MPV"
 #endif
-        return ["取流 "+ms(apiMilliseconds),"视频线路 "+route,
+        return ["取流 "+ms(apiMilliseconds),"CDN 设置 "+(activePlan?.networkSelection.mode ?? "未知"),"视频线路 "+route,
                 "音频线路 "+(audioHost.map{MPVStableVideoRangeRelay.strictCDNHostLabel(for:$0)} ?? "未知"),
                 "实际音轨（解码） "+(selectedAudioSpecification?.label ?? "未观测"),
                 "画质 "+(variant.map{BiliVideoQuality.title(for:$0.quality)} ?? "未知"),
@@ -1713,11 +2176,62 @@ enum MacPlaybackDiagLogger{
                 "硬解 \(playbackDiagnostics.hwdecCurrent ?? "未观测") · 源/渲染fps \(playbackDiagnostics.containerFps.map{String(format:"%.2f",$0)} ?? "-") / \(playbackDiagnostics.estimatedVfFps.map{String(format:"%.2f",$0)} ?? "-")",
                 "展示fps/p50/p95/max/g40/g60 "+(playbackDiagnostics.presentStats.map{String(format:"%.1f / %@ / %@ / %@ / %d / %d",$0.fps,ms($0.p50Ms),ms($0.p95Ms),ms($0.maxMs),$0.ge40,$0.ge60)} ?? "未观测")].joined(separator:"\n")
     }
+#if canImport(Libmpv)
+    private func cancelPlaybackCompletion(){
+        playbackCompletionTask?.cancel();playbackCompletionTask=nil;playbackCompletionID=UUID()
+    }
+    private func handlePlaybackCompletion(mediaID:UUID,attempt:UUID){
+        cancelPlaybackCompletion()
+        guard ready,!manualSwitchPending,!editingSeek,nativeGeneration==attempt,
+              let movie=current,let detail=currentDetail,let cid=currentCID,let plan=activePlan,
+              catalog.isCurrent(plan) else{return}
+        let order=VideoPlaybackPreferenceStorage.playbackOrder()
+        // Related auto-advance has an interactive countdown on iOS. Until its cancellation UI
+        // is migrated, do not unexpectedly navigate to a new video from that setting on Mac.
+        guard order != .pause,order != .autoPlayRelated else{return}
+        let item=VideoItem(bvid:movie.bvid,aid:detail.aid ?? movie.aid,title:detail.title ?? movie.title,
+            pic:movie.pic,desc:detail.desc,duration:movie.duration,pubdate:nil,owner:detail.owner,
+            stat:detail.stat,cid:detail.cid,pages:detail.pages,dimension:detail.dimension,
+            pgcSeasonID:movie.pgcSeasonID,pgcEpisodeID:movie.pgcEpisodeID,ugcSeason:detail.ugcSeason)
+        let token=playbackCompletionID
+        playbackCompletionTask=Task{ @MainActor [weak self] in
+            guard let self else{return}
+            defer{if self.playbackCompletionID==token{self.playbackCompletionTask=nil}}
+            let season:PgcSeasonInfo?
+            if item.isPGCEpisode,order != .singleCycle {
+                do{season=try await self.catalog.completionPGCSeason(movie,plan:plan)}
+                catch{return} // Metadata unavailable is not a reason to invent a next episode.
+            }else{season=nil}
+            // Recheck EOF on the serial runtime queue after asynchronous metadata. A stale EOF
+            // callback may have been queued just before a user seek or replay.
+            let stillEnded=await withCheckedContinuation { continuation in
+                self.native.confirmCompletion(expected:attempt){ continuation.resume(returning:$0) }
+            }
+            guard stillEnded,!Task.isCancelled,self.playbackCompletionID==token,self.generation==mediaID,
+                  self.nativeGeneration==attempt,self.currentCID==cid,self.playbackPaused,self.ready,
+                  !self.manualSwitchPending,!self.editingSeek,self.catalog.isCurrent(plan),
+                  VideoPlaybackPreferenceStorage.playbackOrder()==order else{return}
+            switch VideoPlaybackCompletionResolver.resolve(order:order,detail:item,selectedCID:cid,
+                    pgcSeasonInfo:season,relatedVideos:[]) {
+            case .pause,.selectRelatedVideo:return
+            case .replayCurrent:self.native.replayCompleted(expected:attempt)
+            case .selectPage(let page):
+                self.open(movie,preferredCID:page.cid,preservingPlayerFullscreen:true,entryIntent:.manualPage,
+                    playbackIntentOverride:true)
+            case .selectUgcSeasonEpisode(let video),.selectPgcEpisode(let video):
+                self.open(Movie(video),preferredCID:video.cid,preservingPlayerFullscreen:true,entryIntent:.manualPage,
+                    playbackIntentOverride:true)
+            }
+        }
+    }
+#endif
     func togglePlayback(){
         invalidateStartupTap("manualPlaybackToggle")
         guard ready else{return}
 #if canImport(Libmpv)
-        native.command(["cycle","pause"])
+        invalidateCloudResume()
+        cancelPlaybackCompletion()
+        guard let attempt=nativeGeneration else{return};native.togglePlayback(expected:attempt)
 #else
         if player.timeControlStatus == .paused {player.play()} else {player.pause()}
 #endif
@@ -1725,7 +2239,8 @@ enum MacPlaybackDiagLogger{
     func seek(_ delta:Double) {
         invalidateStartupTap("seek")
 #if canImport(Libmpv)
-        disposeActiveBackupProbeLease()
+        invalidateCloudResume()
+        cancelPlaybackCompletion();disposeActiveBackupProbeLease()
         guard ready, delta.isFinite else{return}
         native.command(["seek",String(max(-120,min(120,delta))),"relative+exact"])
 #else
@@ -1742,8 +2257,30 @@ enum MacPlaybackDiagLogger{
         native.readControls(expected:attempt){[weak self] observed,values in Task{@MainActor [weak self] in
             guard let self,self.nativeGeneration==observed else{return};self.controlsPending=false
             guard let values else{return}
+            let priorMuted=self.nativeMuted || self.volume<=0
+            if let muted=values.muted{self.nativeMuted=muted}
             if let v=values.position,abs(v-self.position)>0.08 {self.position=max(0,v)};if let v=values.duration,abs(v-self.duration)>0.01 {self.duration=max(0,v)}
-            if let v=values.speed,self.speedBoostPhase != .boosting,v != self.speed {self.speed=v};if let v=values.volume,v != self.volume {self.volume=v};if let v=values.paused,v != self.playbackPaused {self.playbackPaused=v}
+            let becamePaused=values.paused==true && !self.playbackPaused
+            if let v=values.speed,self.speedBoostPhase != .boosting,v != self.speed {self.speed=v};if let v=values.volume,v != self.volume {self.volume=v};if let v=values.paused {self.nativeResumePaused=v;if v != self.playbackPaused{self.playbackPaused=v}}
+            if let pos=values.position,pos.isFinite,!self.editingSeek,!self.manualSwitchPending {
+                let duration=values.duration ?? self.duration
+                if !self.applyLateCloudResumeIfNeeded(position:pos,duration:duration,attempt:observed) {
+                    // If the user already watched through the write threshold,
+                    // abandon a still-pending resume rather than jump after reporting it.
+                    if self.cloudResumeTask != nil && pos>=Double(self.catalog.historySyncThreshold){
+                        self.invalidateCloudResume()
+                    }
+                    if self.lateCloudResume==nil {
+                        self.sampleHistoryProgress(position:pos,duration:duration,force:becamePaused)
+                    }
+                }
+            }
+            if self.subtitleContextIsCurrent {
+                self.subtitleStore.updateCurrentCue(at:values.position ?? self.position)
+                if priorMuted != (self.nativeMuted || self.volume<=0),VideoSubtitlePreference.readStored() == .autoWhenMuted{
+                    self.applySubtitlePreference()
+                }
+            }
             let stats=self.nativeSurface?.metalLayer.snapshot(for:observed)
             var snapshot=self.playbackDiagnostics
             snapshot.voDrop=values.voDrop;snapshot.decDrop=values.decDrop
@@ -1814,13 +2351,15 @@ enum MacPlaybackDiagLogger{
     func seekAbsolute(_ seconds:Double){
         invalidateStartupTap("seek")
 #if canImport(Libmpv)
-        disposeActiveBackupProbeLease()
+        invalidateCloudResume()
+        cancelPlaybackCompletion();disposeActiveBackupProbeLease()
         guard ready,seconds.isFinite,duration>0 else{return};native.command(["seek",String(max(0,min(seconds,duration))),"absolute+exact"])
 #endif
     }
     func setSpeed(_ rate:Double){
 #if canImport(Libmpv)
         guard ready,rate.isFinite,(0.5...3).contains(rate) else{return}
+        invalidateCloudResume()
         nativeSurface?.clearSpeedBoostForExplicitRateChange()
         native.setSpeed(rate);speed=rate
 #endif
@@ -1829,6 +2368,7 @@ enum MacPlaybackDiagLogger{
 #if canImport(Libmpv)
         switch event {
         case .began(let rate, _):
+            invalidateCloudResume()
             speedBoostPhase = .boosting
             speedBoostRate = rate
             isSpeedBoostLockHighlighted = false
@@ -1863,7 +2403,12 @@ enum MacPlaybackDiagLogger{
     }
     func setVolume(_ value:Double){
 #if canImport(Libmpv)
-        guard ready,value.isFinite else{return};let v=max(0,min(100,value));native.command(["set","volume",String(v)]);volume=v
+        guard ready,value.isFinite else{return}
+        let wasMuted=nativeMuted || volume<=0
+        let v=max(0,min(100,value));native.command(["set","volume",String(v)]);volume=v
+        if wasMuted != (nativeMuted || volume<=0),VideoSubtitlePreference.readStored() == .autoWhenMuted{
+            applySubtitlePreference()
+        }
 #endif
     }
     func perform(_ c:DesktopCommand){switch c{
@@ -1880,7 +2425,8 @@ extension FocusedValues { var ciliWindow: CommandTarget? { get {self[WindowConte
     @StateObject var shortcuts = Shortcuts()
     @AppStorage(AppAppearanceMode.storageKey) private var appearance = AppAppearanceMode.system
     var body:some Scene {
-        WindowGroup("") { BrowserWindow().environmentObject(shortcuts).preferredColorScheme(appearance.preferredColorScheme) }
+        WindowGroup("") { BrowserWindow().environmentObject(shortcuts).preferredColorScheme(appearance.preferredColorScheme)
+            .task { MacResourceCacheCenter.scheduleInitialLimitCheck() } }
           .defaultSize(width:1120,height:730)
           .commands { SidebarCommands(); DesktopCommands(shortcuts:shortcuts) }
         Settings {
@@ -1913,20 +2459,25 @@ struct DesktopCommands: Commands {
 struct BrowserWindow: View {
     @StateObject var state=WindowState()
     @AppStorage("mac.feed.density.v1") private var density=1
+    @AppStorage(HomeRecommendFeedSourcePreference.storageKey) private var recommendSource:HomeRecommendFeedSourcePreference = .defaultValue
     @AppStorage(CiliDynamicFilterStorage.ads) private var filterAds = true
     @AppStorage(CiliDynamicFilterStorage.goods) private var filterGoods = true
     @AppStorage(CiliDynamicFilterStorage.charging) private var filterCharging = false
     @State private var filterKeywords = CiliKeywordPreferencePolicy.dynamicKeywords()
+    @State private var recommendationFilter=VideoRecommendationFilterConfiguration.stored()
+    @State private var blockedRecommendationMIDs=VideoRecommendationFilterStorage.blockedMIDs()
     private struct BrowseTaskKey: Hashable {
         let base: String
         let filters: [Bool]
         let keywords: [String]
+        let recommendSource:HomeRecommendFeedSourcePreference?
     }
     private var browseTaskKey: BrowseTaskKey {
         let dynamic = state.section == .dynamic
         return .init(base: state.browseFilterKey,
             filters: dynamic ? [filterAds, filterGoods, filterCharging] : [],
-            keywords: dynamic ? filterKeywords : [])
+            keywords: dynamic ? filterKeywords : [],
+            recommendSource:state.section == .recommend ? recommendSource:nil)
     }
     @State private var didConsumeStartBVID=false
     @State private var dynamicScrollAnchor:String?
@@ -1936,6 +2487,9 @@ struct BrowserWindow: View {
     @State private var collectionPopover = false
     @State private var episodesPopover = false
     @StateObject private var playerChrome = MacPlayerChromeVisibility()
+    @AppStorage(PlayerBottomProgressBarMode.storageKey) private var bottomProgressBarMode=PlayerBottomProgressBarMode.readStored()
+    @State private var idleBottomDragging=false
+    @State private var idleBottomScope:PlayerSeekUndoScope?
     @State private var playerControlsHovered = false
     @State private var playerTopControlsHovered = false
     @State private var playerMorePopover = false
@@ -1944,6 +2498,8 @@ struct BrowserWindow: View {
     @State private var choices:[MacRenditionKey]=[]
     @State private var playerShelf: VideoDetailFullscreenShelfSection?
     @State private var volumePopover = false
+    @State private var subtitlePopover=false
+    @AppStorage(VideoSubtitlePreference.storageKey) private var subtitlePreference=VideoSubtitlePreference.readStored()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @Environment(\.colorScheme) private var windowColorScheme
@@ -1972,6 +2528,12 @@ struct BrowserWindow: View {
         .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
             let next = CiliKeywordPreferencePolicy.dynamicKeywords()
             if filterKeywords != next { filterKeywords = next }
+            let configuration=VideoRecommendationFilterConfiguration.stored()
+            let mids=VideoRecommendationFilterStorage.blockedMIDs()
+            if recommendationFilter != configuration || blockedRecommendationMIDs != mids {
+                recommendationFilter=configuration;blockedRecommendationMIDs=mids
+                state.reapplyContentFilters()
+            }
         }
         .onAppear{
             guard !didConsumeStartBVID else{return}
@@ -2151,7 +2713,7 @@ struct BrowserWindow: View {
     private var pinsPlayerChrome: Bool {
         !state.ready || state.playbackPaused || state.editingSeek || state.gesturePreviewSeconds != nil
             || playerControlsHovered || playerTopControlsHovered || playerMorePopover
-            || manualMenu || speedPopover || volumePopover || presentedPlayerShelf != nil || voiceOverEnabled
+            || manualMenu || speedPopover || volumePopover || subtitlePopover || presentedPlayerShelf != nil || voiceOverEnabled
     }
 
     private func playerPane(fullscreen: Bool) -> some View {
@@ -2159,9 +2721,15 @@ struct BrowserWindow: View {
             let radius = fullscreen ? 0 : MacPlayerChromeMetrics.cornerRadius
             let metrics = PlayerNativeControlMetrics.adaptiveDesktop(for: proxy.size, isFullscreen: fullscreen)
             let blockingError = !state.ready && !state.loadingPlayback && state.playbackIssue != nil
+            let activeControlsVisible=playerChrome.isVisible || pinsPlayerChrome
+            let showsIdleBottom=state.ready && bottomProgressBarMode.showsIdleHairline(
+                isFullscreen:fullscreen,isControlsContainerVisible:activeControlsVisible,
+                isLive:false,isAudioOnly:false,isScreenLocked:false,isCollapsedChrome:false,
+                isLayoutTransitioning:false,isPictureInPicture:false,hasDuration:state.nativeControlDuration != nil)
             let gestureOverlayBlocked = blockingError || state.loadingPlayback || state.editingSeek
-                || manualMenu || speedPopover || volumePopover || presentedPlayerShelf != nil
-                || playerControlsHovered || playerTopControlsHovered || playerMorePopover
+                || manualMenu || speedPopover || volumePopover || subtitlePopover || presentedPlayerShelf != nil || playerMorePopover
+            // Hover is not a hard interruption after a native picture press.
+            // Initial admission still hit-tests the actual native surface.
             ZStack(alignment: .bottom) {
                 // One persistent black canvas, one centered native host. The controller
                 // floats over its picture instead of reserving a white external row.
@@ -2171,6 +2739,13 @@ struct BrowserWindow: View {
                     MacNativePlayerView(model: state, overlayBlocked: gestureOverlayBlocked,
                         onPointerActivity: { playerChrome.activity() })
                         .aspectRatio(state.currentDetail?.dimension?.aspectRatio ?? 16/9, contentMode: .fit)
+                        .overlay {
+                            if state.subtitleContextIsCurrent{
+                                SharedVideoSubtitleCueOverlay(cueState:state.subtitleStore.cueState,
+                                    controlsVisible:playerChrome.isVisible || pinsPlayerChrome,
+                                    isFullscreen:fullscreen,extraControlsClearance:presentedPlayerShelf != nil ? 104:0)
+                            }
+                        }
 #else
                     VideoPlayer(player: state.player)
                         .aspectRatio(state.currentDetail?.dimension?.aspectRatio ?? 16/9, contentMode: .fit)
@@ -2197,6 +2772,10 @@ struct BrowserWindow: View {
                                 .font(.caption.weight(.semibold))
                             Text(PlayerSpeedBoostPolicy.formattedRateTitle(state.speedBoostRate))
                                 .font(.caption.monospacedDigit().weight(.semibold))
+                            if state.speedBoostPhase == .boosting {
+                                Text(state.isSpeedBoostLockHighlighted ? "松开锁定" : "左右调速 · 上下锁定")
+                                    .font(.caption2).foregroundStyle(.white.opacity(0.85))
+                            }
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
@@ -2221,7 +2800,7 @@ struct BrowserWindow: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                             .padding(8)
                     }
-                } else if playerChrome.isVisible || pinsPlayerChrome {
+                } else if activeControlsVisible && !idleBottomDragging {
                     transportRow(metrics: metrics)
                         .frame(maxWidth: metrics.maxTransportChromeWidth ?? .infinity)
                         .padding(.horizontal, min(metrics.horizontalEdgeInset, fullscreen ? 32 : 20))
@@ -2251,6 +2830,8 @@ struct BrowserWindow: View {
                             .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
                             .transition(.opacity)
                     }
+                } else if idleBottomDragging || showsIdleBottom {
+                    idleBottomProgressBar(fullscreen:fullscreen)
                 }
 #else
                 MacPlayerGlassIcon(symbol: state.isPlayerFullscreen ? "arrow.down.right.and.arrow.up.left" :
@@ -2263,6 +2844,7 @@ struct BrowserWindow: View {
 #endif
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
+            .environment(\.playerChapterStops,state.chapterTimeline?.stops ?? [])
             .clipShape(RoundedRectangle(cornerRadius: radius))
             .onContinuousHover { phase in
                 if case .active = phase { playerChrome.activity() }
@@ -2274,7 +2856,8 @@ struct BrowserWindow: View {
             .onChange(of: playerShelfAvailability) { _, available in
                 if let playerShelf, !available.contains(playerShelf) { self.playerShelf = nil }
             }
-            .onChange(of: fullscreen) { _, _ in playerChrome.activity() }
+            .onChange(of: fullscreen) { _, _ in playerShelf = nil; playerChrome.activity() }
+            .onChange(of:subtitlePreference){_,_ in state.subtitlePreferenceDidChange()}
             .onAppear { playerChrome.activity(); playerChrome.setPinned(pinsPlayerChrome) }
             .onDisappear {
                 playerControlsHovered = false; playerTopControlsHovered = false; playerMorePopover = false; manualMenu=false; choices=[]; speedPopover = false; volumePopover = false; playerShelf = nil
@@ -2313,6 +2896,42 @@ struct BrowserWindow: View {
             }
         }
     }
+    private func idleBottomProgressBar(fullscreen:Bool) -> some View {
+        let mediaID=state.generation
+        let owns={state.generation==mediaID && state.ready}
+        return PlayerBottomEdgeIdleProgressBar(clock:state,canSeek:state.ready && state.nativeControlDuration != nil,
+            isFullscreen:fullscreen,onScrubStart:{progress in
+                guard owns(),let scope=state.seekUndoScope else{return}
+                idleBottomScope=scope
+                state.seekUndo.begin(time:state.position,scope:scope)
+                state.editingSeek=true
+                state.sliderValue=progress*state.duration
+            },onScrubChanged:{progress in
+                guard owns(),state.editingSeek,let scope=idleBottomScope,scope==state.seekUndoScope else{return}
+                state.sliderValue=progress*state.duration
+            },onScrubEnded:{progress in
+                guard owns(),state.editingSeek else{idleBottomScope=nil;return}
+                state.editingSeek=false
+                guard let scope=idleBottomScope,scope==state.seekUndoScope else{
+                    idleBottomScope=nil;state.seekUndo.cancel();return
+                }
+                idleBottomScope=nil
+                state.seekUndo.commit(progress:progress,duration:state.duration,scope:scope)
+                state.seekAbsolute(progress*state.duration)
+                playerChrome.activity()
+            },onScrubCancelled:{
+                guard state.generation==mediaID else{return}
+                idleBottomScope=nil
+                state.editingSeek=false
+                state.seekUndo.cancel()
+            },onDraggingChanged:{dragging in
+                guard state.generation==mediaID else{return}
+                idleBottomDragging=dragging
+            })
+            .environment(\.playerProtectsLandscapeBottomProgress,true)
+            .environment(\.colorScheme,.dark)
+            .onDisappear{idleBottomScope=nil;idleBottomDragging=false}
+    }
     private func transportRow(metrics:PlayerNativeControlMetrics) -> some View {
         let attempt = state.generation
         let isCurrent = { state.generation == attempt && state.ready }
@@ -2322,13 +2941,21 @@ struct BrowserWindow: View {
             isDanmakuEnabled: false, showsDanmakuButton: false, canToggleFullscreen: true,
             isFullscreenActive: state.isPlayerFullscreen,
             controlsLeadingAccessory: sections.isEmpty ? nil : AnyView(
-                PlayerNativeShelfTabs(availableSections: sections, selection: presentedPlayerShelf, chapterTitle: nil,
+                PlayerNativeShelfTabs(availableSections: sections, selection: presentedPlayerShelf,
+                    chapterTitle: state.chapterTimeline?.current(at:state.position)?.title,
                     showsCards: presentedPlayerShelf != nil, onSelect: { selection in
                         speedPopover = false; volumePopover = false; playerMorePopover = false
-                        playerShelf = playerShelf == selection ? nil : selection; playerChrome.activity()
-                    }, onClose: { playerShelf = nil })
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                            playerShelf = playerShelf == selection ? nil : selection
+                        }; playerChrome.activity()
+                    }, onClose: { withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) { playerShelf = nil } })
             ),
             controlsAccessory: AnyView(HStack(spacing: metrics.controlSpacing) {
+                if state.subtitleContextIsCurrent{
+                    MacSubtitleSelector(store:state.subtitleStore,metrics:metrics,isPresented:$subtitlePopover,
+                        onOpen:{manualMenu=false;speedPopover=false;volumePopover=false;playerMorePopover=false},
+                        onSelect:{ state.selectSubtitle(lan:$0) })
+                }
                 if let current = state.currentManualChoice {
                     PlayerNativeSelectorPill(metrics:metrics) {
                         Button {
@@ -2363,6 +2990,7 @@ struct BrowserWindow: View {
                     }.buttonStyle(.plain)
                 }
                     .accessibilityLabel("播放倍速").help("播放倍速").disabled(!state.ready)
+                    .help("在画面按住 0.2 秒临时倍速；左右调速，上下锁定，松开恢复")
                     .popover(isPresented: $speedPopover, arrowEdge: .bottom) {
                         let rates = Array(Set([0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, state.speed])).sorted()
                         Picker("播放倍速", selection: Binding(get: { state.speed }, set: { state.setSpeed($0); speedPopover = false })) {
@@ -2402,7 +3030,11 @@ struct BrowserWindow: View {
                 guard isCurrent(), state.seekUndoScope != nil, !state.editingSeek else { return }
                 state.seekAbsolute(progress * state.duration); playerChrome.activity()
             }, onSeekUndoVisibilityChanged: { playerChrome.setSeekUndoHold($0) }))
-            .environment(\.playerControlsBottomAccessory, presentedPlayerShelf.map { AnyView(desktopShelfContent($0)) })
+            .environment(\.playerControlsBottomAccessory, presentedPlayerShelf.map { section in
+                AnyView(desktopShelfContent(section).transition(reduceMotion ? .identity : .offset(y: 104).combined(with: .opacity)))
+            })
+            .environment(\.playerShelfHidesOtherTransportActions, state.isPlayerFullscreen && presentedPlayerShelf != nil)
+            .environment(\.playerShelfDisablesProgress, state.isPlayerFullscreen && presentedPlayerShelf != nil)
             .environment(\.playerControlsLeadingAccessoryYieldsWidth, true)
             .overlay(alignment:.top) {
                 if let issue=state.manualVariantIssue { Text("切换未执行："+issue).font(.caption).foregroundStyle(.white)
@@ -2417,7 +3049,8 @@ struct BrowserWindow: View {
         guard state.current != nil, let detail = state.currentDetail else { return [] }
         var sections: [VideoDetailFullscreenShelfSection] = [.info]
         if state.related.contains(where: { $0.id != state.current?.id }) { sections.append(.watching) }
-        if !MacEpisodeListSelection.multiPageItems(from: detail.pages).isEmpty ||
+        if state.chapterTimeline?.chapters.isEmpty == false { sections.append(.chapters) }
+        if detail.pgcEpisodes.count > 1 || !MacEpisodeListSelection.multiPageItems(from: detail.pages).isEmpty ||
             (detail.ugcSeason.map { MacEpisodeListSelection.playableCollectionEntries(from: $0).count } ?? 0) > 1 {
             sections.append(.episodes)
         }
@@ -2427,7 +3060,8 @@ struct BrowserWindow: View {
         if let movie = state.current, let detail = state.currentDetail {
             let model = VideoItem(bvid: movie.bvid, aid: detail.aid, title: detail.title ?? movie.title, pic: movie.pic,
                 desc: detail.desc, duration: movie.duration, pubdate: nil, owner: detail.owner, stat: detail.stat,
-                cid: detail.cid, pages: detail.pages, dimension: detail.dimension, ugcSeason: detail.ugcSeason)
+                cid: detail.cid, pages: detail.pages, dimension: detail.dimension,
+                pgcSeasonID: movie.pgcSeasonID, pgcEpisodeID: movie.pgcEpisodeID, ugcSeason: detail.ugcSeason)
             let items = detail.ugcSeason.map { MacEpisodeListSelection.playableCollectionEntries(from: $0).map(\.item) } ?? []
             let next = Array(state.related.filter { $0.id != movie.id }.prefix(12)).map {
                 VideoItem(bvid: $0.bvid, aid: $0.aid, title: $0.title, pic: $0.pic, desc: nil, duration: $0.duration,
@@ -2435,18 +3069,37 @@ struct BrowserWindow: View {
             }
             PlayerNativeShelfCards(selection: section, detail: model, selectedCID: state.currentCID,
                 pages: MacEpisodeListSelection.multiPageItems(from: detail.pages), seasonItems: items,
-                nextItems: next, height: 94, onComments: {
+                nextItems: next, pgcItems: detail.pgcEpisodes, height: 94, onComments: {
                     playerShelf = nil; state.exitPlayerFullscreen(); state.setPanel(.comments)
                 }, onPage: { page in
                     playerShelf = nil
                     if page.cid != state.currentCID { state.open(movie, preferredCID: page.cid, preservingPlayerFullscreen: true) }
                 }, onSeasonEpisode: { entry in
                     playerShelf = nil
-                    if entry.bvid != movie.bvid { state.open(Movie(entry), preservingPlayerFullscreen: true) }
+                    if entry.bvid != movie.bvid || (entry.isPGCEpisode && entry.pgcEpisodeID != movie.pgcEpisodeID) {
+                        state.open(Movie(entry), preservingPlayerFullscreen: true)
+                    }
                 }, onRelated: { entry in
                     playerShelf = nil
                     if let nextMovie = state.related.first(where: { $0.id == entry.bvid }) { state.open(nextMovie, preservingPlayerFullscreen: true) }
-                }, chapters: { EmptyView() }, artwork: { raw, avatar in
+                }, chapters: {
+                    if let timeline=state.chapterTimeline {
+                        let mediaID=state.generation
+                        ForEach(timeline.chapters){ chapter in
+                            PlayerNativeShelfChapterCard(chapter:chapter,
+                                isCurrent:timeline.current(at:state.position)?.id==chapter.id,
+                                height:94,showsThumbnail:false,action:{
+                                    guard state.generation==mediaID,state.ready,let current=state.chapterTimeline,
+                                          current.cid==timeline.cid,let progress=current.progress(for:chapter),
+                                          let scope=state.seekUndoScope else{return}
+                                    state.seekUndo.begin(time:state.position,scope:scope)
+                                    state.seekUndo.commit(progress:progress,duration:current.duration,scope:scope)
+                                    state.seekAbsolute(progress*current.duration)
+                                    playerShelf=nil;playerChrome.activity()
+                                },thumbnail:{EmptyView()})
+                        }
+                    }
+                }, artwork: { raw, avatar in
                     let url = raw.flatMap { URL(string: $0.normalizedBiliURL()) }.flatMap { $0.scheme == "https" ? $0 : nil }
                     MacPublicMediaImage(url: url, pixelLimit: avatar ? 160 : 320) { phase in
                         if let image = phase.image { image.resizable().scaledToFill() }
@@ -2486,7 +3139,20 @@ struct BrowserWindow: View {
         }
     }
     var detail: some View {
-        MacPlayerDetailLayout(fullscreen: state.isPlayerFullscreen, tab: detailTab,
+        let navigationActivation = state.generation
+        return MacPlayerDetailLayout(fullscreen: state.isPlayerFullscreen, tab: detailTab,
+            navigationActivationID: navigationActivation,
+            allowsBackSwipe: (state.current != nil || state.fileTitle != nil) && !state.isPlayerFullscreen
+                && !state.editingSeek && state.gesturePreviewSeconds == nil && state.speedBoostPhase != .boosting
+                && !manualMenu && !speedPopover && !volumePopover && !playerMorePopover
+                && !collectionPopover && !episodesPopover && presentedPlayerShelf == nil,
+            onBackSwipe: {
+                // A native swipe animation can complete just before SwiftUI
+                // rebinds the monitor. Revalidate the actual route owner here.
+                guard state.generation == navigationActivation, !state.isPlayerFullscreen,
+                    state.current != nil || state.fileTitle != nil else { return }
+                state.close()
+            },
             player: { fullscreen in playerPane(fullscreen: fullscreen) },
             overview: { split in overviewPane(split: split) },
             comments: { split in commentsPane(split: split) })
@@ -2651,7 +3317,7 @@ struct BrowserWindow: View {
                                 episodeBVID: entry.item.bvid,currentBVID: currentMovie.bvid))
                     }) { bvid in
                         if let entry=entries.first(where: {$0.item.bvid == bvid}) { state.open(Movie(entry.item),userTap:true) }
-                    }
+                    }.background { MacBackSwipeExcludedRegion().allowsHitTesting(false) }
                 }
                 .accessibilityIdentifier("ui.mac.player.collection")
             }
@@ -2727,6 +3393,7 @@ struct BrowserWindow: View {
                     SharedVideoSelectionRailItem(id: page.cid,title: MacEpisodeListSelection.pageTitle(page),
                         isSelected: MacEpisodeListSelection.isPageSelected(pageCID: page.cid,currentCID: state.currentCID))
                 }) { cid in state.open(movie,preferredCID:cid) }
+                    .background { MacBackSwipeExcludedRegion().allowsHitTesting(false) }
             }
             .accessibilityIdentifier("ui.mac.player.episodes")
         }
@@ -2857,6 +3524,7 @@ struct MacNativePlayerView:NSViewRepresentable {
                 position: model.position,
                 duration: model.duration,
                 surfaceWidth: view.bounds.width,
+                surfaceHeight: view.bounds.height,
                 isPlaying: model.ready && !model.playbackPaused,
                 isLiveStream: false,
                 isTerminated: !model.ready,
@@ -2901,7 +3569,7 @@ private struct MacStartupIntentButtonStyle:ButtonStyle{
 }
 struct DesktopFeedCard:View{
     let movie:Movie
-    @AppStorage(VideoCoverDurationBadgeSettings.storageKey) private var showsDuration = true
+    @AppStorage(VideoCoverDurationBadgeSettings.storageKey) private var showsDuration = VideoCoverDurationBadgeSettings.defaultIsEnabled
     @AppStorage(VideoCoverStatsSettings.storageKey) private var showsCoverStats = false
     private var typography = MacReadingTypography()
     static func count(_ value:Int)->String{value>=10000 ? String(format:"%.1f万",Double(value)/10000):String(value)}
@@ -2933,7 +3601,7 @@ private struct MovieCover:View {
     }
     var body:some View{
         Color.secondary.opacity(0.1).aspectRatio(ratio.ratio,contentMode:.fit).overlay {
-            if let url {AsyncImage(url:url){phase in
+            if let url {MacPublicMediaImage(url:url,pixelLimit:1920){phase in
                 if let image=phase.image {image.resizable().scaledToFill()} else {Color.clear}
             }}
         }.overlay { if dimsCover && colorScheme == .dark { Color.black.opacity(0.16).allowsHitTesting(false) } }
@@ -3268,5 +3936,42 @@ private struct MacSettingsWindow: View {
     var body: some View {
         MacPreferencesPane(accountLibrary: false, state: nil)
             .frame(minWidth: 620, idealWidth: 840, minHeight: 420, idealHeight: 560)
+    }
+}
+
+
+private struct MacSubtitleSelector:View {
+    @ObservedObject var store:VideoDetailSubtitleStore
+    let metrics:PlayerNativeControlMetrics
+    @Binding var isPresented:Bool
+    let onOpen:()->Void
+    let onSelect:(String?)->Void
+    @ViewBuilder var body:some View{
+        if store.hasTracks{
+            PlayerNativeGlassIconButton(systemName:store.selectedLan==nil ? "captions.bubble":"captions.bubble.fill",
+                accessibilityLabel:"字幕",accessibilityIdentifier:"ui.player.subtitle.toggle",metrics:metrics){
+                    onOpen();isPresented.toggle()
+                }.onDisappear{isPresented=false}.popover(isPresented:$isPresented,arrowEdge:.bottom){
+                    VStack(alignment:.leading,spacing:6){
+                        Button{onSelect(nil);isPresented=false} label:{
+                            HStack{Text("关闭");Spacer();if store.selectedLan==nil{Image(systemName:"checkmark")}}
+                        }.accessibilityIdentifier("ui.player.subtitle.track.off")
+                        ForEach(store.tracks){track in
+                            Button{onSelect(track.lan);isPresented=false} label:{
+                                HStack{
+                                    Text(track.lanDoc)
+                                    if track.isAI{Text("AI").foregroundStyle(.secondary)}
+                                    Spacer()
+                                    if store.selectedLan==track.lan{Image(systemName:"checkmark")}
+                                }
+                            }.accessibilityIdentifier("ui.player.subtitle.track."+track.lan)
+                        }
+                        if let error=store.loadErrorMessage{
+                            Text(error).foregroundStyle(.secondary).font(.caption)
+                            if let selected=store.selectedLan{Button("重试"){onSelect(selected)}}
+                        }
+                    }.padding(12).frame(minWidth:210)
+                }
+        }
     }
 }

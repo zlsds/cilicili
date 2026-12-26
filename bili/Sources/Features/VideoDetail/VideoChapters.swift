@@ -4,66 +4,6 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
-/// Official segments belong to one part (cid), not the video's page list or SponsorBlock.
-@MainActor final class VideoChapterStore: ObservableObject {
-    private var cid: Int?
-    @Published private var chapters: [VideoChapterTimeline.Chapter] = []
-
-    func reset() {
-        cid = nil
-        if !chapters.isEmpty { chapters = [] }
-    }
-
-    func replace(with points: [VideoViewPoint], forCID cid: Int) {
-        self.cid = cid
-        var starts = Set<TimeInterval>()
-        chapters = points.compactMap { point -> VideoChapterTimeline.Chapter? in
-            guard point.type == 2, point.from.isFinite, point.to.isFinite,
-                point.from >= 0, point.to > point.from, point.from < Double(Int.max)
-            else { return nil }
-            let title = point.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !title.isEmpty, starts.insert(point.from).inserted else { return nil }
-            return .init(start: point.from, end: point.to, title: title)
-        }.sorted { $0.start < $1.start }
-    }
-
-    func timeline(forCID currentCID: Int?, duration: TimeInterval?) -> VideoChapterTimeline? {
-        guard let cid, cid == currentCID, let duration, duration.isFinite, duration > 0,
-            let first = chapters.first, first.start < duration
-        else { return nil }
-        // Bilibili rounds chapter endpoints to whole seconds, e.g. 670 for a 669.482 s video.
-        var visible: [VideoChapterTimeline.Chapter] = []
-        for (index, chapter) in chapters.enumerated() {
-            guard chapter.start < duration else { break }
-            let nextStart = index + 1 < chapters.count ? chapters[index + 1].start : duration
-            visible.append(.init(start: chapter.start, end: min(chapter.end, nextStart, duration), title: chapter.title))
-        }
-        return VideoChapterTimeline(cid: cid, chapters: visible, duration: duration)
-    }
-}
-
-nonisolated struct VideoChapterTimeline: Sendable {
-    nonisolated struct Chapter: Identifiable, Equatable, Sendable {
-        let start, end: TimeInterval
-        let title: String
-        var id: TimeInterval { start }
-    }
-    let cid: Int
-    let chapters: [Chapter]
-    let duration: TimeInterval
-    var stops: [Double] { chapters.compactMap { $0.start > 0 ? $0.start / duration : nil } }
-
-    func current(at time: TimeInterval) -> Chapter? {
-        chapters.last { $0.start <= time && (time < $0.end || (time == duration && $0.end == duration)) }
-    }
-
-    func progress(for chapter: Chapter) -> Double? {
-        guard chapters.contains(where: { $0.start == chapter.start && $0.title == chapter.title }),
-            chapter.start < duration else { return nil }
-        return chapter.start / duration
-    }
-}
-
 nonisolated struct VideoChapterSplitLayout: Equatable {
     let canvasSize: CGSize
     let playerWidth, panelWidth: CGFloat

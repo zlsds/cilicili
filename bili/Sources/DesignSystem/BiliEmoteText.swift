@@ -23,7 +23,7 @@ nonisolated struct BiliEmotePreviewItem: Identifiable, Hashable, Sendable {
 
 extension EnvironmentValues {
     @Entry var commentTimestampJumpContext: CommentTimestampJumpContext? = nil
-    @Entry var commentBodyCollapseLineLimit: Int = 6
+    @Entry var commentBodyCollapseLineLimit: Int = CommentBodyDisplayPreference.defaultLineLimit
     @Entry var commentEmoteTapHandler: ((BiliEmotePreviewItem) -> Void)? = nil
     @Entry var isOffscreenCommentHeightMeasurement = false
 }
@@ -379,7 +379,7 @@ struct BiliEmoteText: View {
             ?? UIFont.preferredFont(forTextStyle: emoteSize <= 18 ? .caption1 : .subheadline)
         let resolvedEmote = typographyRole.map { emoteSize * resolvedFont.pointSize / $0.pointSize } ?? emoteSize
         let resolvedLineLimit = lineLimit
-            ?? ((onExpand != nil && commentBodyCollapseLineLimit > 0) ? commentBodyCollapseLineLimit : nil)
+            ?? CommentBodyDisplayPreference.collapsedLineLimit(commentBodyCollapseLineLimit, canExpand: onExpand != nil)
         let rawText = plainText ?? content?.message ?? ""
         let hasContentEmotes = !(content?.emotes.isEmpty ?? true)
         let hasInlineEmotes = !inlineEmotes.isEmpty

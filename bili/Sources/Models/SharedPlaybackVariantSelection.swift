@@ -9,7 +9,8 @@ nonisolated enum SharedPlaybackVariantSelection {
         hint: MPVDeclaredAutoHostHint = .none, scope: PlaybackCDNRouteHealthScope,
         avoidedAudioHosts: Set<String> = [], liveHealthyUPOSRescueHosts: [String] = [],
         health: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
-        isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork) -> [PlayVariant] {
+        isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+        declaredNetwork: SharedDeclaredPlaybackNetworkSelection? = nil) -> [PlayVariant] {
         if usesDeclaredAutomaticMPV {
             return MPVDeclaredAutoVariantBuilder.playVariants(from: data, hint: hint, scope: scope,
                 codecPreference: codecPreference, requiresHardwareDecode: requiresHardwareDecode,
@@ -18,7 +19,8 @@ nonisolated enum SharedPlaybackVariantSelection {
                 isCellularNetwork: isCellularNetwork)
         }
         return data.playVariants(cdnPreference: cdnPreference, codecPreference: codecPreference,
-            requiresHardwareDecode: requiresHardwareDecode, prefersBackupAudioURL: prefersBackupAudioURL)
+            requiresHardwareDecode: requiresHardwareDecode, prefersBackupAudioURL: prefersBackupAudioURL,
+            declaredNetwork: declaredNetwork, isCellularNetwork: isCellularNetwork)
     }
     static func preferredDefaultVariant(in variants: [PlayVariant], requestedQuality: Int?,
         shouldPreferEfficientVideo: Bool) -> PlayVariant? {

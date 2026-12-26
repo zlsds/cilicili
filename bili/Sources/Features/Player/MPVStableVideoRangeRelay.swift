@@ -706,24 +706,32 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         return (clean + pcdn).first
     }
 
-    /// A narrowly scoped shortcut for a completed, policy-rejected redirect whose
-    /// only remaining unverified direct option is PCDN/MCDN. The caller must also
-    /// establish an eligible, declared clean alternative of the same quality.
+    /// Same-quality clean alternative is eligible only after an authoritative
+    /// redirect rejection has removed all clean choices. An unverified MCDN
+    /// may be skipped; if no declared candidate remains, the same policy applies.
     static let redirectMCDNTrapReason = "disallowedRedirectMCDNOnlyCleanAlternative"
     static func shouldSkipRedirectMCDNTrap(
-        primaryURL: URL, directURL: URL, approvedURLs: [URL],
+        primaryURL: URL, directURL: URL?, approvedURLs: [URL],
         evidence: [URL: RelayStartCandidateEvidence], excludedURLs: Set<URL>,
         isAutomaticSelection: Bool, hasSameQualityCleanAlternative: Bool
     ) -> Bool {
-        guard isAutomaticSelection, hasSameQualityCleanAlternative,
+        guard isAutomaticSelection, hasSameQualityCleanAlternative, approvedURLs.contains(primaryURL),
               let rejected = evidence[primaryURL],
               rejected.disposition == .confirmedUnplayable, rejected.reason == "disallowedRedirect",
-              rejected.statusCode.map({ [301, 302, 303, 307, 308].contains($0) }) == true,
-              directURL.isPCDNOrMCDNURL, approvedURLs.contains(directURL),
-              evidence[directURL]?.disposition != .confirmedPlayable,
-              evidence[directURL]?.disposition != .validatorIncompatible,
-              evidence[directURL]?.disposition != .confirmedUnplayable,
-              !excludedURLs.contains(directURL) else { return false }
+              rejected.statusCode.map({ [301, 302, 303, 307, 308].contains($0) }) == true
+        else { return false }
+        if let directURL {
+            guard directURL.isPCDNOrMCDNURL, approvedURLs.contains(directURL),
+                  evidence[directURL]?.disposition != .confirmedPlayable,
+                  evidence[directURL]?.disposition != .validatorIncompatible,
+                  evidence[directURL]?.disposition != .confirmedUnplayable,
+                  !excludedURLs.contains(directURL) else { return false }
+        } else {
+            // A nil supplied by a caller is not proof of exhaustion by itself.
+            guard selectDirectFallbackURL(primaryURL: primaryURL, approvedURLs: approvedURLs,
+                evidence: evidence, excludedURLs: excludedURLs, isAutomaticSelection: isAutomaticSelection) == nil
+            else { return false }
+        }
         return !approvedURLs.contains { url in
             url != primaryURL && !url.isPCDNOrMCDNURL && !excludedURLs.contains(url)
                 && evidence[url]?.disposition != .confirmedUnplayable

@@ -1044,25 +1044,26 @@ extension BiliAPIClient {
     }
     nonisolated func cloudHistoryReadRequest() -> CloudHistoryReadRequest? {
         let settings = libraryStore.threadSafeRequestSettings()
-        guard !settings.incognitoModeEnabled else { return nil }
-        let credentials = sessionStore.threadSafeCredentialSnapshot(
-            for: .historyRead, multiAccountEnabled: settings.multiAccountEnabled)
-        guard credentials.isLoggedIn, credentials.isPurposeEnabled, let mid = credentials.accountMID, mid > 0 else {
-            return nil
-        }
-        return CloudHistoryReadRequest(
-            identity: .init(accountMID: mid, credentialVersion: credentials.version,
-                privacyGeneration: settings.cloudHistoryPrivacyGeneration,
-                multiAccountEnabled: settings.multiAccountEnabled),
-            cookieHeader: credentials.cookieHeader)
+        let scope=sessionStore.requestAccountScope(for:.historyRead,multiAccountEnabled:settings.multiAccountEnabled,
+            guestModeEnabled:settings.guestModeEnabled)
+        return CloudHistoryReadRequest.make(scope:scope,privacyGeneration:settings.cloudHistoryPrivacyGeneration,
+            incognito:settings.incognitoModeEnabled)
     }
     func fetchVideoHistoryProgress(aid: Int, request: CloudHistoryReadRequest) async throws -> VideoHistoryProgress {
-        guard !Task.isCancelled, cloudHistoryReadRequest()?.identity == request.identity else {
-            throw CancellationError()
+        let fence:@Sendable () throws->Void = {[self] in
+            try Task.checkCancellation()
+            guard cloudHistoryReadRequest()==request else{throw CancellationError()}
         }
-        return try await getPayload(path: "/x/v2/history", query: ["aid": String(aid), "type": "3"],
-            referer: "https://www.bilibili.com/video/av\(aid)", cookieHeader: request.cookieHeader,
-            cachePolicy: .reloadIgnoringLocalCacheData)
+        try fence()
+        let urlRequest=try await makeRequest(base:baseURL,path:"/x/v2/history",query:["aid":String(aid),"type":"3"],
+            referer:"https://www.bilibili.com/video/av\(aid)",cookieHeader:request.cookieHeader,
+            cachePolicy:.reloadIgnoringLocalCacheData)
+        let (bytes,response)=try await data(for:urlRequest,beforeStart:fence)
+        try fence()
+        if let http=response as? HTTPURLResponse,http.statusCode != 200 {
+            throw BiliAPIError.api(code:http.statusCode,message:nil)
+        }
+        return try JSONDecoder.bili.decode(BiliResponse<VideoHistoryProgress>.self,from:bytes).unwrap()
     }
     func fetchAccountWatchLater() async throws -> [AccountVideoEntry] {
         let snapshot = await requestSnapshot(purpose: .historyRead)

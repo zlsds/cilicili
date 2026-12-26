@@ -23,6 +23,7 @@
     "MacClient/Sources/CiliciliMac/MPVSharedCommands.swift": "bili/Sources/Features/Player/MPVSharedCommands.swift",
     "MacClient/Sources/CiliciliMac/MPVStableVideoRangeRelay.swift": "bili/Sources/Features/Player/MPVStableVideoRangeRelay.swift",
     "MacClient/Sources/CiliciliMac/PlaybackCDNPreference.swift": "bili/Sources/Models/PlaybackCDNPreference.swift",
+    "MacClient/Sources/CiliciliMac/PlaybackCDNProbeService.swift": "bili/Sources/Services/PlaybackCDNProbeService.swift",
     "MacClient/Sources/CiliciliMac/PlaybackCDNProbeIsolation.swift": "bili/Sources/Services/PlaybackCDNProbeIsolation.swift",
     "MacClient/Sources/CiliciliMac/PlaybackCDNRouteHealth.swift": "bili/Sources/Services/PlaybackCDNRouteHealth.swift",
     "MacClient/Sources/CiliciliMac/PlayerSurfaceSharedGesturePolicy.swift": "bili/Sources/Features/Player/PlayerSurfaceSharedGesturePolicy.swift",
@@ -49,10 +50,13 @@
     "MacClient/Sources/CiliciliMac/SharedRelatedVideoBroker.swift": "bili/Sources/Utilities/SharedRelatedVideoBroker.swift",
     "MacClient/Sources/CiliciliMac/SharedAccountLibrary.swift": "bili/Sources/Models/SharedAccountLibrary.swift",
     "MacClient/Sources/CiliciliMac/SharedBiliImageTransport.swift": "bili/Sources/Utilities/SharedBiliImageTransport.swift",
+    "MacClient/Sources/CiliciliMac/SharedResourceCacheLimitPolicy.swift": "bili/Sources/Utilities/SharedResourceCacheLimitPolicy.swift",
     "MacClient/Sources/CiliciliMac/SharedSettingsHierarchy.swift": "bili/Sources/DesignSystem/SharedSettingsHierarchy.swift",
     "MacClient/Sources/CiliciliMac/SharedVideoSelectionRail.swift": "bili/Sources/DesignSystem/SharedVideoSelectionRail.swift",
     "MacClient/Sources/CiliciliMac/SharedTypographySemantics.swift": "bili/Sources/DesignSystem/SharedTypographySemantics.swift",
-    "MacClient/Sources/CiliciliMac/SharedVideoRangeCache.swift": "bili/Sources/Utilities/SharedVideoRangeCache.swift"
+    "MacClient/Sources/CiliciliMac/SharedVideoRangeCache.swift": "bili/Sources/Utilities/SharedVideoRangeCache.swift",
+    "MacClient/Sources/CiliciliMac/SharedVideoSupplemental.swift": "bili/Sources/Models/SharedVideoSupplemental.swift",
+    "MacClient/Sources/CiliciliMac/SharedBiliReadTransport.swift": "bili/Sources/Utilities/SharedBiliReadTransport.swift"
   },
   "native_adapter_allowlist": {
     "MacAudioRefreshRecovery.swift": "macOS one-shot exact-representation audio refresh adapter: exact failed-URL exclusion, single fresh budget and manual CDN snapshot guard over shared refresh policy",
@@ -65,6 +69,7 @@
     "MacPreferencesPane.swift": "macOS settings and read-only account library pane consuming shared settings hierarchy and account library models",
     "MacRedirectTrapRecovery.swift": "macOS early redirect MCDN trap recovery adapter using shared policy and route selection",
     "MacRenditionManifest.swift": "native rendition-menu adapter over server-declared DASH and shared mobile candidate/route/audio admission; does not own playback ranking",
+    "MacResourceCacheCenter.swift": "native cache-owner dispatch over shared resource limit and aggregate qualified startup diagnostics; no persistent relay or API URLCache",
     "MacStartupDiagnostics.swift": "Mac startup diagnostic logging helper",
     "MacVideoComments.swift": "macOS comment row, list, thread and editor using shared sort and reply pagination models",
     "MacVideoDetailActions.swift": "macOS video heading and interactions using shared interaction and typography models",
@@ -75,7 +80,9 @@
     "Catalog.swift": "Independent request/endpoint, stream selection, recommendation and startup cache implementation.",
     "Desktop.swift": "Independent feed/detail/preload/fallback orchestration mixed with UI.",
     "MacMPVBackend.swift": "Platform output mixed with playback/recovery/state policy; not yet an output-only adapter.",
-    "MacDynamicCreatorRail.swift": "Mac-specific following-directory loading and presentation around shared endpoint parameters, account identity and pagination."
+    "MacDynamicCreatorRail.swift": "Mac-specific following-directory loading and presentation around shared endpoint parameters, account identity and pagination.",
+    "MacDynamicComments.swift": "Independent comment loading, reply pagination and mutation orchestration; shared presentation is not shared service parity.",
+    "MacFeedPreloadPlanner.swift": "Independent viewport speculative ranking, admission and telemetry/WBI cache glue; shared broker is not shared preload runtime parity."
   },
   "required_unified_behaviors": [
     "stream request/quality/codec selection",

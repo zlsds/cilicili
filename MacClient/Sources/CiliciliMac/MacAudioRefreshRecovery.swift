@@ -13,7 +13,7 @@ extension MacDeclaredPlaybackPlan {
             audioProbePrefixBytes: audioProbePrefixBytes, requiresHardwareDecode: requiresHardwareDecode,
             variant: variant, redirectTrapContext: nil, manualManifest: manualManifest,
             audioCompatibilityFallbackStreamIDs: audioCompatibilityFallbackStreamIDs.filter { !excluded.contains($0.key) },
-            audioContinuitySettings:audioContinuitySettings)
+            audioContinuitySettings:audioContinuitySettings,networkSelection:networkSelection,streamSource:streamSource)
     }
 
     var usesAudioCompatibilityFallback: Bool { !audioCompatibilityFallbackStreamIDs.isEmpty }
@@ -35,7 +35,7 @@ extension MacDeclaredPlaybackPlan {
             audioProbePrefixBytes:precheck,requiresHardwareDecode:requiresHardwareDecode,variant:replacement,
             redirectTrapContext:nil,manualManifest:manualManifest,
             audioCompatibilityFallbackStreamIDs:compatibility ? Dictionary(uniqueKeysWithValues:runnable.map{($0,id)}):[:],
-            audioContinuitySettings:continuity)
+            audioContinuitySettings:continuity,networkSelection:networkSelection,streamSource:streamSource)
     }
 
 }
@@ -73,20 +73,7 @@ nonisolated struct MacObservedAudioSpec: Equatable,Sendable {
 }
 
 /// One in-memory snapshot. No signed URL or custom-host value enters diagnostics.
-nonisolated struct MacAudioRecoveryCDNConfiguration: Equatable, Sendable {
-    let mode: String
-    let customHost: String?
-    let protocolFamily: String
-
-    static func current(defaults: UserDefaults = .standard) -> Self {
-        .init(mode: defaults.string(forKey: "cc.bili.playback.cdnPreference.v1") ?? PlaybackCDNPreference.automatic.rawValue,
-              customHost: defaults.string(forKey: PlaybackCDNPreference.customHostStorageKey),
-              protocolFamily: defaults.string(forKey: "cc.bili.playback.networkAddressFamilyPreference.v1") ?? PlaybackNetworkAddressFamilyPreference.automatic.rawValue)
-    }
-
-    var isAutomatic: Bool { mode == PlaybackCDNPreference.automatic.rawValue }
-    func permits(_ actual: Self) -> Bool { isAutomatic && self == actual }
-}
+typealias MacAudioRecoveryCDNConfiguration = SharedDeclaredPlaybackNetworkSelection
 
 /// Same-session video-only rendition change. Snapshot the actual audio-affecting
 /// settings; never persist the signed URL or use this evidence for another owner.
@@ -94,10 +81,11 @@ nonisolated struct MacAudioContinuitySettings:Equatable,Sendable {
     let cdn:MacAudioRecoveryCDNConfiguration
     let backup,cellular,requiresHardwareDecode:Bool
     let codecPolicy:String
+    let streamSource:PlaybackStreamSourcePreference
     static func current()->Self {
         .init(cdn:.current(),backup:PlaybackAudioURLPolicy.stored(),
             cellular:CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
-            requiresHardwareDecode:PlaybackHardwareDecodePolicy.stored(),codecPolicy:VideoCodecPreference.stored().rawValue)
+            requiresHardwareDecode:PlaybackHardwareDecodePolicy.stored(),codecPolicy:VideoCodecPreference.stored().rawValue,streamSource:.stored())
     }
     func matchesCurrent()->Bool { cdn.isAutomatic && self == Self.current() }
 }
@@ -116,7 +104,7 @@ nonisolated struct MacAudioContinuityReceipt:Equatable,Sendable {
 
     init?(plan:MacDeclaredPlaybackPlan,url:URL,mediaID:UUID,nativeAttempt:UUID,bvid:String,cid:Int){
         let settings=MacAudioContinuitySettings.current()
-        guard plan.usesAudioCompatibilityFallback,plan.scope.isCurrent(),!plan.scope.isUnknown,settings.cdn.isAutomatic,
+        guard plan.usesAudioCompatibilityFallback,plan.scope.isCurrent(),!plan.scope.isUnknown,settings.cdn.isAutomatic,plan.streamSource==settings.streamSource,
             let stream=plan.variant.audioStream,stream.id != nil,plan.audioCandidates.contains(url),
             let source=plan.manualManifest,source.bvid==bvid,source.cid==cid,
             source.backup==settings.backup,source.cellular==settings.cellular,
@@ -136,7 +124,7 @@ nonisolated struct MacAudioContinuityReceipt:Equatable,Sendable {
     }
     func matchesContext(plan:MacDeclaredPlaybackPlan,bvid:String,cid:Int)->Bool {
         self.bvid==bvid && self.cid==cid && credentialVersion==plan.credentialVersion && accountMID==plan.accountMID
-            && scope==plan.scope && scope.isCurrent() && settings.matchesCurrent()
+            && scope==plan.scope && scope.isCurrent() && settings.matchesCurrent() && plan.streamSource==settings.streamSource
             && plan.usesAudioCompatibilityFallback && plan.audioCandidates.contains(url)
             && plan.variant.audioStream.map{MPVAudioCompatibilityPolicy.sameSpec($0,stream)}==true
             && plan.manualManifest?.bvid==bvid && plan.manualManifest?.cid==cid

@@ -428,12 +428,14 @@ struct PlayerPlaybackProgressContext {
 @MainActor final class PlayerPlaybackProgressCoordinator: ObservableObject {
     private let logger = Logger(subsystem: "cc.bili", category: "PlaybackProgress")
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
-    private var progressSaveTask, backgroundTaskEndTask: Task<Void, Never>?
+    private let historyProgressLane = SharedPlaybackHistoryProgressLane()
+    private var backgroundTaskEndTask: Task<Void, Never>?
     private var backgroundTaskGeneration = 0
     func saveProgress(_ time: TimeInterval, context: PlayerPlaybackProgressContext) {
-        guard !context.libraryStore.incognitoModeEnabled else { return }
-        let minimumProgress = TimeInterval(context.libraryStore.playbackHistorySyncThresholdSeconds)
-        guard time.isFinite, time >= minimumProgress, let historyVideo = context.historyVideo else { return }
+        guard BiliSharedHistoryPolicy.isEligible(progress: time,
+            threshold: context.libraryStore.playbackHistorySyncThresholdSeconds,
+            incognito: context.libraryStore.incognitoModeEnabled),
+            let historyVideo = context.historyVideo else { return }
         let bvid = historyVideo.bvid.trimmingCharacters(in: .whitespacesAndNewlines)
         let aid = historyVideo.aid
         guard aid != nil || !bvid.isEmpty else {
@@ -459,12 +461,15 @@ struct PlayerPlaybackProgressContext {
         let pgcSeasonID = historyVideo.pgcSeasonID
         let pgcEpisodeID = historyVideo.pgcEpisodeID
         let logger = self.logger
-        progressSaveTask?.cancel()
-        progressSaveTask = Task.detached(priority: .utility) {
+        guard let owner = api.playbackHistoryWriteOwner() else { historyProgressLane.cancel(); return }
+        let report = SharedPlaybackHistoryReport(aid: aid, cid: cid, progress: time, duration: duration, bvid: bvid,
+            pgcSeasonID: pgcSeasonID, pgcEpisodeID: pgcEpisodeID)
+        // The existing playback-clock throttle already owns the periodic cadence.
+        // This lane deduplicates the exact sample and owns the one latest task.
+        historyProgressLane.submit(report, owner: owner,
+            threshold: context.libraryStore.playbackHistorySyncThresholdSeconds, force: true) { report, owner in
             do {
-                try await api.reportVideoHistory(
-                    aid: aid, cid: cid, progress: time, duration: duration, bvid: bvid,
-                    pgcSeasonID: pgcSeasonID, pgcEpisodeID: pgcEpisodeID)
+                try await api.reportVideoHistory(report, owner: owner)
             } catch is CancellationError { return } catch {
                 logger.error(
                     "progressReport failed aid=\(aid ?? 0, privacy: .public) time=\(Int(time), privacy: .public) error=\(error.localizedDescription, privacy: .public)"
@@ -495,7 +500,6 @@ struct PlayerPlaybackProgressContext {
         backgroundTaskID = .invalid
     }
     deinit {
-        progressSaveTask?.cancel()
         backgroundTaskEndTask?.cancel()
         if backgroundTaskID != .invalid {
             let id = backgroundTaskID
@@ -513,7 +517,7 @@ struct PlayerPlaybackProgressContext {
         guard self.clock !== clock else { return }
         cancellable?.cancel()
         self.clock = clock
-        cancellable = clock.$currentTime.throttle(for: .seconds(5), scheduler: RunLoop.main, latest: true).sink {
+        cancellable = clock.$currentTime.throttle(for: .seconds(BiliSharedHistoryPolicy.reportInterval), scheduler: RunLoop.main, latest: true).sink {
             [weak self] time in self?.report?(time)
         }
     }

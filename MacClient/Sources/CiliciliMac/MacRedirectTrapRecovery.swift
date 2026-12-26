@@ -6,6 +6,7 @@ struct MacRedirectTrapContext: Sendable {
     let data: PlayURLData
     let codec: VideoCodecPreference
     let isCellularNetwork: Bool
+    var probeEvidence: SharedPlaybackCDNLiveProbeOwner.Evidence = .empty
     let createdAt = Date()
 }
 
@@ -17,16 +18,14 @@ extension MacDeclaredPlaybackPlan {
         now: Date = Date(),
         currentScope: PlaybackCDNRouteHealthScope = .current(),
         currentCodec: VideoCodecPreference = .stored(),
-        isAutomaticSelection: Bool = (UserDefaults.standard.string(forKey: "cc.bili.playback.cdnPreference.v1")
-            ?? PlaybackCDNPreference.automatic.rawValue) == PlaybackCDNPreference.automatic.rawValue
+        isAutomaticSelection: Bool = SharedDeclaredPlaybackNetworkSelection.current().isAutomatic
     ) -> MacDeclaredPlaybackPlan? {
         guard let context = redirectTrapContext, scope == currentScope, !scope.isUnknown,
               now.timeIntervalSince(context.createdAt) >= 0,
               now.timeIntervalSince(context.createdAt) <= 30,
               context.codec == currentCodec,
-              // Desktop 1108 has no manual CDN route UI. Do not introduce a
-              // shortcut if an existing/manual stored preference is non-auto.
-              isAutomaticSelection,
+              // A manual signed route must never be replaced by automatic recovery.
+              isAutomaticSelection, networkSelection.isAutomatic,
               variant.dynamicRange == .sdr, expectsExternalAudio,
               variant.audioURL != nil, !audioCandidates.isEmpty || !knownFailedAudioCandidates.isEmpty
         else { return nil }
@@ -37,8 +36,8 @@ extension MacDeclaredPlaybackPlan {
         ) {
             { stream in
                 MPVDeclaredAutoRoutePlan.resolve(primary: URL(string: stream.baseURL), backups: stream.backupPlayURLs,
-                    requestedPreference: .automatic, hint: .none, scope: scope,
-                    healthSummary: health, isCellularNetwork: context.isCellularNetwork).primaryURL
+                    requestedPreference: .automatic, hint: context.probeEvidence.hint, scope: scope,
+                    liveFailedHosts: context.probeEvidence.failedHosts, healthSummary: health, isCellularNetwork: context.isCellularNetwork).primaryURL
             }
         }.first
         guard let alternate = HLSVideoRenditionSelection.codecFallbackVariant(startupVariant: variant, rendition: rendition),
@@ -54,8 +53,8 @@ extension MacDeclaredPlaybackPlan {
         let summary = health(host, scope)
         guard !summary.isDegraded, summary.recentFailures == 0 else { return nil }
         let route = MPVDeclaredAutoRoutePlan.resolve(primary: URL(string: stream.baseURL), backups: stream.backupPlayURLs,
-            requestedPreference: .automatic, hint: .none, scope: scope,
-            healthSummary: health, isCellularNetwork: context.isCellularNetwork)
+            requestedPreference: .automatic, hint: context.probeEvidence.hint, scope: scope,
+            liveFailedHosts: context.probeEvidence.failedHosts, healthSummary: health, isCellularNetwork: context.isCellularNetwork)
         guard route.orderedURLs.contains(url) else { return nil }
         let candidates = ([url] + route.orderedURLs).removingDuplicates().filter(BiliDeclaredMediaPolicy.acceptsRelay)
         guard candidates.first == url else { return nil }
@@ -64,6 +63,7 @@ extension MacDeclaredPlaybackPlan {
             videoCandidates: Array(candidates.prefix(3)), audioCandidates: audioCandidates,
             knownFailedAudioCandidates: knownFailedAudioCandidates, audioProbePrefixBytes: audioProbePrefixBytes,
             requiresHardwareDecode: requiresHardwareDecode, variant: alternate, redirectTrapContext: nil,
-            manualManifest: manualManifest)
+            manualManifest: manualManifest,audioCompatibilityFallbackStreamIDs:audioCompatibilityFallbackStreamIDs,
+            audioContinuitySettings:audioContinuitySettings,networkSelection:networkSelection,streamSource:streamSource)
     }
 }

@@ -61,18 +61,29 @@ struct MineView: View {
             let showsRail = layout != nil || route == nil
             HStack(spacing: 0) {
                 if showsRail {
-                    content(viewModel, accountMessageViewModel: accountMessageViewModel,
-                        routeAction: layout != nil ? { next in
-                            isSearchFocused.wrappedValue = false
-                            holder.selectedWideRoute = next
-                        } : nil)
-                        .environment(\.mineSplitPaneHorizontalInset, layout?.railInset)
-                        .environment(\.mineWideSelectedRoute, layout != nil ? route : nil)
-                        .frame(width: layout?.railWidth ?? proxy.size.width,
-                            height: proxy.size.height, alignment: .topLeading)
-                        .clipped()
-                        .rootFloatingFeedTitle(AppTab.mine.title, state: titleState,
-                            accessibilityID: "mine.feed.title", isEnabled: isRootTabContent)
+                    VStack(alignment: .leading, spacing: 0) {
+                        // The iPad rail owns its title and its scrolling content. The
+                        // whole-window floating feed title is for the phone, not a split pane.
+                        Text(AppTab.mine.title).font(.title2.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, (layout?.railInset ?? 16) + 12)
+                            .padding(.top, 8).padding(.bottom, 10)
+                            .accessibilityIdentifier("mine.feed.title")
+                            .accessibilityAddTraits(.isHeader)
+                        content(viewModel, accountMessageViewModel: accountMessageViewModel,
+                            routeAction: layout != nil ? { next in
+                                isSearchFocused.wrappedValue = false
+                                holder.selectedWideRoute = next
+                            } : nil, tracksFloatingTitle: false)
+                            .environment(\.mineSplitPaneHorizontalInset, layout?.railInset ?? 16)
+                            .environment(\.mineWideSelectedRoute, layout != nil ? route : nil)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    }
+                    .background(Color(uiColor: .systemGroupedBackground))
+                    .frame(width: layout?.railWidth ?? proxy.size.width,
+                        height: proxy.size.height, alignment: .topLeading)
+                    .clipped()
                 }
                 if layout != nil { Divider().frame(width: MineSplitPaneLayout.dividerWidth) }
                 if let route {
@@ -95,6 +106,8 @@ struct MineView: View {
                         RootMineNavigationDestination(route: route, holder: holder, libraryStore: dependencies.libraryStore,
                             sessionStore: sessionStore, api: dependencies.api, embedded: true)
                             .environment(\.mineSplitPaneHorizontalInset, layout?.detailInset ?? 16)
+                            // A RootTab reselect belongs to the left list, not its detail.
+                            .environment(\.rootTabScrollRequest, nil)
                     }.id(route)
                         .frame(width: layout?.detailWidth ?? proxy.size.width,
                             height: proxy.size.height, alignment: .topLeading)
@@ -109,13 +122,13 @@ struct MineView: View {
 
     @ViewBuilder private func content(
         _ viewModel: MineViewModel, accountMessageViewModel: AccountMessageCenterViewModel,
-        routeAction: ((MineOverlayRoute) -> Void)? = nil
+        routeAction: ((MineOverlayRoute) -> Void)? = nil, tracksFloatingTitle: Bool = true
     ) -> some View {
         MineContentView(
             viewModel: viewModel, accountMessageViewModel: accountMessageViewModel, sessionStore: sessionStore,
             libraryStore: dependencies.libraryStore, onQRCodeLogin: { loginSheet = .qrCode },
             onSMSLogin: { loginSheet = .sms }, onWebLogin: { loginSheet = .web }, onOpenRoute: routeAction ?? onOpenRoute,
-            searchText: $searchText, isSearchFocused: isSearchFocused, titleState: titleState
+            searchText: $searchText, isSearchFocused: isSearchFocused, titleState: tracksFloatingTitle ? titleState : nil
         ).task(
             id: MineAccountRefreshTaskID(
                 mainCredentialVersion: sessionStore.playbackCredentialVersion,
@@ -238,6 +251,7 @@ nonisolated struct MineSplitPaneLayout: Equatable, Sendable {
 
 extension EnvironmentValues {
     @Entry var mineWideSelectedRoute: MineOverlayRoute? = nil
+    @Entry var isEmbeddedMineRoot: Bool = false
 }
 
 nonisolated enum MinePresentationPolicy {
@@ -875,7 +889,7 @@ private struct MineSettingsSection: View {
             MineOverlayNavigationButton(route: route(for: entry)) {
                 onOpenRoute(route(for: entry))
             } label: {
-                if horizontalSizeClass == .regular && mineSplitPaneHorizontalInset == nil {
+                if horizontalSizeClass == .regular || mineSplitPaneHorizontalInset != nil {
                     CiliSettingsEntryLabel(entry: entry, subtitle: summary(for: entry))
                         .frame(minHeight: 44, alignment: .leading)
                 } else {

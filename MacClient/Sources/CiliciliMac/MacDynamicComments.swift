@@ -99,19 +99,17 @@ struct MacDynamicCommentSubject: Identifiable {
                 }
             }
             do {
-                let result = try await self.catalog.commentsPage(target: self.context.target, sort: sort,
-                    cursor: requestedCursor ?? "", expectedAuth: self.context.auth)
+                let existing = append ? self.comments : []
+                let result = try await self.catalog.commentBatch(target: self.context.target, sort: sort,
+                    cursor: requestedCursor, existingIDs: Set(existing.map(\.id)), expectedAuth: self.context.auth)
                 try Task.checkCancellation()
                 guard self.requestGate.isCurrent(id), self.isCurrent, self.selectedCommentSort == sort else { return }
-                let existing = append ? self.comments : []
-                var seen = Set(existing.map(\.id))
-                let added = result.items.filter { seen.insert($0.id).inserted }
-                self.comments = existing + added
+                self.comments = existing + result.items
                 if !append { self.commentInputDisabled = result.inputDisabled; self.commentsClosed = false }
-                let next = result.nextOffset
-                self.cursor = (!added.isEmpty && next != requestedCursor) ? next : nil
+                self.cursor = result.next
                 self.canLoadMoreComments = self.cursor != nil
                 self.fetched = true
+                if result.needsContinue { self.commentsIssue = "暂未加载到更多评论，轻点继续" }
             } catch {
                 guard !Task.isCancelled, self.requestGate.isCurrent(id), self.isCurrent else { return }
                 if case BiliAPIError.api(code: 12002, message: let message) = error {
@@ -129,11 +127,14 @@ struct MacDynamicCommentSubject: Identifiable {
             embeddedReplyCount: row.replies.count, visibleReplyCount: row.rcount ?? row.replies.count,
             threshold: threshold) else { return }
         let generation = previewGeneration, sort = selectedCommentSort
+        let replySort = CommentSort.readDefaultReply()
         previewHydrator.enqueue(rootID: row.id) { [weak self] in
-            guard let self, self.isCurrent, !Task.isCancelled, self.previewGeneration == generation else { return }
+            guard let self, self.isCurrent, !Task.isCancelled, self.previewGeneration == generation,
+                CommentSort.readDefaultReply() == replySort else { return }
             guard let result = try? await self.catalog.commentReplies(target: self.context.target, rootID: row.id,
-                page: 1, expectedAuth: self.context.auth), !Task.isCancelled, self.isCurrent,
+                page: 1, sort: replySort, expectedAuth: self.context.auth), !Task.isCancelled, self.isCurrent,
                 self.previewGeneration == generation, self.selectedCommentSort == sort,
+                CommentSort.readDefaultReply() == replySort,
                 let index = self.comments.firstIndex(where: { $0.id == row.id }) else { return }
             var seen = Set<Int>()
             let children = (result.replies ?? []).filter { $0.id != row.id && seen.insert($0.id).inserted }

@@ -11,6 +11,11 @@ enum PlaybackCDNProbeRefreshPolicy: String, CaseIterable, Identifiable, Codable,
 
 enum PlaybackStreamSourcePreference: String, CaseIterable, Identifiable, Codable, Sendable {
     case web, app
+    nonisolated static let storageKey = "cc.bili.playback.streamSourcePreference.v1"
+    nonisolated static let defaultValue: Self = .app
+    nonisolated static func stored(in defaults: UserDefaults = .standard) -> Self {
+        defaults.string(forKey:storageKey).flatMap(Self.init(rawValue:)) ?? defaultValue
+    }
     nonisolated var id: String { rawValue }
     nonisolated var title: String { self == .web ? "网页端" : "App 端" }
     nonisolated var detail: String { self == .web ? "使用网页播放接口参数，兼容性最好。" : "使用移动端播放参数和移动端 User-Agent 请求播放源。" }
@@ -20,6 +25,11 @@ enum PlaybackStreamSourcePreference: String, CaseIterable, Identifiable, Codable
 
 enum HomeRecommendFeedSourcePreference: String, CaseIterable, Identifiable, Codable, Sendable {
     case web, app
+    nonisolated static let storageKey="cc.bili.home.recommendFeedSourcePreference.v1"
+    nonisolated static let defaultValue:Self = .app
+    nonisolated static func stored(defaults:UserDefaults = .standard)->Self {
+        defaults.string(forKey:storageKey).flatMap(Self.init(rawValue:)) ?? defaultValue
+    }
     nonisolated var id: String { rawValue }
     nonisolated var title: String { self == .web ? "网页端" : "App 端" }
     nonisolated var detail: String { self == .web ? "使用网页推荐接口，稳定且兼容性最好。" : "使用移动端推荐接口，更接近官方 App 推荐流。" }
@@ -263,7 +273,7 @@ enum PlaybackCDNPreference: String, CaseIterable, Identifiable, Codable, Sendabl
         }
         return orderedPCDN
     }
-    nonisolated private static func cleanBackupURLs(primary: URL?, backups: [URL]) -> [URL] {
+    nonisolated fileprivate static func cleanBackupURLs(primary: URL?, backups: [URL], allowHostRewrite: Bool = true) -> [URL] {
         let uniqueBackups = backups.removingDuplicates()
         let primaryList = [primary].compactMap { $0 }
         let backupFirst = (uniqueBackups + primaryList).removingDuplicates()
@@ -273,7 +283,7 @@ enum PlaybackCDNPreference: String, CaseIterable, Identifiable, Codable, Sendabl
             + primaryList.filter { !$0.isCleanBiliMirrorURL && !$0.isPCDNOrMCDNURL }
         ).removingDuplicates()
         if !nonPCDN.isEmpty { return (nonPCDN + backupFirst).removingDuplicates() }
-        if let fallbackHost = Self.ali.host, let rescued = pcdnRescueURL(from: backupFirst,
+        if allowHostRewrite, let fallbackHost = Self.ali.host, let rescued = pcdnRescueURL(from: backupFirst,
             fallbackHost: fallbackHost) {
             return ([rescued] + backupFirst).removingDuplicates()
         }
@@ -316,6 +326,75 @@ enum PlaybackCDNPreference: String, CaseIterable, Identifiable, Codable, Sendabl
             } else if url.isUPGCXCodeURL { upgcxcodeFallback = upgcxcodeFallback ?? url }
         }
         return upgcxcodeFallback?.rewritingHost(fallbackHost) ?? mcdnResource?.proxiedTFURL
+    }
+}
+
+/// One immutable network selection for startup/cache/recovery ownership.
+/// Manual MPV selection never manufactures a signed route or promotes a foreign host.
+nonisolated struct SharedDeclaredPlaybackNetworkSelection: Hashable, Sendable {
+    static let storageKey = "cc.bili.playback.cdnPreference.v1"
+    static let protocolStorageKey = "cc.bili.playback.networkAddressFamilyPreference.v1"
+    static let automatic = Self(mode: PlaybackCDNPreference.automatic.rawValue,
+        customHost: nil, protocolFamily: PlaybackNetworkAddressFamilyPreference.automatic.rawValue)
+
+    let mode: String
+    let customHost: String?
+    let protocolFamily: String
+
+    static func current(defaults: UserDefaults = .standard) -> Self {
+        let preference = defaults.string(forKey: storageKey)
+            .flatMap(PlaybackCDNPreference.init(rawValue:)) ?? .automatic
+        let family = defaults.string(forKey: protocolStorageKey)
+            .flatMap(PlaybackNetworkAddressFamilyPreference.init(rawValue:)) ?? .automatic
+        return Self(mode: preference.rawValue,
+            customHost: preference == .custom
+                ? PlaybackCDNPreference.normalizedCustomHost(defaults.string(forKey: PlaybackCDNPreference.customHostStorageKey)) : nil,
+            protocolFamily: family.rawValue)
+    }
+
+    static func supportsMacSelection(_ preference: PlaybackCDNPreference) -> Bool {
+        switch preference {
+        case .automatic, .baseURL, .backupURL: return true
+        case .custom: return false // No custom-host editor/backend parity in this milestone.
+        default:
+            guard let host = preference.host, let url = URL(string: "https://" + host) else { return false }
+            return BiliDeclaredMediaPolicy.acceptsRelay(url)
+        }
+    }
+
+    var preference: PlaybackCDNPreference { PlaybackCDNPreference(rawValue: mode) ?? .automatic }
+    var isAutomatic: Bool { preference == .automatic }
+    func permits(_ actual: Self) -> Bool { isAutomatic && self == actual }
+
+    /// Intentionally the current shared relay allowlist, not the legacy manual URL
+    /// host-rewrite path. The address-family setting only scopes probe evidence;
+    /// it does not alter URLSession/mpv's negotiated transport.
+    func declaredManualURL(primary: URL?, backups: [URL], prefersBackup: Bool = false,
+                           isCellularNetwork: Bool) -> URL? {
+        guard !isAutomatic else { return nil }
+        let raw = BiliDeclaredMediaPolicy.candidates(primary: primary, backups: backups)
+            .filter(BiliDeclaredMediaPolicy.acceptsRelay)
+        let uniqueBackups = backups.removingDuplicates().filter(BiliDeclaredMediaPolicy.acceptsRelay)
+        let ordered: [URL]
+        // The mobile backup-audio setting explicitly decouples audio from a
+        // manually selected video CDN. It still chooses only a declared URL.
+        let effectivePreference: PlaybackCDNPreference = prefersBackup ? .backupURL : preference
+        switch effectivePreference {
+        case .automatic: return nil
+        case .baseURL, .backupURL:
+            if effectivePreference == .backupURL {
+                // Reuse the existing clean-backup tiers, excluding host rewriting.
+                ordered = PlaybackCDNPreference.cleanBackupURLs(primary: primary.flatMap {
+                    BiliDeclaredMediaPolicy.acceptsRelay($0) ? $0 : nil
+                }, backups: uniqueBackups, allowHostRewrite: false)
+            } else { ordered = raw }
+        default:
+            let host = effectivePreference == .custom ? customHost : effectivePreference.host
+            guard let host else { return nil }
+            ordered = raw.filter { $0.host?.lowercased() == host }
+        }
+        return CellularBiliTrafficCompatibility.prioritizedURLs(ordered,
+            isCellularNetwork: isCellularNetwork).first
     }
 }
 

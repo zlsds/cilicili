@@ -241,9 +241,13 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
         }
     }
 
+    private var isSurfaceAvailableForCapturedInput: Bool {
+        window?.isKeyWindow == true && window?.attachedSheet == nil
+            && !isHiddenOrHasHiddenAncestor && alphaValue > 0.01
+    }
+
     private func isSurfaceHitEligible(windowPoint: NSPoint) -> Bool {
-        guard let window, window.isKeyWindow, window.attachedSheet == nil,
-            !isHiddenOrHasHiddenAncestor, alphaValue > 0.01 else { return false }
+        guard let window, isSurfaceAvailableForCapturedInput else { return false }
         let local = convert(windowPoint, from: nil)
         guard bounds.contains(local) else { return false }
         if let contentView = window.contentView {
@@ -255,9 +259,12 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
         return true
     }
 
-    private func resolvedGestureContext(windowPoint: NSPoint) -> MacPlayerGestureContext? {
+    private func resolvedGestureContext(windowPoint: NSPoint, continuingPress: Bool = false) -> MacPlayerGestureContext? {
         guard let base = gestureContextProvider?() else { return nil }
-        let hitEligible = isSurfaceHitEligible(windowPoint: windowPoint)
+        // Once the native press has captured a valid picture, crossing a control
+        // or the view boundary while dragging must not cancel tier/lock adjustment.
+        let hitEligible = continuingPress ? isSurfaceAvailableForCapturedInput
+            : isSurfaceHitEligible(windowPoint: windowPoint)
         return MacPlayerGestureContext(
             activationID: base.activationID,
             scope: base.scope,
@@ -269,6 +276,7 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
             position: base.position,
             duration: base.duration,
             surfaceWidth: bounds.width,
+            surfaceHeight: bounds.height,
             isPlaying: base.isPlaying,
             isLiveStream: base.isLiveStream,
             isTerminated: base.isTerminated,
@@ -309,7 +317,7 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
             let windowPoint = convert(local, to: nil)
             guard let context = resolvedGestureContext(windowPoint: windowPoint),
                 context.acceptsSurfaceInput, context.scope.isReady, !context.isTerminated,
-                PlayerSpeedBoostPolicy.allowsGestureStart(at: local.x, containerWidth: bounds.width)
+                bounds.contains(local)
             else { return false }
             return PlayerSpeedBoostPolicy.rejectionReason(
                 isTerminated: context.isTerminated, isLiveStream: context.isLiveStream,
@@ -325,7 +333,8 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
 
     @objc private func handlePress(_ recognizer: NSPressGestureRecognizer) {
         let windowPoint = convert(recognizer.location(in: self), to: nil)
-        guard let context = resolvedGestureContext(windowPoint: windowPoint) else {
+        let continuing = gestureAdapter.isSpeedBoostActive && recognizer.state != .began
+        guard let context = resolvedGestureContext(windowPoint: windowPoint, continuingPress: continuing) else {
             resetGestures(reason: .systemInterrupted)
             return
         }

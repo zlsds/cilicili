@@ -151,6 +151,8 @@ nonisolated struct FullscreenShelfMotionState: Equatable {
     private(set) var displayedSection: VideoDetailFullscreenShelfSection?
     var controlsVisible: Bool { phase == .controls || phase == .controlsEntering }
     var controlsInteractive: Bool { phase == .controls }
+    var controlsLifted: Bool { !controlsVisible }
+    var tabsInteractive: Bool { phase == .controls || phase == .shelf }
     var shelfVisible: Bool { phase == .shelfEntering || phase == .shelf }
     var shelfInteractive: Bool { phase == .shelf }
     var isActive: Bool { phase != .controls }
@@ -204,6 +206,7 @@ struct BiliPlayerControlsOverlayLayer: View {
     let playbackControls: AnyView
     let fullscreenSupplementalShelf: AnyView?
     let fullscreenShelfMotion: FullscreenShelfMotionState
+    let fullscreenShelfLift: CGFloat
     let idleBottomProgressBar: AnyView?
     let showsIdleBottomProgressBar: Bool
     let usesFullscreenSafeArea, usesEdgeToEdgeBottomProgress, allowsProgressOnlyOverlay: Bool
@@ -215,11 +218,13 @@ struct BiliPlayerControlsOverlayLayer: View {
         usesEdgeToEdgeBottomProgress: Bool = false, scrubState: PlayerScrubChromeState? = nil,
         allowsProgressOnlyOverlay: Bool = true, fullscreenSafeAreaOverride: EdgeInsets? = nil,
         idleBottomProgressBar: AnyView? = nil, showsIdleBottomProgressBar: Bool = false,
-        fullscreenSupplementalShelf: AnyView? = nil, fullscreenShelfMotion: FullscreenShelfMotionState = .init()) {
+        fullscreenSupplementalShelf: AnyView? = nil, fullscreenShelfMotion: FullscreenShelfMotionState = .init(),
+        fullscreenShelfLift: CGFloat = 0) {
         self.state = state
         self.playbackControls = playbackControls
         self.fullscreenSupplementalShelf = fullscreenSupplementalShelf
         self.fullscreenShelfMotion = fullscreenShelfMotion
+        self.fullscreenShelfLift = fullscreenShelfLift
         self.idleBottomProgressBar = idleBottomProgressBar
         self.showsIdleBottomProgressBar = showsIdleBottomProgressBar
         self.usesFullscreenSafeArea = usesFullscreenSafeArea
@@ -257,7 +262,7 @@ struct BiliPlayerControlsOverlayLayer: View {
         let topChromeTransition: AnyTransition = reduceMotion ? .identity : Self.topChromeSlideTransition
         let bottomControlsTransition: AnyTransition = reduceMotion ? .identity : Self.bottomControlsSlideTransition
         let shelfTransition: AnyTransition = reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity)
-        let shelfControlsOffset: CGFloat = !reduceMotion && !fullscreenShelfMotion.controlsVisible ? -20 : 0
+        let shelfControlsOffset: CGFloat = fullscreenShelfMotion.controlsLifted ? -fullscreenShelfLift : 0
         ZStack(alignment: .bottom) {
             Group {
                 if isEdgeScrimEnabled, presentation.showsAuxiliaryChrome {
@@ -299,11 +304,13 @@ struct BiliPlayerControlsOverlayLayer: View {
                 }.environment(\.playerProtectsLandscapeBottomProgress, protectsLandscapeProgress)
                     .environment(\.playerScrubProgressOnlyActive, presentation.isProgressOnlyScrubbing)
                     .environment(\.playerShowsControlButtonRow, presentation.showsControlButtonRow)
-                    .opacity(fullscreenShelfMotion.controlsVisible ? presentation.playbackControlsContainerOpacity : 0)
+                    .environment(\.playerShelfHidesOtherTransportActions, fullscreenShelfMotion.controlsLifted)
+                    .environment(\.playerShelfDisablesProgress, !fullscreenShelfMotion.controlsInteractive)
+                    .opacity(presentation.playbackControlsContainerOpacity)
                     .offset(y: bottomGlideOffset + shelfControlsOffset)
                     .allowsHitTesting(presentation.playbackControlsContainerAllowsHitTesting
-                        && fullscreenShelfMotion.controlsInteractive)
-                    .accessibilityHidden(!fullscreenShelfMotion.controlsInteractive)
+                        && fullscreenShelfMotion.tabsInteractive)
+                    .accessibilityHidden(!fullscreenShelfMotion.tabsInteractive)
                     .transition(bottomControlsTransition).zIndex(7)
             }
             if presentation.showsAuxiliaryChrome, fullscreenShelfMotion.shelfVisible, let fullscreenSupplementalShelf {

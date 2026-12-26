@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-enum PlayerHorizontalSeekSensitivity {
+nonisolated enum PlayerHorizontalSeekSensitivity {
     static func secondsPerFullWidth(duration: TimeInterval?) -> TimeInterval {
         guard let duration, duration.isFinite, duration > 0 else { return 90 }
         return seekSpan(forDuration: duration, containerWidth: 1)
@@ -24,38 +24,69 @@ enum PlayerHorizontalSeekSensitivity {
         }
         return min(s, max(1, span.rounded(.down)))
     }
-    static func effectiveSecondsPerFullWidth(duration: TimeInterval?, horizontalVelocity: CGFloat) -> TimeInterval {
+    static func effectiveSecondsPerFullWidth(duration: TimeInterval?, widthsPerSecond: CGFloat) -> TimeInterval {
         let base = secondsPerFullWidth(duration: duration)
-        guard horizontalVelocity.isFinite else { return base }
-        // Slow drags are linear. Fast drags smoothly reach at most twice the
-        // duration-aware span. Above six minutes of base span, no boost is added.
-        let t = Double(min(max((abs(horizontalVelocity) - 180) / 820, 0), 1))
-        let cap = max(base, min(duration ?? 360, base * 2, 360))
+        guard widthsPerSecond.isFinite else { return base }
+        // Keep the established 400pt phone feel, independent of the viewport width.
+        // A fast drag is bounded by the clip, twice the normal span and a long-video cap.
+        let t = Double(min(max((abs(widthsPerSecond) - 0.45) / 2.05, 0), 1))
+        let clipLimit = duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 360
+        let longVideoCap = min(600, max(360, base * 1.5))
+        let cap = max(base, min(clipLimit, base * 2, longVideoCap))
         return base + (cap - base) * t * t * (3 - 2 * t)
     }
     static func progress(
         from baseProgress: Double, stepDX: CGFloat, width: CGFloat,
-        duration: TimeInterval, horizontalVelocity: CGFloat
+        duration: TimeInterval, widthsPerSecond: CGFloat
     ) -> Double {
+        let start = baseProgress.isFinite ? min(max(baseProgress, 0), 1) : 0
+        guard stepDX.isFinite, width.isFinite, width > 0, duration.isFinite, duration > 0 else {
+            return start
+        }
         let effectiveSeconds = effectiveSecondsPerFullWidth(
-            duration: duration, horizontalVelocity: horizontalVelocity)
-        return min(max(baseProgress + Double(stepDX / width) * effectiveSeconds / duration, 0), 1)
+            duration: duration, widthsPerSecond: widthsPerSecond)
+        return min(max(start + Double(stepDX / width) * effectiveSeconds / duration, 0), 1)
     }
 }
 
-/// A new filter per gesture: early or isolated velocity spikes cannot jump the playhead.
+/// One filter per picture drag. Both UIKit and AppKit supply signed point velocities;
+/// normalize before smoothing so equivalent relative motion has the same gain.
 nonisolated struct PlayerSeekVelocityFilter {
     private var timestamp: TimeInterval?
     private var velocity: CGFloat = 0
 
-    mutating func update(_ sample: CGFloat, at now: TimeInterval) -> CGFloat {
-        guard sample.isFinite, now.isFinite else { return velocity }
-        defer { timestamp = now }
-        guard let timestamp else { return 0 }
-        let elapsed = min(max(now - timestamp, 0), 0.25)
+    mutating func update(_ sample: CGFloat, stepDX: CGFloat, width: CGFloat, at now: TimeInterval) -> CGFloat {
+        guard sample.isFinite, stepDX.isFinite, width.isFinite, width > 0, now.isFinite else {
+            velocity = 0
+            return 0
+        }
+        guard let previous = timestamp else {
+            timestamp = now
+            return 0
+        }
+        guard now > previous else { return 0 }
+        timestamp = now
+        let elapsed = now - previous
+        // A pause, reversal or stale recognizer velocity must not amplify the correction.
+        guard elapsed <= 0.25, stepDX != 0, sample != 0,
+            sample.sign == stepDX.sign, velocity == 0 || velocity.sign == stepDX.sign else {
+            velocity = 0
+            return 0
+        }
         let weight = CGFloat(1 - exp(-elapsed / 0.08))
-        velocity += (min(max(sample, -1_000), 1_000) - velocity) * weight
+        let normalized = min(max(sample / width, -2.5), 2.5)
+        velocity += (normalized - velocity) * weight
         return velocity
+    }
+
+    mutating func progress(
+        from baseProgress: Double, stepDX: CGFloat, width: CGFloat,
+        duration: TimeInterval, horizontalVelocity: CGFloat, at now: TimeInterval
+    ) -> Double {
+        let normalized = update(horizontalVelocity, stepDX: stepDX, width: width, at: now)
+        return PlayerHorizontalSeekSensitivity.progress(
+            from: baseProgress, stepDX: stepDX, width: width, duration: duration,
+            widthsPerSecond: normalized)
     }
 }
 

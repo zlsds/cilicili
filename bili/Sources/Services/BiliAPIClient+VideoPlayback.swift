@@ -57,12 +57,6 @@ nonisolated final class StartupPlayURLWBIStageTracker: Sendable {
     var current: String { lock.withLock { $0 } }
 }
 
-nonisolated struct PiliPlusWebpageHedgeReadyState: Equatable, Sendable {
-    let elapsedMilliseconds: Int
-    let selectedQuality: Int?
-    let hasTarget: Bool
-}
-
 nonisolated struct VideoContentRequestContext: Sendable {
     let cookieHeader: String
     let guestModeCookieHeader: String?
@@ -79,174 +73,6 @@ nonisolated struct PlaybackAPIRequestContext: Sendable {
     let guestModeEnabled: Bool
     let playbackCredentialVersion: Int
     let isAccountPurposeEnabled: Bool
-}
-
-nonisolated struct VideoSubtitleTrack: Decodable, Sendable, Equatable, Identifiable {
-    let lan, lanDoc: String
-    let isAI: Bool
-    let subtitleURL, subtitleURLV2: String?
-    var id: String { lan }
-    enum CodingKeys: String, CodingKey {
-        case lan, type, lanDoc = "lan_doc", subtitleURL = "subtitle_url", subtitleURLV2 = "subtitle_url_v2"
-    }
-    init(lan: String, lanDoc: String? = nil, isAI: Bool = false, subtitleURL: String? = nil,
-        subtitleURLV2: String? = nil) {
-        self.lan = lan
-        self.lanDoc = lanDoc ?? lan
-        self.isAI = isAI
-        self.subtitleURL = subtitleURL
-        self.subtitleURLV2 = subtitleURLV2
-    }
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let lanVal: String = try c.req(.lan)
-        lan = lanVal
-        lanDoc = try c.opt(.lanDoc) ?? lanVal
-        isAI = (c.soft(.type) as Int?) == 1
-        subtitleURL = try c.opt(.subtitleURL)
-        subtitleURLV2 = try c.opt(.subtitleURLV2)
-    }
-}
-
-nonisolated struct VideoSubtitleCue: Decodable, Sendable, Equatable {
-    let from, to: Double
-    let content: String
-}
-
-nonisolated final class VideoSubtitleCueCache: @unchecked Sendable {
-    static let defaultTTL: TimeInterval = 15 * 60
-    static let defaultMaxEntries = 64
-    static let shared = VideoSubtitleCueCache()
-
-    private struct Entry {
-        let cues: [VideoSubtitleCue]
-        let storedAt: Date
-    }
-
-    private let lock = NSLock()
-    private let ttl: TimeInterval
-    private let maxEntries: Int
-    private let nowProvider: @Sendable () -> Date
-    private var entries: [String: Entry] = [:]
-
-    init(
-        ttl: TimeInterval = VideoSubtitleCueCache.defaultTTL,
-        maxEntries: Int = VideoSubtitleCueCache.defaultMaxEntries,
-        nowProvider: @escaping @Sendable () -> Date = Date.init
-    ) {
-        self.ttl = max(0, ttl)
-        self.maxEntries = max(1, maxEntries)
-        self.nowProvider = nowProvider
-    }
-
-    func cues(for canonicalURL: String, now: Date? = nil) -> [VideoSubtitleCue]? {
-        let current = now ?? nowProvider()
-        return lock.withLock {
-            guard let entry = entries[canonicalURL] else { return nil }
-            if current.timeIntervalSince(entry.storedAt) >= ttl {
-                entries.removeValue(forKey: canonicalURL)
-                return nil
-            }
-            return entry.cues
-        }
-    }
-
-    func store(_ cues: [VideoSubtitleCue], for canonicalURL: String, now: Date? = nil) {
-        let current = now ?? nowProvider()
-        lock.withLock {
-            purgeExpiredLocked(now: current)
-            entries[canonicalURL] = Entry(cues: cues, storedAt: current)
-            if entries.count > maxEntries {
-                let overflow = entries.count - maxEntries
-                let oldestKeys = entries.sorted { $0.value.storedAt < $1.value.storedAt }
-                    .prefix(overflow)
-                    .map(\.key)
-                for key in oldestKeys { entries.removeValue(forKey: key) }
-            }
-        }
-    }
-
-    func remove(for canonicalURL: String) {
-        lock.withLock { entries.removeValue(forKey: canonicalURL) }
-    }
-
-    func reset() {
-        lock.withLock { entries.removeAll() }
-    }
-
-    private func purgeExpiredLocked(now: Date) {
-        entries = entries.filter { now.timeIntervalSince($0.value.storedAt) < ttl }
-    }
-}
-
-nonisolated struct VideoSubtitleCueList: Decodable, Sendable, Equatable { let body: [VideoSubtitleCue]? }
-nonisolated struct VideoPlayerSubtitleInfo: Decodable, Sendable, Equatable { let subtitles: [VideoSubtitleTrack]? }
-nonisolated struct VideoPlayerDanmakuMaskInfo: Decodable, Sendable, Equatable {
-    let cid, plat, fps, time: Int?
-    let maskURL: String?
-    enum CodingKeys: String, CodingKey {
-        case cid, plat, fps, time
-        case maskURL = "mask_url"
-    }
-    var normalizedURL: URL? {
-        guard let raw = maskURL?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-        let absolute: String
-        if raw.hasPrefix("//") { absolute = "https:" + raw }
-        else if raw.hasPrefix("http://") { absolute = "https://" + raw.dropFirst("http://".count) }
-        else if raw.hasPrefix("https://") { absolute = raw }
-        else { absolute = "https://" + raw }
-        return URL(string: absolute)
-    }
-}
-nonisolated struct VideoViewPoint: Decodable, Sendable, Equatable {
-    let from, to: Double
-    let content: String
-    let type: Int?
-    enum CodingKeys: String, CodingKey { case from, to, content, type }
-    init(from: Double, to: Double, content: String, type: Int? = nil) {
-        self.from = from
-        self.to = to
-        self.content = content
-        self.type = type
-    }
-    init(from decoder: Decoder) throws {
-        // A broken view point must not discard the rest of the subtitle/mask payload.
-        guard let c = try? decoder.container(keyedBy: CodingKeys.self) else {
-            self.init(from: 0, to: 0, content: "")
-            return
-        }
-        func seconds(_ key: CodingKeys) -> Double? {
-            let value = (try? c.decode(Double.self, forKey: key))
-                ?? (try? c.decode(String.self, forKey: key)).flatMap(Double.init)
-            guard let value, value.isFinite, abs(value) < Double(Int.max) else { return nil }
-            return value
-        }
-        let type = (try? c.decode(Int.self, forKey: .type))
-            ?? (try? c.decode(String.self, forKey: .type)).flatMap(Int.init)
-        let start = seconds(.from)
-        self.init(from: start ?? 0, to: start == nil ? 0 : (seconds(.to) ?? 0),
-            content: (try? c.decode(String.self, forKey: .content)) ?? "", type: type)
-    }
-}
-nonisolated struct VideoPlayerSupplementalInfo: Sendable, Equatable {
-    let subtitles: [VideoSubtitleTrack]
-    let dmMask: VideoPlayerDanmakuMaskInfo?
-    let viewPoints: [VideoViewPoint]
-    init(subtitles: [VideoSubtitleTrack], dmMask: VideoPlayerDanmakuMaskInfo?, viewPoints: [VideoViewPoint] = []) {
-        self.subtitles = subtitles
-        self.dmMask = dmMask
-        self.viewPoints = viewPoints
-    }
-}
-nonisolated struct VideoPlayerSubtitlePayload: Decodable, Sendable, Equatable {
-    let subtitle: VideoPlayerSubtitleInfo?
-    let dmMask: VideoPlayerDanmakuMaskInfo?
-    let viewPoints: [VideoViewPoint]?
-    enum CodingKeys: String, CodingKey {
-        case subtitle
-        case dmMask = "dm_mask"
-        case viewPoints = "view_points"
-    }
 }
 
 private actor PendingPlayURLRequestStartGate {
@@ -267,184 +93,10 @@ private actor PendingPlayURLRequestStartGate {
     }
 }
 
-nonisolated private struct PiliPlusWBIQualityAttempt: Sendable {
-    let queryQuality: Int
-    let selectedQuality: Int?
-    let data: PlayURLData?
-    let elapsedMilliseconds: Double
-    let selectionElapsedMilliseconds: Double?
-    let responseDiagnostic: String?
-    let error: Error?
-    var isSuccessful: Bool { error == nil && data != nil && selectedQuality != nil }
-}
-
-private struct StartupPlayURLAttempt: Sendable {
-    let stage: String
-    let route: StartupPlayURLRoute?
-    let elapsedMilliseconds: Int?
-    let data: PlayURLData?
-    let error: Error?
-    let isAuthoritativePlayURLSource: Bool
-}
-
-struct StartupPlayURLRaceResult: Sendable {
-    let data: PlayURLData
-    let isVerifiedUnavailablePreferredFallback: Bool
-}
-
-nonisolated final class NonBlockingAsyncRaceQueue<Element: Sendable>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var tasks: [Task<Void, Never>] = []
-    private var buffered: [Element] = []
-    private var waiter: CheckedContinuation<Element?, Never>?
-    private var activeCount = 0
-    private var isClosed = false
-    func spawn(priority: TaskPriority = .userInitiated, _ operation: @escaping @Sendable () async -> Element) {
-        lock.lock()
-        guard !isClosed else {
-            lock.unlock()
-            return
-        }
-        activeCount += 1
-        lock.unlock()
-        let task = Task(priority: priority) { [weak self] in
-            let value = await operation()
-            self?.finishTask(producing: value)
-        }
-        lock.lock()
-        if isClosed {
-            lock.unlock()
-            task.cancel()
-            return
-        }
-        tasks.append(task)
-        lock.unlock()
-    }
-    func next() async -> Element? {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if !buffered.isEmpty {
-                let first = buffered.removeFirst()
-                lock.unlock()
-                continuation.resume(returning: first)
-                return
-            }
-            if isClosed || activeCount == 0 {
-                lock.unlock()
-                continuation.resume(returning: nil)
-                return
-            }
-            waiter = continuation
-            lock.unlock()
-        }
-    }
-    func finishAndCancelRemaining() {
-        let tasksToCancel: [Task<Void, Never>]
-        let pendingWaiter: CheckedContinuation<Element?, Never>?
-        lock.lock()
-        isClosed = true
-        tasksToCancel = tasks
-        tasks.removeAll()
-        buffered.removeAll()
-        pendingWaiter = waiter
-        waiter = nil
-        lock.unlock()
-        pendingWaiter?.resume(returning: nil)
-        for task in tasksToCancel { task.cancel() }
-    }
-    private func finishTask(producing value: Element) {
-        let pendingWaiter: CheckedContinuation<Element?, Never>?
-        lock.lock()
-        activeCount = max(activeCount - 1, 0)
-        if isClosed {
-            lock.unlock()
-            return
-        }
-        if let waiter {
-            self.waiter = nil
-            pendingWaiter = waiter
-        } else {
-            buffered.append(value)
-            pendingWaiter = nil
-        }
-        lock.unlock()
-        pendingWaiter?.resume(returning: value)
-    }
-}
-
-actor PiliPlusWebpageHedgeDelayGate {
-    private var triggered = false
-    private var cancelled = false
-    private var continuation: CheckedContinuation<Void, Error>?
-    private var timerTask: Task<Void, Never>?
-    func wait(nanoseconds: UInt64) async throws {
-        guard nanoseconds > 0 else { return }
-        try Task.checkCancellation()
-        if triggered { return }
-        if cancelled { throw CancellationError() }
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                if triggered {
-                    cont.resume()
-                    return
-                }
-                if cancelled || Task.isCancelled {
-                    cont.resume(throwing: CancellationError())
-                    return
-                }
-                continuation = cont
-                timerTask = Task.detached(priority: .userInitiated) { [weak self] in
-                    try? await Task.sleep(nanoseconds: nanoseconds)
-                    await self?.trigger()
-                }
-            }
-        } onCancel: {
-            Task { await self.cancel() }
-        }
-    }
-    func trigger() {
-        guard !triggered else { return }
-        triggered = true
-        timerTask?.cancel()
-        timerTask = nil
-        let pending = continuation
-        continuation = nil
-        pending?.resume()
-    }
-    private func cancel() {
-        guard !cancelled else { return }
-        cancelled = true
-        timerTask?.cancel()
-        timerTask = nil
-        let pending = continuation
-        continuation = nil
-        pending?.resume(throwing: CancellationError())
-    }
-}
-
-nonisolated struct PiliPlusWebpageHedge: Sendable {
-    let scheduledAt: CFTimeInterval
-    let delayNanoseconds: UInt64
-    let delayGate: PiliPlusWebpageHedgeDelayGate
-    let task: Task<PlayURLData, Error>
-    let readyBox: OSAllocatedUnfairLock<PiliPlusWebpageHedgeReadyState?>
-    var readyState: PiliPlusWebpageHedgeReadyState? { readyBox.withLock { $0 } }
-    func triggerImmediately() async { await delayGate.trigger() }
-}
 
 extension BiliAPIClient {
     private static let historyLogger = Logger(subsystem: "cc.bili", category: "History")
-    struct TargetQualityUnavailableError: LocalizedError, Sendable {
-        let requestedQuality: Int
-        let fallbackQuality: Int?
-        let fallbackData: PlayURLData?
-        init(requestedQuality: Int, fallbackQuality: Int?, fallbackData: PlayURLData? = nil) {
-            self.requestedQuality = requestedQuality
-            self.fallbackQuality = fallbackQuality
-            self.fallbackData = fallbackData
-        }
-        var errorDescription: String? { "目标清晰度 \(requestedQuality) 明确不可用" }
-    }
+    typealias TargetQualityUnavailableError = SharedPlayURLTargetUnavailableError
     // MARK: - Video Content, Subtitles & Listen Playlist
     func videoContentListTask(for key: String) async -> Task<[VideoItem], Error>? {
         await state.videoListTask(for: key)
@@ -591,77 +243,49 @@ extension BiliAPIClient {
         return try BiliListenerPlaylistCodec.decodeResponse(try BiliListenerPlaylistCodec.unframe(data))
     }
     func fetchVideoPlayerSupplementalInfo(aid: Int?, cid: Int, bvid: String?) async throws -> VideoPlayerSupplementalInfo {
-        var query = ["cid": String(cid)]
-        if let aid, aid > 0 { query["aid"] = String(aid) }
-        if let bvid, !bvid.isEmpty { query["bvid"] = bvid }
-        guard query["aid"] != nil || query["bvid"] != nil else { throw BiliAPIError.missingPayload }
+        let query=try VideoSupplementalRequest.query(aid:aid,cid:cid,bvid:bvid)
+        let purpose=BiliRequestAccountUse.commentWeb.purpose
+        let auth=requestSnapshot(purpose:purpose)
+        let scope=PlaybackCDNRouteHealthScope.current()
+        func validate() throws {
+            try Task.checkCancellation()
+            let now=requestSnapshot(purpose:purpose)
+            guard scope.isCurrent(),now.currentUserMID==auth.currentUserMID,
+                  now.playbackCredentialVersion==auth.playbackCredentialVersion,
+                  now.isAccountPurposeEnabled==auth.isAccountPurposeEnabled,
+                  now.guestModeEnabled==auth.guestModeEnabled,now.cookieHeader==auth.cookieHeader else {
+                throw CancellationError()
+            }
+        }
         let signed = try await signedWBIQuery(query)
-        let context = await interactionRequestContext()
+        try validate()
         let response: BiliResponse<VideoPlayerSubtitlePayload> = try await get(
-            base: baseURL, path: "/x/player/wbi/v2", query: signed, cookieHeader: context.cookieHeader)
-        return VideoPlayerSupplementalInfo(
-            subtitles: response.payload?.subtitle?.subtitles ?? [], dmMask: response.payload?.dmMask,
-            viewPoints: response.payload?.viewPoints ?? [])
+            base: baseURL, path: VideoSupplementalRequest.path, query: signed, cookieHeader: auth.cookieHeader)
+        try validate()
+        return try VideoSupplementalRequest.decode(response)
     }
     func fetchVideoSubtitleTracks(aid: Int, cid: Int, bvid: String?) async throws -> [VideoSubtitleTrack] {
         try await fetchVideoPlayerSupplementalInfo(aid: aid, cid: cid, bvid: bvid).subtitles
     }
-    nonisolated static let subtitleFetchRetryPolicy = BiliNetworkRetryPolicy(
-        label: "subtitle",
-        attempts: 2,
-        baseDelayNanoseconds: 150_000_000,
-        maxDelayNanoseconds: 300_000_000,
-        jitterNanoseconds: 0,
-        retriesEmptyData: true)
-
-    func fetchVideoSubtitleCues(
-        subtitleURL: String,
-        cache: VideoSubtitleCueCache = .shared,
-        coalescer: BiliReadRequestCoalescer = .shared,
-        retryPolicy: BiliNetworkRetryPolicy = BiliAPIClient.subtitleFetchRetryPolicy
-    ) async throws -> [VideoSubtitleCue] {
-        let normalizedURL = Self.normalizedSubtitleURL(subtitleURL)
-        guard let requestURL = URL(string: normalizedURL) else {
-            throw BiliAPIError.missingPayload
-        }
-        if let cached = cache.cues(for: normalizedURL) {
-            return cached
-        }
-        var request = URLRequest(url: requestURL, cachePolicy: .reloadIgnoringLocalCacheData)
-        let context = await interactionRequestContext()
-        for (field, value) in BiliURLSessionFactory.apiHeaders(
-            referer: "https://www.bilibili.com/", userAgent: nil, cookieHeader: context.cookieHeader) {
-            request.setValue(value, forHTTPHeaderField: field)
-        }
-        let coalescingKey = Self.readRequestCoalescingKey(for: request) ?? normalizedURL
-        let session = transportSession()
-        let data = try await coalescer.data(for: coalescingKey, priority: URLSessionTask.lowPriority) { priorityHandle in
-            var req = request
-            req.networkServiceType = .default
-            let (data, response) = try await BiliNetworkRetry.data(
-                session: session, request: req, priority: URLSessionTask.lowPriority,
-                priorityHandle: priorityHandle, policy: retryPolicy)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                throw BiliAPIError.api(
-                    code: http.statusCode,
-                    message: HTTPURLResponse.localizedString(forStatusCode: http.statusCode))
-            }
-            guard !data.isEmpty else { throw BiliAPIError.emptyData }
-            ResourceCacheAutoTrim.schedule()
-            return data
-        }
-        let cues = try await Self.decode(
-            VideoSubtitleCueList.self, from: data, priority: URLSessionTask.lowPriority
-        ).body ?? []
-        cache.store(cues, for: normalizedURL)
-        return cues
+    nonisolated static let subtitleFetchRetryPolicy=VideoSubtitleCueTransport.retryPolicy
+    func fetchVideoSubtitleCues(subtitleURL:String,declaredTrack:VideoSubtitleTrack,cid:Int,expectedScope:VideoSubtitleCacheScope,
+        cache:VideoSubtitleCueCache = .shared,coalescer:BiliReadRequestCoalescer = .shared,
+        retryPolicy:BiliNetworkRetryPolicy = BiliAPIClient.subtitleFetchRetryPolicy,
+        transport:VideoSubtitleCueTransport = .shared) async throws->[VideoSubtitleCue] {
+        let purpose=BiliRequestAccountUse.commentWeb.purpose
+        let auth=requestSnapshot(purpose:purpose)
+        let scope=VideoSubtitleCacheScope(accountMID:auth.currentUserMID,credentialVersion:auth.playbackCredentialVersion,
+            guestMode:auth.guestModeEnabled,network:.current(),cid:cid)
+        guard scope==expectedScope else{throw CancellationError()}
+        return try await transport.cues(raw:subtitleURL,track:declaredTrack,scope:scope,cache:cache,
+            coalescer:coalescer,retryPolicy:retryPolicy,isCurrent:{[self] in
+                let now=requestSnapshot(purpose:purpose)
+                return now.currentUserMID==auth.currentUserMID && now.playbackCredentialVersion==auth.playbackCredentialVersion
+                    && now.isAccountPurposeEnabled==auth.isAccountPurposeEnabled && now.guestModeEnabled==auth.guestModeEnabled
+                    && now.cookieHeader==auth.cookieHeader
+            })
     }
-    static func normalizedSubtitleURL(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("//") { return "https:" + trimmed }
-        if trimmed.hasPrefix("http://") { return "https://" + trimmed.dropFirst("http://".count) }
-        return trimmed.hasPrefix("https://") ? trimmed : "https://" + trimmed
-    }
+    static func normalizedSubtitleURL(_ raw:String)->String {VideoSubtitleURLPolicy.normalized(raw)}
     // MARK: - PGC Playback
     nonisolated func fetchPgcSeasonInfo(seasonID: Int?, epID: Int? = nil,
         priority: Float = URLSessionTask.defaultPriority) async throws -> PgcSeasonInfo {
@@ -734,124 +358,51 @@ extension BiliAPIClient {
         let historySnapshot = await requestSnapshot(purpose: .historyRead)
         return historySnapshot.currentUserMID == playbackUserMID ? data : data.removingHistoryMetadata()
     }
-    func reportVideoHistory(
-        aid: Int?, cid: Int?, progress: TimeInterval, duration: TimeInterval?, bvid: String? = nil,
-        pgcSeasonID: Int? = nil, pgcEpisodeID: Int? = nil
-    ) async throws {
-        let context = await playbackHistoryRequestContext()
-        guard context.isAccountPurposeEnabled else { return }
-        let resolvedPGCEpisodeID = (pgcEpisodeID ?? 0) > 0 ? pgcEpisodeID : nil
-        let resolvedPGCSeasonID = (pgcSeasonID ?? 0) > 0 ? pgcSeasonID : nil
-        let isPGC = resolvedPGCEpisodeID != nil || resolvedPGCSeasonID != nil
-        var webError: Error?
-        if let csrf = context.csrfToken, !csrf.isEmpty, context.isLoggedIn {
-            do {
-                try await reportVideoHeartbeatWithWeb(
-                    aid: aid, bvid: bvid, cid: cid, progress: progress, csrf: csrf,
-                    cookieHeader: context.cookieHeader, pgcSeasonID: resolvedPGCSeasonID,
-                    pgcEpisodeID: resolvedPGCEpisodeID)
-                return
-            } catch is CancellationError { throw CancellationError() } catch {
-                webError = error
-                Self.historyLogger.error(
-                    "historyReport webFailed fallback=history aid=\(aid ?? 0, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
-                )
-                if let aid, aid > 0 {
-                    do {
-                        var body = ["aid": String(aid), "progress": String(max(0, Int(progress))),
-                            "type": isPGC ? "4" : "3", "csrf": csrf, "gaia_source": "web_normal", "ga": "1"]
-                        if let cid, cid > 0 { body["cid"] = String(cid) }
-                        if let duration, duration > 0 { body["duration"] = String(Int(duration)) }
-                        if let epID = resolvedPGCEpisodeID { body["epid"] = String(epID) }
-                        if let sid = resolvedPGCSeasonID { body["sid"] = String(sid) }
-                        try await postFormOK(path: "/x/v2/history/report", body: body, userAgent: Self.webUserAgent,
-                            cookieHeader: context.cookieHeader)
-                        return
-                    } catch is CancellationError { throw CancellationError() } catch { webError = error }
-                }
-            }
-        }
-        if let aid, aid > 0, let accessKey = context.appAccessKey, !accessKey.isEmpty {
-            do {
-                let profile = BiliAppSigner.Profile.androidLogin
-                let headerContext = Self.piliPodStyleAppRecommendHeaders(
-                    cookieHeader: context.cookieHeader, profile: profile)
-                var fields = ["access_key": accessKey, "aid": String(aid), "progress": String(max(0, Int(progress))),
-                    "type": isPGC ? "4" : "3", "gaia_source": "app_normal"]
-                if let cid, cid > 0 { fields["cid"] = String(cid) }
-                if let duration, duration > 0 { fields["duration"] = String(Int(duration)) }
-                if let epID = resolvedPGCEpisodeID { fields["epid"] = String(epID) }
-                if let sid = resolvedPGCSeasonID { fields["sid"] = String(sid) }
-                let response: BiliResponse<EmptyBiliPayload> = try await postSignedAPIForm(
-                    path: "/x/v2/history/report", fields: fields, profile: profile, cookieHeader: context.cookieHeader,
-                    additionalHeaders: headerContext.headers)
-                try response.checkCode()
-                return
-            } catch is CancellationError { throw CancellationError() } catch {
-                Self.historyLogger.error(
-                    "historyReport appFailed aid=\(aid, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
-                )
-                throw error
-            }
-        }
-        throw webError ?? BiliAPIError.missingSESSDATA
+    func reportVideoHistory(_ report: SharedPlaybackHistoryReport, owner: SharedPlaybackHistoryWriteOwner) async throws {
+        try await report.submit(owner: owner,
+            validate: { [self] in try validatePlaybackHistoryWriteOwner(owner) },
+            send: { [self] submission in try await submitHistoryForm(submission, owner: owner) })
     }
-    private func reportVideoHeartbeatWithWeb(aid: Int?, bvid: String?, cid: Int?, progress: TimeInterval, csrf: String,
-        cookieHeader: String, pgcSeasonID: Int? = nil, pgcEpisodeID: Int? = nil) async throws {
-        let normalizedBVID = bvid?.trimmedNil
-        let isSyntheticPGCID = normalizedBVID.map { $0.hasPrefix("ep") || $0.hasPrefix("ss") } ?? false
-        let isPGC = pgcEpisodeID != nil || pgcSeasonID != nil
-        var body = ["played_time": String(max(0, Int(progress))), "type": isPGC ? "4" : "3", "csrf": csrf]
-        if let epID = pgcEpisodeID { body["epid"] = String(epID) }
-        if let sid = pgcSeasonID { body["sid"] = String(sid) }
-        let referer: String
-        if isPGC {
-            if let aid, aid > 0 { body["aid"] = String(aid) }
-            if let normalizedBVID, !isSyntheticPGCID { body["bvid"] = normalizedBVID }
-            referer = pgcEpisodeID.map { "https://www.bilibili.com/bangumi/play/ep\($0)" }
-                ?? pgcSeasonID.map { "https://www.bilibili.com/bangumi/play/ss\($0)" }
-                ?? "https://www.bilibili.com/bangumi/play/"
-        } else if let normalizedBVID {
-            body["bvid"] = normalizedBVID
-            referer = "https://www.bilibili.com/video/\(normalizedBVID)"
-        } else if let aid, aid > 0 {
-            body["aid"] = String(aid)
-            referer = "https://www.bilibili.com/video/av\(aid)"
-        } else { throw BiliAPIError.missingPayload }
-        if let cid, cid > 0 { body["cid"] = String(cid) }
-        try await postFormOK(path: "/x/click-interface/web/heartbeat", body: body, referer: referer,
-            userAgent: Self.webUserAgent, cookieHeader: cookieHeader)
+    private func submitHistoryForm(_ submission: SharedPlaybackHistorySubmission,
+        owner: SharedPlaybackHistoryWriteOwner) async throws {
+        let auth = owner.scope.credential
+        let fence: @Sendable () throws -> Void = { [self] in try validatePlaybackHistoryWriteOwner(owner) }
+        try fence()
+        let profile = submission.profile
+        let headers = profile.map {
+            Self.piliPodStyleAppRecommendHeaders(cookieHeader: auth.cookieHeader, profile: $0).headers
+        } ?? [:]
+        var request = try await makeRequest(base: baseURL, path: submission.path, query: [:],
+            referer: submission.referer, userAgent: profile?.userAgent ?? Self.webUserAgent,
+            cookieHeader: auth.cookieHeader, additionalHeaders: headers,
+            cachePolicy: profile == nil ? .useProtocolCachePolicy : .reloadIgnoringLocalCacheData)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try submission.encodedBody()
+        let (bytes, response) = try await data(for: request, priority: URLSessionTask.highPriority, beforeStart: fence)
+        try fence()
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            Self.historyLogger.info("historyReport HTTP rejection code=\(http.statusCode, privacy: .public)")
+            throw BiliAPIError.api(code: http.statusCode, message: nil)
+        }
+        let envelope = try JSONDecoder.bili.decode(BiliResponse<EmptyBiliPayload>.self, from: bytes)
+        try fence()
+        if envelope.code != 0 {
+            Self.historyLogger.info("historyReport API rejection code=\(envelope.code, privacy: .public)")
+        }
+        try envelope.checkCode()
     }
     // MARK: - Quality Selection & Codec Support
     nonisolated static func canUseUnavailablePreferredStartupFallback(
-        _ data: PlayURLData, requestedQuality: Int, isAuthoritativeSource: Bool) -> Bool {
-        guard isAuthoritativeSource, data.hasPlayableStreamPayload,
-            !data.shouldRefetchForPreferredQuality(requestedQuality)
-        else { return false }
-        if data.hasExplicitlyUnavailableQuality(requestedQuality) {
-            guard
-                let fallbackQuality = BiliVideoQuality.supportedQualities.first(where: {
-                    $0 < requestedQuality && data.advertisedQualities.contains($0)
-                })
-            else { return false }
-            return data.hasPlayableMediaQuality(fallbackQuality)
-                || hasPlayableAdvertisedHFRFallback(in: data, quality: fallbackQuality)
-        }
-        guard let fallbackQuality = nextLowerVideoQuality(after: requestedQuality) else { return true }
-        return data.hasPlayableMediaQuality(fallbackQuality)
+        _ data:PlayURLData,requestedQuality:Int,isAuthoritativeSource:Bool)->Bool {
+        SharedPlayURLCodecPolicy.canUseUnavailablePreferredStartupFallback(data,
+            requestedQuality:requestedQuality,isAuthoritativeSource:isAuthoritativeSource)
     }
-    // Called only for the highest lower rung when the server explicitly excludes the target.
-    // A QN identifies this rendition; its source FPS is not a claim that it satisfies an exact HFR request.
-    nonisolated private static func hasPlayableAdvertisedHFRFallback(in data: PlayURLData, quality: Int,
-        codecFamily: VideoCodecFamily? = nil) -> Bool {
-        SharedPlayURLCodecPolicy.hasPlayableAdvertisedHFRFallback(in:data,quality:quality,codecFamily:codecFamily)
+    nonisolated static func canUsePiliPlusCompatibilityResponse(_ data:PlayURLData,requestedQuality:Int)->Bool {
+        SharedPlayURLCodecPolicy.canUsePiliPlusCompatibilityResponse(data,requestedQuality:requestedQuality)
     }
-    nonisolated static func canUsePiliPlusCompatibilityResponse(_ data: PlayURLData, requestedQuality: Int) -> Bool {
-        data.hasPlayableMediaQuality(requestedQuality) || canUseUnavailablePreferredStartupFallback(
-                data, requestedQuality: requestedQuality, isAuthoritativeSource: true)
-    }
-    nonisolated func userAgent(for streamSource: PlaybackStreamSourcePreference) -> String {
-        streamSource == .web ? Self.webUserAgent : Self.mobileUserAgent
+    nonisolated func userAgent(for streamSource:PlaybackStreamSourcePreference)->String {
+        BiliSharedPlayURLQuery.userAgent(for:streamSource)
     }
     nonisolated func preferredStartupCandidate(_ lhs: PlayURLData?, _ rhs: PlayURLData, requestedQuality: Int)
         -> PlayURLData? {
@@ -870,19 +421,8 @@ extension BiliAPIClient {
     nonisolated func shouldAcceptPlayURLData(_ data: PlayURLData, requestedQuality: Int) -> Bool {
         data.hasPlayableMediaQuality(requestedQuality)
     }
-    nonisolated func preferredPlayURLCandidate(_ lhs: PlayURLData?, _ rhs: PlayURLData, requestedQuality: Int)
-        -> PlayURLData {
-        guard let lhs else { return rhs }
-        let lhsMatches = shouldAcceptPlayURLData(lhs, requestedQuality: requestedQuality)
-        let rhsMatches = shouldAcceptPlayURLData(rhs, requestedQuality: requestedQuality)
-        if lhsMatches != rhsMatches { return rhsMatches ? rhs : lhs }
-        guard let rhsQuality = Self.startupCandidateQuality(in: rhs, requestedQuality: requestedQuality) else {
-            return lhs
-        }
-        guard let lhsQuality = Self.startupCandidateQuality(in: lhs, requestedQuality: requestedQuality) else {
-            return rhs
-        }
-        return rhsQuality > lhsQuality ? rhs : lhs
+    nonisolated func preferredPlayURLCandidate(_ lhs:PlayURLData?,_ rhs:PlayURLData,requestedQuality:Int)->PlayURLData{
+        SharedPlayURLCodecPolicy.preferredPlayURLCandidate(lhs,rhs,requestedQuality:requestedQuality)
     }
     func logPreferredQualityMiss(stage: String, bvid: String, cid: Int, requestedQuality: Int, data: PlayURLData) {
         let qualities = data.playVariants.filter(\.isPlayable).map {
@@ -1096,31 +636,13 @@ extension BiliAPIClient {
         default: 6
         }
     }
-    nonisolated func requirePlayURLData(_ response: BiliResponse<PlayURLData>, requirePlayablePayload: Bool = false)
-        throws -> PlayURLData {
-        let data = try response.unwrap()
-        if let code = data.code, code != 0 { throw BiliAPIError.api(code: code, message: data.message) }
-        if requirePlayablePayload, data.playVariants.isEmpty {
-            if data.hasAnyPlayURLPayload {
-                throw BiliAPIError.unsupportedHardwarePlayback(
-                    "播放接口已返回地址，但没有可用的 HEVC/AAC 硬解组合（\(data.rawPlayURLSummary)）")
-            }
-            throw BiliAPIError.emptyPlayURL
-        }
-        return data
+    nonisolated func requirePlayURLData(_ response:BiliResponse<PlayURLData>,requirePlayablePayload:Bool=false)throws->PlayURLData {
+        try SharedPlayURLCodecPolicy.requirePlayablePayload(response.unwrap(),required:requirePlayablePayload)
     }
-    nonisolated static func playURLQuery(bvid: String, cid: Int, qn: Int, streamSource: PlaybackStreamSourcePreference,
-        codecPreference: PlayURLCodecPreference = .hevc, tryLook: Bool = true) -> [String: String] {
-        var query = BiliSharedPlayURLQuery.base(bvid:bvid,cid:cid,qn:qn,tryLook:tryLook)
-        query.merge(["platform": streamSource.playURLPlatform, "high_quality": "1", "otype": "json",
-            "gaia_source": "pre-load", "isGaiaAvoided": "true", "web_location": "1315873", "dm_img_list": "[]",
-            "dm_img_str": Self.randomAlphaNumeric(length: 16), "dm_cover_img_str": Self.randomAlphaNumeric(length: 32),
-            "dm_img_inter": #"{"ds":[],"wh":[0,0,0],"of":[0,0,0]}"#] ) { _, new in new }
-        if tryLook { query["try_look"] = "1" }
-        if let videoCodecid = codecPreference.videoCodecid(requestedQuality: qn) {
-            query["video_codecid"] = videoCodecid
-        }
-        return query
+    nonisolated static func playURLQuery(bvid:String,cid:Int,qn:Int,streamSource:PlaybackStreamSourcePreference,
+        codecPreference:PlayURLCodecPreference = .hevc,tryLook:Bool=true)->[String:String] {
+        BiliSharedPlayURLQuery.standard(bvid:bvid,cid:cid,qn:qn,streamSource:streamSource,
+            codecPreference:codecPreference,tryLook:tryLook)
     }
     nonisolated static func piliPlusCompatibilityPlayURLQuery(
         bvid: String, cid: Int, qn: Int, streamSource: PlaybackStreamSourcePreference, tryLook: Bool
@@ -1128,126 +650,71 @@ extension BiliAPIClient {
         playURLQuery(
             bvid: bvid, cid: cid, qn: qn, streamSource: streamSource, codecPreference: .automatic, tryLook: tryLook)
     }
-    nonisolated static func piliPlusStylePlayURLQuery(bvid: String, cid: Int, qn: Int, tryLook: Bool) -> [String:
-        String] {
-        func dmParam(_ range: ClosedRange<Int>) -> String {
-            let bytes = (0..<Int.random(in: range)).map { _ in UInt8.random(in: 0x26...0x7e) }
-            return String(Data(bytes).base64EncodedString().dropLast(2))
-        }
-        let idParam = BiliVideoID.playURLIdentifierQueryItem(for: bvid)
-        var query = [idParam.key: idParam.value, "cid": String(cid), "qn": String(qn), "fnval": "4048", "fourk": "1",
-            "fnver": "0", "voice_balance": "0", "gaia_source": "pre-load", "isGaiaAvoided": "true",
-            "web_location": "1315873", "dm_img_list": "[]", "dm_img_str": dmParam(16...64),
-            "dm_cover_img_str": dmParam(32...128), "dm_img_inter": #"{"ds":[],"wh":[0,0,0],"of":[0,0,0]}"#]
-        if tryLook { query["try_look"] = "1" }
-        return query
+    nonisolated static func piliPlusStylePlayURLQuery(bvid:String,cid:Int,qn:Int,tryLook:Bool)->[String:String] {
+        BiliSharedPlayURLQuery.piliPlusStyle(bvid:bvid,cid:cid,qn:qn,tryLook:tryLook)
     }
     nonisolated func fetchLegacyPlayURLWithCodecFallbacks(
-        bvid: String, cid: Int, requestedQuality: Int, referer: String, cookieHeader: String,
-        streamSource: PlaybackStreamSourcePreference, priority: Float,
-        codecPreferences: [PlayURLCodecPreference]? = nil, allowsCodecFallbackAfterAnyError: Bool = false
-    ) async throws -> PlayURLData {
-        let ordered = codecPreferences.flatMap { $0.isEmpty ? nil : $0 }
-            ?? PlayURLCodecPreference.extendedPlaybackOrder(requestedQuality: requestedQuality)
-        var lastError: Error?
-        var bestFallbackData: PlayURLData?
-        for codecPreference in ordered {
-            do {
-                let query = Self.playURLQuery(bvid: bvid, cid: cid, qn: requestedQuality, streamSource: streamSource,
-                    codecPreference: codecPreference)
-                let response: BiliResponse<PlayURLData> = try await get(
-                    base: baseURL, path: BiliContentEndpoint.playURLPath, query: query, referer: referer,
-                    userAgent: userAgent(for: streamSource), cookieHeader: cookieHeader,
-                    cachePolicy: .reloadIgnoringLocalCacheData, priority: priority)
-                let requestedData = try requireRequestedQualityIfNeeded(
-                    try requirePlayURLData(response, requirePlayablePayload: true), requestedQuality: requestedQuality)
-                guard codecPreference.accepts(requestedData) else { throw BiliAPIError.emptyPlayURL }
-                if Self.shouldContinueCodecFallback(for: requestedData, requestedQuality: requestedQuality,
-                    requestedCodecFamily: codecPreference.selectionCodecFamily,
-                    allowsUnavailableQualityFallback: codecPreference.allowsUnavailableQualityFallback) {
-                    bestFallbackData = preferredStartupCandidate(
-                        bestFallbackData, requestedData, requestedQuality: requestedQuality)
-                    continue
-                }
-                return requestedData
-            } catch {
-                guard !Task.isCancelled else { throw error }
-                lastError = error
-                guard shouldTryAlternatePlayURLCodec(after: error) else { break }
+        bvid:String,cid:Int,requestedQuality:Int,referer:String,cookieHeader:String,
+        streamSource:PlaybackStreamSourcePreference,priority:Float,
+        codecPreferences:[PlayURLCodecPreference]?=nil,allowsCodecFallbackAfterAnyError:Bool=false) async throws->PlayURLData{
+        let configured=VideoCodecPreference.stored()
+        let ordered=codecPreferences.flatMap{$0.isEmpty ? nil:$0}
+            ?? PlayURLCodecPreference.playbackOrder(for:configured,requestedQuality:requestedQuality)
+        // Preserve the legacy path's existing typed-codec-only continuation.
+        return try await SharedPlayURLCodecFallbackTransaction.run(requestedQuality:requestedQuality,
+            codecPreference:configured,ordered:ordered,initialState:()){[self] codec,_ in
+                let query=Self.playURLQuery(bvid:bvid,cid:cid,qn:requestedQuality,streamSource:streamSource,codecPreference:codec)
+                let response:BiliResponse<PlayURLData>=try await get(base:baseURL,path:BiliContentEndpoint.playURLPath,
+                    query:query,referer:referer,userAgent:userAgent(for:streamSource),cookieHeader:cookieHeader,
+                    cachePolicy:.reloadIgnoringLocalCacheData,priority:priority)
+                let requested=try requireRequestedQualityIfNeeded(try requirePlayURLData(response,requirePlayablePayload:true),requestedQuality:requestedQuality)
+                guard codec.accepts(requested) else{throw BiliAPIError.emptyPlayURL}
+                return(requested,())
             }
-        }
-        if let bestFallbackData { return bestFallbackData }
-        throw lastError ?? BiliAPIError.emptyPlayURL
     }
     nonisolated func fetchWBIPlayURLWithCodecFallbacks(
-        bvid: String, cid: Int, requestedQuality: Int, keys: WBIKeys, referer: String, cookieHeader: String,
-        stagePrefix: String, cookieModePrefix: String, credentialVersion: Int,
-        streamSource: PlaybackStreamSourcePreference, priority: Float,
-        codecPreferences: [PlayURLCodecPreference]? = nil, requiresRequestedQuality: Bool = true, tryLook: Bool = true,
-        allowsCodecFallbackAfterAnyError: Bool = false) async throws -> PlayURLData {
-        let ordered = codecPreferences.flatMap { $0.isEmpty ? nil : $0 }
-            ?? PlayURLCodecPreference.extendedPlaybackOrder(requestedQuality: requestedQuality)
-        var activeKeys = keys
-        var didRefreshWBIForRiskControl = false
-        var lastError: Error?
-        var bestFallbackData: PlayURLData?
-        for codecPreference in ordered {
-            let stage = "\(stagePrefix)\(codecPreference.stageSuffix)"
-            do {
-                let currentKeys = activeKeys
-                let allowRiskRefresh = !didRefreshWBIForRiskControl
-                let data = try await runCachedPlayURLStage(
-                    stage, bvid: bvid, cid: cid, qn: requestedQuality,
-                    cookieMode: "\(cookieModePrefix)-\(codecPreference.rawValue)", credentialVersion: credentialVersion,
-                    start: CACurrentMediaTime()
-                ) { [self] in
-                    let query = Self.playURLQuery(bvid: bvid, cid: cid, qn: requestedQuality,
-                        streamSource: streamSource, codecPreference: codecPreference, tryLook: tryLook)
-                    let base: PlayURLData
-                    do {
-                        let response: BiliResponse<PlayURLData> = try await get(
-                            base: baseURL, path: "/x/player/wbi/playurl", query: WBISigner.sign(query, keys: currentKeys),
-                            referer: referer, userAgent: userAgent(for: streamSource), cookieHeader: cookieHeader,
-                            cachePolicy: .reloadIgnoringLocalCacheData, priority: priority)
-                        base = try requirePlayURLData(response, requirePlayablePayload: true)
-                    } catch where allowRiskRefresh && Self.isWBIRiskControlError(error) {
-                        let refreshedKeys = try await refreshWBIKeysAfterRiskControl()
-                        let retryResponse: BiliResponse<PlayURLData> = try await get(
-                            base: baseURL, path: "/x/player/wbi/playurl", query: WBISigner.sign(query, keys: refreshedKeys),
-                            referer: referer, userAgent: userAgent(for: streamSource), cookieHeader: cookieHeader,
-                            cachePolicy: .reloadIgnoringLocalCacheData, priority: priority)
-                        base = try requirePlayURLData(retryResponse, requirePlayablePayload: true)
+        bvid:String,cid:Int,requestedQuality:Int,keys:WBIKeys,referer:String,cookieHeader:String,
+        stagePrefix:String,cookieModePrefix:String,credentialVersion:Int,
+        streamSource:PlaybackStreamSourcePreference,priority:Float,
+        codecPreferences:[PlayURLCodecPreference]?=nil,requiresRequestedQuality:Bool=true,tryLook:Bool=true,
+        allowsCodecFallbackAfterAnyError:Bool=false) async throws->PlayURLData{
+        let configured=VideoCodecPreference.stored()
+        let ordered=codecPreferences.flatMap{$0.isEmpty ? nil:$0}
+            ?? PlayURLCodecPreference.playbackOrder(for:configured,requestedQuality:requestedQuality)
+        return try await SharedPlayURLCodecFallbackTransaction.run(requestedQuality:requestedQuality,
+            codecPreference:configured,ordered:ordered,initialState:SharedPlayURLCodecFallbackTransaction.WBIState(keys:keys),
+            allowsCodecFallbackAfterAnyError:allowsCodecFallbackAfterAnyError){[self] codec,current in
+                let stage="\(stagePrefix)\(codec.stageSuffix)"
+                let currentKeys=current.keys,allowRiskRefresh = !current.didRefreshRiskControl
+                let data=try await runCachedPlayURLStage(stage,bvid:bvid,cid:cid,qn:requestedQuality,
+                    cookieMode:"\(cookieModePrefix)-\(codec.rawValue)",credentialVersion:credentialVersion,start:CACurrentMediaTime()){[self] in
+                        let query=Self.playURLQuery(bvid:bvid,cid:cid,qn:requestedQuality,streamSource:streamSource,
+                            codecPreference:codec,tryLook:tryLook)
+                        let base:PlayURLData
+                        do{
+                            let response:BiliResponse<PlayURLData>=try await get(base:baseURL,path:"/x/player/wbi/playurl",
+                                query:WBISigner.sign(query,keys:currentKeys),referer:referer,userAgent:userAgent(for:streamSource),
+                                cookieHeader:cookieHeader,cachePolicy:.reloadIgnoringLocalCacheData,priority:priority)
+                            base=try requirePlayURLData(response,requirePlayablePayload:true)
+                        }catch where allowRiskRefresh && Self.isWBIRiskControlError(error){
+                            let refreshedKeys=try await refreshWBIKeysAfterRiskControl()
+                            let response:BiliResponse<PlayURLData>=try await get(base:baseURL,path:"/x/player/wbi/playurl",
+                                query:WBISigner.sign(query,keys:refreshedKeys),referer:referer,userAgent:userAgent(for:streamSource),
+                                cookieHeader:cookieHeader,cachePolicy:.reloadIgnoringLocalCacheData,priority:priority)
+                            base=try requirePlayURLData(response,requirePlayablePayload:true)
+                        }
+                        let requested=requiresRequestedQuality ? try requireRequestedQualityIfNeeded(base,requestedQuality:requestedQuality):base
+                        guard codec.accepts(requested) else{throw BiliAPIError.emptyPlayURL}
+                        return requested
                     }
-                    let requested = requiresRequestedQuality
-                        ? try requireRequestedQualityIfNeeded(base, requestedQuality: requestedQuality) : base
-                    guard codecPreference.accepts(requested) else { throw BiliAPIError.emptyPlayURL }
-                    return requested
+                var next=current
+                if allowRiskRefresh,let latest=await state.freshCachedWBIKeys(),
+                    latest.imgKey != currentKeys.imgKey || latest.subKey != currentKeys.subKey{
+                    next.keys=latest;next.didRefreshRiskControl=true
                 }
-                if allowRiskRefresh, let latestCachedKeys = await state.freshCachedWBIKeys() {
-                    if latestCachedKeys.imgKey != activeKeys.imgKey || latestCachedKeys.subKey != activeKeys.subKey {
-                        activeKeys = latestCachedKeys
-                        didRefreshWBIForRiskControl = true
-                    }
-                }
-                if codecPreference != .hevc {
-                    logPlayURLStage(stage, bvid: bvid, cid: cid, start: CACurrentMediaTime(), data: data)
-                }
-                if Self.shouldContinueCodecFallback(for: data, requestedQuality: requestedQuality,
-                    requestedCodecFamily: codecPreference.selectionCodecFamily,
-                    allowsUnavailableQualityFallback: codecPreference.allowsUnavailableQualityFallback) {
-                    bestFallbackData = preferredStartupCandidate(
-                        bestFallbackData, data, requestedQuality: requestedQuality)
-                    continue
-                }
-                return data
-            } catch {
-                guard !Task.isCancelled else { throw error }
-                lastError = error
-                guard allowsCodecFallbackAfterAnyError || shouldTryAlternatePlayURLCodec(after: error) else { break }
+                if codec != .hevc{logPlayURLStage(stage,bvid:bvid,cid:cid,start:CACurrentMediaTime(),data:data)}
+                return(data,next)
             }
-        }
-        if let bestFallbackData { return bestFallbackData }
-        throw lastError ?? BiliAPIError.emptyPlayURL
     }
     nonisolated func shouldRefreshWBIKeys(after error: Error) -> Bool {
         shouldTryAlternatePlayURLCodec(after: error) || Self.isWBIRiskControlError(error)
@@ -1289,156 +756,66 @@ extension BiliAPIClient {
         }
         return await applyingConfiguredHistoryAccount(to: data, playbackUserMID: context.currentUserMID)
     }
-    func fetchPlayURLUncached(bvid: String, cid: Int, qn: Int = 112, page: Int? = nil, preferredQuality: Int? = nil)
-        async throws -> PlayURLData {
-        let requestStart = CACurrentMediaTime()
-        let referer = "https://www.bilibili.com/video/\(bvid)"
-        let snapshot = await requestSnapshot(purpose: .playback)
-        let anonymousCookieHeader = snapshot.anonymousCookieHeader
-        let playCookieHeader = snapshot.cookieHeader
-        let requestedQuality = preferredQuality ?? snapshot.effectivePreferredVideoQuality ?? qn
-        let streamSource = snapshot.playbackStreamSourcePreference
-        let initialCodecPreference =
-            PlayURLCodecPreference.primaryPlaybackOrder(requestedQuality: requestedQuality).first ?? .hevc
-        let query = Self.playURLQuery(bvid: bvid, cid: cid, qn: requestedQuality, streamSource: streamSource,
-            codecPreference: initialCodecPreference)
-        var lastError: Error?
-        var bestPlayableData: PlayURLData?
-        logPlayURLStage("start", bvid: bvid, cid: cid, start: requestStart)
-        let wbiStageStart = CACurrentMediaTime()
-        do {
-            let playable = try await runCachedPlayURLStage(
-                "wbiPrimary", bvid: bvid, cid: cid, qn: requestedQuality,
-                cookieMode: "auth-wbi-\(streamSource.cachePlatform)",
-                credentialVersion: snapshot.playbackCredentialVersion, start: wbiStageStart
-            ) { [self] in
-                let keys = try await fetchWBIKeys(priority: URLSessionTask.highPriority)
-                return try await fetchWBIPlayURLWithCodecFallbacks(
-                    bvid: bvid, cid: cid, requestedQuality: requestedQuality, keys: keys, referer: referer,
-                    cookieHeader: playCookieHeader, stagePrefix: "wbiPrimary",
-                    cookieModePrefix: "auth-wbi-\(streamSource.cachePlatform)",
-                    credentialVersion: snapshot.playbackCredentialVersion, streamSource: streamSource,
-                    priority: URLSessionTask.highPriority)
-            }
-            logPlayURLStage("wbiPrimary", bvid: bvid, cid: cid, start: wbiStageStart, data: playable)
-            if shouldAcceptPlayURLData(playable, requestedQuality: requestedQuality) {
-                logPlayURLStage("completeWBIPrimary", bvid: bvid, cid: cid, start: requestStart, data: playable)
-                return playable
-            }
-            logPreferredQualityMiss(
-                stage: "wbiPrimary", bvid: bvid, cid: cid, requestedQuality: requestedQuality, data: playable)
-            bestPlayableData = playable
-        } catch { lastError = error }
-        if streamSource != .web {
-            let webQualityProbeStart = CACurrentMediaTime()
-            let webMode = "auth-wbi-webQualityProbe-\(PlaybackStreamSourcePreference.web.cachePlatform)"
-            do {
-                let playable = try await runCachedPlayURLStage(
-                    "wbiWebQualityProbe", bvid: bvid, cid: cid, qn: requestedQuality, cookieMode: webMode,
-                    credentialVersion: snapshot.playbackCredentialVersion, start: webQualityProbeStart
-                ) { [self] in
-                    let keys = try await fetchWBIKeys(priority: URLSessionTask.highPriority)
-                    return try await fetchWBIPlayURLWithCodecFallbacks(
-                        bvid: bvid, cid: cid, requestedQuality: requestedQuality, keys: keys, referer: referer,
-                        cookieHeader: playCookieHeader, stagePrefix: "wbiWebQualityProbe", cookieModePrefix: webMode,
-                        credentialVersion: snapshot.playbackCredentialVersion, streamSource: .web,
-                        priority: URLSessionTask.highPriority)
-                }
-                logPlayURLStage("wbiWebQualityProbe", bvid: bvid, cid: cid, start: webQualityProbeStart, data: playable)
-                if shouldAcceptPlayURLData(playable, requestedQuality: requestedQuality) {
-                    logPlayURLStage(
-                        "completeWBIWebQualityProbe", bvid: bvid, cid: cid, start: requestStart, data: playable)
-                    return playable
-                }
-                logPreferredQualityMiss(stage: "wbiWebQualityProbe", bvid: bvid, cid: cid,
-                    requestedQuality: requestedQuality, data: playable)
-                bestPlayableData = preferredPlayURLCandidate(
-                    bestPlayableData, playable, requestedQuality: requestedQuality)
-            } catch { lastError = error }
-        }
-        let legacyStageStart = CACurrentMediaTime()
-        do {
-            let playable = try await runCachedPlayURLStage(
-                "legacyPrimary", bvid: bvid, cid: cid, qn: requestedQuality,
-                cookieMode: "auth-legacy-\(streamSource.cachePlatform)",
-                credentialVersion: snapshot.playbackCredentialVersion, start: legacyStageStart
-            ) { [self] in
-                try await fetchLegacyPlayURLWithCodecFallbacks(
-                    bvid: bvid, cid: cid, requestedQuality: requestedQuality, referer: referer,
-                    cookieHeader: playCookieHeader, streamSource: streamSource, priority: URLSessionTask.highPriority)
-            }
-            logPlayURLStage("legacyPrimary", bvid: bvid, cid: cid, start: legacyStageStart, data: playable)
-            if shouldAcceptPlayURLData(playable, requestedQuality: requestedQuality) {
-                logPlayURLStage("completeLegacyPrimary", bvid: bvid, cid: cid, start: requestStart, data: playable)
-                return playable
-            }
-            logPreferredQualityMiss(
-                stage: "legacyPrimary", bvid: bvid, cid: cid, requestedQuality: requestedQuality, data: playable)
-            bestPlayableData = preferredPlayURLCandidate(bestPlayableData, playable, requestedQuality: requestedQuality)
-        } catch { lastError = error }
-        let metadataStageStart = CACurrentMediaTime()
-        do {
-            let metadata = try await runCachedPlayURLStage(
-                "anonymousMetadata", bvid: bvid, cid: cid, qn: requestedQuality,
-                cookieMode: "anon-metadata-\(streamSource.cachePlatform)",
-                credentialVersion: snapshot.playbackCredentialVersion, start: metadataStageStart
-            ) { [self] in
-                try await fetchAnonymousPlayURLMetadata(
-                    bvid: bvid, cid: cid, referer: referer, query: query, streamSource: streamSource)
-            }
-            logPlayURLStage("anonymousMetadata", bvid: bvid, cid: cid, start: metadataStageStart, data: metadata)
-            if !metadata.playVariants.isEmpty {
-                let merged = bestPlayableData?.mergingPlayableStreams(from: metadata) ?? metadata
-                if merged.highestPlayableQuality >= (bestPlayableData?.highestPlayableQuality ?? 0) {
-                    bestPlayableData = merged
-                }
-            }
-        } catch { lastError = error }
-        let legacyAnonymousStageStart = CACurrentMediaTime()
-        do {
-            let playableFallback = try await runCachedPlayURLStage(
-                "legacyAnonymousFallback", bvid: bvid, cid: cid, qn: requestedQuality,
-                cookieMode: "anon-legacy-\(streamSource.cachePlatform)",
-                credentialVersion: snapshot.playbackCredentialVersion, start: legacyAnonymousStageStart
-            ) { [self] in
-                try await fetchLegacyPlayURLWithCodecFallbacks(bvid: bvid, cid: cid,
-                    requestedQuality: requestedQuality, referer: referer, cookieHeader: anonymousCookieHeader,
-                    streamSource: streamSource, priority: URLSessionTask.highPriority)
-            }
-            logPlayURLStage("legacyAnonymousFallback", bvid: bvid, cid: cid, start: legacyAnonymousStageStart,
-                data: playableFallback)
-            if let existing = bestPlayableData {
-                let merged = existing.mergingPlayableStreams(from: playableFallback)
-                if merged.highestPlayableQuality > existing.highestPlayableQuality
-                    || playableFallback.durl?.isEmpty == false { bestPlayableData = merged }
-            } else if playableFallback.highestPlayableQuality > 0 { bestPlayableData = playableFallback }
-        } catch { lastError = error }
-        let webpageStageStart = CACurrentMediaTime()
-        do {
-            let webpagePlayable = try await runCachedPlayURLStage(
-                "webpagePlayInfo", bvid: bvid, cid: cid, qn: requestedQuality,
-                cookieMode: "auth-webpage-\(streamSource.cachePlatform)",
-                credentialVersion: snapshot.playbackCredentialVersion, start: webpageStageStart
-            ) { [self] in
-                try await fetchWebPagePlayInfo(bvid: bvid, page: page, referer: referer, cookieHeader: playCookieHeader)
-            }
-            logPlayURLStage("webpagePlayInfo", bvid: bvid, cid: cid, start: webpageStageStart, data: webpagePlayable)
-            if let bestPlayableData {
-                let merged = bestPlayableData.mergingPlayableStreams(from: webpagePlayable)
-                logPlayURLStage("completeWebpageMerged", bvid: bvid, cid: cid, start: requestStart, data: merged)
-                return merged
-            }
-            logPlayURLStage("completeWebpage", bvid: bvid, cid: cid, start: requestStart, data: webpagePlayable)
-            return webpagePlayable
-        } catch {
-            if let bestPlayableData {
-                logPlayURLStage("webpagePlayInfo", bvid: bvid, cid: cid, start: webpageStageStart, error: error)
-                logPlayURLStage(
-                    "completeBestFallback", bvid: bvid, cid: cid, start: requestStart, data: bestPlayableData)
-                return bestPlayableData
-            }
-            logPlayURLStage("completeFailed", bvid: bvid, cid: cid, start: requestStart, error: lastError ?? error)
-            throw lastError ?? error
+    func fetchPlayURLUncached(bvid:String,cid:Int,qn:Int=112,page:Int?=nil,preferredQuality:Int?=nil) async throws->PlayURLData{
+        let requestStart=CACurrentMediaTime(),referer="https://www.bilibili.com/video/\(bvid)"
+        let snapshot=await requestSnapshot(purpose:.playback)
+        let requestedQuality=preferredQuality ?? snapshot.effectivePreferredVideoQuality ?? qn
+        let streamSource=snapshot.playbackStreamSourcePreference
+        let initialCodecPreference=PlayURLCodecPreference.primaryPlaybackOrder(requestedQuality:requestedQuality).first ?? .hevc
+        let query=Self.playURLQuery(bvid:bvid,cid:cid,qn:requestedQuality,streamSource:streamSource,codecPreference:initialCodecPreference)
+        logPlayURLStage("start",bvid:bvid,cid:cid,start:requestStart)
+        do{
+            return try await SharedFullPlayURLFallbackTransaction.run(source:streamSource,requestedQuality:requestedQuality,
+                admission:.establishedMobile,request:{[self] stage in
+                    let source=stage.source(configured:streamSource)
+                    let started=CACurrentMediaTime(),mode:String
+                    switch stage{
+                    case .configuredWBI:mode="auth-wbi-\(source.cachePlatform)"
+                    case .webWBI:mode="auth-wbi-webQualityProbe-\(source.cachePlatform)"
+                    case .configuredLegacy:mode="auth-legacy-\(source.cachePlatform)"
+                    case .anonymousMetadata:mode="anon-metadata-\(source.cachePlatform)"
+                    case .anonymousLegacy:mode="anon-legacy-\(source.cachePlatform)"
+                    case .webpage:mode="auth-webpage-\(source.cachePlatform)"
+                    }
+                    let data=try await runCachedPlayURLStage(stage.rawValue,bvid:bvid,cid:cid,qn:requestedQuality,
+                        cookieMode:mode,credentialVersion:snapshot.playbackCredentialVersion,start:started){[self] in
+                            switch stage{
+                            case .configuredWBI,.webWBI:
+                                let keys=try await fetchWBIKeys(priority:URLSessionTask.highPriority)
+                                return try await fetchWBIPlayURLWithCodecFallbacks(bvid:bvid,cid:cid,requestedQuality:requestedQuality,
+                                    keys:keys,referer:referer,cookieHeader:snapshot.cookieHeader,stagePrefix:stage.rawValue,
+                                    cookieModePrefix:mode,credentialVersion:snapshot.playbackCredentialVersion,streamSource:source,
+                                    priority:URLSessionTask.highPriority)
+                            case .configuredLegacy,.anonymousLegacy:
+                                return try await fetchLegacyPlayURLWithCodecFallbacks(bvid:bvid,cid:cid,requestedQuality:requestedQuality,
+                                    referer:referer,cookieHeader:stage.usesAuthenticatedCookie ? snapshot.cookieHeader:snapshot.anonymousCookieHeader,
+                                    streamSource:source,priority:URLSessionTask.highPriority)
+                            case .anonymousMetadata:
+                                return try await fetchAnonymousPlayURLMetadata(bvid:bvid,cid:cid,referer:referer,query:query,streamSource:source)
+                            case .webpage:
+                                return try await fetchWebPagePlayInfo(bvid:bvid,page:page,referer:referer,cookieHeader:snapshot.cookieHeader)
+                            }
+                        }
+                    logPlayURLStage(stage.rawValue,bvid:bvid,cid:cid,start:started,data:data)
+                    return data
+                },onFeedback:{[self] feedback in
+                    switch feedback.disposition{
+                    case .qualityMiss:
+                        if let data=feedback.data{logPreferredQualityMiss(stage:feedback.stage.rawValue,bvid:bvid,cid:cid,requestedQuality:requestedQuality,data:data)}
+                    case .target:
+                        let name="complete"+feedback.stage.rawValue.prefix(1).uppercased()+String(feedback.stage.rawValue.dropFirst())
+                        logPlayURLStage(name,bvid:bvid,cid:cid,start:requestStart,data:feedback.data)
+                    case .webpage,.webpageMerged,.bestFallback:
+                        let name:String
+                        switch feedback.disposition{case .webpage:name="completeWebpage";case .webpageMerged:name="completeWebpageMerged";default:name="completeBestFallback"}
+                        if let error=feedback.error{logPlayURLStage("webpagePlayInfo",bvid:bvid,cid:cid,start:requestStart,error:error)}
+                        logPlayURLStage(name,bvid:bvid,cid:cid,start:requestStart,data:feedback.data)
+                    case .observed,.failed:break
+                    }
+                })
+        }catch{
+            logPlayURLStage("completeFailed",bvid:bvid,cid:cid,start:requestStart,error:error)
+            throw error
         }
     }
     func appEndpointPlayURLRescue(bvid: String, cid: Int, requestedQuality: Int, raceStart: CFTimeInterval,
@@ -1879,21 +1256,8 @@ extension BiliAPIClient {
             effectiveDeadline: effectiveDeadline)
         return bestStartupData
     }
-    nonisolated static func startupWBIHealthFailureReason(for error: Error) -> String? {
-        guard !(error is CancellationError), (error as? URLError)?.code != .cancelled,
-            !(error is TargetQualityUnavailableError)
-        else { return nil }
-        if let urlError = error as? URLError { return "network.\(urlError.code.rawValue)" }
-        guard let apiError = error as? BiliAPIError else { return "unknown" }
-        switch apiError {
-        case .unsupportedHardwarePlayback, .emptyPlayURL: return nil
-        case .invalidURL: return "invalidURL"
-        case .emptyData: return "emptyData"
-        case .api(let code, _): return "api.\(code)"
-        case .missingPayload: return "missingPayload"
-        case .missingSESSDATA: return "missingSESSDATA"
-        case .missingCSRF: return "missingCSRF"
-        }
+    nonisolated static func startupWBIHealthFailureReason(for error:Error)->String? {
+        SharedStartupPlayURLRace.wbiHealthFailureReason(for:error)
     }
     func fetchWBIStartupPlayURL(bvid: String, cid: Int, keys: WBIKeys, preferredQuality: Int?) async throws
         -> PlayURLData {
@@ -1956,7 +1320,7 @@ extension BiliAPIClient {
         StartupWBIRouteHintKey(bvid: bvid, cid: cid, requestedQuality: requestedQuality, accountMID: accountMID,
             credentialVersion: credentialVersion)
     }
-    nonisolated static let webpageHedgePromotionGraceNanoseconds: UInt64 = 220_000_000
+    nonisolated static let webpageHedgePromotionGraceNanoseconds = SharedStartupPlayURLRace.webpageHedgePromotionGraceNanoseconds
     func fetchRacedStartupPlayURL(bvid: String, cid: Int, page: Int?, requestedQuality: Int,
         requestLease: StartupPlayURLRequestLease?, requestSource: StartupPlayURLRequestSource
     ) async throws -> StartupPlayURLRaceResult? {
@@ -1995,234 +1359,90 @@ extension BiliAPIClient {
         let recordsFeedback =
             requestSource.recordsSchedulerFeedback && StartupPlayURLFeedbackEligibility.allows(requestLease)
         if recordsFeedback { await recordStartupSchedulerMessage(schedulerMessage, bvid: bvid) }
-        var bestStartupResult: StartupPlayURLRaceResult?
-        var lastError: Error?
-        let fallbackTracker = routingPlan.usesStaggeredFallback ? StartupPlayURLFallbackTracker(
-                initialStatus: routingPlan.defersWebpageFallbackUntilWBIFailure ? .deferred : .waiting) : nil
-        let webpageHedge = routingPlan.startsWebpageHedge ? makePiliPlusWebpageHedge(bvid: bvid, page: page,
-                delayNanoseconds: PiliPlusStylePlayURLSelectionExperiment.webpageHedgeDelayNanoseconds,
-                requestedQuality: requestedQuality) : nil
-        let didEmitHedgeDiagnostic = OSAllocatedUnfairLock(initialState: false)
-        func emitHedgeDiagnosticIfReady(outcome: String, phase: String) {
-            guard let ready = webpageHedge?.readyState else { return }
-            let claimed = didEmitHedgeDiagnostic.withLock { already -> Bool in
-                guard !already else { return false }
-                already = true
-                return true
+        let webpageHedge = routingPlan.startsWebpageHedge ? makePiliPlusWebpageHedge(bvid:bvid,page:page,
+            delayNanoseconds:SharedStartupPlayURLRace.webpageHedgeDelayNanoseconds,requestedQuality:requestedQuality):nil
+        let didEmitHedgeDiagnostic=OSAllocatedUnfairLock(initialState:false)
+        let emitHedgeDiagnostic:@Sendable (String,String)->Void = {[self] outcome,phase in
+            guard let ready=webpageHedge?.readyState else{return}
+            let claimed=didEmitHedgeDiagnostic.withLock{already->Bool in
+                guard !already else{return false};already=true;return true
             }
-            guard claimed else { return }
-            let overlap = StartupPlayURLAppSuspensionTracker.shared.backgroundOverlap(since: raceSuspensionStart)
-            let qText = ready.selectedQuality.map(String.init) ?? "-"
-            let message = "startupRaceHedgeDiagnostic outcome=\(outcome) phase=\(phase) source=\(requestSource.rawValue) target=\(requestedQuality) hedgeReady=1 hedgeReadyAt=\(ready.elapsedMilliseconds)ms hedgeQ=\(qText) hasTarget=\(ready.hasTarget ? 1 : 0) wbiStage=\(wbiStageTracker.current) backgroundOverlap=\(overlap)"
-            Task(priority: .utility) { [self] in await recordStartupSchedulerMessage(message, bvid: bvid) }
+            guard claimed else{return}
+            let overlap=StartupPlayURLAppSuspensionTracker.shared.backgroundOverlap(since:raceSuspensionStart)
+            let qText=ready.selectedQuality.map(String.init) ?? "-"
+            let message="startupRaceHedgeDiagnostic outcome=\(outcome) phase=\(phase) source=\(requestSource.rawValue) target=\(requestedQuality) hedgeReady=1 hedgeReadyAt=\(ready.elapsedMilliseconds)ms hedgeQ=\(qText) hasTarget=\(ready.hasTarget ? 1:0) wbiStage=\(wbiStageTracker.current) backgroundOverlap=\(overlap)"
+            Task(priority:.utility){[self] in await recordStartupSchedulerMessage(message,bvid:bvid)}
         }
-        defer { webpageHedge?.task.cancel() }
-        let didStartDeferredWebpageFallback = OSAllocatedUnfairLock(initialState: false)
-        let webpageHedgeGraceNanoseconds = Self.webpageHedgePromotionGraceNanoseconds
-        let raceQueue = NonBlockingAsyncRaceQueue<StartupPlayURLAttempt>()
-        defer { raceQueue.finishAndCancelRemaining() }
-        return await withTaskCancellationHandler {
-            if routingPlan.usesStaggeredFallback, let primaryRoute = schedulingDecision.primaryRoute,
-                let fallbackRoute = schedulingDecision.fallbackRoute {
-                raceQueue.spawn(priority: .userInitiated) {
-                    await self.startupPlayURLAttempt(
-                        route: primaryRoute, bvid: bvid, cid: cid, page: page, requestedQuality: requestedQuality,
-                        wbiStageTracker: wbiStageTracker,
-                        prefetchedContext: prefetchedContext,
-                        prefetchedRouteHint: routeHint,
-                        hasPrefetchedRouteHint: piliPlusStyleEnabled)
-                }
-                if let webpageHedge, routingPlan.defersWebpageFallbackUntilWBIFailure {
-                    raceQueue.spawn(priority: .utility) {
-                        do {
-                            let hedgeData = try await webpageHedge.task.value
-                            let hedgeElapsedMilliseconds = max(
-                                Int(PlayerMetricsLog.elapsedMilliseconds(since: webpageHedge.scheduledAt).rounded()),
-                                1)
-                            if webpageHedgeGraceNanoseconds > 0 {
-                                try await Task.sleep(nanoseconds: webpageHedgeGraceNanoseconds)
-                            }
-                            guard !Task.isCancelled, !didStartDeferredWebpageFallback.withLock({ $0 }) else {
-                                return StartupPlayURLAttempt(stage: "startupFallbackCancelled", route: nil,
-                                    elapsedMilliseconds: nil, data: nil, error: nil,
-                                    isAuthoritativePlayURLSource: false)
-                            }
-                            return StartupPlayURLAttempt(stage: "startupWebpageHedge", route: .webpage,
-                                elapsedMilliseconds: hedgeElapsedMilliseconds,
-                                data: hedgeData, error: nil, isAuthoritativePlayURLSource: true)
-                        } catch {
-                            return StartupPlayURLAttempt(stage: "startupFallbackCancelled", route: nil,
-                                elapsedMilliseconds: nil, data: nil, error: nil,
-                                isAuthoritativePlayURLSource: false)
-                        }
+        let outcome=await SharedStartupPlayURLRace.run(routingPlan:routingPlan,requestedQuality:requestedQuality,
+            startupGrace:startupGrace,webpageHedge:webpageHedge,
+            request:{[self] route,hedge in
+                await startupPlayURLAttempt(route:route,bvid:bvid,cid:cid,page:page,requestedQuality:requestedQuality,
+                    webpageHedge:hedge,wbiStageTracker:route == .wbi ? wbiStageTracker:nil,
+                    prefetchedContext:route == .wbi ? prefetchedContext:nil,
+                    prefetchedRouteHint:route == .wbi ? routeHint:nil,hasPrefetchedRouteHint:route == .wbi && piliPlusStyleEnabled)
+            },onObservation:{[self] observation in
+                let attempt=observation.attempt
+                if let data=attempt.data{
+                    if recordsFeedback{
+                        await recordStartupRouteAttempt(attempt,accepted:observation.accepted,
+                            networkClass:playbackEnvironment.networkClass,requestLease:requestLease)
+                        if attempt.route == .wbi{await recordStartupWBISuccess(bvid:bvid)}
                     }
-                }
-                if !routingPlan.defersWebpageFallbackUntilWBIFailure {
-                    raceQueue.spawn(priority: .utility) {
-                        do {
-                            try await Task.sleep(
-                                nanoseconds: PlaybackStartupRequestSchedulingPolicy.staggeredFallbackDelayNanoseconds)
-                        } catch {
-                            await fallbackTracker?.markCancelledBeforeStart()
-                            return StartupPlayURLAttempt(stage: "startupFallbackCancelled", route: nil,
-                                elapsedMilliseconds: nil, data: nil, error: nil, isAuthoritativePlayURLSource: false)
-                        }
-                        guard !Task.isCancelled else {
-                            await fallbackTracker?.markCancelledBeforeStart()
-                            return StartupPlayURLAttempt(stage: "startupFallbackCancelled", route: nil,
-                                elapsedMilliseconds: nil, data: nil, error: nil, isAuthoritativePlayURLSource: false)
-                        }
-                        await fallbackTracker?.markStarted()
-                        return await self.startupPlayURLAttempt(
-                            route: fallbackRoute, bvid: bvid, cid: cid, page: page, requestedQuality: requestedQuality)
-                    }
-                }
-            } else {
-                if startupGrace > 0 {
-                    raceQueue.spawn(priority: .userInitiated) {
-                        try? await Task.sleep(nanoseconds: startupGrace)
-                        return StartupPlayURLAttempt(stage: "startupRaceTimeout", route: nil, elapsedMilliseconds: nil,
-                            data: nil, error: nil, isAuthoritativePlayURLSource: false)
-                    }
-                }
-                raceQueue.spawn(priority: .userInitiated) {
-                    await self.startupPlayURLAttempt(
-                        route: .webpage, bvid: bvid, cid: cid, page: page, requestedQuality: requestedQuality)
-                }
-                if routingPlan.shouldRaceWBI {
-                    raceQueue.spawn(priority: .userInitiated) {
-                        await self.startupPlayURLAttempt(
-                            route: .wbi, bvid: bvid, cid: cid, page: page, requestedQuality: requestedQuality,
-                            prefetchedContext: prefetchedContext,
-                            prefetchedRouteHint: routeHint,
-                            hasPrefetchedRouteHint: piliPlusStyleEnabled)
-                    }
-                }
-            }
-            while let attempt = await raceQueue.next() {
-                guard !Task.isCancelled else {
-                    emitHedgeDiagnosticIfReady(outcome: "externalCancel", phase: "raceLoop")
-                    raceQueue.finishAndCancelRemaining()
-                    return nil
-                }
-                if attempt.stage == "startupRaceTimeout" {
-                    logPlayURLStage("startupRaceGraceExpired", bvid: bvid, cid: cid, start: raceStart)
-                    continue
-                }
-                if attempt.stage == "startupFallbackCancelled" { continue }
-                if attempt.stage == "startupWebpageHedge", didStartDeferredWebpageFallback.withLock({ $0 }) {
-                    continue
-                }
-                var shouldStartDeferredWebpageFallback = false
-                if let data = attempt.data {
-                    let result = StartupPlayURLRaceResult(
-                        data: data,
-                        isVerifiedUnavailablePreferredFallback: Self.canUseUnavailablePreferredStartupFallback(
-                            data, requestedQuality: requestedQuality,
-                            isAuthoritativeSource: attempt.isAuthoritativePlayURLSource))
-                    let hasRequestedMedia = data.hasPlayableMediaQuality(requestedQuality)
-                    let acceptsRequestedQuality = hasRequestedMedia || result.isVerifiedUnavailablePreferredFallback
-                    if recordsFeedback {
-                        await recordStartupRouteAttempt(attempt, accepted: acceptsRequestedQuality,
-                            networkClass: playbackEnvironment.networkClass, requestLease: requestLease)
-                        if attempt.route == .wbi { await recordStartupWBISuccess(bvid: bvid) }
-                    }
-                    bestStartupResult = preferredStartupRaceCandidate(
-                        bestStartupResult, result, requestedQuality: requestedQuality)
-                    if acceptsRequestedQuality {
-                        if routingPlan.defersWebpageFallbackUntilWBIFailure {
-                            if attempt.route == .wbi {
-                                emitHedgeDiagnosticIfReady(
-                                    outcome: "wbiWon",
-                                    phase: hasRequestedMedia ? "target" : "verifiedFallback")
-                                await fallbackTracker?.markNotNeeded()
-                                webpageHedge?.task.cancel()
-                            } else if attempt.stage == "startupWebpageHedge" {
-                                emitHedgeDiagnosticIfReady(
-                                    outcome: "hedgeWon",
-                                    phase: hasRequestedMedia ? "target" : "verifiedFallback")
-                                if let webpageHedge {
-                                    await recordStartupSchedulerMessage(
-                                        Self.piliPlusWebpageHedgeDiagnosticMessage(
-                                            event: "webpageHedgeWon",
-                                            delayMilliseconds: Double(webpageHedge.delayNanoseconds) / 1_000_000,
-                                            elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(
-                                                since: webpageHedge.scheduledAt)),
-                                        bvid: bvid)
+                    if observation.accepted{
+                        if routingPlan.defersWebpageFallbackUntilWBIFailure{
+                            if attempt.route == .wbi{
+                                emitHedgeDiagnostic("wbiWon",observation.hasRequestedMedia ? "target":"verifiedFallback")
+                            }else if attempt.stage=="startupWebpageHedge"{
+                                emitHedgeDiagnostic("hedgeWon",observation.hasRequestedMedia ? "target":"verifiedFallback")
+                                if let webpageHedge{
+                                    await recordStartupSchedulerMessage(Self.piliPlusWebpageHedgeDiagnosticMessage(
+                                        event:"webpageHedgeWon",delayMilliseconds:Double(webpageHedge.delayNanoseconds)/1_000_000,
+                                        elapsedMilliseconds:PlayerMetricsLog.elapsedMilliseconds(since:webpageHedge.scheduledAt)),bvid:bvid)
                                 }
                             }
                         }
-                        raceQueue.finishAndCancelRemaining()
-                        if recordsFeedback {
-                            let fallbackStatus =
-                                attempt.stage == "startupWebpageHedge"
-                                ? "webpage:hedgePromoted"
-                                : await startupFallbackStatus(
-                                    tracker: fallbackTracker, route: schedulingDecision.fallbackRoute)
-                            await recordStartupSchedulerResult(
-                                attempt, result: hasRequestedMedia ? "winner" : "unavailablePreferred",
-                                requestedQuality: requestedQuality, bvid: bvid, fallbackStatus: fallbackStatus)
-                        } else if requestSource.recordsSchedulerFeedback {
-                            await recordStartupSchedulerResult(
-                                attempt, result: "ignoredLate", requestedQuality: requestedQuality, bvid: bvid)
+                        if recordsFeedback{
+                            await recordStartupSchedulerResult(attempt,result:observation.hasRequestedMedia ? "winner":"unavailablePreferred",
+                                requestedQuality:requestedQuality,bvid:bvid,fallbackStatus:observation.fallbackStatus)
+                        }else if requestSource.recordsSchedulerFeedback{
+                            await recordStartupSchedulerResult(attempt,result:"ignoredLate",requestedQuality:requestedQuality,bvid:bvid)
                         }
-                        let stagePrefix =
-                            hasRequestedMedia ? "startupRaceWinner" : "startupRaceUnavailablePreferredFallback"
-                        logPlayURLStage(
-                            "\(stagePrefix).\(attempt.stage)", bvid: bvid, cid: cid, start: raceStart, data: data)
-                        return result
+                        let prefix=observation.hasRequestedMedia ? "startupRaceWinner":"startupRaceUnavailablePreferredFallback"
+                        logPlayURLStage("\(prefix).\(attempt.stage)",bvid:bvid,cid:cid,start:raceStart,data:data)
+                    }else{
+                        logPreferredQualityMiss(stage:attempt.stage,bvid:bvid,cid:cid,requestedQuality:requestedQuality,data:data)
                     }
-                    logPreferredQualityMiss(
-                        stage: attempt.stage, bvid: bvid, cid: cid, requestedQuality: requestedQuality, data: data)
-                    shouldStartDeferredWebpageFallback = attempt.route == .wbi
                 }
-                if let error = attempt.error {
-                    if recordsFeedback {
-                        let fallbackStatus = await startupFallbackStatus(
-                            tracker: fallbackTracker, route: schedulingDecision.fallbackRoute)
-                        await recordStartupSchedulerResult(attempt, result: "failed",
-                            requestedQuality: requestedQuality, bvid: bvid, fallbackStatus: fallbackStatus)
-                        if !(error is CancellationError), (error as? URLError)?.code != .cancelled {
-                            await recordStartupRouteAttempt(attempt, accepted: false,
-                                networkClass: playbackEnvironment.networkClass, requestLease: requestLease)
+                if let error=attempt.error{
+                    if recordsFeedback{
+                        await recordStartupSchedulerResult(attempt,result:"failed",requestedQuality:requestedQuality,
+                            bvid:bvid,fallbackStatus:observation.fallbackStatus)
+                        if !(error is CancellationError),(error as? URLError)?.code != .cancelled{
+                            await recordStartupRouteAttempt(attempt,accepted:false,networkClass:playbackEnvironment.networkClass,requestLease:requestLease)
                         }
-                        if attempt.stage == "startupWBI" { await recordStartupWBIFailureIfNeeded(error, bvid: bvid) }
-                    } else if requestSource.recordsSchedulerFeedback {
-                        await recordStartupSchedulerResult(
-                            attempt, result: "ignoredLate", requestedQuality: requestedQuality, bvid: bvid)
+                        if attempt.stage=="startupWBI"{await recordStartupWBIFailureIfNeeded(error,bvid:bvid)}
+                    }else if requestSource.recordsSchedulerFeedback{
+                        await recordStartupSchedulerResult(attempt,result:"ignoredLate",requestedQuality:requestedQuality,bvid:bvid)
                     }
-                    lastError = error
-                    logPlayURLStage("\(attempt.stage)Fallback", bvid: bvid, cid: cid, start: raceStart, error: error)
-                    shouldStartDeferredWebpageFallback = attempt.route == .wbi
+                    logPlayURLStage("\(attempt.stage)Fallback",bvid:bvid,cid:cid,start:raceStart,error:error)
                 }
-                if shouldStartDeferredWebpageFallback,
-                    let fallbackRoute = routingPlan.deferredFallbackRoute(forUnacceptableResultFrom: attempt.route) {
-                    didStartDeferredWebpageFallback.withLock { $0 = true }
-                    await fallbackTracker?.markStartedAfterWBIFailure()
-                    raceQueue.spawn(priority: .userInitiated) {
-                        await self.startupPlayURLAttempt(route: fallbackRoute, bvid: bvid, cid: cid, page: page,
-                            requestedQuality: requestedQuality, webpageHedge: webpageHedge)
-                    }
-                }
+            },onGraceExpired:{[self] in logPlayURLStage("startupRaceGraceExpired",bvid:bvid,cid:cid,start:raceStart)},
+            onCancellation:{emitHedgeDiagnostic("externalCancel",$0)})
+        guard !Task.isCancelled else{return nil}
+        var best=outcome.best
+        if let best{
+            if !best.data.hasPlayableMediaQuality(requestedQuality),!best.isVerifiedUnavailablePreferredFallback{
+                logPlayURLStage("startupRaceBestFallback",bvid:bvid,cid:cid,start:raceStart,data:best.data)
             }
-            guard !Task.isCancelled else { return nil }
-            if let bestStartupResult {
-                logPlayURLStage(
-                    "startupRaceBestFallback", bvid: bvid, cid: cid, start: raceStart, data: bestStartupResult.data)
-            } else if let lastError {
-                logPlayURLStage("startupRaceFailed", bvid: bvid, cid: cid, start: raceStart, error: lastError)
-            }
-            if bestStartupResult == nil, let rescueResult = await appEndpointPlayURLRescue(
-                bvid: bvid, cid: cid, requestedQuality: requestedQuality, raceStart: raceStart, lastError: lastError) {
-                logPlayURLStage("startupAppEndpointRescueAccepted", bvid: bvid, cid: cid, start: raceStart,
-                    data: rescueResult.data)
-                bestStartupResult = rescueResult
-            }
-            return bestStartupResult
-        } onCancel: {
-            emitHedgeDiagnosticIfReady(outcome: "externalCancel", phase: "onCancel")
-            raceQueue.finishAndCancelRemaining()
+        }else if let error=outcome.lastError{
+            logPlayURLStage("startupRaceFailed",bvid:bvid,cid:cid,start:raceStart,error:error)
         }
+        if best==nil,let rescue=await appEndpointPlayURLRescue(bvid:bvid,cid:cid,requestedQuality:requestedQuality,
+            raceStart:raceStart,lastError:outcome.lastError){
+            logPlayURLStage("startupAppEndpointRescueAccepted",bvid:bvid,cid:cid,start:raceStart,data:rescue.data)
+            best=rescue
+        }
+        return best
     }
     private func startupPlayURLAttempt(route: StartupPlayURLRoute, bvid: String, cid: Int, page: Int?,
         requestedQuality: Int, webpageHedge: PiliPlusWebpageHedge? = nil,
@@ -2315,22 +1535,6 @@ extension BiliAPIClient {
             "startupSchedulerResult result=\(result) route=\(route.rawValue) elapsed=\(elapsed) requestedQ=\(requestedQuality)\(fallback)",
             bvid: bvid)
     }
-    private func startupFallbackStatus(tracker: StartupPlayURLFallbackTracker?, route: StartupPlayURLRoute?) async
-        -> String {
-        guard let route else { return "notScheduled" }
-        guard let tracker else { return "\(route.rawValue):unknown" }
-        return "\(route.rawValue):\(await tracker.currentStatus().rawValue)"
-    }
-    private func preferredStartupRaceCandidate(_ lhs: StartupPlayURLRaceResult?, _ rhs: StartupPlayURLRaceResult,
-        requestedQuality: Int) -> StartupPlayURLRaceResult? {
-        guard let rhsQuality = Self.startupCandidateQuality(in: rhs.data, requestedQuality: requestedQuality) else {
-            return lhs
-        }
-        guard let lhs, let lhsQuality = Self.startupCandidateQuality(in: lhs.data, requestedQuality: requestedQuality)
-        else { return rhs }
-        if rhsQuality != lhsQuality { return rhsQuality > lhsQuality ? rhs : lhs }
-        return rhs.isVerifiedUnavailablePreferredFallback ? rhs : lhs
-    }
     // MARK: - PiliPlus Selection
     func fetchPiliPlusStyleStartupPlayURL(bvid: String, cid: Int, requestedQuality: Int,
         wbiStageTracker: StartupPlayURLWBIStageTracker? = nil,
@@ -2380,37 +1584,19 @@ extension BiliAPIClient {
         do {
             stageTracker.set("keys")
             let keysStart = CACurrentMediaTime()
-            var keys = try await fetchWBIKeys(priority: URLSessionTask.highPriority)
+            let keys = try await fetchWBIKeys(priority: URLSessionTask.highPriority)
             keysElapsed = PlayerMetricsLog.elapsedMilliseconds(since: keysStart)
-            stageTracker.set("baseRequest")
-            var initialAttempt = await fetchPiliPlusWBIQualityAttempt(
-                bvid: bvid, cid: cid, queryQuality: queryQuality, requestedQuality: requestedQuality, keys: keys,
-                context: context)
-            if !initialAttempt.isSuccessful, let error = initialAttempt.error, Self.isWBIRiskControlError(error) {
-                stageTracker.set("riskControlRefreshKeys")
-                keys = try await refreshWBIKeysAfterRiskControl()
-                stageTracker.set("baseRetryAfter352")
-                initialAttempt = await fetchPiliPlusWBIQualityAttempt(
-                    bvid: bvid, cid: cid, queryQuality: queryQuality, requestedQuality: requestedQuality, keys: keys,
-                    context: context)
-            }
-            baseAttempt = initialAttempt
-            var selectedAttempt = initialAttempt
-            if !initialAttempt.isSuccessful, let error = initialAttempt.error,
-                Self.shouldRescuePiliPlusWBI(after: error),
-                let rescueQuality = Self.piliPlusCompatibilityRescueProbeQuality(
-                    requestedQuality: requestedQuality, baseQuality: queryQuality) {
-                stageTracker.set("rescueRequest")
-                let attemptedRescue = await fetchPiliPlusWBIQualityAttempt(
-                    bvid: bvid, cid: cid, queryQuality: rescueQuality, requestedQuality: requestedQuality, keys: keys,
-                    context: context)
-                rescueAttempt = attemptedRescue
-                if attemptedRescue.isSuccessful { selectedAttempt = attemptedRescue }
-            }
-            guard selectedAttempt.isSuccessful, let data = selectedAttempt.data,
-                let selectedQuality = selectedAttempt.selectedQuality
-            else {
-                let finalError = rescueAttempt?.error ?? initialAttempt.error ?? BiliAPIError.emptyPlayURL
+            let outcome = try await SharedPiliPlusWBIStartupPolicy.run(requestedQuality:requestedQuality,keys:keys,
+                request:{ [self] quality, activeKeys in
+                    await fetchPiliPlusWBIQualityAttempt(bvid:bvid,cid:cid,queryQuality:quality,
+                        requestedQuality:requestedQuality,keys:activeKeys,context:context)
+                }, refreshKeys:{ [self] in try await refreshWBIKeysAfterRiskControl() },
+                onStage:{ stageTracker.set($0) })
+            baseAttempt=outcome.initial;rescueAttempt=outcome.rescue
+            let selectedAttempt=outcome.selected
+            guard selectedAttempt.isSuccessful,let data=selectedAttempt.data,
+                let selectedQuality=selectedAttempt.selectedQuality else {
+                let finalError=outcome.finalError
                 if Self.shouldRescuePiliPlusWBI(after: finalError) {
                     await state.storeStartupWBIRouteHint(.webpageOnly, for: routeHintKey)
                 }
@@ -2468,21 +1654,11 @@ extension BiliAPIClient {
             let data = try requirePlayURLData(response, requirePlayablePayload: true)
             diagnosticData = data
             let selectionStart = CACurrentMediaTime()
-            let selectedQuality = Self.startupCandidateQuality(in: data, requestedQuality: requestedQuality)
+            let selected=SharedPlayURLCodecPolicy.startupCandidateQuality(in:data,requestedQuality:requestedQuality)
             selectionElapsed = PlayerMetricsLog.elapsedMilliseconds(since: selectionStart)
-            guard let selectedQuality else {
-                throw TargetQualityUnavailableError(
-                    requestedQuality: requestedQuality, fallbackQuality: nil, fallbackData: data)
-            }
-            guard Self.canUsePiliPlusCompatibilityResponse(data, requestedQuality: requestedQuality) else {
-                throw TargetQualityUnavailableError(
-                    requestedQuality: requestedQuality, fallbackQuality: selectedQuality, fallbackData: data)
-            }
-            // This successful response came from the actual signed WBI request
-            // carrying this CID; webpage playinfo does not receive this stamp.
-            var cidBoundData=data
-            cidBoundData.startupCIDBoundIdentity = .init(bvid:bvid,cid:cid)
-            return PiliPlusWBIQualityAttempt(queryQuality: queryQuality, selectedQuality: selectedQuality, data: cidBoundData,
+            let validated = try SharedPlayURLCodecPolicy.validatedPiliPlusResponse(data,selectedQuality:selected,
+                requestedQuality:requestedQuality,bvid:bvid,cid:cid)
+            return PiliPlusWBIQualityAttempt(queryQuality:queryQuality,selectedQuality:validated.quality,data:validated.data,
                 elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: requestStart),
                 selectionElapsedMilliseconds: selectionElapsed, responseDiagnostic: responseDiagnostic, error: nil)
         } catch {
@@ -2547,15 +1723,13 @@ extension BiliAPIClient {
         return parts.joined(separator: " ")
     }
     nonisolated static func piliPlusPrimaryProbeQuality(requestedQuality: Int) -> Int {
-        requestedQuality == 116 ? 112 : requestedQuality
+        SharedPiliPlusWBIStartupPolicy.primaryProbeQuality(requestedQuality:requestedQuality)
     }
     nonisolated static func piliPlusCompatibilityRescueProbeQuality(requestedQuality: Int, baseQuality: Int) -> Int? {
-        (requestedQuality > 80 && baseQuality > 80) ? 80 : nil
+        SharedPiliPlusWBIStartupPolicy.compatibilityRescueQuality(requestedQuality:requestedQuality,baseQuality:baseQuality)
     }
     nonisolated static func shouldRescuePiliPlusWBI(after error: Error) -> Bool {
-        if error is TargetQualityUnavailableError { return true }
-        if case .emptyPlayURL = error as? BiliAPIError { return true }
-        return false
+        SharedPiliPlusWBIStartupPolicy.shouldRescue(after:error)
     }
     private nonisolated static func sanitizedPiliPlusStylePlayURLError(_ error: Error) -> String {
         if error is TargetQualityUnavailableError { return "targetQualityUnavailable" }
@@ -2698,69 +1872,35 @@ extension BiliAPIClient {
         }
         return nil
     }
-    func makePiliPlusWebpageHedge(bvid: String, page: Int?, delayNanoseconds: UInt64,
-        requestedQuality: Int? = nil) -> PiliPlusWebpageHedge {
-        let scheduledAt = CACurrentMediaTime()
-        let delayMilliseconds = Double(delayNanoseconds) / 1_000_000
-        let delayGate = PiliPlusWebpageHedgeDelayGate()
-        let readyBox = OSAllocatedUnfairLock<PiliPlusWebpageHedgeReadyState?>(initialState: nil)
-        let task = Task<PlayURLData, Error>(priority: .userInitiated) { [self] in
-            if delayNanoseconds > 0 {
-                do { try await delayGate.wait(nanoseconds: delayNanoseconds) } catch {
-                    await recordStartupSchedulerMessage(
-                        Self.piliPlusWebpageHedgeDiagnosticMessage(
-                            event: "webpageHedgeCancelled", delayMilliseconds: delayMilliseconds,
-                            elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: scheduledAt),
-                            phase: "beforeStart"), bvid: bvid)
-                    throw error
+    func makePiliPlusWebpageHedge(bvid:String,page:Int?,delayNanoseconds:UInt64,
+        requestedQuality:Int?=nil)->PiliPlusWebpageHedge {
+        let delayMilliseconds=Double(delayNanoseconds)/1_000_000
+        return SharedStartupPlayURLRace.makeHedge(delayNanoseconds:delayNanoseconds,requestedQuality:requestedQuality,
+            request:{[self] in
+                let snapshot=await requestSnapshot(purpose:.playback)
+                let canonicalID=BiliVideoID.canonicalPlayableID(bvid)
+                let raw=try await fetchWebPagePlayInfo(bvid:canonicalID,page:page,
+                    referer:"https://www.bilibili.com/video/\(canonicalID)",cookieHeader:snapshot.cookieHeader)
+                return await applyingConfiguredHistoryAccount(to:raw,playbackUserMID:snapshot.currentUserMID)
+            },onEvent:{[self] event,scheduledAt in
+                let elapsed=PlayerMetricsLog.elapsedMilliseconds(since:scheduledAt)
+                var msg:String
+                switch event{
+                case .beforeStartCancelled:
+                    msg=Self.piliPlusWebpageHedgeDiagnosticMessage(event:"webpageHedgeCancelled",delayMilliseconds:delayMilliseconds,
+                        elapsedMilliseconds:elapsed,phase:"beforeStart")
+                case .start:
+                    msg=Self.piliPlusWebpageHedgeDiagnosticMessage(event:"webpageHedgeStart",delayMilliseconds:delayMilliseconds,elapsedMilliseconds:elapsed)
+                case .ready(let state):
+                    msg=Self.piliPlusWebpageHedgeDiagnosticMessage(event:"webpageHedgeReady",delayMilliseconds:delayMilliseconds,elapsedMilliseconds:elapsed)
+                    if requestedQuality != nil{msg+=" q=\(state.selectedQuality.map(String.init) ?? "-") hasTarget=\(state.hasTarget ? 1:0)"}
+                case .failed(let cancelled,let requestElapsed):
+                    msg=Self.piliPlusWebpageHedgeDiagnosticMessage(event:cancelled ? "webpageHedgeCancelled":"webpageHedgeFailed",
+                        delayMilliseconds:delayMilliseconds,elapsedMilliseconds:elapsed,phase:cancelled ? "inFlight":"request",
+                        requestElapsedMilliseconds:requestElapsed)
                 }
-            }
-            let requestStart = CACurrentMediaTime()
-            await recordStartupSchedulerMessage(
-                Self.piliPlusWebpageHedgeDiagnosticMessage(
-                    event: "webpageHedgeStart", delayMilliseconds: delayMilliseconds,
-                    elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: scheduledAt)), bvid: bvid)
-            do {
-                try Task.checkCancellation()
-                let snapshot = await requestSnapshot(purpose: .playback)
-                let canonicalID = BiliVideoID.canonicalPlayableID(bvid)
-                let raw = try await fetchWebPagePlayInfo(bvid: canonicalID, page: page,
-                    referer: "https://www.bilibili.com/video/\(canonicalID)", cookieHeader: snapshot.cookieHeader)
-                let data = await applyingConfiguredHistoryAccount(to: raw, playbackUserMID: snapshot.currentUserMID)
-                let elapsedMs = PlayerMetricsLog.elapsedMilliseconds(since: scheduledAt)
-                let playableQ = requestedQuality.flatMap { Self.startupCandidateQuality(in: data, requestedQuality: $0) }
-                let hasTarget = requestedQuality.map { data.hasPlayableMediaQuality($0) } ?? false
-                readyBox.withLock {
-                    $0 = PiliPlusWebpageHedgeReadyState(
-                        elapsedMilliseconds: Int(elapsedMs.rounded()),
-                        selectedQuality: playableQ,
-                        hasTarget: hasTarget)
-                }
-                var readyMessage = Self.piliPlusWebpageHedgeDiagnosticMessage(
-                    event: "webpageHedgeReady", delayMilliseconds: delayMilliseconds,
-                    elapsedMilliseconds: elapsedMs)
-                if requestedQuality != nil {
-                    readyMessage += " q=\(playableQ.map(String.init) ?? "-") hasTarget=\(hasTarget ? 1 : 0)"
-                }
-                await recordStartupSchedulerMessage(readyMessage, bvid: bvid)
-                return data
-            } catch {
-                let isCancellation =
-                    Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
-                await recordStartupSchedulerMessage(
-                    Self.piliPlusWebpageHedgeDiagnosticMessage(
-                        event: isCancellation ? "webpageHedgeCancelled" : "webpageHedgeFailed",
-                        delayMilliseconds: delayMilliseconds,
-                        elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: scheduledAt),
-                        phase: isCancellation ? "inFlight" : "request",
-                        requestElapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: requestStart)),
-                    bvid: bvid)
-                throw error
-            }
-        }
-        return PiliPlusWebpageHedge(
-            scheduledAt: scheduledAt, delayNanoseconds: delayNanoseconds, delayGate: delayGate, task: task,
-            readyBox: readyBox)
+                await recordStartupSchedulerMessage(msg,bvid:bvid)
+            })
     }
     func fetchPiliPlusStyleStartupFallbackPlayURL(bvid: String, cid: Int, page: Int?, requestedQuality: Int,
         webpageHedge: PiliPlusWebpageHedge? = nil) async throws -> PlayURLData {

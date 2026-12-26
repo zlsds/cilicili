@@ -2,30 +2,13 @@ import Foundation
 import SwiftUI
 import UIKit
 
-nonisolated struct ResourceCacheCategoryBreakdown: Equatable, Sendable {
-    let imageBytes: Int
-    let videoBytes: Int
-    let otherBytes: Int
-    var totalBytes: Int { imageBytes + videoBytes + otherBytes }
-    var imageFraction: Double { fraction(of: imageBytes) }
-    var videoFraction: Double { fraction(of: videoBytes) }
-    var otherFraction: Double { fraction(of: otherBytes) }
-    init(imageBytes: Int, videoBytes: Int, otherBytes: Int) {
-        self.imageBytes = max(0, imageBytes)
-        self.videoBytes = max(0, videoBytes)
-        self.otherBytes = max(0, otherBytes)
-    }
+nonisolated extension ResourceCacheCategoryBreakdown {
     init(summary: ResourceCacheSummary) {
         self.init(
             imageBytes: summary.image.diskUsage,
             videoBytes: max(0, summary.videoRangeMedia.estimatedBytes) + max(0, summary.progressiveMedia.estimatedBytes),
             otherBytes: max(0, summary.api.diskUsage) + max(0, summary.apiMemory.estimatedBytes)
                 + max(0, summary.danmakuSegments.estimatedBytes))
-    }
-    private func fraction(of part: Int) -> Double {
-        let total = totalBytes
-        guard total > 0 else { return 0 }
-        return Double(part) / Double(total)
     }
 }
 
@@ -351,16 +334,11 @@ struct ResourceCacheManagementView: View {
     }
 }
 
-enum ResourceCacheByteFormatter {
-    static func bytes(_ bytes: Int) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
-    }
-    static func megabytes(_ megabytes: Int) -> String { bytes(megabytes * 1024 * 1024) }
-}
 
 struct ResourceLoadingDiagnosticsView: View {
     @ObservedObject var libraryStore: LibraryStore
     @State private var snapshot = ResourceLoadingDiagnosticsSnapshot.empty
+    @State private var qualifiedTapCache = StartupQualifiedCacheOutcomes()
     @State private var didCopy = false
     var body: some View {
         Form {
@@ -403,6 +381,16 @@ struct ResourceLoadingDiagnosticsView: View {
                 LabeledContent("预热超时", value: snapshot.resumeWarmupTimeoutCount.formatted())
                 LabeledContent("平均等待", value: milliseconds(snapshot.averageResumeWarmupMilliseconds))
             }
+            Section {
+                LabeledContent("首帧证据合格", value: qualifiedTapCache.total.formatted())
+                LabeledContent("点击前就绪", value: qualifiedTapCache.ready.formatted())
+                LabeledContent("点击后加入预热", value: qualifiedTapCache.joined.formatted())
+                LabeledContent("未命中", value: qualifiedTapCache.miss.formatted())
+                LabeledContent("其他 / 未观测", value: "\(qualifiedTapCache.other) / \(qualifiedTapCache.unknown)")
+                LabeledContent("已知来源预热比例", value: qualifiedTapCache.knownWarmFraction.map { $0.formatted(.percent.precision(.fractionLength(1))) } ?? "未观测")
+            } header: { Text("三端取流预热对照") } footer: {
+                Text("仅计入共享首帧证据合格的点击打开；不代表全部打开、实际 API 调用次数或媒体预下载字节。")
+            }
             Section("最近事件") {
                 if snapshot.events.isEmpty {
                     Text("暂无记录").foregroundStyle(.secondary)
@@ -423,7 +411,7 @@ struct ResourceLoadingDiagnosticsView: View {
             Section {
                 Button {
                     UIPasteboard.general.string = ResourceLoadingDiagnosticsTextFormatter.makeText(
-                        snapshot: snapshot, featureStates: featureStates)
+                        snapshot: snapshot, featureStates: featureStates) + "\n\n" + qualifiedTapCache.reportText
                     didCopy = true
                     Task { @MainActor in
                         try? await Task.sleep(nanoseconds: 1_200_000_000)
@@ -444,10 +432,11 @@ struct ResourceLoadingDiagnosticsView: View {
                 }.tint(.primary).foregroundStyle(.primary).accessibilityLabel("刷新资源加载诊断")
                 Button {
                     ResourceLoadingDiagnostics.shared.reset()
+                    StartupTapMeasurementLedger.shared.resetCacheOutcomeSnapshot()
                     reload()
                 } label: {
                     Image(systemName: "trash")
-                }.tint(.primary).foregroundStyle(.primary).disabled(snapshot.events.isEmpty)
+                }.tint(.primary).foregroundStyle(.primary).disabled(snapshot.events.isEmpty && qualifiedTapCache.total == 0)
                     .accessibilityLabel("清空资源加载诊断")
             }
         }.task { reload() }
@@ -458,7 +447,10 @@ struct ResourceLoadingDiagnosticsView: View {
             ("断点续播预热", libraryStore.resourceLoadingResumePacketWarmupEnabled),
         ]
     }
-    private func reload() { snapshot = ResourceLoadingDiagnostics.shared.snapshot() }
+    private func reload() {
+        snapshot = ResourceLoadingDiagnostics.shared.snapshot()
+        qualifiedTapCache = StartupTapMeasurementLedger.shared.cacheOutcomeSnapshot()
+    }
     private func milliseconds(_ value: Int) -> String { value > 0 ? "\(value)ms" : "-" }
 }
 

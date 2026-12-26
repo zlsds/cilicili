@@ -170,12 +170,28 @@ nonisolated enum PlayerControlBarLayoutPolicy {
     /// Density and placement are independent. An iPad split player may be
     /// 480–559 pt wide while its compact actions still fit at opposite edges.
     static let padEmbeddedEdgeAlignmentMinWidth: CGFloat = 480
+    /// Compact VOD's fixed controls are play, danmaku, optional portrait
+    /// entry, fullscreen and the native quality pill. Reserve four 44pt
+    /// touch targets plus the existing quality width and spacing so the
+    /// optional chapter chip can yield to the established geometry.
+    static func minimumCompactPhoneTransportWidth(controlHeight: CGFloat, qualityWidth: CGFloat,
+        spacing: CGFloat) -> CGFloat {
+        guard controlHeight.isFinite, qualityWidth.isFinite, spacing.isFinite,
+            controlHeight > 0, qualityWidth > 0, spacing >= 0 else { return .infinity }
+        return 4 * max(44, controlHeight) + max(44, qualityWidth) + 2 * spacing
+    }
+
     static func alignsEmbeddedTransportToContainer(containerWidth: CGFloat, mode: PlayerControlBarLayoutMode,
-        isPad: Bool, isFullscreen: Bool, isAudioOnly: Bool, isPortraitFeed: Bool, isLive: Bool) -> Bool {
+        isPad: Bool, isFullscreen: Bool, isAudioOnly: Bool, isPortraitFeed: Bool, isLive: Bool,
+        compactPhoneAvailableWidth: CGFloat? = nil, compactPhoneMinimumWidth: CGFloat? = nil) -> Bool {
         guard containerWidth.isFinite, containerWidth > 0, !isFullscreen, !isAudioOnly, !isPortraitFeed, !isLive
         else { return false }
-        return mode == .wideEmbedded || (isPad && mode == .compactInline
-            && containerWidth >= padEmbeddedEdgeAlignmentMinWidth)
+        if mode == .wideEmbedded { return true }
+        guard mode == .compactInline else { return false }
+        if isPad { return containerWidth >= padEmbeddedEdgeAlignmentMinWidth }
+        guard let available = compactPhoneAvailableWidth, let minimum = compactPhoneMinimumWidth,
+            available.isFinite, minimum.isFinite, minimum > 0 else { return false }
+        return available >= minimum
     }
 
     /// Subtract exactly the same edge insets applied outside the controls.
@@ -276,257 +292,5 @@ nonisolated enum PlayerControlBarLayoutPolicy {
                 usesGlassForNonInteractiveStatus: false
             )
         }
-    }
-}
-
-nonisolated enum PlayerBottomProgressBarMode: String, CaseIterable, Identifiable, Codable, Sendable {
-    case inlineOnly
-    case always
-    case fullscreenOnly
-    case never
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .inlineOnly: "仅非全屏"
-        case .always: "始终显示"
-        case .fullscreenOnly: "仅全屏"
-        case .never: "始终隐藏"
-        }
-    }
-    func showsIdleHairline(
-        isFullscreen: Bool,
-        isControlsContainerVisible: Bool,
-        isLive: Bool,
-        isAudioOnly: Bool,
-        isScreenLocked: Bool,
-        isCollapsedChrome: Bool,
-        isLayoutTransitioning: Bool,
-        isPictureInPicture: Bool,
-        hasDuration: Bool
-    ) -> Bool {
-        guard !isControlsContainerVisible, !isLive, !isAudioOnly, !isScreenLocked,
-            !isCollapsedChrome, !isLayoutTransitioning, !isPictureInPicture, hasDuration
-        else { return false }
-        return switch self {
-        case .always: true
-        case .inlineOnly: !isFullscreen
-        case .fullscreenOnly: isFullscreen
-        case .never: false
-        }
-    }
-}
-
-struct PlayerBottomEdgeIdleProgressBar: View {
-    static let hitHeight: CGFloat = 22.0
-    static let idleTrackHeight: CGFloat = 2.5
-    static let highContrastIdleTrackHeight: CGFloat = 3.0
-    static let draggingTrackHeight: CGFloat = 6.0
-    static let thumbDiameter: CGFloat = 14.0
-    static let haloDiameter: CGFloat = 36.0
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-    @Environment(\.appThemeTintColor) private var appTintColor
-    @Environment(\.playerChapterStops) private var chapterStops
-    @ObservedObject var clock: PlayerPlaybackClock
-    let canSeek: Bool
-    var isFullscreen = false
-    let onScrubStart: (Double) -> Void
-    let onScrubChanged: (Double) -> Void
-    let onScrubEnded: (Double) -> Void
-    let onScrubCancelled: () -> Void
-    var onFineScrubScaleChanged: ((Double) -> Void)? = nil
-    var onDraggingChanged: ((Bool) -> Void)? = nil
-    @State private var scrubbingState = PlayerNativeProgressScrubbingState()
-    @State private var isDragging = false
-    @State private var hasDeliveredScrubStart = false
-    @State private var slideDetents: PlayerSlideDetents?
-    private var effectiveCanSeek: Bool { canSeek && (clock.duration ?? 0) > 0 }
-    private var highContrast: Bool { reduceTransparency || colorSchemeContrast == .increased }
-    private var displayProgress: Double {
-        PlayerNativeProgressSlider.clampedProgress(
-            scrubbingState.isEditing ? scrubbingState.editingProgress : clock.displayProgress)
-    }
-    private var trackHeight: CGFloat {
-        if isDragging { return Self.draggingTrackHeight }
-        return highContrast ? Self.highContrastIdleTrackHeight : Self.idleTrackHeight
-    }
-    private var trackBottomLift: CGFloat {
-        (isFullscreen && isDragging) ? 14 : 0
-    }
-    var body: some View {
-        GeometryReader { proxy in
-            let width = max(0, proxy.size.width)
-            let clamped = displayProgress
-            let duration = clock.duration ?? 0
-            let height = trackHeight
-            let thumbCenterX = min(
-                max(width * CGFloat(clamped), Self.thumbDiameter / 2),
-                max(Self.thumbDiameter / 2, width - Self.thumbDiameter / 2))
-            let bufferedFill: Color = isFullscreen
-                ? Color.white.opacity(highContrast ? 0.62 : 0.48)
-                : appTintColor.opacity(0.38)
-            let playedFill: Color = isFullscreen
-                ? Color.white.opacity(highContrast ? 1.0 : 0.96)
-                : appTintColor
-            let haloFill: Color = isFullscreen
-                ? Color.white.opacity(highContrast ? 0.30 : 0.24)
-                : appTintColor.opacity(0.24)
-            let thumbFill: Color = isFullscreen ? Color.white : appTintColor
-            let thumbStroke: Color = isFullscreen
-                ? Color.black.opacity(highContrast ? 0.65 : 0.45)
-                : Color.white.opacity(0.92)
-            ZStack(alignment: .bottomLeading) {
-                ZStack(alignment: .leading) {
-                    if isFullscreen {
-                        Capsule()
-                            .fill(Color.black.opacity(highContrast ? 0.40 : 0.26))
-                            .frame(width: width, height: height)
-                    }
-                    Capsule()
-                        .fill(Color.white.opacity(highContrast ? 0.42 : (isFullscreen ? 0.30 : 0.28)))
-                        .frame(width: width, height: height)
-                    if duration.isFinite, duration > 0 {
-                        ForEach(Array(clock.bufferedRanges.enumerated()), id: \.offset) { _, range in
-                            let startFraction = min(max(range.start / duration, 0), 1)
-                            let endFraction = min(max(range.end / duration, startFraction), 1)
-                            let segWidth = max(0, width * CGFloat(endFraction - startFraction))
-                            if segWidth > 0.5 {
-                                Capsule()
-                                    .fill(bufferedFill)
-                                    .frame(width: segWidth, height: height)
-                                    .offset(x: width * CGFloat(startFraction))
-                                    .animation(nil, value: startFraction)
-                                    .animation(nil, value: segWidth)
-                            }
-                        }
-                    }
-                    Capsule()
-                        .fill(playedFill)
-                        .frame(width: max(0, width * CGFloat(clamped)), height: height)
-                        .opacity(clamped > 0 ? 1 : 0)
-                        .shadow(
-                            color: isFullscreen ? .black.opacity(highContrast ? 0.62 : 0.42) : .clear,
-                            radius: isFullscreen ? 1 : 0,
-                            y: 0)
-                        .animation(nil, value: clamped)
-                }
-                .frame(width: width, height: height, alignment: .leading)
-                .overlay {
-                    PlayerChapterMarks(
-                        stops: chapterStops, isHairline: !isDragging, usesMonochromeHighContrast: isFullscreen)
-                }
-                .overlay(alignment: .leading) {
-                    ZStack {
-                        Circle()
-                            .fill(haloFill)
-                            .frame(width: Self.haloDiameter, height: Self.haloDiameter)
-                        Circle()
-                            .fill(thumbFill)
-                            .frame(width: Self.thumbDiameter, height: Self.thumbDiameter)
-                            .overlay { Circle().stroke(thumbStroke, lineWidth: isFullscreen ? 1.0 : 1.5) }
-                            .shadow(color: .black.opacity(isFullscreen ? 0.38 : 0.28), radius: 3, y: 1)
-                    }
-                    .frame(width: Self.haloDiameter, height: Self.haloDiameter)
-                    .opacity(isDragging ? 1 : 0)
-                    .scaleEffect(isDragging ? 1 : 0.65)
-                    .position(x: thumbCenterX, y: height / 2)
-                }
-                .padding(.bottom, trackBottomLift)
-                .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: isDragging)
-                .allowsHitTesting(false)
-                PlayerNativeProgressGestureCaptureLayer(
-                    isEnabled: effectiveCanSeek,
-                    verticalHitPadding: 0,
-                    usesFineScrubbing: true,
-                    requiresIntentionalDrag: true,
-                    onScrubCancelled: cancelActiveScrub,
-                    onScrubChanged: { updateScrub(at: $0) },
-                    onScrubEnded: { finishScrub(at: $0) },
-                    onFineScrubScaleChanged: onFineScrubScaleChanged)
-            }
-            .frame(width: width, height: proxy.size.height, alignment: .bottomLeading)
-        }
-        .frame(height: Self.hitHeight)
-        .padding(.horizontal, 0)
-        .padding(.bottom, 0)
-        .onChange(of: effectiveCanSeek) { _, enabled in
-            if !enabled { cancelActiveScrub() }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-            if isDragging || scrubbingState.isEditing {
-                cancelActiveScrub()
-            }
-        }
-        .onDisappear {
-            if isDragging || scrubbingState.isEditing {
-                cancelActiveScrub()
-            } else {
-                hasDeliveredScrubStart = false
-                slideDetents = nil
-            }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("播放进度")
-        .accessibilityValue(
-            PlayerProgressAccessibilityFormatter.accessibilityValue(
-                progress: displayProgress, duration: clock.duration))
-        .accessibilityIdentifier("player.bottomIdleProgressBar")
-        .accessibilityAdjustableAction { direction in
-            guard effectiveCanSeek, let duration = clock.duration, duration > 0 else { return }
-            let step = min(max(10.0 / duration, 0.02), 0.10)
-            let delta = direction == .increment ? step : -step
-            let target = min(max(displayProgress + delta, 0), 1)
-            onScrubStart(displayProgress)
-            onScrubChanged(target)
-            onScrubEnded(target)
-        }
-    }
-    private func updateScrub(at progress: Double) {
-        var didBegin = false
-        scrubbingState.beginScrub(at: progress, canSeek: effectiveCanSeek, onScrubStart: { startProgress in
-            didBegin = true
-            isDragging = true
-            onDraggingChanged?(true)
-            slideDetents = PlayerSlideDetents(origin: startProgress)
-            PlayerSlideDetentHaptics.prepare()
-            Haptics.light()
-            onScrubStart(startProgress)
-            hasDeliveredScrubStart = true
-        })
-        if !didBegin, hasDeliveredScrubStart, scrubbingState.shouldReportChange(at: progress, minimumDelta: 0.001) {
-            scrubbingState.editingProgress = PlayerNativeProgressSlider.clampedProgress(progress)
-            if var detents = slideDetents {
-                let event = detents.update(progress: progress)
-                slideDetents = detents
-                if event != .none { PlayerSlideDetentHaptics.play(event) }
-            }
-            onScrubChanged(progress)
-        }
-    }
-    private func finishScrub(at progress: Double) {
-        let shouldHaptic = scrubbingState.isEditing && effectiveCanSeek
-        if effectiveCanSeek, !hasDeliveredScrubStart {
-            onScrubStart(scrubbingState.isEditing ? scrubbingState.editingProgress : progress)
-        }
-        hasDeliveredScrubStart = false
-        slideDetents = nil
-        scrubbingState.finishScrub(at: progress, canSeek: effectiveCanSeek, onScrubEnded: onScrubEnded)
-        if isDragging {
-            isDragging = false
-            onDraggingChanged?(false)
-        }
-        if shouldHaptic { Haptics.light() }
-    }
-    private func cancelActiveScrub() {
-        let wasEditing = scrubbingState.isEditing
-        hasDeliveredScrubStart = false
-        slideDetents = nil
-        scrubbingState.reset()
-        if isDragging {
-            isDragging = false
-            onDraggingChanged?(false)
-        }
-        if wasEditing { onScrubCancelled() }
     }
 }
