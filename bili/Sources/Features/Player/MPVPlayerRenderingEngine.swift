@@ -949,6 +949,50 @@ nonisolated struct MPVPlaylistLoadEpochState: Sendable {
     }
 }
 
+/// Diagnostic-only, generation-owned wakeup. It does not re-enable normal
+/// position callbacks or query mpv. One outstanding signal is enough because
+/// the MainActor consumes the latest native observation, not a queued payload.
+nonisolated struct MPVStartupTapPositionSignal: Sendable {
+    let attempt: UUID
+    let expiresAt: CFTimeInterval
+    private(set) var observedAt: CFTimeInterval?
+    private var lastSignaledAt: CFTimeInterval?
+    private var pending = false
+
+    static let minimumSignalInterval: CFTimeInterval = 1.0 / 30.0
+
+    static func allowsTapMeasurement(resumeTime: TimeInterval, isAudioOnly: Bool, isLive: Bool, isFile: Bool) -> Bool {
+        // Existing 1101 cohort: exclude resumed seeks, listening, live and local playback.
+        resumeTime <= 0.25 && !isAudioOnly && !isLive && !isFile
+    }
+
+    init(attempt: UUID, expiresAt: CFTimeInterval) {
+        self.attempt = attempt
+        self.expiresAt = expiresAt
+    }
+
+    mutating func record(at time: CFTimeInterval) {
+        guard time.isFinite, time >= 0, time < expiresAt,
+              observedAt.map({ time > $0 }) ?? true else { return }
+        observedAt = time
+    }
+
+    mutating func claim(now: CFTimeInterval) -> UUID? {
+        guard !pending, let observedAt, now.isFinite, now >= observedAt, now < expiresAt,
+              lastSignaledAt.map({ observedAt - $0 >= Self.minimumSignalInterval }) ?? true
+        else { return nil }
+        pending = true
+        lastSignaledAt = observedAt
+        return attempt
+    }
+
+    mutating func acknowledge(_ attempt: UUID) -> Bool {
+        guard self.attempt == attempt, pending else { return false }
+        pending = false
+        return true
+    }
+}
+
 /// Mutated under the bridge position lock. Only observations may advance latestTimePos.
 nonisolated struct MPVPositionCacheState: Sendable {
     static let maxDirtyCacheObservationAgeSeconds: CFTimeInterval = 0.35
@@ -966,8 +1010,32 @@ nonisolated struct MPVPositionCacheState: Sendable {
     private(set) var seekGeneration: UInt64 = 0
     private var submittedSeek: UInt64?
     private var observedSeek: UInt64?
+    private var startupTapSignal: MPVStartupTapPositionSignal?
 
-    init(generation: Int = 0) { self.generation = generation }
+    init(generation: Int = 0, startupTapSignal: MPVStartupTapPositionSignal? = nil) {
+        self.generation = generation
+        self.startupTapSignal = startupTapSignal
+    }
+
+    func startupTapObservationTime(for attempt: UUID) -> CFTimeInterval? {
+        guard startupTapSignal?.attempt == attempt, isFileLoaded, requestedSeekTarget == nil else { return nil }
+        return startupTapSignal?.observedAt
+    }
+
+    mutating func claimStartupTapPositionSignal(now: @autoclosure () -> CFTimeInterval) -> UUID? {
+        guard let signal = startupTapSignal, isFileLoaded, requestedSeekTarget == nil else { return nil }
+        let now = now()
+        if now >= signal.expiresAt { startupTapSignal = nil }
+        return startupTapSignal?.claim(now: now)
+    }
+
+    mutating func acknowledgeStartupTapPositionSignal(_ attempt: UUID) -> Bool {
+        startupTapSignal?.acknowledge(attempt) == true
+    }
+
+    mutating func clearStartupTapPositionSignal(_ attempt: UUID) {
+        if startupTapSignal?.attempt == attempt { startupTapSignal = nil }
+    }
 
     mutating func markFileLoaded(generation: Int) {
         guard self.generation == generation else { return }
@@ -977,12 +1045,15 @@ nonisolated struct MPVPositionCacheState: Sendable {
     mutating func markFileEnded(generation: Int) {
         guard self.generation == generation else { return }
         isFileLoaded = false
+        startupTapSignal = nil
         invalidateCacheObservation()
     }
 
     @discardableResult
     mutating func requestSeek(_ target: Double) -> UInt64 {
         seekGeneration &+= 1
+        // Seeking makes the tap-to-start measurement ineligible.
+        startupTapSignal = nil
         requestedSeekTarget = target
         invalidateCacheObservation()
         submittedSeek = nil
@@ -1097,10 +1168,16 @@ nonisolated struct MPVPositionCacheState: Sendable {
         return true
     }
 
-    mutating func observe(_ seconds: Double, generation: Int) -> UInt64? {
+    mutating func observe(_ seconds: Double, generation: Int, at nativeObservationTime: CFTimeInterval? = nil) -> UInt64? {
         guard self.generation == generation, requestedSeekTarget == nil,
               seconds.isFinite, seconds >= 0 else { return nil }
         latestTimePos = seconds
+        // No extra clock read in steady-state playback after the tap signal is cleared.
+        if startupTapSignal != nil, isFileLoaded {
+            let now = nativeObservationTime ?? CACurrentMediaTime()
+            if let signal = startupTapSignal, now >= signal.expiresAt { startupTapSignal = nil }
+            else { startupTapSignal?.record(at: now) }
+        }
         return hasReportedFirstFrame ? nil : seekGeneration
     }
 }
@@ -1115,6 +1192,8 @@ nonisolated private enum MPVRuntimeEvent: Sendable {
     case endFileError(code: Int32, message: String)
     case loadCommandResult(code: Int32, message: String, submittedAt: CFTimeInterval)
     case timePos(Double, UInt64)
+    // No media-time payload: the receiver takes a current-generation native cache snapshot.
+    case startupTapPositionAvailable(UUID)
     case duration(Double)
     case pause(Bool)
     case pausedForCache(Bool)
@@ -1289,6 +1368,20 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
         func latestPositionSnapshot(forGeneration generation: Int) -> MPVPositionCacheState? {
             positionCacheLock.withLock { $0.generation == generation ? $0 : nil }
+        }
+
+        func consumeStartupTapPositionSignal(forGeneration generation: Int, attempt: UUID) -> MPVPositionCacheState? {
+            positionCacheLock.withLock { state in
+                guard state.generation == generation, state.acknowledgeStartupTapPositionSignal(attempt) else { return nil }
+                return state
+            }
+        }
+
+        func clearStartupTapPositionSignal(forGeneration generation: Int, attempt: UUID) {
+            positionCacheLock.withLock { state in
+                guard state.generation == generation else { return }
+                state.clearStartupTapPositionSignal(attempt)
+            }
         }
 
         func requestDemuxerCacheObservation(forGeneration generation: Int) {
@@ -1544,9 +1637,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
             pacingTimer?.schedule(deadline: .now() + 1, repeating: .seconds(1))
         }
 
-        func loadMedia(_ request: MPVLoadRequest) {
+        func loadMedia(_ request: MPVLoadRequest, startupTapSignal: MPVStartupTapPositionSignal? = nil) {
             positionCacheLock.withLock { state in
-                state = MPVPositionCacheState(generation: request.generation)
+                state = MPVPositionCacheState(generation: request.generation, startupTapSignal: startupTapSignal)
             }
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
@@ -2112,6 +2205,18 @@ nonisolated private struct MPVLoadRequest: Sendable {
         /// Proactively seed core state on `MPV_EVENT_FILE_LOADED` in case mpv coalesced
         /// property-change notifications across consecutive identically-dimensioned videos.
         /// Emitted before `.fileLoaded` so resumed `time-pos` never triggers first-frame early.
+        private func recordObservedPosition(_ position: Double, into batch: inout [MPVRuntimeEvent]) {
+            let generation = currentGeneration
+            let (legacyEpoch, tapSignal) = positionCacheLock.withLock { state -> (UInt64?, UUID?) in
+                guard state.generation == generation, state.requestedSeekTarget == nil,
+                      position.isFinite, position >= 0 else { return (nil, nil) }
+                let epoch = state.observe(position, generation: generation)
+                return (epoch, state.claimStartupTapPositionSignal(now: CACurrentMediaTime()))
+            }
+            if let legacyEpoch { batch.append(.timePos(position, legacyEpoch)) }
+            if let tapSignal { batch.append(.startupTapPositionAvailable(tapSignal)) }
+        }
+
         private func seedCoreProperties(from handle: OpaquePointer, into batch: inout [MPVRuntimeEvent]) {
             if let duration = Self.doubleProperty(handle, MPVObservedProperty.duration.name),
                duration.isFinite, duration > 0
@@ -2121,9 +2226,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             if let timePos = Self.doubleProperty(handle, MPVObservedProperty.timePos.name),
                timePos.isFinite, timePos >= 0
             {
-                if let epoch = positionCacheLock.withLock({ $0.observe(timePos, generation: currentGeneration) }) {
-                    batch.append(.timePos(timePos, epoch))
-                }
+                recordObservedPosition(timePos, into: &batch)
             }
             scheduleDemuxerCacheObservation(force: true)
             if let paused = Self.flagProperty(handle, MPVObservedProperty.pause.name) {
@@ -2438,9 +2541,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         {
                             let seconds = data.assumingMemoryBound(to: Double.self).pointee
                             if seconds.isFinite, seconds >= 0 {
-                                if let epoch = positionCacheLock.withLock({ $0.observe(seconds, generation: currentGeneration) }) {
-                                    batch.append(.timePos(seconds, epoch))
-                                }
+                                recordObservedPosition(seconds, into: &batch)
                             }
                         }
                     } else if event.reply_userdata == MPVObservedProperty.demuxerCacheTime.rawValue {
@@ -2830,6 +2931,7 @@ nonisolated struct MPVStartupMilestones {
     private var tapAttempt:UUID?
     private var tapQualification=StartupDrawableQualification()
     private var tapPositionFence=StartupTapPositionFence()
+    private var tapLastNativeObservationAt: CFTimeInterval?
     private var tapLastGate="awaitingPositionCache"
     private var tapVideoReconfigured=false
     private var tapDrawableArmed=false
@@ -3558,7 +3660,8 @@ nonisolated struct MPVStartupMilestones {
             StartupTapMeasurementLedger.shared.evidence(intent,values:["cohort":"resume"])
             StartupTapMeasurementLedger.shared.invalidate(intent,reason:"startupResumeExcluded")
         }
-        if let intent=source.startupTapIntent,source.resumeTime<=0.25,!isAudioOnly,!source.isLiveStream,!primaryURL.isFileURL {
+        if let intent=source.startupTapIntent, MPVStartupTapPositionSignal.allowsTapMeasurement(
+            resumeTime:source.resumeTime,isAudioOnly:isAudioOnly,isLive:source.isLiveStream,isFile:primaryURL.isFileURL) {
             StartupTapMeasurementLedger.shared.evidence(intent,values:["cohort":"coldStartPosition"])
             tapAttempt=StartupTapMeasurementLedger.shared.beginAttempt(intent,bvid:source.metricsID)
             if let id=tapAttempt{StartupTapMeasurementLedger.shared.stage(intent,attempt:id,name:"prepareMs",at:tapPrepareStartedAt)}
@@ -4045,7 +4148,12 @@ nonisolated struct MPVStartupMilestones {
                 relayCommitted = true
             }
             recordTapStage("loadSubmittedMs")
-            bridge.loadMedia(request)
+            let startupTapSignal: MPVStartupTapPositionSignal?
+            if let intent=source.startupTapIntent, let attempt=tapAttempt,
+               StartupTapMeasurementLedger.shared.active(intent,attempt:attempt) {
+                startupTapSignal = MPVStartupTapPositionSignal(attempt:attempt,expiresAt:intent.at+30)
+            } else { startupTapSignal=nil }
+            bridge.loadMedia(request,startupTapSignal:startupTapSignal)
             onLoadingProgressChange?(0.55)
 
             let drainLabel = prepareDrainMs.map { String(format: "%.1f", $0) } ?? "0.0"
@@ -4617,6 +4725,7 @@ nonisolated struct MPVStartupMilestones {
         var shouldUpdatePresentationActivity = false
         var observedPlaybackRestartInBatch = false
         var observedStallRecoveryInBatch = false
+        var startupTapSignal: UUID?
         for event in events {
             switch event {
             case let .externalAudioWaitDeadline(deadlineAt):
@@ -4806,9 +4915,12 @@ nonisolated struct MPVStartupMilestones {
                 Self.logger.error("mpv playback error code=\(code, privacy: .public) category=\(classifiedReason.category.rawValue, privacy: .public) error=\(redactedMessage, privacy: .public)")
                 publishPlaybackState(.failed(redactedMessage))
 
+            case let .startupTapPositionAvailable(attempt):
+                // Process after all state transitions in this batch, never from stale position payload.
+                startupTapSignal = attempt
             case let .timePos(seconds, epoch):
                 guard acceptsPositionEvent(epoch), seconds.isFinite, seconds >= 0 else { continue }
-                // Startup qualification uses the native cache, not suppressed or queued time-pos events.
+                // Startup qualification still uses native cache snapshots, not queued time-pos events.
                 let previous = cachedCurrentTime
                 cachedCurrentTime = seconds
                 if hasFileLoaded, !isMPVPaused || hasObservedPlaybackRestart {
@@ -4951,6 +5063,12 @@ nonisolated struct MPVStartupMilestones {
             }
             syncPresentationWindowActivityAndPending(at: now)
         }
+        #if canImport(Libmpv)
+            if let attempt=startupTapSignal, isCurrentGeneration(generation), tapAttempt==attempt, !tapDrawableArmed,
+               let latest=runtime?.consumeStartupTapPositionSignal(forGeneration:generation,attempt:attempt) {
+                observeTapPositionSnapshot(latest, observationSource: "nativeWake")
+            }
+        #endif
     }
 
     private func handleMetalDrawableSizeChanged(_ size: CGSize) {
@@ -5169,7 +5287,11 @@ nonisolated struct MPVStartupMilestones {
     }
     private func clearTapDrawableMeasurement(){
         hostView.metalLayer.setPresentationHandler(slot:.startupTap,owner:ObjectIdentifier(self),handler:nil)
+        #if canImport(Libmpv)
+        if let attempt=tapAttempt {runtime?.clearStartupTapPositionSignal(forGeneration:playbackGeneration,attempt:attempt)}
+        #endif
         tapAttempt=nil;tapQualification=StartupDrawableQualification();tapPositionFence=StartupTapPositionFence()
+        tapLastNativeObservationAt=nil
         tapVideoReconfigured=false;tapDrawableArmed=false;tapLastGate="awaitingPositionCache"
     }
     private func invalidateTapMeasurement(reason:String){
@@ -5194,8 +5316,18 @@ nonisolated struct MPVStartupMilestones {
         }
         return true
     }
+    private func observeTapPositionSnapshot(_ latest:MPVPositionCacheState, observationSource:String) {
+        guard !tapDrawableArmed, let attempt=tapAttempt, let intent=source?.startupTapIntent else{return}
+        guard StartupTapMeasurementLedger.shared.active(intent,attempt:attempt) else {
+            invalidateTapMeasurement(reason:"expiredOrSuperseded");return
+        }
+        guard let position=latest.visibleTimePos,let nativeAt=latest.startupTapObservationTime(for:attempt) else{return}
+        observeTapVideoAdvance(position,runtimeGeneration:latest.generation,fileLoaded:latest.isFileLoaded,
+            seekPending:latest.requestedSeekTarget != nil,runtimeSeekEpoch:latest.seekGeneration,nativeAt:nativeAt,
+            observationSource:observationSource)
+    }
     private func observeTapVideoAdvance(_ position:Double,runtimeGeneration:Int,fileLoaded:Bool,
-        seekPending:Bool,runtimeSeekEpoch:UInt64){
+        seekPending:Bool,runtimeSeekEpoch:UInt64,nativeAt:CFTimeInterval,observationSource:String){
         #if !targetEnvironment(simulator)
         guard !tapDrawableArmed,let intent=source?.startupTapIntent,let attempt=tapAttempt else{return}
         guard StartupTapMeasurementLedger.shared.active(intent,attempt:attempt) else{
@@ -5214,12 +5346,20 @@ nonisolated struct MPVStartupMilestones {
         case .sample:break
         }
         let armedAt=CACurrentMediaTime()
-        guard tapQualification.observe(position:position,videoReady:true,at:armedAt) else{
+        guard nativeAt.isFinite,nativeAt>=intent.at,nativeAt<=armedAt,
+              tapLastNativeObservationAt.map({nativeAt>$0}) ?? true else{return}
+        tapLastNativeObservationAt=nativeAt
+        // Distinct monotonic native samples prove progression; arm uses current
+        // MainActor time, never the earlier observation timestamp as presentation time.
+        guard tapQualification.observe(position:position,videoReady:true,at:nativeAt) else{
             tapLastGate="awaitingDistinctPosition";return
         }
         tapLastGate="awaitingPresentedDrawable"
         recordTapStage("videoAdvanceMs",at:armedAt)
         tapDrawableArmed=true
+        #if canImport(Libmpv)
+        runtime?.clearStartupTapPositionSignal(forGeneration:playbackGeneration,attempt:attempt)
+        #endif
         let generation=playbackGeneration,seek=currentSeekFenceGeneration
         let layer=hostView.metalLayer,owner=ObjectIdentifier(self)
         // Unpresented/zero callbacks are not failures. Only one valid timestamp
@@ -5250,7 +5390,9 @@ nonisolated struct MPVStartupMilestones {
                 }
                 #endif
                 StartupTapMeasurementLedger.shared.evidence(intent,values:[
-                    "qualificationGate":"qualified","positionEvidence":"nativePositionCacheDistinctSamples"])
+                    "qualificationGate":"qualified","positionEvidence":"nativePositionCacheDistinctSamples",
+                    "positionSignal":observationSource,
+                    "lastNativePositionMs":String(format:"%.1f",(nativeAt-intent.at)*1000)])
                 self.clearTapDrawableMeasurement()
                 StartupTapMeasurementLedger.shared.complete(intent,attempt:attempt,
                     presentedAt:presentedAt,armedAt:armedAt,observedAt:observedAt)
@@ -5496,11 +5638,7 @@ nonisolated struct MPVStartupMilestones {
                 return
             }
             if let timePos = latest.visibleTimePos {
-                if tapAttempt != nil && !tapDrawableArmed {
-                    observeTapVideoAdvance(timePos,runtimeGeneration:latest.generation,
-                        fileLoaded:latest.isFileLoaded,seekPending:latest.requestedSeekTarget != nil,
-                        runtimeSeekEpoch:latest.seekGeneration)
-                }
+                if tapAttempt != nil && !tapDrawableArmed { observeTapPositionSnapshot(latest, observationSource:"existingSnapshot") }
                 cachedCurrentTime = timePos
                 if hasFileLoaded, !isMPVPaused || hasObservedPlaybackRestart {
                     cachedRenderedVideoTime = timePos
