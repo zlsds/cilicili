@@ -1427,8 +1427,11 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             if !isDeterministicIdentity, let primaryLeg {
                 recordRouteHealth(primaryLeg, .upstreamError(error), isStartup: true)
             }
-            let emptyBodyPrimaryEpoch = error is MPVRelayAnchorEmptyBodyEOF
-                ? primaryLeg?.scope.networkGeneration : nil
+            // Only retain an exact attempt-local rejection. A denied redirect cannot
+            // become a valid range leg by retrying it after the backup stalls.
+            // Never remember a soft probe miss, or borrow the backup's network epoch.
+            let rejectedPrimaryEpoch = isDeterministicIdentity || error is MPVRelayAnchorEmptyBodyEOF
+                || error is HLSRemoteDisallowedRedirectError ? primaryLeg?.scope.networkGeneration : nil
             let isClosed = stateLock.withLock { $0.isClosed }
             let remaining = deadlineAt - CACurrentMediaTime()
             guard scope.isAutomaticSelection,
@@ -1481,8 +1484,8 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             }
             return ProbeResult(
                 descriptor: backupDescriptor,
-                rejectedPrimaryURL: isDeterministicIdentity || emptyBodyPrimaryEpoch != nil ? primaryURL : nil,
-                rejectedPrimaryEpoch: emptyBodyPrimaryEpoch,
+                rejectedPrimaryURL: rejectedPrimaryEpoch != nil ? primaryURL : nil,
+                rejectedPrimaryEpoch: rejectedPrimaryEpoch,
                 failureCategory: "none",
                 backupState: "ok",
                 primaryStatusCode: primaryStatusCode,
