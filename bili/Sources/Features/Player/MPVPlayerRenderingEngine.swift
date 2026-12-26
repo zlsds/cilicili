@@ -755,6 +755,55 @@ nonisolated struct MPVTemporaryRateEdgeTrace: Sendable {
     }
 }
 
+// Diagnostic classification only: never used by playback/host-avoidance policy.
+nonisolated struct MPVAudioStartupEvidence: Equatable, Sendable {
+    enum State:String,Sendable {case noCandidate,noTrack,filenameMissing,filenameMismatch,noSampleRate,ready}
+    let selected,expectedPresent,observedPresent,exactMatch,sampleRateValid:Bool
+    static func inspect(expected:String?,observed:String?,selected:Bool,sampleRate:Double?)->Self {
+        Self(selected:selected,expectedPresent:expected != nil,observedPresent:observed?.isEmpty == false,
+            exactMatch:expected != nil && expected==observed,sampleRateValid:sampleRate.map{$0.isFinite && $0>0} ?? false)
+    }
+    var state:State {
+        if !expectedPresent{return .noCandidate}
+        if !selected{return .noTrack}
+        if !observedPresent{return .filenameMissing}
+        if !exactMatch{return .filenameMismatch}
+        if !sampleRateValid{return .noSampleRate}
+        return .ready
+    }
+}
+
+nonisolated struct MPVAudioStartupTrace:Sendable {
+    let id=UUID()
+    let generation:Int
+    let seekEpoch:UInt64
+    let loadAt:CFTimeInterval
+    private(set) var fileLoadedAt:CFTimeInterval?
+    private(set) var readyAt:CFTimeInterval?
+    private(set) var commandID:UInt64?
+    private(set) var submittedAt:CFTimeInterval?
+    init(generation:Int,seekEpoch:UInt64,loadAt:CFTimeInterval){
+        self.generation=generation;self.seekEpoch=seekEpoch;self.loadAt=loadAt
+    }
+    func accepts(generation:Int,seekEpoch:UInt64,seekPending:Bool,now:CFTimeInterval)->Bool{
+        generation==self.generation && seekEpoch==self.seekEpoch && !seekPending && now.isFinite && now>=loadAt && now-loadAt<=30
+    }
+    mutating func fileLoaded(at now:CFTimeInterval)->Bool{
+        guard fileLoadedAt==nil,now.isFinite,now>=loadAt else{return false};fileLoadedAt=now;return true
+    }
+    mutating func markReady(at now:CFTimeInterval){if readyAt==nil,now.isFinite,now >= (fileLoadedAt ?? loadAt){readyAt=now}}
+    mutating func submit(id:UInt64,at now:CFTimeInterval){if now.isFinite,now>=loadAt{commandID=id;submittedAt=now}}
+    func ownsCommand(_ id:UInt64)->Bool{commandID==id}
+    mutating func returned(id:UInt64){if ownsCommand(id){commandID=nil;submittedAt=nil}}
+    static func milliseconds(from start:CFTimeInterval?,to end:CFTimeInterval)->String{
+        guard let start,start.isFinite,end.isFinite,end>=start else{return "unknown"}
+        return String(format:"%.1f",(end-start)*1_000)
+    }
+    func fields(at now:CFTimeInterval)->String{
+        "attempt=\(id.uuidString) gen=\(generation) seekEpoch=\(seekEpoch) loadToMs=\(Self.milliseconds(from:loadAt,to:now)) fileToMs=\(Self.milliseconds(from:fileLoadedAt,to:now)) readyToMs=\(Self.milliseconds(from:readyAt,to:now))"
+    }
+}
+
 nonisolated private enum MPVAudioRecoveryEvent: String, Sendable {
     case primaryReady, trying, attached, exhausted
 }
@@ -764,14 +813,20 @@ nonisolated private struct MPVAudioRecoveryReport: Sendable, Equatable {
     let host: String
     let audioHost: String?
     let reason: String?
+    let nativeLoadToReadyMs,nativeFileToReadyMs:String?
+    let nativeSeekEpoch:UInt64?
 
-    init(_ event: MPVAudioRecoveryEvent, url: String? = nil, reason: String? = nil) {
+    init(_ event: MPVAudioRecoveryEvent, url: String? = nil, reason: String? = nil,
+         nativeLoadToReadyMs:String?=nil,nativeFileToReadyMs:String?=nil,nativeSeekEpoch:UInt64?=nil) {
         self.event = event
         self.host = url.map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0) } ?? "unknown"
         self.audioHost = url.flatMap { raw in
             URL(string: raw)?.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().emptyToNil
         }
         self.reason = reason
+        self.nativeLoadToReadyMs=nativeLoadToReadyMs
+        self.nativeFileToReadyMs=nativeFileToReadyMs
+        self.nativeSeekEpoch=nativeSeekEpoch
     }
 }
 
@@ -1186,6 +1241,7 @@ nonisolated private enum MPVRuntimeEvent: Sendable {
     case fileLoaded
     case externalAudioWaitDeadline(CFTimeInterval)
     case audioRecovery(MPVAudioRecoveryReport)
+    case audioStartupDiagnostic(String, UInt64)
     case videoReconfig
     case playbackRestart(UInt64)
     case endFileEOF
@@ -1320,6 +1376,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var lastAudioFailureReason: String?
         private var audioRecoveryEpoch: UInt64 = 0
         private var audioRecoveryLoadStart: DispatchTime?
+        private var audioStartupTrace:MPVAudioStartupTrace?
         private var audioRecoveryDeadline: DispatchTime?
         private var audioVerificationDeadline: DispatchTime?
         private var audioRecoveryTimer: DispatchWorkItem?
@@ -1730,6 +1787,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
                 let loadSubmittedAt = CACurrentMediaTime()
                 self.audioRecoveryLoadStart = self.audioRecoveryURL == nil ? nil : DispatchTime.now()
+                if self.audioRecoveryURL != nil,request.isVideoEnabled {
+                    self.audioStartupTrace=MPVAudioStartupTrace(generation:request.generation,seekEpoch:0,loadAt:loadSubmittedAt)
+                }
                 let loadStatus = Self.runCommand(handle, ["loadfile", request.primaryURL, "replace"])
                 if loadStatus >= 0 {
                     let count = Self.int64Property(handle, "playlist-count")
@@ -1739,6 +1799,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         firstEntryID: firstEntryID)
                 } else {
                     self.fileLoadedGeneration = nil
+                    self.audioStartupTrace = nil
                     self.positionCacheLock.withLock { $0.markFileEnded(generation: request.generation) }
                 }
                 let loadEvent: MPVRuntimeEvent = loadStatus < 0
@@ -1787,6 +1848,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
             queue.asyncAfter(deadline: .now() + delay, execute: work)
         }
 
+        func clearAudioStartupTrace() {
+            queue.async { [weak self] in
+                self?.audioStartupTrace = nil
+            }
+        }
+
         func setPaused(_ paused: Bool) {
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
@@ -1794,7 +1861,13 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 if !paused, self.lastSpeedStatus < 0 {
                     _ = self.applySpeedLocked(handle, rate: self.lastRequestedSpeed)
                 }
-                Self.setFlagProperty(handle, "pause", paused)
+                let status=Self.setFlagProperty(handle, "pause", paused)
+                if paused {
+                    self.audioStartupTrace = nil
+                } else if let trace=self.activeAudioStartupTrace(),trace.readyAt != nil {
+                    self.eventHandler(self.currentGeneration,[.audioStartupDiagnostic("phase=unpauseCommand rc=\(status) \(trace.fields(at:CACurrentMediaTime()))",trace.seekEpoch)])
+                    self.audioStartupTrace=nil
+                }
             }
         }
 
@@ -1902,6 +1975,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
             let work = {
                 guard !self.isShutDown, let handle = self.mpv else { return }
                 if pausePlayback {
+                    self.audioStartupTrace = nil
                     Self.setFlagProperty(handle, "pause", true)
                 }
                 Self.setPropertyString(handle, "vid", "no")
@@ -1993,7 +2067,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
         }
 
-        private func cancelAudioRecovery(_ handle: OpaquePointer) {
+        private func cancelAudioRecovery(_ handle: OpaquePointer,preservesStartupTrace:Bool=false) {
+            if !preservesStartupTrace{audioStartupTrace=nil}
             if let pendingAudioCommand { mpv_abort_async_command(handle, pendingAudioCommand) }
             self.pendingAudioCommand = nil
             audioRecoveryTimer?.cancel()
@@ -2252,6 +2327,30 @@ nonisolated private struct MPVLoadRequest: Sendable {
             MPVSharedCommands.externalAudioIsReady(handle, expected:expected)
         }
 
+        private func activeAudioStartupTrace(now:CFTimeInterval=CACurrentMediaTime())->MPVAudioStartupTrace?{
+            guard let trace=audioStartupTrace else{return nil}
+            let state=positionCacheLock.withLock{($0.generation,$0.seekGeneration,$0.requestedSeekTarget != nil)}
+            guard currentGeneration==state.0,trace.accepts(generation:currentGeneration,seekEpoch:state.1,seekPending:state.2,now:now)
+            else{audioStartupTrace=nil;return nil}
+            return trace
+        }
+        private static func diagnosticAudioHost(_ raw:String?)->String{
+            guard let raw,let host=URL(string:raw)?.host else{return "unknown"}
+            return MPVDeclaredAutoRoutePlan.hostOnlyLabel(host)
+        }
+        private static func audioStartupReadinessFields(_ handle:OpaquePointer,expected:String?)->String{
+            let observed=Self.stringProperty(handle,"current-tracks/audio/external-filename")
+            let selected=Self.stringProperty(handle,"current-tracks/audio/selected")=="yes"
+            let evidence=MPVAudioStartupEvidence.inspect(expected:expected,observed:observed,selected:selected,
+                sampleRate:Self.doubleProperty(handle,"audio-params/samplerate"))
+            return "verification=\(evidence.state.rawValue) expectedHost=\(Self.diagnosticAudioHost(expected)) observedHost=\(Self.diagnosticAudioHost(observed)) exactMatch=\(evidence.exactMatch) selected=\(evidence.selected) rateValid=\(evidence.sampleRateValid)"
+        }
+        private func logAudioStartup(_ phase:String,fields:String="",into batch:inout[MPVRuntimeEvent]){
+            let now=CACurrentMediaTime()
+            guard let trace=activeAudioStartupTrace(now:now) else{return}
+            batch.append(.audioStartupDiagnostic("phase=\(phase) \(trace.fields(at:now)) \(fields)",trace.seekEpoch))
+        }
+
         private func recordAudioHostFailure(_ rawURL: String?, reason: String) {
             guard let rawURL, let scope = audioRecoveryScope, scope.isCurrent(), !scope.isUnknown else { return }
             // Idempotent per audio candidate: timeout -> abort reply -> exhausted must record only once.
@@ -2284,8 +2383,18 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 exhaustedAudioRecovery = true
                 Self.setFlagProperty(handle, "pause", true)
             }
-            cancelAudioRecovery(handle)
-            batch.append(.audioRecovery(MPVAudioRecoveryReport(status, url: targetURL, reason: reason)))
+            let now=CACurrentMediaTime(),trace=activeAudioStartupTrace(now:now)
+            let isReady=status == .primaryReady || status == .attached
+            if trace != nil{
+                if isReady{audioStartupTrace?.markReady(at:now)}
+                logAudioStartup(status.rawValue,fields:Self.audioStartupReadinessFields(handle,expected:targetURL),into:&batch)
+            }
+            let report=MPVAudioRecoveryReport(status,url:targetURL,reason:reason,
+                nativeLoadToReadyMs:isReady ? trace.map{MPVAudioStartupTrace.milliseconds(from:$0.loadAt,to:now)}:nil,
+                nativeFileToReadyMs:isReady ? trace.map{MPVAudioStartupTrace.milliseconds(from:$0.fileLoadedAt,to:now)}:nil,
+                nativeSeekEpoch:isReady ? trace?.seekEpoch:nil)
+            cancelAudioRecovery(handle,preservesStartupTrace:isReady)
+            batch.append(.audioRecovery(report))
         }
 
         private func checkExternalAudioRecoveryIfNeeded(_ handle: OpaquePointer, into batch: inout [MPVRuntimeEvent]) {
@@ -2307,6 +2416,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
             let failedURL = expectedAudioURL
             let failureReason = lastAudioFailureReason
                 ?? (Self.stringProperty(handle, "current-tracks/audio/selected") == "yes" ? "noSampleRate" : "noTrack")
+            if audioStartupTrace != nil,activeAudioStartupTrace() != nil {
+                logAudioStartup("verificationFailed",fields:Self.audioStartupReadinessFields(handle,expected:failedURL)
+                    + " legacyReason=\(failureReason)",into:&batch)
+            }
             if let failedURL {
                 recordAudioHostFailure(failedURL, reason: failureReason)
             }
@@ -2320,20 +2433,33 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 }
                 recoveryHeaders = nil
             }
-            if let attachment = MPVSharedCommands.attachNextAudio(handle,candidates:&remainingAudio,nextID:&nextAudioCommand,onSubmitFailure:{candidate,rc in
+            var diagnosticSubmitFailures:[String]=[]
+            let attachment=MPVSharedCommands.attachNextAudio(handle,candidates:&remainingAudio,nextID:&nextAudioCommand,onSubmitFailure:{candidate,rc in
                 recordAudioHostFailure(candidate,reason:"err=\(rc)")
-            }) {
+                if audioStartupTrace != nil{diagnosticSubmitFailures.append("candidateHost=\(Self.diagnosticAudioHost(candidate)) rc=\(rc)")}
+            })
+            for fields in diagnosticSubmitFailures{logAudioStartup("attachSubmitError",fields:fields,into:&batch)}
+            if let attachment {
                 let candidate=attachment.url,id=attachment.id
                 expectedAudioURL = candidate
                 recordedFailureAudioURL = nil
                 audioRecoveryIsPrimary = false
                 pendingAudioCommand = id
                 audioVerificationDeadline = nil
+                if activeAudioStartupTrace() != nil{
+                    audioStartupTrace?.submit(id:id,at:CACurrentMediaTime())
+                    logAudioStartup("attachSubmitted",fields:"cmd=\(id) candidateHost=\(Self.diagnosticAudioHost(candidate))",into:&batch)
+                }
                 batch.append(.audioRecovery(MPVAudioRecoveryReport(.trying, url: candidate)))
                 queue.asyncAfter(deadline: .now() + MPVAudioRecoveryTiming.attachCommandTimeout) { [weak self] in
                     guard let self, self.pendingAudioCommand == id, !self.isShutDown, let handle = self.mpv else { return }
                     self.lastAudioFailureReason = "timeout"
                     self.recordAudioHostFailure(self.expectedAudioURL, reason: "timeout")
+                    if let trace=self.activeAudioStartupTrace(),trace.ownsCommand(id){
+                        let now=CACurrentMediaTime()
+                        self.eventHandler(self.currentGeneration,[.audioStartupDiagnostic(
+                            "phase=attachAbortTimeout cmd=\(id) commandMs=\(MPVAudioStartupTrace.milliseconds(from:trace.submittedAt,to:now)) \(trace.fields(at:now))",trace.seekEpoch)])
+                    }
                     mpv_abort_async_command(handle, id)
                 }
                 return
@@ -2435,6 +2561,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     }
                     seedCoreProperties(from: handle, into: &batch)
                     batch.append(.fileLoaded)
+                    if audioRecoveryURL != nil,fileLoadedGeneration==currentGeneration,activeAudioStartupTrace() != nil,
+                       audioStartupTrace?.fileLoaded(at:CACurrentMediaTime()) == true{
+                        logAudioStartup("fileLoaded",fields:Self.audioStartupReadinessFields(handle,expected:expectedAudioURL),into:&batch)
+                    }
                     if audioRecoveryURL != nil, audioRecoveryDeadline == nil {
                         let now = DispatchTime.now()
                         let baseStart = audioRecoveryLoadStart ?? now
@@ -2467,6 +2597,11 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 case MPV_EVENT_COMMAND_REPLY:
                     if let pendingAudioCommand, event.reply_userdata == pendingAudioCommand {
                         self.pendingAudioCommand = nil
+                        if let trace=activeAudioStartupTrace(),trace.ownsCommand(pendingAudioCommand){
+                            let now=CACurrentMediaTime()
+                            logAudioStartup("attachReturned",fields:"cmd=\(pendingAudioCommand) rc=\(event.error) commandMs=\(MPVAudioStartupTrace.milliseconds(from:trace.submittedAt,to:now))",into:&batch)
+                            audioStartupTrace?.returned(id:pendingAudioCommand)
+                        }
                         if event.error < 0 {
                             let reason = self.lastAudioFailureReason == "timeout" ? "timeout" : "err=\(event.error)"
                             self.lastAudioFailureReason = reason
@@ -2507,6 +2642,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     // normal `.endFileEOF` / `.endFileError` delivery without swallowing events.
                     if playlistLoadEpoch.handleEndFile(playlistEntryID: entryID) {
                         fileLoadedGeneration = nil
+                        audioStartupTrace = nil
                         cacheObservationWorkItem?.cancel()
                         cacheObservationWorkItem = nil
                         positionCacheLock.withLock { $0.markFileEnded(generation: currentGeneration) }
@@ -4732,6 +4868,11 @@ nonisolated struct MPVStartupMilestones {
                 if isWaitingForExternalAudio, deadlineAt.isFinite {
                     externalAudioWaitDeadline = deadlineAt
                 }
+            case let .audioStartupDiagnostic(message,seekEpoch):
+                guard !hasFailedCurrentMedia, !isEOFReached, acceptsPositionEvent(seekEpoch) else {continue}
+                if let source {
+                    PlayerMetricsLog.record(.manifestStage,metricsID:source.metricsID,title:source.title,message:"mpvAudioStartupV1 \(message)")
+                }
             case let .audioRecovery(report):
                 if let source {
                     let reasonField = report.reason.map { " reason=\($0)" } ?? ""
@@ -4750,7 +4891,9 @@ nonisolated struct MPVStartupMilestones {
                         audioReadyTelemetryAt = audioReadyAt
                         if let source, let recordedAt = audioReadyTelemetryAt {
                             let sinceLoadField: String
-                            if let loadAt = startupMilestones?.loadSubmittedAt {
+                            let acceptsNative=report.nativeSeekEpoch.map{acceptsPositionEvent($0)} ?? false
+                            if acceptsNative,let native=report.nativeLoadToReadyMs {sinceLoadField=native}
+                            else if let loadAt = startupMilestones?.loadSubmittedAt {
                                 sinceLoadField = String(format: "%.1f", max(0, (recordedAt - loadAt) * 1_000))
                             } else {
                                 sinceLoadField = "unknown"
@@ -4758,13 +4901,18 @@ nonisolated struct MPVStartupMilestones {
                             PlayerMetricsLog.record(
                                 .manifestStage,
                                 metricsID: source.metricsID,
-                                message: "mpvAudioReadySplit gen=\(generation) event=\(report.event.rawValue) audioReadyMono=\(String(format: "%.3f", recordedAt)) sinceLoadMs=\(sinceLoadField) earlyEngineMarkerAlreadyFired=\(didReportFirstFrame) proxyOnly=true")
+                                message: "mpvAudioReadySplit gen=\(generation) event=\(report.event.rawValue) audioReadyMono=\(String(format: "%.3f", recordedAt)) sinceLoadMs=\(sinceLoadField) sinceFileMs=\(acceptsNative ? report.nativeFileToReadyMs ?? "unknown":"unknown") elapsedClock=\(acceptsNative && report.nativeLoadToReadyMs != nil ? "native" : "legacy") earlyEngineMarkerAlreadyFired=\(didReportFirstFrame) proxyOnly=true")
                         }
                     }
                     isWaitingForExternalAudio = false
                     externalAudioWaitDeadline = nil
                     if wantsPlayback { startMPVPlaybackNow() }
-                    else { publishPlaybackState(.ready) }
+                    else {
+                        #if canImport(Libmpv)
+                        runtime?.clearAudioStartupTrace()
+                        #endif
+                        publishPlaybackState(.ready)
+                    }
                 case .exhausted:
                     invalidateTapMeasurement(reason: "audioExhausted")
                     isWaitingForExternalAudio = false
@@ -4815,7 +4963,12 @@ nonisolated struct MPVStartupMilestones {
                 }
                 if !isWaitingForExternalAudio {
                     if wantsPlayback { startMPVPlaybackNow() }
-                    else { publishPlaybackState(.ready) }
+                    else {
+                        #if canImport(Libmpv)
+                        runtime?.clearAudioStartupTrace()
+                        #endif
+                        publishPlaybackState(.ready)
+                    }
                 }
                 shouldSyncState = true
                 shouldFlushSurfaceResizeReconfig = true

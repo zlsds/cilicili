@@ -1101,7 +1101,8 @@ extension BiliAPIClient {
                             bvid: bvid, cid: cid, requestedQuality: actualQuality,
                             audioLanguage: cacheKey.audioLanguage, fnval: cacheKey.fnval, fnver: cacheKey.fnver,
                             platform: Self.playURLCachePlatform(
-                                cachePlatform, requestedQuality: actualQuality, isStartup: isStartup))
+                                cachePlatform, requestedQuality: actualQuality, isStartup: isStartup),
+                            startupPage:cacheKey.startupPage)
                     }
                 } else { storageKey = cacheKey }
                 await self.playURLCache.store(data, for: storageKey, scope: scope)
@@ -1830,29 +1831,45 @@ extension BiliAPIClient {
             bvid: bvid, cid: cid, requestedQuality: requestedQuality, audioLanguage: "default", fnval: "4048",
             fnver: "0", platform: Self.playURLCachePlatform(
                 snapshot.playbackStreamSourcePreference.cachePlatform, requestedQuality: requestedQuality,
-                isStartup: true))
+                isStartup: true),startupPage:(page ?? 0)>1 ? page:nil)
         let scope = PlayURLCacheLoginScope(isLoggedIn: snapshot.isLoggedIn, userMID: snapshot.currentUserMID,
             guestModeEnabled: snapshot.guestModeEnabled, credentialVersion: snapshot.playbackCredentialVersion)
         if let cached = await playURLCache.value(for: key, scope: scope, requiredQuality: requestedQuality,
-            allowsVerifiedLowerQualityFallback: PiliPlusStylePlayURLSelectionExperiment.stored()) {
+            allowsVerifiedLowerQualityFallback: PiliPlusStylePlayURLSelectionExperiment.stored()),
+            cached.verifiedStartupFallback.map({
+                $0.matches(bvid:bvid,cid:cid,page:page,requestedQuality:requestedQuality,
+                    networkGeneration:NetworkPathSnapshot.shared.networkGeneration)
+            }) ?? true {
             PlayerMetricsLog.logger.info(
                 "playURLStartupMemoryCacheHit bvid=\(bvid, privacy: .public) cid=\(cid, privacy: .public) qn=\(requestedQuality, privacy: .public)"
             )
+            let verified = cached.verifiedStartupFallback != nil
+            Task(priority: .utility) { [self] in
+                await recordStartupSchedulerMessage("startupAPIOrigin=exactMemory lowerProof=\(verified ? "present" : "none")", bvid: bvid)
+            }
             return await applyingConfiguredHistoryAccount(to: cached, playbackUserMID: snapshot.currentUserMID)
         }
+        let proofNetworkGeneration = NetworkPathSnapshot.shared.networkGeneration
+        let proofRequiresHardwareDecode = PlaybackHardwareDecodePolicy.stored()
+        let proofPrefersBackupAudioURL = PlaybackAudioURLPolicy.stored()
         let data = try await fetchPlayURLWithPendingRequest(
             cacheKey: key, scope: scope, bvid: bvid, cid: cid, requestedQuality: requestedQuality, source: "startup",
             cachePlatform: snapshot.playbackStreamSourcePreference.cachePlatform, isStartup: true
         ) { [self] in
             try await fetchStartupPlayURLUncached(bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality,
                 requestLease: requestLease, requestSource: requestSource,
-                fallbackDeadlineExperimentEnabled: snapshot.playbackPlayableFallbackDeadlineExperimentEnabled)
+                fallbackDeadlineExperimentEnabled: snapshot.playbackPlayableFallbackDeadlineExperimentEnabled,
+                proofCachePlatform: key.platform,
+                proofNetworkGeneration: proofNetworkGeneration,
+                proofRequiresHardwareDecode: proofRequiresHardwareDecode,
+                proofPrefersBackupAudioURL: proofPrefersBackupAudioURL)
         }
         return await applyingConfiguredHistoryAccount(to: data, playbackUserMID: snapshot.currentUserMID)
     }
     private func fetchStartupPlayURLUncached(bvid: String, cid: Int, page: Int? = nil, preferredQuality: Int? = nil,
         requestLease: StartupPlayURLRequestLease?, requestSource: StartupPlayURLRequestSource,
-        fallbackDeadlineExperimentEnabled: Bool) async throws -> PlayURLData {
+        fallbackDeadlineExperimentEnabled: Bool, proofCachePlatform: String, proofNetworkGeneration: UInt64,
+        proofRequiresHardwareDecode: Bool, proofPrefersBackupAudioURL: Bool) async throws -> PlayURLData {
         let storedPreferredQuality = await requestSnapshot().effectivePreferredVideoQuality
         let requestedQuality =
             (preferredQuality ?? storedPreferredQuality) ?? LibraryStore.defaultPreferredVideoQuality
@@ -1898,7 +1915,26 @@ extension BiliAPIClient {
             if racedStartupResult.isVerifiedUnavailablePreferredFallback {
                 recordPipeline(fullFallbackStart: nil, fullFallbackStatus: "notStarted",
                     selectedData: racedStartupData, outcome: "raceVerifiedFallback", racedData: racedStartupData)
-                return racedStartupData
+                var verified = racedStartupData
+                // The race already verified authoritative unavailability. Do not infer proof
+                // from a lower-quality payload, deadline result or a memory alias.
+                if racedStartupData.hasExplicitlyUnavailableQuality(requestedQuality),
+                   let selectedQuality = Self.startupCandidateQuality(in: racedStartupData, requestedQuality: requestedQuality),
+                   selectedQuality < requestedQuality,
+                   let variant = racedStartupData.playVariants.first(where: { $0.isPlayable && $0.quality == selectedQuality }),
+                   let videoStream = variant.videoStream, let audioStream = variant.audioStream,
+                   NetworkPathSnapshot.shared.networkGeneration == proofNetworkGeneration,
+                   PlaybackHardwareDecodePolicy.stored() == proofRequiresHardwareDecode,
+                   PlaybackAudioURLPolicy.stored() == proofPrefersBackupAudioURL {
+                    verified.verifiedStartupFallback = .init(bvid: bvid, cid: cid, page: page,
+                        requestedQuality: requestedQuality, selectedQuality: selectedQuality,
+                        networkGeneration: proofNetworkGeneration, cachePlatform: proofCachePlatform,
+                        requiresHardwareDecode: proofRequiresHardwareDecode,
+                        prefersBackupAudioURL: proofPrefersBackupAudioURL,
+                        verifiedVideoStream: videoStream, verifiedAudioStream: audioStream,
+                        isCIDBound:racedStartupData.startupCIDBoundIdentity?.matches(bvid:bvid,cid:cid)==true)
+                }
+                return verified
             }
             bestStartupData = preferredStartupCandidate(
                 bestStartupData, racedStartupData, requestedQuality: requestedQuality)
@@ -2558,7 +2594,11 @@ extension BiliAPIClient {
                 throw TargetQualityUnavailableError(
                     requestedQuality: requestedQuality, fallbackQuality: selectedQuality, fallbackData: data)
             }
-            return PiliPlusWBIQualityAttempt(queryQuality: queryQuality, selectedQuality: selectedQuality, data: data,
+            // This successful response came from the actual signed WBI request
+            // carrying this CID; webpage playinfo does not receive this stamp.
+            var cidBoundData=data
+            cidBoundData.startupCIDBoundIdentity = .init(bvid:bvid,cid:cid)
+            return PiliPlusWBIQualityAttempt(queryQuality: queryQuality, selectedQuality: selectedQuality, data: cidBoundData,
                 elapsedMilliseconds: PlayerMetricsLog.elapsedMilliseconds(since: requestStart),
                 selectionElapsedMilliseconds: selectionElapsed, responseDiagnostic: responseDiagnostic, error: nil)
         } catch {

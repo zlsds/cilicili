@@ -2573,6 +2573,9 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
     @State private var lastPreparedScrubProgress = -1.0
     @State private var isMoreControlsPresented = false
     @State private var fullscreenShelfSelection: VideoDetailFullscreenShelfSection?
+    // Latch the optional narrow-window progress slot across a gesture so the
+    // slider has exactly the same coordinates before, during and after its drag.
+    @State private var retainedChapterProgressSlotWidth: CGFloat? = nil
     @State private var portraitMoreControlsRequestID: UUID?
     @State private var isMoreControlsButtonPressed = false
     @State private var isVideoListenQueuePresented = false
@@ -2945,7 +2948,6 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
     }
 
     private func playbackColumn(render: PlaybackCanvasRender, layout: PlaybackCanvasLayout) -> some View {
-        let chapterAccessoryPicker = render.picker
         let dynamicMetrics = isPortraitFeedChromeActive
             ? PlayerNativeControlMetrics.portrait
             : PlayerNativeControlMetrics.adaptive(
@@ -2962,6 +2964,19 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             context: render.context, renderState: render.state,
             contentInsets: chromeContentInsets,
             containerSize: layout.playerSize)
+        let proposedChapterPlacement = !usesFullscreenChapterShelf && render.picker != nil
+            ? chapterBottomPlacement(layout: layout, chromeState: chromeState, metrics: dynamicMetrics,
+                layoutSpec: controlBarLayoutSpec(for: layout.playerSize), configuration: render.context.configuration)
+            : nil
+        let chapterPlacement: VideoChapterBottomPlacementPolicy.Placement? = if usesFullscreenChapterShelf {
+            nil
+        } else if isUserProgressScrubbing {
+            retainedChapterProgressSlotWidth.map { .progressRow(maxWidth: $0) }
+        } else {
+            proposedChapterPlacement
+        }
+        let chapterClearance = chapterPlacement?.additionalSubtitleClearance(
+            progressRowHeight: PlayerNativeProgressSlider.bottomEdgeLayoutHeight) ?? 0
         return ZStack {
             if isAudioOnlyPlayback {
                 VideoListenArtworkLayer(
@@ -2975,7 +2990,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             }
             if render.shouldKeepChromeMounted {
                 playbackChrome(
-                    render: render, layout: layout, chromeState: chromeState, dynamicMetrics: dynamicMetrics
+                    render: render, layout: layout, chromeState: chromeState, dynamicMetrics: dynamicMetrics,
+                    chapterPlacement: chapterPlacement
                 )
                     .opacity(isBareSurfaceTransitionActive ? 0 : 1).allowsHitTesting(!isBareSurfaceTransitionActive)
             }
@@ -3002,7 +3018,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                     store: detailViewModel.subtitleRenderStore, controlsVisibility: playbackControlsVisibility,
                     clock: viewModel.playbackClock, cid: overlaySnapshot.selectedCID,
                     isFullscreen: configuration.isFullscreenActive, contentInsets: layout.videoInsets,
-                    extraControlsClearance: chapterAccessoryPicker == nil ? 0 : VideoChapterButton.subtitleClearance,
+                    extraControlsClearance: chapterClearance,
                     controlsOverlayVideo: layout.split == nil,
                     loadTracks: { await detailViewModel.loadSubtitleTracksForCurrentVideo() }
                 ).frame(width: layout.pictureFrame.width, height: layout.pictureFrame.height)
@@ -3017,11 +3033,22 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             .environment(\.playerChapterStops, render.timeline?.stops ?? [])
             .frame(width: layout.playerSize.width, height: layout.playerSize.height)
             .contentShape(Rectangle())
+            .onChange(of: proposedChapterPlacement, initial: true) { _, next in
+                if !isUserProgressScrubbing {
+                    retainedChapterProgressSlotWidth = next?.progressSlotWidth
+                }
+            }
+            .onChange(of: isUserProgressScrubbing) { _, scrubbing in
+                if !scrubbing {
+                    retainedChapterProgressSlotWidth = proposedChapterPlacement?.progressSlotWidth
+                }
+            }
     }
 
     private func playbackChrome(
         render: PlaybackCanvasRender, layout: PlaybackCanvasLayout,
-        chromeState: BiliPlayerSurfaceChromeState, dynamicMetrics: PlayerNativeControlMetrics
+        chromeState: BiliPlayerSurfaceChromeState, dynamicMetrics: PlayerNativeControlMetrics,
+        chapterPlacement: VideoChapterBottomPlacementPolicy.Placement?
     ) -> some View {
         let renderContext = render.context
         let renderState = render.state
@@ -3058,7 +3085,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 .zIndex(2.5)
             }
             playbackControlsChrome(
-                render: render, layout: layout, chromeState: chromeState, dynamicMetrics: dynamicMetrics
+                render: render, layout: layout, chromeState: chromeState, dynamicMetrics: dynamicMetrics,
+                chapterPlacement: chapterPlacement
             )
             if isPortraitSwipeFeedActive, portraitFeedShowsRotateControl, !isScreenLocked,
                 !isUserProgressScrubbing, renderState.showsActivePlaybackControls
@@ -3184,10 +3212,10 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
 
     private func playbackControlsChrome(
         render: PlaybackCanvasRender, layout: PlaybackCanvasLayout,
-        chromeState: BiliPlayerSurfaceChromeState, dynamicMetrics: PlayerNativeControlMetrics
+        chromeState: BiliPlayerSurfaceChromeState, dynamicMetrics: PlayerNativeControlMetrics,
+        chapterPlacement: VideoChapterBottomPlacementPolicy.Placement?
     ) -> some View {
         let renderContext = render.context
-        let chapterAccessoryPicker = isLandscape && layout.offeredSplit == nil ? nil : render.picker
         let fullscreenSafeAreaOverride: EdgeInsets? = layout.split.map { _ in
             EdgeInsets(top: layout.fullscreenInsets.top, leading: layout.fullscreenInsets.left,
                 bottom: layout.fullscreenInsets.bottom, trailing: 0)
@@ -3282,11 +3310,25 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         let offersShelf = canOfferFullscreenShelf && layout.split == nil
         let shelfHeight = min(max(layout.playerSize.height * 0.30, 104), 156)
         let shelf: AnyView? = offersShelf && fullscreenShelfSelection != nil && !isUserProgressScrubbing
-            ? AnyView(fullscreenShelfContent(height: shelfHeight)) : nil
+            ? AnyView(fullscreenShelfContent(height: shelfHeight, width: layout.playerSize.width, render: render)) : nil
         // Place collapsed shelf chips on the exact same horizontal row as the right-side controls
         // (via playerControlsLeadingAccessory) instead of adding a second bottom row.
         let shelfLeadingChips: AnyView? = offersShelf && fullscreenShelfSelection == nil && !isUserProgressScrubbing
-            ? AnyView(fullscreenShelfContent(height: shelfHeight, showsCards: false)) : nil
+            ? AnyView(fullscreenShelfContent(
+                height: shelfHeight, width: layout.playerSize.width, render: render, showsCards: false)) : nil
+        let chapterRowChip: AnyView? = if case .controlsRow(let maxWidth) = chapterPlacement {
+            chapterControl(render.timeline, picker: render.picker, maxWidth: maxWidth, commit: render.nativeActions.onScrubEnded)
+        } else { nil }
+        let chapterProgressChip: AnyView? = if case .progressRow(let maxWidth) = chapterPlacement {
+            // Keep exactly the same reserved geometry while the progress slider is being dragged,
+            // even if chapter metadata changes or the picker itself becomes ineligible.
+            if isUserProgressScrubbing {
+                AnyView(Color.clear.frame(width: maxWidth, height: 44).allowsHitTesting(false).accessibilityHidden(true))
+            } else {
+                chapterControl(render.timeline, picker: render.picker, maxWidth: maxWidth,
+                    commit: render.nativeActions.onScrubEnded).map { AnyView($0.frame(width: maxWidth, height: 44)) }
+            }
+        } else { nil }
         let bottomAccessory: AnyView? = offersShelf ? nil : portraitFeedBottomToolbarAccessory
         return BiliPlayerControlsOverlayLayer(
             state: chromeState,
@@ -3300,10 +3342,10 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         ).environment(\.playerNativeControlMetrics, dynamicMetrics)
             .environment(\.playerFullscreenToggleOverride, portraitFeedFullscreenToggleOverride)
             .environment(\.playerPortraitFeedEntry, portraitFeedEntry)
-            .environment(\.playerControlsTopAccessory, progressAccessory(
-                render.timeline, picker: chapterAccessoryPicker, splitLayout: layout.offeredSplit,
-                commit: render.nativeActions.onScrubEnded))
-            .environment(\.playerControlsLeadingAccessory, shelfLeadingChips)
+            .environment(\.playerControlsTopAccessory, portraitFeedUploaderAccessory)
+            .environment(\.playerControlsLeadingAccessory, shelfLeadingChips ?? chapterRowChip)
+            .environment(\.playerControlsLeadingAccessoryYieldsWidth, chapterRowChip != nil)
+            .environment(\.playerControlsProgressLeadingAccessory, chapterProgressChip)
             .environment(\.playerControlsBottomAccessory, bottomAccessory)
             .environment(
                 \.playerHidesFullscreenToggle,
@@ -3437,6 +3479,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             isSubtitleSelectionPresented = isShowing
         }.onChange(of: picker) { _, next in
             if next != presentedChapterPicker { closeChapterPicker() }
+            if next == nil, fullscreenShelfSelection == .chapters { closeFullscreenShelf(reschedule: false) }
         }.onReceive(detailViewModel.$isShowingQualitySelection.removeDuplicates()) { isShowing in
             guard isQualitySelectionPresented != isShowing else { return }
             isQualitySelectionPresented = isShowing
@@ -3636,12 +3679,64 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         else { return nil }
         return .init(cid: timeline.cid, clock: ObjectIdentifier(viewModel.playbackClock), isLandscape: isLandscape)
     }
-    private func progressAccessory(
-        _ timeline: VideoChapterTimeline?, picker: VideoChapterPresentationIdentity?, splitLayout: VideoChapterSplitLayout?,
+    private func chapterBottomPlacement(
+        layout: PlaybackCanvasLayout, chromeState: BiliPlayerSurfaceChromeState, metrics: PlayerNativeControlMetrics,
+        layoutSpec: PlayerControlBarLayoutSpec, configuration: BiliPlayerViewConfiguration
+    ) -> VideoChapterBottomPlacementPolicy.Placement {
+        let baseInset = metrics.horizontalEdgeInset + chromeState.controlsHorizontalInset
+        let safeLeading = max(layout.fullscreenInsets.left, chromeState.contentInsets.leading)
+        let safeTrailing = max(layout.fullscreenInsets.right, chromeState.contentInsets.trailing)
+        let available = min(max(0, layout.playerSize.width - 2 * baseInset - safeLeading - safeTrailing),
+            metrics.maxChromeWidth ?? .greatestFiniteMagnitude)
+        let h = metrics.controlHeight
+        let showsEntry = configuration.canToggleFullscreen && !configuration.isFullscreenActive && portraitFeedEntry != nil
+        let showsFullscreen = configuration.canToggleFullscreen
+        let spacing = PlayerPortraitFeedEntryLayoutPolicy.rowSpacing(
+            controlSpacing: metrics.controlSpacing, showsEntry: showsEntry)
+        // Reserve each fixed ring plus the pre-existing quality, speed, danmaku and subtitle groups.
+        // Measure the longest available native quality label with the same font/insets as its UIButton.
+        var fixedGroups = (configuration.controlLayout.showsPlaybackToggle ? 1 : 0)
+            + (showsEntry ? 1 : 0) + (showsFullscreen ? 1 : 0)
+        var reserved = CGFloat(fixedGroups) * h
+        var trailingWidths: [CGFloat] = []
+        if layoutSpec.showsDanmakuToggle {
+            trailingWidths.append(layoutSpec.showsDanmakuCompose ? 2 * h + 17 : h)
+        }
+        if layoutSpec.showsInlineSubtitleButton && hasSelectableSubtitleTracks { trailingWidths.append(h) }
+        let qualityStore = detailViewModel.playbackRenderStore.qualityControlStore
+        let showsQuality = layoutSpec.showsInlineQualityOnTrailing && qualityStore.hasQualityMenu
+        let fontSize = max(metrics.iconSize - 2, 12)
+        func measuredMenuWidth(_ titles: [String], font: UIFont) -> CGFloat {
+            let textWidth = titles.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
+            return max(h, ceil(textWidth) + 2 * metrics.qualityHorizontalPadding + 6)
+        }
+        if showsQuality {
+            let titles = [qualityStore.qualityInlineButtonTitle] + qualityStore.qualityMenuItems.map {
+                $0.variant.compactAccessoryTitle
+            }
+            trailingWidths.append(measuredMenuWidth(titles, font: .systemFont(ofSize: fontSize, weight: .semibold)))
+        }
+        if layoutSpec.showsInlineSpeed {
+            let titles = ["倍速"] + BiliPlaybackRate.allCases.map(\.title)
+            trailingWidths.append(measuredMenuWidth(titles,
+                font: .monospacedDigitSystemFont(ofSize: fontSize, weight: .semibold)))
+        }
+        if !trailingWidths.isEmpty {
+            let trailingSpacing = PlayerPortraitFeedEntryLayoutPolicy.rowSpacing(
+                controlSpacing: metrics.controlSpacing, showsEntry: layoutSpec.mode == .compactInline)
+            reserved += trailingWidths.reduce(0, +) + CGFloat(trailingWidths.count - 1) * trailingSpacing
+            if showsQuality && layoutSpec.showsInlineSpeed { reserved += 9 }
+            fixedGroups += 1
+        }
+        return VideoChapterBottomPlacementPolicy.resolve(availableWidth: available, reservedWidth: reserved,
+            spacing: spacing, reservedGroups: fixedGroups)
+    }
+    private func chapterControl(
+        _ timeline: VideoChapterTimeline?, picker: VideoChapterPresentationIdentity?, maxWidth: CGFloat,
         commit: @escaping (Double) -> Void
     ) -> AnyView? {
-        guard let timeline, let picker else { return portraitFeedUploaderAccessory }
-        return AnyView(VideoChapterButton(clock: viewModel.playbackClock, timeline: timeline) {
+        guard let timeline, let picker else { return nil }
+        return AnyView(VideoChapterButton(clock: viewModel.playbackClock, timeline: timeline, maxWidth: maxWidth) {
             guard chapterPickerIdentity(for: videoTimeline) == picker, detailViewModel.selectedCID == picker.cid,
                 playbackControlsVisibility.acceptsHitTesting,
                 !isUserProgressScrubbing, !surfaceState.isUserSeeking
@@ -3683,21 +3778,46 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             state.chapterInlineHost?.chapterInlinePanel = nil
         }
     }
-    private func selectChapter(
-        from shown: VideoChapterTimeline, _ chapter: VideoChapterTimeline.Chapter, commit: (Double) -> Void
-    ) {
-        guard let picker = presentedChapterPicker, !landscapeChapterMotion.isDismissing, let current = videoTimeline,
+    private func chapterSelectionProgress(
+        from shown: VideoChapterTimeline, picker: VideoChapterPresentationIdentity, chapter: VideoChapterTimeline.Chapter
+    ) -> Double? {
+        guard !landscapeChapterMotion.isDismissing, let current = videoTimeline,
             shown.cid == current.cid, chapterPickerIdentity(for: current) == picker,
             detailViewModel.selectedCID == current.cid, !isUserProgressScrubbing, !surfaceState.isUserSeeking,
             viewModel.canSeek, !viewModel.isPictureInPictureActive, !viewModel.isExternalPlaybackActive,
             DLNACastSessionManager.shared.activeDevice == nil,
             !DLNACastSessionManager.shared.isAirPlayRouteActive,
-            viewModel.playbackClock.duration == current.duration,
-            let progress = current.progress(for: chapter)
+            viewModel.playbackClock.duration == current.duration
+        else { return nil }
+        return current.progress(for: chapter)
+    }
+    private func selectChapter(
+        from shown: VideoChapterTimeline, _ chapter: VideoChapterTimeline.Chapter, commit: (Double) -> Void
+    ) {
+        guard let picker = presentedChapterPicker,
+            let progress = chapterSelectionProgress(from: shown, picker: picker, chapter: chapter)
         else { return }
         closeChapterPicker(animated: true)
         Haptics.light()
         commit(progress)
+    }
+    private func selectShelfChapter(
+        from shown: VideoChapterTimeline, picker: VideoChapterPresentationIdentity, sourceBVID: String,
+        chapter: VideoChapterTimeline.Chapter
+    ) {
+        guard fullscreenShelfSelection == .chapters, canOfferFullscreenShelf,
+            playbackControlsVisibility.acceptsHitTesting, detailViewModel.detail.bvid == sourceBVID,
+            let progress = chapterSelectionProgress(from: shown, picker: picker, chapter: chapter)
+        else { return }
+        closeFullscreenShelf()
+        Haptics.light()
+        // Same in-place slider commit path; preserve the user's existing paused
+        // or playing state. No second play/load call.
+        seekPreviewModel.endScrub()
+        prepareUserSeekWarmupIfNeeded(progress, force: true)
+        holdCurrentFrameForSeek()
+        viewModel.seekAfterSliderCommit(to: progress)
+        lastPreparedScrubProgress = -1
     }
     private var usesUnifiedBottomProgressBar: Bool { !isAudioOnlyPlayback }
     private var resolvedProgressStyle: PlayerNativeProgressStyle {
@@ -3707,8 +3827,9 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         runtimeSettings.allowsPictureInPictureController && !isAudioOnlyPlayback
     }
     private var usesCustomControlsOverlay: Bool { runtimeSettings.usesCustomPlaybackControlsOverlay }
+    private var usesFullscreenChapterShelf: Bool { state.isFullscreenStageLoaned && isLandscape }
     private var canOfferFullscreenShelf: Bool {
-        usesCustomControlsOverlay && state.isFullscreenStageLoaned && isLandscape
+        usesCustomControlsOverlay && usesFullscreenChapterShelf
             && !isAudioOnlyPlayback && !isPortraitFeedChromeActive && !viewModel.isLiveStream
             && surfaceState.hasPresentedPlayback && surfaceState.errorMessage == nil
             && !isScreenLocked && !isBareSurfaceTransitionActive && !rotationCoordinator.isTransitioning
@@ -3732,11 +3853,32 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         playbackControlsVisibility.cancelAutoHide()
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { fullscreenShelfSelection = section }
     }
-    private func fullscreenShelfContent(height: CGFloat, showsCards: Bool = true) -> some View {
-        VideoDetailFullscreenShelf(
+    private func fullscreenShelfContent(
+        height: CGFloat, width: CGFloat, render: PlaybackCanvasRender, showsCards: Bool = true
+    ) -> some View {
+        let timeline = render.picker == nil ? nil : render.timeline
+        let sourceBVID = overlaySnapshot.historyVideo.bvid
+        let previewContext: PlayerSeekPreviewContext? = render.context.seekPreviewContext.flatMap { context in
+            context.bvid == sourceBVID && context.cid == timeline?.cid ? context : nil
+        }
+        return VideoDetailFullscreenShelf(
             detail: overlaySnapshot.historyVideo, selectedCID: overlaySnapshot.selectedCID,
             relatedStore: detailViewModel.relatedRenderStore, selection: fullscreenShelfSelection,
-            height: height, showsCards: showsCards, onSelect: selectFullscreenShelf,
+            height: height, chapterChipMaxWidth: min(max(width * 0.15, 78), 140),
+            chapterTimeline: timeline, clock: viewModel.playbackClock,
+            previewContext: previewContext, showsCards: showsCards, onSelect: selectFullscreenShelf,
+            onChapter: { chapter in
+                guard let timeline, let picker = render.picker else { return }
+                selectShelfChapter(from: timeline, picker: picker, sourceBVID: sourceBVID, chapter: chapter)
+            },
+            loadChapterFrame: { context, time in
+                await seekPreviewModel.chapterFrame(api: render.context.seekPreviewAPI, context: context,
+                    time: time, player: viewModel) {
+                    fullscreenShelfSelection == .chapters && canOfferFullscreenShelf
+                        && !isUserProgressScrubbing && !surfaceState.isUserSeeking
+                        && detailViewModel.detail.bvid == context.bvid && detailViewModel.selectedCID == context.cid
+                }
+            },
             onClose: { closeFullscreenShelf() },
             onComments: onOpenFullscreenComments == nil ? nil : {
                 closeFullscreenShelf(reschedule: false)
@@ -5588,7 +5730,7 @@ extension VideoDetailShellSurfaceHost: PortraitFeedPagingPresenting {
 // MARK: - Fullscreen supplemental shelf (one immutable video viewport, independent cards)
 
 private enum VideoDetailFullscreenShelfSection: String, CaseIterable, Identifiable {
-    case info = "简介", watching = "继续观看", episodes = "选集"
+    case info = "简介", watching = "继续观看", chapters = "章节", episodes = "选集"
     var id: String { rawValue }
 }
 
@@ -5598,8 +5740,15 @@ private struct VideoDetailFullscreenShelf: View {
     @ObservedObject var relatedStore: VideoDetailRelatedRenderStore
     let selection: VideoDetailFullscreenShelfSection?
     let height: CGFloat
+    let chapterChipMaxWidth: CGFloat
+    let chapterTimeline: VideoChapterTimeline?
+    let clock: PlayerPlaybackClock
+    let previewContext: PlayerSeekPreviewContext?
+    @State private var currentChapterID: TimeInterval? = nil
     var showsCards: Bool = true
     let onSelect: (VideoDetailFullscreenShelfSection) -> Void
+    let onChapter: (VideoChapterTimeline.Chapter) -> Void
+    let loadChapterFrame: @MainActor (PlayerSeekPreviewContext, TimeInterval) async -> UIImage?
     let onClose: () -> Void
     let onComments: (() -> Void)?
     let onPage: (VideoPage) -> Void
@@ -5623,8 +5772,14 @@ private struct VideoDetailFullscreenShelf: View {
     private var availableSections: [VideoDetailFullscreenShelfSection] {
         var result: [VideoDetailFullscreenShelfSection] = [.info]
         if !nextItems.isEmpty { result.append(.watching) }
+        if chapterTimeline?.chapters.isEmpty == false { result.append(.chapters) }
         if pages.count > 1 || seasonItems.count > 1 { result.append(.episodes) }
         return result
+    }
+    private var currentChapter: VideoChapterTimeline.Chapter? {
+        guard let chapterTimeline else { return nil }
+        let id = currentChapterID ?? chapterTimeline.current(at: clock.currentTime)?.id
+        return chapterTimeline.chapters.first { $0.id == id }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -5642,10 +5797,18 @@ private struct VideoDetailFullscreenShelf: View {
                         }
                         ForEach(availableSections) { section in
                             let isSelected = section == selection
+                            let title = section == .chapters ? (currentChapter?.title ?? section.rawValue) : section.rawValue
                             Button { onSelect(section) } label: {
-                                Text(section.rawValue).font(.footnote.weight(.medium)).fixedSize()
+                                Group {
+                                    if section == .chapters {
+                                        Text(title).lineLimit(1).truncationMode(.tail)
+                                            .frame(maxWidth: chapterChipMaxWidth)
+                                    } else {
+                                        Text(title).fixedSize()
+                                    }
+                                }.font(.footnote.weight(.medium))
                                     .foregroundStyle(.white)
-                                    .padding(.horizontal, 11).frame(height: 36)
+                                    .padding(.horizontal, 11).frame(minWidth: 36).frame(height: 36)
                                     // A selected section gets a stable black surface instead of
                                     // an extra checkmark or background-dependent translucent tint.
                                     .background {
@@ -5655,7 +5818,9 @@ private struct VideoDetailFullscreenShelf: View {
                             }.buttonStyle(.plain).biliLiquidGlassForeground(shadowOpacity: isSelected ? 0 : 0.40)
                                 .biliPlayerLegibleClearGlass(interactive: true, in: Capsule(), isEnabled: !isSelected)
                                 .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-                                .accessibilityIdentifier("ui.player.shelf." + section.rawValue)
+                                .accessibilityLabel(section == .chapters ? "查看章节，\(title)" : title)
+                                .accessibilityIdentifier(section == .chapters ? "ui.player.chapters.show"
+                                    : "ui.player.shelf." + section.rawValue)
                         }
                     }
                 }
@@ -5720,6 +5885,12 @@ private struct VideoDetailFullscreenShelf: View {
                             ForEach(nextItems) { video in
                                 previewCard(video: video, subtitle: "继续观看") { onRelated(video) }
                             }
+                        case .chapters:
+                            if let chapterTimeline {
+                                ForEach(chapterTimeline.chapters) { chapter in
+                                    chapterCard(chapter, isCurrent: currentChapter?.id == chapter.id)
+                                }
+                            }
                         case .episodes:
                             if seasonItems.count > 1 {
                                 ForEach(seasonItems) { video in
@@ -5756,6 +5927,26 @@ private struct VideoDetailFullscreenShelf: View {
         .onChange(of: availableSections) { _, available in
             if let selection, !available.contains(selection) { onClose() }
         }
+        .onReceive(clock.$currentTime.map { time in chapterTimeline?.current(at: time)?.id }.removeDuplicates()) { id in
+            if currentChapterID != id { currentChapterID = id }
+        }
+    }
+
+    private func chapterCard(_ chapter: VideoChapterTimeline.Chapter, isCurrent: Bool) -> some View {
+        card(width: height * 1.50, action: { onChapter(chapter) }) {
+            VStack(alignment: .leading, spacing: 5) {
+                VideoDetailChapterShelfThumbnail(
+                    context: previewContext, time: chapter.start, load: loadChapterFrame
+                ).frame(width: height * 1.50 - 20, height: max(28, height - 62))
+                    .clipped().clipShape(RoundedRectangle(cornerRadius: 8))
+                Text(chapter.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(BiliFormatters.duration(Int(chapter.start))).monospacedDigit()
+                    if isCurrent { Text("正在播放") }
+                }.font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
+            }
+        }.accessibilityAddTraits(isCurrent ? .isSelected : [])
+            .accessibilityIdentifier("ui.player.shelf.chapter.\(chapter.start)")
     }
 
     private func staticCard<Content: View>(width: CGFloat, @ViewBuilder content: () -> Content) -> some View {
@@ -5787,6 +5978,37 @@ private struct VideoDetailFullscreenShelf: View {
                 Text(subtitle).font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
             }
         }.accessibilityIdentifier("ui.player.shelf.video.\(video.bvid)")
+    }
+}
+
+private struct VideoDetailChapterShelfThumbnail: View {
+    private struct Request: Hashable {
+        let context: PlayerSeekPreviewContext
+        let time: TimeInterval
+    }
+    let context: PlayerSeekPreviewContext?
+    let time: TimeInterval
+    let load: @MainActor (PlayerSeekPreviewContext, TimeInterval) async -> UIImage?
+    @State private var loadedRequest: Request? = nil
+    @State private var image: UIImage? = nil
+    private var request: Request? { context.map { Request(context: $0, time: time) } }
+
+    var body: some View {
+        ZStack {
+            BiliMediaPlaceholder(style: .video)
+            if let image, loadedRequest == request, request != nil {
+                Image(uiImage: image).resizable().scaledToFill()
+            }
+        }.task(id: request) {
+            image = nil
+            loadedRequest = nil
+            guard let request, let frame = await load(request.context, request.time), !Task.isCancelled else { return }
+            image = frame
+            loadedRequest = request
+        }.onDisappear {
+            image = nil
+            loadedRequest = nil
+        }.accessibilityHidden(true)
     }
 }
 

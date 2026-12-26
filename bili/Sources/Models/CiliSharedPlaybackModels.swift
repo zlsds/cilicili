@@ -214,6 +214,32 @@ nonisolated enum PlaybackCodecPolicy {
     nonisolated static var requiresAACAudioPlayback: Bool { true }
 }
 
+nonisolated struct StartupCIDBoundIdentity:Equatable,Sendable {
+    let bvid:String
+    let cid:Int
+    func matches(bvid:String,cid:Int)->Bool{self.bvid==bvid && self.cid==cid}
+}
+nonisolated struct VerifiedStartupFallbackProof: Sendable {
+    let bvid: String
+    let cid: Int
+    let page: Int?
+    let requestedQuality, selectedQuality: Int
+    let networkGeneration: UInt64
+    let cachePlatform: String
+    let requiresHardwareDecode, prefersBackupAudioURL: Bool
+    let verifiedVideoStream, verifiedAudioStream: DASHStream
+    let isCIDBound:Bool
+    func matches(bvid: String, cid: Int, page: Int?, requestedQuality: Int,
+        networkGeneration: UInt64) -> Bool {
+        self.bvid == bvid && self.cid == cid && (self.page ?? 1) == (page ?? 1)
+            && self.requestedQuality == requestedQuality && selectedQuality < requestedQuality
+            && self.networkGeneration == networkGeneration
+    }
+    func matchesRepresentation(_ variant: PlayVariant) -> Bool {
+        variant.isPlayable && !variant.isProgressiveFastStart && variant.quality == selectedQuality
+            && variant.videoStream == verifiedVideoStream && variant.audioStream == verifiedAudioStream
+    }
+}
 nonisolated struct PlayURLData: Decodable, Sendable {
     let code: Int?
     let message: String?
@@ -225,6 +251,10 @@ nonisolated struct PlayURLData: Decodable, Sendable {
     let supportFormats: [PlaySupportFormat]?
     let lastPlayTime: TimeInterval?
     let lastPlayCID: Int?
+    // Only the authoritative startup selection path can provide this in-process proof.
+    // Normal decoding and merging stream responses deliberately leave it nil.
+    var verifiedStartupFallback: VerifiedStartupFallbackProof? = nil
+    var startupCIDBoundIdentity:StartupCIDBoundIdentity?=nil
     enum CodingKeys: String, CodingKey {
         case code, message, durl, dash, quality, acceptQuality = "accept_quality"
         case acceptDescription = "accept_description", supportFormats = "support_formats"
@@ -531,7 +561,8 @@ nonisolated extension PlayURLData {
     nonisolated func removingHistoryMetadata() -> PlayURLData {
         PlayURLData(
             code: code, message: message, durl: durl, dash: dash, quality: quality, acceptQuality: acceptQuality,
-            acceptDescription: acceptDescription, supportFormats: supportFormats, lastPlayTime: nil, lastPlayCID: nil)
+            acceptDescription: acceptDescription, supportFormats: supportFormats, lastPlayTime: nil, lastPlayCID: nil,
+            verifiedStartupFallback: verifiedStartupFallback,startupCIDBoundIdentity:startupCIDBoundIdentity)
     }
     nonisolated func resumeTime(duration: TimeInterval?,
         minimumProgress: TimeInterval = TimeInterval(BiliSharedHistoryPolicy.defaultPlaybackHistorySyncThresholdSeconds)

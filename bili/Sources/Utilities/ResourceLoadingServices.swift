@@ -10,6 +10,9 @@ nonisolated struct PlayURLCacheKey: Hashable, Sendable {
     let bvid: String
     let cid, requestedQuality: Int
     let audioLanguage, fnval, fnver, platform: String
+    // Startup webpage playinfo depends on the requested part. Keep its pending
+    // and memory keys separate; other request families preserve the old nil key.
+    var startupPage:Int?=nil
 }
 
 nonisolated struct PlayURLCacheLoginScope: Hashable, Sendable {

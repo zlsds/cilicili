@@ -899,6 +899,7 @@ extension VideoDetailViewModel {
                 libraryStore.playbackCDNPreference.rawValue, libraryStore.effectivePlaybackCDNPreference.rawValue,
                 libraryStore.currentPlaybackCDNProbeContextKey, libraryStore.playbackStreamSourcePreference.rawValue,
                 libraryStore.videoCodecPreference.rawValue, String(libraryStore.forceHardwareDecodeEnabled),
+                libraryStore.effectivePlaybackCDNPreference.cacheKey, String(libraryStore.prefersBackupAudioURL),
             ].joined(separator: "|"))
     }
     func playbackFallbackVariant(excluding failedVariant: PlayVariant) -> PlayVariant? {

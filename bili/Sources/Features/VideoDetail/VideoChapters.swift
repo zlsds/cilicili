@@ -177,32 +177,90 @@ struct VideoChapterPictureClip: Shape {
     }
 }
 
-struct VideoChapterButton: View {
-    // Timeline header: 44 pt button + existing 8 pt accessory padding + 2 pt stage spacing.
-    static let subtitleClearance: CGFloat = 54
-    @ObservedObject var clock: PlayerPlaybackClock
-    let timeline: VideoChapterTimeline
-    let open: () -> Void
-    var body: some View {
-        let title = timeline.current(at: clock.displayCurrentTime)?.title ?? "章节"
-        Button(action: open) {
-            ViewThatFits(in: .horizontal) {
-                label(title).fixedSize(horizontal: true, vertical: false)
-                label(title)
-            }
-        }.buttonStyle(.plain).frame(maxWidth: 240, alignment: .leading)
-            .accessibilityLabel("查看章节，\(title)")
-            .accessibilityIdentifier("ui.player.chapters.show")
+/// The chapter is the flexible control: never squeeze the established
+/// playback, quality, danmaku or fullscreen controls to fit a long title.
+nonisolated enum VideoChapterBottomPlacementPolicy {
+    enum Placement: Equatable {
+        case controlsRow(maxWidth: CGFloat)
+        case progressRow(maxWidth: CGFloat)
+
+        var progressSlotWidth: CGFloat? {
+            if case .progressRow(let width) = self { return width }
+            return nil
+        }
+
+        func additionalSubtitleClearance(progressRowHeight: CGFloat) -> CGFloat {
+            if case .progressRow = self { return max(0, 44 - progressRowHeight) }
+            return 0
+        }
     }
 
-    private func label(_ title: String) -> some View {
-        HStack(spacing: 6) {
-            Text(title).lineLimit(1).truncationMode(.tail)
-            Image(systemName: "chevron.right").font(.caption2.bold()).layoutPriority(1)
-        }.font(.subheadline.weight(.medium)).foregroundStyle(.white)
-            .padding(.horizontal, 12).frame(height: 28)
+    static func resolve(availableWidth: CGFloat, reservedWidth: CGFloat, spacing: CGFloat,
+        reservedGroups: Int) -> Placement {
+        let remaining = max(0, availableWidth - reservedWidth - spacing * CGFloat(reservedGroups + 1))
+        if remaining >= 44 {
+            return .controlsRow(maxWidth: min(remaining, 144))
+        }
+        // A very narrow split still gets a chapter control next to its existing
+        // progress track; the bottom play/quality/fullscreen row is untouched.
+        return .progressRow(maxWidth: min(max(availableWidth * 0.20, 44), 72))
+    }
+}
+
+struct VideoChapterButton: View {
+    static let subtitleClearance: CGFloat = 16
+    @Environment(\.playerNativeControlMetrics) private var metrics
+    let clock: PlayerPlaybackClock
+    let timeline: VideoChapterTimeline
+    let maxWidth: CGFloat
+    let open: () -> Void
+    @State private var currentID: TimeInterval? = nil
+
+    private var title: String {
+        let id = currentID ?? timeline.current(at: clock.currentTime)?.id
+        return timeline.chapters.first { $0.id == id }?.title ?? "章节"
+    }
+    var body: some View {
+        Button(action: open) {
+            Group {
+                if maxWidth < 54 {
+                    compactIcon
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        label(title, hugsContent: true)
+                        label(title, maxWidth: maxWidth)
+                        label(title, maxWidth: maxWidth, showsChevron: false)
+                        compactIcon
+                    }
+                }
+            }
+            .foregroundStyle(.white)
+            .frame(minWidth: metrics.controlHeight, minHeight: metrics.controlHeight)
             .biliPlayerLegibleClearGlass(interactive: true, in: Capsule())
-            .frame(minHeight: 44).contentShape(Rectangle())
+            .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+            .frame(maxWidth: maxWidth, alignment: .leading)
+            .accessibilityLabel("查看章节，\(title)")
+            .accessibilityIdentifier("ui.player.chapters.show")
+            .onReceive(clock.$currentTime.map { timeline.current(at: $0)?.id }.removeDuplicates()) { id in
+                if currentID != id { currentID = id }
+            }
+    }
+
+    private var compactIcon: some View {
+        Image(systemName: "list.bullet.rectangle")
+            .font(.system(size: metrics.iconSize, weight: .semibold))
+            .frame(width: metrics.controlHeight, height: metrics.controlHeight)
+    }
+
+    private func label(_ title: String, maxWidth: CGFloat? = nil, showsChevron: Bool = true, hugsContent: Bool = false) -> some View {
+        HStack(spacing: 4) {
+            Text(title).lineLimit(1).truncationMode(.tail)
+            if showsChevron { Image(systemName: "chevron.right").font(.caption2.bold()).layoutPriority(1) }
+        }.font(.footnote.weight(.medium)).padding(.horizontal, 8)
+            .fixedSize(horizontal: hugsContent, vertical: false)
+            .frame(minWidth: metrics.controlHeight, maxWidth: maxWidth,
+                minHeight: metrics.controlHeight, maxHeight: metrics.controlHeight)
     }
 }
 

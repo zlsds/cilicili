@@ -359,8 +359,12 @@ extension EnvironmentValues {
     @Entry var playerPortraitFeedEntry: PlayerPortraitFeedEntry? = nil
     /// Shown above the progress bar with the other controls, e.g. the portrait player's uploader row.
     @Entry var playerControlsTopAccessory: AnyView? = nil
-    /// Shown below the playback button row with the other controls, e.g. the portrait player's bottom toolbar.
+    /// Leading accessory in the native playback button row.
     @Entry var playerControlsLeadingAccessory: AnyView? = nil
+    /// Only the optional chapter chip yields width before the existing controls.
+    @Entry var playerControlsLeadingAccessoryYieldsWidth = false
+    /// Narrow-window chapter fallback, beside the existing progress track rather than in a new row.
+    @Entry var playerControlsProgressLeadingAccessory: AnyView? = nil
     @Entry var playerControlsBottomAccessory: AnyView? = nil
     /// Hides the trailing fullscreen/collapse button when collapse already lives in the top-leading bar.
     @Entry var playerHidesFullscreenToggle = false
@@ -545,6 +549,7 @@ nonisolated enum PlayerControlBarLayoutPolicy {
 
 struct PlayerNativeControlButtonRow: View {
     @Environment(\.playerControlsLeadingAccessory) private var envControlsLeadingAccessory
+    @Environment(\.playerControlsLeadingAccessoryYieldsWidth) private var leadingAccessoryYieldsWidth
     @Environment(\.playerFullscreenToggleOverride) private var fullscreenToggleOverride
     @Environment(\.playerPortraitFeedEntry) private var portraitFeedEntry
     @Environment(\.playerHidesFullscreenToggle) private var hidesFullscreenToggle
@@ -578,13 +583,14 @@ struct PlayerNativeControlButtonRow: View {
                     leading
                         .frame(height: max(metrics.controlHeight, 44))
                         .padding(.vertical, -hitVerticalOverflow)
+                        .layoutPriority(leadingAccessoryYieldsWidth ? -1 : 0)
                 }
                 if layout.showsTimeLabel && !hidesTimeLabel {
                     PlayerNativeTimeLabel(clock: clock, metrics: metrics)
                         .frame(width: metrics.timeLabelWidth, height: metrics.controlHeight)
                 }
                 if layout.isLive, let controlsAccessory { controlsAccessory.frame(height: metrics.controlHeight) }
-                Spacer(minLength: 0)
+                Spacer(minLength: 0).layoutPriority(leadingAccessoryYieldsWidth ? -2 : 0)
                 if !layout.isLive, let controlsAccessory { controlsAccessory.frame(height: metrics.controlHeight) }
                 if showsDanmakuButton {
                     PlayerNativeGlassIconButton(
@@ -619,6 +625,7 @@ struct PlayerNativeControlButtonRow: View {
 
 struct PlayerNativePlaybackControls: View {
     @Environment(\.playerControlsTopAccessory) private var topAccessory
+    @Environment(\.playerControlsProgressLeadingAccessory) private var progressLeadingAccessory
     @Environment(\.playerControlsBottomAccessory) private var bottomAccessory
     @Environment(\.playerBottomEdgeButtonRowInsets) private var bottomEdgeButtonRowInsets
     @Environment(\.playerScrubProgressOnlyActive) private var isScrubProgressOnlyActive
@@ -664,6 +671,12 @@ struct PlayerNativePlaybackControls: View {
                     }
                     if layout.showsProgress {
                         HStack(spacing: 10) {
+                            if let progressLeadingAccessory {
+                                progressLeadingAccessory.layoutPriority(-1)
+                                    .opacity(isScrubProgressOnlyActive ? 0 : 1)
+                                    .allowsHitTesting(!isScrubProgressOnlyActive)
+                                    .accessibilityHidden(isScrubProgressOnlyActive)
+                            }
                             PlayerNativeEdgeTimestampLabel(
                                 clock: clock, metrics: metrics, kind: .current, isEmphasized: isScrubProgressOnlyActive)
                             progressSection

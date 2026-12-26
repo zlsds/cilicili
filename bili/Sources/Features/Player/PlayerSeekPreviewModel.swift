@@ -509,6 +509,52 @@ nonisolated enum PlayerSeekPreviewWarmupPolicy {
             metadataState = .idle
         }
     }
+    /// Visible chapter cards consume the same metadata, decoded sprite keys
+    /// and bounded cropped-frame cache as the scrubber. Never create a scrub
+    /// session or an independent metadata request just to render a shelf.
+    func chapterFrame(
+        api: BiliAPIClient?, context: PlayerSeekPreviewContext, time: TimeInterval, player: PlayerStateViewModel,
+        isDemandCurrent: @MainActor () -> Bool
+    ) async -> UIImage? {
+        guard !Task.isCancelled, presentation == nil, !player.isTerminated,
+            player.hasPresentedPlayback, time.isFinite, time >= 0, isDemandCurrent() else { return nil }
+        let network = NetworkPathSnapshot.shared.networkGeneration
+        let binding = player.engineBindingRevision
+        if let api {
+            if metadataContext != context {
+                warmIfEligible(api: api, context: context, player: player)
+            } else if case .idle = metadataState {
+                warmIfEligible(api: api, context: context, player: player)
+            }
+        }
+        if metadataContext == context, let pending = metadataLoadTask { await pending.value }
+        func isCurrent() -> Bool {
+            !Task.isCancelled && isDemandCurrent() && self.presentation == nil && self.metadataContext == context
+                && !player.isTerminated && player.engineBindingRevision == binding
+                && NetworkPathSnapshot.shared.networkGeneration == network
+        }
+        guard isCurrent(), case .ready(let metadata) = metadataState,
+            let tile = metadata.tile(for: time) else { return nil }
+        if let cached = frameCache[tile] { return cached }
+        var sprite = await RemoteImageCache.shared.image(for: tile.sourceURL, scale: 1, targetPixelSize: nil)
+        guard isCurrent() else { return nil }
+        if sprite == nil {
+            // Only visible card demand may use the shared cache loader, and
+            // only while the same readiness/buffer gate permits extra traffic.
+            guard player.canWarmSeekPreview else { return nil }
+            sprite = await RemoteImageCache.shared.load(
+                url: tile.sourceURL, scale: 1, targetPixelSize: nil, priority: .prefetch)
+        }
+        guard isCurrent(), let sprite else { return nil }
+        if let cached = frameCache[tile] { return cached }
+        let cropped = await Task.detached(priority: .utility) {
+            PlayerSeekPreviewImageCropper.crop(sprite: sprite, tile: tile)
+        }.value
+        guard isCurrent(), let cropped else { return nil }
+        cache(cropped, for: tile)
+        return cropped
+    }
+
     private func warmSprite(metadata: VideoShotMetadata, time: TimeInterval) {
         guard presentation == nil, let tile = metadata.tile(for: time) else { return }
         let generation = warmGeneration
