@@ -1584,6 +1584,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     for property in MPVObservedProperty.allCases {
                         mpv_observe_property(handle, property.rawValue, property.name, property.format)
                     }
+                    MPVSharedCommands.observeAdditionalAudioReadiness(handle)
 
                     let box = MPVWakeupBox(self)
                     let token = Unmanaged.passRetained(box).toOpaque()
@@ -2831,8 +2832,18 @@ nonisolated private struct MPVLoadRequest: Sendable {
                             break
                         }
                     }
+                case MPV_EVENT_AUDIO_RECONFIG:
+                    if MPVAudioReadinessObserver.shouldWake(propertyID:nil, audioReconfigured:true,
+                        active:audioRecoveryURL != nil && audioRecoveryDeadline != nil,
+                        fileLoaded:fileLoadedGeneration == currentGeneration,attachPending:pendingAudioCommand != nil) {
+                        checkExternalAudioRecoveryIfNeeded(handle, into: &batch)
+                    }
                 case MPV_EVENT_PROPERTY_CHANGE:
-                    if event.reply_userdata == Self.pacingSpeedID,
+                    if MPVAudioReadinessObserver.shouldWake(propertyID:event.reply_userdata,
+                        active:audioRecoveryURL != nil && audioRecoveryDeadline != nil,
+                        fileLoaded:fileLoadedGeneration == currentGeneration,attachPending:pendingAudioCommand != nil) {
+                        checkExternalAudioRecoveryIfNeeded(handle, into: &batch)
+                    } else if event.reply_userdata == Self.pacingSpeedID,
                        let property = event.data?.assumingMemoryBound(to: mpv_event_property.self).pointee,
                        property.format == MPV_FORMAT_DOUBLE, let data = property.data {
                         pacingBoundary(.rate(data.load(as: Double.self)), handle)

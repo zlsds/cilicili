@@ -1,5 +1,24 @@
 import Foundation
 
+/// Supplemental low-frequency wakeups for the existing strict external-audio
+/// readiness predicate. The event's value is not evidence of readiness; the
+/// runtime re-reads the selected track and decoded sample rate under its fence.
+nonisolated enum MPVAudioReadinessObserver: UInt64, CaseIterable {
+    case selected = 31
+    case externalFilename = 32
+    var name: String {
+        switch self {
+        case .selected: "current-tracks/audio/selected"
+        case .externalFilename: "current-tracks/audio/external-filename"
+        }
+    }
+    static func shouldWake(propertyID: UInt64?, audioReconfigured: Bool = false,
+                           active: Bool, fileLoaded: Bool, attachPending: Bool) -> Bool {
+        guard active, fileLoaded, !attachPending else { return false }
+        return audioReconfigured || propertyID.flatMap(Self.init(rawValue:)) != nil
+    }
+}
+
 nonisolated enum MPVSharedHTTPPolicy {
     static let networkTimeoutOption = "15"
 
@@ -293,6 +312,15 @@ nonisolated enum MPVSharedCommands {
             return AudioAttachment(url:candidate,id:id)
         };return nil
     }
+    /// Observation failure is non-fatal; the original samplerate observer and
+    /// bounded verification timer remain active on older libmpv builds.
+    static func observeAdditionalAudioReadiness(_ handle: OpaquePointer) {
+        for property in MPVAudioReadinessObserver.allCases {
+            let format = property == .selected ? MPV_FORMAT_FLAG : MPV_FORMAT_STRING
+            _ = mpv_observe_property(handle, property.rawValue, property.name, format)
+        }
+    }
+
     static func externalAudioIsReady(_ handle:OpaquePointer, expected:String)->Bool {
         func string(_ key:String)->String? {
             guard let ptr=mpv_get_property_string(handle,key) else{return nil}

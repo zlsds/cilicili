@@ -298,6 +298,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             }
             if audioGate {
                 let obs=mpv_observe_property(mpv,2,"audio-params/samplerate",MPV_FORMAT_DOUBLE);guard obs>=0 else{fail(obs);return}
+                MPVSharedCommands.observeAdditionalAudioReadiness(mpv)
             }
             // Retry a pending resize after a cache stall clears.
             mpv_observe_property(mpv, 4, "paused-for-cache", MPV_FORMAT_FLAG)
@@ -622,6 +623,12 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 }
             }else if event.event_id==MPV_EVENT_PROPERTY_CHANGE,event.reply_userdata==4{
                 scheduleSurfaceResize()
+            }else if MPVAudioReadinessObserver.shouldWake(
+                propertyID:event.event_id==MPV_EVENT_PROPERTY_CHANGE ? event.reply_userdata:nil,
+                audioReconfigured:event.event_id==MPV_EVENT_AUDIO_RECONFIG,
+                active:audioGate && audioDeadline != nil && generation != nil,
+                fileLoaded:startupFileLoaded,attachPending:pendingAudio != nil){
+                checkAudio(h);if handle==nil{return};reportReadyIfPossible(h)
             }else if event.event_id==MPV_EVENT_PROPERTY_CHANGE,event.reply_userdata==2{
                 checkAudio(h);if handle==nil{return};reportReadyIfPossible(h)
             }else if event.event_id==MPV_EVENT_PROPERTY_CHANGE,event.reply_userdata==3,observesStartupVideo{
