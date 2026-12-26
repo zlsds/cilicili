@@ -47,7 +47,6 @@ final class SharedPlaybackCoreTests: XCTestCase {
         state.reset(to:.idle)
         XCTAssertTrue(state.begin(a))
     }
-    private typealias Startup = SharedPlaybackStartupPolicy
     private typealias Refresh = SharedPlaybackRefreshPolicy
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
@@ -101,79 +100,237 @@ final class SharedPlaybackCoreTests: XCTestCase {
         XCTAssertNil(old.startupCID)
     }
 
+    @MainActor func testSharedStartupBrokerOwnershipEvictionClaimAndAliases() {
+        typealias Key = PlaybackRequestIdentity<String>
+        typealias Broker = SharedStartupRequestBroker<Key, Int, Int, Never, String>
+        func key(_ bvid: String, _ cid: Int?, _ q: Int?, scope: String = "acct|g1|wifi|auto") -> Key {
+            Key(bvid: bvid, cid: cid, page: nil, preferredQuality: q, codecPolicy: "hevc", scope: scope)
+        }
+        let a = key("A", 1, 112), b = key("B", 2, 112), c = key("C", 3, 112)
+        var broker = Broker()
+        let ownerA = UUID(), ownerB = UUID(), ownerC = UUID(), old = UUID()
+        let taskA = Task { 1 }, taskB = Task { 2 }, taskC = Task { 3 }
+        broker.start(key: a, owner: ownerA, task: taskA, demand: false, beganAt: now)
+        XCTAssertTrue(broker.promote(a))
+        XCTAssertFalse(broker.promote(a))
+        broker.setContext("warm media", for: a)
+        XCTAssertNil(broker.takeContext(for: a, owner: old))
+        XCTAssertEqual(broker.takeContext(for: a, owner: ownerA), "warm media")
+        XCTAssertNil(broker.takeContext(for: a, owner: ownerA))
+        broker.start(key: b, owner: ownerB, task: taskB, demand: false, beganAt: now)
+        XCTAssertTrue(broker.trimPendingForAdmission(capacity: 2))
+        XCTAssertNotNil(broker.pending(for: a)) // Accepted demand survives speculative admission.
+        XCTAssertNil(broker.pending(for: b))
+        broker.finish(a, owner: ownerA)
+        broker.start(key: b, owner: ownerB, task: Task { 2 }, demand: false, beganAt: now)
+        broker.start(key: c, owner: ownerC, task: taskC, demand: false, beganAt: now)
+        let ready = Broker.Ready(ownerID: ownerB, value: 2, date: now, expiresAt: now.addingTimeInterval(90))
+        XCTAssertFalse(broker.publish(ready, for: b, owner: old, now: now))
+        XCTAssertTrue(broker.publish(ready, for: b, owner: ownerB, now: now))
+        XCTAssertNil(broker.pending(for: b))
+        let alias = key("B", 2, nil)
+        broker.store(ready, for: alias)
+        XCTAssertEqual(broker.ready(for: b)?.ownerID, broker.ready(for: alias)?.ownerID)
+        XCTAssertNil(broker.ready(for: key("B", 2, 112, scope: "other")))
+        XCTAssertNil(broker.ready(for: key("B", 99, 112)))
+        let receipt = ready.receipt(key: b)
+        XCTAssertTrue(receipt.canReopen(current: broker.ready(for: b)?.receipt(key: b), expected: b, now: now))
+        XCTAssertFalse(receipt.canReopen(current: broker.ready(for: alias)?.receipt(key: alias), expected: alias, now: now))
+        broker.trimReady(now: now.addingTimeInterval(75), ttl: 720)
+        XCTAssertNil(broker.ready(for: b)) // Signed URL's 15-second margin wins over TTL.
+        XCTAssertNil(broker.ready(for: alias))
+        switch broker.claim(c, now: now.addingTimeInterval(1), maximumPendingAge: 2) {
+        case .pending(let pending): XCTAssertEqual(pending.ownerID, ownerC)
+        default: XCTFail("Expected detached pending claim")
+        }
+        broker.cancelAllPending()
+        XCTAssertFalse(broker.publish(ready, for: c, owner: ownerC, now: now))
+        XCTAssertNil(broker.ready(for: c)) // Claimed task must never repopulate speculative storage.
+    }
+
+    func testDemandBudgetAndExpiredReadyDoesNotMaskPending() {
+        typealias Broker = SharedStartupRequestBroker<String, Int, Int, Never, Void>
+        var broker = Broker()
+        let first = UUID(), second = UUID(), refresh = UUID()
+        broker.start(key: "A", owner: first, task: Task { 1 }, demand: true, beganAt: now)
+        broker.start(key: "B", owner: second, task: Task { 2 }, demand: true, beganAt: now)
+        XCTAssertFalse(broker.trimPendingForAdmission(capacity: 2))
+        XCTAssertEqual(broker.pending(for: "A")?.ownerID, first)
+        XCTAssertEqual(broker.pending(for: "B")?.ownerID, second)
+        broker.finish("A", owner: first)
+        let old = Broker.Ready(ownerID: first, value: 1, date: now, expiresAt: now.addingTimeInterval(14))
+        broker.store(old, for: "A")
+        broker.start(key: "A", owner: refresh, task: Task { 3 }, demand: false, beganAt: now)
+        switch broker.claim("A", now: now.addingTimeInterval(1), maximumPendingAge: 2) {
+        case .pending(let pending): XCTAssertEqual(pending.ownerID, refresh)
+        default: XCTFail("Stale ready must not mask a valid pending refresh")
+        }
+        XCTAssertNil(broker.ready(for: "A"))
+        XCTAssertEqual(broker.pending(for: "B")?.ownerID, second)
+    }
+
+    func testStartupWarmupNeverJoinsAnotherPartCodecRouteOrScope() {
+        struct Scope: Hashable, Sendable {
+            let credential: Int
+            let protocolFamily: String
+            let hardDecode, cellular: Bool
+        }
+        typealias Key = PlaybackWarmupIdentity<Scope>
+        typealias Broker = SharedStartupRequestBroker<Key, Void, Void, Never, Void>
+        func key(cid: Int? = 42, page: Int = 1, q: Int = 112, codec: String = "hevc",
+            target: Int = 112, cdn: String = "automatic", routeOnly: Bool = false, source: String = "exact-v-a-signature",
+            credential: Int = 1, protocolFamily: String = "auto", hardDecode: Bool = true, cellular: Bool = false) -> Key {
+            Key(request: .init(bvid: "BV17x411w7KC", cid: cid, page: page, preferredQuality: q, codecPolicy: codec,
+                scope: .init(credential: credential, protocolFamily: protocolFamily, hardDecode: hardDecode, cellular: cellular)),
+                kind: .startup(targetQuality: target, cdnKey: cdn, routePlanOnly: routeOnly, source: source))
+        }
+        let exact = key(), owner = UUID()
+        var broker = Broker()
+        broker.start(key: exact, owner: owner, task: Task {}, demand: false)
+        let otherKeys = [key(cid: 43, page: 2), key(page: 2), key(cid: nil), key(q: 80),
+            key(codec: "av1"), key(target: 120), key(cdn: "manual"), key(routeOnly: true),
+            key(source: "other-representation-or-new-signature"), key(credential: 2), key(protocolFamily: "ipv6"),
+            key(hardDecode: false), key(cellular: true)]
+        for other in otherKeys {
+            XCTAssertNotEqual(other, exact)
+            XCTAssertNil(broker.pending(for: other))
+        }
+        XCTAssertEqual(broker.pending(for: exact)?.ownerID, owner)
+        let ready = Broker.Ready(ownerID: owner, value: (), date: now, expiresAt: now.addingTimeInterval(90))
+        XCTAssertTrue(broker.publish(ready, for: exact, owner: owner, now: now))
+        for other in otherKeys { XCTAssertNil(broker.ready(for: other)) }
+        XCTAssertNotNil(broker.ready(for: exact))
+    }
+
+    func testCancelledWarmupCannotEraseReplacementAndBothChildrenStop() async {
+        actor Witness {
+            var started = 0, cancelled = 0
+            func child() async -> Bool {
+                started += 1
+                do { try await Task.sleep(nanoseconds: 5_000_000_000); return true }
+                catch { cancelled += 1; return false }
+            }
+            func counts() -> (Int, Int) { (started, cancelled) }
+        }
+        let witness = Witness()
+        typealias Broker = SharedStartupRequestBroker<String, Void, Void, Never, Void>
+        var broker = Broker()
+        let old = UUID(), new = UUID()
+        let oldTask = Task {
+            async let prebuild = witness.child()
+            async let packets = witness.child()
+            _ = await (prebuild, packets)
+        }
+        broker.start(key: "same warmup", owner: old, task: oldTask, demand: false)
+        for _ in 0..<100 {
+            if await witness.counts().0 == 2 { break }
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+        let started = await witness.counts().0
+        XCTAssertEqual(started, 2)
+        broker.cancel("same warmup")
+        let replacement = Task {}
+        broker.start(key: "same warmup", owner: new, task: replacement, demand: true)
+        await oldTask.value
+        let stopped = await witness.counts().1
+        XCTAssertEqual(stopped, 2)
+        broker.finish("same warmup", owner: old)
+        XCTAssertEqual(broker.pending(for: "same warmup")?.ownerID, new)
+        XCTAssertFalse(broker.owns("same warmup", owner: old))
+    }
+
+    // Every dimension formerly tested against a test-only mirror is now exercised
+    // against the same production identity and actual broker used by both clients.
+    private struct TestScope: Hashable, Sendable {
+        let contentMID, contentVersion, playbackMID, playbackVersion: Int
+        let accountGeneration, networkGeneration: UInt64
+        let networkClass, networkProtocol, streamSource, cdn: String
+        let backupAudio, hardware, cellularCompatibility: Bool
+    }
+    private typealias Key = PlaybackRequestIdentity<TestScope>
+    private typealias Broker = SharedStartupRequestBroker<Key, Int, Int, Never, Void>
     private func key(
         contentMID: Int = 1, contentVersion: Int = 3, playbackMID: Int = 2, playbackVersion: Int = 4,
         accountGeneration: UInt64 = 1, networkGeneration: UInt64 = 7, bvid: String = "BV1",
         cid: Int = 15, page: Int? = 2, quality: Int = 112, codec: String = "hevc",
         backupAudio: Bool = true, networkProtocol: String = "ipv4", streamSource: String = "web",
         cdn: String = "automatic", hardware: Bool = true, cellularCompatibility: Bool = false
-    ) throws -> Startup.Key {
-        try XCTUnwrap(Startup.Key(media: .init(bvid: bvid, cid: cid, page: page), scope: .init(
-            content: .init(accountMID: contentMID, version: contentVersion, isLoggedIn: true),
-            playback: .init(accountMID: playbackMID, version: playbackVersion, isLoggedIn: true),
-            accountGeneration: accountGeneration, networkGeneration: networkGeneration,
-            networkClass: "wifi", networkProtocol: networkProtocol, requestedQuality: quality,
-            codecPolicy: codec, streamSource: streamSource, cdnPreference: cdn,
-            prefersBackupAudio: backupAudio, requiresHardwareDecode: hardware,
-            usesCellularCompatibility: cellularCompatibility)))
+    ) -> Key {
+        Key(bvid: bvid, cid: cid, page: page, preferredQuality: quality, codecPolicy: codec,
+            scope: .init(contentMID: contentMID, contentVersion: contentVersion, playbackMID: playbackMID,
+                playbackVersion: playbackVersion, accountGeneration: accountGeneration, networkGeneration: networkGeneration,
+                networkClass: "wifi", networkProtocol: networkProtocol, streamSource: streamSource, cdn: cdn,
+                backupAudio: backupAudio, hardware: hardware, cellularCompatibility: cellularCompatibility))
     }
-
+    private func pendingOwner(_ broker: Broker, _ key: Key, at time: Date) -> UUID? {
+        if case .pending(let pending) = broker.eligible(key, now: time, maximumPendingAge: 2) { return pending.ownerID }
+        return nil
+    }
     func testStartupColdMissAndReadyHitUseExactUnexpiredReceipt() throws {
-        let expected = try key()
-        let pending = Startup.Pending(key: expected, ownerID: UUID(), beganAt: now)
-        XCTAssertNil(Startup.Key(media: .init(bvid: expected.media.bvid, cid: 0, page: nil), scope: expected.scope))
-        XCTAssertNil(pending.join(current: nil, expected: expected, now: now))
-        XCTAssertNil(pending.promote(current: nil, expected: expected, expiresAt: now.addingTimeInterval(90), now: now))
-
+        let expected = key()
+        let owner = UUID()
+        var broker = Broker()
+        XCTAssertFalse(key(cid: 0).isAdmissible)
+        XCTAssertNil(pendingOwner(broker, expected, at: now))
         let expiry = now.addingTimeInterval(90)
-        let ready = try XCTUnwrap(pending.promote(current: pending, expected: expected, expiresAt: expiry, now: now))
+        let entry = Broker.Ready(ownerID: owner, value: 1, date: now, expiresAt: expiry)
+        XCTAssertFalse(broker.publish(entry, for: expected, owner: owner, now: now))
+        broker.start(key: expected, owner: owner, task: Task { 1 }, demand: false, beganAt: now)
+        XCTAssertTrue(broker.publish(entry, for: expected, owner: owner, now: now))
+        let ready = try XCTUnwrap(broker.ready(for: expected)?.receipt(key: expected))
         XCTAssertFalse(ready.canReopen(current: nil, expected: expected, now: now))
         XCTAssertTrue(ready.canReopen(current: ready, expected: expected, now: now.addingTimeInterval(74)))
         XCTAssertFalse(ready.canReopen(current: ready, expected: expected, now: now.addingTimeInterval(75)))
         XCTAssertFalse(ready.canReopen(current: ready, expected: expected, now: expiry))
-        XCTAssertNil(pending.promote(current: pending, expected: expected, expiresAt: expiry, now: expiry))
+        broker.start(key: expected, owner: owner, task: Task { 1 }, demand: false, beganAt: now)
+        XCTAssertFalse(broker.publish(entry, for: expected, owner: owner, now: expiry))
     }
-
     func testPendingClaimRevalidatesOwnerAfterAwaitAndCannotExtendExpiry() throws {
-        let expected = try key()
-        let pending = Startup.Pending(key: expected, ownerID: UUID(), beganAt: now)
-        let replacement = Startup.Pending(key: expected, ownerID: UUID(), beganAt: now)
+        let expected = key()
+        let owner = UUID(), replacement = UUID()
         let expiry = now.addingTimeInterval(90)
-        let join = try XCTUnwrap(pending.join(current: pending, expected: expected, now: now.addingTimeInterval(2)))
-        XCTAssertNil(pending.join(current: pending, expected: expected, now: now.addingTimeInterval(2.01)))
-        XCTAssertNil(pending.join(current: pending, expected: expected, now: now.addingTimeInterval(-1)))
-        XCTAssertNil(pending.join(current: replacement, expected: expected, now: now))
-        XCTAssertNil(pending.promote(current: replacement, expected: expected, expiresAt: expiry, now: now))
-
+        let result = Broker.Ready(ownerID: owner, value: 1, date: now, expiresAt: expiry)
+        let replaced = Broker.Ready(ownerID: replacement, value: 2, date: now, expiresAt: expiry)
+        var broker = Broker()
+        broker.start(key: expected, owner: owner, task: Task { 1 }, demand: false, beganAt: now)
+        XCTAssertEqual(pendingOwner(broker, expected, at: now.addingTimeInterval(2)), owner)
+        XCTAssertNil(pendingOwner(broker, expected, at: now.addingTimeInterval(2.01)))
+        XCTAssertNil(pendingOwner(broker, expected, at: now.addingTimeInterval(-1)))
+        broker.start(key: expected, owner: replacement, task: Task { 2 }, demand: false, beganAt: now)
+        XCTAssertEqual(pendingOwner(broker, expected, at: now), replacement)
+        XCTAssertFalse(broker.publish(result, for: expected, owner: owner, now: now))
+        XCTAssertFalse(broker.publish(result, for: expected, owner: replacement, now: now))
+        XCTAssertEqual(pendingOwner(broker, expected, at: now), replacement)
+        broker.start(key: expected, owner: owner, task: Task { 1 }, demand: false, beganAt: now)
         let completedAt = now.addingTimeInterval(3)
-        let result = try XCTUnwrap(pending.promote(current: pending, expected: expected, expiresAt: expiry, now: completedAt))
-        XCTAssertTrue(join.canClaim(result, current: result, expected: expected, now: completedAt))
-        let replaced = try XCTUnwrap(replacement.promote(
-            current: replacement, expected: expected, expiresAt: expiry, now: completedAt))
-        XCTAssertFalse(join.canClaim(result, current: replaced, expected: expected, now: completedAt))
-        XCTAssertFalse(join.canClaim(replaced, current: replaced, expected: expected, now: completedAt))
-        let extended = Startup.Receipt(key: expected, ownerID: pending.ownerID, expiresAt: expiry.addingTimeInterval(60))
-        XCTAssertFalse(join.canClaim(result, current: extended, expected: expected, now: completedAt))
-        XCTAssertFalse(join.canClaim(result, current: result, expected: expected, now: expiry))
+        XCTAssertTrue(broker.publish(result, for: expected, owner: owner, now: completedAt))
+        let receipt = result.receipt(key: expected)
+        XCTAssertTrue(receipt.canReopen(current: broker.ready(for: expected)?.receipt(key: expected), expected: expected, now: completedAt))
+        broker.start(key: expected, owner: replacement, task: Task { 2 }, demand: false, beganAt: completedAt)
+        XCTAssertTrue(broker.publish(replaced, for: expected, owner: replacement, now: completedAt))
+        XCTAssertFalse(receipt.canReopen(current: broker.ready(for: expected)?.receipt(key: expected), expected: expected, now: completedAt))
+        let extended = Broker.Ready(ownerID: owner, value: 1, date: now, expiresAt: expiry.addingTimeInterval(60))
+        broker.store(extended, for: expected)
+        XCTAssertFalse(receipt.canReopen(current: broker.ready(for: expected)?.receipt(key: expected), expected: expected, now: completedAt))
+        XCTAssertFalse(receipt.canReopen(current: receipt, expected: expected, now: expiry))
     }
-
-    func testOwnershipRejectsEveryChangedRequestDimension() throws {
-        let expected = try key()
-        let pending = Startup.Pending(key: expected, ownerID: UUID(), beganAt: now)
-        let expiry = now.addingTimeInterval(90)
-        let join = try XCTUnwrap(pending.join(current: pending, expected: expected, now: now))
-        let completed = try XCTUnwrap(pending.promote(current: pending, expected: expected, expiresAt: expiry, now: now))
-        let mismatches = try [
+    func testOwnershipRejectsEveryChangedRequestDimension() {
+        let expected = key(), owner = UUID()
+        var broker = Broker()
+        broker.start(key: expected, owner: owner, task: Task { 1 }, demand: false, beganAt: now)
+        let completed = Broker.Ready(ownerID: owner, value: 1, date: now, expiresAt: now.addingTimeInterval(90))
+        let mismatches = [
             key(contentMID: 9), key(contentVersion: 8), key(playbackMID: 9), key(playbackVersion: 8),
             key(accountGeneration: 2), key(networkGeneration: 8), key(bvid: "BV2"), key(cid: 16), key(page: 3),
             key(quality: 64), key(codec: "av1"), key(backupAudio: false), key(networkProtocol: "ipv6"),
             key(streamSource: "app"), key(cdn: "manual"), key(hardware: false), key(cellularCompatibility: true)
         ]
         for mismatch in mismatches {
-            XCTAssertNil(pending.join(current: pending, expected: mismatch, now: now))
-            XCTAssertNil(pending.promote(current: pending, expected: mismatch, expiresAt: expiry, now: now))
-            XCTAssertFalse(join.canClaim(completed, current: completed, expected: mismatch, now: now))
-            XCTAssertFalse(completed.canReopen(current: completed, expected: mismatch, now: now))
+            XCTAssertNil(pendingOwner(broker, mismatch, at: now))
+            XCTAssertFalse(broker.publish(completed, for: mismatch, owner: owner, now: now))
+            XCTAssertNil(broker.ready(for: mismatch))
+            let receipt = completed.receipt(key: expected)
+            XCTAssertFalse(receipt.canReopen(current: receipt, expected: mismatch, now: now))
         }
     }
 

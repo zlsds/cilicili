@@ -34,63 +34,6 @@ nonisolated struct SharedPlaybackCacheReceipt<Key: Hashable & Sendable>: Hashabl
     }
 }
 
-nonisolated enum SharedPlaybackStartupPolicy {
-    struct Credential: Hashable, Sendable {
-        let accountMID: Int?
-        let version: Int
-        let isLoggedIn: Bool
-    }
-
-    struct Scope: Hashable, Sendable {
-        let content, playback: Credential
-        let accountGeneration, networkGeneration: UInt64
-        let networkClass, networkProtocol: String
-        let requestedQuality: Int
-        let codecPolicy, streamSource, cdnPreference: String
-        let prefersBackupAudio, requiresHardwareDecode, usesCellularCompatibility: Bool
-    }
-
-    struct Key: Hashable, Sendable {
-        let media: StartupPlayURLLookupIdentity
-        let scope: Scope
-
-        init?(media: StartupPlayURLLookupIdentity, scope: Scope) {
-            guard !media.bvid.isEmpty, media.cid > 0 else { return nil }
-            self.media = media
-            self.scope = scope
-        }
-    }
-
-    typealias Receipt = SharedPlaybackCacheReceipt<Key>
-
-    struct Pending: Equatable, Sendable {
-        let key: Key
-        let ownerID: UUID
-        let beganAt: Date
-
-        func join(current: Self?, expected: Key, now: Date) -> JoinReceipt? {
-            guard current == self, key == expected,
-                  StartupSpeculationPolicy.mayJoinPending(age: now.timeIntervalSince(beganAt)) else { return nil }
-            return JoinReceipt(pending: self)
-        }
-
-        func promote(current: Self?, expected: Key, expiresAt: Date, now: Date) -> Receipt? {
-            guard current == self, key == expected,
-                  PlayURLMediaExpiration.isReusable(expirationDate: expiresAt, now: now) else { return nil }
-            return Receipt(key: key, ownerID: ownerID, expiresAt: expiresAt)
-        }
-    }
-
-    struct JoinReceipt: Sendable {
-        fileprivate let pending: Pending
-
-        func canClaim(_ result: Receipt, current: Receipt?, expected: Key, now: Date) -> Bool {
-            result.key == pending.key && result.ownerID == pending.ownerID
-                && result.canReopen(current: current, expected: expected, now: now)
-        }
-    }
-}
-
 nonisolated enum SharedWBIRefreshPolicy {
     static func isRiskControlError(_ error: Error) -> Bool {
         if case BiliAPIError.api(let code, _) = error, code == -352 { return true }

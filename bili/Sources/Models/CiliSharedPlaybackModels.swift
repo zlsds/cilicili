@@ -967,7 +967,7 @@ nonisolated extension DASHStream {
 
 typealias DashStream = DASHStream
 
-struct VideoCodecPreference: Identifiable, Codable, Equatable, Sendable {
+struct VideoCodecPreference: Identifiable, Codable, Hashable, Sendable {
     nonisolated static let storageKey = "cc.bili.playback.videoCodecPreference.v1"
     nonisolated static let preferAV1 = VideoCodecPreference(codecOrder: [.av1, .hevc, .h264])
     nonisolated static let preferHEVC = VideoCodecPreference(codecOrder: [.hevc, .h264, .av1])

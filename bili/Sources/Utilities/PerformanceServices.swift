@@ -52,8 +52,8 @@ nonisolated struct CloudHistoryReadRequest: Sendable {
 
 /// Opaque receipt for one exact existing cache entry and its validated scope.
 nonisolated struct StartupPlayURLCacheReceipt: Hashable, Sendable {
-    let scope: VideoPreloadCenter.ScopeToken
-    fileprivate let stamp: SharedPlaybackCacheReceipt<String>
+    fileprivate let stamp: SharedPlaybackCacheReceipt<PlaybackRequestIdentity<VideoPreloadCenter.ScopeToken>>
+    var scope: VideoPreloadCenter.ScopeToken { stamp.key.scope }
     let exactVerifiedFallback: Bool
     let entryIdentity, lookupIdentity: StartupPlayURLLookupIdentity
 }
@@ -110,33 +110,27 @@ actor VideoPreloadCenter {
     private let cloudHistoryResultTTL: TimeInterval = 120
     private let maxCloudHistoryResultCount = 32
     private var defaultPreferredQuality, defaultTargetPreferredQuality: Int?
-    private var tasks: [String: Task<PlayURLData?, Never>] = [:]
-    private var taskOwnerIDs: [String: UUID] = [:]
-    private var taskUserInitiatedFlags: [String: Bool] = [:]
-    private var taskPreferredQualities: [String: Int?] = [:]
-    private var pendingMediaWarmupRequests: [String: PendingMediaWarmupRequest] = [:]
-    private var detailTasks: [String: Task<VideoItem, Error>] = [:]
-    private var detailOwnerIDs: [String: UUID] = [:]
-    private var detailTaskUserInitiatedFlags: [String: Bool] = [:]
+    private typealias RequestKey = PlaybackRequestIdentity<ScopeToken>
+    private typealias StartupBroker = SharedStartupRequestBroker<RequestKey, PlayURLData?, CachedPlayURLPayload, Never, PendingMediaWarmupRequest>
+    private var startupBroker = StartupBroker()
+    private var detailBroker = SharedStartupRequestBroker<String, VideoItem, VideoItem, Error, Void>()
     private let relatedBroker = SharedRelatedVideoBroker<VideoItem>(identity: { $0.bvid })
-    private var mediaWarmupTasks: [String: Task<Void, Never>] = [:]
+    private typealias WarmupKey = PlaybackWarmupIdentity<ScopeToken>
+    private var mediaWarmupBroker = SharedStartupRequestBroker<WarmupKey, Void, Void, Never, MediaWarmupRecord>()
     private nonisolated struct CloudHistoryKey: Hashable, Sendable {
         let aid: Int
         let identity: CloudHistoryReadIdentity
     }
     private var cloudHistoryTasks: [CloudHistoryKey: Task<VideoHistoryProgress?, Never>] = [:]
     private var cloudHistoryResults: [CloudHistoryKey: CachedCloudHistoryProgress] = [:]
-    private var activeOrder: [String] = []
     nonisolated struct ScopeToken: Hashable, Sendable {
         let accountScope: String
         let scopeGeneration, networkEpoch: UInt64
         let cdnKey, codecKey: String
         let prefersBackupAudioURL: Bool
         let networkProtocolKey: String
-    }
-    private nonisolated struct PlayURLCacheKey: Hashable, Sendable {
-        let scope: ScopeToken
-        let request: String
+        let networkClass: String
+        let requiresHardwareDecode, usesCellularCompatibility: Bool
     }
     private let networkEpochProvider: @Sendable () -> UInt64
     private var scopeGeneration: UInt64 = 0
@@ -148,7 +142,6 @@ actor VideoPreloadCenter {
     private var protocolKey = PlaybackCDNRouteHealthScope.current().protocolFamily
     private var speculativeCandidate: (bvid: String, pressed: Bool, startedAt: Date, owner: UUID?)?
     private var speculationPressureUntil: Date?
-    private var playURLCache: [PlayURLCacheKey: CachedPlayURL] = [:]
     private var detailCache: [String: CachedVideoDetail] = [:]
     private var relatedEarlyPlayURLPrefetchTraces: [String: RelatedPlaybackEarlyPlayURLPrefetchTrace] = [:]
     private var relatedStartupPackageWarmupTraces: [String: RelatedPlaybackStartupPackageWarmupTrace] = [:]
@@ -156,8 +149,7 @@ actor VideoPreloadCenter {
         private var relatedRowPlayURLPrefetchAttempts: [String: RelatedRowPlayURLPrefetchAttempt] = [:]
         private var relatedRowPlayURLPrefetchAttemptOrder: [String] = []
     #endif
-    private var mediaWarmupCache: [String: Date] = [:]
-    private var mediaWarmupRecords: [String: MediaWarmupRecord] = [:]
+    private var mediaWarmupCache: [WarmupKey: Date] = [:]
     private var focusedPlaybackBVID: String?
     private var focusedPlaybackUntil: Date?
     private var defaultCDNPreference: PlaybackCDNPreference = .automatic
@@ -195,8 +187,14 @@ actor VideoPreloadCenter {
             protocolKey = selectedProtocol
             clearPlayURLCache(clearsDetails: accountChanged)
         }
-        return ScopeToken(accountScope: self.accountScope ?? "", scopeGeneration: scopeGeneration,
-            networkEpoch: epoch, cdnKey: cdn, codecKey: codec, prefersBackupAudioURL: audio, networkProtocolKey: selectedProtocol)
+        return boundScopeToken()
+    }
+    private func boundScopeToken() -> ScopeToken {
+        ScopeToken(accountScope: self.accountScope ?? "", scopeGeneration: scopeGeneration,
+            networkEpoch: networkEpoch, cdnKey: cdnKey, codecKey: codecKey, prefersBackupAudioURL: audioPolicy,
+            networkProtocolKey: protocolKey, networkClass: PlaybackEnvironment.current.networkClass.rawValue,
+            requiresHardwareDecode: PlaybackHardwareDecodePolicy.stored(),
+            usesCellularCompatibility: CellularBiliTrafficCompatibility.currentState.isCellularNetwork)
     }
     @discardableResult
     func bindAuthoritativeAccountScope(_ accountScope: String, onlyIfUnbound: Bool = false) -> ScopeToken {
@@ -308,20 +306,13 @@ actor VideoPreloadCenter {
         guard let candidate = speculativeCandidate, candidate.bvid == bvid,
             DailyPicksPreloadLifecycle.mayCancel(candidateOwner: candidate.owner, requestedOwner: owner) else { return }
         speculativeCandidate = nil
-        let prefix = "\(bvid)|"
-        for key in Array(tasks.keys) where key.hasPrefix(prefix) && taskUserInitiatedFlags[key] != true {
-            cancelPlayURLTask(key)
+        for key in startupBroker.pendingKeys where key.bvid == bvid && startupBroker.pending(for: key)?.demand != true {
+            startupBroker.cancel(key)
         }
-        if detailTaskUserInitiatedFlags[bvid] != true {
-            detailTasks[bvid]?.cancel()
-            finishDetail(bvid)
-        }
+        if detailBroker.pending(for: bvid)?.demand != true { detailBroker.cancel(bvid) }
     }
     private func clearScopedDetails() {
-        detailTasks.values.forEach { $0.cancel() }
-        detailTasks.removeAll()
-        detailTaskUserInitiatedFlags.removeAll()
-        detailOwnerIDs.removeAll()
+        detailBroker.cancelAllPending()
         detailCache.removeAll()
         speculativeCandidate = nil
     }
@@ -418,12 +409,12 @@ actor VideoPreloadCenter {
         let effectivePreferredQuality = Self.effectiveStartupQuality(preferredQuality ?? defaultPreferredQuality)
         let effectiveTargetPreferredQuality =
             targetPreferredQuality ?? defaultTargetPreferredQuality ?? preferredQuality ?? defaultPreferredQuality
-        let key = cacheKey(bvid: video.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality)
+        let key = requestKey(bvid: video.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality)
         let missesPreferred = cachedPlayURLMissingPreferredQuality(
             for: video.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality)
         let disposition: RelatedPlaybackEarlyPlayURLPrefetchDisposition =
             (cachedPlayURL(for: video.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality) != nil
-                && !missesPreferred) ? .cacheHit : (tasks[key] != nil ? .joined : .started)
+                && !missesPreferred) ? .cacheHit : (startupBroker.pending(for: key) != nil ? .joined : .started)
         trimRelatedEarlyPlayURLPrefetchTraces()
         relatedEarlyPlayURLPrefetchTraces[video.bvid] = RelatedPlaybackEarlyPlayURLPrefetchTrace(
             disposition: disposition, startedAt: Date())
@@ -447,13 +438,12 @@ actor VideoPreloadCenter {
             targetPreferredQuality ?? defaultTargetPreferredQuality ?? preferredQuality ?? defaultPreferredQuality
         let missesPreferred = cachedPlayURLMissingPreferredQuality(
             for: video.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality)
-        let playURLKey = cacheKey(bvid: video.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality)
+        let playURLKey = requestKey(bvid: video.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality)
         let data = cachedPlayURL(for: video.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality)
         if data == nil || missesPreferred {
-            guard let pendingTask = tasks[playURLKey] else { return .missingPlayURL }
-            pendingMediaWarmupRequests[playURLKey] = PendingMediaWarmupRequest(
-                targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference,
-                mediaWarmupMode: .full, mediaWarmupDelay: 0)
+            guard let pendingTask = startupBroker.pending(for: playURLKey)?.task else { return .missingPlayURL }
+            startupBroker.setContext(.init(targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference,
+                mediaWarmupMode: .full, mediaWarmupDelay: 0), for: playURLKey)
             let disposition = RelatedPlaybackStartupPackageWarmupDisposition.joined
             trimRelatedStartupPackageWarmupTraces()
             relatedStartupPackageWarmupTraces[video.bvid] = RelatedPlaybackStartupPackageWarmupTrace(
@@ -463,19 +453,20 @@ actor VideoPreloadCenter {
                 cdnPreference: cdnPreference, disposition: disposition)
             return disposition
         }
-        guard let data else { return .missingPlayURL }
-        let candidateKeys = startupPackageWarmupCandidateKeys(
+        guard let data, let source = Self.startupMediaSource(data, preferredQuality: effectivePreferredQuality,
+            cdnPreference: cdnPreference) else { return .missingPlayURL }
+        let warmupKey = startupWarmupKey(
             bvid: video.bvid, cid: cid, page: nil, preferredQuality: effectivePreferredQuality,
-            targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference)
+            targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: cdnPreference, routePlanOnly: false, source: source.identity)
         trimExpiredMediaWarmups()
         let disposition: RelatedPlaybackStartupPackageWarmupDisposition
-        let warmupMatch: StartupPackageWarmupTaskMatch?
-        if isAnyMediaWarmupCached(candidateKeys) {
+        let warmupTask: Task<Void, Never>?
+        if mediaWarmupCache[warmupKey] != nil {
             disposition = .cacheHit
-            warmupMatch = nil
-        } else if let existingMatch = startupPackageWarmupTask(candidateKeys: candidateKeys, bvid: video.bvid) {
+            warmupTask = nil
+        } else if let existingTask = mediaWarmupBroker.pending(for: warmupKey)?.task {
             disposition = .joined
-            warmupMatch = existingMatch
+            warmupTask = existingTask
         } else if shouldSkipStartupPackageWarmupForMPV(
             data, preferredQuality: effectivePreferredQuality, cdnPreference: cdnPreference)
         {
@@ -487,12 +478,12 @@ actor VideoPreloadCenter {
             scheduleStartupPackageWarmup(data, bvid: video.bvid, cid: cid, preferredQuality: effectivePreferredQuality,
                 targetPreferredQuality: effectiveTargetPreferredQuality, page: nil, cdnPreference: cdnPreference,
                 mediaWarmupMode: .full)
-            if isAnyMediaWarmupCached(candidateKeys) {
+            if mediaWarmupCache[warmupKey] != nil {
                 disposition = .cacheHit
-                warmupMatch = nil
-            } else if let scheduledMatch = startupPackageWarmupTask(candidateKeys: candidateKeys, bvid: video.bvid) {
+                warmupTask = nil
+            } else if let scheduledTask = mediaWarmupBroker.pending(for: warmupKey)?.task {
                 disposition = .started
-                warmupMatch = scheduledMatch
+                warmupTask = scheduledTask
             } else { return .budgetSkipped }
         }
         trimRelatedStartupPackageWarmupTraces()
@@ -500,12 +491,12 @@ actor VideoPreloadCenter {
             disposition: disposition, startedAt: Date())
         if disposition == .cacheHit {
             await recordRelatedStartupPackageMetric(bvid: video.bvid, disposition: disposition, isReady: true)
-        } else if let warmupMatch {
+        } else if let warmupTask {
             let targetBVID = video.bvid
-            Task { [warmupMatch] in
-                await warmupMatch.task.value
+            Task { [warmupTask] in
+                await warmupTask.value
                 self.trimExpiredMediaWarmups()
-                let isReady = self.mediaWarmupCache[warmupMatch.key] != nil
+                let isReady = self.validatedScope(warmupKey.request.scope) != nil && self.mediaWarmupCache[warmupKey] != nil
                 if !isReady { self.relatedStartupPackageWarmupTraces[targetBVID] = nil }
                 await self.recordRelatedStartupPackageMetric(
                     bvid: targetBVID, disposition: disposition, isReady: isReady)
@@ -521,20 +512,22 @@ actor VideoPreloadCenter {
         _ pendingTask: Task<PlayURLData?, Never>, targetBVID: String, cid: Int, preferredQuality: Int?,
         targetPreferredQuality: Int?, cdnPreference: PlaybackCDNPreference,
         disposition: RelatedPlaybackStartupPackageWarmupDisposition) {
+        let scope = currentScopeToken()
         Task { [pendingTask] in
-            let didLoadPlayURL = await pendingTask.value != nil
-            let candidateKeys = self.startupPackageWarmupCandidateKeys(
-                bvid: targetBVID, cid: cid, page: nil, preferredQuality: preferredQuality,
-                targetPreferredQuality: targetPreferredQuality, cdnPreference: cdnPreference)
+            guard let data = await pendingTask.value, self.validatedScope(scope) != nil,
+                  let source = Self.startupMediaSource(data, preferredQuality: preferredQuality, cdnPreference: cdnPreference)
+            else { return }
+            let key = self.startupWarmupKey(bvid: targetBVID, cid: cid, page: nil, preferredQuality: preferredQuality,
+                targetPreferredQuality: targetPreferredQuality, cdnPreference: cdnPreference, routePlanOnly: false,
+                source: source.identity, scope: scope)
             self.trimExpiredMediaWarmups()
             let isReady: Bool
-            if didLoadPlayURL, self.isAnyMediaWarmupCached(candidateKeys) {
+            if self.mediaWarmupCache[key] != nil {
                 isReady = true
-            } else if didLoadPlayURL,
-                let warmupMatch = self.startupPackageWarmupTask(candidateKeys: candidateKeys, bvid: targetBVID) {
-                await warmupMatch.task.value
+            } else if let task = self.mediaWarmupBroker.pending(for: key)?.task {
+                await task.value
                 self.trimExpiredMediaWarmups()
-                isReady = self.mediaWarmupCache[warmupMatch.key] != nil
+                isReady = self.validatedScope(key.request.scope) != nil && self.mediaWarmupCache[key] != nil
             } else { isReady = false }
             if !isReady { self.relatedStartupPackageWarmupTraces[targetBVID] = nil }
             await self.recordRelatedStartupPackageMetric(bvid: targetBVID, disposition: disposition, isReady: isReady)
@@ -560,9 +553,9 @@ actor VideoPreloadCenter {
         guard let scope = admissionScope(for: expectedAccountScope, cdnPreference: effectiveCDNPreference) else {
             return
         }
-        let key = cacheKey(bvid: bvid, cid: cid, page: page, preferredQuality: effectivePreferredQuality)
+        let key = requestKey(bvid: bvid, cid: cid, page: page, preferredQuality: effectivePreferredQuality, scope: scope)
+        guard key.isAdmissible else { return }
         #if DEBUG
-            let scopedKey = PlayURLCacheKey(scope: scope, request: key)
             let relatedAttempt = relatedPrefetchID.map {
                 beginRelatedRowPlayURLPrefetchAttempt(id: $0, bvid: bvid, cid: cid, page: page,
                     preferredQuality: effectivePreferredQuality, preloadSource: preloadSource)
@@ -583,15 +576,14 @@ actor VideoPreloadCenter {
         let cachedDataMissesPreferredQuality = cachedPlayURLMissingPreferredQuality(
             for: bvid, cid: cid, page: page, preferredQuality: effectivePreferredQuality)
         let start = CACurrentMediaTime()
-        if tasks[key] != nil {
+        if startupBroker.pending(for: key) != nil {
             #if DEBUG
                 if let relatedAttempt {
                     updateRelatedRowPlayURLPrefetchAttempt(
                         id: relatedAttempt.id, state: "joinedPending", cacheExpiresAt: nil)
                 }
             #endif
-            guard priority == .userInitiated, taskUserInitiatedFlags[key] != true else { return }
-            taskUserInitiatedFlags[key] = true
+            guard priority == .userInitiated, startupBroker.promote(key) else { return }
             PlayerMetricsLog.logger.info(
                 "playInfoPreloadPromotePending bvid=\(bvid, privacy: .public) cid=\(cid, privacy: .public) preferred=\(effectivePreferredQuality ?? 0, privacy: .public)"
             )
@@ -602,7 +594,7 @@ actor VideoPreloadCenter {
             #if DEBUG
                 if let relatedAttempt {
                     updateRelatedRowPlayURLPrefetchAttempt(id: relatedAttempt.id, state: "cacheAlreadyPresent",
-                        cacheExpiresAt: playURLCache[scopedKey]?.expiresAt)
+                        cacheExpiresAt: startupBroker.ready(for: key)?.expiresAt)
                 }
             #endif
             let playableCount = cachedData.playVariants.filter(\.isPlayable).count
@@ -626,10 +618,10 @@ actor VideoPreloadCenter {
             }
             return
         }
-        trimIfNeeded()
-        activeOrder.append(key)
-        taskUserInitiatedFlags[key] = priority == .userInitiated
-        taskPreferredQualities[key] = effectivePreferredQuality
+        guard startupBroker.trimPendingForAdmission(capacity: maxConcurrentPreloads) else {
+            PlayerMetricsLog.logger.info("playInfoPreloadSkipped reason=demandBudget bvid=\(bvid, privacy: .public)")
+            return
+        }
         #if DEBUG
             if let relatedAttempt {
                 updateRelatedRowPlayURLPrefetchAttempt(id: relatedAttempt.id, state: "running", cacheExpiresAt: nil)
@@ -639,22 +631,21 @@ actor VideoPreloadCenter {
             "playInfoPreloadStart source=\(preloadSource, privacy: .public) bvid=\(bvid, privacy: .public) cid=\(cid, privacy: .public) preferred=\(effectivePreferredQuality ?? 0, privacy: .public) warmsMedia=\(warmsMedia, privacy: .public) priority=\(String(describing: priority), privacy: .public)"
         )
         let ownerID = UUID()
-        taskOwnerIDs[key] = ownerID
-        tasks[key] = Task(priority: priority) {
+        let task = Task(priority: priority) { () -> PlayURLData? in
             do {
                 let data = try await api.fetchStartupPlayURL(bvid: bvid, cid: cid, page: page,
                     preferredQuality: effectivePreferredQuality, requestSource: .preload)
-                guard self.taskOwnerIDs[key] == ownerID, self.validatedScope(scope) != nil else {
+                guard self.startupBroker.owns(key, owner: ownerID), self.validatedScope(scope) != nil else {
                     #if DEBUG
                         if let relatedAttempt {
                             self.updateRelatedRowPlayURLPrefetchAttempt(
                                 id: relatedAttempt.id, state: "cancelled", cacheExpiresAt: nil)
                         }
                     #endif
-                    self.finish(key, ownerID: ownerID)
+                    self.startupBroker.finish(key, owner: ownerID)
                     return nil
                 }
-                let pendingReq = self.pendingMediaWarmupRequests.removeValue(forKey: key)
+                let pendingReq = self.startupBroker.takeContext(for: key, owner: ownerID)
                 let isSpeculative=["homeInitial","homeVisible","homePress","dailyPicksVisible","dailyPicksPress","routePress","dynamicPress","dynamicVisible","relatedRow","portraitFeed","portraitFeedLookahead","relatedStartup"].contains(preloadSource)
                 let provenance=isSpeculative ? StartupTapWarmProvenance(source:preloadSource,begunAt:start,completedAt:CACurrentMediaTime()):nil
                 self.store(data, bvid: bvid, cid: cid, page: page, preferredQuality: effectivePreferredQuality,
@@ -671,8 +662,8 @@ actor VideoPreloadCenter {
                         let codecs = Array(Set(variants.compactMap(\.codec))).sorted().joined(separator: ",")
                         self.updateRelatedRowPlayURLPrefetchAttempt(
                             id: relatedAttempt.id,
-                            state: self.playURLCache[scopedKey] == nil ? "completedUncached" : "completed",
-                            cacheExpiresAt: self.playURLCache[scopedKey]?.expiresAt, details:
+                            state: self.startupBroker.ready(for: key) == nil ? "completedUncached" : "completed",
+                            cacheExpiresAt: self.startupBroker.ready(for: key)?.expiresAt, details:
                                 "available=\(variants.map { "q\($0.quality):\($0.codec ?? "-")" }.joined(separator: ","))",
                             traceFields: ["prefetchResolvedQualities": qualities, "prefetchResolvedCodecs": codecs])
                     }
@@ -681,7 +672,7 @@ actor VideoPreloadCenter {
                 PlayerMetricsLog.logger.info(
                     "playInfoPreloadComplete source=\(preloadSource, privacy: .public) bvid=\(bvid, privacy: .public) cid=\(cid, privacy: .public) preferred=\(effectivePreferredQuality ?? 0, privacy: .public) elapsedMs=\(PlayerMetricsLog.elapsedMilliseconds(since: start), format: .fixed(precision: 1), privacy: .public) playable=\(playableCount, privacy: .public) qualities=\(Self.qualitySummary(data.playVariants), privacy: .public)"
                 )
-                self.finish(key, ownerID: ownerID)
+                self.startupBroker.finish(key, owner: ownerID)
                 return data
             } catch {
                 #if DEBUG
@@ -693,10 +684,11 @@ actor VideoPreloadCenter {
                 PlayerMetricsLog.logger.info(
                     "playInfoPreloadFailed source=\(preloadSource, privacy: .public) bvid=\(bvid, privacy: .public) cid=\(cid, privacy: .public) preferred=\(effectivePreferredQuality ?? 0, privacy: .public) elapsedMs=\(PlayerMetricsLog.elapsedMilliseconds(since: start), format: .fixed(precision: 1), privacy: .public) error=\(error.localizedDescription, privacy: .public)"
                 )
-                self.finish(key, ownerID: ownerID)
+                self.startupBroker.finish(key, owner: ownerID)
                 return nil
             }
         }
+        startupBroker.start(key: key, owner: ownerID, task: task, demand: priority == .userInitiated)
     }
     func preloadDetailAndPlayback(_ video: VideoItem, api: BiliAPIClient, preferredQuality: Int? = nil,
         targetPreferredQuality: Int? = nil, cdnPreference: PlaybackCDNPreference? = nil, warmsMedia: Bool = true,
@@ -724,8 +716,8 @@ actor VideoPreloadCenter {
                 priority: priority, preloadSource: preloadSource, expectedAccountScope: expectedAccountScope)
             return
         }
-        if let detailTask = detailTasks[video.bvid] {
-            if priority == .userInitiated { detailTaskUserInitiatedFlags[video.bvid] = true }
+        if let detailTask = detailBroker.pending(for: video.bvid)?.task {
+            if priority == .userInitiated { detailBroker.promote(video.bvid) }
             PlayerMetricsLog.logger.info(
                 "playInfoPreloadJoinDetail bvid=\(video.bvid, privacy: .public) preferred=\(preferredQuality ?? self.defaultPreferredQuality ?? 0, privacy: .public) priority=\(String(describing: priority), privacy: .public)"
             )
@@ -736,16 +728,14 @@ actor VideoPreloadCenter {
                 rootDemandLease: rootDemandLease)
             return
         }
-        detailTaskUserInitiatedFlags[video.bvid] = priority == .userInitiated
         let detailOwner = UUID()
-        detailOwnerIDs[video.bvid] = detailOwner
-        detailTasks[video.bvid] = Task(priority: priority) { [bvid = video.bvid] in
+        let task = Task(priority: priority) { [bvid = video.bvid] in
             do {
                 let detail = try await api.fetchVideoDetail(bvid: bvid)
                 try Task.checkCancellation()
-                guard self.detailOwnerIDs[bvid] == detailOwner,
+                guard self.detailBroker.owns(bvid, owner: detailOwner),
                     self.validatedScope(scope) != nil else { throw CancellationError() }
-                self.finishDetail(bvid, ownerID: detailOwner)
+                self.detailBroker.finish(bvid, owner: detailOwner)
                 self.storeDetail(detail)
                 if let cid = detail.cid ?? detail.pages?.first?.cid {
                     // Resolve CID from metadata before starting PlayURL. Its CID-bound API
@@ -762,10 +752,11 @@ actor VideoPreloadCenter {
                 }
                 return detail
             } catch {
-                self.finishDetail(bvid, ownerID: detailOwner)
+                self.detailBroker.finish(bvid, owner: detailOwner)
                 throw error
             }
         }
+        detailBroker.start(key: video.bvid, owner: detailOwner, task: task, demand: priority == .userInitiated)
     }
     private func preloadPlayURLAfterDetail(_ detailTask: Task<VideoItem, Error>, api: BiliAPIClient,
         preferredQuality: Int?, targetPreferredQuality: Int?, cdnPreference: PlaybackCDNPreference?, warmsMedia: Bool,
@@ -860,9 +851,10 @@ actor VideoPreloadCenter {
         for bvid: String, api: BiliAPIClient, priority: TaskPriority, allowsRetryOnSpeculativeCancel: Bool
     ) async throws -> VideoItem {
         if let cached = cachedDetail(for: bvid) { return cached }
-        if let task = detailTasks[bvid] {
-            let wasUserInitiated = detailTaskUserInitiatedFlags[bvid] == true
-            if priority == .userInitiated { detailTaskUserInitiatedFlags[bvid] = true }
+        if let pending = detailBroker.pending(for: bvid) {
+            let task = pending.task
+            let wasUserInitiated = pending.demand
+            if priority == .userInitiated { detailBroker.promote(bvid) }
             do {
                 return try await task.value
             } catch is CancellationError where priority == .userInitiated && !wasUserInitiated
@@ -872,20 +864,18 @@ actor VideoPreloadCenter {
                     for: bvid, api: api, priority: .userInitiated, allowsRetryOnSpeculativeCancel: false)
             }
         }
-        detailTaskUserInitiatedFlags[bvid] = priority == .userInitiated
         let boundAccount = currentScopeToken().accountScope, ownerID = UUID()
-        detailOwnerIDs[bvid] = ownerID
         let task = Task(priority: priority) { [bvid] in
-            defer { self.finishDetail(bvid, ownerID: ownerID) }
+            defer { self.detailBroker.finish(bvid, owner: ownerID) }
             let detail = try await api.fetchVideoDetail(bvid: bvid)
             try Task.checkCancellation()
-            guard self.detailOwnerIDs[bvid] == ownerID, (self.accountScope ?? "") == boundAccount else {
+            guard self.detailBroker.owns(bvid, owner: ownerID), (self.accountScope ?? "") == boundAccount else {
                 throw CancellationError()
             }
             self.storeDetail(detail)
             return detail
         }
-        detailTasks[bvid] = task
+        detailBroker.start(key: bvid, owner: ownerID, task: task, demand: priority == .userInitiated)
         return try await task.value
     }
     func storeDetail(_ detail: VideoItem) {
@@ -936,28 +926,27 @@ actor VideoPreloadCenter {
     private func ownedCachedPlayURL(for bvid:String,cid:Int,page:Int?,preferredQuality:Int?,scopeToken:ScopeToken?,playableOnly:Bool)->StartupOwnedPlayURL?{
         guard let scope=validatedScope(scopeToken) else{return nil}
         trimExpiredPlayURLs(allowStalePlayable:playableOnly)
-        for key in pendingCacheKeys(bvid:bvid,cid:cid,page:normalizedPage(page),preferredQuality:preferredQuality){
-            guard let entry=playURLCache[PlayURLCacheKey(scope:scope,request:key)] else{continue}
+        for key in pendingRequestKeys(bvid:bvid,cid:cid,page:normalizedPage(page),preferredQuality:preferredQuality,scope:scope){
+            guard let entry=startupBroker.ready(for: key) else{continue}
             let lookupIdentity=StartupPlayURLLookupIdentity(bvid:bvid,cid:cid,page:page)
             // An ordinary WBI response can prove its CID even when its cache entry has no page.
-            guard entry.identity.allowsLookup(lookupIdentity,
-                verifiedFallback: entry.data.verifiedStartupFallback.map {
+            guard entry.value.identity.allowsLookup(lookupIdentity,
+                verifiedFallback: entry.value.data.verifiedStartupFallback.map {
                     StartupPlayURLLookupIdentity(bvid: $0.bvid, cid: $0.cid, page: $0.page)
                 },
-                hasCIDBoundProof: entry.data.startupCIDBoundIdentity?.matches(bvid: bvid, cid: cid) == true)
+                hasCIDBoundProof: entry.value.data.startupCIDBoundIdentity?.matches(bvid: bvid, cid: cid) == true)
             else { continue }
-            if playableOnly {guard entry.data.hasPlayableStreamPayload else{continue}}
-            else if let preferredQuality,entry.data.shouldRefetchForPreferredQuality(preferredQuality){continue}
+            if playableOnly {guard entry.value.data.hasPlayableStreamPayload else{continue}}
+            else if let preferredQuality,entry.value.data.shouldRefetchForPreferredQuality(preferredQuality){continue}
             let exactVerifiedFallback = preferredQuality.map { q in
-                entry.identity==lookupIdentity
-                    && key == cacheKey(bvid: bvid, cid: cid, page: normalizedPage(page), preferredQuality: q)
-                    && entry.data.verifiedStartupFallback?.matches(bvid: bvid, cid: cid, page: page,
+                entry.value.identity==lookupIdentity
+                    && key == requestKey(bvid: bvid, cid: cid, page: normalizedPage(page), preferredQuality: q, scope: scope)
+                    && entry.value.data.verifiedStartupFallback?.matches(bvid: bvid, cid: cid, page: page,
                         requestedQuality: q, networkGeneration: scope.networkEpoch) == true
             } ?? false
-            return StartupOwnedPlayURL(data:entry.data,receipt:.init(scope:scope,
-                stamp:.init(key:key,ownerID:entry.entryID,expiresAt:entry.expiresAt),
+            return StartupOwnedPlayURL(data:entry.value.data,receipt:.init(stamp:entry.receipt(key:key),
                 exactVerifiedFallback:exactVerifiedFallback,
-                entryIdentity:entry.identity,lookupIdentity:lookupIdentity),warmProvenance:entry.warmProvenance)
+                entryIdentity:entry.value.identity,lookupIdentity:lookupIdentity),warmProvenance:entry.value.warmProvenance)
         }
         return nil
     }
@@ -976,20 +965,20 @@ actor VideoPreloadCenter {
     /// owner, scope rebinding, or extending the existing entry's lifetime.
     func reopenStartupPlayURL(_ receipt:StartupPlayURLCacheReceipt,expected:StartupPlayURLLookupIdentity)->PlayURLData?{
         guard receipt.lookupIdentity==expected,
-              let scope=validatedScope(receipt.scope),
-              let entry=playURLCache[PlayURLCacheKey(scope:scope,request:receipt.stamp.key)],
-              entry.identity == receipt.entryIdentity,
-              entry.identity.allowsLookup(expected,
-                  verifiedFallback: entry.data.verifiedStartupFallback.map {
+              validatedScope(receipt.scope) != nil,
+              let entry=startupBroker.ready(for: receipt.stamp.key),
+              entry.value.identity == receipt.entryIdentity,
+              entry.value.identity.allowsLookup(expected,
+                  verifiedFallback: entry.value.data.verifiedStartupFallback.map {
                       StartupPlayURLLookupIdentity(bvid: $0.bvid, cid: $0.cid, page: $0.page)
                   },
-                  hasCIDBoundProof: entry.data.startupCIDBoundIdentity?.matches(bvid: expected.bvid, cid: expected.cid) == true,
+                  hasCIDBoundProof: entry.value.data.startupCIDBoundIdentity?.matches(bvid: expected.bvid, cid: expected.cid) == true,
                   exactVerifiedFallback: receipt.exactVerifiedFallback),
               receipt.stamp.canReopen(
-                  current: .init(key: receipt.stamp.key, ownerID: entry.entryID, expiresAt: entry.expiresAt),
+                  current: entry.receipt(key: receipt.stamp.key),
                   expected: receipt.stamp.key, now: Date()),
-              entry.data.hasPlayableStreamPayload else { return nil }
-        return entry.data
+              entry.value.data.hasPlayableStreamPayload else { return nil }
+        return entry.value.data
     }
     func cachedOrPendingPlayURL(for bvid: String, cid: Int, page: Int?, waitsForPending: Bool = true,
         preferredQuality: Int? = nil, maximumPendingWait: UInt64? = nil,
@@ -1032,10 +1021,10 @@ actor VideoPreloadCenter {
             warmProvenance:pending?.warmProvenance,pendingReceipt:pending?.receipt,playableReceipt:playable?.receipt,storedReceipt:stored?.receipt)
     }
     private func selectedWarmProvenance(bvid:String,cid:Int,page:Int?,preferredQuality:Int?,scope:ScopeToken)->StartupTapWarmProvenance?{
-        for key in pendingCacheKeys(bvid:bvid,cid:cid,page:normalizedPage(page),preferredQuality:preferredQuality){
-            guard let entry=playURLCache[PlayURLCacheKey(scope:scope,request:key)] else{continue}
-            if let preferredQuality,entry.data.shouldRefetchForPreferredQuality(preferredQuality){continue}
-            return entry.warmProvenance
+        for key in pendingRequestKeys(bvid:bvid,cid:cid,page:normalizedPage(page),preferredQuality:preferredQuality,scope:scope){
+            guard let entry=startupBroker.ready(for: key) else{continue}
+            if let preferredQuality,entry.value.data.shouldRefetchForPreferredQuality(preferredQuality){continue}
+            return entry.value.warmProvenance
         }
         return nil
     }
@@ -1050,8 +1039,8 @@ actor VideoPreloadCenter {
     private func matchingPendingPlayURLTask(bvid: String, cid: Int, page: Int?, preferredQuality: Int?) -> Task<
         PlayURLData?, Never
     >? {
-        for key in pendingCacheKeys(bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality) {
-            guard let task = tasks[key], preferredQuality == nil || taskPreferredQualities[key] == preferredQuality
+        for key in pendingRequestKeys(bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality) {
+            guard let task = startupBroker.pending(for: key)?.task, preferredQuality == nil || key.preferredQuality == preferredQuality
             else { continue }
             return task
         }
@@ -1073,13 +1062,14 @@ actor VideoPreloadCenter {
         let expiresAt = PlayURLMediaExpiration.expirationDate(for: data, storedAt: now, fallbackTTL: cachedPlayURLTTL)
         guard PlayURLMediaExpiration.isReusable(expirationDate: expiresAt, now: now) else { return }
         guard !Task.isCancelled else { return }
-        let entry = CachedPlayURL(identity:.init(bvid:bvid,cid:cid,page:effectivePage),
-            data: data, date: now, expiresAt: expiresAt, warmProvenance: warmProvenance)
-        let baseKey = cacheKey(bvid: bvid, cid: cid, page: effectivePage)
-        playURLCache[PlayURLCacheKey(scope: scope, request: baseKey)] = entry
+        let entry = StartupBroker.Ready(value: .init(identity:.init(bvid:bvid,cid:cid,page:effectivePage),
+            data: data, warmProvenance: warmProvenance), date: now, expiresAt: expiresAt)
+        let baseKey = requestKey(bvid: bvid, cid: cid, page: effectivePage, scope: scope)
+        guard baseKey.isAdmissible else { return }
+        startupBroker.store(entry, for: baseKey)
         if let preferredQuality {
-            let key = cacheKey(bvid: bvid, cid: cid, page: effectivePage, preferredQuality: preferredQuality)
-            playURLCache[PlayURLCacheKey(scope: scope, request: key)] = entry
+            let key = requestKey(bvid: bvid, cid: cid, page: effectivePage, preferredQuality: preferredQuality, scope: scope)
+            startupBroker.store(entry, for: key)
         }
         if warmsMedia {
             scheduleStartupPackageWarmup(data, bvid: bvid, cid: cid, preferredQuality: preferredQuality,
@@ -1091,77 +1081,61 @@ actor VideoPreloadCenter {
     @discardableResult func warmVariantAndWait(_ variant: PlayVariant, bvid: String, timeout: TimeInterval = 1.2) async
         -> Bool {
         guard let source = PlayableMediaWarmupSource(variant: variant) else { return false }
+        _ = currentScopeToken()
         return await runTimedMediaWarmup(
-            key: "manual|\(bvid)|\(variant.quality)|\(source.identity)", timeout: timeout,
+            key: WarmupKey(request: requestKey(bvid: bvid, cid: nil, page: nil),
+                kind: .manual(quality: variant.quality, source: source.identity)), timeout: timeout,
             operation: { await Self.warmPlayableMedia(source, bvid: bvid) })
     }
     @discardableResult func warmVariantAndWaitCached(
         _ variant: PlayVariant, bvid: String, cid: Int, page: Int?, delay: TimeInterval = 0, timeout: TimeInterval = 1.2
     ) async -> Bool {
         guard let source = PlayableMediaWarmupSource(variant: variant) else { return false }
-        let key = "\(cacheKey(bvid: bvid, cid: cid, page: page))|variant|\(variant.quality)|\(source.identity)"
+        _ = currentScopeToken()
+        let key = WarmupKey(request: requestKey(bvid: bvid, cid: cid, page: page),
+            kind: .variant(quality: variant.quality, source: source.identity))
         trimExpiredMediaWarmups()
         if mediaWarmupCache[key] != nil { return true }
-        if mediaWarmupTasks[key] == nil { scheduleMediaWarmup(source, bvid: bvid, key: key, delay: delay) }
-        guard let task = mediaWarmupTasks[key],
+        if mediaWarmupBroker.pending(for: key) == nil { scheduleMediaWarmup(source, bvid: bvid, key: key, delay: delay) }
+        guard let task = mediaWarmupBroker.pending(for: key)?.task,
             await PendingTaskDeadline.finishes(task, within: UInt64(max(timeout, 0) * 1_000_000_000))
         else { return false }
-        return mediaWarmupCache[key] != nil
+        return validatedScope(key.request.scope) != nil && mediaWarmupCache[key] != nil
     }
     func warmVariant(_ variant: PlayVariant, bvid: String, cid: Int, page: Int?, delay: TimeInterval = 0) {
         guard let source = PlayableMediaWarmupSource(variant: variant) else { return }
-        let key = "\(cacheKey(bvid: bvid, cid: cid, page: page))|variant|\(variant.quality)|\(source.identity)"
+        _ = currentScopeToken()
+        let key = WarmupKey(request: requestKey(bvid: bvid, cid: cid, page: page),
+            kind: .variant(quality: variant.quality, source: source.identity))
         scheduleMediaWarmup(source, bvid: bvid, key: key, delay: delay)
     }
-    func waitForStartupPackageWarmup(bvid: String, cid: Int, page: Int?, preferredQuality: Int?,
-        targetPreferredQuality: Int?, cdnPreference: PlaybackCDNPreference, timeout: TimeInterval
-    ) async -> VideoStartupPackageWarmupWaitResult {
+    private func waitForStartupPackageWarmup(key: WarmupKey, timeout: TimeInterval) async -> VideoStartupPackageWarmupWaitResult {
+        guard validatedScope(key.request.scope) != nil else { return .missing }
         trimExpiredMediaWarmups()
-        let candidateKeys = startupPackageWarmupCandidateKeys(
-            bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality,
-            targetPreferredQuality: targetPreferredQuality, cdnPreference: cdnPreference)
-        if isAnyMediaWarmupCached(candidateKeys) { return .ready }
-        guard let warmupMatch = startupPackageWarmupTask(candidateKeys: candidateKeys, bvid: bvid) else {
-            return .missing
-        }
-        #if DEBUG
-            if !candidateKeys.contains(warmupMatch.key), let requestedKey = candidateKeys.first {
-                let requested = requestedKey.split(separator: "|")
-                let matched = warmupMatch.key.split(separator: "|")
-                func part(_ items: [Substring], _ idx: Int) -> String {
-                    items.indices.contains(idx) ? String(items[idx]) : "-"
-                }
-                await PlayerMetricsLog.record(
-                    .manifestStage, metricsID: bvid, message: [
-                        "startupWarmupLooseJoin", "requestedCID=\(part(requested, 1))",
-                        "matchedCID=\(part(matched, 1))", "requestedQ=\(part(requested, 3))",
-                        "matchedQ=\(part(matched, 3))", "requestedCodec=\(part(requested, 4))",
-                        "matchedCodec=\(part(matched, 4))",
-                        "requestedTarget=\(requested.first { $0.hasPrefix("targetq") }.map(String.init) ?? "-")",
-                        "matchedTarget=\(matched.first { $0.hasPrefix("targetq") }.map(String.init) ?? "-")",
-                    ].joined(separator: " "))
-            }
-        #endif
+        if mediaWarmupCache[key] != nil { return .ready }
+        guard let task = mediaWarmupBroker.pending(for: key)?.task else { return .missing }
         let timeoutSeconds = max(timeout, 0)
         guard timeoutSeconds > 0 else { return .deferred }
-        guard await PendingTaskDeadline.finishes(
-            warmupMatch.task, within: UInt64((timeoutSeconds * 1_000_000_000).rounded()))
+        guard await PendingTaskDeadline.finishes(task, within: UInt64((timeoutSeconds * 1_000_000_000).rounded()))
         else { return .timeout }
+        guard validatedScope(key.request.scope) != nil else { return .missing }
         trimExpiredMediaWarmups()
-        return isAnyMediaWarmupCached(Array(Set(candidateKeys + [warmupMatch.key]))) ? .ready : .missing
+        return mediaWarmupCache[key] != nil ? .ready : .missing
     }
     /// An uncommitted cache apply may only observe/join a preexisting scoped
     /// warmup. It never creates a shared relay or cancels another attempt's work.
-    func waitForOwnedStartupPackageWarmup(receipt:StartupPlayURLCacheReceipt,bvid:String,cid:Int,page:Int?,
+    func waitForOwnedStartupPackageWarmup(receipt:StartupPlayURLCacheReceipt,variant:PlayVariant,bvid:String,cid:Int,page:Int?,
         preferredQuality:Int,targetPreferredQuality:Int,cdnPreference:PlaybackCDNPreference,timeout:TimeInterval
     ) async -> VideoStartupPackageWarmupWaitResult {
         let expected=StartupPlayURLLookupIdentity(bvid:bvid,cid:cid,page:page)
-        guard reopenStartupPlayURL(receipt,expected:expected) != nil,receipt.scope.cdnKey==cdnPreference.cacheKey else{return .missing}
+        guard reopenStartupPlayURL(receipt,expected:expected) != nil,receipt.scope.cdnKey==cdnPreference.cacheKey,
+              let source = PlayableMediaWarmupSource(variant: variant) else { return .missing }
         trimExpiredMediaWarmups()
         let key=startupWarmupKey(bvid:bvid,cid:cid,page:page,preferredQuality:preferredQuality,
-            targetPreferredQuality:targetPreferredQuality,cdnPreference:cdnPreference,routePlanOnly:false)
+            targetPreferredQuality:targetPreferredQuality,cdnPreference:cdnPreference,routePlanOnly:false,
+            source: source.identity, scope: receipt.scope)
         if mediaWarmupCache[key] != nil{return .ready}
-        guard let task=mediaWarmupTasks[key] else{return .missing}
+        guard let task=mediaWarmupBroker.pending(for: key)?.task else{return .missing}
         guard timeout>0 else{return .deferred}
         let finished=await PendingTaskDeadline.finishes(task,within:UInt64((timeout*1_000_000_000).rounded()))
         guard reopenStartupPlayURL(receipt,expected:expected) != nil else{return .missing}
@@ -1172,24 +1146,26 @@ actor VideoPreloadCenter {
     func prebuildStartupPackageAndWait(variant: PlayVariant, targetVariant: PlayVariant?, bvid: String, cid: Int,
         page: Int?, durationHint: TimeInterval?, cdnPreference: PlaybackCDNPreference, timeout: TimeInterval
     ) async -> VideoStartupPackageWarmupWaitResult {
-        guard variant.isPlayable, let source = PlayableMediaWarmupSource(variant: variant) else { return .missing }
+        guard cid > 0, variant.isPlayable, let source = PlayableMediaWarmupSource(variant: variant) else { return .missing }
+        _ = currentScopeToken()
         let preferredQuality = variant.quality
         let targetPreferredQuality = targetVariant?.quality ?? variant.quality
         let key = startupWarmupKey(bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality,
-            targetPreferredQuality: targetPreferredQuality, cdnPreference: cdnPreference, routePlanOnly: false)
+            targetPreferredQuality: targetPreferredQuality, cdnPreference: cdnPreference, routePlanOnly: false, source: source.identity)
         trimExpiredMediaWarmups()
         if mediaWarmupCache[key] != nil {
             await PlayerMetricsLog.record(
                 .manifestStage, metricsID: bvid, message:
                     "startupPrebuild=hit variant=q\(variant.quality) targetQ=q\(targetPreferredQuality) cdnPreference=\(cdnPreference.cacheKey) key=exact"
             )
-            return .ready
+            return validatedScope(key.request.scope) != nil && mediaWarmupCache[key] != nil ? .ready : .missing
         }
         let didCreateWarmup: Bool
-        if mediaWarmupTasks[key] == nil {
-            guard reserveMediaWarmupSlot(key: key, bvid: bvid, countsAgainstFullBudget: true) else { return .missing }
+        if mediaWarmupBroker.pending(for: key) == nil {
+            guard let record = reserveMediaWarmupSlot(key: key, bvid: bvid, countsAgainstFullBudget: true) else { return .missing }
             didCreateWarmup = true
-            mediaWarmupTasks[key] = Task(priority: .userInitiated) {
+            let owner = UUID(), scope = key.request.scope
+            let task = Task(priority: .userInitiated) {
                 async let prebuild = Self.prebuildPlayableManifest(
                     source, bvid: bvid, durationHint: durationHint, cdnPreference: cdnPreference, buildsBridge: true,
                     waitsForDemuxWarmup: false)
@@ -1197,15 +1173,15 @@ actor VideoPreloadCenter {
                 let (didPrebuild, packetWarmup) = await (prebuild, packets)
                 let didWarmPackets = packetWarmup.isReady
                 let didComplete = didPrebuild && didWarmPackets
-                if didComplete { self.markMediaWarmupReady(key) }
+                guard self.finishMediaWarmup(key, owner: owner, scope: scope, didWarm: didComplete) else { return }
                 await PlayerMetricsLog.record(.manifestStage, metricsID: bvid,
                     message: "startupPrebuild=\(didPrebuild ? "ready" : "skip") variant=q\(variant.quality)")
                 await PlayerMetricsLog.record(
                     .manifestStage, metricsID: bvid, message:
                         "startupRanges=\(didWarmPackets ? "ready" : "skip") packets=\(packetWarmup.diagnosticState) variant=q\(variant.quality)"
                 )
-                self.finishMediaWarmup(key, didWarm: didComplete)
             }
+            mediaWarmupBroker.start(key: key, owner: owner, task: task, demand: true, context: record)
         } else { didCreateWarmup = false }
         let effectiveTimeout =
             didCreateWarmup ? timeout : Self.joinedStartupPackageWarmupWait(for: variant, requestedTimeout: timeout)
@@ -1214,40 +1190,43 @@ actor VideoPreloadCenter {
                 "startupPrebuild=\(didCreateWarmup ? "queued" : "join")", "variant=q\(variant.quality)",
                 "targetQ=q\(targetPreferredQuality)", "cdnPreference=\(cdnPreference.cacheKey)", "key=exact",
                 "wait=\(Int((effectiveTimeout * 1000).rounded()))ms", ].joined(separator: " "))
-        return await waitForStartupPackageWarmup(bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality,
-            targetPreferredQuality: targetPreferredQuality, cdnPreference: cdnPreference, timeout: effectiveTimeout)
+        return await waitForStartupPackageWarmup(key: key, timeout: effectiveTimeout)
     }
     @discardableResult func warmVariantAroundSeek(_ variant: PlayVariant, bvid: String, cid: Int, page: Int?,
         playbackTime: TimeInterval, timeout: TimeInterval = 0.9) async -> Bool {
         guard let source = PlayableMediaWarmupSource(variant: variant), playbackTime.isFinite, playbackTime > 0 else {
             return false
         }
+        _ = currentScopeToken()
         let seekBucket = Int(max(0, playbackTime) / 30)
-        let key =
-            "\(cacheKey(bvid: bvid, cid: cid, page: page))|seek|\(seekBucket)|\(variant.quality)|\(source.identity)"
+        let key = WarmupKey(request: requestKey(bvid: bvid, cid: cid, page: page),
+            kind: .seek(bucket: seekBucket, quality: variant.quality, source: source.identity))
         trimExpiredMediaWarmups()
         if mediaWarmupCache[key] != nil { return true }
         return await runTimedMediaWarmup(
             key: key, timeout: timeout,
             operation: { await Self.warmPlayableMedia(source, bvid: bvid, around: playbackTime) })
     }
-    private func runTimedMediaWarmup(key: String, timeout: TimeInterval,
+    private func runTimedMediaWarmup(key: WarmupKey, timeout: TimeInterval,
         operation: @escaping @Sendable () async -> Bool) async -> Bool {
+        let scope = key.request.scope
+        guard validatedScope(scope) != nil else { return false }
         let warmupTask = Task(priority: .userInitiated) { await operation() }
-        guard await PendingTaskDeadline.finishes(warmupTask, within: UInt64(max(timeout, 0) * 1_000_000_000)) else {
+        let finished = await withTaskCancellationHandler {
+            await PendingTaskDeadline.finishes(warmupTask, within: UInt64(max(timeout, 0) * 1_000_000_000))
+        } onCancel: { warmupTask.cancel() }
+        guard finished, validatedScope(scope) != nil else {
             warmupTask.cancel()
             return false
         }
         let didWarm = await warmupTask.value
+        guard validatedScope(scope) != nil else { return false }
         if didWarm { markMediaWarmupReady(key) }
         return didWarm
     }
     func cancelAll() {
         clearPlayURLTasksAndState()
-        detailTasks.values.forEach { $0.cancel() }
-        detailTasks.removeAll()
-        detailTaskUserInitiatedFlags.removeAll()
-        detailOwnerIDs.removeAll()
+        detailBroker.cancelAllPending()
         speculativeCandidate = nil
         cancelMediaWarmups(clearCache: true)
     }
@@ -1255,7 +1234,7 @@ actor VideoPreloadCenter {
         scopeGeneration += 1
         if clearsDetails { clearScopedDetails() }
         else { speculativeCandidate = nil }
-        playURLCache.removeAll()
+        startupBroker.clearReady()
         clearPlayURLTasksAndState()
         cancelMediaWarmups(clearCache: false)
         mediaWarmupCache.removeAll()
@@ -1275,42 +1254,20 @@ actor VideoPreloadCenter {
         #endif
         await relatedBroker.invalidate()
     }
-    private func clearPlayURLTasksAndState() {
-        tasks.values.forEach { $0.cancel() }
-        tasks.removeAll()
-        taskOwnerIDs.removeAll()
-        taskUserInitiatedFlags.removeAll()
-        taskPreferredQualities.removeAll()
-        pendingMediaWarmupRequests.removeAll()
-        activeOrder.removeAll()
-    }
-    private func cancelPlayURLTask(_ key: String) {
-        tasks[key]?.cancel()
-        tasks[key] = nil
-        taskOwnerIDs[key] = nil
-        taskUserInitiatedFlags[key] = nil
-        taskPreferredQualities[key] = nil
-        pendingMediaWarmupRequests[key] = nil
-        activeOrder.removeAll { $0 == key }
-    }
+    private func clearPlayURLTasksAndState() { startupBroker.cancelAllPending() }
     func invalidatePlayURLCache(for bvid: String) {
         guard !bvid.isEmpty else { return }
         relatedEarlyPlayURLPrefetchTraces[bvid] = nil
         relatedStartupPackageWarmupTraces[bvid] = nil
-        let prefix = "\(bvid)|"
-        playURLCache = playURLCache.filter { !$0.key.request.hasPrefix(prefix) }
-        tasks.keys.filter { $0.hasPrefix(prefix) }.forEach { cancelPlayURLTask($0) }
+        for key in startupBroker.allKeys where key.bvid == bvid { startupBroker.remove(key) }
     }
     func invalidatePerformanceTestCaches(for bvid: String) async {
         guard !bvid.isEmpty else { return }
         invalidatePlayURLCache(for: bvid)
-        detailTasks[bvid]?.cancel()
-        finishDetail(bvid)
+        detailBroker.cancel(bvid)
         detailCache[bvid] = nil
-        for key in mediaWarmupRecords.filter({ $0.value.bvid == bvid }).map(\.key) {
-            mediaWarmupTasks[key]?.cancel()
-            mediaWarmupTasks[key] = nil
-            mediaWarmupRecords[key] = nil
+        for key in mediaWarmupBroker.pendingKeys where mediaWarmupBroker.pending(for: key)?.context?.bvid == bvid {
+            mediaWarmupBroker.cancel(key)
             mediaWarmupCache[key] = nil
         }
         if focusedPlaybackBVID == bvid {
@@ -1320,17 +1277,14 @@ actor VideoPreloadCenter {
         await relatedBroker.invalidate(mediaID: bvid)
     }
     func performanceTestMediaURLs(for bvid: String) -> Set<String> {
-        let prefix = "\(bvid)|"
         var urls = Set<String>()
-        for (key, entry) in playURLCache where key.request.hasPrefix(prefix) {
-            urls.formUnion(entry.data.playbackMediaURLStrings)
+        for (key, entry) in startupBroker.readyEntries where key.bvid == bvid {
+            urls.formUnion(entry.value.data.playbackMediaURLStrings)
         }
         return urls
     }
     func cancelMediaWarmups(clearCache: Bool = false) {
-        mediaWarmupTasks.values.forEach { $0.cancel() }
-        mediaWarmupTasks.removeAll()
-        mediaWarmupRecords.removeAll()
+        mediaWarmupBroker.cancelAllPending()
         if clearCache {
             mediaWarmupCache.removeAll()
             Task { await LocalHLSBridge.clearWarmupCache() }
@@ -1341,11 +1295,9 @@ actor VideoPreloadCenter {
             cancelMediaWarmups(clearCache: false)
             return
         }
-        let keepPrefix = "\(video.bvid)|"
-        let keepKey = video.cid.map { cacheKey(bvid: video.bvid, cid: $0, page: nil) }
-        for (key, task) in mediaWarmupTasks where key != keepKey && !key.hasPrefix(keepPrefix) { task.cancel() }
-        mediaWarmupTasks = mediaWarmupTasks.filter { $0.key == keepKey || $0.key.hasPrefix(keepPrefix) }
-        mediaWarmupRecords = mediaWarmupRecords.filter { $0.key == keepKey || $0.key.hasPrefix(keepPrefix) }
+        for key in mediaWarmupBroker.pendingKeys where key.request.bvid != video.bvid {
+            mediaWarmupBroker.cancel(key)
+        }
     }
     func prioritizePlayback(for video: VideoItem, expectedAccountScope: String? = nil,
         rootDemandLease: RootPlaybackDemandFence.Lease? = nil) {
@@ -1354,13 +1306,8 @@ actor VideoPreloadCenter {
         speculativeCandidate = nil
         focusedPlaybackBVID = video.bvid
         focusedPlaybackUntil = Date().addingTimeInterval(5)
-        let keepPrefix = "\(video.bvid)|"
-        let keepKey = video.cid.map { cacheKey(bvid: video.bvid, cid: $0, page: nil) }
-        for key in Array(tasks.keys) where key != keepKey && !key.hasPrefix(keepPrefix) { cancelPlayURLTask(key) }
-        for (key, task) in detailTasks where key != video.bvid {
-            task.cancel()
-            finishDetail(key)
-        }
+        for key in startupBroker.pendingKeys where key.bvid != video.bvid { startupBroker.cancel(key) }
+        for key in detailBroker.pendingKeys where key != video.bvid { detailBroker.cancel(key) }
         cancelMediaWarmups(except: video)
         promoteStartupWarmupIfPossible(for: video, rootDemandLease: rootDemandLease)
     }
@@ -1430,82 +1377,68 @@ actor VideoPreloadCenter {
             &relatedStartupPackageWarmupTraces, maxCount: maxRelatedTraceCount, keep: { $0.startedAt >= cutoff },
             date: \.startedAt)
     }
-    private func finish(_ key: String, ownerID: UUID? = nil) {
-        guard ownerID == nil || taskOwnerIDs[key] == ownerID else { return }
-        tasks[key] = nil
-        taskOwnerIDs[key] = nil
-        taskUserInitiatedFlags[key] = nil
-        taskPreferredQualities[key] = nil
-        pendingMediaWarmupRequests[key] = nil
-        activeOrder.removeAll { $0 == key }
-    }
-    private func finishDetail(_ bvid: String, ownerID: UUID? = nil) {
-        guard ownerID == nil || detailOwnerIDs[bvid] == ownerID else { return }
-        detailTasks[bvid] = nil
-        detailOwnerIDs[bvid] = nil
-        detailTaskUserInitiatedFlags[bvid] = nil
-    }
-    private func finishMediaWarmup(_ key: String, didWarm: Bool) {
-        mediaWarmupTasks[key] = nil
-        mediaWarmupRecords[key] = nil
+    @discardableResult private func finishMediaWarmup(_ key: WarmupKey, owner: UUID, scope: ScopeToken, didWarm: Bool) -> Bool {
+        guard mediaWarmupBroker.owns(key, owner: owner) else { return false }
+        guard validatedScope(scope) != nil else {
+            mediaWarmupBroker.finish(key, owner: owner)
+            return false
+        }
+        mediaWarmupBroker.finish(key, owner: owner)
         if didWarm { markMediaWarmupReady(key) } else { trimMediaWarmupCacheIfNeeded() }
+        return true
     }
-    private func markMediaWarmupReady(_ key: String) {
+    private func markMediaWarmupReady(_ key: WarmupKey) {
         mediaWarmupCache[key] = Date()
         trimMediaWarmupCacheIfNeeded()
     }
-    private var activeFullMediaWarmupCount: Int { mediaWarmupRecords.values.filter(\.countsAgainstFullBudget).count }
-    private func reserveMediaWarmupSlot(key: String, bvid: String, countsAgainstFullBudget: Bool) -> Bool {
-        removeFinishedMediaWarmupRecords()
-        guard countsAgainstFullBudget else {
-            mediaWarmupRecords[key] = MediaWarmupRecord(bvid: bvid, countsAgainstFullBudget: false, startedAt: Date())
-            return true
-        }
+    private var activeFullMediaWarmupCount: Int {
+        mediaWarmupBroker.pendingKeys.filter { mediaWarmupBroker.pending(for: $0)?.context?.countsAgainstFullBudget == true }.count
+    }
+    private func reserveMediaWarmupSlot(key: WarmupKey, bvid: String, countsAgainstFullBudget: Bool) -> MediaWarmupRecord? {
+        guard key.request.isAdmissible, validatedScope(key.request.scope) != nil else { return nil }
+        let record = MediaWarmupRecord(bvid: bvid, countsAgainstFullBudget: countsAgainstFullBudget, startedAt: Date())
+        guard countsAgainstFullBudget else { return record }
         let budget = Self.mediaWarmupBudget()
         let isProtected = isFocusedPlayback(bvid)
         enforceMediaWarmupBudget(budget)
         if !isProtected && !budget.allowsBackgroundFullWarmup {
             logMediaWarmupBudgetDecision("skip", key: key, bvid: bvid, reason: budget.reason)
-            return false
+            return nil
         }
         if activeFullMediaWarmupCount >= budget.maximumFullWarmups, isProtected {
             cancelOldestBackgroundFullWarmup(reason: "focusedPlayback")
         }
         guard activeFullMediaWarmupCount < budget.maximumFullWarmups else {
             logMediaWarmupBudgetDecision("skip", key: key, bvid: bvid, reason: "fullWarmupBudget")
-            return false
+            return nil
         }
-        mediaWarmupRecords[key] = MediaWarmupRecord(bvid: bvid, countsAgainstFullBudget: true, startedAt: Date())
-        return true
+        return record
     }
     private func enforceMediaWarmupBudget(_ budget: MediaWarmupBudget) {
-        removeFinishedMediaWarmupRecords()
         if !budget.allowsBackgroundFullWarmup {
-            for (key, record) in mediaWarmupRecords
-            where record.countsAgainstFullBudget && !isFocusedPlayback(record.bvid) {
-                cancelMediaWarmup(key: key, reason: budget.reason)
+            for key in mediaWarmupBroker.pendingKeys {
+                if let record = mediaWarmupBroker.pending(for: key)?.context,
+                    record.countsAgainstFullBudget && !isFocusedPlayback(record.bvid) {
+                    cancelMediaWarmup(key: key, reason: budget.reason)
+                }
             }
         }
         while activeFullMediaWarmupCount > budget.maximumFullWarmups {
             guard cancelOldestBackgroundFullWarmup(reason: "fullWarmupBudget") else { break }
         }
     }
-    private func removeFinishedMediaWarmupRecords() {
-        if !mediaWarmupRecords.isEmpty {
-            mediaWarmupRecords = mediaWarmupRecords.filter { mediaWarmupTasks[$0.key] != nil }
-        }
-    }
     @discardableResult private func cancelOldestBackgroundFullWarmup(reason: String) -> Bool {
-        guard let candidate = mediaWarmupRecords.filter({
-            $0.value.countsAgainstFullBudget && !isFocusedPlayback($0.value.bvid)
-        }).min(by: { $0.value.startedAt < $1.value.startedAt }) else { return false }
-        cancelMediaWarmup(key: candidate.key, reason: reason)
+        let candidates = mediaWarmupBroker.pendingKeys.compactMap { key -> (WarmupKey, MediaWarmupRecord)? in
+            guard let record = mediaWarmupBroker.pending(for: key)?.context,
+                  record.countsAgainstFullBudget && !isFocusedPlayback(record.bvid) else { return nil }
+            return (key, record)
+        }
+        guard let candidate = candidates.min(by: { $0.1.startedAt < $1.1.startedAt }) else { return false }
+        cancelMediaWarmup(key: candidate.0, reason: reason)
         return true
     }
-    private func cancelMediaWarmup(key: String, reason: String) {
-        mediaWarmupTasks[key]?.cancel()
-        mediaWarmupTasks[key] = nil
-        mediaWarmupRecords[key] = nil
+    private func cancelMediaWarmup(key: WarmupKey, reason: String) {
+        mediaWarmupBroker.cancel(key)
         logMediaWarmupBudgetDecision("cancel", key: key, bvid: nil, reason: reason)
     }
     private func isFocusedPlayback(_ bvid: String) -> Bool {
@@ -1515,17 +1448,10 @@ actor VideoPreloadCenter {
         self.focusedPlaybackUntil = nil
         return false
     }
-    private func logMediaWarmupBudgetDecision(_ action: String, key: String?, bvid: String?, reason: String) {
+    private func logMediaWarmupBudgetDecision(_ action: String, key: WarmupKey?, bvid: String?, reason: String) {
         PlayerMetricsLog.logger.info(
-            "mediaWarmupBudget action=\(action, privacy: .public) reason=\(reason, privacy: .public) bvid=\(bvid ?? "-", privacy: .public) key=\(key ?? "-", privacy: .public)"
+            "mediaWarmupBudget action=\(action, privacy: .public) reason=\(reason, privacy: .public) bvid=\(bvid ?? "-", privacy: .public) key=\(key?.request.bvid ?? "-", privacy: .public)"
         )
-    }
-    private func trimIfNeeded() {
-        while activeOrder.count >= maxConcurrentPreloads, let oldest = activeOrder.first { cancelPlayURLTask(oldest) }
-    }
-    private func cacheKey(bvid: String, cid: Int, page: Int?, preferredQuality: Int? = nil) -> String {
-        // Pending tasks and warmups use the opaque generation so diagnostic keys never expose the account.
-        "\(bvid)|\(cid)|\(normalizedPage(page) ?? 0)|q\(preferredQuality ?? 0)|\(Self.playURLCodecCachePolicyToken(preferredQuality: preferredQuality))|scope\(scopeGeneration)|net\(networkEpoch)"
     }
     private func normalizedPage(_ page: Int?) -> Int? { (page ?? 0) > 1 ? page : nil }
     private nonisolated static func playURLCodecCachePolicyToken(preferredQuality: Int?) -> String {
@@ -1535,14 +1461,20 @@ actor VideoPreloadCenter {
                 ? "av1FirstHardwareV1" : "hevcFirstV2")
         return "codec-\(preference.rawValue)-\(policy)"
     }
-    private func pendingCacheKeys(bvid: String, cid: Int, page: Int?, preferredQuality: Int?) -> [String] {
-        var keys = [cacheKey(bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality),
-            cacheKey(bvid: bvid, cid: cid, page: page)]
+    private func requestKey(bvid: String, cid: Int?, page: Int?, preferredQuality: Int? = nil,
+        scope: ScopeToken? = nil) -> RequestKey {
+        RequestKey(bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality,
+            codecPolicy: Self.playURLCodecCachePolicyToken(preferredQuality: preferredQuality), scope: scope ?? boundScopeToken())
+    }
+    private func pendingRequestKeys(bvid: String, cid: Int, page: Int?, preferredQuality: Int?,
+        scope: ScopeToken? = nil) -> [RequestKey] {
+        var keys = [requestKey(bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality, scope: scope),
+            requestKey(bvid: bvid, cid: cid, page: page, scope: scope)]
         if page != nil {
-            keys.append(cacheKey(bvid: bvid, cid: cid, page: nil, preferredQuality: preferredQuality))
-            keys.append(cacheKey(bvid: bvid, cid: cid, page: nil))
+            keys.append(requestKey(bvid: bvid, cid: cid, page: nil, preferredQuality: preferredQuality, scope: scope))
+            keys.append(requestKey(bvid: bvid, cid: cid, page: nil, scope: scope))
         }
-        var seen = Set<String>()
+        var seen = Set<RequestKey>()
         return keys.filter { seen.insert($0).inserted }
     }
     private func shouldSkipStartupPackageWarmupForMPV(
@@ -1572,37 +1504,38 @@ actor VideoPreloadCenter {
         let routePlanOnly =
             mediaWarmupMode.isRoutePlanOnly || shouldUseRoutePlanOnlyStartupWarmup(for: bvid, delay: delay)
             || shouldDowngradeStartupWarmupToRoutePlan(bvid: bvid)
+        guard cid > 0, let source = Self.startupMediaSource(data, preferredQuality: preferredQuality,
+            cdnPreference: cdnPreference) else { return }
         let key = startupWarmupKey(bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality,
-            targetPreferredQuality: targetPreferredQuality, cdnPreference: cdnPreference, routePlanOnly: routePlanOnly)
+            targetPreferredQuality: targetPreferredQuality, cdnPreference: cdnPreference, routePlanOnly: routePlanOnly,
+            source: source.identity)
         trimExpiredMediaWarmups()
-        guard mediaWarmupTasks[key] == nil, mediaWarmupCache[key] == nil,
-            reserveMediaWarmupSlot(key: key, bvid: bvid, countsAgainstFullBudget: !routePlanOnly)
+        guard mediaWarmupBroker.pending(for: key) == nil, mediaWarmupCache[key] == nil,
+            let record = reserveMediaWarmupSlot(key: key, bvid: bvid, countsAgainstFullBudget: !routePlanOnly)
         else { return }
         let priority: TaskPriority = delay <= 0 ? .userInitiated : .utility
         PlayerMetricsLog.logger.info(
             "playInfoStartupWarmupScheduled bvid=\(bvid, privacy: .public) mode=\(routePlanOnly ? "routePlanOnly" : "full", privacy: .public) preferred=\(preferredQuality ?? 0, privacy: .public) target=\(targetPreferredQuality ?? 0, privacy: .public) delayMs=\(Int((delay * 1000).rounded()), privacy: .public)"
         )
-        mediaWarmupTasks[key] = Task(priority: priority) {
+        let owner = UUID(), scope = key.request.scope
+        let task = Task(priority: priority) {
             if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
             guard !Task.isCancelled else {
-                self.finishMediaWarmup(key, didWarm: false)
+                self.finishMediaWarmup(key, owner: owner, scope: scope, didWarm: false)
                 return
             }
-            let prebuildTask = Task(priority: priority) {
-                await Self.prebuildPlayableManifest(data, bvid: bvid, preferredQuality: preferredQuality,
-                    targetPreferredQuality: targetPreferredQuality, cdnPreference: cdnPreference,
-                    buildsBridge: !routePlanOnly, waitsForDemuxWarmup: false)
-            }
-            let packetsTask: Task<HLSStartupPacketWarmupResult, Never>? = routePlanOnly ? nil
-                : Task(priority: priority) {
-                    await Self.warmStartupPackets(
-                        data, bvid: bvid, preferredQuality: preferredQuality, cdnPreference: cdnPreference)
-                }
-            let didPrebuild = await prebuildTask.value
-            let packetWarmup = await packetsTask?.value
+            async let prebuild = Self.prebuildPlayableManifest(source, bvid: bvid,
+                durationHint: data.dash?.duration.map(TimeInterval.init), cdnPreference: cdnPreference,
+                buildsBridge: !routePlanOnly, waitsForDemuxWarmup: false)
+            async let packets: HLSStartupPacketWarmupResult? = {
+                guard !routePlanOnly, !Task.isCancelled else { return nil }
+                return await Self.warmStartupPackets(
+                    source, bvid: bvid, cdnPreference: cdnPreference)
+            }()
+            let (didPrebuild, packetWarmup) = await (prebuild, packets)
             let didWarmPackets = packetWarmup?.isReady == true
             let didComplete = didPrebuild && didWarmPackets
-            if didComplete { self.markMediaWarmupReady(key) }
+            guard self.finishMediaWarmup(key, owner: owner, scope: scope, didWarm: didComplete) else { return }
             let packetState = routePlanOnly ? "deferred" : (packetWarmup?.diagnosticState ?? "video=skip audio=skip")
             let rangeState = didWarmPackets ? "ready" : (routePlanOnly ? "deferred" : "skip")
             await PlayerMetricsLog.record(.manifestStage, metricsID: bvid,
@@ -1611,32 +1544,14 @@ actor VideoPreloadCenter {
             PlayerMetricsLog.logger.info(
                 "playInfoStartupWarmupComplete bvid=\(bvid, privacy: .public) mode=\(routePlanOnly ? "routePlanOnly" : "full", privacy: .public) routePlan=\(didPrebuild ? "ready" : "skip", privacy: .public) ranges=\(rangeState, privacy: .public) packets=\(packetState, privacy: .public)"
             )
-            self.finishMediaWarmup(key, didWarm: didComplete)
         }
+        mediaWarmupBroker.start(key: key, owner: owner, task: task, demand: priority == .userInitiated, context: record)
     }
     private func startupWarmupKey(bvid: String, cid: Int, page: Int?, preferredQuality: Int?,
-        targetPreferredQuality: Int?, cdnPreference: PlaybackCDNPreference, routePlanOnly: Bool) -> String {
-        "\(cacheKey(bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality))|\(routePlanOnly ? "startupRoutePlan" : "startupPackage")|targetq\(targetPreferredQuality ?? 0)|\(cdnPreference.cacheKey)"
-    }
-    private func startupPackageWarmupCandidateKeys(bvid: String, cid: Int, page: Int?, preferredQuality: Int?,
-        targetPreferredQuality: Int?, cdnPreference: PlaybackCDNPreference) -> [String] {
-        var seen = Set<String>()
-        return pendingCacheKeys(bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality).map {
-            "\($0)|startupPackage|targetq\(targetPreferredQuality ?? 0)|\(cdnPreference.cacheKey)"
-        }.filter { seen.insert($0).inserted }
-    }
-    private func startupPackageWarmupTask(candidateKeys: [String], bvid: String) -> StartupPackageWarmupTaskMatch? {
-        for key in candidateKeys {
-            if let task = mediaWarmupTasks[key] { return StartupPackageWarmupTaskMatch(key: key, task: task) }
-        }
-        return mediaWarmupTasks.first { $0.key.hasPrefix("\(bvid)|") && $0.key.contains("|startupPackage|") }.map {
-            StartupPackageWarmupTaskMatch(key: $0.key, task: $0.value)
-        }
-    }
-    private func isAnyMediaWarmupCached(_ keys: [String]) -> Bool { keys.contains { mediaWarmupCache[$0] != nil } }
-    private struct StartupPackageWarmupTaskMatch {
-        let key: String
-        let task: Task<Void, Never>
+        targetPreferredQuality: Int?, cdnPreference: PlaybackCDNPreference, routePlanOnly: Bool, source: String, scope: ScopeToken? = nil) -> WarmupKey {
+        WarmupKey(request: requestKey(bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality, scope: scope),
+            kind: .startup(targetQuality: targetPreferredQuality, cdnKey: cdnPreference.cacheKey, routePlanOnly: routePlanOnly,
+                source: source))
     }
     private struct PendingMediaWarmupRequest: Sendable {
         let targetPreferredQuality: Int?
@@ -1669,37 +1584,30 @@ actor VideoPreloadCenter {
             : (requestedTimeout > 0.14 ? 0.32 : 0.14)
         return min(requestedTimeout, maxWait)
     }
-    private func scheduleMediaWarmup(_ source: PlayableMediaWarmupSource, bvid: String, key: String,
+    private func scheduleMediaWarmup(_ source: PlayableMediaWarmupSource, bvid: String, key: WarmupKey,
         delay: TimeInterval = 0) {
         trimExpiredMediaWarmups()
-        guard mediaWarmupTasks[key] == nil, mediaWarmupCache[key] == nil,
-            reserveMediaWarmupSlot(key: key, bvid: bvid, countsAgainstFullBudget: true)
+        guard mediaWarmupBroker.pending(for: key) == nil, mediaWarmupCache[key] == nil,
+            let record = reserveMediaWarmupSlot(key: key, bvid: bvid, countsAgainstFullBudget: true)
         else { return }
         let priority: TaskPriority = delay <= 0 ? .userInitiated : .utility
-        mediaWarmupTasks[key] = Task(priority: priority) {
+        let owner = UUID(), scope = key.request.scope
+        let task = Task(priority: priority) {
             if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
             guard !Task.isCancelled else {
-                self.finishMediaWarmup(key, didWarm: false)
+                self.finishMediaWarmup(key, owner: owner, scope: scope, didWarm: false)
                 return
             }
             let didWarm = await Self.warmPlayableMedia(source, bvid: bvid)
-            self.finishMediaWarmup(key, didWarm: didWarm)
+            self.finishMediaWarmup(key, owner: owner, scope: scope, didWarm: didWarm)
         }
+        mediaWarmupBroker.start(key: key, owner: owner, task: task, demand: priority == .userInitiated, context: record)
     }
     private func trimExpiredPlayURLs(allowStalePlayable: Bool = false) {
-        let now = Date()
-        let expiry = now.addingTimeInterval(-(allowStalePlayable ? stalePlayablePlayURLTTL : cachedPlayURLTTL))
-        playURLCache = playURLCache.filter {
-            $0.value.date >= expiry && PlayURLMediaExpiration.isReusable(expirationDate: $0.value.expiresAt, now: now)
-        }
+        startupBroker.trimReady(now: Date(), ttl: allowStalePlayable ? stalePlayablePlayURLTTL : cachedPlayURLTTL)
     }
     private func trimPlayURLCacheIfNeeded() {
-        let now = Date()
-        let expiry = now.addingTimeInterval(-cachedPlayURLTTL)
-        Self.trimTimedMap(
-            &playURLCache, maxCount: maxCachedPlayURLCount,
-            keep: { $0.date >= expiry && PlayURLMediaExpiration.isReusable(expirationDate: $0.expiresAt, now: now) },
-            date: \.date)
+        startupBroker.trimReady(now: Date(), ttl: cachedPlayURLTTL, capacity: maxCachedPlayURLCount)
     }
     #if DEBUG
         func relatedRowPlayURLPrefetchStateAtClick(bvid: String, cid: Int, page: Int?, preferredQuality: Int?,
@@ -1709,7 +1617,7 @@ actor VideoPreloadCenter {
             let timestamp = clickAt ?? CACurrentMediaTime()
             let normalizedPage = normalizedPage(page)
             let codecPolicy = Self.playURLCodecCachePolicyToken(preferredQuality: preferredQuality)
-            let candidateKeys = pendingCacheKeys(
+            let candidateKeys = pendingRequestKeys(
                 bvid: bvid, cid: cid, page: normalizedPage, preferredQuality: preferredQuality)
             let exactAttempts = relatedRowPlayURLPrefetchAttempts.values.filter { attempt in
                 if let relatedTraceID { return attempt.id == relatedTraceID }
@@ -1720,7 +1628,7 @@ actor VideoPreloadCenter {
                 let identityMatches = attempt.bvid == bvid && attempt.cid == cid
                 let qualityMatches = attempt.preferredQuality == preferredQuality
                 let codecMatches = attempt.codecPolicy == codecPolicy
-                let pendingKey = candidateKeys.first { tasks[$0] != nil }
+                let pendingKey = candidateKeys.first { startupBroker.pending(for: $0) != nil }
                 let cachedData = cachedPlayURL(
                     for: bvid, cid: cid, page: normalizedPage, preferredQuality: preferredQuality)
                 let reason: String
@@ -1833,14 +1741,14 @@ actor VideoPreloadCenter {
         ) -> RelatedRowPlayURLPrefetchAttempt {
             trimRelatedRowPlayURLPrefetchAttempts()
             let codecPolicy = Self.playURLCodecCachePolicyToken(preferredQuality: preferredQuality)
-            let expectedCacheKey = cacheKey(bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality)
+            let expectedCacheKey = requestKey(bvid: bvid, cid: cid, page: page, preferredQuality: preferredQuality)
             if let existing = relatedRowPlayURLPrefetchAttempts[id], existing.cacheKey == expectedCacheKey,
                 existing.codecPolicy == codecPolicy {
                 let cacheIsReusable =
                     cachedPlayURL(for: bvid, cid: cid, page: page, preferredQuality: preferredQuality) != nil
                     && !cachedPlayURLMissingPreferredQuality(
                         for: bvid, cid: cid, page: page, preferredQuality: preferredQuality)
-                if tasks[expectedCacheKey] != nil || cacheIsReusable {
+                if startupBroker.pending(for: expectedCacheKey) != nil || cacheIsReusable {
                     recordRelatedRowPrefetchEvent(
                         id: id, bvid: bvid, cid: cid, preferredQuality: preferredQuality, state: "observedExisting",
                         reason: "state=\(existing.state) originalSource=\(existing.preloadSource)",
@@ -1921,19 +1829,18 @@ actor VideoPreloadCenter {
             }
         }
     #endif
-    private struct CachedPlayURL {
-        let entryID=UUID()
-        let identity:StartupPlayURLLookupIdentity
+    private struct CachedPlayURLPayload: Sendable {
+        let identity: StartupPlayURLLookupIdentity
         let data: PlayURLData
-        let date, expiresAt: Date
-        var warmProvenance: StartupTapWarmProvenance? = nil
+        let warmProvenance: StartupTapWarmProvenance?
     }
     #if DEBUG
         private struct RelatedRowPlayURLPrefetchAttempt: Sendable {
             let id, bvid: String
             let cid: Int
             let preferredQuality: Int?
-            let codecPolicy, cacheKey: String
+            let codecPolicy: String
+            let cacheKey: RequestKey
             var startedAt: CFTimeInterval?
             let scheduledAt: CFTimeInterval
             var completedAt: CFTimeInterval?
@@ -1992,16 +1899,10 @@ actor VideoPreloadCenter {
         _ = try? await asset.load(.duration)
         return playable
     }
-    private nonisolated static func prebuildPlayableManifest(
-        _ data: PlayURLData, bvid: String, preferredQuality: Int?, targetPreferredQuality _: Int?,
-        cdnPreference: PlaybackCDNPreference, buildsBridge: Bool, waitsForDemuxWarmup: Bool = true) async -> Bool {
-        let variants = data.playVariants(cdnPreference: cdnPreference)
-        guard let startupVariant = preferredPlayableVariant(in: variants, preferredQuality: preferredQuality),
-            let source = PlayableMediaWarmupSource(variant: startupVariant)
-        else { return false }
-        return await prebuildPlayableManifest(
-            source, bvid: bvid, durationHint: data.dash?.duration.map(TimeInterval.init), cdnPreference: cdnPreference,
-            buildsBridge: buildsBridge, waitsForDemuxWarmup: waitsForDemuxWarmup)
+    private nonisolated static func startupMediaSource(_ data: PlayURLData,
+        preferredQuality: Int?, cdnPreference: PlaybackCDNPreference) -> PlayableMediaWarmupSource? {
+        preferredPlayableVariant(in: data.playVariants(cdnPreference: cdnPreference),
+            preferredQuality: preferredQuality).flatMap(PlayableMediaWarmupSource.init(variant:))
     }
     private nonisolated static func bridgedTracks(_ source: PlayableMediaWarmupSource,
         cdnPreference: PlaybackCDNPreference) -> (video: HLSBridgeTrack, audio: HLSBridgeTrack)? {
@@ -2034,16 +1935,6 @@ actor VideoPreloadCenter {
         }
         return await LocalHLSBridge.warmStartupPackets(videoTrack: pair.video, audioTrack: pair.audio,
             headers: Self.httpHeaders(referer: "https://www.bilibili.com/video/\(bvid)"))
-    }
-    private nonisolated static func warmStartupPackets(
-        _ data: PlayURLData, bvid: String, preferredQuality: Int?, cdnPreference: PlaybackCDNPreference
-    ) async -> HLSStartupPacketWarmupResult {
-        let source: PlayableMediaWarmupSource? = await MainActor.run {
-            preferredPlayableVariant(in: data.playVariants(cdnPreference: cdnPreference),
-                preferredQuality: preferredQuality).flatMap(PlayableMediaWarmupSource.init(variant:))
-        }
-        guard let source else { return HLSStartupPacketWarmupResult(videoReady: false, audioReady: false) }
-        return await warmStartupPackets(source, bvid: bvid, cdnPreference: cdnPreference)
     }
     private nonisolated static func warmPlayableMedia(
         _ source: PlayableMediaWarmupSource, bvid: String, around playbackTime: TimeInterval? = nil,

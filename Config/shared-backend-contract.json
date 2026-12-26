@@ -38,6 +38,7 @@
     "MacClient/Sources/CiliciliMac/SharedPlaybackEnvironment.swift": "bili/Sources/Utilities/SharedPlaybackEnvironment.swift",
     "MacClient/Sources/CiliciliMac/SharedPlaybackGenerations.swift": "bili/Sources/Features/Player/SharedPlaybackGenerations.swift",
     "MacClient/Sources/CiliciliMac/SharedPlaybackRecoveryPolicy.swift": "bili/Sources/Features/Player/SharedPlaybackRecoveryPolicy.swift",
+    "MacClient/Sources/CiliciliMac/SharedStartupRequestBroker.swift": "bili/Sources/Utilities/SharedStartupRequestBroker.swift",
     "MacClient/Sources/CiliciliMac/SharedPlaybackStartupPolicy.swift": "bili/Sources/Features/Player/SharedPlaybackStartupPolicy.swift",
     "MacClient/Sources/CiliciliMac/SharedPlaybackTransport.swift": "bili/Sources/Utilities/SharedPlaybackTransport.swift",
     "MacClient/Sources/CiliciliMac/SharedPlaybackVariantSelection.swift": "bili/Sources/Models/SharedPlaybackVariantSelection.swift",

@@ -42,7 +42,7 @@ nonisolated struct PlaybackCDNRouteHealthSample: Codable, Equatable, Sendable {
     let startupMilliseconds: Int?
 }
 
-nonisolated struct PlaybackCDNRouteHealthScope: Equatable, Sendable {
+nonisolated struct PlaybackCDNRouteHealthScope: Hashable, Sendable {
     let networkClass: String
     let protocolFamily: String
     let networkGeneration: UInt64

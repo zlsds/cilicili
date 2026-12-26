@@ -720,7 +720,7 @@ extension VideoDetailViewModel {
         let bvid = detail.bvid
         let result:VideoStartupPackageWarmupWaitResult
         if let cacheOwner {
-            result=await VideoPreloadCenter.shared.waitForOwnedStartupPackageWarmup(receipt:cacheOwner.receipt,
+            result=await VideoPreloadCenter.shared.waitForOwnedStartupPackageWarmup(receipt:cacheOwner.receipt,variant:variant,
                 bvid:bvid,cid:cid,page:page,preferredQuality:variant.quality,targetPreferredQuality:targetVariant?.quality ?? variant.quality,
                 cdnPreference:libraryStore.effectivePlaybackCDNPreference,timeout:0)
         } else {
@@ -805,7 +805,7 @@ extension VideoDetailViewModel {
         let timeout = AVPlayerStartupPathOptimizationExperiment.playerCreationWarmupWait(normalBudget: normalBudget)
         let result:VideoStartupPackageWarmupWaitResult
         if let cacheOwner {
-            result=await VideoPreloadCenter.shared.waitForOwnedStartupPackageWarmup(receipt:cacheOwner.receipt,
+            result=await VideoPreloadCenter.shared.waitForOwnedStartupPackageWarmup(receipt:cacheOwner.receipt,variant:selectedVariant,
                 bvid:bvid,cid:cid,page:page,preferredQuality:selectedVariant.quality,targetPreferredQuality:targetVariant?.quality ?? selectedVariant.quality,
                 cdnPreference:libraryStore.effectivePlaybackCDNPreference,timeout:timeout)
         } else {
