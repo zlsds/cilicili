@@ -507,8 +507,13 @@ extension VideoDetailViewModel {
         let isOffline = variant.videoURL?.isFileURL == true || variant.audioURL?.isFileURL == true
         let measuredTap:StartupTapIntent? = {
             guard let intent=startupTapIntent,let cid=selectedCID,
-                !isAudioOnly,!isOffline,resumeTime<=0.25,
+                !isAudioOnly,!isOffline,
                 StartupTapMeasurementLedger.shared.bind(intent,bvid:detail.bvid,cid:cid) else{return nil}
+            if resumeTime>0.25{
+                StartupTapMeasurementLedger.shared.evidence(intent,values:["cohort":"resume"])
+                StartupTapMeasurementLedger.shared.invalidate(intent,reason:"startupResumeExcluded")
+                return nil
+            }
             StartupTapMeasurementLedger.shared.evidence(intent,values:[
                 "cache":lastPlayURLSource == "offline" ? "unknown":startupTapCacheDisposition,
                 "playURLSource":lastPlayURLSource ?? "unknown",

@@ -179,6 +179,18 @@ nonisolated struct StartupTapWarmProvenance:Equatable,Sendable {
         return p.completedAt<=tapAt ? "ready":"joined"
     }
 }
+/// Read the already maintained native position cache after marker delivery is
+/// suppressed. Never combine samples across unloaded media or a seek epoch.
+nonisolated struct StartupTapPositionFence:Sendable {
+    private(set) var seekEpoch:UInt64?
+    enum Decision:Equatable,Sendable{case sample,wait,seekChanged}
+    mutating func inspect(generationMatches:Bool,fileLoaded:Bool,seekPending:Bool,seekEpoch:UInt64)->Decision{
+        guard generationMatches,fileLoaded,!seekPending else{return .wait}
+        if let previous=self.seekEpoch,previous != seekEpoch{return .seekChanged}
+        self.seekEpoch=seekEpoch
+        return .sample
+    }
+}
 nonisolated struct StartupDrawableQualification:Sendable {
     private(set) var baseline:Double?
     private(set) var advancingAt:Double?

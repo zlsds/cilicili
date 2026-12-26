@@ -2829,6 +2829,8 @@ nonisolated struct MPVStartupMilestones {
     private var playbackGeneration = 0
     private var tapAttempt:UUID?
     private var tapQualification=StartupDrawableQualification()
+    private var tapPositionFence=StartupTapPositionFence()
+    private var tapLastGate="awaitingPositionCache"
     private var tapVideoReconfigured=false
     private var tapDrawableArmed=false
     private var startupMilestones: MPVStartupMilestones?
@@ -3549,7 +3551,12 @@ nonisolated struct MPVStartupMilestones {
         playbackGeneration &+= 1
         let generation = playbackGeneration
         #if !targetEnvironment(simulator)
+        if let intent=source.startupTapIntent,source.resumeTime>0.25{
+            StartupTapMeasurementLedger.shared.evidence(intent,values:["cohort":"resume"])
+            StartupTapMeasurementLedger.shared.invalidate(intent,reason:"startupResumeExcluded")
+        }
         if let intent=source.startupTapIntent,source.resumeTime<=0.25,!isAudioOnly,!source.isLiveStream,!primaryURL.isFileURL {
+            StartupTapMeasurementLedger.shared.evidence(intent,values:["cohort":"coldStartPosition"])
             tapAttempt=StartupTapMeasurementLedger.shared.beginAttempt(intent,bvid:source.metricsID)
             if let id=tapAttempt{StartupTapMeasurementLedger.shared.stage(intent,attempt:id,name:"prepareMs",at:tapPrepareStartedAt)}
         }
@@ -4795,7 +4802,7 @@ nonisolated struct MPVStartupMilestones {
 
             case let .timePos(seconds, epoch):
                 guard acceptsPositionEvent(epoch), seconds.isFinite, seconds >= 0 else { continue }
-                observeTapVideoAdvance(seconds)
+                // Startup qualification uses the native cache, not suppressed or queued time-pos events.
                 let previous = cachedCurrentTime
                 cachedCurrentTime = seconds
                 if hasFileLoaded, !isMPVPaused || hasObservedPlaybackRestart {
@@ -5156,10 +5163,12 @@ nonisolated struct MPVStartupMilestones {
     }
     private func clearTapDrawableMeasurement(){
         hostView.metalLayer.setPresentationHandler(slot:.startupTap,owner:ObjectIdentifier(self),handler:nil)
-        tapAttempt=nil;tapQualification=StartupDrawableQualification();tapVideoReconfigured=false;tapDrawableArmed=false
+        tapAttempt=nil;tapQualification=StartupDrawableQualification();tapPositionFence=StartupTapPositionFence()
+        tapVideoReconfigured=false;tapDrawableArmed=false;tapLastGate="awaitingPositionCache"
     }
     private func invalidateTapMeasurement(reason:String){
         if let intent=source?.startupTapIntent,tapAttempt != nil{
+            StartupTapMeasurementLedger.shared.evidence(intent,values:["qualificationGate":tapLastGate])
             StartupTapMeasurementLedger.shared.invalidate(intent,reason:reason)
         }
         clearTapDrawableMeasurement()
@@ -5179,41 +5188,64 @@ nonisolated struct MPVStartupMilestones {
         }
         return true
     }
-    private func observeTapVideoAdvance(_ position:Double){
+    private func observeTapVideoAdvance(_ position:Double,runtimeGeneration:Int,fileLoaded:Bool,
+        seekPending:Bool,runtimeSeekEpoch:UInt64){
         #if !targetEnvironment(simulator)
-        guard !tapDrawableArmed,let intent=source?.startupTapIntent,let attempt=tapAttempt,
-            StartupTapMeasurementLedger.shared.active(intent,attempt:attempt),isTapSurfaceEligible(),
-            hasFileLoaded,tapVideoReconfigured,hasObservedPlaybackRestart,cachedVideoWidth>1,cachedVideoHeight>1,
-            wantsPlayback,!isMPVPaused,!isCoreIdle,!isWaitingForExternalAudio,!isPausedForCache,!hasFailedCurrentMedia
-        else{return}
+        guard !tapDrawableArmed,let intent=source?.startupTapIntent,let attempt=tapAttempt else{return}
+        guard StartupTapMeasurementLedger.shared.active(intent,attempt:attempt) else{
+            invalidateTapMeasurement(reason:"expiredOrSuperseded");return
+        }
+        guard isTapSurfaceEligible() else{tapLastGate="surfaceIneligible";return}
+        guard hasFileLoaded,fileLoaded else{tapLastGate="fileNotLoaded";return}
+        guard tapVideoReconfigured,cachedVideoWidth>1,cachedVideoHeight>1 else{tapLastGate="videoNotConfigured";return}
+        guard hasObservedPlaybackRestart else{tapLastGate="restartMissing";return}
+        guard wantsPlayback,!isMPVPaused,!isCoreIdle,!isWaitingForExternalAudio,!isPausedForCache,!hasFailedCurrentMedia
+        else{tapLastGate="playbackNotAdvancing";return}
+        switch tapPositionFence.inspect(generationMatches:runtimeGeneration==playbackGeneration,
+            fileLoaded:fileLoaded,seekPending:seekPending,seekEpoch:runtimeSeekEpoch){
+        case .wait:tapLastGate="positionFencePending";return
+        case .seekChanged:invalidateTapMeasurement(reason:"runtimeSeekChanged");return
+        case .sample:break
+        }
         let armedAt=CACurrentMediaTime()
-        guard tapQualification.observe(position:position,videoReady:true,at:armedAt) else{return}
+        guard tapQualification.observe(position:position,videoReady:true,at:armedAt) else{
+            tapLastGate="awaitingDistinctPosition";return
+        }
+        tapLastGate="awaitingPresentedDrawable"
         recordTapStage("videoAdvanceMs",at:armedAt)
         tapDrawableArmed=true
         let generation=playbackGeneration,seek=currentSeekFenceGeneration
         let layer=hostView.metalLayer,owner=ObjectIdentifier(self)
+        // Unpresented/zero callbacks are not failures. Only one valid timestamp
+        // schedules a MainActor handoff; stale callbacks cannot clear a newer slot.
+        let claimed=OSAllocatedUnfairLock(initialState:false)
         layer.setPresentationHandler(slot:.startupTap,owner:owner){[weak self,weak layer] presentedAt in
             let observedAt=CACurrentMediaTime()
+            guard StartupDrawableQualification.acceptsDrawable(presentedAt:presentedAt,armedAt:armedAt,observedAt:observedAt),
+                claimed.withLockUnchecked({value in if value{return false};value=true;return true}) else{return}
             Task{@MainActor [weak self,weak layer] in
-                guard let self,let layer,self.hostView.metalLayer === layer else {
-                    layer?.setPresentationHandler(slot:.startupTap,owner:owner,handler:nil)
-                    return
+                guard let self,let layer,self.tapAttempt==attempt,self.tapDrawableArmed else{return}
+                guard self.hostView.metalLayer === layer else{
+                    layer.setPresentationHandler(slot:.startupTap,owner:owner,handler:nil)
+                    self.invalidateTapMeasurement(reason:"presentationLayerChanged");return
                 }
                 guard self.isCurrentGeneration(generation),self.currentSeekFenceGeneration==seek,
-                    self.tapAttempt==attempt,self.tapDrawableArmed,
-                    StartupTapMeasurementLedger.shared.active(intent,attempt:attempt),
-                    self.isTapSurfaceEligible(),
-                    self.wantsPlayback,!self.isMPVPaused,!self.isPausedForCache,!self.hasFailedCurrentMedia,
-                    StartupDrawableQualification.acceptsDrawable(presentedAt:presentedAt,armedAt:armedAt,observedAt:observedAt)
-                else{
-                    layer.setPresentationHandler(slot:.startupTap,owner:owner,handler:nil)
-                    if self.tapAttempt == attempt {
-                        self.invalidateTapMeasurement(reason:"disarmed")
-                    }
-                    return
+                    StartupTapMeasurementLedger.shared.active(intent,attempt:attempt) else{
+                    self.invalidateTapMeasurement(reason:"presentationFenceChanged");return
                 }
-                layer.setPresentationHandler(slot:.startupTap,owner:owner,handler:nil)
-                self.tapDrawableArmed=false;self.tapAttempt=nil
+                guard self.isTapSurfaceEligible(),self.wantsPlayback,!self.isMPVPaused,
+                    !self.isPausedForCache,!self.hasFailedCurrentMedia else{
+                    self.invalidateTapMeasurement(reason:"presentationSurfaceOrPlaybackChanged");return
+                }
+                #if canImport(Libmpv)
+                guard let latest=self.runtime?.latestPositionSnapshot(forGeneration:generation),
+                    latest.isFileLoaded,latest.requestedSeekTarget==nil,latest.seekGeneration==runtimeSeekEpoch else{
+                    self.invalidateTapMeasurement(reason:"presentationRuntimeSeekChanged");return
+                }
+                #endif
+                StartupTapMeasurementLedger.shared.evidence(intent,values:[
+                    "qualificationGate":"qualified","positionEvidence":"nativePositionCacheDistinctSamples"])
+                self.clearTapDrawableMeasurement()
                 StartupTapMeasurementLedger.shared.complete(intent,attempt:attempt,
                     presentedAt:presentedAt,armedAt:armedAt,observedAt:observedAt)
             }
@@ -5458,6 +5490,11 @@ nonisolated struct MPVStartupMilestones {
                 return
             }
             if let timePos = latest.visibleTimePos {
+                if tapAttempt != nil && !tapDrawableArmed {
+                    observeTapVideoAdvance(timePos,runtimeGeneration:latest.generation,
+                        fileLoaded:latest.isFileLoaded,seekPending:latest.requestedSeekTarget != nil,
+                        runtimeSeekEpoch:latest.seekGeneration)
+                }
                 cachedCurrentTime = timePos
                 if hasFileLoaded, !isMPVPaused || hasObservedPlaybackRestart {
                     cachedRenderedVideoTime = timePos
