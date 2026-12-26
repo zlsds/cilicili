@@ -238,10 +238,17 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     private let session:URLSession
     private let credentialEpochs=BiliRequestEpochTable<DesktopCredentialEpoch>()
     private let risk=BiliAPIRiskControl()
+    private let relatedBroker=SharedRelatedVideoBroker<VideoItem>(identity:{$0.bvid})
     private var accountObserver:AnyCancellable?
     private let apiBase=URL(string:"https://api.bilibili.com")!
     private let passportBase=URL(string:"https://passport.bilibili.com")!
-    struct Details:Decodable,Sendable{let cid:Int; let desc:String?; let pages:[VideoPage]?; let dimension:VideoDimension?;let aid:Int?}
+    struct Details:Decodable,Sendable{
+        let cid:Int; let desc:String?; let pages:[VideoPage]?; let dimension:VideoDimension?; let aid:Int?; let ugcSeason:UgcSeason?
+        enum CodingKeys:String,CodingKey{case cid,desc,pages,dimension,aid,ugcSeason="ugc_season"}
+        init(cid:Int,desc:String?,pages:[VideoPage]?,dimension:VideoDimension?,aid:Int?,ugcSeason:UgcSeason?=nil){
+            self.cid=cid;self.desc=desc;self.pages=pages;self.dimension=dimension;self.aid=aid;self.ugcSeason=ugcSeason
+        }
+    }
     // One speculative ordinary startup package. Never retains a player, URL
     // rewrite, or second transport. The actual open resolves routes from raw PlayURL.
     private struct StartupWarmKey:Equatable,Sendable {
@@ -338,6 +345,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         if playbackChanged || warmStale{
             cancelStartupWarmup()
         }
+        Task{await relatedBroker.invalidate()}
         credentialEpochs.invalidateChanged(current:{self.requestScope($0)},retire:{$0.cancelAll()})
     }
     func isCurrent(_ plan:MacDeclaredPlaybackPlan)->Bool{
@@ -449,6 +457,10 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let purpose=BiliRequestAccountUse.dynamic.purpose,auth=expectedAuth ?? snapshot(purpose);guard auth.isLoggedIn else{throw BiliAPIError.missingSESSDATA}
         return try await get(BiliContentEndpoint.dynamicPath,BiliContentEndpoint.dynamicQuery(type:"video",hostMID:hostMID,offset:offset),MacDynamicVideoPage.self,auth:auth,purpose:purpose).0
     }
+    func dynamicFeed(hostMID:Int?=nil,offset:String?=nil,type:String="all",expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws -> DynamicFeedData {
+        let purpose=BiliRequestAccountUse.dynamic.purpose,auth=expectedAuth ?? snapshot(purpose);guard auth.isLoggedIn else{throw BiliAPIError.missingSESSDATA}
+        return try await get(BiliContentEndpoint.dynamicPath,BiliContentEndpoint.dynamicQuery(type:type,hostMID:hostMID,offset:offset),DynamicFeedData.self,auth:auth,purpose:purpose).0
+    }
     func commentsPage(aid:Int,hot:Bool,cursor:String="",expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws -> MacCommentPage {
         guard aid>0 else{throw CatalogError.rejected}
         let purpose=BiliRequestAccountUse.commentWeb.purpose,auth=expectedAuth ?? snapshot(purpose)
@@ -459,18 +471,81 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     func comments(aid:Int,hot:Bool,expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws -> [MacCommentPreview] {
         try await commentsPage(aid:aid,hot:hot,expectedAuth:expectedAuth).items
     }
-    func related(_ movie:Movie,expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws->[Movie]{
+    func relatedScope(for auth:BiliAccountCredentialSnapshot,purpose:BiliAccountPurpose = .main)->SharedRelatedScope{
+        let identifiable = !auth.isLoggedIn || (auth.accountMID ?? 0) > 0
+        let identity:String
+        if identifiable{
+            identity = auth.isLoggedIn ? "mid-\(auth.accountMID!)" : "guest"
+        }else{
+            identity = "opaque-\(auth.version)"
+        }
+        return SharedRelatedScope(
+            purpose:purpose.rawValue,
+            identity:identity,
+            credentialVersion:auth.version,
+            guest:!auth.isLoggedIn,
+            networkGeneration:NetworkPathSnapshot.shared.networkGeneration,
+            cacheable:identifiable)
+    }
+    func cachedRelatedVideos(_ movie:Movie,expectedAuth:BiliAccountCredentialSnapshot?=nil) async -> [VideoItem]?{
         let purpose=BiliRequestAccountUse.content.purpose,auth=expectedAuth ?? snapshot(purpose)
+        let canonical=BiliVideoID.canonicalPlayableID(movie.bvid)
+        let mediaID = BiliVideoID.extractBVID(from:canonical)==canonical ? canonical : ((movie.aid ?? 0)>0 ? "aid:\(movie.aid!)" : "")
+        guard !mediaID.isEmpty else{return nil}
+        let key=SharedRelatedKey(scope:relatedScope(for:auth,purpose:purpose),mediaID:mediaID)
+        let items=await relatedBroker.cached(key)
+        guard snapshot(purpose)==auth else{return nil}
+        return items
+    }
+    func invalidateRelatedCache(){
+        Task{await relatedBroker.invalidate()}
+    }
+    func relatedVideos(_ movie:Movie,forceRefresh:Bool=false,expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws->[VideoItem]{
+        let purpose=BiliRequestAccountUse.content.purpose,auth=expectedAuth ?? snapshot(purpose)
+        guard snapshot(purpose)==auth else{throw CatalogError.changedScope}
         let canonical=BiliVideoID.canonicalPlayableID(movie.bvid)
         guard BiliVideoID.extractBVID(from:canonical)==canonical || (movie.aid ?? 0)>0 else{throw CatalogError.rejected}
         let id:(key:String,value:String)
-        if BiliVideoID.extractBVID(from:canonical)==canonical{id=BiliVideoID.webViewIdentifierQueryItem(for:canonical)}
-        else if let aid=movie.aid,aid>0{id=("aid",String(aid))}
-        else{throw CatalogError.rejected}
+        let mediaID:String
+        if BiliVideoID.extractBVID(from:canonical)==canonical{
+            id=BiliVideoID.webViewIdentifierQueryItem(for:canonical)
+            mediaID=canonical
+        }else if let aid=movie.aid,aid>0{
+            id=("aid",String(aid))
+            mediaID="aid:\(aid)"
+        }else{throw CatalogError.rejected}
+        let scope=relatedScope(for:auth,purpose:purpose)
+        let key=SharedRelatedKey(scope:scope,mediaID:mediaID)
+        let items=try await relatedBroker.load(
+            key,
+            forceRefresh:forceRefresh,
+            priority:.utility,
+            isCurrent:{true},
+            fetch:{[weak self] in
+                guard let self else{throw CancellationError()}
+                try await MainActor.run{
+                    guard self.snapshot(purpose)==auth,self.relatedScope(for:auth,purpose:purpose)==scope else{
+                        throw CatalogError.changedScope
+                    }
+                }
+                return try await self.fetchRelatedRaw(id:id,canonical:canonical,auth:auth,purpose:purpose)
+            })
+        try Task.checkCancellation()
+        guard snapshot(purpose)==auth,relatedScope(for:auth,purpose:purpose)==scope else{throw CatalogError.changedScope}
+        return items
+    }
+    private func fetchRelatedRaw(id:(key:String,value:String),canonical:String,auth:BiliAccountCredentialSnapshot,purpose:BiliAccountPurpose) async throws->[VideoItem]{
         let (data,_)=try await get(BiliContentEndpoint.relatedPath,[id.key:id.value,"pn":"1","ps":"40"],MacRelatedPage.self,auth:auth,purpose:purpose,emptyPayload:MacRelatedPage([]))
-        let filtered=movies(data.items).filter{$0.bvid != canonical}
+        var seen=Set<String>()
+        let filtered=data.items.filter{
+            let m=Movie($0)
+            return Self.watchPage(m) != nil && $0.bvid != canonical && seen.insert($0.bvid).inserted
+        }
         if !data.items.isEmpty && filtered.isEmpty && data.items.contains(where:{$0.bvid != canonical}){throw CatalogError.rejected}
         return filtered
+    }
+    func related(_ movie:Movie,forceRefresh:Bool=false,expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws->[Movie]{
+        try await relatedVideos(movie,forceRefresh:forceRefresh,expectedAuth:expectedAuth).map(Movie.init)
     }
     func profile() async throws->NavUserInfo{
         let purpose=BiliRequestAccountUse.content.purpose,auth=snapshot(purpose);let (user,_)=try await get("/x/web-interface/nav",[:],NavUserInfo.self,auth:auth,purpose:purpose,allowGuestNav:true)

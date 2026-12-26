@@ -81,9 +81,11 @@ enum MacPlaybackDiagLogger{
     @Published var relatedLoading=false
     @Published var relatedIssue:String?
     @Published var canLoadMoreComments=false
+    @Published var canLoadMoreRelated=false
     var panelIssue:String?{shelfPanel == .comments ? commentsIssue:relatedIssue}
     var panelLoading:Bool{shelfPanel == .comments ? commentsLoading:relatedLoading}
     @Published var related=[Movie]()
+    @Published var dynamicItems=[DynamicFeedItem]()
     @Published var position:Double=0
     @Published var duration:Double=0
     @Published var playbackPaused=false
@@ -96,7 +98,18 @@ enum MacPlaybackDiagLogger{
     private var recommendIndex=0
     // Raw, display-only snapshot inputs; bounded by the shared disk policy, never a playback URL cache.
     private var recommendSnapshotVideos=[VideoItem]()
+    private var relatedRawVideos=[VideoItem]()
+    private var relatedPagination=VideoDetailRelatedPaginationEngine()
     private var dynamicOffset:String?
+    private var dynamicAllItems=[DynamicFeedItem]()
+    private var dynamicVisibleWindow=DynamicFeedVisibleWindow<DynamicFeedItem>()
+    private var dynamicVisitedCursors=Set<String>()
+    private var dynamicServerHasMore=false
+    private var recoveryCoordinator=VideoDetailPlaybackRecoveryCoordinator()
+    private var routeRetryBudget=SameRepresentationRouteRetryBudget()
+    private var chainFailedVideoURLMemory=MPVChainFailedVideoURLMemory()
+    private var recoveryAttemptCount=0
+    private let maxRecoveryReloadAttempts=1
     let followingDirectory=MacFollowingDirectory()
     @Published var dynamicHostMID:Int?
     @Published var browseAccountEpoch=0
@@ -414,11 +427,86 @@ enum MacPlaybackDiagLogger{
                     if let plan=self.activePlan,plan.scope.isCurrent(),!plan.scope.isUnknown{MPVExternalAudioHostAvoidance.shared.markAvoided(host:host,scope:plan.scope,reason:reason)}
                 case .audioExhausted:
                     self.invalidateStartupTap("audioExhausted")
+                    if let plan=self.activePlan{
+                        let decision=MacMPVRecoveryPolicy.recoveryDecision(
+                            message:DASHAudioRecovery.exhausted,
+                            reason:MacMPVRecoveryPolicy.externalAudioExhaustedReason(),
+                            failedVariantID:plan.variant.id,
+                            selectedVariantID:plan.variant.id,
+                            hasFallbackVariant:false,
+                            playURLIsLoading:false,
+                            recoveryAttemptCount:self.recoveryAttemptCount,
+                            maxRecoveryReloadAttempts:self.maxRecoveryReloadAttempts,
+                            isPlaybackInvalidatedForNavigation:false,
+                            hasPendingNavigationInterruption:false,
+                            canRequestBoundedPlayURLRefresh:false,
+                            coordinator:&self.recoveryCoordinator)
+                        assert(!decision.shouldMarkFailedVariant && !decision.shouldRefreshCDN)
+                    }
                     MacPlaybackDiagLogger.write(["event":"audioExhausted","bvid":self.current?.bvid ?? "local","videoHost":self.selectedRoute?.displayText ?? "unknown","audioSwitchCount":self.audioSwitchCount])
                     self.ready=false;self.loadingPlayback=false;self.nativeStage="独立音频不可用";self.playbackIssue=DASHAudioRecovery.exhausted;self.stopRelay()
-                case .failed(let code):
+                case .failed(let code,let reason):
+                    let activeVariantID=self.activePlan?.variant.id ?? "local"
+                    let decision=MacMPVRecoveryPolicy.recoveryDecision(
+                        message:reason.playbackMessage,
+                        reason:reason,
+                        failedVariantID:activeVariantID,
+                        selectedVariantID:activeVariantID,
+                        hasFallbackVariant:false,
+                        playURLIsLoading:false,
+                        recoveryAttemptCount:self.recoveryAttemptCount,
+                        maxRecoveryReloadAttempts:self.maxRecoveryReloadAttempts,
+                        isPlaybackInvalidatedForNavigation:false,
+                        hasPendingNavigationInterruption:false,
+                        canRequestBoundedPlayURLRefresh:false,
+                        coordinator:&self.recoveryCoordinator)
+                    if let plan=self.activePlan,
+                       let movie=self.current,
+                       let cid=self.currentCID,
+                       let failedURL=self.pendingNativeURL,
+                       decision.shouldMarkFailedVariant,
+                       self.catalog.isCurrent(plan)
+                    {
+                        let accountScope=(plan.accountMID.map(String.init) ?? "guest")+"|"+String(plan.credentialVersion)
+                        let retryKey=SameRepresentationRouteRetryBudget.Key(
+                            videoID:movie.bvid,cid:cid,accountScope:accountScope,networkGeneration:plan.scope.networkGeneration)
+                        let allowsRetry=VideoDetailPlaybackRecoveryCoordinator.allowsSameRepresentationRouteRetry(
+                            reason:reason,
+                            hasAttemptedBefore:self.routeRetryBudget.hasSpent(for:retryKey),
+                            usesAutomaticCDNSelection:true,
+                            isVideoMode:true,
+                            isOffline:false,
+                            isLiveStream:false,
+                            isMPVEngine:true,
+                            hasPresentedPlayback:self.ready)
+                        if allowsRetry{
+                            let memoryKey=MPVChainFailedVideoURLMemory.Key.make(
+                                bvid:movie.bvid,cid:cid,videoStream:plan.variant.videoStream,
+                                accountScope:accountScope,networkGeneration:plan.scope.networkGeneration)
+                            self.chainFailedVideoURLMemory.validate(against:memoryKey)
+                            self.chainFailedVideoURLMemory.record([failedURL],for:memoryKey)
+                            let excluded=self.confirmedUnplayableVideoURLs.union(self.chainFailedVideoURLMemory.urls(for:memoryKey))
+                            let alternate=MacMPVRecoveryPolicy.selectSameRepresentationAlternate(
+                                for:plan.variant,
+                                usesAutomaticCDNSelection:true,
+                                excludedURLs:excluded,
+                                healthSummary:{host in PlaybackCDNRouteHealthStore.shared.summary(host:host,scope:plan.scope)})
+                            if let alternateURL=alternate?.videoURL,BiliDeclaredMediaPolicy.acceptsRelay(alternateURL){
+                                self.routeRetryBudget.markSpent(for:retryKey)
+                                self.recoveryAttemptCount += 1
+                                self.stopRelay()
+                                self.nativeGeneration=nil
+                                self.pendingNativeURL=alternateURL
+                                self.selectedRoute = .selected(url:alternateURL)
+                                self.nativeStage="切换同画质线路"
+                                MacPlaybackDiagLogger.write(["event":"sameRepRouteRetry","bvid":movie.bvid,"code":Int(code),"reason":reason.category.rawValue,"videoHost":self.selectedRoute?.displayText ?? "unknown"])
+                                self.startNativeIfReady()
+                                return
+                            }
+                        }
+                    }
                     self.invalidateStartupTap("engineFailure")
-                    MacPlaybackDiagLogger.write(["event":"mpvFailed","bvid":self.current?.bvid ?? "local","code":Int(code),"videoHost":self.selectedRoute?.displayText ?? "unknown"])
+                    MacPlaybackDiagLogger.write(["event":"mpvFailed","bvid":self.current?.bvid ?? "local","code":Int(code),"reason":reason.category.rawValue,"videoHost":self.selectedRoute?.displayText ?? "unknown"])
                     self.ready=false;self.loadingPlayback=false;self.playbackIssue="MPV 打开失败（代码 \(code)）";self.stopRelay()
                 }
             }
@@ -475,7 +563,18 @@ enum MacPlaybackDiagLogger{
     func refresh(append:Bool=false) async {
         let section=self.section
         if append && (loading || !canLoadMore){return}
-        if !append{listGeneration=UUID();page=1;dynamicOffset=nil;canLoadMore=false}
+        if section == .dynamic && append && dynamicVisibleWindow.hasBacklog {
+            _ = dynamicVisibleWindow.revealNext()
+            dynamicItems = dynamicVisibleWindow.visible
+            canLoadMore = dynamicVisibleWindow.hasBacklog || dynamicServerHasMore
+            return
+        }
+        if !append{
+            listGeneration=UUID();page=1;dynamicOffset=nil;canLoadMore=false
+            if section == .dynamic {
+                dynamicAllItems=[];dynamicVisibleWindow.reset();dynamicVisitedCursors=[];dynamicServerHasMore=false;dynamicItems=[]
+            }
+        }
         let purpose:BiliAccountPurpose=section == .dynamic ? .dynamicFeed:.main
         let id=listGeneration,auth=catalog.snapshot(purpose),hostMID=dynamicHostMID;loading=true;listIssue=nil
         let query=submittedSearch
@@ -511,10 +610,38 @@ enum MacPlaybackDiagLogger{
             case .search: result=try await catalog.search(query,page:page)
             case .dynamic:
                 #if DEBUG
-                if MacDynamicRailFixture.enabled { result=MacDynamicRailFixture.movies(hostMID);more=false;break }
+                if MacDynamicRailFixture.enabled {
+                    let feed = MacDynamicRailFixture.feedData(hostMID)
+                    let eligible = (feed.items ?? []).filter(DynamicFeedSharedPolicy.isDisplayable)
+                    dynamicAllItems = eligible
+                    dynamicVisibleWindow.reset()
+                    dynamicVisibleWindow.appendFetched(eligible)
+                    _ = dynamicVisibleWindow.revealNext()
+                    dynamicItems = dynamicVisibleWindow.visible
+                    dynamicServerHasMore = false
+                    canLoadMore = dynamicVisibleWindow.hasBacklog
+                    return
+                }
                 #endif
-                let feed=try await catalog.dynamic(hostMID:hostMID,offset:dynamicOffset,expectedAuth:auth);result=feed.movies()
-                nextOffset=feed.offset;more=feed.hasMore==true && nextOffset?.isEmpty==false && nextOffset != dynamicOffset
+                let feed=try await catalog.dynamicFeed(hostMID:hostMID,offset:dynamicOffset,expectedAuth:auth)
+                try Task.checkCancellation()
+                guard listGeneration==id,self.section==section,catalog.snapshot(purpose)==auth,dynamicHostMID==hostMID else{return}
+                let eligible = (feed.items ?? []).filter(DynamicFeedSharedPolicy.isDisplayable)
+                let filtered = DynamicFeedSharedPolicy.filtered(
+                    eligible, blocksAds: false, blocksGoods: false, blocksCharging: false, blockedKeywords: [])
+                let previousIDs = Set(dynamicAllItems.map(\.id))
+                let merged = DynamicFeedSharedPolicy.uniqueAppendItems(filtered, to: append ? dynamicAllItems : [])
+                let newlyAdded = merged.filter { !previousIDs.contains($0.id) || !append }
+                dynamicAllItems = merged
+                if !append { dynamicVisibleWindow.reset() }
+                dynamicVisibleWindow.appendFetched(newlyAdded)
+                _ = dynamicVisibleWindow.revealNext()
+                dynamicItems = dynamicVisibleWindow.visible
+                let advanced = DynamicFeedSharedPolicy.advanceCursor(feed, visited: &dynamicVisitedCursors)
+                dynamicOffset = advanced.cursor.isEmpty ? nil : advanced.cursor
+                dynamicServerHasMore = advanced.hasMore
+                canLoadMore = dynamicVisibleWindow.hasBacklog || dynamicServerHasMore
+                return
             default:return
             }
             try Task.checkCancellation()
@@ -621,18 +748,35 @@ enum MacPlaybackDiagLogger{
         relatedTask?.cancel();relatedRequestID=UUID()
         let request=relatedRequestID,id=generation,auth=catalog.snapshot(.main)
         relatedIssue=nil;relatedLoading=true
+        if force { relatedRawVideos=[];relatedPagination.reset();related=[];canLoadMoreRelated=false;relatedFetched=false }
         relatedTask=Task(priority:.utility){[weak self] in
             do{
                 guard let self else{return}
-                let result=try await self.catalog.related(movie,expectedAuth:auth)
+                let result=try await self.catalog.relatedVideos(movie,forceRefresh:force,expectedAuth:auth)
                 try Task.checkCancellation()
                 guard self.generation==id,self.relatedRequestID==request,self.catalog.snapshot(.main)==auth else{return}
-                self.related=result;self.relatedFetched=true;self.relatedLoading=false;self.relatedTask=nil
+                self.relatedRawVideos=result
+                self.applyRelatedFilter()
+                self.relatedFetched=true;self.relatedLoading=false;self.relatedTask=nil
             }catch{
                 guard let self,!Task.isCancelled,self.generation==id,self.relatedRequestID==request,self.catalog.snapshot(.main)==auth else{return}
                 self.relatedIssue=error.localizedDescription;self.relatedLoading=false;self.relatedTask=nil
             }
         }
+    }
+    func loadMoreRelated(){
+        guard canLoadMoreRelated else{return}
+        _ = relatedPagination.loadNextBatch()
+        related = relatedPagination.displayed.map(Movie.init)
+        canLoadMoreRelated = relatedPagination.hasMore
+    }
+    func applyRelatedFilter(_ predicate: ((VideoItem) -> Bool)? = nil){
+        guard let movie=current else{return}
+        let source = predicate.map { relatedRawVideos.filter($0) } ?? relatedRawVideos
+        relatedPagination.reset()
+        relatedPagination.applyInitialPool(source, currentBVID: BiliVideoID.canonicalPlayableID(movie.bvid))
+        related = relatedPagination.displayed.map(Movie.init)
+        canLoadMoreRelated = relatedPagination.hasMore
     }
     private func resetComments(){
         commentTask?.cancel();commentTask=nil;commentRequestID=UUID()
@@ -642,8 +786,9 @@ enum MacPlaybackDiagLogger{
     }
     private func resetRelated(){
         relatedTask?.cancel();relatedTask=nil;relatedRequestID=UUID()
+        relatedRawVideos=[];relatedPagination.reset()
         related=[];relatedIssue=nil;relatedLoading=false
-        relatedFetched=false
+        canLoadMoreRelated=false;relatedFetched=false
     }
     private func resetDetailContent(){
         resetComments()
@@ -665,6 +810,7 @@ enum MacPlaybackDiagLogger{
         if mainChanged{recommendIndex=0;recommendSnapshotVideos=[]}
         if previous[.dynamicFeed] != current[.dynamicFeed]{
             followingDirectory.reset();dynamicHostMID=nil;browseAccountEpoch &+= 1
+            dynamicAllItems=[];dynamicVisibleWindow.reset();dynamicVisitedCursors=[];dynamicServerHasMore=false;dynamicItems=[]
         }
         if playbackChanged{clearCardStartup();close();reloadHistory()}
         else if mainChanged || interactionChanged{
@@ -724,11 +870,15 @@ enum MacPlaybackDiagLogger{
 #endif
         activePlan=nil;apiMilliseconds=nil;fileLoadedMilliseconds=nil;restartMilliseconds=nil;rawRestartMilliseconds=nil;drawableMilliseconds=nil;audioReadyMilliseconds=nil;audioPrecheckMilliseconds=nil;audioSwitchCount=0;selectedAudioHost=nil;diagVODrop=nil;diagDecDrop=nil;diagPausedForCache=false;diagCacheStallCount=0;diagCacheBuffering=nil;diagCacheDuration=nil;diagAvsyncMs=nil;diagMaxAvsyncMs=nil;diagContainerFps=nil;diagEstimatedVfFps=nil;diagHwdecCurrent=nil;diagPresentStats=nil;lastDiagLogClock=0;mediaOpenClock=nil;mpvSubmitClock=nil;selectedRoute = nil; currentDetail=nil;currentCID=nil;current = nil; fileTitle = nil; playbackIssue = nil; loadingPlayback = false; ready = false
     }
-    func browse(_ s:Section) { clearCardStartup();if s==section{if current != nil || fileTitle != nil{close()};return};close();listGeneration=UUID();listing=[];listIssue=nil;loading=false;recommendSnapshotVideos=[];section=s;if s == .history{reloadHistory()} }
+    func browse(_ s:Section) { clearCardStartup();if s==section{if current != nil || fileTitle != nil{close()};return};close();listGeneration=UUID();listing=[];dynamicAllItems=[];dynamicVisibleWindow.reset();dynamicVisitedCursors=[];dynamicServerHasMore=false;dynamicItems=[];listIssue=nil;loading=false;recommendSnapshotVideos=[];section=s;if s == .history{reloadHistory()} }
     func open(_ movie: Movie,preferredCID:Int?=nil,resume:Bool=false,userTap:Bool=false) {
         let tapAt=CACurrentMediaTime()
         invalidateStartupTap("navigation")
         closePlayback(preservingStartupWarmFor: movie.bvid)
+        recoveryCoordinator.reset()
+        routeRetryBudget.resetForExplicitUserChange()
+        chainFailedVideoURLMemory.clear()
+        recoveryAttemptCount=0
         current=movie;loadingPlayback=true;mediaOpenClock=CACurrentMediaTime()
         if userTap,!resume,preferredCID==nil{
             StartupTapMeasurementLedger.shared.begin(bvid:movie.bvid,cid:nil,source:"macCard",at:tapAt)
@@ -988,6 +1138,7 @@ struct BrowserWindow: View {
     @State private var didConsumeStartBVID=false
     @State private var dynamicScrollAnchor:String?
     @State private var detailTab: MacPlayerDetailTab = .overview
+    @State private var isDescriptionExpanded = false
     @StateObject private var playerChrome = MacPlayerChromeVisibility()
     @State private var playerControlsHovered = false
     @State private var speedPopover = false
@@ -1031,25 +1182,26 @@ struct BrowserWindow: View {
         }.onDisappear{state.close()}
     }
     private var profile:some View {
-        ScrollView {VStack(alignment:.leading,spacing:24){
-            Text("我的").font(.largeTitle.bold())
-            GroupBox("账号"){AccountSettings().frame(maxWidth:.infinity,alignment:.leading)}
-            GroupBox("本机资料库"){
-                Button{state.browse(.history)}label:{Label("观看历史",systemImage:"clock")}.modifier(DesktopGlassControls())
-            }
-            SettingsLink{Label("设置…",systemImage:"gearshape")}
-            if let issue=state.listIssue{Text(issue).font(.callout).foregroundStyle(.secondary)}
-        }.frame(maxWidth:680,alignment:.leading).padding(28)}
+        VStack(spacing:0) {
+            MacFeedHeader(page:.profile,typography:.system,isRefreshing:state.loading){Task{await state.refresh()}}
+            ScrollView {VStack(alignment:.leading,spacing:24){
+                GroupBox("账号"){AccountSettings().frame(maxWidth:.infinity,alignment:.leading)}
+                GroupBox("本机资料库"){
+                    Button{state.browse(.history)}label:{Label("观看历史",systemImage:"clock")}.modifier(DesktopGlassControls())
+                }
+                SettingsLink{Label("设置…",systemImage:"gearshape")}
+                if let issue=state.listIssue{Text(issue).font(.callout).foregroundStyle(.secondary)}
+            }.frame(maxWidth:680,alignment:.leading).padding(28)}
+        }
     }
     var browse:some View {
         VStack(spacing:0) {
-        if state.section == .dynamic {
-            HStack {
-                Text("动态").font(.title.bold()).accessibilityAddTraits(.isHeader)
-                Spacer()
-                Button("刷新",systemImage:"arrow.clockwise"){Task{await state.refresh()}}
-                    .labelStyle(.iconOnly).modifier(DesktopGlassControls()).disabled(state.loading)
-            }.padding(.horizontal,24).padding(.top,12)
+        if state.section == .recommend {
+            MacFeedHeader(page:.recommend,typography:.system,density:$density,isRefreshing:state.loading){Task{await state.refresh()}}
+        } else if state.section == .popular {
+            MacFeedHeader(page:.popular,typography:.system,density:$density,isRefreshing:state.loading){Task{await state.refresh()}}
+        } else if state.section == .dynamic {
+            MacFeedHeader(page:.dynamic,typography:.system,isRefreshing:state.loading){Task{await state.refresh()}}
             MacDynamicCreatorRail(directory:state.followingDirectory,selected:state.dynamicHostMID,
                 accountEpoch:state.browseAccountEpoch,catalog:state.catalog) { mid in
                 guard mid != state.dynamicHostMID else { return }
@@ -1057,16 +1209,53 @@ struct BrowserWindow: View {
             }
             Divider()
         }
+        if state.section == .dynamic {
+            GeometryReader { proxy in
+                let metrics = MacDynamicFeedLayoutPolicy.resolve(containerWidth: proxy.size.width)
+                let dynamicColumns = Array(repeating: GridItem(.flexible(minimum: 1), spacing: MacDynamicFeedLayoutPolicy.columnSpacing, alignment: .top), count: metrics.columns)
+                ScrollView {
+                    VStack(alignment:.leading,spacing:18){
+                        if state.loading && state.dynamicItems.isEmpty{ProgressView().frame(maxWidth:.infinity).padding(28)}
+                        if let error=state.listIssue {VStack(alignment:.leading,spacing:8){Text(error).font(.callout).foregroundStyle(.secondary);Button("重试"){Task{await state.refresh()}}.modifier(DesktopGlassControls())}}
+                        LazyVGrid(columns:dynamicColumns,alignment:.leading,spacing:MacDynamicFeedLayoutPolicy.columnSpacing){
+                            ForEach(state.dynamicItems){item in
+                                MacDynamicFeedCard(item:item,onOpenVideo:{movie in
+                                    #if DEBUG
+                                    if MacDynamicRailFixture.enabled { return }
+                                    #endif
+                                    state.open(movie,userTap:true)
+                                })
+                                .onHover { hovering in
+                                    #if DEBUG
+                                    if MacDynamicRailFixture.enabled { return }
+                                    #endif
+                                    guard let archive=item.archive?.asVideoItem(author:item.author) ?? item.original?.archive?.asVideoItem(author:item.original?.author) else{return}
+                                    let movie=Movie(archive)
+                                    if hovering { state.prepareCardStartup(movie,pressed:false) }
+                                    else { state.endCardStartupHover(movie) }
+                                }
+                            }
+                        }.scrollTargetLayout(isEnabled:true)
+                        if state.canLoadMore{
+                            Button{Task{await state.refresh(append:true)}}label:{if state.loading{ProgressView().controlSize(.small)}else{Text("加载更多")}}.modifier(DesktopGlassControls()).disabled(state.loading).frame(maxWidth:.infinity)
+                        }
+                    }
+                    .frame(width:metrics.contentWidth,alignment:.leading)
+                    .padding(.vertical,20)
+                    .frame(maxWidth:.infinity,alignment:.center)
+                }.modifier(MacDynamicScrollAnchor(enabled:true, anchor:$dynamicScrollAnchor))
+            }
+        } else {
         ScrollView {
             VStack(alignment:.leading,spacing:18){
-                if state.section != .dynamic {
-                HStack(alignment:.firstTextBaseline){
-                    VStack(alignment:.leading,spacing:4){Text(state.section.rawValue).font(.largeTitle.bold());if state.section == .search && !state.submittedSearch.isEmpty{Text(state.submittedSearch).font(.subheadline).foregroundStyle(.secondary)}}
-                    Spacer()
-                    if state.section.isFeed{Button("刷新",systemImage:"arrow.clockwise"){Task{await state.refresh()}}.labelStyle(.iconOnly).modifier(DesktopGlassControls()).disabled(state.loading)}
+                if state.section == .search || state.section == .history {
+                    HStack(alignment:.firstTextBaseline){
+                        VStack(alignment:.leading,spacing:4){Text(state.section.rawValue).font(.largeTitle.bold());if state.section == .search && !state.submittedSearch.isEmpty{Text(state.submittedSearch).font(.subheadline).foregroundStyle(.secondary)}}
+                        Spacer()
+                        if state.section.isFeed{Button("刷新",systemImage:"arrow.clockwise"){Task{await state.refresh()}}.labelStyle(.iconOnly).modifier(DesktopGlassControls()).disabled(state.loading)}
+                    }
                 }
-                }
-                if state.section == .search && state.submittedSearch.isEmpty{ContentUnavailableView("输入关键词或 BVID",systemImage:"magnifyingglass",description:Text("在窗口上方的搜索框搜索。"))}
+                if state.section == .search && state.submittedSearch.isEmpty{ContentUnavailableView("输入关键词或视频链接",systemImage:"magnifyingglass",description:Text("在窗口上方的搜索框搜索。"))}
                 else if state.section == .history && state.history.isEmpty{ContentUnavailableView("暂无本机观看历史",systemImage:"clock")}
                 if state.loading && state.listing.isEmpty{ProgressView().frame(maxWidth:.infinity).padding(28)}
                 if let error=state.listIssue {VStack(alignment:.leading,spacing:8){Text(error).font(.callout).foregroundStyle(.secondary);Button("重试"){Task{await state.refresh()}}.modifier(DesktopGlassControls())}}
@@ -1074,34 +1263,26 @@ struct BrowserWindow: View {
                 LazyVGrid(columns:[GridItem(.adaptive(minimum:minimum[max(0,min(density,2))]),spacing:18)],alignment:.leading,spacing:24){
                     ForEach(state.section == .history ? state.history.map(\.movie):state.listing){m in
                         Button{
-                            #if DEBUG
-                            if MacDynamicRailFixture.enabled { return }
-                            #endif
                             state.open(m,resume:state.section == .history,userTap:state.section != .history)
                         }label:{DesktopFeedCard(movie:m)}
                             .buttonStyle(MacStartupIntentButtonStyle {
-                                #if DEBUG
-                                if MacDynamicRailFixture.enabled { return }
-                                #endif
                                 if state.section != .history { state.prepareCardStartup(m,pressed:true) }
                             })
                             .onHover { hovering in
-                                #if DEBUG
-                                if MacDynamicRailFixture.enabled { return }
-                                #endif
                                 if state.section != .history {
                                     if hovering { state.prepareCardStartup(m,pressed:false) }
                                     else { state.endCardStartupHover(m) }
                                 }
                             }.accessibilityLabel(m.title + "，" + (m.owner?.name ?? ""))
                     }
-                }.scrollTargetLayout(isEnabled:state.section == .dynamic)
+                }
                 if state.canLoadMore && state.section.isFeed{
                     Button{Task{await state.refresh(append:true)}}label:{if state.loading{ProgressView().controlSize(.small)}else{Text("加载更多")}}.modifier(DesktopGlassControls()).disabled(state.loading).frame(maxWidth:.infinity)
                 }
-            }.frame(maxWidth:1600,alignment:.leading).padding(24).frame(maxWidth:.infinity,alignment:.center)
-        }.modifier(MacDynamicScrollAnchor(enabled:state.section == .dynamic, anchor:$dynamicScrollAnchor))
-        }.toolbar{if state.section != .profile{ToolbarItem{Picker("列密度",selection:$density){Text("宽松").tag(0);Text("标准").tag(1);Text("紧凑").tag(2)}.pickerStyle(.menu)}}}
+            }.frame(maxWidth:SharedFeedHeaderLayout.maxWidth,alignment:.leading).padding(24).frame(maxWidth:.infinity,alignment:.center)
+        }
+        }
+        }.toolbar{if state.section == .search || state.section == .history{ToolbarItem{Picker("列密度",selection:$density){Text("宽松").tag(0);Text("标准").tag(1);Text("紧凑").tag(2)}.pickerStyle(.menu)}}}
     }
     private var pinsPlayerChrome: Bool {
         !state.ready || state.playbackPaused || state.editingSeek || state.gesturePreviewSeconds != nil
@@ -1312,6 +1493,7 @@ struct BrowserWindow: View {
             }
             .task(id: state.current?.id) {
                 speedPopover = false; volumePopover = false
+                isDescriptionExpanded = false
                 playerChrome.activity()
                 detailTab = .overview
                 guard state.current != nil else { return }
@@ -1350,10 +1532,9 @@ struct BrowserWindow: View {
                     }
                     if state.current != nil {
                         if let desc = state.currentDetail?.desc, !desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Text(desc).font(.callout).textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            MacCollapsibleDescription(text: desc, isExpanded: $isDescriptionExpanded)
                         }
+                        collectionContent
                         episodesContent
                         if state.ready { playbackError }
                         relatedContent
@@ -1366,27 +1547,81 @@ struct BrowserWindow: View {
         }
     }
 
+    @ViewBuilder private var collectionContent: some View {
+        if let season = state.currentDetail?.ugcSeason, let currentMovie = state.current {
+            let episodes = season.episodes.filter { $0.isPlayable }
+            if episodes.count > 1 {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(season.displayTitle.map { "合集 · \($0)" } ?? "合集")
+                        .font(.headline)
+                        .lineLimit(1)
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(episodes, id: \.self) { episode in
+                                    if let item = episode.videoItem(in: season) {
+                                        let selected = item.bvid == currentMovie.bvid
+                                        Button {
+                                            if !selected { state.open(Movie(item), userTap: true) }
+                                        } label: {
+                                            Text(episode.displayTitle.isEmpty ? "第 1 集" : episode.displayTitle)
+                                                .lineLimit(1)
+                                        }
+                                        .buttonStyle(MacSelectionPillButtonStyle(selected: selected))
+                                        .accessibilityAddTraits(selected ? .isSelected : [])
+                                        .id(item.bvid)
+                                    }
+                                }
+                            }.padding(.vertical, 2)
+                        }
+                        .onAppear {
+                            proxy.scrollTo(currentMovie.bvid, anchor: .center)
+                        }
+                        .onChange(of: currentMovie.bvid) { _, next in
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                                proxy.scrollTo(next, anchor: .center)
+                            }
+                        }
+                    }
+                }
+                .accessibilityIdentifier("ui.mac.player.collection")
+            }
+        }
+    }
+
     @ViewBuilder private var episodesContent: some View {
         if let pages = state.currentDetail?.pages, pages.count > 1, let movie = state.current {
             VStack(alignment: .leading, spacing: 6) {
-                Text("选集").font(.headline)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(pages) { page in
-                            let selected = page.cid == state.currentCID
-                            Button {
-                                if !selected { state.open(movie, preferredCID: page.cid) }
-                            } label: {
-                                Label(page.part ?? "第 \(page.page ?? 1) 集",
-                                    systemImage: selected ? "play.fill" : "play")
-                                    .lineLimit(1).font(.callout)
+                Text("分P").font(.headline)
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(pages) { page in
+                                let selected = page.cid == state.currentCID
+                                Button {
+                                    if !selected { state.open(movie, preferredCID: page.cid) }
+                                } label: {
+                                    Text(page.part?.trimmedNil ?? "第 \(page.page ?? 1) 集")
+                                        .lineLimit(1)
+                                }
+                                .buttonStyle(MacSelectionPillButtonStyle(selected: selected))
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                                .id(page.cid)
                             }
-                            .modifier(MacPlayerNativeGlassControl(circle: false))
-                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }.padding(.vertical, 2)
+                    }
+                    .onAppear {
+                        if let cid = state.currentCID { proxy.scrollTo(cid, anchor: .center) }
+                    }
+                    .onChange(of: state.currentCID) { _, next in
+                        guard let next else { return }
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                            proxy.scrollTo(next, anchor: .center)
                         }
-                    }.padding(.vertical, 2)
+                    }
                 }
             }
+            .accessibilityIdentifier("ui.mac.player.episodes")
         }
     }
 
@@ -1417,6 +1652,12 @@ struct BrowserWindow: View {
                             else { state.endCardStartupHover(movie) }
                         }.accessibilityLabel(movie.title)
                 }
+            }
+            if state.canLoadMoreRelated {
+                Button("加载更多") { state.loadMoreRelated() }
+                    .modifier(DesktopGlassControls())
+                    .frame(maxWidth: .infinity)
+                    .accessibilityIdentifier("ui.mac.player.related.loadMore")
             }
         }.accessibilityIdentifier("ui.mac.player.related")
     }
@@ -1699,5 +1940,166 @@ struct DesktopGlassControls:ViewModifier {
     func body(content:Content)->some View{
         if #available(macOS 26,*) {content.buttonStyle(.glass)}
         else{content.buttonStyle(.bordered)}
+    }
+}
+
+private struct MacSelectionPillButtonStyle: ButtonStyle {
+    let selected: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func makeBody(configuration: Configuration) -> some View {
+        let isDark = colorScheme == .dark
+        let selectedFill: Color = isDark ? .white : Color(white: 0.10)
+        let selectedText: Color = isDark ? .black : .white
+        let unselectedFill: Color = (reduceTransparency || contrast == .increased)
+            ? Color.secondary.opacity(0.22)
+            : Color.secondary.opacity(0.14)
+        configuration.label
+            .font(.callout.weight(selected ? .semibold : .regular))
+            .foregroundStyle(selected ? selectedText : .primary)
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .background(selected ? selectedFill : unselectedFill, in: Capsule())
+            .opacity(configuration.isPressed ? 0.78 : 1.0)
+            .contentShape(Capsule())
+    }
+}
+
+private struct MacCollapsibleDescription: View {
+    let text: String
+    @Binding var isExpanded: Bool
+
+    private var needsToggle: Bool {
+        text.count > 72 || text.contains("\n")
+    }
+
+    var body: some View {
+        Group {
+            if !needsToggle {
+                Text(text).font(.callout).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if isExpanded {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(text).font(.callout).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("收起") { isExpanded = false }
+                        .buttonStyle(.plain)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("收起简介")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(alignment: .lastTextBaseline, spacing: 4) {
+                    Text(text).font(.callout)
+                        .lineLimit(3)
+                        .truncationMode(.tail)
+                    Button("展开") { isExpanded = true }
+                        .buttonStyle(.plain)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                        .accessibilityLabel("展开简介")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+}
+
+private struct MacDynamicFeedCard: View {
+    let item: DynamicFeedItem
+    let onOpenVideo: (Movie) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                if let face = item.author?.face, let url = URL(string: face.normalizedBiliURL()), url.scheme == "https" {
+                    AsyncImage(url: url) { phase in
+                        if let image = phase.image { image.resizable().scaledToFill() }
+                        else { Circle().fill(.quaternary) }
+                    }.frame(width: 28, height: 28).clipShape(Circle())
+                } else {
+                    Image(systemName: "person.crop.circle")
+                        .font(.system(size: 24)).foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(item.author?.name ?? "UP 主")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    if let pubTime = item.author?.pubTime, !pubTime.isEmpty {
+                        Text(pubTime).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            if let text = item.displayText?.trimmedNil {
+                Text(text).font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            if !item.imageItems.isEmpty {
+                dynamicImages(item.imageItems)
+            }
+            if let video = item.archive?.asVideoItem(author: item.author), DesktopCatalog.watchPage(Movie(video)) != nil {
+                Button { onOpenVideo(Movie(video)) } label: {
+                    DesktopFeedCard(movie: Movie(video))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(video.title)
+            }
+            if let original = item.original {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let origAuthor = original.author?.name, !origAuthor.isEmpty {
+                        Text(origAuthor).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    }
+                    if let origText = original.displayText?.trimmedNil {
+                        Text(origText).font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !original.imageItems.isEmpty {
+                        dynamicImages(original.imageItems)
+                    }
+                    if let origVideo = original.archive?.asVideoItem(author: original.author),
+                       DesktopCatalog.watchPage(Movie(origVideo)) != nil
+                    {
+                        Button { onOpenVideo(Movie(origVideo)) } label: {
+                            DesktopFeedCard(movie: Movie(origVideo))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(origVideo.title)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    @ViewBuilder private func dynamicImages(_ images: [DynamicImageItem]) -> some View {
+        let cols = max(1, SharedContentLayout.dynamicImageColumnCount(imageCount: images.count))
+        let grid = Array(repeating: GridItem(.flexible(minimum: 1), spacing: 6), count: cols)
+        LazyVGrid(columns: grid, spacing: 6) {
+            ForEach(Array(images.prefix(9).enumerated()), id: \.offset) { _, image in
+                if let url = URL(string: image.url.normalizedBiliURL()), url.scheme == "https" {
+                    Color.secondary.opacity(0.1).aspectRatio(cols == 1 ? 16/9 : 1, contentMode: .fit)
+                        .overlay {
+                            AsyncImage(url: url) { phase in
+                                if let img = phase.image { img.resizable().scaledToFill() }
+                                else { Color.clear }
+                            }
+                        }
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+            }
+        }
     }
 }

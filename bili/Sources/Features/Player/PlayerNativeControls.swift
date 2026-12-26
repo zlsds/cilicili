@@ -1095,10 +1095,28 @@ struct PlayerBottomEdgeIdleProgressBar: View {
             let thumbCenterX = min(
                 max(width * CGFloat(clamped), Self.thumbDiameter / 2),
                 max(Self.thumbDiameter / 2, width - Self.thumbDiameter / 2))
+            let bufferedFill: Color = isFullscreen
+                ? Color.white.opacity(highContrast ? 0.62 : 0.48)
+                : appTintColor.opacity(0.38)
+            let playedFill: Color = isFullscreen
+                ? Color.white.opacity(highContrast ? 1.0 : 0.96)
+                : appTintColor
+            let haloFill: Color = isFullscreen
+                ? Color.white.opacity(highContrast ? 0.30 : 0.24)
+                : appTintColor.opacity(0.24)
+            let thumbFill: Color = isFullscreen ? Color.white : appTintColor
+            let thumbStroke: Color = isFullscreen
+                ? Color.black.opacity(highContrast ? 0.65 : 0.45)
+                : Color.white.opacity(0.92)
             ZStack(alignment: .bottomLeading) {
                 ZStack(alignment: .leading) {
+                    if isFullscreen {
+                        Capsule()
+                            .fill(Color.black.opacity(highContrast ? 0.40 : 0.26))
+                            .frame(width: width, height: height)
+                    }
                     Capsule()
-                        .fill(Color.white.opacity(highContrast ? 0.42 : 0.28))
+                        .fill(Color.white.opacity(highContrast ? 0.42 : (isFullscreen ? 0.30 : 0.28)))
                         .frame(width: width, height: height)
                     if duration.isFinite, duration > 0 {
                         ForEach(Array(clock.bufferedRanges.enumerated()), id: \.offset) { _, range in
@@ -1107,7 +1125,7 @@ struct PlayerBottomEdgeIdleProgressBar: View {
                             let segWidth = max(0, width * CGFloat(endFraction - startFraction))
                             if segWidth > 0.5 {
                                 Capsule()
-                                    .fill(appTintColor.opacity(0.38))
+                                    .fill(bufferedFill)
                                     .frame(width: segWidth, height: height)
                                     .offset(x: width * CGFloat(startFraction))
                                     .animation(nil, value: startFraction)
@@ -1116,23 +1134,30 @@ struct PlayerBottomEdgeIdleProgressBar: View {
                         }
                     }
                     Capsule()
-                        .fill(appTintColor)
+                        .fill(playedFill)
                         .frame(width: max(0, width * CGFloat(clamped)), height: height)
                         .opacity(clamped > 0 ? 1 : 0)
+                        .shadow(
+                            color: isFullscreen ? .black.opacity(highContrast ? 0.62 : 0.42) : .clear,
+                            radius: isFullscreen ? 1 : 0,
+                            y: 0)
                         .animation(nil, value: clamped)
                 }
                 .frame(width: width, height: height, alignment: .leading)
-                .overlay { PlayerChapterMarks(stops: chapterStops, isHairline: !isDragging) }
+                .overlay {
+                    PlayerChapterMarks(
+                        stops: chapterStops, isHairline: !isDragging, usesMonochromeHighContrast: isFullscreen)
+                }
                 .overlay(alignment: .leading) {
                     ZStack {
                         Circle()
-                            .fill(appTintColor.opacity(0.24))
+                            .fill(haloFill)
                             .frame(width: Self.haloDiameter, height: Self.haloDiameter)
                         Circle()
-                            .fill(appTintColor)
+                            .fill(thumbFill)
                             .frame(width: Self.thumbDiameter, height: Self.thumbDiameter)
-                            .overlay { Circle().stroke(Color.white.opacity(0.92), lineWidth: 1.5) }
-                            .shadow(color: .black.opacity(0.28), radius: 3, y: 1)
+                            .overlay { Circle().stroke(thumbStroke, lineWidth: isFullscreen ? 1.0 : 1.5) }
+                            .shadow(color: .black.opacity(isFullscreen ? 0.38 : 0.28), radius: 3, y: 1)
                     }
                     .frame(width: Self.haloDiameter, height: Self.haloDiameter)
                     .opacity(isDragging ? 1 : 0)

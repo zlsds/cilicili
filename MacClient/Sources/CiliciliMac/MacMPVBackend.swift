@@ -8,6 +8,88 @@ nonisolated enum MacMPVSnapshotPolicy {
     }
 }
 
+nonisolated enum MacMPVRecoveryPolicy {
+    static func classifyFailure(
+        code: Int32,
+        message: String = "",
+        hasFileLoaded: Bool,
+        didReportFirstFrame: Bool
+    ) -> HLSBridgeFailureReason {
+        MPVEndFileErrorCode.classifyEndFileError(
+            code: code,
+            message: message,
+            hasFileLoaded: hasFileLoaded,
+            didReportFirstFrame: didReportFirstFrame)
+    }
+
+    static func externalAudioExhaustedReason() -> HLSBridgeFailureReason {
+        HLSBridgeFailureReason(
+            layer: .stream,
+            category: .externalAudioExhausted,
+            statusCode: nil,
+            urlHost: nil,
+            rangeDescription: nil,
+            underlyingDescription: DASHAudioRecovery.exhausted)
+    }
+
+    /// Always checks externalAudioRecoveryDecision first so 503 V4.1 audio exhaustion
+    /// never penalizes the video variant/codec or requests a CDN refresh.
+    static func recoveryDecision(
+        message: String,
+        reason: HLSBridgeFailureReason?,
+        failedVariantID: String,
+        selectedVariantID: String?,
+        hasFallbackVariant: Bool,
+        playURLIsLoading: Bool,
+        recoveryAttemptCount: Int,
+        maxRecoveryReloadAttempts: Int,
+        isPlaybackInvalidatedForNavigation: Bool,
+        hasPendingNavigationInterruption: Bool,
+        canRequestBoundedPlayURLRefresh: Bool,
+        coordinator: inout VideoDetailPlaybackRecoveryCoordinator
+    ) -> VideoDetailPlaybackRecoveryDecision {
+        if let audioDecision = VideoDetailPlaybackRecoveryCoordinator.externalAudioRecoveryDecision(
+            message: message,
+            reason: reason,
+            failedVariantID: failedVariantID,
+            selectedVariantID: selectedVariantID,
+            isPlaybackInvalidatedForNavigation: isPlaybackInvalidatedForNavigation,
+            canRequestBoundedPlayURLRefresh: canRequestBoundedPlayURLRefresh)
+        {
+            return audioDecision
+        }
+        return coordinator.receiveFailure(
+            VideoDetailPlaybackRecoveryInput(
+                source: .playerCallback,
+                message: message,
+                reason: reason,
+                failedVariantID: failedVariantID,
+                selectedVariantID: selectedVariantID,
+                hasFallbackVariant: hasFallbackVariant,
+                playURLIsLoading: playURLIsLoading,
+                recoveryAttemptCount: recoveryAttemptCount,
+                maxRecoveryReloadAttempts: maxRecoveryReloadAttempts,
+                isPlaybackInvalidatedForNavigation: isPlaybackInvalidatedForNavigation,
+                hasPendingNavigationInterruption: hasPendingNavigationInterruption))
+    }
+
+    static func selectSameRepresentationAlternate(
+        for variant: PlayVariant,
+        usesAutomaticCDNSelection: Bool,
+        excludedURLs: Set<URL>,
+        healthSummary: (String?) -> PlaybackCDNRouteHealthSummary
+    ) -> PlayVariant? {
+        SameRepresentationRouteCandidateSelector.selectAlternateVariant(
+            for: variant,
+            usesAutomaticCDNSelection: usesAutomaticCDNSelection,
+            excludedURLs: excludedURLs,
+            rankCandidates: { candidates in
+                SameRepresentationRouteCandidateSelector.rankByReadOnlyHealth(
+                    candidates, healthSummary: healthSummary)
+            })
+    }
+}
+
 #if canImport(Libmpv)
 import Libmpv
 
@@ -15,7 +97,7 @@ import Libmpv
 /// A single serial queue per window ensures the prior handle releases its surface before a new
 /// handle touches that surface. The production route owner supplies validated URLs/headers.
 nonisolated final class MacMPVBackend: @unchecked Sendable {
-    enum Update: Sendable { case loaded, restart, advancing, qualifiedVideoAdvancing, ended, audioExhausted, failed(Int32), audioReady(String), audioTrying(String), audioFailed(String,String) }
+    enum Update: Sendable { case loaded, restart, advancing, qualifiedVideoAdvancing, ended, audioExhausted, failed(Int32, HLSBridgeFailureReason), audioReady(String), audioTrying(String), audioFailed(String,String) }
     typealias Handler = @Sendable (UUID,Update) -> Void
     let queue = DispatchQueue(label:"cc.bili.mac.mpv",qos:.userInitiated)
     private var handle:OpaquePointer?
@@ -116,9 +198,9 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             let isLocal=url.isFileURL
             let ownedLoopback=relay?.authorizesLocalPlaybackURL(url)==true
             guard isLocal || ((ownedLoopback || BiliDeclaredMediaPolicy.acceptsRelay(url)) && FileManager.default.isReadableFile(atPath:"/etc/ssl/cert.pem"))
-            else {lease?.dispose();callback(generation,.failed(-1));return}
+            else {lease?.dispose();callback(generation,.failed(-1,MacMPVRecoveryPolicy.classifyFailure(code:-1,message:"invalidMediaPolicy",hasFileLoaded:false,didReportFirstFrame:false)));return}
             let proposed=[audioURL,deferredInitialPrimary].compactMap{$0}+(fallbackAudio ?? [])
-            guard proposed.allSatisfy({!isLocal && BiliDeclaredMediaPolicy.acceptsRelay($0) && declaredAudio.contains($0)}),(fallbackAudio==nil && deferredInitialPrimary==nil) || !proposed.isEmpty else{lease?.dispose();callback(generation,.failed(-1));return}
+            guard proposed.allSatisfy({!isLocal && BiliDeclaredMediaPolicy.acceptsRelay($0) && declaredAudio.contains($0)}),(fallbackAudio==nil && deferredInitialPrimary==nil) || !proposed.isEmpty else{lease?.dispose();callback(generation,.failed(-1,MacMPVRecoveryPolicy.classifyFailure(code:-1,message:"invalidAudioPolicy",hasFileLoaded:false,didReportFirstFrame:false)));return}
             let hasDeferredPrimary=deferredInitialPrimary != nil
             self.deferredInitialPrimary=deferredInitialPrimary?.absoluteString
             self.backupProbeLease=lease
@@ -131,7 +213,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             let expectedPrimary=expectedAudio
             remainingAudio=(fallbackAudio ?? []).map(\.absoluteString).filter{!hasDeferredPrimary || $0 != expectedPrimary}
             audioGate=fallbackAudio != nil || hasDeferredPrimary;pausedIntent=paused;mediaPath=isLocal ? url.path:url.absoluteString
-            guard let mpv=mpv_create() else {callback(generation,.failed(-1));return}
+            guard let mpv=mpv_create() else {callback(generation,.failed(-1,MacMPVRecoveryPolicy.classifyFailure(code:-1,message:"mpvCreateFailed",hasFileLoaded:false,didReportFirstFrame:false)));return}
             handle=mpv;self.surface=box
             var wid=Int64(Int(bitPattern:Unmanaged.passUnretained(box.layer).toOpaque()))
             let w=mpv_set_option(mpv,"wid",MPV_FORMAT_INT64,&wid)
@@ -318,8 +400,14 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             destroy();callback(p && pos.isFinite ? pos:nil,d && duration.isFinite ? duration:nil,pausedValue)
         }
     }
-    private func fail(_ code:Int32){
-        if let generation,let handler{handler(generation,.failed(code))};destroy()
+    private func fail(_ code:Int32,message:String=""){
+        let resolvedMessage = message.isEmpty ? (mpv_error_string(code).map{String(cString:$0)} ?? "libmpv error (\(code))") : message
+        let reason = MacMPVRecoveryPolicy.classifyFailure(
+            code:code,
+            message:resolvedMessage,
+            hasFileLoaded:startupFileLoaded,
+            didReportFirstFrame:reportedAdvancing)
+        if let generation,let handler{handler(generation,.failed(code,reason))};destroy()
     }
     private func stringProperty(_ h:OpaquePointer,_ name:String)->String?{guard let p=mpv_get_property_string(h,name) else{return nil};defer{mpv_free(p)};return String(cString:p)}
     private func host(_ raw:String?)->String?{raw.flatMap{URL(string:$0)?.host?.lowercased()}}
@@ -482,10 +570,13 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 }
             }else if event.event_id==MPV_EVENT_END_FILE{
                 let e=event.data?.assumingMemoryBound(to:mpv_event_end_file.self).pointee
-                if let e,e.reason==MPV_END_FILE_REASON_ERROR{fail(e.error);return}
+                if let e,e.reason==MPV_END_FILE_REASON_ERROR{
+                    let message = mpv_error_string(e.error).map{String(cString:$0)} ?? "libmpv error (\(e.error))"
+                    fail(e.error,message:message);return
+                }
                 if audioGate{finishAudioExhausted(reason:"endBeforeAudioReady");return}
                 if let generation,let handler{handler(generation,.ended)};destroy();return
-            }else if event.event_id==MPV_EVENT_SHUTDOWN{fail(-1);return}
+            }else if event.event_id==MPV_EVENT_SHUTDOWN{fail(-1,message:"mpvShutdown");return}
         }
     }
     private func reportReadyIfPossible(_ h:OpaquePointer){

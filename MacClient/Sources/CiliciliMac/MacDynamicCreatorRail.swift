@@ -237,5 +237,60 @@ enum MacDynamicRailFixture {
                 title: (mid.map { "UP \($0)" } ?? "全部动态") + " · 稿件 \(n)", pic: nil, owner: nil)
         }
     }
+    static func feedData(_ mid: Int?) -> DynamicFeedData {
+        let label = mid.map { "UP \($0)" } ?? "全部动态"
+        let items: [[String: Any]] = (1...18).map { n in
+            let author: [String: Any] = ["mid": mid ?? (100 + n), "name": label, "pub_time": "\(n)分钟前"]
+            if n % 3 == 0 {
+                return [
+                    "id_str": "fixture-text-\(mid ?? 0)-\(n)",
+                    "type": "DYNAMIC_TYPE_WORD",
+                    "modules": [
+                        "module_author": author,
+                        "module_dynamic": ["desc": ["text": "\(label) · 图文动态 \(n)"]]
+                    ]
+                ]
+            }
+            if n % 3 == 1 {
+                return [
+                    "id_str": "fixture-video-\(mid ?? 0)-\(n)",
+                    "type": "DYNAMIC_TYPE_AV",
+                    "modules": [
+                        "module_author": author,
+                        "module_dynamic": [
+                            "major": [
+                                "type": "MAJOR_TYPE_ARCHIVE",
+                                "archive": [
+                                    "bvid": "BV17x411w7KC",
+                                    "title": "\(label) · 稿件 \(n)",
+                                    "duration_text": "1:02"
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            }
+            return [
+                "id_str": "fixture-forward-\(mid ?? 0)-\(n)",
+                "type": "DYNAMIC_TYPE_FORWARD",
+                "modules": [
+                    "module_author": author,
+                    "module_dynamic": ["desc": ["text": "转发动态 \(n)"]]
+                ],
+                "orig": [
+                    "id_str": "fixture-orig-\(mid ?? 0)-\(n)",
+                    "type": "DYNAMIC_TYPE_WORD",
+                    "modules": [
+                        "module_author": ["mid": 999, "name": "原作者"],
+                        "module_dynamic": ["desc": ["text": "原动态内容 \(n)"]]
+                    ]
+                ]
+            ]
+        }
+        let json: [String: Any] = ["items": items, "has_more": false, "offset": ""]
+        let data = (try? JSONSerialization.data(withJSONObject: json)) ?? Data("{}".utf8)
+        return (try? JSONDecoder.bili.decode(DynamicFeedData.self, from: data))
+            ?? (try! JSONDecoder.bili.decode(DynamicFeedData.self, from: Data("{}".utf8)))
+    }
 }
 #endif

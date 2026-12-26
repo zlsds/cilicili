@@ -2,22 +2,7 @@ import os
 import SwiftUI
 import UIKit
 
-enum AppManualFontSize: Int, CaseIterable, Identifiable {
-    case extraSmall, small, medium, standard, large, extraLarge, extraExtraLarge, accessibility
-    static let defaultValue: AppManualFontSize = .standard
-    var id: Int { rawValue }
-    var title: String {
-        switch self {
-        case .extraSmall: "最小"
-        case .small: "较小"
-        case .medium: "小"
-        case .standard: "标准"
-        case .large: "大"
-        case .extraLarge: "较大"
-        case .extraExtraLarge: "特大"
-        case .accessibility: "辅助大字"
-        }
-    }
+extension AppManualFontSize {
     var contentSizeCategory: UIContentSizeCategory {
         switch self {
         case .extraSmall: .extraSmall
@@ -32,105 +17,98 @@ enum AppManualFontSize: Int, CaseIterable, Identifiable {
     }
 }
 
-enum AppTypography {
-    enum Role: String, Hashable {
-        case pageTitle, navigationTitle, sectionTitle, videoDetailTitle, feedVideoTitle, compactVideoTitle
-        case homeCardTitle, homeSingleTitle, dynamicBody, author, compactAuthor, homeCardAuthor, homeCardMeta
-        case commentAuthor, commentPreviewAuthor, commentBody, commentMeta, videoDetailMetaAuthor, videoDetailBody
-        case videoDetailEntryValue, relatedVideoTitle, metadata, tertiaryMetadata, action, badge, liveRoomTitle
-        case liveChatName, liveChatBody, messageName, messagePreview, messageBody, settingsRow, settingsSubtitle
-        case diagnostic
-        var pointSize: CGFloat {
-            switch self {
-            case .pageTitle: 34
-            case .navigationTitle, .sectionTitle, .videoDetailTitle, .dynamicBody, .messageBody: 17
-            case .liveRoomTitle, .messageName, .settingsRow, .homeSingleTitle: 16
-            case .feedVideoTitle, .author, .commentBody: 15
-            case .compactVideoTitle, .homeCardTitle, .commentAuthor, .liveChatBody, .messagePreview, .videoDetailBody,
-                .videoDetailEntryValue, .relatedVideoTitle:
-                14
-            case .liveChatName, .homeCardAuthor, .settingsSubtitle, .commentPreviewAuthor, .videoDetailMetaAuthor: 13
-            case .compactAuthor, .metadata, .homeCardMeta, .commentMeta, .action, .diagnostic: 12
-            case .tertiaryMetadata, .badge: 11
-            }
-        }
-        var design: Design { self == .diagnostic ? .monospaced : .default }
-        var nativeTextStyle: Font.TextStyle {
-            switch self {
-            case .pageTitle: .largeTitle
-            case .videoDetailTitle, .navigationTitle, .sectionTitle, .feedVideoTitle, .homeSingleTitle, .liveRoomTitle,
-                .messageName:
-                .headline
-            case .compactVideoTitle, .homeCardTitle, .commentAuthor, .commentBody, .liveChatBody, .messagePreview,
-                .videoDetailBody, .videoDetailEntryValue, .relatedVideoTitle, .author, .action:
-                .subheadline
-            case .dynamicBody, .messageBody, .settingsRow: .body
-            case .compactAuthor, .homeCardAuthor, .liveChatName, .videoDetailMetaAuthor, .metadata,
-                .commentPreviewAuthor, .settingsSubtitle:
-                .footnote
-            case .commentMeta, .homeCardMeta, .tertiaryMetadata, .diagnostic: .caption
-            case .badge: .caption2
-            }
-        }
-        var nativeUITextStyle: UIFont.TextStyle {
-            switch self {
-            case .pageTitle: .largeTitle
-            case .videoDetailTitle, .navigationTitle, .sectionTitle, .feedVideoTitle, .homeSingleTitle, .liveRoomTitle,
-                .messageName:
-                .headline
-            case .compactVideoTitle, .homeCardTitle, .commentAuthor, .commentBody, .liveChatBody, .messagePreview,
-                .videoDetailBody, .videoDetailEntryValue, .relatedVideoTitle, .author, .action:
-                .subheadline
-            case .dynamicBody, .messageBody, .settingsRow: .body
-            case .compactAuthor, .homeCardAuthor, .liveChatName, .videoDetailMetaAuthor, .metadata,
-                .commentPreviewAuthor, .settingsSubtitle:
-                .footnote
-            case .commentMeta, .homeCardMeta, .tertiaryMetadata, .diagnostic: .caption1
-            case .badge: .caption2
-            }
-        }
-        var nativeWeight: Weight? {
-            switch self {
-            case .pageTitle: .bold
-            case .videoDetailTitle, .compactVideoTitle, .homeCardTitle, .homeSingleTitle, .commentAuthor, .badge,
-                .videoDetailMetaAuthor:
-                .semibold
-            case .liveChatName, .homeCardAuthor, .commentPreviewAuthor, .videoDetailEntryValue, .relatedVideoTitle:
-                .medium
-            default: nil
-            }
-        }
-        var usesScaledCustomBase: Bool {
-            switch self {
-            case .commentAuthor, .videoDetailBody, .videoDetailEntryValue, .relatedVideoTitle, .homeCardTitle,
-                .homeSingleTitle, .homeCardAuthor, .homeCardMeta:
-                true
-            default: false
-            }
-        }
-        func nativeFont() -> Font {
-            if let nativeWeight {
-                return .system(nativeTextStyle, design: design.swiftUIDesign, weight: nativeWeight.swiftUIWeight)
-            }
-            return .system(nativeTextStyle, design: design.swiftUIDesign)
-        }
-        func uiFont(contentSizeCategory: UIContentSizeCategory) -> UIFont {
-            AppTypography.uiFontCache.font(for: self, contentSizeCategory: contentSizeCategory) {
-                let traits = UITraitCollection(preferredContentSizeCategory: contentSizeCategory)
-                if usesScaledCustomBase {
-                    let baseFont = UIFont.systemFont(ofSize: pointSize, weight: (nativeWeight ?? .regular).uiKitWeight)
-                    return UIFontMetrics(forTextStyle: nativeUITextStyle).scaledFont(for: baseFont, compatibleWith: traits)
-                }
-                let preferred = UIFont.preferredFont(forTextStyle: nativeUITextStyle, compatibleWith: traits)
-                let weighted =
-                    nativeWeight.map { UIFont.systemFont(ofSize: preferred.pointSize, weight: $0.uiKitWeight) } ?? preferred
-                guard let design = design.uiKitDesign, let descriptor = weighted.fontDescriptor.withDesign(design) else {
-                    return weighted
-                }
-                return UIFont(descriptor: descriptor, size: preferred.pointSize)
-            }
+extension AppTypography.Role {
+    var pointSize: CGFloat {
+        switch self {
+        case .pageTitle: 34
+        case .navigationTitle, .sectionTitle, .videoDetailTitle, .dynamicBody, .messageBody, .body: 17
+        case .liveRoomTitle, .messageName, .settingsRow, .homeSingleTitle: 16
+        case .feedVideoTitle, .author, .commentBody, .cardTitle: 15
+        case .compactVideoTitle, .homeCardTitle, .commentAuthor, .liveChatBody, .messagePreview, .videoDetailBody,
+            .videoDetailEntryValue, .relatedVideoTitle:
+            14
+        case .liveChatName, .homeCardAuthor, .settingsSubtitle, .commentPreviewAuthor, .videoDetailMetaAuthor, .time: 13
+        case .compactAuthor, .metadata, .homeCardMeta, .commentMeta, .action, .diagnostic: 12
+        case .tertiaryMetadata, .badge: 11
         }
     }
+    var design: AppTypography.Design { self == .diagnostic ? .monospaced : .default }
+    var nativeTextStyle: Font.TextStyle {
+        switch self {
+        case .pageTitle: .largeTitle
+        case .videoDetailTitle, .navigationTitle, .sectionTitle, .feedVideoTitle, .homeSingleTitle, .liveRoomTitle,
+            .messageName:
+            .headline
+        case .compactVideoTitle, .homeCardTitle, .commentAuthor, .commentBody, .liveChatBody, .messagePreview,
+            .videoDetailBody, .videoDetailEntryValue, .relatedVideoTitle, .author, .action, .cardTitle:
+            .subheadline
+        case .dynamicBody, .messageBody, .settingsRow, .body: .body
+        case .compactAuthor, .homeCardAuthor, .liveChatName, .videoDetailMetaAuthor, .metadata,
+            .commentPreviewAuthor, .settingsSubtitle:
+            .footnote
+        case .commentMeta, .homeCardMeta, .tertiaryMetadata, .diagnostic, .time: .caption
+        case .badge: .caption2
+        }
+    }
+    var nativeUITextStyle: UIFont.TextStyle {
+        switch self {
+        case .pageTitle: .largeTitle
+        case .videoDetailTitle, .navigationTitle, .sectionTitle, .feedVideoTitle, .homeSingleTitle, .liveRoomTitle,
+            .messageName:
+            .headline
+        case .compactVideoTitle, .homeCardTitle, .commentAuthor, .commentBody, .liveChatBody, .messagePreview,
+            .videoDetailBody, .videoDetailEntryValue, .relatedVideoTitle, .author, .action, .cardTitle:
+            .subheadline
+        case .dynamicBody, .messageBody, .settingsRow, .body: .body
+        case .compactAuthor, .homeCardAuthor, .liveChatName, .videoDetailMetaAuthor, .metadata,
+            .commentPreviewAuthor, .settingsSubtitle:
+            .footnote
+        case .commentMeta, .homeCardMeta, .tertiaryMetadata, .diagnostic, .time: .caption1
+        case .badge: .caption2
+        }
+    }
+    var nativeWeight: AppTypography.Weight? {
+        switch self {
+        case .pageTitle: .bold
+        case .videoDetailTitle, .compactVideoTitle, .homeCardTitle, .homeSingleTitle, .commentAuthor, .badge,
+            .videoDetailMetaAuthor, .cardTitle:
+            .semibold
+        case .liveChatName, .homeCardAuthor, .commentPreviewAuthor, .videoDetailEntryValue, .relatedVideoTitle:
+            .medium
+        default: nil
+        }
+    }
+    var usesScaledCustomBase: Bool {
+        switch self {
+        case .commentAuthor, .videoDetailBody, .videoDetailEntryValue, .relatedVideoTitle, .homeCardTitle,
+            .homeSingleTitle, .homeCardAuthor, .homeCardMeta:
+            true
+        default: false
+        }
+    }
+    func nativeFont() -> Font {
+        if let nativeWeight {
+            return .system(nativeTextStyle, design: design.swiftUIDesign, weight: nativeWeight.swiftUIWeight)
+        }
+        return .system(nativeTextStyle, design: design.swiftUIDesign)
+    }
+    func uiFont(contentSizeCategory: UIContentSizeCategory) -> UIFont {
+        Self.uiFontCache.font(for: self, contentSizeCategory: contentSizeCategory) {
+            let traits = UITraitCollection(preferredContentSizeCategory: contentSizeCategory)
+            if usesScaledCustomBase {
+                let baseFont = UIFont.systemFont(ofSize: pointSize, weight: (nativeWeight ?? .regular).uiKitWeight)
+                return UIFontMetrics(forTextStyle: nativeUITextStyle).scaledFont(for: baseFont, compatibleWith: traits)
+            }
+            let preferred = UIFont.preferredFont(forTextStyle: nativeUITextStyle, compatibleWith: traits)
+            let weighted =
+                nativeWeight.map { UIFont.systemFont(ofSize: preferred.pointSize, weight: $0.uiKitWeight) } ?? preferred
+            guard let design = design.uiKitDesign, let descriptor = weighted.fontDescriptor.withDesign(design) else {
+                return weighted
+            }
+            return UIFont(descriptor: descriptor, size: preferred.pointSize)
+        }
+    }
+
     nonisolated private final class UIFontCache: @unchecked Sendable {
         private struct CacheKey: Hashable, Sendable {
             let roleRawValue: String
@@ -155,7 +133,7 @@ enum AppTypography {
             let center = NotificationCenter.default
             for observer in observers { center.removeObserver(observer) }
         }
-        func font(for role: Role, contentSizeCategory: UIContentSizeCategory, build: () -> UIFont) -> UIFont {
+        func font(for role: AppTypography.Role, contentSizeCategory: UIContentSizeCategory, build: () -> UIFont) -> UIFont {
             let key = CacheKey(roleRawValue: role.rawValue, categoryRawValue: contentSizeCategory.rawValue)
             if let cached = lock.withLock({ $0[key] }) { return cached }
             let computed = build()
@@ -170,6 +148,9 @@ enum AppTypography {
         }
     }
     nonisolated private static let uiFontCache = UIFontCache()
+}
+
+extension AppTypography {
     enum Weight: Equatable {
         case regular, medium, semibold, bold
         var swiftUIWeight: Font.Weight {

@@ -72,6 +72,7 @@ extension EnvironmentValues {
 struct PlayerChapterMarks: View {
     let stops: [Double]
     var isHairline = false
+    var usesMonochromeHighContrast = false
     var body: some View {
         if !stops.isEmpty {
             GeometryReader { proxy in
@@ -85,7 +86,10 @@ struct PlayerChapterMarks: View {
                         previous = x
                     }
                 }
-                if isHairline {
+                if isHairline && usesMonochromeHighContrast {
+                    lines.stroke(.white.opacity(0.58), lineWidth: 2.5)
+                    lines.stroke(.black.opacity(0.84), lineWidth: 1.5)
+                } else if isHairline {
                     lines.stroke(.white.opacity(0.85), lineWidth: 1.5)
                 } else {
                     lines.stroke(.white.opacity(0.55), lineWidth: 3)

@@ -2965,17 +2965,6 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
 // MARK: - MPVPlayerRenderingEngine
 
-nonisolated enum MPVEndFileErrorCode {
-    static let nomem: Int32 = -2
-    static let loadingFailed: Int32 = -13
-    static let aoInitFailed: Int32 = -14
-    static let voInitFailed: Int32 = -15
-    static let nothingToPlay: Int32 = -16
-    static let unknownFormat: Int32 = -17
-    static let unsupported: Int32 = -18
-    static let generic: Int32 = -20
-}
-
 // Timings use monotonic CACurrentMediaTime() on event delivery; fileLoaded includes
 // demuxer work, not just network. Unobservable stages emit "unknown" explicitly and
 // engine markers (playbackRestart/timePos) are never reported as display presentation.
@@ -3128,41 +3117,8 @@ nonisolated struct MPVStartupMilestones {
         hasFileLoaded: Bool,
         didReportFirstFrame: Bool
     ) -> HLSBridgeFailureReason {
-        let phase = didReportFirstFrame ? "postFirstFrame" : (hasFileLoaded ? "postFileLoad" : "preFileLoad")
-        switch code {
-        case MPVEndFileErrorCode.aoInitFailed, MPVEndFileErrorCode.voInitFailed:
-            return HLSBridgeFailureReason(
-                layer: .local,
-                category: .unknown,
-                statusCode: nil,
-                urlHost: nil,
-                rangeDescription: nil,
-                underlyingDescription: "mpvError=\(code) kind=outputInit phase=\(phase) \(message)")
-        case MPVEndFileErrorCode.unsupported:
-            return HLSBridgeFailureReason(
-                layer: .local,
-                category: .unknown,
-                statusCode: nil,
-                urlHost: nil,
-                rangeDescription: nil,
-                underlyingDescription: "mpvError=\(code) kind=unsupported phase=\(phase) \(message)")
-        case MPVEndFileErrorCode.loadingFailed where !hasFileLoaded && !didReportFirstFrame:
-            return HLSBridgeFailureReason(
-                layer: .stream,
-                category: .openFailureUnknownTrack,
-                statusCode: nil,
-                urlHost: nil,
-                rangeDescription: nil,
-                underlyingDescription: "mpvError=\(code) phase=preFileLoad \(message)")
-        default:
-            return HLSBridgeFailureReason(
-                layer: .stream,
-                category: .unknown,
-                statusCode: nil,
-                urlHost: nil,
-                rangeDescription: nil,
-                underlyingDescription: "mpvError=\(code) phase=\(phase) \(message)")
-        }
+        MPVEndFileErrorCode.classifyEndFileError(
+            code: code, message: message, hasFileLoaded: hasFileLoaded, didReportFirstFrame: didReportFirstFrame)
     }
 
     private let audioSession: PlaybackAudioSession

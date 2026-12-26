@@ -6,14 +6,6 @@ import OSLog
 import SwiftUI
 import UIKit
 
-struct PlayerVideoRenditionSource: Equatable, Sendable {
-    let quality: Int
-    let title: String
-    let videoURL: URL
-    let videoStream: DASHStream
-    let dynamicRange: BiliVideoDynamicRange
-}
-
 enum PlayerPlaybackContentMode: String, Equatable, Sendable {
     case video, audioOnly
     var diagnosticTitle: String { self == .video ? "视频" : "听视频" }

@@ -158,7 +158,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var appearanceMode: AppAppearanceMode = .system
     @Published private(set) var appIconStyle: AppIconStyle = .defaultStyle
     @Published private(set) var appTintColorHex: String = defaultAppTintColorHex
-    @Published private(set) var followsSystemFontSize = true
+    @Published private(set) var followsSystemFontSize = AppTypography.Preference.followsSystemByDefault
     @Published private(set) var manualFontSize: AppManualFontSize = .defaultValue
     @Published private(set) var defaultPlaybackRate = 1.0
     @Published private(set) var playbackHistorySyncThresholdSeconds = defaultPlaybackHistorySyncThresholdSeconds
@@ -368,8 +368,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let appIconStyleKey = "cc.bili.appearance.appIconStyle.v1"
     private static let legacyAppIconPreferenceKey = "cc.bili.appearance.appIconPreference.v1"
     private static let appTintColorHexKey = "cc.bili.appearance.tintColorHex.v1"
-    private static let followsSystemFontSizeKey = "cc.bili.appearance.followsSystemFontSize.v1"
-    private static let manualFontSizeKey = "cc.bili.appearance.manualFontSize.v1"
+    private static let followsSystemFontSizeKey = AppTypography.Preference.followsSystemFontSizeKey
+    private static let manualFontSizeKey = AppTypography.Preference.manualFontSizeKey
     private static let appTintColorDefaultMigrationKey = "cc.bili.appearance.tintColorDefaultPinkMigration.v1"
     private static let appTintColorDefaultToneMigrationKey = "cc.bili.appearance.tintColorDefaultToneMigration.v2"
     private static let appTintColorPreviousDefaultMigrationKey = "cc.bili.appearance.tintColorPreviousDefaultMigration.v3"
@@ -792,7 +792,8 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         {
             userDefaults.set("system", forKey: Self.legacyAppIconPreferenceKey)
         }
-        followsSystemFontSize = readBool(Self.followsSystemFontSizeKey, default: true)
+        followsSystemFontSize = readBool(
+            Self.followsSystemFontSizeKey, default: AppTypography.Preference.followsSystemByDefault)
         manualFontSize = (userDefaults.object(forKey: Self.manualFontSizeKey) as? Int)
             .flatMap(AppManualFontSize.init(rawValue:)) ?? .defaultValue
         appTintColorHex = AppThemeTintColor.normalizedHex(userDefaults.string(forKey: Self.appTintColorHexKey))

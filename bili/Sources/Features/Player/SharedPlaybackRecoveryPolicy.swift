@@ -1,0 +1,384 @@
+import Foundation
+
+nonisolated enum VideoDetailPlaybackRecoveryFailureSource: String, Sendable { case playerCallback, errorObserver, appResume }
+
+nonisolated enum VideoDetailPlaybackRecoveryIgnoreReason: String, Sendable, Equatable {
+    case navigationInvalidated, navigationInterrupted, staleVariant, duplicateFailure, cancelled, playURLReloadInFlight
+}
+
+nonisolated enum VideoDetailPlaybackRecoveryAction: Sendable, Equatable {
+    case ignore(VideoDetailPlaybackRecoveryIgnoreReason)
+    case reloadPlayURL, switchVariant, exhausted
+}
+
+nonisolated struct VideoDetailPlaybackRecoveryInput: Sendable, Equatable {
+    let source: VideoDetailPlaybackRecoveryFailureSource
+    let message: String
+    let reason: HLSBridgeFailureReason?
+    let failedVariantID: String
+    let selectedVariantID: String?
+    let hasFallbackVariant, playURLIsLoading: Bool
+    let recoveryAttemptCount, maxRecoveryReloadAttempts: Int
+    let isPlaybackInvalidatedForNavigation, hasPendingNavigationInterruption: Bool
+}
+
+nonisolated struct VideoDetailPlaybackRecoveryDecision: Sendable, Equatable {
+    let action: VideoDetailPlaybackRecoveryAction
+    let shouldMarkFailedVariant, shouldRefreshCDN: Bool
+    var shouldHandleFailure: Bool {
+        if case .ignore = action { return false }
+        return true
+    }
+}
+
+nonisolated struct PlaybackSourceContextScope: Equatable, Hashable, Sendable {
+    let accountScope: String
+    let networkGeneration: UInt64
+    var probeConfiguration: String? = nil
+}
+
+nonisolated struct SameRepresentationRouteRetryBudget: Sendable, Equatable {
+    struct Key: Hashable, Sendable {
+        let videoID: String
+        let cid: Int
+        let accountScope: String
+        let networkGeneration: UInt64
+    }
+
+    private static let maxEntries = 64
+    private var insertionOrder: [Key] = []
+    private var spentKeys = Set<Key>()
+
+    func hasSpent(for key: Key) -> Bool {
+        spentKeys.contains(key)
+    }
+
+    mutating func markSpent(for key: Key) {
+        guard spentKeys.insert(key).inserted else { return }
+        insertionOrder.append(key)
+        if insertionOrder.count > Self.maxEntries {
+            let evicted = insertionOrder.removeFirst()
+            spentKeys.remove(evicted)
+        }
+    }
+
+    mutating func resetForExplicitUserChange() {
+        spentKeys.removeAll()
+        insertionOrder.removeAll()
+    }
+}
+
+/// Strictly chain-scoped exact failed video attempt URL memory shared across
+/// automatic MPV `sameRepRouteRetry` reprepare and `relayDirectSkip`.
+/// Never shared globally and never applied as a blanket host penalty across audio/video.
+nonisolated struct MPVChainFailedVideoURLMemory: Equatable, Sendable {
+    struct Key: Hashable, Sendable {
+        let bvid: String
+        let cid: Int
+        let representationID: String
+        let accountScope: String
+        let networkGeneration: UInt64
+
+        static func make(
+            bvid: String,
+            cid: Int,
+            videoStream: DASHStream?,
+            accountScope: String,
+            networkGeneration: UInt64
+        ) -> Self {
+            Self(
+                bvid: bvid,
+                cid: cid,
+                representationID: MPVChainFailedVideoURLMemory.representationID(for: videoStream),
+                accountScope: accountScope,
+                networkGeneration: networkGeneration)
+        }
+    }
+
+    static func representationID(for videoStream: DASHStream?) -> String {
+        guard let stream = videoStream else { return "none" }
+        return [
+            "id=\(stream.id.map(String.init) ?? "-")",
+            "codecs=\(stream.codecs ?? "-")",
+            "codecid=\(stream.codecid.map(String.init) ?? "-")",
+            "bw=\(stream.bandwidth.map(String.init) ?? "-")",
+            "size=\(stream.width.map(String.init) ?? "-")x\(stream.height.map(String.init) ?? "-")",
+            "fps=\(stream.frameRate ?? "-")",
+        ].joined(separator: ";")
+    }
+
+    private(set) var key: Key?
+    private(set) var failedURLs: Set<URL> = []
+
+    func urls(for requestedKey: Key) -> Set<URL> {
+        guard key == requestedKey else { return [] }
+        return failedURLs
+    }
+
+    mutating func record(_ urls: Set<URL>, for requestedKey: Key) {
+        guard !urls.isEmpty else { return }
+        if key != requestedKey {
+            key = requestedKey
+            failedURLs = urls
+        } else {
+            failedURLs.formUnion(urls)
+        }
+    }
+
+    mutating func validate(against activeKey: Key?) {
+        guard activeKey != key else { return }
+        key = nil
+        failedURLs.removeAll(keepingCapacity: false)
+    }
+
+    mutating func clear() {
+        key = nil
+        failedURLs.removeAll(keepingCapacity: false)
+    }
+}
+
+nonisolated enum SameRepresentationRouteCandidateSelector {
+    static func selectAlternateVariant(
+        for failedVariant: PlayVariant,
+        usesAutomaticCDNSelection: Bool,
+        excludedURLs: Set<URL> = [],
+        rankCandidates: ([URL]) -> [URL] = { $0 }
+    ) -> PlayVariant? {
+        guard usesAutomaticCDNSelection,
+              !failedVariant.isProgressiveFastStart,
+              let videoStream = failedVariant.videoStream,
+              let failedURL = failedVariant.videoURL
+        else { return nil }
+
+        let declared = ([URL(string: videoStream.baseURL)].compactMap { $0 } + videoStream.backupPlayURLs)
+            .removingDuplicates()
+        let eligible = declared.filter { candidate in
+            candidate != failedURL && !excludedURLs.contains(candidate) && DASHAudioRecovery.accepts(candidate)
+        }
+        guard !eligible.isEmpty else { return nil }
+
+        let ranked = rankCandidates(eligible).filter { eligible.contains($0) }.removingDuplicates()
+        let ordered = ranked.isEmpty ? eligible : (ranked + eligible).removingDuplicates()
+        let clean = ordered.filter { !$0.isPCDNOrMCDNURL }
+        let pcdn = ordered.filter(\.isPCDNOrMCDNURL)
+        let failedHost = failedURL.host?.lowercased()
+        guard let chosenURL = clean.first(where: { $0.host?.lowercased() != failedHost })
+            ?? clean.first
+            ?? pcdn.first(where: { $0.host?.lowercased() != failedHost })
+            ?? pcdn.first
+        else {
+            return nil
+        }
+
+        return PlayVariant(
+            quality: failedVariant.quality,
+            title: failedVariant.title,
+            videoURL: chosenURL,
+            audioURL: failedVariant.audioURL,
+            videoStream: videoStream,
+            audioStream: failedVariant.audioStream,
+            codec: failedVariant.codec,
+            resolution: failedVariant.resolution,
+            frameRate: failedVariant.frameRate,
+            bandwidth: failedVariant.bandwidth,
+            isHDR: failedVariant.isHDR,
+            badge: failedVariant.badge,
+            dynamicRangeOverride: failedVariant.dynamicRangeOverride)
+    }
+
+    static func rankByReadOnlyHealth(
+        _ candidates: [URL],
+        healthSummary: (String?) -> PlaybackCDNRouteHealthSummary
+    ) -> [URL] {
+        guard candidates.count > 1 else { return candidates }
+        let indexed = candidates.enumerated().map {
+            (offset: $0.offset, url: $0.element, summary: healthSummary($0.element.host))
+        }
+        return indexed.sorted { lhs, rhs in
+            let lhsDegraded = lhs.summary.isDegraded
+            let rhsDegraded = rhs.summary.isDegraded
+            if lhsDegraded != rhsDegraded { return !lhsDegraded }
+            let lhsTrusted = lhs.summary.isTrustedCandidate && !lhsDegraded
+            let rhsTrusted = rhs.summary.isTrustedCandidate && !rhsDegraded
+            if lhsTrusted != rhsTrusted { return lhsTrusted }
+            if lhsTrusted && rhsTrusted, abs(lhs.summary.score - rhs.summary.score) > 0.01 {
+                return lhs.summary.score < rhs.summary.score
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.url)
+    }
+}
+
+nonisolated struct VideoDetailPlaybackRecoveryCoordinator: Sendable, Equatable {
+    private struct FailureSignature: Hashable, Sendable {
+        let selectedVariantID: String?
+        let failedVariantID: String
+        let recoveryAttemptCount: Int
+        let reasonKey: String
+        init(_ input: VideoDetailPlaybackRecoveryInput) {
+            selectedVariantID = input.selectedVariantID
+            failedVariantID = input.failedVariantID
+            recoveryAttemptCount = input.recoveryAttemptCount
+            if let reason = input.reason {
+                reasonKey = [
+                    reason.category.rawValue, reason.layer.rawValue, reason.statusCode.map(String.init) ?? "-",
+                ].joined(separator: ":")
+            } else {
+                let normalized = input.message.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                reasonKey = "message:\(normalized.prefix(96))"
+            }
+        }
+    }
+    private var handledFailureSignatures = Set<FailureSignature>()
+    mutating func reset() { handledFailureSignatures.removeAll() }
+    mutating func receiveFailure(_ input: VideoDetailPlaybackRecoveryInput) -> VideoDetailPlaybackRecoveryDecision {
+        if input.isPlaybackInvalidatedForNavigation { return ignored(.navigationInvalidated) }
+        if input.hasPendingNavigationInterruption { return ignored(.navigationInterrupted) }
+        if input.selectedVariantID != input.failedVariantID { return ignored(.staleVariant) }
+        if let audioDecision = Self.externalAudioRecoveryDecision(
+            message: input.message, reason: input.reason, failedVariantID: input.failedVariantID,
+            selectedVariantID: input.selectedVariantID,
+            isPlaybackInvalidatedForNavigation: input.isPlaybackInvalidatedForNavigation,
+            canRequestBoundedPlayURLRefresh: false)
+        {
+            return audioDecision
+        }
+        if input.reason?.category == .cancelled { return ignored(.cancelled) }
+        guard handledFailureSignatures.insert(FailureSignature(input)).inserted else {
+            return ignored(.duplicateFailure)
+        }
+        let shouldRefreshCDN = Self.shouldRefreshCDN(for: input.reason)
+        let canReloadPlayURL = input.recoveryAttemptCount < input.maxRecoveryReloadAttempts && !input.playURLIsLoading
+        let prefersReload = Self.prefersPlayURLReload(message: input.message, reason: input.reason)
+        let requiresReload = Self.requiresPlayURLReload(input.reason)
+        if prefersReload || requiresReload, input.playURLIsLoading { return ignored(.playURLReloadInFlight) }
+        if prefersReload || requiresReload, canReloadPlayURL {
+            return handled(.reloadPlayURL, shouldRefreshCDN: shouldRefreshCDN)
+        }
+        if Self.shouldRetrySameVariantOnAlternateCDN(input.reason), input.recoveryAttemptCount == 0, canReloadPlayURL {
+            return handled(.reloadPlayURL, shouldRefreshCDN: shouldRefreshCDN)
+        }
+        if input.hasFallbackVariant { return handled(.switchVariant, shouldRefreshCDN: shouldRefreshCDN) }
+        return handled(canReloadPlayURL ? .reloadPlayURL : .exhausted, shouldRefreshCDN: shouldRefreshCDN)
+    }
+    /// Call before selecting video fallbacks. A reload still requires a token from the caller's refresh owner.
+    static func externalAudioRecoveryDecision(
+        message: String,
+        reason: HLSBridgeFailureReason?,
+        failedVariantID: String,
+        selectedVariantID: String?,
+        isPlaybackInvalidatedForNavigation: Bool,
+        canRequestBoundedPlayURLRefresh: @autoclosure () -> Bool
+    ) -> VideoDetailPlaybackRecoveryDecision? {
+        guard reason?.category == .externalAudioExhausted
+            || message == DASHAudioRecovery.exhausted
+            || reason?.underlyingDescription == DASHAudioRecovery.exhausted
+        else { return nil }
+
+        let action: VideoDetailPlaybackRecoveryAction
+        if isPlaybackInvalidatedForNavigation {
+            action = .ignore(.navigationInvalidated)
+        } else if selectedVariantID != failedVariantID {
+            action = .ignore(.staleVariant)
+        } else {
+            action = canRequestBoundedPlayURLRefresh() ? .reloadPlayURL : .exhausted
+        }
+        return VideoDetailPlaybackRecoveryDecision(
+            action: action, shouldMarkFailedVariant: false, shouldRefreshCDN: false)
+    }
+    static func shouldRefreshCDN(for reason: HLSBridgeFailureReason?) -> Bool {
+        guard let reason else { return true }
+        guard reason.layer != .local, reason.layer != .avPlayerItem else { return false }
+        return switch reason.category {
+        case .cancelled, .authDenied, .urlExpired, .openFailureUnknownTrack: false
+        default: true
+        }
+    }
+    static func canReuseDeclaredRouteForContext(
+        capturedScope: PlaybackSourceContextScope?,
+        currentScope: PlaybackSourceContextScope
+    ) -> Bool {
+        guard let capturedScope else { return false }
+        return capturedScope == currentScope
+    }
+    static func allowsSameRepresentationRouteRetry(
+        reason: HLSBridgeFailureReason?,
+        hasAttemptedBefore: Bool,
+        usesAutomaticCDNSelection: Bool,
+        isVideoMode: Bool,
+        isOffline: Bool,
+        isLiveStream: Bool,
+        isMPVEngine: Bool,
+        hasPresentedPlayback: Bool
+    ) -> Bool {
+        guard usesAutomaticCDNSelection,
+              !hasAttemptedBefore,
+              isVideoMode,
+              !isOffline,
+              !isLiveStream,
+              isMPVEngine,
+              !hasPresentedPlayback,
+              let reason
+        else { return false }
+        return reason.layer == .stream && reason.category == .openFailureUnknownTrack
+    }
+    static func prefersPlayURLReload(message: String, reason: HLSBridgeFailureReason?) -> Bool {
+        if let category = reason?.category, category == .authDenied || category == .urlExpired { return true }
+        return message.contains("播放地址已过期") || message.contains("重新获取播放地址")
+    }
+    static func requiresPlayURLReload(_ reason: HLSBridgeFailureReason?) -> Bool {
+        guard let category = reason?.category else { return false }
+        return category == .authDenied || category == .urlExpired || category == .rateLimited
+    }
+    private static func shouldRetrySameVariantOnAlternateCDN(_ reason: HLSBridgeFailureReason?) -> Bool {
+        guard let category = reason?.category else { return false }
+        return switch category {
+        case .serverUnavailable, .timeout, .network, .invalidResponse: true
+        default: false
+        }
+    }
+    private func ignored(_ reason: VideoDetailPlaybackRecoveryIgnoreReason) -> VideoDetailPlaybackRecoveryDecision {
+        VideoDetailPlaybackRecoveryDecision(
+            action: .ignore(reason), shouldMarkFailedVariant: false, shouldRefreshCDN: false)
+    }
+    private func handled(_ action: VideoDetailPlaybackRecoveryAction, shouldRefreshCDN: Bool)
+        -> VideoDetailPlaybackRecoveryDecision
+    {
+        VideoDetailPlaybackRecoveryDecision(
+            action: action, shouldMarkFailedVariant: true, shouldRefreshCDN: shouldRefreshCDN)
+    }
+}
+
+nonisolated enum PlaybackFallbackVariantSelector {
+    static func selectAlternateVariant(
+        for failedVariant: PlayVariant,
+        failedVariantIDs: Set<String>,
+        sortedVariants: () -> [PlayVariant]
+    ) -> PlayVariant? {
+        if failedVariant.dynamicRange.isHDR {
+            let sdrCandidates = sortedVariants().filter {
+                $0.isPlayable && $0.id != failedVariant.id && !failedVariantIDs.contains($0.id)
+                    && $0.dynamicRange == .sdr && !$0.isProgressiveFastStart
+            }
+            for quality in [116, 112, 80, 120, 74, 64, 32] {
+                if let variant = sdrCandidates.first(where: { $0.quality == quality }) { return variant }
+            }
+            if let fallback = sdrCandidates.first
+                ?? sortedVariants().first(where: {
+                    $0.isPlayable && $0.id != failedVariant.id && $0.dynamicRange == .sdr
+                })
+            {
+                return fallback
+            }
+        }
+        let candidates = sortedVariants().filter {
+            $0.isPlayable && $0.id != failedVariant.id && !failedVariantIDs.contains($0.id)
+        }
+        guard !candidates.isEmpty else { return nil }
+        let lowerOrEqual = candidates.filter { $0.quality <= failedVariant.quality }
+        return lowerOrEqual.first { !$0.isProgressiveFastStart } ?? lowerOrEqual.first ?? candidates.first {
+            !$0.isProgressiveFastStart
+        } ?? candidates.first
+    }
+}

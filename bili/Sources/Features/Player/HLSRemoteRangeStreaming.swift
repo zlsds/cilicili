@@ -4,67 +4,6 @@ import Network
 import QuartzCore
 import os
 
-nonisolated enum HLSBridgeRemoteFailureCategory: String, Sendable {
-    case authDenied, urlExpired, rangeUnsupported, rateLimited, serverUnavailable, timeout, network
-    case invalidResponse, codecUnsupported, hardwareDecodeRejected, decoderFailed, terminalStall, cancelled
-    case externalAudioExhausted, openFailureUnknownTrack, unknown
-}
-
-nonisolated struct HLSBridgeFailureReason: Sendable, Equatable {
-    enum Layer: String, Sendable { case remoteRange, proxy, stream, avPlayerItem, local }
-    let layer: Layer
-    let category: HLSBridgeRemoteFailureCategory
-    let statusCode: Int?
-    let urlHost, rangeDescription, underlyingDescription: String?
-    var playbackMessage: String { HLSBridgeRemoteFailure.userMessage(for: category) }
-    var allowsSameSourceRecovery: Bool {
-        switch category {
-        case .authDenied, .urlExpired, .rangeUnsupported, .rateLimited, .codecUnsupported, .hardwareDecodeRejected,
-            .decoderFailed, .externalAudioExhausted, .cancelled:
-            false
-        case .serverUnavailable, .timeout, .network, .invalidResponse, .terminalStall, .openFailureUnknownTrack,
-            .unknown:
-            true
-        }
-    }
-    var shouldFailPlaybackImmediately: Bool { category != .cancelled && !allowsSameSourceRecovery }
-    var isRecoverableByRebuild: Bool {
-        switch category {
-        case .cancelled, .authDenied, .urlExpired, .rateLimited, .externalAudioExhausted: false
-        default: true
-        }
-    }
-    var shouldRecordSourceFailure: Bool {
-        switch layer {
-        case .remoteRange, .proxy, .stream:
-            category != .cancelled && category != .openFailureUnknownTrack
-                && category != .externalAudioExhausted
-                && !(layer == .stream && category == .unknown)
-        case .avPlayerItem, .local: false
-        }
-    }
-    var sourceAvoidanceReason: String { "\(category.rawValue)\(statusCode.map { "-\($0)" } ?? "")" }
-    var sourceAvoidancePenaltyMultiplier: Int {
-        switch category {
-        case .authDenied, .urlExpired, .rateLimited: 3
-        case .rangeUnsupported, .serverUnavailable: 2
-        case .cancelled, .openFailureUnknownTrack, .externalAudioExhausted: 0
-        default: 1
-        }
-    }
-    var proxyHTTPStatus: (statusCode: Int, reason: String) {
-        switch category {
-        case .authDenied: (403, "Forbidden")
-        case .urlExpired: (410, "Gone")
-        case .rangeUnsupported: (416, "Range Not Satisfiable")
-        case .rateLimited: (429, "Too Many Requests")
-        case .timeout: (504, "Gateway Timeout")
-        case .cancelled: (499, "Client Closed Request")
-        default: (502, "Bad Gateway")
-        }
-    }
-}
-
 typealias HLSRemoteFailureHandler = @MainActor @Sendable (HLSBridgeFailureReason) -> Void
 
 nonisolated struct HLSBridgeRemoteFailure: LocalizedError, Sendable {
@@ -119,7 +58,8 @@ nonisolated struct HLSBridgeRemoteFailure: LocalizedError, Sendable {
         reason(forHTTPStatus: statusCode)?.allowsSameSourceRecovery ?? true
     }
     static func allowsSameSourceRecovery(forPlaybackMessage message: String) -> Bool {
-        ![.urlExpired, .authDenied, .rangeUnsupported, .rateLimited].contains { message.contains(userMessage(for: $0)) }
+        let terminalCategories: [HLSBridgeRemoteFailureCategory] = [.urlExpired, .authDenied, .rangeUnsupported, .rateLimited]
+        return !terminalCategories.contains { message.contains($0.playbackMessage) }
     }
     static func proxyHTTPStatus(for error: Error) -> (statusCode: Int, reason: String) {
         reason(for: error).proxyHTTPStatus
@@ -209,24 +149,6 @@ nonisolated struct HLSBridgeRemoteFailure: LocalizedError, Sendable {
         case .cancelled: .cancelled
         case .timedOut: .timeout
         default: .network
-        }
-    }
-    static func userMessage(for category: HLSBridgeRemoteFailureCategory) -> String {
-        switch category {
-        case .authDenied: "播放鉴权失败，请刷新登录态或重新获取播放地址"
-        case .urlExpired: "播放地址已过期，请重新获取播放地址"
-        case .rangeUnsupported: "当前 CDN 不支持分片 Range 请求，正在切换线路"
-        case .rateLimited: "当前 CDN 请求过于频繁，正在切换线路"
-        case .serverUnavailable: "当前 CDN 临时不可用，正在切换线路"
-        case .timeout: "当前 CDN 响应超时，正在切换线路"
-        case .network: "网络连接中断，正在切换线路"
-        case .invalidResponse: "CDN 返回异常数据，正在切换线路"
-        case .codecUnsupported, .hardwareDecodeRejected, .decoderFailed: "当前视频流暂不支持 AVPlayer 解码，正在切换兼容格式"
-        case .terminalStall: "播放长时间无进展，正在切换播放器"
-        case .cancelled: "播放请求已取消"
-        case .externalAudioExhausted: DASHAudioRecovery.exhausted
-        case .openFailureUnknownTrack: "当前线路打开失败，正在尝试备用线路"
-        case .unknown: PlayerEngineError.unsupportedMedia.localizedDescription
         }
     }
     private static func normalizedHost(_ url: URL?) -> String? {
