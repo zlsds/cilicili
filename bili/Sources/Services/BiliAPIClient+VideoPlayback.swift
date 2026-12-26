@@ -249,66 +249,6 @@ nonisolated struct VideoPlayerSubtitlePayload: Decodable, Sendable, Equatable {
     }
 }
 
-nonisolated enum PlayURLCodecPreference: String, CaseIterable {
-    case av1, hevc, automatic, avc
-    static func primaryPlaybackOrder(requestedQuality: Int?) -> [PlayURLCodecPreference] {
-        playbackOrder(for: VideoCodecPreference.stored(), requestedQuality: requestedQuality)
-    }
-    static func extendedPlaybackOrder(requestedQuality: Int?) -> [PlayURLCodecPreference] {
-        playbackOrder(for: VideoCodecPreference.stored(), requestedQuality: requestedQuality)
-    }
-    private static func playbackOrder(for preference: VideoCodecPreference, requestedQuality: Int?)
-        -> [PlayURLCodecPreference] {
-        if requestedQuality.map({ BiliAPIClient.requiresAutomaticCodecNegotiation(requestedQuality: $0) }) == true {
-            return [.automatic]
-        }
-        let configuredOrder = preference.codecOrder.compactMap { codec -> PlayURLCodecPreference? in
-            switch codec {
-            case .av1: .av1
-            case .hevc: .hevc
-            case .h264: .avc
-            case .unknown: nil
-            }
-        }
-        guard configuredOrder.count > 1 else { return configuredOrder.isEmpty ? [.automatic] : configuredOrder }
-        return configuredOrder.first == .av1 ? [.automatic] + configuredOrder : configuredOrder + [.automatic]
-    }
-    func videoCodecid(requestedQuality: Int) -> String? {
-        guard !BiliAPIClient.requiresAutomaticCodecNegotiation(requestedQuality: requestedQuality) else { return nil }
-        switch self {
-        case .av1: return "13"
-        case .hevc: return "12"
-        case .automatic: return nil
-        case .avc: return "7"
-        }
-    }
-    var stageSuffix: String {
-        switch self {
-        case .av1: "AV1"
-        case .hevc: ""
-        case .automatic: "AutoCodec"
-        case .avc: "AVC"
-        }
-    }
-    func accepts(_ data: PlayURLData) -> Bool {
-        switch self {
-        case .av1: data.dash?.video?.contains(where: \.isAV1VideoCodec) == true
-        case .hevc: data.dash?.video?.contains(where: \.isHEVCVideoCodec) == true
-        case .avc: data.dash?.video?.contains(where: \.isAVCVideoCodec) == true
-        case .automatic: true
-        }
-    }
-    var selectionCodecFamily: VideoCodecFamily? {
-        switch self {
-        case .av1: .av1
-        case .hevc: .hevc
-        case .avc: .h264
-        case .automatic: VideoCodecPreference.stored().codecOrder.first
-        }
-    }
-    var allowsUnavailableQualityFallback: Bool { self != .automatic }
-}
-
 private actor PendingPlayURLRequestStartGate {
     private var isOpen = false
     private var waiters = [CheckedContinuation<Void, Never>]()
@@ -725,18 +665,12 @@ extension BiliAPIClient {
     // MARK: - PGC Playback
     nonisolated func fetchPgcSeasonInfo(seasonID: Int?, epID: Int? = nil,
         priority: Float = URLSessionTask.defaultPriority) async throws -> PgcSeasonInfo {
-        var candidates = [(query: [String: String], referer: String)]()
-        if let epID, epID > 0 {
-            candidates.append((["ep_id": String(epID)], "https://www.bilibili.com/bangumi/play/ep\(epID)"))
-        }
-        if let seasonID, seasonID > 0 {
-            candidates.append((["season_id": String(seasonID)], "https://www.bilibili.com/bangumi/play/ss\(seasonID)"))
-        }
+        let candidates=BiliSharedPGCRequest.seasonCandidates(seasonID:seasonID,epID:epID)
         guard !candidates.isEmpty else { throw BiliAPIError.missingPayload }
         var lastError: Error?
         for candidate in candidates {
             do {
-                return try await getPayload(path: "/pgc/view/web/season", query: candidate.query,
+                return try await getPayload(path: BiliSharedPGCRequest.seasonPath, query: candidate.query,
                     referer: candidate.referer, responseCachePolicy: .detail, priority: priority)
             } catch is CancellationError { throw CancellationError() } catch { lastError = error }
         }
@@ -749,27 +683,17 @@ extension BiliAPIClient {
         let streamSource = context.playbackStreamSourcePreference
         var keys = try await fetchWBIKeys(priority: URLSessionTask.highPriority)
         var didRefreshWBIForRiskControl = false
-        let referer =
-            epID.map { "https://www.bilibili.com/bangumi/play/ep\($0)" }
-            ?? seasonID.map { "https://www.bilibili.com/bangumi/play/ss\($0)" }
-            ?? "https://www.bilibili.com/bangumi/play/"
+        let referer=BiliSharedPGCRequest.referer(seasonID:seasonID,epID:epID)
         var lastError: Error?
         var bestFallbackData: PlayURLData?
         for codecPreference in PlayURLCodecPreference.extendedPlaybackOrder(requestedQuality: requestedQuality) {
             do {
-                var query = ["cid": String(cid), "qn": String(requestedQuality), "fnval": "4048", "fnver": "0",
-                    "fourk": "1", "platform": streamSource.playURLPlatform, "high_quality": "1", "otype": "json",
-                    "try_look": "1", "gaia_source": "pre-load", "isGaiaAvoided": "true", "web_location": "1315873"]
-                if bvid.hasPrefix("BV") { query["bvid"] = bvid }
-                if let seasonID { query["season_id"] = String(seasonID) }
-                if let epID { query["ep_id"] = String(epID) }
-                if let videoCodecid = codecPreference.videoCodecid(requestedQuality: requestedQuality) {
-                    query["video_codecid"] = videoCodecid
-                }
+                let query=BiliSharedPGCRequest.playQuery(bvid:bvid,cid:cid,seasonID:seasonID,epID:epID,
+                    requestedQuality:requestedQuality,platform:streamSource.playURLPlatform,codec:codecPreference)
                 let response: BiliResponse<PgcPlayURLResult>
                 do {
                     let initialResponse: BiliResponse<PgcPlayURLResult> = try await get(
-                        base: baseURL, path: "/pgc/player/web/v2/playurl", query: WBISigner.sign(query, keys: keys),
+                        base: baseURL, path: BiliSharedPGCRequest.playURLPath, query: WBISigner.sign(query, keys: keys),
                         referer: referer, userAgent: userAgent(for: streamSource), cookieHeader: context.cookieHeader,
                         cachePolicy: .reloadIgnoringLocalCacheData, priority: URLSessionTask.highPriority)
                     try initialResponse.checkCode()
@@ -778,23 +702,13 @@ extension BiliAPIClient {
                     didRefreshWBIForRiskControl = true
                     keys = try await refreshWBIKeysAfterRiskControl()
                     let retriedResponse: BiliResponse<PgcPlayURLResult> = try await get(
-                        base: baseURL, path: "/pgc/player/web/v2/playurl", query: WBISigner.sign(query, keys: keys),
+                        base: baseURL, path: BiliSharedPGCRequest.playURLPath, query: WBISigner.sign(query, keys: keys),
                         referer: referer, userAgent: userAgent(for: streamSource), cookieHeader: context.cookieHeader,
                         cachePolicy: .reloadIgnoringLocalCacheData, priority: URLSessionTask.highPriority)
                     try retriedResponse.checkCode()
                     response = retriedResponse
                 }
-                guard let data = response.payload?.videoInfo else { throw BiliAPIError.missingPayload }
-                if let code = data.code, code != 0 { throw BiliAPIError.api(code: code, message: data.message) }
-                if data.playVariants.isEmpty {
-                    if data.hasAnyPlayURLPayload {
-                        throw BiliAPIError.unsupportedHardwarePlayback(
-                            "番剧播放接口已返回地址，但没有可用的 HEVC/AAC 硬解组合（\(data.rawPlayURLSummary)）")
-                    }
-                    throw BiliAPIError.emptyPlayURL
-                }
-                let requestedData = try requireRequestedQualityIfNeeded(data, requestedQuality: requestedQuality)
-                guard codecPreference.accepts(requestedData) else { throw BiliAPIError.emptyPlayURL }
+                let requestedData=try BiliSharedPGCRequest.validatedData(response.payload,codec:codecPreference,requestedQuality:requestedQuality)
                 if Self.shouldContinueCodecFallback(for: requestedData, requestedQuality: requestedQuality,
                     requestedCodecFamily: codecPreference.selectionCodecFamily,
                     allowsUnavailableQualityFallback: codecPreference.allowsUnavailableQualityFallback) {
@@ -930,20 +844,7 @@ extension BiliAPIClient {
     // A QN identifies this rendition; its source FPS is not a claim that it satisfies an exact HFR request.
     nonisolated private static func hasPlayableAdvertisedHFRFallback(in data: PlayURLData, quality: Int,
         codecFamily: VideoCodecFamily? = nil) -> Bool {
-        guard quality == 116 || quality == 74 else { return false }
-        func isRemoteURL(_ url: URL?) -> Bool {
-            guard let url, let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
-                return false
-            }
-            return url.host?.isEmpty == false
-        }
-        return data.playVariants.contains { variant in
-            guard variant.quality == quality, variant.isHardwareDecodingCompatible, isRemoteURL(variant.videoURL),
-                let video = variant.videoStream, video.id == quality,
-                variant.audioStream != nil, isRemoteURL(variant.audioURL)
-            else { return false }
-            return codecFamily == nil || video.videoCodecFamily == codecFamily
-        }
+        SharedPlayURLCodecPolicy.hasPlayableAdvertisedHFRFallback(in:data,quality:quality,codecFamily:codecFamily)
     }
     nonisolated static func canUsePiliPlusCompatibilityResponse(_ data: PlayURLData, requestedQuality: Int) -> Bool {
         data.hasPlayableMediaQuality(requestedQuality) || canUseUnavailablePreferredStartupFallback(
@@ -954,37 +855,17 @@ extension BiliAPIClient {
     }
     nonisolated func preferredStartupCandidate(_ lhs: PlayURLData?, _ rhs: PlayURLData, requestedQuality: Int)
         -> PlayURLData? {
-        guard let rhsQuality = Self.startupCandidateQuality(in: rhs, requestedQuality: requestedQuality) else {
-            return lhs
-        }
-        guard let lhs, let lhsQuality = Self.startupCandidateQuality(in: lhs, requestedQuality: requestedQuality) else {
-            return rhs
-        }
-        return rhsQuality > lhsQuality ? rhs : lhs
+        SharedPlayURLCodecPolicy.preferredStartupCandidate(lhs,rhs,requestedQuality:requestedQuality)
     }
     nonisolated func requireRequestedQualityIfNeeded(_ data: PlayURLData, requestedQuality: Int) throws -> PlayURLData {
-        guard Self.requiresAutomaticCodecNegotiation(requestedQuality: requestedQuality),
-            !data.hasMediaPayloadQuality(requestedQuality)
-        else { return data }
-        throw BiliAPIError.emptyPlayURL
+        try SharedPlayURLCodecPolicy.requireRequestedQualityIfNeeded(data,requestedQuality:requestedQuality)
     }
     nonisolated func shouldTryAlternatePlayURLCodec(after error: Error) -> Bool {
-        guard let biliError = error as? BiliAPIError else { return false }
-        switch biliError {
-        case .emptyPlayURL, .unsupportedHardwarePlayback: return true
-        default: return false
-        }
+        SharedPlayURLCodecPolicy.shouldTryAlternatePlayURLCodec(after:error)
     }
     nonisolated static func hasPlayableDASHMedia(in data: PlayURLData, quality: Int, codecFamily: VideoCodecFamily)
         -> Bool {
-        guard data.dash?.bestAudioStream?.playURL(cdnPreference: .automatic) != nil else { return false }
-        return (data.dash?.video ?? []).contains { stream in
-            guard stream.id == quality, stream.videoCodecFamily == codecFamily,
-                stream.isHardwareDecodingCompatibleVideo, stream.playURL(cdnPreference: .automatic) != nil
-            else { return false }
-            guard [116, 74].contains(quality) else { return true }
-            return DASHStream.numericFrameRate(from: stream.frameRate).map { $0 >= 50 } ?? false
-        }
+        SharedPlayURLCodecPolicy.hasPlayableDASHMedia(in:data,quality:quality,codecFamily:codecFamily)
     }
     nonisolated func shouldAcceptPlayURLData(_ data: PlayURLData, requestedQuality: Int) -> Bool {
         data.hasPlayableMediaQuality(requestedQuality)
@@ -1012,29 +893,15 @@ extension BiliAPIClient {
         )
     }
     nonisolated static func requiresAutomaticCodecNegotiation(requestedQuality: Int) -> Bool {
-        [125, 126, 129].contains(requestedQuality)
+        SharedPlayURLCodecPolicy.requiresAutomaticCodecNegotiation(requestedQuality:requestedQuality)
     }
     nonisolated static func shouldContinueCodecFallback(
         for data: PlayURLData, requestedQuality: Int, requestedCodecFamily: VideoCodecFamily? = nil,
         allowsUnavailableQualityFallback: Bool = false) -> Bool {
-        if data.hasPlayableMediaQuality(requestedQuality) {
-            guard let requestedCodecFamily else { return false }
-            return !hasPlayableDASHMedia(in: data, quality: requestedQuality, codecFamily: requestedCodecFamily)
-        }
-        guard allowsUnavailableQualityFallback, let requestedCodecFamily,
-            data.hasExplicitlyUnavailableQuality(requestedQuality),
-            let fallbackQuality = BiliVideoQuality.supportedQualities.first(where: {
-                $0 < requestedQuality && data.advertisedQualities.contains($0)
-            })
-        else { return true }
-        return !hasPlayableDASHMedia(in: data, quality: fallbackQuality, codecFamily: requestedCodecFamily)
-            && !hasPlayableAdvertisedHFRFallback(in: data, quality: fallbackQuality, codecFamily: requestedCodecFamily)
+        SharedPlayURLCodecPolicy.shouldContinueCodecFallback(for:data,requestedQuality:requestedQuality,requestedCodecFamily:requestedCodecFamily,allowsUnavailableQualityFallback:allowsUnavailableQualityFallback)
     }
     nonisolated static func startupCandidateQuality(in data: PlayURLData, requestedQuality: Int) -> Int? {
-        data.playVariants.filter { variant in
-            variant.isPlayable && variant.quality <= requestedQuality
-                && (variant.quality < requestedQuality || variant.satisfiesPreferredQuality(requestedQuality))
-        }.map(\.quality).max()
+        SharedPlayURLCodecPolicy.startupCandidateQuality(in:data,requestedQuality:requestedQuality)
     }
     nonisolated static func nextLowerVideoQuality(after quality: Int) -> Int? {
         BiliVideoQuality.supportedQualities.first { $0 < quality }
@@ -1895,9 +1762,20 @@ extension BiliAPIClient {
             let selectedQ =
                 selectedData.flatMap { Self.startupCandidateQuality(in: $0, requestedQuality: requestedQuality) }
                 .map(String.init) ?? "-"
-            let budget = (effectiveDeadline ?? PlayableFallbackDeadlineExperiment.fullFallbackGraceNanoseconds) / 1_000_000
+            let budgetText = effectiveDeadline.map { "\($0 / 1_000_000)ms" } ?? "none"
+            let fallbackReason: String
+            switch outcome {
+            case "raceVerifiedFallback":
+                fallbackReason = PlayableFallbackDeadlineExperiment.FallbackReason.verifiedUnavailable.rawValue
+            case "deadlineFallback":
+                fallbackReason = PlayableFallbackDeadlineExperiment.FallbackReason.experimentTimeout.rawValue
+            case "bestFallback":
+                fallbackReason = PlayableFallbackDeadlineExperiment.FallbackReason.automaticCompatibilityFallback.rawValue
+            default:
+                fallbackReason = "none"
+            }
             let msg =
-                "playURLPipeline cid=\(cid) source=\(requestSource.rawValue) target=\(requestedQuality) race=\(raceMs)ms raceQ=\(raceQ) fullFallback=\(fallbackMs) fullFallbackResult=\(fullFallbackStatus) selected=\(selectedQ) outcome=\(outcome) fallbackDeadline=\(effectiveDeadline != nil ? "on" : "off") fallbackDeadlineBudget=\(budget)ms total=\(ms(requestStart, now))ms"
+                "playURLPipeline cid=\(cid) source=\(requestSource.rawValue) target=\(requestedQuality) race=\(raceMs)ms raceQ=\(raceQ) fullFallback=\(fallbackMs) fullFallbackResult=\(fullFallbackStatus) selected=\(selectedQ) outcome=\(outcome) fallbackReason=\(fallbackReason) fallbackDeadline=\(effectiveDeadline != nil ? "on" : "off") fallbackDeadlineBudget=\(budgetText) total=\(ms(requestStart, now))ms"
             Task(priority: .utility) { [self] in await recordStartupSchedulerMessage(msg, bvid: bvid) }
         }
         do {

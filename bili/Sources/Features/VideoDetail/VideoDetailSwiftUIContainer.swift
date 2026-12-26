@@ -3082,6 +3082,17 @@ struct VideoRotationFrameReportFloatingWindow: View {
             guard let self else { return true }
             return self.isRemovedOrLeavingNavigationHierarchy
         }
+        contentController.viewModel.isRouteVisibleForPlaybackReturn = { [weak self] in
+            guard let self, self.isViewActive, self.viewIfLoaded?.window != nil else { return false }
+            if let navigationController = self.navigationController,
+                let destination = self.resolveDestinationHostingController(in: navigationController) {
+                return navigationController.topViewController === destination
+            }
+            // Modal/standalone hosts need not have a UINavigationController.
+            return self.navigationController == nil
+                ? !self.isMovingFromParent && !self.isBeingDismissed
+                : !self.isRemovedOrLeavingNavigationHierarchy
+        }
         contentController.viewModel.playerWindowFrameProvider = { [weak self] in
             guard let self else { return (nil, nil) }
             let window = self.view.window
@@ -3156,6 +3167,11 @@ struct VideoRotationFrameReportFloatingWindow: View {
         }
         didRegisterNavigationStopCompletion = false
         contentController.viewModel.clearExitingVideoDetailRoute()
+        let returningViewModel = contentController.viewModel
+        let returnGeneration = returningViewModel.navigationLifecycleGeneration
+        Task { @MainActor [weak returningViewModel] in
+            await returningViewModel?.resumePlaybackAfterCoveredNavigationIfNeeded(expectedGeneration: returnGeneration)
+        }
         contentController.contentModel.syncSurfacePlayerBindingIfNeeded()
         reassertPortraitFeedPresentationIfNeeded()
         rotationCoordinator.activate(
@@ -3314,11 +3330,13 @@ struct VideoRotationFrameReportFloatingWindow: View {
     ) {
         guard !didRegisterNavigationStopCompletion else { return }
         didRegisterNavigationStopCompletion = true
+        let navigationGeneration = contentController.viewModel.navigationLifecycleGeneration
         let attemptHandoff: () -> Bool = { [weak self] in
             guard let self else { return false }
             let viewModel = self.contentController.viewModel
-            guard isLeavingHierarchy || self.isRemovedOrLeavingNavigationHierarchy else { return false }
-            viewModel.markExitingVideoDetailRoute()
+            guard viewModel.navigationLifecycleGeneration == navigationGeneration,
+                isLeavingHierarchy || self.isRemovedOrLeavingNavigationHierarchy else { return false }
+            viewModel.markExitingVideoDetailRoute(expectedGeneration: navigationGeneration)
             let currentWindow = self.view.window ?? preferredWindow
             let liveFrameInWindow =
                 (self.view.window != nil ? self.convertedPlayerFrame(in: currentWindow) : nil) ?? preferredFrameInWindow
@@ -3331,7 +3349,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             let viewModel = self.contentController.viewModel
             _ = Task { @MainActor in
                 await Task.yield()
-                viewModel.finishPlaybackStopAfterNavigationTransition()
+                viewModel.finishPlaybackStopAfterNavigationTransition(expectedGeneration: navigationGeneration)
             }
         }
         guard let transitionCoordinator else {
@@ -3340,10 +3358,11 @@ struct VideoRotationFrameReportFloatingWindow: View {
         }
         if transitionCoordinator.isInteractive {
             transitionCoordinator.notifyWhenInteractionChanges { [weak self] context in
-                if context.isCancelled {
-                    self?.didRegisterNavigationStopCompletion = false
-                    self?.contentController.viewModel.clearExitingVideoDetailRoute()
-                    self?.contentController.contentModel.syncSurfacePlayerBindingIfNeeded()
+                if context.isCancelled, let self,
+                    self.contentController.viewModel.navigationLifecycleGeneration == navigationGeneration {
+                    self.didRegisterNavigationStopCompletion = false
+                    self.contentController.viewModel.clearExitingVideoDetailRoute()
+                    self.contentController.contentModel.syncSurfacePlayerBindingIfNeeded()
                 }
             }
         } else {
@@ -3351,9 +3370,11 @@ struct VideoRotationFrameReportFloatingWindow: View {
         }
         transitionCoordinator.animate(alongsideTransition: nil) { [weak self] context in
             guard !context.isCancelled else {
-                self?.didRegisterNavigationStopCompletion = false
-                self?.contentController.viewModel.clearExitingVideoDetailRoute()
-                self?.contentController.contentModel.syncSurfacePlayerBindingIfNeeded()
+                if let self, self.contentController.viewModel.navigationLifecycleGeneration == navigationGeneration {
+                    self.didRegisterNavigationStopCompletion = false
+                    self.contentController.viewModel.clearExitingVideoDetailRoute()
+                    self.contentController.contentModel.syncSurfacePlayerBindingIfNeeded()
+                }
                 return
             }
             finish()
@@ -3391,6 +3412,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         viewModel.portraitFeedDetailActions = nil
         viewModel.portraitFeedTopToolbarModel.reset()
         viewModel.isRouteRemovedFromNavigationStack = nil
+        viewModel.isRouteVisibleForPlaybackReturn = nil
         viewModel.playerWindowFrameProvider = nil
         let shouldStopPlayback = !viewModel.isAwaitingRelatedVideoReturnPlayback
         let preferredWindow = view.window
@@ -3398,6 +3420,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         if shouldStopPlayback {
             viewModel.markExitingVideoDetailRoute()
         }
+        let dismantleGeneration = viewModel.navigationLifecycleGeneration
         collapsedBarDragController.detach()
         collapsedHeaderBridge?.onResumePlayback = nil
         collapsedHeaderBridge?.onExpandPausedPlayer = nil
@@ -3412,7 +3435,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         // Defer @Published-mutating cleanup to the next main runloop tick so dismantling inside
         // SwiftUI's view-graph teardown never emits "Publishing changes from within view updates".
         DispatchQueue.main.async { [weak self] in
-            if shouldStopPlayback {
+            if shouldStopPlayback, viewModel.navigationLifecycleGeneration == dismantleGeneration {
                 let handedOff = viewModel.handoffToSystemMiniPlayerIfEligible(
                     preferredFrameInWindow: preferredFrameInWindow, preferredWindow: preferredWindow)
                 if !handedOff { viewModel.stopPlaybackForDeallocation() }

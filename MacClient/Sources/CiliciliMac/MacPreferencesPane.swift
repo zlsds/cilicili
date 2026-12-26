@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 private enum MacPreferencesPage: Hashable {
     case shared(CiliSettingsDestination), library(CiliAccountDestination), account, shortcuts
@@ -21,24 +22,32 @@ struct MacPreferencesPane: View {
     @AppStorage(SharedPlaybackQualityPreference.preferredKey) private var quality = SharedPlaybackQualityPreference.defaultPreferred
     @AppStorage(PlaybackHardwareDecodePolicy.storageKey) private var hardware = PlaybackHardwareDecodePolicy.defaultValue
     @AppStorage(PlaybackAudioURLPolicy.storageKey) private var backupAudio = PlaybackAudioURLPolicy.defaultValue
+    @AppStorage(SharedPlaybackQualityPreference.cellularKey) private var cellularQuality = SharedPlaybackQualityPreference.defaultCellular
+    @AppStorage(CiliPlaybackPreferenceStorage.defaultRate) private var defaultRate = 1.0
+    @AppStorage(CiliPlaybackPreferenceStorage.pinchFullscreen) private var pinchFullscreen = true
+    @AppStorage(AppTypography.Preference.followsSystemFontSizeKey) private var followsFont = AppTypography.Preference.followsSystemByDefault
+    @AppStorage(AppTypography.Preference.manualFontSizeKey) private var manualFont = AppManualFontSize.defaultValue
+    @AppStorage(CiliDisplayPreferenceStorage.darkCoverDimming) private var dimsCover = false
+    @AppStorage(VideoCoverAspectRatio.storageKey) private var coverRatio = VideoCoverAspectRatio.defaultValue
+    @AppStorage(VideoCoverDurationBadgeSettings.storageKey) private var coverDuration = true
+    @AppStorage(VideoCoverStatsSettings.storageKey) private var coverStats = false
+    @AppStorage(CiliDetailPreferenceStorage.expandDescription) private var expandDescription = false
+    @AppStorage(CiliDetailPreferenceStorage.contentTab) private var contentTab = VideoDetailContentTab.detail
+    @AppStorage(CiliDetailPreferenceStorage.showsActionCounts) private var actionCounts = true
     private let densityTitles = ["宽松", "标准", "紧凑"]
-    private var codecChoices: [VideoCodecPreference] {
-        var values = [VideoCodecPreference.preferHEVC, .preferAV1, .fallbackWithoutAV1, .forceHEVC, .forceH264]
-        values = values.filter(\.isAvailableOnCurrentDevice)
-        let stored = VideoCodecPreference(codecOrder: codec.split(separator: ",").compactMap { VideoCodecFamily(storageToken: String($0)) })
-        if !values.contains(stored) { values.append(stored) }
-        return values
+    private var codecPreference: VideoCodecPreference {
+        VideoCodecPreference.resolvingStored(rawValue: codec)
     }
     private func summary(_ entry: CiliSettingsDestination) -> String {
         switch entry {
-        case .interfaceSettings: appearance.title
-        case .homeAndSearchSettings: "列密度 · " + densityTitles[min(max(density, 0), 2)]
-        case .detailAndCommentSettings: "\(sort.title) · 前 \(replies) 条回复"
-        case .playbackSettings: (codecChoices.first { $0.rawValue == codec }?.title ?? VideoCodecPreference.defaultValue.title)
+        case .interfaceSettings: appearance.title + " · " + (followsFont ? "系统字号" : manualFont.title)
+        case .homeAndSearchSettings: "列密度 · " + densityTitles[min(max(density, 0), 2)] + " · " + coverRatio.title
+        case .detailAndCommentSettings: "\(contentTab.pickerTitle) · \(sort.title) · 前 \(replies) 条回复"
+        case .playbackSettings: codecPreference.title
             + " · " + BiliVideoQuality.title(for: quality == 0 ? nil : quality) + (hardware ? " · 硬解优先" : "")
         case .contentFilterSettings: "动态 · " + [ads, goods, charging].filter { $0 }.count.description + " 项过滤"
         case .privacySettings: incognito ? "无痕 · 不记录本机历史" : "默认"
-        case .cacheSettings: "缓存管理尚未迁移"
+        case .cacheSettings: "可重新获取的首页推荐快照"
         case .settingsBackup: "设置导入导出尚未迁移"
         case .developerDiagnostics: "播放器内网络诊断"
         }
@@ -60,7 +69,7 @@ struct MacPreferencesPane: View {
                         .tag(MacPreferencesPage.shared(entry))
                 }
                 Section("本机") { Label("快捷键", systemImage: "keyboard").tag(MacPreferencesPage.shortcuts) }
-            }.listStyle(.sidebar).frame(minWidth: 190, idealWidth: 260, maxWidth: 330)
+            }.listStyle(.sidebar).frame(minWidth: 200, idealWidth: 240, maxWidth: 300)
             VStack(alignment: .leading, spacing: 0) {
                 Text(title).font(.title2.weight(.semibold)).padding(16).accessibilityAddTraits(.isHeader)
                 Divider()
@@ -80,43 +89,100 @@ struct MacPreferencesPane: View {
     @ViewBuilder private var destination: some View {
         switch page {
         case .shared(.interfaceSettings):
-            Form { Section("外观与主题") {
-                CiliAppearancePicker(appearance: $appearance)
-            } }.formStyle(.grouped)
-        case .shared(.homeAndSearchSettings):
-            Form { Section("推荐与热门") {
-                Picker("列密度", selection: $density) {
-                    ForEach(densityTitles.indices, id: \.self) { Text(densityTitles[$0]).tag($0) }
+            Form {
+                Section("外观与主题") {
+                    CiliAppearancePicker(appearance: $appearance)
+                    Toggle("深色模式调暗封面", isOn: $dimsCover)
                 }
-            } }.formStyle(.grouped)
-        case .shared(.detailAndCommentSettings): MacCommentSettings()
+                Section("文字与画质") {
+                    Toggle("使用系统字号", isOn: $followsFont)
+                    if !followsFont {
+                        Picker("固定 App 字号", selection: $manualFont) {
+                            ForEach(AppManualFontSize.allCases) { Text($0.title).tag($0) }
+                        }
+                        let sample = AppTypography.MacPointSizes(preference: .manual(manualFont))
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("示例视频标题").font(.system(size: sample.card, weight: .semibold))
+                            Text("UP主 · 48.2 万观看 · 14:28").font(.system(size: sample.meta)).foregroundStyle(.secondary)
+                            Text("阅读文字与评论正文预览").font(.system(size: sample.body))
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    Text("字号仅影响阅读内容；工具栏、导航和侧栏使用 Mac 系统尺寸。评论在下次打开或更新时生效。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }.formStyle(.grouped)
+        case .shared(.homeAndSearchSettings):
+            Form {
+                Section("首页") {
+                    Picker("列密度", selection: $density) {
+                        ForEach(densityTitles.indices, id: \.self) { Text(densityTitles[$0]).tag($0) }
+                    }
+                    Picker("视频封面比例", selection: $coverRatio) {
+                        ForEach(VideoCoverAspectRatio.allCases) { Text($0.title).tag($0) }
+                    }
+                    Toggle("显示视频封面时长", isOn: $coverDuration)
+                    Toggle("封面显示播放量", isOn: $coverStats)
+                    Text("适用于使用原生视频卡片的推荐、热门、搜索及相关视频。").font(.caption).foregroundStyle(.secondary)
+                }
+            }.formStyle(.grouped)
+        case .shared(.detailAndCommentSettings):
+            Form {
+                Section("视频详情") {
+                    Toggle("显示互动数量", isOn: $actionCounts)
+                    Toggle("默认展开视频页简介", isOn: $expandDescription)
+                    Picker("进入视频页默认打开", selection: $contentTab) {
+                        ForEach(VideoDetailContentTab.allCases) { Text($0.pickerTitle).tag($0) }
+                    }
+                }
+                Section("评论区") {
+                    Picker("评论默认排序", selection: $sort) {
+                        ForEach(CommentSort.allCases) { Text($0.title).tag($0) }
+                    }
+                    Picker("评论默认展示回复数", selection: $replies) {
+                        ForEach(CommentInlineReplyExpandPolicy.supportedThresholds, id: \.self) { Text("前 \($0) 条").tag($0) }
+                    }
+                }
+            }.formStyle(.grouped)
         case .shared(.playbackSettings):
             Form {
-                Section("画质与编码") {
-                    Picker("视频默认画质", selection: $quality) {
+                Section("手势与播放参数") {
+                    Picker("默认倍速", selection: $defaultRate) {
+                        ForEach(CiliPlaybackPreferenceStorage.supportedDefaultRates, id: \.self) { rate in
+                            Text("\(rate.formatted(.number.precision(.fractionLength(0...2))))×").tag(rate)
+                        }
+                    }
+                    Toggle("双指缩放全屏", isOn: $pinchFullscreen)
+                }
+                Section("画质与解码") {
+                    Picker("视频默认画质（Wi-Fi / 有线）", selection: $quality) {
                         Text(BiliVideoQuality.title(for: nil)).tag(0)
                         ForEach(BiliVideoQuality.supportedQualities, id: \.self) { Text(BiliVideoQuality.title(for: $0)).tag($0) }
                     }
-                    Picker("编码优先级", selection: $codec) {
-                        ForEach(codecChoices) { Text($0.title).tag($0.rawValue) }
+                    Picker("视频默认画质（受限网络）", selection: $cellularQuality) {
+                        Text(BiliVideoQuality.title(for: nil)).tag(0)
+                        ForEach(BiliVideoQuality.supportedQualities, id: \.self) { Text(BiliVideoQuality.title(for: $0)).tag($0) }
                     }
                     Toggle("硬解优先", isOn: $hardware)
                     Toggle("优先备用音频地址", isOn: $backupAudio)
                 }
-                Text("应用于下次打开视频，当前播放不被打断。").foregroundStyle(.secondary)
+                MacCodecPreferenceSections(rawValue: $codec)
+                Text("画质、编码与默认倍速应用于下次打开视频；双指缩放开关立即生效。").font(.caption).foregroundStyle(.secondary)
             }.formStyle(.grouped)
         case .shared(.contentFilterSettings):
-            Form { Section("动态") {
-                Toggle("屏蔽广告动态", isOn: $ads)
-                Toggle("屏蔽带货动态", isOn: $goods)
-                Toggle("屏蔽充电视频", isOn: $charging)
-            } }.formStyle(.grouped)
+            Form {
+                Section("动态与视频") {
+                    Toggle("屏蔽广告动态", isOn: $ads)
+                    Toggle("屏蔽带货动态", isOn: $goods)
+                    Toggle("屏蔽充电视频", isOn: $charging)
+                }
+                MacDynamicKeywordSections()
+            }.formStyle(.grouped)
         case .shared(.privacySettings):
             Form { Section("播放记录") {
                 Toggle("无痕播放", isOn: $incognito)
                 Text("停止保存本机观看记录及播放进度。账号历史页面仍可主动查看。").foregroundStyle(.secondary)
             } }.formStyle(.grouped)
-        case .shared(.cacheSettings): unavailable("缓存管理尚未迁移", "本机图片、媒体缓存生命周期还未接入移动端缓存清理服务。")
+        case .shared(.cacheSettings): MacRecommendationCacheSettings()
         case .shared(.settingsBackup): unavailable("设置备份与恢复尚未迁移", "移动端备份服务依赖 LibraryStore，不能直接对 Mac 偏好与登录凭据执行导入。")
         case .shared(.developerDiagnostics): unavailable("网络诊断位于播放器", "开发者统一设置页尚未迁移。")
         case .account: ScrollView { AccountSettings() }
@@ -132,6 +198,128 @@ struct MacPreferencesPane: View {
     }
     private func unavailable(_ title: String, _ detail: String) -> some View {
         ContentUnavailableView(title, systemImage: "info.circle", description: Text(detail))
+    }
+}
+
+private struct MacCodecPreferenceSections: View {
+    @Binding var rawValue: String
+    private var preference: VideoCodecPreference {
+        VideoCodecPreference.resolvingStored(rawValue: rawValue)
+    }
+    private var available: [VideoCodecFamily] { VideoCodecFamily.configurableCases.filter(\.isAvailableOnCurrentDevice) }
+    var body: some View {
+        Section("自动选择顺序") {
+            ForEach(Array(preference.codecOrder.enumerated()), id: \.element) { index, family in
+                HStack {
+                    Text("\(index + 1). \(family.title)")
+                    Spacer()
+                    Button("上移", systemImage: "chevron.up") { move(index, by: -1) }
+                        .labelStyle(.iconOnly).disabled(index == 0).help("提高优先级")
+                    Button("下移", systemImage: "chevron.down") { move(index, by: 1) }
+                        .labelStyle(.iconOnly).disabled(index + 1 == preference.codecOrder.count).help("降低优先级")
+                }
+            }
+            Text(preference.detail).font(.caption).foregroundStyle(.secondary)
+        }
+        Section("启用编码") {
+            ForEach(available) { family in
+                Toggle(family.title, isOn: Binding(get: { preference.codecOrder.contains(family) }, set: { enabled in
+                    var order = preference.codecOrder
+                    if enabled { if !order.contains(family) { order.append(family) } }
+                    else if order.count > 1 { order.removeAll { $0 == family } }
+                    rawValue = VideoCodecPreference(codecOrder: order).resolvedForCurrentDevice.rawValue
+                })).disabled(preference.codecOrder == [family])
+            }
+        }
+    }
+    private func move(_ index: Int, by offset: Int) {
+        var order = preference.codecOrder
+        guard order.indices.contains(index), order.indices.contains(index + offset) else { return }
+        order.swapAt(index, index + offset)
+        rawValue = VideoCodecPreference(codecOrder: order).rawValue
+    }
+}
+
+private struct MacDynamicKeywordSections: View {
+    @State private var keywords = CiliKeywordPreferencePolicy.dynamicKeywords()
+    @State private var draft = ""
+    @State private var confirmClear = false
+    private var canAdd: Bool {
+        let folded = CiliKeywordPreferencePolicy.foldedKey(draft)
+        return !folded.isEmpty && !keywords.contains { CiliKeywordPreferencePolicy.foldedKey($0) == folded }
+    }
+    var body: some View {
+        Section("自定义动态关键词") {
+            HStack {
+                TextField("输入关键词", text: $draft).onSubmit(add)
+                Button("添加", action: add).disabled(!canAdd)
+            }
+            Text("关键词匹配正文、标题、视频标题和转发内容。").font(.caption).foregroundStyle(.secondary)
+            if keywords.isEmpty { Text("还没有添加关键词").foregroundStyle(.secondary) }
+            ForEach(keywords, id: \.self) { keyword in
+                HStack {
+                    Text(keyword).textSelection(.enabled)
+                    Spacer()
+                    Button(role: .destructive) {
+                        update { $0.removeAll { CiliKeywordPreferencePolicy.foldedKey($0) == CiliKeywordPreferencePolicy.foldedKey(keyword) } }
+                    } label: { Image(systemName: "minus.circle") }.buttonStyle(.borderless).accessibilityLabel("删除 \(keyword)")
+                }
+            }
+            if !keywords.isEmpty {
+                Button("清空全部", role: .destructive) { confirmClear = true }
+            }
+        }
+        .confirmationDialog("清空全部屏蔽关键词？", isPresented: $confirmClear) {
+            Button("清空全部", role: .destructive) { update { $0.removeAll() } }
+            Button("取消", role: .cancel) {}
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
+            let next = CiliKeywordPreferencePolicy.dynamicKeywords()
+            if keywords != next { keywords = next }
+        }
+    }
+    private func add() {
+        guard canAdd else { return }
+        update { $0.append(draft) }
+        draft = ""
+    }
+    private func update(_ transform: (inout [String]) -> Void) {
+        var values = CiliKeywordPreferencePolicy.dynamicKeywords()
+        transform(&values)
+        let normalized = CiliKeywordPreferencePolicy.normalized(values)
+        UserDefaults.standard.set(normalized, forKey: CiliDynamicFilterStorage.keywords)
+        keywords = normalized
+    }
+}
+
+private struct MacRecommendationCacheSettings: View {
+    @State private var confirm = false
+    @State private var clearing = false
+    @State private var completed = false
+    var body: some View {
+        Form {
+            Section("可重新获取的内容") {
+                Button("清理首页推荐快照…", role: .destructive) { confirm = true }.disabled(clearing)
+                if clearing { ProgressView().controlSize(.small) }
+                if completed { Text("推荐快照清理请求已处理").foregroundStyle(.secondary) }
+                Text("不影响账号、收藏、观看记录或正在播放的视频；推荐页面仍保留，并在下次加载时重新缓存。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("其他缓存") {
+                Text("图片、离线媒体和播放缓存的统一管理尚未迁移。").foregroundStyle(.secondary)
+            }
+        }.formStyle(.grouped)
+            .confirmationDialog("清理首页推荐快照？", isPresented: $confirm) {
+                Button("清理", role: .destructive) {
+                    clearing = true; completed = false
+                    Task { @MainActor in
+                        HomeFeedSnapshotStorage.shared.clear()
+                        await HomeFeedSnapshotStorage.shared.waitForPendingOperations()
+                        clearing = false; completed = true
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            }
     }
 }
 

@@ -35,6 +35,12 @@ struct PlayerNativeControlMetrics: Equatable {
     let qualityHorizontalPadding: CGFloat
     var horizontalEdgeInset: CGFloat = 20
     var maxChromeWidth: CGFloat? = nil
+    // Wide embedded video transport follows the player container, not the
+    // centered top/shelf chrome width. Insets are still applied by the host.
+    var alignsWideEmbeddedTransportToContainer = false
+    var maxTransportChromeWidth: CGFloat? {
+        alignsWideEmbeddedTransportToContainer ? nil : maxChromeWidth
+    }
     static let portrait = PlayerNativeControlMetrics(
         controlHeight: 34, progressControlHeight: 26, sliderVisualScale: 0.90, iconSize: 15,
         timeFont: .caption.monospacedDigit(), stackSpacing: 6, groupSpacing: 12, controlSpacing: 10, timeLabelWidth: 108,
@@ -58,9 +64,11 @@ struct PlayerNativeControlMetrics: Equatable {
         timeLabelWidth: 96, qualityButtonMaxWidth: 112, qualityHorizontalPadding: 9, horizontalEdgeInset: 20, maxChromeWidth: 960)
     nonisolated static func adaptiveDesktop(for containerSize: CGSize, isFullscreen: Bool) -> Self {
         let inset: CGFloat = containerSize.width >= 960 ? 32 : containerSize.width >= 840 ? 28 : 20
-        return adaptiveCore(for: containerSize, verticalCompact: false, adaptiveInset: inset,
+        var metrics = adaptiveCore(for: containerSize, verticalCompact: false, adaptiveInset: inset,
             isFullscreen: isFullscreen, isLandscapeFullscreen: isFullscreen && containerSize.width >= containerSize.height,
             isLive: false)
+        metrics.alignsWideEmbeddedTransportToContainer = !isFullscreen && containerSize.width >= 560
+        return metrics
     }
     #else
     nonisolated static func adaptive(for containerSize: CGSize, horizontalSizeClass: UserInterfaceSizeClass? = nil,
@@ -122,7 +130,8 @@ struct PlayerNativeControlMetrics: Equatable {
             sliderVisualScale: sliderVisualScale, iconSize: iconSize, timeFont: timeFont, stackSpacing: stackSpacing,
             groupSpacing: groupSpacing, controlSpacing: controlSpacing, timeLabelWidth: timeLabelWidth,
             qualityButtonMaxWidth: qualityButtonMaxWidth, qualityHorizontalPadding: qualityHorizontalPadding,
-            horizontalEdgeInset: horizontalEdgeInset, maxChromeWidth: maxChromeWidth)
+            horizontalEdgeInset: horizontalEdgeInset, maxChromeWidth: maxChromeWidth,
+            alignsWideEmbeddedTransportToContainer: alignsWideEmbeddedTransportToContainer)
     }
 }
 

@@ -12,6 +12,20 @@ nonisolated struct PlaybackEnvironment: Sendable {
     let networkClass: NetworkClass
     let isLowPowerModeEnabled, isThermallyConstrained: Bool
     let thermalPressure: ThermalPressure
+    let isLowDataModeEnabled: Bool
+    nonisolated init(
+        networkClass: NetworkClass,
+        isLowPowerModeEnabled: Bool,
+        isThermallyConstrained: Bool,
+        thermalPressure: ThermalPressure,
+        isLowDataModeEnabled: Bool = false
+    ) {
+        self.networkClass = networkClass
+        self.isLowPowerModeEnabled = isLowPowerModeEnabled
+        self.isThermallyConstrained = isThermallyConstrained
+        self.thermalPressure = thermalPressure
+        self.isLowDataModeEnabled = isLowDataModeEnabled || networkClass == .constrained
+    }
     nonisolated static var current: PlaybackEnvironment {
         let pressure: ThermalPressure =
             switch ProcessInfo.processInfo.thermalState {
@@ -23,11 +37,13 @@ nonisolated struct PlaybackEnvironment: Sendable {
             }
         return PlaybackEnvironment(networkClass: NetworkPathSnapshot.shared.currentNetworkClass,
             isLowPowerModeEnabled: ProcessInfo.processInfo.isLowPowerModeEnabled,
-            isThermallyConstrained: pressure.rawValue >= ThermalPressure.elevated.rawValue, thermalPressure: pressure)
+            isThermallyConstrained: pressure.rawValue >= ThermalPressure.elevated.rawValue,
+            thermalPressure: pressure,
+            isLowDataModeEnabled: NetworkPathSnapshot.shared.isLowDataModeEnabled)
     }
     nonisolated var isThermallyElevated: Bool { thermalPressure.rawValue >= ThermalPressure.fair.rawValue }
     nonisolated var shouldPreferConservativePlayback: Bool {
-        isLowPowerModeEnabled || isThermallyConstrained || networkClass == .cellular || networkClass == .constrained
+        isLowPowerModeEnabled || isThermallyConstrained || isLowDataModeEnabled || networkClass == .cellular || networkClass == .constrained
     }
     nonisolated var preferredForwardBufferDuration: TimeInterval {
         switch networkClass {
@@ -120,6 +136,7 @@ final class NetworkPathSnapshot: @unchecked Sendable {
     }
     nonisolated var currentNetworkClass: PlaybackEnvironment.NetworkClass { lock.withLock { cachedClass } }
     nonisolated var usesCellular: Bool { lock.withLock { cachedUsesCellular } }
+    nonisolated var isLowDataModeEnabled: Bool { lock.withLock { cachedIsConstrained == true } }
     nonisolated var networkUnavailable: Bool? { lock.withLock { cachedNetworkUnavailable } }
     nonisolated var diagnosticPathStatus: String { lock.withLock { cachedPathStatus } }
     nonisolated var networkGeneration: UInt64 { lock.withLock { cachedNetworkGeneration } }

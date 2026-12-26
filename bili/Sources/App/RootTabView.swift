@@ -139,6 +139,9 @@ struct RootTabView: View {
     @State private var showsColdLaunchPortraitCurtain = Self.shouldShowColdLaunchPortraitCurtain()
     @State private var defaultPortraitStreamRetryTask: Task<Void, Never>?
     @State var inAppBrowserItem: InAppBrowserItem?
+    @State private var playbackLinkResolutionTask:Task<Void,Never>?
+    @State private var playbackLinkResolutionID=UUID()
+    @State private var playbackLinkIssue:String?
     @State var recentPlaybackPreloadGate = RecentPlaybackPreloadGate()
     @State var homePortraitFeedOpenGate = HomePortraitFeedOpenGate()
     let shouldStartDetail = ProcessInfo.processInfo.arguments.contains("--start-detail")
@@ -350,6 +353,11 @@ struct RootTabView: View {
             ).sheet(item: $inAppBrowserItem) { item in
                 InAppBrowserView(url: item.url).ignoresSafeArea().presentationSizing(.page)
                     .appSynchronizedSheetAppearance(colorScheme: resolvedContentScheme)
+            }.alert("无法打开播放链接",isPresented:Binding(get:{playbackLinkIssue != nil},set:{if !$0{playbackLinkIssue=nil}})){
+                Button("好",role:.cancel){playbackLinkIssue=nil}
+            } message:{Text(playbackLinkIssue ?? "")}
+            .onOpenURL { url in
+                if ["bilibili","cilicili"].contains(url.scheme?.lowercased() ?? ""){openAppURL(url)}
             }.presentsAppUpdateSheet(updateStore: dependencies.appUpdateStore).onAppear {
                 refreshSystemColorScheme()
                 runtimeSettings.bind(dependencies.libraryStore)
@@ -395,6 +403,7 @@ struct RootTabView: View {
                     hostedRootTabs = visibleRootTabs
                 }
             }.onChange(of: selectedTab) { oldTab, tab in
+                cancelPlaybackLinkResolution()
                 homePortraitFeedOpenGate.cancel()
                 recentPlaybackPreloadGate.cancelAdmission()
                 if tab != .search { isRootSearchFocused = false }
@@ -774,6 +783,7 @@ struct RootTabView: View {
         Binding(
             get: { rootSearchQueryBuffer },
             set: { query in
+                if rootSearchQueryBuffer != query{cancelPlaybackLinkResolution()}
                 rootSearchQueryBuffer = query
                 guard let viewModel = searchViewModelHolder.viewModel, viewModel.query != query else { return }
                 viewModel.query = query
@@ -795,7 +805,19 @@ struct RootTabView: View {
         let keyword = viewModel.query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !keyword.isEmpty else { return }
         isRootSearchFocused = false
-        Task { await viewModel.search(keyword) }
+        let classified=BiliSearchSubmission.classifyInput(keyword)
+        let explicitURL=URL(string:keyword).map(AppLinkRouter.unwrappedExternalURL)
+        let typedScheme=explicitURL.flatMap(BiliSearchSubmission.classifyURL)
+        let submission=typedScheme ?? classified.submission
+        let sourceURL=typedScheme != nil ? explicitURL:classified.sourceURL
+        if submission == .keyword {
+            cancelPlaybackLinkResolution()
+            Task { await viewModel.search(keyword) }
+        } else {
+            startPlaybackLinkResolution(searchQuery:keyword){api in
+                await AppLinkRouter.playbackDestination(for:submission,sourceURL:sourceURL,api:api)
+            }
+        }
     }
     var activeRootNavigationPathIsEmpty: Bool { activeRootNavigationPath.wrappedValue.isEmpty }
     var activeRootNavigationPathCount: Int { activeRootNavigationPath.wrappedValue.count }
@@ -960,12 +982,33 @@ struct RootTabView: View {
     }
     func openAppURL(_ url: URL) {
         guard AppLinkRouter.canHandle(url) else { return }
-        Task { @MainActor in routeAppLinkDestination(await AppLinkRouter.destination(for: url, api: dependencies.api)) }
+        startPlaybackLinkResolution{api in await AppLinkRouter.destination(for:url,api:api)}
+    }
+    private func cancelPlaybackLinkResolution(){
+        playbackLinkResolutionTask?.cancel();playbackLinkResolutionTask=nil;playbackLinkResolutionID=UUID()
+    }
+    private func startPlaybackLinkResolution(searchQuery:String?=nil,
+        resolve:@escaping @MainActor(BiliAPIClient) async -> AppLinkDestination){
+        cancelPlaybackLinkResolution()
+        let id=playbackLinkResolutionID,tab=selectedTab,pathCount=activeRootNavigationPathCount,api=dependencies.api
+        let identity=UploaderSpaceRequestIdentity(api.requestSnapshot(purpose:.playback))
+        playbackLinkResolutionTask=Task{@MainActor in
+            let destination=await resolve(api)
+            guard !Task.isCancelled,playbackLinkResolutionID==id,selectedTab==tab,activeRootNavigationPathCount==pathCount,
+                  identity==UploaderSpaceRequestIdentity(api.requestSnapshot(purpose:.playback)),
+                  searchQuery==nil || searchViewModelHolder.viewModel?.query.trimmingCharacters(in:.whitespacesAndNewlines)==searchQuery else{return}
+            playbackLinkResolutionTask=nil
+            routeAppLinkDestination(destination)
+        }
     }
     func routeAppLinkDestination(_ destination: AppLinkDestination) {
         switch destination {
         case .video(let video): openVideo(video)
+        case .videoPart(let route):
+            openVideoPayload(video:route.video,route:route,traceSource:"directVideoPart",prewarmsStartup:false)
         case .videoComment(let route): openVideoComment(route)
+        case .pgc(let route):openPgcSeasonRoute(route)
+        case .playbackUnavailable(let message):playbackLinkIssue=message
         case .liveRoom(let room): openLiveRoomFromLink(room)
         case .user(let owner): openVideoOwnerRoute(owner)
         case .article(let route): pushRootRoute(route)
@@ -1188,7 +1231,8 @@ struct RootTabView: View {
         openVideoPayload(video: route.video, route: route, traceSource: "openVideoComment")
     }
     private func openVideoPayload<Route: Hashable>(
-        video: VideoItem, route: Route, traceSource: String, suppressTransitionAnimation: Bool = false
+        video: VideoItem, route: Route, traceSource: String, suppressTransitionAnimation: Bool = false,
+        prewarmsStartup:Bool=true
     ) {
         homePortraitFeedOpenGate.cancel()
         AppOrientationLock.restorePortrait()
@@ -1203,7 +1247,7 @@ struct RootTabView: View {
         let hasRetainedMiniPlayer =
             InAppMiniPlayerCoordinator.shared.hasRetainedSession(for: video)
             || SystemMiniPlayerCoordinator.shared.hasRetainedSession(for: video)
-        if !hasRetainedMiniPlayer { beginPlaybackPreload(for: video) }
+        if !hasRetainedMiniPlayer && prewarmsStartup { beginPlaybackPreload(for: video) }
         else { recentPlaybackPreloadGate.cancelAdmission() }
         if !activeRootNavigationPathIsEmpty, !hasRetainedMiniPlayer {
             ActivePlaybackCoordinator.shared.pauseActivePlaybackForNavigation()

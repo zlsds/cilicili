@@ -8,6 +8,46 @@ nonisolated enum MacMPVSnapshotPolicy {
     }
 }
 
+nonisolated enum MacMPVStartupOptions {
+    static func shaderCacheDirectory(fileManager: FileManager = .default) -> URL? {
+        guard let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let directory = caches.appendingPathComponent("mpv-shader-cache", isDirectory: true)
+        if !fileManager.fileExists(atPath: directory.path) {
+            try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        return fileManager.fileExists(atPath: directory.path) ? directory : nil
+    }
+
+    static func requiredOptions(
+        forceHardwareDecode: Bool,
+        initiallyPaused: Bool
+    ) -> [(String, String)] {
+        [
+            ("config", "no"),
+            ("vo", "gpu-next"),
+            ("gpu-api", "vulkan"),
+            ("gpu-context", "moltenvk"),
+            ("target-colorspace-hint", "yes"),
+            ("hwdec", forceHardwareDecode ? "videotoolbox" : "auto"),
+            ("ao", "coreaudio"),
+            ("ytdl", "no"),
+            ("load-scripts", "no"),
+            ("input-default-bindings", "no"),
+            ("input-vo-keyboard", "no"),
+            ("osc", "no"),
+            ("terminal", "no"),
+            ("idle", "yes"),
+            ("tls-verify", "yes"),
+            ("pause", initiallyPaused ? "yes" : "no"),
+        ]
+    }
+
+    static func shaderCacheOptions(directory: URL? = Self.shaderCacheDirectory()) -> [(String, String)] {
+        guard let directory else { return [] }
+        return [("gpu-shader-cache", "yes"), ("gpu-shader-cache-dir", directory.path)]
+    }
+}
+
 nonisolated enum MacMPVRecoveryPolicy {
     static func classifyFailure(
         code: Int32,
@@ -97,7 +137,7 @@ import Libmpv
 /// A single serial queue per window ensures the prior handle releases its surface before a new
 /// handle touches that surface. The production route owner supplies validated URLs/headers.
 nonisolated final class MacMPVBackend: @unchecked Sendable {
-    enum Update: Sendable { case loaded, restart, advancing, qualifiedVideoAdvancing, ended, audioExhausted(Set<URL>), failed(Int32, HLSBridgeFailureReason), audioReady(String), audioTrying(String), audioFailed(String,String) }
+    enum Update: Sendable { case loaded, restart, advancing, qualifiedVideoAdvancing, ended, audioExhausted(Set<URL>), failed(Int32, HLSBridgeFailureReason), audioReady(String, URL?), audioTrying(String), audioFailed(String,String) }
     typealias Handler = @Sendable (UUID,Update) -> Void
     let queue = DispatchQueue(label:"cc.bili.mac.mpv",qos:.userInitiated)
     private var handle:OpaquePointer?
@@ -202,10 +242,18 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             var wid=Int64(Int(bitPattern:Unmanaged.passUnretained(box.layer).toOpaque()))
             let w=mpv_set_option(mpv,"wid",MPV_FORMAT_INT64,&wid)
             guard w>=0 else {fail(w);return}
-            let required=[("config","no"),("vo","gpu-next"),("gpu-api","vulkan"),("gpu-context","moltenvk"),("hwdec",forceHardwareDecode ? "videotoolbox":"auto"),("ao","coreaudio"),("ytdl","no"),("load-scripts","no"),("input-default-bindings","no"),("input-vo-keyboard","no"),("osc","no"),("terminal","no"),("idle","yes"),("tls-verify","yes"),("pause",(paused || audioStartup.active) ? "yes":"no")]
+            let required = MacMPVStartupOptions.requiredOptions(
+                forceHardwareDecode: forceHardwareDecode,
+                initiallyPaused: paused || audioStartup.active)
             for (k,v) in required {
                 let status=mpv_set_option_string(mpv,k,v)
                 guard status >= 0 else {fail(status);return}
+            }
+            // Shader cache is an optimization; an unavailable directory/option may
+            // not make an otherwise valid MPV session fail to start.
+            for (k,v) in MacMPVStartupOptions.shaderCacheOptions() {
+                let status=mpv_set_option_string(mpv,k,v)
+                if status < 0 { NSLog("MPV optional shader-cache option %@ rejected (%d)",k,status) }
             }
             if !isLocal {
                 let status=mpv_set_option_string(mpv,"tls-ca-file","/etc/ssl/cert.pem")
@@ -457,7 +505,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         case .exhausted(_,let failure): finishAudioExhausted(reason:failure);return
         case .ready(let expectedAudio,_):
             audioStartup.markReady();audioTimer?.cancel();audioTimer=nil;backupProbeLease?.dispose();backupProbeLease=nil
-            if let host=host(expectedAudio),let generation,let handler{handler(generation,.audioReady(host))}
+            if let host=host(expectedAudio),let generation,let handler{handler(generation,.audioReady(host, URL(string: expectedAudio)))}
             _=mpv_set_property_string(h,"pause",pausedIntent ? "yes":"no");reportReadyIfPossible(h)
             scheduleSurfaceResize()
             return

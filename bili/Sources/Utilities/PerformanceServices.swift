@@ -152,6 +152,7 @@ actor VideoPreloadCenter {
     private var mediaWarmupCache: [WarmupKey: Date] = [:]
     private var focusedPlaybackBVID: String?
     private var focusedPlaybackUntil: Date?
+    private var latestPlaybackPriorityUptime: TimeInterval = -1
     private var defaultCDNPreference: PlaybackCDNPreference = .automatic
     init(networkEpochProvider: @escaping @Sendable () -> UInt64 = { NetworkPathSnapshot.shared.networkGeneration }) {
         self.networkEpochProvider = networkEpochProvider
@@ -245,15 +246,34 @@ actor VideoPreloadCenter {
         defaultTargetPreferredQuality = targetPreferredQuality ?? preferredQuality
     }
 
+    func updatePreferencesAndPrioritizePlayback(
+        for video: VideoItem,
+        preferredQuality: Int?,
+        targetPreferredQuality: Int? = nil,
+        cdnPreference: PlaybackCDNPreference = .automatic,
+        expectedAccountScope: String,
+        rootDemandLease: RootPlaybackDemandFence.Lease
+    ) {
+        rootDemandLease.performIfCurrent {
+            guard rootDemandLease.issuedUptime >= latestPlaybackPriorityUptime,
+                  admissionScope(for: expectedAccountScope, cdnPreference: cdnPreference) != nil else { return }
+            defaultPreferredQuality = Self.effectiveStartupQuality(preferredQuality)
+            defaultTargetPreferredQuality = targetPreferredQuality ?? preferredQuality
+            prioritizePlayback(for: video, expectedAccountScope: expectedAccountScope,
+                rootDemandLease: rootDemandLease, requestedAt: rootDemandLease.issuedUptime)
+        }
+    }
+
     func admitRootPlaybackDemand(_ video: VideoItem, api: BiliAPIClient, preferredQuality: Int?,
         cdnPreference: PlaybackCDNPreference, historyRequest: CloudHistoryReadRequest?,
         accountScope: String, lease: RootPlaybackDemandFence.Lease, source: String = "manual") {
         let intent = PlaybackEntryIntent.confirmedDemand
         lease.performIfCurrent {
-            guard admissionScope(for: accountScope, cdnPreference: cdnPreference) != nil else { return }
+            guard lease.issuedUptime >= latestPlaybackPriorityUptime,
+                  admissionScope(for: accountScope, cdnPreference: cdnPreference) != nil else { return }
             updatePlaybackPreferences(preferredQuality: preferredQuality, cdnPreference: cdnPreference,
                 expectedAccountScope: accountScope)
-            prioritizePlayback(for: video, expectedAccountScope: accountScope, rootDemandLease: lease)
+            prioritizePlayback(for: video, expectedAccountScope: accountScope, rootDemandLease: lease, requestedAt: lease.issuedUptime)
             if let historyRequest, let aid = video.aid, aid > 0 {
                 prefetchCloudHistoryProgress(aid: aid, request: historyRequest, api: api)
             }
@@ -287,7 +307,9 @@ actor VideoPreloadCenter {
             wifi: environment.networkClass == .wifi, lowPower: environment.isLowPowerModeEnabled,
             thermal: environment.isThermallyElevated,
             focusedOther: !shouldAllowPreload(bvid: video.bvid, priority: .utility),
-            pressureUntil: speculationPressureUntil, now: now) else { return }
+            pressureUntil: speculationPressureUntil,
+            lowDataMode: environment.isLowDataModeEnabled,
+            now: now) else { return }
         if let existing = speculativeCandidate, existing.bvid != video.bvid {
             guard StartupSpeculationPolicy.mayReplace(currentIsPressed: existing.intent.isPressed,
                 nextIsPressed: intent.isPressed, currentAge: now.timeIntervalSince(existing.startedAt)) else { return }
@@ -1316,8 +1338,11 @@ actor VideoPreloadCenter {
         }
     }
     func prioritizePlayback(for video: VideoItem, expectedAccountScope: String? = nil,
-        rootDemandLease: RootPlaybackDemandFence.Lease? = nil) {
-        guard !video.bvid.isEmpty, admissionScope(for: expectedAccountScope) != nil else { return }
+        rootDemandLease: RootPlaybackDemandFence.Lease? = nil,
+        requestedAt: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard !Task.isCancelled, requestedAt >= latestPlaybackPriorityUptime,
+              !video.bvid.isEmpty, admissionScope(for: expectedAccountScope) != nil else { return }
+        latestPlaybackPriorityUptime = requestedAt
         if let candidate = speculativeCandidate, candidate.bvid != video.bvid { cancelOrdinarySpeculation(for: candidate.bvid) }
         speculativeCandidate = nil
         focusedPlaybackBVID = video.bvid
@@ -1325,9 +1350,9 @@ actor VideoPreloadCenter {
         for key in startupBroker.pendingKeys where key.bvid != video.bvid { startupBroker.cancel(key) }
         for key in detailBroker.pendingKeys where key != video.bvid { detailBroker.cancel(key) }
         cancelMediaWarmups(except: video)
-        promoteStartupWarmupIfPossible(for: video, rootDemandLease: rootDemandLease)
+        promoteStartupWarmupIfPossible(for: video, rootDemandLease: rootDemandLease, requestedAt: requestedAt)
     }
-    private func promoteStartupWarmupIfPossible(for video: VideoItem, rootDemandLease: RootPlaybackDemandFence.Lease? = nil) {
+    private func promoteStartupWarmupIfPossible(for video: VideoItem, rootDemandLease: RootPlaybackDemandFence.Lease? = nil, requestedAt: TimeInterval) {
         guard let cid = video.cid else { return }
         let preferredQuality = defaultPreferredQuality
         let targetQuality = defaultTargetPreferredQuality ?? preferredQuality
@@ -1339,7 +1364,8 @@ actor VideoPreloadCenter {
         else { return }
         let scope = currentScopeToken()
         Task(priority: .userInitiated) { [task, bvid = video.bvid] in
-            guard await task.value != nil, self.validatedScope(scope) != nil else { return }
+            guard await task.value != nil, requestedAt == self.latestPlaybackPriorityUptime,
+                  self.validatedScope(scope) != nil else { return }
             let promote = {
                 self.promoteCachedStartupWarmupIfPossible(
                     bvid: bvid, cid: cid, page: nil, preferredQuality: preferredQuality,

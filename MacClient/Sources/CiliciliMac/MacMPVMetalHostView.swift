@@ -318,6 +318,7 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
         }
         if gestureRecognizer === magnificationRecognizer {
             return !gestureAdapter.isSpeedBoostActive
+                && CiliPlaybackPreferenceStorage.pinchEnabled(defaultValue: true)
         }
         return true
     }
@@ -406,6 +407,11 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
         layer.presentsWithTransaction = false
         layer.backgroundColor = NSColor.black.cgColor
         return layer
+    }
+    func configureDynamicRange(isHDR: Bool) {
+        if metalLayer.wantsExtendedDynamicRangeContent != isHDR {
+            metalLayer.wantsExtendedDynamicRangeContent = isHDR
+        }
     }
     override func layout() {
         super.layout()

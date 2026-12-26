@@ -1003,9 +1003,17 @@ struct VideoCodecPreference: Identifiable, Codable, Hashable, Sendable {
     nonisolated static func stored(
         in userDefaults: UserDefaults = .standard, supportsAV1Decode: Bool = PlaybackCodecPolicy.canDecodeAV1
     ) -> VideoCodecPreference {
-        guard let rawValue = userDefaults.string(forKey: storageKey) else {
-            return defaultPreference(supportsAV1Decode: supportsAV1Decode)
+        let rawValue = userDefaults.string(forKey: storageKey)
+        let resolvedPreference = resolvingStored(rawValue: rawValue, supportsAV1Decode: supportsAV1Decode)
+        if let rawValue, rawValue != resolvedPreference.rawValue {
+            userDefaults.set(resolvedPreference.rawValue, forKey: storageKey)
         }
+        return resolvedPreference
+    }
+    /// The settings UI uses the existing validation policy without a storage write.
+    nonisolated static func resolvingStored(rawValue: String?,
+        supportsAV1Decode: Bool = PlaybackCodecPolicy.canDecodeAV1) -> VideoCodecPreference {
+        guard let rawValue else { return defaultPreference(supportsAV1Decode: supportsAV1Decode) }
         let storedPreference: VideoCodecPreference
         switch rawValue {
         case "auto": storedPreference = defaultPreference(supportsAV1Decode: supportsAV1Decode)
@@ -1017,9 +1025,7 @@ struct VideoCodecPreference: Identifiable, Codable, Hashable, Sendable {
             storedPreference = parsed.isEmpty
                 ? defaultPreference(supportsAV1Decode: supportsAV1Decode) : VideoCodecPreference(codecOrder: parsed)
         }
-        let resolvedPreference = storedPreference.resolved(supportsAV1Decode: supportsAV1Decode)
-        if rawValue != resolvedPreference.rawValue { userDefaults.set(resolvedPreference.rawValue, forKey: storageKey) }
-        return resolvedPreference
+        return storedPreference.resolved(supportsAV1Decode: supportsAV1Decode)
     }
     nonisolated var isAvailableOnCurrentDevice: Bool { !codecOrder.contains(.av1) || PlaybackCodecPolicy.canDecodeAV1 }
     nonisolated func resolved(supportsAV1Decode: Bool) -> VideoCodecPreference {
@@ -1347,11 +1353,280 @@ nonisolated enum StartupSpeculationPolicy {
     static let pressureCooldown: TimeInterval = 30
     static let pressedPriorityHold: TimeInterval = 2
     static func allowsMetadata(wifi: Bool, lowPower: Bool, thermal: Bool, focusedOther: Bool,
-        pressureUntil: Date?, now: Date = Date()) -> Bool {
-        wifi && !lowPower && !thermal && !focusedOther && (pressureUntil.map { $0 <= now } ?? true)
+        pressureUntil: Date?, lowDataMode: Bool = false, now: Date = Date()) -> Bool {
+        wifi && !lowPower && !thermal && !lowDataMode && !focusedOther && (pressureUntil.map { $0 <= now } ?? true)
     }
     static func mayReplace(currentIsPressed: Bool, nextIsPressed: Bool, currentAge: TimeInterval) -> Bool {
         !currentIsPressed || nextIsPressed || currentAge >= pressedPriorityHold
     }
     static func mayJoinPending(age: TimeInterval) -> Bool { age >= 0 && age <= maximumPendingAge }
+}
+
+// The former mobile-only codec negotiation is shared unchanged.
+nonisolated enum PlayURLCodecPreference: String, CaseIterable {
+    case av1, hevc, automatic, avc
+    static func primaryPlaybackOrder(requestedQuality: Int?) -> [PlayURLCodecPreference] {
+        playbackOrder(for: VideoCodecPreference.stored(), requestedQuality: requestedQuality)
+    }
+    static func extendedPlaybackOrder(requestedQuality: Int?) -> [PlayURLCodecPreference] {
+        playbackOrder(for: VideoCodecPreference.stored(), requestedQuality: requestedQuality)
+    }
+    static func playbackOrder(for preference: VideoCodecPreference, requestedQuality: Int?)
+        -> [PlayURLCodecPreference] {
+        if requestedQuality.map({ SharedPlayURLCodecPolicy.requiresAutomaticCodecNegotiation(requestedQuality: $0) }) == true {
+            return [.automatic]
+        }
+        let configuredOrder = preference.codecOrder.compactMap { codec -> PlayURLCodecPreference? in
+            switch codec {
+            case .av1: .av1
+            case .hevc: .hevc
+            case .h264: .avc
+            case .unknown: nil
+            }
+        }
+        guard configuredOrder.count > 1 else { return configuredOrder.isEmpty ? [.automatic] : configuredOrder }
+        return configuredOrder.first == .av1 ? [.automatic] + configuredOrder : configuredOrder + [.automatic]
+    }
+    func videoCodecid(requestedQuality: Int) -> String? {
+        guard !SharedPlayURLCodecPolicy.requiresAutomaticCodecNegotiation(requestedQuality: requestedQuality) else { return nil }
+        switch self {
+        case .av1: return "13"
+        case .hevc: return "12"
+        case .automatic: return nil
+        case .avc: return "7"
+        }
+    }
+    var stageSuffix: String {
+        switch self {
+        case .av1: "AV1"
+        case .hevc: ""
+        case .automatic: "AutoCodec"
+        case .avc: "AVC"
+        }
+    }
+    func accepts(_ data: PlayURLData) -> Bool {
+        switch self {
+        case .av1: data.dash?.video?.contains(where: \.isAV1VideoCodec) == true
+        case .hevc: data.dash?.video?.contains(where: \.isHEVCVideoCodec) == true
+        case .avc: data.dash?.video?.contains(where: \.isAVCVideoCodec) == true
+        case .automatic: true
+        }
+    }
+    var selectionCodecFamily: VideoCodecFamily? {
+        switch self {
+        case .av1: .av1
+        case .hevc: .hevc
+        case .avc: .h264
+        case .automatic: VideoCodecPreference.stored().codecOrder.first
+        }
+    }
+    var allowsUnavailableQualityFallback: Bool { self != .automatic }
+}
+
+
+nonisolated enum SharedPlayURLCodecPolicy {
+    static func hasPlayableAdvertisedHFRFallback(in data: PlayURLData, quality: Int,
+        codecFamily: VideoCodecFamily? = nil) -> Bool {
+        guard quality == 116 || quality == 74 else { return false }
+        func isRemoteURL(_ url: URL?) -> Bool {
+            guard let url, let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+                return false
+            }
+            return url.host?.isEmpty == false
+        }
+        return data.playVariants.contains { variant in
+            guard variant.quality == quality, variant.isHardwareDecodingCompatible, isRemoteURL(variant.videoURL),
+                let video = variant.videoStream, video.id == quality,
+                variant.audioStream != nil, isRemoteURL(variant.audioURL)
+            else { return false }
+            return codecFamily == nil || video.videoCodecFamily == codecFamily
+        }
+    }
+    static func preferredStartupCandidate(_ lhs: PlayURLData?, _ rhs: PlayURLData, requestedQuality: Int)
+        -> PlayURLData? {
+        guard let rhsQuality = Self.startupCandidateQuality(in: rhs, requestedQuality: requestedQuality) else {
+            return lhs
+        }
+        guard let lhs, let lhsQuality = Self.startupCandidateQuality(in: lhs, requestedQuality: requestedQuality) else {
+            return rhs
+        }
+        return rhsQuality > lhsQuality ? rhs : lhs
+    }
+    static func requireRequestedQualityIfNeeded(_ data: PlayURLData, requestedQuality: Int) throws -> PlayURLData {
+        guard Self.requiresAutomaticCodecNegotiation(requestedQuality: requestedQuality),
+            !data.hasMediaPayloadQuality(requestedQuality)
+        else { return data }
+        throw BiliAPIError.emptyPlayURL
+    }
+    static func shouldTryAlternatePlayURLCodec(after error: Error) -> Bool {
+        guard let biliError = error as? BiliAPIError else { return false }
+        switch biliError {
+        case .emptyPlayURL, .unsupportedHardwarePlayback: return true
+        default: return false
+        }
+    }
+    static func hasPlayableDASHMedia(in data: PlayURLData, quality: Int, codecFamily: VideoCodecFamily)
+        -> Bool {
+        guard data.dash?.bestAudioStream?.playURL(cdnPreference: .automatic) != nil else { return false }
+        return (data.dash?.video ?? []).contains { stream in
+            guard stream.id == quality, stream.videoCodecFamily == codecFamily,
+                stream.isHardwareDecodingCompatibleVideo, stream.playURL(cdnPreference: .automatic) != nil
+            else { return false }
+            guard [116, 74].contains(quality) else { return true }
+            return DASHStream.numericFrameRate(from: stream.frameRate).map { $0 >= 50 } ?? false
+        }
+    }
+    static func requiresAutomaticCodecNegotiation(requestedQuality: Int) -> Bool {
+        [125, 126, 129].contains(requestedQuality)
+    }
+    static func shouldContinueCodecFallback(
+        for data: PlayURLData, requestedQuality: Int, requestedCodecFamily: VideoCodecFamily? = nil,
+        allowsUnavailableQualityFallback: Bool = false) -> Bool {
+        if data.hasPlayableMediaQuality(requestedQuality) {
+            guard let requestedCodecFamily else { return false }
+            return !hasPlayableDASHMedia(in: data, quality: requestedQuality, codecFamily: requestedCodecFamily)
+        }
+        guard allowsUnavailableQualityFallback, let requestedCodecFamily,
+            data.hasExplicitlyUnavailableQuality(requestedQuality),
+            let fallbackQuality = BiliVideoQuality.supportedQualities.first(where: {
+                $0 < requestedQuality && data.advertisedQualities.contains($0)
+            })
+        else { return true }
+        return !hasPlayableDASHMedia(in: data, quality: fallbackQuality, codecFamily: requestedCodecFamily)
+            && !hasPlayableAdvertisedHFRFallback(in: data, quality: fallbackQuality, codecFamily: requestedCodecFamily)
+    }
+    static func startupCandidateQuality(in data: PlayURLData, requestedQuality: Int) -> Int? {
+        data.playVariants.filter { variant in
+            variant.isPlayable && variant.quality <= requestedQuality
+                && (variant.quality < requestedQuality || variant.satisfiesPreferredQuality(requestedQuality))
+        }.map(\.quality).max()
+    }
+}
+
+/// Exact existing PGC API request shapes, shared by both native adapters. The
+/// server's signed response remains authoritative for region/entitlement.
+nonisolated enum BiliSharedPGCRequest {
+    static let seasonPath="/pgc/view/web/season"
+    static let playURLPath="/pgc/player/web/v2/playurl"
+    static let webUserAgent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    static func referer(seasonID:Int?,epID:Int?)->String {
+        epID.map{"https://www.bilibili.com/bangumi/play/ep\($0)"}
+        ?? seasonID.map{"https://www.bilibili.com/bangumi/play/ss\($0)"}
+        ?? "https://www.bilibili.com/bangumi/play/"
+    }
+    static func seasonCandidates(seasonID:Int?,epID:Int?)->[(query:[String:String],referer:String)] {
+        var result=[(query:[String:String],referer:String)]()
+        if let epID,epID>0{result.append((["ep_id":String(epID)],referer(seasonID:nil,epID:epID)))}
+        if let seasonID,seasonID>0{result.append((["season_id":String(seasonID)],referer(seasonID:seasonID,epID:nil)))}
+        return result
+    }
+    static func playQuery(bvid:String,cid:Int,seasonID:Int?,epID:Int?,requestedQuality:Int,platform:String,codec:PlayURLCodecPreference)->[String:String] {
+        var query=["cid":String(cid),"qn":String(requestedQuality),"fnval":"4048","fnver":"0",
+            "fourk":"1","platform":platform,"high_quality":"1","otype":"json","try_look":"1",
+            "gaia_source":"pre-load","isGaiaAvoided":"true","web_location":"1315873"]
+        if bvid.hasPrefix("BV"){query["bvid"]=bvid}
+        if let seasonID{query["season_id"]=String(seasonID)}
+        if let epID{query["ep_id"]=String(epID)}
+        if let code=codec.videoCodecid(requestedQuality:requestedQuality){query["video_codecid"]=code}
+        return query
+    }
+    /// No alternate API, anonymous retry or entitlement reinterpretation.
+    static func responseData(_ result:PgcPlayURLResult?)throws->PlayURLData {
+        guard let data=result?.videoInfo else{throw BiliAPIError.missingPayload}
+        if let code=data.code,code != 0{throw BiliAPIError.api(code:code,message:data.message)}
+        return data
+    }
+    static func validatedData(_ result:PgcPlayURLResult?,codec:PlayURLCodecPreference,requestedQuality:Int)throws->PlayURLData {
+        let data=try responseData(result)
+        if data.playVariants.isEmpty {
+            if data.hasAnyPlayURLPayload{throw BiliAPIError.unsupportedHardwarePlayback(
+                "番剧播放接口已返回地址，但没有可用的 HEVC/AAC 硬解组合（\(data.rawPlayURLSummary)）")}
+            throw BiliAPIError.emptyPlayURL
+        }
+        let requested=try SharedPlayURLCodecPolicy.requireRequestedQualityIfNeeded(data,requestedQuality:requestedQuality)
+        guard codec.accepts(requested) else{throw BiliAPIError.emptyPlayURL}
+        return requested
+    }
+}
+
+/// Bounded exact-target first-segment prefetch budget shared across iOS and macOS.
+/// Wi-Fi allows bounded video+audio first-segment prefetch; cellular uses a smaller
+/// byte budget and stricter dwell; low power, thermal pressure, low data mode, memory
+/// pressure, or active playback bandwidth scarcity force immediate backoff.
+nonisolated enum StartupMediaPrefetchBudgetPolicy {
+    enum NetworkTier: String, Sendable, Equatable {
+        case wifi, cellular, constrained, unknown
+    }
+    struct Decision: Sendable, Equatable {
+        let allowsMetadata: Bool
+        let allowsFirstSegmentPrefetch: Bool
+        let maxConcurrentPrefetches: Int
+        let videoFirstSegmentByteBudget: Int
+        let audioFirstSegmentByteBudget: Int
+        let minimumVisibleDwellSeconds: TimeInterval
+        let backoffReason: String?
+
+        static func disabled(reason: String) -> Decision {
+            Decision(
+                allowsMetadata: false,
+                allowsFirstSegmentPrefetch: false,
+                maxConcurrentPrefetches: 0,
+                videoFirstSegmentByteBudget: 0,
+                audioFirstSegmentByteBudget: 0,
+                minimumVisibleDwellSeconds: 0,
+                backoffReason: reason)
+        }
+    }
+
+    static let defaultWiFiVideoFirstSegmentBytes = 512 * 1024
+    static let defaultWiFiAudioFirstSegmentBytes = 128 * 1024
+    static let defaultCellularVideoFirstSegmentBytes = 128 * 1024
+    static let defaultCellularAudioFirstSegmentBytes = 64 * 1024
+
+    static func evaluate(
+        network: NetworkTier,
+        isLowPowerModeEnabled: Bool,
+        isThermallyElevated: Bool,
+        isLowDataModeEnabled: Bool,
+        isActivePlaybackBandwidthConstrained: Bool,
+        isFocusedOtherPlayback: Bool,
+        pressureUntil: Date?,
+        wifiVideoBytes: Int = defaultWiFiVideoFirstSegmentBytes,
+        wifiAudioBytes: Int = defaultWiFiAudioFirstSegmentBytes,
+        cellularVideoBytes: Int = defaultCellularVideoFirstSegmentBytes,
+        cellularAudioBytes: Int = defaultCellularAudioFirstSegmentBytes,
+        now: Date = Date()
+    ) -> Decision {
+        if isLowPowerModeEnabled { return .disabled(reason: "lowPower") }
+        if isThermallyElevated { return .disabled(reason: "thermalPressure") }
+        if isLowDataModeEnabled || network == .constrained { return .disabled(reason: "lowDataMode") }
+        if isActivePlaybackBandwidthConstrained { return .disabled(reason: "activePlaybackBandwidth") }
+        if isFocusedOtherPlayback { return .disabled(reason: "focusedOtherPlayback") }
+        if let pressureUntil, pressureUntil > now { return .disabled(reason: "memoryPressure") }
+
+        switch network {
+        case .wifi:
+            return Decision(
+                allowsMetadata: true,
+                allowsFirstSegmentPrefetch: true,
+                maxConcurrentPrefetches: 1,
+                videoFirstSegmentByteBudget: max(0, wifiVideoBytes),
+                audioFirstSegmentByteBudget: max(0, wifiAudioBytes),
+                minimumVisibleDwellSeconds: 0.45,
+                backoffReason: nil)
+        case .cellular:
+            return Decision(
+                allowsMetadata: true,
+                allowsFirstSegmentPrefetch: true,
+                maxConcurrentPrefetches: 1,
+                videoFirstSegmentByteBudget: max(0, cellularVideoBytes),
+                audioFirstSegmentByteBudget: max(0, cellularAudioBytes),
+                minimumVisibleDwellSeconds: 0.85,
+                backoffReason: nil)
+        case .constrained:
+            return .disabled(reason: "lowDataMode")
+        case .unknown:
+            return .disabled(reason: "unknownNetwork")
+        }
+    }
 }

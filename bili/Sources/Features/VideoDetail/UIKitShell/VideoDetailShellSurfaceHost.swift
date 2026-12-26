@@ -35,6 +35,7 @@ extension UIView {
     private let surfaceView = VideoSurfaceContainerView()
     private var hasBoundSurface = false
     private var isTornDown = false
+    private let allowsAutomaticPlaybackActivation: (PlayerStateViewModel) -> Bool
     var nativePlayerViewController: NativeFullScreenPlayerViewController { surfaceView.nativePlayerViewController }
     init(
         viewModel: PlayerStateViewModel, isPictureInPictureEnabled: Bool,
@@ -43,7 +44,8 @@ extension UIView {
         showsNativePlaybackControls: Bool = NativePlaybackControlsExperiment.usesSystemPlaybackControlsUI(),
         showsNativePlaybackSpeeds: Bool = NativePlaybackControlsExperiment.storedSpeedsEnabled(),
         enablesNativeSurfaceGestures: Bool = NativePlaybackControlsExperiment.usesNativeSurfaceGestureController(),
-        nativeAllowsPictureInPicturePlayback: Bool? = nil, bindsSurfaceImmediately: Bool = true
+        nativeAllowsPictureInPicturePlayback: Bool? = nil, bindsSurfaceImmediately: Bool = true,
+        allowsAutomaticPlaybackActivation: @escaping (PlayerStateViewModel) -> Bool = { _ in true }
     ) {
         self.viewModel = viewModel
         self.isPictureInPictureEnabled = isPictureInPictureEnabled
@@ -53,6 +55,7 @@ extension UIView {
         self.showsNativePlaybackSpeeds = showsNativePlaybackSpeeds
         self.enablesNativeSurfaceGestures = enablesNativeSurfaceGestures
         self.nativeAllowsPictureInPicturePlayback = nativeAllowsPictureInPicturePlayback
+        self.allowsAutomaticPlaybackActivation = allowsAutomaticPlaybackActivation
         super.init(frame: .zero)
         overrideUserInterfaceStyle = .dark
         backgroundColor = .black
@@ -164,7 +167,7 @@ extension UIView {
         InAppMiniPlayerCoordinator.shared.completeRestoreToDetail(for: playerViewModel)
         surfaceView.setNeedsLayout()
         surfaceView.invalidateVideoLayout()
-        if startsPlayback { playerViewModel.play() }
+        if startsPlayback, allowsAutomaticPlaybackActivation(playerViewModel) { playerViewModel.play() }
     }
 }
 
@@ -749,7 +752,11 @@ extension UIView {
             allowsAutomaticPictureInPictureFromInline: dependencies.libraryStore.pictureInPictureEnabled,
             prefersNativePlaybackSurface: usesNativeSurface, showsNativePlaybackControls: usesSystemControlsUI,
             showsNativePlaybackSpeeds: true, enablesNativeSurfaceGestures: usesNativeSurface && !usesCustomOverlay,
-            nativeAllowsPictureInPicturePlayback: nil, bindsSurfaceImmediately: bindsPlayerSurface)
+            nativeAllowsPictureInPicturePlayback: nil, bindsSurfaceImmediately: bindsPlayerSurface,
+            allowsAutomaticPlaybackActivation: { [weak detailViewModel] player in
+                guard let detailViewModel, detailViewModel.stablePlayerViewModel === player else { return false }
+                return detailViewModel.canAutomaticallyActivatePlaybackForRoute
+            })
         let overlayRoot = SurfaceOnlyPlayerOverlayRoot(
             detailViewModel: detailViewModel, state: state, playbackControlsVisibility: playbackControlsVisibility,
             rotationCoordinator: rotationCoordinator,
@@ -2948,12 +2955,15 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
     }
 
     private func playbackColumn(render: PlaybackCanvasRender, layout: PlaybackCanvasLayout) -> some View {
-        let dynamicMetrics = isPortraitFeedChromeActive
+        let layoutSpec = controlBarLayoutSpec(for: layout.playerSize)
+        var dynamicMetrics = isPortraitFeedChromeActive
             ? PlayerNativeControlMetrics.portrait
             : PlayerNativeControlMetrics.adaptive(
                 for: layout.playerSize, horizontalSizeClass: horizontalSizeClass, verticalSizeClass: verticalSizeClass,
                 isFullscreen: fullscreenMode != nil || render.context.configuration.isFullscreenActive,
                 isLandscapeFullscreen: fullscreenMode?.isLandscape == true, isLive: false)
+        dynamicMetrics.alignsWideEmbeddedTransportToContainer = layoutSpec.mode == .wideEmbedded
+            && !render.context.configuration.isFullscreenActive && !isFullscreenOverlayActive
         let chromeContentInsets: EdgeInsets = (isPortraitFullscreen && !isPortraitFeedChromeActive)
             ? EdgeInsets(
                 top: layout.videoInsets.top, leading: 0, bottom: layout.videoInsets.bottom,
@@ -2966,7 +2976,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             containerSize: layout.playerSize)
         let proposedChapterPlacement = !usesFullscreenChapterShelf && render.picker != nil
             ? chapterBottomPlacement(layout: layout, chromeState: chromeState, metrics: dynamicMetrics,
-                layoutSpec: controlBarLayoutSpec(for: layout.playerSize), configuration: render.context.configuration)
+                layoutSpec: layoutSpec, configuration: render.context.configuration)
             : nil
         let chapterPlacement: VideoChapterBottomPlacementPolicy.Placement? = if usesFullscreenChapterShelf {
             nil
@@ -3302,9 +3312,10 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
                 holdCurrentFrameForSeek()
                 viewModel.seekAfterSliderCommit(to: progress)
                 lastPreparedScrubProgress = -1
-                if viewModel.playbackClock.seekUndo.state.entry != nil {
-                    playbackControlsVisibility.showAndSchedule(
-                        showsPlaybackControls: keepsChromeMounted, isLayoutTransitioning: isBareSurfaceTransitionActive)
+                if let entry = viewModel.playbackClock.seekUndo.state.entry, entry.scope == viewModel.seekUndoScope {
+                    playbackControlsVisibility.showForSeekUndo(
+                        showsPlaybackControls: keepsChromeMounted && !isScreenLocked,
+                        isLayoutTransitioning: isBareSurfaceTransitionActive || rotationCoordinator.isSystemRotationTransitioning)
                 }
             },
             onScrubCancelled: {
@@ -3698,7 +3709,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         let safeLeading = max(layout.fullscreenInsets.left, chromeState.contentInsets.leading)
         let safeTrailing = max(layout.fullscreenInsets.right, chromeState.contentInsets.trailing)
         let available = min(max(0, layout.playerSize.width - 2 * baseInset - safeLeading - safeTrailing),
-            metrics.maxChromeWidth ?? .greatestFiniteMagnitude)
+            metrics.maxTransportChromeWidth ?? .greatestFiniteMagnitude)
         let h = metrics.controlHeight
         let showsEntry = configuration.canToggleFullscreen && !configuration.isFullscreenActive && portraitFeedEntry != nil
         let showsFullscreen = configuration.canToggleFullscreen
@@ -3991,7 +4002,11 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             usesLiveSurfaceDuringLayoutTransition: true,
             disablesSurfaceImplicitLayoutAnimations: true, showsRotationTransitionSnapshot: false,
             onRequestFullscreen: isAudioOnlyPlayback ? nil : onRequestFullscreen,
-            onExitFullscreen: isAudioOnlyPlayback ? nil : onExitFullscreen
+            onExitFullscreen: isAudioOnlyPlayback ? nil : onExitFullscreen,
+            allowsPlaybackActivation: { [weak detailViewModel, weak viewModel] in
+                guard let detailViewModel, let viewModel, detailViewModel.stablePlayerViewModel === viewModel else { return false }
+                return detailViewModel.canAutomaticallyActivatePlaybackForRoute
+            }
         ).configuration()
     }
     private var videoListenQuickControls: some View {

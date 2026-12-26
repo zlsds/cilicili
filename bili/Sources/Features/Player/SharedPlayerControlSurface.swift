@@ -373,7 +373,7 @@ struct PlayerNativePlaybackControls: View {
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "arrow.uturn.backward")
-                    Text("返回 \(timestamp)").monospacedDigit()
+                    Text(timestamp).monospacedDigit()
                 }
                 .font(.footnote.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
                 .padding(.horizontal, 11)
@@ -406,7 +406,7 @@ struct PlayerNativePlaybackControls: View {
             if progressStyle.usesEdgeToEdgeBottomAlignment {
                 VStack(spacing: 8) {
                     if let topAccessory, !isScrubProgressOnlyActive {
-                        topAccessory.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 8)
+                        topAccessory.frame(maxWidth: metrics.maxChromeWidth ?? .infinity, alignment: .leading).padding(.bottom, 8)
                     }
                     if layout.showsProgress {
                         HStack(spacing: 10) {
@@ -436,12 +436,12 @@ struct PlayerNativePlaybackControls: View {
                         } else { placeholderRow }
                     }
                     if let bottomAccessory {
-                        bottomAccessory.frame(maxWidth: .infinity).padding(.top, 10)
+                        bottomAccessory.frame(maxWidth: metrics.maxChromeWidth ?? .infinity).padding(.top, 10)
                             .opacity(isScrubProgressOnlyActive ? 0 : 1)
                             .allowsHitTesting(!isScrubProgressOnlyActive)
                             .accessibilityHidden(isScrubProgressOnlyActive)
                     }
-                }.frame(maxWidth: metrics.maxChromeWidth ?? .infinity).frame(maxWidth: .infinity, alignment: .center)
+                }.frame(maxWidth: metrics.maxTransportChromeWidth ?? .infinity).frame(maxWidth: .infinity, alignment: .center)
                     .padding(.leading, bottomEdgeButtonRowInsets.leading)
                     .padding(.trailing, bottomEdgeButtonRowInsets.trailing)
                     .padding(.bottom, bottomEdgeButtonRowInsets.bottom).frame(maxWidth: .infinity)
@@ -449,19 +449,19 @@ struct PlayerNativePlaybackControls: View {
                 NativePlayerGlassGroup(spacing: metrics.groupSpacing) {
                     VStack(spacing: metrics.stackSpacing) {
                         if let topAccessory, !isScrubProgressOnlyActive {
-                            topAccessory.frame(maxWidth: .infinity, alignment: .leading)
+                            topAccessory.frame(maxWidth: metrics.maxChromeWidth ?? .infinity, alignment: .leading)
                         }
                         if layout.showsProgress { progressSection }
                         if !hidesControlButtonRow {
                             if showsControlButtonRow { buttonRow(hidesTimeLabel: false) } else { placeholderRow }
                         }
                         if let bottomAccessory {
-                            bottomAccessory.frame(maxWidth: .infinity).padding(.top, 6)
+                            bottomAccessory.frame(maxWidth: metrics.maxChromeWidth ?? .infinity).padding(.top, 6)
                                 .opacity(isScrubProgressOnlyActive ? 0 : 1)
                                 .allowsHitTesting(!isScrubProgressOnlyActive)
                                 .accessibilityHidden(isScrubProgressOnlyActive)
                         }
-                    }.frame(maxWidth: metrics.maxChromeWidth ?? .infinity).frame(maxWidth: .infinity,
+                    }.frame(maxWidth: metrics.maxTransportChromeWidth ?? .infinity).frame(maxWidth: .infinity,
                         alignment: .center)
                 }
             }
@@ -479,10 +479,15 @@ struct PlayerNativePlaybackControls: View {
                 actions.onSeekUndoVisibilityChanged?(active)
             }
             .onChange(of: actions.seekUndoScope?()) { _, scope in
-                if let entry = seekUndo.state.entry, entry.scope != scope { seekUndo.reset() }
+                // A temporary non-seekable/hidden surface does not change media
+                // ownership. Generation changes reset at the clock owner; a
+                // different valid scope must still invalidate the old entry.
+                if let scope, let entry = seekUndo.state.entry, entry.scope != scope { seekUndo.reset() }
             }
             .onDisappear {
-                if actions.seekUndoScope?() != nil { seekUndo.reset() }
+                // The progress-only surface can be replaced by the full controls
+                // after a drag. Keep the clock-owned undo until expiry or scope
+                // invalidation; the slider itself cancels an unfinished scrub.
                 actions.onSeekUndoVisibilityChanged?(false)
             }
     }

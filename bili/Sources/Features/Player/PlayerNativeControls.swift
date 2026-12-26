@@ -67,7 +67,9 @@ struct BiliPlayerNativeControlsActionBuilder {
                 holdCurrentFrameForSeek()
                 viewModel.seekAfterSliderCommit(to: progress)
                 resetPreparedScrubProgress()
-                visibilityActions.markInteraction()
+                if let entry = viewModel.playbackClock.seekUndo.state.entry, entry.scope == viewModel.seekUndoScope {
+                    visibilityActions.showForSeekUndo()
+                } else { visibilityActions.markInteraction() }
             }, onScrubCancelled: {
                 seekPreviewModel.endScrub()
                 resetPreparedScrubProgress()

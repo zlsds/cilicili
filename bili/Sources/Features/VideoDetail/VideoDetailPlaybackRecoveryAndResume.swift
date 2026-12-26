@@ -1560,10 +1560,20 @@ extension VideoDetailViewModel {
             libraryStore: libraryStore, owner: self)
     }
     func prioritizeCurrentPlaybackForStartup() async {
-        await VideoPreloadCenter.shared.updatePlaybackPreferences(
-            preferredQuality: adaptiveStartupPreferredQuality, targetPreferredQuality: targetPlaybackPreferredQuality,
-            cdnPreference: libraryStore.effectivePlaybackCDNPreference)
-        await VideoPreloadCenter.shared.prioritizePlayback(for: detail)
+        guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation else { return }
+        let accountScope = PlaybackAccountScopeIdentity.make(
+            libraryStore: libraryStore, sessionStore: api.sessionStore)
+        let preferredQuality = adaptiveStartupPreferredQuality
+        let cdn = libraryStore.effectivePlaybackCDNPreference
+        let lease = detailStartupDemandFence.begin(.init(
+            bvid: detail.bvid, cid: selectedCID ?? detail.cid, accountScope: accountScope,
+            quality: preferredQuality, cdnKey: cdn.cacheKey)).lease
+        await VideoPreloadCenter.shared.updatePreferencesAndPrioritizePlayback(
+            for: detail,
+            preferredQuality: preferredQuality,
+            targetPreferredQuality: targetPlaybackPreferredQuality,
+            cdnPreference: cdn,
+            expectedAccountScope: accountScope, rootDemandLease: lease)
     }
     private func immediatePlaybackStartupRelease(acceptsFailure: Bool) -> VideoDetailPlaybackStartupRelease? {
         if stablePlayerViewModel?.hasPresentedPlayback == true || playbackStartupRelease == .firstFrame {

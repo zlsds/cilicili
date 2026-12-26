@@ -683,6 +683,9 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                         api: seekPreviewAPI, context: seekPreviewContext, source: .surfaceGesture, progress: progress,
                         duration: resolvedDuration)
                     guard !viewModel.isTerminated else { return }
+                    if let scope = viewModel.seekUndoScope {
+                        viewModel.playbackClock.seekUndo.begin(time: viewModel.playbackClock.currentTime, scope: scope)
+                    }
                     visibilityActions.playbackControlsVisibility.hide(animated: false)
                     prepareUserSeekWarmup(progress, true)
                     viewModel.beginUserScrubInteraction(source: .surfaceGesture)
@@ -694,13 +697,22 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                 }, onHorizontalSeekEnded: { progress in
                     seekPreviewModel.endScrub()
                     if !viewModel.isTerminated {
+                        let undo = viewModel.playbackClock.seekUndo
+                        let previous = undo.state.entry
+                        if let scope = viewModel.seekUndoScope, let duration = viewModel.playbackClock.duration {
+                            undo.commit(progress: progress, duration: duration, scope: scope)
+                        } else { undo.cancel() }
                         prepareUserSeekWarmup(progress, true)
                         holdCurrentFrameForSeek()
                         viewModel.seekAfterSliderCommit(to: progress)
-                    }
+                        if let entry = undo.state.entry, entry != previous, entry.scope == viewModel.seekUndoScope {
+                            visibilityActions.showForSeekUndo()
+                        }
+                    } else { viewModel.playbackClock.seekUndo.cancel() }
                     viewModel.playbackClock.clearSeekPreview()
                     resetPreparedScrubProgress()
                 }, onHorizontalSeekCancelled: {
+                    viewModel.playbackClock.seekUndo.cancel()
                     seekPreviewModel.endScrub()
                     viewModel.cancelUserScrubInteraction()
                     viewModel.playbackClock.clearSeekPreview()

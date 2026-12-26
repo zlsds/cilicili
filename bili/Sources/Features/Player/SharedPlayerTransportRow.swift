@@ -5,6 +5,7 @@ import SwiftUI
 struct SharedPlayerTransportRow<Leading: View, Trailing: View, Center: View>: View {
     let spacing, height: CGFloat
     var yieldsWidth = false
+    var usesContainerWidth = false
     var gapAccessory: AnyView? = nil
     var gapAccessoryMinimumWidth: CGFloat = 0
     var onGapWidthChanged: ((CGFloat) -> Void)? = nil
@@ -12,7 +13,7 @@ struct SharedPlayerTransportRow<Leading: View, Trailing: View, Center: View>: Vi
     @ViewBuilder let trailing: () -> Trailing
     @ViewBuilder let center: () -> Center
 
-    var body: some View {
+    private var row: some View {
         ZStack {
             HStack(spacing: spacing) {
                 leading()
@@ -33,6 +34,18 @@ struct SharedPlayerTransportRow<Leading: View, Trailing: View, Center: View>: Vi
             }
             center()
         }.frame(maxWidth: .infinity).frame(height: height)
+    }
+    var body: some View {
+        if usesContainerWidth {
+            // The glass container may size around the visible rings. Explicitly
+            // propose the full available row width so the real Spacer, including
+            // its measured seek-undo gap, separates the two existing groups.
+            GeometryReader { proxy in
+                row.frame(width: max(0, proxy.size.width), height: height)
+            }.frame(height: height)
+        } else {
+            row
+        }
     }
 }
 
@@ -58,7 +71,7 @@ struct SharedVideoTransportControls<Leading: View, Trailing: View, Center: View>
     @ViewBuilder let center: () -> Center
     var body: some View {
         SharedPlayerTransportRow(spacing: spacing, height: metrics.controlHeight, yieldsWidth: yieldsWidth,
-            gapAccessory: gapAccessory, gapAccessoryMinimumWidth: gapAccessoryMinimumWidth,
+            usesContainerWidth: metrics.alignsWideEmbeddedTransportToContainer, gapAccessory: gapAccessory, gapAccessoryMinimumWidth: gapAccessoryMinimumWidth,
             onGapWidthChanged: onGapWidthChanged) {
             if showsPlay {
                 PlayerNativeGlassIconButton(systemName: isPlaying ? "pause.fill" : "play.fill",

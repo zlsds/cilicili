@@ -87,7 +87,7 @@ struct CiliSettingsSections<Row: View>: View {
         }
     }
 }
-enum CiliDynamicFilterStorage {
+nonisolated enum CiliDynamicFilterStorage {
     static let ads = "cc.bili.content.blocksAdDynamics.v1"
     static let goods = "cc.bili.content.blocksGoodsDynamics.v1"
     static let charging = "cc.bili.content.blocksChargingVideos.v1"
@@ -212,5 +212,99 @@ struct CiliAppearancePicker: View {
         Picker("外观", selection: $appearance) {
             ForEach(AppAppearanceMode.allCases) { Text($0.title).tag($0) }
         }.pickerStyle(.menu)
+    }
+}
+
+enum VideoCoverDurationBadgeSettings {
+    static let storageKey = "cc.bili.display.videoCoverDurationBadgesEnabled.v1"
+    static let defaultIsEnabled = false
+}
+
+nonisolated enum VideoCoverAspectRatio: String, CaseIterable, Hashable, Identifiable, Codable, Sendable {
+    case sixteenByNine = "16:9"
+    case sixteenByTen = "16:10"
+    case fourByThree = "4:3"
+
+    static let storageKey = "cc.bili.display.videoCoverAspectRatio.v1"
+    static let defaultValue: Self = .sixteenByNine
+
+    var id: String { rawValue }
+    var title: String { rawValue }
+
+    /// Width-to-height ratio (e.g. `16/9`, `16/10`, `4/3`).
+    var ratio: CGFloat {
+        switch self {
+        case .sixteenByNine: 16.0 / 9.0
+        case .sixteenByTen: 16.0 / 10.0
+        case .fourByThree: 4.0 / 3.0
+        }
+    }
+
+    var heightToWidthRatio: CGFloat { 1.0 / ratio }
+
+    func height(forWidth width: CGFloat) -> CGFloat {
+        (max(width, 0) * heightToWidthRatio).rounded()
+    }
+
+    func size(forWidth width: CGFloat) -> CGSize {
+        let clampedWidth = max(width, 0)
+        return CGSize(width: clampedWidth, height: height(forWidth: clampedWidth))
+    }
+
+    var compactRowCoverSize: CGSize { size(forWidth: 140) }
+    var libraryRowCoverSize: CGSize { size(forWidth: 92) }
+    var dynamicCompactCoverSize: CGSize { size(forWidth: 118) }
+
+    static func normalized(_ rawValue: String?) -> Self {
+        guard let rawValue, let value = Self(rawValue: rawValue) else { return defaultValue }
+        return value
+    }
+}
+
+enum VideoCoverStatsSettings { static let storageKey = "cc.bili.display.videoCoverStatsEnabled.v1" }
+
+enum VideoDetailContentTab: String, CaseIterable, Identifiable {
+    case detail, comments
+    var id: Self { self }
+    var title: String { self == .detail ? "详情" : "评论" }
+    var pickerTitle: String { self == .detail ? "简介" : "评论" }
+    var systemImage: String { self == .detail ? "text.alignleft" : "bubble.left.and.bubble.right" }
+}
+// Canonical shared keys and behavior for settings actually supported on both hosts.
+nonisolated enum CiliPlaybackPreferenceStorage {
+    static let defaultRate = "cc.bili.playback.defaultPlaybackRate.v1"
+    static let pinchFullscreen = "cc.bili.player.pinchFullscreenGesture.v1"
+    static let supportedDefaultRates: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
+    static func normalizedDefaultRate(_ rate: Double) -> Double { supportedDefaultRates.contains(rate) ? rate : 1 }
+    static func readDefaultRate(in defaults: UserDefaults = .standard) -> Double {
+        normalizedDefaultRate(defaults.object(forKey: defaultRate) as? Double ?? 1)
+    }
+    static func pinchEnabled(in defaults: UserDefaults = .standard, defaultValue: Bool) -> Bool {
+        defaults.object(forKey: pinchFullscreen) as? Bool ?? defaultValue
+    }
+}
+nonisolated enum CiliDetailPreferenceStorage {
+    static let expandDescription = "cc.bili.videoDetail.defaultExpandDescriptionEnabled.v1"
+    static let contentTab = "cc.bili.videoDetail.defaultContentTab.v1"
+    static let showsActionCounts = "cc.bili.videoDetail.showsActionCounts.v1"
+}
+nonisolated enum CiliDisplayPreferenceStorage {
+    static let darkCoverDimming = "cc.bili.display.darkModeCoverDimmingEnabled.v1"
+}
+nonisolated enum CiliKeywordPreferencePolicy {
+    static func foldedKey(_ keyword: String) -> String {
+        keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+    }
+    static func normalized(_ keywords: [String]) -> [String] {
+        var seen = Set<String>()
+        return keywords.compactMap { keyword in
+            let value = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty, seen.insert(foldedKey(value)).inserted else { return nil }
+            return value
+        }
+    }
+    static func dynamicKeywords(in defaults: UserDefaults = .standard) -> [String] {
+        normalized(defaults.stringArray(forKey: CiliDynamicFilterStorage.keywords) ?? [])
     }
 }

@@ -13,6 +13,8 @@ nonisolated struct VideoDetailPlaybackOptions: Equatable, Sendable {
     var recordsPlaybackHistory = true
     var resumesPlaybackHistory = true
     var usesStartupCaches = true
+    /// Only supplied by a typed playback-link route after authoritative part validation.
+    var initialSelectedPageCID:Int?=nil
     static let performanceTest = VideoDetailPlaybackOptions(
         recordsPlaybackHistory: false, resumesPlaybackHistory: false, usesStartupCaches: false)
 }
@@ -187,6 +189,16 @@ extension UIApplication {
             vm.pendingPlaybackHistoryResumeTime = initialPortraitDetailResumeTime
             vm.pendingPlaybackHistoryResumeCID = seedVideo.cid
         }
+        // Ordinary retained-player matching tolerates an unknown CID, but an
+        // explicit deep link may only adopt a verified same-part session.
+        if let explicitCID=playbackOptions.initialSelectedPageCID {
+            if let retained=InAppMiniPlayerCoordinator.shared.activeSession,retained.selectedCID != explicitCID {
+                InAppMiniPlayerCoordinator.shared.close(flushHistory:true)
+            }
+            if let retained=SystemMiniPlayerCoordinator.shared.activeSession,retained.selectedCID != explicitCID {
+                SystemMiniPlayerCoordinator.shared.stopActiveMiniPlayer()
+            }
+        }
         if let inAppRetainedSession = InAppMiniPlayerCoordinator.shared.claimSessionIfMatching(for: seedVideo) {
             vm.adoptRetainedMiniPlayerSession(inAppRetainedSession, fromInAppMiniPlayer: true)
         } else if let retainedSession = SystemMiniPlayerCoordinator.shared.claimSessionIfMatching(for: seedVideo) {
@@ -239,6 +251,7 @@ extension UIApplication {
     @Published var detail: VideoItem {
         didSet {
             if oldValue.bvid != detail.bvid {
+                detailStartupDemandFence.invalidate()
                 subtitleRenderStore.invalidateTrackLoad()
                 chapterStore.reset()
                 endedOverlayController.reset()
@@ -324,6 +337,7 @@ extension UIApplication {
     @Published var selectedCID: Int? {
         didSet {
             if oldValue != selectedCID {
+                detailStartupDemandFence.invalidate()
                 subtitleRenderStore.invalidateTrackLoad()
                 chapterStore.reset()
                 endedOverlayController.reset()
@@ -544,7 +558,10 @@ extension UIApplication {
     var renderStoreSyncTask: Task<Void, Never>?
     var pendingRenderStoreSyncs: VideoDetailRenderStoreSyncMask = []
     var renderStoreSyncGeneration = 0
-    var isPlaybackInvalidatedForNavigation = false
+    let detailStartupDemandFence = RootPlaybackDemandFence()
+    var isPlaybackInvalidatedForNavigation = false {
+        didSet { if isPlaybackInvalidatedForNavigation { detailStartupDemandFence.invalidate() } }
+    }
     var isPlaybackTerminatedForNavigation = false
     var isPlaybackStopPending = false
     var hasCompletedNavigationExitTransition = false
@@ -552,6 +569,7 @@ extension UIApplication {
     var pendingNavigationResumeTime: TimeInterval?
     var evictedNavigationIntent: EvictedNavigationPlaybackIntent?
     var hasPendingNavigationInterruption = false
+    var navigationLifecycleGeneration: UInt64 = 0
     var isExitingVideoDetailRoute = false
     var didTransferToSystemMiniPlayer = false
     var pendingPlaybackHistoryResumeTime: TimeInterval? {
@@ -585,6 +603,7 @@ extension UIApplication {
     var lastUserSeekAt: Date?
     var detailLoadStartTime, playURLLoadStartTime, relatedLoadStartTime: CFTimeInterval?
     var isRouteRemovedFromNavigationStack: (() -> Bool)?
+    var isRouteVisibleForPlaybackReturn: (() -> Bool)?
     var playerWindowFrameProvider: (() -> (frame: CGRect?, window: UIWindow?))?
     private var cleanupStablePlaybackBeforeDeinit: (@Sendable () -> Void)?
     let relatedLoadTimeoutNanoseconds: UInt64 = 5_000_000_000
@@ -595,7 +614,10 @@ extension UIApplication {
         videoListenPlaybackSessionStore: VideoListenPlaybackSessionStore? = nil
     ) {
         self.detail = seedVideo
-        self.selectedCID = seedVideo.historyCID ?? seedVideo.cid ?? seedVideo.pages?.first?.cid
+        let explicitCID=playbackOptions.initialSelectedPageCID
+        self.selectedCID = explicitCID ?? seedVideo.historyCID ?? seedVideo.cid ?? seedVideo.pages?.first?.cid
+        self.manuallySelectedPageCID=explicitCID
+        if explicitCID != nil{self.didResolveCloudHistoryResume=true}
         self.videoListenQueueSession = VideoListenQueueSession(seedVideo: seedVideo)
         self.videoListenPlaybackSessionStore = videoListenPlaybackSessionStore ?? VideoListenPlaybackSessionStore()
         self.api = api
@@ -605,7 +627,7 @@ extension UIApplication {
         self.playbackOptions = playbackOptions
         if playbackOptions.resumesPlaybackHistory, let resumeTime = seedVideo.historyResumeTime, resumeTime > 0.25 {
             pendingPlaybackHistoryResumeTime = resumeTime
-            pendingPlaybackHistoryResumeCID = seedVideo.historyCID ?? selectedCID
+            pendingPlaybackHistoryResumeCID = explicitCID ?? seedVideo.historyCID ?? selectedCID
         }
         self.isDanmakuEnabled = libraryStore.danmakuEnabled
         self.danmakuSettings = libraryStore.danmakuSettings

@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 
 nonisolated enum AppManualFontSize: Int, CaseIterable, Identifiable, Sendable {
     case extraSmall = 0
@@ -60,6 +61,12 @@ nonisolated enum AppTypography {
 
         init(followsSystemFontSize: Bool, manualSize: AppManualFontSize) {
             self = followsSystemFontSize ? .system : .manual(manualSize)
+        }
+        static func stored(in defaults: UserDefaults = .standard) -> Self {
+            let follows = defaults.object(forKey: followsSystemFontSizeKey) as? Bool ?? followsSystemByDefault
+            let size = defaults.object(forKey: manualFontSizeKey) as? Int
+            return .init(followsSystemFontSize: follows,
+                manualSize: size.flatMap(AppManualFontSize.init(rawValue:)) ?? .defaultValue)
         }
     }
 

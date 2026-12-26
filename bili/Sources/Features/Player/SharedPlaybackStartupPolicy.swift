@@ -140,6 +140,7 @@ nonisolated final class RootPlaybackDemandFence: @unchecked Sendable {
     struct Lease: Sendable {
         fileprivate let fence: RootPlaybackDemandFence
         fileprivate let generation: UInt64
+        let issuedUptime: TimeInterval
         // The closure must be synchronous: no waiting for another actor while holding this lock.
         @discardableResult func performIfCurrent(_ body: () -> Void) -> Bool {
             fence.lock.withLock {
@@ -157,17 +158,19 @@ nonisolated final class RootPlaybackDemandFence: @unchecked Sendable {
     private var generation: UInt64 = 0
     private var current: Identity?
     private var lastAccepted: Date?
+    private var lastAcceptedUptime: TimeInterval = 0
 
     func begin(_ identity: Identity, now: Date = Date()) -> Admission {
         lock.withLock {
             if current == identity, let lastAccepted, now.timeIntervalSince(lastAccepted) >= 0,
                 now.timeIntervalSince(lastAccepted) < 1.2 {
-                return Admission(lease: Lease(fence: self, generation: generation), isNew: false)
+                return Admission(lease: Lease(fence: self, generation: generation, issuedUptime: lastAcceptedUptime), isNew: false)
             }
             generation &+= 1
             current = identity
             lastAccepted = now
-            return Admission(lease: Lease(fence: self, generation: generation), isNew: true)
+            lastAcceptedUptime = ProcessInfo.processInfo.systemUptime
+            return Admission(lease: Lease(fence: self, generation: generation, issuedUptime: lastAcceptedUptime), isNew: true)
         }
     }
     func invalidate() {

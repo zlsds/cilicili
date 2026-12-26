@@ -11,7 +11,8 @@ extension MacDeclaredPlaybackPlan {
             videoCandidates: videoCandidates, audioCandidates: runnable,
             knownFailedAudioCandidates: knownFailedAudioCandidates,
             audioProbePrefixBytes: audioProbePrefixBytes, requiresHardwareDecode: requiresHardwareDecode,
-            variant: variant, redirectTrapContext: nil, manualManifest: manualManifest)
+            variant: variant, redirectTrapContext: nil, manualManifest: manualManifest,
+            audioCompatibilityFallbackStreamIDs: audioCompatibilityFallbackStreamIDs.filter { !excluded.contains($0.key) })
     }
 }
 

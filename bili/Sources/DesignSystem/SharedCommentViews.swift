@@ -146,7 +146,7 @@ struct CommentHeaderBar: View {
 }
 
 struct CommentSortControl: View {
-    enum Style { case standard, compact }
+    enum Style { case standard, compact, desktop }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     let selectedSort: CommentSort
@@ -163,11 +163,11 @@ struct CommentSortControl: View {
                 Text(selectedSort.shortSortLabel).contentTransition(reduceMotion ? .identity : .numericText())
             } icon: {
                 Image(systemName: "arrow.up.arrow.down").imageScale(.small)
-            }.font(style == .compact ? .caption.weight(.medium) : .subheadline.weight(.medium)).foregroundStyle(
+            }.font(style == .standard ? .subheadline.weight(.medium) : .caption.weight(.medium)).foregroundStyle(
                 CommentControlForegroundPolicy.color(isEnabled: isInteractive, colorScheme: colorScheme)
-            ).fixedSize().padding(.horizontal, style == .compact ? 10 : CommentHeaderMetrics.sortHorizontalPadding)
-                .padding(.vertical, style == .compact ? 5 : CommentHeaderMetrics.controlVerticalPadding).frame(
-                    minHeight: style == .compact ? 28 : CommentHeaderMetrics.controlMinHeight
+            ).fixedSize().padding(.horizontal, style == .standard ? CommentHeaderMetrics.sortHorizontalPadding : 10)
+                .padding(.vertical, style == .standard ? CommentHeaderMetrics.controlVerticalPadding : 5).frame(
+                    minHeight: style == .desktop ? 36 : (style == .compact ? 28 : CommentHeaderMetrics.controlMinHeight)
                 ).biliRegularGlassEffect(interactive: isInteractive, in: Capsule())
                 .padding(.vertical, hitExpansion).contentShape(Rectangle()).padding(.vertical, -hitExpansion)
                 .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: selectedSort)
@@ -353,6 +353,17 @@ struct CommentUpLikedBadge: View {
     }
 }
 
+/// Touch presentation retains the original metrics. Only the native Mac
+/// comment inspector opts in to the compact pointer-density row.
+nonisolated enum CommentRowDensity {
+    case touch, desktopCompact
+    var avatarSpacing: CGFloat { self == .desktopCompact ? 8 : 10 }
+    var verticalPadding: CGFloat { self == .desktopCompact ? 6 : 13 }
+    var bodyTop: CGFloat { self == .desktopCompact ? 3 : 4 }
+    var badgeTop: CGFloat { self == .desktopCompact ? 4 : 6 }
+    var accessoryTop: CGFloat { self == .desktopCompact ? 4 : 8 }
+}
+
 struct CommentRowLayout<Avatar: View, Header: View, BodyContent: View, Media: View, Reply: View>: View {
     let avatar: Avatar
     let header: Header
@@ -362,9 +373,12 @@ struct CommentRowLayout<Avatar: View, Header: View, BodyContent: View, Media: Vi
     let showsUpLikedBadge: Bool
     let fullRowReplyAction: (() -> Void)?
     let fullRowReplyAccessibilityLabel: String
+    let density: CommentRowDensity
+    let showsMedia, showsReply: Bool
     init(
         showsUpLikedBadge: Bool = false, fullRowReplyAction: (() -> Void)? = nil,
-        fullRowReplyAccessibilityLabel: String = "回复评论", @ViewBuilder avatar: () -> Avatar,
+        fullRowReplyAccessibilityLabel: String = "回复评论", density: CommentRowDensity = .touch,
+        showsMedia: Bool = true, showsReply: Bool = true, @ViewBuilder avatar: () -> Avatar,
         @ViewBuilder header: () -> Header, @ViewBuilder bodyContent: () -> BodyContent, @ViewBuilder media: () -> Media,
         @ViewBuilder reply: () -> Reply
     ) {
@@ -376,20 +390,23 @@ struct CommentRowLayout<Avatar: View, Header: View, BodyContent: View, Media: Vi
         self.showsUpLikedBadge = showsUpLikedBadge
         self.fullRowReplyAction = fullRowReplyAction
         self.fullRowReplyAccessibilityLabel = fullRowReplyAccessibilityLabel
+        self.density = density
+        self.showsMedia = showsMedia
+        self.showsReply = showsReply
     }
     var body: some View {
         DynamicCommentFullRowReplyTarget(action: fullRowReplyAction, accessibilityLabel: fullRowReplyAccessibilityLabel)
         {
-            HStack(alignment: .top, spacing: CommentRowMetrics.avatarSpacing) {
+            HStack(alignment: .top, spacing: density.avatarSpacing) {
                 avatar
                 VStack(alignment: .leading, spacing: 0) {
                     header
-                    bodyContent.padding(.top, 4)
-                    if showsUpLikedBadge { CommentUpLikedBadge().padding(.top, 6) }
-                    media.padding(.top, 8)
-                    reply.padding(.top, 8)
+                    bodyContent.padding(.top, density.bodyTop)
+                    if showsUpLikedBadge { CommentUpLikedBadge().padding(.top, density.badgeTop) }
+                    if showsMedia { media.padding(.top, density.accessoryTop) }
+                    if showsReply { reply.padding(.top, density.accessoryTop) }
                 }.frame(maxWidth: .infinity, alignment: .leading).layoutPriority(1)
-            }.padding(.vertical, 13)
+            }.padding(.vertical, density.verticalPadding)
         }
     }
 }
@@ -848,7 +865,7 @@ struct MacPublicMediaImage<Content: View>: View {
 /// Only the presentation surface differs: AppKit window sheet instead of a UIKit controller.
 private struct MacCommentImageMosaic: View {
     let images: [DynamicImageItem]
-    @State private var selected: ZoomyImagePreviewItem?
+    @State private var selected: MacCommentImagePresentation?
     private var all: [ZoomyImagePreviewItem] {
         CompactDynamicImageDisplayItems.previewItems(from: CompactDynamicImageDisplayItems.make(from: images))
             .filter { $0.displayURL?.scheme?.lowercased() == "https" }
@@ -861,7 +878,7 @@ private struct MacCommentImageMosaic: View {
             alignment: .leading, spacing: CompactDynamicImageMosaicMetrics.spacing) {
             ForEach(Array(items.prefix(9))) { item in
                 Button {
-                    selected = item
+                    selected = .init(items: items, start: item, size: MacCommentImageViewerGeometry.currentSheetSize())
                 } label: {
                     MacPublicMediaImage(url: item.loadingURL(targetPixelSize: 320), fallback: item.displayURL, pixelLimit: 320) { phase in
                         switch phase {
@@ -874,51 +891,194 @@ private struct MacCommentImageMosaic: View {
                 }.buttonStyle(.plain).accessibilityLabel("查看图片")
             }
         }.frame(maxWidth: CompactDynamicImageMosaicMetrics.maxMultiImageWidth, alignment: .leading)
-        .sheet(item: $selected) { item in
-            MacCommentImageViewer(items: items, start: item)
+        .sheet(item: $selected) { presentation in
+            MacCommentImageViewer(presentation: presentation)
         }
+    }
+}
+
+private struct MacCommentImagePresentation: Identifiable {
+    let items: [ZoomyImagePreviewItem]
+    let start: ZoomyImagePreviewItem
+    let size: CGSize
+    var id: String { start.id }
+}
+
+private enum MacCommentImageViewerGeometry {
+    static func sheetSize(parent: CGSize, screen: CGSize) -> CGSize {
+        // Keep the sheet inside the presenting window and its actual display.
+        // A large desktop gets a large picture; a narrow window still fits.
+        let visible = CGSize(width: max(screen.width, 1), height: max(screen.height, 1))
+        let content = CGSize(width: parent.width > 0 ? parent.width : visible.width,
+                             height: parent.height > 0 ? parent.height : visible.height)
+        return CGSize(width: floor(min(content.width * 0.94, visible.width * 0.92)),
+                      height: floor(min(content.height * 0.90, visible.height * 0.88)))
+    }
+
+    @MainActor static func currentSheetSize() -> CGSize {
+        var parent = NSApp.keyWindow ?? NSApp.mainWindow
+        while let ancestor = parent?.sheetParent { parent = ancestor }
+        let screen = parent?.screen?.visibleFrame.size ?? NSScreen.main?.visibleFrame.size
+            ?? CGSize(width: 1024, height: 768)
+        return sheetSize(parent: parent?.contentLayoutRect.size ?? screen, screen: screen)
+    }
+
+    static func fittedImageSize(image: CGSize, viewport: CGSize) -> CGSize {
+        guard image.width > 0, image.height > 0, viewport.width > 0, viewport.height > 0 else { return .zero }
+        let scale = min(viewport.width / image.width, viewport.height / image.height)
+        return CGSize(width: image.width * scale, height: image.height * scale)
     }
 }
 
 private struct MacCommentImageViewer: View {
     @Environment(\.dismiss) var dismiss
-    let items: [ZoomyImagePreviewItem]
-    let start: ZoomyImagePreviewItem
-    @State private var page = 0
-    @State private var zoom = false
+    let presentation: MacCommentImagePresentation
+    @State private var page: Int
+    @State private var bitmap: CGImage?
+    @State private var loadedID: String?
+    @State private var failedID: String?
+
+    init(presentation: MacCommentImagePresentation) {
+        self.presentation = presentation
+        _page = State(initialValue: presentation.items.firstIndex(where: { $0.id == presentation.start.id }) ?? 0)
+    }
+
     var body: some View {
         VStack(spacing: 8) {
-            HStack {
-                Button { page -= 1 } label: { Image(systemName: "chevron.left") }.disabled(page == 0).accessibilityLabel("上一张")
-                Text("\(page + 1) / \(items.count)").monospacedDigit()
-                Button { page += 1 } label: { Image(systemName: "chevron.right") }.disabled(page + 1 >= items.count).accessibilityLabel("下一张")
+            HStack(spacing: 12) {
+                Button { page -= 1 } label: { Image(systemName: "chevron.left") }
+                    .disabled(page == 0).accessibilityLabel("上一张").keyboardShortcut(.leftArrow, modifiers: [])
+                Text("\(page + 1) / \(presentation.items.count)").monospacedDigit()
+                Button { page += 1 } label: { Image(systemName: "chevron.right") }
+                    .disabled(page + 1 >= presentation.items.count).accessibilityLabel("下一张")
+                    .keyboardShortcut(.rightArrow, modifiers: [])
                 Spacer()
-                Button(zoom ? "适合窗口" : "放大") { zoom.toggle() }
                 if #available(macOS 26, *) {
                     Button("完成") { dismiss() }.buttonStyle(.glass).buttonBorderShape(.capsule).keyboardShortcut(.cancelAction)
                 } else {
                     Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
                 }
             }
-            if items.indices.contains(page) {
-                let item = items[page]
-                GeometryReader { proxy in
-                    ScrollView([.horizontal, .vertical]) {
-                        MacPublicMediaImage(url: item.displayURL, pixelLimit: 4096) { phase in
-                            switch phase {
-                            case .success(let image): image.resizable().scaledToFit()
-                            case .failure: ContentUnavailableView("图片加载失败", systemImage: "photo")
-                            default: ProgressView()
-                            }
-                        }.frame(width: proxy.size.width * (zoom ? 2 : 1), height: proxy.size.height * (zoom ? 2 : 1))
+            if presentation.items.indices.contains(page) {
+                let item = presentation.items[page]
+                Group {
+                    if let bitmap, loadedID == item.id {
+                        MacCommentMagnifiableImage(bitmap: bitmap).id(item.id)
+                            .accessibilityLabel("图片 \(page + 1)")
+                    } else if failedID == item.id {
+                        ContentUnavailableView("图片加载失败", systemImage: "photo")
+                    } else { ProgressView() }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .task(id: item.id) {
+                        bitmap = nil; loadedID = nil; failedID = nil
+                        do {
+                            guard let url = item.displayURL else { throw URLError(.badURL) }
+                            // Identical authorized source, shared transport and decoded-size ceiling as before.
+                            let decoded = try await MacPublicImageStore.image(at: url, limit: 4096)
+                            try Task.checkCancellation()
+                            bitmap = decoded; loadedID = item.id
+                        } catch {
+                            if !Task.isCancelled { failedID = item.id }
+                        }
                     }
-                }
             }
-        }.padding().frame(minWidth: 380, idealWidth: 640, minHeight: 280, idealHeight: 480)
-        .onAppear { page = items.firstIndex(where: { $0.id == start.id }) ?? 0 }
-        .onChange(of: page) { _, _ in zoom = false }
+        }.padding(12).frame(width: presentation.size.width, height: presentation.size.height)
+            .onExitCommand { dismiss() }
     }
 }
+
+/// AppKit owns cursor-anchored trackpad magnification and two-finger scrolling.
+/// The same image data stays in the document view until a new page is selected.
+private struct MacCommentMagnifiableImage: NSViewRepresentable {
+    let bitmap: CGImage
+    func makeNSView(context: Context) -> MacCommentImageScrollView {
+        let view = MacCommentImageScrollView(frame: .zero)
+        view.setImage(bitmap)
+        return view
+    }
+    func updateNSView(_ view: MacCommentImageScrollView, context: Context) {}
+}
+
+private final class MacCommentCenteredClipView: NSClipView {
+    override func constrainBoundsRect(_ proposedBounds: NSRect) -> NSRect {
+        var constrained = super.constrainBoundsRect(proposedBounds)
+        guard let document = documentView else { return constrained }
+        let frame = document.frame
+        if constrained.width > frame.width { constrained.origin.x = frame.midX - constrained.width / 2 }
+        if constrained.height > frame.height { constrained.origin.y = frame.midY - constrained.height / 2 }
+        return constrained
+    }
+}
+
+private final class MacCommentDraggableImageView: NSImageView {
+    private var lastDragLocation: NSPoint?
+    override func mouseDown(with event: NSEvent) {
+        guard let scroll = enclosingScrollView, scroll.magnification > 1.001 else {
+            lastDragLocation = nil; return
+        }
+        lastDragLocation = event.locationInWindow
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard let scroll = enclosingScrollView, scroll.magnification > 1.001,
+              let previous = lastDragLocation else { return }
+        let clip = scroll.contentView
+        let current = event.locationInWindow
+        // Convert the two window points in the same transform, including native zoom.
+        let a = clip.convert(previous, from: nil), b = clip.convert(current, from: nil)
+        var bounds = clip.bounds
+        bounds.origin.x -= b.x - a.x; bounds.origin.y -= b.y - a.y
+        clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+        scroll.reflectScrolledClipView(clip)
+        lastDragLocation = current
+    }
+    override func mouseUp(with event: NSEvent) { lastDragLocation = nil }
+}
+
+private final class MacCommentImageScrollView: NSScrollView {
+    private let mediaView = MacCommentDraggableImageView(frame: .zero)
+    private var pixelSize = CGSize.zero
+    private var lastViewport = CGSize.zero
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        contentView = MacCommentCenteredClipView(frame: .zero)
+        drawsBackground = false; contentView.drawsBackground = false
+        borderType = .noBorder
+        hasHorizontalScroller = false; hasVerticalScroller = false
+        allowsMagnification = true; minMagnification = 1; maxMagnification = 4
+        horizontalScrollElasticity = .none; verticalScrollElasticity = .none
+        mediaView.imageScaling = .scaleAxesIndependently
+        mediaView.imageAlignment = .alignCenter
+        documentView = mediaView
+    }
+    required init?(coder: NSCoder) { fatalError("Use the SwiftUI image viewer") }
+
+    func setImage(_ bitmap: CGImage) {
+        pixelSize = CGSize(width: bitmap.width, height: bitmap.height)
+        mediaView.image = NSImage(cgImage: bitmap, size: pixelSize)
+        magnification = 1; lastViewport = .zero
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        // The clip frame is in unzoomed window points; its bounds are magnified.
+        let viewport = contentView.frame.size
+        guard viewport != lastViewport, viewport.width > 0, viewport.height > 0, pixelSize.width > 0 else { return }
+        lastViewport = viewport
+        let old = mediaView.frame.size, previous = contentView.bounds
+        let relativeCenter = CGPoint(x: old.width > 0 ? previous.midX / old.width : 0.5,
+                                     y: old.height > 0 ? previous.midY / old.height : 0.5)
+        let fitted = MacCommentImageViewerGeometry.fittedImageSize(image: pixelSize, viewport: viewport)
+        mediaView.frame = CGRect(origin: .zero, size: fitted)
+        var next = contentView.bounds
+        next.origin = CGPoint(x: fitted.width * relativeCenter.x - next.width / 2,
+                              y: fitted.height * relativeCenter.y - next.height / 2)
+        contentView.scroll(to: contentView.constrainBoundsRect(next).origin)
+        reflectScrolledClipView(contentView)
+    }
+}
+
 #endif
 
 struct SharedArticlePreviewText: View {

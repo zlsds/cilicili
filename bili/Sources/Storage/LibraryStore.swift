@@ -373,7 +373,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let appTintColorDefaultMigrationKey = "cc.bili.appearance.tintColorDefaultPinkMigration.v1"
     private static let appTintColorDefaultToneMigrationKey = "cc.bili.appearance.tintColorDefaultToneMigration.v2"
     private static let appTintColorPreviousDefaultMigrationKey = "cc.bili.appearance.tintColorPreviousDefaultMigration.v3"
-    private static let defaultPlaybackRateKey = "cc.bili.playback.defaultPlaybackRate.v1"
+    private static let defaultPlaybackRateKey = CiliPlaybackPreferenceStorage.defaultRate
     private static let playbackHistorySyncThresholdSecondsKey = "cc.bili.playback.historySyncThresholdSeconds.v1"
     private static let preferredVideoQualityKey = SharedPlaybackQualityPreference.preferredKey
     private static let cellularPreferredVideoQualityKey = SharedPlaybackQualityPreference.cellularKey
@@ -384,7 +384,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let forceHardwareDecodeKey = PlaybackHardwareDecodePolicy.storageKey
     private static let playbackEnginePreferenceKey = PlaybackEnginePreference.storageKey
     private static let playerThreeZoneVerticalGestureKey = "cc.bili.playback.threeZoneVerticalGesture.v1"
-    private static let playerPinchFullscreenGestureKey = "cc.bili.player.pinchFullscreenGesture.v1"
+    private static let playerPinchFullscreenGestureKey = CiliPlaybackPreferenceStorage.pinchFullscreen
     private static let playbackCDNPreferenceKey = "cc.bili.playback.cdnPreference.v1"
     private static let playbackCustomCDNHostKey = PlaybackCDNPreference.customHostStorageKey
     private static let playbackCDNProbeRefreshPolicyKey = "cc.bili.playback.cdnProbeRefreshPolicy.v1"
@@ -448,13 +448,13 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let portraitFeedVerticalOnlyEnabledKey = "cc.bili.videoDetail.portraitFeedVerticalOnlyEnabled.v1"
     private static let videoDetailAutoplayEnabledKey = "cc.bili.videoDetail.autoplayEnabled.v1"
     private static let videoDetailLandscapeRotationAutoFullscreenEnabledKey = "cc.bili.videoDetail.landscapeRotationAutoFullscreenEnabled.v1"
-    private static let videoDetailDefaultExpandDescriptionEnabledKey = "cc.bili.videoDetail.defaultExpandDescriptionEnabled.v1"
+    private static let videoDetailDefaultExpandDescriptionEnabledKey = CiliDetailPreferenceStorage.expandDescription
     private static let videoDetailSwipeTabSwitchEnabledKey = "cc.bili.videoDetail.swipeTabSwitchEnabled.v1"
     private static let videoDetailPortraitDefaultStandardAspectEnabledKey =
         "cc.bili.videoDetail.portraitDefaultStandardAspectEnabled.v1"
     private static let liveRoomPortraitDefaultStandardAspectEnabledKey =
         "cc.bili.live.portraitDefaultStandardAspectEnabled.v1"
-    private static let videoDetailDefaultContentTabKey = "cc.bili.videoDetail.defaultContentTab.v1"
+    private static let videoDetailDefaultContentTabKey = CiliDetailPreferenceStorage.contentTab
     private static let videoPlaybackOrderKey = "cc.bili.playback.videoPlaybackOrder.v1"
     private static let videoListenPlaybackOrderKey = "cc.bili.playback.videoListenPlaybackOrder.v1"
     private static let videoListenPlaylistSortOrderKey = "cc.bili.playback.videoListenPlaylistSortOrder.v1"
@@ -466,7 +466,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let blockedHomeRecommendationUPNamesKey = "cc.bili.home.blockedUPNames.v1"
     private static let blockedHomeRecommendationUPMIDsKey = "cc.bili.home.blockedUPMIDs.v1"
     private static let videoDetailActionButtonStyleKey = "cc.bili.videoDetail.actionButtonStyle.v1"
-    private static let showsVideoDetailActionCountsKey = "cc.bili.videoDetail.showsActionCounts.v1"
+    private static let showsVideoDetailActionCountsKey = CiliDetailPreferenceStorage.showsActionCounts
     private static let showsTabBarLabelsKey = "cc.bili.display.showsTabBarLabels.v1"
     private static let minimizesTabBarOnScrollKey = "cc.bili.display.minimizesTabBarOnScroll.v1"
     static let duoBarAxisKey = "cc.bili.display.duoBarAxis.v1"
@@ -479,7 +479,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let videoCoverBottomScrimEnabledKey = VideoCoverBottomScrimSettings.storageKey
     private static let videoCoverDurationBadgesEnabledKey = VideoCoverDurationBadgeSettings.storageKey
     static let oledPureBlackEnabledKey = "cc.bili.display.oledPureBlackEnabled.v1"
-    static let darkModeCoverDimmingEnabledKey = "cc.bili.display.darkModeCoverDimmingEnabled.v1"
+    static let darkModeCoverDimmingEnabledKey = CiliDisplayPreferenceStorage.darkCoverDimming
     private static let remoteImageDiagnosticsEnabledKey = RemoteImageDiagnosticsSettings.storageKey
     private static let force120HzScrollingEnabledKey = RefreshRateManager.isEnabledKey
     private static let visibleRootTabsKey = "cc.bili.display.visibleRootTabs.v1"
@@ -579,7 +579,6 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     static let defaultCommentInlineReplyExpandThreshold = CommentInlineReplyExpandPolicy.defaultThreshold
     static let supportedCommentInlineReplyExpandThresholds = CommentInlineReplyExpandPolicy.supportedThresholds
     nonisolated static let defaultCommentReplySheetViewMode: CommentReplySheetViewMode = .tree
-    private static let supportedPlaybackRates = [0.75, 1.0, 1.25, 1.5, 2.0]
     nonisolated static let defaultPreferredVideoQuality = SharedPlaybackQualityPreference.defaultPreferred
     nonisolated static let defaultCellularPreferredVideoQuality = SharedPlaybackQualityPreference.defaultCellular
     nonisolated static let defaultPreferredLiveQuality = LiveStreamQuality.defaultPreferredQN
@@ -2341,7 +2340,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     }
     func setShowsHotSearches(_ isEnabled: Bool) { store(\.showsHotSearches, isEnabled, key: Self.showsHotSearchesKey) }
     private static func normalizedPlaybackRate(_ rate: Double) -> Double {
-        supportedPlaybackRates.contains(rate) ? rate : 1.0
+        CiliPlaybackPreferenceStorage.normalizedDefaultRate(rate)
     }
     private static func normalizedPlaybackHistorySyncThresholdSeconds(_ seconds: Int) -> Int {
         supportedPlaybackHistorySyncThresholdSeconds.contains(seconds)
@@ -2368,16 +2367,10 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         if values.isEmpty { userDefaults.removeObject(forKey: key) } else { userDefaults.set(values, forKey: key) }
     }
     private static func foldedKeywordKey(_ keyword: String) -> String {
-        keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-            .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+        CiliKeywordPreferencePolicy.foldedKey(keyword)
     }
     private static func normalizedKeywords(_ keywords: [String]) -> [String] {
-        var seen = Set<String>()
-        return keywords.compactMap { keyword in
-            guard let normalized = keyword.trimmedNil,
-                seen.insert(foldedKeywordKey(normalized)).inserted else { return nil }
-            return normalized
-        }
+        CiliKeywordPreferencePolicy.normalized(keywords)
     }
     private static func normalizedCommentCollapseLineLimit(_ value: Int?) -> Int {
         guard let value, supportedCommentCollapseLineLimits.contains(value) else {

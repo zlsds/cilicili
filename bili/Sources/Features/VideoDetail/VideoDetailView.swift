@@ -60,13 +60,6 @@ extension EnvironmentValues {
 
 enum VideoDetailContentPageMetrics { static let commentsTopPadding: CGFloat = 4 }
 
-enum VideoDetailContentTab: String, CaseIterable, Identifiable {
-    case detail, comments
-    var id: Self { self }
-    var title: String { self == .detail ? "详情" : "评论" }
-    var pickerTitle: String { self == .detail ? "简介" : "评论" }
-    var systemImage: String { self == .detail ? "text.alignleft" : "bubble.left.and.bubble.right" }
-}
 
 enum VideoDetailInitialVideoGeometry {
     static let defaultAspectRatio: CGFloat = 16.0 / 9.0
@@ -1527,7 +1520,8 @@ struct VideoDetailView: View {
             lifecycleActions: PlaybackDetailPageLifecycleActions(
                 onAppear: {
                     guard let viewModel = holder.viewModel else { return }
-                    Task { await viewModel.resumePlaybackAfterCoveredNavigationIfNeeded() }
+                    let generation = viewModel.navigationLifecycleGeneration
+                    Task { await viewModel.resumePlaybackAfterCoveredNavigationIfNeeded(expectedGeneration: generation) }
                 },
                 onDisappear: {
                     let mediaURLs = holder.viewModel?.performanceTestMediaURLs ?? []

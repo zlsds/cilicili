@@ -4646,7 +4646,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             resumeTime: resumeTime,
             wantsAutoplay: wantsAutoplay,
             isPlaying: isPlaying,
-            snapshotIsPlaying: snapshot.isPlaying)
+            snapshotIsPlaying: snapshot.isPlaying && playbackPhase != .paused)
         engine.setTemporaryAudioSuppressed(true)
     }
     func setSponsorBlockSegments(_ segments: [SponsorBlockSegment], isEnabled: Bool,
@@ -6826,20 +6826,48 @@ enum PlayerScrubInteractionSource: String, Sendable {
         guard source.videoURL != nil || source.audioURL != nil else { return nil }
         return source
     }
-    func syncStandbyPictureInPictureAnchorIfNeeded() {
-        let canPrepareStandbyAVPlayer = currentStandbyStreamSource().map(AVPlayerHLSBridgeEngine.canPrepareStreamSource) == true
-        let shouldArmStandbyPiP =
-            !isTerminated
+    nonisolated static func shouldArmStandbyPictureInPictureAnchor(
+        hasPresentedPlayback: Bool,
+        isTerminated: Bool,
+        isSwappedToAVPlayerForMPVBackgroundPiP: Bool,
+        canEngineHandOffToSystemPiP: Bool,
+        isVideoContent: Bool,
+        canPrepareStandbyAVPlayer: Bool,
+        isPictureInPictureEnabled: Bool,
+        allowsAutomaticPiPFromInline: Bool,
+        isSystemPiPSupported: Bool,
+        hasWindow: Bool,
+        isActivePlayer: Bool,
+        isExternalPlaybackActive: Bool
+    ) -> Bool {
+        hasPresentedPlayback
+            && !isTerminated
             && !isSwappedToAVPlayerForMPVBackgroundPiP
-            && !engine.canHandOffToSystemPictureInPicture
-            && playbackContentMode == .video
+            && !canEngineHandOffToSystemPiP
+            && isVideoContent
             && canPrepareStandbyAVPlayer
             && isPictureInPictureEnabled
-            && allowsAutomaticPictureInPictureFromInline
-            && AVPictureInPictureController.isPictureInPictureSupported()
-            && surfaceView?.window != nil
-            && ActivePlaybackCoordinator.shared.isActive(self)
+            && allowsAutomaticPiPFromInline
+            && isSystemPiPSupported
+            && hasWindow
+            && isActivePlayer
             && !isExternalPlaybackActive
+    }
+    func syncStandbyPictureInPictureAnchorIfNeeded() {
+        let canPrepareStandbyAVPlayer = currentStandbyStreamSource().map(AVPlayerHLSBridgeEngine.canPrepareStreamSource) == true
+        let shouldArmStandbyPiP = Self.shouldArmStandbyPictureInPictureAnchor(
+            hasPresentedPlayback: hasPresentedPlayback,
+            isTerminated: isTerminated,
+            isSwappedToAVPlayerForMPVBackgroundPiP: isSwappedToAVPlayerForMPVBackgroundPiP,
+            canEngineHandOffToSystemPiP: engine.canHandOffToSystemPictureInPicture,
+            isVideoContent: playbackContentMode == .video,
+            canPrepareStandbyAVPlayer: canPrepareStandbyAVPlayer,
+            isPictureInPictureEnabled: isPictureInPictureEnabled,
+            allowsAutomaticPiPFromInline: allowsAutomaticPictureInPictureFromInline,
+            isSystemPiPSupported: AVPictureInPictureController.isPictureInPictureSupported(),
+            hasWindow: surfaceView?.window != nil,
+            isActivePlayer: ActivePlaybackCoordinator.shared.isActive(self),
+            isExternalPlaybackActive: isExternalPlaybackActive)
 
         if shouldArmStandbyPiP, let drawableView = surfaceView?.drawableView {
             let anchor = standbyPiPAnchor ?? MPVStandbyPictureInPictureAnchor()

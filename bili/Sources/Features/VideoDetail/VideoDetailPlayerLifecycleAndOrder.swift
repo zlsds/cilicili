@@ -1073,15 +1073,28 @@ extension VideoDetailViewModel {
     var canActivatePlaybackAfterNavigation: Bool {
         !isPlaybackTerminatedForNavigation && !isPlaybackInvalidatedForNavigation
     }
+    var canAutomaticallyActivatePlaybackForRoute: Bool {
+        canActivatePlaybackAfterNavigation && !isExitingVideoDetailRoute
+    }
     static let surfaceBindingEligibilityDidChangeNotification = Notification.Name(
         "VideoDetailViewModel.surfaceBindingEligibilityDidChange")
     var isSurfaceBindingSuppressedForExit: Bool {
         didTransferToSystemMiniPlayer || isPlaybackStopPending
             || (isPlaybackTerminatedForNavigation && !isAwaitingRelatedVideoReturnPlayback)
     }
-    func markRelatedVideoNavigation() { isAwaitingRelatedVideoReturnPlayback = true }
-    func markExitingVideoDetailRoute() { isExitingVideoDetailRoute = true }
+    func markRelatedVideoNavigation() {
+        if !isAwaitingRelatedVideoReturnPlayback { navigationLifecycleGeneration &+= 1 }
+        isAwaitingRelatedVideoReturnPlayback = true
+    }
+    func markExitingVideoDetailRoute(expectedGeneration: UInt64? = nil) {
+        if let expectedGeneration {
+            guard expectedGeneration == navigationLifecycleGeneration else { return }
+        } else if !isExitingVideoDetailRoute { navigationLifecycleGeneration &+= 1 }
+        isExitingVideoDetailRoute = true
+    }
     func clearExitingVideoDetailRoute() {
+        // A confirmed new appearance invalidates all prior transition completions.
+        navigationLifecycleGeneration &+= 1
         isExitingVideoDetailRoute = false
         hasCompletedNavigationExitTransition = false
         NotificationCenter.default.post(name: Self.surfaceBindingEligibilityDidChangeNotification, object: self)
@@ -1091,9 +1104,8 @@ extension VideoDetailViewModel {
         shouldResumePlaybackAfterCancelledNavigation: Bool,
         hasPendingNavigationInterruption: Bool
     ) -> Bool? {
-        if isAwaitingRelatedVideoReturnPlayback { return false }
         if shouldResumePlaybackAfterCancelledNavigation { return true }
-        if hasPendingNavigationInterruption { return false }
+        if hasPendingNavigationInterruption || isAwaitingRelatedVideoReturnPlayback { return false }
         return nil
     }
     nonisolated static func resolveNavigationExitResumeTime(
@@ -1136,8 +1148,19 @@ extension VideoDetailViewModel {
         hasPendingNavigationInterruption = false
         return (resumeTime, acceptsResume ? shouldResume : nil, intent?.rate)
     }
-    func resumePlaybackAfterCoveredNavigationIfNeeded() async {
-        guard isPlaybackInvalidatedForNavigation || isPlaybackTerminatedForNavigation else { return }
+    func resumePlaybackAfterCoveredNavigationIfNeeded(expectedGeneration: UInt64? = nil) async {
+        guard expectedGeneration == nil || expectedGeneration == navigationLifecycleGeneration,
+            !Task.isCancelled, !isExitingVideoDetailRoute, !didTransferToSystemMiniPlayer,
+            isRouteVisibleForPlaybackReturn?() != false,
+            (isRouteVisibleForPlaybackReturn?() == true || isRouteRemovedFromNavigationStack?() != true),
+            isPlaybackInvalidatedForNavigation || isPlaybackTerminatedForNavigation else { return }
+        // Do not revive a retained signed rendition from a changed account/network scope.
+        if stablePlayerViewModel != nil, selectedPlayVariant?.videoURL?.isFileURL != true,
+            let scope = currentPlayURLContextScope, scope != currentPlaybackSourceContextScope(),
+            isAwaitingRelatedVideoReturnPlayback {
+            evictSuspendedPlayerForDeepNavigationStack()
+        }
+        navigationLifecycleGeneration &+= 1
         RelatedVideoSuspendedPlaybackRegistry.shared.unregister(self)
         isPlaybackStopPending = false
         hasCompletedNavigationExitTransition = false
@@ -1145,6 +1168,7 @@ extension VideoDetailViewModel {
         isPlaybackTerminatedForNavigation = false
         isAwaitingRelatedVideoReturnPlayback = false
         NotificationCenter.default.post(name: Self.surfaceBindingEligibilityDidChangeNotification, object: self)
+        discardTerminatedStablePlayerIfNeeded()
         if let player = stablePlayerViewModel {
             let suspendedState = player.pendingNavigationResumeState()
             let pendingResume = pendingNavigationResumeTime ?? suspendedState?.resumeTime
@@ -1220,7 +1244,8 @@ extension VideoDetailViewModel {
         if !isExitingVideoDetailRoute, isRouteRemovedFromNavigationStack?() == true { isExitingVideoDetailRoute = true }
         guard isExitingVideoDetailRoute, !isAwaitingRelatedVideoReturnPlayback,
             libraryStore.autoPictureInPictureOnExitEnabled, playbackOptions != .performanceTest,
-            playbackContentMode == .video, let playerViewModel = stablePlayerViewModel
+            playbackContentMode == .video, let playerViewModel = stablePlayerViewModel,
+            ActivePlaybackCoordinator.shared.isActive(playerViewModel)
         else { return false }
 
         if UIApplication.shared.applicationState != .background,
@@ -1316,6 +1341,10 @@ extension VideoDetailViewModel {
     }
     func stopPlaybackForNavigation() {
         guard !isPlaybackInvalidatedForNavigation else { return }
+        // A late SwiftUI disappearance of a previously covered host must not
+        // suspend the route that UIKit has already confirmed visible again.
+        guard isExitingVideoDetailRoute || isAwaitingRelatedVideoReturnPlayback
+            || isRouteVisibleForPlaybackReturn?() != true else { return }
         if handoffToSystemMiniPlayerIfEligible() { return }
         let resumeTime = currentPlaybackResumeTime()
         let currentPositionIsKnown: Bool = {
@@ -1370,7 +1399,8 @@ extension VideoDetailViewModel {
                 pgcSeasonID: video.pgcSeasonID, pgcEpisodeID: video.pgcEpisodeID)
         }
     }
-    func finishPlaybackStopAfterNavigationTransition() {
+    func finishPlaybackStopAfterNavigationTransition(expectedGeneration: UInt64? = nil) {
+        guard expectedGeneration == nil || expectedGeneration == navigationLifecycleGeneration else { return }
         // UIKit calls transition completion for a covering push as well as a pop.
         // A covered related page still owns its suspended slot until it returns,
         // is evicted, or really leaves the hierarchy.

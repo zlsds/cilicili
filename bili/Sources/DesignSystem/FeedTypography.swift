@@ -225,15 +225,28 @@ enum FeedTypography {
     static let titleUIFont = UIFont.systemFont(ofSize: primaryTextSize, weight: .semibold)
 }
 
+extension EnvironmentValues {
+    // Only the embedded iPad Mine panes opt in. Their real measured width was
+    // already resolved by the parent; a whole-window/Duo projection is invalid.
+    @Entry var mineSplitPaneHorizontalInset: CGFloat? = nil
+}
+
 private struct StandardPageHorizontalContentMarginsModifier: ViewModifier {
     nonisolated private struct Metrics: Equatable, Sendable { let leadingMargin, trailingChromeClearance: CGFloat }
+    @Environment(\.mineSplitPaneHorizontalInset) private var mineSplitPaneHorizontalInset
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.isDuoFoldedCoverDisplay) private var isDuoFoldedCoverDisplay
     @Environment(\.isDuoUnfoldedInnerDisplay) private var isDuoUnfoldedInnerDisplay
     @State private var metrics: Metrics?
     let baseInset: CGFloat?
     let maxContentWidth: CGFloat
-    func body(content: Content) -> some View {
+    @ViewBuilder func body(content: Content) -> some View {
+        if let localInset = mineSplitPaneHorizontalInset {
+            content.contentMargins(.leading, localInset, for: .scrollContent)
+                .contentMargins(.trailing, localInset, for: .scrollContent)
+        } else { standardMargins(content: content) }
+    }
+    @ViewBuilder private func standardMargins(content: Content) -> some View {
         let sizeClass = horizontalSizeClass
         let explicitBaseInset = baseInset
         let maxContentWidth = maxContentWidth

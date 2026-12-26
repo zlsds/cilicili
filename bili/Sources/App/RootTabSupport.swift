@@ -387,6 +387,12 @@ extension View {
             VideoDetailView(seedVideo: route.video, initialCommentAnchor: route.anchor).id(route).environment(
                 \.videoDetailUsesTransparentNavigationBar, usesTransparentNavigationBar
             ).navigationHistoryRole(.video)
+        }.navigationDestination(for: PlaybackLinkVideoPartRoute.self) { route in
+            VideoDetailView(seedVideo:route.video,
+                playbackOptions:VideoDetailPlaybackOptions(initialSelectedPageCID:route.selectedCID),
+                initialCommentAnchor:route.commentAnchor).id(route).environment(
+                    \.videoDetailUsesTransparentNavigationBar,usesTransparentNavigationBar
+                ).navigationHistoryRole(.video)
         }.navigationDestination(for: PgcSeasonRoute.self) { route in
             DuoInnerFullscreenDestinationWrapper {
                 PgcSeasonPlaybackRouteView(route: route).navigationHistoryTitle(route.title).navigationHistoryRole(.video)

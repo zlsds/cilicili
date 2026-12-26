@@ -336,11 +336,16 @@ nonisolated enum PlayableFallbackDeadlineExperiment {
     static func stored(in userDefaults: UserDefaults = .standard) -> Bool {
         userDefaults.object(forKey: storageKey) as? Bool ?? defaultIsEnabled
     }
+    enum FallbackReason: String, Sendable, Equatable {
+        case verifiedUnavailable
+        case experimentTimeout
+        case automaticCompatibilityFallback
+    }
     static func allowsEarlyReturn(isEnabled: Bool, hasPlayableFallback: Bool) -> Bool {
         isEnabled && hasPlayableFallback
     }
     static func effectiveFullFallbackDeadlineNanoseconds(isEnabled: Bool, hasPlayableFallback: Bool) -> UInt64? {
-        guard hasPlayableFallback else { return nil }
+        guard allowsEarlyReturn(isEnabled: isEnabled, hasPlayableFallback: hasPlayableFallback) else { return nil }
         return fullFallbackGraceNanoseconds
     }
 }

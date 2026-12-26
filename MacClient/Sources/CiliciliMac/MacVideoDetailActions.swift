@@ -12,7 +12,9 @@ struct MacDetailInteractionContext {
     let bvid: String
     let auth: BiliAccountCredentialSnapshot
 
-    var mutationIssue: String? {
+    var mutationIssue: String? { Self.mutationIssue(for: auth) }
+
+    static func mutationIssue(for auth: BiliAccountCredentialSnapshot) -> String? {
         guard auth.isLoggedIn else { return "登录后可互动" }
         guard auth.csrfToken?.trimmedNil != nil else { return "登录状态缺少互动授权，请重新登录" }
         return nil
@@ -61,13 +63,24 @@ enum MacVideoAction: CaseIterable {
 }
 
 enum MacDetailType {
-    private static let pointSizes = AppTypography.MacPointSizes(preference: .system)
+    private static var pointSizes: AppTypography.MacPointSizes { .init(preference: .stored()) }
 
     static func font(_ role: AppTypography.Role, weight: Font.Weight = .regular) -> Font {
         .system(size: pointSizes.pointSize(for: role), weight: weight)
     }
 
     static var bodyLineSpacing: CGFloat { pointSizes.body * 0.26 }
+}
+
+struct MacReadingTypography: DynamicProperty {
+    @AppStorage(AppTypography.Preference.followsSystemFontSizeKey) private var follows = AppTypography.Preference.followsSystemByDefault
+    @AppStorage(AppTypography.Preference.manualFontSizeKey) private var size = AppManualFontSize.defaultValue
+    var pointSizes: AppTypography.MacPointSizes {
+        .init(preference: .init(followsSystemFontSize: follows, manualSize: size))
+    }
+    func font(_ role: AppTypography.Role, weight: Font.Weight = .regular) -> Font {
+        .system(size: pointSizes.pointSize(for: role), weight: weight)
+    }
 }
 
 extension Color {
@@ -151,6 +164,7 @@ struct MacVideoActions: View {
     }
 
     @Environment(\.colorScheme) private var colorScheme
+    @AppStorage(CiliDetailPreferenceStorage.showsActionCounts) private var showsCounts = true
     @State private var relation: VideoInteractionState?
     @State private var baseline: VideoInteractionState?
     @State private var issue: String?
@@ -237,7 +251,7 @@ struct MacVideoActions: View {
         let maxed = kind == .coin && (relation?.coinCount ?? 0) >= 2
         let help = context?.mutationIssue ?? (maxed ? "已投满 2 枚" : appearance.title)
         return Button(action: perform) {
-            actionLabel(appearance.title, symbol: appearance.symbol, count: count, iconOnly: iconOnly)
+            actionLabel(appearance.title, symbol: appearance.symbol, count: showsCounts ? count : nil, iconOnly: iconOnly)
                 .foregroundStyle(appearance.isSelected ? Color.macDetailAccent(for: colorScheme) : .primary)
         }
         .buttonStyle(.bordered).buttonBorderShape(.capsule)

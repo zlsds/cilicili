@@ -37,6 +37,20 @@ struct MacRenditionManifest:Sendable {
             $0.width==key.width && $0.height==key.height && $0.frameRate==key.fps }
         return Self.withDeclaredVideo(streams,in:data)
     }
+    /// Fresh audio recovery requires the same selected representation, not merely
+    /// the same video rendition. Signed URLs may change; audio spec may not.
+    func exactData(for key:MacRenditionKey,matchingAudio selected:DASHStream)->PlayURLData? {
+        guard let data=exactData(for:key),let dash=data.dash,let id=selected.id else{return nil}
+        let audio=(dash.audio ?? []).filter {
+            $0.id==id && $0.codecs?.lowercased()==selected.codecs?.lowercased() &&
+            $0.bandwidth==selected.bandwidth && $0.codecid==selected.codecid
+        }
+        guard !audio.isEmpty else{return nil}
+        return .init(code:data.code,message:data.message,durl:nil,
+            dash:.init(duration:dash.duration,video:dash.video,audio:audio),
+            quality:data.quality,acceptQuality:data.acceptQuality,acceptDescription:data.acceptDescription,
+            supportFormats:data.supportFormats,lastPlayTime:data.lastPlayTime,lastPlayCID:data.lastPlayCID)
+    }
     func options(plan:MacDeclaredPlaybackPlan) -> [MacRenditionKey] {
         var seen=Set<MacRenditionKey>()
         // Filter both the actual manifest and the mobile selector result; never expose supportFormats placeholders.

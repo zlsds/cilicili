@@ -155,17 +155,23 @@ nonisolated struct BiliTextLinkMatch: Hashable {
 nonisolated enum BiliSearchSubmission: Equatable {
     case keyword
     case video(bvid: String?, aid: Int?, page: Int?, cid: Int?)
+    case pgcEpisode(Int)
+    case pgcSeason(Int)
+    case pgcMedia(Int)
+    case invalidPart
     case short(URL)
 
-    static func classify(_ text: String) -> Self {
+    static func classify(_ text: String) -> Self { classifyInput(text).submission }
+
+    static func classifyInput(_ text: String) -> (submission: Self, sourceURL: URL?) {
         let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedID = q.count == 12 && q.prefix(2).caseInsensitiveCompare("BV") == .orderedSame
             ? "BV" + q.dropFirst(2) : q
         if BiliVideoID.extractBVID(from: normalizedID) == normalizedID {
-            return .video(bvid: normalizedID, aid: nil, page: nil, cid: nil)
+            return (.video(bvid: normalizedID, aid: nil, page: nil, cid: nil), nil)
         }
         if let aid = BiliVideoID.parseSyntheticAVID(q), BiliVideoID.avToBV(aid) != nil {
-            return .video(bvid: nil, aid: aid, page: nil, cid: nil)
+            return (.video(bvid: nil, aid: aid, page: nil, cid: nil), nil)
         }
         for match in SharedBiliTextLinkExtractor.matches(in: q) {
             // Reject partial host suffix matches from malicious URLs/emails.
@@ -173,20 +179,27 @@ nonisolated enum BiliSearchSubmission: Equatable {
                 let preceding = q[q.index(before: range.lowerBound)]
                 if preceding.isASCII && (preceding.isLetter || preceding.isNumber || ".@/_-".contains(preceding)) { continue }
             }
-            if let candidate = classifyURL(match.url) { return candidate }
+            if let candidate = classifyURL(match.url) { return (candidate, match.url) }
         }
-        return .keyword
+        return (.keyword, nil)
     }
 
     static func classifyURL(_ url: URL) -> Self? {
         guard url.scheme?.lowercased() == "https" || url.scheme?.lowercased() == "http",
               url.user == nil, url.password == nil, url.port == nil else { return nil }
-        if SharedBiliURLPolicy.isShortBiliHost(url.host), !url.lastPathComponent.isEmpty {
+        if SharedBiliURLPolicy.isShortBiliHost(url.host), !url.path.split(separator: "/").isEmpty {
             return .short(url)
         }
         guard let host = url.host?.lowercased(),
-              ["bilibili.com", "www.bilibili.com", "m.bilibili.com"].contains(host),
-              url.pathComponents.count == 3, url.pathComponents[1].lowercased() == "video",
+              ["bilibili.com", "www.bilibili.com", "m.bilibili.com"].contains(host) else { return nil }
+        if let episode = BiliSharedPGCRoute.routeID(in: url, prefix: "ep") { return .pgcEpisode(episode) }
+        if let season = BiliSharedPGCRoute.routeID(in: url, prefix: "ss") { return .pgcSeason(season) }
+        let parts=url.path.split(separator: "/")
+        if parts.count==3,parts[0]=="bangumi",parts[1]=="media",parts[2].hasPrefix("md") {
+            let digits=parts[2].dropFirst(2)
+            if !digits.isEmpty,digits.allSatisfy({$0.isASCII && $0.isNumber}),let id=Int(digits),id>0{return .pgcMedia(id)}
+        }
+        guard url.pathComponents.count == 3, url.pathComponents[1].lowercased() == "video",
               let parsed = BiliVideoLink(url: url) else { return nil }
         let pathID = url.lastPathComponent
         let normalizedID = "BV" + pathID.dropFirst(2)
@@ -198,13 +211,35 @@ nonisolated enum BiliSearchSubmission: Equatable {
         let aid = BiliVideoID.parseSyntheticAVID(pathID)
         guard bvid != nil || (aid.flatMap(BiliVideoID.avToBV) != nil && aid == parsed.aid) else { return nil }
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-        func positive(_ key: String) -> Int? { query.firstValue(named: key).flatMap(Int.init).flatMap { $0 > 0 ? $0 : nil } }
-        return .video(bvid: bvid, aid: bvid == nil ? aid : nil, page: positive("p"), cid: positive("cid"))
+        func positive(_ key:String) throws -> Int? {
+            let matches=query.filter{$0.name.caseInsensitiveCompare(key) == .orderedSame}
+            guard !matches.isEmpty else{return nil}
+            guard matches.count==1,let raw=matches.first?.value,let value=Int(raw),value>0 else{throw BiliPlaybackLinkPartError.invalid}
+            return value
+        }
+        do{return try .video(bvid:bvid,aid:bvid==nil ? aid:nil,page:positive("p"),cid:positive("cid"))}
+        catch{return .invalidPart}
     }
 }
 
-#if os(macOS)
-private final class BiliSearchStopRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+nonisolated enum BiliPlaybackLinkPartError:LocalizedError{
+    case invalid
+    var errorDescription:String?{"链接指定的分P或 CID 与视频不符。"}
+}
+nonisolated enum BiliPlaybackLinkPartSelection {
+    /// Both platforms validate the exact selected part against authoritative detail.
+    static func selectedCID(page:Int?,cid:Int?,defaultCID:Int?,pages:[VideoPage]?) throws -> Int? {
+        let mapped=page.flatMap{number in pages?.first(where:{$0.page==number})?.cid ?? (number==1 ? defaultCID:nil)}
+        if page != nil,mapped==nil{throw BiliPlaybackLinkPartError.invalid}
+        if let cid {
+            guard cid>0,(defaultCID==cid || pages?.contains(where:{$0.cid==cid})==true),
+                  mapped==nil || mapped==cid else{throw BiliPlaybackLinkPartError.invalid}
+        }
+        return cid ?? mapped
+    }
+}
+
+nonisolated private final class BiliSearchStopRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
@@ -213,6 +248,15 @@ private final class BiliSearchStopRedirect: NSObject, URLSessionTaskDelegate, @u
 extension BiliSearchSubmission {
     /// Never follow an arbitrary redirect or carry login cookies to short URLs.
     static func resolveShort(_ initial: URL) async throws -> Self {
+        let url=try await resolveShortDestinationURL(initial)
+        guard let target=classifyURL(url) else{throw URLError(.badURL)}
+        if case .short = target {throw URLError(.badURL)}
+        return target
+    }
+
+    /// Resolve only the allowlisted short-hop hosts. Never fetch the final page;
+    /// the app's existing typed route validates it and owns any API request.
+    static func resolveShortDestinationURL(_ initial:URL) async throws -> URL {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false; config.httpCookieStorage = nil
         config.urlCredentialStorage = nil; config.timeoutIntervalForRequest = 4
@@ -229,15 +273,19 @@ extension BiliSearchSubmission {
             guard let secure = components.url else { break }
             var request = URLRequest(url: secure)
             request.httpMethod = "GET"; request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-            let (_, rawResponse) = try await session.data(for: request)
-            guard let response = rawResponse as? HTTPURLResponse, (300...399).contains(response.statusCode),
-                  let location = response.value(forHTTPHeaderField: "Location"),
-                  let nextURL = URL(string: location, relativeTo: secure)?.absoluteURL,
-                  let next = classifyURL(nextURL) else { break }
-            if case .video = next { return next }
-            url = nextURL
+            request.httpShouldHandleCookies=false
+            request.setValue(SharedPlaybackTransport.mobileUserAgent,forHTTPHeaderField:"User-Agent")
+            let (bytes,rawResponse)=try await session.bytes(for:request)
+            bytes.task.cancel()
+            guard let response=rawResponse as? HTTPURLResponse,(300...399).contains(response.statusCode),
+                  let location=response.value(forHTTPHeaderField:"Location"),
+                  let nextURL=URL(string:location,relativeTo:secure)?.absoluteURL,
+                  nextURL.user==nil,nextURL.password==nil,nextURL.port==nil,
+                  ["https","http"].contains(nextURL.scheme?.lowercased() ?? "") else{break}
+            if case .short = classifyURL(nextURL) {url=nextURL;continue}
+            if SharedBiliURLPolicy.isBiliHost(nextURL.host){return nextURL}
+            break
         }
         throw URLError(.badURL)
     }
 }
-#endif

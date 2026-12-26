@@ -19,11 +19,21 @@ struct InAppBrowserView: UIViewControllerRepresentable {
 
 enum AppLinkDestination {
     case video(VideoItem)
+    case videoPart(PlaybackLinkVideoPartRoute)
     case videoComment(VideoCommentRoute)
+    case pgc(PgcSeasonRoute)
+    case playbackUnavailable(String)
     case liveRoom(LiveRoom)
     case user(VideoOwner)
     case article(ArticleRoute)
     case browser(URL)
+}
+
+/// A validated deep-link part is an explicit user selection, never history.
+nonisolated struct PlaybackLinkVideoPartRoute:Hashable,Sendable {
+    let video:VideoItem
+    let selectedCID:Int
+    let commentAnchor:VideoCommentAnchor?
 }
 
 nonisolated struct VideoCommentAnchor: Hashable, Sendable {
@@ -55,15 +65,75 @@ nonisolated enum AppLinkRouter {
     static func destination(for url: URL, api: BiliAPIClient) async -> AppLinkDestination {
         let unwrappedURL = unwrappedExternalURL(url)
         let normalizedURL = normalizedHTTPURL(unwrappedURL) ?? unwrappedURL
-        if let internalDest = await internalDestination(for: normalizedURL, api: api) { return internalDest }
-        if isShortBiliHost(normalizedURL.host), let resolvedURL = await resolvedRedirectURL(from: normalizedURL),
-            resolvedURL.absoluteString != normalizedURL.absoluteString,
-            let destination = await internalDestination(for: normalizedHTTPURL(resolvedURL) ?? resolvedURL, api: api)
-        {
-            return destination
+        if let submission=BiliSearchSubmission.classifyURL(normalizedURL) {
+            if case .short(let short)=submission {
+                if let resolved=try? await BiliSearchSubmission.resolveShortDestinationURL(short) {
+                    if let typed=BiliSearchSubmission.classifyURL(resolved) {
+                        return await playbackDestination(for:typed,sourceURL:resolved,api:api)
+                    }
+                    if let destination=await internalDestination(for:resolved,api:api){return destination}
+                    return .browser(resolved)
+                }
+                return .playbackUnavailable("短链接无法解析，请复制完整视频或番剧播放页链接。")
+            }
+            return await playbackDestination(for:submission,sourceURL:normalizedURL,api:api)
         }
+        if let internalDest = await internalDestination(for: normalizedURL, api: api) { return internalDest }
         return .browser(normalizedURL)
     }
+    /// Search and in-app links use one typed playback resolver. Exact part/CID
+    /// is verified against authoritative detail; it is never replaced by another part.
+    static func playbackDestination(for submission:BiliSearchSubmission,sourceURL:URL?,api:BiliAPIClient) async -> AppLinkDestination {
+        do {
+            if case .short(let short)=submission {
+                let resolved=try await BiliSearchSubmission.resolveShortDestinationURL(short)
+                guard let target=BiliSearchSubmission.classifyURL(resolved) else{return .playbackUnavailable("短链接不是可播放的视频或番剧。")}
+                if case .short=target{return .playbackUnavailable("短链接无法解析。")}
+                return await playbackDestination(for:target,sourceURL:resolved,api:api)
+            }
+            switch submission {
+            case .pgcEpisode(let id):
+                return .pgc(PgcSeasonRoute(episodeID:id,seasonID:nil,title:"番剧",cover:nil))
+            case .pgcSeason(let id):
+                return .pgc(PgcSeasonRoute(seasonID:id,title:"番剧",cover:nil))
+            case .pgcMedia:
+                return .playbackUnavailable("此链接仅包含番剧媒体编号，请复制该番剧的播放页或具体分集链接。")
+            case .invalidPart:
+                return .playbackUnavailable("链接指定的分P或 CID 无效。")
+            case .video(let bvid,let aid,let page,let cid):
+                let resume=sourceURL.flatMap(BiliVideoLink.init(url:))?.resumeTime
+                let video:VideoItem
+                let explicitCID:Int?
+                if let bvid,page==nil,cid==nil {
+                    explicitCID=nil
+                    video=VideoItem(bvid:bvid,aid:nil,title:"正在加载",pic:nil,desc:nil,duration:nil,pubdate:nil,
+                        owner:nil,stat:nil,cid:nil,pages:nil,dimension:nil,historyResumeTime:resume)
+                }else{
+                    let item:VideoItem
+                    if let bvid {item=try await api.fetchVideoDetail(bvid:bvid)}
+                    else if let aid {item=try await api.fetchVideoDetail(aid:aid)}
+                    else{return .playbackUnavailable("视频编号无效。")}
+                    try Task.checkCancellation()
+                    guard bvid==nil || bvid==item.bvid,aid==nil || aid==item.aid else{return .playbackUnavailable("视频编号与返回内容不符。")}
+                    let selected=try BiliPlaybackLinkPartSelection.selectedCID(page:page,cid:cid,defaultCID:item.cid,pages:item.pages)
+                    explicitCID=selected
+                    video=VideoItem(bvid:item.bvid,aid:item.aid,title:item.title,pic:item.pic,desc:item.desc,duration:item.duration,
+                        pubdate:item.pubdate,owner:item.owner,stat:item.stat,cid:selected ?? item.cid,pages:item.pages,dimension:item.dimension,
+                        historyResumeTime:resume,historyCID:selected == nil ? item.historyCID:nil,recommendReason:item.recommendReason,
+                        recommendationFeedback:item.recommendationFeedback,pgcSeasonID:item.pgcSeasonID,pgcEpisodeID:item.pgcEpisodeID,
+                        ugcSeason:item.ugcSeason,isChargingExclusive:item.isChargingExclusive,contentNotice:item.contentNotice,
+                        prefersPGCPlaceholder:item.prefersPGCPlaceholder,staff:item.staff)
+                }
+                let anchor=sourceURL.flatMap(VideoCommentAnchor.init(url:))
+                if let explicitCID{return .videoPart(.init(video:video,selectedCID:explicitCID,commentAnchor:anchor))}
+                if let anchor{return .videoComment(.init(video:video,anchor:anchor))}
+                return .video(video)
+            case .keyword,.short:return .playbackUnavailable("无法识别此播放链接。")
+            }
+        } catch is CancellationError {return .playbackUnavailable("已取消")}
+        catch {return .playbackUnavailable("无法打开视频："+error.localizedDescription)}
+    }
+
     static func canHandle(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased() else { return false }
         return ["http", "https", "bilibili", "cilicili"].contains(scheme)
@@ -115,6 +185,12 @@ nonisolated enum AppLinkRouter {
     }
     static func displayTitle(for url: URL) -> String {
         let normalizedURL = normalizedHTTPURL(url) ?? url
+        if let target=BiliSearchSubmission.classifyURL(normalizedURL) {
+            switch target {
+            case .pgcEpisode,.pgcSeason,.pgcMedia:return "打开番剧"
+            default:break
+            }
+        }
         if BiliVideoLink(url: normalizedURL) != nil { return "打开视频" }
         if liveRoom(from: normalizedURL) != nil { return "打开直播间" }
         if userOwner(from: normalizedURL) != nil { return "打开用户" }
@@ -180,14 +256,7 @@ nonisolated enum AppLinkRouter {
             areaName: nil, parentAreaName: nil, liveStatus: 1)
     }
     private static func resolvedRedirectURL(from url: URL) async -> URL? {
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 4
-        request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-        request.setValue(
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1",
-            forHTTPHeaderField: "User-Agent")
-        return (try? await BiliURLSessionFactory.sharedRedirectResolutionSession.data(for: request))?.1.url
+        try? await BiliSearchSubmission.resolveShortDestinationURL(url)
     }
     static func isShortBiliURL(_ url: URL) -> Bool { isShortBiliHost(url.host) }
     static func resolveShortBiliRedirectURL(from url: URL) async -> URL? {

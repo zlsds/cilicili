@@ -13,7 +13,6 @@ struct MineView: View {
     let hasBackButton: Bool
     let onOpenRoute: (MineOverlayRoute) -> Void
     @State private var loginSheet: LoginSheet?
-    @State private var selectedWideRoute: MineOverlayRoute?
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @StateObject private var titleState = FeedChromeTitleState()
     @State private var loadedMainAccountCredentialVersion: Int?
@@ -22,30 +21,8 @@ struct MineView: View {
     var body: some View {
         Group {
             if let viewModel = holder.viewModel, let accountMessageViewModel = holder.accountMessageViewModel {
-                if UIDevice.current.userInterfaceIdiom == .pad && horizontalSizeClass == .regular {
-                    GeometryReader { proxy in
-                        if proxy.size.width >= 780 {
-                            HStack(spacing: 0) {
-                                content(viewModel, accountMessageViewModel: accountMessageViewModel,
-                                    routeAction: { selectedWideRoute = $0 })
-                                    .frame(width: min(350, proxy.size.width * 0.40))
-                                Divider()
-                                if let route = selectedWideRoute {
-                                    VStack(spacing: 0) {
-                                        Text(route.navigationDisplayTitle).font(.headline)
-                                            .frame(maxWidth: .infinity, alignment: .leading).padding()
-                                        RootMineNavigationDestination(route: route, holder: holder, libraryStore: dependencies.libraryStore,
-                                            sessionStore: sessionStore, api: dependencies.api, embedded: true)
-                                    }.id(route)
-                                } else {
-                                    ContentUnavailableView("请选择项目", systemImage: "sidebar.right")
-                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                }
-                            }
-                        } else {
-                            content(viewModel, accountMessageViewModel: accountMessageViewModel)
-                        }
-                    }
+                if UIDevice.current.userInterfaceIdiom == .pad {
+                    padContent(viewModel, accountMessageViewModel: accountMessageViewModel)
                 } else {
                     content(viewModel, accountMessageViewModel: accountMessageViewModel)
                 }
@@ -58,7 +35,8 @@ struct MineView: View {
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Color(.systemBackground))
             .duoCoverFullWidthContainer().rootFloatingFeedTitle(
-                AppTab.mine.title, state: titleState, accessibilityID: "mine.feed.title", isEnabled: isRootTabContent
+                AppTab.mine.title, state: titleState, accessibilityID: "mine.feed.title",
+                isEnabled: isRootTabContent && UIDevice.current.userInterfaceIdiom != .pad
             ).toolbarVisibility(.visible, for: .navigationBar).toolbarTitleDisplayMode(.inline).sheet(item: $loginSheet) {
             sheet in
             if let viewModel = holder.viewModel {
@@ -76,6 +54,59 @@ struct MineView: View {
             }
         }
     }
+    private func padContent(_ viewModel: MineViewModel, accountMessageViewModel: AccountMessageCenterViewModel) -> some View {
+        GeometryReader { proxy in
+            let layout = MineSplitPaneLayout.resolve(width: proxy.size.width, isRegular: horizontalSizeClass == .regular)
+            let route = holder.selectedWideRoute
+            let showsRail = layout != nil || route == nil
+            HStack(spacing: 0) {
+                if showsRail {
+                    content(viewModel, accountMessageViewModel: accountMessageViewModel,
+                        routeAction: layout != nil ? { next in
+                            isSearchFocused.wrappedValue = false
+                            holder.selectedWideRoute = next
+                        } : nil)
+                        .environment(\.mineSplitPaneHorizontalInset, layout?.railInset)
+                        .environment(\.mineWideSelectedRoute, layout != nil ? route : nil)
+                        .frame(width: layout?.railWidth ?? proxy.size.width,
+                            height: proxy.size.height, alignment: .topLeading)
+                        .clipped()
+                        .rootFloatingFeedTitle(AppTab.mine.title, state: titleState,
+                            accessibilityID: "mine.feed.title", isEnabled: isRootTabContent)
+                }
+                if layout != nil { Divider().frame(width: MineSplitPaneLayout.dividerWidth) }
+                if let route {
+                    VStack(spacing: 0) {
+                        // Preserve the selected detail when a Stage Manager resize or
+                        // rotation collapses the split. This back action returns to Mine.
+                        if layout == nil {
+                            HStack {
+                                Button {
+                                    holder.selectedWideRoute = nil
+                                } label: {
+                                    Label("我的", systemImage: "chevron.backward")
+                                        .frame(minHeight: MinePresentationPolicy.minimumInteractiveHitHeight)
+                                }.accessibilityIdentifier("mine.split.back")
+                                Spacer(minLength: 0)
+                            }.padding(.horizontal, 16)
+                        }
+                        // Existing destination supplies its own native title/toolbar;
+                        // do not duplicate it with an extra visible Text header.
+                        RootMineNavigationDestination(route: route, holder: holder, libraryStore: dependencies.libraryStore,
+                            sessionStore: sessionStore, api: dependencies.api, embedded: true)
+                            .environment(\.mineSplitPaneHorizontalInset, layout?.detailInset ?? 16)
+                    }.id(route)
+                        .frame(width: layout?.detailWidth ?? proxy.size.width,
+                            height: proxy.size.height, alignment: .topLeading)
+                        .clipped()
+                } else if let layout {
+                    ContentUnavailableView("请选择项目", systemImage: "sidebar.right")
+                        .frame(width: layout.detailWidth, height: proxy.size.height)
+                }
+            }.frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
+        }
+    }
+
     @ViewBuilder private func content(
         _ viewModel: MineViewModel, accountMessageViewModel: AccountMessageCenterViewModel,
         routeAction: ((MineOverlayRoute) -> Void)? = nil
@@ -137,6 +168,8 @@ private enum LoginSheet: Identifiable, Hashable {
 @MainActor final class MineViewModelHolder: ObservableObject {
     @Published var viewModel: MineViewModel?
     @Published var accountMessageViewModel: AccountMessageCenterViewModel?
+    // RootTab retains this holder across tab switches, unlike the transient Form.
+    @Published var selectedWideRoute: MineOverlayRoute?
     @Published private(set) var totalUnreadMessageCount = 0
     private var cancellable: AnyCancellable?
     private var messageUnreadCancellable: AnyCancellable?
@@ -188,6 +221,23 @@ private struct MineRenderSnapshot: Equatable {
         followingCount = viewModel.followingCount
         accountLibraryRevision = viewModel.accountLibraryRevision
     }
+}
+
+nonisolated struct MineSplitPaneLayout: Equatable, Sendable {
+    static let minimumWidth: CGFloat = 780
+    static let dividerWidth: CGFloat = 1
+    let railWidth, detailWidth, railInset, detailInset: CGFloat
+    static func resolve(width: CGFloat, isRegular: Bool) -> Self? {
+        guard isRegular, width.isFinite, width >= minimumWidth else { return nil }
+        let rail = min(344, max(280, floor(width * 0.27)))
+        let detail = width - rail - dividerWidth
+        return Self(railWidth: rail, detailWidth: detail, railInset: 10,
+            detailInset: min(32, max(16, floor(detail * 0.035))))
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var mineWideSelectedRoute: MineOverlayRoute? = nil
 }
 
 nonisolated enum MinePresentationPolicy {
@@ -262,6 +312,7 @@ struct MineContentView: View {
                 )
                 .id(kind)
                 .environment(\.isRootTabContent, false)
+                .environment(\.mineSplitPaneHorizontalInset, nil)
                 .toolbarVisibility(.visible, for: .navigationBar)
                 .bottomBarBackButton()
                 .navigationHistoryTitle(kind.title)
@@ -408,13 +459,16 @@ enum MineOverlayRoute: Hashable {
 }
 
 struct MineOverlayNavigationButton<Label: View>: View {
+    @Environment(\.mineWideSelectedRoute) private var selectedRoute
+    let route: MineOverlayRoute
     let action: () -> Void
     @ViewBuilder let label: () -> Label
-    init(_ action: @escaping () -> Void, @ViewBuilder label: @escaping () -> Label) {
+    init(route: MineOverlayRoute, _ action: @escaping () -> Void, @ViewBuilder label: @escaping () -> Label) {
+        self.route = route
         self.action = action
         self.label = label
     }
-    var body: some View {
+    private var button: some View {
         Button(action: action) {
             HStack(spacing: 8) {
                 label()
@@ -423,6 +477,11 @@ struct MineOverlayNavigationButton<Label: View>: View {
                     .accessibilityHidden(true)
             }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityAddTraits(.isLink)
+    }
+    var body: some View {
+        if selectedRoute == route {
+            button.listRowBackground(Color(uiColor: .secondarySystemFill)).accessibilityAddTraits(.isSelected)
+        } else { button }
     }
 }
 
@@ -446,7 +505,7 @@ struct MineAccountSection: View {
                     onSelect: onSelectRelationKind
                 )
                 .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                MineOverlayNavigationButton {
+                MineOverlayNavigationButton(route: .accountManagement) {
                     onOpenRoute(.accountManagement)
                 } label: {
                     let count = sessionStore.accounts.count
@@ -797,7 +856,7 @@ private struct MineAccountLibrarySection: View {
     private func row(_ route: MineOverlayRoute, title: String, icon: String, badge: String? = nil, color: Color)
         -> some View
     {
-        MineOverlayNavigationButton {
+        MineOverlayNavigationButton(route: route) {
             onOpenRoute(route)
         } label: {
             AccountLibraryButtonRow(title: title, systemImage: icon, badgeText: badge, iconBackgroundColor: color)
@@ -806,16 +865,17 @@ private struct MineAccountLibrarySection: View {
 }
 
 private struct MineSettingsSection: View {
+    @Environment(\.mineSplitPaneHorizontalInset) private var mineSplitPaneHorizontalInset
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.restrictsHomeFeedLayoutToAdaptiveGrid) private var restrictsHomeFeedLayoutToAdaptiveGrid
     @ObservedObject var libraryStore: LibraryStore
     let onOpenRoute: (MineOverlayRoute) -> Void
     var body: some View {
         CiliSettingsSections { entry in
-            MineOverlayNavigationButton {
+            MineOverlayNavigationButton(route: route(for: entry)) {
                 onOpenRoute(route(for: entry))
             } label: {
-                if horizontalSizeClass == .regular {
+                if horizontalSizeClass == .regular && mineSplitPaneHorizontalInset == nil {
                     CiliSettingsEntryLabel(entry: entry, subtitle: summary(for: entry))
                         .frame(minHeight: 44, alignment: .leading)
                 } else {
@@ -1311,7 +1371,7 @@ private struct MineSearchResultsSection: View {
                 if !sectionResults.isEmpty {
                     Section(section.title) {
                         ForEach(sectionResults) { item in
-                            MineOverlayNavigationButton {
+                            MineOverlayNavigationButton(route: item.route) {
                                 onOpenRoute(item.route)
                             } label: {
                                 SettingsNavigationRow(

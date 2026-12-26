@@ -212,6 +212,14 @@ struct PlayerSurfaceSnapshot: Equatable {
         if held { cancelAutoHide() }
         else { scheduleAutoHide(showsPlaybackControls: showsPlaybackControls, isLayoutTransitioning: isLayoutTransitioning) }
     }
+    /// A committed, user-initiated seek may reveal the same undo prompt even
+    /// when the preceding drag began with the controls hidden.
+    func showForSeekUndo(showsPlaybackControls: Bool, isLayoutTransitioning: Bool) {
+        guard showsPlaybackControls, !isLayoutTransitioning else { return }
+        // A mounted undo view owns the hold and releases it on expiry.
+        // Keep ordinary auto-hide as a fallback if presentation is suppressed.
+        show(scheduleAutoHide: true, showsPlaybackControls: showsPlaybackControls, fromTap: true)
+    }
     func showAndSchedule(showsPlaybackControls: Bool, isLayoutTransitioning: Bool) {
         show(scheduleAutoHide: true, animated: !isLayoutTransitioning, showsPlaybackControls: showsPlaybackControls,
             isLayoutTransitioning: isLayoutTransitioning)
@@ -370,6 +378,10 @@ struct BiliPlayerPlaybackControlsVisibilityActions {
     func cancelAutoHide() { playbackControlsVisibility.cancelAutoHide() }
     func setSeekUndoHold(_ held: Bool) {
         playbackControlsVisibility.setSeekUndoHold(held, showsPlaybackControls: configuration.showsPlaybackControls,
+            isLayoutTransitioning: configuration.isLayoutTransitioning)
+    }
+    func showForSeekUndo() {
+        playbackControlsVisibility.showForSeekUndo(showsPlaybackControls: configuration.showsPlaybackControls,
             isLayoutTransitioning: configuration.isLayoutTransitioning)
     }
     func hideForRotation() { playbackControlsVisibility.hideForRotation() }

@@ -183,6 +183,11 @@ extension BiliAPIClient: SearchAPIProviding {}
             resetSearchState(clearSuggestions: true)
             return
         }
+        if BiliSearchSubmission.classify(term) != .keyword {
+            debouncer.cancel()
+            resetSearchState(clearSuggestions:true)
+            return
+        }
         if term != lastKeyword { resetSearchState(clearSuggestions: false) }
         debouncer.schedule(delay: Self.suggestionDebounceDelay) { [weak self] in await self?.loadSuggestions(term: term)
         }

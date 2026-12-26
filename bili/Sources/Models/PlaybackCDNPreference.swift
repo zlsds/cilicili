@@ -1150,7 +1150,32 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
     struct Plan: Sendable, Equatable {
         let runnableURLs: [URL]
         let knownFailedURLs: [URL]
+        let sameSpecRunnableCount: Int
+        let compatibilityFallbackStreamIDs: [URL: Int]
+
+        init(
+            runnableURLs: [URL],
+            knownFailedURLs: [URL],
+            sameSpecRunnableCount: Int? = nil,
+            compatibilityFallbackStreamIDs: [URL: Int] = [:]
+        ) {
+            self.runnableURLs = runnableURLs
+            self.knownFailedURLs = knownFailedURLs
+            self.sameSpecRunnableCount = sameSpecRunnableCount ?? runnableURLs.count
+            self.compatibilityFallbackStreamIDs = compatibilityFallbackStreamIDs
+        }
+
         var allDeclaredAreKnownFailed: Bool { runnableURLs.isEmpty && !knownFailedURLs.isEmpty }
+        var sameSpecRunnableURLs: [URL] { Array(runnableURLs.prefix(sameSpecRunnableCount)) }
+        var compatibilityFallbackRunnableURLs: [URL] { Array(runnableURLs.dropFirst(sameSpecRunnableCount)) }
+
+        func isAutomaticCompatibilityFallback(url: URL) -> Bool {
+            compatibilityFallbackStreamIDs[url] != nil
+        }
+
+        func compatibilityFallbackStreamID(for url: URL) -> Int? {
+            compatibilityFallbackStreamIDs[url]
+        }
     }
 
     static func plan(
@@ -1169,9 +1194,9 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
     ) -> Plan {
         guard let selectedStream else {
             if let selectedURL, selectedURL.isFileURL || DASHAudioRecovery.accepts(selectedURL) {
-                return Plan(runnableURLs: [selectedURL], knownFailedURLs: [])
+                return Plan(runnableURLs: [selectedURL], knownFailedURLs: [], sameSpecRunnableCount: 1)
             }
-            return Plan(runnableURLs: [], knownFailedURLs: [])
+            return Plan(runnableURLs: [], knownFailedURLs: [], sameSpecRunnableCount: 0)
         }
         // Manual CDN selection pins the exact chosen stream and URL; never auto-skip to other hosts.
         if !isAutomaticSelection {
@@ -1180,7 +1205,7 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
             } ?? [URL(string: selectedStream.baseURL)].compactMap { $0 }.filter {
                 $0.isFileURL || DASHAudioRecovery.accepts($0)
             }
-            return Plan(runnableURLs: pinned, knownFailedURLs: [])
+            return Plan(runnableURLs: pinned, knownFailedURLs: [], sameSpecRunnableCount: pinned.count)
         }
         // Only definitive transport-level host failures belong in `knownFailedHosts`.
         // Generic `degraded` route health or unconfirmed `noTrack`/`noSampleRate`/`timeout` errors
@@ -1198,20 +1223,10 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
             return PlaybackCDNRouteHealthStore.shared.summary(host: host, scope: scope, now: now)
         }
 
-        // Preserve quality order: selected stream first, then compatible mp4a.* streams in same response.
-        let compatibleOthers = advertised.contains(selectedStream)
-            ? advertised.filter {
-                $0.id != selectedStream.id
-                    && $0.codecs?.lowercased().hasPrefix("mp4a.") == true
-                    && ($0.bandwidth ?? 0) > 0
-            }.sorted {
-                if $0.audioPlaybackRank != $1.audioPlaybackRank {
-                    return $0.audioPlaybackRank < $1.audioPlaybackRank
-                }
-                return ($0.bandwidth ?? 0) > ($1.bandwidth ?? 0)
-            }
-            : []
-
+        // A route fallback is never an implicit representation fallback.
+        // Only primary and backup URLs from this selected stream may enter the
+        // parallel probe/native retry queue. Ordering alone cannot enforce this.
+        var seen = Set<URL>()
         var tier0Common: [URL] = []
         var tier1TrustedClean: [URL] = []
         var tier2UnprovenClean: [URL] = []
@@ -1219,40 +1234,34 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         var tier4DemotedClean: [URL] = []
         var tier5DemotedMCDN: [URL] = []
         var knownFailed: [URL] = []
-        var seen = Set<URL>()
 
-        for stream in [selectedStream] + compatibleOthers {
-            let primary = URL(string: stream.baseURL)
-            let backups = stream.backupPlayURLs
-            let rawList: [URL]
-            if prefersBackupAudioURL {
-                rawList = backups + (primary.map { [$0] } ?? [])
-            } else {
-                rawList = (primary.map { [$0] } ?? []) + backups
-            }
-            let cellularOrdered = isCellularNetwork
-                ? CellularBiliTrafficCompatibility.prioritizedURLs(rawList, isCellularNetwork: true)
-                : rawList
-            for url in cellularOrdered where DASHAudioRecovery.accepts(url) && seen.insert(url).inserted {
-                let host = (url.host ?? "").lowercased()
-                let summary = lookupHealth(host)
-                if normalizedConfirmedFailed.contains(host) {
-                    knownFailed.append(url)
-                } else if normalizedSoftDemoted.contains(host) || summary.isDegraded {
-                    if url.isPCDNOrMCDNURL {
-                        tier5DemotedMCDN.append(url)
-                    } else {
-                        tier4DemotedClean.append(url)
-                    }
-                } else if url.isPCDNOrMCDNURL {
-                    tier3UnprovenMCDN.append(url)
-                } else if let normalizedVideoHost, host == normalizedVideoHost {
-                    tier0Common.append(url)
-                } else if summary.isTrustedCandidate {
-                    tier1TrustedClean.append(url)
+        let primary = URL(string: selectedStream.baseURL)
+        let backups = selectedStream.backupPlayURLs
+        let rawList = prefersBackupAudioURL
+            ? backups + (primary.map { [$0] } ?? [])
+            : (primary.map { [$0] } ?? []) + backups
+        let cellularOrdered = isCellularNetwork
+            ? CellularBiliTrafficCompatibility.prioritizedURLs(rawList, isCellularNetwork: true)
+            : rawList
+        for url in cellularOrdered where DASHAudioRecovery.accepts(url) && seen.insert(url).inserted {
+            let host = (url.host ?? "").lowercased()
+            let summary = lookupHealth(host)
+            if normalizedConfirmedFailed.contains(host) {
+                knownFailed.append(url)
+            } else if normalizedSoftDemoted.contains(host) || summary.isDegraded {
+                if url.isPCDNOrMCDNURL {
+                    tier5DemotedMCDN.append(url)
                 } else {
-                    tier2UnprovenClean.append(url)
+                    tier4DemotedClean.append(url)
                 }
+            } else if url.isPCDNOrMCDNURL {
+                tier3UnprovenMCDN.append(url)
+            } else if let normalizedVideoHost, host == normalizedVideoHost {
+                tier0Common.append(url)
+            } else if summary.isTrustedCandidate {
+                tier1TrustedClean.append(url)
+            } else {
+                tier2UnprovenClean.append(url)
             }
         }
         return Plan(
