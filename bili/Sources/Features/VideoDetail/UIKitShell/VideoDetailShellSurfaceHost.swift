@@ -5641,16 +5641,20 @@ private struct VideoDetailFullscreenShelf: View {
                                 .accessibilityLabel("收起视频分节").accessibilityIdentifier("ui.player.shelf.close")
                         }
                         ForEach(availableSections) { section in
+                            let isSelected = section == selection
                             Button { onSelect(section) } label: {
-                                HStack(spacing: 4) {
-                                    if section == selection {
-                                        Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
+                                Text(section.rawValue).font(.footnote.weight(.medium)).fixedSize()
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 11).frame(height: 36)
+                                    // A selected section gets a stable black surface instead of
+                                    // an extra checkmark or background-dependent translucent tint.
+                                    .background {
+                                        if isSelected { Capsule().fill(Color.black) }
                                     }
-                                    Text(section.rawValue).font(.footnote.weight(.medium)).fixedSize()
-                                }.padding(.horizontal, 11).frame(height: 36).contentShape(Capsule().inset(by: -4))
-                            }.buttonStyle(.plain).biliLiquidGlassForeground(shadowOpacity: 0.40)
-                                .biliPlayerLegibleClearGlass(interactive: true, in: Capsule())
-                                .accessibilityAddTraits(section == selection ? [.isSelected] : [])
+                                    .contentShape(Capsule().inset(by: -4))
+                            }.buttonStyle(.plain).biliLiquidGlassForeground(shadowOpacity: isSelected ? 0 : 0.40)
+                                .biliPlayerLegibleClearGlass(interactive: true, in: Capsule(), isEnabled: !isSelected)
+                                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
                                 .accessibilityIdentifier("ui.player.shelf." + section.rawValue)
                         }
                     }

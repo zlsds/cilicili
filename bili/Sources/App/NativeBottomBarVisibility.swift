@@ -28,6 +28,7 @@ extension View {
 }
 
 private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
+    @Environment(\.appThemeTintColor) private var appTintColor
     let isDetailPresented, hidesRootTabBar: Bool
     let tabBarColorScheme: ColorScheme?
     let displayedTabs: [AppTab]
@@ -37,7 +38,7 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
     func makeUIViewController(context _: Context) -> Controller {
         Controller(
             isDetailPresented: isDetailPresented, hidesRootTabBar: hidesRootTabBar,
-            tabBarColorScheme: tabBarColorScheme,
+            tabBarColorScheme: tabBarColorScheme, tabBarTintColor: UIColor(appTintColor),
             displayedTabs: displayedTabs, showsTabBarLabels: showsTabBarLabels,
             onRootTabTap: onRootTabTap,
             capturesSelectedTabTap: capturesSelectedTabTap, isSearchTab: isSearchTab)
@@ -49,7 +50,7 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
         controller.installRootTabTap()
         controller.update(
             isDetailPresented: isDetailPresented, hidesRootTabBar: hidesRootTabBar,
-            tabBarColorScheme: tabBarColorScheme,
+            tabBarColorScheme: tabBarColorScheme, tabBarTintColor: UIColor(appTintColor),
             displayedTabs: displayedTabs, showsTabBarLabels: showsTabBarLabels)
     }
     static func dismantleUIViewController(_ controller: Controller, coordinator: ()) { controller.cleanup() }
@@ -66,6 +67,7 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
         }()
         private var hidesRootTabBar, isDetailPresented: Bool
         private var tabBarColorScheme: ColorScheme?
+        private var tabBarTintColor: UIColor
         private var displayedTabs: [AppTab]
         private var showsTabBarLabels: Bool?
         private var isRevealingForPopTransition = false
@@ -101,12 +103,13 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
         private var traitChangeRegistration: (any UITraitChangeRegistration)?
         init(
             isDetailPresented: Bool, hidesRootTabBar: Bool, tabBarColorScheme: ColorScheme?,
-            displayedTabs: [AppTab], showsTabBarLabels: Bool?,
+            tabBarTintColor: UIColor, displayedTabs: [AppTab], showsTabBarLabels: Bool?,
             onRootTabTap: (() -> Void)?, capturesSelectedTabTap: Bool, isSearchTab: Bool
         ) {
             self.isDetailPresented = isDetailPresented
             self.hidesRootTabBar = hidesRootTabBar
             self.tabBarColorScheme = tabBarColorScheme
+            self.tabBarTintColor = tabBarTintColor
             self.displayedTabs = displayedTabs
             self.showsTabBarLabels = showsTabBarLabels
             self.onRootTabTap = onRootTabTap
@@ -190,15 +193,37 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
             let tabBar = controller.tabBar
             if rootTabTap.view !== tabBar { tabBar.addGestureRecognizer(rootTabTap) }
         }
+        private static func resolvedColorsMatch(_ lhs: UIColor?, _ rhs: UIColor?) -> Bool {
+            switch (lhs, rhs) {
+            case (nil, nil): return true
+            case (nil, _), (_, nil): return false
+            case let (l?, r?):
+                if l === r { return true }
+                for style in [UIUserInterfaceStyle.light, .dark] {
+                    for contrast in [UIAccessibilityContrast.normal, .high] {
+                        let traits = UITraitCollection(traitsFrom: [
+                            UITraitCollection(userInterfaceStyle: style),
+                            UITraitCollection(accessibilityContrast: contrast),
+                        ])
+                        if !l.resolvedColor(with: traits).isEqual(r.resolvedColor(with: traits)) {
+                            return false
+                        }
+                    }
+                }
+                return true
+            }
+        }
         func update(
             isDetailPresented: Bool, hidesRootTabBar: Bool, tabBarColorScheme: ColorScheme?,
-            displayedTabs: [AppTab], showsTabBarLabels: Bool?
+            tabBarTintColor: UIColor, displayedTabs: [AppTab], showsTabBarLabels: Bool?
         ) {
             let appearanceChanged =
                 self.tabBarColorScheme != tabBarColorScheme
+                || !Self.resolvedColorsMatch(self.tabBarTintColor, tabBarTintColor)
                 || self.displayedTabs != displayedTabs
                 || self.showsTabBarLabels != showsTabBarLabels
             self.tabBarColorScheme = tabBarColorScheme
+            self.tabBarTintColor = tabBarTintColor
             self.displayedTabs = displayedTabs
             self.showsTabBarLabels = showsTabBarLabels
             if let tabBarController = enclosingTabBarController() {
@@ -388,8 +413,10 @@ private struct NativeRootTabBarTransitionSource: UIViewControllerRepresentable {
             @unknown default: targetStyle = .unspecified
             }
             let tabBar = tabBarController.tabBar
-            if tabBar.tintColor != UIColor.label {
-                tabBar.tintColor = .label
+            // Native tab bar selection follows the same adaptive theme token as SwiftUI.
+            // Unselected icons retain the existing neutral high-contrast color.
+            if !Self.resolvedColorsMatch(tabBar.tintColor, tabBarTintColor) {
+                tabBar.tintColor = tabBarTintColor
             }
             if tabBar.unselectedItemTintColor !== Self.highContrastUnselectedTabTintColor {
                 tabBar.unselectedItemTintColor = Self.highContrastUnselectedTabTintColor

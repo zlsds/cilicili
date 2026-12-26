@@ -508,7 +508,7 @@ struct RootTabView: View {
                         }
                     }
                 }.tabViewSearchActivation(.searchTabSelection).adaptiveRootTabViewStyle()
-                    .tint(Color(uiColor: .label))
+                    .tint(appTintColor)
             }
         }.toolbarVisibility(visibleRootTabs.count == 1 ? .hidden : .automatic, for: .tabBar)
             .tabBarMinimizeBehavior(runtimeSettings.minimizesTabBarOnScroll ? .onScrollDown : .never)
