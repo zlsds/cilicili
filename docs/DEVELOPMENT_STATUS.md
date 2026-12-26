@@ -7,7 +7,10 @@
 - **已合入**　基于 `934995317e8ac8cb6a1db5f7d3864cab0f906b94`，本提交依次合入 external2、Mac 播放入口、external2 最终修正、Mac 入口取消、Mac/iPad 播放 UI、常规刷新作用域、评论对比度、播完推荐和 seek undo V2。新夹具只进入测试目标，评论对比度夹具留在工作树外。
 - **版本**　正式装机基线为 `1108`。`1109–1112` 已用于候选或重构，iOS 的 6 项构建配置和 Mac bundle 统一用 `1113`。
 - **已验证**　14 个输入的 SHA-256 一致。补丁按顺序合入，无手工冲突处理。`git diff --check`、29 个 Swift 文件语法检查、provenance 6 项通过。
-- **待验（`not measured`）**　Mac 定向测试与原生签名构建、评论对比度独立夹具、iOS/iPadOS 模拟器定向测试和 Mac 实播。验证日志写入本轮候选产物目录。真机安装不在本轮验证范围。
+- **首轮验证**　Mac 定向测试 42/42，独立评论对比度夹具 4/4。iPad 模拟器编译在 `SharedPlayerControlSurface.swift` 缺少 `Combine` 导入处停止，测试未启动。
+- **已部署**　`591149709e344479173658ed0f3860d27c4f7eaa` 补齐导入，真机 arm64 Release 构建及 `nonref-equiv-v2` 链接校验通过。统一续签基线已升到 `1113`，iPhone 和 iPad 独立回读均为 `2.2.3 (1113)`，`pendingInstall=false`，签名有效至 `2027-01-02 07:51 UTC`。原 `1108` IPA 备份和长期续签目录里的 Libmpv 均保留。
+- **Mac 同源构建**　提交 `59114970` 的原生 Release 已签名，严格签名校验通过，`DR_MATCH=1`。候选在 `/private/tmp/cili-1113-artifacts/Cilicili Dev.app`，已安装的 Mac Dev 仍为 `1108`。
+- **待验（`not measured`）**　修复后的模拟器回归、设备内登录和本地数据、Mac 实播。双端为原位升级，系统回报的数据容器路径均有变化。
 
 ## 2026-12-26 · 1112 源码集成（`feat/1112-refactor`）
 
