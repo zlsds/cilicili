@@ -4260,7 +4260,7 @@ nonisolated struct MPVStartupMilestones {
                         statusCode: outcome.lastFailedStatusCode,
                         urlHost: outcome.lastFailedAudioHost,
                         rangeDescription: nil,
-                        underlyingDescription: "externalAudioExhausted")
+                        underlyingDescription: outcome.probedCount>0 ? "externalAudioPrecheckConfirmedExhausted" : "externalAudioExhausted")
                     publishPlaybackState(.failed(DASHAudioRecovery.exhausted))
                     throw NSError(
                         domain: "cc.bili.mpv.audio",
@@ -4363,6 +4363,7 @@ nonisolated struct MPVStartupMilestones {
                 message: "mpvLoad video=\(source.videoStream?.codecs ?? "-")"
                     + " res=\(source.videoStream?.resolutionLabel ?? "-")"
                     + " audio=\(source.audioStream?.codecs ?? "-")"
+                    + " audioID=\(source.audioStream?.id ?? -1) audioBandwidth=\(source.audioStream?.bandwidth ?? -1)"
                     + " audioOrigin=\(audioOriginLabel)"
                     + " audioWinner=\(audioWinnerLabel)"
                     + " dash=\(source.audioURL != nil)"

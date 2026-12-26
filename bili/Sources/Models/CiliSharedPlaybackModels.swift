@@ -854,6 +854,11 @@ nonisolated struct PlayVariant: Identifiable, Hashable, Sendable {
         self.dynamicRangeOverride = dynamicRangeOverride
         self.isAvailabilityPending = isAvailabilityPending
     }
+    nonisolated func replacingAudio(stream:DASHStream,url:URL)->Self {
+        .init(quality:quality,title:title,videoURL:videoURL,audioURL:url,videoStream:videoStream,
+            audioStream:stream,codec:codec,resolution:resolution,frameRate:frameRate,bandwidth:bandwidth,
+            isHDR:isHDR,badge:badge,dynamicRangeOverride:dynamicRangeOverride,isAvailabilityPending:isAvailabilityPending)
+    }
     nonisolated var dynamicRange: BiliVideoDynamicRange {
         if let dynamicRangeOverride { return dynamicRangeOverride }
         if quality == 126 || title.contains("杜比视界") { return .dolbyVision }

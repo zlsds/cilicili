@@ -170,6 +170,8 @@ final class MPVNoDeclaredCandidatesAttemptOwner {
     private(set) var activeGeneration: UInt64 = 0
     private(set) var activeKey: MPVNoDeclaredCandidatesAttemptKey?
     private var hasConsumedRefresh = false
+    private var confirmedFreshAudio: (scope:PlaybackSourceContextScope,variant:PlayVariant)?
+    private var hasConsumedAudioCompatibility = false
     private var isInFlight = false
     private var cancelActiveRefresh: (() -> Void)?
 
@@ -264,6 +266,25 @@ final class MPVNoDeclaredCandidatesAttemptOwner {
         cancelActiveRefresh = nil
     }
 
+    func markFreshExactAudio(for key:MPVNoDeclaredCandidatesAttemptKey,scope:PlaybackSourceContextScope,variant:PlayVariant) {
+        guard activeKey==key,hasConsumedRefresh,!hasConsumedAudioCompatibility else{return}
+        confirmedFreshAudio=(scope,variant)
+    }
+
+    func consumeAudioCompatibility(for key:MPVNoDeclaredCandidatesAttemptKey,scope:PlaybackSourceContextScope,variant:PlayVariant)->Bool {
+        guard activeKey==key,hasConsumedRefresh,!hasConsumedAudioCompatibility,
+            let fresh=confirmedFreshAudio,fresh.scope==scope,fresh.variant==variant else{return false}
+        hasConsumedAudioCompatibility=true
+        confirmedFreshAudio=nil
+        return true
+    }
+
+    func markAudioCompatibilitySpent(for key:MPVNoDeclaredCandidatesAttemptKey) {
+        guard activeKey==key,hasConsumedRefresh else{return}
+        hasConsumedAudioCompatibility=true
+        confirmedFreshAudio=nil
+    }
+
     func resetForExplicitUserRetry() {
         cancelAndRotateOwner()
         activeKey = nil
@@ -279,6 +300,8 @@ final class MPVNoDeclaredCandidatesAttemptOwner {
         cancelActiveRefresh = nil
         isInFlight = false
         hasConsumedRefresh = false
+        confirmedFreshAudio=nil
+        hasConsumedAudioCompatibility=false
         ownerID = UUID()
         activeGeneration &+= 1
         cancel?()
@@ -374,6 +397,7 @@ nonisolated enum PlaybackRecoveryLoad {
         let rate: Double
         var audioExhaustionStream: DASHStream? = nil
         var audioExhaustionScope: PlaybackSourceContextScope? = nil
+        var confirmedAudioExhaustionVariant: PlayVariant? = nil
     }
     @TaskLocal static var request: Request?
 }
@@ -735,6 +759,8 @@ extension VideoDetailViewModel {
                     }
                     return
                 case .exhausted:
+                    if reason?.underlyingDescription=="externalAudioPrecheckConfirmedExhausted",
+                        tryConfirmedAudioCompatibility(failedVariant:failedVariant,preservedPlaybackIntent:preservedPlaybackIntent) {return}
                     playbackFallbackMessage = DASHAudioRecovery.exhausted
                     return
                 }
@@ -1022,6 +1048,7 @@ extension VideoDetailViewModel {
         let audioExhaustionStream = reason?.category == .externalAudioExhausted && noDeclaredCandidatesToken != nil
             ? failedVariant.audioStream : nil
         let audioExhaustionScope = audioExhaustionStream != nil ? currentPlaybackSourceContextScope() : nil
+        let confirmedAudioExhaustionVariant = reason?.underlyingDescription=="externalAudioPrecheckConfirmedExhausted" && audioExhaustionStream != nil ? failedVariant:nil
         let playbackRate = stablePlayerViewModel?.playbackRate ?? .x10
         let (aid, bvid, cid, failedVariantID) = (detail.aid, detail.bvid, selectedCID, failedVariant.id)
         cancelPlaybackRecoveryReloadTask(advancesGeneration: false)
@@ -1094,7 +1121,8 @@ extension VideoDetailViewModel {
             let request = PlaybackRecoveryLoad.Request(
                 account: account, bvid: bvid, cid: cid, generation: generation,
                 autoplay: shouldResumePlayback, resumeTime: resumeTime, rate: playbackRate.rawValue,
-                audioExhaustionStream:audioExhaustionStream,audioExhaustionScope:audioExhaustionScope)
+                audioExhaustionStream:audioExhaustionStream,audioExhaustionScope:audioExhaustionScope,
+                confirmedAudioExhaustionVariant:confirmedAudioExhaustionVariant)
             await PlaybackRecoveryLoad.$request.withValue(request) {
                 await self.loadPlayURL(entryIntent: .recovery)
             }
@@ -1403,6 +1431,45 @@ extension VideoDetailViewModel {
         return !Task.isCancelled && request.generation == playbackRecoveryReloadGeneration
             && request.account == playbackAccountScope && request.bvid == detail.bvid
             && request.cid == selectedCID && stablePlayerViewModel == nil && hasCurrentRecoveryOwner
+    }
+
+    func confirmedAudioCompatibilityCandidate(in data:PlayURLData,excluding failed:DASHStream,videoHost:String?) -> (stream:DASHStream,url:URL)? {
+        let scope=PlaybackCDNRouteHealthScope.current()
+        return MPVAudioCompatibilityPolicy.candidate(in:data,excluding:failed,scope:scope,
+            knownFailedHosts:libraryStore.liveFailedRealProbeHosts().union(MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope)),
+            softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:scope),
+            preferredVideoHost:videoHost,prefersBackupAudioURL:libraryStore.prefersBackupAudioURL,
+            isCellularNetwork:CellularBiliTrafficCompatibility.currentState.isCellularNetwork)
+    }
+
+    func recordSelectedAudioCompatibility(_ variant:PlayVariant,reason:String) {
+        guard let audio=variant.audioStream else{return}
+        let label=audio.codecLabel ?? "音频"
+        let bitrate=(audio.bandwidth ?? 0)/1000
+        playbackFallbackMessage="原音轨不可用，兼容音轨：\(label) \(bitrate) kbps（ID \(audio.id ?? 0)）"
+        PlayerMetricsLog.record(.playbackRecovery,metricsID:detail.bvid,title:detail.title,
+            message:"audioCompatibility reason=\(reason) selectedAudioID=\(audio.id ?? -1) codec=\(label) bandwidth=\(audio.bandwidth ?? -1) q=\(variant.quality)")
+    }
+
+    private func tryConfirmedAudioCompatibility(failedVariant:PlayVariant,preservedPlaybackIntent:Bool?)->Bool {
+        let scope=currentPlaybackSourceContextScope()
+        let key=currentNoDeclaredCandidatesAttemptKey(cid:selectedCID ?? 0)
+        guard isMPVAutoDeclaredMode,hasCurrentRecoveryOwner,!isPlaybackInvalidatedForNavigation,
+            !hasPendingNavigationInterruption,!playURLState.isLoading,
+            currentPlayURLContextScope==scope,selectedPlayVariant==failedVariant,
+            let data=currentPlayURLData,let audio=failedVariant.audioStream,
+            let replacement=confirmedAudioCompatibilityCandidate(in:data,excluding:audio,videoHost:failedVariant.videoURL?.host),
+            noDeclaredCandidatesAttemptOwner.consumeAudioCompatibility(for:key,scope:scope,variant:failedVariant)
+        else{return false}
+        let variant=failedVariant.replacingAudio(stream:replacement.stream,url:replacement.url)
+        let time=currentPlaybackResumeTime(),rate=stablePlayerViewModel?.playbackRate ?? .x10
+        let intent=preservedPlaybackIntent ?? currentPlaybackIntent()
+        stopAndClearStablePlayer()
+        selectedPlayVariant=variant
+        playVariants=playVariants.map{$0.id==variant.id ? variant:$0}
+        recordSelectedAudioCompatibility(variant,reason:"freshExactConfirmedExhausted")
+        updateStablePlayerViewModelIfNeeded(resumeTimeOverride:time,shouldResumePlayback:intent,playbackRateOverride:rate)
+        return true
     }
 
     func applyPlayerForLoadedPlayURL(resumeTime: TimeInterval?) {

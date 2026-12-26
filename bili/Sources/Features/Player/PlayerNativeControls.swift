@@ -116,6 +116,7 @@ struct BiliPlayerNativeControlsHost: View {
     var progressStyle: PlayerNativeProgressStyle = .standard
     var isFullscreenActiveOverride: Bool? = nil
     var usesEnvironmentControlMetrics = false
+    var controlMetricsOverride: PlayerNativeControlMetrics? = nil
     var body: some View {
         let cfg = context.configuration
         let resolvedActions = actions ?? BiliPlayerNativeControlsActionBuilder(
@@ -127,7 +128,7 @@ struct BiliPlayerNativeControlsHost: View {
                 resetPreparedScrubProgress: context.resetPreparedScrubProgress,
                 isFullscreenActiveOverride: isFullscreenActiveOverride).actions
         PlayerNativePlaybackControls(clock: context.viewModel.playbackClock, seekUndo: context.viewModel.playbackClock.seekUndo,
-            metrics: usesEnvironmentControlMetrics ? environmentControlMetrics : renderState.controlMetrics,
+            metrics: controlMetricsOverride ?? (usesEnvironmentControlMetrics ? environmentControlMetrics : renderState.controlMetrics),
             layout: cfg.controlLayout, canSeek: context.surfaceState.canSeek, isPlaying: context.surfaceState.isPlaying,
             isDanmakuEnabled: cfg.isDanmakuEnabled,
             showsDanmakuButton: cfg.controlLayout.isLive && cfg.onShowDanmakuSettings != nil,

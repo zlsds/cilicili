@@ -143,7 +143,6 @@ struct BiliPlayerControlsOverlayLayer: View {
     let showsIdleBottomProgressBar: Bool
     let usesFullscreenSafeArea, usesEdgeToEdgeBottomProgress, allowsProgressOnlyOverlay: Bool
     let fullscreenSafeAreaOverride: EdgeInsets?
-    let playerContainerWidth: CGFloat?
     private static let idleScrubState = PlayerScrubChromeState()
     private static let topChromeSlideTransition = AnyTransition.opacity.combined(with: .offset(y: -4))
     private static let bottomControlsSlideTransition = AnyTransition.opacity.combined(with: .offset(y: 6))
@@ -151,7 +150,7 @@ struct BiliPlayerControlsOverlayLayer: View {
         usesEdgeToEdgeBottomProgress: Bool = false, scrubState: PlayerScrubChromeState? = nil,
         allowsProgressOnlyOverlay: Bool = true, fullscreenSafeAreaOverride: EdgeInsets? = nil,
         idleBottomProgressBar: AnyView? = nil, showsIdleBottomProgressBar: Bool = false,
-        fullscreenSupplementalShelf: AnyView? = nil, playerContainerWidth: CGFloat? = nil) {
+        fullscreenSupplementalShelf: AnyView? = nil) {
         self.state = state
         self.playbackControls = playbackControls
         self.fullscreenSupplementalShelf = fullscreenSupplementalShelf
@@ -162,7 +161,6 @@ struct BiliPlayerControlsOverlayLayer: View {
         self._scrubState = ObservedObject(wrappedValue: scrubState ?? Self.idleScrubState)
         self.allowsProgressOnlyOverlay = allowsProgressOnlyOverlay
         self.fullscreenSafeAreaOverride = fullscreenSafeAreaOverride
-        self.playerContainerWidth = playerContainerWidth
     }
     var body: some View {
         let safeInsets = fullscreenSafeAreaOverride ?? currentFullscreenSafeAreaInsets(
@@ -180,9 +178,6 @@ struct BiliPlayerControlsOverlayLayer: View {
         let baseHPad = controlMetrics.horizontalEdgeInset + state.controlsHorizontalInset
         let leadingPad = baseHPad + leadingInset
         let trailingPad = baseHPad + trailingInset
-        let transportContentWidth = PlayerControlBarLayoutPolicy.embeddedTransportContentWidth(
-            containerWidth: playerContainerWidth, leadingPad: leadingPad, trailingPad: trailingPad,
-            alignsToContainer: controlMetrics.alignsWideEmbeddedTransportToContainer)
         let presentation = PlayerControlsOverlayPresentation.resolve(
             showsActivePlaybackControls: state.showsActivePlaybackControls,
             playbackControlsOpacity: state.playbackControlsOpacity,
@@ -233,8 +228,7 @@ struct BiliPlayerControlsOverlayLayer: View {
                             .padding(.leading, leadingPad).padding(.trailing, trailingPad)
                             .padding(.bottom, bottomPad + state.controlsBottomLift + bottomInset)
                     }
-                }.environment(\.playerTransportContentWidth, transportContentWidth)
-                    .environment(\.playerProtectsLandscapeBottomProgress, protectsLandscapeProgress)
+                }.environment(\.playerProtectsLandscapeBottomProgress, protectsLandscapeProgress)
                     .environment(\.playerScrubProgressOnlyActive, presentation.isProgressOnlyScrubbing)
                     .environment(\.playerShowsControlButtonRow, presentation.showsControlButtonRow)
                     .opacity(presentation.playbackControlsContainerOpacity)

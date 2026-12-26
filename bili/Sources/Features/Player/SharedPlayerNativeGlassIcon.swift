@@ -38,6 +38,8 @@ struct PlayerNativeControlMetrics: Equatable {
     // Wide embedded video transport follows the player container, not the
     // centered top/shelf chrome width. Insets are still applied by the host.
     var alignsWideEmbeddedTransportToContainer = false
+    /// Explicit mobile canvas width after the host's outer insets.
+    var embeddedTransportContentWidth: CGFloat? = nil
     var maxTransportChromeWidth: CGFloat? {
         alignsWideEmbeddedTransportToContainer ? nil : maxChromeWidth
     }
@@ -131,7 +133,8 @@ struct PlayerNativeControlMetrics: Equatable {
             groupSpacing: groupSpacing, controlSpacing: controlSpacing, timeLabelWidth: timeLabelWidth,
             qualityButtonMaxWidth: qualityButtonMaxWidth, qualityHorizontalPadding: qualityHorizontalPadding,
             horizontalEdgeInset: horizontalEdgeInset, maxChromeWidth: maxChromeWidth,
-            alignsWideEmbeddedTransportToContainer: alignsWideEmbeddedTransportToContainer)
+            alignsWideEmbeddedTransportToContainer: alignsWideEmbeddedTransportToContainer,
+            embeddedTransportContentWidth: embeddedTransportContentWidth)
     }
 }
 

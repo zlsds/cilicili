@@ -1181,10 +1181,7 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         /// one old host-level transport exclusion in the existing probe budget.
         /// Never retry an old exact address or change the shared host evidence.
         func recheckingOneFreshExactURL(previous: DASHStream, current: DASHStream) -> Self {
-            guard let id=previous.id,current.id==id,
-                previous.codecs?.lowercased()==current.codecs?.lowercased(),
-                previous.bandwidth==current.bandwidth,previous.codecid==current.codecid
-            else { return self }
+            guard MPVAudioCompatibilityPolicy.sameSpec(previous,current) else{return self}
             let oldURLs=Set([URL(string:previous.baseURL)].compactMap{$0}+previous.backupPlayURLs)
             let newURLs=Set([URL(string:current.baseURL)].compactMap{$0}+current.backupPlayURLs)
             let eligible=knownFailedURLs.filter{newURLs.contains($0) && !oldURLs.contains($0)}
@@ -1283,6 +1280,34 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
             runnableURLs: tier0Common + tier1TrustedClean + tier2UnprovenClean
                 + tier3UnprovenMCDN + tier4DemotedClean + tier5DemotedMCDN,
             knownFailedURLs: knownFailed)
+    }
+}
+
+/// Selection only after the caller's confirmed same-spec exhaustion and fresh
+/// recovery budget. A candidate is one declared representation, never a URL race
+/// across differing specifications or a synthesized host.
+nonisolated enum MPVAudioCompatibilityPolicy {
+    static func sameSpec(_ lhs:DASHStream,_ rhs:DASHStream)->Bool {
+        guard let id=lhs.id else{return false}
+        return rhs.id==id && lhs.codecs?.lowercased()==rhs.codecs?.lowercased()
+            && lhs.bandwidth==rhs.bandwidth && lhs.codecid==rhs.codecid
+    }
+    static func candidate(in data:PlayURLData,excluding failed:DASHStream,
+        scope:PlaybackCDNRouteHealthScope,knownFailedHosts:Set<String>,
+        softDemotedHosts:Set<String>=[],preferredVideoHost:String?,
+        prefersBackupAudioURL:Bool=false,isCellularNetwork:Bool=false)->(stream:DASHStream,url:URL)? {
+        let previous=Set([URL(string:failed.baseURL)].compactMap{$0}+failed.backupPlayURLs)
+        for stream in data.dash?.rankedAudioStreams ?? [] {
+            guard stream.id != nil,(stream.bandwidth ?? 0)>0,!sameSpec(failed,stream) else{continue}
+            let declared=Set([URL(string:stream.baseURL)].compactMap{$0}+stream.backupPlayURLs)
+            guard previous.isDisjoint(with:declared) else{continue}
+            let plan=MPVDeclaredAudioCandidatePlanner.plan(selectedStream:stream,selectedURL:nil,
+                advertised:[stream],isAutomaticSelection:true,scope:scope,knownFailedHosts:knownFailedHosts,
+                softDemotedHosts:softDemotedHosts,preferredHealthyVideoHost:preferredVideoHost,
+                prefersBackupAudioURL:prefersBackupAudioURL,isCellularNetwork:isCellularNetwork)
+            if let url=plan.runnableURLs.first,declared.contains(url){return(stream,url)}
+        }
+        return nil
     }
 }
 

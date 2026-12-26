@@ -550,16 +550,74 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let expiry = PlayURLMediaExpiration.expirationDate(for: raw, storedAt: Date(), fallbackTTL: StartupSpeculationPolicy.readyTTL)
         let source = MacRenditionManifest(bvid: movie.bvid, cid: cid, data: raw, expiresAt: expiry,
             backup: key.scope.backupAudio, cellular: key.scope.isCellularNetwork)
-        guard PlayURLMediaExpiration.isReusable(expirationDate: expiry),
+        guard PlayURLMediaExpiration.isReusable(expirationDate:expiry),
               let originalAudio=original.variant.audioStream,
-              let data = source.exactData(for: requested,matchingAudio:originalAudio),
-              let resolved = MacDeclaredPlaybackPlan.resolve(data: data, scope: key.scope.network, credentialVersion: auth.version,
-                accountMID: auth.accountMID, codec: .init(codecOrder: [requested.codec]), preferredQuality: requested.quality,
-                requiresHardwareDecode: key.scope.requiresHardwareDecode, prefersBackupAudioURL: key.scope.backupAudio,
-                isCellularNetwork: key.scope.isCellularNetwork, exactRendition: requested),
-              let recovered = resolved.retaining(source).excludingFailedAudioForRecovery(excludedAudioURLs, matching: requested)
-        else { throw CatalogError.unsupported }
-        return recovered
+              let exactVideoData=source.exactData(for:requested),
+              let advertised=exactVideoData.dash?.audio,!advertised.isEmpty else{throw CatalogError.unsupported}
+        if advertised.contains(where:{MPVAudioCompatibilityPolicy.sameSpec($0,originalAudio)}) {
+            // The fresh response still advertises the selected audio spec: preserve it first.
+            guard let sameData=source.exactData(for:requested,matchingAudio:originalAudio),
+                  let base=MacDeclaredPlaybackPlan.resolve(data:sameData,scope:key.scope.network,
+                    credentialVersion:auth.version,accountMID:auth.accountMID,codec:.init(codecOrder:[requested.codec]),
+                    preferredQuality:requested.quality,requiresHardwareDecode:key.scope.requiresHardwareDecode,
+                    prefersBackupAudioURL:key.scope.backupAudio,isCellularNetwork:key.scope.isCellularNetwork,exactRendition:requested),
+                  let freshAudio=base.variant.audioStream,MPVAudioCompatibilityPolicy.sameSpec(freshAudio,originalAudio) else{throw CatalogError.unsupported}
+            let declared=MPVDeclaredAudioCandidatePlanner.Plan(runnableURLs:base.audioCandidates,knownFailedURLs:base.knownFailedAudioCandidates)
+                .recheckingOneFreshExactURL(previous:originalAudio,current:freshAudio)
+            let freshBase=base.retaining(source)
+            if let exact=freshBase.replacingRecoveryAudio(stream:freshAudio,candidates:declared,excluded:excludedAudioURLs,compatibility:false){return exact}
+            // Fresh signed exact URLs are all confirmed excluded (or known transport failures);
+            // a nil renderer plan alone must never be treated as proof of failed audio.
+            guard !declared.runnableURLs.isEmpty || !declared.knownFailedURLs.isEmpty,
+                  Set(declared.runnableURLs).isSubset(of:excludedAudioURLs) else{throw CatalogError.unsupported}
+            if let compatible=compatibilityAudioPlan(source:source,videoPlan:freshBase,failed:originalAudio,
+                requested:requested,excluded:excludedAudioURLs,cdnConfiguration:cdnConfiguration){return compatible}
+            throw CatalogError.unsupported
+        }
+        // A valid fresh response explicitly lacks the original spec. Choose one
+        // compatible audio stream, but resolve the identical video rendition.
+        guard let candidate=MPVAudioCompatibilityPolicy.candidate(in:source.data,excluding:originalAudio,
+            scope:key.scope.network,knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:key.scope.network),
+            softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:key.scope.network),
+            preferredVideoHost:original.variant.videoURL?.host,prefersBackupAudioURL:key.scope.backupAudio,isCellularNetwork:key.scope.isCellularNetwork),
+            let candidateData=source.exactData(for:requested,matchingAudio:candidate.stream),
+            let base=MacDeclaredPlaybackPlan.resolve(data:candidateData,scope:key.scope.network,credentialVersion:auth.version,
+                accountMID:auth.accountMID,codec:.init(codecOrder:[requested.codec]),preferredQuality:requested.quality,
+                requiresHardwareDecode:key.scope.requiresHardwareDecode,prefersBackupAudioURL:key.scope.backupAudio,
+                isCellularNetwork:key.scope.isCellularNetwork,exactRendition:requested),
+            let selectedAudio=base.variant.audioStream,MPVAudioCompatibilityPolicy.sameSpec(selectedAudio,candidate.stream),
+            let compatible=compatibilityAudioPlan(source:source,videoPlan:base.retaining(source),failed:originalAudio,
+                requested:requested,excluded:excludedAudioURLs,cdnConfiguration:cdnConfiguration) else{throw CatalogError.unsupported}
+        return compatible
+    }
+
+    /// Called only by the media owner after the single fresh same-spec attempt is exhausted.
+    /// No network, no second PlayURL refresh, and no changes to the active video representation.
+    func compatibilityAudioRecoveryPlan(movie:Movie,cid:Int,original:MacDeclaredPlaybackPlan,
+        excludedAudioURLs:Set<URL>,cdnConfiguration:MacAudioRecoveryCDNConfiguration)->MacDeclaredPlaybackPlan? {
+        guard !original.usesAudioCompatibilityFallback,isCurrent(original),let source=original.manualManifest,
+              source.bvid==movie.bvid,source.cid==cid,let failed=original.variant.audioStream,
+              let requested=MacRenditionKey(original.variant) else{return nil}
+        return compatibilityAudioPlan(source:source,videoPlan:original,failed:failed,requested:requested,
+            excluded:excludedAudioURLs,cdnConfiguration:cdnConfiguration)
+    }
+
+    private func compatibilityAudioPlan(source:MacRenditionManifest,videoPlan:MacDeclaredPlaybackPlan,failed:DASHStream,
+        requested:MacRenditionKey,excluded:Set<URL>,cdnConfiguration:MacAudioRecoveryCDNConfiguration)->MacDeclaredPlaybackPlan? {
+        guard isCurrent(videoPlan),cdnConfiguration.permits(.current()),MacRenditionKey(videoPlan.variant)==requested,
+              PlayURLMediaExpiration.isReusable(expirationDate:source.expiresAt) else{return nil}
+        let scope=videoPlan.scope
+        let knownFailed=MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope)
+        let soft=MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:scope)
+        let videoHost=videoPlan.variant.videoURL?.host
+        guard let candidate=MPVAudioCompatibilityPolicy.candidate(in:source.data,excluding:failed,scope:scope,
+            knownFailedHosts:knownFailed,softDemotedHosts:soft,preferredVideoHost:videoHost,
+            prefersBackupAudioURL:source.backup,isCellularNetwork:source.cellular),
+            !MPVAudioCompatibilityPolicy.sameSpec(candidate.stream,failed) else{return nil}
+        let plan=MPVDeclaredAudioCandidatePlanner.plan(selectedStream:candidate.stream,selectedURL:candidate.url,
+            advertised:[candidate.stream],isAutomaticSelection:true,scope:scope,knownFailedHosts:knownFailed,
+            softDemotedHosts:soft,preferredHealthyVideoHost:videoHost,prefersBackupAudioURL:source.backup,isCellularNetwork:source.cellular)
+        return videoPlan.replacingRecoveryAudio(stream:candidate.stream,candidates:plan,excluded:excluded,compatibility:true)
     }
     func isCurrent(_ plan:MacDeclaredPlaybackPlan)->Bool{
         let auth=snapshot();return auth.version==plan.credentialVersion && auth.accountMID==plan.accountMID && plan.scope.isCurrent()

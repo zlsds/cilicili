@@ -2979,6 +2979,14 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             context: render.context, renderState: render.state,
             contentInsets: chromeContentInsets,
             containerSize: layout.playerSize)
+        // Embedded custom chrome has no fullscreen safe-area override. Measure
+        // once from this actual UIKit-hosted canvas before AnyView/glass layout.
+        let baseTransportInset = dynamicMetrics.horizontalEdgeInset + chromeState.controlsHorizontalInset
+        dynamicMetrics.embeddedTransportContentWidth = PlayerControlBarLayoutPolicy.embeddedTransportContentWidth(
+            containerWidth: layout.playerSize.width,
+            leadingPad: baseTransportInset + chromeState.contentInsets.leading,
+            trailingPad: baseTransportInset + chromeState.contentInsets.trailing,
+            alignsToContainer: dynamicMetrics.alignsWideEmbeddedTransportToContainer)
         let proposedChapterPlacement = !usesFullscreenChapterShelf && render.picker != nil
             ? chapterBottomPlacement(layout: layout, chromeState: chromeState, metrics: dynamicMetrics,
                 layoutSpec: layoutSpec, configuration: render.context.configuration)
@@ -3261,7 +3269,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         let nativeControls = BiliPlayerNativeControlsHost(
             context: resolvedContext, renderState: render.state, actions: render.nativeActions,
             progressStyle: resolvedProgressStyle, isFullscreenActiveOverride: isPortraitFullscreen ? true : nil,
-            usesEnvironmentControlMetrics: true)
+            usesEnvironmentControlMetrics: true, controlMetricsOverride: dynamicMetrics)
         let resolvedDuration = surfaceState.snapshot.clockDuration ?? viewModel.playbackClock.duration ?? 0
         let hasDuration = resolvedDuration.isFinite && resolvedDuration > 0
         let activeScrubSource = renderContext.seekPreviewModel.scrubState.activeSource
@@ -3365,8 +3373,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             allowsProgressOnlyOverlay: renderContext.configuration.showsPlaybackControls,
             fullscreenSafeAreaOverride: fullscreenSafeAreaOverride,
             idleBottomProgressBar: AnyView(idleProgressBar),
-            showsIdleBottomProgressBar: showsIdleBottomProgressBar, fullscreenSupplementalShelf: shelf,
-            playerContainerWidth: layout.playerSize.width
+            showsIdleBottomProgressBar: showsIdleBottomProgressBar, fullscreenSupplementalShelf: shelf
         ).environment(\.playerNativeControlMetrics, dynamicMetrics)
             .environment(\.playerFullscreenToggleOverride, portraitFeedFullscreenToggleOverride)
             .environment(\.playerPortraitFeedEntry, portraitFeedEntry)

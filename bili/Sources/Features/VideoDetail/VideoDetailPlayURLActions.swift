@@ -806,8 +806,57 @@ extension VideoDetailViewModel {
         let afterHistoryGate=CACurrentMediaTime()
         // Stage variants locally; no published playback state, probe binding, or
         // resume consumption is allowed before all suspending preparation completes.
-        let variants=sortedPlayVariants(playVariants(from:data))
-        let selectedVariant=preferredDefaultVariant(in:variants)
+        var variants=sortedPlayVariants(playVariants(from:data))
+        var selectedVariant=preferredDefaultVariant(in:variants)
+        var confirmedFreshAudio=false
+        var freshAudioCompatibility=false
+        if let request=PlaybackRecoveryLoad.request,let previous=request.confirmedAudioExhaustionVariant {
+            // Only an actual fresh response can authorize compatibility. Never
+            // reinterpret a cached/generic fallback as the requested exact video.
+            guard source=="network",isMPVAutoDeclaredMode,
+                  request.audioExhaustionScope==currentPlaybackSourceContextScope(),
+                  let dash=data.dash,let oldVideo=previous.videoStream,let oldAudio=previous.audioStream else {
+                playURLState = .failed(DASHAudioRecovery.exhausted)
+                playbackFallbackMessage=DASHAudioRecovery.exhausted
+                return .failed
+            }
+            let video=(dash.video ?? []).filter{
+                $0.id==oldVideo.id && $0.codecs?.lowercased()==oldVideo.codecs?.lowercased()
+                    && $0.codecid==oldVideo.codecid && $0.width==oldVideo.width && $0.height==oldVideo.height
+                    && $0.frameRate==oldVideo.frameRate
+            }
+            let exactAudio=(dash.audio ?? []).filter{MPVAudioCompatibilityPolicy.sameSpec(oldAudio,$0)}
+            let chosenAudio:DASHStream
+            let compatibleURL:URL?
+            if let exact=exactAudio.first {
+                chosenAudio=exact;compatibleURL=nil;confirmedFreshAudio=true
+            } else if let compatible=confirmedAudioCompatibilityCandidate(in:data,excluding:oldAudio,videoHost:previous.videoURL?.host) {
+                chosenAudio=compatible.stream;compatibleURL=compatible.url;freshAudioCompatibility=true
+            } else {
+                playURLState = .failed(DASHAudioRecovery.exhausted)
+                playbackFallbackMessage=DASHAudioRecovery.exhausted
+                return .failed
+            }
+            let narrowed=PlayURLData(code:data.code,message:data.message,durl:nil,
+                dash:.init(duration:dash.duration,video:video,audio:[chosenAudio]),quality:data.quality,
+                acceptQuality:data.acceptQuality,acceptDescription:data.acceptDescription,supportFormats:data.supportFormats,
+                lastPlayTime:data.lastPlayTime,lastPlayCID:data.lastPlayCID)
+            let declaredAudio=([URL(string:chosenAudio.baseURL)].compactMap{$0}+chosenAudio.backupPlayURLs)
+                .filter(DASHAudioRecovery.accepts)
+            guard !video.isEmpty,let exact=playVariants(from:narrowed).first(where:{
+                $0.isPlayable && $0.quality==previous.quality && $0.dynamicRange==previous.dynamicRange
+                    && $0.videoStream?.videoCodecFamily==oldVideo.videoCodecFamily
+            }),let rawURL=compatibleURL ?? exact.audioURL.flatMap({declaredAudio.contains($0) ? $0:nil}) ?? declaredAudio.first,
+                declaredAudio.contains(rawURL) else {
+                playURLState = .failed(DASHAudioRecovery.exhausted)
+                playbackFallbackMessage=DASHAudioRecovery.exhausted
+                return .failed
+            }
+            let selected=exact.replacingAudio(stream:chosenAudio,url:rawURL)
+            variants=variants.filter{$0.quality != selected.quality}+[selected]
+            variants=sortedPlayVariants(variants)
+            selectedVariant=selected
+        }
         let afterVariantSelection=CACurrentMediaTime()
         let postStageStart=CACurrentMediaTime()
         let prefersLocalHLSWarmup=currentPrefersLocalHLSWarmup
@@ -855,6 +904,15 @@ extension VideoDetailViewModel {
         }
         playVariants = variants
         selectedPlayVariant = selectedVariant
+        if let selectedVariant,confirmedFreshAudio || freshAudioCompatibility {
+            let key=currentNoDeclaredCandidatesAttemptKey(cid:cid)
+            if confirmedFreshAudio {
+                noDeclaredCandidatesAttemptOwner.markFreshExactAudio(for:key,scope:currentPlaybackSourceContextScope(),variant:selectedVariant)
+            } else {
+                noDeclaredCandidatesAttemptOwner.markAudioCompatibilitySpent(for:key)
+                recordSelectedAudioCompatibility(selectedVariant,reason:"freshExactNotAdvertised")
+            }
+        }
         PlaybackCDNProbeCoordinator.shared.bindPlaybackSource(self)
         logSelectedPlayVariant(selectedVariant, availableVariants: variants, source: source)
         #if DEBUG
