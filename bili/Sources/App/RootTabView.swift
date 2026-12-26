@@ -286,7 +286,7 @@ struct RootTabView: View {
             }
         }.environment(\.openVideoAction, openVideo).environment(\.openLiveRoomAction, openLiveRoom).environment(
             \.prewarmVideoRouteAction, beginPlaybackPreload
-        ).environment(\.openPgcSeasonRouteAction, openPgcSeasonRoute).environment(
+        ).environment(\.speculateVideoRouteAction, beginSpeculativePlaybackPreload).environment(\.openPgcSeasonRouteAction, openPgcSeasonRoute).environment(
             \.openVideoOwnerRouteAction, openVideoOwnerRoute
         ).environment(\.openAppURLAction, openAppURL).environment(\.appThemeTintColor, rootSettings.appTintColor)
             .environment(\.appThemeTintFillColor, rootSettings.appTintFillColor).environment(
@@ -1200,6 +1200,16 @@ struct RootTabView: View {
             withAnimation(.smooth(duration: 0.30), push)
         }
     }
+    func beginSpeculativePlaybackPreload(for video: VideoItem) {
+        let store = dependencies.libraryStore, api = dependencies.api
+        let preferred = store.effectivePreferredVideoQuality, cdn = store.effectivePlaybackCDNPreference
+        let accountScope = PlaybackAccountScopeIdentity.make(libraryStore: store, sessionStore: dependencies.sessionStore)
+        Task(priority: .utility) {
+            await VideoPreloadCenter.shared.preloadSpeculativeStartup(video, api: api,
+                preferredQuality: preferred, cdnPreference: cdn, pressed: true,
+                expectedAccountScope: accountScope, source: "routePress")
+        }
+    }
     func beginPlaybackPreload(for video: VideoItem) {
         guard !video.bvid.isEmpty, !video.bvid.hasPrefix("av"), !video.isPGCEpisode,
             recentPlaybackPreloadGate.shouldBeginPreload(for: video.bvid)
@@ -1208,17 +1218,18 @@ struct RootTabView: View {
         let cdnPreference = dependencies.libraryStore.effectivePlaybackCDNPreference
         let api = dependencies.api
         let historyRequest = api.cloudHistoryReadRequest()
+        let accountScope = PlaybackAccountScopeIdentity.make(libraryStore: dependencies.libraryStore, sessionStore: dependencies.sessionStore)
         Task.detached(priority: .userInitiated) {
             await VideoPreloadCenter.shared.updatePlaybackPreferences(
-                preferredQuality: preferredQuality, cdnPreference: cdnPreference)
-            await VideoPreloadCenter.shared.prioritizePlayback(for: video)
+                preferredQuality: preferredQuality, cdnPreference: cdnPreference, expectedAccountScope: accountScope)
+            await VideoPreloadCenter.shared.prioritizePlayback(for: video, expectedAccountScope: accountScope)
             if let historyRequest, let aid = video.aid, aid > 0 {
                 await VideoPreloadCenter.shared.prefetchCloudHistoryProgress(aid: aid, request: historyRequest, api: api)
             }
             await VideoPreloadCenter.shared.preloadPlayInfo(
                 video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
                 priority: .userInitiated, warmsMedia: true, mediaWarmupMode: .full, mediaWarmupDelay: 0,
-                preloadSource: "manual")
+                preloadSource: "manual", expectedAccountScope: accountScope)
         }
     }
     func restoreFromInAppMiniPlayer(_ video: VideoItem) {

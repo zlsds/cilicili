@@ -227,6 +227,42 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     private let apiBase=URL(string:"https://api.bilibili.com")!
     private let passportBase=URL(string:"https://passport.bilibili.com")!
     struct Details:Decodable,Sendable{let cid:Int; let desc:String?; let pages:[VideoPage]?; let dimension:VideoDimension?;let aid:Int?}
+    // One speculative ordinary startup package. Never retains a player, URL
+    // rewrite, or second transport. The actual open resolves routes from raw PlayURL.
+    private struct StartupWarmKey:Equatable,Sendable {
+        let bvid:String
+        let accountVersion:Int
+        let accountMID:Int?
+        let loggedIn:Bool
+        let network:PlaybackCDNRouteHealthScope
+        let codec:VideoCodecPreference
+        let backupAudio:Bool
+        // Mac currently requests q126 / .automatic CDN for ordinary openings.
+        let quality:Int=126
+        let cdn:String=PlaybackCDNPreference.automatic.cacheKey
+    }
+    private struct StartupData:Sendable {
+        let details:Details
+        let cid:Int
+        let raw:PlayURLData
+        let expiresAt:Date
+    }
+    private struct StartupWarmSlot:Sendable {
+        let id:UUID
+        let key:StartupWarmKey
+        let start:Date
+        let task:Task<StartupData,Error>
+        var ready:StartupData?
+    }
+    private var startupWarm:StartupWarmSlot?
+    private var startupPressureUntil:Date?
+    private var startupPressureMonitor:DispatchSourceMemoryPressure?
+    private nonisolated(unsafe) var networkObserver:NSObjectProtocol?
+
+    deinit {
+        if let networkObserver { NotificationCenter.default.removeObserver(networkObserver) }
+    }
+
     init(account injectedAccount:SessionStore?=nil,configuration injectedConfiguration:URLSessionConfiguration?=nil){
         // Persistent macOS file-based login Keychain (TN3137/TN3125), isolated service namespace,
         // non-syncable, zero UserDefaults/DP fallback. Not memory-only.
@@ -238,10 +274,26 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         session=URLSession(configuration:config,delegate:MacAPIRedirectFence(),delegateQueue:nil)
         accountObserver=account.$playbackAccountCredentialVersion.dropFirst().sink{ [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self,let epoch=self.credentialEpoch,epoch.snapshot != self.snapshot() else{return}
+                guard let self else{return}
+                self.cancelStartupWarmup()
+                guard let epoch=self.credentialEpoch,epoch.snapshot != self.snapshot() else{return}
                 epoch.cancelAll();self.credentialEpoch=nil
             }
         }
+        networkObserver=NotificationCenter.default.addObserver(
+            forName:.biliPlaybackNetworkClassDidChange,object:nil,queue:.main
+        ){[weak self] _ in
+            Task{@MainActor [weak self] in self?.cancelStartupWarmup()}
+        }
+        let pressure=DispatchSource.makeMemoryPressureSource(eventMask:[.warning,.critical],queue:.main)
+        pressure.setEventHandler{[weak self] in
+            Task{@MainActor in
+                guard let self else{return}
+                self.startupPressureUntil=Date().addingTimeInterval(StartupSpeculationPolicy.pressureCooldown)
+                self.cancelStartupWarmup()
+            }
+        }
+        startupPressureMonitor=pressure;pressure.resume()
     }
     nonisolated static func watchPage(_ movie:Movie)->URL?{
         guard BiliVideoID.extractBVID(from:movie.bvid)==movie.bvid else{return nil}
@@ -373,19 +425,111 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let keys=WBIKeys(imgKey:img,subKey:sub)
         try validate(epoch);epoch.signingKeys=keys;epoch.keysDate=Date();return keys
     }
-    func stream(_ movie:Movie,selectedCID:Int? = nil,expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws->(MacDeclaredPlaybackPlan,Details,Int){
-        guard Self.watchPage(movie) != nil else{throw CatalogError.rejected}
-        let auth=expectedAuth ?? snapshot();let scope=PlaybackCDNRouteHealthScope.current()
+    private func startupKey(_ movie:Movie,auth:BiliAccountCredentialSnapshot)->StartupWarmKey{
+        StartupWarmKey(bvid:movie.bvid,accountVersion:auth.version,accountMID:auth.accountMID,
+            loggedIn:auth.isLoggedIn,network:.current(),codec:VideoCodecPreference.stored(),
+            backupAudio:PlaybackAudioURLPolicy.stored())
+    }
+    func cancelStartupWarmup(for bvid:String?=nil){
+        guard let entry=startupWarm,bvid==nil || bvid==entry.key.bvid else{return}
+        startupWarm=nil;entry.task.cancel()
+    }
+    func cancelStartupWarmup(preserving bvid:String){
+        guard let entry=startupWarm,entry.key.bvid != bvid else{return}
+        startupWarm=nil;entry.task.cancel()
+    }
+    func prewarmStartup(_ movie:Movie){
+        guard Self.watchPage(movie) != nil else{return}
+        let env=PlaybackEnvironment.current
+        guard StartupSpeculationPolicy.allowsMetadata(wifi:env.networkClass == .wifi,
+            lowPower:env.isLowPowerModeEnabled,thermal:env.isThermallyElevated,
+            focusedOther:false,pressureUntil:startupPressureUntil) else{return}
+        let auth=snapshot(),key=startupKey(movie,auth:auth),now=Date()
+        if let existing=startupWarm,existing.key==key{
+            if let ready=existing.ready,PlayURLMediaExpiration.isReusable(expirationDate:ready.expiresAt,now:now){return}
+            if existing.ready==nil,StartupSpeculationPolicy.mayJoinPending(age:now.timeIntervalSince(existing.start)){return}
+        }
+        cancelStartupWarmup()
+        let id=UUID()
+        let task=Task(priority:.utility){[weak self] () throws -> StartupData in
+            guard let self else{throw CancellationError()}
+            do{
+                let value=try await self.fetchStartupData(movie,selectedCID:nil,auth:auth,scope:key.network)
+                try Task.checkCancellation()
+                guard self.snapshot()==auth,self.startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
+                if self.startupWarm?.id==id{
+                    if PlayURLMediaExpiration.isReusable(expirationDate:value.expiresAt){self.startupWarm?.ready=value}
+                    else{self.startupWarm=nil}
+                }
+                return value
+            }catch{
+                if self.startupWarm?.id==id{self.startupWarm=nil}
+                throw error
+            }
+        }
+        startupWarm=StartupWarmSlot(id:id,key:key,start:now,task:task,ready:nil)
+    }
+    private func fetchStartupData(_ movie:Movie,selectedCID:Int?,auth:BiliAccountCredentialSnapshot,
+        scope:PlaybackCDNRouteHealthScope) async throws -> StartupData {
         let (details,_)=try await get(BiliContentEndpoint.detailPath,["bvid":movie.bvid],Details.self,auth:auth)
         let cid=selectedCID ?? details.cid
-        guard cid==details.cid || details.pages?.contains(where:{$0.cid==cid})==true else{throw CatalogError.rejected}
+        guard cid>0,cid==details.cid || details.pages?.contains(where:{$0.cid==cid})==true else{throw CatalogError.rejected}
+        try Task.checkCancellation()
+        guard snapshot()==auth,scope.isCurrent() else{throw CatalogError.changedScope}
         let keys=try await wbi(auth)
         var params=BiliSharedPlayURLQuery.base(bvid:movie.bvid,cid:cid,qn:126,tryLook:!auth.isLoggedIn)
         params["platform"]="pc"
         let (data,_)=try await get("/x/player/wbi/playurl",WBISigner.sign(params,keys:keys),PlayURLData.self,auth:auth)
+        try Task.checkCancellation()
         guard snapshot()==auth,scope.isCurrent() else{throw CatalogError.changedScope}
-        guard let plan=MacDeclaredPlaybackPlan.resolve(data:data,scope:scope,credentialVersion:auth.version,accountMID:auth.accountMID,codec:VideoCodecPreference.stored()) else{throw CatalogError.unsupported}
-        return (plan,details,cid)
+        return StartupData(details:details,cid:cid,raw:data,
+            expiresAt:PlayURLMediaExpiration.expirationDate(for:data,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL))
+    }
+    func stream(_ movie:Movie,selectedCID:Int? = nil,expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws->(MacDeclaredPlaybackPlan,Details,Int){
+        guard Self.watchPage(movie) != nil else{throw CatalogError.rejected}
+        let auth=expectedAuth ?? snapshot(),key=startupKey(movie,auth:auth)
+        guard snapshot()==auth else{throw CatalogError.changedScope}
+        var prepared:StartupData?
+        var warmUse="miss"
+        let reserved=startupWarm
+        // Claiming removes the speculative owner before any suspension. Later hover,
+        // cancellation, or memory pressure cannot cancel the consumed demand task.
+        startupWarm=nil
+        if let entry=reserved{
+            if selectedCID==nil,entry.key==key{
+                if let ready=entry.ready,PlayURLMediaExpiration.isReusable(expirationDate:ready.expiresAt){
+                    prepared=ready;warmUse="ready"
+                }else if entry.ready==nil,StartupSpeculationPolicy.mayJoinPending(age:Date().timeIntervalSince(entry.start)){
+                    do{
+                        let value=try await withTaskCancellationHandler{
+                            try await entry.task.value
+                        }onCancel:{entry.task.cancel()}
+                        if PlayURLMediaExpiration.isReusable(expirationDate:value.expiresAt){prepared=value;warmUse="joined"}
+                    }catch{try Task.checkCancellation()}
+                }else{entry.task.cancel()}
+            }else{entry.task.cancel()}
+        }
+        try Task.checkCancellation()
+        guard snapshot()==auth,key.network.isCurrent() else{throw CatalogError.changedScope}
+        if prepared != nil,startupKey(movie,auth:auth) != key { prepared=nil;warmUse="miss" }
+        // A speculative miss uses exactly the original cold request path.
+        let value:StartupData
+        if let prepared{value=prepared}
+        else{value=try await fetchStartupData(movie,selectedCID:selectedCID,auth:auth,scope:key.network)}
+        try Task.checkCancellation()
+        guard snapshot()==auth,key.network.isCurrent() else{throw CatalogError.changedScope}
+        guard let plan=MacDeclaredPlaybackPlan.resolve(data:value.raw,scope:key.network,credentialVersion:auth.version,
+            accountMID:auth.accountMID,codec:VideoCodecPreference.stored()) else{
+            // Failed speculative data must not suppress the cold route's original fallback.
+            guard prepared != nil else{throw CatalogError.unsupported}
+            SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,message:"startupWarm consume=unusableFallback")
+            let fresh=try await fetchStartupData(movie,selectedCID:selectedCID,auth:auth,scope:key.network)
+            guard let plan=MacDeclaredPlaybackPlan.resolve(data:fresh.raw,scope:key.network,credentialVersion:auth.version,
+                accountMID:auth.accountMID,codec:VideoCodecPreference.stored()) else{throw CatalogError.unsupported}
+            return(plan,fresh.details,fresh.cid)
+        }
+        SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,message:"startupWarm consume=\(warmUse)")
+        return(plan,value.details,value.cid)
     }
     func generateLogin(expectedAuth:BiliAccountCredentialSnapshot) async throws->QRCodeLoginInfo{
         try await get("/x/passport-login/web/qrcode/generate",[:],QRCodeLoginInfo.self,auth:expectedAuth,base:passportBase,anonymous:true).0
@@ -405,6 +549,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             try validate(epoch)
             let credentials=try DesktopQRValidation.confirmedCookies(cookies)
             try account.saveLoginCookies(credentials,credentialKind:.web)
+            self.cancelStartupWarmup()
             epoch.cancelAll();credentialEpoch=nil
         }
         return data.status

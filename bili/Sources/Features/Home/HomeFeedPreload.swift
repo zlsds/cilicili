@@ -237,9 +237,9 @@ struct HomeFeedImageLookaheadRequest: Equatable {
     }
     func schedulePlaybackPreload(for videos: [VideoItem], initialDelay: TimeInterval) {
         playbackPreloadTask?.cancel()
-        let limit = PlaybackEnvironment.current.shouldPreferConservativePlayback ? 1 : 3
+        let limit = 1
         let candidates = Array(
-            videos.filter { $0.cid != nil && !$0.bvid.isEmpty && !$0.bvid.hasPrefix("av") }.prefix(limit))
+            videos.filter { !$0.bvid.isEmpty && !$0.bvid.hasPrefix("av") && !$0.isPGCEpisode }.prefix(limit))
         guard !candidates.isEmpty else {
             playbackPreloadTask = nil
             return
@@ -256,15 +256,9 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             guard !Task.isCancelled else { return }
             for (index, video) in candidates.enumerated() {
                 guard !Task.isCancelled else { return }
-                let isPrimary = index == 0
-                await VideoPreloadCenter.shared.updatePlaybackPreferences(
-                    preferredQuality: preferredQuality, cdnPreference: cdnPreference,
-                    expectedAccountScope: accountScope)
-                await VideoPreloadCenter.shared.preloadPlayInfo(
+                await VideoPreloadCenter.shared.preloadSpeculativeStartup(
                     video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
-                    priority: .utility, warmsMedia: true, mediaWarmupMode: isPrimary ? .full : .routePlanOnly,
-                    mediaWarmupDelay: isPrimary ? 0 : 0.08, preloadSource: "startup",
-                    expectedAccountScope: accountScope)
+                    pressed: false, expectedAccountScope: accountScope, source: "homeInitial")
                 if index < candidates.count - 1 { try? await Task.sleep(nanoseconds: 280_000_000) }
             }
         }
@@ -308,11 +302,11 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         guard let activeContext = context ?? latestContext else { return }
         scheduleStableVisiblePreload(context: activeContext)
     }
-    func beginPressedPreloadIfNeeded(for video: VideoItem, context: HomeFeedPreloadContext) {
+    func beginPressedPreloadIfNeeded(for video: VideoItem, context: HomeFeedPreloadContext, confirmed: Bool = false) {
         let bvid = video.bvid
         guard !bvid.isEmpty, !bvid.hasPrefix("av") else { return }
         let now = CACurrentMediaTime()
-        if let lastPressedAt = pressedPreloadTimestamps[bvid],
+        if !confirmed, let lastPressedAt = pressedPreloadTimestamps[bvid],
             now - lastPressedAt < Self.pressPreloadCooldownSeconds
         {
             return
@@ -325,23 +319,22 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         pressedPreloadTimestamps[bvid] = now
         let accountScope = context.accountScope ?? PlaybackAccountScopeIdentity.make(
             libraryStore: context.api.libraryStore, sessionStore: context.api.sessionStore)
-        Task.detached(priority: .userInitiated) {
-            await VideoPreloadCenter.shared.updatePlaybackPreferences(
-                preferredQuality: context.preferredQuality, cdnPreference: context.cdnPreference,
-                expectedAccountScope: accountScope)
-            await VideoPreloadCenter.shared.preloadPlayInfo(
-                video, api: context.api, preferredQuality: context.preferredQuality,
-                cdnPreference: context.cdnPreference, priority: .userInitiated, warmsMedia: true, mediaWarmupDelay: 0,
-                preloadSource: "manual", expectedAccountScope: accountScope)
+        Task(priority: confirmed ? .userInitiated : .utility) {
             guard !Task.isCancelled else { return }
-            let currentAccountScope = await MainActor.run {
-                PlaybackAccountScopeIdentity.make(
-                    libraryStore: context.api.libraryStore, sessionStore: context.api.sessionStore)
+            if confirmed {
+                await VideoPreloadCenter.shared.updatePlaybackPreferences(
+                    preferredQuality: context.preferredQuality, cdnPreference: context.cdnPreference,
+                    expectedAccountScope: accountScope)
+                await VideoPreloadCenter.shared.prioritizePlayback(for: video, expectedAccountScope: accountScope)
+                await VideoPreloadCenter.shared.preloadPlayInfo(video, api: context.api,
+                    preferredQuality: context.preferredQuality, cdnPreference: context.cdnPreference,
+                    priority: .userInitiated, warmsMedia: true, mediaWarmupDelay: 0,
+                    preloadSource: "homeCommit", expectedAccountScope: accountScope)
+            } else {
+                await VideoPreloadCenter.shared.preloadSpeculativeStartup(video, api: context.api,
+                    preferredQuality: context.preferredQuality, cdnPreference: context.cdnPreference,
+                    pressed: true, expectedAccountScope: accountScope, source: "homePress")
             }
-            guard currentAccountScope == accountScope else { return }
-            let currentToken = await VideoPreloadCenter.shared.currentScopeToken()
-            guard currentToken.accountScope.isEmpty || currentToken.accountScope == accountScope else { return }
-            await VideoPreloadCenter.shared.prioritizePlayback(for: video)
         }
     }
     func recordVisibleCard(_ video: VideoItem, index: Int, context: HomeFeedPreloadContext) {
@@ -354,7 +347,7 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             stableVisibleFeedRootBVID = bvid
             latestContext = nil
         }
-        guard video.cid != nil, !bvid.hasPrefix("av"), !video.isPGCEpisode else { return }
+        guard !bvid.hasPrefix("av"), !video.isPGCEpisode else { return }
         stableVisibleCandidates[bvid] = StableCandidate(video: video, index: index)
         latestContext = context
         guard !isPaused else { return }
@@ -363,6 +356,7 @@ struct HomeFeedImageLookaheadRequest: Equatable {
     func recordCardDisappearance(_ video: VideoItem) {
         guard !video.bvid.isEmpty else { return }
         stableVisibleCandidates.removeValue(forKey: video.bvid)
+        if !isPaused { Task { await VideoPreloadCenter.shared.cancelOrdinarySpeculation(for: video.bvid) } }
         guard !isPaused else {
             cancelStableVisiblePreload()
             return
@@ -402,13 +396,10 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             self.stableVisiblePreloadedVideos.insert(candidateBVID)
             let accountScope = context.accountScope ?? PlaybackAccountScopeIdentity.make(
                 libraryStore: context.api.libraryStore, sessionStore: context.api.sessionStore)
-            await VideoPreloadCenter.shared.updatePlaybackPreferences(
-                preferredQuality: context.preferredQuality, cdnPreference: context.cdnPreference,
-                expectedAccountScope: accountScope)
-            await VideoPreloadCenter.shared.preloadPlayInfo(
+            await VideoPreloadCenter.shared.preloadSpeculativeStartup(
                 candidate.video, api: context.api, preferredQuality: context.preferredQuality,
-                cdnPreference: context.cdnPreference, priority: .utility, warmsMedia: false, preloadSource: "home",
-                expectedAccountScope: accountScope)
+                cdnPreference: context.cdnPreference, pressed: false, expectedAccountScope: accountScope,
+                source: "homeVisible")
             if self.activeStableVisibleCandidateID == candidateBVID {
                 self.stableVisiblePreloadTask = nil
                 self.activeStableVisibleCandidateID = nil

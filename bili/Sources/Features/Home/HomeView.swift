@@ -621,7 +621,7 @@ struct HomeFeedScreenContent: View {
             onVideoTap: { video in
                 actionStore.preload.pauseVisiblePreload()
                 let liveContext = HomeFeedPreloadContext.current(from: dependencies)
-                actionStore.preload.beginPressedPreloadIfNeeded(for: video, context: liveContext)
+                actionStore.preload.beginPressedPreloadIfNeeded(for: video, context: liveContext, confirmed: true)
                 viewModel.recordRecommendClick(video)
                 actionStore.mode.openDetail(
                     for: video, onVideoSelect: launchConfiguration.onVideoSelect,

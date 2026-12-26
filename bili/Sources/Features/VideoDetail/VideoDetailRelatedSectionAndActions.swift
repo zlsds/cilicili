@@ -535,11 +535,11 @@ private struct VideoDetailRelatedRow: View, Equatable {
         #else
             let relatedPrefetchID: String? = nil
         #endif
-        await VideoPreloadCenter.shared.preloadPlayInfo(
+        await VideoPreloadCenter.shared.preloadSpeculativeStartup(
             video, api: api, preferredQuality: preferredQuality,
-            cdnPreference: runtimeSettings.effectivePlaybackCDNPreference, priority: .utility, warmsMedia: false,
-            mediaWarmupMode: .routePlanOnly, mediaWarmupDelay: 0, relatedPrefetchID: relatedPrefetchID,
-            preloadSource: "relatedRow")
+            cdnPreference: runtimeSettings.effectivePlaybackCDNPreference, pressed: false,
+            expectedAccountScope: PlaybackAccountScopeIdentity.make(libraryStore: api.libraryStore, sessionStore: api.sessionStore),
+            source: "relatedRow", relatedPrefetchID: relatedPrefetchID)
     }
 }
 

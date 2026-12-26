@@ -324,6 +324,30 @@ private enum MacPlaybackDiagLogger{
 
 #endif
     let catalog = DesktopCatalog.shared
+    private var startupHoverTask:Task<Void,Never>?
+    private var startupHoverID:String?
+    func prepareCardStartup(_ movie:Movie,pressed:Bool){
+        // During current-source startup the active playback owns resources.
+        guard NSApp.isActive,!loadingPlayback, current?.bvid != movie.bvid else{return}
+        startupHoverTask?.cancel();startupHoverTask=nil;startupHoverID=nil
+        if pressed{catalog.prewarmStartup(movie);return}
+        startupHoverID=movie.bvid
+        startupHoverTask=Task(priority:.utility){[weak self] in
+            do{try await Task.sleep(nanoseconds:350_000_000)}catch{return}
+            guard let self,!Task.isCancelled,NSApp.isActive,self.startupHoverID==movie.bvid,!self.loadingPlayback else{return}
+            self.catalog.prewarmStartup(movie)
+        }
+    }
+    func endCardStartupHover(_ movie:Movie){
+        guard startupHoverID==movie.bvid else{return}
+        startupHoverTask?.cancel();startupHoverTask=nil;startupHoverID=nil
+        catalog.cancelStartupWarmup(for:movie.bvid)
+    }
+    private func clearCardStartup(){
+        startupHoverTask?.cancel();startupHoverTask=nil;startupHoverID=nil
+        catalog.cancelStartupWarmup()
+    }
+
     private var activePlan:MacDeclaredPlaybackPlan?
     private var listGeneration=UUID()
     private var closeCompletion:Task<Void,Never>?
@@ -462,9 +486,18 @@ private enum MacPlaybackDiagLogger{
         commentsFetched=false;relatedFetched=false
     }
     func accountDidChange(){
-        close();listGeneration=UUID();listing=[];listIssue=nil;loading=false;recommendIndex=0;reloadHistory()
+        clearCardStartup();close();listGeneration=UUID();listing=[];listIssue=nil;loading=false;recommendIndex=0;reloadHistory()
     }
     func close() {
+        closePlayback(preservingStartupWarmFor: nil)
+    }
+    private func closePlayback(preservingStartupWarmFor bvid: String?) {
+        startupHoverTask?.cancel();startupHoverTask=nil;startupHoverID=nil
+        if let bvid {
+            catalog.cancelStartupWarmup(preserving: bvid)
+        } else {
+            catalog.cancelStartupWarmup()
+        }
         exitPlayerFullscreen()
         let closingID=generation
         resetDetailContent();shelfPanel=nil;position=0;duration=0;playbackPaused=false;controlsPending=false;editingSeek=false;sliderValue=0
@@ -497,9 +530,10 @@ private enum MacPlaybackDiagLogger{
 #endif
         activePlan=nil;apiMilliseconds=nil;fileLoadedMilliseconds=nil;restartMilliseconds=nil;rawRestartMilliseconds=nil;drawableMilliseconds=nil;audioReadyMilliseconds=nil;audioPrecheckMilliseconds=nil;audioSwitchCount=0;selectedAudioHost=nil;diagVODrop=nil;diagDecDrop=nil;diagPausedForCache=false;diagCacheStallCount=0;diagCacheBuffering=nil;diagCacheDuration=nil;diagAvsyncMs=nil;diagMaxAvsyncMs=nil;diagContainerFps=nil;diagEstimatedVfFps=nil;diagHwdecCurrent=nil;diagPresentStats=nil;lastDiagLogClock=0;mediaOpenClock=nil;mpvSubmitClock=nil;selectedRoute = nil; currentDetail=nil;currentCID=nil;current = nil; fileTitle = nil; playbackIssue = nil; loadingPlayback = false; ready = false
     }
-    func browse(_ s:Section) { if s==section{if current != nil || fileTitle != nil{close()};return};close();listGeneration=UUID();listing=[];listIssue=nil;loading=false;section=s;if s == .history{reloadHistory()} }
+    func browse(_ s:Section) { clearCardStartup();if s==section{if current != nil || fileTitle != nil{close()};return};close();listGeneration=UUID();listing=[];listIssue=nil;loading=false;section=s;if s == .history{reloadHistory()} }
     func open(_ movie: Movie,preferredCID:Int?=nil,resume:Bool=false) {
-        close();current=movie;loadingPlayback=true;mediaOpenClock=CACurrentMediaTime();ensureDetailContentLoaded()
+        closePlayback(preservingStartupWarmFor: movie.bvid)
+        current=movie;loadingPlayback=true;mediaOpenClock=CACurrentMediaTime();ensureDetailContentLoaded()
         let closing=closeCompletion
         let id=generation
         let auth=catalog.snapshot()
@@ -534,6 +568,7 @@ private enum MacPlaybackDiagLogger{
         }
     }
     func openFile() {
+        clearCardStartup()
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.movie,.mpeg4Movie,.quickTimeMovie]; panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let u = panel.url else { return }
         close(); fileTitle = u.lastPathComponent; loadingPlayback = true;mediaOpenClock=CACurrentMediaTime(); play(u,generation:generation)
@@ -806,7 +841,15 @@ struct BrowserWindow: View {
                 LazyVGrid(columns:[GridItem(.adaptive(minimum:minimum[max(0,min(density,2))]),spacing:18)],alignment:.leading,spacing:24){
                     ForEach(state.section == .history ? state.history.map(\.movie):state.listing){m in
                         Button{state.open(m,resume:state.section == .history)}label:{DesktopFeedCard(movie:m)}
-                            .buttonStyle(.plain).accessibilityLabel(m.title + "，" + (m.owner?.name ?? ""))
+                            .buttonStyle(MacStartupIntentButtonStyle {
+                                if state.section != .history { state.prepareCardStartup(m,pressed:true) }
+                            })
+                            .onHover { hovering in
+                                if state.section != .history {
+                                    if hovering { state.prepareCardStartup(m,pressed:false) }
+                                    else { state.endCardStartupHover(m) }
+                                }
+                            }.accessibilityLabel(m.title + "，" + (m.owner?.name ?? ""))
                     }
                 }
                 if state.canLoadMore && state.section.isFeed{
@@ -1057,7 +1100,11 @@ struct BrowserWindow: View {
                 ForEach(state.related) { movie in
                     Button { state.open(movie) } label: {
                         DesktopFeedCard(movie: movie)
-                    }.buttonStyle(.plain).accessibilityLabel(movie.title)
+                    }.buttonStyle(MacStartupIntentButtonStyle { state.prepareCardStartup(movie,pressed:true) })
+                        .onHover { hovering in
+                            if hovering { state.prepareCardStartup(movie,pressed:false) }
+                            else { state.endCardStartupHover(movie) }
+                        }.accessibilityLabel(movie.title)
                 }
             }
         }.accessibilityIdentifier("ui.mac.player.related")
@@ -1194,6 +1241,12 @@ struct MacNativePlayerView:NSViewRepresentable {
 }
 #endif
 
+private struct MacStartupIntentButtonStyle:ButtonStyle{
+    let onPress:()->Void
+    func makeBody(configuration:Configuration)->some View{
+        configuration.label.onChange(of:configuration.isPressed){_,pressed in if pressed{onPress()}}
+    }
+}
 private struct DesktopFeedCard:View{
     let movie:Movie
     static func count(_ value:Int)->String{value>=10000 ? String(format:"%.1f万",Double(value)/10000):String(value)}

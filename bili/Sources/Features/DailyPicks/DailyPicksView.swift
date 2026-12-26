@@ -343,7 +343,7 @@ struct DailyPicksView: View {
             onVideoSelect: launchConfiguration.onVideoSelect,
             onVideoTap: { video in
                 viewModel.markVideoOpened(video)
-                actionStore.preload.beginPressedPreloadIfNeeded(for: video, context: context)
+                actionStore.preload.beginPressedPreloadIfNeeded(for: video, context: context, confirmed: true)
                 actionStore.mode.openDetail(
                     for: video,
                     onVideoSelect: launchConfiguration.onVideoSelect,
@@ -807,7 +807,7 @@ struct DailyPicksView: View {
         guard let route = viewModel.makePortraitFeedRoute() else { return }
         Haptics.light()
         viewModel.markVideoOpened(route.startVideo)
-        actionStore.preload.beginPressedPreloadIfNeeded(for: route.startVideo, context: preloadContext)
+        actionStore.preload.beginPressedPreloadIfNeeded(for: route.startVideo, context: preloadContext, confirmed: true)
         detailPath.append(route)
     }
 }

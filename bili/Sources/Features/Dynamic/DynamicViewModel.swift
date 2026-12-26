@@ -353,15 +353,10 @@ private struct DynamicImageLookaheadRequest: Equatable {
         let cdnPreference = libraryStore.effectivePlaybackCDNPreference
         let accountScope = PlaybackAccountScopeIdentity.make(
             libraryStore: libraryStore, sessionStore: api.sessionStore)
-        Task.detached(priority: .userInitiated) {
-            await VideoPreloadCenter.shared.updatePlaybackPreferences(
-                preferredQuality: preferredQuality, cdnPreference: cdnPreference,
-                expectedAccountScope: accountScope)
-            await VideoPreloadCenter.shared.preloadPlayInfo(
-                video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
-                priority: .userInitiated, warmsMedia: true, mediaWarmupDelay: 0, preloadSource: "dynamicPress",
-                expectedAccountScope: accountScope)
-            await VideoPreloadCenter.shared.prioritizePlayback(for: video)
+        Task(priority: .utility) {
+            await VideoPreloadCenter.shared.preloadSpeculativeStartup(video, api: api,
+                preferredQuality: preferredQuality, cdnPreference: cdnPreference, pressed: true,
+                expectedAccountScope: accountScope, source: "dynamicPress")
         }
     }
     func scheduleImageLookahead(for items: [DynamicFeedItem], visibleIndex: Int) {
@@ -566,37 +561,10 @@ private struct DynamicImageLookaheadRequest: Equatable {
             await VideoPreloadCenter.shared.updatePlaybackPreferences(
                 preferredQuality: preferredQuality, cdnPreference: cdnPreference,
                 expectedAccountScope: accountScope)
-            await withTaskGroup(of: Void.self) { group in
-                let maxConcurrency = 3
-                var iterator = candidates.enumerated().makeIterator()
-                var inFlight = 0
-                while inFlight < maxConcurrency, let (index, video) = iterator.next() {
-                    inFlight += 1
-                    let isPrimary = index == 0
-                    group.addTask {
-                        guard !Task.isCancelled else { return }
-                        await VideoPreloadCenter.shared.preloadPlayInfo(
-                            video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
-                            priority: .utility, warmsMedia: isPrimary,
-                            mediaWarmupMode: isPrimary ? .full : .routePlanOnly,
-                            mediaWarmupDelay: isPrimary ? 0.15 : 0.25, preloadSource: "dynamic",
-                            expectedAccountScope: accountScope)
-                    }
-                }
-                while await group.next() != nil {
-                    guard !Task.isCancelled, let (index, video) = iterator.next() else { continue }
-                    let isPrimary = index == 0
-                    group.addTask {
-                        guard !Task.isCancelled else { return }
-                        await VideoPreloadCenter.shared.preloadPlayInfo(
-                            video, api: api, preferredQuality: preferredQuality, cdnPreference: cdnPreference,
-                            priority: .utility, warmsMedia: isPrimary,
-                            mediaWarmupMode: isPrimary ? .full : .routePlanOnly,
-                            mediaWarmupDelay: isPrimary ? 0.15 : 0.25, preloadSource: "dynamic",
-                            expectedAccountScope: accountScope)
-                    }
-                }
-            }
+            guard let candidate = candidates.first else { return }
+            await VideoPreloadCenter.shared.preloadSpeculativeStartup(candidate, api: api,
+                preferredQuality: preferredQuality, cdnPreference: cdnPreference, pressed: false,
+                expectedAccountScope: accountScope, source: "dynamicVisible")
         }
     }
 }

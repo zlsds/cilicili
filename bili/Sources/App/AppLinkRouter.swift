@@ -305,6 +305,7 @@ extension EnvironmentValues {
     @Entry var openVideoAction: ((VideoItem) -> Void)? = nil
     @Entry var openLiveRoomAction: ((LiveRoom) -> Void)? = nil
     @Entry var prewarmVideoRouteAction: ((VideoItem) -> Void)? = nil
+    @Entry var speculateVideoRouteAction: ((VideoItem) -> Void)? = nil
     @Entry var openPgcSeasonRouteAction: ((PgcSeasonRoute) -> Void)? = nil
     @Entry var openVideoOwnerRouteAction: ((VideoOwner) -> Void)? = nil
     @Entry var shouldAllowVideoRouteTap: (() -> Bool)? = nil
@@ -441,6 +442,7 @@ struct VideoRouteLink<Label: View>: View {
     @ViewBuilder let label: () -> Label
     @Environment(\.openVideoAction) private var openVideo
     @Environment(\.prewarmVideoRouteAction) private var prewarmVideoRoute
+    @Environment(\.speculateVideoRouteAction) private var speculateVideoRoute
     @Environment(\.shouldAllowVideoRouteTap) private var shouldAllowVideoRouteTap
     init(_ video: VideoItem, onOpen: (() -> Void)? = nil, @ViewBuilder label: @escaping () -> Label) {
         self.video = video
@@ -456,12 +458,12 @@ struct VideoRouteLink<Label: View>: View {
                 openVideo(video)
             } label: {
                 label()
-            }.buttonStyle(VideoRoutePrewarmButtonStyle(animatesPress: false) { prewarmVideoRoute?(video) })
+            }.buttonStyle(VideoRoutePrewarmButtonStyle(animatesPress: false) { speculateVideoRoute?(video) })
         } else {
             NavigationLink(value: video, label: label).buttonStyle(
                 VideoRoutePrewarmButtonStyle(animatesPress: true) {
                     onOpen?()
-                    prewarmVideoRoute?(video)
+                    speculateVideoRoute?(video)
                 })
         }
     }
