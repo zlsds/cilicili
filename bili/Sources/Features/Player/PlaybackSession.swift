@@ -314,7 +314,13 @@ nonisolated enum PlaybackAudioSessionEventDecoder {
             try session.setCategory(.playback, mode: .default, options: [])
             try session.setActive(true)
             return true
-        } catch { return false }
+        } catch {
+            let failure = error as NSError
+            // No localizedDescription, device names, userInfo or identifiers.
+            let domain = failure.domain.filter { $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) }
+            PlayerMetricsLog.diagnostic("mpvAudioSessionSystemActivateV1 succeeded=0 errorDomain=\(String(domain.prefix(80))) errorCode=\(failure.code)")
+            return false
+        }
     }
     init(deactivate: @escaping @Sendable () -> Bool = PlaybackAudioSession.defaultDeactivate,
         activate: @escaping @MainActor () -> Bool = { PlaybackAudioSession.defaultActivate() },

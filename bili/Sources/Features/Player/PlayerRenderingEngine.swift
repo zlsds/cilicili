@@ -125,6 +125,10 @@ struct PlayerEngineDiagnostics: Equatable, Sendable {
     var dynamicRange: BiliVideoDynamicRange
     var isDASH, usesLocalHLSBridge: Bool
     var localPlaylistURL, sourceVideoHost, sourceAudioHost: String?
+    /// Verified opened URL hosts are distinct from the originally selected manifest.
+    /// Direct MPV URL hosts do not attest to a subsequent unseen HTTP redirect.
+    var observedVideoURLHost: String? = nil
+    var observedAudioURLHost: String? = nil
     var cellularBiliTrafficCompatibility: CellularBiliTrafficCompatibility.RuntimeState = .inactive
     var hlsVideoVariantCount: Int
     var hlsVideoVariantQualities: [Int]

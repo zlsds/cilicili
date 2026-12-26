@@ -401,6 +401,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         var backupURLErrorCode: Int? = nil
         var primaryCDN: String = "unknown"
         var selectedCDN: String = "none"
+        var verifiedTransferHost: String? = nil
         var startElapsedMs: Int = 0
         var candidateCount: Int = 0
         var modeLabel: String = "relay"
@@ -536,6 +537,19 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             return "other"
         }
         return SharedRelayHostLabel.cdnHostLabel(raw)
+    }
+
+    /// Last verified delivery for this relay's currently accepted route and network epoch.
+    /// A preflight-selected anchor, stale epoch or deterministically rejected URL is not evidence.
+    var currentVerifiedTransferHost: String? {
+        let epoch = NetworkPathSnapshot.shared.networkGeneration
+        return stateLock.withLock { state in
+            guard !state.isClosed, state.stickyEpoch == epoch,
+                  let url = state.stickyURL, state.invalidCandidateEpochs[url] != epoch,
+                  let verified = state.telemetry.verifiedTransferHost,
+                  verified == url.host?.lowercased() else { return nil }
+            return verified
+        }
     }
 
     var telemetrySnapshot: TelemetrySnapshot {
@@ -1242,6 +1256,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 state.stickyEpoch = legEpoch
                 state.stickySequence = legSequence
                 state.telemetry.selectedCDN = Self.strictCDNHostLabel(for: verifiedURL.host)
+                state.telemetry.verifiedTransferHost = verifiedURL.host?.lowercased()
             }
         }
         let markCandidateRejected: @Sendable (URL, UInt64) -> Void = { [weak self] rejectedURL, legEpoch in
@@ -1254,6 +1269,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                 state.telemetry.validatorRejects += 1
                 if state.stickyURL == rejectedURL && state.stickyEpoch == legEpoch {
                     state.stickyURL = nil
+                    state.telemetry.verifiedTransferHost = nil
                 }
             }
         }

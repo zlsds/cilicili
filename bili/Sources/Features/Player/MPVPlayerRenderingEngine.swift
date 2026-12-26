@@ -1209,6 +1209,8 @@ nonisolated struct MPVPositionCacheState: Sendable {
 
 nonisolated private enum MPVRuntimeEvent: Sendable {
     case fileLoaded
+    case openedVideoURLHost(String?)
+    case audioOutputDiagnostic(String, UInt64)
     case externalAudioWaitDeadline(CFTimeInterval)
     case audioRecovery(MPVAudioRecoveryReport)
     case audioStartupDiagnostic(String, UInt64)
@@ -1342,6 +1344,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
         // mark dirty. Coalesce frequent consumers, with a forced load/restart refresh.
         private var lastCacheObservationAt: CFTimeInterval = -.infinity
         private var cacheObservationWorkItem: DispatchWorkItem?
+        private var didScheduleAudioOutputSample = false
+        private var audioOutputPauseFence: UInt64 = 0
         private var audioRecoveryURL: String?
         private var expectedAudioURL: String?
         private var recordedFailureAudioURL: String?
@@ -1730,6 +1734,8 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     expectedPath: request.primaryURL,
                     priorEntryIDHint: priorEntryIDHint > 0 ? priorEntryIDHint : nil)
                 self.currentGeneration = request.generation
+                self.didScheduleAudioOutputSample = false
+                self.audioOutputPauseFence = 0
                 self.fileLoadedGeneration = nil
                 self.cacheObservationWorkItem?.cancel()
                 self.cacheObservationWorkItem = nil
@@ -1839,6 +1845,44 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
         }
 
+        private static func audioOutputFields(_ handle: OpaquePointer) -> String {
+            func number(_ key: String) -> String {
+                guard let n = doubleProperty(handle, key), n.isFinite else { return "unknown" }
+                return String(format: "%.3f", n)
+            }
+            func token(_ key: String) -> String {
+                guard let value = stringProperty(handle, key), !value.isEmpty,
+                      value.count <= 48, value.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) })
+                else { return "unknown" }
+                return value
+            }
+            let mute = flagProperty(handle, "mute").map { $0 ? "1" : "0" } ?? "unknown"
+            return "volume=\(number("volume")) mute=\(mute) ao=\(token("current-ao")) audioCodec=\(token("audio-codec-name")) outFormat=\(token("audio-out-params/format")) outRate=\(number("audio-out-params/samplerate")) audioPTS=\(number("audio-pts")) timePos=\(number("time-pos"))"
+        }
+
+        private func captureAudioOutputAfterUnpause(_ handle: OpaquePointer, unpauseStatus: Int32) {
+            let generation = currentGeneration
+            let fence = positionCacheLock.withLock { ($0.generation, $0.seekGeneration, $0.requestedSeekTarget != nil) }
+            guard !didScheduleAudioOutputSample, unpauseStatus >= 0, fileLoadedGeneration == generation,
+                  fence.0 == generation, !fence.2 else { return }
+            didScheduleAudioOutputSample = true
+            let pauseFence = audioOutputPauseFence
+            queue.async { [weak self] in
+                guard let self, !self.isShutDown, self.currentGeneration == generation,
+                      self.fileLoadedGeneration == generation, self.audioOutputPauseFence == pauseFence,
+                      self.positionCacheLock.withLock({ $0.generation == generation && $0.seekGeneration == fence.1 && $0.requestedSeekTarget == nil }),
+                      let handle = self.mpv, Self.flagProperty(handle, "pause") == false else { return }
+                self.eventHandler(generation, [.audioOutputDiagnostic("phase=unpause \(Self.audioOutputFields(handle))", fence.1)])
+            }
+            queue.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self, !self.isShutDown, self.currentGeneration == generation,
+                      self.fileLoadedGeneration == generation, self.audioOutputPauseFence == pauseFence, let handle = self.mpv,
+                      self.positionCacheLock.withLock({ $0.generation == generation && $0.seekGeneration == fence.1 && $0.requestedSeekTarget == nil }),
+                      Self.flagProperty(handle, "pause") == false else { return }
+                self.eventHandler(generation, [.audioOutputDiagnostic("phase=unpausePlus2s \(Self.audioOutputFields(handle))", fence.1)])
+            }
+        }
+
         func setPaused(_ paused: Bool) {
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
@@ -1847,7 +1891,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     _ = self.applySpeedLocked(handle, rate: self.lastRequestedSpeed)
                 }
                 let status=Self.setFlagProperty(handle, "pause", paused)
+                if !paused { self.captureAudioOutputAfterUnpause(handle, unpauseStatus: status) }
                 if paused {
+                    self.audioOutputPauseFence &+= 1
                     self.audioStartupTrace = nil
                 } else if let trace=self.activeAudioStartupTrace(),trace.readyAt != nil {
                     self.eventHandler(self.currentGeneration,[.audioStartupDiagnostic("phase=unpauseCommand rc=\(status) \(trace.fields(at:CACurrentMediaTime()))",trace.seekEpoch)])
@@ -2584,6 +2630,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         positionCacheLock.withLock { $0.markFileEnded(generation: currentGeneration) }
                     }
                     seedCoreProperties(from: handle, into: &batch)
+                    if fileLoadedGeneration == currentGeneration {
+                        let host = observedPath.flatMap { URL(string: $0)?.host?.lowercased() }
+                        batch.append(.openedVideoURLHost(host))
+                    }
                     batch.append(.fileLoaded)
                     if audioRecoveryURL != nil,fileLoadedGeneration==currentGeneration,activeAudioStartupTrace() != nil,
                        audioStartupTrace?.fileLoaded(at:CACurrentMediaTime()) == true{
@@ -3112,6 +3162,9 @@ nonisolated struct MPVStartupMilestones {
     private var tapVideoReconfigured=false
     private var tapDrawableArmed=false
     private var startupMilestones: MPVStartupMilestones?
+    private var observedRouteGeneration: Int?
+    private var observedVideoURLHost: String?
+    private var observedAudioURLHost: String?
     private var audioReadyTelemetryGeneration: Int?
     private var audioReadyTelemetryAt: CFTimeInterval?
     private var audioSessionActivationGeneration = 0
@@ -3415,7 +3468,10 @@ nonisolated struct MPVStartupMilestones {
             hwdecCurrent: cachedHwdecCurrent,
             forceHardwareDecode: PlayerSettings.shared.forceHardwareDecodeEnabled,
             cellularState: CellularBiliTrafficCompatibility.currentState,
-            environmentSummary: PlaybackEnvironment.current.diagnosticSummary)
+            environmentSummary: PlaybackEnvironment.current.diagnosticSummary,
+            observedVideoURLHost: observedRouteGeneration == playbackGeneration
+                ? (videoRangeRelay != nil ? videoRangeRelay?.currentVerifiedTransferHost : observedVideoURLHost) : nil,
+            observedAudioURLHost: observedRouteGeneration == playbackGeneration ? observedAudioURLHost : nil)
     }
 
     // MARK: - Lifecycle
@@ -3615,7 +3671,9 @@ nonisolated struct MPVStartupMilestones {
         hwdecCurrent: String?,
         forceHardwareDecode: Bool,
         cellularState: CellularBiliTrafficCompatibility.RuntimeState = .inactive,
-        environmentSummary: String? = nil
+        environmentSummary: String? = nil,
+        observedVideoURLHost: String? = nil,
+        observedAudioURLHost: String? = nil
     ) -> PlayerEngineDiagnostics {
         let isAudioOnly = source?.playbackContentMode == .audioOnly
         let decodePath = resolveDecodePath(
@@ -3645,6 +3703,8 @@ nonisolated struct MPVStartupMilestones {
             localPlaylistURL: nil,
             sourceVideoHost: isAudioOnly ? nil : source?.videoURL?.host,
             sourceAudioHost: source?.audioURL?.host,
+            observedVideoURLHost: isAudioOnly ? nil : observedVideoURLHost,
+            observedAudioURLHost: observedAudioURLHost,
             cellularBiliTrafficCompatibility: cellularState,
             hlsVideoVariantCount: 0,
             hlsVideoVariantQualities: [],
@@ -3889,6 +3949,9 @@ nonisolated struct MPVStartupMilestones {
         externalAudioWaitDeadline = nil
         disposeActiveBackupProbeLease()
         hasObservedPlaybackRestart = false
+        observedRouteGeneration = nil
+        observedVideoURLHost = nil
+        observedAudioURLHost = nil
         audioReadyTelemetryGeneration = nil
         audioReadyTelemetryAt = nil
         didReportFirstFrame = false
@@ -4522,6 +4585,9 @@ nonisolated struct MPVStartupMilestones {
         externalAudioWaitDeadline = nil
         disposeActiveBackupProbeLease()
         hasObservedPlaybackRestart = false
+        observedRouteGeneration = nil
+        observedVideoURLHost = nil
+        observedAudioURLHost = nil
         audioReadyTelemetryGeneration = nil
         audioReadyTelemetryAt = nil
         didReportFirstFrame = false
@@ -4956,6 +5022,16 @@ nonisolated struct MPVStartupMilestones {
                 if let source {
                     PlayerMetricsLog.record(.manifestStage,metricsID:source.metricsID,title:source.title,message:"mpvAudioStartupV1 \(message)")
                 }
+            case let .openedVideoURLHost(host):
+                observedRouteGeneration = generation
+                observedVideoURLHost = host
+            case let .audioOutputDiagnostic(message, seekEpoch):
+                guard !hasFailedCurrentMedia, !isEOFReached, acceptsPositionEvent(seekEpoch), let source else { continue }
+                let session = AVAudioSession.sharedInstance()
+                let ports = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
+                let outputVolume = String(format: "%.3f", session.outputVolume)
+                PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID, title: source.title,
+                    message: "mpvAudioOutputV1 gen=\(generation) seekEpoch=\(seekEpoch) \(message) portTypes=\(ports.isEmpty ? "unknown" : ports) systemOutputVolume=\(outputVolume) audible=unverified")
             case let .audioRecovery(report):
                 if let source {
                     let reasonField = report.reason.map { " reason=\($0)" } ?? ""
@@ -4963,9 +5039,11 @@ nonisolated struct MPVStartupMilestones {
                         message: "mpvAudioRecovery=\(report.event.rawValue) host=\(report.host)\(reasonField) generation=\(generation)")
                 }
                 switch report.event {
-                case .trying: break
+                case .trying: observedAudioURLHost = nil
                 case .primaryReady, .attached:
                     guard !hasFailedCurrentMedia else { continue }
+                    observedRouteGeneration = generation
+                    observedAudioURLHost = report.audioHost
                     let audioReadyAt = CACurrentMediaTime()
                     recordTapStage("audioReadyMs",at:audioReadyAt)
                     startupMilestones?.record(.audioReady, at: audioReadyAt)
@@ -5002,6 +5080,7 @@ nonisolated struct MPVStartupMilestones {
                         publishPlaybackState(.ready)
                     }
                 case .exhausted:
+                    observedAudioURLHost = nil
                     invalidateTapMeasurement(reason: "audioExhausted")
                     isWaitingForExternalAudio = false
                     isWaitingForInitialExternalAudioOpen = false
@@ -5932,8 +6011,12 @@ nonisolated struct MPVStartupMilestones {
                 }
                 return true
             },
-            completion: { [weak self] _ in
+            completion: { [weak self] succeeded in
                 guard let self else { return }
+                if let source = self.source {
+                    PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID, title: source.title,
+                        message: "mpvAudioSessionActivateV1 gen=\(self.playbackGeneration) activationGen=\(generation) succeeded=\(succeeded ? 1 : 0)")
+                }
                 self.isAwaitingAudioSessionActivation = false
                 if !isReturningSynchronously, self.wantsPlayback {
                     self.startMPVPlaybackNow()

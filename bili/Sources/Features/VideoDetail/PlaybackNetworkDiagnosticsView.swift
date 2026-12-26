@@ -414,6 +414,7 @@ nonisolated struct PlaybackDiagnosticsRouteSummary {
     let hasVideo: Bool
     let hasAudio: Bool
     let hasEngineSource: Bool
+    var usesMPVObservedHosts = false
     let lastRelayMessage: String?
 
     private func endpointTitle(_ host: String?) -> String {
@@ -421,7 +422,7 @@ nonisolated struct PlaybackDiagnosticsRouteSummary {
     }
     var rows: [(String, String)] {
         var rows: [(String, String)] = [("CDN 设置", requestedMode)]
-        let label = hasEngineSource ? "播放器已选" : "待加载"
+        let label = usesMPVObservedHosts ? "播放器已观测" : (hasEngineSource ? "播放器已选" : "待加载")
         if hasVideo { rows.append(("\(label)视频", endpointTitle(videoHost))) }
         if hasAudio { rows.append(("\(label)音频", endpointTitle(audioHost))) }
         rows.append(("Relay 最近状态", relayTitle))
@@ -504,17 +505,18 @@ struct PlaybackNetworkDiagnosticsSheet: View {
     private var routeSummary: PlaybackDiagnosticsRouteSummary {
         let diag = diagnosticsStore.playerViewModel?.engineDiagnostics
         let hasEngineSource = diag?.sourceVideoHost != nil || diag?.sourceAudioHost != nil
+        let usesMPVObservedHosts = hasEngineSource && diag?.playbackPipeline == .mpvDirect
         let relay = currentSession?.lastRelayMessage
             ?? currentSession?.timeline.reversed().compactMap(\.message).first {
                 $0.hasPrefix("relayStart ") || $0.hasPrefix("relayStop ")
             }
         return PlaybackDiagnosticsRouteSummary(
             requestedMode: libraryStore.playbackCDNPreference.title,
-            videoHost: hasEngineSource ? diag?.sourceVideoHost : variant?.videoURL?.host,
-            audioHost: hasEngineSource ? diag?.sourceAudioHost : variant?.audioURL?.host,
+            videoHost: usesMPVObservedHosts ? diag?.observedVideoURLHost : (hasEngineSource ? diag?.sourceVideoHost : variant?.videoURL?.host),
+            audioHost: usesMPVObservedHosts ? diag?.observedAudioURLHost : (hasEngineSource ? diag?.sourceAudioHost : variant?.audioURL?.host),
             hasVideo: hasEngineSource ? diag?.sourceVideoHost != nil : variant?.videoURL != nil,
             hasAudio: hasEngineSource ? diag?.sourceAudioHost != nil : variant?.audioURL != nil,
-            hasEngineSource: hasEngineSource, lastRelayMessage: relay)
+            hasEngineSource: hasEngineSource, usesMPVObservedHosts: usesMPVObservedHosts, lastRelayMessage: relay)
     }
     private var refreshKey: PlaybackDiagnosticsRefreshKey {
         let scope = PlaybackCDNRouteHealthScope.current()

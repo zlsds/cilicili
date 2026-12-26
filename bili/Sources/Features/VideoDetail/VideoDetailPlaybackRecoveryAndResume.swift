@@ -1455,6 +1455,11 @@ extension VideoDetailViewModel {
         let (status, reason, shouldRefreshCDN) = PlaybackBufferingAccountingPolicy.startupQualityStatus(
             playURLElapsedMs: playURL, prepareElapsedMs: prepare, firstFrameElapsedMs: playbackElapsed,
             startupStallCount: startupStallCount, didSuspendDuringStartup: didSuspendDuringStartup)
+        let observed = playerViewModel.engineDiagnostics
+        // MPV evidence is generation-fenced in the engine; never substitute manifest origins for unknown observations.
+        let mpvEvidence = observed.playbackPipeline == .mpvDirect
+        let actualVideo = mpvEvidence ? observed.observedVideoURLHost : variant.videoURL?.host
+        let actualAudio = mpvEvidence ? observed.observedAudioURLHost : variant.audioURL?.host
         // Prepare/first-frame time and encoded bitrate are not measurements of a
         // remote host's transfer latency/throughput. Keep them diagnostic only.
         PlayerMetricsLog.record(
@@ -1464,8 +1469,11 @@ extension VideoDetailViewModel {
                 "action=\(shouldRefreshCDN && libraryStore.playbackCDNPreference == .automatic ? "refreshCDN" : "observe")",
                 "q=\(variant.quality)",
                 "cdn=\(diagnosticToken(cdnPreference.rawValue))",
-                "videoHost=\(diagnosticToken(variant.videoURL?.host ?? "-"))",
-                "audioHost=\(diagnosticToken(variant.audioURL?.host ?? "-"))",
+                "videoHost=\(diagnosticToken(actualVideo ?? "unknown"))",
+                "audioHost=\(diagnosticToken(actualAudio ?? "unknown"))",
+                "videoOrigin=\(diagnosticToken(variant.videoURL?.host ?? "-"))",
+                "audioOrigin=\(diagnosticToken(variant.audioURL?.host ?? "-"))",
+                "hostEvidence=\(mpvEvidence ? "openedURLOrLastVerifiedRelayDelivery" : "originOnly") redirectsUnobserved=true",
                 "playurl=\(playURLElapsed.map { "\($0)ms" } ?? "-")",
                 "prepare=\(prepareElapsed.map { "\($0)ms" } ?? "-")", "firstFrame=\(playbackElapsed)ms",
                 "buffering=\(bufferingCount)", "startupBuffer=\(startupBufferCount)",
