@@ -174,17 +174,57 @@ final class RealDeviceTop3OptimizationsTests: XCTestCase {
         // A -> B：保留 A 挂起，仅暂停不销毁，确保 1 层返回秒续播
         vmA.markRelatedVideoNavigation()
         vmA.stopPlaybackForNavigation()
+        vmA.finishPlaybackStopAfterNavigationTransition()
         XCTAssertEqual(engineA.pauseCallCount, 1)
         XCTAssertEqual(engineA.stopCallCount, 0)
         XCTAssertNotNil(vmA.stablePlayerViewModel)
         // B -> C：保留 B 挂起，自动驱逐更深层的 A，避免栈内堆叠多套 AVPlayer/LocalHLSProxyServer
         vmB.markRelatedVideoNavigation()
+        // UIKit completion can precede SwiftUI onDisappear.
+        vmB.finishPlaybackStopAfterNavigationTransition()
         vmB.stopPlaybackForNavigation()
         XCTAssertEqual(engineB.pauseCallCount, 1)
         XCTAssertEqual(engineB.stopCallCount, 0)
         XCTAssertNotNil(vmB.stablePlayerViewModel)
         XCTAssertEqual(engineA.stopCallCount, 1)
         XCTAssertNil(vmA.stablePlayerViewModel)
+    }
+    @MainActor func testDeepRelatedVideoStackKeepsRegistryAcrossCoveredTransitionsAndBack() async {
+        RelatedVideoSuspendedPlaybackRegistry.shared.reset()
+        defer { RelatedVideoSuspendedPlaybackRegistry.shared.reset() }
+        let (a, ea, _) = makeDetailViewModel(bvid: "BV157ydz5ELt")
+        let (b, eb, _) = makeDetailViewModel(bvid: "BV1Ygy7zvEBj")
+        let (c, ec, _) = makeDetailViewModel(bvid: "BV1J7UXzHEmh")
+        defer { a.stopPlaybackForDeallocation(); b.stopPlaybackForDeallocation(); c.stopPlaybackForDeallocation() }
+        a.markRelatedVideoNavigation(); a.stopPlaybackForNavigation(); a.finishPlaybackStopAfterNavigationTransition()
+        b.markRelatedVideoNavigation(); b.stopPlaybackForNavigation(); b.finishPlaybackStopAfterNavigationTransition()
+        XCTAssertNil(a.stablePlayerViewModel)
+        XCTAssertEqual(ea.stopCallCount, 1)
+        c.markRelatedVideoNavigation(); c.stopPlaybackForNavigation(); c.finishPlaybackStopAfterNavigationTransition()
+        XCTAssertNil(b.stablePlayerViewModel)
+        XCTAssertEqual(eb.stopCallCount, 1)
+        XCTAssertNotNil(c.stablePlayerViewModel); XCTAssertEqual(ec.stopCallCount, 0)
+        // D -> C: retain the exact C player, don't destroy it on visual return.
+        await c.resumePlaybackAfterCoveredNavigationIfNeeded()
+        XCTAssertNotNil(c.stablePlayerViewModel); XCTAssertEqual(ec.stopCallCount, 0)
+        XCTAssertFalse(c.isAwaitingRelatedVideoReturnPlayback)
+        // A cancelled exit is not committed; actual subsequent exit stops C.
+        c.markExitingVideoDetailRoute(); c.clearExitingVideoDetailRoute()
+        XCTAssertNotNil(c.stablePlayerViewModel); XCTAssertEqual(ec.stopCallCount, 0)
+        c.libraryStore.setAutoPictureInPictureOnExitEnabled(false)
+        c.markExitingVideoDetailRoute(); c.stopPlaybackForNavigation(); c.finishPlaybackStopAfterNavigationTransition()
+        XCTAssertNil(c.stablePlayerViewModel); XCTAssertEqual(ec.stopCallCount, 1)
+    }
+
+    @MainActor func testActuallyRemovedCoveredPageDoesNotKeepSuspendedSlot() {
+        let (vm, engine, _) = makeDetailViewModel(bvid: "BV157ydz5ELt")
+        RelatedVideoSuspendedPlaybackRegistry.shared.reset()
+        defer { vm.stopPlaybackForDeallocation(); RelatedVideoSuspendedPlaybackRegistry.shared.reset() }
+        vm.markRelatedVideoNavigation(); vm.stopPlaybackForNavigation()
+        vm.finishPlaybackStopAfterNavigationTransition()
+        XCTAssertNotNil(vm.stablePlayerViewModel); XCTAssertEqual(engine.stopCallCount, 0)
+        vm.markExitingVideoDetailRoute(); vm.finishPlaybackStopAfterNavigationTransition()
+        XCTAssertNil(vm.stablePlayerViewModel); XCTAssertEqual(engine.stopCallCount, 1)
     }
     @MainActor private func makeDetailViewModel(bvid: String) -> (
         VideoDetailViewModel, PlayerLifecycleEngineSpy, PlayerStateViewModel

@@ -109,3 +109,15 @@ nonisolated enum MacAudioCandidateDiagnostics {
             cleanNotInNativeOutcome:omittedClean,unresolvedCleanNotInNativeOutcome:unresolvedOmittedClean,cappedCount:max(0,rows.count-32))
     }
 }
+
+/// One publication for a control-poll diagnostic snapshot. Raw sample cadence,
+/// precision and JSONL logging stay unchanged; equal samples don't invalidate UI.
+struct MacPlaybackDiagnosticsSnapshot: Equatable {
+    var voDrop: Int64?, decDrop: Int64?
+    var pausedForCache = false, cacheStallCount = 0
+    var cacheBuffering: Double?, cacheDuration: Double?
+    var avsyncMs: Double?, maxAvsyncMs: Double?
+    var containerFps: Double?, estimatedVfFps: Double?
+    var hwdecCurrent: String?
+    var presentStats: MacMeasuredMetalLayer.PresentationStats?
+}

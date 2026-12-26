@@ -1333,9 +1333,17 @@ extension VideoDetailViewModel {
         }
     }
     func finishPlaybackStopAfterNavigationTransition() {
+        // UIKit calls transition completion for a covering push as well as a pop.
+        // A covered related page still owns its suspended slot until it returns,
+        // is evicted, or really leaves the hierarchy.
+        if isAwaitingRelatedVideoReturnPlayback {
+            guard isExitingVideoDetailRoute else { return }
+            isAwaitingRelatedVideoReturnPlayback = false
+            if isPlaybackInvalidatedForNavigation { isPlaybackStopPending = true }
+        }
         RelatedVideoSuspendedPlaybackRegistry.shared.unregister(self)
         guard isPlaybackStopPending else {
-            guard !isAwaitingRelatedVideoReturnPlayback, !didTransferToSystemMiniPlayer else { return }
+            guard !didTransferToSystemMiniPlayer else { return }
             hasCompletedNavigationExitTransition = true
             if isExitingVideoDetailRoute {
                 if !isPlaybackInvalidatedForNavigation {

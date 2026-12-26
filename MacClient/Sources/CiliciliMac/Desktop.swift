@@ -222,18 +222,7 @@ enum MacPlaybackDiagLogger{
     @Published var audioPrecheckMilliseconds:Double?
     @Published var audioSwitchCount=0
     @Published var selectedAudioHost:String?
-    @Published var diagVODrop:Int64?
-    @Published var diagDecDrop:Int64?
-    @Published var diagPausedForCache=false
-    @Published var diagCacheStallCount=0
-    @Published var diagCacheBuffering:Double?
-    @Published var diagCacheDuration:Double?
-    @Published var diagAvsyncMs:Double?
-    @Published var diagMaxAvsyncMs:Double?
-    @Published var diagContainerFps:Double?
-    @Published var diagEstimatedVfFps:Double?
-    @Published var diagHwdecCurrent:String?
-    @Published var diagPresentStats:MacMeasuredMetalLayer.PresentationStats?
+    @Published private var playbackDiagnostics = MacPlaybackDiagnosticsSnapshot()
     private var lastDiagLogClock:CFTimeInterval=0
     private var mediaOpenClock:CFTimeInterval?
     private var startupTapIntent:StartupTapIntent?
@@ -1282,7 +1271,7 @@ enum MacPlaybackDiagLogger{
         }else{native.stop()}
         pendingNativeURL=nil;nativeResumeTime=0;nativeResumePaused=false;confirmedUnplayableVideoURLs.removeAll();nativeStage="";relayStage=""
 #endif
-        activePlan=nil;apiMilliseconds=nil;fileLoadedMilliseconds=nil;restartMilliseconds=nil;rawRestartMilliseconds=nil;drawableMilliseconds=nil;audioReadyMilliseconds=nil;audioReadySinceSubmitMilliseconds=nil;audioPrecheckMilliseconds=nil;audioSwitchCount=0;selectedAudioHost=nil;diagVODrop=nil;diagDecDrop=nil;diagPausedForCache=false;diagCacheStallCount=0;diagCacheBuffering=nil;diagCacheDuration=nil;diagAvsyncMs=nil;diagMaxAvsyncMs=nil;diagContainerFps=nil;diagEstimatedVfFps=nil;diagHwdecCurrent=nil;diagPresentStats=nil;lastDiagLogClock=0;mediaOpenClock=nil;mpvSubmitClock=nil;selectedRoute = nil; currentDetail=nil;currentCID=nil;current = nil; fileTitle = nil; playbackIssue = nil; loadingPlayback = false; ready = false
+        activePlan=nil;apiMilliseconds=nil;fileLoadedMilliseconds=nil;restartMilliseconds=nil;rawRestartMilliseconds=nil;drawableMilliseconds=nil;audioReadyMilliseconds=nil;audioReadySinceSubmitMilliseconds=nil;audioPrecheckMilliseconds=nil;audioSwitchCount=0;selectedAudioHost=nil;playbackDiagnostics = .init();lastDiagLogClock=0;mediaOpenClock=nil;mpvSubmitClock=nil;selectedRoute = nil; currentDetail=nil;currentCID=nil;current = nil; fileTitle = nil; playbackIssue = nil; loadingPlayback = false; ready = false
     }
     func browse(_ s:Section) { cancelSearchResolution();clearCardStartup();if s==section{if current != nil || fileTitle != nil{close()};return};close();listGeneration=UUID();listing=[];dynamicAllItems=[];dynamicVisibleWindow.reset();dynamicVisitedCursors=[];dynamicServerHasMore=false;dynamicItems=[];listIssue=nil;loading=false;recommendSnapshotVideos=[];section=s;if s == .history{reloadHistory()} }
     func open(_ movie: Movie, preferredCID: Int? = nil, resume: Bool = false, userTap: Bool = false, accountResume: Double? = nil, preservingPlayerFullscreen: Bool = false) {
@@ -1393,12 +1382,12 @@ enum MacPlaybackDiagLogger{
                 "编码 "+(variant?.codec ?? "未知"),relay,
                 "音频 precheck "+ms(audioPrecheckMilliseconds),"音频就绪（已解码输入，非可闻输出） "+ms(audioReadyMilliseconds),"音轨切换 \(audioSwitchCount)","FILE_LOADED "+ms(fileLoadedMilliseconds),"PLAYBACK_RESTART 原始引擎标记 "+ms(rawRestartMilliseconds),"引擎重启且音频门控通过 "+ms(restartMilliseconds),
                 "Restart 后首次观测展示（非视频PTS） "+ms(drawableMilliseconds),
-                "掉帧(VO/解码) \(diagVODrop.map(String.init) ?? "未观测") / \(diagDecDrop.map(String.init) ?? "未观测")",
-                "缓冲暂停 \(diagPausedForCache ? "是":"否")（累计 \(diagCacheStallCount) 次）",
-                "缓存 \(diagCacheBuffering.map{String(format:"%.0f%%",$0)} ?? "未观测") / \(diagCacheDuration.map{String(format:"%.1fs",$0)} ?? "未观测")",
-                "avsync \(ms(diagAvsyncMs))（峰值 \(ms(diagMaxAvsyncMs))）",
-                "硬解 \(diagHwdecCurrent ?? "未观测") · 源/渲染fps \(diagContainerFps.map{String(format:"%.2f",$0)} ?? "-") / \(diagEstimatedVfFps.map{String(format:"%.2f",$0)} ?? "-")",
-                "展示fps/p50/p95/max/g40/g60 "+(diagPresentStats.map{String(format:"%.1f / %@ / %@ / %@ / %d / %d",$0.fps,ms($0.p50Ms),ms($0.p95Ms),ms($0.maxMs),$0.ge40,$0.ge60)} ?? "未观测")].joined(separator:"\n")
+                "掉帧(VO/解码) \(playbackDiagnostics.voDrop.map(String.init) ?? "未观测") / \(playbackDiagnostics.decDrop.map(String.init) ?? "未观测")",
+                "缓冲暂停 \(playbackDiagnostics.pausedForCache ? "是":"否")（累计 \(playbackDiagnostics.cacheStallCount) 次）",
+                "缓存 \(playbackDiagnostics.cacheBuffering.map{String(format:"%.0f%%",$0)} ?? "未观测") / \(playbackDiagnostics.cacheDuration.map{String(format:"%.1fs",$0)} ?? "未观测")",
+                "avsync \(ms(playbackDiagnostics.avsyncMs))（峰值 \(ms(playbackDiagnostics.maxAvsyncMs))）",
+                "硬解 \(playbackDiagnostics.hwdecCurrent ?? "未观测") · 源/渲染fps \(playbackDiagnostics.containerFps.map{String(format:"%.2f",$0)} ?? "-") / \(playbackDiagnostics.estimatedVfFps.map{String(format:"%.2f",$0)} ?? "-")",
+                "展示fps/p50/p95/max/g40/g60 "+(playbackDiagnostics.presentStats.map{String(format:"%.1f / %@ / %@ / %@ / %d / %d",$0.fps,ms($0.p50Ms),ms($0.p95Ms),ms($0.maxMs),$0.ge40,$0.ge60)} ?? "未观测")].joined(separator:"\n")
     }
     func togglePlayback(){
         invalidateStartupTap("manualPlaybackToggle")
@@ -1431,21 +1420,22 @@ enum MacPlaybackDiagLogger{
             guard let values else{return}
             if let v=values.position,abs(v-self.position)>0.08 {self.position=max(0,v)};if let v=values.duration,abs(v-self.duration)>0.01 {self.duration=max(0,v)}
             if let v=values.speed,self.speedBoostPhase != .boosting,v != self.speed {self.speed=v};if let v=values.volume,v != self.volume {self.volume=v};if let v=values.paused,v != self.playbackPaused {self.playbackPaused=v}
-            self.diagVODrop=values.voDrop;self.diagDecDrop=values.decDrop
+            let stats=self.nativeSurface?.metalLayer.snapshot(for:observed)
+            var snapshot=self.playbackDiagnostics
+            snapshot.voDrop=values.voDrop;snapshot.decDrop=values.decDrop
             if let pfc=values.pausedForCache {
-                if pfc && !self.diagPausedForCache { self.diagCacheStallCount += 1 }
-                self.diagPausedForCache=pfc
+                if pfc && !snapshot.pausedForCache { snapshot.cacheStallCount += 1 }
+                snapshot.pausedForCache=pfc
             }
-            self.diagCacheBuffering=values.cacheBuffering;self.diagCacheDuration=values.cacheDuration
-            self.diagAvsyncMs=values.avsyncMs
+            snapshot.cacheBuffering=values.cacheBuffering;snapshot.cacheDuration=values.cacheDuration
+            snapshot.avsyncMs=values.avsyncMs
             if let av=values.avsyncMs {
                 let absAv=abs(av)
-                if self.diagMaxAvsyncMs==nil || absAv>(self.diagMaxAvsyncMs ?? 0) { self.diagMaxAvsyncMs=absAv }
+                if snapshot.maxAvsyncMs==nil || absAv>(snapshot.maxAvsyncMs ?? 0) { snapshot.maxAvsyncMs=absAv }
             }
-            self.diagContainerFps=values.containerFps;self.diagEstimatedVfFps=values.estimatedVfFps
-            self.diagHwdecCurrent=values.hwdecCurrent
-            let stats=self.nativeSurface?.metalLayer.snapshot(for:observed)
-            self.diagPresentStats=stats
+            snapshot.containerFps=values.containerFps;snapshot.estimatedVfFps=values.estimatedVfFps
+            snapshot.hwdecCurrent=values.hwdecCurrent;snapshot.presentStats=stats
+            if snapshot != self.playbackDiagnostics {self.playbackDiagnostics=snapshot}
             let now=CACurrentMediaTime()
             if now-self.lastDiagLogClock>=1.0 {
                 self.lastDiagLogClock=now
@@ -1459,7 +1449,7 @@ enum MacPlaybackDiagLogger{
                     "audioHost":self.selectedAudioHost.map{MPVStableVideoRangeRelay.strictCDNHostLabel(for:$0)} ?? "unknown",
                     "relay":self.relayStage,
                     "pos":self.position,"dur":self.duration,"speed":self.speed,"paused":self.playbackPaused,
-                    "cacheStallCount":self.diagCacheStallCount,"pausedForCache":self.diagPausedForCache
+                    "cacheStallCount":self.playbackDiagnostics.cacheStallCount,"pausedForCache":self.playbackDiagnostics.pausedForCache
                 ]
                 if let v=self.apiMilliseconds{payload["apiMs"]=v}
                 if let v=self.audioPrecheckMilliseconds{payload["audioPrecheckMs"]=v}
@@ -1475,7 +1465,7 @@ enum MacPlaybackDiagLogger{
                 if let v=values.cacheBuffering{payload["cacheBuf"]=v}
                 if let v=values.cacheDuration{payload["cacheDurS"]=v}
                 if let v=values.avsyncMs{payload["avsyncMs"]=v}
-                if let v=self.diagMaxAvsyncMs{payload["maxAvsyncMs"]=v}
+                if let v=self.playbackDiagnostics.maxAvsyncMs{payload["maxAvsyncMs"]=v}
                 if let v=values.containerFps{payload["srcFps"]=v}
                 if let v=values.estimatedVfFps{payload["estVfFps"]=v}
                 if let v=values.hwdecCurrent{payload["hwdec"]=v}

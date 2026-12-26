@@ -6,7 +6,7 @@ import SwiftUI
 /// One-shot actual presentation observation. Arm only after the matching playback-restart
 /// event; it is a conservative observed presentation latency, not a decoded-video PTS proof.
 nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
-    struct PresentationStats:Sendable{
+    struct PresentationStats:Sendable, Equatable{
         let presented:Int
         let windowMs:Double
         let fps:Double
