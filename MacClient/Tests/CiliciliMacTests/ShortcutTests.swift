@@ -298,8 +298,16 @@ final class ShortcutTests:XCTestCase {
               "id": 1,
               "title": "正片",
               "episodes": [
-                {"id": 1, "aid": 2002, "bvid": "BV17x411w7KC", "cid": 1001, "title": "第一集"},
-                {"id": 2, "aid": 2003, "bvid": "BV1H3Swz7ELg", "cid": 1002, "title": ""}
+                {"id": 1, "title": ""},
+                {"id": 2, "aid": 2002, "bvid": "BV17x411w7KC", "cid": 1001, "title": ""},
+                {"id": 3, "bvid": "BV1H3Swz7ELg", "title": "缺少 CID"},
+                {"id": 4, "aid": 2003, "bvid": "BV1H3Swz7ELg", "cid": 1002, "title": "  "}
+              ]
+            }, {
+              "id": 2,
+              "episodes": [
+                {"id": 5, "aid": 2004, "bvid": "BV1Zx411c7mD", "cid": 1003, "title": "保留标题"},
+                {"id": 6, "aid": 2005, "bvid": "BV1Q541167Qg", "cid": 1004}
               ]
             }]
           }
@@ -307,8 +315,7 @@ final class ShortcutTests:XCTestCase {
         """
         let details = try JSONDecoder.bili.decode(DesktopCatalog.Details.self, from: Data(json.utf8))
         let entries = MacEpisodeListSelection.playableCollectionEntries(from: details.ugcSeason)
-        XCTAssertEqual(entries.count, 2)
-        XCTAssertEqual(entries[1].title, "第 1 集")
+        XCTAssertEqual(entries.map(\.title), ["第 2 集", "第 4 集", "保留标题", "第 6 集"])
         XCTAssertTrue(MacEpisodeListSelection.isCollectionSelected(episodeBVID: entries[0].item.bvid, currentBVID: "BV17x411w7KC"))
         XCTAssertFalse(MacEpisodeListSelection.isCollectionSelected(episodeBVID: entries[1].item.bvid, currentBVID: "BV17x411w7KC"))
         XCTAssertEqual(MacEpisodeListSelection.collectionHeaderTitle(for: details.ugcSeason!), "合集 · 系列合集")

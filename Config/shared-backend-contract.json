@@ -3,6 +3,7 @@
   "canonical_shared": {
     "MacClient/Sources/CiliciliMac/ArticleContentParser.swift": "bili/Sources/Features/Dynamic/ArticleContentParser.swift",
     "MacClient/Sources/CiliciliMac/BiliAPIRiskControl.swift": "bili/Sources/Services/BiliAPIRiskControl.swift",
+    "MacClient/Sources/CiliciliMac/BiliCommentChannelPolicy.swift": "bili/Sources/Services/BiliCommentChannelPolicy.swift",
     "MacClient/Sources/CiliciliMac/CiliSharedCatalogModels.swift": "bili/Sources/Models/CiliSharedCatalogModels.swift",
     "MacClient/Sources/CiliciliMac/CiliSharedDynamicFeedPolicy.swift": "bili/Sources/Models/CiliSharedDynamicFeedPolicy.swift",
     "MacClient/Sources/CiliciliMac/CiliSharedDynamicModels.swift": "bili/Sources/Models/CiliSharedDynamicModels.swift",
@@ -40,6 +41,7 @@
   },
   "native_adapter_allowlist": {
     "MacFeedHeader.swift": "native SwiftUI feed header consuming shared layout and typography semantics",
+    "MacLocalHistory.swift": "macOS v3 history persistence using shared account roles and history threshold",
     "MacMPVMetalHostView.swift": "AppKit/Metal surface lifecycle",
     "MacPlayerDetailLayout.swift": "native window layout",
     "MacPlayerGestureAdapter.swift": "AppKit trackpad scrub and pinch gesture adapter",
@@ -50,7 +52,7 @@
     "Catalog.swift": "Independent request/endpoint, stream selection, recommendation and startup cache implementation.",
     "Desktop.swift": "Independent feed/detail/preload/fallback orchestration mixed with UI.",
     "MacMPVBackend.swift": "Platform output mixed with playback/recovery/state policy; not yet an output-only adapter.",
-    "MacDynamicCreatorRail.swift": "Mac-specific following-directory request and account orchestration around shared pagination."
+    "MacDynamicCreatorRail.swift": "Mac-specific following-directory loading and presentation around shared endpoint parameters, account identity and pagination."
   },
   "required_unified_behaviors": [
     "stream request/quality/codec selection",

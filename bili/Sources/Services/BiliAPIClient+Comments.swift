@@ -1095,9 +1095,9 @@ extension BiliAPIClient {
         Self.canUseCommentsGrpcChannel(context: await videoListenPlaylistRequestContext())
     }
     private static func canUseCommentsGrpcChannel(context: VideoListenPlaylistRequestContext) -> Bool {
-        let accessKey = Self.commentsGrpcAccessKey(from: context)
-        if !accessKey.isEmpty { return true }
-        return context.guestModeEnabled || !Self.hasWebSessionCookie(in: context)
+        BiliCommentChannelPolicy.canUseGRPC(guestModeEnabled: context.guestModeEnabled,
+            hasAppAccessKey: !Self.commentsGrpcAccessKey(from: context).isEmpty,
+            hasWebSessionCookie: Self.hasWebSessionCookie(in: context))
     }
     private static func commentsGrpcAccessKey(from context: VideoListenPlaylistRequestContext) -> String {
         context.guestModeEnabled ? "" : (context.appAccessKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
@@ -1376,7 +1376,8 @@ extension BiliAPIClient {
     private func performFetchComments(oid: String, type: Int, cursor: String, sort: CommentSort,
         cookieHeader: String?) async throws -> CommentPage {
         let startedAt = CACurrentMediaTime()
-        let isPagination = !cursor.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let grpcCursor = BiliCommentChannelPolicy.Cursor(channel: .grpc, offset: cursor)
+        let isPagination = grpcCursor != nil
         if !Self.skipsCommentsGrpcChannel, cookieHeader == nil, let oidNumber = Int(oid), oidNumber > 0 {
             let grpcContext = await videoListenPlaylistRequestContext()
             if Self.canUseCommentsGrpcChannel(context: grpcContext) {
@@ -1411,7 +1412,8 @@ extension BiliAPIClient {
                         }
                     }
                 }
-                if isPagination, let lastGrpcError { throw lastGrpcError }
+                let page = grpcCursor.map(BiliCommentChannelPolicy.Page.continuation) ?? .first
+                if !page.webFallbackAllowed(after: .grpc), let lastGrpcError { throw lastGrpcError }
             }
         }
         let pagination =

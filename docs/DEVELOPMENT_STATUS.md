@@ -2,6 +2,12 @@
 
 更新于 2026-12-22（Asia/Shanghai）。本文件记录 `v2.0.3` 以来的活跃开发里程碑、测试结论与发布状态；`v2.0.3` 之前的早期历史记录已完整归档至 [DEVELOPMENT_STATUS_ARCHIVE.md](archive/DEVELOPMENT_STATUS_ARCHIVE.md)，历史专项排障/实验文档归档在 [docs/archive/](archive/)。
 
+## 2026-12-26 · 1105+ 包 1 内容与账号
+
+- **已实现**　隔离工作树 `/private/tmp/cili-1105-pkg1-content`，detached HEAD，基线 `3b523c43`，代码提交 `feb3358b`。Mac 本地历史按 `historyRead` 读列表与续播，按 `historyWrite` 记录与回写。保留 v3 的 UID 键和游客键。禁写时还能读取已有记录。合集空标题按原数组顺序编号。关注目录复用共享查询和账号身份，推荐快照使用共享主账号身份校验。评论共享契约定义 gRPC 资格、首屏回退和续页游标归属。
+- **已验证**　MacClient `swift test -j 4` 通过 15 项，provenance 通过 6 项。改动的 Swift 源文件通过 `xcrun swiftc -parse`，评论纯策略通过 Swift 6 默认 MainActor 隔离类型检查。
+- **待合流与实测（`not measured`）**　补丁 `/private/tmp/cili-1105-pkg1-content.patch`。Mac 评论仍走现有 Web 通道，原生 gRPC 接入待后续实施。真实网络、Mac App（含原生关窗回写）、iOS 构建与设备待验证。
+
 ## 2026-12-26 后端同源 Batch 3（Build 1104 基线 · 共享播放器手势策略）
 
 - **已实现**　隔离工作树 `/private/tmp/cili-1105-backend`（基于 `7c4bcc60`）。合入 `shared-player-gesture-1104.patch` 中的共享策略 `bili/Sources/Features/Player/PlayerSurfaceSharedGesturePolicy.swift`（Mac symlink + `Config/shared-backend-contract.json` 合同登记）与 `MacPlayerGestureAdapter.swift`，保留移动端 pinch one-shot gate 回调等价语义。完成 Mac 实际接线：`WindowState.playbackInputActivationID`（`nativeGeneration ?? generation`）、scope / 位置 / 时长 / 表面宽度 / `keyWindow` / `hitTest` / overlay gate；host 安装 `NSMagnificationGestureRecognizer`，在 resign / screen lock / detach / source 或 scope 切换 / overlay 阻塞时 reset；gesture preview 使用独立 `gesturePreviewSeconds` 状态（不复用 `editingSeek` / `sliderValue`，避免触发二次 seek，唯一 `seekAbsolute` 提交）；显式 `PlayerFullscreenPresentation.enter(hasMedia:)` / `exit()`，不调用 `NSWindow.toggleFullScreen`；删除旧 `MacTrackpadScrubAccumulator` 重复策略并保留键盘（`Space` / `←` / `→` / `Esc`）。

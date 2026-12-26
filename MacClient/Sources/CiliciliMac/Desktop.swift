@@ -546,9 +546,8 @@ enum MacPlaybackDiagLogger{
     private var loadTask: Task<Void,Never>?
     private var observation: NSKeyValueObservation?
     private var generation = UUID()
-    // Local v3 history remains playback-account scoped until a separate schema migration.
-    private func historyKey(account:Int?)->String{"mac.viewingHistory.v3."+(account.map(String.init) ?? "guest")}
-    private var historyKey:String {historyKey(account:catalog.snapshot().accountMID)}
+    private let localHistory = MacLocalHistory(catalog: DesktopCatalog.shared)
+    private var historyWriteScope: BiliRequestAccountScope?
     private var accountScopes:[BiliAccountPurpose:BiliAccountCredentialSnapshot]=[:]
     init(){
         accountScopes=Dictionary(uniqueKeysWithValues:BiliAccountPurpose.allCases.map{($0,catalog.snapshot($0))})
@@ -557,10 +556,7 @@ enum MacPlaybackDiagLogger{
         if MacDynamicRailFixture.enabled { section = .dynamic }
         #endif
     }
-    private func readHistory(_ key:String)->[MacHistoryEntry]{
-        (try? JSONDecoder().decode([MacHistoryEntry].self,from:UserDefaults.standard.data(forKey:key) ?? Data())) ?? []
-    }
-    func reloadHistory(){history=readHistory(historyKey)}
+    func reloadHistory(){history=localHistory.entries}
     func refresh(append:Bool=false) async {
         let section=self.section
         if append && (loading || !canLoadMore){return}
@@ -813,7 +809,8 @@ enum MacPlaybackDiagLogger{
             followingDirectory.reset();dynamicHostMID=nil;browseAccountEpoch &+= 1
             dynamicAllItems=[];dynamicVisibleWindow.reset();dynamicVisitedCursors=[];dynamicServerHasMore=false;dynamicItems=[]
         }
-        if playbackChanged{clearCardStartup();close();reloadHistory()}
+        if previous[.historyRead] != current[.historyRead]{reloadHistory()}
+        if playbackChanged{clearCardStartup();close()}
         else if mainChanged || interactionChanged{
             if interactionChanged{resetComments()}
             if mainChanged{resetRelated()}
@@ -840,30 +837,30 @@ enum MacPlaybackDiagLogger{
             catalog.cancelStartupWarmup()
         }
         exitPlayerFullscreen()
+#if canImport(Libmpv)
         let closingID=generation
+        let closingHistoryScope=historyWriteScope
+#endif
+        historyWriteScope=nil
         resetDetailContent();shelfPanel=nil;position=0;duration=0;playbackPaused=false;controlsPending=false;editingSeek=false;sliderValue=0;gesturePreviewSeconds=nil
 #if canImport(Libmpv)
         stopRelay();nativeSurface?.metalLayer.clear()
 #endif
         generation=UUID();loadTask?.cancel();observation=nil;player.pause();player.replaceCurrentItem(with:nil)
 #if canImport(Libmpv)
-        if let plan=activePlan,catalog.isCurrent(plan),let movie=current,let cid=currentCID{
-            let key=historyKey(account:plan.accountMID)
+        if let plan=activePlan,catalog.isCurrent(plan),let movie=current,let cid=currentCID,
+           let scope=closingHistoryScope,scope==localHistory.writeScope{
             // Start the snapshot immediately on runtime queue. The result is tagged with the
             // prior media UUID and will be committed only while that exact scoped entry exists.
             let (result,continuation)=AsyncStream<(Double?,Double?)>.makeStream()
             native.snapshotAndStop {pos,duration in
                 continuation.yield((pos,duration));continuation.finish()
             }
-            closeCompletion=Task{@MainActor [weak self] in
+            closeCompletion=Task{@MainActor [weak self, catalog, localHistory] in
                 for await (pos,duration) in result {
-                    guard let pos,let duration,DesktopCatalog.shared.isCurrent(plan) else{return}
-                    var records=(try? JSONDecoder().decode([MacHistoryEntry].self,from:UserDefaults.standard.data(forKey:key) ?? Data())) ?? []
-                    guard let index=records.firstIndex(where:{$0.id==movie.bvid && $0.cid==cid && $0.playbackID==closingID}) else{return}
-                    records[index].updateResume(elapsed:pos,duration:duration)
-                    guard DesktopCatalog.shared.isCurrent(plan) else{return}
-                    UserDefaults.standard.set(try? JSONEncoder().encode(records),forKey:key)
-                    if let self,self.historyKey==key {self.history=records}
+                    guard let pos,let duration,catalog.isCurrent(plan) else{return}
+                    if localHistory.saveProgress(bvid:movie.bvid,cid:cid,playbackID:closingID,
+                                                 elapsed:pos,duration:duration,scope:scope){self?.reloadHistory()}
                 }
             }
         }else{native.stop()}
@@ -889,18 +886,22 @@ enum MacPlaybackDiagLogger{
         let closing=closeCompletion
         let id=generation
         let auth=catalog.snapshot()
+        let historyReadScope=resume ? catalog.snapshot(.historyRead) : nil
+        historyWriteScope=localHistory.writeScope
         loadTask = Task { [weak self, catalog] in
             do {
                 await closing?.value
                 try Task.checkCancellation()
                 guard let self,self.generation==id else{return}
                 guard self.catalog.snapshot()==auth else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;return}
-                let saved=resume ? self.readHistory(self.historyKey).first(where:{$0.id==movie.bvid}) : nil
+                if let historyReadScope, catalog.snapshot(.historyRead) != historyReadScope {throw CatalogError.changedScope}
+                let saved=resume ? self.localHistory.entries.first(where:{$0.id==movie.bvid}) : nil
                 let requestedCID=preferredCID ?? saved?.cid
                 let apiStarted=CACurrentMediaTime()
                 let (plan,details,cid)=try await catalog.stream(movie,selectedCID:requestedCID,expectedAuth:auth,startupTapIntent:self.startupTapIntent)
                 try Task.checkCancellation()
                 guard self.generation==id else{return}
+                if let historyReadScope, catalog.snapshot(.historyRead) != historyReadScope {throw CatalogError.changedScope}
                 guard self.catalog.isCurrent(plan),let url=plan.videoCandidates.first else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;return}
                 self.currentDetail=details;self.currentCID=cid;self.activePlan=plan;self.apiMilliseconds=(CACurrentMediaTime()-apiStarted)*1000
                 // A pending or already populated comment lane must follow the authoritative AID.
@@ -946,16 +947,9 @@ enum MacPlaybackDiagLogger{
 #endif
     }
     private func recordHistory(){
-        guard let movie=current,let cid=currentCID,let plan=activePlan,catalog.isCurrent(plan) else{return}
-        let key=historyKey(account:plan.accountMID)
-        var records=readHistory(key)
-        let prior=records.first(where:{$0.id==movie.bvid && $0.cid==cid})
-        records.removeAll{$0.id==movie.bvid}
-        records.insert(.init(movie:movie,cid:cid,playbackID:generation,elapsed:prior?.elapsed,duration:prior?.duration),at:0)
-        records=Array(records.prefix(100))
-        guard catalog.isCurrent(plan) else{return}
-        UserDefaults.standard.set(try? JSONEncoder().encode(records),forKey:key)
-        history=records
+        guard let movie=current,let cid=currentCID,let plan=activePlan,catalog.isCurrent(plan),
+              let scope=historyWriteScope else{return}
+        if localHistory.record(movie:movie,cid:cid,playbackID:generation,scope:scope){reloadHistory()}
     }
     var diagnosticsText:String{
         func ms(_ value:Double?)->String{value.map{String(format:"%.0f ms",$0)} ?? "未观测"}
@@ -2120,9 +2114,9 @@ struct MacEpisodeListSelection {
 
     static func playableCollectionEntries(from season: UgcSeason?) -> [CollectionEntry] {
         guard let season else { return [] }
-        return season.episodes.compactMap { episode in
+        return season.episodes.enumerated().compactMap { index, episode in
             guard episode.isPlayable, let item = episode.videoItem(in: season) else { return nil }
-            let title = episode.displayTitle.isEmpty ? "第 1 集" : episode.displayTitle
+            let title = episode.displayTitle.isEmpty ? "第 \(index + 1) 集" : episode.displayTitle
             return CollectionEntry(item: item, title: title)
         }
     }

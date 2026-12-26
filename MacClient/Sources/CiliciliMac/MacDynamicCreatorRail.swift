@@ -42,12 +42,14 @@ struct MacBrowseFilterKey: Hashable {
     }
 
     func load(using catalog: DesktopCatalog, next: Bool = false, retry: Bool = false) async {
-        let auth = catalog.snapshot(.dynamicFeed)
-        var scope = "\(auth.accountMID ?? 0):\(auth.version)", loggedIn = auth.isLoggedIn
+        let purpose = BiliRequestAccountUse.dynamic.purpose
+        let auth = catalog.snapshot(purpose)
+        var scope = catalog.account.accountCacheIdentityKey(for: purpose, multiAccountEnabled: true)
+        var loggedIn = auth.isLoggedIn
         #if DEBUG
         if MacDynamicRailFixture.enabled { scope = "offline-fixture"; loggedIn = true }
         #endif
-        guard loggedIn else { return }
+        guard loggedIn else { reset(); return }
         if engine.accountIdentityKey != scope {
             reset()
             engine.resetForAccount(accountIdentityKey: scope, isLoggedIn: true)
@@ -61,11 +63,11 @@ struct MacBrowseFilterKey: Hashable {
         do {
             let page = try await catalog.followingPage(number: token.page, auth: auth)
             try Task.checkCancellation()
-            guard ticket == owned, catalog.snapshot(.dynamicFeed) == auth else { return }
+            guard ticket == owned, catalog.snapshot(purpose) == auth else { return }
             _ = engine.applyPage(token: token, rawItems: page.list, total: page.total, currentAccountIdentityKey: scope)
             rows = engine.entries; hasMore = engine.hasMore
         } catch {
-            guard ticket == owned, !Task.isCancelled, catalog.snapshot(.dynamicFeed) == auth else { return }
+            guard ticket == owned, !Task.isCancelled, catalog.snapshot(purpose) == auth else { return }
             issue = error.localizedDescription
         }
     }

@@ -913,10 +913,10 @@ extension BiliAPIClient {
         -> DynamicFollowingPage
     {
         let context = await dynamicFeedRequestContext()
-        guard context.isLoggedIn, let mid = context.currentUserMID, mid > 0 else { throw BiliAPIError.missingSESSDATA }
+        guard var query = BiliContentEndpoint.dynamicFollowingsQuery(
+            isLoggedIn: context.isLoggedIn, accountMID: context.currentUserMID, page: page)
+        else { throw BiliAPIError.missingSESSDATA }
         let keyword = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        var query = ["vmid": String(mid), "pn": String(max(1, page)), "ps": "50", "order": "desc",
-            "order_type": "attention"]
         if !keyword.isEmpty {
             query["name"] = keyword
             query["gaia_source"] = "main_web"
@@ -925,7 +925,7 @@ extension BiliAPIClient {
         }
         let ignoresCache = bypassCache || !keyword.isEmpty
         return try await getPayload(
-            path: keyword.isEmpty ? "/x/relation/followings" : "/x/relation/followings/search", query: query,
+            path: keyword.isEmpty ? BiliContentEndpoint.dynamicFollowingsPath : "/x/relation/followings/search", query: query,
             cookieHeader: context.cookieHeader,
             cachePolicy: ignoresCache ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy,
             responseCachePolicy: ignoresCache ? nil : .brief)

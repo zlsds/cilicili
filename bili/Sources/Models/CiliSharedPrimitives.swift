@@ -311,6 +311,7 @@ nonisolated enum BiliContentEndpoint {
     static let searchPath = "/x/web-interface/wbi/search/type"
     static let relatedPath = "/x/web-interface/archive/related"
     static let dynamicPath = "/x/polymer/web-dynamic/v1/feed/all"
+    static let dynamicFollowingsPath = "/x/relation/followings"
     static let commentsPath = "/x/v2/reply/main"
     static let dynamicWebFeatures = "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,decorationCard,onlyfansAssetsV2,forwardListHidden,ugcDelete"
     static func recommendQuery(freshIndex: Int, pageSize: Int) -> [String:String] {
@@ -325,6 +326,11 @@ nonisolated enum BiliContentEndpoint {
         var params = ["platform":"web","features":dynamicWebFeatures,"web_location":"333.1365","type":type]
         if let hostMID, hostMID > 0 { params["host_mid"] = String(hostMID) }
         if let offset, !offset.isEmpty { params["offset"] = offset }; return params
+    }
+    static func dynamicFollowingsQuery(isLoggedIn: Bool, accountMID: Int?, page: Int) -> [String: String]? {
+        guard isLoggedIn, let accountMID, accountMID > 0 else { return nil }
+        return ["vmid": String(accountMID), "pn": String(max(1, page)), "ps": "50", "order": "desc",
+                "order_type": "attention"]
     }
     static let popularPath = "/x/web-interface/popular"
     static let detailPath = "/x/web-interface/view"

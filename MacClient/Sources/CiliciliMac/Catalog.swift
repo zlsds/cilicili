@@ -331,7 +331,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     func snapshot(_ purpose:BiliAccountPurpose = .playback)->BiliAccountCredentialSnapshot{
         requestScope(purpose).credential
     }
-    private func requestScope(_ purpose:BiliAccountPurpose)->BiliRequestAccountScope{
+    func requestScope(_ purpose:BiliAccountPurpose)->BiliRequestAccountScope{
         account.requestAccountScope(for:purpose,multiAccountEnabled:true,guestModeEnabled:false)
     }
     private func invalidateChangedAccountScopes(previousPlayback:BiliRequestAccountScope?=nil){
@@ -426,16 +426,11 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         try await recommendedVideos(index:index).map(Movie.init)
     }
     // The actual desktop transport still uses web. Do not key web results as app results.
-    func recommendationSnapshotContext(expectedAuth:BiliAccountCredentialSnapshot?=nil)->HomeFeedSnapshotContext{
-        let auth=expectedAuth ?? snapshot(.main)
-        let identity:String
-        if auth.isLoggedIn,let mid=auth.accountMID,mid>0{
-            identity="mid-\(mid)|login-\(auth.credentialKind.rawValue)"
-        }else if !auth.isLoggedIn,!account.isLoggedIn{
-            identity=account.recommendCacheIdentityKey(guestModeEnabled:false)
-        }else{
-            identity="unverified"
-        }
+    func recommendationSnapshotContext(expectedAuth:BiliAccountCredentialSnapshot?=nil)->HomeFeedSnapshotContext?{
+        let current=snapshot(BiliRequestAccountUse.content.purpose)
+        guard expectedAuth==nil || expectedAuth==current, current.isLoggedIn==account.isLoggedIn else{return nil}
+        let identity=account.recommendCacheIdentityKey(guestModeEnabled:false)
+        guard RecommendationSnapshotIdentity.mayPersist(guestModeEnabled:false,key:identity) else{return nil}
         return HomeFeedSnapshotContext(mode:.recommend,guestModeEnabled:false,recommendSource:.web,
             accountIdentityKey:identity)
     }
@@ -448,10 +443,10 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         #if DEBUG
         if MacDynamicRailFixture.enabled { return MacDynamicRailFixture.page(number) }
         #endif
-        guard auth.isLoggedIn, let mid=auth.accountMID, mid>0 else { throw BiliAPIError.missingSESSDATA }
-        return try await get("/x/relation/followings",
-            ["vmid":String(mid),"pn":String(max(1,number)),"ps":"50","order":"desc","order_type":"attention"],
-            MacFollowingPage.self,auth:auth,purpose:.dynamicFeed).0
+        guard let query=BiliContentEndpoint.dynamicFollowingsQuery(isLoggedIn:auth.isLoggedIn,
+            accountMID:auth.accountMID,page:number) else { throw BiliAPIError.missingSESSDATA }
+        return try await get(BiliContentEndpoint.dynamicFollowingsPath,query,MacFollowingPage.self,
+            auth:auth,purpose:BiliRequestAccountUse.dynamic.purpose).0
     }
     func dynamic(hostMID:Int?=nil,offset:String?=nil,expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws -> MacDynamicVideoPage {
         let purpose=BiliRequestAccountUse.dynamic.purpose,auth=expectedAuth ?? snapshot(purpose);guard auth.isLoggedIn else{throw BiliAPIError.missingSESSDATA}
