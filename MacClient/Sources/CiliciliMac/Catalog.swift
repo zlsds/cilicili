@@ -243,6 +243,7 @@ struct MacDeclaredPlaybackPlan:Sendable {
     let requiresHardwareDecode:Bool
     var expectsExternalAudio:Bool{variant.audioStream != nil}
     let variant:PlayVariant
+    var redirectTrapContext: MacRedirectTrapContext? = nil
     static func resolve(data:PlayURLData,scope:PlaybackCDNRouteHealthScope,credentialVersion:Int,accountMID:Int?,
         codec:VideoCodecPreference,preferredQuality:Int=SharedPlaybackQualityPreference.defaultPreferred,
         requiresHardwareDecode:Bool=PlaybackHardwareDecodePolicy.defaultValue,
@@ -269,7 +270,8 @@ struct MacDeclaredPlaybackPlan:Sendable {
                     knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope),softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:scope),preferredHealthyVideoHost:selected.host,prefersBackupAudioURL:prefersBackupAudioURL,healthSummary:health,isCellularNetwork:isCellularNetwork)
                 guard !video.isEmpty,!plan.runnableURLs.isEmpty || !plan.knownFailedURLs.isEmpty else{continue}
                 let prefix=MPVAudioStartupPrecheck.initializationProbeLimit(selectedStream:audioStream,advertised:data.dash?.audio ?? [],runnableURLs:plan.runnableURLs)
-                return .init(scope:scope,credentialVersion:credentialVersion,accountMID:accountMID,videoCandidates:Array(video.prefix(3)),audioCandidates:plan.runnableURLs,knownFailedAudioCandidates:plan.knownFailedURLs,audioProbePrefixBytes:prefix,requiresHardwareDecode:requiresHardwareDecode,variant:v)
+                return .init(scope:scope,credentialVersion:credentialVersion,accountMID:accountMID,videoCandidates:Array(video.prefix(3)),audioCandidates:plan.runnableURLs,knownFailedAudioCandidates:plan.knownFailedURLs,audioProbePrefixBytes:prefix,requiresHardwareDecode:requiresHardwareDecode,variant:v,
+                    redirectTrapContext:MacRedirectTrapContext(data:data,codec:codec,isCellularNetwork:isCellularNetwork))
             } else if data.durl?.count==1,let d=data.durl?.first {
                 let video=BiliDeclaredMediaPolicy.candidates(primary:URL(string:d.url),backups:(d.backupURL ?? []).compactMap(URL.init(string:)))
                 guard video.contains(selected) else{continue}

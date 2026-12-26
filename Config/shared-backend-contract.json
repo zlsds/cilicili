@@ -58,6 +58,7 @@
     "MacPlayerDetailLayout.swift": "native window layout",
     "MacPlayerGestureAdapter.swift": "AppKit trackpad scrub and pinch gesture adapter",
     "MacPreferencesPane.swift": "macOS settings and read-only account library pane consuming shared settings hierarchy and account library models",
+    "MacRedirectTrapRecovery.swift": "macOS early redirect MCDN trap recovery adapter using shared policy and route selection",
     "MacVideoComments.swift": "macOS comment row, list, thread and editor using shared sort and reply pagination models",
     "MacVideoDetailActions.swift": "macOS video heading and interactions using shared interaction and typography models",
     "Shortcut.swift": "keyboard routing",

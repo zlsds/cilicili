@@ -276,7 +276,7 @@ enum MacPlaybackDiagLogger{
             startupTapAttempt=StartupTapMeasurementLedger.shared.beginAttempt(intent,bvid:current?.bvid ?? "")
             startupStage("prepareMs")
         }
-        if let plan=activePlan,plan.expectsExternalAudio{audioPrecheckTask=Task.detached(priority:.userInitiated){await MacAudioPrecheckAdapter.run(plan)}}
+        if let plan=activePlan,plan.expectsExternalAudio,audioPrecheckTask==nil{audioPrecheckTask=Task.detached(priority:.userInitiated){await MacAudioPrecheckAdapter.run(plan)}}
         guard let plan=activePlan,let stream=plan.variant.videoStream else{
             launchNative(url:url,relay:nil,view:view,mediaID:mediaID,attempt:attempt);return
         }
@@ -320,12 +320,38 @@ enum MacPlaybackDiagLogger{
                 let evidence=relay.startCandidateEvidenceSnapshot()
                 self.confirmedUnplayableVideoURLs.formUnion(evidence.values.filter{$0.disposition == .confirmedUnplayable}.map(\.url))
                 let candidate=MPVStableVideoRangeRelay.selectDirectFallbackURL(primaryURL:preferred,
-                    approvedURLs:scope.approvedURLs,evidence:evidence,isAutomaticSelection:true)
+                    approvedURLs:scope.approvedURLs,evidence:evidence,excludedURLs:self.confirmedUnplayableVideoURLs,isAutomaticSelection:scope.isAutomaticSelection)
                 relay.stop();self.nativeRelay=nil
                 guard let candidate else{
                     self.audioPrecheckTask?.cancel();self.audioPrecheckTask=nil
                     self.relayStage="确认节点不可用";self.playbackIssue="已确认不可播放的线路，未盲目重连。"
                     self.loadingPlayback=false;self.nativeGeneration=nil;return
+                }
+                // Same exact trap policy as mobile. Never speculatively switch for
+                // a timeout/validator-only failure, healthy clean URL, or proven MCDN.
+                if !self.ready, self.catalog.isCurrent(plan),
+                   MPVStableVideoRangeRelay.shouldSkipRedirectMCDNTrap(
+                    primaryURL: preferred, directURL: candidate, approvedURLs: scope.approvedURLs,
+                    evidence: evidence, excludedURLs: self.confirmedUnplayableVideoURLs,
+                    isAutomaticSelection: scope.isAutomaticSelection, hasSameQualityCleanAlternative: true),
+                   let replacement = plan.sameQualityCleanRedirectAlternative(),
+                   self.catalog.isCurrent(replacement), let alternateURL = replacement.videoCandidates.first
+                {
+                    // No native handle was submitted for this attempt. Keep the exact
+                    // in-flight original audio precheck and current resume/pause/rate.
+                    self.relayStartTask = nil
+                    self.nativeGeneration = nil
+                    self.activePlan = replacement
+                    self.pendingNativeURL = alternateURL
+                    self.selectedRoute = .selected(url: alternateURL)
+                    self.relayStage = "重定向受限 · 同清晰度切换编码"
+                    MacPlaybackDiagLogger.write(["event":"relayDirectSkipTrap","bvid":self.current?.bvid ?? "unknown",
+                        "reason":"disallowedRedirect","decision":"sameQualityCleanAlternate","mediaGeneration":mediaID.uuidString,
+                        "fromQuality":plan.variant.quality,"toQuality":replacement.variant.quality,
+                        "fromCodec":plan.variant.codec ?? "unknown","toCodec":replacement.variant.codec ?? "unknown",
+                        "videoHost":MPVStableVideoRangeRelay.strictCDNHostLabel(for: alternateURL.host)])
+                    self.startNativeIfReady()
+                    return
                 }
                 self.relayStage="直连 · \(elapsed) ms";self.pendingNativeURL=candidate
                 self.selectedRoute = .selected(url:candidate)
