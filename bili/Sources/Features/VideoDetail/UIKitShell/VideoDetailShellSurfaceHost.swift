@@ -1503,7 +1503,10 @@ extension UIView {
             optionsHeightConstraint.constant = platterHeight
             var dmConfig = sendDanmakuButton.configuration ?? UIButton.Configuration.plain()
             dmConfig.image = UIImage(
-                systemName: DanmakuControlIconPolicy.sendSystemImageName, withConfiguration: symbolConfiguration)
+                systemName: DanmakuControlIconPolicy.sendSystemImageName,
+                withConfiguration: UIImage.SymbolConfiguration(
+                    pointSize: PlayerPlaybackGlyphSizing.danmakuSendPointSize(base: isFullScreen ? 17 : 15),
+                    weight: .medium))
             sendDanmakuButton.configuration = dmConfig
             var optConfig = optionsButton.configuration ?? UIButton.Configuration.plain()
             optConfig.image = UIImage(systemName: "gear", withConfiguration: symbolConfiguration)
@@ -4444,7 +4447,7 @@ private struct SurfaceOnlyUIKitSendDanmakuButton: UIViewRepresentable {
         configuration.baseForegroundColor = .white
         configuration.contentInsets = .zero
         configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(
-            pointSize: metrics.iconSize, weight: .semibold)
+            pointSize: PlayerPlaybackGlyphSizing.danmakuSendPointSize(base: metrics.iconSize), weight: .semibold)
         configuration.image = UIImage(systemName: DanmakuControlIconPolicy.sendSystemImageName)
         return configuration
     }
@@ -4531,7 +4534,7 @@ private struct VideoDetailDanmakuToggleButton: View {
     let action: () -> Void
     private var resolvedDiameter: CGFloat { diameter ?? metrics.controlHeight }
     var body: some View {
-        let iconSize = metrics.iconSize
+        let iconSize = PlayerPlaybackGlyphSizing.danmakuToggleSide(base: metrics.iconSize)
         Button {
             Haptics.light()
             action()
@@ -5633,7 +5636,8 @@ private struct VideoDetailFullscreenShelf: View {
                                 Image(systemName: "chevron.down").font(.system(size: 14, weight: .semibold))
                                     .frame(width: 36, height: 36)
                                     .contentShape(Circle().inset(by: -4))
-                            }.buttonStyle(.plain).biliPlayerClearGlass(interactive: true, in: Circle())
+                            }.buttonStyle(.plain).biliLiquidGlassForeground(shadowOpacity: 0.40)
+                                .biliPlayerLegibleClearGlass(interactive: true, in: Circle())
                                 .accessibilityLabel("收起视频分节").accessibilityIdentifier("ui.player.shelf.close")
                         }
                         ForEach(availableSections) { section in
@@ -5644,7 +5648,8 @@ private struct VideoDetailFullscreenShelf: View {
                                     }
                                     Text(section.rawValue).font(.footnote.weight(.medium)).fixedSize()
                                 }.padding(.horizontal, 11).frame(height: 36).contentShape(Capsule().inset(by: -4))
-                            }.buttonStyle(.plain).biliPlayerClearGlass(interactive: true, in: Capsule())
+                            }.buttonStyle(.plain).biliLiquidGlassForeground(shadowOpacity: 0.40)
+                                .biliPlayerLegibleClearGlass(interactive: true, in: Capsule())
                                 .accessibilityAddTraits(section == selection ? [.isSelected] : [])
                                 .accessibilityIdentifier("ui.player.shelf." + section.rawValue)
                         }
@@ -5674,20 +5679,20 @@ private struct VideoDetailFullscreenShelf: View {
                                             Image(systemName: "person.crop.circle.fill")
                                                 .resizable()
                                                 .scaledToFit()
-                                                .foregroundStyle(.secondary)
+                                                .foregroundStyle(.white.opacity(0.85))
                                         }
                                         .frame(width: 44, height: 44)
                                         .clipShape(Circle())
                                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                                         Text(owner.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                                        Text("UP 主").font(.caption).foregroundStyle(.secondary)
+                                        Text("UP 主").font(.caption).foregroundStyle(.white.opacity(0.85))
                                     }
                                 }
                             }
                             staticCard(width: height * 2.35) {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text("简介").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                                    Text(detail.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    Text("简介").font(.caption.weight(.medium)).foregroundStyle(.white.opacity(0.85))
+                                    Text(detail.title).font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
                                     let trimmedDesc = detail.desc?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                                     Text(trimmedDesc.isEmpty ? "暂无简介" : trimmedDesc)
                                         .font(.footnote)
@@ -5703,7 +5708,7 @@ private struct VideoDetailFullscreenShelf: View {
                                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                                         Text((detail.stat?.reply).map { "评论 \($0)" } ?? "评论")
                                             .font(.subheadline.weight(.semibold)).lineLimit(1)
-                                        Text("退出全屏查看").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                        Text("退出全屏查看").font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
                                     }
                                 }.accessibilityIdentifier("ui.player.shelf.comments")
                             }
@@ -5727,7 +5732,7 @@ private struct VideoDetailFullscreenShelf: View {
                                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                             Text(page.part ?? "P\(page.page ?? 1)").font(.subheadline.weight(.medium)).lineLimit(1)
                                             Text(page.cid == selectedCID ? "正在播放" : BiliFormatters.duration(page.duration ?? 0))
-                                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                                .font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
                                         }
                                     }.accessibilityIdentifier("ui.player.shelf.page.\(page.cid)")
                                 }
@@ -5738,7 +5743,8 @@ private struct VideoDetailFullscreenShelf: View {
             }
         }
         // Independent individual card/capsule surfaces, never a common glass backing.
-        // Force dark appearance so forced white text stays legible on single-layer Liquid Glass
+        // Same native legible clear glass and local contrast backing for chips and cards.
+        // Force one dark appearance so white text stays legible on single-layer Liquid Glass
         // in both Light and Dark app modes and under Reduce Transparency / Increased Contrast.
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
@@ -5749,16 +5755,18 @@ private struct VideoDetailFullscreenShelf: View {
     }
 
     private func staticCard<Content: View>(width: CGFloat, @ViewBuilder content: () -> Content) -> some View {
-        content().padding(10).frame(width: width, height: height, alignment: .bottomLeading)
-            .biliRegularGlassEffect(interactive: false,
+        content().biliLiquidGlassForeground(shadowOpacity: 0.40)
+            .padding(10).frame(width: width, height: height, alignment: .bottomLeading)
+            .biliPlayerLegibleClearGlass(interactive: false,
                 in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
     private func card<Content: View>(width: CGFloat, action: @escaping () -> Void,
                                       @ViewBuilder content: () -> Content) -> some View {
         Button(action: action) {
-            content().padding(10).frame(width: width, height: height, alignment: .bottomLeading)
+            content().biliLiquidGlassForeground(shadowOpacity: 0.40)
+                .padding(10).frame(width: width, height: height, alignment: .bottomLeading)
                 .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        }.buttonStyle(.plain).biliRegularGlassEffect(interactive: true,
+        }.buttonStyle(.plain).biliPlayerLegibleClearGlass(interactive: true,
             in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
     private func previewCard(video: VideoItem, subtitle: String, action: @escaping () -> Void) -> some View {
@@ -5772,7 +5780,7 @@ private struct VideoDetailFullscreenShelf: View {
                 }.frame(width: height * 1.50 - 20, height: max(28, height - 62))
                     .clipped().clipShape(RoundedRectangle(cornerRadius: 8))
                 Text(video.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(subtitle).font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
             }
         }.accessibilityIdentifier("ui.player.shelf.video.\(video.bvid)")
     }

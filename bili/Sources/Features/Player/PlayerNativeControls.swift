@@ -17,6 +17,18 @@ nonisolated enum DanmakuControlIconPolicy {
     static let sendAccessibilityHint = "轻点打开发送弹幕输入框"
 }
 
+/// Optical dimensions, not button dimensions. The square custom asset is fitted
+/// into a smaller drawn box than the two wide SF Symbols at the same font size.
+nonisolated enum PlayerPlaybackGlyphSizing {
+    static func danmakuToggleSide(base: CGFloat) -> CGFloat { (base * 1.23).rounded() }
+    static func danmakuSendPointSize(base: CGFloat) -> CGFloat { (base * 0.86).rounded() }
+    static func subtitlePointSize(base: CGFloat) -> CGFloat { (base * 0.82).rounded() }
+    static func isDanmakuVisibilityAsset(_ name: String) -> Bool {
+        name == DanmakuControlIconPolicy.visibilityAssetName(isEnabled: true)
+            || name == DanmakuControlIconPolicy.visibilityAssetName(isEnabled: false)
+    }
+}
+
 nonisolated enum PlayerHardwareKeyboardCommand: String, CaseIterable, Equatable, Sendable {
     case togglePlayPause
     case seekBackward
@@ -271,7 +283,13 @@ struct PlayerNativeGlassIconButton: View {
             .frame(width: metrics.controlHeight, height: metrics.controlHeight)
         let hitInset = -max(0, (44 - metrics.controlHeight) / 2)
         let btn = Button(action: action) {
-            if usesSymbolReplaceTransition && !reduceMotion {
+            if let assetImageName, PlayerPlaybackGlyphSizing.isDanmakuVisibilityAsset(assetImageName) {
+                let side = PlayerPlaybackGlyphSizing.danmakuToggleSide(base: metrics.iconSize)
+                Image(assetImageName).resizable().scaledToFit()
+                    .font(.system(size: metrics.iconSize, weight: .semibold))
+                    .frame(width: side, height: side)
+                    .frame(width: metrics.controlHeight, height: metrics.controlHeight)
+            } else if usesSymbolReplaceTransition && !reduceMotion {
                 icon.contentTransition(.symbolEffect(.replace))
             } else {
                 icon
@@ -745,6 +763,27 @@ private struct PlayerNativeProgressScrubbingState {
     }
 }
 
+extension EnvironmentValues {
+    @Entry var playerProtectsLandscapeBottomProgress = false
+}
+
+/** A protected progress control previews only after a deliberate horizontal drag.
+    A stationary tap remains available, but commits only when the finger lifts. */
+nonisolated enum PlayerProtectedProgressIntent: Equatable {
+    case pending, pendingMoved, horizontal, rejected
+    mutating func update(_ translation: CGSize) {
+        guard self == .pending || self == .pendingMoved else { return }
+        let x = abs(translation.width), y = abs(translation.height)
+        if x >= 8, x >= 1.5 * y { self = .horizontal }
+        else if y >= 6, y >= x { self = .rejected }
+        else if hypot(x, y) > 3 || y > 1.5 || y > x + 0.5 { self = .pendingMoved }
+    }
+    func permitsTap(_ translation: CGSize) -> Bool {
+        let x = abs(translation.width), y = abs(translation.height)
+        return self == .pending && hypot(x, y) <= 3 && y <= 1.5 && y <= x + 0.5
+    }
+}
+
 struct PlayerNativeProgressGestureCaptureLayer: View {
     private struct FineScrubSession {
         var anchorProgress: Double
@@ -755,25 +794,68 @@ struct PlayerNativeProgressGestureCaptureLayer: View {
     var verticalHitPadding: CGFloat = -8
     var bottomHitPaddingOverride: CGFloat? = nil
     var usesFineScrubbing = false
+    @Environment(\.playerProtectsLandscapeBottomProgress) private var protectsLandscapeProgress
+    var onScrubCancelled: (() -> Void)? = nil
     let onScrubChanged: (Double) -> Void
     let onScrubEnded: (Double) -> Void
     var onFineScrubScaleChanged: ((Double) -> Void)? = nil
     @State private var activeFineScrubSession: FineScrubSession?
+    @State private var protectedIntent = PlayerProtectedProgressIntent.pending
+    @GestureState private var touchActive = false
     var body: some View {
         GeometryReader { proxy in
-            Color.clear.contentShape(Rectangle()).gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                    if isEnabled { onScrubChanged(resolvedScrubChangedProgress(for: value, width: proxy.size.width)) }
-                }.onEnded { value in
-                    if isEnabled {
-                        onScrubEnded(resolvedScrubEndedProgress(for: value, width: proxy.size.width))
-                    } else {
+            Color.clear.contentShape(Rectangle()).gesture(
+                DragGesture(minimumDistance: 0)
+                    .updating($touchActive) { _, active, _ in active = true }
+                    .onChanged { value in
+                        guard isEnabled else { return }
+                        if protectsLandscapeProgress {
+                            protectedIntent.update(value.translation)
+                            guard protectedIntent == .horizontal else { return }
+                        }
+                        onScrubChanged(resolvedScrubChangedProgress(for: value, width: proxy.size.width))
+                    }.onEnded { value in
+                        defer { protectedIntent = .pending }
+                        if isEnabled {
+                            if protectsLandscapeProgress {
+                                protectedIntent.update(value.translation)
+                                guard protectedIntent == .horizontal || protectedIntent.permitsTap(value.translation)
+                                else {
+                                    activeFineScrubSession = nil
+                                    onFineScrubScaleChanged?(1.0)
+                                    return
+                                }
+                                // A tap (or a drag whose first qualifying update is its release)
+                                // starts and commits only now; no touch-down seek.
+                                if activeFineScrubSession == nil {
+                                    onScrubChanged(resolvedScrubChangedProgress(for: value, width: proxy.size.width))
+                                }
+                            }
+                            onScrubEnded(resolvedScrubEndedProgress(for: value, width: proxy.size.width))
+                        } else {
+                            activeFineScrubSession = nil
+                            onFineScrubScaleChanged?(1.0)
+                        }
+                    }
+            ).allowsHitTesting(isEnabled)
+        }.padding(.top, verticalHitPadding)
+            .padding(.bottom, protectsLandscapeProgress ? 0 : (bottomHitPaddingOverride ?? verticalHitPadding))
+            .onChange(of: touchActive) { _, active in
+                if protectsLandscapeProgress, !active {
+                    // A system-cancelled drag does not get onEnded. Defer across that
+                    // normal release callback, then roll back only a still-active drag.
+                    DispatchQueue.main.async {
+                        guard !touchActive, protectedIntent != .pending else { return }
+                        if protectedIntent == .horizontal { onScrubCancelled?() }
+                        protectedIntent = .pending
                         activeFineScrubSession = nil
                         onFineScrubScaleChanged?(1.0)
                     }
-                }).allowsHitTesting(isEnabled)
-        }.padding(.top, verticalHitPadding).padding(.bottom, bottomHitPaddingOverride ?? verticalHitPadding)
+                }
+            }
             .onChange(of: isEnabled) { _, enabled in
                 if !enabled {
+                    protectedIntent = .pending
                     activeFineScrubSession = nil
                     onFineScrubScaleChanged?(1.0)
                 }
@@ -1035,6 +1117,7 @@ struct PlayerBottomEdgeIdleProgressBar: View {
                     isEnabled: effectiveCanSeek,
                     verticalHitPadding: 0,
                     usesFineScrubbing: true,
+                    onScrubCancelled: cancelActiveScrub,
                     onScrubChanged: { updateScrub(at: $0) },
                     onScrubEnded: { finishScrub(at: $0) },
                     onFineScrubScaleChanged: onFineScrubScaleChanged)
@@ -1265,6 +1348,13 @@ struct PlayerNativeProgressSlider: View {
                         ? -max(Self.bottomEdgeHitHeight - Self.bottomEdgeLayoutHeight - 2, 0) : -8,
                     bottomHitPaddingOverride: style.usesEdgeToEdgeBottomAlignment ? -2 : nil,
                     usesFineScrubbing: true,
+                    onScrubCancelled: {
+                        let wasEditing = scrubbingState.isEditing
+                        hasDeliveredScrubStart = false
+                        slideDetents = nil
+                        scrubbingState.reset()
+                        if wasEditing { onScrubCancelled() }
+                    },
                     onScrubChanged: { updateScrub(at: $0) }, onScrubEnded: { finishScrub(at: $0) },
                     onFineScrubScaleChanged: onFineScrubScaleChanged)
             }.frame(width: proxy.size.width, height: proxy.size.height)

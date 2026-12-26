@@ -243,6 +243,11 @@ struct BiliPlayerControlsOverlayLayer: View {
         let topInset = max(safeInsets.top, state.contentInsets.top)
         let leadingInset = max(safeInsets.leading, state.contentInsets.leading)
         let bottomInset = max(safeInsets.bottom, state.contentInsets.bottom)
+        let window = UIApplication.shared.playbackDetailForegroundKeyWindow
+        let bottomProgressReservation = PlayerLandscapeBottomGesturePolicy.reservation(
+            bottomInset: max(safeInsets.bottom, window?.safeAreaInsets.bottom ?? 0),
+            isLandscapeFullscreen: usesFullscreenChromeSpacing && PlayerLandscapeBottomGesturePolicy.isLandscape(window))
+        let protectsLandscapeProgress = bottomProgressReservation > 0
         let trailingInset = max(safeInsets.trailing, state.contentInsets.trailing)
         let baseHPad = controlMetrics.horizontalEdgeInset + state.controlsHorizontalInset
         let leadingPad = baseHPad + leadingInset
@@ -297,7 +302,8 @@ struct BiliPlayerControlsOverlayLayer: View {
                             .padding(.leading, leadingPad).padding(.trailing, trailingPad)
                             .padding(.bottom, bottomPad + state.controlsBottomLift + bottomInset)
                     }
-                }.environment(\.playerScrubProgressOnlyActive, presentation.isProgressOnlyScrubbing)
+                }.environment(\.playerProtectsLandscapeBottomProgress, protectsLandscapeProgress)
+                    .environment(\.playerScrubProgressOnlyActive, presentation.isProgressOnlyScrubbing)
                     .environment(\.playerShowsControlButtonRow, presentation.showsControlButtonRow)
                     .opacity(presentation.playbackControlsContainerOpacity)
                     .offset(y: bottomGlideOffset)
@@ -322,7 +328,9 @@ struct BiliPlayerControlsOverlayLayer: View {
                     idleBottomProgressBar
                         .frame(maxWidth: .infinity, alignment: .bottom)
                         .padding(.horizontal, usesFullscreenChromeSpacing ? fullscreenBottomStraightEdgeInset : 0)
-                        .padding(.bottom, 0)
+                        // Move only the pinned hairline/hit region above the real home-indicator inset.
+                        .padding(.bottom, bottomProgressReservation)
+                        .environment(\.playerProtectsLandscapeBottomProgress, protectsLandscapeProgress)
                         .transition(.opacity)
                 }
             }

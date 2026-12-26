@@ -511,14 +511,15 @@ struct VideoDetailSubtitleControlButton: UIViewRepresentable {
         lastSymbol: inout String?, lastIconSize: inout CGFloat?
     ) {
         let symbolName = store.selectedLan == nil ? "captions.bubble" : "captions.bubble.fill"
-        guard lastSymbol != symbolName || lastIconSize != metrics.iconSize else { return }
+        let pointSize = PlayerPlaybackGlyphSizing.subtitlePointSize(base: metrics.iconSize)
+        guard lastSymbol != symbolName || lastIconSize != pointSize else { return }
         lastSymbol = symbolName
-        lastIconSize = metrics.iconSize
+        lastIconSize = pointSize
         var configuration = UIButton.Configuration.plain()
         configuration.baseForegroundColor = .white
         configuration.contentInsets = .zero
         configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(
-            pointSize: metrics.iconSize, weight: .semibold)
+            pointSize: pointSize, weight: .semibold)
         configuration.image = UIImage(systemName: symbolName)
         button.configuration = configuration
     }

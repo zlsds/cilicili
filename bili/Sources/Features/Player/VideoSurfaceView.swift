@@ -1360,6 +1360,11 @@ extension NativePlayerSurfaceGestureController: UIGestureRecognizerDelegate {
             }
             let velocity = panGesture.velocity(in: view)
             let edgeContext = verticalEdgeContext(for: view)
+            if PlayerLandscapeBottomGesturePolicy.reservesStart(
+                at: startLocation, in: view, fullscreen: edgeContext.isFullscreen) {
+                panTouchBeganLocation = nil
+                return false
+            }
             if abs(velocity.y) > abs(velocity.x),
                !PlayerSurfaceVerticalAdjustmentPolicy.allowsVerticalGestureStart(
                    at: startLocation,
@@ -1400,7 +1405,13 @@ extension NativePlayerSurfaceGestureController: UIGestureRecognizerDelegate {
         if gestureRecognizer === longPressGesture {
             Haptics.prepareForSpeedBoost()
         } else if gestureRecognizer === panGesture, let view = gestureRecognizer.view {
-            panTouchBeganLocation = touch.location(in: view)
+            let location = touch.location(in: view)
+            if PlayerLandscapeBottomGesturePolicy.reservesStart(
+                at: location, in: view, fullscreen: verticalEdgeContext(for: view).isFullscreen) {
+                panTouchBeganLocation = nil
+                return false
+            }
+            panTouchBeganLocation = location
         }
         return true
     }

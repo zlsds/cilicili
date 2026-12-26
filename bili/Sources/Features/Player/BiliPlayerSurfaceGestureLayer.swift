@@ -174,6 +174,31 @@ nonisolated struct PlayerLevelTracker: Equatable, Sendable {
     }
 }
 
+/// The system's bottom swipe region belongs to the window, not the video.
+nonisolated enum PlayerLandscapeBottomGesturePolicy {
+    static func reservation(bottomInset: CGFloat, isLandscapeFullscreen: Bool) -> CGFloat {
+        guard isLandscapeFullscreen, bottomInset.isFinite, bottomInset > 0 else { return 0 }
+        return bottomInset + 6
+    }
+    static func reservesStart(distanceFromWindowBottom: CGFloat, bottomInset: CGFloat,
+        isLandscapeFullscreen: Bool) -> Bool {
+        let inset = reservation(bottomInset: bottomInset, isLandscapeFullscreen: isLandscapeFullscreen)
+        return inset > 0 && distanceFromWindowBottom >= 0 && distanceFromWindowBottom <= inset
+    }
+    @MainActor static func isLandscape(_ window: UIWindow?) -> Bool {
+        guard let window else { return false }
+        return window.windowScene?.interfaceOrientation.isLandscape == true
+            || window.bounds.width > window.bounds.height
+    }
+    @MainActor static func reservesStart(at location: CGPoint, in view: UIView, fullscreen: Bool) -> Bool {
+        guard let window = view.window else { return false }
+        let point = view.convert(location, to: window)
+        return reservesStart(distanceFromWindowBottom: window.bounds.maxY - point.y,
+            bottomInset: window.safeAreaInsets.bottom,
+            isLandscapeFullscreen: fullscreen && isLandscape(window))
+    }
+}
+
 nonisolated enum PlayerSurfaceVerticalAdjustmentPolicy {
     static func target(startLocationX: CGFloat, width: CGFloat) -> PlayerSurfaceVerticalAdjustmentTarget? {
         guard width > 0, startLocationX >= 0, startLocationX <= width else { return nil }
@@ -1378,6 +1403,11 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
             }
             if gestureRecognizer === panGesture, let view = gestureRecognizer.view {
                 let location = touch.location(in: view)
+                if PlayerLandscapeBottomGesturePolicy.reservesStart(
+                    at: location, in: view, fullscreen: parent.isFullscreenActive) {
+                    panTouchBeganLocation = nil
+                    return false
+                }
                 if parent.portraitFeedPaging != nil,
                     PlayerSurfacePortraitFeedZonePolicy.reservesSystemBackEdge(touchX: location.x)
                 {
@@ -1402,6 +1432,11 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
                 in view: UIView
             ) -> Bool {
                 let startLocation = panTouchBeganLocation ?? fallbackLocation
+                if PlayerLandscapeBottomGesturePolicy.reservesStart(
+                    at: startLocation, in: view, fullscreen: parent.isFullscreenActive) {
+                    panTouchBeganLocation = nil
+                    return false
+                }
                 if abs(velocity.y) > abs(velocity.x),
                    !PlayerSurfaceVerticalAdjustmentPolicy.allowsVerticalGestureStart(
                        at: startLocation,
@@ -1465,6 +1500,11 @@ struct BiliPlayerUIKitSurfaceGestureOverlay: UIViewRepresentable {
             if gestureRecognizer === panGesture, let view = gestureRecognizer.view {
                 let velocity = panGesture.velocity(in: view)
                 let startLocation = panTouchBeganLocation ?? panGesture.location(in: view)
+                if PlayerLandscapeBottomGesturePolicy.reservesStart(
+                    at: startLocation, in: view, fullscreen: parent.isFullscreenActive) {
+                    panTouchBeganLocation = nil
+                    return false
+                }
                 if abs(velocity.y) > abs(velocity.x),
                    !PlayerSurfaceVerticalAdjustmentPolicy.allowsVerticalGestureStart(
                        at: startLocation,
