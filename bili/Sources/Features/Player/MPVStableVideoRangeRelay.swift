@@ -624,6 +624,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
 
     struct HLSRemoteDisallowedRedirectError: Error, Equatable, Sendable {
         let statusCode: Int
+        var targetHostLabel: String? = nil
     }
 
     private func recordStartSummaryIfNeeded(
@@ -704,6 +705,30 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         return (clean + pcdn).first
     }
 
+    /// A narrowly scoped shortcut for a completed, policy-rejected redirect whose
+    /// only remaining unverified direct option is PCDN/MCDN. The caller must also
+    /// establish an eligible, declared clean alternative of the same quality.
+    static let redirectMCDNTrapReason = "disallowedRedirectMCDNOnlyCleanAlternative"
+    static func shouldSkipRedirectMCDNTrap(
+        primaryURL: URL, directURL: URL, approvedURLs: [URL],
+        evidence: [URL: RelayStartCandidateEvidence], excludedURLs: Set<URL>,
+        isAutomaticSelection: Bool, hasSameQualityCleanAlternative: Bool
+    ) -> Bool {
+        guard isAutomaticSelection, hasSameQualityCleanAlternative,
+              let rejected = evidence[primaryURL],
+              rejected.disposition == .confirmedUnplayable, rejected.reason == "disallowedRedirect",
+              rejected.statusCode.map({ [301, 302, 303, 307, 308].contains($0) }) == true,
+              directURL.isPCDNOrMCDNURL, approvedURLs.contains(directURL),
+              evidence[directURL]?.disposition != .confirmedPlayable,
+              evidence[directURL]?.disposition != .validatorIncompatible,
+              evidence[directURL]?.disposition != .confirmedUnplayable,
+              !excludedURLs.contains(directURL) else { return false }
+        return !approvedURLs.contains { url in
+            url != primaryURL && !url.isPCDNOrMCDNURL && !excludedURLs.contains(url)
+                && evidence[url]?.disposition != .confirmedUnplayable
+        }
+    }
+
     /// Only this listener's unguessable path and actual port can be passed to a renderer.
     /// Do not accept an arbitrary http://127.0.0.1 address from a media payload.
     func authorizesLocalPlaybackURL(_ url:URL)->Bool{
@@ -781,8 +806,11 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         url: URL,
         disposition: RelayURLProbeDisposition,
         reason: String,
-        statusCode: Int?
+        statusCode: Int?, error: Error? = nil
     ) {
+        if let redirect = error as? HLSRemoteDisallowedRedirectError {
+            Self.emitLog(metricsID: metricsID, message: "relayPolicyReject kind=disallowedRedirect status=\(redirect.statusCode) source=\(Self.strictCDNHostLabel(for: url.host)) target=\(redirect.targetHostLabel ?? "unknown")")
+        }
         let entry = RelayStartCandidateEvidence(
             url: url, disposition: disposition, reason: reason, statusCode: statusCode)
         stateLock.withLock { $0.candidateEvidence[url] = entry }
@@ -1386,7 +1414,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             let primaryClass = Self.classifyProbeError(error, isDeterministicIdentity: isDeterministicIdentity)
             recordCandidateEvidence(
                 url: primaryURL, disposition: primaryClass.disposition,
-                reason: primaryClass.reason, statusCode: primaryClass.statusCode)
+                reason: primaryClass.reason, statusCode: primaryClass.statusCode, error: error)
             if isDeterministicIdentity {
                 stateLock.withLock { $0.telemetry.validatorRejects += 1 }
             }
@@ -1429,7 +1457,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                     backupURLErrorCode = Self.redactedURLErrorCode(for: backupError)
                     recordCandidateEvidence(
                         url: backupURL, disposition: backupClass.disposition,
-                        reason: backupClass.reason, statusCode: backupClass.statusCode)
+                        reason: backupClass.reason, statusCode: backupClass.statusCode, error: backupError)
                     if !backupDeterministic, let leg = transport.probeLeg(url: backupURL, requiresDelivery: false) {
                         recordRouteHealth(leg, .upstreamError(backupError), isStartup: true)
                     }
@@ -1479,7 +1507,9 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
                Self.isDisallowedRedirectResponse(http, requestURL: url)
             {
                 return .failure(
-                    error: HLSRemoteDisallowedRedirectError(statusCode: http.statusCode),
+                    error: HLSRemoteDisallowedRedirectError(statusCode: http.statusCode,
+                        targetHostLabel: Self.strictCDNHostLabel(for: http.value(forHTTPHeaderField: "Location")
+                            .flatMap { URL(string: $0, relativeTo: http.url ?? url)?.absoluteURL.host })),
                     isDeterministicIdentity: false)
             }
             let validated = try HLSRemoteObjectIdentityValidator.validateStrict(

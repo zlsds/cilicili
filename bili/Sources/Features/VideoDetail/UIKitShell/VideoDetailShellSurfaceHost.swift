@@ -5729,11 +5729,6 @@ extension VideoDetailShellSurfaceHost: PortraitFeedPagingPresenting {
 
 // MARK: - Fullscreen supplemental shelf (one immutable video viewport, independent cards)
 
-private enum VideoDetailFullscreenShelfSection: String, CaseIterable, Identifiable {
-    case info = "简介", watching = "继续观看", chapters = "章节", episodes = "选集"
-    var id: String { rawValue }
-}
-
 private struct VideoDetailFullscreenShelf: View {
     let detail: VideoItem
     let selectedCID: Int?
@@ -5782,134 +5777,28 @@ private struct VideoDetailFullscreenShelf: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                GlassEffectContainer(spacing: 8) {
-                    HStack(spacing: 8) {
-                        if showsCards && selection != nil {
-                            Button(action: onClose) {
-                                Image(systemName: "chevron.down").font(.system(size: 14, weight: .semibold))
-                                    .frame(width: 36, height: 36)
-                                    .contentShape(Circle().inset(by: -4))
-                            }.buttonStyle(.plain).biliLiquidGlassForeground(shadowOpacity: 0.40)
-                                .biliPlayerLegibleClearGlass(interactive: true, in: Circle())
-                                .accessibilityLabel("收起视频分节").accessibilityIdentifier("ui.player.shelf.close")
-                        }
-                        ForEach(availableSections) { section in
-                            let isSelected = section == selection
-                            let title = section == .chapters ? (currentChapter?.title ?? section.rawValue) : section.rawValue
-                            Button { onSelect(section) } label: {
-                                Text(title).lineLimit(1).fixedSize(horizontal: true, vertical: false).font(.footnote.weight(.medium))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 11).frame(minWidth: 36, minHeight: 36)
-                                    // A selected section gets a stable black surface instead of
-                                    // an extra checkmark or background-dependent translucent tint.
-                                    .background {
-                                        if isSelected { Capsule().fill(Color.black) }
-                                    }
-                                    .contentShape(Capsule().inset(by: -4))
-                            }.buttonStyle(.plain).biliLiquidGlassForeground(shadowOpacity: isSelected ? 0 : 0.40)
-                                .biliPlayerLegibleClearGlass(interactive: true, in: Capsule(), isEnabled: !isSelected)
-                                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-                                .accessibilityLabel(section == .chapters ? "查看章节，\(title)" : title)
-                                .accessibilityIdentifier(section == .chapters ? "ui.player.chapters.show"
-                                    : "ui.player.shelf." + section.rawValue)
-                        }
-                    }
-                }
-            }
-            .scrollClipDisabled()
-            // Keep scrolled-off labels out of neighboring controls; only the press halo
-            // gets a little extra paint space, without expanding the scroll hit region.
-            .clipShape(Rectangle().inset(by: -8))
-            .frame(minHeight: 44)
+            PlayerNativeShelfTabs(availableSections: availableSections, selection: selection,
+                chapterTitle: currentChapter?.title, showsCards: showsCards, onSelect: onSelect, onClose: onClose)
             if showsCards, let selection, availableSections.contains(selection) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(alignment: .top, spacing: 12) {
-                        switch selection {
-                        case .info:
-                            if let owner = detail.owner {
-                                staticCard(width: height) {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        CachedRemoteImage(
-                                            url: owner.face.flatMap { raw in
-                                                let normalized = raw.normalizedBiliURL()
-                                                return normalized.isEmpty ? nil : URL(string: normalized)
-                                            },
-                                            targetPixelSize: 160,
-                                            animatesAppearance: false
-                                        ) { image in
-                                            image.resizable().scaledToFill()
-                                        } placeholder: {
-                                            Image(systemName: "person.crop.circle.fill")
-                                                .resizable()
-                                                .scaledToFit()
-                                                .foregroundStyle(.white.opacity(0.85))
-                                        }
-                                        .frame(width: 44, height: 44)
-                                        .clipShape(Circle())
-                                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                                        Text(owner.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                                        Text("UP 主").font(.caption).foregroundStyle(.white.opacity(0.85))
-                                    }
-                                }
-                            }
-                            staticCard(width: height * 2.35) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("简介").font(.caption.weight(.medium)).foregroundStyle(.white.opacity(0.85))
-                                    Text(detail.title).font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
-                                    let trimmedDesc = detail.desc?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                                    Text(trimmedDesc.isEmpty ? "暂无简介" : trimmedDesc)
-                                        .font(.footnote)
-                                        .foregroundStyle(trimmedDesc.isEmpty ? .secondary : .primary)
-                                        .lineLimit(4)
-                                }.frame(maxHeight: .infinity, alignment: .topLeading)
-                            }
-                            if let onComments {
-                                card(width: height, action: onComments) {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Image(systemName: "bubble.left.and.bubble.right")
-                                            .font(.system(size: 27, weight: .medium))
-                                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                        Text((detail.stat?.reply).map { "评论 \($0)" } ?? "评论")
-                                            .font(.subheadline.weight(.semibold)).lineLimit(1)
-                                        Text("退出全屏查看").font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
-                                    }
-                                }.accessibilityIdentifier("ui.player.shelf.comments")
-                            }
-                        case .watching:
-                            ForEach(nextItems) { video in
-                                previewCard(video: video, subtitle: "继续观看") { onRelated(video) }
-                            }
-                        case .chapters:
-                            if let chapterTimeline {
+                PlayerNativeShelfCards(selection: selection, detail: detail, selectedCID: selectedCID,
+                    pages: pages, seasonItems: seasonItems, nextItems: nextItems, height: height, onComments: onComments,
+                    onPage: onPage, onSeasonEpisode: onSeasonEpisode, onRelated: onRelated) {
+                        if let chapterTimeline {
                                 ForEach(chapterTimeline.chapters) { chapter in
                                     chapterCard(chapter, isCurrent: currentChapter?.id == chapter.id)
                                 }
                             }
-                        case .episodes:
-                            if seasonItems.count > 1 {
-                                ForEach(seasonItems) { video in
-                                    previewCard(video: video, subtitle: video.bvid == detail.bvid ? "正在播放" : "合集") {
-                                        onSeasonEpisode(video)
-                                    }
-                                }
-                            }
-                            if pages.count > 1 || seasonItems.count <= 1 {
-                                ForEach(pages) { page in
-                                    card(width: height * 1.45, action: { onPage(page) }) {
-                                        VStack(alignment: .leading, spacing: 5) {
-                                            Image(systemName: "play.rectangle").font(.system(size: 28))
-                                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                            Text(page.part ?? "P\(page.page ?? 1)").font(.subheadline.weight(.medium)).lineLimit(1)
-                                            Text(page.cid == selectedCID ? "正在播放" : BiliFormatters.duration(page.duration ?? 0))
-                                                .font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
-                                        }
-                                    }.accessibilityIdentifier("ui.player.shelf.page.\(page.cid)")
-                                }
-                            }
+                    } artwork: { raw, avatar in
+                        CachedRemoteImage(url: raw.flatMap { value in
+                            let normalized = value.normalizedBiliURL()
+                            return normalized.isEmpty ? nil : URL(string: normalized)
+                        }, targetPixelSize: avatar ? 160 : 320, animatesAppearance: false) { image in
+                            image.resizable().scaledToFill()
+                        } placeholder: {
+                            if avatar { Image(systemName: "person.crop.circle.fill").resizable().scaledToFit().foregroundStyle(.white.opacity(0.85)) }
+                            else { BiliMediaPlaceholder(style: .video) }
                         }
-                    }.frame(height: height).padding(.horizontal, 1)
-                }.frame(height: height).id(selection)
+                    }
             }
         }
         // Independent individual card/capsule surfaces, never a common glass backing.
@@ -5944,12 +5833,6 @@ private struct VideoDetailFullscreenShelf: View {
             .accessibilityIdentifier("ui.player.shelf.chapter.\(chapter.start)")
     }
 
-    private func staticCard<Content: View>(width: CGFloat, @ViewBuilder content: () -> Content) -> some View {
-        content().biliLiquidGlassForeground(shadowOpacity: 0.40)
-            .padding(10).frame(width: width, height: height, alignment: .bottomLeading)
-            .biliPlayerLegibleClearGlass(interactive: false,
-                in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
     private func card<Content: View>(width: CGFloat, action: @escaping () -> Void,
                                       @ViewBuilder content: () -> Content) -> some View {
         Button(action: action) {
@@ -5959,21 +5842,7 @@ private struct VideoDetailFullscreenShelf: View {
         }.buttonStyle(.plain).biliPlayerLegibleClearGlass(interactive: true,
             in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
-    private func previewCard(video: VideoItem, subtitle: String, action: @escaping () -> Void) -> some View {
-        card(width: height * 1.50, action: action) {
-            VStack(alignment: .leading, spacing: 5) {
-                CachedRemoteImage(url: video.pic.flatMap { URL(string: $0.normalizedBiliURL()) },
-                    targetPixelSize: 320, animatesAppearance: false) { image in
-                    image.resizable().scaledToFill()
-                } placeholder: {
-                    BiliMediaPlaceholder(style: .video)
-                }.frame(width: height * 1.50 - 20, height: max(28, height - 62))
-                    .clipped().clipShape(RoundedRectangle(cornerRadius: 8))
-                Text(video.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                Text(subtitle).font(.caption).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
-            }
-        }.accessibilityIdentifier("ui.player.shelf.video.\(video.bvid)")
-    }
+
 }
 
 private struct VideoDetailChapterShelfThumbnail: View {

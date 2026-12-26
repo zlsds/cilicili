@@ -19,16 +19,6 @@ enum BiliPlaybackRate: Double, CaseIterable, Identifiable {
     var title: String { rawValue == 1.0 ? "1.0x" : "\(rawValue.formatted(.number.precision(.fractionLength(0...2))))x" }
 }
 
-enum BiliPlayerControlLayout: Equatable {
-    case standard
-    case live
-    case livePiliPod
-    var showsProgress: Bool { self == .standard }
-    var showsPlaybackToggle: Bool { self == .standard || self == .livePiliPod }
-    var showsTimeLabel: Bool { self == .standard }
-    var isLive: Bool { self == .live || self == .livePiliPod }
-}
-
 struct BiliPlayerViewConfiguration {
     var presentation: BiliPlayerPresentation = .fullScreen
     var showsNavigationChrome = true

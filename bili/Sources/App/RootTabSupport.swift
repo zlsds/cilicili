@@ -303,13 +303,18 @@ struct RootMineNavigationDestination: View {
     @ObservedObject var libraryStore: LibraryStore
     @ObservedObject var sessionStore: SessionStore
     let api: BiliAPIClient
+    var embedded: Bool = false
     private var managesOwnBottomBar: Bool { route == .history || route == .favorites || route == .watchLater }
     var body: some View {
-        Group { if route.isSettingsRoute { destinationContent.labelStyle(.titleOnly) } else { destinationContent } }
-            .environment(\.isRootTabContent, false)
-            .toolbarVisibility(.visible, for: .navigationBar).frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(uiColor: .systemBackground).ignoresSafeArea())
-            .bottomBarBackButton(isEnabled: !managesOwnBottomBar)
+        let content = Group { if route.isSettingsRoute { destinationContent.labelStyle(.titleOnly) } else { destinationContent } }
+            .environment(\.isRootTabContent, false).frame(maxWidth: .infinity, maxHeight: .infinity)
+        if embedded {
+            content.background(Color(uiColor: .systemBackground))
+        } else {
+            content.toolbarVisibility(.visible, for: .navigationBar)
+                .background(Color(uiColor: .systemBackground).ignoresSafeArea())
+                .bottomBarBackButton(isEnabled: !managesOwnBottomBar)
+        }
     }
     @ViewBuilder private var destinationContent: some View {
         switch route {

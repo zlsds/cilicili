@@ -13,6 +13,8 @@ struct MineView: View {
     let hasBackButton: Bool
     let onOpenRoute: (MineOverlayRoute) -> Void
     @State private var loginSheet: LoginSheet?
+    @State private var selectedWideRoute: MineOverlayRoute?
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @StateObject private var titleState = FeedChromeTitleState()
     @State private var loadedMainAccountCredentialVersion: Int?
     @State private var loadedHistoryAccountCredentialVersion: Int?
@@ -20,7 +22,33 @@ struct MineView: View {
     var body: some View {
         Group {
             if let viewModel = holder.viewModel, let accountMessageViewModel = holder.accountMessageViewModel {
-                content(viewModel, accountMessageViewModel: accountMessageViewModel)
+                if UIDevice.current.userInterfaceIdiom == .pad && horizontalSizeClass == .regular {
+                    GeometryReader { proxy in
+                        if proxy.size.width >= 780 {
+                            HStack(spacing: 0) {
+                                content(viewModel, accountMessageViewModel: accountMessageViewModel,
+                                    routeAction: { selectedWideRoute = $0 })
+                                    .frame(width: min(350, proxy.size.width * 0.40))
+                                Divider()
+                                if let route = selectedWideRoute {
+                                    VStack(spacing: 0) {
+                                        Text(route.navigationDisplayTitle).font(.headline)
+                                            .frame(maxWidth: .infinity, alignment: .leading).padding()
+                                        RootMineNavigationDestination(route: route, holder: holder, libraryStore: dependencies.libraryStore,
+                                            sessionStore: sessionStore, api: dependencies.api, embedded: true)
+                                    }.id(route)
+                                } else {
+                                    ContentUnavailableView("请选择项目", systemImage: "sidebar.right")
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                }
+                            }
+                        } else {
+                            content(viewModel, accountMessageViewModel: accountMessageViewModel)
+                        }
+                    }
+                } else {
+                    content(viewModel, accountMessageViewModel: accountMessageViewModel)
+                }
             } else {
                 ProgressView().task {
                     holder.configure(
@@ -49,12 +77,13 @@ struct MineView: View {
         }
     }
     @ViewBuilder private func content(
-        _ viewModel: MineViewModel, accountMessageViewModel: AccountMessageCenterViewModel
+        _ viewModel: MineViewModel, accountMessageViewModel: AccountMessageCenterViewModel,
+        routeAction: ((MineOverlayRoute) -> Void)? = nil
     ) -> some View {
         MineContentView(
             viewModel: viewModel, accountMessageViewModel: accountMessageViewModel, sessionStore: sessionStore,
             libraryStore: dependencies.libraryStore, onQRCodeLogin: { loginSheet = .qrCode },
-            onSMSLogin: { loginSheet = .sms }, onWebLogin: { loginSheet = .web }, onOpenRoute: onOpenRoute,
+            onSMSLogin: { loginSheet = .sms }, onWebLogin: { loginSheet = .web }, onOpenRoute: routeAction ?? onOpenRoute,
             searchText: $searchText, isSearchFocused: isSearchFocused, titleState: titleState
         ).task(
             id: MineAccountRefreshTaskID(
@@ -751,16 +780,18 @@ private struct MineAccountLibrarySection: View {
     let isLoggedIn: Bool
     let onOpenRoute: (MineOverlayRoute) -> Void
     var body: some View {
-        Section("账号内容") {
-            if isLoggedIn {
-                row(
-                    .accountMessages, title: "账号消息", icon: "bell.badge",
-                    badge: accountMessageViewModel.totalUnreadBadgeText, color: .red)
-            }
-            row(.history, title: "观看记录", icon: "clock.arrow.circlepath", color: .teal)
-            row(.favorites, title: "账号收藏", icon: "star.fill", color: .orange)
-            row(.watchLater, title: "稍后再看", icon: "clock.badge.checkmark", color: .indigo)
-            row(.offlineCaches, title: "离线缓存", icon: "arrow.down.circle.fill", color: .purple)
+        CiliAccountSections(showsMessages: isLoggedIn) { entry in
+            row(route(for: entry), title: entry.title, icon: entry.symbol,
+                badge: entry == .accountMessages ? accountMessageViewModel.totalUnreadBadgeText : nil, color: entry.color)
+        }
+    }
+    private func route(for entry: CiliAccountDestination) -> MineOverlayRoute {
+        switch entry {
+        case .accountMessages: .accountMessages
+        case .history: .history
+        case .favorites: .favorites
+        case .watchLater: .watchLater
+        case .offlineCaches: .offlineCaches
         }
     }
     private func row(_ route: MineOverlayRoute, title: String, icon: String, badge: String? = nil, color: Color)

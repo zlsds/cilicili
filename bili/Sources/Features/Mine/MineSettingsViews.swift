@@ -2,29 +2,6 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-struct SettingsRowIconBadge: View {
-    nonisolated static let sideLength: CGFloat = 28
-    nonisolated static let cornerRadius: CGFloat = 7
-    nonisolated static let symbolPointSize: CGFloat = 14
-    nonisolated static let backgroundOpacity: Double = 0.13
-    nonisolated static let titleSpacing: CGFloat = 13
-
-    let systemImage: String
-    let color: Color
-
-    var body: some View {
-        Image(systemName: systemImage)
-            .font(.system(size: Self.symbolPointSize, weight: .semibold))
-            .foregroundStyle(color)
-            .frame(width: Self.sideLength, height: Self.sideLength)
-            .background(
-                color.opacity(Self.backgroundOpacity),
-                in: RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
-            )
-            .accessibilityHidden(true)
-    }
-}
-
 struct SettingsNavigationRow: View {
     @Environment(\.appThemeTintColor) private var appTintColor
     let title: String
@@ -272,10 +249,8 @@ struct MineDisplaySettingsSection: View {
     @ObservedObject var libraryStore: LibraryStore
     var body: some View {
         Section("外观与主题") {
-            MineSettingsMenuPicker(
-                "外观", get: { libraryStore.appearanceMode }, set: { libraryStore.setAppearanceMode($0) }
-            ) { ForEach(AppAppearanceMode.allCases) { mode in Text(mode.title).tag(mode) } }.tint(
-                libraryStore.appTintColor)
+            CiliAppearancePicker(appearance: Binding(get: { libraryStore.appearanceMode },
+                set: { libraryStore.setAppearanceMode($0) })).tint(libraryStore.appTintColor)
             MineSettingsMenuPicker(
                 "界面材质",
                 info: libraryStore.liquidGlassStylePreference.detail,

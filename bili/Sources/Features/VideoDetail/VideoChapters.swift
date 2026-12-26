@@ -64,42 +64,6 @@ nonisolated struct VideoChapterTimeline: Sendable {
     }
 }
 
-extension EnvironmentValues {
-    @Entry var playerChapterStops: [Double] = []
-}
-
-/// Overlays only; the original continuous slider owns every gesture and all scrub math.
-struct PlayerChapterMarks: View {
-    let stops: [Double]
-    var isHairline = false
-    var usesMonochromeHighContrast = false
-    var body: some View {
-        if !stops.isEmpty {
-            GeometryReader { proxy in
-                let lines = Path { path in
-                    var previous: CGFloat = 0
-                    for stop in stops {
-                        let x = proxy.size.width * CGFloat(stop)
-                        guard x - previous >= 4, proxy.size.width - x >= 4 else { continue }
-                        path.move(to: CGPoint(x: x, y: 0))
-                        path.addLine(to: CGPoint(x: x, y: proxy.size.height))
-                        previous = x
-                    }
-                }
-                if isHairline && usesMonochromeHighContrast {
-                    lines.stroke(.white.opacity(0.58), lineWidth: 2.5)
-                    lines.stroke(.black.opacity(0.84), lineWidth: 1.5)
-                } else if isHairline {
-                    lines.stroke(.white.opacity(0.85), lineWidth: 1.5)
-                } else {
-                    lines.stroke(.white.opacity(0.55), lineWidth: 3)
-                    lines.stroke(.black.opacity(0.84), lineWidth: 2)
-                }
-            }.allowsHitTesting(false).accessibilityHidden(true)
-        }
-    }
-}
-
 nonisolated struct VideoChapterSplitLayout: Equatable {
     let canvasSize: CGSize
     let playerWidth, panelWidth: CGFloat

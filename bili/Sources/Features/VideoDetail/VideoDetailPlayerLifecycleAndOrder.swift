@@ -651,6 +651,9 @@ extension VideoDetailViewModel {
                         guard let libraryStore else { return "" }
                         return "\(libraryStore.currentPlaybackCDNProbeContextKey)|\(libraryStore.currentPlaybackCDNProbeAccountScope)|\(libraryStore.currentPlaybackCDNProbeSettingsConfigToken)"
                     })
+                mpvEngine.configureRedirectTrapCleanAlternative { [weak self] in
+                    self?.cleanRedirectTrapAlternative(excluding: variant) != nil
+                }
                 mpvEngine.configureFailedVideoAttemptChain(
                     key: failedVideoChainKey,
                     seededFailedURLs: seededFailedVideoURLs)
@@ -664,6 +667,9 @@ extension VideoDetailViewModel {
                         guard let libraryStore else { return "" }
                         return "\(libraryStore.currentPlaybackCDNProbeContextKey)|\(libraryStore.currentPlaybackCDNProbeAccountScope)|\(libraryStore.currentPlaybackCDNProbeSettingsConfigToken)"
                     })
+                engine.configureRedirectTrapCleanAlternative { [weak self] in
+                    self?.cleanRedirectTrapAlternative(excluding: variant) != nil
+                }
                 engine.configureFailedVideoAttemptChain(
                     key: failedVideoChainKey,
                     seededFailedURLs: seededFailedVideoURLs)

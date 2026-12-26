@@ -904,7 +904,6 @@ nonisolated enum DynamicJSONValue: Codable, Hashable, Sendable {
             }
         }
     }
-    #if os(iOS)
     var accountVideoEntries: [AccountVideoEntry] {
         switch self {
         case .array(let values): return values.compactMap(\.accountVideoEntry)
@@ -917,14 +916,12 @@ nonisolated enum DynamicJSONValue: Codable, Hashable, Sendable {
         case .string, .number, .bool, .null: return []
         }
     }
-    #endif
     var intValueForDynamicParsing: Int? { intValue }
     var textValueForDynamicParsing: String? { textValue }
     var objectValueForDynamicParsing: [String: DynamicJSONValue]? { objectValue }
     private var dynamicVideoArchiveCandidate: DynamicArchive? {
         objectValue.flatMap(DynamicArchive.init(fallbackObject:))
     }
-    #if os(iOS)
     private var accountVideoEntry: AccountVideoEntry? {
         guard case .object(let object) = self else { return nil }
         let history = object["history"]?.objectValue
@@ -981,7 +978,6 @@ nonisolated enum DynamicJSONValue: Codable, Hashable, Sendable {
             prefersPGCPlaceholder: prefersPGCPlaceholder, historyBusiness: historyBusiness, historyOID: historyOID,
             historyBadge: historyBadge, historyRawKID: historyRawKID)
     }
-    #endif
     private func imageItem(from object: [String: DynamicJSONValue]) -> DynamicImageItem? {
         guard let url = object.firstText("src", "url", "img_src", "raw_url", "image_url", "cover", "cover_url", "pic",
             "thumb", "thumbnail", "gif_url", "gifUrl", "animated_url", "animatedUrl")?.emptyToNil

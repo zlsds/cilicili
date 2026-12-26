@@ -147,7 +147,7 @@ struct PlayerNativeGlassIconButton: View {
 
 
 #if os(macOS)
-private extension View {
+extension View {
     func biliPlayerCompactGlassCircle(metrics: PlayerNativeControlMetrics) -> some View {
         modifier(SharedMacPlayerGlassCircle(metrics: metrics))
     }

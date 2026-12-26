@@ -3206,6 +3206,10 @@ nonisolated struct MPVStartupMilestones {
     private var cachedHwdecCurrent: String?
     private var lastAudioRouteSignature: String?
     private var declaredAutoVideoPlan: MPVDeclaredAutoRoutePlan?
+    private var redirectTrapCleanAlternativeProvider: (() -> Bool)?
+    func configureRedirectTrapCleanAlternative(_ provider: @escaping () -> Bool) {
+        redirectTrapCleanAlternativeProvider = provider
+    }
     private var liveFailedAudioProbeHostsProvider: (() -> Set<String>)?
     private var liveAudioProbeContextTokenProvider: (() -> String)?
 
@@ -4233,6 +4237,25 @@ nonisolated struct MPVStartupMilestones {
                             excludedURLs: confirmedFailedDirectVideoURLs,
                             isAutomaticSelection: true)
                         {
+                            // Probe evidence is current and exact; never drop a usable clean URL or an already verified MCDN.
+                            if MPVStableVideoRangeRelay.shouldSkipRedirectMCDNTrap(
+                                primaryURL: primaryURL, directURL: alternateURL, approvedURLs: approvedOrder,
+                                evidence: evidence, excludedURLs: confirmedFailedDirectVideoURLs,
+                                isAutomaticSelection: source.usesAutomaticCDNSelection,
+                                hasSameQualityCleanAlternative: true), redirectTrapCleanAlternativeProvider?() == true
+                            {
+                                let message = "当前首选线路重定向不符合播放策略，尝试同清晰度其他编码"
+                                hasFailedCurrentMedia = true
+                                lastErrorMessage = message
+                                lastPlaybackFailureReason = HLSBridgeFailureReason(
+                                    layer: .remoteRange, category: .openFailureUnknownTrack,
+                                    statusCode: evidence[primaryURL]?.statusCode, urlHost: nil, rangeDescription: nil,
+                                    underlyingDescription: MPVStableVideoRangeRelay.redirectMCDNTrapReason)
+                                PlayerMetricsLog.record(.manifestStage, metricsID: source.metricsID, title: source.title,
+                                    message: "relayDirectSkipTrap reason=disallowedRedirect mcdn=unverified decision=sameQualityCleanAlternate failedCount=\(failedURLs.count)")
+                                publishPlaybackState(.failed(message))
+                                throw PlayerEngineError.unsupportedMedia
+                            }
                             resolvedPrimaryURLString = alternateURL.absoluteString
                             attemptedDirectVideoURL = alternateURL
                             let fromHost = MPVDeclaredAutoRoutePlan.hostOnlyLabel(primaryURL.host)

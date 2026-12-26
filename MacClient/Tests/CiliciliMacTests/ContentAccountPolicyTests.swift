@@ -2,6 +2,39 @@ import XCTest
 @testable import CiliciliMac
 
 final class ContentAccountPolicyTests: XCTestCase {
+    func testSharedAccountLibraryPayloadsAndCursor() throws {
+        let historyJSON = #"{"list":[{"title":"样本","history":{"bvid":"BV17x411w7KC","oid":1024,"cid":55,"business":"archive"},"duration":120,"progress":22,"view_at":1700000000}],"cursor":{"max":1024,"view_at":1700000000}}"#
+        let data = try JSONDecoder.bili.decode(DynamicJSONValue.self, from: Data(historyJSON.utf8))
+        let page = SharedAccountLibraryRequests.historyPage(payload: data, cursor: nil)
+        XCTAssertEqual(page.entries.first?.bvid, "BV17x411w7KC")
+        XCTAssertEqual(page.entries.first?.cid, 55)
+        XCTAssertEqual(page.entries.first?.resumeTime, 22)
+        XCTAssertEqual(page.nextHistoryCursor, AccountHistoryCursor(max: 1024, viewAt: 1700000000))
+        XCTAssertTrue(page.hasMore)
+        XCTAssertFalse(SharedAccountLibraryRequests.historyPage(payload: data, cursor: page.nextHistoryCursor).hasMore)
+        XCTAssertEqual(SharedAccountLibraryRequests.historyQuery(cursor: page.nextHistoryCursor, pageSize: 20)["max"], "1024")
+        let folderJSON = #"{"medias":[{"bvid":"BV17x411w7KC","title":"收藏","id":1024,"duration":120}]}"#
+        let folder = try JSONDecoder.bili.decode(DynamicJSONValue.self, from: Data(folderJSON.utf8))
+        XCTAssertEqual(folder.accountVideoEntries.first?.title, "收藏")
+        XCTAssertEqual(SharedAccountLibraryRequests.folderQuery(folderID: 9, page: 2, pageSize: 20)["media_id"], "9")
+        XCTAssertEqual(SharedAccountLibraryRequests.folderQuery(folderID: 9, page: 2, pageSize: 20)["pn"], "2")
+    }
+
+    @MainActor func testMacHistoryIncognitoBlocksExistingWriteLease() throws {
+        let account = try makeTwoAccounts()
+        let catalog = DesktopCatalog(account: account)
+        let suite = "CiliciliMacTests.Privacy.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let history = MacLocalHistory(catalog: catalog, defaults: defaults)
+        let scope = try XCTUnwrap(history.writeScope)
+        let movie = Movie(bvid: "BV17x411w7KC", title: "样本", pic: nil, owner: nil)
+        defaults.set(true, forKey: CiliPrivacyStorage.incognito)
+        XCTAssertNil(history.writeScope)
+        XCTAssertFalse(history.record(movie: movie, cid: 55, playbackID: UUID(), scope: scope))
+        XCTAssertTrue(history.entries.isEmpty)
+    }
+
     @MainActor func testV3HistoryUsesItsOriginalOwnerWhenRolesChange() throws {
         let account = try makeTwoAccounts()
         let catalog = DesktopCatalog(account: account)

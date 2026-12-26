@@ -14,6 +14,7 @@ import Foundation
     }
 
     var writeScope: BiliRequestAccountScope? {
+        guard !defaults.bool(forKey: CiliPrivacyStorage.incognito) else { return nil }
         let scope = catalog.requestScope(.historyWrite)
         let auth = scope.credential
         guard auth.isPurposeEnabled, auth.isLoggedIn, let mid = auth.accountMID, mid > 0 else { return nil }

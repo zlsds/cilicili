@@ -585,6 +585,42 @@ extension VideoDetailViewModel {
                 libraryStore.effectivePlaybackCDNPreference.cacheKey, String(libraryStore.prefersBackupAudioURL),
             ].joined(separator: "|"))
     }
+    /// Only an actually advertised, hardware-compatible same-quality alternative,
+    /// selected by the existing codec preference planner with the original audio track.
+    func cleanRedirectTrapAlternative(excluding failed: PlayVariant) -> PlayVariant? {
+        guard libraryStore.playbackEnginePreference == .mpv,
+              libraryStore.playbackCDNPreference == .automatic,
+              playbackContentMode == .video, failed.dynamicRange == .sdr,
+              selectedPlayVariant?.id == failed.id,
+              failed.videoURL?.isFileURL == false, failed.audioURL != nil,
+              !isPlaybackInvalidatedForNavigation, !hasPendingNavigationInterruption,
+              !playURLState.isLoading, hasCurrentRecoveryOwner,
+              VideoDetailPlaybackRecoveryCoordinator.canReuseDeclaredRouteForContext(
+                capturedScope: currentPlayURLContextScope, currentScope: currentPlaybackSourceContextScope()),
+              let fallback = HLSVideoRenditionPlanner.codecFallbackVariant(
+                startupVariant: failed, playURLData: currentPlayURLData, cdnPreference: .automatic,
+                codecPreference: libraryStore.videoCodecPreference, allowsHDRStartupFallback: false,
+                declaredAutoHint: libraryStore.automaticPlaybackCDNHostHint(),
+                liveFailedHosts: libraryStore.liveFailedRealProbeHosts(),
+                liveHealthyUPOSRescueHosts: libraryStore.liveHealthyUPOSRescueHosts()),
+              fallback.id != failed.id, !failedPlayVariantIDs.contains(fallback.id),
+              fallback.quality == failed.quality, fallback.dynamicRange == failed.dynamicRange,
+              fallback.audioURL == failed.audioURL, fallback.audioStream == failed.audioStream,
+              let url = fallback.videoURL, let stream = fallback.videoStream,
+              !url.isPCDNOrMCDNURL, DASHAudioRecovery.accepts(url),
+              stream.backupPlayURLs.contains(url) || URL(string: stream.baseURL) == url
+        else { return nil }
+        // Re-evaluate the exact plan used by the next player, not an invented host.
+        let plan = MPVDeclaredAutoRoutePlan.resolve(
+            primary: URL(string: stream.baseURL), backups: stream.backupPlayURLs, requestedPreference: .automatic,
+            hint: libraryStore.automaticPlaybackCDNHostHint(), scope: PlaybackCDNRouteHealthScope.current(),
+            liveFailedHosts: libraryStore.liveFailedRealProbeHosts(),
+            liveHealthyUPOSRescueHosts: libraryStore.liveHealthyUPOSRescueHosts())
+        guard plan.orderedURLs.contains(url),
+              !libraryStore.liveFailedRealProbeHosts().contains(url.host?.lowercased() ?? "") else { return nil }
+        return fallback
+    }
+
     func playbackFallbackVariant(excluding failedVariant: PlayVariant) -> PlayVariant? {
         let usesMPVAutoDeclared = libraryStore.playbackEnginePreference == .mpv
             && libraryStore.playbackCDNPreference == .automatic
@@ -728,7 +764,13 @@ extension VideoDetailViewModel {
             }
             return
         }
-        let fallbackVariant = playbackFallbackVariant(excluding: failedVariant)
+        let routeTrapShortcut = reason?.underlyingDescription == MPVStableVideoRangeRelay.redirectMCDNTrapReason
+        let fallbackVariant = routeTrapShortcut
+            ? cleanRedirectTrapAlternative(excluding: failedVariant)
+            : playbackFallbackVariant(excluding: failedVariant)
+        // A disappeared/stale alternative is handled by the existing coordinator
+        // (including duplicate/navigation/scope fences and bounded PlayURL refresh).
+        // Do not substitute a lower-quality fallback for this shortcut.
         let decision = playbackRecoveryCoordinator.receiveFailure(
             VideoDetailPlaybackRecoveryInput(
                 source: source, message: message, reason: reason, failedVariantID: failedVariant.id,

@@ -5,15 +5,7 @@ import Security
 
 private let accountPassportURL = URL(string: "https://passport.bilibili.com")!
 
-nonisolated struct AccountHistoryCursor: Equatable {
-    let max, viewAt: Int
-}
 
-nonisolated struct AccountVideoEntryPage {
-    let entries: [AccountVideoEntry]
-    let hasMore: Bool
-    let nextHistoryCursor: AccountHistoryCursor?
-}
 
 nonisolated struct LibraryManagementContext: Sendable {
     let purpose: BiliAccountPurpose
@@ -716,7 +708,7 @@ extension BiliAPIClient {
     func fetchSpaceFavoriteFolders(mid: Int, snapshot: RequestSnapshot) async throws -> UploaderSpaceFavoriteGroup {
         let cookie = try await spaceLibraryCookie(mid: mid, snapshot: snapshot)
         let response: BiliResponse<UploaderSpaceFavoriteList> = try await get(
-            base: baseURL, path: "/x/v3/fav/folder/created/list-all", query: ["up_mid": String(mid), "type": "2"],
+            base: baseURL, path: SharedAccountLibraryRequests.foldersPath, query: ["up_mid": String(mid), "type": "2"],
             referer: "https://space.bilibili.com/\(mid)/favlist", userAgent: Self.webUserAgent, cookieHeader: cookie,
             cachePolicy: .reloadIgnoringLocalCacheData)
         try response.checkCode()
@@ -1045,27 +1037,10 @@ extension BiliAPIClient {
         let context = identity ?? requestSnapshot(purpose: .historyRead)
         guard context.isLoggedIn else { throw BiliAPIError.missingSESSDATA }
         let response: BiliResponse<DynamicJSONValue> = try await get(
-            base: baseURL, path: "/x/web-interface/history/cursor", query: [
-                "type": "archive", "ps": String(pageSize), "max": String(cursor?.max ?? 0),
-                "view_at": String(cursor?.viewAt ?? 0), ], cookieHeader: context.cookieHeader)
+            base: baseURL, path: SharedAccountLibraryRequests.historyPath, query: SharedAccountLibraryRequests.historyQuery(cursor: cursor, pageSize: pageSize),
+            cookieHeader: context.cookieHeader)
         try response.checkCode()
-        let entries = response.payload?.accountVideoEntries ?? []
-        let payloadCursor: AccountHistoryCursor? = response.payload?.objectValueForDynamicParsing?["cursor"]?
-            .objectValueForDynamicParsing.flatMap { c in
-                guard let max = c["max"]?.intValueForDynamicParsing,
-                    let viewAt = (c["view_at"] ?? c["viewAt"])?.intValueForDynamicParsing
-                else { return nil }
-                return AccountHistoryCursor(max: max, viewAt: viewAt)
-            }
-        let lastEntryCursor: AccountHistoryCursor? = entries.last.flatMap { last in
-            guard let aid = last.aid, aid > 0 else { return nil }
-            let viewAt = Int(last.savedAt.timeIntervalSince1970)
-            return viewAt > 0 ? AccountHistoryCursor(max: aid, viewAt: viewAt) : nil
-        }
-        let nextCursor = lastEntryCursor ?? payloadCursor
-        let cursorCanAdvance = nextCursor.map { $0 != cursor && $0.viewAt > 0 } ?? false
-        return AccountVideoEntryPage(
-            entries: entries, hasMore: !entries.isEmpty && cursorCanAdvance, nextHistoryCursor: nextCursor)
+        return SharedAccountLibraryRequests.historyPage(payload: response.payload, cursor: cursor)
     }
     nonisolated func cloudHistoryReadRequest() -> CloudHistoryReadRequest? {
         let settings = libraryStore.threadSafeRequestSettings()
@@ -1093,7 +1068,7 @@ extension BiliAPIClient {
         let snapshot = await requestSnapshot(purpose: .historyRead)
         guard snapshot.isLoggedIn else { throw BiliAPIError.missingSESSDATA }
         let response: BiliResponse<DynamicJSONValue> = try await get(
-            base: baseURL, path: "/x/v2/history/toview", query: [:], cookieHeader: snapshot.cookieHeader,
+            base: baseURL, path: SharedAccountLibraryRequests.watchLaterPath, query: [:], cookieHeader: snapshot.cookieHeader,
             cachePolicy: .reloadIgnoringLocalCacheData)
         try response.checkCode()
         let entries = response.payload?.accountVideoEntries ?? []
@@ -1118,7 +1093,7 @@ extension BiliAPIClient {
         } else {
             guard let userMID = context.currentUserMID, userMID > 0 else { throw BiliAPIError.missingPayload }
             let response: BiliResponse<FavoriteFolderListData> = try await get(
-                base: baseURL, path: "/x/v3/fav/folder/created/list-all",
+                base: baseURL, path: SharedAccountLibraryRequests.foldersPath,
                 query: ["up_mid": String(userMID), "type": "2"], cookieHeader: context.cookieHeader)
             try response.checkCode()
             folders = response.payload?.list ?? []
@@ -1129,7 +1104,7 @@ extension BiliAPIClient {
         for folder in folders where folder.id > 0 && entries.count < pageSize {
             do {
                 let response: BiliResponse<DynamicJSONValue> = try await get(
-                    base: baseURL, path: "/x/v3/fav/resource/list",
+                    base: baseURL, path: SharedAccountLibraryRequests.folderPath,
                     query: Self.favoriteResourceListQuery(folderID: folder.id, page: page, pageSize: pageSize),
                     cookieHeader: context.cookieHeader)
                 try response.checkCode()
@@ -1159,7 +1134,7 @@ extension BiliAPIClient {
             cookieHeader = context.cookieHeader
         }
         let response: BiliResponse<DynamicJSONValue> = try await get(
-            base: baseURL, path: "/x/v3/fav/resource/list",
+            base: baseURL, path: SharedAccountLibraryRequests.folderPath,
             query: Self.favoriteResourceListQuery(folderID: folderID, page: page, pageSize: pageSize),
             cookieHeader: cookieHeader)
         try response.checkCode()
@@ -1180,8 +1155,7 @@ extension BiliAPIClient {
             hasMore: Self.hasMoreFlag(in: response.payload) ?? (entries.count >= pageSize), nextHistoryCursor: nil)
     }
     private static func favoriteResourceListQuery(folderID: Int, page: Int, pageSize: Int) -> [String: String] {
-        ["media_id": String(folderID), "pn": String(page), "ps": String(pageSize), "keyword": "", "order": "mtime",
-            "type": "0", "tid": "0", "platform": "web"]
+        SharedAccountLibraryRequests.folderQuery(folderID: folderID, page: page, pageSize: pageSize)
     }
     private static func hasMoreFlag(in payload: DynamicJSONValue?) -> Bool? {
         guard let object = payload?.objectValueForDynamicParsing else { return nil }

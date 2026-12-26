@@ -101,8 +101,7 @@ struct CiliSettingsEntryLabel: View {
     var subtitle: String?
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            Image(systemName: entry.symbol).foregroundStyle(entry.color)
-                .frame(width: 24).accessibilityHidden(true)
+            SettingsRowIconBadge(systemImage: entry.symbol, color: entry.color)
             VStack(alignment: .leading, spacing: 4) {
                 Text(entry.title).font(.body.weight(.medium))
                 if let subtitle, !subtitle.isEmpty {
@@ -111,5 +110,107 @@ struct CiliSettingsEntryLabel: View {
                 }
             }
         }.padding(.vertical, 4).accessibilityElement(children: .combine)
+    }
+}
+
+enum AppAppearanceMode: String, CaseIterable, Identifiable {
+    nonisolated static let storageKey = "cc.bili.appearance.mode.v1"
+    case system, light, dark
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .system: "跟随系统"
+        case .light: "浅色"
+        case .dark: "深色"
+        }
+    }
+    var preferredColorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+}
+
+enum CiliPrivacyStorage {
+    static let incognito = "cc.bili.privacy.incognitoModeEnabled.v1"
+}
+
+enum CiliAccountDestination: String, CaseIterable, Identifiable {
+    case accountMessages, history, favorites, watchLater, offlineCaches
+    var id: Self { self }
+    var title: String { switch self {
+        case .accountMessages: "账号消息"
+        case .history: "观看记录"
+        case .favorites: "账号收藏"
+        case .watchLater: "稍后再看"
+        case .offlineCaches: "离线缓存"
+    } }
+    var symbol: String { switch self {
+        case .accountMessages: "bell.badge"
+        case .history: "clock.arrow.circlepath"
+        case .favorites: "star.fill"
+        case .watchLater: "clock.badge.checkmark"
+        case .offlineCaches: "arrow.down.circle.fill"
+    } }
+    var color: Color { switch self {
+        case .accountMessages: .red
+        case .history: .teal
+        case .favorites: .orange
+        case .watchLater: .indigo
+        case .offlineCaches: .purple
+    } }
+}
+struct CiliAccountSections<Row: View>: View {
+    var showsMessages: Bool
+    @ViewBuilder let row: (CiliAccountDestination) -> Row
+    var body: some View {
+        Section("账号内容") {
+            ForEach(CiliAccountDestination.allCases.filter { showsMessages || $0 != .accountMessages }) { entry in row(entry) }
+        }
+    }
+}
+
+struct SettingsRowIconBadge: View {
+    nonisolated static let sideLength: CGFloat = 28
+    nonisolated static let cornerRadius: CGFloat = 7
+    nonisolated static let symbolPointSize: CGFloat = 14
+    nonisolated static let backgroundOpacity: Double = 0.13
+    nonisolated static let titleSpacing: CGFloat = 13
+
+    let systemImage: String
+    let color: Color
+
+    var body: some View {
+        Image(systemName: systemImage)
+            .font(.system(size: Self.symbolPointSize, weight: .semibold))
+            .foregroundStyle(color)
+            .frame(width: Self.sideLength, height: Self.sideLength)
+            .background(
+                color.opacity(Self.backgroundOpacity),
+                in: RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+            )
+            .accessibilityHidden(true)
+    }
+}
+
+
+struct CiliAccountEntryLabel: View {
+    let entry: CiliAccountDestination
+    var body: some View {
+        HStack(spacing: SettingsRowIconBadge.titleSpacing) {
+            SettingsRowIconBadge(systemImage: entry.symbol, color: entry.color)
+            Text(entry.title)
+        }.padding(.vertical, 4)
+    }
+}
+
+struct CiliAppearancePicker: View {
+    @Binding var appearance: AppAppearanceMode
+    var body: some View {
+        Picker("外观", selection: $appearance) {
+            ForEach(AppAppearanceMode.allCases) { Text($0.title).tag($0) }
+        }.pickerStyle(.menu)
     }
 }

@@ -624,6 +624,39 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         return response.payload?.like
     }
 
+    func accountHistory(cursor: AccountHistoryCursor?, auth: BiliAccountCredentialSnapshot) async throws -> AccountVideoEntryPage {
+        guard auth.isLoggedIn, auth.isPurposeEnabled else { throw BiliAPIError.missingSESSDATA }
+        let (payload, _) = try await get(SharedAccountLibraryRequests.historyPath,
+            SharedAccountLibraryRequests.historyQuery(cursor: cursor, pageSize: 20), DynamicJSONValue.self,
+            auth: auth, purpose: .historyRead)
+        return SharedAccountLibraryRequests.historyPage(payload: payload, cursor: cursor)
+    }
+    func accountWatchLater(auth: BiliAccountCredentialSnapshot) async throws -> [AccountVideoEntry] {
+        guard auth.isLoggedIn, auth.isPurposeEnabled else { throw BiliAPIError.missingSESSDATA }
+        let (payload, _) = try await get(SharedAccountLibraryRequests.watchLaterPath, [:], DynamicJSONValue.self,
+            auth: auth, purpose: .historyRead)
+        return payload.accountVideoEntries
+    }
+    func accountFavoriteFolders(auth: BiliAccountCredentialSnapshot) async throws -> [FavoriteFolder] {
+        guard auth.isLoggedIn, auth.isPurposeEnabled, let mid = auth.accountMID, mid > 0 else {
+            throw BiliAPIError.missingSESSDATA
+        }
+        let (payload, _) = try await get(SharedAccountLibraryRequests.foldersPath,
+            ["up_mid": String(mid), "type": "2"], FavoriteFolderListData.self, auth: auth, purpose: .interaction)
+        return (payload.list ?? []).filter { $0.id > 0 }
+    }
+    func accountFavoritePage(folder: Int, page: Int, auth: BiliAccountCredentialSnapshot) async throws -> AccountVideoEntryPage {
+        guard auth.isLoggedIn, auth.isPurposeEnabled, folder > 0, page > 0 else { throw BiliAPIError.missingSESSDATA }
+        let (payload, _) = try await get(SharedAccountLibraryRequests.folderPath,
+            SharedAccountLibraryRequests.folderQuery(folderID: folder, page: page, pageSize: 20),
+            DynamicJSONValue.self, auth: auth, purpose: .interaction)
+        let entries = payload.accountVideoEntries
+        let rawMore = payload.objectValueForDynamicParsing?["has_more"]
+        let more = rawMore?.intValueForDynamicParsing.map { $0 != 0 } ??
+            rawMore?.textValueForDynamicParsing.map { $0 == "true" || $0 == "1" } ?? (entries.count >= 20)
+        return .init(entries: entries, hasMore: more && !entries.isEmpty, nextHistoryCursor: nil)
+    }
+
     func favoriteFolders(aid: Int, expectedAuth auth: BiliAccountCredentialSnapshot) async throws -> [FavoriteFolder] {
         guard aid > 0 else { throw CatalogError.rejected }
         guard auth.isLoggedIn else { throw BiliAPIError.missingSESSDATA }

@@ -10,11 +10,6 @@ nonisolated enum LoadingState: Equatable, Hashable {
     }
 }
 
-nonisolated enum LoadingPresentationPolicy {
-    static let minimumIndicatorDelay: Duration = .milliseconds(300)
-    static func shouldPresentIndicator(after elapsed: Duration) -> Bool { elapsed >= minimumIndicatorDelay }
-}
-
 nonisolated enum ContentStateSurfacePolicy {
     static let minimumRetryButtonHeight: CGFloat = 44
 
@@ -61,22 +56,6 @@ struct BiliContentStateSurface<Actions: View>: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(
                 Color(.separator).opacity(highContrast ? 0.36 : 0.12), lineWidth: highContrast ? 1.0 : 0.6)
         }.padding(.horizontal, 18)
-    }
-}
-
-struct DelayedLoadingContent<Content: View>: View {
-    @State private var isVisible = false
-    @ViewBuilder let content: () -> Content
-    var body: some View {
-        ZStack {
-            Color.clear.frame(height: 1).accessibilityHidden(true)
-            if isVisible { content() }
-        }.task {
-            isVisible = false
-            do { try await Task.sleep(for: LoadingPresentationPolicy.minimumIndicatorDelay) } catch { return }
-            guard !Task.isCancelled else { return }
-            isVisible = true
-        }
     }
 }
 

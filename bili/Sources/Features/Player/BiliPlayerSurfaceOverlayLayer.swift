@@ -674,11 +674,6 @@ private struct PlayerOfflineNoticeOverlay: View {
     }
 }
 
-struct PlayerProgressBoundsPreferenceKey: PreferenceKey {
-    static var defaultValue: Anchor<CGRect>? { nil }
-    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) { value = nextValue() ?? value }
-}
-
 extension View {
     func playerOfflineNotice(isBuffering: Bool, isPresented: Bool = true, bottomInset: CGFloat = 0) -> some View {
         overlayPreferenceValue(PlayerProgressBoundsPreferenceKey.self) { progressBounds in
@@ -689,19 +684,6 @@ extension View {
                     PlayerOfflineNoticeOverlay(isBuffering: isBuffering, bottomPadding: bottomPadding)
                 }.allowsHitTesting(false)
             }
-        }
-    }
-}
-
-struct PlayerInlineLoadingIndicator: View {
-    let message: String
-    var body: some View {
-        DelayedLoadingContent {
-            HStack(spacing: 8) {
-                ProgressView().progressViewStyle(.circular).controlSize(.small).tint(.white).accessibilityHidden(true)
-                Text(message).font(.caption2.weight(.semibold))
-            }.biliLiquidGlassForeground(shadowOpacity: 0.24).padding(.horizontal, 12).padding(.vertical, 8)
-                .frame(height: 30).biliPlayerLegibleClearGlass(interactive: false, in: Capsule()).allowsHitTesting(false)
         }
     }
 }

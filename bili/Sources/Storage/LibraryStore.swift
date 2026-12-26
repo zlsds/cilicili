@@ -364,7 +364,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private var watchLaterMembershipCache: WatchLaterMembershipCache?
     private let userDefaults: UserDefaults
     let playbackProgressStorage: PlaybackProgressStorage
-    private static let appearanceModeKey = "cc.bili.appearance.mode.v1"
+    private static let appearanceModeKey = AppAppearanceMode.storageKey
     private static let appIconStyleKey = "cc.bili.appearance.appIconStyle.v1"
     private static let legacyAppIconPreferenceKey = "cc.bili.appearance.appIconPreference.v1"
     private static let appTintColorHexKey = "cc.bili.appearance.tintColorHex.v1"
@@ -459,7 +459,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static let videoListenPlaybackOrderKey = "cc.bili.playback.videoListenPlaybackOrder.v1"
     private static let videoListenPlaylistSortOrderKey = "cc.bili.playback.videoListenPlaylistSortOrder.v1"
     private static let videoSubtitlePreferenceKey = "cc.bili.playback.videoSubtitlePreference.v1"
-    private static let incognitoModeEnabledKey = "cc.bili.privacy.incognitoModeEnabled.v1"
+    private static let incognitoModeEnabledKey = CiliPrivacyStorage.incognito
     private static let guestModeEnabledKey = "cc.bili.privacy.guestModeEnabled.v1"
     private static let multiAccountExperimentEnabledKey = "cc.bili.account.multiAccountExperimentEnabled.v1"
     private static let dynamicCommentHitAreaVisualizationExperimentEnabledKey = "cc.bili.experimental.dynamicCommentHitAreaVisualization.v1"
@@ -2388,25 +2388,6 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private static func normalizedRecommendFilterValue(_ value: Int?, supportedValues: [Int]) -> Int {
         guard let value, supportedValues.contains(value) else { return supportedValues.first ?? 0 }
         return value
-    }
-}
-
-enum AppAppearanceMode: String, CaseIterable, Identifiable {
-    case system, light, dark
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .system: "跟随系统"
-        case .light: "浅色"
-        case .dark: "深色"
-        }
-    }
-    var preferredColorScheme: ColorScheme? {
-        switch self {
-        case .system: nil
-        case .light: .light
-        case .dark: .dark
-        }
     }
 }
 

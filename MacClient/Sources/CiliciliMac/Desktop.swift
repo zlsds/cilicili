@@ -555,7 +555,7 @@ enum MacPlaybackDiagLogger{
     private var closeCompletion:Task<Void,Never>?
     private var loadTask: Task<Void,Never>?
     private var observation: NSKeyValueObservation?
-    private var generation = UUID()
+    private(set) var generation = UUID()
     private let localHistory = MacLocalHistory(catalog: DesktopCatalog.shared)
     private var historyWriteScope: BiliRequestAccountScope?
     private var accountScopes:[BiliAccountPurpose:BiliAccountCredentialSnapshot]=[:]
@@ -928,7 +928,7 @@ enum MacPlaybackDiagLogger{
         cancelSearchResolution()
         closePlayback(preservingStartupWarmFor: nil)
     }
-    private func closePlayback(preservingStartupWarmFor bvid: String?) {
+    private func closePlayback(preservingStartupWarmFor bvid: String?, preservingPlayerFullscreen: Bool = false) {
         invalidateStartupTap("closed")
         startupHoverTask?.cancel();startupHoverTask=nil;startupHoverID=nil
         if let bvid {
@@ -936,7 +936,7 @@ enum MacPlaybackDiagLogger{
         } else {
             catalog.cancelStartupWarmup()
         }
-        exitPlayerFullscreen()
+        if !preservingPlayerFullscreen { exitPlayerFullscreen() }
 #if canImport(Libmpv)
         let closingID=generation
         let closingHistoryScope=historyWriteScope
@@ -970,11 +970,11 @@ enum MacPlaybackDiagLogger{
         activePlan=nil;apiMilliseconds=nil;fileLoadedMilliseconds=nil;restartMilliseconds=nil;rawRestartMilliseconds=nil;drawableMilliseconds=nil;audioReadyMilliseconds=nil;audioPrecheckMilliseconds=nil;audioSwitchCount=0;selectedAudioHost=nil;diagVODrop=nil;diagDecDrop=nil;diagPausedForCache=false;diagCacheStallCount=0;diagCacheBuffering=nil;diagCacheDuration=nil;diagAvsyncMs=nil;diagMaxAvsyncMs=nil;diagContainerFps=nil;diagEstimatedVfFps=nil;diagHwdecCurrent=nil;diagPresentStats=nil;lastDiagLogClock=0;mediaOpenClock=nil;mpvSubmitClock=nil;selectedRoute = nil; currentDetail=nil;currentCID=nil;current = nil; fileTitle = nil; playbackIssue = nil; loadingPlayback = false; ready = false
     }
     func browse(_ s:Section) { cancelSearchResolution();clearCardStartup();if s==section{if current != nil || fileTitle != nil{close()};return};close();listGeneration=UUID();listing=[];dynamicAllItems=[];dynamicVisibleWindow.reset();dynamicVisitedCursors=[];dynamicServerHasMore=false;dynamicItems=[];listIssue=nil;loading=false;recommendSnapshotVideos=[];section=s;if s == .history{reloadHistory()} }
-    func open(_ movie: Movie,preferredCID:Int?=nil,resume:Bool=false,userTap:Bool=false) {
+    func open(_ movie: Movie, preferredCID: Int? = nil, resume: Bool = false, userTap: Bool = false, accountResume: Double? = nil, preservingPlayerFullscreen: Bool = false) {
         cancelSearchResolution()
         let tapAt=CACurrentMediaTime()
         invalidateStartupTap("navigation")
-        closePlayback(preservingStartupWarmFor: movie.bvid)
+        closePlayback(preservingStartupWarmFor: movie.bvid, preservingPlayerFullscreen: preservingPlayerFullscreen)
         recoveryCoordinator.reset()
         routeRetryBudget.resetForExplicitUserChange()
         chainFailedVideoURLMemory.clear()
@@ -988,7 +988,7 @@ enum MacPlaybackDiagLogger{
         let closing=closeCompletion
         let id=generation
         let auth=catalog.snapshot()
-        let historyReadScope=resume ? catalog.snapshot(.historyRead) : nil
+        let historyReadScope=(resume || accountResume != nil) ? catalog.snapshot(.historyRead) : nil
         historyWriteScope=localHistory.writeScope
         loadTask = Task { [weak self, catalog] in
             do {
@@ -1010,7 +1010,8 @@ enum MacPlaybackDiagLogger{
                 self.loadComments()
                 self.loadRelated()
 #if canImport(Libmpv)
-                if let saved,saved.cid==cid {self.nativeResumeTime=saved.elapsed ?? 0}
+                if let accountResume, accountResume.isFinite, preferredCID == cid { self.nativeResumeTime = accountResume }
+                else if let saved,saved.cid==cid {self.nativeResumeTime=saved.elapsed ?? 0}
                 self.play(url,generation:id)
 #else
                 // The dependency-free prototype does not silently play video-only DASH.
@@ -1235,12 +1236,13 @@ struct WindowContext: FocusedValueKey { typealias Value = CommandTarget }
 extension FocusedValues { var ciliWindow: CommandTarget? { get {self[WindowContext.self]} set {self[WindowContext.self]=newValue} } }
 @main struct CiliDesktop: App {
     @StateObject var shortcuts = Shortcuts()
+    @AppStorage(AppAppearanceMode.storageKey) private var appearance = AppAppearanceMode.system
     var body:some Scene {
-        WindowGroup("") { BrowserWindow().environmentObject(shortcuts) }
+        WindowGroup("") { BrowserWindow().environmentObject(shortcuts).preferredColorScheme(appearance.preferredColorScheme) }
           .defaultSize(width:1120,height:730)
           .commands { SidebarCommands(); DesktopCommands(shortcuts:shortcuts) }
         Settings {
-            MacSettingsWindow().environmentObject(shortcuts)
+            MacSettingsWindow().environmentObject(shortcuts).preferredColorScheme(appearance.preferredColorScheme)
         }
     }
 }
@@ -1286,6 +1288,7 @@ struct BrowserWindow: View {
     @StateObject private var playerChrome = MacPlayerChromeVisibility()
     @State private var playerControlsHovered = false
     @State private var speedPopover = false
+    @State private var playerShelf: VideoDetailFullscreenShelfSection?
     @State private var volumePopover = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
@@ -1330,18 +1333,8 @@ struct BrowserWindow: View {
             }
         }.onDisappear{state.close()}
     }
-    private var profile:some View {
-        VStack(spacing:0) {
-            MacFeedHeader(page:.profile,typography:.system,isRefreshing:state.loading){Task{await state.refresh()}}
-            ScrollView {VStack(alignment:.leading,spacing:24){
-                GroupBox("账号"){AccountSettings().frame(maxWidth:.infinity,alignment:.leading)}
-                GroupBox("本机资料库"){
-                    Button{state.browse(.history)}label:{Label("观看历史",systemImage:"clock")}.modifier(DesktopGlassControls())
-                }
-                SettingsLink{Label("设置…",systemImage:"gearshape")}
-                if let issue=state.listIssue{Text(issue).font(.callout).foregroundStyle(.secondary)}
-            }.frame(maxWidth:680,alignment:.leading).padding(28)}
-        }
+    private var profile: some View {
+        MacPreferencesPane(accountLibrary: true, state: state)
     }
     var browse:some View {
         VStack(spacing:0) {
@@ -1435,9 +1428,19 @@ struct BrowserWindow: View {
         }
         }.toolbar{if state.section == .search || state.section == .history{ToolbarItem{MacFeedDensityMenu(density: $density)}}}
     }
+    private var playerShelfAvailability: [VideoDetailFullscreenShelfSection] {
+#if canImport(Libmpv)
+        desktopShelfSections
+#else
+        []
+#endif
+    }
+    private var presentedPlayerShelf: VideoDetailFullscreenShelfSection? {
+        playerShelf.flatMap { playerShelfAvailability.contains($0) ? $0 : nil }
+    }
     private var pinsPlayerChrome: Bool {
         !state.ready || state.playbackPaused || state.editingSeek || state.gesturePreviewSeconds != nil
-            || playerControlsHovered || speedPopover || volumePopover || voiceOverEnabled
+            || playerControlsHovered || speedPopover || volumePopover || presentedPlayerShelf != nil || voiceOverEnabled
     }
 
     private func playerPane(fullscreen: Bool) -> some View {
@@ -1445,7 +1448,7 @@ struct BrowserWindow: View {
             let radius = fullscreen ? 0 : MacPlayerChromeMetrics.cornerRadius
             let blockingError = !state.ready && !state.loadingPlayback && state.playbackIssue != nil
             let gestureOverlayBlocked = blockingError || state.loadingPlayback || state.editingSeek
-                || speedPopover || volumePopover || playerControlsHovered
+                || speedPopover || volumePopover || presentedPlayerShelf != nil || playerControlsHovered
             ZStack(alignment: .bottom) {
                 // One persistent black canvas, one centered native host. The controller
                 // floats over its picture instead of reserving a white external row.
@@ -1460,7 +1463,7 @@ struct BrowserWindow: View {
                         .aspectRatio(state.currentDetail?.dimension?.aspectRatio ?? 16/9, contentMode: .fit)
 #endif
                     if state.loadingPlayback && !state.ready {
-                        ProgressView().tint(.white).controlSize(.regular)
+                        PlayerInlineLoadingIndicator(message: "正在打开视频")
                             .accessibilityLabel("正在打开视频")
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .allowsHitTesting(false)
@@ -1541,10 +1544,13 @@ struct BrowserWindow: View {
             .onChange(of: pinsPlayerChrome, initial: true) { _, pinned in
                 playerChrome.setPinned(pinned)
             }
+            .onChange(of: playerShelfAvailability) { _, available in
+                if let playerShelf, !available.contains(playerShelf) { self.playerShelf = nil }
+            }
             .onChange(of: fullscreen) { _, _ in playerChrome.activity() }
             .onAppear { playerChrome.activity(); playerChrome.setPinned(pinsPlayerChrome) }
             .onDisappear {
-                playerControlsHovered = false; speedPopover = false; volumePopover = false
+                playerControlsHovered = false; speedPopover = false; volumePopover = false; playerShelf = nil
                 playerChrome.reset()
             }
         }
@@ -1552,32 +1558,21 @@ struct BrowserWindow: View {
 
 #if canImport(Libmpv)
     private var transportRow: some View {
-        let displayedPosition = state.editingSeek ? state.sliderValue : (state.gesturePreviewSeconds ?? state.position)
-        return VStack(spacing: 4) {
-            HStack(spacing: 8) {
-                SharedPlayerEdgeTimeLabel(text: Self.clock(displayedPosition), current: true, emphasized: true, metrics: .desktop)
-                Slider(value: Binding(get: { displayedPosition }, set: { value in
-                    if state.editingSeek { state.sliderValue = value } else { state.seekAbsolute(value) }
-                }), in: 0...max(1, state.duration), onEditingChanged: { editing in
-                    if editing { state.gesturePreviewSeconds = nil; state.sliderValue = state.position; state.editingSeek = true }
-                    else { guard state.editingSeek else { return }; state.editingSeek = false; state.seekAbsolute(state.sliderValue) }
-                    playerChrome.activity()
-                }).controlSize(.regular).accessibilityLabel("播放进度")
-                    .help("拖动进度；视频内双指横滑也可快进或后退")
-                SharedPlayerEdgeTimeLabel(text: Self.clock(state.duration), current: false, emphasized: false, metrics: .desktop)
-            }
-            .disabled(!state.ready || state.duration <= 0)
-
-            SharedVideoTransportControls(metrics: .desktop, spacing: MacPlayerChromeMetrics.spacing,
-                isPlaying: !state.playbackPaused, showsPlay: true, allowsPlay: state.ready,
-                isFullscreen: state.isPlayerFullscreen, showsFullscreen: true,
-                togglePlay: { state.togglePlayback(); playerChrome.activity() },
-                toggleFullscreen: { state.togglePlayerFullscreen(); playerChrome.activity() }) {
-                MacPlayerGlassIcon(symbol: "gobackward.10", title: "后退 10 秒") { state.seek(-10); playerChrome.activity() }
-                    .disabled(!state.ready)
-                MacPlayerGlassIcon(symbol: "goforward.10", title: "前进 10 秒") { state.seek(10); playerChrome.activity() }
-                    .disabled(!state.ready)
-            } trailing: {
+        let attempt = state.generation
+        let isCurrent = { state.generation == attempt && state.ready }
+        let sections = desktopShelfSections
+        return PlayerNativePlaybackControls(clock: state, metrics: .desktop, layout: .standard,
+            allowsPlay: state.ready, canSeek: state.ready && state.duration > 0, isPlaying: state.ready && !state.playbackPaused,
+            isDanmakuEnabled: false, showsDanmakuButton: false, canToggleFullscreen: true,
+            isFullscreenActive: state.isPlayerFullscreen,
+            controlsLeadingAccessory: sections.isEmpty ? nil : AnyView(
+                PlayerNativeShelfTabs(availableSections: sections, selection: presentedPlayerShelf, chapterTitle: nil,
+                    showsCards: presentedPlayerShelf != nil, onSelect: { selection in
+                        speedPopover = false; volumePopover = false
+                        playerShelf = playerShelf == selection ? nil : selection; playerChrome.activity()
+                    }, onClose: { playerShelf = nil })
+            ),
+            controlsAccessory: AnyView(HStack(spacing: PlayerNativeControlMetrics.desktop.controlSpacing) {
                 Button {
                     volumePopover = false; speedPopover.toggle()
                 } label: {
@@ -1606,9 +1601,69 @@ struct BrowserWindow: View {
                             Text("\(Int(state.volume))%").font(.caption.monospacedDigit()).frame(width: 40)
                         }.frame(width: 220).padding(12).environment(\.colorScheme, windowColorScheme)
                     }
-            } center: { EmptyView() }
+            }), controlsCenterAccessory: nil, progressStyle: .bottomEdgeHairline,
+            actions: PlayerNativePlaybackControlsActions(onScrubStart: { progress in
+                guard isCurrent() else { return }
+                state.gesturePreviewSeconds = nil; state.sliderValue = progress * state.duration
+                state.editingSeek = true; playerChrome.activity()
+            }, onScrubChanged: { progress in
+                guard isCurrent(), state.editingSeek else { return }
+                state.sliderValue = progress * state.duration
+            }, onScrubEnded: { progress in
+                guard isCurrent(), state.editingSeek else { return }
+                state.editingSeek = false; state.seekAbsolute(progress * state.duration); playerChrome.activity()
+            }, onScrubCancelled: {
+                guard state.generation == attempt else { return }
+                state.editingSeek = false; playerChrome.activity()
+            }, onTogglePlayback: { if isCurrent() { state.togglePlayback(); playerChrome.activity() } },
+            onToggleDanmaku: {}, onToggleFullscreen: { state.togglePlayerFullscreen(); playerChrome.activity() }))
+            .environment(\.playerControlsBottomAccessory, presentedPlayerShelf.map { AnyView(desktopShelfContent($0)) })
+            .id(attempt)
+            .environment(\.playerBottomEdgeButtonRowInsets, EdgeInsets())
+            .accessibilityIdentifier("ui.mac.player.transport")
+    }
+
+    private var desktopShelfSections: [VideoDetailFullscreenShelfSection] {
+        guard state.current != nil, let detail = state.currentDetail else { return [] }
+        var sections: [VideoDetailFullscreenShelfSection] = [.info]
+        if state.related.contains(where: { $0.id != state.current?.id }) { sections.append(.watching) }
+        if !MacEpisodeListSelection.multiPageItems(from: detail.pages).isEmpty ||
+            (detail.ugcSeason.map { MacEpisodeListSelection.playableCollectionEntries(from: $0).count } ?? 0) > 1 {
+            sections.append(.episodes)
         }
-        .accessibilityIdentifier("ui.mac.player.transport")
+        return sections
+    }
+    @ViewBuilder private func desktopShelfContent(_ section: VideoDetailFullscreenShelfSection) -> some View {
+        if let movie = state.current, let detail = state.currentDetail {
+            let model = VideoItem(bvid: movie.bvid, aid: detail.aid, title: detail.title ?? movie.title, pic: movie.pic,
+                desc: detail.desc, duration: movie.duration, pubdate: nil, owner: detail.owner, stat: detail.stat,
+                cid: detail.cid, pages: detail.pages, dimension: detail.dimension, ugcSeason: detail.ugcSeason)
+            let items = detail.ugcSeason.map { MacEpisodeListSelection.playableCollectionEntries(from: $0).map(\.item) } ?? []
+            let next = Array(state.related.filter { $0.id != movie.id }.prefix(12)).map {
+                VideoItem(bvid: $0.bvid, aid: $0.aid, title: $0.title, pic: $0.pic, desc: nil, duration: $0.duration,
+                    pubdate: nil, owner: nil, stat: nil, cid: nil, pages: nil, dimension: nil)
+            }
+            PlayerNativeShelfCards(selection: section, detail: model, selectedCID: state.currentCID,
+                pages: MacEpisodeListSelection.multiPageItems(from: detail.pages), seasonItems: items,
+                nextItems: next, height: 94, onComments: {
+                    playerShelf = nil; state.exitPlayerFullscreen(); state.setPanel(.comments)
+                }, onPage: { page in
+                    playerShelf = nil
+                    if page.cid != state.currentCID { state.open(movie, preferredCID: page.cid, preservingPlayerFullscreen: true) }
+                }, onSeasonEpisode: { entry in
+                    playerShelf = nil
+                    if entry.bvid != movie.bvid { state.open(Movie(entry), preservingPlayerFullscreen: true) }
+                }, onRelated: { entry in
+                    playerShelf = nil
+                    if let nextMovie = state.related.first(where: { $0.id == entry.bvid }) { state.open(nextMovie, preservingPlayerFullscreen: true) }
+                }, chapters: { EmptyView() }, artwork: { raw, avatar in
+                    let url = raw.flatMap { URL(string: $0.normalizedBiliURL()) }.flatMap { $0.scheme == "https" ? $0 : nil }
+                    MacPublicMediaImage(url: url, pixelLimit: avatar ? 160 : 320) { phase in
+                        if let image = phase.image { image.resizable().scaledToFill() }
+                        else { Image(systemName: avatar ? "person.crop.circle.fill" : "play.rectangle").resizable().scaledToFit() }
+                    }
+                })
+        }
     }
 #endif
     static func clock(_ value:Double)->String{
@@ -1669,11 +1724,13 @@ struct BrowserWindow: View {
                 else if old == .comments { detailTab = .overview }
             }
             .onChange(of: state.currentCID) { _, _ in
+                playerShelf = nil
                 speedPopover = false; volumePopover = false
                 collectionPopover = false; episodesPopover = false
                 playerChrome.activity()
             }
             .task(id: state.current?.id) {
+                playerShelf = nil
                 speedPopover = false; volumePopover = false
                 collectionPopover = false; episodesPopover = false
                 isDescriptionExpanded = false
@@ -2464,46 +2521,9 @@ private struct MacDynamicFeedCard: View {
     }
 }
 
-private enum MacPreferencesPage: Hashable {
-    case shared(CiliSettingsDestination), account, shortcuts
-}
 private struct MacSettingsWindow: View {
-    @State private var page: MacPreferencesPage? = .shared(.homeAndSearchSettings)
-    @AppStorage("mac.feed.density.v1") private var density = 1
-    @AppStorage(CiliDynamicFilterStorage.ads) private var ads = true
-    @AppStorage(CiliDynamicFilterStorage.goods) private var goods = true
-    @AppStorage(CiliDynamicFilterStorage.charging) private var charging = false
     var body: some View {
-        NavigationSplitView {
-            List(selection: $page) {
-                CiliSettingsSections(includes: { [.homeAndSearchSettings, .detailAndCommentSettings, .contentFilterSettings].contains($0) }) { entry in
-                    CiliSettingsEntryLabel(entry: entry).tag(MacPreferencesPage.shared(entry))
-                }
-                Section("账号与本机") {
-                    Label("账号", systemImage: "person.crop.circle").tag(MacPreferencesPage.account)
-                    Label("快捷键", systemImage: "keyboard").tag(MacPreferencesPage.shortcuts)
-                }
-            }.navigationSplitViewColumnWidth(min: 165, ideal: 185, max: 235)
-        } detail: {
-            switch page {
-            case .shared(.homeAndSearchSettings):
-                Form { Section("推荐与热门") {
-                    Picker("列密度", selection: $density) {
-                        Text("宽松").tag(0); Text("标准").tag(1); Text("紧凑").tag(2)
-                    }
-                } }.formStyle(.grouped).navigationTitle(CiliSettingsDestination.homeAndSearchSettings.title)
-            case .shared(.detailAndCommentSettings):
-                MacCommentSettings().navigationTitle(CiliSettingsDestination.detailAndCommentSettings.title)
-            case .shared(.contentFilterSettings):
-                Form { Section("动态") {
-                    Toggle("屏蔽广告动态", isOn: $ads)
-                    Toggle("屏蔽带货动态", isOn: $goods)
-                    Toggle("屏蔽充电视频", isOn: $charging)
-                } }.formStyle(.grouped).navigationTitle(CiliSettingsDestination.contentFilterSettings.title)
-            case .account: Form { AccountSettings() }.formStyle(.grouped).navigationTitle("账号")
-            case .shortcuts: KeysSettings().navigationTitle("快捷键")
-            default: Text("请选择设置项目").foregroundStyle(.secondary)
-            }
-        }.frame(minWidth: 620, idealWidth: 720, minHeight: 390, idealHeight: 470)
+        MacPreferencesPane(accountLibrary: false, state: nil)
+            .frame(minWidth: 620, idealWidth: 840, minHeight: 420, idealHeight: 560)
     }
 }
