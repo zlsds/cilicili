@@ -1380,6 +1380,20 @@ struct VideoDetailResolvedInfoContent: View {
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, minHeight: 18, alignment: .leading)
                 .transaction { $0.animation = nil }
+            if canToggle && !effectiveIsExpanded && presentation.hasDescriptionContent {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(presentation.descriptionText)
+                        .font(AppTypography.Role.videoDetailBody.nativeFont())
+                        .foregroundStyle(CommentPalette.secondaryMeta)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text("展开")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(CommentPalette.secondaryMeta)
+                        .fixedSize()
+                }
+                .accessibilityHidden(true) // The enclosing title button already exposes the expansion action.
+            }
         }
         .frame(maxWidth: .infinity, minHeight: canToggle ? 44 : nil, alignment: .leading)
         .contentShape(Rectangle())

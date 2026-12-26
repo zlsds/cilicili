@@ -1110,3 +1110,250 @@ struct DynamicForwardUnavailableView: View {
         ).clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
     }
 }
+
+/// Common reply content column extracted from the mobile video and dynamic thread rows.
+struct CommentReplyRowLayout<Avatar: View, Header: View, BodyContent: View, Media: View, Accessory: View>: View {
+    var density: CommentRowDensity = .touch
+    var expandsContentColumn = true
+    let showsMedia: Bool
+    let showsAccessory: Bool
+    @ViewBuilder let avatar: () -> Avatar
+    @ViewBuilder let header: () -> Header
+    @ViewBuilder let bodyContent: () -> BodyContent
+    @ViewBuilder let media: () -> Media
+    @ViewBuilder let accessory: () -> Accessory
+
+    var body: some View {
+        HStack(alignment: .top, spacing: density.avatarSpacing) {
+            avatar()
+            if expandsContentColumn {
+                column.frame(maxWidth: .infinity, alignment: .leading).layoutPriority(1)
+            } else {
+                column
+            }
+        }
+    }
+
+    private var column: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header()
+            bodyContent().frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, density.bodyTop).fixedSize(horizontal: false, vertical: true)
+            if showsMedia { media().padding(.top, density.accessoryTop) }
+            if showsAccessory { accessory() }
+        }
+    }
+}
+
+struct CommentRepliesCountLabel: View {
+    let totalCount: Int
+    var body: some View {
+        Text("全部回复 · \(BiliFormatters.compactCount(max(totalCount, 0)))")
+            .font(.footnote.weight(.semibold))
+            #if os(macOS)
+            .foregroundStyle(.primary)
+            #else
+            .foregroundStyle(CommentPalette.authorName)
+            #endif
+            .monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
+    }
+}
+
+nonisolated enum CommentLikePresentationPolicy {
+    static let minimumHitSize: CGFloat = 44
+    static func visibleCountText(for likeCount: Int) -> String? {
+        guard likeCount > 0 else { return nil }
+        return BiliFormatters.compactCount(likeCount)
+    }
+    static func accessibilityValue(for likeCount: Int) -> String {
+        "\(max(0, likeCount)) 个赞"
+    }
+}
+
+struct CommentLikeBadge: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(macOS)
+    private var appTintColor: Color { .accentColor }
+    private var secondaryMeta: Color { .secondary }
+    #else
+    @Environment(\.appThemeTintColor) private var appTintColor
+    private var secondaryMeta: Color { CommentPalette.secondaryMeta }
+    #endif
+    let isLiked: Bool
+    let likeCount: Int
+    var body: some View {
+        let countText = CommentLikePresentationPolicy.visibleCountText(for: likeCount)
+        HStack(spacing: 3.5) {
+            Image(systemName: isLiked ? "hand.thumbsup.fill" : "hand.thumbsup")
+                .imageScale(.small)
+            if let countText {
+                Text(countText)
+                    .monospacedDigit()
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+            }
+        }
+        #if os(macOS)
+        .font(MacDetailType.font(.commentMeta))
+        #else
+        .appTypography(.commentMeta, fallback: .caption)
+        #endif
+        .fontWeight(.medium)
+        .foregroundStyle(isLiked ? appTintColor : secondaryMeta)
+        .frame(minWidth: 32, minHeight: 22, alignment: .trailing)
+        .padding(.vertical, 11)
+        .padding(.horizontal, 6)
+        .contentShape(Rectangle())
+        .padding(.vertical, -11)
+        .padding(.trailing, -6)
+    }
+}
+
+nonisolated enum CommentThreadedLayout {
+    static let maxVisualDepth = 3
+    static func visualDepth(for depth: Int) -> Int { min(max(depth, 0), maxVisualDepth) }
+    static func indentWidth(for depth: Int) -> CGFloat {
+        let level = visualDepth(for: depth)
+        guard level > 0 else { return 0 }
+        return 12 + CGFloat(level - 1) * 10
+    }
+}
+
+struct CommentThreadedNodeRow<RowContent: View>: View {
+    #if os(macOS)
+    private var appTintColor: Color { .accentColor }
+    #else
+    @Environment(\.appThemeTintColor) private var appTintColor
+    #endif
+    let node: CommentReplyTreeNode
+    let isCollapsed, isHighlighted: Bool
+    var highlightTrigger: Int = 0
+    let onToggleCollapse: (() -> Void)?
+    let onFocusParent: (() -> Void)?
+    var density: CommentRowDensity = .touch
+    @ViewBuilder let content: () -> RowContent
+    private var separator: Color {
+        #if os(macOS)
+        Color(nsColor: .separatorColor)
+        #else
+        Color(uiColor: .separator)
+        #endif
+    }
+    private var secondaryFill: Color {
+        #if os(macOS)
+        Color(nsColor: .controlBackgroundColor)
+        #else
+        Color(uiColor: .secondarySystemFill)
+        #endif
+    }
+    private var secondaryMeta: Color {
+        #if os(macOS)
+        .secondary
+        #else
+        CommentPalette.secondaryMeta
+        #endif
+    }
+    private var contentLeading: CGFloat {
+        let size = node.depth > 0 ? CommentRowMetrics.nestedSubReplyAvatarSize : CommentRowMetrics.subReplyAvatarSize
+        return size + density.avatarSpacing
+    }
+    private var visualDepth: Int { CommentThreadedLayout.visualDepth(for: node.depth) }
+    private var indentWidth: CGFloat { CommentThreadedLayout.indentWidth(for: node.depth) }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let reason = node.placeholderReason { placeholderBanner(reason: reason) } else { content() }
+            if node.hasChildren || (node.depth > 0 && onFocusParent != nil) {
+                branchControls.padding(
+                    .leading,
+                    contentLeading
+                ).padding(.top, 2).padding(.bottom, density == .desktopCompact ? 4 : 8)
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(.leading, indentWidth).overlay(alignment: .leading) {
+            if visualDepth > 0 {
+                Capsule().fill(isHighlighted ? appTintColor.opacity(0.85) : separator.opacity(0.65))
+                    .frame(width: 2).padding(.vertical, 8).padding(.leading, max(indentWidth - 8, 2)).padding(
+                        .trailing, 4
+                    ).frame(maxHeight: .infinity, alignment: .leading).contentShape(Rectangle()).onTapGesture {
+                        if let onToggleCollapse { onToggleCollapse() } else { onFocusParent?() }
+                    }
+            }
+        }.commentHighlightFlash(
+            isHighlighted: isHighlighted, tintColor: appTintColor, steadyOpacity: 0.0, trigger: highlightTrigger)
+    }
+    private var branchControls: some View {
+        HStack(spacing: 12) {
+            if node.hasChildren, let onToggleCollapse {
+                Button(action: onToggleCollapse) {
+                    if isCollapsed {
+                        Label("展开 \(max(node.collapsedChildCount, 1)) 条回复", systemImage: "chevron.right").font(
+                            .caption.weight(.medium)
+                        ).monospacedDigit().foregroundStyle(.primary).padding(.horizontal, 10).padding(.vertical, 6)
+                            .frame(minHeight: 34)
+                            .background(secondaryFill, in: Capsule())
+                            .padding(.vertical, 5).contentShape(Rectangle()).padding(.vertical, -5)
+                    } else {
+                        Label("收起", systemImage: "chevron.up").font(.caption2.weight(.medium)).foregroundStyle(
+                            secondaryMeta
+                        ).padding(.vertical, 8).padding(.trailing, 6).frame(minHeight: 34)
+                            .padding(.vertical, 5).contentShape(Rectangle()).padding(.vertical, -5)
+                    }
+                }.buttonStyle(.plain)
+            }
+            if node.depth > 0, let onFocusParent {
+                Button(action: onFocusParent) {
+                    Label("父评论", systemImage: "arrow.turn.left.up").font(.caption2.weight(.medium)).foregroundStyle(
+                        secondaryMeta
+                    ).padding(.vertical, 8).padding(.horizontal, 4).frame(minHeight: 34)
+                        .padding(.vertical, 5).contentShape(Rectangle()).padding(.vertical, -5)
+                }.buttonStyle(.plain)
+            }
+        }
+    }
+    private func placeholderBanner(reason: CommentTreePlaceholderReason) -> some View {
+        let authorName = node.comment.member?.uname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return HStack(spacing: 6) {
+            Image(systemName: reason == .deleted ? "trash" : "eye.slash").font(.caption2)
+            Text(authorName.isEmpty ? reason.localizedTitle : "\(authorName)：\(reason.localizedTitle)").font(.caption)
+        }.foregroundStyle(.secondary).padding(.horizontal, 10).padding(.vertical, 6).background(
+            secondaryFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        ).padding(.vertical, 6)
+    }
+}
+
+private struct CommentHighlightFlashModifier: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let isHighlighted: Bool
+    let tintColor: Color
+    let steadyOpacity: Double
+    let trigger: Int
+    @State private var flashOpacity: Double = 0
+    func body(content: Content) -> some View {
+        content.background(tintColor.opacity(flashOpacity)).onAppear { triggerFlashIfNeeded() }.onChange(
+            of: isHighlighted
+        ) { _, _ in triggerFlashIfNeeded() }.onChange(of: trigger) { _, _ in triggerFlashIfNeeded() }
+    }
+    private func triggerFlashIfNeeded() {
+        guard isHighlighted else {
+            flashOpacity = 0
+            return
+        }
+        if reduceMotion {
+            flashOpacity = max(0.10, steadyOpacity)
+            return
+        }
+        flashOpacity = max(0.18, steadyOpacity)
+        withAnimation(.easeOut(duration: 0.95).delay(0.15)) { flashOpacity = steadyOpacity }
+    }
+}
+
+
+extension View {
+    func commentHighlightFlash(
+        isHighlighted: Bool, tintColor: Color, steadyOpacity: Double = 0, trigger: Int = 0
+    ) -> some View {
+        modifier(
+            CommentHighlightFlashModifier(
+                isHighlighted: isHighlighted, tintColor: tintColor, steadyOpacity: steadyOpacity, trigger: trigger))
+    }
+}

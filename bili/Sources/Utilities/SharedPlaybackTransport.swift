@@ -42,6 +42,20 @@ nonisolated final class SharedMediaProbeRedirectFence:NSObject,URLSessionTaskDel
     private static let maximumTrackedTasks=128
     private let lock=NSLock()
     private var redirects:[Int:Int]=[:]
+    /// Opt-in attempt-local receiver for actual delegate-observed policy denial.
+    /// The caller may retain the original exact URL in memory only for that probe.
+    private let onRejectedRedirect:(@Sendable(URL,Int)->Void)?
+
+    init(onRejectedRedirect:(@Sendable(URL,Int)->Void)?=nil) {
+        self.onRejectedRedirect=onRejectedRedirect
+        super.init()
+    }
+
+    private func recordRejectedRedirect(_ task:URLSessionTask,_ response:HTTPURLResponse) {
+        guard [301,302,303,307,308].contains(response.statusCode),
+              let original=task.originalRequest?.url else{return}
+        onRejectedRedirect?(original,response.statusCode)
+    }
 
     static func permitsRedirect(original:URL?,target:URL?)->Bool {
         guard let original,let target,
@@ -63,7 +77,9 @@ nonisolated final class SharedMediaProbeRedirectFence:NSObject,URLSessionTaskDel
 
     func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,
                     newRequest request:URLRequest,completionHandler:@escaping @Sendable(URLRequest?)->Void){
-        guard Self.permitsRedirect(original:task.originalRequest?.url,target:request.url) else{completionHandler(nil);return}
+        guard Self.permitsRedirect(original:task.originalRequest?.url,target:request.url) else{
+            recordRejectedRedirect(task,response);completionHandler(nil);return
+        }
         let allowed=lock.withLock{()->Bool in
             let key=task.taskIdentifier,count=redirects[key] ?? 0
             guard count<Self.maximumRedirects else{return false}
@@ -73,6 +89,7 @@ nonisolated final class SharedMediaProbeRedirectFence:NSObject,URLSessionTaskDel
             }
             redirects[key]=count+1;return true
         }
+        if !allowed {recordRejectedRedirect(task,response)}
         completionHandler(allowed ? Self.sanitized(request):nil)
     }
 

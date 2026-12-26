@@ -21,6 +21,7 @@ nonisolated enum MacAudioCandidateDiagnostics {
         let status: Int?
         let bytes: Int?
         let urlErrorCode: Int?
+        let urlErrorMatchesRequest: Bool?
         let rangeHeaderPresent: Bool?
         let validPrefixHeaders: Bool?
         let encoding: String?
@@ -30,7 +31,7 @@ nonisolated enum MacAudioCandidateDiagnostics {
         let responseHost: String?
 
         static func response(_ response: HTTPURLResponse, requestedURL: URL, bytes: Int,
-                             prefix: Int, elapsedMs: Double) -> Self {
+                             prefix: Int, elapsedMs: Double, confirmedRedirectStatus:Int?=nil) -> Self {
             let rawEncoding=response.value(forHTTPHeaderField:"Content-Encoding")?.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
             let encoding = (rawEncoding == nil || rawEncoding == "" || rawEncoding == "identity") ? "identityOrAbsent":"other"
             var redirectResult:String?,targetHost:String?,targetScheme:String?
@@ -43,20 +44,25 @@ nonisolated enum MacAudioCandidateDiagnostics {
                     switch target.scheme?.lowercased() {case "https":targetScheme="https";case "http":targetScheme="http";default:targetScheme="other"}
                 } else {redirectResult="missingOrInvalidLocation"}
             }
-            return .init(elapsedMs:elapsedMs,status:response.statusCode,bytes:bytes,urlErrorCode:nil,
+            if confirmedRedirectStatus != nil {redirectResult="observedRedirectDenied"}
+            return .init(elapsedMs:elapsedMs,status:response.statusCode,bytes:bytes,urlErrorCode:nil,urlErrorMatchesRequest:nil,
                 rangeHeaderPresent:response.value(forHTTPHeaderField:"Content-Range") != nil,
                 validPrefixHeaders:SharedBoundedPrefixProbe.expectedPrefixByteCount(response,limit:prefix,requireExactPrefix:prefix>1) != nil,
                 encoding:encoding,redirectResult:redirectResult,targetHost:targetHost,targetScheme:targetScheme,
                 responseHost:MPVStableVideoRangeRelay.strictCDNHostLabel(for:response.url?.host))
         }
-        static func failure(_ error: Error, elapsedMs: Double) -> Self {
-            .init(elapsedMs:elapsedMs,status:nil,bytes:nil,urlErrorCode:(error as? URLError)?.code.rawValue,
-                  rangeHeaderPresent:nil,validPrefixHeaders:nil,encoding:nil,redirectResult:nil,targetHost:nil,targetScheme:nil,responseHost:nil)
+        static func failure(_ error: Error, elapsedMs: Double,requestedURL:URL?=nil,confirmedRedirectStatus:Int?=nil) -> Self {
+            let urlError=error as? URLError
+            let match=requestedURL.flatMap{requested in urlError?.failingURL.map{$0==requested}}
+            return .init(elapsedMs:elapsedMs,status:confirmedRedirectStatus,bytes:nil,urlErrorCode:urlError?.code.rawValue,
+                  urlErrorMatchesRequest:match,rangeHeaderPresent:nil,validPrefixHeaders:nil,encoding:nil,
+                  redirectResult:confirmedRedirectStatus == nil ? nil:"observedRedirectDenied",targetHost:nil,targetScheme:nil,responseHost:nil)
         }
         var payload:[String:Any]{
             var values:[String:Any]=["probeMs":elapsedMs]
             if let status{values["httpStatus"]=status};if let bytes{values["readBytes"]=bytes}
             if let urlErrorCode{values["urlErrorCode"]=urlErrorCode}
+            if let urlErrorMatchesRequest{values["urlErrorMatchesRequest"]=urlErrorMatchesRequest}
             if let rangeHeaderPresent{values["hasContentRange"]=rangeHeaderPresent}
             if let validPrefixHeaders{values["validPrefixHeaders"]=validPrefixHeaders}
             if let encoding{values["encodingKind"]=encoding}

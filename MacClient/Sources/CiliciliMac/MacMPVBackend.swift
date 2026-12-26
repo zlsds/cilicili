@@ -113,6 +113,18 @@ nonisolated enum MacMPVRecoveryPolicy {
                 hasPendingNavigationInterruption: hasPendingNavigationInterruption))
     }
 
+    /// Same-representation recovery may select a declared address outside the
+    /// initial three preferred routes. Carry that exact selection into preflight,
+    /// not an unrelated prior address. Do not increase the initial plan budget.
+    static func startupRouteCandidates(preferred: URL, planned: [URL], stream: DASHStream,
+        excluded: Set<URL>) -> [URL] {
+        let declared = Set(([URL(string:stream.baseURL)].compactMap{$0} + stream.backupPlayURLs))
+        let eligible = ([preferred] + planned).removingDuplicates().filter {
+            declared.contains($0) && !excluded.contains($0) && BiliDeclaredMediaPolicy.acceptsRelay($0)
+        }
+        return Array(eligible.prefix(min(3, planned.count)))
+    }
+
     static func selectSameRepresentationAlternate(
         for variant: PlayVariant,
         usesAutomaticCDNSelection: Bool,

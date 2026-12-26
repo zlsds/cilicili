@@ -2579,7 +2579,9 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
     @StateObject private var progressReporter = PlayerPlaybackProgressReporter()
     @State private var lastPreparedScrubProgress = -1.0
     @State private var isMoreControlsPresented = false
-    @State private var fullscreenShelfSelection: VideoDetailFullscreenShelfSection?
+    @State private var fullscreenShelfMotion = FullscreenShelfMotionState()
+    @State private var fullscreenShelfMotionGeneration: UInt64 = 0
+    private var fullscreenShelfSelection: VideoDetailFullscreenShelfSection? { fullscreenShelfMotion.requestedSection }
     // Latch the optional narrow-window progress slot across a gesture so the
     // slider has exactly the same coordinates before, during and after its drag.
     @State private var retainedChapterProgressSlotWidth: CGFloat? = nil
@@ -3344,13 +3346,15 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             })
         let offersShelf = canOfferFullscreenShelf && layout.split == nil
         let shelfHeight = min(max(layout.playerSize.height * 0.30, 104), 156)
-        let shelf: AnyView? = offersShelf && fullscreenShelfSelection != nil && !isUserProgressScrubbing
-            ? AnyView(fullscreenShelfContent(height: shelfHeight, render: render)) : nil
-        // Place collapsed shelf chips on the exact same horizontal row as the right-side controls
-        // (via playerControlsLeadingAccessory) instead of adding a second bottom row.
-        let shelfLeadingChips: AnyView? = offersShelf && fullscreenShelfSelection == nil && !isUserProgressScrubbing
+        let shelf: AnyView? = if offersShelf, !isUserProgressScrubbing,
+            let displayed = fullscreenShelfMotion.displayedSection {
+            AnyView(fullscreenShelfContent(height: shelfHeight, render: render, selection: displayed))
+        } else { nil }
+        // Retain the exact collapsed controls throughout the transition. The
+        // chips must not disappear/reflow before the entire bar rises/fades.
+        let shelfLeadingChips: AnyView? = offersShelf && !isUserProgressScrubbing
             ? AnyView(fullscreenShelfContent(
-                height: shelfHeight, render: render, showsCards: false)) : nil
+                height: shelfHeight, render: render, selection: nil, showsCards: false)) : nil
         let chapterRowChip: AnyView? = if case .controlsRow(let maxWidth) = chapterPlacement {
             chapterControl(render.timeline, picker: render.picker, maxWidth: maxWidth, commit: render.nativeActions.onScrubEnded)
         } else { nil }
@@ -3373,7 +3377,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             allowsProgressOnlyOverlay: renderContext.configuration.showsPlaybackControls,
             fullscreenSafeAreaOverride: fullscreenSafeAreaOverride,
             idleBottomProgressBar: AnyView(idleProgressBar),
-            showsIdleBottomProgressBar: showsIdleBottomProgressBar, fullscreenSupplementalShelf: shelf
+            showsIdleBottomProgressBar: showsIdleBottomProgressBar, fullscreenSupplementalShelf: shelf,
+            fullscreenShelfMotion: fullscreenShelfMotion
         ).environment(\.playerNativeControlMetrics, dynamicMetrics)
             .environment(\.playerFullscreenToggleOverride, portraitFeedFullscreenToggleOverride)
             .environment(\.playerPortraitFeedEntry, portraitFeedEntry)
@@ -3459,6 +3464,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             VideoDetailMoreMenuActionBridge.setMiniPlayerHandler(onMinimizeToInAppMiniPlayer, for: detailViewModel)
             syncPortraitFeedTopToolbar(portraitFeedTopToolbarSyncState)
         }.onDisappear {
+            closeFullscreenShelf(reschedule: false)
             VideoDetailMoreMenuActionBridge.setMiniPlayerHandler(nil, for: detailViewModel)
             _ = state.applyChapterVideoPresentation?(nil, nil)
             closeChapterPicker()
@@ -3479,6 +3485,12 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
     ) -> some View {
         content.onChange(of: canOfferFullscreenShelf) { _, allowed in
             if !allowed { closeFullscreenShelf(reschedule: false) }
+        }.onChange(of: reduceMotion) { _, reduced in
+            if reduced, fullscreenShelfMotion.isActive {
+                var next = fullscreenShelfMotion
+                next.request(fullscreenShelfSelection, immediately: true)
+                applyFullscreenShelfMotion(next, immediately: true)
+            }
         }.onChange(of: overlaySnapshot.historyVideo.bvid) { _, _ in
             closeFullscreenShelf(reschedule: false)
         }.onChange(of: overlaySnapshot.selectedCID) { _, _ in
@@ -3490,7 +3502,10 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         }.onChange(of: portraitFeedTopToolbarSyncState, initial: true) { _, nextState in
             syncPortraitFeedTopToolbar(nextState)
         }.onReceive(seekPreviewModel.scrubState.$activeSource.map { $0 != nil }.removeDuplicates()) { isScrubbing in
-            if isUserProgressScrubbing != isScrubbing { isUserProgressScrubbing = isScrubbing }
+            if isUserProgressScrubbing != isScrubbing {
+                isUserProgressScrubbing = isScrubbing
+                if isScrubbing { closeFullscreenShelf(reschedule: false) }
+            }
         }.onChange(of: isPortraitFeedChromeActive) { _, isActive in
             // A lock set in landscape fullscreen must not carry into the portrait player, which has no unlock.
             if isActive { resetFullscreenScreenLockIfNeeded(force: true) }
@@ -3876,8 +3891,13 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             && presentedChapterPicker == nil && !viewModel.isTerminated
     }
     private func closeFullscreenShelf(reschedule: Bool = true) {
-        guard fullscreenShelfSelection != nil else { return }
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { fullscreenShelfSelection = nil }
+        guard fullscreenShelfMotion.isActive else { return }
+        // Route changes, locking, rotation and other forced closes must not
+        // animate a stale panel into a new presentation.
+        let immediate = reduceMotion || !reschedule
+        var next = fullscreenShelfMotion
+        next.request(nil, immediately: immediate)
+        applyFullscreenShelfMotion(next, immediately: immediate)
         if reschedule {
             playbackControlsVisibility.showAndSchedule(
                 showsPlaybackControls: keepsChromeMounted, isLayoutTransitioning: isBareSurfaceTransitionActive)
@@ -3886,10 +3906,46 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
     private func selectFullscreenShelf(_ section: VideoDetailFullscreenShelfSection) {
         guard canOfferFullscreenShelf else { return }
         playbackControlsVisibility.cancelAutoHide()
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { fullscreenShelfSelection = section }
+        var next = fullscreenShelfMotion
+        next.request(section, immediately: reduceMotion)
+        applyFullscreenShelfMotion(next, immediately: reduceMotion)
     }
+
+    private func applyFullscreenShelfMotion(_ next: FullscreenShelfMotionState, immediately: Bool = false) {
+        guard next != fullscreenShelfMotion else { return }
+        if immediately {
+            fullscreenShelfMotionGeneration &+= 1
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { fullscreenShelfMotion = next }
+            return
+        }
+        if next.phase == fullscreenShelfMotion.phase {
+            // A tab change during entry or while open does not restart motion.
+            withAnimation(.easeInOut(duration: 0.18)) { fullscreenShelfMotion = next }
+            return
+        }
+        fullscreenShelfMotionGeneration &+= 1
+        let generation = fullscreenShelfMotionGeneration
+        let phase = next.phase
+        guard let duration = phase.duration else {
+            fullscreenShelfMotion = next
+            return
+        }
+        withAnimation(.easeInOut(duration: duration), completionCriteria: .logicallyComplete) {
+            fullscreenShelfMotion = next
+        } completion: {
+            // SwiftUI may deliver an earlier completion after a fast reverse.
+            guard fullscreenShelfMotionGeneration == generation, fullscreenShelfMotion.phase == phase else { return }
+            var advanced = fullscreenShelfMotion
+            advanced.complete(phase)
+            applyFullscreenShelfMotion(advanced)
+        }
+    }
+
     private func fullscreenShelfContent(
-        height: CGFloat, render: PlaybackCanvasRender, showsCards: Bool = true
+        height: CGFloat, render: PlaybackCanvasRender, selection: VideoDetailFullscreenShelfSection?,
+        showsCards: Bool = true
     ) -> some View {
         let timeline = render.picker == nil ? nil : render.timeline
         let sourceBVID = overlaySnapshot.historyVideo.bvid
@@ -3898,7 +3954,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         }
         return VideoDetailFullscreenShelf(
             detail: overlaySnapshot.historyVideo, selectedCID: overlaySnapshot.selectedCID,
-            relatedStore: detailViewModel.relatedRenderStore, selection: fullscreenShelfSelection,
+            relatedStore: detailViewModel.relatedRenderStore, selection: selection,
             height: height,
             chapterTimeline: timeline, clock: viewModel.playbackClock,
             previewContext: previewContext, showsCards: showsCards, onSelect: selectFullscreenShelf,

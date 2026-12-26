@@ -132,16 +132,16 @@ private struct CommentReplyItemRowBody: View {
     var verticalPadding: CGFloat = 10
     var body: some View {
         DynamicCommentFullRowReplyTarget(action: commentTapAction, accessibilityLabel: "回复 \(display.authorName) 的评论") {
-            HStack(alignment: .top, spacing: 10) {
-                CommentAvatar(urlString: display.avatarURLString, owner: display.authorOwner, size: avatarSize)
-                contentColumn
-            }.frame(maxWidth: .infinity, alignment: .leading)
+            contentColumn.frame(maxWidth: .infinity, alignment: .leading)
         }.padding(.vertical, verticalPadding).commentActionsMenu(
             longPressEnabled: longPressCommentActionsEnabled, text: comment.content?.message, copyTitle: "复制评论",
             replyAction: replyAction, comment: comment)
     }
     @ViewBuilder private var contentColumn: some View {
-        let col = VStack(alignment: .leading, spacing: 0) {
+        CommentReplyRowLayout(expandsContentColumn: expandsContentColumn,
+            showsMedia: !display.pictures.isEmpty, showsAccessory: showDialog != nil) {
+            CommentAvatar(urlString: display.avatarURLString, owner: display.authorOwner, size: avatarSize)
+        } header: {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 CommentAuthorIdentity(name: display.authorName, owner: display.authorOwner, isVIP: display.isVIPAuthor)
                 if !display.timeText.isEmpty {
@@ -152,18 +152,18 @@ private struct CommentReplyItemRowBody: View {
                 Spacer(minLength: 8)
                 CommentLikeButton(comment: comment)
             }
+        } bodyContent: {
             CommentTranslatableBodyView(
                 comment: comment, font: .subheadline, textColor: CommentPalette.bodyText, emoteSize: 20,
                 typographyRole: .commentBody, onNonLinkTap: commentTapAction
-            ).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4).fixedSize(horizontal: false, vertical: true)
-            if !display.pictures.isEmpty {
-                if usesDialogImageGrid {
-                    DynamicCommentImageGrid(images: display.pictures).padding(.top, 8)
-                } else {
-                    CommentImageButton(images: display.pictures, transitionScope: comment.id.description).padding(
-                        .top, 8)
-                }
+            )
+        } media: {
+            if usesDialogImageGrid {
+                DynamicCommentImageGrid(images: display.pictures)
+            } else {
+                CommentImageButton(images: display.pictures, transitionScope: comment.id.description)
             }
+        } accessory: {
             if let showDialog {
                 Button(action: showDialog) {
                     CommentInlineActionLabel(
@@ -172,7 +172,6 @@ private struct CommentReplyItemRowBody: View {
                 .buttonStyle(.plain).foregroundStyle(CommentPalette.replyAction).padding(.top, 8)
             }
         }
-        if expandsContentColumn { col.frame(maxWidth: .infinity, alignment: .leading).layoutPriority(1) } else { col }
     }
     private var replyAction: (() -> Void)? { replyToComment.map { action in { action(comment) } } }
     private var commentTapAction: (() -> Void)? {

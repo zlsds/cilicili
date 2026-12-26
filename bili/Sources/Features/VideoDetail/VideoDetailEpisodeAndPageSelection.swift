@@ -972,16 +972,39 @@ private struct VideoDetailCompactEntryWithSheet: View {
     var sections: [VideoDetailSelectionSection] = []
     let accessibilityIdentifier: String
     let selectItem: (VideoDetailCompactSelectionItem) -> Void
+    var usesInlineSelectionRail = false
     @State private var isSheetPresented = false
+    private var railTitle: String { collectionTitle.map { "\(sectionTitle) · \($0)" } ?? sectionTitle }
     var body: some View {
         let context = splitOverlay?.videoSheetContext ?? videoSheetContext
-        VideoDetailCompactEntryButton(
-            sectionTitle: sectionTitle, countUnit: countUnit, items: items,
-            accessibilityIdentifier: accessibilityIdentifier,
-            showsSheet: $isSheetPresented,
-            collectionTitle: collectionTitle,
-            onStepItem: selectItem
-        ).appFullWidthVideoSheet(
+        Group {
+            if usesInlineSelectionRail {
+                VStack(alignment: .leading, spacing: 2) {
+                    Button { Haptics.light(); isSheetPresented = true } label: {
+                        SharedVideoSelectionHeaderLabel(title: railTitle, minimumHitHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("打开\(railTitle)完整列表")
+                    .accessibilityIdentifier(accessibilityIdentifier)
+                    // The array offset is local presentation identity only. Preserve the measured mobile
+                    // selection item and original callbacks, including unavailable entries in the full list.
+                    SharedVideoSelectionRail(items: items.enumerated().map { index, item in
+                        SharedVideoSelectionRailItem(id: index, title: item.displayTitle,
+                            isSelected: item.isSelected, isSelectable: item.isSelectable)
+                    }, minimumHitHeight: 44, maximumTitleWidth: 240) { index in
+                        guard items.indices.contains(index) else { return }
+                        Haptics.light(); selectItem(items[index])
+                    }
+                }
+            } else {
+                VideoDetailCompactEntryButton(
+                    sectionTitle: sectionTitle, countUnit: countUnit, items: items,
+                    accessibilityIdentifier: accessibilityIdentifier,
+                    showsSheet: $isSheetPresented, collectionTitle: collectionTitle,
+                    onStepItem: selectItem
+                )
+            }
+        }.appFullWidthVideoSheet(
             isPresented: $isSheetPresented,
             context: context,
             kind: .mediumOrLarge,
@@ -1006,8 +1029,9 @@ struct VideoDetailPageMenu: View {
             }
             VideoDetailCompactEntryWithSheet(
                 sectionTitle: "分P", sheetTitle: "全部分P", countUnit: "P", items: items,
-                accessibilityIdentifier: "video.detail.pageMenu.compact"
-            ) { item in if let page = store.pages.first(where: { $0.cid == item.id }) { selectPage(page) } }
+                accessibilityIdentifier: "video.detail.pageMenu.compact",
+                selectItem: { item in if let page = store.pages.first(where: { $0.cid == item.id }) { selectPage(page) } },
+                usesInlineSelectionRail: true)
         }
     }
 }
@@ -1025,8 +1049,9 @@ struct VideoDetailUgcSeasonSection: View {
             VideoDetailCompactEntryWithSheet(
                 sectionTitle: "合集", sheetTitle: resolvedTitle, countUnit: "集", items: built.items,
                 collectionTitle: season.displayTitle, sections: built.sections,
-                accessibilityIdentifier: "video.detail.seasonMenu.compact"
-            ) { item in if let video = item.selectVideo { selectEpisode(video) } }
+                accessibilityIdentifier: "video.detail.seasonMenu.compact",
+                selectItem: { item in if let video = item.selectVideo { selectEpisode(video) } },
+                usesInlineSelectionRail: true)
         }
     }
 
@@ -1129,8 +1154,8 @@ struct VideoDetailPgcEpisodeSection<ActionContent: View>: View {
                         VideoDetailCompactEntryWithSheet(
                             sectionTitle: "分集", sheetTitle: season.displayTitle, countUnit: "集", items: items,
                             collectionTitle: season.displayTitle,
-                            accessibilityIdentifier: "video.detail.episodeMenu.compact"
-                        ) { item in if let video = item.selectVideo { selectEpisode(video) } }
+                            accessibilityIdentifier: "video.detail.episodeMenu.compact",
+                            selectItem: { item in if let video = item.selectVideo { selectEpisode(video) } })
                     }
                 }
             } else if state == .idle || state.isLoading {

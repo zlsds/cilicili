@@ -273,6 +273,7 @@ struct MacDeclaredPlaybackPlan:Sendable {
     // Epoch-scoped, memory only. Menu construction is deferred until explicit interaction.
     var manualManifest: MacRenditionManifest? = nil
     var audioCompatibilityFallbackStreamIDs:[URL: Int] = [:]
+    var audioContinuitySettings:MacAudioContinuitySettings? = nil
     func retaining(_ source:MacRenditionManifest) -> Self { var copy=self;copy.manualManifest=source;return copy }
     static func resolve(data:PlayURLData,scope:PlaybackCDNRouteHealthScope,credentialVersion:Int,accountMID:Int?,
         codec:VideoCodecPreference,preferredQuality:Int=SharedPlaybackQualityPreference.defaultPreferred,
@@ -492,7 +493,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         Task{await relatedBroker.invalidate()}
         credentialEpochs.invalidateChanged(current:{self.requestScope($0)},retire:{$0.cancelAll()})
     }
-    func exactManualPlan(movie:Movie, cid:Int, original:MacDeclaredPlaybackPlan, requested:MacRenditionKey) async throws -> MacDeclaredPlaybackPlan {
+    func exactManualPlan(movie:Movie, cid:Int, original:MacDeclaredPlaybackPlan, requested:MacRenditionKey,
+        retainedAudio:MacAudioContinuityReceipt?=nil) async throws -> MacDeclaredPlaybackPlan {
         guard isCurrent(original), let stored=original.manualManifest, stored.bvid==movie.bvid,stored.cid==cid else { throw CatalogError.changedScope }
         let auth=snapshot(), key=startupKey(movie,auth:auth)
         // Use the currently advertised same-CID result, or refresh through the authenticated normal path.
@@ -512,6 +514,23 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         }
         try Task.checkCancellation()
         guard source.cid==cid,isCurrent(original),startupKey(movie,auth:auth)==key else { throw CatalogError.changedScope }
+        // A video rendition switch does not request a new audio spec. Reuse the exact
+        // verified signed address only if this fresh or retained manifest still declares it.
+        if let receipt=retainedAudio,receipt.matchesContext(plan:original,bvid:movie.bvid,cid:cid),
+            let stream=receipt.matchingStream(in:source),let data=source.exactData(for:requested,matchingAudio:stream),
+            let base=MacDeclaredPlaybackPlan.resolve(data:data,scope:key.scope.network,credentialVersion:auth.version,accountMID:auth.accountMID,
+                codec:.init(codecOrder:[requested.codec]),preferredQuality:requested.quality,requiresHardwareDecode:key.scope.requiresHardwareDecode,
+                prefersBackupAudioURL:key.scope.backupAudio,isCellularNetwork:key.scope.isCellularNetwork,exactRendition:requested) {
+            let plan=MPVDeclaredAudioCandidatePlanner.plan(selectedStream:stream,selectedURL:receipt.url,advertised:[stream],
+                isAutomaticSelection:true,scope:key.scope.network,
+                knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:key.scope.network),
+                softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:key.scope.network),
+                preferredHealthyVideoHost:base.variant.videoURL?.host,prefersBackupAudioURL:key.scope.backupAudio,isCellularNetwork:key.scope.isCellularNetwork)
+            if plan.runnableURLs.contains(receipt.url) {
+                let preferred=MPVDeclaredAudioCandidatePlanner.Plan(runnableURLs:([receipt.url]+plan.runnableURLs).removingDuplicates(),knownFailedURLs:plan.knownFailedURLs)
+                if let retained=base.retaining(source).replacingRecoveryAudio(stream:stream,candidates:preferred,excluded:[],compatibility:true,continuity:receipt.settings){return retained}
+            }
+        }
         guard let data=source.exactData(for:requested),PlayURLMediaExpiration.isReusable(expirationDate:source.expiresAt),
               var next=MacDeclaredPlaybackPlan.resolve(data:data,scope:key.scope.network,credentialVersion:auth.version,accountMID:auth.accountMID,
             codec:.init(codecOrder:[requested.codec]),preferredQuality:requested.quality,requiresHardwareDecode:key.scope.requiresHardwareDecode,
@@ -565,7 +584,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             let declared=MPVDeclaredAudioCandidatePlanner.Plan(runnableURLs:base.audioCandidates,knownFailedURLs:base.knownFailedAudioCandidates)
                 .recheckingOneFreshExactURL(previous:originalAudio,current:freshAudio)
             let freshBase=base.retaining(source)
-            if let exact=freshBase.replacingRecoveryAudio(stream:freshAudio,candidates:declared,excluded:excludedAudioURLs,compatibility:false){return exact}
+            if let exact=freshBase.replacingRecoveryAudio(stream:freshAudio,candidates:declared,excluded:excludedAudioURLs,
+                compatibility:original.usesAudioCompatibilityFallback,continuity:original.audioContinuitySettings){return exact}
             // Fresh signed exact URLs are all confirmed excluded (or known transport failures);
             // a nil renderer plan alone must never be treated as proof of failed audio.
             guard !declared.runnableURLs.isEmpty || !declared.knownFailedURLs.isEmpty,
@@ -595,7 +615,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     /// No network, no second PlayURL refresh, and no changes to the active video representation.
     func compatibilityAudioRecoveryPlan(movie:Movie,cid:Int,original:MacDeclaredPlaybackPlan,
         excludedAudioURLs:Set<URL>,cdnConfiguration:MacAudioRecoveryCDNConfiguration)->MacDeclaredPlaybackPlan? {
-        guard !original.usesAudioCompatibilityFallback,isCurrent(original),let source=original.manualManifest,
+        guard (!original.usesAudioCompatibilityFallback || original.audioContinuitySettings != nil),isCurrent(original),let source=original.manualManifest,
               source.bvid==movie.bvid,source.cid==cid,let failed=original.variant.audioStream,
               let requested=MacRenditionKey(original.variant) else{return nil}
         return compatibilityAudioPlan(source:source,videoPlan:original,failed:failed,requested:requested,

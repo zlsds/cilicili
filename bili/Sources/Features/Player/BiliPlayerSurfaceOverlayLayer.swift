@@ -130,6 +130,70 @@ private struct PlayerFullscreenBottomCornerInsetReader: UIViewRepresentable {
     }
 }
 
+/// One presentation owner stages the two bottom surfaces without changing
+/// their layout proposal or the native player surface. The requested section
+/// stays separate from the shelf rendered during its exit.
+nonisolated struct FullscreenShelfMotionState: Equatable {
+    enum Phase: Equatable {
+        case controls, controlsLeaving, shelfEntering, shelf, shelfLeaving, controlsEntering
+        var duration: Double? {
+            switch self {
+            case .controlsLeaving: 0.16
+            case .shelfEntering: 0.22
+            case .shelfLeaving: 0.18
+            case .controlsEntering: 0.18
+            case .controls, .shelf: nil
+            }
+        }
+    }
+    private(set) var phase: Phase = .controls
+    private(set) var requestedSection: VideoDetailFullscreenShelfSection?
+    private(set) var displayedSection: VideoDetailFullscreenShelfSection?
+    var controlsVisible: Bool { phase == .controls || phase == .controlsEntering }
+    var controlsInteractive: Bool { phase == .controls }
+    var shelfVisible: Bool { phase == .shelfEntering || phase == .shelf }
+    var shelfInteractive: Bool { phase == .shelf }
+    var isActive: Bool { phase != .controls }
+
+    mutating func request(_ section: VideoDetailFullscreenShelfSection?, immediately: Bool = false) {
+        requestedSection = section
+        if immediately {
+            phase = section == nil ? .controls : .shelf
+            displayedSection = section
+            return
+        }
+        if let section {
+            switch phase {
+            case .controls, .controlsEntering: phase = .controlsLeaving
+            case .controlsLeaving: break
+            case .shelfEntering, .shelf: displayedSection = section
+            case .shelfLeaving: displayedSection = section; phase = .shelfEntering
+            }
+        } else {
+            switch phase {
+            case .controlsLeaving: phase = .controlsEntering
+            case .shelfEntering, .shelf: phase = .shelfLeaving
+            case .controls, .controlsEntering, .shelfLeaving: break
+            }
+        }
+    }
+
+    mutating func complete(_ expected: Phase) {
+        guard phase == expected else { return }
+        switch phase {
+        case .controlsLeaving:
+            displayedSection = requestedSection
+            phase = requestedSection == nil ? .controlsEntering : .shelfEntering
+        case .shelfEntering: phase = .shelf
+        case .shelfLeaving:
+            displayedSection = nil
+            phase = .controlsEntering
+        case .controlsEntering: phase = .controls
+        case .controls, .shelf: break
+        }
+    }
+}
+
 struct BiliPlayerControlsOverlayLayer: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.playerNativeControlMetrics) private var controlMetrics
@@ -139,6 +203,7 @@ struct BiliPlayerControlsOverlayLayer: View {
     let state: BiliPlayerSurfaceChromeState
     let playbackControls: AnyView
     let fullscreenSupplementalShelf: AnyView?
+    let fullscreenShelfMotion: FullscreenShelfMotionState
     let idleBottomProgressBar: AnyView?
     let showsIdleBottomProgressBar: Bool
     let usesFullscreenSafeArea, usesEdgeToEdgeBottomProgress, allowsProgressOnlyOverlay: Bool
@@ -150,10 +215,11 @@ struct BiliPlayerControlsOverlayLayer: View {
         usesEdgeToEdgeBottomProgress: Bool = false, scrubState: PlayerScrubChromeState? = nil,
         allowsProgressOnlyOverlay: Bool = true, fullscreenSafeAreaOverride: EdgeInsets? = nil,
         idleBottomProgressBar: AnyView? = nil, showsIdleBottomProgressBar: Bool = false,
-        fullscreenSupplementalShelf: AnyView? = nil) {
+        fullscreenSupplementalShelf: AnyView? = nil, fullscreenShelfMotion: FullscreenShelfMotionState = .init()) {
         self.state = state
         self.playbackControls = playbackControls
         self.fullscreenSupplementalShelf = fullscreenSupplementalShelf
+        self.fullscreenShelfMotion = fullscreenShelfMotion
         self.idleBottomProgressBar = idleBottomProgressBar
         self.showsIdleBottomProgressBar = showsIdleBottomProgressBar
         self.usesFullscreenSafeArea = usesFullscreenSafeArea
@@ -190,6 +256,8 @@ struct BiliPlayerControlsOverlayLayer: View {
         let bottomGlideOffset: CGFloat = reduceMotion ? 0 : (1 - presentation.playbackControlsContainerOpacity) * 6
         let topChromeTransition: AnyTransition = reduceMotion ? .identity : Self.topChromeSlideTransition
         let bottomControlsTransition: AnyTransition = reduceMotion ? .identity : Self.bottomControlsSlideTransition
+        let shelfTransition: AnyTransition = reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity)
+        let shelfControlsOffset: CGFloat = !reduceMotion && !fullscreenShelfMotion.controlsVisible ? -20 : 0
         ZStack(alignment: .bottom) {
             Group {
                 if isEdgeScrimEnabled, presentation.showsAuxiliaryChrome {
@@ -214,7 +282,7 @@ struct BiliPlayerControlsOverlayLayer: View {
                 }
             }.opacity(presentation.auxiliaryChromeOpacity)
                 .allowsHitTesting(presentation.auxiliaryChromeAllowsHitTesting)
-            if presentation.showsPlaybackControlsContainer && fullscreenSupplementalShelf == nil {
+            if presentation.showsPlaybackControlsContainer {
                 Group {
                     if usesEdgeToEdgeBottomProgress {
                         let clearance: CGFloat = bottomInset > 0 ? 2 : (usesFullscreenChromeSpacing ? 10 : 6)
@@ -231,24 +299,32 @@ struct BiliPlayerControlsOverlayLayer: View {
                 }.environment(\.playerProtectsLandscapeBottomProgress, protectsLandscapeProgress)
                     .environment(\.playerScrubProgressOnlyActive, presentation.isProgressOnlyScrubbing)
                     .environment(\.playerShowsControlButtonRow, presentation.showsControlButtonRow)
-                    .opacity(presentation.playbackControlsContainerOpacity)
-                    .offset(y: bottomGlideOffset)
-                    .allowsHitTesting(presentation.playbackControlsContainerAllowsHitTesting)
+                    .opacity(fullscreenShelfMotion.controlsVisible ? presentation.playbackControlsContainerOpacity : 0)
+                    .offset(y: bottomGlideOffset + shelfControlsOffset)
+                    .allowsHitTesting(presentation.playbackControlsContainerAllowsHitTesting
+                        && fullscreenShelfMotion.controlsInteractive)
+                    .accessibilityHidden(!fullscreenShelfMotion.controlsInteractive)
                     .transition(bottomControlsTransition).zIndex(7)
             }
-            if presentation.showsAuxiliaryChrome, let fullscreenSupplementalShelf {
+            if presentation.showsAuxiliaryChrome, fullscreenShelfMotion.shelfVisible, let fullscreenSupplementalShelf {
                 fullscreenSupplementalShelf
                     .frame(maxWidth: controlMetrics.maxChromeWidth ?? .infinity, alignment: .leading)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .frame(maxWidth: .infinity)
                     .padding(.leading, leadingPad).padding(.trailing, trailingPad)
                     .padding(.bottom, bottomInset + 10)
+                    // The panel's own height, including its safe bottom inset,
+                    // moves from the bottom; not the entire player viewport.
+                    .transition(shelfTransition)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                     .opacity(presentation.auxiliaryChromeOpacity)
-                    .allowsHitTesting(presentation.auxiliaryChromeAllowsHitTesting)
-                    .accessibilityHidden(!presentation.auxiliaryChromeAllowsHitTesting)
-                    .transition(bottomControlsTransition).zIndex(7)
+                    .allowsHitTesting(presentation.auxiliaryChromeAllowsHitTesting
+                        && fullscreenShelfMotion.shelfInteractive)
+                    .accessibilityHidden(!presentation.auxiliaryChromeAllowsHitTesting
+                        || !fullscreenShelfMotion.shelfInteractive)
+                    .zIndex(7)
             }
             ZStack(alignment: .bottom) {
-                if fullscreenSupplementalShelf == nil, showsIdleBottomProgressBar, let idleBottomProgressBar,
+                if !fullscreenShelfMotion.isActive, showsIdleBottomProgressBar, let idleBottomProgressBar,
                     !presentation.showsPlaybackControlsContainer
                 {
                     idleBottomProgressBar

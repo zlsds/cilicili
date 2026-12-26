@@ -50,6 +50,7 @@
     "MacClient/Sources/CiliciliMac/SharedAccountLibrary.swift": "bili/Sources/Models/SharedAccountLibrary.swift",
     "MacClient/Sources/CiliciliMac/SharedBiliImageTransport.swift": "bili/Sources/Utilities/SharedBiliImageTransport.swift",
     "MacClient/Sources/CiliciliMac/SharedSettingsHierarchy.swift": "bili/Sources/DesignSystem/SharedSettingsHierarchy.swift",
+    "MacClient/Sources/CiliciliMac/SharedVideoSelectionRail.swift": "bili/Sources/DesignSystem/SharedVideoSelectionRail.swift",
     "MacClient/Sources/CiliciliMac/SharedTypographySemantics.swift": "bili/Sources/DesignSystem/SharedTypographySemantics.swift",
     "MacClient/Sources/CiliciliMac/SharedVideoRangeCache.swift": "bili/Sources/Utilities/SharedVideoRangeCache.swift"
   },

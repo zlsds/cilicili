@@ -23,6 +23,9 @@ private final class MacAudioPrecheckEvidence:@unchecked Sendable{
         }
     }
     private var observations=[URL:Observation]()
+    private var deniedRedirects=[URL:Int]()
+    func recordDeniedRedirect(_ url:URL,_ status:Int){lock.withLock{deniedRedirects[url]=status}}
+    func deniedRedirectStatus(for url:URL)->Int?{lock.withLock{deniedRedirects[url]}}
     func begin(_ url:URL){lock.withLock{observations[url] = .pending}}
     func finish(_ url:URL,_ disposition:MPVAudioStartupPrecheck.ProbeDisposition,detail:MacAudioCandidateDiagnostics.ProbeDetail){lock.withLock{observations[url] = .finished(disposition,detail)}}
     func observed()->(states:[URL:MacAudioCandidateDiagnostics.ProbeState],details:[URL:MacAudioCandidateDiagnostics.ProbeDetail],confirmedFailed:Set<URL>){
@@ -40,9 +43,11 @@ private enum MacAudioPrecheckAdapter{
     static func run(_ plan:MacDeclaredPlaybackPlan) async -> MacAudioPrecheckResult{
         let config=SharedPlaybackTransport.makeEphemeralConfig(maxConnections:3,serviceType:.responsiveData,requestTimeout:MPVAudioStartupPrecheck.budgetSeconds,resourceTimeout:MPVAudioStartupPrecheck.budgetSeconds)
         config.httpShouldSetCookies=false;config.httpCookieStorage=nil
-        let session=URLSession(configuration:config,delegate:SharedMediaProbeRedirectFence(),delegateQueue:nil)
-        let headers=DASHAudioRecovery.mediaHeaders(SharedPlaybackTransport.playbackHeaders(referer:"https://www.bilibili.com/",cookieHeader:nil))
         let evidence=MacAudioPrecheckEvidence()
+        let session=URLSession(configuration:config,delegate:SharedMediaProbeRedirectFence(onRejectedRedirect:{url,status in
+            evidence.recordDeniedRedirect(url,status)
+        }),delegateQueue:nil)
+        let headers=DASHAudioRecovery.mediaHeaders(SharedPlaybackTransport.playbackHeaders(referer:"https://www.bilibili.com/",cookieHeader:nil))
         let firstByteEvidence=plan.audioProbePrefixBytes>1 ? MPVAudioStartupPrecheck.FirstByteEvidence():nil
         let sameTrackBackupURLs: Set<URL> = {
             guard plan.audioProbePrefixBytes > 1, let audioStream = plan.variant.audioStream else { return [] }
@@ -58,11 +63,14 @@ private enum MacAudioPrecheckAdapter{
             func elapsedMs()->Double{let d=ContinuousClock.now-began;return Double(d.components.seconds)*1000+Double(d.components.attoseconds)/1e15}
             do{
                 let result=try await SharedBoundedPrefixProbe.read(req,limit:plan.audioProbePrefixBytes,requireExactPrefix:plan.audioProbePrefixBytes>1,onVerifiedFirstByte:{firstByteEvidence?.record(url)},session:session)
-                disposition=MPVAudioStartupPrecheck.classify(response:result.response,count:result.count,requestedURL:url,requiredPrefixBytes:plan.audioProbePrefixBytes)
-                detail = .response(result.response,requestedURL:url,bytes:result.count,prefix:plan.audioProbePrefixBytes,elapsedMs:elapsedMs())
+                let denied=evidence.deniedRedirectStatus(for:url)
+                disposition = denied.map{.httpFailure(host:url.host?.lowercased() ?? "unknown",statusCode:$0)}
+                    ?? MPVAudioStartupPrecheck.classify(response:result.response,count:result.count,requestedURL:url,requiredPrefixBytes:plan.audioProbePrefixBytes)
+                detail = .response(result.response,requestedURL:url,bytes:result.count,prefix:plan.audioProbePrefixBytes,elapsedMs:elapsedMs(),confirmedRedirectStatus:denied)
             }catch{
-                disposition=MPVAudioStartupPrecheck.classify(error:error,host:url.host)
-                detail = .failure(error,elapsedMs:elapsedMs())
+                let denied=evidence.deniedRedirectStatus(for:url)
+                disposition=MPVAudioStartupPrecheck.classify(error:error,host:url.host,confirmedRedirectStatus:denied)
+                detail = .failure(error,elapsedMs:elapsedMs(),requestedURL:url,confirmedRedirectStatus:denied)
             }
             evidence.finish(url,disposition,detail:detail);return disposition
         },onTransportFailure:{host,reason in evidence.record(host,reason)})
@@ -258,6 +266,7 @@ enum MacPlaybackDiagLogger{
     private var audioRecoveryFailedURLs = Set<URL>()
     private var audioRecoveryRefreshAttempts = 0
     private var audioRecoveryCompatibilityAttempts = 0
+    private var compatibleAudioReceipt:MacAudioContinuityReceipt?
     private var audioRecoveryCDNConfiguration:MacAudioRecoveryCDNConfiguration?
     private var audioLaunchTask:Task<Void,Never>?
     private var activeBackupProbeLease:MPVAudioStartupPrecheck.BackupProbeLease?
@@ -300,15 +309,23 @@ enum MacPlaybackDiagLogger{
         guard ready,!editingSeek,speedBoostPhase == .idle, !manualSwitchPending,let original=activePlan,
               let movie=current,let cid=currentCID,requested != currentManualChoice,catalog.isCurrent(original) else{return}
         let mediaID=generation, trace=ManualRenditionTrace(id:UUID(),start:CACurrentMediaTime(),to:requested)
+        let retainedAudio=compatibleAudioReceipt.flatMap{receipt in
+            receipt.matches(plan:original,bvid:movie.bvid,cid:cid,mediaID:mediaID,nativeAttempt:nativeGeneration) ? receipt:nil
+        }
         MacPlaybackDiagLogger.write(["event":"manualRenditionRequested","id":trace.id.uuidString,"to":requested.testIdentifier,"cid":cid])
         manualSwitchPending=true;manualVariantIssue=nil
         manualSwitchTask=Task { @MainActor [weak self] in
             guard let self else{return}
             do {
-                let next=try await self.catalog.exactManualPlan(movie:movie,cid:cid,original:original,requested:requested)
+                let next=try await self.catalog.exactManualPlan(movie:movie,cid:cid,original:original,requested:requested,retainedAudio:retainedAudio)
                 try Task.checkCancellation()
                 guard self.generation==mediaID,self.current?.bvid==movie.bvid,self.currentCID==cid,self.ready,
                       self.speedBoostPhase == .idle,!self.editingSeek,self.catalog.isCurrent(next),let url=next.videoCandidates.first else {throw CatalogError.changedScope}
+                if next.audioContinuitySettings != nil {
+                    guard let retainedAudio,self.compatibleAudioReceipt==retainedAudio,
+                        retainedAudio.matches(plan:original,bvid:movie.bvid,cid:cid,mediaID:mediaID,nativeAttempt:self.nativeGeneration)
+                    else{throw CatalogError.changedScope}
+                }
                 self.invalidateStartupTap("manualRendition")
                 let restore=(rate:self.speed,volume:self.volume)
                 let priorPos=self.position,priorPause=self.playbackPaused,oldKey=self.currentManualChoice
@@ -319,7 +336,7 @@ enum MacPlaybackDiagLogger{
                         guard let self,self.generation==mediaID,self.current?.bvid==movie.bvid,self.currentCID==cid,
                               self.nativeSession.ownsCapture(capture) else{return}
                         self.manualSwitchPending=false
-                        guard self.catalog.isCurrent(next) else {self.close();return}
+                        guard self.catalog.isCurrent(next),next.audioContinuitySettings?.matchesCurrent() ?? true else {self.close();return}
                         self.stopRelay()
                         self.nativeResumeTime=pos.flatMap { $0.isFinite && $0>=0 ? $0 : nil } ?? priorPos
                         self.nativeResumePaused=paused ?? priorPause
@@ -327,12 +344,13 @@ enum MacPlaybackDiagLogger{
                         self.recoveryCoordinator.reset();self.routeRetryBudget.resetForExplicitUserChange();self.chainFailedVideoURLMemory.clear()
                         self.confirmedUnplayableVideoURLs.removeAll();self.recoveryAttemptCount=0
                         self.audioRecoveryRefreshTask?.cancel();self.audioRecoveryRefreshTask=nil
-                        self.audioRecoveryFailedURLs.removeAll();self.audioRecoveryRefreshAttempts=0;self.audioRecoveryCompatibilityAttempts=0;self.audioRecoveryCDNConfiguration=nil;self.selectedAudioSpecification=nil
+                        self.audioRecoveryFailedURLs.removeAll();self.audioRecoveryRefreshAttempts=0;self.audioRecoveryCompatibilityAttempts=0;self.audioRecoveryCDNConfiguration=next.audioContinuitySettings?.cdn;self.selectedAudioSpecification=nil;self.compatibleAudioReceipt=nil
                         self.restartMilliseconds=nil;self.rawRestartMilliseconds=nil;self.drawableMilliseconds=nil
                         self.fileLoadedMilliseconds=nil;self.audioReadyMilliseconds=nil;self.audioReadySinceSubmitMilliseconds=nil;self.playbackIssue=nil
                         self.activePlan=next;self.pendingNativeURL=url;self.selectedRoute = .selected(url:url)
                         MacPlaybackDiagLogger.write(["event":"manualRenditionCommitted","id":trace.id.uuidString,"from":oldKey?.testIdentifier ?? "unknown",
-                            "to":requested.testIdentifier,"cid":cid,"resume":self.nativeResumeTime,"paused":self.nativeResumePaused,"rate":restore.rate])
+                            "to":requested.testIdentifier,"cid":cid,"resume":self.nativeResumeTime,"paused":self.nativeResumePaused,"rate":restore.rate,
+                            "retainedDecodedAudio":next.audioContinuitySettings != nil,"plannedAudioStreamID":next.variant.audioStream?.id ?? -1])
                         self.startNativeIfReady()
                     }
                 }
@@ -397,8 +415,11 @@ enum MacPlaybackDiagLogger{
     }
     // A surface may attach after refresh finished; revalidate again at actual start.
     private func validateAudioRecoveryCDN()->Bool{
-        guard let configuration=audioRecoveryCDNConfiguration else{return true}
-        guard configuration.permits(.current()) else{
+        let retained=activePlan?.audioContinuitySettings
+        guard audioRecoveryCDNConfiguration != nil || retained != nil else{return true}
+        guard audioRecoveryCDNConfiguration?.permits(.current()) ?? true,
+            retained?.matchesCurrent() ?? true,
+            retained == nil || activePlan?.manualManifest.map({PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)}) == true else{
             invalidateStartupTap("audioRefreshCDNChanged");pendingNativeURL=nil
             stopRelay(next:.terminal);ready=false;loadingPlayback=false;playbackIssue=CatalogError.changedScope.localizedDescription
             return false
@@ -432,15 +453,24 @@ enum MacPlaybackDiagLogger{
         guard let plan=activePlan,let stream=plan.variant.videoStream else{
             launchNative(url:url,relay:nil,mediaID:mediaID,attempt:attempt);return
         }
-        let eligible=plan.videoCandidates.filter{!confirmedUnplayableVideoURLs.contains($0)}
-        guard let preferred=eligible.contains(url) ? url : eligible.first else{
+        let accountScope=(plan.accountMID.map(String.init) ?? "guest")+"|"+String(plan.credentialVersion)
+        var excluded=confirmedUnplayableVideoURLs
+        if let movie=current,let cid=currentCID {
+            let key=MPVChainFailedVideoURLMemory.Key.make(bvid:movie.bvid,cid:cid,videoStream:stream,
+                accountScope:accountScope,networkGeneration:plan.scope.networkGeneration)
+            excluded.formUnion(chainFailedVideoURLMemory.urls(for:key))
+        }
+        let eligible=MacMPVRecoveryPolicy.startupRouteCandidates(preferred:url,planned:plan.videoCandidates,
+            stream:stream,excluded:excluded)
+        guard let preferred=eligible.first else{
             stopRelay(next:.terminal)
             playbackIssue="没有其他可用的已声明视频线路。";loadingPlayback=false;return
         }
         let resolution=MPVStableVideoRangeRelayScope.resolveDeclaredVideo(
             stream:stream,selectedVideoURL:preferred,sessionID:attempt.uuidString,
-            accountScope:(plan.accountMID.map(String.init) ?? "guest")+"|"+String(plan.credentialVersion),
-            cdnPreference:.automatic,usesAutomaticSelection:true,approvedDeclaredOrder:eligible)
+            accountScope:accountScope,
+            cdnPreference:.automatic,usesAutomaticSelection:true,approvedDeclaredOrder:eligible,
+            excludedFailedURLs:excluded)
         guard case .success(let rawScope)=resolution else{
             // Exact shared scope disallowed/foreign source: do not silently bypass it.
             stopRelay(next:.terminal)
@@ -450,7 +480,7 @@ enum MacPlaybackDiagLogger{
             relayStage="中继已关闭 · 直连";launchNative(url:preferred,relay:nil,mediaID:mediaID,attempt:attempt);return
         }
         let scope=MPVStableVideoRangeRelayScope(sessionID:rawScope.sessionID,accountScope:rawScope.accountScope,
-            representationID:rawScope.representationID,approvedURLs:rawScope.approvedURLs.filter{!confirmedUnplayableVideoURLs.contains($0)},
+            representationID:rawScope.representationID,approvedURLs:rawScope.approvedURLs.filter{!excluded.contains($0)},
             isAutomaticSelection:rawScope.isAutomaticSelection,routeSummary:rawScope.routeSummary)
         let started=CACurrentMediaTime()
         do{
@@ -622,7 +652,7 @@ enum MacPlaybackDiagLogger{
         guard decision.shouldHandleFailure else{return}
         let compatible:MacDeclaredPlaybackPlan? = {
             guard decision.action == .exhausted,audioRecoveryRefreshTask==nil,let movie,let cid,
-                !plan.usesAudioCompatibilityFallback,MacAudioCompatibilityRecoveryBudget.allows(
+                (!plan.usesAudioCompatibilityFallback || plan.audioContinuitySettings != nil),MacAudioCompatibilityRecoveryBudget.allows(
                     freshAttempts:audioRecoveryRefreshAttempts,compatibilityAttempts:audioRecoveryCompatibilityAttempts,
                     current:catalog.isCurrent(plan),automatic:cdnConfiguration.permits(.current()),
                     networkUnavailable:NetworkPathSnapshot.shared.networkUnavailable == true,
@@ -716,7 +746,7 @@ enum MacPlaybackDiagLogger{
         mpvSubmitClock=CACurrentMediaTime();audioReadyMilliseconds=nil;audioReadySinceSubmitMilliseconds=nil;fileLoadedMilliseconds=nil;view.metalLayer.clear();controlsPending=false
         startupStage("loadSubmittedMs")
         selectedAudioHost=(deferredInitialPrimary ?? audio)?.host
-        selectedAudioSpecification=nil
+        selectedAudioSpecification=nil;compatibleAudioReceipt=nil
         view.configureDynamicRange(isHDR: activePlan?.variant.dynamicRange.isHDR == true)
         view.synchronizeSurface()
         let drawableSize = view.window == nil ? nil : view.metalLayer.drawableSize
@@ -786,6 +816,9 @@ enum MacPlaybackDiagLogger{
                     self.selectedAudioHost=host
                     if let audioURL,let plan=self.activePlan,plan.audioCandidates.contains(audioURL),let stream=plan.variant.audioStream {
                         self.selectedAudioSpecification=MacObservedAudioSpec(stream:stream,compatibility:plan.usesAudioCompatibilityFallback)
+                        if let movie=self.current,let cid=self.currentCID {
+                            self.compatibleAudioReceipt=MacAudioContinuityReceipt(plan:plan,url:audioURL,mediaID:mediaID,nativeAttempt:resultID,bvid:movie.bvid,cid:cid)
+                        }
                     }
                     // Keep legacy media-open clock for existing diagnostics consumers.
                     // New attempt metric uses MainActor delivery time, like FILE_LOADED.
@@ -1503,7 +1536,7 @@ enum MacPlaybackDiagLogger{
         }
         if !preservingPlayerFullscreen { exitPlayerFullscreen() }
 #if canImport(Libmpv)
-        audioRecoveryRefreshTask?.cancel();audioRecoveryRefreshTask=nil;audioRecoveryFailedURLs.removeAll();audioRecoveryRefreshAttempts=0;audioRecoveryCompatibilityAttempts=0;audioRecoveryCDNConfiguration=nil
+        audioRecoveryRefreshTask?.cancel();audioRecoveryRefreshTask=nil;audioRecoveryFailedURLs.removeAll();audioRecoveryRefreshAttempts=0;audioRecoveryCompatibilityAttempts=0;audioRecoveryCDNConfiguration=nil;compatibleAudioReceipt=nil
         manualSwitchTask?.cancel();manualSwitchTask=nil;manualRenditionTrace=nil;manualSwitchPending=false;manualRestoreControls=nil;manualVariantIssue=nil
         let closingID=generation
         let closingHistoryScope=historyWriteScope
@@ -2554,15 +2587,7 @@ struct BrowserWindow: View {
                         episodesPopover = false
                         collectionPopover.toggle()
                     } label: {
-                        HStack(spacing: 4) {
-                            Text(MacEpisodeListSelection.collectionHeaderTitle(for: season))
-                                .font(.headline)
-                                .lineLimit(1)
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                        .contentShape(Rectangle())
+                        SharedVideoSelectionHeaderLabel(title: MacEpisodeListSelection.collectionHeaderTitle(for: season))
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("打开合集完整列表")
@@ -2620,32 +2645,12 @@ struct BrowserWindow: View {
                         .environment(\.colorScheme, windowColorScheme)
                         .accessibilityIdentifier("ui.mac.player.collection.list")
                     }
-                    ScrollViewReader { proxy in
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(entries, id: \.item.bvid) { entry in
-                                    let selected = MacEpisodeListSelection.isCollectionSelected(
-                                        episodeBVID: entry.item.bvid, currentBVID: currentMovie.bvid)
-                                    Button {
-                                        if !selected { state.open(Movie(entry.item), userTap: true) }
-                                    } label: {
-                                        Text(entry.title)
-                                            .lineLimit(1)
-                                    }
-                                    .buttonStyle(MacSelectionPillButtonStyle(selected: selected))
-                                    .accessibilityAddTraits(selected ? .isSelected : [])
-                                    .id(entry.item.bvid)
-                                }
-                            }.padding(.vertical, 2)
-                        }
-                        .onAppear {
-                            proxy.scrollTo(currentMovie.bvid, anchor: .center)
-                        }
-                        .onChange(of: currentMovie.bvid) { _, next in
-                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                                proxy.scrollTo(next, anchor: .center)
-                            }
-                        }
+                    SharedVideoSelectionRail(items: entries.map { entry in
+                        SharedVideoSelectionRailItem(id: entry.item.bvid,title: entry.title,
+                            isSelected: MacEpisodeListSelection.isCollectionSelected(
+                                episodeBVID: entry.item.bvid,currentBVID: currentMovie.bvid))
+                    }) { bvid in
+                        if let entry=entries.first(where: {$0.item.bvid == bvid}) { state.open(Movie(entry.item),userTap:true) }
                     }
                 }
                 .accessibilityIdentifier("ui.mac.player.collection")
@@ -2661,13 +2666,7 @@ struct BrowserWindow: View {
                     collectionPopover = false
                     episodesPopover.toggle()
                 } label: {
-                    HStack(spacing: 4) {
-                        Text("分P").font(.headline)
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .contentShape(Rectangle())
+                    SharedVideoSelectionHeaderLabel(title: "分P")
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("打开分P完整列表")
@@ -2724,34 +2723,10 @@ struct BrowserWindow: View {
                     .environment(\.colorScheme, windowColorScheme)
                     .accessibilityIdentifier("ui.mac.player.episodes.list")
                 }
-                ScrollViewReader { proxy in
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(pages) { page in
-                                let selected = MacEpisodeListSelection.isPageSelected(
-                                    pageCID: page.cid, currentCID: state.currentCID)
-                                Button {
-                                    if !selected { state.open(movie, preferredCID: page.cid) }
-                                } label: {
-                                    Text(MacEpisodeListSelection.pageTitle(page))
-                                        .lineLimit(1)
-                                }
-                                .buttonStyle(MacSelectionPillButtonStyle(selected: selected))
-                                .accessibilityAddTraits(selected ? .isSelected : [])
-                                .id(page.cid)
-                            }
-                        }.padding(.vertical, 2)
-                    }
-                    .onAppear {
-                        if let cid = state.currentCID { proxy.scrollTo(cid, anchor: .center) }
-                    }
-                    .onChange(of: state.currentCID) { _, next in
-                        guard let next else { return }
-                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                            proxy.scrollTo(next, anchor: .center)
-                        }
-                    }
-                }
+                SharedVideoSelectionRail(items: pages.map { page in
+                    SharedVideoSelectionRailItem(id: page.cid,title: MacEpisodeListSelection.pageTitle(page),
+                        isSelected: MacEpisodeListSelection.isPageSelected(pageCID: page.cid,currentCID: state.currentCID))
+                }) { cid in state.open(movie,preferredCID:cid) }
             }
             .accessibilityIdentifier("ui.mac.player.episodes")
         }
@@ -3036,30 +3011,6 @@ struct DesktopGlassControls:ViewModifier {
     func body(content:Content)->some View{
         if #available(macOS 26,*) {content.buttonStyle(.glass)}
         else{content.buttonStyle(.bordered)}
-    }
-}
-
-private struct MacSelectionPillButtonStyle: ButtonStyle {
-    let selected: Bool
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-    func makeBody(configuration: Configuration) -> some View {
-        let isDark = colorScheme == .dark
-        let selectedFill: Color = isDark ? .white : Color(white: 0.10)
-        let selectedText: Color = isDark ? .black : .white
-        let unselectedFill: Color = (reduceTransparency || contrast == .increased)
-            ? Color.secondary.opacity(0.22)
-            : Color.secondary.opacity(0.14)
-        configuration.label
-            .font(.callout.weight(selected ? .semibold : .regular))
-            .foregroundStyle(selected ? selectedText : .primary)
-            .padding(.horizontal, 12)
-            .frame(height: 30)
-            .background(selected ? selectedFill : unselectedFill, in: Capsule())
-            .opacity(configuration.isPressed ? 0.78 : 1.0)
-            .contentShape(Capsule())
     }
 }
 

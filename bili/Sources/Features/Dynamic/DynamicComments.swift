@@ -1067,21 +1067,26 @@ private struct DynamicCommentReplyRowBody: View {
     var showDialog: (() -> Void)?
     let commentTapAction: (() -> Void)?
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
+        CommentReplyRowLayout(showsMedia: !display.pictures.isEmpty,
+            showsAccessory: showDialog != nil && dialogButtonID != nil) {
             DynamicCommentAvatar(urlString: display.avatarURLString, owner: display.authorOwner, size: avatarSize)
-            VStack(alignment: .leading, spacing: 0) {
+        } header: {
+            Group {
                 let authorLine = DynamicCommentReplyAuthorLine(comment: comment, display: display, showsLike: true)
                 if let authorAccessibilityID {
                     authorLine.accessibilityIdentifier(authorAccessibilityID)
                 } else {
                     authorLine
                 }
-                CommentTranslatableBodyView(
-                    comment: comment, font: .subheadline, textColor: CommentPalette.bodyText, emoteSize: 20,
-                    typographyRole: .commentBody, onNonLinkTap: commentTapAction
-                ).padding(.top, 4).frame(maxWidth: .infinity, alignment: .leading).fixedSize(
-                    horizontal: false, vertical: true)
-                if !display.pictures.isEmpty { DynamicCommentImageGrid(images: display.pictures).padding(.top, 8) }
+            }
+        } bodyContent: {
+            CommentTranslatableBodyView(
+                comment: comment, font: .subheadline, textColor: CommentPalette.bodyText, emoteSize: 20,
+                typographyRole: .commentBody, onNonLinkTap: commentTapAction
+            )
+        } media: {
+            DynamicCommentImageGrid(images: display.pictures)
+        } accessory: {
                 if let showDialog, let dialogButtonID {
                     Button(action: showDialog) {
                         CommentInlineActionLabel(title: "查看对话", systemImage: "text.bubble").contentShape(Rectangle())
@@ -1089,7 +1094,6 @@ private struct DynamicCommentReplyRowBody: View {
                         .dynamicCommentHitArea(.control).accessibilityIdentifier(
                             "dynamic.comment.reply.showDialog.\(dialogButtonID)")
                 }
-            }.frame(maxWidth: .infinity, alignment: .leading).layoutPriority(1)
         }
     }
 }

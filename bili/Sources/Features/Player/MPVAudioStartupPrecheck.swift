@@ -338,9 +338,16 @@ nonisolated enum MPVAudioStartupPrecheck {
         return .unconfirmed
     }
 
-    static func classify(error: Error, host: String?) -> ProbeDisposition {
-        if error is CancellationError { return .unconfirmed }
+    static func classify(error: Error, host: String?, confirmedRedirectStatus: Int? = nil) -> ProbeDisposition {
+        if error is CancellationError || Task.isCancelled { return .unconfirmed }
         guard let urlError = error as? URLError else { return .unconfirmed }
+        // Foundation may surface badURL/unsupportedURL instead of the actual
+        // redirect response. Only an attempt-local delegate denial for this
+        // exact request proves policy rejection; a bare URL error never does.
+        if let status=confirmedRedirectStatus,[301,302,303,307,308].contains(status),
+            urlError.code == .badURL || urlError.code == .unsupportedURL {
+            return .httpFailure(host:host?.lowercased() ?? "unknown",statusCode:status)
+        }
         switch urlError.code {
         case .cannotConnectToHost, .secureConnectionFailed, .serverCertificateUntrusted,
              .serverCertificateHasBadDate, .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot:
