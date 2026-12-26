@@ -249,7 +249,8 @@ nonisolated struct MPVRelayHealthLeg: Sendable {
             guard !(error is MPVRelayAnchorBodyProofTimeout),
                   !(error is MPVRelayAnchorEmptyBodyEOF),
                   let urlError = error as? URLError else { return nil }
-            let failingURL = urlError.failingURL ?? urlError.failingURLString.flatMap(URL.init(string:))
+            let failingURL = urlError.failingURL
+                ?? (urlError.userInfo[NSURLErrorFailingURLStringErrorKey] as? String).flatMap(URL.init(string:))
             if let failingURL {
                 guard Self.sameEndpoint(url, failingURL) else { return nil }
             } else {
