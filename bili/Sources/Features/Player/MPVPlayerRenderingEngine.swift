@@ -468,6 +468,7 @@ nonisolated final class MPVMetalLayer: CAMetalLayer {
     enum PresentationSlot: Int, CaseIterable, Sendable {
         case diagnostics = 0
         case windowTracker = 1
+        case startupTap = 2
     }
 
     private typealias Presentation = @Sendable (Double) -> Void
@@ -484,8 +485,9 @@ nonisolated final class MPVMetalLayer: CAMetalLayer {
     private struct PresentationSlots {
         var diagnostics: SlotEntry?
         var windowTracker: WindowSlotEntry?
-        var hasAny: Bool { diagnostics != nil || windowTracker != nil }
-        var activeCount: Int { (diagnostics != nil ? 1 : 0) + (windowTracker != nil ? 1 : 0) }
+        var startupTap: SlotEntry?
+        var hasAny: Bool { diagnostics != nil || windowTracker != nil || startupTap != nil }
+        var activeCount: Int { (diagnostics != nil ? 1 : 0) + (windowTracker != nil ? 1 : 0) + (startupTap != nil ? 1 : 0) }
     }
 
     private let hasPresentationHandler = Atomic<Bool>(false)
@@ -537,6 +539,9 @@ nonisolated final class MPVMetalLayer: CAMetalLayer {
                 // An older runtime can finish shutdown after this layer has been reused.
                 guard handler != nil || slots.diagnostics?.owner == owner else { return }
                 slots.diagnostics = handler.map { SlotEntry(owner: owner, handler: $0) }
+            case .startupTap:
+                guard handler != nil || slots.startupTap?.owner == owner else { return }
+                slots.startupTap = handler.map { SlotEntry(owner: owner, handler: $0) }
             case .windowTracker:
                 guard handler != nil || slots.windowTracker?.owner == owner else { return }
                 slots.windowTracker = handler.map { wrapped in
@@ -569,14 +574,15 @@ nonisolated final class MPVMetalLayer: CAMetalLayer {
         override func nextDrawable() -> CAMetalDrawable? {
             let drawable = super.nextDrawable()
             if hasPresentationHandler.load(ordering: .acquiring) {
-                let handlers: (Presentation?, WindowSlotEntry?) = presentation.withLockUnchecked {
-                    ($0.diagnostics?.handler, $0.windowTracker)
+                let handlers: (Presentation?, WindowSlotEntry?, Presentation?) = presentation.withLockUnchecked {
+                    ($0.diagnostics?.handler, $0.windowTracker, $0.startupTap?.handler)
                 }
-                if handlers.0 != nil || handlers.1 != nil {
+                if handlers.0 != nil || handlers.1 != nil || handlers.2 != nil {
                     drawable?.addPresentedHandler { [weak self] presented in
                         let time = presented.presentedTime
                         let observedAt = CACurrentMediaTime()
                         handlers.0?(time)
+                        handlers.2?(time)
                         if let windowEntry = handlers.1,
                            let layer = self,
                            layer.isWindowPresentationHandlerCurrent(
@@ -2821,6 +2827,10 @@ nonisolated struct MPVStartupMilestones {
 
     private var source: PlayerStreamSource?
     private var playbackGeneration = 0
+    private var tapAttempt:UUID?
+    private var tapQualification=StartupDrawableQualification()
+    private var tapVideoReconfigured=false
+    private var tapDrawableArmed=false
     private var startupMilestones: MPVStartupMilestones?
     private var audioReadyTelemetryGeneration: Int?
     private var audioReadyTelemetryAt: CFTimeInterval?
@@ -3473,6 +3483,7 @@ nonisolated struct MPVStartupMilestones {
     // MARK: - Media Preparation
 
     func prepare(source: PlayerStreamSource) async throws {
+        let tapPrepareStartedAt=CACurrentMediaTime()
         let isAudioOnly = source.playbackContentMode == .audioOnly
         let primaryURL: URL
         let audioFiles: [String]
@@ -3534,8 +3545,15 @@ nonisolated struct MPVStartupMilestones {
             ? !(audioCandidatePlan?.runnableURLs.isEmpty ?? true)
             : !manualRecoveryTracks.isEmpty
         finishAndEmitPresentationWindow(at: CACurrentMediaTime())
+        clearTapDrawableMeasurement()
         playbackGeneration &+= 1
         let generation = playbackGeneration
+        #if !targetEnvironment(simulator)
+        if let intent=source.startupTapIntent,source.resumeTime<=0.25,!isAudioOnly,!source.isLiveStream,!primaryURL.isFileURL {
+            tapAttempt=StartupTapMeasurementLedger.shared.beginAttempt(intent,bvid:source.metricsID)
+            if let id=tapAttempt{StartupTapMeasurementLedger.shared.stage(intent,attempt:id,name:"prepareMs",at:tapPrepareStartedAt)}
+        }
+        #endif
         cancelAnomalyTelemetryWindow()
         stallSummaryTracker.reset()
         videoRangeRelay?.stop()
@@ -4013,10 +4031,19 @@ nonisolated struct MPVStartupMilestones {
             if startedRelay != nil, self.videoRangeRelay === startedRelay {
                 relayCommitted = true
             }
+            recordTapStage("loadSubmittedMs")
             bridge.loadMedia(request)
             onLoadingProgressChange?(0.55)
 
             let drainLabel = prepareDrainMs.map { String(format: "%.1f", $0) } ?? "0.0"
+            if let intent=source.startupTapIntent,let attempt=tapAttempt,
+                StartupTapMeasurementLedger.shared.active(intent,attempt:attempt){
+                StartupTapMeasurementLedger.shared.evidence(intent,values:[
+                    "relayPreflightMs":prepareRelayPreflightMs.map{String(format:"%.1f",$0)} ?? "unknown",
+                    "prepareInitMs":String(format:"%.1f",prepareInitMs),
+                    "prepareWorkMs":String(format:"%.1f",(CACurrentMediaTime()-tapPrepareStartedAt)*1000),
+                    "prepareDrainMs":prepareDrainMs.map{String(format:"%.1f",$0)} ?? "unknown"])
+            }
             let relayLabel = prepareRelayPreflightMs.map { String(format: "%.1f", $0) } ?? "none"
             let audioOriginLabel = source.audioURL.map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0.host) } ?? "none"
             let audioWinnerLabel = resolvedAudioFiles.first.map { MPVDeclaredAutoRoutePlan.hostOnlyLabel($0) } ?? "none"
@@ -4102,14 +4129,17 @@ nonisolated struct MPVStartupMilestones {
     }
 
     func pause() {
+        invalidateTapMeasurement(reason:"pause")
         pauseInternal(deactivatesAudioSession: true, notifiesStateChange: true)
     }
 
     func pauseForUserScrub() {
+        invalidateTapMeasurement(reason:"scrub")
         pauseInternal(deactivatesAudioSession: false, notifiesStateChange: false)
     }
 
     func pauseForAppBackground() {
+        invalidateTapMeasurement(reason:"background")
         guard !isStopped else { return }
         pendingPresentationWindowTrigger = nil
         isVideoSurfaceSuspendedForBackgroundPlayback = true
@@ -4129,6 +4159,7 @@ nonisolated struct MPVStartupMilestones {
     }
 
     func suspendForNavigation() {
+        invalidateTapMeasurement(reason:"navigation")
         pauseInternal(deactivatesAudioSession: false, notifiesStateChange: true)
         setTemporaryAudioSuppressed(true)
     }
@@ -4138,6 +4169,7 @@ nonisolated struct MPVStartupMilestones {
     }
 
     func stop(synchronousVideoSuspend: Bool) {
+        clearTapDrawableMeasurement()
         if let stalledDurationMs = stallSummaryTracker.finishIfActive(at: CACurrentMediaTime()) {
             emitCacheStallSummary(durationMs: stalledDurationMs, sample: .empty, terminalReason: "stop")
         }
@@ -4303,6 +4335,7 @@ nonisolated struct MPVStartupMilestones {
     }
 
     func suspendVideoSurfaceForBackgroundPlayback() {
+        invalidateTapMeasurement(reason: "background")
         isVideoSurfaceSuspendedForBackgroundPlayback = true
         updatePresentationActivity()
         #if canImport(Libmpv)
@@ -4327,6 +4360,7 @@ nonisolated struct MPVStartupMilestones {
     // MARK: - Seeking & Buffering
 
     func seek(toTime time: TimeInterval) -> TimeInterval? {
+        invalidateTapMeasurement(reason:"seek")
         guard hasMedia else { return nil }
         cancelLiveScrubPreview()
         let target = clampSeekTime(time, durationHint: nil)
@@ -4587,6 +4621,7 @@ nonisolated struct MPVStartupMilestones {
                 case .primaryReady, .attached:
                     guard !hasFailedCurrentMedia else { continue }
                     let audioReadyAt = CACurrentMediaTime()
+                    recordTapStage("audioReadyMs",at:audioReadyAt)
                     startupMilestones?.record(.audioReady, at: audioReadyAt)
                     if audioReadyTelemetryGeneration != generation {
                         audioReadyTelemetryGeneration = generation
@@ -4609,6 +4644,7 @@ nonisolated struct MPVStartupMilestones {
                     if wantsPlayback { startMPVPlaybackNow() }
                     else { publishPlaybackState(.ready) }
                 case .exhausted:
+                    invalidateTapMeasurement(reason: "audioExhausted")
                     isWaitingForExternalAudio = false
                     externalAudioWaitDeadline = nil
                     hasFailedCurrentMedia = true
@@ -4639,6 +4675,7 @@ nonisolated struct MPVStartupMilestones {
             case .fileLoaded:
                 syncCachedPositionsFromRuntime()
                 startupMilestones?.record(.fileLoaded, at: CACurrentMediaTime())
+                recordTapStage("fileLoadedMs")
                 hasFileLoaded = true
                 hasFailedCurrentMedia = false
                 usesAlternateResizeCrop = false
@@ -4663,6 +4700,7 @@ nonisolated struct MPVStartupMilestones {
                 shouldUpdatePresentationActivity = true
 
             case .videoReconfig:
+                tapVideoReconfigured=true
                 syncCachedPositionsFromRuntime()
                 startupMilestones?.record(.videoReconfigured, at: CACurrentMediaTime())
                 shouldFlushSurfaceResizeReconfig = true
@@ -4670,6 +4708,7 @@ nonisolated struct MPVStartupMilestones {
             case let .playbackRestart(epoch):
                 guard acceptsPositionEvent(epoch) else { continue }
                 hasObservedPlaybackRestart = true
+                recordTapStage("restartMarkerMs")
                 observedPlaybackRestartInBatch = true
                 syncCachedPositionsFromRuntime()
                 if hasFileLoaded, let observed = cachedRenderedVideoTime {
@@ -4680,6 +4719,7 @@ nonisolated struct MPVStartupMilestones {
                 shouldUpdatePresentationActivity = true
 
             case .endFileEOF:
+                invalidateTapMeasurement(reason: "eof")
                 isEOFReached = true
                 wantsPlayback = false
                 pendingPresentationWindowTrigger = nil
@@ -4688,6 +4728,7 @@ nonisolated struct MPVStartupMilestones {
 
             case let .loadCommandResult(code, message, submittedAt):
                 if code < 0 {
+                    invalidateTapMeasurement(reason: "loadCommandFailed")
                     hasFailedCurrentMedia = true
                     isWaitingForExternalAudio = false
                     externalAudioWaitDeadline = nil
@@ -4726,6 +4767,7 @@ nonisolated struct MPVStartupMilestones {
                 }
 
             case let .endFileError(code, message):
+                invalidateTapMeasurement(reason: "endFileError")
                 hasFailedCurrentMedia = true
                 isWaitingForExternalAudio = false
                 externalAudioWaitDeadline = nil
@@ -4753,6 +4795,7 @@ nonisolated struct MPVStartupMilestones {
 
             case let .timePos(seconds, epoch):
                 guard acceptsPositionEvent(epoch), seconds.isFinite, seconds >= 0 else { continue }
+                observeTapVideoAdvance(seconds)
                 let previous = cachedCurrentTime
                 cachedCurrentTime = seconds
                 if hasFileLoaded, !isMPVPaused || hasObservedPlaybackRestart {
@@ -5024,6 +5067,9 @@ nonisolated struct MPVStartupMilestones {
     }
 
     private func handleAppWillResignActive() {
+        if tapAttempt != nil {
+            invalidateTapMeasurement(reason: "inactive")
+        }
         // Keep video output alive across transient inactive overlays (Control Center,
         // Notification Center, Face ID, permission alerts). GPU suspension runs
         // synchronously on `didEnterBackground`, which is when iOS forbids Metal submits.
@@ -5031,6 +5077,7 @@ nonisolated struct MPVStartupMilestones {
 
     private func handleAppDidEnterBackground() {
         guard !isStopped else { return }
+        invalidateTapMeasurement(reason: "background")
         isVideoSurfaceSuspendedForBackgroundPlayback = true
         updatePresentationActivity()
         #if canImport(Libmpv)
@@ -5098,6 +5145,80 @@ nonisolated struct MPVStartupMilestones {
             .manifestStage,
             metricsID: source.metricsID,
             message: PlayerPerformanceCopyTextFormatter.redactedDiagnosticText("mpvStartupMilestones \(summary)"))
+    }
+
+    // Proof is deliberately conservative: a physically presented drawable
+    // acquired after current-generation video track + playback progression.
+    // Exact frame pixels/PTS and obscuring SwiftUI overlays remain unknown.
+    private func recordTapStage(_ name:String,at:Double=CACurrentMediaTime()){
+        guard let intent=source?.startupTapIntent,let attempt=tapAttempt else{return}
+        StartupTapMeasurementLedger.shared.stage(intent,attempt:attempt,name:name,at:at)
+    }
+    private func clearTapDrawableMeasurement(){
+        hostView.metalLayer.setPresentationHandler(slot:.startupTap,owner:ObjectIdentifier(self),handler:nil)
+        tapAttempt=nil;tapQualification=StartupDrawableQualification();tapVideoReconfigured=false;tapDrawableArmed=false
+    }
+    private func invalidateTapMeasurement(reason:String){
+        if let intent=source?.startupTapIntent,tapAttempt != nil{
+            StartupTapMeasurementLedger.shared.invalidate(intent,reason:reason)
+        }
+        clearTapDrawableMeasurement()
+    }
+    private func isTapSurfaceEligible()->Bool{
+        guard let viewModel, !viewModel.isTerminated,!viewModel.isStandbyPrewarm,!viewModel.isPictureInPictureActive,
+            ActivePlaybackCoordinator.shared.isActive(viewModel),
+            !isVideoSurfaceSuspendedForBackgroundPlayback,
+            UIApplication.shared.applicationState == .active,
+            let window=hostView.window,!window.isHidden,window.alpha>0,
+            !hostView.bounds.isEmpty,hostView.convert(hostView.bounds,to:window).intersects(window.bounds)
+        else{return false}
+        var ancestor:UIView?=hostView
+        while let view=ancestor{
+            if view.isHidden || view.alpha<=0.01{return false}
+            ancestor=view.superview
+        }
+        return true
+    }
+    private func observeTapVideoAdvance(_ position:Double){
+        #if !targetEnvironment(simulator)
+        guard !tapDrawableArmed,let intent=source?.startupTapIntent,let attempt=tapAttempt,
+            StartupTapMeasurementLedger.shared.active(intent,attempt:attempt),isTapSurfaceEligible(),
+            hasFileLoaded,tapVideoReconfigured,hasObservedPlaybackRestart,cachedVideoWidth>1,cachedVideoHeight>1,
+            wantsPlayback,!isMPVPaused,!isCoreIdle,!isWaitingForExternalAudio,!isPausedForCache,!hasFailedCurrentMedia
+        else{return}
+        let armedAt=CACurrentMediaTime()
+        guard tapQualification.observe(position:position,videoReady:true,at:armedAt) else{return}
+        recordTapStage("videoAdvanceMs",at:armedAt)
+        tapDrawableArmed=true
+        let generation=playbackGeneration,seek=currentSeekFenceGeneration
+        let layer=hostView.metalLayer,owner=ObjectIdentifier(self)
+        layer.setPresentationHandler(slot:.startupTap,owner:owner){[weak self,weak layer] presentedAt in
+            let observedAt=CACurrentMediaTime()
+            Task{@MainActor [weak self,weak layer] in
+                guard let self,let layer,self.hostView.metalLayer === layer else {
+                    layer?.setPresentationHandler(slot:.startupTap,owner:owner,handler:nil)
+                    return
+                }
+                guard self.isCurrentGeneration(generation),self.currentSeekFenceGeneration==seek,
+                    self.tapAttempt==attempt,self.tapDrawableArmed,
+                    StartupTapMeasurementLedger.shared.active(intent,attempt:attempt),
+                    self.isTapSurfaceEligible(),
+                    self.wantsPlayback,!self.isMPVPaused,!self.isPausedForCache,!self.hasFailedCurrentMedia,
+                    StartupDrawableQualification.acceptsDrawable(presentedAt:presentedAt,armedAt:armedAt,observedAt:observedAt)
+                else{
+                    layer.setPresentationHandler(slot:.startupTap,owner:owner,handler:nil)
+                    if self.tapAttempt == attempt {
+                        self.invalidateTapMeasurement(reason:"disarmed")
+                    }
+                    return
+                }
+                layer.setPresentationHandler(slot:.startupTap,owner:owner,handler:nil)
+                self.tapDrawableArmed=false;self.tapAttempt=nil
+                StartupTapMeasurementLedger.shared.complete(intent,attempt:attempt,
+                    presentedAt:presentedAt,armedAt:armedAt,observedAt:observedAt)
+            }
+        }
+        #endif
     }
 
     private func reportFirstFrameIfNeeded(at time: TimeInterval) {

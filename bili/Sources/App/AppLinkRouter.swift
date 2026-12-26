@@ -453,6 +453,7 @@ struct VideoRouteLink<Label: View>: View {
         if let openVideo {
             Button {
                 guard shouldAllowVideoRouteTap?() ?? true else { return }
+                StartupTapMeasurementLedger.shared.begin(bvid:video.bvid,cid:video.cid,source:"routeButton")
                 onOpen?()
                 prewarmVideoRoute?(video)
                 openVideo(video)

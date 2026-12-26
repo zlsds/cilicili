@@ -303,6 +303,8 @@ extension VideoDetailViewModel {
             for: bvid, cid: cid, page: page, preferredQuality: quality,
             maximumPendingWait: PlaybackEnvironment.current.preferredPlayURLStartupGrace,
             scopeToken: scopeToken)
+        startupTapCacheDisposition=lookup.pendingOrCached == nil ? "miss" : (
+            startupTapIntent.map { StartupTapWarmProvenance.disposition(lookup.warmProvenance,tapAt:$0.at) } ?? "unknown")
         if let pendingData = lookup.pendingOrCached,
             let msg = await resolveStartupCachedPlayURLCandidate(
                 pendingData, cid: cid, page: page, mode: mode, cacheKind: "PendingCache",
@@ -311,6 +313,7 @@ extension VideoDetailViewModel {
         {
             return msg
         }
+        startupTapCacheDisposition="cacheOther"
         if let playableData = lookup.playable,
             let msg = await resolveStartupCachedPlayURLCandidate(
                 playableData, cid: cid, page: page, mode: mode, cacheKind: "PlayableCache",
@@ -319,6 +322,7 @@ extension VideoDetailViewModel {
         {
             return msg
         }
+        startupTapCacheDisposition="cacheOther"
         if let storedData = lookup.stored,
             let msg = await resolveStartupCachedPlayURLCandidate(
                 storedData, cid: cid, page: page, mode: mode, cacheKind: "Cache",
@@ -327,6 +331,7 @@ extension VideoDetailViewModel {
         {
             return msg
         }
+        startupTapCacheDisposition="miss"
         return nil
     }
     private func resolveStartupCachedPlayURLCandidate(
@@ -439,6 +444,10 @@ extension VideoDetailViewModel {
         applyVideoListenAudioVariants(from: data)
         let variants = sortedPlayVariants(playVariants(from: data))
         lastPlayURLSource = source
+        if source == "network" { startupTapCacheDisposition="miss" }
+        else if source != "pendingCache" && source != "playableCache" && source != "cache" {
+            startupTapCacheDisposition="unknown"
+        }
         if playURLElapsedMilliseconds == nil {
             playURLElapsedMilliseconds = cachedPlayURLElapsed ?? elapsedMilliseconds(since: playURLLoadStartTime)
         }

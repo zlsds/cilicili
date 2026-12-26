@@ -992,7 +992,8 @@ enum PlayerScrubInteractionSource: String, Sendable {
         cdnPreference: PlaybackCDNPreference = .automatic, requestedCDNPreference: PlaybackCDNPreference? = nil, metricsID: String? = nil,
         httpHeaders: [String: String]? = nil, artworkURL: URL? = nil,
         playbackContentMode: PlayerPlaybackContentMode = .video, liveFallbackURLs: [URL] = [],
-        liveWarmStartup: LiveHLSWarmStartupPayload? = nil, engine: PlayerRenderingEngine? = nil) {
+        liveWarmStartup: LiveHLSWarmStartupPayload? = nil, engine: PlayerRenderingEngine? = nil,
+        startupTapIntent: StartupTapIntent? = nil) {
         let resolvedMetricsID = metricsID?.isEmpty == false ? metricsID! : UUID().uuidString
         self.title = title
         self.authorName = authorName
@@ -1005,7 +1006,7 @@ enum PlayerScrubInteractionSource: String, Sendable {
             durationHint: durationHint, isLiveStream: isLiveStream, isLiveHLS: isLiveHLS, liveHLSFormat: liveHLSFormat,
             resumeTime: resumeTime, dynamicRange: dynamicRange, cdnPreference: cdnPreference, requestedCDNPreference: requestedCDNPreference,
             playbackContentMode: playbackContentMode, advertisedAudio: advertisedAudio,
-            liveFallbackURLs: liveFallbackURLs, liveWarmStartup: liveWarmStartup)
+            liveFallbackURLs: liveFallbackURLs, liveWarmStartup: liveWarmStartup, startupTapIntent: startupTapIntent)
         self.durationHint = durationHint
         self.duration = durationHint
         self.playbackClock.update(time: 0, duration: durationHint, force: true)

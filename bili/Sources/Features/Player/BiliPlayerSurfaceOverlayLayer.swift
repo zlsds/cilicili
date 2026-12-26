@@ -244,10 +244,11 @@ struct BiliPlayerControlsOverlayLayer: View {
         let leadingInset = max(safeInsets.leading, state.contentInsets.leading)
         let bottomInset = max(safeInsets.bottom, state.contentInsets.bottom)
         let window = UIApplication.shared.playbackDetailForegroundKeyWindow
-        let bottomProgressReservation = PlayerLandscapeBottomGesturePolicy.reservation(
+        let isLandscapeFullscreen = usesFullscreenChromeSpacing
+            && PlayerLandscapeBottomGesturePolicy.isLandscape(window)
+        let protectsLandscapeProgress = PlayerLandscapeBottomGesturePolicy.reservation(
             bottomInset: max(safeInsets.bottom, window?.safeAreaInsets.bottom ?? 0),
-            isLandscapeFullscreen: usesFullscreenChromeSpacing && PlayerLandscapeBottomGesturePolicy.isLandscape(window))
-        let protectsLandscapeProgress = bottomProgressReservation > 0
+            isLandscapeFullscreen: isLandscapeFullscreen) > 0
         let trailingInset = max(safeInsets.trailing, state.contentInsets.trailing)
         let baseHPad = controlMetrics.horizontalEdgeInset + state.controlsHorizontalInset
         let leadingPad = baseHPad + leadingInset
@@ -328,9 +329,10 @@ struct BiliPlayerControlsOverlayLayer: View {
                     idleBottomProgressBar
                         .frame(maxWidth: .infinity, alignment: .bottom)
                         .padding(.horizontal, usesFullscreenChromeSpacing ? fullscreenBottomStraightEdgeInset : 0)
-                        // Move only the pinned hairline/hit region above the real home-indicator inset.
-                        .padding(.bottom, bottomProgressReservation)
-                        .environment(\.playerProtectsLandscapeBottomProgress, protectsLandscapeProgress)
+                        // Keep the hairline flush with the video edge. Protect touch intent,
+                        // rather than moving a visual progress indicator into the picture.
+                        .padding(.bottom, 0)
+                        .environment(\.playerProtectsLandscapeBottomProgress, isLandscapeFullscreen)
                         .transition(.opacity)
                 }
             }

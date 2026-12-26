@@ -1,4 +1,5 @@
 import Foundation
+import QuartzCore
 import Combine
 
 // A persisted presentation snapshot, not a second service model. Older v3 history remains decodable.
@@ -246,6 +247,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let cid:Int
         let raw:PlayURLData
         let expiresAt:Date
+        let detailWorkMs,playURLWorkMs,completedAt:Double
     }
     private struct StartupWarmSlot:Sendable {
         let id:UUID
@@ -471,11 +473,14 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     }
     private func fetchStartupData(_ movie:Movie,selectedCID:Int?,auth:BiliAccountCredentialSnapshot,
         scope:PlaybackCDNRouteHealthScope) async throws -> StartupData {
+        let detailStart=CACurrentMediaTime()
         let (details,_)=try await get(BiliContentEndpoint.detailPath,["bvid":movie.bvid],Details.self,auth:auth)
+        let detailWorkMs=(CACurrentMediaTime()-detailStart)*1000
         let cid=selectedCID ?? details.cid
         guard cid>0,cid==details.cid || details.pages?.contains(where:{$0.cid==cid})==true else{throw CatalogError.rejected}
         try Task.checkCancellation()
         guard snapshot()==auth,scope.isCurrent() else{throw CatalogError.changedScope}
+        let playURLStart=CACurrentMediaTime()
         let keys=try await wbi(auth)
         var params=BiliSharedPlayURLQuery.base(bvid:movie.bvid,cid:cid,qn:126,tryLook:!auth.isLoggedIn)
         params["platform"]="pc"
@@ -483,9 +488,10 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         try Task.checkCancellation()
         guard snapshot()==auth,scope.isCurrent() else{throw CatalogError.changedScope}
         return StartupData(details:details,cid:cid,raw:data,
-            expiresAt:PlayURLMediaExpiration.expirationDate(for:data,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL))
+            expiresAt:PlayURLMediaExpiration.expirationDate(for:data,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL),
+            detailWorkMs:detailWorkMs,playURLWorkMs:(CACurrentMediaTime()-playURLStart)*1000,completedAt:CACurrentMediaTime())
     }
-    func stream(_ movie:Movie,selectedCID:Int? = nil,expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws->(MacDeclaredPlaybackPlan,Details,Int){
+    func stream(_ movie:Movie,selectedCID:Int? = nil,expectedAuth:BiliAccountCredentialSnapshot?=nil,startupTapIntent:StartupTapIntent?=nil) async throws->(MacDeclaredPlaybackPlan,Details,Int){
         guard Self.watchPage(movie) != nil else{throw CatalogError.rejected}
         let auth=expectedAuth ?? snapshot(),key=startupKey(movie,auth:auth)
         guard snapshot()==auth else{throw CatalogError.changedScope}
@@ -526,10 +532,23 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             let fresh=try await fetchStartupData(movie,selectedCID:selectedCID,auth:auth,scope:key.network)
             guard let plan=MacDeclaredPlaybackPlan.resolve(data:fresh.raw,scope:key.network,credentialVersion:auth.version,
                 accountMID:auth.accountMID,codec:VideoCodecPreference.stored()) else{throw CatalogError.unsupported}
+            recordStartupTapData(startupTapIntent,movie:movie,value:fresh,cache:"unusableFallback")
             return(plan,fresh.details,fresh.cid)
         }
         SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,message:"startupWarm consume=\(warmUse)")
+        let measuredCache:String
+        if let intent=startupTapIntent,warmUse=="ready" || warmUse=="joined"{
+            measuredCache=value.completedAt<=intent.at ? "ready":"joined"
+        }else{measuredCache=warmUse}
+        recordStartupTapData(startupTapIntent,movie:movie,value:value,cache:measuredCache)
         return(plan,value.details,value.cid)
+    }
+    private func recordStartupTapData(_ intent:StartupTapIntent?,movie:Movie,value:StartupData,cache:String){
+        guard let intent,StartupTapMeasurementLedger.shared.bind(intent,bvid:movie.bvid,cid:value.cid) else{return}
+        StartupTapMeasurementLedger.shared.evidence(intent,values:[
+            "cache":cache,"detailWorkMs":String(format:"%.1f",value.detailWorkMs),
+            "playURLWorkMs":String(format:"%.1f",value.playURLWorkMs),
+            "tapToAPIReadyMs":String(format:"%.1f",(CACurrentMediaTime()-intent.at)*1000)])
     }
     func generateLogin(expectedAuth:BiliAccountCredentialSnapshot) async throws->QRCodeLoginInfo{
         try await get("/x/passport-login/web/qrcode/generate",[:],QRCodeLoginInfo.self,auth:expectedAuth,base:passportBase,anonymous:true).0

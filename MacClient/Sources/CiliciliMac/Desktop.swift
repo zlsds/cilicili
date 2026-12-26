@@ -28,7 +28,7 @@ private enum MacAudioPrecheckAdapter{
     }
 }
 // Redacted playback diagnostics sidecar (zero URLs, cookies, tokens, or account IDs).
-private enum MacPlaybackDiagLogger{
+enum MacPlaybackDiagLogger{
     private static let queue=DispatchQueue(label:"cc.bili.mac.diaglog",qos:.utility)
     private static let isoFormatter:ISO8601DateFormatter={let f=ISO8601DateFormatter();f.formatOptions=[.withInternetDateTime,.withFractionalSeconds];return f}()
     static let logURL:URL={
@@ -144,6 +144,19 @@ private enum MacPlaybackDiagLogger{
     @Published var diagPresentStats:MacMeasuredMetalLayer.PresentationStats?
     private var lastDiagLogClock:CFTimeInterval=0
     private var mediaOpenClock:CFTimeInterval?
+    private var startupTapIntent:StartupTapIntent?
+    private var startupTapAttempt:UUID?
+    private func startupStage(_ name:String){
+        guard let startupTapIntent,let startupTapAttempt else{return}
+        StartupTapMeasurementLedger.shared.stage(startupTapIntent,attempt:startupTapAttempt,name:name)
+    }
+    private func invalidateStartupTap(_ reason:String){
+        if let startupTapIntent{StartupTapMeasurementLedger.shared.invalidate(startupTapIntent,reason:reason)}
+        startupTapIntent=nil;startupTapAttempt=nil
+        #if canImport(Libmpv)
+        nativeSurface?.metalLayer.cancelQualified()
+        #endif
+    }
     private var mpvSubmitClock:CFTimeInterval?
     let player = AVPlayer()
 #if canImport(Libmpv)
@@ -193,6 +206,10 @@ private enum MacPlaybackDiagLogger{
         if let plan=activePlan,!catalog.isCurrent(plan){playbackIssue="登录或网络已改变，请重试。";loadingPlayback=false;return}
         let mediaID=generation,attempt=UUID()
         nativeGeneration=attempt;nativeStage="打开媒体"
+        if let intent=startupTapIntent{
+            startupTapAttempt=StartupTapMeasurementLedger.shared.beginAttempt(intent,bvid:current?.bvid ?? "")
+            startupStage("prepareMs")
+        }
         if let plan=activePlan,plan.expectsExternalAudio{audioPrecheckTask=Task.detached(priority:.userInitiated){await MacAudioPrecheckAdapter.run(plan)}}
         guard let plan=activePlan,let stream=plan.variant.videoStream else{
             launchNative(url:url,relay:nil,view:view,mediaID:mediaID,attempt:attempt);return
@@ -273,17 +290,20 @@ private enum MacPlaybackDiagLogger{
     }
     private func launchNativeEngine(url:URL,relay:MPVStableVideoRangeRelay?,view:MacMPVMetalHostView,mediaID:UUID,attempt:UUID,audio:URL?,fallback:[URL]?){
         mpvSubmitClock=CACurrentMediaTime();view.metalLayer.clear();controlsPending=false
+        startupStage("loadSubmittedMs")
         selectedAudioHost=audio?.host
         native.start(url:url,audioURL:audio,fallbackAudio:fallback,declaredAudio:activePlan?.audioCandidates ?? [],
-                    resumeTime:nativeResumeTime,paused:nativeResumePaused,relay:relay,layer:view.metalLayer,generation:attempt){[weak self] resultID,status in
+                    resumeTime:nativeResumeTime,paused:nativeResumePaused,relay:relay,layer:view.metalLayer,generation:attempt,observeStartupVideo:startupTapAttempt != nil){[weak self] resultID,status in
             Task { @MainActor [weak self] in
                 guard let self,self.generation==mediaID,self.nativeGeneration==resultID else{return}
                 if let plan=self.activePlan,!self.catalog.isCurrent(plan){self.close();return}
                 switch status {
                 case .loaded:
+                    self.startupStage("fileLoadedMs")
                     self.nativeStage="媒体已打开，等待播放"
                     if let submitted=self.mpvSubmitClock{self.fileLoadedMilliseconds=(CACurrentMediaTime()-submitted)*1000}
                 case .restart:
+                    self.startupStage("restartMarkerMs")
                     if let submitted=self.mpvSubmitClock{self.rawRestartMilliseconds=(CACurrentMediaTime()-submitted)*1000}
                 case .advancing:
                     if !self.ready {self.recordHistory()}
@@ -300,11 +320,32 @@ private enum MacPlaybackDiagLogger{
                             }
                         }
                     }
+                case .qualifiedVideoAdvancing:
+                    guard let intent=self.startupTapIntent,let measurementID=self.startupTapAttempt,
+                        StartupTapMeasurementLedger.shared.active(intent,attempt:measurementID),
+                        NSApp.isActive,let window=view.window,window.isVisible,window.occlusionState.contains(.visible),
+                        !view.isHiddenOrHasHiddenAncestor,view.alphaValue>0.01,!self.playbackPaused,!self.editingSeek else{return}
+                    let armedAt=CACurrentMediaTime()
+                    self.startupStage("videoAdvanceMs")
+                    view.metalLayer.armQualified(id:resultID,at:armedAt){[weak self,weak view] observedID,presentedAt,observedAt in
+                        Task{@MainActor [weak self,weak view] in
+                            guard let self,let view,self.generation==mediaID,self.nativeGeneration==observedID,
+                                self.startupTapAttempt==measurementID,self.nativeSurface===view,
+                                NSApp.isActive,let window=view.window,window.isVisible,window.occlusionState.contains(.visible),
+                                !view.isHiddenOrHasHiddenAncestor,view.alphaValue>0.01,
+                                !self.playbackPaused,!self.editingSeek else{return}
+                            StartupTapMeasurementLedger.shared.complete(intent,attempt:measurementID,
+                                presentedAt:presentedAt,armedAt:armedAt,observedAt:observedAt)
+                            self.startupTapAttempt=nil
+                        }
+                    }
                 case .ended:
+                    self.invalidateStartupTap("endedBeforeQualifiedDrawable")
                     self.ready=false;self.loadingPlayback=false;self.nativeStage="播放结束";self.stopRelay()
                 case .audioTrying(let host):
                     self.selectedAudioHost=host;self.audioSwitchCount+=1;self.nativeStage="切换独立音频"
                 case .audioReady(let host):
+                    self.startupStage("audioReadyMs")
                     self.selectedAudioHost=host
                     if let opened=self.mediaOpenClock{self.audioReadyMilliseconds=(CACurrentMediaTime()-opened)*1000}
                     if let plan=self.activePlan,plan.scope.isCurrent(),!plan.scope.isUnknown{MPVExternalAudioHostAvoidance.shared.clear(host:host,scope:plan.scope)}
@@ -312,9 +353,11 @@ private enum MacPlaybackDiagLogger{
                     MacPlaybackDiagLogger.write(["event":"audioFailed","bvid":self.current?.bvid ?? "local","audioHost":MPVStableVideoRangeRelay.strictCDNHostLabel(for:host),"reason":reason])
                     if let plan=self.activePlan,plan.scope.isCurrent(),!plan.scope.isUnknown{MPVExternalAudioHostAvoidance.shared.markAvoided(host:host,scope:plan.scope,reason:reason)}
                 case .audioExhausted:
+                    self.invalidateStartupTap("audioExhausted")
                     MacPlaybackDiagLogger.write(["event":"audioExhausted","bvid":self.current?.bvid ?? "local","videoHost":self.selectedRoute?.displayText ?? "unknown","audioSwitchCount":self.audioSwitchCount])
                     self.ready=false;self.loadingPlayback=false;self.nativeStage="独立音频不可用";self.playbackIssue=DASHAudioRecovery.exhausted;self.stopRelay()
                 case .failed(let code):
+                    self.invalidateStartupTap("engineFailure")
                     MacPlaybackDiagLogger.write(["event":"mpvFailed","bvid":self.current?.bvid ?? "local","code":Int(code),"videoHost":self.selectedRoute?.displayText ?? "unknown"])
                     self.ready=false;self.loadingPlayback=false;self.playbackIssue="MPV 打开失败（代码 \(code)）";self.stopRelay()
                 }
@@ -492,6 +535,7 @@ private enum MacPlaybackDiagLogger{
         closePlayback(preservingStartupWarmFor: nil)
     }
     private func closePlayback(preservingStartupWarmFor bvid: String?) {
+        invalidateStartupTap("closed")
         startupHoverTask?.cancel();startupHoverTask=nil;startupHoverID=nil
         if let bvid {
             catalog.cancelStartupWarmup(preserving: bvid)
@@ -531,9 +575,16 @@ private enum MacPlaybackDiagLogger{
         activePlan=nil;apiMilliseconds=nil;fileLoadedMilliseconds=nil;restartMilliseconds=nil;rawRestartMilliseconds=nil;drawableMilliseconds=nil;audioReadyMilliseconds=nil;audioPrecheckMilliseconds=nil;audioSwitchCount=0;selectedAudioHost=nil;diagVODrop=nil;diagDecDrop=nil;diagPausedForCache=false;diagCacheStallCount=0;diagCacheBuffering=nil;diagCacheDuration=nil;diagAvsyncMs=nil;diagMaxAvsyncMs=nil;diagContainerFps=nil;diagEstimatedVfFps=nil;diagHwdecCurrent=nil;diagPresentStats=nil;lastDiagLogClock=0;mediaOpenClock=nil;mpvSubmitClock=nil;selectedRoute = nil; currentDetail=nil;currentCID=nil;current = nil; fileTitle = nil; playbackIssue = nil; loadingPlayback = false; ready = false
     }
     func browse(_ s:Section) { clearCardStartup();if s==section{if current != nil || fileTitle != nil{close()};return};close();listGeneration=UUID();listing=[];listIssue=nil;loading=false;section=s;if s == .history{reloadHistory()} }
-    func open(_ movie: Movie,preferredCID:Int?=nil,resume:Bool=false) {
+    func open(_ movie: Movie,preferredCID:Int?=nil,resume:Bool=false,userTap:Bool=false) {
+        let tapAt=CACurrentMediaTime()
+        invalidateStartupTap("navigation")
         closePlayback(preservingStartupWarmFor: movie.bvid)
-        current=movie;loadingPlayback=true;mediaOpenClock=CACurrentMediaTime();ensureDetailContentLoaded()
+        current=movie;loadingPlayback=true;mediaOpenClock=CACurrentMediaTime()
+        if userTap,!resume,preferredCID==nil{
+            StartupTapMeasurementLedger.shared.begin(bvid:movie.bvid,cid:nil,source:"macCard",at:tapAt)
+            startupTapIntent=StartupTapMeasurementLedger.shared.claim(bvid:movie.bvid,cid:nil)
+        }
+        ensureDetailContentLoaded()
         let closing=closeCompletion
         let id=generation
         let auth=catalog.snapshot()
@@ -546,7 +597,7 @@ private enum MacPlaybackDiagLogger{
                 let saved=resume ? self.readHistory(self.historyKey).first(where:{$0.id==movie.bvid}) : nil
                 let requestedCID=preferredCID ?? saved?.cid
                 let apiStarted=CACurrentMediaTime()
-                let (plan,details,cid)=try await catalog.stream(movie,selectedCID:requestedCID,expectedAuth:auth)
+                let (plan,details,cid)=try await catalog.stream(movie,selectedCID:requestedCID,expectedAuth:auth,startupTapIntent:self.startupTapIntent)
                 try Task.checkCancellation()
                 guard self.generation==id else{return}
                 guard self.catalog.isCurrent(plan),let url=plan.videoCandidates.first else{self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;return}
@@ -563,7 +614,7 @@ private enum MacPlaybackDiagLogger{
                 else{self.playbackIssue="此开发构建尚未链接 MPV，不能播放独立音轨。";self.loadingPlayback=false}
 #endif
             } catch { guard let self, self.generation == id, !Task.isCancelled else {return}
-                self.playbackIssue = error.localizedDescription; self.loadingPlayback = false
+                self.invalidateStartupTap("openFailure");self.playbackIssue = error.localizedDescription; self.loadingPlayback = false
                 if self.commentsLoading && self.commentTask==nil{self.loadComments()} }
         }
     }
@@ -629,6 +680,7 @@ private enum MacPlaybackDiagLogger{
                 "展示fps/p50/p95/max/g40/g60 "+(diagPresentStats.map{String(format:"%.1f / %@ / %@ / %@ / %d / %d",$0.fps,ms($0.p50Ms),ms($0.p95Ms),ms($0.maxMs),$0.ge40,$0.ge60)} ?? "未观测")].joined(separator:"\n")
     }
     func togglePlayback(){
+        invalidateStartupTap("manualPlaybackToggle")
         guard ready else{return}
 #if canImport(Libmpv)
         native.command(["cycle","pause"])
@@ -637,6 +689,7 @@ private enum MacPlaybackDiagLogger{
 #endif
     }
     func seek(_ delta:Double) {
+        invalidateStartupTap("seek")
 #if canImport(Libmpv)
         guard ready, delta.isFinite else{return}
         native.command(["seek",String(max(-120,min(120,delta))),"relative+exact"])
@@ -716,6 +769,7 @@ private enum MacPlaybackDiagLogger{
 #endif
     }
     func seekAbsolute(_ seconds:Double){
+        invalidateStartupTap("seek")
 #if canImport(Libmpv)
         guard ready,seconds.isFinite,duration>0 else{return};native.command(["seek",String(max(0,min(seconds,duration))),"absolute+exact"])
 #endif
@@ -840,7 +894,7 @@ struct BrowserWindow: View {
                 let minimum:[CGFloat]=[290,230,180]
                 LazyVGrid(columns:[GridItem(.adaptive(minimum:minimum[max(0,min(density,2))]),spacing:18)],alignment:.leading,spacing:24){
                     ForEach(state.section == .history ? state.history.map(\.movie):state.listing){m in
-                        Button{state.open(m,resume:state.section == .history)}label:{DesktopFeedCard(movie:m)}
+                        Button{state.open(m,resume:state.section == .history,userTap:state.section != .history)}label:{DesktopFeedCard(movie:m)}
                             .buttonStyle(MacStartupIntentButtonStyle {
                                 if state.section != .history { state.prepareCardStartup(m,pressed:true) }
                             })
@@ -1098,7 +1152,7 @@ struct BrowserWindow: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 16)],
                 alignment: .leading, spacing: 16) {
                 ForEach(state.related) { movie in
-                    Button { state.open(movie) } label: {
+                    Button { state.open(movie,userTap:true) } label: {
                         DesktopFeedCard(movie: movie)
                     }.buttonStyle(MacStartupIntentButtonStyle { state.prepareCardStartup(movie,pressed:true) })
                         .onHover { hovering in

@@ -18,6 +18,7 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
     }
     private let observationLock=NSLock()
     private var observation:(UUID,@Sendable(UUID,CFTimeInterval)->Void)?
+    private var qualifiedObservation:(UUID,Double,@Sendable(UUID,Double,Double)->Void)?
     private var statsID:UUID?
     private var statsStartTime:CFTimeInterval?
     private var lastPresentedTime:CFTimeInterval?
@@ -37,9 +38,16 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
             ge60Count=0
         }
     }
+    func armQualified(id:UUID,at:Double,handler:@escaping @Sendable(UUID,Double,Double)->Void){
+        observationLock.withLock{qualifiedObservation=(id,at,handler)}
+    }
+    func cancelQualified(){
+        observationLock.withLock{qualifiedObservation=nil}
+    }
     func clear(){
         observationLock.withLock{
             observation=nil
+            qualifiedObservation=nil
             statsID=nil
             statsStartTime=nil
             lastPresentedTime=nil
@@ -65,12 +73,16 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
     }
     override func nextDrawable()->CAMetalDrawable?{
         let drawable=super.nextDrawable()
-        guard let drawable,let activeID=observationLock.withLock({statsID}) else{return drawable}
+        guard let drawable else{return nil}
+        let captured=observationLock.withLock{(statsID,qualifiedObservation)}
+        guard captured.0 != nil || captured.1 != nil else{return drawable}
         drawable.addPresentedHandler{[weak self] presented in
-            let ts=presented.presentedTime
+            let ts=presented.presentedTime,observedAt=CACurrentMediaTime()
             guard let self,ts.isFinite,ts>0 else{return}
-            let callback=self.observationLock.withLock{()->(@Sendable(UUID,CFTimeInterval)->Void)? in
-                if self.statsID==activeID{
+            let callbacks=self.observationLock.withLock{()->((UUID,(@Sendable(UUID,CFTimeInterval)->Void))?,(UUID,(@Sendable(UUID,Double,Double)->Void))?) in
+                var normal:(UUID,(@Sendable(UUID,CFTimeInterval)->Void))?
+                var qualified:(UUID,(@Sendable(UUID,Double,Double)->Void))?
+                if let id=captured.0,self.statsID==id{
                     if self.statsStartTime==nil{self.statsStartTime=ts}
                     if let prev=self.lastPresentedTime,ts>prev{
                         let dtMs=(ts-prev)*1000
@@ -79,13 +91,18 @@ nonisolated final class MacMeasuredMetalLayer:CAMetalLayer,@unchecked Sendable{
                         if dtMs>=40-0.000001{self.ge40Count+=1}
                         if dtMs>=60-0.000001{self.ge60Count+=1}
                     }
-                    self.lastPresentedTime=ts
-                    self.presentedCount+=1
+                    self.lastPresentedTime=ts;self.presentedCount+=1
+                    if let current=self.observation,current.0==id{normal=(id,current.1);self.observation=nil}
                 }
-                guard let current=self.observation,current.0==activeID else{return nil}
-                self.observation=nil;return current.1
+                if let snapshot=captured.1,let current=self.qualifiedObservation,
+                   current.0==snapshot.0,current.1==snapshot.1,
+                   StartupDrawableQualification.acceptsDrawable(presentedAt:ts,armedAt:current.1,observedAt:observedAt){
+                    qualified=(current.0,current.2);self.qualifiedObservation=nil
+                }
+                return(normal,qualified)
             }
-            callback?(activeID,ts)
+            if let (id,callback)=callbacks.0{callback(id,ts)}
+            if let (id,callback)=callbacks.1{callback(id,ts,observedAt)}
         }
         return drawable
     }

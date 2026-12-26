@@ -505,6 +505,18 @@ extension VideoDetailViewModel {
         let isAudioOnly = playbackContentMode == .audioOnly
         let listenAudioVariant = isAudioOnly ? resolvedVideoListenAudioVariant : nil
         let isOffline = variant.videoURL?.isFileURL == true || variant.audioURL?.isFileURL == true
+        let measuredTap:StartupTapIntent? = {
+            guard let intent=startupTapIntent,let cid=selectedCID,
+                !isAudioOnly,!isOffline,resumeTime<=0.25,
+                StartupTapMeasurementLedger.shared.bind(intent,bvid:detail.bvid,cid:cid) else{return nil}
+            StartupTapMeasurementLedger.shared.evidence(intent,values:[
+                "cache":lastPlayURLSource == "offline" ? "unknown":startupTapCacheDisposition,
+                "playURLSource":lastPlayURLSource ?? "unknown",
+                "detailElapsedMs":detailLoadElapsedMilliseconds.map(String.init) ?? "unknown",
+                "playURLElapsedMs":playURLElapsedMilliseconds.map(String.init) ?? "unknown"
+            ])
+            return intent
+        }()
         let offlineCoverURL: URL? = isOffline
             ? OfflineVideoCacheStore.shared
                 .completedEntry(bvid: detail.bvid, cid: selectedCID ?? detail.cid ?? 0)
@@ -668,7 +680,7 @@ extension VideoDetailViewModel {
                 httpHeaders: isOffline ? [:] : BiliHLSManifestBuilder.httpHeaders(
                     referer: "https://www.bilibili.com/video/\(detail.bvid)", cookieHeader: sessionStore.cookieHeader()),
                 artworkURL: isOffline ? offlineCoverURL : playbackTransitionCoverURL(),
-                playbackContentMode: playbackContentMode, engine: resolvedEngine)
+                playbackContentMode: playbackContentMode, engine: resolvedEngine, startupTapIntent: measuredTap)
         } else {
             resolvedCDNPreference = libraryStore.effectivePlaybackCDNPreference
         }
@@ -687,7 +699,7 @@ extension VideoDetailViewModel {
             httpHeaders: isOffline ? [:] : BiliHLSManifestBuilder.httpHeaders(
                 referer: "https://www.bilibili.com/video/\(detail.bvid)", cookieHeader: sessionStore.cookieHeader()),
             artworkURL: isOffline ? offlineCoverURL : playbackTransitionCoverURL(),
-            playbackContentMode: playbackContentMode, engine: resolvedEngine)
+            playbackContentMode: playbackContentMode, engine: resolvedEngine, startupTapIntent: measuredTap)
     }
     func configureStablePlayerStartupCallbacks(_ playerViewModel: PlayerStateViewModel) {
         playerViewModel.setBackgroundPlaybackEnabled(libraryStore.backgroundPlaybackEnabled)

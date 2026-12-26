@@ -606,12 +606,14 @@ struct HomeFeedScreenContent: View {
         let dependencies = self.dependencies
         let feedVideoSelect: ((VideoItem) -> Void)? = launchConfiguration.onFeedVideoSelect.map { select in
             { [viewModel, actionStore] video in
+                StartupTapMeasurementLedger.shared.begin(bvid: video.bvid, cid: video.cid, source: "homeCard")
                 actionStore.preload.pauseVisiblePreload()
                 select(video, viewModel.mode)
             }
         }
         let defaultVideoSelect: ((VideoItem) -> Void)? = launchConfiguration.onVideoSelect.map { select in
             { [actionStore] video in
+                StartupTapMeasurementLedger.shared.begin(bvid: video.bvid, cid: video.cid, source: "homeCard")
                 actionStore.preload.pauseVisiblePreload()
                 select(video)
             }
@@ -619,6 +621,7 @@ struct HomeFeedScreenContent: View {
         return HomeFeedContentActions(
             onVideoSelect: feedVideoSelect ?? defaultVideoSelect,
             onVideoTap: { video in
+                StartupTapMeasurementLedger.shared.begin(bvid:video.bvid,cid:video.cid,source:"homeCard")
                 actionStore.preload.pauseVisiblePreload()
                 let liveContext = HomeFeedPreloadContext.current(from: dependencies)
                 actionStore.preload.beginPressedPreloadIfNeeded(for: video, context: liveContext, confirmed: true)

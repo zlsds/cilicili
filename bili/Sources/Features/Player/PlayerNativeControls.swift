@@ -774,7 +774,8 @@ extension EnvironmentValues {
 }
 
 /** A protected progress control previews only after a deliberate horizontal drag.
-    A stationary tap remains available, but commits only when the finger lifts. */
+    The explicit visible controls retain release-only taps. The screen-edge hairline
+    requires a confirmed horizontal drag; release alone can never start one. */
 nonisolated enum PlayerProtectedProgressIntent: Equatable {
     case pending, pendingMoved, horizontal, rejected
     mutating func update(_ translation: CGSize) {
@@ -788,6 +789,11 @@ nonisolated enum PlayerProtectedProgressIntent: Equatable {
         let x = abs(translation.width), y = abs(translation.height)
         return self == .pending && hypot(x, y) <= 3 && y <= 1.5 && y <= x + 0.5
     }
+    mutating func permitsCommitOnRelease(_ translation: CGSize, requiresIntentionalDrag: Bool) -> Bool {
+        if requiresIntentionalDrag { return self == .horizontal }
+        update(translation)
+        return self == .horizontal || permitsTap(translation)
+    }
 }
 
 struct PlayerNativeProgressGestureCaptureLayer: View {
@@ -800,6 +806,7 @@ struct PlayerNativeProgressGestureCaptureLayer: View {
     var verticalHitPadding: CGFloat = -8
     var bottomHitPaddingOverride: CGFloat? = nil
     var usesFineScrubbing = false
+    var requiresIntentionalDrag = false
     @Environment(\.playerProtectsLandscapeBottomProgress) private var protectsLandscapeProgress
     var onScrubCancelled: (() -> Void)? = nil
     let onScrubChanged: (Double) -> Void
@@ -808,10 +815,13 @@ struct PlayerNativeProgressGestureCaptureLayer: View {
     @State private var activeFineScrubSession: FineScrubSession?
     @State private var protectedIntent = PlayerProtectedProgressIntent.pending
     @GestureState private var touchActive = false
+    private var usesEdgeDragOnly: Bool { protectsLandscapeProgress && requiresIntentionalDrag }
     var body: some View {
         GeometryReader { proxy in
             Color.clear.contentShape(Rectangle()).gesture(
-                DragGesture(minimumDistance: 0)
+                // A small activation slop gives system edge gestures room to begin.
+                // The existing 8 pt horizontal intent threshold is unchanged.
+                DragGesture(minimumDistance: usesEdgeDragOnly ? 6 : 0)
                     .updating($touchActive) { _, active, _ in active = true }
                     .onChanged { value in
                         guard isEnabled else { return }
@@ -824,15 +834,14 @@ struct PlayerNativeProgressGestureCaptureLayer: View {
                         defer { protectedIntent = .pending }
                         if isEnabled {
                             if protectsLandscapeProgress {
-                                protectedIntent.update(value.translation)
-                                guard protectedIntent == .horizontal || protectedIntent.permitsTap(value.translation)
-                                else {
+                                guard protectedIntent.permitsCommitOnRelease(value.translation,
+                                    requiresIntentionalDrag: usesEdgeDragOnly) else {
                                     activeFineScrubSession = nil
                                     onFineScrubScaleChanged?(1.0)
                                     return
                                 }
-                                // A tap (or a drag whose first qualifying update is its release)
-                                // starts and commits only now; no touch-down seek.
+                                // Only the explicit progress control permits a release-only tap.
+                                // A pinned edge drag must already have delivered horizontal updates.
                                 if activeFineScrubSession == nil {
                                     onScrubChanged(resolvedScrubChangedProgress(for: value, width: proxy.size.width))
                                 }
@@ -867,6 +876,7 @@ struct PlayerNativeProgressGestureCaptureLayer: View {
                 }
             }
             .onDisappear {
+                protectedIntent = .pending
                 activeFineScrubSession = nil
                 onFineScrubScaleChanged?(1.0)
             }
@@ -1123,6 +1133,7 @@ struct PlayerBottomEdgeIdleProgressBar: View {
                     isEnabled: effectiveCanSeek,
                     verticalHitPadding: 0,
                     usesFineScrubbing: true,
+                    requiresIntentionalDrag: true,
                     onScrubCancelled: cancelActiveScrub,
                     onScrubChanged: { updateScrub(at: $0) },
                     onScrubEnded: { finishScrub(at: $0) },

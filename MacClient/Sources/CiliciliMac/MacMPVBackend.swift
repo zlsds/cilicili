@@ -15,7 +15,7 @@ import Libmpv
 /// A single serial queue per window ensures the prior handle releases its surface before a new
 /// handle touches that surface. The production route owner supplies validated URLs/headers.
 nonisolated final class MacMPVBackend: @unchecked Sendable {
-    enum Update: Sendable { case loaded, restart, advancing, ended, audioExhausted, failed(Int32), audioReady(String), audioTrying(String), audioFailed(String,String) }
+    enum Update: Sendable { case loaded, restart, advancing, qualifiedVideoAdvancing, ended, audioExhausted, failed(Int32), audioReady(String), audioTrying(String), audioFailed(String,String) }
     typealias Handler = @Sendable (UUID,Update) -> Void
     let queue = DispatchQueue(label:"cc.bili.mac.mpv",qos:.userInitiated)
     private var handle:OpaquePointer?
@@ -40,6 +40,9 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     private var lastAudioFailure:String?
     private var sawRestart=false
     private var reportedAdvancing=false
+    private var startupVideoQualification=StartupDrawableQualification()
+    private var observesStartupVideo=false
+    private var startupFileLoaded=false
     private final class WakeBox: @unchecked Sendable {
         weak var owner:MacMPVBackend?
         private let lock=NSLock()
@@ -80,11 +83,11 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             queue.async{orphan.dispose()}
         }
     }
-    func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, declaredAudio:[URL] = [], resumeTime:Double=0, paused:Bool=false, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, generation:UUID, callback:@escaping Handler){
+    func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, declaredAudio:[URL] = [], resumeTime:Double=0, paused:Bool=false, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, generation:UUID, observeStartupVideo:Bool=false, callback:@escaping Handler){
         let box=SurfaceBox(layer)
         queue.async {[self,box] in
             destroy()
-            self.generation=generation;self.handler=callback
+            self.generation=generation;self.handler=callback;self.observesStartupVideo=observeStartupVideo
             // Avoid MPVKit's patched insecure TLS default. GnuTLS needs an explicit CA file.
             let isLocal=url.isFileURL
             let ownedLoopback=relay?.authorizesLocalPlaybackURL(url)==true
@@ -127,6 +130,8 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             if audioGate {
                 let obs=mpv_observe_property(mpv,2,"audio-params/samplerate",MPV_FORMAT_DOUBLE);guard obs>=0 else{fail(obs);return}
             }
+            // Diagnostic only: never fail playback if this observer is unavailable.
+            if observesStartupVideo,mpv_observe_property(mpv,3,"time-pos",MPV_FORMAT_DOUBLE)<0{observesStartupVideo=false}
             if !isLocal,resumeTime.isFinite,resumeTime>0 {
                 let rc=mpv_set_property_string(mpv,"start",String(resumeTime))
                 guard rc>=0 else{fail(rc);return}
@@ -243,6 +248,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                     checkAudio(h);if handle==nil{return}
                 }
             }else if event.event_id==MPV_EVENT_FILE_LOADED{
+                startupFileLoaded=true
                 if let generation,let handler{handler(generation,.loaded)}
                 if audioGate,audioDeadline==nil{
                     let now=DispatchTime.now();let base=audioLoadStart ?? now
@@ -254,6 +260,20 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 if !sawRestart,let generation,let handler{handler(generation,.restart)};sawRestart=true;checkAudio(h);if handle==nil{return};reportReadyIfPossible(h)
             }else if event.event_id==MPV_EVENT_PROPERTY_CHANGE,event.reply_userdata==2{
                 checkAudio(h);if handle==nil{return};reportReadyIfPossible(h)
+            }else if event.event_id==MPV_EVENT_PROPERTY_CHANGE,event.reply_userdata==3,observesStartupVideo{
+                if let raw=event.data?.assumingMemoryBound(to:mpv_event_property.self).pointee,
+                   raw.format==MPV_FORMAT_DOUBLE,let value=raw.data{
+                    let pos=value.assumingMemoryBound(to:Double.self).pointee
+                    let videoReady=startupFileLoaded && sawRestart && reportedAdvancing && !audioGate && !pausedIntent
+                        && stringProperty(h,"current-tracks/video/selected")=="yes"
+                        && (Int(stringProperty(h,"video-params/w") ?? "") ?? 0)>1
+                        && (Int(stringProperty(h,"video-params/h") ?? "") ?? 0)>1
+                        && stringProperty(h,"pause")=="no" && stringProperty(h,"seeking")=="no"
+                    if startupVideoQualification.observe(position:pos,videoReady:videoReady,at:CACurrentMediaTime()){
+                        observesStartupVideo=false;mpv_unobserve_property(h,3)
+                        if let generation,let handler{handler(generation,.qualifiedVideoAdvancing)}
+                    }
+                }
             }else if event.event_id==MPV_EVENT_END_FILE{
                 let e=event.data?.assumingMemoryBound(to:mpv_event_end_file.self).pointee
                 if let e,e.reason==MPV_END_FILE_REASON_ERROR{fail(e.error);return}
@@ -270,7 +290,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     private func destroy(){
         loadDeadline?.cancel();loadDeadline=nil;audioTimer?.cancel();audioTimer=nil
         if let handle,let pendingAudio{mpv_abort_async_command(handle,pendingAudio)}
-        generation=nil;handler=nil;expectedAudio=nil;sawRestart=false;reportedAdvancing=false;audioGate=false;pausedIntent=false;mediaPath=nil;remainingAudio=[];audioLoadStart=nil;audioDeadline=nil;verifyDeadline=nil;pendingAudio=nil;failureURLs=[];lastAudioFailure=nil
+        generation=nil;handler=nil;expectedAudio=nil;sawRestart=false;reportedAdvancing=false;observesStartupVideo=false;startupFileLoaded=false;startupVideoQualification=StartupDrawableQualification();audioGate=false;pausedIntent=false;mediaPath=nil;remainingAudio=[];audioLoadStart=nil;audioDeadline=nil;verifyDeadline=nil;pendingAudio=nil;failureURLs=[];lastAudioFailure=nil
         if let h=handle{
             mpv_set_wakeup_callback(h,nil,nil)
             handle=nil

@@ -480,6 +480,8 @@ extension UIApplication {
     @Published var detailLoadElapsedMilliseconds: Int? { didSet { scheduleRenderStoreSync(.networkDiagnostics) } }
     @Published var playURLElapsedMilliseconds: Int? { didSet { scheduleRenderStoreSync(.networkDiagnostics) } }
     @Published var relatedElapsedMilliseconds: Int? { didSet { scheduleRenderStoreSync(.networkDiagnostics) } }
+    var startupTapIntent:StartupTapIntent?
+    var startupTapCacheDisposition="unknown"
     @Published var lastPlayURLSource: String? { didSet { scheduleRenderStoreSync(.networkDiagnostics) } }
     var currentPlayURLData: PlayURLData? {
         didSet {
@@ -610,6 +612,9 @@ extension UIApplication {
         self.danmakuSettings = libraryStore.danmakuSettings
         self.commentListState.selectedSort = libraryStore.defaultCommentSort
         self.isAwaitingInitialManualPlayback = !libraryStore.videoDetailAutoplayEnabled
+        if libraryStore.videoDetailAutoplayEnabled {
+            self.startupTapIntent=StartupTapMeasurementLedger.shared.claim(bvid:seedVideo.bvid,cid:selectedCID)
+        }
         refreshDetailDisplayMetrics()
         refreshUploaderFanCountText()
         configureLifecycleBindings()

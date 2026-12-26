@@ -1,3 +1,7 @@
+
+#if os(iOS)
+import UIKit
+#endif
 import Foundation
 
 nonisolated enum SharedPlaybackTransport {
@@ -149,5 +153,129 @@ nonisolated enum SharedBoundedPrefixProbe {
             try Task.checkCancellation()
             return (http, count == expected ? count : 0)
         } onCancel: { task.cancel() }
+    }
+}
+
+
+// Tap-to-presentation v1. Actual Metal presentation with same-generation video
+// progression is a conservative upper bound, never exact PTS/visible pixel proof.
+nonisolated struct StartupTapIntent: Equatable, Sendable {
+    let id:UUID
+    let bvid:String
+    let cid:Int?
+    let at:Double
+    let source:String
+    func matches(bvid:String,cid:Int?,now:Double) -> Bool {
+        self.bvid==bvid && (self.cid==nil || cid==nil || self.cid==cid)
+            && now.isFinite && now>=at && now-at<=30
+    }
+}
+nonisolated struct StartupTapWarmProvenance:Equatable,Sendable {
+    let source:String
+    let begunAt,completedAt:Double
+    static func disposition(_ provenance:Self?,tapAt:Double)->String{
+        guard let p=provenance,p.begunAt.isFinite,p.completedAt.isFinite,tapAt.isFinite,
+            p.begunAt<=p.completedAt,p.begunAt<=tapAt else{return "cacheOther"}
+        return p.completedAt<=tapAt ? "ready":"joined"
+    }
+}
+nonisolated struct StartupDrawableQualification:Sendable {
+    private(set) var baseline:Double?
+    private(set) var advancingAt:Double?
+    mutating func observe(position:Double,videoReady:Bool,at:Double)->Bool {
+        guard videoReady,position.isFinite,position>=0,at.isFinite,advancingAt==nil else{return false}
+        guard let baseline else{self.baseline=position;return false}
+        guard position>baseline+0.001 else{
+            if position<baseline{self.baseline=position}
+            return false
+        }
+        self.advancingAt=at;return true
+    }
+    static func acceptsDrawable(presentedAt:Double,armedAt:Double,observedAt:Double)->Bool {
+        presentedAt.isFinite && presentedAt>0 && armedAt.isFinite && observedAt.isFinite
+            && presentedAt>=armedAt && presentedAt<=observedAt+0.001
+    }
+}
+@MainActor final class StartupTapMeasurementLedger {
+    static let shared=StartupTapMeasurementLedger()
+    private var current:StartupTapIntent?
+    private var claimed=false
+    private var boundCID:Int?
+    private var attempt:UUID?
+    private var data:[String:String]=[:]
+    private var finished=false
+    @discardableResult func begin(bvid:String,cid:Int?,source:String,at:Double=CACurrentMediaTime())->StartupTapIntent? {
+        guard !bvid.isEmpty,at.isFinite,at>=0 else{return nil}
+        if let current,!finished{
+            emit(current,phase:"unknown",extra:["reason":"superseded"])
+        }
+        let value=StartupTapIntent(id:UUID(),bvid:bvid,cid:cid,at:at,source:source)
+        current=value;claimed=false;boundCID=nil;attempt=nil;data=[:];finished=false
+        emit(value,phase:"tap")
+        return value
+    }
+    func claim(bvid:String,cid:Int?,at:Double=CACurrentMediaTime())->StartupTapIntent?{
+        guard let current,!claimed,!finished,current.matches(bvid:bvid,cid:cid,now:at) else{return nil}
+        claimed=true
+        return current
+    }
+    func matches(_ intent:StartupTapIntent,bvid:String,cid:Int?,at:Double=CACurrentMediaTime())->Bool {
+        guard let current,current.id==intent.id,!finished,claimed,current.matches(bvid:bvid,cid:cid,now:at) else{return false}
+        return boundCID==nil || boundCID==cid
+    }
+    func bind(_ intent:StartupTapIntent,bvid:String,cid:Int)->Bool{
+        guard cid>0,matches(intent,bvid:bvid,cid:cid) else{return false}
+        boundCID=cid;return true
+    }
+    func beginAttempt(_ intent:StartupTapIntent,bvid:String)->UUID?{
+        guard let cid=boundCID,matches(intent,bvid:bvid,cid:cid) else{return nil}
+        // Retry keeps the original tap clock, but no old renderer callback can complete it.
+        let id=UUID();attempt=id
+        for key in ["prepareMs","prepareWorkMs","relayPreflightMs","loadSubmittedMs","fileLoadedMs","restartMarkerMs","audioReadyMs","videoAdvanceMs"]{data[key]=nil}
+        emit(intent,phase:"attempt")
+        return id
+    }
+    func active(_ intent:StartupTapIntent,attempt id:UUID)->Bool{
+        current?.id==intent.id && attempt==id && !finished && CACurrentMediaTime()-intent.at<=30
+    }
+    func evidence(_ intent:StartupTapIntent,values:[String:String]){
+        guard current?.id==intent.id,!finished else{return}
+        data.merge(values){_,new in new}
+    }
+    func stage(_ intent:StartupTapIntent,attempt id:UUID,name:String,at:Double=CACurrentMediaTime()){
+        guard active(intent,attempt:id),at.isFinite,at>=intent.at else{return}
+        if data[name]==nil{data[name]=String(format:"%.1f",(at-intent.at)*1000)}
+    }
+    func complete(_ intent:StartupTapIntent,attempt id:UUID,presentedAt:Double,armedAt:Double,observedAt:Double){
+        guard active(intent,attempt:id),
+            StartupDrawableQualification.acceptsDrawable(presentedAt:presentedAt,armedAt:armedAt,observedAt:observedAt),
+            presentedAt>=intent.at else{return}
+        finished=true
+        emit(intent,phase:"qualifiedDrawable",extra:[
+            "qualifiedDrawableMs":String(format:"%.1f",(presentedAt-intent.at)*1000),
+            "presentationEvidence":"postAdvanceMetalDrawableUpperBound","exactVideoPTS":"unknown",
+            "visiblePixels":"unknown"])
+    }
+    func invalidate(_ intent:StartupTapIntent,reason:String){
+        guard current?.id==intent.id,!finished else{return}
+        finished=true;emit(intent,phase:"unknown",extra:["reason":reason])
+    }
+    private func emit(_ intent:StartupTapIntent,phase:String,extra:[String:String]=[:]){
+        var fields=data
+        fields.merge(extra){_,new in new}
+        fields["event"]="startupTapV1";fields["phase"]=phase;fields["tapID"]=intent.id.uuidString
+        fields["bvid"]=intent.bvid;fields["cid"]=String(boundCID ?? intent.cid ?? 0);fields["source"]=intent.source
+        if let attempt{fields["attemptID"]=attempt.uuidString}
+        #if os(iOS)
+        fields["platform"]=UIDevice.current.userInterfaceIdiom == .pad ? "iPadOS":"iOS"
+        #if targetEnvironment(simulator)
+        fields["platform"]="simulator";fields["presentationEvidence"]="unavailable"
+        #endif
+        let line=fields.sorted{$0.key<$1.key}.map{"\($0.key)=\($0.value)"}.joined(separator:" ")
+        SharedRelayMetrics.record(.manifestStage,metricsID:intent.bvid,message:line)
+        #elseif os(macOS)
+        fields["platform"]="macOS"
+        MacPlaybackDiagLogger.write(fields.reduce(into:[String:Any]()){$0[$1.key]=$1.value})
+        #endif
     }
 }

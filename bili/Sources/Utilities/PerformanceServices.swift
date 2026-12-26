@@ -54,6 +54,8 @@ nonisolated struct StartupPlayURLCacheLookup: Sendable {
     let pendingOrCached: PlayURLData?
     let playable: PlayURLData?
     let stored: PlayURLData?
+    var pendingDisposition: String = "unknown"
+    var warmProvenance: StartupTapWarmProvenance? = nil
 }
 
 nonisolated enum PlaybackAccountScopeIdentity {
@@ -562,7 +564,8 @@ actor VideoPreloadCenter {
                 store(cachedData, bvid: bvid, cid: cid, page: page, preferredQuality: effectivePreferredQuality,
                     targetPreferredQuality: effectiveTargetPreferredQuality, cdnPreference: effectiveCDNPreference,
                     warmsMedia: true, mediaWarmupMode: mediaWarmupMode, mediaWarmupDelay: mediaWarmupDelay,
-                    scopeToken: scope)
+                    scopeToken: scope, warmProvenance:selectedWarmProvenance(
+                        bvid:bvid,cid:cid,page:page,preferredQuality:effectivePreferredQuality,scope:scope))
             }
             return
         }
@@ -595,12 +598,14 @@ actor VideoPreloadCenter {
                     return nil
                 }
                 let pendingReq = self.pendingMediaWarmupRequests.removeValue(forKey: key)
+                let isSpeculative=["homeInitial","homeVisible","homePress","routePress","dynamicPress","dynamicVisible","relatedRow","portraitFeed","portraitFeedLookahead","relatedStartup"].contains(preloadSource)
+                let provenance=isSpeculative ? StartupTapWarmProvenance(source:preloadSource,begunAt:start,completedAt:CACurrentMediaTime()):nil
                 self.store(data, bvid: bvid, cid: cid, page: page, preferredQuality: effectivePreferredQuality,
                     targetPreferredQuality: pendingReq?.targetPreferredQuality ?? effectiveTargetPreferredQuality,
                     cdnPreference: pendingReq?.cdnPreference ?? effectiveCDNPreference,
                     warmsMedia: warmsMedia || pendingReq != nil,
                     mediaWarmupMode: pendingReq?.mediaWarmupMode ?? mediaWarmupMode,
-                    mediaWarmupDelay: pendingReq?.mediaWarmupDelay ?? mediaWarmupDelay, scopeToken: scope)
+                    mediaWarmupDelay: pendingReq?.mediaWarmupDelay ?? mediaWarmupDelay, scopeToken: scope, warmProvenance:provenance)
                 #if DEBUG
                     if let relatedAttempt {
                         let variants = data.playVariants.filter(\.isPlayable)
@@ -922,6 +927,8 @@ actor VideoPreloadCenter {
     ) async -> StartupPlayURLCacheLookup {
         let miss = StartupPlayURLCacheLookup(pendingOrCached: nil, playable: nil, stored: nil)
         guard let scope = validatedScope(scopeToken) else { return miss }
+        let alreadyReady = cachedPlayURL(for:bvid,cid:cid,page:page,preferredQuality:preferredQuality,scopeToken:scope) != nil
+        let hadPending = matchingPendingPlayURLTask(bvid:bvid,cid:cid,page:page,preferredQuality:preferredQuality) != nil
         let pendingOrCached = await cachedOrPendingPlayURL(
             for: bvid, cid: cid, page: page, waitsForPending: true,
             preferredQuality: preferredQuality, maximumPendingWait: maximumPendingWait, scopeToken: scope)
@@ -930,8 +937,20 @@ actor VideoPreloadCenter {
         let stored = cachedPlayURL(
             for: bvid, cid: cid, page: page, preferredQuality: preferredQuality, scopeToken: scope)
         guard validatedScope(scope) != nil else { return miss }
+        let provenance = pendingOrCached == nil ? nil : selectedWarmProvenance(
+            bvid:bvid,cid:cid,page:page,preferredQuality:preferredQuality,scope:scope)
         return StartupPlayURLCacheLookup(
-            pendingOrCached: pendingOrCached, playable: playable, stored: stored)
+            pendingOrCached: pendingOrCached, playable: playable, stored: stored,
+            pendingDisposition: pendingOrCached == nil ? "miss" : alreadyReady ? "ready" : hadPending ? "joined" : "unknown",
+            warmProvenance:provenance)
+    }
+    private func selectedWarmProvenance(bvid:String,cid:Int,page:Int?,preferredQuality:Int?,scope:ScopeToken)->StartupTapWarmProvenance?{
+        for key in pendingCacheKeys(bvid:bvid,cid:cid,page:normalizedPage(page),preferredQuality:preferredQuality){
+            guard let entry=playURLCache[PlayURLCacheKey(scope:scope,request:key)] else{continue}
+            if let preferredQuality,entry.data.shouldRefetchForPreferredQuality(preferredQuality){continue}
+            return entry.warmProvenance
+        }
+        return nil
     }
     func pendingPlayURL(for bvid: String, cid: Int, page: Int?, preferredQuality: Int? = nil,
         maximumPendingWait: UInt64, scopeToken: ScopeToken? = nil) async -> PlayURLData? {
@@ -954,7 +973,7 @@ actor VideoPreloadCenter {
     func store(_ data: PlayURLData, bvid: String, cid: Int, page: Int?, preferredQuality: Int? = nil,
         targetPreferredQuality: Int? = nil, cdnPreference: PlaybackCDNPreference? = nil, warmsMedia: Bool = true,
         mediaWarmupMode: VideoPreloadMediaWarmupMode = .full, mediaWarmupDelay: TimeInterval = 0,
-        scopeToken: ScopeToken? = nil) {
+        scopeToken: ScopeToken? = nil, warmProvenance: StartupTapWarmProvenance? = nil) {
         // A legacy writer cannot prove its origin after the first scope invalidation.
         guard !Task.isCancelled, let scope = validatedScope(scopeToken),
             scopeToken != nil || scope.scopeGeneration == 0, data.hasPlayableStreamPayload else { return }
@@ -967,7 +986,7 @@ actor VideoPreloadCenter {
         let expiresAt = PlayURLMediaExpiration.expirationDate(for: data, storedAt: now, fallbackTTL: cachedPlayURLTTL)
         guard PlayURLMediaExpiration.isReusable(expirationDate: expiresAt, now: now) else { return }
         guard !Task.isCancelled else { return }
-        let entry = CachedPlayURL(data: data, date: now, expiresAt: expiresAt)
+        let entry = CachedPlayURL(data: data, date: now, expiresAt: expiresAt, warmProvenance: warmProvenance)
         let baseKey = cacheKey(bvid: bvid, cid: cid, page: effectivePage)
         playURLCache[PlayURLCacheKey(scope: scope, request: baseKey)] = entry
         if let preferredQuality {
@@ -1797,6 +1816,7 @@ actor VideoPreloadCenter {
     private struct CachedPlayURL {
         let data: PlayURLData
         let date, expiresAt: Date
+        var warmProvenance: StartupTapWarmProvenance? = nil
     }
     #if DEBUG
         private struct RelatedRowPlayURLPrefetchAttempt: Sendable {
