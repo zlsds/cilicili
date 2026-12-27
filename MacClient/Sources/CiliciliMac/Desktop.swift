@@ -198,6 +198,22 @@ enum MacPlaybackDiagLogger{
     private var dynamicVisibleWindow=DynamicFeedVisibleWindow<DynamicFeedItem>()
     private var dynamicVisitedCursors=Set<String>()
     private var dynamicServerHasMore=false
+    private struct DynamicBrowseContext:Equatable {
+        let auth:BiliAccountCredentialSnapshot
+        let hostMID:Int?
+        let blocksAds,blocksGoods,blocksCharging:Bool
+        let keywords:[String]
+    }
+    private struct DynamicBrowseSnapshot {
+        let allItems:[DynamicFeedItem]
+        let window:DynamicFeedVisibleWindow<DynamicFeedItem>
+        let offset:String?
+        let visited:Set<String>
+        let serverHasMore:Bool
+    }
+    private var dynamicLoadedContext:DynamicBrowseContext?
+    private var retainedDynamicFeeds=MacDynamicRetainedFeedCache<DynamicBrowseContext,DynamicBrowseSnapshot>()
+
     private var recoveryCoordinator=VideoDetailPlaybackRecoveryCoordinator()
     private var routeRetryBudget=SameRepresentationRouteRetryBudget()
     private var chainFailedVideoURLMemory=MPVChainFailedVideoURLMemory()
@@ -210,7 +226,13 @@ enum MacPlaybackDiagLogger{
         guard section == .dynamic else{return section.rawValue}
         return "\(browseAccountEpoch)|\(section.rawValue)|\(dynamicHostMID.map(String.init) ?? "all")"
     }
-    func chooseDynamicCreator(_ mid:Int?){guard dynamicHostMID != mid else{return};clearCardStartup();dynamicHostMID=mid}
+    func chooseDynamicCreator(_ mid:Int?){
+        guard section == .dynamic,dynamicHostMID != mid,mid.map({$0>0}) ?? true else{return}
+        clearCardStartup();listGeneration=UUID();loading=false;listIssue=nil
+        dynamicHostMID=mid
+        clearDynamicFeedLane()
+        _ = restoreDynamicFeedIfPresent(dynamicBrowseContext())
+    }
     private var controlsPending=false
     private var commentTask:Task<Void,Never>?
     private var relatedTask:Task<Void,Never>?
@@ -1208,6 +1230,45 @@ enum MacPlaybackDiagLogger{
         #endif
     }
     func reloadHistory(){history=localHistory.entries}
+    private func dynamicBrowseContext()->DynamicBrowseContext{
+        DynamicBrowseContext(auth:catalog.snapshot(.dynamicFeed),hostMID:dynamicHostMID,
+            blocksAds:UserDefaults.standard.object(forKey:CiliDynamicFilterStorage.ads) as? Bool ?? true,
+            blocksGoods:UserDefaults.standard.object(forKey:CiliDynamicFilterStorage.goods) as? Bool ?? true,
+            blocksCharging:UserDefaults.standard.bool(forKey:CiliDynamicFilterStorage.charging),
+            keywords:CiliKeywordPreferencePolicy.dynamicKeywords())
+    }
+    private func clearDynamicFeedLane(){
+        dynamicLoadedContext=nil;dynamicOffset=nil;dynamicAllItems=[];dynamicVisibleWindow.reset()
+        dynamicVisitedCursors=[];dynamicServerHasMore=false;dynamicItems=[];canLoadMore=false
+    }
+    private func retainDynamicFeed(_ context:DynamicBrowseContext){
+        guard section == .dynamic,dynamicBrowseContext()==context else{return}
+        dynamicLoadedContext=context
+        // Bound retained material as well as target count. An unusually deep
+        // scroll keeps the active feed, but doesn't retain an unbounded second copy.
+        guard dynamicAllItems.count<=400 else{retainedDynamicFeeds.invalidate(hostMID:context.hostMID);return}
+        retainedDynamicFeeds.store(.init(allItems:dynamicAllItems,window:dynamicVisibleWindow,offset:dynamicOffset,
+            visited:dynamicVisitedCursors,serverHasMore:dynamicServerHasMore),hostMID:context.hostMID,context:context)
+    }
+    @discardableResult private func restoreDynamicFeedIfPresent(_ context:DynamicBrowseContext)->Bool{
+        guard section == .dynamic,dynamicBrowseContext()==context,
+              let saved=retainedDynamicFeeds.restore(hostMID:context.hostMID,context:context) else{return false}
+        clearCardStartup();listGeneration=UUID();loading=false;listIssue=nil
+        dynamicAllItems=saved.allItems;dynamicVisibleWindow=saved.window;dynamicOffset=saved.offset
+        dynamicVisitedCursors=saved.visited;dynamicServerHasMore=saved.serverHasMore
+        dynamicItems=dynamicVisibleWindow.visible;canLoadMore=dynamicVisibleWindow.hasBacklog || dynamicServerHasMore
+        dynamicLoadedContext=context
+        return true
+    }
+    /// SwiftUI remount/navigation is not a refresh command. Only a true new
+    /// dynamic owner without retained data should start a network request here.
+    func loadBrowseForCurrentSelection() async{
+        guard section == .dynamic else{await refresh();return}
+        let context=dynamicBrowseContext()
+        if dynamicLoadedContext==context{return}
+        if restoreDynamicFeedIfPresent(context){return}
+        await refresh()
+    }
     private func filteredDynamicPage(_ feed: DynamicFeedData) -> [DynamicFeedItem] {
         DynamicFeedSharedPolicy.filtered((feed.items ?? []).filter(DynamicFeedSharedPolicy.isDisplayable),
             blocksAds: UserDefaults.standard.object(forKey: CiliDynamicFilterStorage.ads) as? Bool ?? true,
@@ -1252,18 +1313,22 @@ enum MacPlaybackDiagLogger{
     func refresh(append:Bool=false) async {
         updateRecommendationSource(HomeRecommendFeedSourcePreference.stored())
         let section=self.section
+        let dynamicContext=section == .dynamic ? dynamicBrowseContext():nil
         if append && (loading || !canLoadMore){return}
+        if append,let context=dynamicContext,dynamicLoadedContext != context{return}
         if section == .dynamic && append && dynamicVisibleWindow.hasBacklog {
             _ = dynamicVisibleWindow.revealNext()
             dynamicItems = dynamicVisibleWindow.visible
             canLoadMore = dynamicVisibleWindow.hasBacklog || dynamicServerHasMore
+            if let context=dynamicContext{retainDynamicFeed(context)}
             return
         }
         if !append{
             clearCardStartup()
             listGeneration=UUID();page=1;dynamicOffset=nil;canLoadMore=false
-            if section == .dynamic {
-                dynamicAllItems=[];dynamicVisibleWindow.reset();dynamicVisitedCursors=[];dynamicServerHasMore=false;dynamicItems=[]
+            if let context=dynamicContext{
+                retainedDynamicFeeds.invalidate(hostMID:context.hostMID)
+                clearDynamicFeedLane()
             }
         }
         let purpose:BiliAccountPurpose=section == .dynamic ? .dynamicFeed:.main
@@ -1373,6 +1438,7 @@ enum MacPlaybackDiagLogger{
                     dynamicItems = dynamicVisibleWindow.visible
                     dynamicServerHasMore = false
                     canLoadMore = dynamicVisibleWindow.hasBacklog
+                    if let context=dynamicContext{retainDynamicFeed(context)}
                     return
                 }
                 #endif
@@ -1386,7 +1452,8 @@ enum MacPlaybackDiagLogger{
                     let feed = try await catalog.dynamicFeed(hostMID: hostMID, offset: cursor, expectedAuth: auth)
                     try Task.checkCancellation()
                     guard listGeneration == id, self.section == section, catalog.snapshot(purpose) == auth,
-                          dynamicHostMID == hostMID else { return }
+                          dynamicHostMID == hostMID,let context=dynamicContext,
+                          dynamicBrowseContext()==context else { return }
                     let filtered = filteredDynamicPage(feed)
                     accumulated = DynamicFeedSharedPolicy.uniqueAppendItems(filtered, to: accumulated)
                     let next = DynamicFeedSharedPolicy.advanceCursor(feed, visited: &visited)
@@ -1404,6 +1471,7 @@ enum MacPlaybackDiagLogger{
                 dynamicOffset = cursor
                 dynamicServerHasMore = more
                 canLoadMore = dynamicVisibleWindow.hasBacklog || more
+                if let context=dynamicContext{retainDynamicFeed(context)}
                 return
             default:return
             }
@@ -1453,7 +1521,8 @@ enum MacPlaybackDiagLogger{
             page=nextPageIndex;dynamicOffset=nextOffset
             if section == .recommend{recommendIndex=nextRecommendIndex}
         }catch{
-            if !Task.isCancelled,listGeneration==id,self.section==section,catalog.snapshot(purpose)==auth{listIssue=error.localizedDescription}
+            if !Task.isCancelled,listGeneration==id,self.section==section,catalog.snapshot(purpose)==auth,
+               dynamicContext.map({dynamicBrowseContext()==$0}) ?? true{listIssue=error.localizedDescription}
         }
     }
     private func cancelSearchResolution() {
@@ -1811,8 +1880,8 @@ enum MacPlaybackDiagLogger{
         let browseChanged=activeBrowsePurpose.map{previous[$0] != current[$0]} ?? false
         if mainChanged{recommendIndex=0;recommendCursor=BiliAppRecommendCursor();recommendationActualSource=nil;recommendSnapshotVideos=[];browseRawVideos=[]}
         if previous[.dynamicFeed] != current[.dynamicFeed]{
-            followingDirectory.reset();dynamicHostMID=nil;browseAccountEpoch &+= 1
-            dynamicAllItems=[];dynamicVisibleWindow.reset();dynamicVisitedCursors=[];dynamicServerHasMore=false;dynamicItems=[]
+            followingDirectory.reset();retainedDynamicFeeds.reset();dynamicHostMID=nil;browseAccountEpoch &+= 1
+            clearDynamicFeedLane()
         }
         if previous[.historyRead] != current[.historyRead]{
             reloadHistory()
@@ -1901,7 +1970,14 @@ enum MacPlaybackDiagLogger{
 #endif
         activePlan=nil;apiMilliseconds=nil;fileLoadedMilliseconds=nil;restartMilliseconds=nil;rawRestartMilliseconds=nil;drawableMilliseconds=nil;audioReadyMilliseconds=nil;audioReadySinceSubmitMilliseconds=nil;audioPrecheckMilliseconds=nil;audioSwitchCount=0;selectedAudioHost=nil;selectedAudioSpecification=nil;playbackDiagnostics = .init();lastDiagLogClock=0;mediaOpenClock=nil;mpvSubmitClock=nil;selectedRoute = nil; currentDetail=nil;currentCID=nil;current = nil; fileTitle = nil; playbackIssue = nil; loadingPlayback = false; ready = false
     }
-    func browse(_ s:Section) { cancelSearchResolution();if s==section{if current != nil || fileTitle != nil{close()};return};clearCardStartup();close();listGeneration=UUID();listing=[];browseRawVideos=[];dynamicAllItems=[];dynamicVisibleWindow.reset();dynamicVisitedCursors=[];dynamicServerHasMore=false;dynamicItems=[];listIssue=nil;loading=false;recommendSnapshotVideos=[];section=s;if s == .history{reloadHistory()} }
+    func browse(_ s:Section) {
+        cancelSearchResolution()
+        if s==section{if current != nil || fileTitle != nil{close()};return}
+        clearCardStartup();close();listGeneration=UUID();listing=[];browseRawVideos=[]
+        clearDynamicFeedLane();listIssue=nil;loading=false;recommendSnapshotVideos=[];section=s
+        if s == .dynamic{_ = restoreDynamicFeedIfPresent(dynamicBrowseContext())}
+        if s == .history{reloadHistory()}
+    }
     func retryPlayback() {
         guard let movie=current else { return }
         // Even a request that failed before currentCID was published still
@@ -2524,7 +2600,7 @@ struct BrowserWindow: View {
             Button("好", role: .cancel) { state.searchResolveIssue = nil }
         } message: { Text(state.searchResolveIssue ?? "") }
         .focusedSceneValue(\.ciliWindow,CommandTarget(model:state,canSeek:state.ready,isPlayerFullscreen:state.isPlayerFullscreen))
-        .task(id:browseTaskKey){await state.refresh()}
+        .task(id:browseTaskKey){await state.loadBrowseForCurrentSelection()}
         .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
             let next = CiliKeywordPreferencePolicy.dynamicKeywords()
             if filterKeywords != next { filterKeywords = next }

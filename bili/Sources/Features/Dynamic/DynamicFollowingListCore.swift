@@ -571,3 +571,17 @@ nonisolated struct DynamicFeedSelectionCoordinatorState: Equatable, Sendable {
         return true
     }
 }
+
+
+// One all-feed plus three recent creator targets, with identical eviction on Apple hosts.
+nonisolated enum DynamicRecentCreatorRetention {
+    static let maximumRecentCreators=3
+    static func touch(_ mid:Int,order:inout [Int])->[Int] {
+        guard mid>0 else{return []}
+        order.removeAll{$0==mid}
+        order.append(mid)
+        var evicted=[Int]()
+        while order.count>maximumRecentCreators{evicted.append(order.removeFirst())}
+        return evicted
+    }
+}

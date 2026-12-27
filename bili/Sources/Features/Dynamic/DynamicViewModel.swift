@@ -1209,10 +1209,7 @@ private struct DynamicImageLookaheadRequest: Equatable {
         }
     }
     private func recordRecentHostMID(_ mid: Int) {
-        recentHostMIDs.removeAll { $0 == mid }
-        recentHostMIDs.append(mid)
-        while recentHostMIDs.count > 3 {
-            let evictedMID = recentHostMIDs.removeFirst()
+        for evictedMID in DynamicRecentCreatorRetention.touch(mid,order:&recentHostMIDs) {
             let evictedKeys = viewModels.keys.filter { $0.hostMID == evictedMID }
             for key in evictedKeys {
                 viewModels.removeValue(forKey: key)?.invalidateAccount()

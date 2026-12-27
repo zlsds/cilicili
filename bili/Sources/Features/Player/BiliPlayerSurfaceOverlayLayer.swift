@@ -130,18 +130,15 @@ private struct PlayerFullscreenBottomCornerInsetReader: UIViewRepresentable {
     }
 }
 
-/// One presentation owner stages the two bottom surfaces without changing
-/// their layout proposal or the native player surface. The requested section
-/// stays separate from the shelf rendered during its exit.
+/// One owner for both tracks of the fullscreen shelf animation. Opening and
+/// closing move the shelf and the control row in the same transaction.
 nonisolated struct FullscreenShelfMotionState: Equatable {
     enum Phase: Equatable {
-        case controls, controlsLeaving, shelfEntering, shelf, shelfLeaving, controlsEntering
+        case controls, opening, shelf, switching, closing
         var duration: Double? {
             switch self {
-            case .controlsLeaving: 0.16
-            case .shelfEntering: 0.22
-            case .shelfLeaving: 0.18
-            case .controlsEntering: 0.18
+            case .opening, .closing: 0.24
+            case .switching: 0.22
             case .controls, .shelf: nil
             }
         }
@@ -149,33 +146,60 @@ nonisolated struct FullscreenShelfMotionState: Equatable {
     private(set) var phase: Phase = .controls
     private(set) var requestedSection: VideoDetailFullscreenShelfSection?
     private(set) var displayedSection: VideoDetailFullscreenShelfSection?
-    var controlsVisible: Bool { phase == .controls || phase == .controlsEntering }
+    // Keep existing keyed panels mounted until the same horizontal motion
+    // finishes. This also allows rapid reverse/retarget without a blank panel.
+    private(set) var outgoingSections: Set<VideoDetailFullscreenShelfSection> = []
+    private(set) var transitionFromSection: VideoDetailFullscreenShelfSection?
+    var controlsVisible: Bool { phase == .controls || phase == .closing }
     var controlsInteractive: Bool { phase == .controls }
     var controlsLifted: Bool { !controlsVisible }
-    var tabsInteractive: Bool { phase == .controls || phase == .shelf }
-    var shelfVisible: Bool { phase == .shelfEntering || phase == .shelf }
+    var tabsInteractive: Bool { phase == .controls || phase == .shelf || phase == .switching }
+    var shelfVisible: Bool { phase == .opening || phase == .shelf || phase == .switching }
     var shelfInteractive: Bool { phase == .shelf }
     var isActive: Bool { phase != .controls }
+    var cardSections: [VideoDetailFullscreenShelfSection] {
+        VideoDetailFullscreenShelfSection.allCases.filter { $0 == displayedSection || outgoingSections.contains($0) }
+    }
+    var insertionDirection: Int { Self.direction(from: transitionFromSection, to: displayedSection) }
+    func offsetDirection(for section: VideoDetailFullscreenShelfSection) -> Int {
+        Self.direction(from: displayedSection, to: section)
+    }
+    private static func direction(from: VideoDetailFullscreenShelfSection?, to: VideoDetailFullscreenShelfSection?) -> Int {
+        guard let from, let to, let lhs = VideoDetailFullscreenShelfSection.allCases.firstIndex(of: from),
+              let rhs = VideoDetailFullscreenShelfSection.allCases.firstIndex(of: to) else { return 0 }
+        return rhs == lhs ? 0 : (rhs > lhs ? 1 : -1)
+    }
 
     mutating func request(_ section: VideoDetailFullscreenShelfSection?, immediately: Bool = false) {
         requestedSection = section
         if immediately {
             phase = section == nil ? .controls : .shelf
             displayedSection = section
+            outgoingSections.removeAll(); transitionFromSection = nil
             return
         }
         if let section {
             switch phase {
-            case .controls, .controlsEntering: phase = .controlsLeaving
-            case .controlsLeaving: break
-            case .shelfEntering, .shelf: displayedSection = section
-            case .shelfLeaving: displayedSection = section; phase = .shelfEntering
+            case .controls, .closing:
+                displayedSection = section
+                outgoingSections.removeAll(); transitionFromSection = nil
+                phase = .opening
+            case .opening:
+                displayedSection = section
+            case .shelf, .switching:
+                guard displayedSection != section else { return }
+                if let previous = displayedSection {
+                    outgoingSections.insert(previous)
+                    transitionFromSection = previous
+                }
+                outgoingSections.remove(section)
+                displayedSection = section
+                phase = .switching
             }
         } else {
             switch phase {
-            case .controlsLeaving: phase = .controlsEntering
-            case .shelfEntering, .shelf: phase = .shelfLeaving
-            case .controls, .controlsEntering, .shelfLeaving: break
+            case .opening, .shelf, .switching: phase = .closing
+            case .controls, .closing: break
             }
         }
     }
@@ -183,14 +207,13 @@ nonisolated struct FullscreenShelfMotionState: Equatable {
     mutating func complete(_ expected: Phase) {
         guard phase == expected else { return }
         switch phase {
-        case .controlsLeaving:
-            displayedSection = requestedSection
-            phase = requestedSection == nil ? .controlsEntering : .shelfEntering
-        case .shelfEntering: phase = .shelf
-        case .shelfLeaving:
+        case .opening, .switching:
+            outgoingSections.removeAll(); transitionFromSection = nil
+            phase = .shelf
+        case .closing:
             displayedSection = nil
-            phase = .controlsEntering
-        case .controlsEntering: phase = .controls
+            outgoingSections.removeAll(); transitionFromSection = nil
+            phase = .controls
         case .controls, .shelf: break
         }
     }
@@ -306,6 +329,8 @@ struct BiliPlayerControlsOverlayLayer: View {
                     .environment(\.playerShowsControlButtonRow, presentation.showsControlButtonRow)
                     .environment(\.playerShelfHidesOtherTransportActions, fullscreenShelfMotion.controlsLifted)
                     .environment(\.playerShelfDisablesProgress, !fullscreenShelfMotion.controlsInteractive)
+                    .environment(\.playerShelfFadesProgress,
+                        fullscreenShelfLift > 0 ? fullscreenShelfMotion.controlsLifted : nil)
                     .opacity(presentation.playbackControlsContainerOpacity)
                     .offset(y: bottomGlideOffset + shelfControlsOffset)
                     .allowsHitTesting(presentation.playbackControlsContainerAllowsHitTesting

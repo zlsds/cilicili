@@ -92,17 +92,25 @@ extension Color {
 }
 
 struct MacDetailAvatar: View {
-    let rawURL: String?
-    let size: CGFloat
+    let rawURL:String?
+    let size:CGFloat
+    var pixelLimit=240
+    var strictPublicAvatar=false
 
     private var url: URL? {
+        if strictPublicAvatar{return SharedBiliImageTransport.validatedAvatarURL(rawURL)}
         guard let rawURL, let candidate = URL(string: rawURL.normalizedBiliURL()),
               candidate.scheme == "https", candidate.host != nil else { return nil }
         return candidate
     }
 
     var body: some View {
-        MacPublicMediaImage(url: url, pixelLimit: 240) { phase in
+        let source=url
+        let thumbnail=strictPublicAvatar ? source.flatMap{
+            SharedBiliImageTransport.validatedAvatarThumbnail(source:$0,pixelSize:pixelLimit)
+        }:nil
+        return MacPublicMediaImage(url:thumbnail ?? source,fallback:thumbnail != nil ? source:nil,
+            pixelLimit:pixelLimit,strictPublicAvatar:strictPublicAvatar) { phase in
             if let image = phase.image {
                 image.resizable().scaledToFit()
             } else {

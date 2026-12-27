@@ -194,12 +194,10 @@ struct MacDynamicCreatorRail: View {
                 ZStack {
                     Circle().fill(.quaternary)
                     if let entry {
-                        Image(systemName: "person.fill").foregroundStyle(.secondary)
-                        if let face = entry.face, let url = URL(string: face.normalizedBiliURL()), url.scheme == "https" {
-                            MacPublicMediaImage(url: url, pixelLimit: 160) { phase in
-                                if let image = phase.image { image.resizable().scaledToFill() }
-                            }
-                        }
+                        // The outer button alone owns creator selection. Shared avatar always
+                        // has a mounted placeholder and no nested profile link.
+                        CommentAvatar(urlString:entry.face,size:34,
+                            strictPublicAvatar:true,avatarPixelLimit:96)
                     } else {
                         Image(systemName: "square.grid.2x2.fill").foregroundStyle(.secondary)
                     }
@@ -217,7 +215,7 @@ struct MacDynamicCreatorRail: View {
             .background { if active { RoundedRectangle(cornerRadius: 7).fill(Color.accentColor.opacity(0.12)) } }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.borderless).help(fullLabel)
+        .buttonStyle(.plain).help(fullLabel)
         .accessibilityLabel(fullLabel)
         .accessibilityAddTraits(active ? .isSelected : [])
         .accessibilityIdentifier(entry.map { "mac.dynamic.creator.\($0.mid)" } ?? "mac.dynamic.creator.all")
@@ -296,3 +294,33 @@ enum MacDynamicRailFixture {
     }
 }
 #endif
+
+
+/// Values stay in memory; one all-feed plus the shared three recent uploader policy.
+nonisolated struct MacDynamicRetainedFeedCache<Context:Equatable,Payload> {
+    private struct Entry { let context:Context;let payload:Payload }
+    private var all:Entry?
+    private var creators=[Int:Entry]()
+    private var order=[Int]()
+    mutating func store(_ payload:Payload,hostMID:Int?,context:Context){
+        let entry=Entry(context:context,payload:payload)
+        if let hostMID,hostMID>0 {
+            creators[hostMID]=entry
+            for evicted in DynamicRecentCreatorRetention.touch(hostMID,order:&order){creators[evicted]=nil}
+        }else{all=entry}
+    }
+    mutating func restore(hostMID:Int?,context:Context)->Payload?{
+        if let hostMID,hostMID>0{
+            guard let entry=creators[hostMID],entry.context==context else{return nil}
+            _ = DynamicRecentCreatorRetention.touch(hostMID,order:&order)
+            return entry.payload
+        }
+        guard let all,all.context==context else{return nil}
+        return all.payload
+    }
+    mutating func invalidate(hostMID:Int?){
+        if let hostMID,hostMID>0{creators[hostMID]=nil;order.removeAll{$0==hostMID}}
+        else{all=nil}
+    }
+    mutating func reset(){all=nil;creators.removeAll();order.removeAll()}
+}

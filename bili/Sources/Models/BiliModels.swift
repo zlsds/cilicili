@@ -591,10 +591,8 @@ nonisolated extension String {
         return biliCoverThumbnailURL(width: resolved.width, height: resolved.height)
     }
     func biliAvatarThumbnailURL(size: Int = 96) -> String {
-        let normalized = normalizedBiliURL()
-        guard normalized.contains("hdslb.com") else { return normalized }
-        let pixelSize = max(48, size)
-        return normalized.biliResizeSuffixURL(dimensions: "\(pixelSize)w_\(pixelSize)h")
+        SharedBiliImageTransport.avatarThumbnailURLString(normalized:normalizedBiliURL(),
+            pixelSize:size,quality:RemoteImageClarityPreset.stored().quality)
     }
     func biliImageThumbnailURL(maxSide: Int = 1080) -> String {
         let normalized = normalizedBiliURL()

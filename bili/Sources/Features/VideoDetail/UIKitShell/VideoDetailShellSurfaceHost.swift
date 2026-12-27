@@ -3398,14 +3398,15 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         let shelfHeight = min(max(layout.playerSize.height * 0.30, 104), 156)
         let shelf: AnyView? = if offersShelf, !isUserProgressScrubbing,
             let displayed = fullscreenShelfMotion.displayedSection {
-            AnyView(fullscreenShelfContent(height: shelfHeight, render: render, selection: displayed, showsTabs: false))
+            AnyView(fullscreenShelfContent(height: shelfHeight, render: render, selection: displayed,
+                motion: fullscreenShelfMotion, showsTabs: false))
         } else { nil }
         // Retain the exact collapsed controls throughout the transition. The
         // chips must not disappear/reflow before the entire bar rises/fades.
         let shelfLeadingChips: AnyView? = offersShelf && !isUserProgressScrubbing
             ? AnyView(fullscreenShelfContent(
                 height: shelfHeight, render: render,
-                selection: fullscreenShelfMotion.requestedSection ?? fullscreenShelfMotion.displayedSection, showsCards: false)) : nil
+                selection: fullscreenShelfMotion.requestedSection, motion: fullscreenShelfMotion, showsCards: false)) : nil
         let chapterRowChip: AnyView? = if case .controlsRow(let maxWidth) = chapterPlacement {
             chapterControl(render.timeline, picker: render.picker, maxWidth: maxWidth, commit: render.nativeActions.onScrubEnded)
         } else { nil }
@@ -3974,16 +3975,14 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             withTransaction(transaction) { fullscreenShelfMotion = next }
             return
         }
-        if next.phase == fullscreenShelfMotion.phase {
-            // A tab change during entry or while open does not restart motion.
-            withAnimation(.easeInOut(duration: 0.18)) { fullscreenShelfMotion = next }
-            return
-        }
         fullscreenShelfMotionGeneration &+= 1
         let generation = fullscreenShelfMotionGeneration
         let phase = next.phase
         guard let duration = phase.duration else {
-            fullscreenShelfMotion = next
+            // Outgoing panel cleanup is not a second disappearance animation.
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { fullscreenShelfMotion = next }
             return
         }
         withAnimation(.easeInOut(duration: duration), completionCriteria: .logicallyComplete) {
@@ -3999,7 +3998,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
 
     private func fullscreenShelfContent(
         height: CGFloat, render: PlaybackCanvasRender, selection: VideoDetailFullscreenShelfSection?,
-        showsCards: Bool = true, showsTabs: Bool = true
+        motion: FullscreenShelfMotionState, showsCards: Bool = true, showsTabs: Bool = true
     ) -> some View {
         let timeline = render.picker == nil ? nil : render.timeline
         let sourceBVID = overlaySnapshot.historyVideo.bvid
@@ -4008,7 +4007,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         }
         return VideoDetailFullscreenShelf(
             detail: overlaySnapshot.historyVideo, selectedCID: overlaySnapshot.selectedCID,
-            relatedStore: detailViewModel.relatedRenderStore, selection: selection,
+            relatedStore: detailViewModel.relatedRenderStore, selection: selection, motion: motion,
             height: height,
             chapterTimeline: timeline, clock: viewModel.playbackClock,
             previewContext: previewContext, pgcItems: fullscreenPgcItems, showsCards: showsCards, showsTabs: showsTabs, onSelect: selectFullscreenShelf,
@@ -5847,16 +5846,24 @@ extension VideoDetailShellSurfaceHost: PortraitFeedPagingPresenting {
 
 // MARK: - Fullscreen supplemental shelf (one immutable video viewport, independent cards)
 
+private struct FullscreenShelfHorizontalClip: Shape {
+    func path(in rect: CGRect) -> Path {
+        Path(CGRect(x: rect.minX, y: rect.minY - 8, width: rect.width, height: rect.height + 16))
+    }
+}
+
 private struct VideoDetailFullscreenShelf: View {
     let detail: VideoItem
     let selectedCID: Int?
     @ObservedObject var relatedStore: VideoDetailRelatedRenderStore
     let selection: VideoDetailFullscreenShelfSection?
+    let motion: FullscreenShelfMotionState
     let height: CGFloat
     let chapterTimeline: VideoChapterTimeline?
     let clock: PlayerPlaybackClock
     let previewContext: PlayerSeekPreviewContext?
     @State private var currentChapterID: TimeInterval? = nil
+    @Environment(\.layoutDirection) private var layoutDirection
     var pgcItems: [VideoItem] = []
     var showsCards: Bool = true
     var showsTabs: Bool = true
@@ -5899,28 +5906,33 @@ private struct VideoDetailFullscreenShelf: View {
         VStack(alignment: .leading, spacing: 10) {
             if showsTabs {
                 PlayerNativeShelfTabs(availableSections: availableSections, selection: selection,
-                    chapterTitle: currentChapter?.title, showsCards: selection != nil, onSelect: onSelect, onClose: onClose)
+                    chapterTitle: currentChapter?.title, showsCards: motion.isActive, onSelect: onSelect, onClose: onClose)
             }
             if showsCards, let selection, availableSections.contains(selection) {
-                PlayerNativeShelfCards(selection: selection, detail: detail, selectedCID: selectedCID,
-                    pages: pages, seasonItems: seasonItems, nextItems: nextItems, pgcItems: pgcItems, height: height, onComments: onComments,
-                    onPage: onPage, onSeasonEpisode: onSeasonEpisode, onRelated: onRelated) {
-                        if let chapterTimeline {
-                                ForEach(chapterTimeline.chapters) { chapter in
-                                    chapterCard(chapter, isCurrent: currentChapter?.id == chapter.id)
-                                }
-                            }
-                    } artwork: { raw, avatar in
-                        CachedRemoteImage(url: raw.flatMap { value in
-                            let normalized = value.normalizedBiliURL()
-                            return normalized.isEmpty ? nil : URL(string: normalized)
-                        }, targetPixelSize: avatar ? 160 : 320, animatesAppearance: false) { image in
-                            image.resizable().scaledToFill()
-                        } placeholder: {
-                            if avatar { Image(systemName: "person.crop.circle.fill").resizable().scaledToFit().foregroundStyle(.white.opacity(0.85)) }
-                            else { BiliMediaPlaceholder(style: .video) }
+                GeometryReader { geometry in
+                    let width = max(0, geometry.size.width)
+                    let logicalSign: CGFloat = layoutDirection == .rightToLeft ? -1 : 1
+                    let insertion = CGFloat(motion.insertionDirection) * logicalSign * width
+                    // Every card strip keeps its keyed identity, full viewport
+                    // width and height. Only complete panels slide horizontally.
+                    ZStack(alignment: .leading) {
+                        ForEach(motion.cardSections.filter { availableSections.contains($0) }) { section in
+                            let isSelected = section == selection
+                            shelfCards(for: section)
+                                .frame(width: width, height: height, alignment: .leading)
+                                .offset(x: CGFloat(motion.offsetDirection(for: section)) * logicalSign * width)
+                                .allowsHitTesting(isSelected && motion.shelfInteractive)
+                                .accessibilityHidden(!isSelected || !motion.shelfInteractive)
+                                .transition(isSelected && motion.phase == .switching
+                                    ? .asymmetric(insertion: .offset(x: insertion), removal: .identity) : .identity)
+                                .zIndex(isSelected ? 2 : (section == motion.transitionFromSection ? 1 : 0))
                         }
                     }
+                    .frame(width: width, height: height, alignment: .leading)
+                    // Clip horizontal travel at the actual player viewport;
+                    // preserve the vertical press halo of the native card glass.
+                    .clipShape(FullscreenShelfHorizontalClip())
+                }.frame(height: height)
             }
         }
         // Independent individual card/capsule surfaces, never a common glass backing.
@@ -5936,6 +5948,28 @@ private struct VideoDetailFullscreenShelf: View {
         .onReceive(clock.$currentTime.map { time in chapterTimeline?.current(at: time)?.id }.removeDuplicates()) { id in
             if currentChapterID != id { currentChapterID = id }
         }
+    }
+
+    private func shelfCards(for section: VideoDetailFullscreenShelfSection) -> some View {
+        PlayerNativeShelfCards(selection: section, detail: detail, selectedCID: selectedCID,
+            pages: pages, seasonItems: seasonItems, nextItems: nextItems, pgcItems: pgcItems, height: height, onComments: onComments,
+            onPage: onPage, onSeasonEpisode: onSeasonEpisode, onRelated: onRelated) {
+                if let chapterTimeline {
+                        ForEach(chapterTimeline.chapters) { chapter in
+                            chapterCard(chapter, isCurrent: currentChapter?.id == chapter.id)
+                        }
+                    }
+            } artwork: { raw, avatar in
+                CachedRemoteImage(url: raw.flatMap { value in
+                    let normalized = value.normalizedBiliURL()
+                    return normalized.isEmpty ? nil : URL(string: normalized)
+                }, targetPixelSize: avatar ? 160 : 320, animatesAppearance: false) { image in
+                    image.resizable().scaledToFill()
+                } placeholder: {
+                    if avatar { Image(systemName: "person.crop.circle.fill").resizable().scaledToFit().foregroundStyle(.white.opacity(0.85)) }
+                    else { BiliMediaPlaceholder(style: .video) }
+                }
+            }
     }
 
     private func chapterCard(_ chapter: VideoChapterTimeline.Chapter, isCurrent: Bool) -> some View {

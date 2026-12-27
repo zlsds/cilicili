@@ -660,10 +660,15 @@ struct CommentAvatar: View {
     let urlString: String?
     let owner: VideoOwner?
     let size: CGFloat
-    init(urlString: String?, owner: VideoOwner? = nil, size: CGFloat) {
+    var strictPublicAvatar=false
+    var avatarPixelLimit:Int?
+    init(urlString:String?,owner:VideoOwner?=nil,size:CGFloat,
+        strictPublicAvatar:Bool=false,avatarPixelLimit:Int?=nil) {
         self.urlString = urlString
         self.owner = owner
         self.size = size
+        self.strictPublicAvatar=strictPublicAvatar
+        self.avatarPixelLimit=avatarPixelLimit
     }
     var body: some View {
         #if os(macOS)
@@ -686,9 +691,9 @@ struct CommentAvatar: View {
     }
     private var avatarImage: some View {
         #if os(macOS)
-        MacDetailAvatar(rawURL: urlString, size: size)
+        MacDetailAvatar(rawURL:urlString,size:size,pixelLimit:avatarPixelLimit ?? 240,strictPublicAvatar:strictPublicAvatar)
         #else
-        let pixelSize = Int(size * 3)
+        let pixelSize = avatarPixelLimit ?? Int(size * 3)
         return AvatarRemoteImage(urlString: urlString, pixelSize: pixelSize, displayCachePolicy: .retained) {
             Image(systemName: "person.crop.circle.fill").font(.system(size: size * 0.9)).foregroundStyle(.tertiary)
         }.frame(width: size, height: size).clipShape(Circle())
@@ -863,12 +868,17 @@ enum MacPublicImageStore {
     /// Current visible bitmaps and tasks retain their own ownership, and a new
     /// authorized image response may populate this cache again after clearing.
     static func clearCache() { cache.removeAllCachedResponses() }
-    static func image(at url: URL, limit: Int) async throws -> CGImage {
+    static func image(at url:URL,limit:Int,strictPublicAvatar:Bool=false) async throws -> CGImage {
         guard url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil else {
             throw URLError(.unsupportedURL)
         }
-        let (data, response) = try await session.data(from: url)
+        if strictPublicAvatar,!SharedBiliImageTransport.isEligibleAvatarURL(url){throw URLError(.unsupportedURL)}
+        let (data,response)=try await session.data(from:url,
+            delegate:strictPublicAvatar ? MacPublicAvatarRedirectFence.shared : nil)
         try Task.checkCancellation()
+        if strictPublicAvatar, response.url.map(SharedBiliImageTransport.isEligibleAvatarURL) != true{
+            throw URLError(.unsupportedURL)
+        }
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
             let source = CGImageSourceCreateWithData(data as CFData, nil),
             let result = CGImageSourceCreateThumbnailAtIndex(source, 0, [
@@ -878,30 +888,49 @@ enum MacPublicImageStore {
     }
 }
 
+private nonisolated final class MacPublicAvatarRedirectFence:NSObject,URLSessionTaskDelegate,@unchecked Sendable{
+    static let shared=MacPublicAvatarRedirectFence()
+    func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,
+        newRequest request:URLRequest,completionHandler:@escaping @Sendable(URLRequest?)->Void){
+        // No redirect to arbitrary media/credential origins.
+        guard let url=request.url,SharedBiliImageTransport.isEligibleAvatarURL(url) else{completionHandler(nil);return}
+        var safe=request;safe.httpShouldHandleCookies=false
+        safe.setValue(nil,forHTTPHeaderField:"Cookie");safe.setValue(nil,forHTTPHeaderField:"Authorization")
+        completionHandler(safe)
+    }
+}
+
 struct MacPublicMediaImage<Content: View>: View {
     let url: URL?
     var fallback: URL? = nil
     let pixelLimit: Int
+    var strictPublicAvatar=false
     @ViewBuilder let content: (AsyncImagePhase) -> Content
-    @State private var phase = AsyncImagePhase.empty
-    private struct Key: Hashable { let url, fallback: URL?; let limit: Int }
-    var body: some View {
-        content(phase).task(id: Key(url: url, fallback: fallback, limit: pixelLimit)) {
-            phase = .empty
+    @State private var phase=AsyncImagePhase.empty
+    @State private var presentedKey:Key?
+    @State private var loadedKey:Key?
+    private struct Key:Hashable{let url,fallback:URL?;let limit:Int;let strict:Bool}
+    var body:some View{
+        let key=Key(url:url,fallback:fallback,limit:pixelLimit,strict:strictPublicAvatar)
+        // Stable non-empty loader host, even when a caller's placeholder is EmptyView.
+        ZStack{content(presentedKey==key ? phase:.empty)}.task(id:key){
+            guard loadedKey != key || presentedKey != key else{return}
+            presentedKey=key;phase = .empty
             do {
                 let bitmap: CGImage
                 do {
                     guard let url else { throw URLError(.badURL) }
-                    bitmap = try await MacPublicImageStore.image(at: url, limit: pixelLimit)
+                    bitmap = try await MacPublicImageStore.image(at:url,limit:pixelLimit,strictPublicAvatar:strictPublicAvatar)
                 } catch {
                     try Task.checkCancellation()
                     guard let fallback, fallback != url else { throw error }
-                    bitmap = try await MacPublicImageStore.image(at: fallback, limit: pixelLimit)
+                    bitmap = try await MacPublicImageStore.image(at:fallback,limit:pixelLimit,strictPublicAvatar:strictPublicAvatar)
                 }
                 try Task.checkCancellation()
-                phase = .success(Image(decorative: bitmap, scale: 1))
+                guard presentedKey==key else{return}
+                loadedKey=key;phase = .success(Image(decorative:bitmap,scale:1))
             } catch {
-                if !Task.isCancelled { phase = .failure(error) }
+                if !Task.isCancelled,presentedKey==key {phase = .failure(error)}
             }
         }
     }

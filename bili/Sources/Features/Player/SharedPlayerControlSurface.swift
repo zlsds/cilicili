@@ -187,6 +187,7 @@ extension EnvironmentValues {
     /// the remaining transport buttons fade without reflowing their layout.
     @Entry var playerShelfHidesOtherTransportActions = false
     @Entry var playerShelfDisablesProgress = false
+    @Entry var playerShelfFadesProgress: Bool? = nil
     /// Hides the trailing fullscreen/collapse button when collapse already lives in the top-leading bar.
     @Entry var playerHidesFullscreenToggle = false
     /// Hides the entire playback button row (e.g. portrait swipe-feed mode where actions live in top/bottom toolbars).
@@ -328,6 +329,7 @@ struct PlayerNativePlaybackControls: View {
     @Environment(\.playerHidesControlButtonRow) private var hidesControlButtonRow
     @Environment(\.playerShelfHidesOtherTransportActions) private var shelfHidesOtherActions
     @Environment(\.playerShelfDisablesProgress) private var shelfDisablesProgress
+    @Environment(\.playerShelfFadesProgress) private var shelfFadesProgress
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let clock: NativeControlClock
     @ObservedObject var seekUndo: PlayerSeekUndoController
@@ -440,6 +442,8 @@ struct PlayerNativePlaybackControls: View {
                                 clock: clock, metrics: metrics, kind: .duration,
                                     isEmphasized: isScrubProgressOnlyActive)
                         }.frame(maxWidth: .infinity)
+                            .opacity(shelfFadesProgress == true ? 0 : 1)
+                            .allowsHitTesting(!shelfDisablesProgress).accessibilityHidden(shelfDisablesProgress)
                     }
                     if !hidesControlButtonRow {
                         if showsControlButtonRow {
@@ -470,7 +474,9 @@ struct PlayerNativePlaybackControls: View {
                         if let topAccessory, !isScrubProgressOnlyActive {
                             topAccessory.frame(maxWidth: metrics.maxChromeWidth ?? .infinity, alignment: .leading)
                         }
-                        if layout.showsProgress { progressSection }
+                        if layout.showsProgress {
+                            progressSection.opacity(shelfFadesProgress == true ? 0 : 1)
+                        }
                         if !hidesControlButtonRow {
                             if showsControlButtonRow { buttonRow(hidesTimeLabel: false) } else { placeholderRow }
                         }
@@ -493,7 +499,7 @@ struct PlayerNativePlaybackControls: View {
                         - PlayerSeekUndoPlacementPolicy.fallbackClearance)
                 }
             }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: showsSeekUndoPill)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: shelfFadesProgress != nil ? seekUndoEntry != nil : showsSeekUndoPill)
             .onChange(of: seekUndoEntry != nil, initial: true) { _, active in
                 actions.onSeekUndoVisibilityChanged?(active)
             }
@@ -1199,7 +1205,7 @@ struct PlayerNativeShelfTabs: View {
                                 .accessibilityIdentifier(section == .chapters ? "ui.player.chapters.show"
                                     : "ui.player.shelf." + section.rawValue)
                         }
-                        if showsCards && selection != nil {
+                        if showsCards {
                             Button(action: onClose) {
                                 Image(systemName: "chevron.down").font(.system(size: 14, weight: .semibold))
                                     .frame(width: 36, height: 36)
