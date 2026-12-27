@@ -441,29 +441,32 @@ enum PlaybackStartupURLProbeService {
         let environment = PlaybackEnvironment.current
         guard !environment.shouldPreferConservativePlayback else { return }
         let scope = PlaybackCDNRouteHealthScope.current(networkClass: environment.networkClass)
+        let excludeBiliMCDN=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()
         await rankURLs(
             candidateURLs(
                 primary: variant.videoURL,
-                backups: variant.videoStream?.backupPlayURLs(cdnPreference: cdnPreference) ?? []),
+                backups: variant.videoStream?.backupPlayURLs(cdnPreference: cdnPreference) ?? [],excludeBiliMCDN:excludeBiliMCDN),
             headers: headers, byteLimit: environment.networkClass == .wifi ? 512 * 1024 : 256 * 1024, timeout: 1.8,
-            scope: scope, networkClass: environment.networkClass)
+            scope: scope, networkClass: environment.networkClass,excludeBiliMCDN:excludeBiliMCDN)
         if variant.audioURL != nil {
             await rankURLs(
                 candidateURLs(
                     primary: variant.audioURL,
-                    backups: variant.audioStream?.backupPlayURLs(cdnPreference: cdnPreference) ?? []),
+                    backups: variant.audioStream?.backupPlayURLs(cdnPreference: cdnPreference) ?? [],excludeBiliMCDN:excludeBiliMCDN),
                 headers: headers, byteLimit: 128 * 1024, timeout: 1.4,
-                scope: scope, networkClass: environment.networkClass)
+                scope: scope, networkClass: environment.networkClass,excludeBiliMCDN:excludeBiliMCDN)
         }
     }
-    private static func candidateURLs(primary: URL?, backups: [URL]) -> [URL] {
-        Array(([primary].compactMap { $0 } + backups).removingDuplicates().prefix(throughputCandidateLimit))
+    static func candidateURLs(primary: URL?, backups: [URL],excludeBiliMCDN:Bool) -> [URL] {
+        Array(([primary].compactMap { $0 } + backups).filter { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0,excludeBiliMCDN:excludeBiliMCDN) }.removingDuplicates().prefix(throughputCandidateLimit))
     }
     private static func rankURLs(_ urls: [URL], headers: [String: String], byteLimit: Int, timeout: TimeInterval,
-        scope: PlaybackCDNRouteHealthScope, networkClass: PlaybackEnvironment.NetworkClass) async {
+        scope: PlaybackCDNRouteHealthScope, networkClass: PlaybackEnvironment.NetworkClass,excludeBiliMCDN:Bool) async {
         guard urls.count > 1 else { return }
+        func current()->Bool { !Task.isCancelled && scope.isCurrent() && excludeBiliMCDN==SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN() }
         for url in urls {
-            guard !Task.isCancelled, scope.isCurrent() else { return }
+            guard current() else { return }
+            guard SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url) else { continue }
             var request = URLRequest(url: url)
             request.httpMethod = "GET"
             request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
@@ -475,19 +478,20 @@ enum PlaybackStartupURLProbeService {
             let started = ContinuousClock.now
             do {
                 let sample = try await PlaybackBoundedPrefixProbe.read(request, limit: byteLimit)
-                guard !Task.isCancelled, scope.isCurrent() else { return }
-                if sample.count >= 8192, let responder = sample.response.url {
+                guard current() else { return }
+                if sample.count >= 8192, let responder = sample.response.url,SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(responder,excludeBiliMCDN:excludeBiliMCDN) {
                     let elapsed = ContinuousClock.now - started
                     let ms = Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15
                     PlaybackURLPreferenceStore.shared.record(url: responder, elapsedMilliseconds: max(1, ms),
                         bytes: Int64(sample.count), succeeded: true, networkClass: networkClass)
                 }
             } catch {
-                guard !Task.isCancelled, scope.isCurrent() else { return }
+                guard current() else { return }
                 // Only penalize a positively identified failing request, not cancellation or an HTTP policy response.
                 if let cause = error as? URLError,
                    [.cannotConnectToHost, .timedOut, .networkConnectionLost].contains(cause.code),
-                   let failed = cause.failingURL, failed.host?.lowercased() == url.host?.lowercased() {
+                   let failed = cause.failingURL, failed.host?.lowercased() == url.host?.lowercased(),
+                   SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(failed,excludeBiliMCDN:excludeBiliMCDN) {
                     PlaybackURLPreferenceStore.shared.record(url: failed, elapsedMilliseconds: timeout * 1000,
                         bytes: 0, succeeded: false, networkClass: networkClass)
                 }

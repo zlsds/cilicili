@@ -452,7 +452,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let settings=[network.mode,network.customHost ?? "-",network.protocolFamily,network.excludeBiliMCDN ? "excludeMCDN1":"excludeMCDN0",PlaybackStreamSourcePreference.stored().rawValue,
             VideoCodecPreference.stored().rawValue,PlaybackHardwareDecodePolicy.stored() ? "hw1":"hw0",
             PlaybackAudioURLPolicy.stored() ? "backup1":"backup0"].joined(separator:"|")
-        return .init(scope:.current(),accountScope:accountScope,settingsConfigToken:settings,usesAutomaticCDN:network.isAutomatic)
+        return .init(scope:.current(),accountScope:accountScope,settingsConfigToken:settings,usesAutomaticCDN:network.isAutomatic,
+            excludeBiliMCDN:network.excludeBiliMCDN)
     }
     private var liveProbeFreshness:TimeInterval{
         let minutes=UserDefaults.standard.object(forKey:"cc.bili.playback.cdnProbeRefreshIntervalMinutes.v1") as? Int ?? 1440
@@ -900,8 +901,9 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
               let originalAudio=original.variant.audioStream,
               let exactVideoData=scopedExactVideo(source.exactData(for:requested)),
               let advertised=exactVideoData.dash?.audio,!advertised.isEmpty else{throw CatalogError.unsupported}
-        if advertised.contains(where:{MPVAudioCompatibilityPolicy.sameSpec($0,originalAudio)}) {
-            // The fresh response still advertises the selected audio spec: preserve it first.
+        if MPVAudioCompatibilityPolicy.firstPermittedSameSpecAudio(in:advertised,matching:originalAudio,
+            excludeBiliMCDN:key.scope.networkSelection.excludeBiliMCDN) != nil {
+            // Preserve the selected audio spec whenever it has a permitted declared URL.
             guard let sameData=scopedExactVideo(source.exactData(for:requested,matchingAudio:originalAudio)),
                   let base=MacDeclaredPlaybackPlan.resolve(data:sameData,scope:key.scope.network,
                     credentialVersion:auth.version,accountMID:auth.accountMID,codec:.init(codecOrder:[requested.codec]),
@@ -909,7 +911,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                     prefersBackupAudioURL:key.scope.backupAudio,isCellularNetwork:key.scope.isCellularNetwork,exactRendition:requested,networkSelection:key.scope.networkSelection,streamSource:key.scope.streamSource,probeEvidence:currentLiveProbeEvidence()),
                   let freshAudio=base.variant.audioStream,MPVAudioCompatibilityPolicy.sameSpec(freshAudio,originalAudio) else{throw CatalogError.unsupported}
             let declared=MPVDeclaredAudioCandidatePlanner.Plan(runnableURLs:base.audioCandidates,knownFailedURLs:base.knownFailedAudioCandidates)
-                .recheckingOneFreshExactURL(previous:originalAudio,current:freshAudio)
+                .recheckingOneFreshExactURL(previous:originalAudio,current:freshAudio,
+                    excludeBiliMCDN:key.scope.networkSelection.excludeBiliMCDN)
             let freshBase=base.retaining(source)
             if let exact=freshBase.replacingRecoveryAudio(stream:freshAudio,candidates:declared,excluded:excludedAudioURLs,
                 compatibility:original.usesAudioCompatibilityFallback,continuity:original.audioContinuitySettings){return exact}
@@ -921,8 +924,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 requested:requested,excluded:excludedAudioURLs,cdnConfiguration:cdnConfiguration){return compatible}
             throw CatalogError.unsupported
         }
-        // A valid fresh response explicitly lacks the original spec. Choose one
-        // compatible audio stream, but resolve the identical video rendition.
+        // The original spec is not advertised with a permitted declared URL.
+        // Only confirmed exhaustion may choose compatible audio, preserving video.
         guard audioHasConfirmedExhaustion,let candidate=MPVAudioCompatibilityPolicy.candidate(in:source.data,excluding:originalAudio,
             scope:key.scope.network,knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:key.scope.network),
             softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:key.scope.network),

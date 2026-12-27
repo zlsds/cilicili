@@ -1364,6 +1364,20 @@ nonisolated enum MPVAudioCompatibilityPolicy {
         return rhs.id==id && lhs.codecs?.lowercased()==rhs.codecs?.lowercased()
             && lhs.bandwidth==rhs.bandwidth && lhs.codecid==rhs.codecid
     }
+    /// Policy and declaration checks are distinct: an excluded route is not a
+    /// failed transport. Fresh same-spec recovery may skip an advertised spec
+    /// only when none of its declared URLs is permitted for native DASH audio.
+    static func permittedDeclaredURLs(for stream:DASHStream,excludeBiliMCDN:Bool) -> [URL] {
+        BiliDeclaredMediaPolicy.candidates(primary:URL(string:stream.baseURL),backups:stream.backupPlayURLs)
+            .filter { DASHAudioRecovery.accepts($0) &&
+                SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0,excludeBiliMCDN:excludeBiliMCDN) }
+    }
+
+    static func firstPermittedSameSpecAudio(in streams:[DASHStream],matching selected:DASHStream,
+        excludeBiliMCDN:Bool) -> DASHStream? {
+        streams.first { sameSpec($0,selected) && !permittedDeclaredURLs(for:$0,excludeBiliMCDN:excludeBiliMCDN).isEmpty }
+    }
+
     static func candidate(in data:PlayURLData,excluding failed:DASHStream,
         scope:PlaybackCDNRouteHealthScope,knownFailedHosts:Set<String>,
         softDemotedHosts:Set<String>=[],preferredVideoHost:String?,

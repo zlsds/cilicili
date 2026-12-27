@@ -3739,6 +3739,7 @@ nonisolated struct MPVStartupMilestones {
         // Reject a stale/externally constructed selected URL before probes or loadfile.
         guard SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(primaryURL),
               source.audioURL.map({ SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) }) != false else {
+            lastPlaybackFailureReason=nil
             throw PlayerEngineError.unsupportedMedia
         }
         // Capture scope once so prepare, fallback ordering, and retry share the exact same epoch.

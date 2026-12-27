@@ -1305,7 +1305,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     private var currentLiveProbeContext: SharedPlaybackCDNLiveProbeOwner.Context {
         .init(scope: currentRouteHealthScope(), accountScope: currentPlaybackCDNProbeAccountScope,
             settingsConfigToken: currentPlaybackCDNProbeSettingsConfigToken,
-            usesAutomaticCDN: playbackCDNPreference == .automatic)
+            usesAutomaticCDN: playbackCDNPreference == .automatic, excludeBiliMCDN: excludeBiliMCDN)
     }
     func activePlaybackCDNProbeHint(now: Date = Date()) -> ActiveProbeHint? {
         let context = currentLiveProbeContext, interval = playbackCDNProbeRefreshInterval
@@ -1395,7 +1395,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         return fresh.first?.preference
     }
     var currentPlaybackCDNProbeContextKey: String {
-        "\(PlaybackEnvironment.current.networkClass.rawValue)|\(playbackNetworkAddressFamilyPreference.rawValue)|excludeMCDN\(excludeBiliMCDN ? 1 : 0)"
+        currentLiveProbeContext.contextKey
     }
     private func clearPlaybackCDNProbeSnapshots() {
         invalidateActiveProbeHintAndEpoch()

@@ -69,6 +69,7 @@ nonisolated enum HLSMidStreamResumePolicy {
             if error is CancellationError { return false }
             if let urlError = error as? URLError, urlError.code == .cancelled { return false }
             if let remoteFailure = error as? HLSBridgeRemoteFailure {
+                if remoteFailure.isPolicyExclusion { return hasAlternateSource }
                 switch remoteFailure.category {
                 case .cancelled:
                     return false

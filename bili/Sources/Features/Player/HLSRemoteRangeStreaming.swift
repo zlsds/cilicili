@@ -10,11 +10,16 @@ nonisolated struct HLSBridgeRemoteFailure: LocalizedError, Sendable {
     let category: HLSBridgeRemoteFailureCategory
     let statusCode: Int?
     let urlHost, rangeDescription, underlyingDescription: String?
+    var isPolicyExclusion:Bool = false
     var reason: HLSBridgeFailureReason {
-        HLSBridgeFailureReason(layer: .remoteRange, category: category, statusCode: statusCode, urlHost: urlHost,
+        HLSBridgeFailureReason(layer: isPolicyExclusion ? .local : .remoteRange, category: category, statusCode: statusCode, urlHost: urlHost,
             rangeDescription: rangeDescription, underlyingDescription: underlyingDescription)
     }
-    var errorDescription: String? { reason.playbackMessage }
+    var errorDescription: String? { isPolicyExclusion ? "当前线路已按播放设置排除 MCDN" : reason.playbackMessage }
+    static func excludedMCDN(statusCode:Int?=nil)->Self {
+        .init(category:.unknown,statusCode:statusCode,urlHost:nil,rangeDescription:nil,
+              underlyingDescription:"excludedBiliMCDN",isPolicyExclusion:true)
+    }
     static func httpStatus(_ statusCode: Int, url: URL?, range: HTTPByteRange?) -> HLSBridgeRemoteFailure {
         HLSBridgeRemoteFailure(
             category: category(forHTTPStatus: statusCode), statusCode: statusCode, urlHost: normalizedHost(url),
@@ -764,8 +769,15 @@ nonisolated enum HLSRemoteObjectIdentityValidator {
 }
 
 enum HLSRemoteRangeResponseValidator {
-    nonisolated static func validate(_ response: URLResponse, requestedRange: HTTPByteRange, url _: URL? = nil) throws {
+    nonisolated static func validate(_ response: URLResponse, requestedRange: HTTPByteRange, url: URL? = nil,
+        excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()) throws {
         guard let httpResponse = response as? HTTPURLResponse else { return }
+        if [301,302,303,307,308].contains(httpResponse.statusCode),
+           let location=httpResponse.value(forHTTPHeaderField:"Location"),
+           let target=URL(string:location.trimmingCharacters(in:.whitespacesAndNewlines),relativeTo:httpResponse.url ?? url)?.absoluteURL,
+           !SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(target,excludeBiliMCDN:excludeBiliMCDN) {
+            throw HLSBridgeRemoteFailure.excludedMCDN(statusCode:httpResponse.statusCode)
+        }
         guard (200...299).contains(httpResponse.statusCode) else {
             // Attribute HTTP status to the responder, not the pre-redirect request URL.
             throw HLSBridgeRemoteFailure.httpStatus(httpResponse.statusCode, url: httpResponse.url, range: requestedRange)
@@ -1523,7 +1535,7 @@ enum HLSRemoteRangeStreamer {
                     let budget = max(identityPolicy.downstreamSilentDeadlineSeconds, 0.25)
                     let remaining = max(0, budget - (now - lastDownstreamByteAt))
                     if remaining > 0.15 {
-                        stalledURLs.append(currentURL)
+                        if (surfacedLegError as? HLSBridgeRemoteFailure)?.isPolicyExclusion != true { stalledURLs.append(currentURL) }
                         resumeCount += 1
                         episodeResumeCount += 1
                         pendingResumeCharge = true
@@ -1590,7 +1602,7 @@ enum HLSRemoteRangeStreamer {
                 throw HLSRangeStreamError.responseAlreadyStarted(surfacedLegError)
             }
 
-            stalledURLs.append(currentURL)
+            if (surfacedLegError as? HLSBridgeRemoteFailure)?.isPolicyExclusion != true { stalledURLs.append(currentURL) }
             resumeCount += 1
             episodeResumeCount += 1
             if identityPolicy != nil {
@@ -1999,7 +2011,7 @@ enum HLSRemoteRangeStreamer {
         // Transparently continue the remaining tail onto the same open NWConnection & cacheCollector.
         let continuationURLs = alternateURLs.isEmpty ? [candidate.sourceURL] : (alternateURLs + [candidate.sourceURL])
         var resumeCount = 1
-        var stalledURLs: [URL] = [candidate.sourceURL]
+        var stalledURLs: [URL] = (initialError as? HLSBridgeRemoteFailure)?.isPolicyExclusion == true ? [] : [candidate.sourceURL]
         var activeIndex = 0
         var lastLegBytes: Int64 = 0
         var lastResponderURL: URL? = candidate.responderURL
@@ -2113,7 +2125,7 @@ enum HLSRemoteRangeStreamer {
                 sink.close()
                 throw HLSRangeStreamError.responseAlreadyStarted(legErr)
             }
-            stalledURLs.append(currentURL)
+            if (legErr as? HLSBridgeRemoteFailure)?.isPolicyExclusion != true { stalledURLs.append(currentURL) }
             resumeCount += 1
             activeIndex = (activeIndex + 1) % continuationURLs.count
             activeRemaining = nextRange
@@ -2299,6 +2311,8 @@ enum HLSRemoteRangeStreamer {
         stallCheckIntervalNanoseconds: UInt64, stallTimeoutOverrideSeconds: TimeInterval?,
         onFirstByteReceived: (@Sendable (URL, Int, Double, CFTimeInterval) -> Void)?
     ) async throws -> (data: Data, sourceURL: URL, stalledURLs: [URL], retries: Int) {
+        let allURLs=allURLs.filter{SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0)}
+        guard !allURLs.isEmpty else { throw HLSBridgeRemoteFailure.excludedMCDN() }
         let maxAttempts = 3
         var stalledURLs: [URL] = []
         var lastError: Error?
@@ -2390,7 +2404,9 @@ enum HLSRemoteRangeStreamer {
             case .failure(let error):
                 if error is CancellationError { throw error }
                 if let urlError = error as? URLError, urlError.code == .cancelled { throw error }
-                stalledURLs.append(currentURL)
+                if (error as? HLSBridgeRemoteFailure)?.isPolicyExclusion == true {
+                    guard allURLs.count>1 else { throw error }
+                } else { stalledURLs.append(currentURL) }
                 lastError = error
                 if attempt + 1 < maxAttempts {
                     let switched = allURLs.count > 1
@@ -2533,7 +2549,7 @@ nonisolated final class HLSRemoteRangeStreamingSession: NSObject, URLSessionData
         let handler = HLSRemoteRangeStreamHandler(task: task)
         if let url=request.url,!SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url) {
             lock.unlock()
-            handler.complete(error:CancellationError())
+            handler.complete(error:HLSBridgeRemoteFailure.excludedMCDN())
             task.cancel()
             return (task,handler)
         }
@@ -2570,10 +2586,19 @@ nonisolated final class HLSRemoteRangeStreamingSession: NSObject, URLSessionData
         }
         oldSession.invalidateAndCancel()
     }
-    func urlSession(_:URLSession,task:URLSessionTask,willPerformHTTPRedirection _:HTTPURLResponse,
+    func urlSession(_:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,
         newRequest request:URLRequest,completionHandler:@escaping @Sendable(URLRequest?)->Void) {
-        guard let url=request.url,SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url) else {
-            completionHandler(nil);return
+        guard let url=request.url else { completionHandler(nil);return }
+        if !SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url) {
+            lock.lock()
+            let rejected=handlers.removeValue(forKey:ObjectIdentifier(task))
+            lock.unlock()
+            // The exact policy result wins before URLSession can deliver a 302
+            // or an ordinary cancelled error to the range caller.
+            rejected?.complete(error:HLSBridgeRemoteFailure.excludedMCDN(statusCode:response.statusCode))
+            completionHandler(nil)
+            task.cancel()
+            return
         }
         completionHandler(request)
     }

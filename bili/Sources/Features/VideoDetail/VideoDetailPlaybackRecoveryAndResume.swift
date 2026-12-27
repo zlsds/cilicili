@@ -1458,7 +1458,8 @@ extension VideoDetailViewModel {
             knownFailedHosts:libraryStore.liveFailedRealProbeHosts().union(MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope)),
             softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:scope),
             preferredVideoHost:videoHost,prefersBackupAudioURL:libraryStore.prefersBackupAudioURL,
-            isCellularNetwork:CellularBiliTrafficCompatibility.currentState.isCellularNetwork)
+            isCellularNetwork:CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+            excludeBiliMCDN:libraryStore.excludeBiliMCDN)
     }
 
     func recordSelectedAudioCompatibility(_ variant:PlayVariant,reason:String) {

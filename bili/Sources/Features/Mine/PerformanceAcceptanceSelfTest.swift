@@ -932,8 +932,9 @@ nonisolated enum PerformanceAcceptancePlayerLogAnalyzer {
         let pcdnAvoided =
             PlaybackCDNPreference.automatic.preferredURLs(primary: mcdn, backups: [hw]).primary == hw
             && PlaybackCDNPreference.backupURL.preferredURLs(primary: mcdn, backups: [cosov]).primary == cosov
-            && PlaybackCDNPreference.backupURL.preferredURLs(primary: mcdn, backups: []).primary?.host
+            && PlaybackCDNPreference.backupURL.preferredURLs(primary: mcdn, backups: [],excludeBiliMCDN:false).primary?.host
                 == "proxy-tf-all-ws.bilivideo.com"
+            && PlaybackCDNPreference.backupURL.preferredURLs(primary: mcdn, backups: [],excludeBiliMCDN:true).primary == nil
         let throttled = PlaybackCDNProbeResult(
             preference: .cos, elapsedMilliseconds: 25, didSucceed: true, errorDescription: nil,
             probeMode: .realPlaybackURL, measuredBytes: 262_144, downloadKilobytesPerSecond: 300)

@@ -285,7 +285,19 @@ nonisolated struct SharedPlaybackCDNLiveProbeOwner: Sendable {
         let scope: PlaybackCDNRouteHealthScope
         let accountScope, settingsConfigToken: String
         let usesAutomaticCDN: Bool
-        var contextKey: String { scope.persistentKey }
+        let excludeBiliMCDN: Bool
+
+        init(scope: PlaybackCDNRouteHealthScope, accountScope: String, settingsConfigToken: String,
+             usesAutomaticCDN: Bool, excludeBiliMCDN: Bool = true) {
+            self.scope = scope
+            self.accountScope = accountScope
+            self.settingsConfigToken = settingsConfigToken
+            self.usesAutomaticCDN = usesAutomaticCDN
+            self.excludeBiliMCDN = excludeBiliMCDN
+        }
+
+        // One canonical key for begin/commit, persisted display snapshots and UI.
+        var contextKey: String { "\(scope.persistentKey)|excludeMCDN\(excludeBiliMCDN ? 1 : 0)" }
     }
     struct Evidence: Equatable, Sendable {
         let hint: MPVDeclaredAutoHostHint

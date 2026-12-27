@@ -600,6 +600,7 @@ import UIKit
     }
     private func prepare(source: PlayerStreamSource, preservesCurrentItemUntilReplacement: Bool) async throws {
         guard [source.videoURL,source.audioURL].compactMap({$0}).allSatisfy({ SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) }) else {
+            lastPlaybackFailureReason=nil
             throw PlayerEngineError.unsupportedMedia
         }
         let prepareStart = CACurrentMediaTime()

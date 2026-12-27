@@ -59,7 +59,7 @@ struct MacRenditionManifest:Sendable {
             return SharedPlaybackVariantSelection.variants(from:frozen,usesDeclaredAutomaticMPV:plan.networkSelection.isAutomatic,cdnPreference:plan.networkSelection.preference,
                 codecPreference:.init(codecOrder:[stream.videoCodecFamily]),requiresHardwareDecode:plan.requiresHardwareDecode,
                 prefersBackupAudioURL:backup,scope:plan.scope,isCellularNetwork:cellular,
-                declaredNetwork:plan.networkSelection.isAutomatic ? nil:plan.networkSelection).compactMap { variant -> MacRenditionKey? in
+                declaredNetwork:plan.networkSelection).compactMap { variant -> MacRenditionKey? in
                 guard let choice=MacRenditionKey(variant),choice.codec==stream.videoCodecFamily,!seen.contains(choice),
                       MacDeclaredPlaybackPlan.resolve(data:frozen,scope:plan.scope,credentialVersion:plan.credentialVersion,
                         accountMID:plan.accountMID,codec:.init(codecOrder:[choice.codec]),preferredQuality:choice.quality,

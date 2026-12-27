@@ -1064,15 +1064,17 @@ extension BiliAPIClient {
             availableQualities: availableQualities
         )
     }
-    private nonisolated static func resolvedCastURLs(
+    nonisolated static func resolvedCastURLs(
         from segment: PlayDURL,
-        cdnPreference: PlaybackCDNPreference
+        cdnPreference: PlaybackCDNPreference,
+        excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()
     ) -> (primary: URL, backups: [URL])? {
-        let primaryCandidate = URL(string: segment.url)
-        let backupCandidates = segment.backupURL?.compactMap(URL.init(string:)) ?? []
-        let resolved = cdnPreference.preferredURLs(primary: primaryCandidate, backups: backupCandidates)
+        func allowed(_ url:URL)->Bool { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url,excludeBiliMCDN:excludeBiliMCDN) }
+        let primaryCandidate = URL(string: segment.url).flatMap { allowed($0) ? $0 : nil }
+        let backupCandidates = (segment.backupURL?.compactMap(URL.init(string:)) ?? []).filter(allowed)
+        let resolved = cdnPreference.preferredURLs(primary: primaryCandidate, backups: backupCandidates,excludeBiliMCDN:excludeBiliMCDN)
         guard let primary = resolved.primary ?? primaryCandidate ?? backupCandidates.first else { return nil }
-        return (primary, resolved.backups.filter { $0 != primary })
+        return (primary, resolved.backups.filter { $0 != primary && allowed($0) })
     }
     nonisolated static func castQualityTitle(for quality: Int, data: PlayURLData) -> String? {
         if let qualities = data.acceptQuality, let descriptions = data.acceptDescription,

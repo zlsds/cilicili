@@ -825,6 +825,7 @@ extension VideoDetailViewModel {
         var selectedVariant=preferredDefaultVariant(in:variants)
         var confirmedFreshAudio=false
         var freshAudioCompatibility=false
+        var freshAudioCompatibilityReason="freshExactNotAdvertised"
         if let request=PlaybackRecoveryLoad.request,let previous=request.confirmedAudioExhaustionVariant {
             // Only an actual fresh response can authorize compatibility. Never
             // reinterpret a cached/generic fallback as the requested exact video.
@@ -840,13 +841,18 @@ extension VideoDetailViewModel {
                     && $0.codecid==oldVideo.codecid && $0.width==oldVideo.width && $0.height==oldVideo.height
                     && $0.frameRate==oldVideo.frameRate
             }
-            let exactAudio=(dash.audio ?? []).filter{MPVAudioCompatibilityPolicy.sameSpec(oldAudio,$0)}
+            let advertisedAudio=dash.audio ?? []
+            let excludeMCDN=libraryStore.excludeBiliMCDN
             let chosenAudio:DASHStream
             let compatibleURL:URL?
-            if let exact=exactAudio.first {
+            if let exact=MPVAudioCompatibilityPolicy.firstPermittedSameSpecAudio(in:advertisedAudio,matching:oldAudio,
+                excludeBiliMCDN:excludeMCDN) {
                 chosenAudio=exact;compatibleURL=nil;confirmedFreshAudio=true
             } else if request.audioHasConfirmedExhaustion,let compatible=confirmedAudioCompatibilityCandidate(in:data,excluding:oldAudio,videoHost:previous.videoURL?.host) {
                 chosenAudio=compatible.stream;compatibleURL=compatible.url;freshAudioCompatibility=true
+                if advertisedAudio.contains(where:{MPVAudioCompatibilityPolicy.sameSpec(oldAudio,$0)}) {
+                    freshAudioCompatibilityReason="freshExactNoPermittedDeclaredURL"
+                }
             } else {
                 playURLState = .failed(DASHAudioRecovery.exhausted)
                 playbackFallbackMessage=DASHAudioRecovery.exhausted
@@ -856,8 +862,7 @@ extension VideoDetailViewModel {
                 dash:.init(duration:dash.duration,video:video,audio:[chosenAudio]),quality:data.quality,
                 acceptQuality:data.acceptQuality,acceptDescription:data.acceptDescription,supportFormats:data.supportFormats,
                 lastPlayTime:data.lastPlayTime,lastPlayCID:data.lastPlayCID)
-            let declaredAudio=([URL(string:chosenAudio.baseURL)].compactMap{$0}+chosenAudio.backupPlayURLs)
-                .filter(DASHAudioRecovery.accepts)
+            let declaredAudio=MPVAudioCompatibilityPolicy.permittedDeclaredURLs(for:chosenAudio,excludeBiliMCDN:excludeMCDN)
             guard !video.isEmpty,let exact=playVariants(from:narrowed).first(where:{
                 $0.isPlayable && $0.quality==previous.quality && $0.dynamicRange==previous.dynamicRange
                     && $0.videoStream?.videoCodecFamily==oldVideo.videoCodecFamily
@@ -925,7 +930,7 @@ extension VideoDetailViewModel {
                 noDeclaredCandidatesAttemptOwner.markFreshExactAudio(for:key,scope:currentPlaybackSourceContextScope(),variant:selectedVariant)
             } else {
                 noDeclaredCandidatesAttemptOwner.markAudioCompatibilitySpent(for:key)
-                recordSelectedAudioCompatibility(selectedVariant,reason:"freshExactNotAdvertised")
+                recordSelectedAudioCompatibility(selectedVariant,reason:freshAudioCompatibilityReason)
             }
         }
         PlaybackCDNProbeCoordinator.shared.bindPlaybackSource(self)
