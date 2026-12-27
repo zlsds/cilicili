@@ -60,6 +60,24 @@ nonisolated struct MacEarlyAudioRefreshOwnership {
     mutating func settleReady(){switch phase{case .idle,.reserved:phase = .spent;default:break}}
     mutating func finish(_ token:UUID) {if owns(token){phase = .spent}}
     mutating func reset(){phase = .idle}
+    static func maySupersede(verified:URL?,previous:Set<URL>,admitted:[URL])->Bool {
+        guard let verified else{return false}
+        return !previous.contains(verified) && admitted.contains(verified) && DASHAudioRecovery.accepts(verified)
+    }
+    static func matchesPreparedPlan(_ prepared:MacDeclaredPlaybackPlan,_ next:MacDeclaredPlaybackPlan)->Bool {
+        prepared.variant==next.variant && prepared.scope==next.scope
+            && prepared.credentialVersion==next.credentialVersion && prepared.accountMID==next.accountMID
+            && prepared.networkSelection==next.networkSelection && prepared.streamSource==next.streamSource
+            && prepared.requiresHardwareDecode==next.requiresHardwareDecode
+            && prepared.videoCandidates==next.videoCandidates && prepared.audioCandidates==next.audioCandidates
+            && prepared.knownFailedAudioCandidates==next.knownFailedAudioCandidates
+            && prepared.audioProbePrefixBytes==next.audioProbePrefixBytes
+            && prepared.manualManifest?.bvid==next.manualManifest?.bvid
+            && prepared.manualManifest?.cid==next.manualManifest?.cid
+            && prepared.manualManifest?.expiresAt==next.manualManifest?.expiresAt
+            && next.manualManifest.map{PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)}==true
+            && !next.usesAudioCompatibilityFallback
+    }
 }
 
 /// A retained native handle may be rearmed only after the fresh exact audio attempt

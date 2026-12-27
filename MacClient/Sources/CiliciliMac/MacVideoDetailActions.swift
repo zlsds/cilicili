@@ -125,11 +125,12 @@ struct MacDetailAvatar: View {
 }
 
 struct MacVideoDetailHeading: View {
-    let movie: Movie?
-    let detail: DesktopCatalog.Details?
-    let fileTitle: String?
+    @ObservedObject var state: WindowState
 
     var body: some View {
+        let movie = state.current
+        let detail = state.currentDetail
+        let fileTitle = state.fileTitle
         HStack(spacing: 7) {
             if movie != nil {
                 MacDetailAvatar(rawURL: detail?.owner?.face ?? movie?.owner?.face, size: 26)

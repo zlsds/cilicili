@@ -28,7 +28,17 @@ nonisolated enum MacPlaybackOpenOrdering {
 
 // Native adapter around the exact shared 1095 planner and classifier. Evidence writes
 // are returned to the calling account/generation owner; no detached task changes health.
-private struct MacAudioPrecheckResult:Sendable{let outcome:MPVAudioStartupPrecheck.Outcome;let transportFailures:[String:String];let candidates:MacAudioCandidateDiagnostics.Summary}
+private struct MacAudioPrecheckResult:Sendable{
+    let outcome:MPVAudioStartupPrecheck.Outcome
+    let transportFailures:[String:String]
+    let candidates:MacAudioCandidateDiagnostics.Summary
+    let verifiedPlayableURLs:Set<URL>
+    var verifiedPrimary:URL? {
+        guard let raw=outcome.deferredInitialPrimary ?? outcome.audioFiles.first,
+              let url=URL(string:raw),verifiedPlayableURLs.contains(url) else{return nil}
+        return url
+    }
+}
 private final class MacAudioPrecheckEvidence:@unchecked Sendable{
     private let lock=NSLock();private var failures=[String:String]()
     // ONE raw probe disposition map per precheck attempt, fed by the single probe callback.
@@ -109,7 +119,13 @@ private enum MacAudioPrecheckAdapter{
         let observed=evidence.observed()
         let candidates=MacAudioCandidateDiagnostics.summarize(runnable:plan.audioCandidates,knownFailed:plan.knownFailedAudioCandidates,
             observations:observed.states,selected:outcome.deferredInitialPrimary ?? outcome.audioFiles.first,fallback:outcome.fallbackAudio ?? [],details:observed.details)
-        return .init(outcome:outcome,transportFailures:evidence.snapshot(),candidates:candidates)
+        return .init(outcome:outcome,transportFailures:evidence.snapshot(),candidates:candidates,
+            verifiedPlayableURLs:Set(observed.states.compactMap{url,state in
+                guard state == .playable,let detail=observed.details[url],
+                      detail.status==206,detail.validPrefixHeaders==true,
+                      (detail.bytes ?? 0)>=plan.audioProbePrefixBytes else{return nil}
+                return url
+            }))
     }
 }
 // Redacted playback diagnostics sidecar (zero URLs, cookies, tokens, or account IDs).
@@ -140,8 +156,42 @@ enum MacPlaybackDiagLogger{
     @Published var map = KeyMap(data: UserDefaults.standard.data(forKey:"mac.bindings.v1"))
     func save() { UserDefaults.standard.set(map.data, forKey:"mac.bindings.v1") }
 }
+/// Logical navigation only. All signed URLs and rendering resources stay in
+/// the existing single playback owner; returning uses the shared evicted entry policy.
+nonisolated struct MacRelatedReturnStack {
+    struct Entry: Sendable {
+        let mediaID: UUID
+        let movie: Movie
+        let cid: Int?
+        var seconds: Double
+        let wantsPlayback: Bool
+        let rate: Double
+        let auth: BiliAccountCredentialSnapshot
+    }
+    private(set) var entries: [Entry] = []
+    mutating func push(_ value: Entry) {
+        entries.append(value)
+
+    }
+    mutating func updatePosition(mediaID: UUID, seconds: Double?) {
+        guard let seconds, seconds.isFinite, seconds >= 0,
+              let index = entries.lastIndex(where: { $0.mediaID == mediaID }) else { return }
+        entries[index].seconds = seconds
+    }
+    func contains(mediaID: UUID) -> Bool { entries.contains { $0.mediaID == mediaID } }
+    mutating func pop(auth: BiliAccountCredentialSnapshot) -> Entry? {
+        guard let top = entries.last, top.auth == auth else {
+            entries.removeAll()
+            return nil
+        }
+        return entries.removeLast()
+    }
+    mutating func clear() { entries.removeAll() }
+}
+
 @MainActor final class WindowState: ObservableObject {
     let seekUndo = PlayerSeekUndoController()
+    private var relatedReturnStack = MacRelatedReturnStack()
     enum Section: String, CaseIterable, Identifiable {
         case recommend="推荐", popular="热门", dynamic="动态", search="搜索", history="观看历史", profile="我的"
         var id:Self{self}
@@ -359,6 +409,8 @@ enum MacPlaybackDiagLogger{
     private var audioRecoveryRefreshTask: Task<Void,Never>?
     private var retainedAudioRecoveryTaskID:UUID?
     private var earlyAudioFreshTask:Task<MacEarlyAudioFreshResult,Error>?
+    private var earlyAudioVerificationTask:Task<Void,Never>?
+    private var earlyAudioPrechecked:(token:UUID,plan:MacDeclaredPlaybackPlan,result:MacAudioPrecheckResult)?
     private var audioReadyNativeAttempt:UUID?
     private var earlyAudioRefreshOwner=MacEarlyAudioRefreshOwnership()
     private var audioRecoveryFailedURLs = Set<URL>()
@@ -507,7 +559,10 @@ enum MacPlaybackDiagLogger{
         native.drawableSizeChanged(nil, expected: attempt)
     }
     private func cancelEarlyAudioRefresh(){
-        earlyAudioFreshTask?.cancel();earlyAudioFreshTask=nil;earlyAudioRefreshOwner.cancelUntransferred()
+        earlyAudioFreshTask?.cancel();earlyAudioFreshTask=nil
+        earlyAudioVerificationTask?.cancel();earlyAudioVerificationTask=nil
+        earlyAudioPrechecked?.result.outcome.backupProbeLease?.dispose();earlyAudioPrechecked=nil
+        earlyAudioRefreshOwner.cancelUntransferred()
     }
     private func cancelNativePreparation(){
         cancelEarlyAudioRefresh()
@@ -773,8 +828,9 @@ enum MacPlaybackDiagLogger{
             audio:launch.audio,fallback:launch.fallback,deferredInitialPrimary:launch.deferredPrimary,backupProbeLease:launch.lease,audioReceipt:launch.audioReceipt)
     }
     /// Actual sole unresolved MCDN command is now in flight. Reserve the one
-    /// existing same-spec recovery request, but do not commit its response until
-    /// the original native attempt reports genuine exhaustion.
+    /// existing same-spec recovery request. Only a verified fresh candidate
+    /// may request a native abort; commit awaits the owned negative ACK or the
+    /// original startup policy's genuine exhaustion.
     private func beginEarlyAudioRefreshIfEligible(receipt:SharedAudioAttemptReceipt?,audioURL:URL?,mediaID:UUID,attempt:UUID){
         guard generation==mediaID,nativeGeneration==attempt,earlyAudioFreshTask==nil,audioRecoveryRefreshAttempts==0,
               let receipt,let audioURL,receipt.unconfirmedProbeURLs==[audioURL],let plan=activePlan,
@@ -800,6 +856,33 @@ enum MacPlaybackDiagLogger{
             MacPlaybackDiagLogger.write(["event":"earlyAudioRefreshCompleted","bvid":movie.bvid,"cid":cid,"nativeAttemptID":attempt.uuidString,
                 "elapsedMs":(CACurrentMediaTime()-started)*1000,"freshExactCount":result.exactAudioURLs.count,
                 "overlapCount":result.exactAudioURLs.intersection(originalURLs).count,"newExactCount":result.exactAudioURLs.subtracting(originalURLs).count])
+            // The metadata request completes independently. The old path can
+            // still consume it immediately if native failure arrives first.
+            self.earlyAudioVerificationTask=Task{@MainActor [weak self] in
+                guard let self,isCurrent(),self.nativeGeneration==attempt,
+                      let next=try? await self.catalog.freshAudioRecoveryPlan(movie:movie,cid:cid,original:plan,
+                        excludedAudioURLs:receipt.exactFailedURLs,cdnConfiguration:cdn,entryIntent:.recovery,
+                        audioHasConfirmedExhaustion:false,prefetched:result),
+                      !next.usesAudioCompatibilityFallback else{return}
+                guard !Task.isCancelled,isCurrent(),self.nativeGeneration==attempt else{return}
+                let checked=await MacAudioPrecheckAdapter.run(next,mediaID:mediaID,attempt:attempt,audioRound:2)
+                guard !Task.isCancelled,isCurrent(),self.nativeGeneration==attempt,
+                      self.audioRecoveryRefreshAttempts==0,self.audioReadyNativeAttempt != attempt else{
+                    checked.outcome.backupProbeLease?.dispose();return
+                }
+                self.earlyAudioPrechecked=(token,next,checked)
+                guard let fresh=checked.verifiedPrimary,
+                      MacEarlyAudioRefreshOwnership.maySupersede(verified:fresh,previous:originalURLs,admitted:next.audioCandidates),
+                      self.catalog.isCurrentSelection(next),
+                      next.manualManifest.map({PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)})==true
+                else{return}
+                MacPlaybackDiagLogger.write(["event":"earlyAudioVerifiedCandidate","bvid":movie.bvid,"cid":cid,
+                    "nativeAttemptID":attempt.uuidString,"mediaGeneration":mediaID.uuidString,
+                    "probeElapsedMs":checked.outcome.elapsedMs,"sameSpec":true])
+                self.native.supersedePendingAudio(expected:attempt,oldURL:audioURL,
+                    authorization:{plan.scope.isCurrent() && plan.networkSelection == .current() && plan.streamSource == .stored()
+                        && next.manualManifest.map{PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)}==true})
+            }
             return result
         }
     }
@@ -893,7 +976,14 @@ enum MacPlaybackDiagLogger{
             audioRecoveryRefreshAttempts += 1
             let earlyToken=earlyAudioRefreshOwner.transfer(attempt:attempt)
             let earlyTask=earlyToken != nil ? earlyAudioFreshTask:nil
-            if earlyToken != nil{earlyAudioFreshTask=nil}
+            var transferredPrecheck:MacAudioPrecheckResult?
+            var transferredPlan:MacDeclaredPlaybackPlan?
+            if let earlyToken{
+                earlyAudioFreshTask=nil
+                if let prepared=earlyAudioPrechecked,prepared.token==earlyToken{
+                    transferredPrecheck=prepared.result;transferredPlan=prepared.plan;earlyAudioPrechecked=nil
+                }
+            }
             audioRecoveryCDNConfiguration=cdnConfiguration
             let excluded=audioRecoveryFailedURLs
             let priorRate=speed,priorVolume=volume
@@ -905,8 +995,13 @@ enum MacPlaybackDiagLogger{
             MacPlaybackDiagLogger.write(["event":"audioRefreshRequested","bvid":movie.bvid,"cid":cid,"attempt":audioRecoveryRefreshAttempts,
                 "previousNativeAttemptID":attempt.uuidString,"mediaGeneration":mediaID.uuidString,"excludedExactCount":excluded.count])
             audioRecoveryRefreshTask=Task{@MainActor [weak self] in
+                var reusedPrecheck=false
+                defer{
+                    earlyTask?.cancel()
+                    if let earlyToken{self?.earlyAudioRefreshOwner.finish(earlyToken)}
+                    if !reusedPrecheck{transferredPrecheck?.outcome.backupProbeLease?.dispose()}
+                }
                 guard let self else{return}
-                defer{earlyTask?.cancel();if let earlyToken{self.earlyAudioRefreshOwner.finish(earlyToken)}}
                 do{
                     guard self.generation==mediaID,self.playURLLoadCoordinator.owns(loadID,entryIntent:.recovery) else{return}
                     let prefetched:MacEarlyAudioFreshResult?
@@ -937,11 +1032,19 @@ enum MacPlaybackDiagLogger{
                             "reason":"freshExactUnavailable","sameVideoRendition":MacRenditionKey(next.variant)==exact])
                     }
                     self.activePlan=next;self.pendingNativeURL=url;self.selectedRoute = .selected(url:url)
+                    // Only reuse a probe for the exact newly committed route set;
+                    // this does not attach an old video to a fresh signed plan.
+                    if let prepared=transferredPlan,let checked=transferredPrecheck,
+                       MacEarlyAudioRefreshOwnership.matchesPreparedPlan(prepared,next) {
+                        self.audioPrecheckTask=Task{checked}
+                        self.activeBackupProbeLease=checked.outcome.backupProbeLease
+                        reusedPrecheck=true
+                    }
                     self.manualRestoreControls=(rate:priorRate,volume:priorVolume)
                     MacPlaybackDiagLogger.write(["event":"audioRefreshCommitted","bvid":movie.bvid,"cid":cid,"attempt":self.audioRecoveryRefreshAttempts,
                         "previousNativeAttemptID":attempt.uuidString,"mediaGeneration":mediaID.uuidString,
                         "elapsedMs":(CACurrentMediaTime()-refreshStart)*1000,"remainingAudioCandidateCount":next.audioCandidates.count,
-                        "compatibilityPlan":next.usesAudioCompatibilityFallback])
+                        "compatibilityPlan":next.usesAudioCompatibilityFallback,"precheckTransferred":reusedPrecheck])
                     self.startNativeIfReady()
                 }catch{
                     guard !Task.isCancelled,self.generation==mediaID,self.playURLLoadCoordinator.owns(loadID,entryIntent:.recovery),
@@ -1874,6 +1977,7 @@ enum MacPlaybackDiagLogger{
                     guard let self,self.searchResolveID==requestID,self.catalog.snapshot()==auth else{return}
                     self.searchResolveTask=nil
                     let tap=self.resolvedSearchTap(movie:movie,cid:cid)
+                    self.relatedReturnStack.clear()
                     self.open(movie,preferredCID:cid,userTap:tap != nil,acceptedTap:tap)
                     return
                 case .pgcSeason(let seasonID):
@@ -1882,6 +1986,7 @@ enum MacPlaybackDiagLogger{
                     guard let self,self.searchResolveID==requestID,self.catalog.snapshot()==auth else{return}
                     self.searchResolveTask=nil
                     let tap=self.resolvedSearchTap(movie:movie,cid:cid)
+                    self.relatedReturnStack.clear()
                     self.open(movie,preferredCID:cid,userTap:tap != nil,acceptedTap:tap)
                     return
                 case .pgcMedia:
@@ -1899,6 +2004,7 @@ enum MacPlaybackDiagLogger{
                 guard let self, self.searchResolveID == requestID, self.catalog.snapshot() == auth else { return }
                 self.searchResolveTask = nil
                 let tap=self.resolvedSearchTap(movie:movie,cid:selectedCID)
+                self.relatedReturnStack.clear()
                 self.open(movie,preferredCID:selectedCID,userTap:tap != nil,acceptedTap:tap)
             } catch {
                 guard let self, !Task.isCancelled, self.searchResolveID == requestID,
@@ -2221,8 +2327,28 @@ enum MacPlaybackDiagLogger{
         return false
     }
     func close() {
+        relatedReturnStack.clear()
         cancelSearchResolution()
         closePlayback(preservingStartupWarmFor: nil)
+    }
+    func openRelated(_ movie: Movie, preservingPlayerFullscreen: Bool = false, userTap: Bool = false) {
+        if let previous = current, previous.bvid != movie.bvid {
+            let cid = currentCID ?? requestedPlaybackCID
+            let validPosition = position.isFinite ? max(0, position) : 0
+#if canImport(Libmpv)
+            let savedPosition = !ready && nativeResumeTime.isFinite ? max(validPosition, nativeResumeTime) : validPosition
+#else
+            let savedPosition = validPosition
+#endif
+            relatedReturnStack.push(.init(mediaID: generation, movie: previous, cid: cid, seconds: savedPosition,
+                wantsPlayback: !playbackPaused, rate: speed, auth: catalog.snapshot()))
+        }
+        open(movie, userTap: userTap, preservingPlayerFullscreen: preservingPlayerFullscreen)
+    }
+    func popOrClose() {
+        guard let prior = relatedReturnStack.pop(auth: catalog.snapshot()) else { close(); return }
+        open(prior.movie, preferredCID: prior.cid, accountResume: prior.seconds,
+            entryIntent: .evictedReturn, playbackIntentOverride: prior.wantsPlayback, rateOverride: prior.rate)
     }
     private func closePlayback(preservingStartupWarmFor bvid: String?, preservingPlayerFullscreen: Bool = false) {
         invalidateStartupTap("closed")
@@ -2236,6 +2362,7 @@ enum MacPlaybackDiagLogger{
         audioRecoveryRefreshTask?.cancel();audioRecoveryRefreshTask=nil;retainedAudioRecoveryTaskID=nil;cancelEarlyAudioRefresh();earlyAudioRefreshOwner.reset();audioRecoveryFailedURLs.removeAll();audioRecoveryRefreshAttempts=0;audioRecoveryCompatibilityAttempts=0;audioRecoveryCDNConfiguration=nil;compatibleAudioReceipt=nil
         manualSwitchTask?.cancel();manualSwitchTask=nil;manualRenditionTrace=nil;manualSwitchPending=false;manualRestoreControls=nil;manualVariantIssue=nil
         let closingID=generation
+        let closingWasReady=ready
         let closingHistoryOwner=historyWriteOwner
         let closingAID=detailAID
 #endif
@@ -2260,6 +2387,7 @@ enum MacPlaybackDiagLogger{
             }
             closeCompletion=Task{@MainActor [weak self, catalog, localHistory] in
                 for await (pos,duration,stoppedAt) in result {
+                    if closingWasReady { self?.relatedReturnStack.updatePosition(mediaID:closingID,seconds:pos) }
                     guard let pos,let duration,catalog.isCurrent(plan),catalog.historyWriteOwner()==owner else{return stoppedAt}
                     if localHistory.saveProgress(bvid:movie.bvid,cid:cid,playbackID:closingID,
                                                  elapsed:pos,duration:duration,scope:owner.scope){
@@ -2271,6 +2399,20 @@ enum MacPlaybackDiagLogger{
                         self.submitHistoryProgress(movie:movie,aid:closingAID,cid:cid,pos:pos,duration:duration,
                             owner:owner,playbackID:closingID,closing:true,force:true)
                     }
+                    return stoppedAt
+                }
+                return nil
+            }
+        }else if relatedReturnStack.contains(mediaID:closingID) {
+            // Navigation progress is local-only and available even in guest/incognito.
+            // Drain the same native engine once; never write this return intent to history.
+            let (result,continuation)=AsyncStream<(Double?,CFTimeInterval)>.makeStream()
+            native.snapshotAndStop {pos,_ in
+                continuation.yield((pos,CACurrentMediaTime()));continuation.finish()
+            }
+            closeCompletion=Task{@MainActor [weak self] in
+                for await (pos,stoppedAt) in result {
+                    if closingWasReady { self?.relatedReturnStack.updatePosition(mediaID:closingID,seconds:pos) }
                     return stoppedAt
                 }
                 return nil
@@ -2306,14 +2448,14 @@ enum MacPlaybackDiagLogger{
     func open(_ movie: Movie, preferredCID: Int? = nil, resume: Bool = false, userTap: Bool = false,
               accountResume: Double? = nil, preservingPlayerFullscreen: Bool = false,
               entryIntent requestedEntry: PlaybackLoadEntryIntent? = nil, playbackIntentOverride:Bool? = nil,
-              acceptedTap:StartupTapIntent?=nil) {
+              acceptedTap:StartupTapIntent?=nil, rateOverride:Double?=nil) {
         let tapAt=CACurrentMediaTime()
         let entryIntent=requestedEntry ?? ((resume || accountResume != nil) ? .historyContinuation
             : preferredCID != nil ? .manualPage : .newOpen)
         let readsHistory=entryIntent == .historyContinuation && (resume || accountResume != nil)
         let keepsPlaybackIntent=entryIntent == .recovery || (entryIntent == .manualPage && current?.bvid==movie.bvid)
         let nextWantsPlayback=playbackIntentOverride ?? (keepsPlaybackIntent ? !playbackPaused : VideoPlaybackPreferenceStorage.autoplayEnabled())
-        let nextRate = entryIntent == .recovery || playbackIntentOverride != nil ? speed : CiliPlaybackPreferenceStorage.readDefaultRate()
+        let nextRate = rateOverride ?? (entryIntent == .recovery || playbackIntentOverride != nil ? speed : CiliPlaybackPreferenceStorage.readDefaultRate())
         let overlapClose=MacPlaybackOpenOrdering.permitsOverlap(entry:entryIntent,previousBVID:current?.bvid,nextBVID:movie.bvid,
             selectedCID:preferredCID,isPGC:movie.isPGC,explicitPlaybackIntent:playbackIntentOverride != nil)
         let measurement:StartupTapIntent?
@@ -2428,7 +2570,7 @@ enum MacPlaybackDiagLogger{
                 self.loadRelated()
                 self.noteStartupSubphase("macSidecarsScheduledMs")
 #if canImport(Libmpv)
-                if readsHistory,let accountResume, accountResume.isFinite, preferredCID == cid { self.nativeResumeTime = accountResume }
+                if (readsHistory || entryIntent == .evictedReturn),let accountResume, accountResume.isFinite, preferredCID == cid { self.nativeResumeTime = max(0, accountResume) }
                 else if let saved,saved.cid==cid {self.nativeResumeTime=saved.elapsed ?? 0}
                 else if let request=automaticHistoryRequest,let lease=self.cloudResumeLease,
                     let aid=details.aid.flatMap({$0>0 ? $0:nil}) ?? historyAID {
@@ -3314,7 +3456,7 @@ struct BrowserWindow: View {
         let title=state.currentDetail?.title ?? state.current?.title ?? state.fileTitle ?? ""
         return PlayerNativeTopBar(title:title,metrics:metrics) {
             Button {
-                if fullscreen { state.exitPlayerFullscreen() } else { state.close() }
+                if fullscreen { state.exitPlayerFullscreen() } else { state.popOrClose() }
             } label: {
                 PlayerNativeNavigationGlyph(symbol:"chevron.backward",diameter:diameter,iconSize:iconSize,horizontalOffset:-0.5)
             }.buttonStyle(.plain).biliPlayerClearGlass(interactive:true,in:Circle())
@@ -3521,7 +3663,7 @@ struct BrowserWindow: View {
                     }
                 }, onRelated: { entry in
                     playerShelf = nil
-                    if let nextMovie = state.related.first(where: { $0.id == entry.bvid }) { state.open(nextMovie, preservingPlayerFullscreen: true) }
+                    if let nextMovie = state.related.first(where: { $0.id == entry.bvid }) { state.openRelated(nextMovie, preservingPlayerFullscreen: true) }
                 }, chapters: {
                     if let timeline=state.chapterTimeline {
                         let mediaID=state.generation
@@ -3591,7 +3733,7 @@ struct BrowserWindow: View {
                 // rebinds the monitor. Revalidate the actual route owner here.
                 guard state.generation == navigationActivation, !state.isPlayerFullscreen,
                     state.current != nil || state.fileTitle != nil else { return }
-                state.close()
+                state.popOrClose()
             },
             player: { fullscreen in playerPane(fullscreen: fullscreen) },
             overview: { split in overviewPane(split: split) },
@@ -3601,16 +3743,16 @@ struct BrowserWindow: View {
             .toolbar {
                 if !state.isPlayerFullscreen {
                     ToolbarItem(placement: .navigation) {
-                        Button(action: state.close) { Image(systemName: "chevron.backward") }
+                        Button(action: state.popOrClose) { Image(systemName: "chevron.backward") }
                             .accessibilityLabel("返回").accessibilityIdentifier("ui.mac.player.detail.back")
                     }
                     if #available(macOS 26, *) {
                         ToolbarItem(placement: .navigation) {
-                            MacVideoDetailHeading(movie: state.current, detail: state.currentDetail, fileTitle: state.fileTitle)
+                            MacVideoDetailHeading(state: state)
                         }.sharedBackgroundVisibility(.hidden)
                     } else {
                         ToolbarItem(placement: .navigation) {
-                            MacVideoDetailHeading(movie: state.current, detail: state.currentDetail, fileTitle: state.fileTitle)
+                            MacVideoDetailHeading(state: state)
                         }
                     }
                 }
@@ -3853,7 +3995,7 @@ struct BrowserWindow: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 12)],
                 alignment: .leading, spacing: 14) {
                 ForEach(state.related) { movie in
-                    Button { state.open(movie,userTap:true) } label: {
+                    Button { state.openRelated(movie,userTap:true) } label: {
                         DesktopFeedCard(movie: movie)
                     }.buttonStyle(MacStartupIntentButtonStyle { state.prepareCardStartup(movie,intent:.pressedCandidate) })
                         .onHover { hovering in

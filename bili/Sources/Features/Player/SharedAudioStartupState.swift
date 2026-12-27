@@ -86,6 +86,7 @@ nonisolated struct SharedAudioStartupState {
     private(set) var initialAbortRequested = false
     private var initialCommand: UInt64?
     private var backupAbortRequested = false
+    private var backupSupersessionRequested=false
     private(set) var attemptReceipt: SharedAudioAttemptReceipt?
     private var outerBudget: TimeInterval = 6.7
     private(set) var lastFailure: String?
@@ -100,6 +101,7 @@ nonisolated struct SharedAudioStartupState {
         case commandReply(id: UInt64, status: Int32, now: DispatchTime, verifiedBackup: String?, policy: BackupErrorPolicy)
         case initialTimeout(id: UInt64, now: DispatchTime, verifiedBackup: String?)
         case backupTimeout(id: UInt64)
+        case supersedeBackup(id:UInt64,now:DispatchTime,oldURL:String)
         case check(now: DispatchTime, mediaMatches: Bool, exactReady: Bool, selected: Bool)
     }
     enum Effect: Equatable {
@@ -112,6 +114,7 @@ nonisolated struct SharedAudioStartupState {
         case ready(url: String, primary: Bool)
         case retry(url: String?, reason: String)
         case exhausted(url: String?, reason: String)
+        case superseded
     }
 
     mutating func reset() {
@@ -158,7 +161,7 @@ nonisolated struct SharedAudioStartupState {
         return verificationDeadline.map { now >= $0 } ?? true
     }
     mutating func clearAbortIntent() {
-        initialAbortRequested = false; backupAbortRequested = false
+        initialAbortRequested=false;backupAbortRequested=false;backupSupersessionRequested=false
         // A seek with an outstanding attach can invalidate that command's context.
         // Normal startup resume before audio-add need not discard valid signed probes.
         if pendingCommand != nil { attemptReceipt?.invalidate() }
@@ -181,6 +184,7 @@ nonisolated struct SharedAudioStartupState {
             expectedURL = attachedURL
             pendingCommand = command
             backupAbortRequested = false
+            backupSupersessionRequested=false
             attemptReceipt?.submitted(attachedURL)
             verificationDeadline = nil
             isPrimary = false
@@ -257,7 +261,14 @@ nonisolated struct SharedAudioStartupState {
                 return .receipt(failedURL: nil, reason: nil, disposeLease: false, deadline: arm(now: now, deferredFloor: floor))
             }
             let didAbort = backupAbortRequested
-            backupAbortRequested = false
+            let superseding=backupSupersessionRequested
+            backupAbortRequested=false
+            backupSupersessionRequested=false
+            if superseding && status < 0 {
+                // A deliberate abort for a verified NEW same-spec route is not
+                // evidence this old URL was bad. Do not poison its failure receipt.
+                return .superseded
+            }
             if status < 0 {
                 attemptReceipt?.terminal(expectedURL)
                 let reason = didAbort ? "timeout" : (policy == .preserveRecordedReason ? (lastFailure ?? "err=\(status)")
@@ -278,6 +289,19 @@ nonisolated struct SharedAudioStartupState {
             promote(verifiedBackup)
             let floor = now + MPVAudioRecoveryTiming.attachCommandTimeout + MPVAudioRecoveryTiming.backupVerification
             return .abort(id: id, deadline: arm(now: now, deferredFloor: floor), failedURL: nil)
+
+        case let .supersedeBackup(id,now,oldURL):
+            // Adapter has verified a fresh same-spec route, the old video/path and
+            // the media/scope owner. Only the exact sole pending backup may retire.
+            guard owns(id),!awaitingInitial(id),!backupAbortRequested,remaining.isEmpty,
+                  expectedURL==oldURL,let deadline,now<deadline,
+                  let receipt=attemptReceipt,receipt.isValid,receipt.decodedURL==nil,
+                  let url=URL(string:oldURL),receipt.unconfirmedProbeURLs==[url],
+                  receipt.nativeSubmittedURLs.contains(url),
+                  receipt.confirmedRedirectFailures.count>=2,
+                  receipt.admittedURLs.subtracting([url]).isSubset(of:receipt.confirmedRedirectFailures) else{return .ignore}
+            backupSupersessionRequested=true;backupAbortRequested=true
+            return .abort(id:id,deadline:nil,failedURL:nil)
 
         case let .backupTimeout(id):
             guard owns(id), !awaitingInitial(id), !backupAbortRequested else { return .ignore }

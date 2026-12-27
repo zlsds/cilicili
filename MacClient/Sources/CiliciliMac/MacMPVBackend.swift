@@ -699,6 +699,24 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         if let reason { noteAudioFailure(url,reason:reason) }
         if dispose { backupProbeLease?.dispose();backupProbeLease=nil }
     }
+    /// A verified new same-spec candidate permits requesting retirement of the
+    /// sole old pending backup. The serial native queue, not the network task,
+    /// owns the ACK and decides whether it can exit the old audio attempt.
+    func supersedePendingAudio(expected generation:UUID,oldURL:URL,authorization:@escaping @Sendable()->Bool){
+        queue.async{[weak self] in
+            guard let self,authorization(),self.generation==generation,let h=self.handle,
+                  self.retainedAudioToken==nil,self.startupFileLoaded,self.sawRestart,!self.reportedAdvancing,
+                  self.stringProperty(h,"path")==self.audioStartup.mediaURL,
+                  self.stringProperty(h,"current-tracks/video/selected")=="yes",
+                  self.stringProperty(h,"pause")=="yes",self.hasNoSelectedDecodedAudio(h),
+                  let command=self.audioStartup.pendingCommand,
+                  case .abort=self.audioStartup.reduce(.supersedeBackup(id:command,now:.now(),oldURL:oldURL.absoluteString))
+            else{return}
+            self.emitAudioEvidence(.abortRequested,raw:self.audioStartup.expectedURL,id:command,abort:true)
+            mpv_abort_async_command(h,command)
+            self.scheduleAudioCheck()
+        }
+    }
     private func checkAudio(_ h:OpaquePointer){
         let now=DispatchTime.now()
         guard retainedAudioToken==nil,let deadline=audioStartup.deadline,audioStartup.active else { return }
@@ -782,8 +800,22 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 if audioStartup.owns(id) {
                     emitAudioEvidence(.commandReply,raw:audioStartup.expectedURL,id:id,rc:event.error,abort:audioStartup.abortWasRequested(for:id))
                     let backup=event.error<0 && audioStartup.awaitingInitial(id) ? backupProbeLease?.verifiedBackupIfCurrent():nil
-                    applyAudioReceipt(audioStartup.reduce(.commandReply(id:id,status:event.error,now:.now(),
-                        verifiedBackup:backup,policy:.preserveRecordedReason)))
+                    let effect=audioStartup.reduce(.commandReply(id:id,status:event.error,now:.now(),
+                        verifiedBackup:backup,policy:.preserveRecordedReason))
+                    if case .superseded=effect {
+                        // If the old track nevertheless reached exact decoded readiness
+                        // before its ACK drained, keep it. A cancelled command alone
+                        // is never evidence of an unusable old route.
+                        if let expected=audioStartup.expectedURL,MPVSharedCommands.externalAudioIsReady(h,expected:expected) {
+                            checkAudio(h);if handle==nil{return}
+                            if audioStartup.active{scheduleAudioCheck()}
+                        }else{
+                            finishAudioExhausted(reason:"supersededByVerifiedSameSpec")
+                            return
+                        }
+                        continue
+                    }
+                    applyAudioReceipt(effect)
                     checkAudio(h);if handle==nil{return}
                     if audioStartup.active{scheduleAudioCheck()}
                 }

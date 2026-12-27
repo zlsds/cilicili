@@ -3,6 +3,8 @@
 import UIKit
 #endif
 import Foundation
+import CoreFoundation
+import Darwin
 
 /// A common hard budget for CDN latency and throughput probes. URLRequest
 /// supplies its stage-specific idle timeout; the service also enforces wall time.
@@ -63,19 +65,70 @@ nonisolated final class SharedAudioProbeTransportTrace: @unchecked Sendable {
         self.requested=requested
         self.declared=Set(rawDeclared.compactMap(URL.init(string:)))
         self.sink=sink
+        emit("start", Self.requestURLFields(requested:requested,rawDeclared:rawDeclared))
+    }
+    // Only fixed categories and booleans leave this helper. In particular, the
+    // host (including embedded peer IP labels), path and query never escape.
+    static func hostKind(_ host:String?)->String {
+        guard let raw=host?.lowercased(),!raw.isEmpty else{return "missing"}
+        let name=raw.hasSuffix(".") ? String(raw.dropLast()) : raw
+        let unbracketed=name.hasPrefix("[") && name.hasSuffix("]") ? String(name.dropFirst().dropLast()):name
+        var v4=in_addr(),v6=in6_addr()
+        if unbracketed.withCString({inet_pton(AF_INET,$0,&v4)})==1{return "ipv4Literal"}
+        let ipv6Text=unbracketed.split(separator:"%",maxSplits:1,omittingEmptySubsequences:false).first.map(String.init) ?? unbracketed
+        if ipv6Text.withCString({inet_pton(AF_INET6,$0,&v6)})==1{return unbracketed==ipv6Text ? "ipv6Literal":"ipv6ScopedLiteral"}
+        func belongs(_ suffix:String)->Bool{name==suffix || name.hasSuffix("."+suffix)}
+        if belongs("mcdn.bilivideo.cn") || belongs("mcdn.bilivideo.com"){return "biliMCDN"}
+        if belongs("bilivideo.cn") || belongs("bilivideo.com"){return name.hasPrefix("upos-") ? "biliUPOS":"biliMedia"}
+        if belongs("acgvideo.cn") || belongs("acgvideo.com"){return "acgvideo"}
+        if belongs("edge.mountaintoys.cn") || belongs("nexusedgeio.com") || belongs("ahdohpiechei.com") || belongs("szbdyd.com"){return "knownPeerEdge"}
+        if belongs("bilibili.com") || belongs("bilibili.cn"){return "biliService"}
+        if PlaybackCDNPreference.akamaiSignedHosts.contains(name){return "akamai"}
+        if !name.isEmpty,name.utf8.allSatisfy({(48...57).contains($0)||$0==46}){return "numericHostOther"}
+        return "otherDNS"
+    }
+    static func portKind(_ url:URL?)->String {
+        guard let url else{return "unknown"}
+        guard let port=url.port else{return "implicit"}
+        if port==443{return "443"}
+        return (1...65535).contains(port) ? "nonDefaultValid":"invalid"
+    }
+    // Common port buckets are intentionally fixed; never emit an arbitrary
+    // endpoint/port string supplied by a remote server.
+    static func portBucket(_ url:URL?)->String {
+        guard let url else{return "unknown"}
+        guard let port=url.port else{return "implicit"}
+        switch port {case 80:return "80";case 443:return "443";case 4483:return "4483";case 8443:return "8443"
+        default:return (1...65535).contains(port) ? "otherValid":"invalid"}
+    }
+    static func requestURLFields(requested:URL,rawDeclared:[String])->[String:String] {
         let matching=rawDeclared.filter{URL(string:$0)==requested}
         let strict=matching.filter{URL(string:$0,encodingInvalidCharacters:false)?.absoluteString==$0}
+        let exact=matching.first(where:{$0==requested.absoluteString})
+        let raw=exact ?? matching.first ?? requested.absoluteString
         let host=requested.host ?? ""
         let dnsSyntax=host.utf8.count<=253 && !host.isEmpty && host.split(separator:".",omittingEmptySubsequences:false).allSatisfy{
             !$0.isEmpty && $0.utf8.count<=63 && $0.first != "-" && $0.last != "-" &&
                 $0.utf8.allSatisfy{(48...57).contains($0)||(65...90).contains($0)||(97...122).contains($0)||$0==45}
         }
-        let port=requested.port.map{p in p==443 ? "443":((1...65535).contains(p) ? "nonDefaultValid":"invalid")} ?? "implicit"
-        emit("start", ["declaredRawMatch":String(!matching.isEmpty),
-            "strictRawRoundTrip":String(!strict.isEmpty),
-            "rawUnchanged":String(matching.contains(requested.absoluteString)),
-            "hostDNSSyntax":String(dnsSyntax),"portClass":port,
-            "fragmentPresent":String(requested.fragment != nil)])
+        // CFURL is a local legacy parser comparison, not proof that URLSession
+        // accepts this URL or MPV rejects it. No request or DNS is made here.
+        let cfURL=CFURLCreateWithString(kCFAllocatorDefault,raw as CFString,nil)
+        var row=["declaredRawMatch":String(!matching.isEmpty),
+            "strictRawRoundTrip":String(!strict.isEmpty),"rawUnchanged":String(exact != nil),
+            "hostDNSSyntax":String(dnsSyntax),"hostKind":hostKind(requested.host),
+            "portClass":portKind(requested),"portBucket":portBucket(requested),
+            "fragmentPresent":String(requested.fragment != nil),
+            "userinfoPresent":String(requested.user != nil || requested.password != nil),
+            "legacyInput":matching.isEmpty ? "requested":"declared","legacyURLParsed":String(cfURL != nil)]
+        if let cfURL {
+            let legacyHost=CFURLCopyHostName(cfURL).map{($0 as String).lowercased()}
+            let legacyPort=CFURLGetPortNumber(cfURL)
+            row["legacyRoundTrip"]=String((CFURLGetString(cfURL) as String)==raw)
+            row["legacyHostMatchesRequest"]=String(legacyHost==requested.host?.lowercased())
+            row["legacyPortMatchesRequest"]=String((legacyPort<0 ? nil:Int(legacyPort))==requested.port)
+        }
+        return row
     }
     private func emit(_ phase:String,_ fields:[String:String],taskID:Int?=nil) {
         var row=fields;row["probeID"]=id;row["phase"]=phase
@@ -115,13 +168,21 @@ nonisolated final class SharedAudioProbeTransportTrace: @unchecked Sendable {
         var row=Self.errorFields(error)
         if let status,(100...599).contains(status){row["status"]=String(status)}
         if let bytes{row["prefixBytes"]=String(bytes)}
-        if let failing=(error as? URLError)?.failingURL{row["failingURLMatchesRequest"]=String(failing==requested)}
+        if let failing=(error as? URLError)?.failingURL {
+            row["failingURLMatchesRequest"]=String(failing==requested)
+            row["failingURLExactBytes"]=String(failing.absoluteString==requested.absoluteString)
+            row["failingURLHostKind"]=Self.hostKind(failing.host)
+            row["failingURLPortBucket"]=Self.portBucket(failing)
+        }
         emit("result",row)
     }
     static func redirectFields(original:URL,declared:Set<URL>,response:HTTPURLResponse,newURL:URL?,
-        allowed:Bool,denial:String)->[String:String] {
+        allowed:Bool,denial:String,verdict:SharedMediaProbeRedirectFence.RedirectVerdict?=nil)->[String:String] {
         let raw=response.value(forHTTPHeaderField:"Location")?.trimmingCharacters(in:.whitespacesAndNewlines)
-        let target=raw.flatMap{!$0.isEmpty ? URL(string:$0,relativeTo:response.url ?? original)?.absoluteURL:nil}
+        let parsed=raw.flatMap{!$0.isEmpty ? URL(string:$0,relativeTo:response.url ?? original)?.absoluteURL:nil}
+        // The delegate target is what the fence actually inspected. Keep it
+        // separate from the Location parse, which may fail or normalize bytes.
+        let target=newURL ?? parsed
         let scheme:String
         switch target?.scheme?.lowercased(){case "https":scheme="https";case "http":scheme="http";case nil:scheme="unknown";default:scheme="other"}
         let targetClass:String
@@ -131,14 +192,34 @@ nonisolated final class SharedAudioProbeTransportTrace: @unchecked Sendable {
                 (target.port ?? 443)==(original.port ?? 443)
             targetClass=sameOrigin ? "sameOrigin":(BiliDeclaredMediaPolicy.acceptsRelay(target) ? "biliMedia":"other")
         }else{targetClass="missingOrInvalid"}
-        return ["status":String(response.statusCode),"targetClass":targetClass,"targetScheme":scheme,
-            "exactDeclaredTarget":target.map{String(declared.contains($0))} ?? "unknown",
-            "parsedMatchesFoundation":target.map{String($0==newURL)} ?? "unknown",
-            "allowedByFence":String(allowed),"denial":denial]
+        let strictLocation=raw.flatMap{!$0.isEmpty ? URL(string:$0,encodingInvalidCharacters:false):nil}
+        var row=["status":String(response.statusCode),"targetClass":targetClass,"targetScheme":scheme,
+            "targetHostKind":hostKind(target?.host),"targetPortClass":portKind(target),"targetPortBucket":portBucket(target),
+            "locationParse":raw==nil ? "missing":(raw?.isEmpty==true ? "empty":(parsed==nil ? "malformed":(strictLocation==nil ? "normalizedByParser":"parsed"))),
+            "parsedMatchesFoundation":parsed.map{String($0==newURL)} ?? "unknown",
+            "exactDeclaredTarget":"unknown",
+            "allowedByFence":String(allowed),"denial":denial,
+            "fenceReason":(verdict ?? SharedMediaProbeRedirectFence.redirectVerdict(original:original,target:newURL)).rawValue]
+        if let target {
+            // Equality here is only diagnostic. Equal path/query bytes do not
+            // authorize another origin, signature or representation.
+            row["exactDeclaredTarget"]=String(declared.contains{$0.absoluteString==target.absoluteString})
+            let targetParts=URLComponents(url:target,resolvingAgainstBaseURL:true)
+            let sourceParts=URLComponents(url:original,resolvingAgainstBaseURL:true)
+            if let targetParts,let sourceParts {
+                row["samePathBytes"]=String(targetParts.percentEncodedPath==sourceParts.percentEncodedPath)
+                row["sameQueryBytes"]=String(targetParts.percentEncodedQuery==sourceParts.percentEncodedQuery)
+                row["targetQueryPresent"]=String(targetParts.percentEncodedQuery != nil)
+            }
+            row["targetUserinfoPresent"]=String(target.user != nil || target.password != nil)
+            row["targetFragmentPresent"]=String(target.fragment != nil)
+        }
+        return row
     }
-    func redirect(taskID:Int,response:HTTPURLResponse,newURL:URL?,allowed:Bool,denial:String) {
+    func redirect(taskID:Int,response:HTTPURLResponse,newURL:URL?,allowed:Bool,denial:String,
+        verdict:SharedMediaProbeRedirectFence.RedirectVerdict) {
         emit("redirect",Self.redirectFields(original:requested,declared:declared,response:response,newURL:newURL,
-            allowed:allowed,denial:denial),taskID:taskID)
+            allowed:allowed,denial:denial,verdict:verdict),taskID:taskID)
     }
     func metrics(taskID:Int,_ metrics:URLSessionTaskMetrics) {
         let tx=metrics.transactionMetrics
@@ -152,6 +233,8 @@ nonisolated final class SharedAudioProbeTransportTrace: @unchecked Sendable {
             "requestStartedCount":count{$0.requestStartDate != nil},"responseStartedCount":count{$0.responseStartDate != nil},
             "responseEndedCount":count{$0.responseEndDate != nil},
             "networkLoadCount":count{$0.resourceFetchType == .networkLoad},
+            "transactionRequestExactCount":count{$0.request.url?.absoluteString==requested.absoluteString},
+            "transactionRequestChangedCount":count{$0.request.url != nil && $0.request.url?.absoluteString != requested.absoluteString},
             "httpStatuses":status.prefix(6).map(String.init).joined(separator:","),
             "protocols":Set(tx.map{Self.protocolCategory($0.networkProtocolName)}).sorted().joined(separator:",")],taskID:taskID)
     }
@@ -194,15 +277,27 @@ nonisolated final class SharedMediaProbeRedirectFence:NSObject,URLSessionTaskDel
         onRejectedRedirect?(original,response.statusCode)
     }
 
-    static func permitsRedirect(original:URL?,target:URL?)->Bool {
-        guard let original,let target,
-              original.scheme?.lowercased()=="https",target.scheme?.lowercased()=="https",
-              original.user==nil,original.password==nil,target.user==nil,target.password==nil,
-              let originalHost=original.host?.lowercased(),!originalHost.isEmpty,
-              let targetHost=target.host?.lowercased(),!targetHost.isEmpty else{return false}
+    enum RedirectVerdict:String,Sendable {
+        case allowedSameOrigin,allowedBiliDefaultPort,missingURL,nonHTTPS,userinfo,missingHost,portMismatch,nonDefaultCrossOrigin,outsideMediaAllowlist
+        var allowed:Bool{self == .allowedSameOrigin || self == .allowedBiliDefaultPort}
+    }
+    /// Preserve the existing allowlist exactly; the typed verdict explains why
+    /// a hop was rejected, but does not broaden the set of approved targets.
+    static func redirectVerdict(original:URL?,target:URL?)->RedirectVerdict {
+        guard let original,let target else{return .missingURL}
+        guard original.scheme?.lowercased()=="https",target.scheme?.lowercased()=="https" else{return .nonHTTPS}
+        guard original.user==nil,original.password==nil,target.user==nil,target.password==nil else{return .userinfo}
+        guard let originalHost=original.host?.lowercased(),!originalHost.isEmpty,
+              let targetHost=target.host?.lowercased(),!targetHost.isEmpty else{return .missingHost}
+        let originalPort=original.port ?? 443,targetPort=target.port ?? 443
         if BiliDeclaredMediaPolicy.acceptsRelay(original),BiliDeclaredMediaPolicy.acceptsRelay(target),
-           (original.port ?? 443)==443,(target.port ?? 443)==443{return true}
-        return originalHost==targetHost && (original.port ?? 443)==(target.port ?? 443)
+           originalPort==443,targetPort==443{return .allowedBiliDefaultPort}
+        if originalHost==targetHost {return originalPort==targetPort ? .allowedSameOrigin:.portMismatch}
+        if BiliDeclaredMediaPolicy.acceptsRelay(original),BiliDeclaredMediaPolicy.acceptsRelay(target){return .nonDefaultCrossOrigin}
+        return .outsideMediaAllowlist
+    }
+    static func permitsRedirect(original:URL?,target:URL?)->Bool {
+        redirectVerdict(original:original,target:target).allowed
     }
 
     static func sanitized(_ request:URLRequest)->URLRequest {
@@ -214,9 +309,10 @@ nonisolated final class SharedMediaProbeRedirectFence:NSObject,URLSessionTaskDel
 
     func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,
                     newRequest request:URLRequest,completionHandler:@escaping @Sendable(URLRequest?)->Void){
-        guard Self.permitsRedirect(original:task.originalRequest?.url,target:request.url) else{
+        let verdict=Self.redirectVerdict(original:task.originalRequest?.url,target:request.url)
+        guard verdict.allowed else{
             recordRejectedRedirect(task,response);completionHandler(nil)
-            transportTrace?.redirect(taskID:task.taskIdentifier,response:response,newURL:request.url,allowed:false,denial:"policy")
+            transportTrace?.redirect(taskID:task.taskIdentifier,response:response,newURL:request.url,allowed:false,denial:"policy",verdict:verdict)
             return
         }
         let allowed=lock.withLock{()->Bool in
@@ -231,7 +327,7 @@ nonisolated final class SharedMediaProbeRedirectFence:NSObject,URLSessionTaskDel
         if !allowed {recordRejectedRedirect(task,response)}
         completionHandler(allowed ? Self.sanitized(request):nil)
         transportTrace?.redirect(taskID:task.taskIdentifier,response:response,newURL:request.url,
-            allowed:allowed,denial:allowed ? "none":"hopLimit")
+            allowed:allowed,denial:allowed ? "none":"hopLimit",verdict:verdict)
     }
 
     func urlSession(_ session:URLSession,task:URLSessionTask,didFinishCollecting metrics:URLSessionTaskMetrics) {
