@@ -51,6 +51,113 @@ nonisolated enum SharedPlaybackTransport {
     }
 }
 
+/// Fixed-shape attempt-local audio transport evidence. Never expose URL,
+/// Location, headers, addresses, query, error strings or credentials.
+nonisolated final class SharedAudioProbeTransportTrace: @unchecked Sendable {
+    typealias Sink = @Sendable ([String:String])->Void
+    private let id = UUID().uuidString
+    private let requested: URL
+    private let declared: Set<URL>
+    private let sink: Sink
+    init(requested:URL,rawDeclared:[String],sink:@escaping Sink) {
+        self.requested=requested
+        self.declared=Set(rawDeclared.compactMap(URL.init(string:)))
+        self.sink=sink
+        let matching=rawDeclared.filter{URL(string:$0)==requested}
+        let strict=matching.filter{URL(string:$0,encodingInvalidCharacters:false)?.absoluteString==$0}
+        let host=requested.host ?? ""
+        let dnsSyntax=host.utf8.count<=253 && !host.isEmpty && host.split(separator:".",omittingEmptySubsequences:false).allSatisfy{
+            !$0.isEmpty && $0.utf8.count<=63 && $0.first != "-" && $0.last != "-" &&
+                $0.utf8.allSatisfy{(48...57).contains($0)||(65...90).contains($0)||(97...122).contains($0)||$0==45}
+        }
+        let port=requested.port.map{p in p==443 ? "443":((1...65535).contains(p) ? "nonDefaultValid":"invalid")} ?? "implicit"
+        emit("start", ["declaredRawMatch":String(!matching.isEmpty),
+            "strictRawRoundTrip":String(!strict.isEmpty),
+            "rawUnchanged":String(matching.contains(requested.absoluteString)),
+            "hostDNSSyntax":String(dnsSyntax),"portClass":port,
+            "fragmentPresent":String(requested.fragment != nil)])
+    }
+    private func emit(_ phase:String,_ fields:[String:String],taskID:Int?=nil) {
+        var row=fields;row["probeID"]=id;row["phase"]=phase
+        if let taskID{row["taskIdentifier"]=String(taskID)}
+        sink(row)
+    }
+    static func errorFields(_ error:Error?)->[String:String] {
+        guard let error else{return ["errorCategory":"none"]}
+        func category(_ e:NSError)->String {
+            switch e.domain {
+            case NSURLErrorDomain: "url"
+            case "kCFErrorDomainCFNetwork": "cfnetwork"
+            case NSPOSIXErrorDomain: "posix"
+            case NSOSStatusErrorDomain: "osstatus"
+            default: "other"
+            }
+        }
+        let e=error as NSError,kind=category(e)
+        var values=["errorCategory":kind]
+        if kind != "other"{values["errorCode"]=String(e.code)}
+        if let underlying=e.userInfo[NSUnderlyingErrorKey] as? NSError {
+            let kind=category(underlying);values["underlyingCategory"]=kind
+            if kind != "other"{values["underlyingCode"]=String(underlying.code)}
+        }
+        return values
+    }
+    static func protocolCategory(_ raw:String?)->String {
+        switch raw?.lowercased() {
+        case "http/1.0","http/1.1": "http1"
+        case "h2": "h2"
+        case "h3": "h3"
+        case nil: "unknown"
+        default: "other"
+        }
+    }
+    func result(status:Int?,bytes:Int?,error:Error?) {
+        var row=Self.errorFields(error)
+        if let status,(100...599).contains(status){row["status"]=String(status)}
+        if let bytes{row["prefixBytes"]=String(bytes)}
+        if let failing=(error as? URLError)?.failingURL{row["failingURLMatchesRequest"]=String(failing==requested)}
+        emit("result",row)
+    }
+    static func redirectFields(original:URL,declared:Set<URL>,response:HTTPURLResponse,newURL:URL?,
+        allowed:Bool,denial:String)->[String:String] {
+        let raw=response.value(forHTTPHeaderField:"Location")?.trimmingCharacters(in:.whitespacesAndNewlines)
+        let target=raw.flatMap{!$0.isEmpty ? URL(string:$0,relativeTo:response.url ?? original)?.absoluteURL:nil}
+        let scheme:String
+        switch target?.scheme?.lowercased(){case "https":scheme="https";case "http":scheme="http";case nil:scheme="unknown";default:scheme="other"}
+        let targetClass:String
+        if let target{
+            let sameOrigin=target.scheme?.lowercased()==original.scheme?.lowercased() &&
+                target.host?.lowercased()==original.host?.lowercased() &&
+                (target.port ?? 443)==(original.port ?? 443)
+            targetClass=sameOrigin ? "sameOrigin":(BiliDeclaredMediaPolicy.acceptsRelay(target) ? "biliMedia":"other")
+        }else{targetClass="missingOrInvalid"}
+        return ["status":String(response.statusCode),"targetClass":targetClass,"targetScheme":scheme,
+            "exactDeclaredTarget":target.map{String(declared.contains($0))} ?? "unknown",
+            "parsedMatchesFoundation":target.map{String($0==newURL)} ?? "unknown",
+            "allowedByFence":String(allowed),"denial":denial]
+    }
+    func redirect(taskID:Int,response:HTTPURLResponse,newURL:URL?,allowed:Bool,denial:String) {
+        emit("redirect",Self.redirectFields(original:requested,declared:declared,response:response,newURL:newURL,
+            allowed:allowed,denial:denial),taskID:taskID)
+    }
+    func metrics(taskID:Int,_ metrics:URLSessionTaskMetrics) {
+        let tx=metrics.transactionMetrics
+        func count(_ predicate:(URLSessionTaskTransactionMetrics)->Bool)->String{String(tx.filter(predicate).count)}
+        let status=tx.compactMap{($0.response as? HTTPURLResponse)?.statusCode}.filter{(100...599).contains($0)}
+        emit("metrics",["transactionCount":String(tx.count),"redirectCount":String(metrics.redirectCount),
+            "proxyCount":count{$0.isProxyConnection},"connectionReusedCount":count{$0.isReusedConnection},
+            "dnsStartedCount":count{$0.domainLookupStartDate != nil},"dnsEndedCount":count{$0.domainLookupEndDate != nil},
+            "connectStartedCount":count{$0.connectStartDate != nil},"connectEndedCount":count{$0.connectEndDate != nil},
+            "tlsStartedCount":count{$0.secureConnectionStartDate != nil},"tlsEndedCount":count{$0.secureConnectionEndDate != nil},
+            "requestStartedCount":count{$0.requestStartDate != nil},"responseStartedCount":count{$0.responseStartDate != nil},
+            "responseEndedCount":count{$0.responseEndDate != nil},
+            "networkLoadCount":count{$0.resourceFetchType == .networkLoad},
+            "httpStatuses":status.prefix(6).map(String.init).joined(separator:","),
+            "protocols":Set(tx.map{Self.protocolCategory($0.networkProtocolName)}).sorted().joined(separator:",")],taskID:taskID)
+    }
+    func completed(taskID:Int,error:Error?) {emit("completion",Self.errorFields(error),taskID:taskID)}
+}
+
 /// Probe-only media redirect policy. Never use this delegate for credentialed APIs.
 /// Bilibili media redirects use the existing relay allowlist, bounded to five hops;
 /// other explicitly selected origins (e.g. custom/signed hosts) may only stay on
@@ -63,9 +170,11 @@ nonisolated final class SharedMediaProbeRedirectFence:NSObject,URLSessionTaskDel
     /// Opt-in attempt-local receiver for actual delegate-observed policy denial.
     /// The caller may retain the original exact URL in memory only for that probe.
     private let onRejectedRedirect:(@Sendable(URL,Int)->Void)?
+    private let transportTrace:SharedAudioProbeTransportTrace?
 
-    init(onRejectedRedirect:(@Sendable(URL,Int)->Void)?=nil) {
+    init(onRejectedRedirect:(@Sendable(URL,Int)->Void)?=nil,transportTrace:SharedAudioProbeTransportTrace?=nil) {
         self.onRejectedRedirect=onRejectedRedirect
+        self.transportTrace=transportTrace
         super.init()
     }
 
@@ -96,7 +205,9 @@ nonisolated final class SharedMediaProbeRedirectFence:NSObject,URLSessionTaskDel
     func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,
                     newRequest request:URLRequest,completionHandler:@escaping @Sendable(URLRequest?)->Void){
         guard Self.permitsRedirect(original:task.originalRequest?.url,target:request.url) else{
-            recordRejectedRedirect(task,response);completionHandler(nil);return
+            recordRejectedRedirect(task,response);completionHandler(nil)
+            transportTrace?.redirect(taskID:task.taskIdentifier,response:response,newURL:request.url,allowed:false,denial:"policy")
+            return
         }
         let allowed=lock.withLock{()->Bool in
             let key=task.taskIdentifier,count=redirects[key] ?? 0
@@ -109,10 +220,16 @@ nonisolated final class SharedMediaProbeRedirectFence:NSObject,URLSessionTaskDel
         }
         if !allowed {recordRejectedRedirect(task,response)}
         completionHandler(allowed ? Self.sanitized(request):nil)
+        transportTrace?.redirect(taskID:task.taskIdentifier,response:response,newURL:request.url,
+            allowed:allowed,denial:allowed ? "none":"hopLimit")
     }
 
+    func urlSession(_ session:URLSession,task:URLSessionTask,didFinishCollecting metrics:URLSessionTaskMetrics) {
+        transportTrace?.metrics(taskID:task.taskIdentifier,metrics)
+    }
     func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError error:Error?){
         lock.withLock{_ = redirects.removeValue(forKey:task.taskIdentifier)}
+        transportTrace?.completed(taskID:task.taskIdentifier,error:error)
     }
 }
 
@@ -252,9 +369,10 @@ nonisolated enum SharedBoundedPrefixProbe {
         return count==expected ? count:0
     }
 
-    static func read(_ request:URLRequest,limit:Int,smallBareHostLimit:Int=0,requireExactPrefix:Bool=false,onVerifiedFirstByte:(@Sendable()->Void)?=nil,session:URLSession) async throws -> (response:HTTPURLResponse,count:Int){
+    static func read(_ request:URLRequest,limit:Int,smallBareHostLimit:Int=0,requireExactPrefix:Bool=false,onVerifiedFirstByte:(@Sendable()->Void)?=nil,
+        taskDelegate:(any URLSessionTaskDelegate)?=nil,session:URLSession) async throws -> (response:HTTPURLResponse,count:Int){
         try Task.checkCancellation()
-        let (bytes,response)=try await session.bytes(for:request)
+        let (bytes,response)=try await session.bytes(for:request,delegate:taskDelegate)
         let task=bytes.task
         defer{task.cancel()}
         guard let http=response as? HTTPURLResponse else{throw URLError(.badServerResponse)}

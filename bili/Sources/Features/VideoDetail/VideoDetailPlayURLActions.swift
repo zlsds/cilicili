@@ -676,7 +676,10 @@ extension VideoDetailViewModel {
             }
             return nil
         case .applied:
-            break
+            if loadOwner.entryIntent == .newOpen,!detail.isPGCEpisode,!didSelectPlayVariantManually,
+                owner.receipt.lookupIdentity.page==nil,ownsCommittedPlayURL(loadOwner) {
+                _=await VideoPreloadCenter.shared.markCommittedStartupCache(owner.receipt)
+            }
         }
         if verifiedFallback, let proof = data.verifiedStartupFallback {
             PlayerMetricsLog.record(.manifestStage, metricsID: detail.bvid,
@@ -726,10 +729,25 @@ extension VideoDetailViewModel {
     ) {
         let owner = payload.owner
         guard ownsCommittedPlayURL(owner), owner.context.matches(payload.scopeToken) else { return }
-        trackBackgroundTask(Task(priority: .utility) {
+        let retention:StartupReadyRetentionClass = {
+            guard owner.entryIntent == .newOpen,!detail.isPGCEpisode,!owner.context.manuallySelected,
+                StartupPlayURLLookupIdentity(bvid:owner.bvid,cid:owner.cid,page:owner.page).page==nil,
+                let q=owner.context.targetQuality ?? owner.context.preferredQuality,let selected=selectedPlayVariant else{return .other}
+            if selected.satisfiesPreferredQuality(q){return .openedStartup}
+            if cdnPreference == .automatic,let proof=payload.data.verifiedStartupFallback,
+                verifiedFallbackPageMatches(payload.data,identity:.init(bvid:owner.bvid,cid:owner.cid,page:owner.page)),
+                proof.permitsCachedFallback(data:payload.data,bvid:owner.bvid,cid:owner.cid,page:owner.page,
+                    requestedQuality:q,networkGeneration:payload.scopeToken.networkEpoch,
+                    cachePlatform:BiliAPIClient.playURLCachePlatform(libraryStore.playbackStreamSourcePreference.cachePlatform,requestedQuality:q,isStartup:true),
+                    requiresHardwareDecode:libraryStore.forceHardwareDecodeEnabled,prefersBackupAudioURL:libraryStore.prefersBackupAudioURL,selected:selected){return .openedStartup}
+            return .other
+        }()
+        trackBackgroundTask(Task(priority: .utility) { [weak self] in
+            guard let self,self.ownsCommittedPlayURL(owner) else{return}
             await VideoPreloadCenter.shared.store(payload.data, bvid: owner.bvid, cid: owner.cid, page: owner.page,
                 preferredQuality: owner.context.preferredQuality, targetPreferredQuality: owner.context.targetQuality,
-                cdnPreference: cdnPreference, warmsMedia: false, mediaWarmupDelay: 0, scopeToken: payload.scopeToken)
+                cdnPreference: cdnPreference, warmsMedia: false, mediaWarmupDelay: 0, scopeToken: payload.scopeToken,
+                retentionClass:retention)
         })
     }
     private func applyNetworkPlayURLData(

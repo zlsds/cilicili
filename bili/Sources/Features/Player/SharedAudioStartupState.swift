@@ -136,6 +136,11 @@ nonisolated struct SharedAudioStartupState {
         return nextCommandID
     }
     func owns(_ id: UInt64) -> Bool { pendingCommand == id }
+    /// Diagnostic only; query before reducing the receipt and clearing ownership.
+    func abortWasRequested(for id: UInt64) -> Bool? {
+        guard owns(id) else{return nil}
+        return initialCommand == id ? initialAbortRequested : backupAbortRequested
+    }
     func awaitingInitial(_ id: UInt64) -> Bool { initialPending && initialCommand == id && owns(id) }
     var nextCheck: DispatchTime? {
         guard active, let deadline else { return nil }

@@ -57,7 +57,7 @@ private final class MacAudioPrecheckEvidence:@unchecked Sendable{
     func snapshot()->[String:String]{lock.withLock{failures}}
 }
 private enum MacAudioPrecheckAdapter{
-    static func run(_ plan:MacDeclaredPlaybackPlan) async -> MacAudioPrecheckResult{
+    static func run(_ plan:MacDeclaredPlaybackPlan,mediaID:UUID,attempt:UUID,audioRound:Int) async -> MacAudioPrecheckResult{
         let config=SharedPlaybackTransport.makeEphemeralConfig(maxConnections:3,serviceType:.responsiveData,requestTimeout:MPVAudioStartupPrecheck.budgetSeconds,resourceTimeout:MPVAudioStartupPrecheck.budgetSeconds)
         config.httpShouldSetCookies=false;config.httpCookieStorage=nil
         let evidence=MacAudioPrecheckEvidence()
@@ -73,18 +73,33 @@ private enum MacAudioPrecheckAdapter{
         let capturedScope = plan.scope
         let outcome=await MPVAudioStartupPrecheck.run(runnableURLs:plan.audioCandidates,knownFailedURLs:plan.knownFailedAudioCandidates,firstByteEvidence:firstByteEvidence,sameTrackBackupURLs:sameTrackBackupURLs,ownedSession:session,scopeValidator:{capturedScope.isCurrent() && plan.networkSelection == .current()},probe:{url in
             evidence.begin(url)
+            let rawDeclared=[plan.variant.audioStream?.baseURL].compactMap{$0}+(plan.variant.audioStream?.backupURL ?? [])
+            let index=plan.audioCandidates.firstIndex(of:url) ?? -1
+            let trace=SharedAudioProbeTransportTrace(requested:url,rawDeclared:rawDeclared){[traceBVID=plan.manualManifest?.bvid ?? "local"] fields in
+                var row:[String:Any]=fields
+                row["event"]="audioProbeTransportV1";row["bvid"]=traceBVID;row["mediaGeneration"]=mediaID.uuidString
+                row["nativeAttemptID"]=attempt.uuidString;row["audioRound"]=audioRound;row["candidateIndex"]=index
+                MacPlaybackDiagLogger.write(row)
+            }
+            // A per-task instance of the SAME fence associates late metrics with
+            // this exact probe even while other session tasks run concurrently.
+            let delegate=SharedMediaProbeRedirectFence(onRejectedRedirect:{url,status in
+                evidence.recordDeniedRedirect(url,status)
+            },transportTrace:trace)
             let req=MPVAudioStartupPrecheck.request(url:url,headers:headers,prefixBytes:plan.audioProbePrefixBytes)
             let disposition:MPVAudioStartupPrecheck.ProbeDisposition
             let detail:MacAudioCandidateDiagnostics.ProbeDetail
             let began=ContinuousClock.now
             func elapsedMs()->Double{let d=ContinuousClock.now-began;return Double(d.components.seconds)*1000+Double(d.components.attoseconds)/1e15}
             do{
-                let result=try await SharedBoundedPrefixProbe.read(req,limit:plan.audioProbePrefixBytes,requireExactPrefix:plan.audioProbePrefixBytes>1,onVerifiedFirstByte:{firstByteEvidence?.record(url)},session:session)
+                let result=try await SharedBoundedPrefixProbe.read(req,limit:plan.audioProbePrefixBytes,requireExactPrefix:plan.audioProbePrefixBytes>1,onVerifiedFirstByte:{firstByteEvidence?.record(url)},taskDelegate:delegate,session:session)
+                trace.result(status:result.response.statusCode,bytes:result.count,error:nil)
                 let denied=evidence.deniedRedirectStatus(for:url)
                 disposition = denied.map{.httpFailure(host:url.host?.lowercased() ?? "unknown",statusCode:$0)}
                     ?? MPVAudioStartupPrecheck.classify(response:result.response,count:result.count,requestedURL:url,requiredPrefixBytes:plan.audioProbePrefixBytes)
                 detail = .response(result.response,requestedURL:url,bytes:result.count,prefix:plan.audioProbePrefixBytes,elapsedMs:elapsedMs(),confirmedRedirectStatus:denied)
             }catch{
+                trace.result(status:nil,bytes:nil,error:error)
                 let denied=evidence.deniedRedirectStatus(for:url)
                 disposition=MPVAudioStartupPrecheck.classify(error:error,host:url.host,confirmedRedirectStatus:denied)
                 detail = .failure(error,elapsedMs:elapsedMs(),requestedURL:url,confirmedRedirectStatus:denied)
@@ -539,7 +554,7 @@ enum MacPlaybackDiagLogger{
             startupTapAttempt=StartupTapMeasurementLedger.shared.beginAttempt(intent,bvid:current?.bvid ?? "")
             startupStage("prepareMs")
         }
-        if let plan=activePlan,plan.expectsExternalAudio,audioPrecheckTask==nil{audioPrecheckTask=Task.detached(priority:.userInitiated){await MacAudioPrecheckAdapter.run(plan)}}
+        if let plan=activePlan,plan.expectsExternalAudio,audioPrecheckTask==nil{audioPrecheckTask=Task.detached(priority:.userInitiated){await MacAudioPrecheckAdapter.run(plan,mediaID:mediaID,attempt:attempt,audioRound:1)}}
         guard let plan=activePlan,let stream=plan.variant.videoStream else{
             launchNative(url:url,relay:nil,mediaID:mediaID,attempt:attempt);return
         }
@@ -692,7 +707,7 @@ enum MacPlaybackDiagLogger{
                 audioPrecheckMilliseconds=result.outcome.elapsedMs
                 let selectionLabel=result.outcome.allConfirmedUnavailable ? "exhausted" : (result.outcome.deferredInitialPrimary != nil ? "deferredInitialPrimary" : (result.outcome.audioFiles.isEmpty ? "deferred" : (result.outcome.lastFailureReason=="initializerUnconfirmedLegacySync" ? "legacySync":"sync")))
                 var fields=result.candidates.payload
-                fields.merge(["event":"audioPrecheck","bvid":self.current?.bvid ?? "local","nativeAttemptID":attempt.uuidString,"tapID":self.startupTapIntent?.id.uuidString ?? "-","tapAttemptID":self.startupTapAttempt?.uuidString ?? "-",
+                fields.merge(["event":"audioPrecheck","audioRound":1,"bvid":self.current?.bvid ?? "local","nativeAttemptID":attempt.uuidString,"tapID":self.startupTapIntent?.id.uuidString ?? "-","tapAttemptID":self.startupTapAttempt?.uuidString ?? "-",
                     "prefixBytes":plan.audioProbePrefixBytes,"requestProfile":"declaredGETRangeFromZeroIdentityMobileUABiliOriginRefererNoCredentials","selection":selectionLabel,"elapsedMs":result.outcome.elapsedMs,
                     "probed":result.outcome.probedCount,"skippedDead":result.outcome.skippedDeadCount,
                     "fallbackCount":result.outcome.fallbackAudio?.count ?? 0,"outcomeReason":result.outcome.allConfirmedUnavailable ? "allConfirmedUnavailable" : (selectionLabel == "deferred" ? "unresolved" : "selected")]){_,new in new}
@@ -948,7 +963,7 @@ enum MacPlaybackDiagLogger{
     private func startRetainedAudioCompatibility(plan:MacDeclaredPlaybackPlan,mediaID:UUID,attempt:UUID,token:UUID,rebuildURL:URL){
         audioRecoveryRefreshTask=Task{@MainActor [weak self] in
             guard let self else{return}
-            let result=await MacAudioPrecheckAdapter.run(plan)
+            let result=await MacAudioPrecheckAdapter.run(plan,mediaID:mediaID,attempt:attempt,audioRound:2)
             guard !Task.isCancelled,self.generation==mediaID,self.nativeGeneration==attempt,self.activePlan?.variant==plan.variant else{
                 result.outcome.backupProbeLease?.dispose();return
             }
@@ -963,9 +978,11 @@ enum MacPlaybackDiagLogger{
                 unconfirmed:result.outcome.unconfirmedProbeURLs)
             self.audioRecoveryFailedURLs.formUnion(receipt.exactFailedURLs)
             self.audioPrecheckMilliseconds=result.outcome.elapsedMs
-            MacPlaybackDiagLogger.write(["event":"audioRetainedPrecheck","bvid":self.current?.bvid ?? "local","nativeAttemptID":attempt.uuidString,
+            var retainedFields=result.candidates.payload
+            retainedFields.merge(["event":"audioRetainedPrecheck","audioRound":2,"bvid":self.current?.bvid ?? "local","nativeAttemptID":attempt.uuidString,
                 "elapsedMs":result.outcome.elapsedMs,"confirmedFailedCount":receipt.exactFailedURLs.count,"candidateCount":receipt.admittedURLs.count,
-                "audioStreamID":plan.variant.audioStream?.id ?? -1,"allConfirmedUnavailable":result.outcome.allConfirmedUnavailable])
+                "audioStreamID":plan.variant.audioStream?.id ?? -1,"allConfirmedUnavailable":result.outcome.allConfirmedUnavailable]){_,new in new}
+            MacPlaybackDiagLogger.write(retainedFields)
             let primary=(result.outcome.deferredInitialPrimary ?? result.outcome.audioFiles.first).flatMap(URL.init(string:))
             let ordered=([primary].compactMap{$0}+(result.outcome.fallbackAudio ?? []).compactMap(URL.init(string:))).removingDuplicates()
             if result.outcome.allConfirmedUnavailable || ordered.isEmpty {
@@ -1025,13 +1042,22 @@ enum MacPlaybackDiagLogger{
                 }
             }
         }else{timingObserver=nil}
+        // immutable identifiers, never read the subsequently active window.
+        let evidenceBVID=current?.bvid ?? "local",evidenceTapID=startupTapIntent?.id.uuidString ?? "-"
+        let evidenceTapAttempt=startupTapAttempt?.uuidString ?? "-"
+        let audioObserver:MacMPVBackend.AudioEvidenceObserver={nativeID,evidence in
+            var fields=evidence.payload
+            fields.merge(["event":"nativeAudioEvidenceV1","bvid":evidenceBVID,"tapID":evidenceTapID,"tapAttemptID":evidenceTapAttempt,
+                "mediaGeneration":mediaID.uuidString,"nativeAttemptID":nativeID.uuidString]){_,new in new}
+            MacPlaybackDiagLogger.write(fields)
+        }
         startupStage("macNativeEnqueueMs")
         native.start(url:url,audioURL:audio,fallbackAudio:fallback,deferredInitialPrimary:deferredInitialPrimary,backupProbeLease:backupProbeLease,declaredAudio:activePlan?.audioCandidates ?? [],audioAttemptReceipt:audioReceipt,
                     allowsRetainedCompatibility:audioRecoveryRefreshAttempts==1 && audioRecoveryCompatibilityAttempts==0
                         && activePlan?.networkSelection.isAutomatic==true && activePlan?.usesAudioCompatibilityFallback==false,
                     resumeTime:nativeResumeTime,paused:nativeResumePaused,restoreControls:manualRestoreControls,forceHardwareDecode:activePlan?.requiresHardwareDecode ?? true,relay:relay,layer:view.metalLayer,
                     drawableSize:drawableSize,generation:attempt,observeStartupVideo:startupTapAttempt != nil,
-                    onStartupTiming:timingObserver){[weak self] resultID,status in
+                    onStartupTiming:timingObserver,onAudioEvidence:audioObserver){[weak self] resultID,status in
             Task { @MainActor [weak self] in
                 guard let self,self.generation==mediaID,self.nativeGeneration==resultID else{return}
                 if let plan=self.activePlan,!self.catalog.isCurrent(plan){self.close();return}
@@ -2314,7 +2340,7 @@ enum MacPlaybackDiagLogger{
                     guard self.catalog.snapshot()==auth else{throw CatalogError.changedScope}
                     if let historyReadScope,catalog.snapshot(.historyRead) != historyReadScope{throw CatalogError.changedScope}
                 }
-                let (plan,details,cid,saved,apiElapsed,requestKey)=try await MacPlaybackOpenOrdering.load(
+                let (plan,details,cid,saved,apiElapsed,requestKey,cacheCommit)=try await MacPlaybackOpenOrdering.load(
                     overlap:overlapClose,
                     awaitClose:{
                         let stoppedAt=await closing?.value
@@ -2333,12 +2359,12 @@ enum MacPlaybackDiagLogger{
                         let requestKey=catalog.startupSpeculationIdentity(movie)
                         let apiStarted=CACurrentMediaTime()
                         self.noteStartupSubphase("macAPIAdmittedMs",at:apiStarted)
-                        let (plan,details,cid)=try await catalog.stream(movie,selectedCID:requestedCID,entryIntent:entryIntent,
+                        let (plan,details,cid,cacheCommit)=try await catalog.stream(movie,selectedCID:requestedCID,entryIntent:entryIntent,
                             expectedAuth:auth,startupTapIntent:self.startupTapIntent)
                         try validateOwner()
                         let apiReceived=CACurrentMediaTime()
                         self.noteStartupSubphase("macAPIResultReceivedMs",at:apiReceived)
-                        return (plan,details,cid,saved,(apiReceived-apiStarted)*1000,requestKey)
+                        return (plan,details,cid,saved,(apiReceived-apiStarted)*1000,requestKey,cacheCommit)
                     })
                 // The overlap creates a new suspension after the API result. Compare
                 // the complete existing cache/request profile (not just auth/CDN), and
@@ -2351,6 +2377,7 @@ enum MacPlaybackDiagLogger{
                     self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;return
                 }
                 self.currentDetail=details;self.currentCID=cid;self.activePlan=plan;self.apiMilliseconds=apiElapsed
+                catalog.commitOpenedStartup(cacheCommit,movie:movie,cid:cid)
                 self.noteStartupSubphase("macDetailPublishedMs")
                 // A pending or already populated comment lane must follow the authoritative AID.
                 self.loadComments()

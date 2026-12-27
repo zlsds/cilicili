@@ -360,10 +360,11 @@ nonisolated enum MPVSharedCommands {
 
     struct AudioAttachment {let url:String;let id:UInt64}
     /// One in-flight audio-add; consume only exact approved candidates. Shared by mobile and desktop.
-    static func attachNextAudio(_ mpv:OpaquePointer,candidates:inout [String],nextID:inout UInt64,onSubmitFailure:(String,Int32)->Void)->AudioAttachment?{
+    static func attachNextAudio(_ mpv:OpaquePointer,candidates:inout [String],nextID:inout UInt64,onSubmit:((String,UInt64,Int32)->Void)?=nil,onSubmitFailure:(String,Int32)->Void)->AudioAttachment?{
         while !candidates.isEmpty{
             let candidate=candidates.removeFirst();nextID &+= 1;let id=nextID
             let rc=runCommand(mpv,["audio-add",candidate,"select"],asyncID:id)
+            onSubmit?(candidate,id,rc)
             guard rc>=0 else{onSubmitFailure(candidate,rc);continue}
             return AudioAttachment(url:candidate,id:id)
         };return nil

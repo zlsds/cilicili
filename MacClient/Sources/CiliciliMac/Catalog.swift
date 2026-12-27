@@ -393,7 +393,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         if let owner=startupRouteOwner,owner.scope==scope{return owner}
         let owner=StartupRouteOwner(scope:scope);startupRouteOwner=owner;return owner
     }
-    private struct StartupData:Sendable {
+    fileprivate struct StartupData:Sendable {
         let details:Details
         let cid:Int
         let raw:PlayURLData
@@ -401,6 +401,11 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let detailWorkMs,playURLWorkMs,completedAt:Double
         let completedDate:Date
         let requestSource:StartupPlayURLRequestSource
+    }
+    struct StartupCacheCommit:Sendable {
+        fileprivate let key:StartupWarmKey
+        fileprivate let data:StartupData
+        fileprivate let ownerID:UUID
     }
     private typealias StartupBroker = SharedStartupRequestBroker<StartupWarmKey, StartupData, StartupData, Error, Void>
     private var startupBroker = StartupBroker()
@@ -426,10 +431,9 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             if startupBroker.ready(for:key) != nil{logStartupCandidate(key.bvid,event:"evicted",reason:"scopeChanged")}
             startupBroker.remove(key)
         }
-        let before=Set(startupBroker.readyEntries.map(\.key))
-        startupBroker.trimReady(now:now,ttl:StartupSpeculationPolicy.readyTTL,capacity:3)
-        for key in before.subtracting(startupBroker.readyEntries.map(\.key)) {
-            logStartupCandidate(key.bvid,event:"evicted",reason:"expiryOrCapacity")
+        let evictions=startupBroker.trimStartupReady(now:now,otherTTL:StartupSpeculationPolicy.readyTTL,absoluteCapacity:5)
+        for eviction in evictions {
+            logStartupCandidate(eviction.key.bvid,event:"evicted",reason:eviction.reason.rawValue,retentionClass:eviction.retentionClass)
         }
     }
     private var liveCDNProbe = SharedPlaybackCDNLiveProbeOwner()
@@ -1592,8 +1596,10 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             startupBroker.cancel(key)
         }
     }
-    private func logStartupCandidate(_ bvid:String,event:String,reason:String,source:String="-"){
-        MacPlaybackDiagLogger.write(["event":"preloadCandidateV1","bvid":bvid,"phase":event,"reason":reason,"source":source])
+    private func logStartupCandidate(_ bvid:String,event:String,reason:String,source:String="-",retentionClass:StartupReadyRetentionClass?=nil){
+        var fields:[String:Any]=["event":"preloadCandidateV1","bvid":bvid,"phase":event,"reason":reason,"source":source]
+        if let retentionClass{fields["retentionClass"]=retentionClass.rawValue}
+        MacPlaybackDiagLogger.write(fields)
     }
     @discardableResult func prewarmStartup(_ movie:Movie,intent:PlaybackEntryIntent,activePlaybackBandwidthConstrained:Bool=false,isFocusedOtherPlayback:Bool=false,source:String="unknown",sequential:Bool=false)->StartupSpeculativeAdmission{
         guard intent.isSpeculative, !movie.isPGC, Self.watchPage(movie) != nil else{return .declined}
@@ -1632,10 +1638,10 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 try Task.checkCancellation()
                 guard self.snapshot()==auth,self.startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
                 let completed=Date()
-                if self.startupBroker.publish(.init(ownerID:id,value:value,date:completed,expiresAt:value.expiresAt),
+                if self.startupBroker.publish(.init(ownerID:id,value:value,date:value.completedDate,expiresAt:value.expiresAt,retentionClass:.unopenedPrediction),
                     for:key,owner:id,now:completed){
                     MacPreloadTelemetry.shared.recordReadyPublished()
-                    self.logStartupCandidate(movie.bvid,event:"ready",reason:"published",source:source)
+                    self.logStartupCandidate(movie.bvid,event:"ready",reason:"published",source:source,retentionClass:.unopenedPrediction)
                     self.trimReadyStartupPackages(now:completed)
                 }
                 return value
@@ -2176,13 +2182,14 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let selected=try BiliPlaybackLinkPartSelection.selectedCID(page:page,cid:cid,defaultCID:item.cid,pages:item.pages)
         return (movie,selected)
     }
-    func stream(_ movie:Movie,selectedCID:Int? = nil,entryIntent:PlaybackLoadEntryIntent = .newOpen,expectedAuth:BiliAccountCredentialSnapshot?=nil,startupTapIntent:StartupTapIntent?=nil) async throws->(MacDeclaredPlaybackPlan,Details,Int){
+    func stream(_ movie:Movie,selectedCID:Int? = nil,entryIntent:PlaybackLoadEntryIntent = .newOpen,expectedAuth:BiliAccountCredentialSnapshot?=nil,startupTapIntent:StartupTapIntent?=nil) async throws->(MacDeclaredPlaybackPlan,Details,Int,StartupCacheCommit?){
         try Task.checkCancellation()
         guard Self.watchPage(movie) != nil else{throw CatalogError.rejected}
         let auth=expectedAuth ?? snapshot(),key=startupKey(movie,auth:auth)
         guard snapshot()==auth else{throw CatalogError.changedScope}
         var prepared:StartupData?
         var warmUse="miss"
+        var reusedOwner:UUID?,predictionAtClaim=false
         // Consume exactly this package; all other speculative owners become cancellable.
         trimReadyStartupPackages()
         let claimed: StartupBroker.Claim
@@ -2191,7 +2198,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         } else { claimed = .miss }
         cancelPendingStartupWarmup()
         switch claimed {
-        case .ready(let ready): prepared=ready.value;warmUse="ready"
+        case .ready(let ready): prepared=ready.value;warmUse="ready";reusedOwner=ready.ownerID
+            predictionAtClaim=ready.retentionClass == .unopenedPrediction
         case .pending(let entry):
             do{
                 let finished = await withTaskCancellationHandler {
@@ -2200,7 +2208,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 if finished {
                     try Task.checkCancellation()
                     let value=try await entry.task.value
-                    if PlayURLMediaExpiration.isReusable(expirationDate:value.expiresAt){prepared=value;warmUse="joined"}
+                    if PlayURLMediaExpiration.isReusable(expirationDate:value.expiresAt){prepared=value;warmUse="joined";reusedOwner=entry.ownerID;predictionAtClaim = !entry.demand}
                 } else {
                     entry.task.cancel()
                     MacPreloadTelemetry.shared.recordCancelled(bvid:movie.bvid)
@@ -2247,6 +2255,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             }
             do{
                 value=try await fetchStartupData(movie,selectedCID:selectedCID,auth:auth,key:key)
+                reusedOwner=nil;predictionAtClaim=false
                 try Task.checkCancellation()
                 guard snapshot()==auth,key.scope.network.isCurrent(),startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
                 guard let resolved=resolve(value) else{throw CatalogError.unsupported}
@@ -2262,32 +2271,42 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         }
         try Task.checkCancellation()
         guard snapshot()==auth,key.scope.network.isCurrent(),startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
-        // Demand may retain its validated default-part result, without renewing the
-        // original response timestamp, signed expiry or cache scope on consumption.
-        if canCache,acceptable(value,plan),Date().timeIntervalSince(value.completedDate)<=StartupSpeculationPolicy.readyTTL {
-            startupBroker.store(.init(value:value,date:value.completedDate,expiresAt:value.expiresAt),for:key)
-            trimReadyStartupPackages()
-        }
+        // Only the current WindowState owner may commit this capability after
+        // native drain and exact plan assignment. A cancelled open never promotes.
+        let commit:StartupCacheCommit? = canCache && acceptable(value,plan) && Date().timeIntervalSince(value.completedDate)<=StartupSpeculationPolicy.readyTTL
+            ? .init(key:key,data:value,ownerID:reusedOwner ?? UUID()):nil
         SharedRelayMetrics.record(.manifestStage,metricsID:movie.bvid,message:"startupWarm consume=\(warmUse)")
         let measuredCache:String
         if let intent=startupTapIntent,warmUse=="ready" || warmUse=="joined"{
             measuredCache=value.completedAt<=intent.at ? "ready":"joined"
         }else{measuredCache=warmUse}
-        recordPreloadOutcome(startupTapIntent,movie:movie,cache:measuredCache,requestSource:value.requestSource)
+        recordPreloadOutcome(startupTapIntent,movie:movie,cache:measuredCache,requestSource:value.requestSource,predictionAtClaim:predictionAtClaim)
         recordStartupTapData(startupTapIntent,movie:movie,value:value,cache:measuredCache)
-        return(plan.retaining(.init(bvid:movie.bvid,cid:value.cid,data:value.raw,expiresAt:value.expiresAt,backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)),value.details,value.cid)
+        return(plan.retaining(.init(bvid:movie.bvid,cid:value.cid,data:value.raw,expiresAt:value.expiresAt,backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)),value.details,value.cid,commit)
+    }
+    func commitOpenedStartup(_ commit:StartupCacheCommit?,movie:Movie,cid:Int){
+        guard !Task.isCancelled,let commit,commit.data.cid==cid,startupSpeculationIdentity(movie)==commit.key,
+            Date().timeIntervalSince(commit.data.completedDate)<=StartupSpeculationPolicy.readyTTL,
+            PlayURLMediaExpiration.isReusable(expirationDate:commit.data.expiresAt) else{return}
+        if let newer=startupBroker.ready(for:commit.key),newer.date>commit.data.completedDate{return}
+        startupBroker.store(.init(ownerID:commit.ownerID,value:commit.data,date:commit.data.completedDate,
+            expiresAt:commit.data.expiresAt,retentionClass:.openedStartup,openedAt:Date()),for:commit.key)
+        logStartupCandidate(movie.bvid,event:"retained",reason:"committedOpen",retentionClass:.openedStartup)
+        trimReadyStartupPackages()
     }
     private func startupProofPlatform(_ key:StartupWarmKey)->String{
         "mac-startup-wbi-v18-\(key.scope.streamSource.cachePlatform)-\(key.codecPolicy)"
     }
-    private func recordPreloadOutcome(_ intent:StartupTapIntent?,movie:Movie,cache:String,requestSource:StartupPlayURLRequestSource){
+    private func recordPreloadOutcome(_ intent:StartupTapIntent?,movie:Movie,cache:String,requestSource:StartupPlayURLRequestSource,predictionAtClaim:Bool){
         // Only measured user taps belong to the hit-rate denominator. API/byte counters are not observed here.
         guard let intent else{return}
         // Exact links and search-submit are measured, but are not card predictions.
-        let telemetry=intent.source=="macCard" ? MacPreloadTelemetry.shared.recordOpen(bvid:movie.bvid,cacheOutcome:cache)
+        let predictionHit=predictionAtClaim && (cache=="ready" || cache=="joined")
+        let telemetry=intent.source=="macCard" ? MacPreloadTelemetry.shared.recordOpen(bvid:movie.bvid,cacheOutcome:cache,speculativeHit:predictionHit)
             : MacPreloadTelemetry.shared.snapshot()
         MacPlaybackDiagLogger.write([
             "event":"preloadOutcome","bvid":movie.bvid,"cache":cache,"source":intent.source,"responseOrigin":requestSource.rawValue,
+            "cacheHitClass":predictionHit ? "prediction":(cache=="ready" || cache=="joined" ? "return":"none"),
             "speculativeAdmissions":telemetry.top1SelectedCount,"warmClickHits":telemetry.top1ClickHitCount,
             "warmClickHitRate":telemetry.top1ClickHitRate,"readyCount":telemetry.readyCount,
             "joinedCount":telemetry.joinedCount,"missCount":telemetry.missCount,

@@ -178,15 +178,15 @@ nonisolated final class MacPreloadTelemetry: @unchecked Sendable {
         lock.withLock { state.cancelledCount += 1 }
     }
 
-    func recordOpen(bvid: String, cacheOutcome: String) -> MacPreloadTelemetrySnapshot {
+    func recordOpen(bvid: String, cacheOutcome: String,speculativeHit:Bool=true) -> MacPreloadTelemetrySnapshot {
         lock.withLock {
             switch cacheOutcome {
             case "ready":
                 state.readyCount += 1
-                state.top1ClickHitCount += 1
+                if speculativeHit{state.top1ClickHitCount += 1}
             case "joined":
                 state.joinedCount += 1
-                state.top1ClickHitCount += 1
+                if speculativeHit{state.top1ClickHitCount += 1}
             default:
                 state.missCount += 1
             }

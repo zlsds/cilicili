@@ -32,6 +32,16 @@ nonisolated struct PlaybackWarmupIdentity<Scope: Hashable & Sendable>: Hashable,
     let request: PlaybackRequestIdentity<Scope>
     let kind: Kind
 }
+/// Retention class is independent of request provenance: a prediction that
+/// actually served a committed open becomes opened without changing its receipt.
+nonisolated enum StartupReadyRetentionClass:String,Sendable {
+    case other, unopenedPrediction, openedStartup
+    static let predictionCapacity=2
+    static let openedCapacity=3
+}
+nonisolated enum StartupReadyEvictionReason:String,Sendable {
+    case ttl, expirySafetyMargin, predictionCapacity, openedCapacity, globalCapacity
+}
 /// Both platforms keep this value inside their existing isolated owner (VideoPreloadCenter
 /// or MainActor DesktopCatalog). No second actor hop between scope validation and mutation.
 /// Each key has at most one pending owner; an older ready value can coexist until replaced.
@@ -48,12 +58,20 @@ nonisolated struct SharedStartupRequestBroker<Key: Hashable & Sendable, Result: 
         let ownerID: UUID
         let value: Value
         let date, expiresAt: Date
+        let retentionClass:StartupReadyRetentionClass
+        // Actual application recency is separate from immutable request freshness.
+        let openedAt:Date?
 
-        init(ownerID: UUID = UUID(), value: Value, date: Date, expiresAt: Date) {
+        init(ownerID: UUID = UUID(), value: Value, date: Date, expiresAt: Date, retentionClass:StartupReadyRetentionClass = .other,openedAt:Date?=nil) {
             self.ownerID = ownerID
             self.value = value
             self.date = date
             self.expiresAt = expiresAt
+            self.retentionClass=retentionClass
+            self.openedAt=retentionClass == .openedStartup ? openedAt ?? date:nil
+        }
+        func markingOpened(at now:Date)->Self{
+            .init(ownerID:ownerID,value:value,date:date,expiresAt:expiresAt,retentionClass:.openedStartup,openedAt:now)
         }
         func isReusable(now: Date) -> Bool {
             PlayURLMediaExpiration.isReusable(expirationDate: expiresAt, now: now)
@@ -169,6 +187,63 @@ nonisolated struct SharedStartupRequestBroker<Key: Hashable & Sendable, Result: 
     mutating func remove(_ key: Key) {
         cancel(key)
         removeReady(key)
+    }
+    /// Apply only after the exact receipt actually served confirmed playback.
+    /// Alias keys may be promoted together, but only for the same actual package
+    /// owner and caller-verified logical scope/identity. No timestamp renewal.
+    @discardableResult mutating func markReadyOpened(_ receipt:SharedPlaybackCacheReceipt<Key>,now:Date,
+        aliasMatches:(Key)->Bool)->Bool {
+        guard let entry=ready(for:receipt.key),
+            now.timeIntervalSince(entry.date)>=0,now.timeIntervalSince(entry.date)<=StartupSpeculationPolicy.readyTTL,
+            receipt.canReopen(current:entry.receipt(key:receipt.key),expected:receipt.key,now:now),
+            aliasMatches(receipt.key) else{return false}
+        let aliases=readyEntries.filter{$0.value.ownerID==entry.ownerID}
+        guard aliases.allSatisfy({aliasMatches($0.key)}) else{return false}
+        for alias in aliases {store(alias.value.markingOpened(at:now),for:alias.key)}
+        return true
+    }
+    struct RetentionEviction:Sendable {
+        let key:Key
+        let retentionClass:StartupReadyRetentionClass
+        let reason:StartupReadyEvictionReason
+    }
+    /// Ordinary startup lanes count logical response owners, not alias keys.
+    /// The old absolute storage cap still bounds *keys* (including other data).
+    /// Pending owners are never cancelled here. Other-data TTL remains caller-owned.
+    @discardableResult mutating func trimStartupReady(now:Date,otherTTL:TimeInterval,absoluteCapacity:Int?=nil)->[RetentionEviction] {
+        var evictions=[RetentionEviction]()
+        for (key,entry) in readyEntries {
+            let ttl=entry.retentionClass == .other ? otherTTL:StartupSpeculationPolicy.readyTTL
+            let reason:StartupReadyEvictionReason?
+            if now.timeIntervalSince(entry.date)>ttl{reason = .ttl}
+            else if !entry.isReusable(now:now){reason = .expirySafetyMargin}
+            else{reason=nil}
+            if let reason {removeReady(key);evictions.append(.init(key:key,retentionClass:entry.retentionClass,reason:reason))}
+        }
+        func groups(_ entries:[(key:Key,value:Ready)])->[[(key:Key,value:Ready)]] {
+            Dictionary(grouping:entries,by:{$0.value.ownerID}).values.sorted{
+                let a=$0[0].value,b=$1[0].value
+                let aOrder=a.openedAt ?? a.date,bOrder=b.openedAt ?? b.date
+                return aOrder==bOrder ? a.ownerID.uuidString<b.ownerID.uuidString:aOrder<bOrder
+            }
+        }
+        for (lane,limit,reason) in [(StartupReadyRetentionClass.unopenedPrediction,StartupReadyRetentionClass.predictionCapacity,StartupReadyEvictionReason.predictionCapacity),
+            (.openedStartup,StartupReadyRetentionClass.openedCapacity,.openedCapacity)]{
+            let laneGroups=groups(readyEntries.filter{$0.value.retentionClass==lane})
+            for group in laneGroups.prefix(max(0,laneGroups.count-limit)){
+                for (key,entry) in group {removeReady(key);evictions.append(.init(key:key,retentionClass:entry.retentionClass,reason:reason))}
+            }
+        }
+        if let capacity=absoluteCapacity {
+            // Expire or evict whole aliases of nonordinary data before encroaching
+            // on reserved lanes. Keep the historic absolute key bound unchanged.
+            var ordered=groups(readyEntries.filter{$0.value.retentionClass == .other})
+            ordered += groups(readyEntries.filter{$0.value.retentionClass != .other})
+            for group in ordered where readyEntries.count>max(0,capacity) {
+                for (key,entry) in group {removeReady(key);evictions.append(.init(key:key,retentionClass:entry.retentionClass,reason:.globalCapacity))}
+            }
+        }
+        return evictions
     }
     mutating func trimReady(now: Date, ttl: TimeInterval, capacity: Int? = nil) {
         let cutoff = now.addingTimeInterval(-ttl)

@@ -2600,7 +2600,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         let rc=MPVSharedCommands.runCommand(handle,["audio-add",deferredPrimary,"select"],asyncID:id)
                         if activeAudioStartupTrace() != nil {
                             audioStartupTrace?.submit(id:id,at:CACurrentMediaTime())
-                            logAudioStartup("attachSubmitted",fields:"cmd=\(id) candidateHost=\(Self.diagnosticAudioHost(deferredPrimary)) initialPrimary=1",into:&batch)
+                            logAudioStartup("attachSubmitted",fields:"cmd=\(id) rc=\(rc) candidateHost=\(Self.diagnosticAudioHost(deferredPrimary)) initialPrimary=1",into:&batch)
                         }
                         let submitted=DispatchTime.now()
                         let receipt=audioStartup.reduce(.deferredSubmit(id:id,status:rc,now:submitted,
@@ -2643,7 +2643,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     if audioStartup.owns(id) {
                         if let trace=activeAudioStartupTrace(),trace.ownsCommand(id) {
                             let clock=CACurrentMediaTime()
-                            logAudioStartup("attachReturned",fields:"cmd=\(id) rc=\(event.error) commandMs=\(MPVAudioStartupTrace.milliseconds(from:trace.submittedAt,to:clock))",into:&batch)
+                            logAudioStartup("attachReturned",fields:"cmd=\(id) rc=\(event.error) abortRequested=\(audioStartup.abortWasRequested(for:id)==true) commandMs=\(MPVAudioStartupTrace.milliseconds(from:trace.submittedAt,to:clock))",into:&batch)
                             audioStartupTrace?.returned(id:id)
                         }
                         let now=DispatchTime.now()
@@ -3921,10 +3921,21 @@ nonisolated struct MPVStartupMilestones {
                         sameTrackBackupURLs: sameTrackBackupURLs,
                         scopeValidator: { capturedScope.isCurrent() },
                         probe: { candidateURL in
+                            let index=plan.runnableURLs.firstIndex(of:candidateURL) ?? -1
+                            let rawDeclared=[source.audioStream?.baseURL].compactMap{$0}+(source.audioStream?.backupURL ?? [])
+                            let trace=SharedAudioProbeTransportTrace(requested:candidateURL,rawDeclared:rawDeclared){[traceMetricsID=source.metricsID] fields in
+                                let message=fields.sorted(by:{$0.key<$1.key}).map{"\($0.key)=\($0.value)"}.joined(separator:" ")
+                                Task(priority:.utility){@MainActor in
+                                    SharedRelayMetrics.record(.manifestStage,metricsID:traceMetricsID,
+                                        message:"audioProbeTransportV1 gen=\(generation) audioRound=1 candidateIndex=\(index) \(message)")
+                                }
+                            }
+                            let delegate=SharedMediaProbeRedirectFence(transportTrace:trace)
                             let req = MPVAudioStartupPrecheck.request(url: candidateURL, headers: probeHeaders, prefixBytes:audioProbePrefixBytes)
                             do {
                                 let sample = try await PlaybackBoundedPrefixProbe.read(req,limit:audioProbePrefixBytes,requireExactPrefix:audioProbePrefixBytes>1,
-                                    onVerifiedFirstByte:{firstByteEvidence?.record(candidateURL)})
+                                    onVerifiedFirstByte:{firstByteEvidence?.record(candidateURL)},taskDelegate:delegate)
+                                trace.result(status:sample.response.statusCode,bytes:sample.count,error:nil)
                                 let disposition=MPVAudioStartupPrecheck.classify(
                                     response: sample.response,
                                     count: sample.count,
@@ -3934,6 +3945,7 @@ nonisolated struct MPVStartupMilestones {
                                     response:sample.response,bytes:sample.count,prefix:audioProbePrefixBytes)
                                 return disposition
                             } catch {
+                                trace.result(status:nil,bytes:nil,error:error)
                                 let disposition=MPVAudioStartupPrecheck.classify(error: error, host: candidateURL.host)
                                 audioRouteAudit.finish(candidateURL,disposition:disposition,
                                     prefix:audioProbePrefixBytes,error:error)
