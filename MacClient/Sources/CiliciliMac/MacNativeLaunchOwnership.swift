@@ -41,6 +41,14 @@ nonisolated struct MacNativeLaunchOwnership<Payload> {
         phase = .prepared(id, payload)
         return true
     }
+    /// Caller has the actual synchronous native-destroy receipt for old.
+    /// Atomically reserve one direct-only replacement without exposing idle
+    /// or letting a stale duplicate callback replace a newer handle.
+    mutating func prepareReplacementAfterRetirement(_ payload:Payload,old:UUID,new:UUID)->Bool {
+        guard old != new,case .submitted(let owner)=phase,owner==old else{return false}
+        phase = .prepared(new,payload)
+        return true
+    }
     mutating func take(for id: UUID, surfaceReady: Bool) -> Payload? {
         guard surfaceReady, case .prepared(let owner, let payload) = phase, owner == id else { return nil }
         phase = .submitted(id)

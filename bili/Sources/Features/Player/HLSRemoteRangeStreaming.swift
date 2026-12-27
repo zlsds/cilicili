@@ -870,6 +870,454 @@ nonisolated struct HLSRemoteRangeSystemTransport: HLSRemoteRangeTransport {
     }
 }
 
+/// Offline feasibility seam only. There is no production caller, fetch, cache or feature flag.
+/// A prefix is an immutable, strictly verified contiguous [0, count) object slice.
+nonisolated struct HLSVerifiedStartupPrefix: Sendable {
+    static let maximumBytes = 64 * 1024
+
+    struct Owner: Equatable, Sendable {
+        let scope: MPVStableVideoRangeRelayScope
+        let networkGeneration: UInt64
+        let seekGeneration: UInt64
+        /// Captured from the exact PlayURL scope's conservative reusable expiration.
+        let reusableUntil: Date
+
+        func permits(_ url: URL, now: Date = Date()) -> Bool {
+            guard !scope.sessionID.isEmpty, !scope.representationID.isEmpty,
+                  let account = scope.accountScope, !account.isEmpty,
+                  scope.approvedURLs.contains(where: { $0.absoluteString == url.absoluteString }),
+                  DASHAudioRecovery.accepts(url),
+                  SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url),
+                  PlayURLMediaExpiration.isReusable(expirationDate: reusableUntil, now: now)
+            else { return false }
+            if let expiry = PlayURLMediaExpiration.expirationTimestamp(in: url.absoluteString) {
+                return expiry.isFinite &&
+                    expiry - now.timeIntervalSince1970 > PlayURLMediaExpiration.safetyMargin
+            }
+            return true
+        }
+    }
+
+    enum VerificationFailure: Error { case bodyLengthMismatch, responderMismatch }
+    let owner: Owner
+    let source: URL
+    let totalLength: Int64
+    let strongETag: String
+    private let bytes: Data
+    var byteCount:Int { bytes.count }
+
+    /// Captured BEFORE the actual Mac precheck launches, never recovered from
+    /// whichever account/manifest happens to be current when the probe finishes.
+    nonisolated struct MacWinnerOrigin:Equatable,Sendable,CustomStringConvertible,CustomDebugStringConvertible {
+        let mediaID:UUID
+        let attempt:UUID
+        let tapID:UUID
+        let accountMID:Int?
+        let credentialVersion:Int
+        let network:PlaybackCDNRouteHealthScope
+        let networkSelection:SharedDeclaredPlaybackNetworkSelection
+        let streamSource:PlaybackStreamSourcePreference
+        let bvid:String
+        let cid:Int
+        let seekEpoch:UInt64
+        let reusableUntil:Date
+        let video:DASHStream
+        let audio:DASHStream
+        var accountScope:String {(accountMID.map(String.init) ?? "guest")+"|"+String(credentialVersion)}
+        var description:String {"MacAudioWinnerOrigin(redacted)"}
+        var debugDescription:String {description}
+
+        func bindingOwner(videoScope:MPVStableVideoRangeRelayScope,winner:URL)->MPVAudioRelayBindingExperiment.Owner? {
+            let rep="id=\(video.id.map(String.init) ?? "-");codecs=\(video.codecs ?? "-");bw=\(video.bandwidth.map(String.init) ?? "-")"
+            guard seekEpoch==0,cid>0,!bvid.isEmpty,networkSelection.isAutomatic,
+                  videoScope.sessionID==attempt.uuidString,videoScope.accountScope==accountScope,
+                  videoScope.isAutomaticSelection,videoScope.representationID==rep,
+                  ([audio.baseURL]+(audio.backupURL ?? [])).contains(winner.absoluteString),
+                  networkSelection.permitsDeclaredMediaURL(winner) else{return nil}
+            let audioScope=MPVStableVideoRangeRelayScope(sessionID:videoScope.sessionID,accountScope:accountScope,
+                representationID:MPVStableVideoRangeRelay.experimentalAudioRepresentationID(audio),
+                approvedURLs:[winner],isAutomaticSelection:true)
+            return .init(attempt:.desktop(attempt),seekEpoch:seekEpoch,mediaBVID:bvid,cid:cid,
+                sourceScope:.init(accountScope:accountScope,networkGeneration:network.networkGeneration),
+                relayScope:audioScope,selectedAudio:audio,reusableUntil:reusableUntil)
+        }
+    }
+
+    /// One immutable owner and one consumable bounded payload. A retained
+    /// completed precheck Task cannot retain bytes indefinitely, even if no
+    /// native caller reaches the ready-only gate. Expiry does not revoke an
+    /// already transferred accepted body; owner invalidation is explicit.
+    nonisolated final class MacWinnerLease:@unchecked Sendable {
+        struct Bound:Sendable {
+            let owner:MPVAudioRelayBindingExperiment.Owner
+            let prefix:HLSVerifiedStartupPrefix
+        }
+        let origin:MacWinnerOrigin
+        private struct Storage {
+            var payload:SharedBoundedPrefixProbe.VerifiedPayload?
+            var invalidated=false
+        }
+        private let lock:OSAllocatedUnfairLock<Storage>
+        init(origin:MacWinnerOrigin,payload:SharedBoundedPrefixProbe.VerifiedPayload) {
+            self.origin=origin
+            lock=OSAllocatedUnfairLock(initialState:Storage(payload:payload))
+            let expires=payload.verifiedAt.advanced(by:.seconds(1))
+            Task.detached { [weak self] in
+                try? await Task.sleep(until:expires,clock:.continuous)
+                self?.expireUnused()
+            }
+        }
+        var isLive:Bool {lock.withLock{!$0.invalidated}}
+        func expireUnused(now:ContinuousClock.Instant=ContinuousClock.now) {
+            lock.withLock{state in
+                if let payload=state.payload,now>=payload.verifiedAt.advanced(by:.seconds(1)){state.payload=nil}
+            }
+        }
+        func discard() {lock.withLock{$0.invalidated=true;$0.payload=nil}}
+
+        /// Compare actual current identity to captured origin before consuming.
+        /// The typed receipt must be the exact same admitted strict winner, no
+        /// native command yet. No raw payload escapes this one-shot conversion.
+        func bind(current:MacWinnerOrigin,videoScope:MPVStableVideoRangeRelayScope,
+            winner:URL,receipt:SharedAudioAttemptReceipt,currentNetworkGeneration:UInt64,
+            now:Date=Date())->Bound? {
+            guard current==origin,currentNetworkGeneration==origin.network.networkGeneration,
+                  receipt.isValid,receipt.decodedURL==nil,receipt.nativeSubmittedURLs.isEmpty,
+                  receipt.matchesDeclaredStream(origin.audio),
+                  receipt.admittedURLs.contains(where:{$0.absoluteString==winner.absoluteString}),
+                  !receipt.exactFailedURLs.contains(winner),
+                  let owner=origin.bindingOwner(videoScope:videoScope,winner:winner) else{return nil}
+            let prefixOwner=Owner(scope:owner.relayScope,networkGeneration:origin.network.networkGeneration,
+                seekGeneration:origin.seekEpoch,reusableUntil:origin.reusableUntil)
+            return lock.withLock {state in
+                guard !state.invalidated,let payload=state.payload,payload.isFresh,
+                      payload.source.absoluteString==winner.absoluteString,prefixOwner.permits(winner,now:now)
+                else{return nil}
+                state.payload=nil
+                let prefix=HLSVerifiedStartupPrefix(owner:prefixOwner,source:winner,totalLength:payload.totalLength,
+                    strongETag:payload.strongETag,bytes:payload.bytes)
+                guard MPVStableVideoRangeRelay.permitsExperimentalAudioPrefix(prefix,owner:owner,videoScope:videoScope,now:now)
+                else{return nil}
+                return Bound(owner:owner,prefix:prefix)
+            }
+        }
+    }
+
+    /// Consumes an already-started, owner-scoped Range stream; never starts a request.
+    /// Existing transport still owns redirect/TLS/MCDN fencing. Exact responder equality
+    /// here intentionally excludes even otherwise permitted redirects for this experiment.
+    static func verify(
+        stream: any HLSRemoteRangeTransportStream, request: URLRequest, owner: Owner,
+        totalLength: Int64, strongETag: String, deadlineAt: CFTimeInterval,
+        isCurrentOwner: @escaping @Sendable () -> Bool,
+        currentNetworkGeneration: @escaping @Sendable () -> UInt64
+    ) async throws -> Self? {
+        try await verifyBounded(stream:stream,request:request,owner:owner,
+            expectedTotal:totalLength,expectedETag:strongETag,limit:maximumBytes,
+            deadlineAt:deadlineAt,isCurrentOwner:isCurrentOwner,currentNetworkGeneration:currentNetworkGeneration)
+    }
+
+    /// Offline audio experiment: an existing strict bounded initializer request
+    /// has no prior ETag. Learn it from the actual strict 206 + complete clean EOF,
+    /// never pretend the first request had If-Range or was an open-ended full body.
+    static func verifyInitialAudioProbe(
+        stream:any HLSRemoteRangeTransportStream,request:URLRequest,owner:Owner,
+        deadlineAt:CFTimeInterval,isCurrentOwner:@escaping @Sendable ()->Bool,
+        currentNetworkGeneration:@escaping @Sendable ()->UInt64
+    ) async throws -> Self? {
+        try await verifyBounded(stream:stream,request:request,owner:owner,
+            expectedTotal:nil,expectedETag:nil,limit:MPVAudioStartupPrecheck.maxInitializationProbeBytes,
+            deadlineAt:deadlineAt,isCurrentOwner:isCurrentOwner,currentNetworkGeneration:currentNetworkGeneration)
+    }
+
+    private static func verifyBounded(
+        stream:any HLSRemoteRangeTransportStream,request:URLRequest,owner:Owner,
+        expectedTotal:Int64?,expectedETag:String?,limit:Int,deadlineAt:CFTimeInterval,
+        isCurrentOwner:@escaping @Sendable ()->Bool,currentNetworkGeneration:@escaping @Sendable ()->UInt64
+    ) async throws -> Self? {
+        try await withTaskCancellationHandler {
+            var reachedCleanExactEOF = false
+            defer { if !reachedCleanExactEOF { stream.cancel() } }
+            try Task.checkCancellation()
+            guard isCurrentOwner(), currentNetworkGeneration() == owner.networkGeneration,
+                  let url = request.url, owner.permits(url),
+                  request.httpMethod == "GET", !request.httpShouldHandleCookies,
+                  request.httpBody == nil, request.httpBodyStream == nil,
+                  request.value(forHTTPHeaderField: "Cookie") == nil,
+                  request.value(forHTTPHeaderField: "Authorization") == nil,
+                  request.value(forHTTPHeaderField: "Proxy-Authorization") == nil,
+                  request.value(forHTTPHeaderField: "Accept-Encoding") == "identity",
+                  expectedETag.map({HLSRemoteObjectIdentityValidator.strongQuotedETag($0)==$0}) ?? (expectedTotal==nil),
+                  request.value(forHTTPHeaderField: "If-Range") == expectedETag,
+                  let range = HTTPByteRange(httpHeaderValue: request.value(forHTTPHeaderField: "Range")),
+                  range.start == 0, range.endInclusive >= 0,
+                  range.endInclusive < Int64(limit),
+                  expectedTotal.map({range.endInclusive < $0}) ?? (range.endInclusive > 0),
+                  request.value(forHTTPHeaderField: "Range") == "bytes=0-\(range.endInclusive)"
+            else { return nil }
+            let now = CACurrentMediaTime()
+            guard deadlineAt.isFinite, deadlineAt > now else { return nil }
+            // This is the experiment's bounded proof waiter, not a player/startup timeout.
+            let deadline = min(deadlineAt, now + 1)
+            let payload = try await PendingTaskDeadline.value(within: UInt64((deadline - now) * 1_000_000_000)) {
+                let response = try await stream.response()
+                try Task.checkCancellation()
+                guard isCurrentOwner(), currentNetworkGeneration() == owner.networkGeneration else {
+                    throw CancellationError()
+                }
+                let validated = try HLSRemoteObjectIdentityValidator.validateStrict(
+                    response, requestedRange: range, expectedTotalLength: expectedTotal,
+                    expectedStrongETag: expectedETag, requireStrongETag: true)
+                guard let total=validated.totalLength,let strong=validated.strongETag else {
+                    throw VerificationFailure.bodyLengthMismatch
+                }
+                guard response.url?.absoluteString == url.absoluteString else {
+                    throw VerificationFailure.responderMismatch
+                }
+                var complete = Data()
+                complete.reserveCapacity(Int(range.length))
+                for try await chunk in stream.chunks {
+                    try Task.checkCancellation()
+                    guard isCurrentOwner(), currentNetworkGeneration() == owner.networkGeneration else {
+                        throw CancellationError()
+                    }
+                    guard chunk.count <= Int(range.length) - complete.count else {
+                        throw VerificationFailure.bodyLengthMismatch
+                    }
+                    complete.append(chunk)
+                }
+                try Task.checkCancellation()
+                guard complete.count == Int(range.length) else {
+                    throw VerificationFailure.bodyLengthMismatch
+                }
+                return (complete,total,strong)
+            }
+            // A full naturally finished iterator has no transport left to cancel.
+            reachedCleanExactEOF = payload != nil
+            try Task.checkCancellation()
+            guard let payload, CACurrentMediaTime() <= deadline,
+                  isCurrentOwner(), currentNetworkGeneration() == owner.networkGeneration,
+                  owner.permits(url) else { return nil }
+            return Self(owner: owner, source: url, totalLength: payload.1, strongETag: payload.2, bytes: payload.0)
+        } onCancel: {
+            stream.cancel()
+        }
+    }
+
+    struct Admission: Sendable {
+        let prefix: HLSVerifiedStartupPrefix
+        let currentOwner: Owner
+        /// The actual relay/native owner must cancel its own active stream on invalidation.
+        /// This guard is rechecked before handing off bytes and throughout the continuation.
+        let isCurrentOwner: @Sendable () -> Bool
+
+        // Only unused bytes are epoch-bound. Once written to the exact downstream
+        // connection, existing strict If-Range recovery must survive network handoffs.
+        func canAdmit(policy: HLSRemoteIdentityPolicy) -> Bool {
+            isCurrentOwner() && policy.currentNetworkGeneration?() == currentOwner.networkGeneration
+        }
+
+        func overlap(
+            range: HTTPByteRange, primary: URL, urls: [URL],
+            policy: HLSRemoteIdentityPolicy
+        ) -> Data? {
+            guard prefix.owner == currentOwner, canAdmit(policy: policy),
+                  prefix.source.absoluteString == primary.absoluteString,
+                  urls.allSatisfy({ currentOwner.permits($0) }),
+                  policy.requireStrict206, policy.requireStrongETagForResume,
+                  !policy.recordGlobalPaceMetrics, policy.flushEachValidatedChunk,
+                  policy.expectedStrongETag == prefix.strongETag,
+                  policy.expectedTotalLength == prefix.totalLength,
+                  policy.isCandidateRejectedInEpoch?(primary, currentOwner.networkGeneration) != true,
+                  range.start >= 0, range.endInclusive >= range.start,
+                  range.endInclusive < prefix.totalLength,
+                  range.start < Int64(prefix.bytes.count)
+            else { return nil }
+            let end = min(range.endInclusive + 1, Int64(prefix.bytes.count))
+            return Data(prefix.bytes[Int(range.start)..<Int(end)])
+        }
+    }
+}
+
+/// Offline confirmed-demand audio tail handoff. No listener, real producer, or
+/// production caller. The existing shared streamer owns any claimed stream.
+nonisolated final class HLSAudioTailHandoffExperiment:HLSRemoteRangeTransport,@unchecked Sendable {
+    private struct CachedHeaderStream:HLSRemoteRangeTransportStream {
+        let upstream:any HLSRemoteRangeTransportStream
+        let header:HTTPURLResponse
+        func response() async throws -> URLResponse {try Task.checkCancellation();return header}
+        var chunks:AsyncThrowingStream<Data,Error>{upstream.chunks}
+        func cancel(){upstream.cancel()}
+    }
+    /// The shared transport can follow a policy-allowed redirect. Experimental
+    /// audio pins one exact origin, so every cold leg must validate the responder
+    /// before the streamer can write any of that leg's bytes.
+    private struct ExactResponderStream:HLSRemoteRangeTransportStream {
+        let upstream:any HLSRemoteRangeTransportStream
+        let expectedURL:URL
+        func response() async throws -> URLResponse {
+            let response=try await upstream.response()
+            guard response.url?.absoluteString==expectedURL.absoluteString else {
+                upstream.cancel()
+                throw HLSExperimentalPrefixResponderRefusal()
+            }
+            return response
+        }
+        var chunks:AsyncThrowingStream<Data,Error>{upstream.chunks}
+        func cancel(){upstream.cancel()}
+    }
+    private struct CancelledStream:HLSRemoteRangeTransportStream {
+        func response() async throws -> URLResponse {throw CancellationError()}
+        var chunks:AsyncThrowingStream<Data,Error>{AsyncThrowingStream{$0.finish(throwing:CancellationError())}}
+        func cancel(){}
+    }
+    private let reservedRequest:URLRequest
+    private let prefix:HLSVerifiedStartupPrefix
+    private let base:any HLSRemoteRangeTransport
+    private let isCurrentOwner:@Sendable ()->Bool
+    private let currentNetworkGeneration:@Sendable ()->UInt64
+    private let pending:OSAllocatedUnfairLock<CachedHeaderStream?>
+    private let unusedDeadline:CFTimeInterval
+
+    private init(request:URLRequest,prefix:HLSVerifiedStartupPrefix,base:any HLSRemoteRangeTransport,
+        stream:CachedHeaderStream,isCurrentOwner:@escaping @Sendable ()->Bool,
+        currentNetworkGeneration:@escaping @Sendable ()->UInt64) {
+        reservedRequest=request;self.prefix=prefix;self.base=base
+        self.isCurrentOwner=isCurrentOwner;self.currentNetworkGeneration=currentNetworkGeneration
+        pending=OSAllocatedUnfairLock(initialState:Optional(stream))
+        // An unclaimed confirmed-demand lease may not occupy a live transport
+        // indefinitely. The real owner must also call cancelUnused on invalidation.
+        unusedDeadline=CACurrentMediaTime()+1
+    }
+
+    /// Background-only operation. A real caller must inspect a completed result
+    /// at native demand, not await this function then. New tail starts only on
+    /// the exact approved original winner. Header proof is not body/EOF proof.
+    static func prepare(prefix:HLSVerifiedStartupPrefix,headers:[String:String],
+        base:any HLSRemoteRangeTransport,deadlineAt:CFTimeInterval,
+        requestTimeoutInterval:TimeInterval?=nil,isCurrentOwner:@escaping @Sendable ()->Bool,
+        currentNetworkGeneration:@escaping @Sendable ()->UInt64,
+        admissionDate:@Sendable ()->Date={Date()}) async throws -> Self? {
+        try Task.checkCancellation()
+        let now=CACurrentMediaTime()
+        guard isCurrentOwner(),currentNetworkGeneration()==prefix.owner.networkGeneration,
+              prefix.owner.permits(prefix.source,now:admissionDate()),prefix.byteCount>1,
+              prefix.byteCount<=MPVAudioStartupPrecheck.maxInitializationProbeBytes,
+              Int64(prefix.byteCount)<prefix.totalLength,deadlineAt.isFinite,deadlineAt>now,
+              !headers.keys.contains(where:{["cookie","authorization","proxy-authorization"].contains($0.lowercased())}) else{return nil}
+        let range=HTTPByteRange(start:Int64(prefix.byteCount),endInclusive:prefix.totalLength-1)
+        let request=HLSRemoteRangeStreamer.makeRangeRequest(url:prefix.source,range:range,headers:headers,
+            ifRangeStrongETag:prefix.strongETag,forceIdentityEncoding:true,requestTimeoutInterval:requestTimeoutInterval)
+        let deadline=min(deadlineAt,now+1)
+        try Task.checkCancellation()
+        guard isCurrentOwner(),currentNetworkGeneration()==prefix.owner.networkGeneration,
+              prefix.owner.permits(prefix.source,now:admissionDate()) else{return nil}
+        let stream=base.start(request:request)
+        // One terminal decision: preparation either cancels or transfers ownership.
+        let terminal=OSAllocatedUnfairLock(initialState:false)
+        let abandon:@Sendable ()->Void={
+            if terminal.withLock({value in guard !value else{return false};value=true;return true}){stream.cancel()}
+        }
+        return try await withTaskCancellationHandler {
+            defer{abandon()}
+            let response=try await PendingTaskDeadline.value(within:UInt64((deadline-now)*1_000_000_000)){
+                let response=try await stream.response()
+                _ = try HLSRemoteObjectIdentityValidator.validateStrict(response,requestedRange:range,
+                    expectedTotalLength:prefix.totalLength,expectedStrongETag:prefix.strongETag,requireStrongETag:true)
+                guard let http=response as? HTTPURLResponse,http.url?.absoluteString==prefix.source.absoluteString else {
+                    throw HLSVerifiedStartupPrefix.VerificationFailure.responderMismatch
+                }
+                return http
+            }
+            try Task.checkCancellation()
+            guard let response,CACurrentMediaTime()<=deadline,isCurrentOwner(),
+                  currentNetworkGeneration()==prefix.owner.networkGeneration,
+              prefix.owner.permits(prefix.source,now:admissionDate()) else{return nil}
+            guard terminal.withLock({value in guard !value else{return false};value=true;return true}) else {return nil}
+            let handoff=Self(request:request,prefix:prefix,base:base,stream:.init(upstream:stream,header:response),
+                isCurrentOwner:isCurrentOwner,currentNetworkGeneration:currentNetworkGeneration)
+            Task.detached { [weak handoff] in
+                try? await Task.sleep(for:.seconds(1))
+                handoff?.expireUnused()
+            }
+            return handoff
+        } onCancel:{abandon()}
+    }
+
+    private static func matchesProfile(_ lhs:URLRequest,_ rhs:URLRequest)->Bool {
+        func normalizedHeaders(_ request:URLRequest)->[String:String] {
+            (request.allHTTPHeaderFields ?? [:]).reduce(into:[String:String]()){
+                if $1.key.lowercased() != "range" {$0[$1.key.lowercased()]=$1.value}
+            }
+        }
+        return lhs.url?.absoluteString==rhs.url?.absoluteString && lhs.httpMethod==rhs.httpMethod &&
+            lhs.httpShouldHandleCookies==rhs.httpShouldHandleCookies && lhs.cachePolicy==rhs.cachePolicy &&
+            lhs.timeoutInterval==rhs.timeoutInterval && lhs.networkServiceType==rhs.networkServiceType &&
+            lhs.allowsCellularAccess==rhs.allowsCellularAccess &&
+            lhs.allowsExpensiveNetworkAccess==rhs.allowsExpensiveNetworkAccess &&
+            lhs.allowsConstrainedNetworkAccess==rhs.allowsConstrainedNetworkAccess &&
+            lhs.assumesHTTP3Capable==rhs.assumesHTTP3Capable &&
+            lhs.httpBody==nil && lhs.httpBodyStream==nil && rhs.httpBody==nil && rhs.httpBodyStream==nil &&
+            normalizedHeaders(lhs)==normalizedHeaders(rhs)
+    }
+
+    private func permitsNewRequest(_ request:URLRequest,now:Date)->Bool {
+        !Task.isCancelled && isCurrentOwner() && prefix.owner.permits(prefix.source,now:now) &&
+            Self.matchesProfile(request,reservedRequest)
+    }
+
+    func start(request:URLRequest)->any HLSRemoteRangeTransportStream {
+        start(request:request,now:Date())
+    }
+
+    // Deterministic admission clock for offline expiry tests.
+    func start(request:URLRequest,now:Date)->any HLSRemoteRangeTransportStream {
+        // This context is for one exact winning representation + origin only.
+        guard permitsNewRequest(request,now:now),request.url?.absoluteString==prefix.source.absoluteString,
+              request.httpMethod=="GET",!request.httpShouldHandleCookies,
+              request.value(forHTTPHeaderField:"Accept-Encoding")=="identity",
+              request.value(forHTTPHeaderField:"If-Range")==prefix.strongETag,
+              let range=HTTPByteRange(httpHeaderValue:request.value(forHTTPHeaderField:"Range")),
+              range.start>=0,range.endInclusive>=range.start,range.endInclusive<prefix.totalLength,
+              request.value(forHTTPHeaderField:"Range")=="bytes=\(range.start)-\(range.endInclusive)",
+              request.value(forHTTPHeaderField:"Cookie")==nil,
+              request.value(forHTTPHeaderField:"Authorization")==nil,
+              request.value(forHTTPHeaderField:"Proxy-Authorization")==nil else {
+            cancelUnused();return CancelledStream()
+        }
+        expireUnused()
+        let existing=pending.withLock{state in let old=state;state=nil;return old}
+        if let existing {
+            if currentNetworkGeneration()==prefix.owner.networkGeneration,
+               request.value(forHTTPHeaderField:"Range")==reservedRequest.value(forHTTPHeaderField:"Range"),
+               permitsNewRequest(request,now:now),CACurrentMediaTime()<unusedDeadline {
+                return existing // exact single claim; ownership moves to streamer
+            }
+            existing.cancel()
+        }
+        guard permitsNewRequest(request,now:now) else{return CancelledStream()}
+        // Nonmatching ranges and retries retain strict same-origin identity.
+        // A previously admitted downstream stream may continue across an epoch
+        // change; new downstream HEAD/GET and token admission are separately fenced.
+        return ExactResponderStream(upstream:base.start(request:request),expectedURL:prefix.source)
+    }
+    var hasUnclaimedPreparedStream:Bool {
+        expireUnused()
+        return pending.withLock{$0 != nil}
+    }
+
+    func expireUnused(now:CFTimeInterval=CACurrentMediaTime()) {
+        if now>=unusedDeadline || !isCurrentOwner() || currentNetworkGeneration() != prefix.owner.networkGeneration ||
+           !prefix.owner.permits(prefix.source) {cancelUnused()}
+    }
+    func cancelUnused(){pending.withLock{state in let old=state;state=nil;return old}?.cancel()}
+    deinit{cancelUnused()}
+}
+
+/// A different actual responder on an experiment's pinned-origin request.
+/// This is an experiment-only refusal, not failed object identity, CDN health, or a stall.
+private nonisolated struct HLSExperimentalPrefixResponderRefusal: Error, Sendable {}
+
 enum HLSRemoteRangeStreamer {
     struct StreamResult: Sendable {
         let cachePayload: VideoRangeStreamCachePayload?
@@ -880,6 +1328,8 @@ enum HLSRemoteRangeStreamer {
         let resumedCount: Int
         let stalledURLs: [URL]
         let finalLegBytes: Int64
+        /// Offline-only prefix bytes; never an upstream transfer or route-health sample.
+        var verifiedPrefixBytes: Int = 0
     }
     struct HedgedStreamResult: Sendable {
         let sourceURL: URL
@@ -1068,7 +1518,8 @@ enum HLSRemoteRangeStreamer {
         identityPolicy: HLSRemoteIdentityPolicy? = nil,
         onFirstByteReceived: (@Sendable (URL, Int, Double, CFTimeInterval) -> Void)? = nil,
         onFirstChunkSent: (@Sendable (Int) async -> Void)? = nil,
-        onStartupLegObservation: (@Sendable (StartupLegObservation) -> Void)? = nil) async throws -> StreamResult {
+        onStartupLegObservation: (@Sendable (StartupLegObservation) -> Void)? = nil,
+        experimentalPrefix: HLSVerifiedStartupPrefix.Admission? = nil) async throws -> StreamResult {
         let allURLs = ([url] + fallbackURLs).removingDuplicates()
         let cacheCollector = cacheLimit > 0 ? VideoRangeStreamCacheCollector(range: range, cacheLimit: cacheLimit) : nil
         let chunkSize = HLSRemoteRangeStreamer.clampedStartupChunkSize(startupChunkSize)
@@ -1098,18 +1549,67 @@ enum HLSRemoteRangeStreamer {
             min(max($0, 0), HLSMidStreamResumePolicy.maxMidStreamResumes)
         } ?? HLSMidStreamResumePolicy.maxMidStreamResumes
 
+        var admittedPrefix: HLSVerifiedStartupPrefix.Admission?
+        // Exact per-GET, per-epoch exclusions. Never persist speculative refusals
+        // into the Relay's shared deterministic failure or route-health store.
+        var prefixRejectedEpochs: [String: UInt64] = [:]
+        var verifiedPrefixBytes = 0
+        if let experimentalPrefix, let identityPolicy,
+           cacheLimit == 0, transform == nil,
+           !headers.keys.contains(where: { ["cookie", "authorization", "proxy-authorization"].contains($0.lowercased()) }) {
+            if !experimentalPrefix.canAdmit(policy: identityPolicy) {
+                sink.close()
+                throw CancellationError()
+            }
+            if let prefixBytes = experimentalPrefix.overlap(
+                range: range, primary: url, urls: allURLs, policy: identityPolicy),
+               !prefixBytes.isEmpty
+            {
+                try Task.checkCancellation()
+                guard experimentalPrefix.canAdmit(policy: identityPolicy) else {
+                    sink.close()
+                    throw CancellationError()
+                }
+                // Single response header, exact contiguous overlap from the requested start.
+                // Even a partial write means no further header or 502 may be sent.
+                do {
+                    try await writeToSink(coalescedFirstPacket(responseHeader: responseHeader, firstChunk: prefixBytes), sink: sink)
+                } catch {
+                    sink.close()
+                    throw HLSRangeStreamError.responseAlreadyStarted(
+                        (error as? HLSRangeLocalConnectionError)?.underlying ?? error)
+                }
+                didStartResponse = true
+                // Leave the first *network* byte/chunk callbacks unconsumed.
+                // A fully contained request has no such callback at all.
+                totalBodyBytesSent = Int64(prefixBytes.count)
+                verifiedPrefixBytes = prefixBytes.count
+                lastDownstreamByteAt = CACurrentMediaTime()
+                admittedPrefix = experimentalPrefix
+            }
+        }
+
         while true {
-            try Task.checkCancellation()
+            if let admittedPrefix {
+                guard !Task.isCancelled, admittedPrefix.isCurrentOwner() else {
+                    sink.close()
+                    throw HLSRangeStreamError.responseAlreadyStarted(CancellationError())
+                }
+            } else {
+                try Task.checkCancellation()
+            }
             guard let legRange = totalBodyBytesSent == 0
                 ? range
                 : HLSMidStreamResumePolicy.remainingRange(originalRange: range, sentBytes: totalBodyBytesSent)
             else { break }
 
             let legEpoch = identityPolicy?.currentNetworkGeneration?() ?? 0
-            if let isRejected = identityPolicy?.isCandidateRejectedInEpoch {
+            if identityPolicy?.isCandidateRejectedInEpoch != nil || admittedPrefix != nil {
                 if let nextValidIdx = (0..<allURLs.count).first(where: { offset in
                     let candidateIdx = (activeURLIndex + offset) % allURLs.count
-                    return !isRejected(allURLs[candidateIdx], legEpoch)
+                    let candidate = allURLs[candidateIdx]
+                    return identityPolicy?.isCandidateRejectedInEpoch?(candidate, legEpoch) != true
+                        && prefixRejectedEpochs[candidate.absoluteString] != legEpoch
                 }) {
                     activeURLIndex = (activeURLIndex + nextValidIdx) % allURLs.count
                 } else {
@@ -1164,6 +1664,10 @@ enum HLSRemoteRangeStreamer {
                     }
                     throw err
                 }
+            }
+            if let admittedPrefix, Task.isCancelled || !admittedPrefix.isCurrentOwner() {
+                sink.close()
+                throw HLSRangeStreamError.responseAlreadyStarted(CancellationError())
             }
             // Only the first two legs of an explicitly sampled downstream request.
             let observeLeg = observedLegCount < 2 ? onStartupLegObservation : nil
@@ -1263,6 +1767,9 @@ enum HLSRemoteRangeStreamer {
                         }
                         throw error
                     }
+                    if let admittedPrefix, Task.isCancelled || !admittedPrefix.isCurrentOwner() {
+                        throw CancellationError()
+                    }
                     if let identityPolicy {
                         let isContinuation = totalBodyBytesSent > 0
                         let validated = try HLSRemoteObjectIdentityValidator.validateStrict(
@@ -1277,6 +1784,13 @@ enum HLSRemoteRangeStreamer {
                     } else {
                         try HLSRemoteRangeResponseValidator.validate(response, requestedRange: legRange, url: currentURL)
                     }
+                    // Strict status/range/total/ETag validation above is authoritative.
+                    // Exact-responder restriction applies only until the first real tail
+                    // bytes reach the local connection, not minutes of ongoing playback.
+                    if admittedPrefix != nil, totalBodyBytesSent == Int64(verifiedPrefixBytes),
+                       response.url?.absoluteString != currentURL.absoluteString {
+                        throw HLSExperimentalPrefixResponderRefusal()
+                    }
                     if observeLeg != nil {
                         observedHeaderMilliseconds = Int(max(0, (CACurrentMediaTime() - legStart) * 1_000))
                     }
@@ -1285,6 +1799,7 @@ enum HLSRemoteRangeStreamer {
 
                     for try await rawData in legStream.chunks {
                         try Task.checkCancellation()
+                        if let admittedPrefix, !admittedPrefix.isCurrentOwner() { throw CancellationError() }
                         guard !rawData.isEmpty else { continue }
                         if let observeLeg {
                             let first = observedRawBytes == 0
@@ -1306,7 +1821,7 @@ enum HLSRemoteRangeStreamer {
                             : rawData
                         let now = CACurrentMediaTime()
                         legBytesReceived += Int64(data.count)
-                        if !didNotifyFirstByte, totalBodyBytesSent == 0 {
+                        if !didNotifyFirstByte, totalBodyBytesSent == Int64(verifiedPrefixBytes) {
                             didNotifyFirstByte = true
                             onFirstByteReceived?(
                                 currentURL, data.count, max((now - legStart) * 1_000, 0), now)
@@ -1357,6 +1872,12 @@ enum HLSRemoteRangeStreamer {
                                     watchdogState.setWritingLocalSink(false, at: CACurrentMediaTime())
                                 }
                                 throw error
+                            }
+                            // The exact connection may have been invalidated during the await.
+                            // Do not attribute its delivery to a stale owner or start another leg.
+                            if let admittedPrefix,
+                               Task.isCancelled || !admittedPrefix.isCurrentOwner() {
+                                throw CancellationError()
                             }
                             let wroteAt = CACurrentMediaTime()
                             lastDownstreamByteAt = wroteAt
@@ -1469,6 +1990,10 @@ enum HLSRemoteRangeStreamer {
                 }
             }()
 
+            if let admittedPrefix, Task.isCancelled || !admittedPrefix.isCurrentOwner() {
+                sink.close()
+                throw HLSRangeStreamError.responseAlreadyStarted(CancellationError())
+            }
             let legElapsedMs = max((CACurrentMediaTime() - legStart) * 1_000, 0)
             if let observeLeg {
                 observeLeg(.init(phase: .terminal, legIndex: observedLegIndex, range: legRange,
@@ -1523,12 +2048,25 @@ enum HLSRemoteRangeStreamer {
 
             let hasEligibleAlternate: (UInt64) -> Bool = { epoch in
                 guard hasAlternateSource else { return false }
-                guard let isRejected = identityPolicy?.isCandidateRejectedInEpoch else { return true }
-                return allURLs.contains { $0 != currentURL && !isRejected($0, epoch) }
+                return allURLs.contains { candidate in
+                    candidate != currentURL &&
+                        identityPolicy?.isCandidateRejectedInEpoch?(candidate, epoch) != true &&
+                        prefixRejectedEpochs[candidate.absoluteString] != epoch
+                }
             }
 
-            if let deterministicError = legError as? HLSRemoteDeterministicIdentityError {
-                identityPolicy?.onDeterministicIdentityFailure?(currentURL, legEpoch)
+            let deterministicError = legError as? HLSRemoteDeterministicIdentityError
+            let responderRefusal = legError is HLSExperimentalPrefixResponderRefusal
+            if deterministicError != nil || responderRefusal {
+                if admittedPrefix != nil {
+                    prefixRejectedEpochs[currentURL.absoluteString] = legEpoch
+                }
+                // Actual object validation failures retain the existing attribution.
+                // A valid redirected 206 was not a validator rejection or a stalled CDN.
+                if deterministicError != nil {
+                    identityPolicy?.onDeterministicIdentityFailure?(currentURL, legEpoch)
+                }
+                let rejection: Error = deterministicError.map { $0.underlying as Error } ?? legError
                 let latestEpochForNext = identityPolicy?.currentNetworkGeneration?() ?? legEpoch
                 if !didStartResponse {
                     let remaining = identityPolicy.map {
@@ -1539,16 +2077,16 @@ enum HLSRemoteRangeStreamer {
                        episodeResumeCount < maxAllowedResumes,
                        remaining > 0.15
                     {
-                        stalledURLs.append(currentURL)
+                        if !responderRefusal { stalledURLs.append(currentURL) }
                         resumeCount += 1
                         episodeResumeCount += 1
                         pendingResumeCharge = true
-                        pendingResumeError = deterministicError.underlying
+                        pendingResumeError = rejection
                         activeURLIndex = (activeURLIndex + 1) % allURLs.count
                         continue
                     }
                     cacheCollector?.cancel()
-                    throw deterministicError.underlying
+                    throw rejection
                 }
                 // Deterministic identity mismatch after body already started: never retry same URL;
                 // only continue via an eligible verified alternate if strong identity is pinned.
@@ -1558,17 +2096,17 @@ enum HLSRemoteRangeStreamer {
                    episodeResumeCount < maxAllowedResumes,
                    (max(identityPolicy.downstreamSilentDeadlineSeconds, 0.25) - (CACurrentMediaTime() - lastDownstreamByteAt)) > 0.15
                 {
-                    stalledURLs.append(currentURL)
+                    if !responderRefusal { stalledURLs.append(currentURL) }
                     resumeCount += 1
                     episodeResumeCount += 1
                     pendingResumeCharge = true
-                    pendingResumeError = deterministicError.underlying
+                    pendingResumeError = rejection
                     activeURLIndex = (activeURLIndex + 1) % allURLs.count
                     continue
                 }
                 cacheCollector?.cancel()
                 sink.close()
-                throw HLSRangeStreamError.responseAlreadyStarted(deterministicError.underlying)
+                throw HLSRangeStreamError.responseAlreadyStarted(rejection)
             }
 
             let surfacedLegError: Error = (legError as? HLSRemoteCleanTransportResetError)?.underlying ?? legError
@@ -1675,10 +2213,22 @@ enum HLSRemoteRangeStreamer {
             let retryDelay = HLSMidStreamResumePolicy.retryDelayNanoseconds(
                 resumeAttempt: resumeCount, switchedSource: switchedSource)
             if retryDelay > 0 {
-                try await Task.sleep(nanoseconds: retryDelay)
+                do {
+                    try await Task.sleep(nanoseconds: retryDelay)
+                } catch {
+                    if admittedPrefix != nil {
+                        sink.close()
+                        throw HLSRangeStreamError.responseAlreadyStarted(error)
+                    }
+                    throw error
+                }
             }
         }
 
+        if let admittedPrefix, Task.isCancelled || !admittedPrefix.isCurrentOwner() {
+            sink.close()
+            throw HLSRangeStreamError.responseAlreadyStarted(CancellationError())
+        }
         let keptConnectionAlive = !closesConnection && totalBodyBytesSent == range.length
         if !keptConnectionAlive { sink.close() }
         return StreamResult(
@@ -1689,7 +2239,7 @@ enum HLSRemoteRangeStreamer {
             finalSourceURL: allURLs[activeURLIndex],
             resumedCount: resumeCount,
             stalledURLs: stalledURLs,
-            finalLegBytes: lastLegBytes)
+            finalLegBytes: lastLegBytes, verifiedPrefixBytes: verifiedPrefixBytes)
     }
 
     private nonisolated static func watchdogFailure(

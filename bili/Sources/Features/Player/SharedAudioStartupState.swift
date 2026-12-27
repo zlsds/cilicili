@@ -103,6 +103,21 @@ nonisolated struct SharedAudioStartupState {
     private(set) var attemptReceipt: SharedAudioAttemptReceipt?
     private var outerBudget: TimeInterval = 6.7
     private(set) var lastFailure: String?
+    // C2 queue-owned, disabled/no native caller. The logical expectedURL and
+    // receipt stay upstream; local token commands never enter the raw reducer.
+    private var experimentalRelay:MPVAudioRelayBindingExperiment?
+    /// Retained until the native handle is actually retired. Success does not
+    /// make the ongoing local token disappear from playback ownership.
+    struct AcceptedExperimentalRelay:Sendable,Equatable {
+        let owner:MPVAudioRelayBindingExperiment.Owner
+        let token:URL
+        let upstreamRaw:String
+        let commandID:UInt64
+    }
+    private(set) var acceptedExperimentalRelay:AcceptedExperimentalRelay?
+    private var experimentalRelaySpent=false
+    private var experimentalDirectRetryCommand:UInt64?
+    private var experimentalHardDeadline:DispatchTime?
 
     enum BackupErrorPolicy {
         case preserveRecordedReason // Native Mac baseline.
@@ -152,6 +167,15 @@ nonisolated struct SharedAudioStartupState {
         return nextCommandID
     }
     func owns(_ id: UInt64) -> Bool { pendingCommand == id }
+    var experimentalRelayCommandID:UInt64? {experimentalRelay?.commandID}
+    var experimentalOriginalDeadline:DispatchTime? {experimentalHardDeadline}
+    /// Only after the exact old local handle has been destroyed. A fresh raw
+    /// handle inherits the original absolute startup ceiling and cannot trial
+    /// another token on this logical tap.
+    mutating func constrainExperimentalRawRebuild(to deadline:DispatchTime) {
+        experimentalHardDeadline=deadline
+        experimentalRelaySpent=true
+    }
     /// Diagnostic only; query before reducing the receipt and clearing ownership.
     func abortWasRequested(for id: UInt64) -> Bool? {
         guard owns(id) else{return nil}
@@ -173,16 +197,24 @@ nonisolated struct SharedAudioStartupState {
               lastFailure == nil else { return false }
         return verificationDeadline.map { now >= $0 } ?? true
     }
-    mutating func clearAbortIntent() {
+    @discardableResult mutating func clearAbortIntent()->RelayEffect? {
+        let retirement:RelayEffect?
+        if experimentalRelay != nil || experimentalDirectRetryCommand != nil || acceptedExperimentalRelay != nil {
+            retirement=invalidateExperimentalRelayOwner()
+        }else{retirement=nil}
         initialAbortRequested=false;backupAbortRequested=false;backupSupersessionRequested=false
         // A seek with an outstanding attach can invalidate that command's context.
         // Normal startup resume before audio-add need not discard valid signed probes.
         if pendingCommand != nil { attemptReceipt?.invalidate() }
+        return retirement
     }
     mutating func markInitialLoadSubmitted() {
         guard !initialPending else{return};attemptReceipt?.submitted(expectedURL)
     }
-    mutating func markReady() { attemptReceipt?.ready(expectedURL); mediaURL = nil }
+    mutating func markReady() {
+        guard experimentalRelay==nil,experimentalDirectRetryCommand==nil,acceptedExperimentalRelay==nil else{return}
+        attemptReceipt?.ready(expectedURL); mediaURL = nil
+    }
     mutating func promote(_ backup: String?) {
         guard let backup, backup != expectedURL else { return }
         remaining.removeAll { $0 == backup }
@@ -202,6 +234,7 @@ nonisolated struct SharedAudioStartupState {
     /// The shared MPV command adapter consumes the ordered candidates and
     /// returns the updated queue and last issued ID (including failed submits).
     mutating func commitBackup(remaining: [String], nextID: UInt64, attachedURL: String?, command: UInt64?) {
+        guard experimentalRelay==nil,experimentalDirectRetryCommand==nil,acceptedExperimentalRelay==nil else{return}
         self.remaining = remaining
         nextCommandID = nextID
         if let attachedURL, let command {
@@ -221,11 +254,175 @@ nonisolated struct SharedAudioStartupState {
         let target = base + MPVAudioRecoveryTiming.totalFromLoad
         let grace = now + MPVAudioRecoveryTiming.minimumPostFileLoadedGrace(hasBackup: !remaining.isEmpty)
         let value = deferredFloor.map { max(min(max(target, grace), base + outerBudget), $0) } ?? max(target, grace)
-        deadline = value
-        return value
+        let bounded=experimentalHardDeadline.map{min(value,$0)} ?? value
+        deadline = bounded
+        return bounded
     }
+
+    /// Experimental adapter actions, deliberately distinct from raw failure
+    /// effects. No local refusal is convertible into a remote failure receipt.
+    enum RelayEffect:Equatable {
+        case ignore,wait
+        case submitLocal(token:URL,id:UInt64)
+        case awaitExactNegativeRetirement(id:UInt64)
+        case abort(id:UInt64)
+        case submitOriginalDirect(raw:String,id:UInt64)
+        case ready(raw:String)
+        case rebuildInconclusive
+    }
+    enum RelayEvent {
+        case submit(status:Int32)
+        case commandReply(status:Int32)
+        case timeout
+        /// nil means no complete successful native track-list observation.
+        /// Empty is affirmative absence only when the entire list was read.
+        /// Any remaining external audio (even a differently spelled token)
+        /// requires full handle retirement in this first-deferred-only trial.
+        case negativeRetirement(completeExternalAudioFilenames:[String]?)
+        case readiness(observedFilename:String?,selected:Bool,sampleRate:Double?)
+    }
+
+    /// FILE_LOADED must already have emitted attachDeferred for this raw URL.
+    /// Explicit feature gate defaults false; only a future DEBUG native adapter
+    /// may choose this action. Never replace synchronous audio-files or backups.
+    mutating func beginExperimentalRelay(owner:MPVAudioRelayBindingExperiment.Owner,
+        current:MPVAudioRelayBindingExperiment.Owner,token:URL,now:DispatchTime,enabled:Bool=false,
+        authorizesAudioToken:(URL,MPVAudioRelayBindingExperiment.Owner)->Bool)->RelayEffect {
+        guard enabled,active,!experimentalRelaySpent,experimentalRelay==nil,acceptedExperimentalRelay==nil,
+              initialPending,initialCommand==nil,pendingCommand==nil,deferredPrimary==nil,
+              let raw=expectedURL,let receipt=attemptReceipt,let loadStart,
+              now<loadStart+outerBudget else{return .ignore}
+        guard case .desktop(let nativeAttempt)=owner.attempt,owner.seekEpoch==0,
+              owner.relayScope.sessionID==nativeAttempt.uuidString else{return .ignore}
+        let id=nextCommand()
+        guard let binding=MPVAudioRelayBindingExperiment.admit(owner:owner,current:current,upstreamRaw:raw,
+            nativeURL:token,commandID:id,receipt:receipt,authorizesAudioToken:authorizesAudioToken) else{return .ignore}
+        experimentalRelaySpent=true
+        experimentalRelay=binding
+        experimentalHardDeadline=loadStart+outerBudget
+        return .submitLocal(token:token,id:id)
+    }
+
+    /// Invoke on the same native queue, under its existing attempt/seek owner.
+    /// A negative command result alone is not proof the local track is absent;
+    /// only an explicit not-enqueued submit or complete post-negative track
+    /// inventory permits direct retry on this same handle.
+    mutating func reduceExperimentalRelay(_ event:RelayEvent,id:UInt64,now:DispatchTime,
+        current:MPVAudioRelayBindingExperiment.Owner,mediaMatches:Bool,
+        matchesCurrentToken:(URL,MPVAudioRelayBindingExperiment.Owner)->Bool={_,_ in false})->RelayEffect {
+        guard active,var binding=experimentalRelay,let receipt=attemptReceipt,
+              binding.matchesOwner(current:current,id:id,receipt:receipt),let hard=experimentalHardDeadline
+        else{return .ignore}
+        guard binding.phase != .inconclusive, binding.phase != .consumed else{return .ignore}
+
+        // Native owner path mismatch stays inconclusive; no fallback can attach
+        // to a different media handle. Actual owner loss is invalidated below.
+        guard mediaMatches,now<hard else{return requireExperimentalRebuild()}
+        switch event {
+        case let .submit(status):
+            let submitted=binding.submission(id:id,status:status,current:current,receipt:receipt)
+            experimentalRelay=binding
+            switch submitted {
+            case .ignore:return .ignore
+            case .awaitACK:
+                pendingCommand=id;initialCommand=id;initialPending=true
+                isPrimary=true;deadline=hard;verificationDeadline=nil
+                return .wait
+            case .notEnqueued:
+                return retryOriginalAfterExperimentalRetirement(now:now)
+            }
+        case let .commandReply(status):
+            guard pendingCommand==id,initialCommand==id else{return .ignore}
+            let accepted=binding.reply(id:id,status:status,current:current,receipt:receipt)
+            experimentalRelay=binding
+            guard accepted != .ignoreStale else{return .ignore}
+            // Only the exact drained native ACK releases its pending ID.
+            pendingCommand=nil;initialCommand=nil;initialAbortRequested=false
+            if accepted == .awaitExactNegativeRetirement {
+                return .awaitExactNegativeRetirement(id:id)
+            }
+            initialPending=false
+            lastFailure=nil;isPrimary=true
+            verificationDeadline=min(now+MPVAudioRecoveryTiming.primaryVerification,hard)
+            return .wait
+        case .timeout:
+            if binding.phase == .submitted,pendingCommand==id {
+                guard !initialAbortRequested else{return .wait}
+                initialAbortRequested=true
+                return .abort(id:id)
+            }
+            // Pending inventory, positive ACK without decoder readiness, or
+            // other inconclusive local state must retire the whole owned handle.
+            return requireExperimentalRebuild()
+        case let .negativeRetirement(filenames):
+            guard binding.phase == .negativeACK,pendingCommand==nil else{return .ignore}
+            guard binding.confirmNegativeRetirement(id:id,current:current,receipt:receipt,
+                completeExternalAudioFilenames:filenames) else{return requireExperimentalRebuild()}
+            experimentalRelay=binding
+            return retryOriginalAfterExperimentalRetirement(now:now)
+        case let .readiness(observedFilename,selected,sampleRate):
+            guard binding.phase == .positiveACK,pendingCommand==nil else{return .wait}
+            if let raw=binding.readyUpstream(id:id,current:current,receipt:receipt,
+                observedNativeFilename:observedFilename,selected:selected,sampleRate:sampleRate,
+                authorizesAudioToken:matchesCurrentToken) {
+                // Positive exact decoded upstream evidence only. Until here
+                // no local command was recorded as a native raw submission.
+                attemptReceipt?.submitted(raw);attemptReceipt?.ready(raw)
+                acceptedExperimentalRelay = .init(owner:binding.owner,token:binding.nativeURL,
+                    upstreamRaw:raw,commandID:id)
+                experimentalRelay=nil;mediaURL=nil
+                return .ready(raw:raw)
+            }
+            experimentalRelay=binding
+            if let verify=verificationDeadline,now>=verify{return requireExperimentalRebuild()}
+            return .wait
+        }
+    }
+
+    private mutating func retryOriginalAfterExperimentalRetirement(now:DispatchTime)->RelayEffect {
+        guard let binding=experimentalRelay,binding.phase == .consumed,pendingCommand==nil,
+              let raw=expectedURL,raw==binding.upstreamRaw,let hard=experimentalHardDeadline,now<hard,
+              let url=URL(string:raw),SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url),
+              PlayURLMediaExpiration.isReusable(expirationDate:binding.owner.reusableUntil)
+        else{return requireExperimentalRebuild()}
+        experimentalRelay=nil
+        initialPending=true;initialCommand=nil;initialAbortRequested=false
+        verificationDeadline=nil;lastFailure=nil;deadline=hard
+        // Reserve exactly one new direct command ID; no raw check can run
+        // between the retirement and this actual direct command's submit.
+        let id=nextCommand()
+        experimentalDirectRetryCommand=id
+        return .submitOriginalDirect(raw:raw,id:id)
+    }
+
+    private mutating func requireExperimentalRebuild()->RelayEffect {
+        experimentalRelay?.invalidate()
+        // Keep the binding latched. The adapter MUST destroy/retire its one
+        // native handle before any raw rebuild; no terminal/health evidence.
+        return .rebuildInconclusive
+    }
+    mutating func invalidateExperimentalRelayOwner()->RelayEffect {
+        guard experimentalRelay != nil || experimentalDirectRetryCommand != nil || acceptedExperimentalRelay != nil else{return .ignore}
+        attemptReceipt?.invalidate()
+        if acceptedExperimentalRelay != nil {
+            // The native adapter must retire or explicitly transition its
+            // established local route; this owner record remains until reset
+            // after whole-handle retirement. Never issue raw in parallel.
+            return .rebuildInconclusive
+        }
+        if experimentalDirectRetryCommand != nil {
+            experimentalDirectRetryCommand=nil
+            initialPending=false;mediaURL=nil // retire before any raw submit
+            return .rebuildInconclusive
+        }
+        return requireExperimentalRebuild()
+    }
+
     mutating func reduce(_ event: Event) -> Effect {
-        guard active else { return .ignore }
+        guard active,experimentalRelay==nil else { return .ignore }
+        if let reserved=experimentalDirectRetryCommand {
+            guard case .deferredSubmit(let id,_,_,_)=event,id==reserved else{return .ignore}
+        }
         switch event {
         case let .fileLoaded(selected, now):
             if let deferredPrimary, initialPending, initialCommand == nil {
@@ -244,12 +441,13 @@ nonisolated struct SharedAudioStartupState {
 
         case let .deferredSubmit(id, status, now, verifiedBackup):
             guard initialPending, pendingCommand == nil else { return .ignore }
+            experimentalDirectRetryCommand=nil
             if status >= 0 {
                 pendingCommand = id
                 attemptReceipt?.submitted(expectedURL)
                 initialCommand = id
                 isPrimary = true
-                deadline = nil
+                deadline = experimentalHardDeadline
                 return .wait
             }
             let reason = "err=\(status)"
@@ -346,4 +544,101 @@ nonisolated struct SharedAudioStartupState {
             return .retry(url: expectedURL, reason: reason)
         }
     }
+}
+
+/// Offline contract: translates one already-authorized audio Relay token to its
+/// ORIGINAL exact upstream receipt. It cannot create a route, verify bytes,
+/// advance the reducer, record failure, or authorize loopback on its own.
+nonisolated struct MPVAudioRelayBindingExperiment: Sendable {
+    struct Owner: Equatable,Sendable {
+        let attempt:MPVDirectVideoOpenReceipt.Attempt
+        let seekEpoch:UInt64
+        let mediaBVID:String
+        let cid:Int
+        let sourceScope:PlaybackSourceContextScope
+        let relayScope:MPVStableVideoRangeRelayScope
+        let selectedAudio:DASHStream
+        let reusableUntil:Date
+    }
+    enum Phase:Equatable,Sendable {case prepared,submitted,positiveACK,negativeACK,consumed,inconclusive}
+    enum Submission:Equatable {case ignore,awaitACK,notEnqueued}
+    enum Reply:Equatable {case ignoreStale,awaitExactDecodedSelection,awaitExactNegativeRetirement}
+    let owner:Owner
+    let upstreamRaw:String
+    let nativeURL:URL
+    let commandID:UInt64
+    private(set) var phase:Phase = .prepared
+
+    private init(owner:Owner,upstreamRaw:String,nativeURL:URL,commandID:UInt64) {
+        self.owner=owner;self.upstreamRaw=upstreamRaw;self.nativeURL=nativeURL;self.commandID=commandID
+    }
+
+    /// The caller must hold the actual proof+tail lease AND ask the existing
+    /// listener to authorize this exact audio token; no URL string grants access.
+    static func admit(owner:Owner,current:Owner,upstreamRaw:String,nativeURL:URL,
+        commandID:UInt64,receipt:SharedAudioAttemptReceipt,
+        authorizesAudioToken:(URL,Owner)->Bool)->Self? {
+        guard owner==current,!owner.mediaBVID.isEmpty,owner.cid>0,
+              !owner.sourceScope.accountScope.isEmpty,
+              owner.relayScope.accountScope==owner.sourceScope.accountScope,
+              !owner.relayScope.sessionID.isEmpty,!owner.relayScope.representationID.isEmpty,
+              PlayURLMediaExpiration.isReusable(expirationDate:owner.reusableUntil),
+              commandID>0,receipt.isValid,receipt.decodedURL==nil,receipt.nativeSubmittedURLs.isEmpty,
+              let url=URL(string:upstreamRaw),url.absoluteString==upstreamRaw,
+              DASHAudioRecovery.accepts(url),SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url),
+              ([owner.selectedAudio.baseURL]+(owner.selectedAudio.backupURL ?? [])).contains(upstreamRaw),
+              owner.relayScope.approvedURLs.contains(where:{$0.absoluteString==upstreamRaw}),
+              receipt.admittedURLs.contains(where:{$0.absoluteString==upstreamRaw}),
+              !receipt.exactFailedURLs.contains(url),
+              nativeURL.scheme=="http",nativeURL.host=="127.0.0.1",
+              nativeURL.port.map({(1...65535).contains($0)})==true,
+              nativeURL.user==nil,nativeURL.password==nil,nativeURL.query==nil,nativeURL.fragment==nil,
+              nativeURL.path.hasPrefix("/mpv-audio/"),authorizesAudioToken(nativeURL,owner)
+        else{return nil}
+        return Self(owner:owner,upstreamRaw:upstreamRaw,nativeURL:nativeURL,commandID:commandID)
+    }
+
+    func matchesOwner(current:Owner,id:UInt64,receipt:SharedAudioAttemptReceipt)->Bool {
+        owner==current && commandID==id && receipt.isValid && receipt.decodedURL==nil &&
+            receipt.nativeSubmittedURLs.isEmpty &&
+            receipt.admittedURLs.contains(where:{$0.absoluteString==upstreamRaw}) &&
+            !receipt.exactFailedURLs.contains(where:{$0.absoluteString==upstreamRaw})
+    }
+
+    /// The native async-submit return code <0 means NOT enqueued; there can
+    /// be no attachment from this command. Otherwise await actual command ACK.
+    mutating func submission(id:UInt64,status:Int32,current:Owner,receipt:SharedAudioAttemptReceipt)->Submission {
+        guard phase == .prepared,matchesOwner(current:current,id:id,receipt:receipt) else{return .ignore}
+        phase=status<0 ? .consumed:.submitted
+        return status<0 ? .notEnqueued:.awaitACK
+    }
+
+    /// A negative actual ACK is NOT a confirmed absence of the local track.
+    mutating func reply(id:UInt64,status:Int32,current:Owner,receipt:SharedAudioAttemptReceipt)->Reply {
+        guard phase == .submitted,matchesOwner(current:current,id:id,receipt:receipt) else{return .ignoreStale}
+        phase=status>=0 ? .positiveACK:.negativeACK
+        return status>=0 ? .awaitExactDecodedSelection:.awaitExactNegativeRetirement
+    }
+
+    mutating func confirmNegativeRetirement(id:UInt64,current:Owner,receipt:SharedAudioAttemptReceipt,
+        completeExternalAudioFilenames:[String]?)->Bool {
+        guard phase == .negativeACK,matchesOwner(current:current,id:id,receipt:receipt),
+              let filenames=completeExternalAudioFilenames,filenames.isEmpty else{return false}
+        phase = .consumed
+        return true
+    }
+
+    /// Must additionally have positive owned ACK and exact selected decoder
+    /// readiness. The accepted token identity fence is distinct from new submit.
+    mutating func readyUpstream(id:UInt64,current:Owner,receipt:SharedAudioAttemptReceipt,
+        observedNativeFilename:String?,selected:Bool,sampleRate:Double?,
+        authorizesAudioToken:(URL,Owner)->Bool)->String? {
+        guard phase == .positiveACK,matchesOwner(current:current,id:id,receipt:receipt),
+              observedNativeFilename==nativeURL.absoluteString,selected,
+              let sampleRate,sampleRate.isFinite,sampleRate>0,
+              authorizesAudioToken(nativeURL,owner) else{return nil}
+        phase = .consumed
+        return upstreamRaw
+    }
+    mutating func invalidate(){phase = .inconclusive}
 }

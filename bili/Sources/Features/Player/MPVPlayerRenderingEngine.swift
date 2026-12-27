@@ -3961,6 +3961,8 @@ nonisolated struct MPVStartupMilestones {
             if shouldRunAutoAudioPrecheck, let plan = audioCandidatePlan, !plan.runnableURLs.isEmpty || !plan.knownFailedURLs.isEmpty {
                 let probeHeaders = DASHAudioRecovery.mediaHeaders(source.httpHeaders)
                 let capturedScope = audioRecoveryScope
+                // C1 owner-bound opt-in is Mac-only until mobile carries its
+                // actual originating account/CID/expiry into the same proof.
                 let firstByteEvidence=audioProbePrefixBytes>1 ? MPVAudioStartupPrecheck.FirstByteEvidence():nil
                 let sameTrackBackupURLs: Set<URL> = {
                     guard audioProbePrefixBytes > 1, let audioStream = source.audioStream else { return [] }
@@ -3984,10 +3986,12 @@ nonisolated struct MPVStartupMilestones {
                                 }
                             }
                             let delegate=SharedMediaProbeRedirectFence(transportTrace:trace,captureRejectedURL:candidateURL)
-                            let req = MPVAudioStartupPrecheck.request(url: candidateURL, headers: probeHeaders, prefixBytes:audioProbePrefixBytes)
+                            var req = MPVAudioStartupPrecheck.request(url: candidateURL, headers: probeHeaders, prefixBytes:audioProbePrefixBytes)
+                            let retain=firstByteEvidence?.retentionCallback(for:sameTrackBackupURLs)
+                            if retain != nil {req.httpShouldHandleCookies=false}
                             do {
                                 let sample = try await PlaybackBoundedPrefixProbe.read(req,limit:audioProbePrefixBytes,requireExactPrefix:audioProbePrefixBytes>1,
-                                    onVerifiedFirstByte:{firstByteEvidence?.record(candidateURL);trace.markStrictPrefixFirstByte()},taskDelegate:delegate)
+                                    onVerifiedFirstByte:{firstByteEvidence?.record(candidateURL);trace.markStrictPrefixFirstByte()},onVerifiedPayload:retain,taskDelegate:delegate)
                                 let denied=delegate.rejectedRedirectStatus(for:candidateURL)
                                 trace.result(status:sample.response.statusCode,bytes:sample.count,error:nil,
                                     strictExactPrefixComplete:denied==nil && audioProbePrefixBytes>1 &&

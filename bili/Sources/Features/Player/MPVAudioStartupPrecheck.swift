@@ -9,6 +9,33 @@ nonisolated enum MPVAudioStartupPrecheck {
     static let maxConcurrency = 3
     static let maxInitializationProbeBytes = 4 * 1024
 
+    /// Proof producer only. No transport or native token enabled.
+    static var experimentalPrefixRetentionEnabled:Bool {
+        #if DEBUG
+        return UserDefaults.standard.bool(forKey:"experimentalAudioPrefixRetention")
+        #else
+        return false
+        #endif
+    }
+
+    /// C1: explicit proof-only experiment; native still gets original direct
+    /// audio. Two independent flags prevent accidental live integration.
+    static var experimentalOwnerBoundHandoffEnabled:Bool {
+        #if DEBUG
+        return experimentalPrefixRetentionEnabled && UserDefaults.standard.bool(forKey:"experimentalAudioOwnerBoundHandoff")
+        #else
+        return false
+        #endif
+    }
+
+    static var experimentalNativeAudioAttachmentEnabled:Bool {
+        #if DEBUG
+        return experimentalOwnerBoundHandoffEnabled && UserDefaults.standard.bool(forKey:"experimentalAudioNativeAttachment")
+        #else
+        return false
+        #endif
+    }
+
     /// Stronger *current-URL* evidence before choosing a synchronous audio-files open.
     /// Use one comparable bounded prefix for every candidate in this exact declared
     /// audio group; otherwise keep the legacy one-byte probe for the entire group.
@@ -50,6 +77,36 @@ nonisolated enum MPVAudioStartupPrecheck {
         private var first: [URL: ContinuousClock.Instant] = [:]
         private var complete: [URL: ContinuousClock.Instant] = [:]
         private var unavailable = Set<URL>()
+        let retainsVerifiedPrefix:Bool
+        private var retainedPrefix:SharedBoundedPrefixProbe.VerifiedPayload?
+        private var retentionFrozen=false
+        init(retainsVerifiedPrefix:Bool=false) {self.retainsVerifiedPrefix=retainsVerifiedPrefix}
+
+        /// One attempt-local slot, never retain multiple candidate payloads.
+        func retentionCallback(for eligible:Set<URL>)->(@Sendable(SharedBoundedPrefixProbe.VerifiedPayload)->Void)? {
+            guard retainsVerifiedPrefix else{return nil}
+            return { [weak self] payload in
+                guard eligible.contains(where:{$0.absoluteString==payload.source.absoluteString}),
+                      !Task.isCancelled,let self else{return}
+                self.lock.withLock {
+                    guard !self.retentionFrozen,self.retainedPrefix==nil,!self.unavailable.contains(payload.source) else{return}
+                    self.retainedPrefix=payload
+                }
+            }
+        }
+
+        /// Freeze before returning the current winner. Late backup completions
+        /// cannot refill the slot or transfer bytes from another representation.
+        func takeVerifiedPrefix(winner:String?,scopeIsCurrent:Bool)->SharedBoundedPrefixProbe.VerifiedPayload? {
+            lock.withLock {
+                retentionFrozen=true
+                defer{retainedPrefix=nil}
+                guard scopeIsCurrent,let payload=retainedPrefix,payload.isFresh,
+                    winner==payload.source.absoluteString,!unavailable.contains(payload.source),
+                    complete[payload.source] != nil else{return nil}
+                return payload
+            }
+        }
         func record(_ url: URL, at: ContinuousClock.Instant = ContinuousClock.now) {
             guard !Task.isCancelled else { return }
             lock.withLock { if !unavailable.contains(url), first[url] == nil { first[url] = at } }
@@ -59,6 +116,7 @@ nonisolated enum MPVAudioStartupPrecheck {
                 switch disposition {
                 case .transportFailure, .httpFailure:
                     unavailable.insert(url); first.removeValue(forKey: url); complete.removeValue(forKey: url)
+                    if retainedPrefix?.source==url{retainedPrefix=nil}
                 case .playable:
                     if !unavailable.contains(url), complete[url] == nil { complete[url] = at }
                 case .unconfirmed: break
@@ -291,6 +349,7 @@ nonisolated enum MPVAudioStartupPrecheck {
         var confirmedFailedURLs: Set<URL> = []
         var confirmedRedirectFailures: Set<URL> = []
         var unconfirmedProbeURLs: Set<URL> = []
+        var verifiedWinner:HLSVerifiedStartupPrefix.MacWinnerLease? = nil
 
         init(
             audioFiles: [String],
@@ -832,6 +891,7 @@ nonisolated enum MPVAudioStartupPrecheck {
         scopeValidator: (@Sendable () -> Bool)? = nil,
         onSessionRelease: (@Sendable () -> Void)? = nil,
         excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
+        verifiedWinnerOrigin:HLSVerifiedStartupPrefix.MacWinnerOrigin?=nil,
         probe: @escaping @Sendable (URL) async -> ProbeDisposition,
         onTransportFailure: (@Sendable (String, String) -> Void)? = nil
     ) async -> Outcome {
@@ -919,6 +979,17 @@ nonisolated enum MPVAudioStartupPrecheck {
             outcome.confirmedFailedURLs=Set(evidence.0.map{runnableURLs[$0]})
             outcome.confirmedRedirectFailures=Set(evidence.1.map{runnableURLs[$0]})
             outcome.unconfirmedProbeURLs=Set(evidence.2.map{runnableURLs[$0]})
+        }
+        if let firstByteEvidence,firstByteEvidence.retainsVerifiedPrefix {
+            let winner=outcome.deferredInitialPrimary ?? outcome.audioFiles.first
+            let payload=firstByteEvidence.takeVerifiedPrefix(winner:winner,
+                scopeIsCurrent:!Task.isCancelled && scopeValidator?()==true && verifiedWinnerOrigin != nil &&
+                    !outcome.allConfirmedUnavailable && outcome.deferredInitialPrimary==winner &&
+                    outcome.lastFailureReason != "initializerUnconfirmedLegacySync" &&
+                    winner.flatMap(URL.init(string:)).map({!outcome.confirmedFailedURLs.contains($0)})==true)
+            if let payload,let origin=verifiedWinnerOrigin {
+                outcome.verifiedWinner = .init(origin:origin,payload:payload)
+            }
         }
         return outcome
     }

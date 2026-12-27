@@ -8,6 +8,19 @@ nonisolated enum MacMPVSnapshotPolicy {
     }
 }
 
+/// The original experiment owns one startup budget and one exact video.
+nonisolated enum MacExperimentalAudioRecoveryPolicy {
+    enum FailureOrigin:Equatable,Sendable { case localAudio, unclassified }
+    static func permitsSubmission(now:DispatchTime,deadline:DispatchTime?,authorized:Bool)->Bool {
+        authorized && (deadline.map{now<$0} ?? true)
+    }
+    static func permitsRebuild(origin:FailureOrigin,fileLoaded:Bool,pathMatches:Bool,
+        healthyVideo:Bool,ended:Bool,authorized:Bool,now:DispatchTime,deadline:DispatchTime)->Bool {
+        origin == .localAudio && fileLoaded && pathMatches && healthyVideo && !ended &&
+            permitsSubmission(now:now,deadline:deadline,authorized:authorized)
+    }
+}
+
 nonisolated enum MacMPVStartupOptions {
     static func shaderCacheDirectory(fileManager: FileManager = .default) -> URL? {
         guard let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
@@ -151,7 +164,7 @@ nonisolated enum MacMPVRecoveryPolicy {
 /// Queue-bound, privacy-safe native evidence. Candidate addresses are only used
 /// for an exact in-memory index and never appear in the serialized event.
 nonisolated struct MacNativeAudioEvidence: Sendable {
-    enum Phase:String,Sendable {case syncLoadSubmitted,loadfileSubmitted,fileLoaded,attachSubmitted,abortRequested,commandReply,verifiedReady,retryDecision,retirementCompleted}
+    enum Phase:String,Sendable {case syncLoadSubmitted,loadfileSubmitted,fileLoaded,attachSubmitted,abortRequested,commandReply,verifiedReady,retryDecision,retirementCompleted,experimentalLocalSubmitted,experimentalLocalReply,experimentalLocalRetirement,experimentalLocalVerified}
     let phase:Phase
     let audioRound:Int
     let candidateIndex:Int?
@@ -238,7 +251,25 @@ import Libmpv
 /// A single serial queue per window ensures the prior handle releases its surface before a new
 /// handle touches that surface. The production route owner supplies validated URLs/headers.
 nonisolated final class MacMPVBackend: @unchecked Sendable {
-    enum Update: Sendable { case loaded(MacNativeStartupMilestones?), restart(MacNativeStartupMilestones?), advancing, qualifiedVideoAdvancing, ended, closed, audioExhausted(SharedAudioAttemptReceipt,UUID?), failed(Int32, HLSBridgeFailureReason), audioReady(String, URL?), audioTrying(String,URL?), audioFailed(String,String) }
+    /// One exact ready-only local attachment (not another player). Its lease and
+    /// route stay alive until the owned native handle is actually retired.
+    struct ExperimentalAudioAttachment:Sendable {
+        let token:URL
+        let raw:URL
+        let owner:MPVAudioRelayBindingExperiment.Owner
+        let lease:HLSVerifiedStartupPrefix.MacWinnerLease
+        let relay:MPVStableVideoRangeRelay
+        let authorization:@Sendable ()->Bool
+        func discard(){lease.discard();relay.discardExperimentalAudioRoute(for:owner)}
+    }
+    struct ExperimentalRawRestart:Sendable {
+        let raw:URL
+        let receipt:SharedAudioAttemptReceipt
+        let lease:MPVAudioStartupPrecheck.BackupProbeLease?
+        let deadline:DispatchTime
+    }
+    enum Update: Sendable { case loaded(MacNativeStartupMilestones?), restart(MacNativeStartupMilestones?), advancing, qualifiedVideoAdvancing, ended, closed, audioExhausted(SharedAudioAttemptReceipt,UUID?), failed(Int32, HLSBridgeFailureReason), audioReady(String, URL?), audioTrying(String,URL?), audioFailed(String,String),
+        experimentalAudioRetired(ExperimentalRawRestart),experimentalAudioUnavailable }
     typealias Handler = @Sendable (UUID,Update) -> Void
     typealias StartupTimingObserver = @Sendable (UUID,StartupTiming) -> Void
     typealias AudioEvidenceObserver = @Sendable (UUID,MacNativeAudioEvidence) -> Void
@@ -272,6 +303,17 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     private var handler:Handler?
     private var loadDeadline:DispatchWorkItem?
     private var audioStartup = SharedAudioStartupState()
+    private var experimentalAudioAttachment:ExperimentalAudioAttachment?
+    // Queue-owned originating owner fence. Retain through local retirement and
+    // raw fallback; clear only on exact raw readiness or native destruction.
+    private var experimentalStartupAuthorization:(@Sendable ()->Bool)?
+    private var experimentalStartupFenced:Bool { experimentalStartupAuthorization != nil }
+    private func permitsExperimentalStartup()->Bool {
+        guard let authorization=experimentalStartupAuthorization else{return true}
+        let authorized=authorization()
+        return MacExperimentalAudioRecoveryPolicy.permitsSubmission(now:.now(),
+            deadline:audioStartup.experimentalOriginalDeadline,authorized:authorized)
+    }
     private var audioEvidenceObserver:AudioEvidenceObserver?
     private var audioEvidenceCandidates:[URL]=[]
     private var audioEvidenceRound=0
@@ -390,14 +432,24 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             queue.async{orphan.dispose()}
         }
     }
-    func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, deferredInitialPrimary:URL? = nil, backupProbeLease lease:MPVAudioStartupPrecheck.BackupProbeLease? = nil, outerAudioBudgetSeconds:TimeInterval = 6.7, declaredAudio:[URL] = [], audioAttemptReceipt:SharedAudioAttemptReceipt?=nil, allowsRetainedCompatibility:Bool=false, directVideoEvidenceEligible:Bool=false, resumeTime:Double=0, paused:Bool=false, restoreControls:(rate:Double,volume:Double)?=nil, forceHardwareDecode:Bool=true, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, drawableSize:CGSize?, generation:UUID, observeStartupVideo:Bool=false, onStartupTiming:StartupTimingObserver?=nil, onAudioEvidence:AudioEvidenceObserver?=nil, callback:@escaping Handler){
+    func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, deferredInitialPrimary:URL? = nil, backupProbeLease lease:MPVAudioStartupPrecheck.BackupProbeLease? = nil, outerAudioBudgetSeconds:TimeInterval = 6.7, declaredAudio:[URL] = [], audioAttemptReceipt:SharedAudioAttemptReceipt?=nil, allowsRetainedCompatibility:Bool=false, directVideoEvidenceEligible:Bool=false, resumeTime:Double=0, paused:Bool=false, restoreControls:(rate:Double,volume:Double)?=nil, forceHardwareDecode:Bool=true, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, drawableSize:CGSize?, generation:UUID, observeStartupVideo:Bool=false, onStartupTiming:StartupTimingObserver?=nil, onAudioEvidence:AudioEvidenceObserver?=nil,experimentalAudio:ExperimentalAudioAttachment?=nil,
+        absoluteAudioDeadline:DispatchTime?=nil,rawRebuildAuthorization:(@Sendable ()->Bool)?=nil,
+        callback:@escaping Handler){
         let box=SurfaceBox(layer)
         queue.async {[self,box] in
+            if let absoluteAudioDeadline {
+                guard handle==nil,rawRebuildAuthorization?()==true,DispatchTime.now()<absoluteAudioDeadline else {
+                    lease?.dispose();experimentalAudio?.discard();callback(generation,.experimentalAudioUnavailable);return
+                }
+            }
+            var ownsExperimental=false
+            defer{if !ownsExperimental{experimentalAudio?.discard()}}
             var timing=onStartupTiming.map{_ in StartupTiming(queueEnteredAt:CACurrentMediaTime())}
             defer {if let timing{onStartupTiming?(generation,timing)}}
             destroy()
             timing?.priorDestroyDoneAt=CACurrentMediaTime()
             self.generation=generation;self.handler=callback;self.observesStartupVideo=observeStartupVideo
+            self.experimentalStartupAuthorization=rawRebuildAuthorization ?? experimentalAudio?.authorization
             nativeStartupMilestones=onStartupTiming != nil ? MacNativeStartupMilestones():nil
             self.allowsRetainedCompatibility=allowsRetainedCompatibility
             self.drawableSize = drawableSize
@@ -407,21 +459,30 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             let ownedLoopback=relay?.authorizesLocalPlaybackURL(url)==true
             guard SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url),
                   isLocal || ((ownedLoopback || BiliDeclaredMediaPolicy.acceptsRelay(url)) && FileManager.default.isReadableFile(atPath:"/etc/ssl/cert.pem"))
-            else {lease?.dispose();callback(generation,.failed(-1,MacMPVRecoveryPolicy.classifyFailure(code:-1,message:"invalidMediaPolicy",hasFileLoaded:false,didReportFirstFrame:false)));return}
+            else {lease?.dispose();fail(-1,message:"invalidMediaPolicy");return}
             let proposed=[audioURL,deferredInitialPrimary].compactMap{$0}+(fallbackAudio ?? [])
-            guard proposed.allSatisfy({!isLocal && BiliDeclaredMediaPolicy.acceptsRelay($0) && declaredAudio.contains($0) && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0)}),(fallbackAudio==nil && deferredInitialPrimary==nil) || !proposed.isEmpty else{lease?.dispose();callback(generation,.failed(-1,MacMPVRecoveryPolicy.classifyFailure(code:-1,message:"invalidAudioPolicy",hasFileLoaded:false,didReportFirstFrame:false)));return}
+            guard proposed.allSatisfy({!isLocal && BiliDeclaredMediaPolicy.acceptsRelay($0) && declaredAudio.contains($0) && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0)}),(fallbackAudio==nil && deferredInitialPrimary==nil) || !proposed.isEmpty else{lease?.dispose();fail(-1,message:"invalidAudioPolicy");return}
             let hasDeferredPrimary=deferredInitialPrimary != nil
             self.backupProbeLease=lease
             audioStartup.begin(mediaURL:(fallbackAudio != nil || hasDeferredPrimary) ? (isLocal ? url.path:url.absoluteString):nil,
                                primary:audioURL?.absoluteString,deferred:deferredInitialPrimary?.absoluteString,
                                fallback:(fallbackAudio ?? []).map(\.absoluteString),outerBudget:outerAudioBudgetSeconds,
                                isPrimary:hasDeferredPrimary || audioURL != nil,receipt:audioAttemptReceipt)
+            if let absoluteAudioDeadline{audioStartup.constrainExperimentalRawRebuild(to:absoluteAudioDeadline)}
+            if let experiment=experimentalAudio,absoluteAudioDeadline==nil,
+               MPVAudioStartupPrecheck.experimentalNativeAudioAttachmentEnabled,hasDeferredPrimary,
+               deferredInitialPrimary==experiment.raw,experiment.owner.attempt == .desktop(generation),
+               experiment.owner.seekEpoch==0,relay===experiment.relay,
+               experiment.relay.authorizesExperimentalAudioURL(experiment.token,for:experiment.owner) {
+                self.experimentalAudioAttachment=experiment;ownsExperimental=true
+            }
             if audioStartup.active {audioEvidenceObserver=onAudioEvidence;beginAudioEvidence(declaredAudio)}
             pausedIntent=paused
             timing?.createBeginAt=CACurrentMediaTime()
             guard let mpv=mpv_create() else {
                 timing?.createDoneAt=CACurrentMediaTime()
-                callback(generation,.failed(-1,MacMPVRecoveryPolicy.classifyFailure(code:-1,message:"mpvCreateFailed",hasFileLoaded:false,didReportFirstFrame:false)));return
+                experimentalAudioAttachment?.discard();experimentalAudioAttachment=nil
+                fail(-1,message:"mpvCreateFailed");return
             }
             timing?.createDoneAt=CACurrentMediaTime()
             handle=mpv;self.surface=box
@@ -507,6 +568,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             }
             let arg=isLocal ? url.path : url.absoluteString
             if audioStartup.active{audioStartup.loadStart = .now()}
+            guard permitsExperimentalStartup() else {finishExperimentalAudioInconclusive();return}
             timing?.loadfileCallAt=CACurrentMediaTime()
             let rc=MPVSharedCommands.runCommand(mpv,["loadfile",arg,"replace"],asyncID:1)
             timing?.loadfileReturnAt=CACurrentMediaTime();timing?.loadfileRC=rc
@@ -522,10 +584,17 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             audioStartup.markInitialLoadSubmitted()
             let deadline=DispatchWorkItem{[weak self] in
                 guard let self,self.generation == generation,self.loadDeadline != nil else{return}
+                if absoluteAudioDeadline != nil {
+                    // The experimental raw rebuild cannot silently get the
+                    // normal additional 20s native-start timeout.
+                    let delivery=(self.generation,self.handler);self.destroy()
+                    if let id=delivery.0,let handler=delivery.1{handler(id,.experimentalAudioUnavailable)}
+                    return
+                }
                 if self.audioStartup.active,(self.audioStartup.deadline != nil || (self.startupFileLoaded && self.audioStartup.initialPending)){self.finishAudioExhausted(reason:"audioTimeout",hardDeadline:true)}
                 else {self.fail(-1)}
             }
-            loadDeadline=deadline;queue.asyncAfter(deadline:.now()+20,execute:deadline)
+            loadDeadline=deadline;queue.asyncAfter(deadline:min(.now()+20,absoluteAudioDeadline ?? .distantFuture),execute:deadline)
         }
     }
     func drawableSizeChanged(_ size: CGSize?, expected generation: UUID) {
@@ -612,8 +681,18 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             guard expected==nil || generation==expected,authorization?() ?? true else{return}
             if args.first=="seek",retainedAudioToken != nil {destroy();return}
             if args.first=="seek"{
+                if experimentalStartupFenced && audioStartup.active {finishExperimentalAudioInconclusive();return}
                 audioEvidenceSeekEpoch &+= 1;audioPendingEventTiming=nil
-                backupProbeLease?.dispose();backupProbeLease=nil;audioStartup.clearAbortIntent()
+                backupProbeLease?.dispose();backupProbeLease=nil
+                if let experiment=experimentalAudioAttachment {
+                    if audioStartup.acceptedExperimentalRelay != nil {
+                        guard experiment.relay.advanceExperimentalAudioSeek(for:experiment.owner,to:audioEvidenceSeekEpoch) else {
+                            finishExperimentalAudioInconclusive();return
+                        }
+                    }else if audioStartup.clearAbortIntent() == .rebuildInconclusive {
+                        finishExperimentalAudioInconclusive();return
+                    }else{experiment.discard();experimentalAudioAttachment=nil}
+                }else{audioStartup.clearAbortIntent()}
             }
             guard let handle else{return}
             // Same as iOS: a seek gates older speed commands without touching the audio route.
@@ -646,6 +725,11 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         }
     }
     private func replayFromBeginning(_ h:OpaquePointer){
+        if let experiment=experimentalAudioAttachment,audioStartup.acceptedExperimentalRelay != nil {
+            audioEvidenceSeekEpoch &+= 1
+            guard experiment.relay.advanceExperimentalAudioSeek(for:experiment.owner,to:audioEvidenceSeekEpoch)
+            else{finishExperimentalAudioInconclusive();return}
+        }
         MPVNativeSpeedABI.gate(h,generation:&speedGeneration)
         guard MPVSharedCommands.runCommand(h,["seek","0","absolute+exact"])>=0 else{return}
         if mpv_set_property_string(h,"pause","no")>=0 {pausedIntent=false}
@@ -724,6 +808,9 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         }
     }
     private func fail(_ code:Int32,message:String="",videoReceipt:MPVDirectVideoOpenReceipt?=nil){
+        if experimentalStartupFenced || audioStartup.experimentalRelayCommandID != nil || audioStartup.acceptedExperimentalRelay != nil {
+            finishExperimentalAudioInconclusive();return
+        }
         // A parked handle belongs to the outstanding compatibility owner.
         // If its video dies, reattach declines and the owner rebuilds once.
         if retainedAudioToken != nil {destroy();return}
@@ -746,8 +833,13 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     private func stringProperty(_ h:OpaquePointer,_ name:String)->String?{guard let p=mpv_get_property_string(h,name) else{return nil};defer{mpv_free(p)};return String(cString:p)}
     private func host(_ raw:String?)->String?{raw.flatMap{URL(string:$0)?.host?.lowercased()}}
     private func noteAudioFailure(_ raw:String?,reason:String){
-        guard let raw else{return}
+        guard permitsExperimentalStartup(),let raw else{return}
         guard failureURLs.insert(raw).inserted,let host=host(raw),let generation,let handler else{return};handler(generation,.audioFailed(host,reason))
+    }
+    private func hasHealthySelectedVideo(_ h:OpaquePointer)->Bool {
+        stringProperty(h,"current-tracks/video/selected")=="yes"
+            && (Int(stringProperty(h,"video-params/w") ?? "") ?? 0)>1
+            && (Int(stringProperty(h,"video-params/h") ?? "") ?? 0)>1
     }
     private func hasNoSelectedDecodedAudio(_ h:OpaquePointer)->Bool {
         var rate:Double=0
@@ -755,15 +847,16 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         return stringProperty(h,"current-tracks/audio/selected") != "yes" && !hasRate
     }
     private func finishAudioExhausted(reason:String,hardDeadline:Bool=false){
+        if experimentalStartupFenced || audioStartup.experimentalRelayCommandID != nil || audioStartup.acceptedExperimentalRelay != nil {
+            finishExperimentalAudioInconclusive();return
+        }
         if retainedAudioToken != nil {destroy();return}
         var receipt=audioStartup.attemptReceipt ?? SharedAudioAttemptReceipt(admitted:[])
         if let h=handle,reason != "endBeforeAudioReady",hasNoSelectedDecodedAudio(h),
             MacRetainedAudioCompatibilityPolicy.allows(ownerAllows:allowsRetainedCompatibility,hardDeadline:hardDeadline,
                 fileLoaded:startupFileLoaded,restarted:sawRestart,advanced:reportedAdvancing,
                 pathMatches:stringProperty(h,"path")==audioStartup.mediaURL,
-                healthyVideo:stringProperty(h,"current-tracks/video/selected")=="yes"
-                    && (Int(stringProperty(h,"video-params/w") ?? "") ?? 0)>1
-                    && (Int(stringProperty(h,"video-params/h") ?? "") ?? 0)>1,
+                healthyVideo:hasHealthySelectedVideo(h),
                 pendingCommand:audioStartup.pendingCommand != nil,receiptExhausted:receipt.hasExhaustedEligible),
             let generation,let handler,mpv_set_property_string(h,"pause","yes")>=0 {
             let token=UUID()
@@ -826,7 +919,121 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             self.scheduleAudioCheck()
         }
     }
+    /// Same native queue, synchronous handle destruction BEFORE exporting a
+    /// possible direct-only rebuild. No local failure enters CDN health or raw
+    /// terminal receipts, and no overlapping native handle survives.
+    private func finishExperimentalAudioInconclusive(origin:MacExperimentalAudioRecoveryPolicy.FailureOrigin = .unclassified){
+        let delivery=(generation,handler)
+        let context=experimentalAudioAttachment
+        let cap=audioStartup.experimentalOriginalDeadline
+        let receipt=audioStartup.attemptReceipt
+        let lease=backupProbeLease
+        let restart:ExperimentalRawRestart? = {
+            guard let context,let cap,let h=handle,let generation,
+                  context.owner.attempt == .desktop(generation),context.owner.seekEpoch==audioEvidenceSeekEpoch,
+                  MacExperimentalAudioRecoveryPolicy.permitsRebuild(origin:origin,fileLoaded:startupFileLoaded,
+                    pathMatches:stringProperty(h,"path")==audioStartup.mediaURL,
+                    healthyVideo:hasHealthySelectedVideo(h),
+                    ended:stringProperty(h,"eof-reached")=="yes",
+                    authorized:context.authorization() && permitsExperimentalStartup(),now:.now(),deadline:cap),
+                  let receipt,receipt.isValid,receipt.decodedURL==nil,
+                  receipt.nativeSubmittedURLs.isEmpty,context.lease.isLive,
+                  PlayURLMediaExpiration.isReusable(expirationDate:context.owner.reusableUntil),
+                  SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(context.raw)
+            else{return nil}
+            return .init(raw:context.raw,receipt:receipt,lease:lease,deadline:cap)
+        }()
+        if restart != nil{backupProbeLease=nil} // transfer, do not dispose in destroy()
+        destroy()
+        guard let id=delivery.0,let handler=delivery.1 else{restart?.lease?.dispose();return}
+        if let restart{handler(id,.experimentalAudioRetired(restart))}
+        else{handler(id,.experimentalAudioUnavailable)}
+    }
+
+    /// Source of typed local events: actual async submit return, exact command
+    /// reply, post-negative complete track-list, and exact selected/sample read.
+    private func applyExperimentalAudioEffect(_ effect:SharedAudioStartupState.RelayEffect,
+        h:OpaquePointer,experiment:ExperimentalAudioAttachment){
+        switch effect {
+        case .ignore:return
+        case .wait:scheduleAudioCheck()
+        case .submitLocal:return // only emitted/consumed by FILE_LOADED branch
+        case .abort(let id):mpv_abort_async_command(h,id);scheduleAudioCheck()
+        case .awaitExactNegativeRetirement(let id):
+            let complete=MPVSharedCommands.completeExternalAudioFilenamesForRetirement(h)
+            let next=audioStartup.reduceExperimentalRelay(.negativeRetirement(completeExternalAudioFilenames:complete),
+                id:id,now:.now(),current:experiment.owner,mediaMatches:stringProperty(h,"path")==audioStartup.mediaURL)
+            applyExperimentalAudioEffect(next,h:h,experiment:experiment)
+        case .submitOriginalDirect(let raw,let id):
+            guard experiment.authorization(),permitsExperimentalStartup(),
+                  startupFileLoaded,stringProperty(h,"path")==audioStartup.mediaURL,
+                  hasHealthySelectedVideo(h),stringProperty(h,"eof-reached") != "yes" else {
+                finishExperimentalAudioInconclusive();return
+            }
+            emitAudioEvidence(.experimentalLocalRetirement,raw:raw)
+            // Inventory or not-enqueued proof authorizes this exact direct
+            // command; cancel the old audio-only route before issuing it.
+            experiment.discard();experimentalAudioAttachment=nil
+            submitDeferredRaw(h,raw:raw,id:id)
+        case .ready(let raw):
+            guard experiment.relay.markExperimentalAudioAccepted(for:experiment.owner) else {
+                finishExperimentalAudioInconclusive();return
+            }
+            emitAudioEvidence(.experimentalLocalVerified,raw:raw) // logical decoded upstream, never local host
+            audioTimer?.cancel();audioTimer=nil;backupProbeLease?.dispose();backupProbeLease=nil
+            if let host=host(raw),let generation,let handler{handler(generation,.audioReady(host,URL(string:raw)))}
+            _=mpv_set_property_string(h,"pause",pausedIntent ? "yes":"no");reportReadyIfPossible(h)
+            scheduleSurfaceResize()
+        case .rebuildInconclusive:finishExperimentalAudioInconclusive(origin:.localAudio)
+        }
+    }
+
+    /// Existing deferred raw attach path, shared by normal playback and a
+    /// single proven local-retirement direct retry. No timing policy change.
+    private func submitDeferredRaw(_ h:OpaquePointer,raw:String,id:UInt64){
+        guard permitsExperimentalStartup() else {finishExperimentalAudioInconclusive();return}
+        let rc=MPVSharedCommands.runCommand(h,["audio-add",raw,"select"],asyncID:id)
+        emitAudioEvidence(.attachSubmitted,raw:raw,id:id,rc:rc)
+        let receipt=audioStartup.reduce(.deferredSubmit(id:id,status:rc,now:.now(),
+            verifiedBackup:rc<0 ? backupProbeLease?.verifiedBackupIfCurrent():nil))
+        if rc<0{
+            applyAudioReceipt(receipt)
+            checkAudio(h);if handle==nil{return}
+            if audioStartup.active{scheduleAudioCheck()}
+        }else{
+            let epoch=generation,lease=backupProbeLease
+            queue.asyncAfter(deadline:.now()+MPVAudioRecoveryTiming.attachCommandTimeout){[weak self] in
+                guard let self,self.generation==epoch,self.audioStartup.awaitingInitial(id),let h=self.handle else{return}
+                guard case .abort=self.audioStartup.reduce(.initialTimeout(id:id,now:.now(),
+                    verifiedBackup:lease?.verifiedBackupIfCurrent())) else{return}
+                self.emitAudioEvidence(.abortRequested,raw:self.audioStartup.expectedURL,id:id,abort:true)
+                mpv_abort_async_command(h,id)
+                self.scheduleAudioCheck()
+            }
+            if audioStartup.experimentalOriginalDeadline != nil {scheduleAudioCheck()}
+        }
+    }
+
     private func checkAudio(_ h:OpaquePointer){
+        if audioStartup.active,!permitsExperimentalStartup(){finishExperimentalAudioInconclusive();return}
+        if let id=audioStartup.experimentalRelayCommandID {
+            guard let experiment=experimentalAudioAttachment else{finishExperimentalAudioInconclusive();return}
+            let now=DispatchTime.now()
+            let matches=stringProperty(h,"path")==audioStartup.mediaURL
+            let effect:SharedAudioStartupState.RelayEffect
+            if !matches || audioStartup.experimentalOriginalDeadline.map({now >= $0})==true {
+                effect=audioStartup.reduceExperimentalRelay(.timeout,id:id,now:now,current:experiment.owner,mediaMatches:matches)
+            } else if audioStartup.pendingCommand != nil {
+                scheduleAudioCheck();return
+            } else {
+                let observed=MPVSharedCommands.externalAudioReadinessSnapshot(h,expected:experiment.token.absoluteString)
+                effect=audioStartup.reduceExperimentalRelay(.readiness(observedFilename:observed.filename,selected:observed.selected,
+                    sampleRate:observed.sampleRate),id:id,now:now,current:experiment.owner,mediaMatches:matches,
+                    matchesCurrentToken:{url,owner in experiment.relay.matchesCurrentExperimentalAudioURL(url,for:owner)})
+            }
+            applyExperimentalAudioEffect(effect,h:h,experiment:experiment)
+            return
+        }
         let now=DispatchTime.now()
         guard retainedAudioToken==nil,let deadline=audioStartup.deadline,audioStartup.active else { return }
         let mediaMatches=now<deadline && audioStartup.canInspect && stringProperty(h,"path")==audioStartup.mediaURL
@@ -854,8 +1061,10 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         audioStartup.promoteVerifiedBackupAfterFailure(backupProbeLease?.verifiedBackupIfCurrent(),failedURL:failedURL)
         var candidates=audioStartup.remaining, nextID=audioStartup.nextCommandID
         let firstCandidate=candidates.first
-        let attachment=MPVSharedCommands.attachNextAudio(h,candidates:&candidates,nextID:&nextID,onSubmit:{url,id,rc in self.emitAudioEvidence(.attachSubmitted,raw:url,id:id,rc:rc)},onSubmitFailure:{url,rc in noteAudioFailure(url,reason:"err=\(rc)")})
+        let attachment=MPVSharedCommands.attachNextAudio(h,candidates:&candidates,nextID:&nextID,
+            canSubmit:experimentalStartupFenced ? {self.permitsExperimentalStartup()} : nil,onSubmit:{url,id,rc in self.emitAudioEvidence(.attachSubmitted,raw:url,id:id,rc:rc)},onSubmitFailure:{url,rc in noteAudioFailure(url,reason:"err=\(rc)")})
         audioStartup.commitBackup(remaining:candidates,nextID:nextID,attachedURL:attachment?.url,command:attachment?.id)
+        guard permitsExperimentalStartup() else{finishExperimentalAudioInconclusive();return}
         if let next=attachment {
             if !SharedAudioStartupState.keepsBackupProbeAfterAttach(failedURL:failedURL,firstCandidate:firstCandidate,attachedURL:next.url) {
                 backupProbeLease?.dispose();backupProbeLease=nil
@@ -936,6 +1145,15 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 if event.reply_userdata==1,event.error<0{fail(event.error);return}
                 let id=event.reply_userdata
                 if audioStartup.owns(id) {
+                    guard permitsExperimentalStartup() else{finishExperimentalAudioInconclusive();return}
+                    if audioStartup.experimentalRelayCommandID==id,let experiment=experimentalAudioAttachment {
+                        emitAudioEvidence(.experimentalLocalReply,raw:experiment.raw.absoluteString,id:id,rc:event.error)
+                        let effect=audioStartup.reduceExperimentalRelay(.commandReply(status:event.error),id:id,
+                            now:.now(),current:experiment.owner,mediaMatches:stringProperty(h,"path")==audioStartup.mediaURL)
+                        applyExperimentalAudioEffect(effect,h:h,experiment:experiment)
+                        if handle==nil{return}
+                        continue
+                    }
                     emitAudioEvidence(.commandReply,raw:audioStartup.expectedURL,id:id,rc:event.error,abort:audioStartup.abortWasRequested(for:id))
                     audioPendingEventTiming=nil
                     let backup=event.error<0 && audioStartup.awaitingInitial(id) ? backupProbeLease?.verifiedBackupIfCurrent():nil
@@ -973,25 +1191,38 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 let effect=audioStartup.reduce(.fileLoaded(selected:audioStartup.needsFileLoadedSelection && stringProperty(h,"current-tracks/audio/selected")=="yes",now:.now()))
                 switch effect {
                 case .attachDeferred(let primary):
-                    let id=audioStartup.nextCommand()
-                    let rc=MPVSharedCommands.runCommand(h,["audio-add",primary,"select"],asyncID:id)
-                    emitAudioEvidence(.attachSubmitted,raw:primary,id:id,rc:rc)
-                    let receipt=audioStartup.reduce(.deferredSubmit(id:id,status:rc,now:.now(),
-                        verifiedBackup:rc<0 ? backupProbeLease?.verifiedBackupIfCurrent():nil))
-                    if rc<0{
-                        applyAudioReceipt(receipt)
-                        checkAudio(h);if handle==nil{return}
-                        if audioStartup.active{scheduleAudioCheck()}
-                    }else{
-                        let epoch=generation,lease=backupProbeLease
-                        queue.asyncAfter(deadline:.now()+MPVAudioRecoveryTiming.attachCommandTimeout){[weak self] in
-                            guard let self,self.generation==epoch,self.audioStartup.awaitingInitial(id),let h=self.handle else{return}
-                            guard case .abort=self.audioStartup.reduce(.initialTimeout(id:id,now:.now(),
-                                verifiedBackup:lease?.verifiedBackupIfCurrent())) else{return}
-                            self.emitAudioEvidence(.abortRequested,raw:self.audioStartup.expectedURL,id:id,abort:true)
-                            mpv_abort_async_command(h,id)
-                            self.scheduleAudioCheck()
+                    guard permitsExperimentalStartup() else{finishExperimentalAudioInconclusive();return}
+                    if let experiment=experimentalAudioAttachment,
+                       experiment.raw.absoluteString==primary,
+                       let nativeID=generation,experiment.owner.attempt == .desktop(nativeID),
+                       experiment.owner.seekEpoch==audioEvidenceSeekEpoch,
+                       case .submitLocal(let token,let id)=audioStartup.beginExperimentalRelay(owner:experiment.owner,
+                        current:experiment.owner,token:experiment.token,now:.now(),
+                        enabled:MPVAudioStartupPrecheck.experimentalNativeAudioAttachmentEnabled,
+                        authorizesAudioToken:{url,owner in experiment.relay.authorizesExperimentalAudioURL(url,for:owner)}) {
+                        guard permitsExperimentalStartup() else{finishExperimentalAudioInconclusive();return}
+                        armExperimentalStartupDeadline()
+                        let rc=MPVSharedCommands.runCommand(h,["audio-add",token.absoluteString,"select"],asyncID:id)
+                        emitAudioEvidence(.experimentalLocalSubmitted,raw:primary,id:id,rc:rc)
+                        let effect=audioStartup.reduceExperimentalRelay(.submit(status:rc),id:id,now:.now(),
+                            current:experiment.owner,mediaMatches:stringProperty(h,"path")==audioStartup.mediaURL)
+                        applyExperimentalAudioEffect(effect,h:h,experiment:experiment)
+                        if handle==nil{return}
+                        if rc>=0{
+                            let nativeID=generation
+                            queue.asyncAfter(deadline:.now()+MPVAudioRecoveryTiming.attachCommandTimeout){[weak self] in
+                                guard let self,self.generation==nativeID,self.audioStartup.experimentalRelayCommandID==id,
+                                    self.audioStartup.pendingCommand==id,let h=self.handle,
+                                    let current=self.experimentalAudioAttachment else{return}
+                                let next=self.audioStartup.reduceExperimentalRelay(.timeout,id:id,now:.now(),
+                                    current:current.owner,mediaMatches:self.stringProperty(h,"path")==self.audioStartup.mediaURL)
+                                self.applyExperimentalAudioEffect(next,h:h,experiment:current)
+                            }
                         }
+                    }else{
+                        experimentalAudioAttachment?.discard();experimentalAudioAttachment=nil
+                        submitDeferredRaw(h,raw:primary,id:audioStartup.nextCommand())
+                        if handle==nil{return}
                     }
                 case .armDeadline:
                     checkAudio(h);if handle==nil{return}
@@ -1047,6 +1278,9 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             }else if event.event_id==MPV_EVENT_END_FILE{
                 let e=event.data?.assumingMemoryBound(to:mpv_event_end_file.self).pointee
                 if let e,e.reason==MPV_END_FILE_REASON_ERROR{
+                    if audioStartup.experimentalRelayCommandID != nil || audioStartup.acceptedExperimentalRelay != nil {
+                        finishExperimentalAudioInconclusive();return
+                    }
                     let receipt=generation.flatMap { owner in
                         MPVDirectVideoOpenReceipt.make(candidate:directVideoOnlyOpenCandidate,
                             attempt:.desktop(owner),expectedEntryID:directVideoOnlyOpenEntryID,
@@ -1061,8 +1295,22 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             }else if event.event_id==MPV_EVENT_SHUTDOWN{fail(-1,message:"mpvShutdown");return}
         }
     }
+    /// Replace the original load watchdog as soon as an actual local trial
+    /// spends its one deadline. Even audio readiness without video restart
+    /// cannot reopen the ordinary 20-second recovery budget.
+    private func armExperimentalStartupDeadline(){
+        guard let deadline=audioStartup.experimentalOriginalDeadline,let id=generation else{return}
+        loadDeadline?.cancel()
+        let work=DispatchWorkItem{[weak self] in
+            guard let self,self.generation==id,self.loadDeadline != nil,
+                  self.experimentalStartupFenced,!self.reportedAdvancing else{return}
+            self.finishExperimentalAudioInconclusive()
+        }
+        loadDeadline=work;queue.asyncAfter(deadline:deadline,execute:work)
+    }
     private func reportReadyIfPossible(_ h:OpaquePointer){
-        guard sawRestart,!reportedAdvancing,!audioStartup.active else{return}
+        guard sawRestart,!reportedAdvancing,!audioStartup.active,permitsExperimentalStartup() else{return}
+        experimentalStartupAuthorization=nil
         reportedAdvancing=true;loadDeadline?.cancel();loadDeadline=nil
         if let generation,let handler{handler(generation,.advancing)}
     }
@@ -1078,6 +1326,8 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         loadDeadline?.cancel();loadDeadline=nil;audioTimer?.cancel();audioTimer=nil
         if let handle,let pendingAudio=audioStartup.pendingCommand{mpv_abort_async_command(handle,pendingAudio)}
         backupProbeLease?.dispose();backupProbeLease=nil
+        experimentalAudioAttachment?.discard();experimentalAudioAttachment=nil
+        experimentalStartupAuthorization=nil
         directVideoOnlyOpenCandidate=nil;directVideoOnlyOpenEntryID=nil
         audioPendingEventTiming=nil;audioEvidenceSeekEpoch=0
         generation=nil;handler=nil;audioEvidenceObserver=nil;audioEvidenceCandidates=[];audioEvidenceRound=0;audioEvidenceStart=nil;audioEvidenceCommand=nil;retainedAudioToken=nil;allowsRetainedCompatibility=false;audioStartup.reset();sawRestart=false;reportedAdvancing=false;observesStartupVideo=false;startupFileLoaded=false;startupVideoQualification=StartupDrawableQualification();pausedIntent=false;completionDelivered=false;failureURLs=[]

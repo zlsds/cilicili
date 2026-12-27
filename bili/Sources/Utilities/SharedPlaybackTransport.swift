@@ -528,8 +528,58 @@ nonisolated enum SharedBoundedPrefixProbe {
         return count==expected ? count:0
     }
 
+    /// Experimental only: bytes obtained by this exact bounded request's
+    /// strict 206 response and natural EOF. No transport/owner is implied.
+    struct VerifiedPayload:Sendable,CustomStringConvertible,CustomDebugStringConvertible {
+        let source:URL
+        let totalLength:Int64
+        let strongETag:String
+        let bytes:Data
+        let verifiedAt:ContinuousClock.Instant
+        fileprivate init(source:URL,totalLength:Int64,strongETag:String,bytes:Data) {
+            self.source=source;self.totalLength=totalLength;self.strongETag=strongETag;self.bytes=bytes
+            verifiedAt=ContinuousClock.now
+        }
+        var isFresh:Bool {ContinuousClock.now < verifiedAt.advanced(by:.seconds(1))}
+        var description:String {"VerifiedAudioPrefix(bytes=\(bytes.count))"}
+        var debugDescription:String {description}
+    }
+
+    /// No extra request. Missing representation proof leaves the existing probe
+    /// result valid for reachability, but MUST NOT produce reusable bytes.
+    static func captureStrictPayload<S:AsyncSequence>(_ bytes:S,request:URLRequest,response:HTTPURLResponse,
+        limit:Int,onVerifiedFirstByte:(@Sendable()->Void)?=nil) async throws -> (count:Int,payload:VerifiedPayload?) where S.Element==UInt8 {
+        guard let expected=expectedPrefixByteCount(response,limit:limit,requireExactPrefix:true) else{return(0,nil)}
+        let range=HTTPByteRange(start:0,endInclusive:Int64(expected)-1)
+        guard expected>1,expected<=MPVAudioStartupPrecheck.maxInitializationProbeBytes,
+            let url=request.url,response.url?.absoluteString==url.absoluteString,
+            BiliDeclaredMediaPolicy.acceptsRelay(url),SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url),
+            request.httpMethod=="GET",!request.httpShouldHandleCookies,request.httpBody==nil,request.httpBodyStream==nil,
+            request.value(forHTTPHeaderField:"Cookie")==nil,
+            request.value(forHTTPHeaderField:"Authorization")==nil,
+            request.value(forHTTPHeaderField:"Proxy-Authorization")==nil,
+            request.value(forHTTPHeaderField:"If-Range")==nil,
+            request.value(forHTTPHeaderField:"Accept-Encoding")=="identity",
+            request.value(forHTTPHeaderField:"Range")=="bytes=0-\(range.endInclusive)",
+            let headers=try? HLSRemoteObjectIdentityValidator.validateStrict(response,requestedRange:range,
+                expectedTotalLength:nil,expectedStrongETag:nil,requireStrongETag:true),
+            let total=headers.totalLength,total>Int64(expected),let etag=headers.strongETag
+        else{return(try await countPrefix(bytes,expected:expected,requireExactPrefix:true,onVerifiedFirstByte:onVerifiedFirstByte),nil)}
+        var retained=Data()
+        retained.reserveCapacity(expected)
+        try Task.checkCancellation()
+        for try await byte in bytes {
+            guard retained.count<expected else{try Task.checkCancellation();return(0,nil)}
+            retained.append(byte)
+            if retained.count==1 {try Task.checkCancellation();onVerifiedFirstByte?()}
+        }
+        try Task.checkCancellation()
+        guard retained.count==expected else{return(0,nil)}
+        return(expected,VerifiedPayload(source:url,totalLength:total,strongETag:etag,bytes:retained))
+    }
+
     static func read(_ request:URLRequest,limit:Int,smallBareHostLimit:Int=0,requireExactPrefix:Bool=false,onVerifiedFirstByte:(@Sendable()->Void)?=nil,
-        taskDelegate:(any URLSessionTaskDelegate)?=nil,session:URLSession) async throws -> (response:HTTPURLResponse,count:Int){
+        onVerifiedPayload:(@Sendable(VerifiedPayload)->Void)?=nil,taskDelegate:(any URLSessionTaskDelegate)?=nil,session:URLSession) async throws -> (response:HTTPURLResponse,count:Int){
         try Task.checkCancellation()
         let (bytes,response)=try await session.bytes(for:request,delegate:taskDelegate)
         let task=bytes.task
@@ -537,7 +587,14 @@ nonisolated enum SharedBoundedPrefixProbe {
         guard let http=response as? HTTPURLResponse else{throw URLError(.badServerResponse)}
         guard let expected=expectedPrefixByteCount(http,limit:limit,smallBareHostLimit:smallBareHostLimit,requireExactPrefix:requireExactPrefix) else{return (http,0)}
         return try await withTaskCancellationHandler {
-            (http,try await countPrefix(bytes,expected:expected,requireExactPrefix:requireExactPrefix,onVerifiedFirstByte:onVerifiedFirstByte))
+            if requireExactPrefix,let onVerifiedPayload {
+                let captured=try await captureStrictPayload(bytes,request:request,response:http,limit:limit,
+                    onVerifiedFirstByte:onVerifiedFirstByte)
+                try Task.checkCancellation()
+                if let payload=captured.payload {onVerifiedPayload(payload)}
+                return(http,captured.count)
+            }
+            return(http,try await countPrefix(bytes,expected:expected,requireExactPrefix:requireExactPrefix,onVerifiedFirstByte:onVerifiedFirstByte))
         } onCancel:{task.cancel()}
     }
 }

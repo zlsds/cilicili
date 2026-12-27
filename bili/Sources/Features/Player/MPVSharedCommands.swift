@@ -447,8 +447,9 @@ nonisolated enum MPVSharedCommands {
 
     struct AudioAttachment {let url:String;let id:UInt64}
     /// One in-flight audio-add; consume only exact approved candidates. Shared by mobile and desktop.
-    static func attachNextAudio(_ mpv:OpaquePointer,candidates:inout [String],nextID:inout UInt64,onSubmit:((String,UInt64,Int32)->Void)?=nil,onSubmitFailure:(String,Int32)->Void)->AudioAttachment?{
+    static func attachNextAudio(_ mpv:OpaquePointer,candidates:inout [String],nextID:inout UInt64,canSubmit:(()->Bool)?=nil,onSubmit:((String,UInt64,Int32)->Void)?=nil,onSubmitFailure:(String,Int32)->Void)->AudioAttachment?{
         while !candidates.isEmpty{
+            guard canSubmit?() ?? true else{return nil}
             let candidate=candidates.removeFirst()
             if let url=URL(string:candidate),!SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url) {continue}
             nextID &+= 1;let id=nextID
@@ -467,16 +468,65 @@ nonisolated enum MPVSharedCommands {
         }
     }
 
-    static func externalAudioIsReady(_ handle:OpaquePointer, expected:String)->Bool {
+    struct ExternalAudioReadinessSnapshot {
+        let filename:String?
+        let selected:Bool
+        let sampleRate:Double?
+    }
+    /// Same lazy three reads as the existing gate; queue-owned only. A local
+    /// binding can consume this exact snapshot after its positive owned ACK.
+    static func externalAudioReadinessSnapshot(_ handle:OpaquePointer,expected:String)->ExternalAudioReadinessSnapshot {
         func string(_ key:String)->String? {
             guard let ptr=mpv_get_property_string(handle,key) else{return nil}
             defer{mpv_free(ptr)}
             return String(cString:ptr)
         }
+        let filename=string("current-tracks/audio/external-filename")
+        guard filename==expected else{return .init(filename:filename,selected:false,sampleRate:nil)}
+        let selected=string("current-tracks/audio/selected")=="yes"
+        guard selected else{return .init(filename:filename,selected:false,sampleRate:nil)}
         var samplerate:Double=0
-        return string("current-tracks/audio/external-filename")==expected &&
-               string("current-tracks/audio/selected")=="yes" &&
-               mpv_get_property(handle,"audio-params/samplerate",MPV_FORMAT_DOUBLE,&samplerate)>=0 && samplerate>0
+        let read=mpv_get_property(handle,"audio-params/samplerate",MPV_FORMAT_DOUBLE,&samplerate)>=0
+        return .init(filename:filename,selected:true,sampleRate:read ? samplerate:nil)
+    }
+    static func externalAudioIsReady(_ handle:OpaquePointer, expected:String)->Bool {
+        let snapshot=externalAudioReadinessSnapshot(handle,expected:expected)
+        return snapshot.filename==expected && snapshot.selected && (snapshot.sampleRate ?? 0)>0
+    }
+
+    /// C2 only, no default callsite. Complete track-list snapshot *after* the
+    /// exact negative audio-add ACK on the same native queue. A failed read,
+    /// malformed/unknown item, duplicate key or missing external filename is
+    /// inconclusive, never a fabricated empty list. No property polling.
+    static func completeExternalAudioFilenamesForRetirement(_ handle:OpaquePointer)->[String]? {
+        var root=mpv_node()
+        guard mpv_get_property(handle,"track-list",MPV_FORMAT_NODE,&root)>=0 else{return nil}
+        defer{mpv_free_node_contents(&root)}
+        guard root.format==MPV_FORMAT_NODE_ARRAY,let array=root.u.list?.pointee,
+              array.num>=0,array.num<=1024 else{return nil}
+        if array.num==0{return []}
+        guard let tracks=array.values else{return nil}
+        var filenames=[String]()
+        for index in 0..<Int(array.num) {
+            let entry=tracks[index]
+            guard entry.format==MPV_FORMAT_NODE_MAP,let map=entry.u.list?.pointee,
+                  map.num>0,map.num<=128,let keys=map.keys,let values=map.values else{return nil}
+            var fields=[String:mpv_node]()
+            for i in 0..<Int(map.num) {
+                guard let key=keys[i],let name=String(validatingCString:key),fields[name]==nil else{return nil}
+                fields[name]=values[i]
+            }
+            guard let type=fields["type"],type.format==MPV_FORMAT_STRING,
+                  let raw=type.u.string,let category=String(validatingCString:raw) else{return nil}
+            if category=="video" || category=="sub"{continue}
+            guard category=="audio",let external=fields["external"],external.format==MPV_FORMAT_FLAG else{return nil}
+            if let filename=fields["external-filename"] {
+                guard filename.format==MPV_FORMAT_STRING,let raw=filename.u.string,
+                      let text=String(validatingCString:raw),!text.isEmpty else{return nil}
+                filenames.append(text)
+            }else if external.u.flag != 0{return nil}
+        }
+        return filenames
     }
 
 }
