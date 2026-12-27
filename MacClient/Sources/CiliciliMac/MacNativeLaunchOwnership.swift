@@ -94,6 +94,13 @@ nonisolated struct MacNativeLaunchOwnership<Payload> {
 
 /// Exact value fence for an unsubmitted video listener; not an audio receipt.
 nonisolated enum MacPreNativeVideoRetentionPolicy {
+    static func sameAudioRound(_ retained:MacDeclaredPlaybackPlan,_ current:MacDeclaredPlaybackPlan,
+        bvid:String?,cid:Int?,now:Date=Date())->Bool {
+        retained.variant==current.variant &&
+        retained.audioCandidates.map(\.absoluteString)==current.audioCandidates.map(\.absoluteString) &&
+        retained.knownFailedAudioCandidates==current.knownFailedAudioCandidates &&
+        sameDeclaration(retained,current,bvid:bvid,cid:cid,now:now)
+    }
     static func sameDeclaration(_ old:MacDeclaredPlaybackPlan,_ next:MacDeclaredPlaybackPlan,
         bvid:String?,cid:Int?,now:Date=Date())->Bool {
         guard old.scope==next.scope,old.credentialVersion==next.credentialVersion,old.accountMID==next.accountMID,
