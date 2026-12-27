@@ -12,6 +12,9 @@ nonisolated struct VideoDetailStartupTransitionObservation {
     private var intent: StartupTapIntent?
     private var generation: UInt64?
     private var advancedInitialAppearance = false
+    private var boundCID: Int?
+    private var observedPositiveCID = false
+    enum Completion: Equatable { case measured(milliseconds: Double, cid: Int), unknownCID }
     var isPending: Bool { intent != nil }
     mutating func begin(intent: StartupTapIntent?, generation: UInt64) -> Bool {
         guard !started else { return false }
@@ -19,7 +22,22 @@ nonisolated struct VideoDetailStartupTransitionObservation {
         guard let intent else { return false }
         self.intent = intent
         self.generation = generation
+        boundCID = intent.cid.flatMap { $0 > 0 ? $0 : nil }
         return true
+    }
+    /// Freeze the first positive selection; even a provisional seed may not be
+    /// replaced and then attributed to the same transition. A nil-intent CID
+    /// additionally needs resolved detail evidence at completion.
+    mutating func observeCID(_ cid: Int?) {
+        guard intent != nil else { return }
+        guard let positiveCID = cid, positiveCID > 0 else {
+            if observedPositiveCID { cancel() }
+            return
+        }
+        observedPositiveCID = true
+        if let boundCID {
+            if positiveCID != boundCID { cancel() }
+        } else { boundCID = positiveCID }
     }
     /// viewDidAppear itself advances the existing lifecycle generation once.
     /// Only that exact initial appearance may extend the captured generation.
@@ -29,16 +47,25 @@ nonisolated struct VideoDetailStartupTransitionObservation {
         advancedInitialAppearance = true
         generation = new
     }
-    mutating func cancel() { started = true; intent = nil; generation = nil }
+    mutating func cancel() { started = true; intent = nil; generation = nil; boundCID = nil }
     mutating func finish(currentIntent: StartupTapIntent?, generation: UInt64, bvid: String, cid: Int?,
-        now: Double, isDestinationVisible: Bool, cancelled: Bool) -> Double?
+        authoritativeCID: Int? = nil, now: Double, isDestinationVisible: Bool, cancelled: Bool) -> Completion?
     {
         defer { cancel() }
         guard !cancelled, isDestinationVisible, let intent, intent == currentIntent,
-            self.generation == generation, intent.cid == nil || intent.cid == cid,
-            intent.matches(bvid: bvid, cid: cid, now: now)
-        else { return nil }
-        return (now - intent.at) * 1000
+            self.generation == generation, intent.matches(bvid: bvid, cid: cid, now: now),
+            cid == nil || boundCID == nil || boundCID == cid else { return nil }
+        guard let boundCID, boundCID > 0, boundCID == cid,
+            intent.cid == boundCID || authoritativeCID == boundCID else { return .unknownCID }
+        return .measured(milliseconds: (now - intent.at) * 1000, cid: boundCID)
+    }
+    @MainActor static func hasUnhiddenAncestors(_ view: UIView) -> Bool {
+        var cursor: UIView? = view
+        while let current = cursor {
+            guard !current.isHidden, current.alpha > 0.01 else { return false }
+            cursor = current.superview
+        }
+        return true
     }
 }
 
@@ -2739,6 +2766,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     private var isViewActive = false
     private var startupTransitionObservation = VideoDetailStartupTransitionObservation()
     private var startupTransitionAwaitsCoordinator = false
+    private var startupTransitionCIDObservation: AnyCancellable?
     private var rotationCompletionTask, rotationWatchdogTask: Task<Void, Never>?
     private var rotationGeneration = 0
     private var didPrepareForDismantle = false
@@ -3147,15 +3175,25 @@ struct VideoRotationFrameReportFloatingWindow: View {
         let vm = contentController.viewModel
         guard startupTransitionObservation.begin(intent: vm.startupTapIntent,
             generation: vm.navigationLifecycleGeneration) else { return }
+        startupTransitionCIDObservation = vm.$selectedCID.removeDuplicates().sink { [weak self] cid in
+            guard let self else { return }
+            self.startupTransitionObservation.observeCID(cid)
+            if !self.startupTransitionObservation.isPending { self.startupTransitionCIDObservation = nil }
+        }
+        guard startupTransitionObservation.isPending else { startupTransitionCIDObservation = nil; return }
         guard animated, let nav = navigationController,
             let destination = resolveDestinationHostingController(in: nav),
             let coordinator = transitionCoordinator ?? nav.transitionCoordinator
         else { return }
         if coordinator.initiallyInteractive || coordinator.isInteractive {
-            startupTransitionObservation.cancel()
+            cancelStartupTransitionObservation()
             return
         }
         guard coordinator.isAnimated, coordinator.viewController(forKey: .to) === destination else { return }
+        coordinator.notifyWhenInteractionChanges { [weak self] _ in
+            // A transition which ever enters an interactive phase is excluded.
+            self?.cancelStartupTransitionObservation()
+        }
         startupTransitionAwaitsCoordinator = coordinator.animate(alongsideTransition: nil) {
             [weak self, weak destination] context in
             guard let self else { return }
@@ -3164,9 +3202,13 @@ struct VideoRotationFrameReportFloatingWindow: View {
             let matchesDestination = destination != nil && context.viewController(forKey: .to) === destination
             self.finishStartupTransitionObservation(
                 source: "uiKitCoordinatorCompletion", animated: true,
-                cancelled: context.isCancelled || !matchesDestination,
+                cancelled: context.isCancelled || context.initiallyInteractive || context.isInteractive || !matchesDestination,
                 coordinatorDuration: context.transitionDuration)
         }
+    }
+    private func cancelStartupTransitionObservation() {
+        startupTransitionObservation.cancel()
+        startupTransitionCIDObservation = nil
     }
     private func finishStartupTransitionObservation(source: String, animated: Bool, cancelled: Bool = false,
         coordinatorDuration: TimeInterval? = nil)
@@ -3177,23 +3219,38 @@ struct VideoRotationFrameReportFloatingWindow: View {
         let now = CACurrentMediaTime()
         let isVisible: Bool
         if let nav = navigationController,
-            let destination = resolveDestinationHostingController(in: nav)
+            let destination = resolveDestinationHostingController(in: nav),
+            let visibleView = viewIfLoaded, let window = visibleView.window
         {
             isVisible = isViewActive && nav.topViewController === destination
-                && viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive
+                && window.windowScene?.activationState == .foregroundActive && !window.isHidden && window.alpha > 0.01
+                && VideoDetailStartupTransitionObservation.hasUnhiddenAncestors(visibleView)
                 && !isRemovedOrLeavingNavigationHierarchy
         } else { isVisible = false }
-        guard let elapsed = startupTransitionObservation.finish(currentIntent: intent,
+        // A merged detail.cid may still be the feed's seed. Only resolved page
+        // membership establishes a nil-intent CID without guessing.
+        let authoritativeCID: Int? = vm.hasResolvedDetailMetadata
+            ? vm.selectedCID.flatMap { cid in vm.detail.pages?.contains(where: { $0.cid == cid }) == true ? cid : nil }
+            : nil
+        let completion = startupTransitionObservation.finish(currentIntent: intent,
             generation: vm.navigationLifecycleGeneration, bvid: vm.detail.bvid, cid: vm.selectedCID,
-            now: now, isDestinationVisible: isVisible, cancelled: cancelled),
-            let intent else { return }
+            authoritativeCID: authoritativeCID, now: now, isDestinationVisible: isVisible, cancelled: cancelled)
+        startupTransitionCIDObservation = nil
+        guard let completion, let intent else { return }
         let phase: String
-        let timeKey: String
-        if source == "uiKitCoordinatorCompletion" {
-            phase = "settled"; timeKey = "transitionSettledMs"
-        } else {
-            phase = animated ? "appearanceFallback" : "nonanimated"
-            timeKey = "appearanceMs"
+        let part: String
+        var timing: [String] = []
+        switch completion {
+        case .measured(let elapsed, let cid):
+            part = String(cid)
+            if source == "uiKitCoordinatorCompletion" {
+                phase = "settled"; timing.append("transitionSettledMs=\(String(format: "%.1f", elapsed))")
+            } else {
+                phase = animated ? "appearanceFallback" : "nonanimated"
+                timing.append("appearanceMs=\(String(format: "%.1f", elapsed))")
+            }
+        case .unknownCID:
+            phase = "unknown"; part = "unknown"; timing.append("transitionMetric=unknownCID")
         }
         #if targetEnvironment(simulator)
             let platform = "simulator"
@@ -3202,14 +3259,13 @@ struct VideoRotationFrameReportFloatingWindow: View {
         #endif
         var fields = ["event=startupTransitionV1", "phase=\(phase)", "tapID=\(intent.id.uuidString)",
             "platform=\(platform)",
-            "bvid=\(intent.bvid)", "cid=\(vm.selectedCID ?? 0)",
+            "bvid=\(intent.bvid)", "cid=\(part)",
             "navigationGeneration=\(vm.navigationLifecycleGeneration)", "animated=\(animated ? 1 : 0)",
-            "evidence=\(source)", "\(timeKey)=\(String(format: "%.1f", elapsed))",
-            "visiblePixels=unknown"]
-        if let duration = coordinatorDuration, duration.isFinite, duration >= 0 {
+            "evidence=\(source)", "visiblePixels=unknown"] + timing
+        if phase != "unknown", let duration = coordinatorDuration, duration.isFinite, duration >= 0 {
             fields.append("coordinatorDurationMs=\(String(format: "%.1f", duration * 1000))")
         }
-        if !animated { fields.append("transitionMetric=notApplicable") }
+        if !animated, phase != "unknown" { fields.append("transitionMetric=notApplicable") }
         // Emit independently even if the qualified drawable event already retired
         // its ledger record. The exact claimed tap UUID joins them downstream.
         SharedRelayMetrics.record(.manifestStage, metricsID: intent.bvid, message: fields.joined(separator: " "))
@@ -3285,6 +3341,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         contentController.viewModel.clearExitingVideoDetailRoute()
         startupTransitionObservation.initialAppearanceAdvanced(from: beforeAppearanceGeneration,
             to: contentController.viewModel.navigationLifecycleGeneration)
+        if !startupTransitionObservation.isPending { startupTransitionCIDObservation = nil }
         let returningViewModel = contentController.viewModel
         let returnGeneration = returningViewModel.navigationLifecycleGeneration
         Task { @MainActor [weak returningViewModel] in
@@ -3358,7 +3415,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        startupTransitionObservation.cancel()
+        cancelStartupTransitionObservation()
         let isInteractiveTransition = transitionCoordinator?.isInteractive == true
         collapsedBarDragController.detach()
         navigationBarTouchPassthrough.end()
