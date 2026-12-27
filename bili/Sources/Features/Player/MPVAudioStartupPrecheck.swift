@@ -121,17 +121,28 @@ nonisolated enum MPVAudioStartupPrecheck {
             }
         }
 
+        enum PrefixTakeDisposition:String,Sendable {
+            case notRequested,scopeOrSelectionRejected,noRetainedPayload,expired,differentWinner,winnerRejected,missingCompletion,verifiedWinner
+        }
         /// Freeze before returning the current winner. Late backup completions
         /// cannot refill the slot or transfer bytes from another representation.
-        func takeVerifiedPrefix(winner:String?,scopeIsCurrent:Bool)->SharedBoundedPrefixProbe.VerifiedPayload? {
+        /// The reason is a fixed enum, not URL/header/token contents.
+        func takeVerifiedPrefixResult(winner:String?,scopeIsCurrent:Bool)
+            ->(payload:SharedBoundedPrefixProbe.VerifiedPayload?,disposition:PrefixTakeDisposition) {
             lock.withLock {
                 retentionFrozen=true
                 defer{retainedPrefix=nil}
-                guard scopeIsCurrent,let payload=retainedPrefix,payload.isFresh,
-                    winner==payload.source.absoluteString,!unavailable.contains(payload.source),
-                    complete[payload.source] != nil else{return nil}
-                return payload
+                guard scopeIsCurrent else{return(nil,.scopeOrSelectionRejected)}
+                guard let payload=retainedPrefix else{return(nil,.noRetainedPayload)}
+                guard payload.isFresh else{return(nil,.expired)}
+                guard winner==payload.source.absoluteString else{return(nil,.differentWinner)}
+                guard !unavailable.contains(payload.source) else{return(nil,.winnerRejected)}
+                guard complete[payload.source] != nil else{return(nil,.missingCompletion)}
+                return(payload,.verifiedWinner)
             }
+        }
+        func takeVerifiedPrefix(winner:String?,scopeIsCurrent:Bool)->SharedBoundedPrefixProbe.VerifiedPayload? {
+            takeVerifiedPrefixResult(winner:winner,scopeIsCurrent:scopeIsCurrent).payload
         }
         func record(_ url: URL, at: ContinuousClock.Instant = ContinuousClock.now) {
             guard !Task.isCancelled else { return }
@@ -376,6 +387,7 @@ nonisolated enum MPVAudioStartupPrecheck {
         var confirmedRedirectFailures: Set<URL> = []
         var unconfirmedProbeURLs: Set<URL> = []
         var verifiedWinner:HLSVerifiedStartupPrefix.MacWinnerLease? = nil
+        var verifiedWinnerDisposition:FirstByteEvidence.PrefixTakeDisposition = .notRequested
         var compatibleHedgeStarted=false
         var compatibleHedgeProof:CompatibleHedgeProof?=nil
 
@@ -1070,12 +1082,13 @@ nonisolated enum MPVAudioStartupPrecheck {
         }
         if let firstByteEvidence,firstByteEvidence.retainsVerifiedPrefix {
             let winner=outcome.deferredInitialPrimary ?? outcome.audioFiles.first
-            let payload=firstByteEvidence.takeVerifiedPrefix(winner:winner,
+            let captured=firstByteEvidence.takeVerifiedPrefixResult(winner:winner,
                 scopeIsCurrent:!Task.isCancelled && scopeValidator?()==true && verifiedWinnerOrigin != nil &&
                     !outcome.allConfirmedUnavailable && outcome.deferredInitialPrimary==winner &&
                     outcome.lastFailureReason != "initializerUnconfirmedLegacySync" &&
                     winner.flatMap(URL.init(string:)).map({!outcome.confirmedFailedURLs.contains($0)})==true)
-            if let payload,let origin=verifiedWinnerOrigin {
+            outcome.verifiedWinnerDisposition=captured.disposition
+            if let payload=captured.payload,let origin=verifiedWinnerOrigin {
                 outcome.verifiedWinner = .init(origin:origin,payload:payload)
             }
         }

@@ -1080,15 +1080,22 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             prefix.owner.permits(prefix.source,now:now)
     }
 
+    enum ExperimentalAudioPreparationDisposition:String,Sendable {
+        case ineligible, reservationUnavailable, tailNotPrepared, ownerChanged, publicationRejected, ready
+    }
+    enum ExperimentalAudioTakeDisposition:String,Sendable {
+        case missingReservation, tailPending, alreadyExposed, ownerChanged, tailExpired, listenerUnavailable, publicationRejected, ready
+    }
+
     /// Launch only on the existing confirmed-demand task, ahead of native
     /// submission. Call takeReady... synchronously at submit, never await here
     /// on the critical path. Caller owns and cancels its preparation task on a
     /// missed ready-only handoff. Default disabled; no production caller.
     func prepareExperimentalAudioRoute(prefix:HLSVerifiedStartupPrefix,owner:MPVAudioRelayBindingExperiment.Owner,
-        deadlineAt:CFTimeInterval,enabled:Bool=false,isCurrentOwner:@escaping @Sendable ()->Bool) async throws {
+        deadlineAt:CFTimeInterval,enabled:Bool=false,isCurrentOwner:@escaping @Sendable ()->Bool) async throws -> ExperimentalAudioPreparationDisposition {
         guard enabled,MPVAudioStartupPrecheck.experimentalPrefixRetentionEnabled,!Task.isCancelled,isCurrentOwner(),
               Self.permitsExperimentalAudioPrefix(prefix,owner:owner,videoScope:scope),
-              NetworkPathSnapshot.shared.networkGeneration==owner.sourceScope.networkGeneration else{return}
+              NetworkPathSnapshot.shared.networkGeneration==owner.sourceScope.networkGeneration else{return .ineligible}
         let path="/mpv-audio/\(try Self.generateToken()).m4s"
         let id=UUID()
         let reserved=stateLock.withLock {state in
@@ -1097,7 +1104,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             state.audioReservation=(id,owner)
             return true
         }
-        guard reserved else{return}
+        guard reserved else{return .reservationUnavailable}
         let current:@Sendable ()->Bool={ [weak self] in
             guard isCurrentOwner(),let self else{return false}
             return self.stateLock.withLock{!$0.isClosed && $0.audioReservation?.id==id}
@@ -1116,10 +1123,10 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             base:transport.upstream,deadlineAt:deadlineAt,
             requestTimeoutInterval:MPVStableVideoRangeRelayPolicy.transportSafetyTimeoutSeconds,
             isCurrentOwner:current,currentNetworkGeneration:{NetworkPathSnapshot.shared.networkGeneration})
-        else{return}
+        else{return .tailNotPrepared}
         guard !Task.isCancelled,Self.permitsNewExperimentalAudioRequest(prefix,
             currentNetworkGeneration:NetworkPathSnapshot.shared.networkGeneration,
-            isCurrentOwner:current()) else{tail.cancelUnused();return}
+            isCurrentOwner:current()) else{tail.cancelUnused();return .ownerChanged}
         published=stateLock.withLock {state in
             guard !state.isClosed,state.audioReservation?.id==id,state.audioRoute==nil else{return false}
             state.audioRoute=ExperimentalAudioRoute(id:id,owner:owner,path:path,prefix:prefix,tail:tail,isCurrentOwner:current,
@@ -1127,30 +1134,36 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             return true
         }
         if !published {tail.cancelUnused()}
+        return published ? .ready:.publicationRejected
     }
 
     /// Ready-only handoff. Taking while preparation is pending abandons that
     /// exact reservation; native keeps the original direct route. No wait.
     func takeReadyExperimentalAudioURL(for owner:MPVAudioRelayBindingExperiment.Owner)->URL? {
-        let captured=stateLock.withLock {state -> ExperimentalAudioRoute? in
-            guard state.audioReservation?.owner==owner else{return nil}
-            guard let route=state.audioRoute else{state.audioReservation=nil;return nil}
-            return route.exposed ? nil:route
+        takeReadyExperimentalAudioResult(for:owner).url
+    }
+    func takeReadyExperimentalAudioResult(for owner:MPVAudioRelayBindingExperiment.Owner)
+        -> (url:URL?,disposition:ExperimentalAudioTakeDisposition) {
+        let captured=stateLock.withLock {state -> (ExperimentalAudioRoute?,ExperimentalAudioTakeDisposition) in
+            guard state.audioReservation?.owner==owner else{return(nil,.missingReservation)}
+            guard let route=state.audioRoute else{state.audioReservation=nil;return(nil,.tailPending)}
+            return route.exposed ? (nil,.alreadyExposed):(route,.ready)
         }
-        guard let route=captured else{return nil}
-        guard route.permitsNewRequest(),route.tail.hasUnclaimedPreparedStream,
-              let port=listener.port,
+        guard let route=captured.0 else{return(nil,captured.1)}
+        guard route.permitsNewRequest() else{discardExperimentalAudioRoute(for:owner);return(nil,.ownerChanged)}
+        guard route.tail.hasUnclaimedPreparedStream else{discardExperimentalAudioRoute(for:owner);return(nil,.tailExpired)}
+        guard let port=listener.port,
               let url=URL(string:"http://127.0.0.1:\(port.rawValue)"+route.path) else {
-            discardExperimentalAudioRoute(for:owner);return nil
+            discardExperimentalAudioRoute(for:owner);return(nil,.listenerUnavailable)
         }
         let exposed=stateLock.withLock {state in
             guard !state.isClosed,state.audioRoute?.id==route.id,state.audioRoute?.exposed==false else{return false}
             state.audioRoute?.exposed=true
             return true
         }
-        guard exposed else{return nil}
-        guard route.permitsNewRequest() else{discardExperimentalAudioRoute(for:owner);return nil}
-        return url
+        guard exposed else{return(nil,.publicationRejected)}
+        guard route.permitsNewRequest() else{discardExperimentalAudioRoute(for:owner);return(nil,.ownerChanged)}
+        return(url,.ready)
     }
 
     private func matchingExperimentalAudioRoute(_ url:URL,for owner:MPVAudioRelayBindingExperiment.Owner)->ExperimentalAudioRoute? {

@@ -1,5 +1,31 @@
 import Foundation
 
+/// One optional, bounded C1 observation. It owns no task, lease, URL or
+/// routing authority. Times share the same monotonic clock and attempt.
+nonisolated struct MacAudioProofObservation:Sendable {
+    enum Phase:String,Sendable {
+        case awaitingWinner,noWinner,ownerChanged,bindRejected,tailPreparing,tailReturned,tailTransportError
+    }
+    let attempt:UUID
+    let startedAt:Double
+    var phase:Phase = .awaitingWinner
+    var winnerDisposition:MPVAudioStartupPrecheck.FirstByteEvidence.PrefixTakeDisposition?
+    var prepareDisposition:MPVStableVideoRangeRelay.ExperimentalAudioPreparationDisposition?
+    var winnerAt:Double?
+    var boundAt:Double?
+    var tailAt:Double?
+    func fields(nativeGateAt:Double)->[String:Any]{
+        var fields:[String:Any]=["c1ObservationPhase":phase.rawValue]
+        if let winnerDisposition{fields["c1ProofProducerDisposition"]=winnerDisposition.rawValue}
+        if let prepareDisposition{fields["c1PrepareDisposition"]=prepareDisposition.rawValue}
+        for (key,value) in [("c1OriginToPrecheckObservedMs",winnerAt),("c1OriginToBoundMs",boundAt),
+                            ("c1OriginToTailResultMs",tailAt),("c1OriginToNativeGateMs",Optional(nativeGateAt))]{
+            if let value,value.isFinite,startedAt.isFinite,value>=startedAt{fields[key]=(value-startedAt)*1000}
+        }
+        return fields
+    }
+}
+
 /// Attempt-local diagnostics. URL itself is never included in the serialized row.
 /// Counts cover all unique candidate URLs; emitted detail is capped.
 nonisolated enum MacAudioCandidateDiagnostics {
@@ -29,9 +55,12 @@ nonisolated enum MacAudioCandidateDiagnostics {
         let targetHost: String?
         let targetScheme: String?
         let responseHost: String?
+        var proofStrongETag:Bool?=nil
+        var proofExactResponder:Bool?=nil
 
         static func response(_ response: HTTPURLResponse, requestedURL: URL, bytes: Int,
-                             prefix: Int, elapsedMs: Double, confirmedRedirectStatus:Int?=nil) -> Self {
+                             prefix: Int, elapsedMs: Double, confirmedRedirectStatus:Int?=nil,
+                             observesWinnerProof:Bool=false) -> Self {
             let rawEncoding=response.value(forHTTPHeaderField:"Content-Encoding")?.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
             let encoding = (rawEncoding == nil || rawEncoding == "" || rawEncoding == "identity") ? "identityOrAbsent":"other"
             var redirectResult:String?,targetHost:String?,targetScheme:String?
@@ -49,7 +78,9 @@ nonisolated enum MacAudioCandidateDiagnostics {
                 rangeHeaderPresent:response.value(forHTTPHeaderField:"Content-Range") != nil,
                 validPrefixHeaders:SharedBoundedPrefixProbe.expectedPrefixByteCount(response,limit:prefix,requireExactPrefix:prefix>1) != nil,
                 encoding:encoding,redirectResult:redirectResult,targetHost:targetHost,targetScheme:targetScheme,
-                responseHost:MPVStableVideoRangeRelay.strictCDNHostLabel(for:response.url?.host))
+                responseHost:MPVStableVideoRangeRelay.strictCDNHostLabel(for:response.url?.host),
+                proofStrongETag:observesWinnerProof ? HLSRemoteObjectIdentityValidator.strongQuotedETag(response.value(forHTTPHeaderField:"ETag")) != nil:nil,
+                proofExactResponder:observesWinnerProof ? response.url?.absoluteString==requestedURL.absoluteString:nil)
         }
         static func failure(_ error: Error, elapsedMs: Double,requestedURL:URL?=nil,confirmedRedirectStatus:Int?=nil) -> Self {
             let urlError=error as? URLError
@@ -70,6 +101,8 @@ nonisolated enum MacAudioCandidateDiagnostics {
             if let targetHost{values["redirectTargetHost"]=targetHost}
             if let targetScheme{values["redirectTargetScheme"]=targetScheme}
             if let responseHost{values["responseHost"]=responseHost}
+            if let proofStrongETag{values["proofStrongETag"]=proofStrongETag}
+            if let proofExactResponder{values["proofExactResponder"]=proofExactResponder}
             return values
         }
     }
