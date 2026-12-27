@@ -1928,6 +1928,17 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
 }
 
+/// The split toolbar belongs to the nested content state's visibility, not
+/// the outer geometry model. Observe it at the leaf so dismissing an inline
+/// composer restores these controls without refreshing the player or panes.
+@MainActor struct VideoDetailSplitColumnToolbarVisibility<Content: View>: View {
+    @ObservedObject var contentState: VideoDetailShellContentView.State
+    @ViewBuilder let content: () -> Content
+    var body: some View {
+        if !contentState.hidesBottomToolbar { content() }
+    }
+}
+
 @MainActor struct VideoDetailSwiftUIContainer: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -2133,15 +2144,17 @@ struct VideoRotationFrameReportFloatingWindow: View {
                         rotationCoordinator.isTransitioning || layout.usesFullscreenLayout
                     ).zIndex(3.1)
                 }
-                if isTwoColumnSplit, !usesVerticalRailInSplit, !model.contentState.hidesBottomToolbar {
-                    VideoDetailSplitColumnBottomToolbar(
-                        commentsStore: viewModel.commentsRenderStore,
-                        navigationHistory: model.navigationHistory, onNavigateBack: onNavigateBack,
-                        onOpenCommentComposer: { onOpenCommentComposer(nil) },
-                        onOpenDanmakuComposer: onOpenDanmakuComposer, onReturnToOrigin: onReturnToOrigin
-                    ).frame(width: layout.contentFrame.width).frame(
-                        width: layout.contentFrame.width, height: layout.contentFrame.height, alignment: .bottom
-                    ).position(x: layout.contentFrame.midX, y: layout.contentFrame.midY).zIndex(4)
+                if isTwoColumnSplit, !usesVerticalRailInSplit {
+                    VideoDetailSplitColumnToolbarVisibility(contentState: model.contentState) {
+                        VideoDetailSplitColumnBottomToolbar(
+                            commentsStore: viewModel.commentsRenderStore,
+                            navigationHistory: model.navigationHistory, onNavigateBack: onNavigateBack,
+                            onOpenCommentComposer: { onOpenCommentComposer(nil) },
+                            onOpenDanmakuComposer: onOpenDanmakuComposer, onReturnToOrigin: onReturnToOrigin
+                        ).frame(width: layout.contentFrame.width).frame(
+                            width: layout.contentFrame.width, height: layout.contentFrame.height, alignment: .bottom
+                        ).position(x: layout.contentFrame.midX, y: layout.contentFrame.midY)
+                    }.zIndex(4)
                 }
             }.frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading).onAppear {
                 if layout.contentFrame.height > 0 || layout.playerFrame.height > 0 {
