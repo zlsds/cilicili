@@ -255,6 +255,33 @@ struct MacDeclaredPlaybackPlan:Sendable {
         return nil
     }
 }
+/// Held in memory by the single native recovery owner, not a cache or a
+/// second player. Exact signed URLs never enter diagnostics.
+nonisolated struct MacEarlyAudioFreshResult: Sendable, CustomStringConvertible {
+    fileprivate let key: DesktopCatalog.StartupWarmKey
+    fileprivate let originalVariant: PlayVariant
+    fileprivate let manifest: MacRenditionManifest
+    var description: String { "MacEarlyAudioFreshResult(redacted)" }
+    var exactAudioURLs: Set<URL> {
+        guard let old = originalVariant.audioStream else { return [] }
+        return Set((manifest.data.dash?.audio ?? []).filter {
+            MPVAudioCompatibilityPolicy.sameSpec($0, old)
+        }.flatMap { BiliDeclaredMediaPolicy.candidates(primary: URL(string:$0.baseURL), backups:$0.backupPlayURLs) }
+            .filter(DASHAudioRecovery.accepts))
+    }
+    fileprivate func matches(key: DesktopCatalog.StartupWarmKey, original:MacDeclaredPlaybackPlan,
+        bvid:String,cid:Int,now:Date=Date()) -> Bool {
+        self.key==key && originalVariant==original.variant && manifest.bvid==bvid && manifest.cid==cid
+            && PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt,now:now)
+    }
+    static func sameVideoSpec(_ a:DASHStream,_ b:DASHStream)->Bool {
+        a.id != nil && a.id==b.id && a.videoCodecFamily==b.videoCodecFamily
+            && a.codecs?.lowercased()==b.codecs?.lowercased() && a.codecid==b.codecid
+            && a.width==b.width && a.height==b.height && a.frameRate==b.frameRate
+            && a.bandwidth==b.bandwidth && a.mimeType?.lowercased()==b.mimeType?.lowercased()
+    }
+}
+
 /// Per-purpose immutable credential owner; WBI keys and URLSession tasks are isolated.
 /// Risk cooldown remains catalog-wide, like the mobile API client, so a different purpose cannot bypass it.
 @MainActor final class DesktopCredentialEpoch {
@@ -758,41 +785,100 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         next.redirectTrapContext = nil
         return next.retaining(source)
     }
+    /// One early, authenticated exact request for the existing recovery budget.
+    /// The original MCDN native attempt owns the player until terminal/ready;
+    /// successful metadata alone cannot change a representation or audio gate.
+    /// UGC only: the PGC API may have a separate retry policy.
+    func earlySameSpecAudioRecovery(movie: Movie, cid: Int, original:MacDeclaredPlaybackPlan,
+        receipt:SharedAudioAttemptReceipt,cdnConfiguration:MacAudioRecoveryCDNConfiguration,
+        ownerIsCurrent:@escaping @MainActor @Sendable ()->Bool) async throws -> MacEarlyAudioFreshResult {
+        guard !movie.isPGC,receipt.qualifiesEarlySameSpecRefresh(stream:original.variant.audioStream),
+              receipt.admittedURLs==Set(original.audioCandidates),
+              original.networkSelection.isAutomatic,cdnConfiguration.permits(.current()),
+              isCurrentSelection(original),ownerIsCurrent(),
+              let originalManifest=original.manualManifest,originalManifest.bvid==movie.bvid,originalManifest.cid==cid,
+              PlayURLMediaExpiration.isReusable(expirationDate:originalManifest.expiresAt),
+              let requested=MacRenditionKey(original.variant),let originalVideo=original.variant.videoStream,
+              NetworkPathSnapshot.shared.networkUnavailable != true else{throw CatalogError.changedScope}
+        let auth=snapshot(),key=startupKey(movie,auth:auth)
+        let fence:@MainActor @Sendable ()->Bool = {[self] in
+            ownerIsCurrent() && isCurrentSelection(original) && startupKey(movie,auth:auth)==key
+                && cdnConfiguration.permits(.current()) && NetworkPathSnapshot.shared.networkUnavailable != true
+        }
+        // Existing configured signed WBI path, one request. No new webpage/API
+        // retry and no route rewrite if it cannot supply the exact rendition.
+        let raw=try await PendingTaskDeadline.value(within:2_500_000_000){[self] in
+            try await fetchExactUGCPlaybackRaw(movie,cid:cid,auth:auth,key:key,
+                quality:requested.quality,extraFence:fence)
+        }
+        try Task.checkCancellation();guard fence() else{throw CatalogError.changedScope}
+        guard let raw else{throw URLError(.timedOut)}
+        let expiry=PlayURLMediaExpiration.expirationDate(for:raw,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL)
+        let manifest=MacRenditionManifest(bvid:movie.bvid,cid:cid,data:raw,expiresAt:expiry,
+            backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)
+        guard PlayURLMediaExpiration.isReusable(expirationDate:expiry),
+              manifest.exactData(for:requested)?.dash?.video?.contains(where:{
+                MacEarlyAudioFreshResult.sameVideoSpec($0,originalVideo)
+              }) == true else{throw CatalogError.unsupported}
+        return .init(key:key,originalVariant:original.variant,manifest:manifest)
+    }
+
     /// Audio exhaustion is allowed one fresh request by the window owner. Ask
     /// for the exact current representation, not the global default quality.
     func freshAudioRecoveryPlan(movie: Movie, cid: Int, original: MacDeclaredPlaybackPlan,
         excludedAudioURLs: Set<URL>, cdnConfiguration: MacAudioRecoveryCDNConfiguration,
-        entryIntent: PlaybackLoadEntryIntent, audioHasConfirmedExhaustion:Bool) async throws -> MacDeclaredPlaybackPlan {
+        entryIntent: PlaybackLoadEntryIntent, audioHasConfirmedExhaustion:Bool,
+        prefetched:MacEarlyAudioFreshResult?=nil) async throws -> MacDeclaredPlaybackPlan {
         // Recovery uses an authoritative fresh signed PlayURL for this exact representation.
         guard entryIntent == .recovery, !entryIntent.allowsStartupCache, isCurrentSelection(original), let stored = original.manualManifest,
               stored.bvid == movie.bvid, stored.cid == cid,
               let requested = MacRenditionKey(original.variant),
               cdnConfiguration.permits(.current()) else { throw CatalogError.changedScope }
         let auth = snapshot(), key = startupKey(movie, auth: auth)
-        let raw:PlayURLData
-        if movie.isPGC{
-            raw=try await fetchPGCPlaybackRaw(movie,cid:cid,auth:auth,key:key,quality:requested.quality,
-                codec:VideoCodecPreference(codecOrder:[requested.codec]),exactRendition:true,extraFence:{
-                    self.isCurrentSelection(original) && cdnConfiguration.permits(.current())
-                })
+        let source:MacRenditionManifest
+        if let prefetched {
+            // Commit a held result only after the same caller's native owner settles.
+            // This branch does not execute another API request, even for empty/exhausted
+            // candidate sets. Scope mismatch/expiry is terminal for this lease.
+            // A terminal yet inconclusive native receipt may still retry the
+            // SAME exact audio. The compatibility branches below continue to
+            // require confirmed exhaustion; an inconclusive failure never downgrades.
+            guard prefetched.matches(key:key,original:original,bvid:movie.bvid,cid:cid)
+            else{throw CatalogError.changedScope}
+            source=prefetched.manifest
         }else{
-            raw=try await fetchExactUGCPlaybackRaw(movie,cid:cid,auth:auth,key:key,
-                quality:requested.quality,extraFence:{
-                    self.isCurrentSelection(original) && cdnConfiguration.permits(.current())
-                })
+            let raw:PlayURLData
+            if movie.isPGC{
+                raw=try await fetchPGCPlaybackRaw(movie,cid:cid,auth:auth,key:key,quality:requested.quality,
+                    codec:VideoCodecPreference(codecOrder:[requested.codec]),exactRendition:true,extraFence:{
+                        self.isCurrentSelection(original) && cdnConfiguration.permits(.current())
+                    })
+            }else{
+                raw=try await fetchExactUGCPlaybackRaw(movie,cid:cid,auth:auth,key:key,
+                    quality:requested.quality,extraFence:{
+                        self.isCurrentSelection(original) && cdnConfiguration.permits(.current())
+                    })
+            }
+            let expiry=PlayURLMediaExpiration.expirationDate(for:raw,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL)
+            source=MacRenditionManifest(bvid:movie.bvid,cid:cid,data:raw,expiresAt:expiry,
+                backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)
         }
         try Task.checkCancellation()
-        guard isCurrentSelection(original), startupKey(movie, auth: auth) == key,cdnConfiguration.permits(.current()) else { throw CatalogError.changedScope }
-        let expiry = PlayURLMediaExpiration.expirationDate(for: raw, storedAt: Date(), fallbackTTL: StartupSpeculationPolicy.readyTTL)
-        let source = MacRenditionManifest(bvid: movie.bvid, cid: cid, data: raw, expiresAt: expiry,
-            backup: key.scope.backupAudio, cellular: key.scope.isCellularNetwork)
-        guard PlayURLMediaExpiration.isReusable(expirationDate:expiry),
+        guard isCurrentSelection(original),startupKey(movie,auth:auth)==key,cdnConfiguration.permits(.current()) else{throw CatalogError.changedScope}
+        func scopedExactVideo(_ candidate:PlayURLData?) -> PlayURLData? {
+            guard let candidate else{return nil}
+            guard prefetched != nil else{return candidate}
+            guard let old=original.variant.videoStream else{return nil}
+            let video=(candidate.dash?.video ?? []).filter{MacEarlyAudioFreshResult.sameVideoSpec($0,old)}
+            return MacRenditionManifest.withDeclaredVideo(video,in:candidate)
+        }
+        guard PlayURLMediaExpiration.isReusable(expirationDate:source.expiresAt),
               let originalAudio=original.variant.audioStream,
-              let exactVideoData=source.exactData(for:requested),
+              let exactVideoData=scopedExactVideo(source.exactData(for:requested)),
               let advertised=exactVideoData.dash?.audio,!advertised.isEmpty else{throw CatalogError.unsupported}
         if advertised.contains(where:{MPVAudioCompatibilityPolicy.sameSpec($0,originalAudio)}) {
             // The fresh response still advertises the selected audio spec: preserve it first.
-            guard let sameData=source.exactData(for:requested,matchingAudio:originalAudio),
+            guard let sameData=scopedExactVideo(source.exactData(for:requested,matchingAudio:originalAudio)),
                   let base=MacDeclaredPlaybackPlan.resolve(data:sameData,scope:key.scope.network,
                     credentialVersion:auth.version,accountMID:auth.accountMID,codec:.init(codecOrder:[requested.codec]),
                     preferredQuality:requested.quality,requiresHardwareDecode:key.scope.requiresHardwareDecode,
@@ -817,7 +903,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             scope:key.scope.network,knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:key.scope.network),
             softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:key.scope.network),
             preferredVideoHost:original.variant.videoURL?.host,prefersBackupAudioURL:key.scope.backupAudio,isCellularNetwork:key.scope.isCellularNetwork),
-            let candidateData=source.exactData(for:requested,matchingAudio:candidate.stream),
+            let candidateData=scopedExactVideo(source.exactData(for:requested,matchingAudio:candidate.stream)),
             let base=MacDeclaredPlaybackPlan.resolve(data:candidateData,scope:key.scope.network,credentialVersion:auth.version,
                 accountMID:auth.accountMID,codec:.init(codecOrder:[requested.codec]),preferredQuality:requested.quality,
                 requiresHardwareDecode:key.scope.requiresHardwareDecode,prefersBackupAudioURL:key.scope.backupAudio,
@@ -1509,7 +1595,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     private func logStartupCandidate(_ bvid:String,event:String,reason:String,source:String="-"){
         MacPlaybackDiagLogger.write(["event":"preloadCandidateV1","bvid":bvid,"phase":event,"reason":reason,"source":source])
     }
-    @discardableResult func prewarmStartup(_ movie:Movie,intent:PlaybackEntryIntent,activePlaybackBandwidthConstrained:Bool=false,isFocusedOtherPlayback:Bool=false,source:String="unknown")->StartupSpeculativeAdmission{
+    @discardableResult func prewarmStartup(_ movie:Movie,intent:PlaybackEntryIntent,activePlaybackBandwidthConstrained:Bool=false,isFocusedOtherPlayback:Bool=false,source:String="unknown",sequential:Bool=false)->StartupSpeculativeAdmission{
         guard intent.isSpeculative, !movie.isPGC, Self.watchPage(movie) != nil else{return .declined}
         guard allowsOrdinaryStartupSpeculation(activePlaybackBandwidthConstrained:activePlaybackBandwidthConstrained,
             isFocusedOtherPlayback:isFocusedOtherPlayback) else{
@@ -1529,6 +1615,11 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         case .ready:logStartupCandidate(movie.bvid,event:"coalesced",reason:"ready",source:source);return .ready
         case .pending:logStartupCandidate(movie.bvid,event:"coalesced",reason:"pending",source:source);return .joined
         case .miss:break
+        }
+        // Passive advancement never evicts a running candidate. Press/hover and
+        // confirmed demand retain their existing, independent priority rules.
+        if sequential,!startupBroker.pendingKeys.isEmpty{
+            logStartupCandidate(movie.bvid,event:"skipped",reason:"sequentialBusy",source:source);return .declined
         }
         cancelPendingStartupWarmup()
         MacPreloadTelemetry.shared.recordTop1Selected(bvid:movie.bvid)
@@ -1558,6 +1649,21 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         }
         startupBroker.start(key:key,owner:id,task:task,demand:false,beganAt:now)
         return .admitted
+    }
+    /// Wait on the actual broker task, not a timer or a second request. A
+    /// cancelled/claimed/stale owner cannot advance a passive candidate.
+    func awaitVisibleStartupReady(_ movie:Movie,identity:StartupWarmKey) async->Bool{
+        guard !Task.isCancelled,startupSpeculationIdentity(movie)==identity else{return false}
+        let pending=startupBroker.pending(for:identity)
+        if let pending{
+            guard !pending.demand else{return false}
+            _=try? await pending.task.value
+        }
+        guard !Task.isCancelled,startupSpeculationIdentity(movie)==identity else{return false}
+        trimReadyStartupPackages()
+        guard case .ready(let ready)=startupBroker.eligible(identity,now:Date()),
+            pending.map({$0.ownerID==ready.ownerID}) ?? true else{return false}
+        return true
     }
     private func fetchStartupData(_ movie:Movie,selectedCID:Int?,auth:BiliAccountCredentialSnapshot,
         key:StartupWarmKey,requestSource:StartupPlayURLRequestSource = .foreground) async throws -> StartupData {

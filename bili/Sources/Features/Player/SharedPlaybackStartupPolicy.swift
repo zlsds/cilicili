@@ -41,6 +41,21 @@ nonisolated struct StableVisiblePreloadBudget {
     }
 }
 
+/// Rank is provided by the platform; constrain the actual passive window before
+/// filtering already admitted candidates so completion cannot drain the whole list.
+nonisolated enum StableVisiblePreloadWindow {
+    static let maximumCandidates = 2
+    static let minimumVisibleRatio = 0.55
+    static func topTwo<T:Hashable>(_ ranked:[T])->[T] {
+        var seen=Set<T>(),result=[T]()
+        for key in ranked where seen.insert(key).inserted {
+            result.append(key)
+            if result.count==maximumCandidates{break}
+        }
+        return result
+    }
+}
+
 /// Fixed dwell selection shared by mobile visible rows and desktop viewport geometry.
 /// A same-key geometry update never restarts the timer. The existing platform owner
 /// schedules one task; this value only fences completion against replacement/reset.
@@ -50,19 +65,24 @@ nonisolated struct StableVisiblePreloadSelection<Key: Equatable & Sendable>: Sen
         fileprivate let id: UUID
     }
     private(set) var active: Ticket?
+    private(set) var awaitingCompletion: Ticket?
     mutating func select(_ key: Key) -> Ticket? {
-        guard active?.key != key else { return nil }
+        guard awaitingCompletion == nil, active?.key != key else { return nil }
         let ticket = Ticket(key: key, id: UUID())
         active = ticket
         return ticket
     }
     func owns(_ ticket: Ticket) -> Bool { active == ticket }
+    @discardableResult mutating func markAwaitingCompletion(_ ticket:Ticket)->Bool {
+        guard owns(ticket),awaitingCompletion==nil else{return false}
+        awaitingCompletion=ticket;return true
+    }
     mutating func finish(_ ticket: Ticket) -> Bool {
         guard owns(ticket) else { return false }
-        active = nil
+        active = nil;awaitingCompletion=nil
         return true
     }
-    mutating func clear() { active = nil }
+    mutating func clear() { active = nil;awaitingCompletion=nil }
 }
 
 /// Logical playback entry is independent of speculation priority. Only a new

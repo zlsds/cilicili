@@ -273,7 +273,7 @@ actor VideoPreloadCenter {
     @discardableResult func preloadSpeculativeStartup(_ video: VideoItem, api: BiliAPIClient,
         preferredQuality: Int?, cdnPreference: PlaybackCDNPreference,
         intent: PlaybackEntryIntent, expectedAccountScope: String?, source: String, relatedPrefetchID: String? = nil,
-        speculationOwner: UUID? = nil) async -> StartupSpeculativeAdmission {
+        speculationOwner: UUID? = nil, sequential:Bool=false) async -> StartupSpeculativeAdmission {
         guard intent.isSpeculative, !Task.isCancelled, !video.bvid.isEmpty,
               !video.bvid.hasPrefix("av"), !video.isPGCEpisode else { return .declined }
         let live = await MainActor.run {
@@ -295,6 +295,12 @@ actor VideoPreloadCenter {
             lowDataMode: environment.isLowDataModeEnabled,
             now: now) else { return .declined }
         if let existing = speculativeCandidate, existing.bvid != video.bvid {
+            // A passive successor cannot evict an in-flight ordinary package.
+            // Press demand and confirmed demand keep their pre-existing priority.
+            if (sequential || intent == .visibleCandidate),
+                startupBroker.pendingKeys.contains(where:{$0.bvid==existing.bvid}) || detailBroker.pending(for:existing.bvid) != nil {
+                return .declined
+            }
             guard StartupSpeculationPolicy.mayReplace(currentIsPressed: existing.intent.isPressed,
                 nextIsPressed: intent.isPressed, currentAge: now.timeIntervalSince(existing.startedAt)) else { return .declined }
             cancelOrdinarySpeculation(for: existing.bvid)
@@ -336,6 +342,38 @@ actor VideoPreloadCenter {
             return .ready
         }
         return .declined
+    }
+    /// Wait for this speculative owner to actually publish its cached metadata
+    /// and PlayURL. Unknown-CID detail may submit the single PlayURL task before
+    /// completing. No polling, media warmup, or second network request here.
+    func awaitVisibleSpeculationReady(_ video:VideoItem,owner:UUID,expectedAccountScope:String,
+        preferredQuality:Int?,cdnPreference:PlaybackCDNPreference) async->Bool {
+        let scope=currentScopeToken(),source=PlaybackStreamSourcePreference.stored()
+        guard let beganAt=speculativeCandidate?.startedAt else{return false}
+        func owns()->Bool{
+            !Task.isCancelled && validatedScope(scope) != nil && scope.accountScope==expectedAccountScope
+                && scope.cdnKey==cdnPreference.cacheKey && speculativeCandidate?.bvid==video.bvid
+                && speculativeCandidate?.owner==owner && speculativeCandidate?.startedAt==beganAt
+                && PlaybackStreamSourcePreference.stored()==source && shouldAllowPreload(bvid:video.bvid,priority:.utility)
+        }
+        guard owns() else{return false}
+        if let detail=detailBroker.pending(for:video.bvid){
+            guard !detail.demand else{return false}
+            _=try? await detail.task.value
+        }
+        guard owns(),let cid=video.cid ?? cachedDetail(for:video.bvid)?.cid ?? cachedDetail(for:video.bvid)?.pages?.first?.cid else{return false}
+        let quality=Self.effectiveStartupQuality(preferredQuality)
+        let key=requestKey(bvid:video.bvid,cid:cid,page:nil,preferredQuality:quality,scope:scope)
+        if let pending=startupBroker.pending(for:key){
+            guard !pending.demand else{return false}
+            _=await pending.task.value
+        }
+        guard owns(),!startupBroker.pendingKeys.contains(where:{$0.bvid==video.bvid}),
+            detailBroker.pending(for:video.bvid)==nil,
+            let ready=cachedPlayURL(for:video.bvid,cid:cid,page:nil,preferredQuality:quality,scopeToken:scope),
+            ready.hasPlayableStreamPayload,
+            !cachedPlayURLMissingPreferredQuality(for:video.bvid,cid:cid,page:nil,preferredQuality:quality) else{return false}
+        return true
     }
     func cancelOrdinarySpeculation(ownedBy owner: UUID, preserving bvid: String? = nil) {
         guard let candidate = speculativeCandidate,

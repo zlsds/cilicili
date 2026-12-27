@@ -717,6 +717,10 @@ struct DynamicFeedItemsList: View {
                 .equatable()
                 .dynamicIPadAnchorCard(cell.id)
                 .onAppear { viewModel.scheduleImageLookahead(visibleIndex: index) }
+                        .onScrollVisibilityChange(threshold:StableVisiblePreloadWindow.minimumVisibleRatio){visible in
+                            if visible{viewModel.recordVisiblePlayback(cell.item)}else{viewModel.removeVisiblePlayback(cell.item)}
+                        }
+                        .onDisappear{viewModel.removeVisiblePlayback(cell.item)}
             }
         }
     }

@@ -1258,6 +1258,22 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
     }
 }
 
+/// Only the observed last-resort audio trap may overlap a single existing
+/// fresh-request budget with a native attempt. A missing/slow probe is not a
+/// terminal failure and does not authorize compatibility or host exclusion.
+nonisolated extension SharedAudioAttemptReceipt {
+    func qualifiesEarlySameSpecRefresh(stream: DASHStream?) -> Bool {
+        guard isValid, decodedURL == nil, nativeTerminalFailures.isEmpty,
+              matchesDeclaredStream(stream) else { return false }
+        let clean = Set(admittedURLs.filter { !$0.isPCDNOrMCDNURL })
+        let remaining = admittedURLs.subtracting(clean)
+        return clean.count >= 2 && !remaining.isEmpty
+            && clean.isSubset(of: confirmedRedirectFailures)
+            && remaining.isSubset(of: unconfirmedProbeURLs)
+            && remaining.isDisjoint(with: exactFailedURLs)
+    }
+}
+
 /// Selection only after the caller's confirmed same-spec exhaustion and fresh
 /// recovery budget. A candidate is one declared representation, never a URL race
 /// across differing specifications or a synthesized host.

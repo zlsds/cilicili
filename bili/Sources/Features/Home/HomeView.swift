@@ -635,10 +635,13 @@ struct HomeFeedScreenContent: View {
             onCardAppear: { video, index in
                 viewModel.recordRecommendExposure(video, index: index)
                 viewModel.scheduleImageLookahead(visibleIndex: index)
-                guard isPagerPageActive, detailPath.isEmpty else { return }
-                let liveContext = HomeFeedPreloadContext.current(from: dependencies)
-                actionStore.preload.recordVisibleCard(video, index: index, context: liveContext)
             }, onCardDisappear: { video in actionStore.preload.recordCardDisappearance(video) },
+            onCardVisibilityChange:{video,index,visible in
+                guard visible else{actionStore.preload.recordCardDisappearance(video);return}
+                guard isPagerPageActive,detailPath.isEmpty,viewModel.videos.contains(where:{$0.bvid==video.bvid}) else{return}
+                actionStore.preload.replaceVisibleFeedRoot(viewModel.videos.first?.bvid ?? "")
+                actionStore.preload.recordVisibleCard(video,index:index,context:HomeFeedPreloadContext.current(from:dependencies))
+            },
             onLoadMore: { _ in },
             onRetryLoadMore: { await viewModel.retryLoadMore() },
             onRefreshFromLastSeenMarker: { actionStore.scroll.requestProgrammaticRefresh() },
@@ -726,6 +729,7 @@ struct HomeFeedScreenContent: View {
                         appendDetailPath: { detailPath.append($0) })
                 }
             }.onChange(of: viewModel.videos.first?.id) { _, _ in
+                actionStore.preload.replaceVisibleFeedRoot(viewModel.videos.first?.bvid ?? "")
                 guard isPagerPageActive else { return }
                 actionStore.mode.openFirstDetailIfNeeded(
                     launch: launchConfiguration, detailPathIsEmpty: detailPath.isEmpty, videos: viewModel.videos,

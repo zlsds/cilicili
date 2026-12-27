@@ -169,6 +169,7 @@ struct HomeFeedContentActions {
     let onVideoPress: (VideoItem) -> Void
     let onCardAppear: (VideoItem, Int) -> Void
     let onCardDisappear: (VideoItem) -> Void
+    var onCardVisibilityChange: ((VideoItem,Int,Bool)->Void)? = nil
     let onLoadMore: (VideoItem) async -> Void
     var onRetryLoadMore: () async -> Void = {}
     let onRefreshFromLastSeenMarker: () async -> Void
@@ -196,7 +197,11 @@ extension View {
     func homeFeedCardLifecycle(
         cell: HomeVideoCellModel, isLoadMoreTrigger: Bool, actions: HomeFeedContentActions
     ) -> some View {
-        onAppear { actions.onCardAppear(cell.video, cell.index) }.onDisappear { actions.onCardDisappear(cell.video) }
+        onAppear { actions.onCardAppear(cell.video, cell.index) }
+            .onScrollVisibilityChange(threshold:StableVisiblePreloadWindow.minimumVisibleRatio){visible in
+                actions.onCardVisibilityChange?(cell.video,cell.index,visible)
+            }
+            .onDisappear { actions.onCardDisappear(cell.video) }
             .homeLoadMoreTask(if: isLoadMoreTrigger, id: cell.id) {
                 await actions.onLoadMore(cell.video)
             }

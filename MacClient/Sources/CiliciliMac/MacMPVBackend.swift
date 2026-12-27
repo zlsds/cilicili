@@ -150,7 +150,7 @@ import Libmpv
 /// A single serial queue per window ensures the prior handle releases its surface before a new
 /// handle touches that surface. The production route owner supplies validated URLs/headers.
 nonisolated final class MacMPVBackend: @unchecked Sendable {
-    enum Update: Sendable { case loaded, restart, advancing, qualifiedVideoAdvancing, ended, closed, audioExhausted(SharedAudioAttemptReceipt), failed(Int32, HLSBridgeFailureReason), audioReady(String, URL?), audioTrying(String), audioFailed(String,String) }
+    enum Update: Sendable { case loaded, restart, advancing, qualifiedVideoAdvancing, ended, closed, audioExhausted(SharedAudioAttemptReceipt,UUID?), failed(Int32, HLSBridgeFailureReason), audioReady(String, URL?), audioTrying(String,URL?), audioFailed(String,String) }
     typealias Handler = @Sendable (UUID,Update) -> Void
     typealias StartupTimingObserver = @Sendable (UUID,StartupTiming) -> Void
     /// Actual queue-side monotonic boundaries; not decoder output or presentation.
@@ -183,6 +183,8 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     private var handler:Handler?
     private var loadDeadline:DispatchWorkItem?
     private var audioStartup = SharedAudioStartupState()
+    private var allowsRetainedCompatibility=false
+    private var retainedAudioToken:UUID?
     private var pausedIntent=false
     private var completionDelivered=false
     private var audioTimer:DispatchWorkItem?
@@ -250,7 +252,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             queue.async{orphan.dispose()}
         }
     }
-    func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, deferredInitialPrimary:URL? = nil, backupProbeLease lease:MPVAudioStartupPrecheck.BackupProbeLease? = nil, outerAudioBudgetSeconds:TimeInterval = 6.7, declaredAudio:[URL] = [], audioAttemptReceipt:SharedAudioAttemptReceipt?=nil, resumeTime:Double=0, paused:Bool=false, restoreControls:(rate:Double,volume:Double)?=nil, forceHardwareDecode:Bool=true, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, drawableSize:CGSize?, generation:UUID, observeStartupVideo:Bool=false, onStartupTiming:StartupTimingObserver?=nil, callback:@escaping Handler){
+    func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, deferredInitialPrimary:URL? = nil, backupProbeLease lease:MPVAudioStartupPrecheck.BackupProbeLease? = nil, outerAudioBudgetSeconds:TimeInterval = 6.7, declaredAudio:[URL] = [], audioAttemptReceipt:SharedAudioAttemptReceipt?=nil, allowsRetainedCompatibility:Bool=false, resumeTime:Double=0, paused:Bool=false, restoreControls:(rate:Double,volume:Double)?=nil, forceHardwareDecode:Bool=true, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, drawableSize:CGSize?, generation:UUID, observeStartupVideo:Bool=false, onStartupTiming:StartupTimingObserver?=nil, callback:@escaping Handler){
         let box=SurfaceBox(layer)
         queue.async {[self,box] in
             var timing=onStartupTiming.map{_ in StartupTiming(queueEnteredAt:CACurrentMediaTime())}
@@ -258,6 +260,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             destroy()
             timing?.priorDestroyDoneAt=CACurrentMediaTime()
             self.generation=generation;self.handler=callback;self.observesStartupVideo=observeStartupVideo
+            self.allowsRetainedCompatibility=allowsRetainedCompatibility
             self.drawableSize = drawableSize
             lastResizeSize = drawableSize ?? .zero
             // Avoid MPVKit's patched insecure TLS default. GnuTLS needs an explicit CA file.
@@ -458,6 +461,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     func command(_ args:[String],expected:UUID?=nil,authorization:(@Sendable ()->Bool)?=nil){
         queue.async{[self] in
             guard expected==nil || generation==expected,authorization?() ?? true else{return}
+            if args.first=="seek",retainedAudioToken != nil {destroy();return}
             if args.first=="seek"{backupProbeLease?.dispose();backupProbeLease=nil;audioStartup.clearAbortIntent()}
             guard let handle else{return}
             // Same as iOS: a seek gates older speed commands without touching the audio route.
@@ -536,7 +540,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 nonref:MPVNativeSpeedABI.nonrefDebugState(handle)))
         }
     }
-    func stop(){queue.async{[self] in destroy()}}
+    func stop(onStopped:(@Sendable ()->Void)?=nil){queue.async{[self] in destroy();onStopped?()}}
     func snapshotAndStop(_ callback:@escaping @Sendable(Double?,Double?)->Void){
         snapshotStateAndStop{pos,duration,_ in callback(pos,duration)}
     }
@@ -555,6 +559,9 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         }
     }
     private func fail(_ code:Int32,message:String=""){
+        // A parked handle belongs to the outstanding compatibility owner.
+        // If its video dies, reattach declines and the owner rebuilds once.
+        if retainedAudioToken != nil {destroy();return}
         let resolvedMessage = message.isEmpty ? (mpv_error_string(code).map{String(cString:$0)} ?? "libmpv error (\(code))") : message
         let reason = MacMPVRecoveryPolicy.classifyFailure(
             code:code,
@@ -569,8 +576,36 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         guard let raw else{return}
         guard failureURLs.insert(raw).inserted,let host=host(raw),let generation,let handler else{return};handler(generation,.audioFailed(host,reason))
     }
+    private func hasNoSelectedDecodedAudio(_ h:OpaquePointer)->Bool {
+        var rate:Double=0
+        let hasRate=mpv_get_property(h,"audio-params/samplerate",MPV_FORMAT_DOUBLE,&rate)>=0 && rate>0
+        return stringProperty(h,"current-tracks/audio/selected") != "yes" && !hasRate
+    }
     private func finishAudioExhausted(reason:String,hardDeadline:Bool=false){
+        if retainedAudioToken != nil {destroy();return}
         var receipt=audioStartup.attemptReceipt ?? SharedAudioAttemptReceipt(admitted:[])
+        if let h=handle,reason != "endBeforeAudioReady",hasNoSelectedDecodedAudio(h),
+            MacRetainedAudioCompatibilityPolicy.allows(ownerAllows:allowsRetainedCompatibility,hardDeadline:hardDeadline,
+                fileLoaded:startupFileLoaded,restarted:sawRestart,advanced:reportedAdvancing,
+                pathMatches:stringProperty(h,"path")==audioStartup.mediaURL,
+                healthyVideo:stringProperty(h,"current-tracks/video/selected")=="yes"
+                    && (Int(stringProperty(h,"video-params/w") ?? "") ?? 0)>1
+                    && (Int(stringProperty(h,"video-params/h") ?? "") ?? 0)>1,
+                pendingCommand:audioStartup.pendingCommand != nil,receiptExhausted:receipt.hasExhaustedEligible),
+            let generation,let handler,mpv_set_property_string(h,"pause","yes")>=0 {
+            let token=UUID()
+            allowsRetainedCompatibility=false;retainedAudioToken=token
+            // Keep the audio gate active while parked; no advancing or unpause
+            // until the next exact selected audio has real decoded parameters.
+            audioTimer?.cancel();audioTimer=nil;loadDeadline?.cancel();loadDeadline=nil
+            backupProbeLease?.dispose();backupProbeLease=nil
+            handler(generation,.audioExhausted(receipt,token))
+            queue.asyncAfter(deadline:.now()+2){[weak self] in
+                guard let self,self.generation==generation,self.retainedAudioToken==token else{return}
+                self.destroy()
+            }
+            return
+        }
         let retiringURL:String? = {
             guard hardDeadline,startupFileLoaded,audioStartup.pendingCommand != nil,let h=handle,
                   stringProperty(h,"path")==audioStartup.mediaURL else{return nil}
@@ -586,7 +621,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             if let retiringURL,let url=URL(string:retiringURL),receipt.nativeRetiredFailures.contains(url),let host=host(retiringURL){
                 handler(generation,.audioFailed(host,"timeout"))
             }
-            handler(generation,.audioExhausted(receipt))
+            handler(generation,.audioExhausted(receipt,nil))
         }
     }
     private func applyAudioReceipt(_ effect: SharedAudioStartupState.Effect) {
@@ -596,7 +631,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     }
     private func checkAudio(_ h:OpaquePointer){
         let now=DispatchTime.now()
-        guard let deadline=audioStartup.deadline,audioStartup.active else { return }
+        guard retainedAudioToken==nil,let deadline=audioStartup.deadline,audioStartup.active else { return }
         let mediaMatches=now<deadline && audioStartup.canInspect && stringProperty(h,"path")==audioStartup.mediaURL
         let ready=mediaMatches && (audioStartup.expectedURL.map { MPVSharedCommands.externalAudioIsReady(h,expected:$0) } ?? false)
         let selected=audioStartup.needsFailureSelection(now:now,mediaMatches:mediaMatches,exactReady:ready) && stringProperty(h,"current-tracks/audio/selected")=="yes"
@@ -622,7 +657,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         audioStartup.commitBackup(remaining:candidates,nextID:nextID,attachedURL:attachment?.url,command:attachment?.id)
         if let next=attachment {
             backupProbeLease?.dispose();backupProbeLease=nil
-            if let host=host(next.url),let generation,let handler{handler(generation,.audioTrying(host))}
+            if let host=host(next.url),let generation,let handler{handler(generation,.audioTrying(host,URL(string:next.url)))}
             let id=next.id,epoch=generation
             queue.asyncAfter(deadline:.now()+MPVAudioRecoveryTiming.attachCommandTimeout){[weak self] in
                 guard let self,self.generation==epoch,let h=self.handle,
@@ -633,9 +668,33 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         }
         finishAudioExhausted(reason:reason)
     }
+    /// No second mpv handle or loadfile. All preparation happened in the
+    /// window's bounded existing precheck. Only the parked native owner accepts.
+    func reattachRetainedCompatibility(token:UUID,generation:UUID,ordered:[URL],declaredAudio:[URL],
+        receipt:SharedAudioAttemptReceipt,lease:MPVAudioStartupPrecheck.BackupProbeLease?,outerBudget:TimeInterval,
+        authorization:@escaping @Sendable()->Bool,completion:@escaping @Sendable(Bool)->Void){
+        queue.async{[self] in
+            guard authorization(),self.generation==generation,retainedAudioToken==token,let h=handle,
+                startupFileLoaded,sawRestart,!reportedAdvancing,audioStartup.pendingCommand==nil,
+                let media=audioStartup.mediaURL,stringProperty(h,"path")==media,
+                stringProperty(h,"current-tracks/video/selected")=="yes",stringProperty(h,"pause")=="yes",hasNoSelectedDecodedAudio(h),receipt.isValid,
+                receipt.admittedURLs==Set(declaredAudio),!ordered.isEmpty,
+                ordered.allSatisfy({declaredAudio.contains($0) && DASHAudioRecovery.accepts($0) && !receipt.exactFailedURLs.contains($0)}) else{
+                    lease?.dispose();completion(false);return
+                }
+            retainedAudioToken=nil;backupProbeLease=lease
+            audioStartup.begin(mediaURL:media,primary:nil,deferred:nil,fallback:ordered.map(\.absoluteString),
+                               outerBudget:outerBudget,isPrimary:false,receipt:receipt)
+            let now=DispatchTime.now();audioStartup.loadStart=now
+            _=audioStartup.reduce(.fileLoaded(selected:false,now:now))
+            completion(true)
+            checkAudio(h)
+            if handle != nil,audioStartup.active{scheduleAudioCheck()}
+        }
+    }
     private func scheduleAudioCheck(){
         audioTimer?.cancel();audioTimer=nil
-        guard let when=audioStartup.nextCheck else{return};let epoch=generation
+        guard retainedAudioToken==nil,let when=audioStartup.nextCheck else{return};let epoch=generation
         let job=DispatchWorkItem{[weak self] in guard let self,self.generation==epoch,let h=self.handle else{return};self.audioTimer=nil;self.checkAudio(h)}
         audioTimer=job;queue.asyncAfter(deadline:max(when,.now() + .milliseconds(5)),execute:job)
     }
@@ -756,7 +815,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         loadDeadline?.cancel();loadDeadline=nil;audioTimer?.cancel();audioTimer=nil
         if let handle,let pendingAudio=audioStartup.pendingCommand{mpv_abort_async_command(handle,pendingAudio)}
         backupProbeLease?.dispose();backupProbeLease=nil
-        generation=nil;handler=nil;audioStartup.reset();sawRestart=false;reportedAdvancing=false;observesStartupVideo=false;startupFileLoaded=false;startupVideoQualification=StartupDrawableQualification();pausedIntent=false;completionDelivered=false;failureURLs=[]
+        generation=nil;handler=nil;retainedAudioToken=nil;allowsRetainedCompatibility=false;audioStartup.reset();sawRestart=false;reportedAdvancing=false;observesStartupVideo=false;startupFileLoaded=false;startupVideoQualification=StartupDrawableQualification();pausedIntent=false;completionDelivered=false;failureURLs=[]
         if let h=handle{
             mpv_set_wakeup_callback(h,nil,nil)
             handle=nil

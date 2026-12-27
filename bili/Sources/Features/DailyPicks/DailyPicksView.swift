@@ -393,7 +393,14 @@ struct DailyPicksView: View {
                 preloader.beginPressedPreloadIfNeeded(for: video,
                     context: HomeFeedPreloadContext.current(from: dependencies))
             },
-            onCardAppear: { video, index in
+            onCardAppear: { _,_ in },
+            onCardDisappear: { video in
+                guard preloadsVisibleCards else { return }
+                preloader.recordCardDisappearance(video)
+            },
+            onCardVisibilityChange:{video,index,visible in
+                guard preloadsVisibleCards else{return}
+                guard visible else{preloader.recordCardDisappearance(video);return}
                 let session = dependencies.sessionStore
                 let account = session.isLoggedIn ? (session.user?.mid ?? session.mainAccountMID) : nil
                 guard preloadsVisibleCards, !viewModel.isPoolSearchActive,
@@ -402,10 +409,6 @@ struct DailyPicksView: View {
                     viewModel.todayPickCells.contains(where: { $0.video.bvid == video.bvid }) else { return }
                 preloader.recordVisibleCard(video, index: index,
                     context: HomeFeedPreloadContext.current(from: dependencies))
-            },
-            onCardDisappear: { video in
-                guard preloadsVisibleCards else { return }
-                preloader.recordCardDisappearance(video)
             },
             onLoadMore: { _ in },
             onRefreshFromLastSeenMarker: {},

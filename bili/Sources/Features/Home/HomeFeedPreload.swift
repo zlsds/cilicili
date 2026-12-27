@@ -306,7 +306,7 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         cancelStableVisiblePreload()
         unconfirmedPressTask?.cancel()
         unconfirmedPressTask = nil
-        if sourcePrefix == "dailyPicks" {
+        if sourcePrefix == "dailyPicks" || sourcePrefix == "dynamic" {
             let retired = speculativeOwner
             speculativeOwner = UUID()
             Task { await VideoPreloadCenter.shared.cancelOrdinarySpeculation(ownedBy: retired, preserving: bvid) }
@@ -353,6 +353,7 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             libraryStore: context.api.libraryStore, sessionStore: context.api.sessionStore)
         let owner = speculativeOwner
         let prefix = sourcePrefix
+        cancelStableVisiblePreload()
         if confirmed {
             unconfirmedPressTask?.cancel()
             unconfirmedPressTask = nil
@@ -375,10 +376,20 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             }
         }
     }
+    /// Dynamic uses the actual feed item identity, which need not be a video.
+    /// Replacing the feed retires only this view's pending speculative owner.
+    func replaceVisibleFeedRoot(_ root:String){
+        guard stableVisibleFeedRootBVID != root else{return}
+        let retired=speculativeOwner;speculativeOwner=UUID()
+        cancelStableVisiblePreload();stableVisibleCandidates.removeAll()
+        stableVisibleBudget.invalidate(resetsBudget:true);pressedPreloadTimestamps.removeAll()
+        stableVisibleFeedRootBVID=root;latestContext=nil
+        Task{await VideoPreloadCenter.shared.cancelOrdinarySpeculation(ownedBy:retired)}
+    }
     func recordVisibleCard(_ video: VideoItem, index: Int, context: HomeFeedPreloadContext) {
         let bvid = video.bvid
         guard !bvid.isEmpty else { return }
-        if sourcePrefix != "dailyPicks", index == 0, stableVisibleFeedRootBVID != bvid {
+        if sourcePrefix == "home", index == 0, stableVisibleFeedRootBVID != bvid {
             cancelStableVisiblePreload()
             stableVisibleCandidates.removeAll()
             stableVisibleBudget.invalidate(resetsBudget: true)
@@ -417,11 +428,16 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             cancelStableVisiblePreload()
             return
         }
-        let nextCandidate = stableVisibleCandidates.values.filter {
-            stableVisibleBudget.canRecord($0.video.bvid)
-        }.min { $0.index < $1.index }
+        if let waiting=stableVisibleSelection.awaitingCompletion {
+            if stableVisibleCandidates[waiting.key] != nil{return}
+            cancelStableVisiblePreload()
+        }
+        let ranked=StableVisiblePreloadWindow.topTwo(stableVisibleCandidates.values.sorted {
+            $0.index==$1.index ? $0.video.bvid<$1.video.bvid : $0.index<$1.index
+        }.map{ $0.video.bvid })
+        let candidate=ranked.first(where:{stableVisibleBudget.canRecord($0)}).flatMap{stableVisibleCandidates[$0]}
         guard !PlaybackEnvironment.current.shouldPreferConservativePlayback,
-            let candidate = nextCandidate
+            let candidate
         else {
             cancelStableVisiblePreload()
             return
@@ -432,21 +448,29 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         let feedRootBVID = stableVisibleFeedRootBVID
         let owner = speculativeOwner
         let prefix = sourcePrefix
+        let sourcePreference=PlaybackStreamSourcePreference.stored()
         let accountScope = context.accountScope ?? PlaybackAccountScopeIdentity.make(
             libraryStore: context.api.libraryStore, sessionStore: context.api.sessionStore)
         stableVisiblePreloadTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: StableVisiblePreloadBudget.dwellNanoseconds)
             guard !Task.isCancelled, let self else { return }
+            var advance=false
             defer {
-                if !Task.isCancelled, self.speculativeOwner == owner,
+                if self.speculativeOwner == owner,
                     self.stableVisibleSelection.finish(ticket) {
                     self.stableVisiblePreloadTask = nil
+                    if advance,!Task.isCancelled,let live=self.latestContext{self.scheduleStableVisiblePreload(context:live)}
                 }
             }
-            guard !self.isPaused,
+            if prefix=="dynamic"{
+                let delay=await ResourceLoadingForegroundPriorityGate.shared.backgroundDelayNanoseconds(for:.dynamic)
+                if delay>0{do{try await Task.sleep(nanoseconds:delay)}catch{return}}
+            }
+            guard !Task.isCancelled,!self.isPaused,
                 self.stableVisibleSelection.owns(ticket),
                 self.stableVisibleFeedRootBVID == feedRootBVID, self.stableVisibleCandidates[candidateBVID] != nil,
                 !PlaybackEnvironment.current.shouldPreferConservativePlayback,
+                PlaybackStreamSourcePreference.stored()==sourcePreference,
                 DailyPicksPreloadLifecycle.mayAdmit(cancelled: Task.isCancelled, owner: owner,
                     liveOwner: self.speculativeOwner, active: !self.isPaused,
                     currentScope: PlaybackAccountScopeIdentity.make(
@@ -457,13 +481,23 @@ struct HomeFeedImageLookaheadRequest: Equatable {
                     currentCDN: context.api.libraryStore.effectivePlaybackCDNPreference.cacheKey,
                     requestedCDN: context.cdnPreference.cacheKey)
             else { return }
-            guard self.stableVisibleBudget.canRecord(candidateBVID) else { return }
+            guard self.stableVisibleBudget.canRecord(candidateBVID),
+                self.stableVisibleSelection.markAwaitingCompletion(ticket) else { return }
             let outcome=await VideoPreloadCenter.shared.preloadSpeculativeStartup(
                 candidate.video, api: context.api, preferredQuality: context.preferredQuality,
                 cdnPreference: context.cdnPreference, intent: .visibleCandidate, expectedAccountScope: accountScope,
-                source: "\(prefix)Visible", speculationOwner: owner)
+                source: "\(prefix)Visible", speculationOwner: owner,sequential:true)
             guard self.speculativeOwner==owner,self.stableVisibleFeedRootBVID==feedRootBVID else{return}
             self.stableVisibleBudget.recordAdmission(outcome,for:candidateBVID)
+            guard !Task.isCancelled,self.stableVisibleSelection.owns(ticket),outcome != .declined else{return}
+            let completed=await VideoPreloadCenter.shared.awaitVisibleSpeculationReady(candidate.video,owner:owner,
+                expectedAccountScope:accountScope,preferredQuality:context.preferredQuality,cdnPreference:context.cdnPreference)
+            advance=completed && PlaybackStreamSourcePreference.stored()==sourcePreference
+                && DailyPicksPreloadLifecycle.mayAdmit(cancelled:Task.isCancelled,owner:owner,liveOwner:self.speculativeOwner,
+                    active:!self.isPaused,currentScope:PlaybackAccountScopeIdentity.make(libraryStore:context.api.libraryStore,sessionStore:context.api.sessionStore),
+                    requestedScope:accountScope,currentQuality:context.api.libraryStore.effectivePreferredVideoQuality,
+                    requestedQuality:context.preferredQuality,currentCDN:context.api.libraryStore.effectivePlaybackCDNPreference.cacheKey,
+                    requestedCDN:context.cdnPreference.cacheKey)
         }
     }
     private func cancelStableVisiblePreload() {

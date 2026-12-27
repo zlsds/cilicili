@@ -88,7 +88,7 @@ nonisolated struct MacFeedPreloadSelection: Equatable, Sendable {
 
 nonisolated enum MacFeedPreloadRanker {
     static let maximumScrollVelocityPointsPerSecond: Double = 420
-    static let minimumVisibleRatio: Double = 0.55
+    static let minimumVisibleRatio: Double = StableVisiblePreloadWindow.minimumVisibleRatio
 
     static func selectTop1(
         candidates: [MacFeedPreloadCandidate],

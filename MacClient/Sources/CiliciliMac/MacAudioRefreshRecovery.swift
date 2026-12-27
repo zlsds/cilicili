@@ -40,6 +40,38 @@ extension MacDeclaredPlaybackPlan {
 
 }
 
+/// One speculative same-spec request is the existing recovery request, not a
+/// new budget. Transfer keeps its owner valid while the old handle is retired.
+nonisolated struct MacEarlyAudioRefreshOwnership {
+    private enum Phase { case idle, reserved(token:UUID,attempt:UUID), transferred(UUID), spent }
+    private var phase:Phase = .idle
+    func canStartOrConsume(attempt:UUID)->Bool { switch phase {case .idle:return true;case .reserved(_,let native):return native==attempt;default:return false} }
+    mutating func reserve(attempt:UUID)->UUID? {
+        guard case .idle=phase else{return nil};let token=UUID();phase = .reserved(token:token,attempt:attempt);return token
+    }
+    func owns(_ token:UUID)->Bool {
+        switch phase {case .reserved(let id,_),.transferred(let id):return id==token;default:return false}
+    }
+    mutating func transfer(attempt:UUID)->UUID? {
+        guard case .reserved(let token,let native)=phase,native==attempt else{return nil};phase = .transferred(token);return token
+    }
+    mutating func cancelUntransferred() { if case .reserved=phase {phase = .spent} }
+    // Readiness may arrive on MainActor before an earlier trying callback.
+    mutating func settleReady(){switch phase{case .idle,.reserved:phase = .spent;default:break}}
+    mutating func finish(_ token:UUID) {if owns(token){phase = .spent}}
+    mutating func reset(){phase = .idle}
+}
+
+/// A single retained native handle may be rearmed only after the fresh exact
+/// audio attempt really exhausted, with video still loaded on this owner.
+nonisolated enum MacRetainedAudioCompatibilityPolicy {
+    static func allows(ownerAllows:Bool,hardDeadline:Bool,fileLoaded:Bool,restarted:Bool,advanced:Bool,
+        pathMatches:Bool,healthyVideo:Bool,pendingCommand:Bool,receiptExhausted:Bool)->Bool {
+        ownerAllows && !hardDeadline && fileLoaded && restarted && !advanced && pathMatches && healthyVideo
+            && !pendingCommand && receiptExhausted
+    }
+}
+
 nonisolated enum MacAudioRefreshRecoveryBudget {
     static func allows(attempts: Int, isLoading: Bool, current: Bool, automatic: Bool,
                        networkUnavailable: Bool, hasExactRepresentation: Bool) -> Bool {

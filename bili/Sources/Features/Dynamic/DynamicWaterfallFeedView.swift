@@ -305,6 +305,10 @@ struct DynamicWaterfallFeedView: View {
                         .equatable()
                         .dynamicIPadAnchorCard(cell.id)
                         .onAppear { viewModel.scheduleImageLookahead(visibleID: cell.id) }
+                        .onScrollVisibilityChange(threshold:StableVisiblePreloadWindow.minimumVisibleRatio){visible in
+                            if visible{viewModel.recordVisiblePlayback(cell.item)}else{viewModel.removeVisiblePlayback(cell.item)}
+                        }
+                        .onDisappear{viewModel.removeVisiblePlayback(cell.item)}
                         .dynamicLoadMoreTask(if: cell.id == triggerID || cell.id == lastID, id: cell.id) {
                             await viewModel.loadMoreIfNeeded(current: cell.item)
                         }
@@ -350,6 +354,10 @@ struct DynamicUniformGridFeedView: View {
                 .equatable()
                 .dynamicIPadAnchorCard(cell.id)
                 .onAppear { viewModel.scheduleImageLookahead(visibleID: cell.id) }
+                        .onScrollVisibilityChange(threshold:StableVisiblePreloadWindow.minimumVisibleRatio){visible in
+                            if visible{viewModel.recordVisiblePlayback(cell.item)}else{viewModel.removeVisiblePlayback(cell.item)}
+                        }
+                        .onDisappear{viewModel.removeVisiblePlayback(cell.item)}
                 .dynamicLoadMoreTask(if: cell.id == triggerID || cell.id == lastID, id: cell.id) {
                     await viewModel.loadMoreIfNeeded(current: cell.item)
                 }

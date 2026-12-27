@@ -273,18 +273,17 @@ private struct DynamicImageLookaheadRequest: Equatable {
 // MARK: - Lifecycle & Prefetch Coordinators
 
 @MainActor final class DynamicFeedResourcePrefetchCoordinator {
-    private static let pressPreloadCooldownSeconds: TimeInterval = 2.0
     private static let lookaheadDebounceNanoseconds: UInt64 = 30_000_000
     private let api: BiliAPIClient
     private let libraryStore: LibraryStore
-    private var imagePrefetchTask, imageLookaheadTask, playbackPreloadTask: Task<Void, Never>?
+    private var imagePrefetchTask, imageLookaheadTask: Task<Void, Never>?
+    private let playbackPreload=HomeFeedPreloadActions(sourcePrefix:"dynamic")
     private let resourcePrefetchDebouncer = TaskDebouncer()
     private var coverPrefetchProfile: DynamicCoverPrefetchProfile?
     private var imageLookaheadRequest: DynamicImageLookaheadRequest?
     private var isPageActive = true
     private var pendingResourceItems: [DynamicFeedItem]?
     var hasPendingImageLookahead: Bool { imageLookaheadTask != nil }
-    private var pressedPreloadTimestamps: [String: TimeInterval] = [:]
     init(api: BiliAPIClient, libraryStore: LibraryStore) {
         self.api = api
         self.libraryStore = libraryStore
@@ -292,7 +291,6 @@ private struct DynamicImageLookaheadRequest: Equatable {
     deinit {
         imagePrefetchTask?.cancel()
         imageLookaheadTask?.cancel()
-        playbackPreloadTask?.cancel()
     }
     func setPageActive(_ isActive: Bool) {
         guard isPageActive != isActive else { return }
@@ -302,10 +300,10 @@ private struct DynamicImageLookaheadRequest: Equatable {
             imagePrefetchTask?.cancel()
             imagePrefetchTask = nil
             resourcePrefetchDebouncer.cancel()
-            playbackPreloadTask?.cancel()
-            playbackPreloadTask = nil
-        } else if let pending = pendingResourceItems {
-            scheduleResourcePrefetch(for: pending, initialDelay: 0.15)
+            playbackPreload.pauseVisiblePreload()
+        } else {
+            playbackPreload.resumeVisiblePreloadIfNeeded(context:playbackPreloadContext())
+            if let pending=pendingResourceItems{scheduleResourcePrefetch(for:pending,initialDelay:0.15)}
         }
     }
     func updateCoverPrefetchProfile(_ profile: DynamicCoverPrefetchProfile, items: [DynamicFeedItem]) {
@@ -319,31 +317,24 @@ private struct DynamicImageLookaheadRequest: Equatable {
         imageLookaheadTask = nil
         imageLookaheadRequest = nil
     }
+    private func playbackPreloadContext()->HomeFeedPreloadContext{
+        .init(api:api,preferredQuality:libraryStore.effectivePreferredVideoQuality,
+            cdnPreference:libraryStore.effectivePlaybackCDNPreference,
+            accountScope:PlaybackAccountScopeIdentity.make(libraryStore:libraryStore,sessionStore:api.sessionStore))
+    }
+    private func playbackVideo(_ item:DynamicFeedItem)->VideoItem?{
+        item.archive?.asVideoItem(author:item.author) ?? item.original?.archive?.asVideoItem(author:item.original?.author ?? item.author)
+    }
     func beginPressedPreloadIfNeeded(for video: VideoItem) {
-        let bvid = video.bvid
-        guard !bvid.isEmpty, !bvid.hasPrefix("av") else { return }
-        let now = CACurrentMediaTime()
-        if let lastPressedAt = pressedPreloadTimestamps[bvid],
-            now - lastPressedAt < Self.pressPreloadCooldownSeconds
-        {
-            return
-        }
-        if pressedPreloadTimestamps.count >= 64 {
-            pressedPreloadTimestamps = pressedPreloadTimestamps.filter {
-                now - $0.value < Self.pressPreloadCooldownSeconds * 2
-            }
-        }
-        pressedPreloadTimestamps[bvid] = now
-        let api = self.api
-        let preferredQuality = libraryStore.effectivePreferredVideoQuality
-        let cdnPreference = libraryStore.effectivePlaybackCDNPreference
-        let accountScope = PlaybackAccountScopeIdentity.make(
-            libraryStore: libraryStore, sessionStore: api.sessionStore)
-        Task(priority: .utility) {
-            await VideoPreloadCenter.shared.preloadSpeculativeStartup(video, api: api,
-                preferredQuality: preferredQuality, cdnPreference: cdnPreference, intent: .pressedCandidate,
-                expectedAccountScope: accountScope, source: "dynamicPress")
-        }
+        guard isPageActive else{return}
+        playbackPreload.beginPressedPreloadIfNeeded(for:video,context:playbackPreloadContext())
+    }
+    func recordVisiblePlayback(_ item:DynamicFeedItem,index:Int){
+        guard let video=playbackVideo(item) else{return}
+        playbackPreload.recordVisibleCard(video,index:index,context:playbackPreloadContext())
+    }
+    func removeVisiblePlayback(_ item:DynamicFeedItem){
+        if let video=playbackVideo(item){playbackPreload.recordCardDisappearance(video)}
     }
     func scheduleImageLookahead(for items: [DynamicFeedItem], visibleIndex: Int) {
         guard isPageActive, items.indices.contains(visibleIndex) else { return }
@@ -368,6 +359,7 @@ private struct DynamicImageLookaheadRequest: Equatable {
             }
         }
     }
+    func replacePlaybackFeedRoot(_ root:String){playbackPreload.replaceVisibleFeedRoot(root)}
     func scheduleResourcePrefetch(for items: [DynamicFeedItem], initialDelay: TimeInterval) {
         let environment = PlaybackEnvironment.current
         let snapshot = Array(items.prefix(environment.shouldPreferConservativePlayback ? 5 : 12))
@@ -382,9 +374,6 @@ private struct DynamicImageLookaheadRequest: Equatable {
             guard !Task.isCancelled, let self, self.isPageActive else { return }
             self.pendingResourceItems = nil
             self.scheduleImagePrefetch(for: snapshot)
-            if !environment.shouldPreferConservativePlayback {
-                self.schedulePlaybackPreload(for: snapshot, initialDelay: 0.15)
-            }
         }
     }
     private func scheduleImagePrefetch(for items: [DynamicFeedItem]) {
@@ -507,52 +496,7 @@ private struct DynamicImageLookaheadRequest: Equatable {
         let coverGroups = coverBuckets.map { (targetPixelSize: $0.key, sources: $0.value) }
         return (avatars, compact, expanded, coverGroups)
     }
-    private func schedulePlaybackPreload(for items: [DynamicFeedItem], initialDelay: TimeInterval) {
-        playbackPreloadTask?.cancel()
-        guard isPageActive, !PlaybackEnvironment.current.shouldPreferConservativePlayback else {
-            playbackPreloadTask = nil
-            return
-        }
-        var seenBVIDs = Set<String>()
-        var candidates = [VideoItem]()
-        candidates.reserveCapacity(4)
-        for item in items {
-            let directVideo = item.archive?.asVideoItem(author: item.author)
-            let forwardedVideo = item.original?.archive?.asVideoItem(author: item.original?.author ?? item.author)
-            guard let video = directVideo ?? forwardedVideo,
-                !video.bvid.isEmpty,
-                !video.bvid.hasPrefix("av"),
-                seenBVIDs.insert(video.bvid).inserted
-            else { continue }
-            candidates.append(video)
-            if candidates.count >= 4 { break }
-        }
-        guard !candidates.isEmpty else {
-            playbackPreloadTask = nil
-            return
-        }
-        let preferredQuality = libraryStore.effectivePreferredVideoQuality
-        let cdnPreference = libraryStore.effectivePlaybackCDNPreference
-        let api = self.api
-        let accountScope = PlaybackAccountScopeIdentity.make(
-            libraryStore: libraryStore, sessionStore: api.sessionStore)
-        playbackPreloadTask = Task(priority: .utility) { [weak self] in
-            if initialDelay > 0 { try? await Task.sleep(nanoseconds: UInt64(initialDelay * 1_000_000_000)) }
-            let foregroundDelay = await ResourceLoadingForegroundPriorityGate.shared.backgroundDelayNanoseconds(
-                for: .dynamic)
-            if foregroundDelay > 0 { try? await Task.sleep(nanoseconds: foregroundDelay) }
-            guard !Task.isCancelled else { return }
-            let stillActive = await MainActor.run { self?.isPageActive ?? false }
-            guard stillActive else { return }
-            await VideoPreloadCenter.shared.updatePlaybackPreferences(
-                preferredQuality: preferredQuality, cdnPreference: cdnPreference,
-                expectedAccountScope: accountScope)
-            guard let candidate = candidates.first else { return }
-            await VideoPreloadCenter.shared.preloadSpeculativeStartup(candidate, api: api,
-                preferredQuality: preferredQuality, cdnPreference: cdnPreference, intent: .visibleCandidate,
-                expectedAccountScope: accountScope, source: "dynamicVisible")
-        }
-    }
+
 }
 
 @MainActor final class DynamicFeedLifecycleCoordinator {
@@ -600,11 +544,14 @@ private struct DynamicImageLookaheadRequest: Equatable {
     func beginPressedPreloadIfNeeded(for video: VideoItem) {
         resourcePrefetchCoordinator.beginPressedPreloadIfNeeded(for: video)
     }
+    func recordVisiblePlayback(_ item:DynamicFeedItem,index:Int){resourcePrefetchCoordinator.recordVisiblePlayback(item,index:index)}
+    func removeVisiblePlayback(_ item:DynamicFeedItem){resourcePrefetchCoordinator.removeVisiblePlayback(item)}
     func prepareLoggedOutState() {
         requestGeneration &+= 1
         topUploaderStripTask?.cancel()
         topUploaderStripTask = nil
         rawItems = []
+        resourcePrefetchCoordinator.replacePlaybackFeedRoot("")
         seenCursors = []
         offset = ""
         hasMore = false
@@ -663,6 +610,7 @@ private struct DynamicImageLookaheadRequest: Equatable {
         resetPagination()
         rawItems = candidateRawItems
         if !filteredItems.isEmpty { StageOneBaselineMetricsStore.shared.markDynamicFirstData() }
+        resourcePrefetchCoordinator.replacePlaybackFeedRoot(filteredItems.first?.id ?? "")
         resourcePrefetchCoordinator.scheduleResourcePrefetch(for: filteredItems, initialDelay: 0)
         offset = page.offset ?? ""
         hasMore = page.hasMore == true && !offset.isEmpty
@@ -767,6 +715,7 @@ private struct DynamicImageLookaheadRequest: Equatable {
         hasMore = more
         seenCursors = visited
         let visible = filteredCurrentItems()
+        if !appending{resourcePrefetchCoordinator.replacePlaybackFeedRoot(visible.first?.id ?? "")}
         resourcePrefetchCoordinator.scheduleResourcePrefetch(
             for: visible.filter { !baseIDs.contains($0.id) }, initialDelay: appending ? 0.15 : 0.05)
         if !visible.isEmpty { StageOneBaselineMetricsStore.shared.markDynamicFirstData() }
@@ -1025,6 +974,11 @@ private struct DynamicImageLookaheadRequest: Equatable {
     func beginPressedPreloadIfNeeded(for video: VideoItem) {
         lifecycleCoordinator.beginPressedPreloadIfNeeded(for: video)
     }
+    func recordVisiblePlayback(_ item:DynamicFeedItem){
+        guard let index=items.firstIndex(where:{$0.id==item.id}) else{return}
+        lifecycleCoordinator.recordVisiblePlayback(item,index:index)
+    }
+    func removeVisiblePlayback(_ item:DynamicFeedItem){lifecycleCoordinator.removeVisiblePlayback(item)}
     private func refreshCachedInitialPage(requestRevision: Int) {
         cachedInitialRefreshTask?.cancel()
         cachedInitialRefreshTask = Task { [weak self] in
