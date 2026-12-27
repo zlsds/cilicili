@@ -996,6 +996,22 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
 
     /// Only this listener's unguessable path and actual port can be passed to a renderer.
     /// Do not accept an arbitrary http://127.0.0.1 address from a media payload.
+    /// Reuse only a completed strict one-byte anchor on this same unsubmitted
+    /// listener. A partial first-byte experiment, native GET/HEAD or any open
+    /// connection cannot transfer proof to another audio round.
+    func preNativeRetainedPlaybackURL(networkGeneration:UInt64)->URL? {
+        guard networkGeneration==NetworkPathSnapshot.shared.networkGeneration else{return nil}
+        return stateLock.withLock {state in
+            guard !state.isClosed,state.isStarted,state.stickyEpoch==networkGeneration,
+                  state.telemetry.getCount==0,state.telemetry.headCount==0,
+                  state.activeConnections.isEmpty,state.activeTasks.isEmpty,
+                  let port=state.listenerPort,let descriptor=state.pinnedDescriptor,
+                  state.stickyURL==descriptor.anchorURL,state.invalidCandidateEpochs[descriptor.anchorURL] != networkGeneration,
+                  let evidence=state.candidateEvidence[descriptor.anchorURL],evidence.disposition == .confirmedPlayable,
+                  evidence.reason=="ok",evidence.statusCode==206 else{return nil}
+            return URL(string:"http://127.0.0.1:\(port.rawValue)\(routePath)")
+        }
+    }
     func authorizesLocalPlaybackURL(_ url:URL)->Bool{
         guard url.scheme=="http",url.host=="127.0.0.1",url.user==nil,url.password==nil,
               url.query==nil,url.fragment==nil,url.path==routePath,

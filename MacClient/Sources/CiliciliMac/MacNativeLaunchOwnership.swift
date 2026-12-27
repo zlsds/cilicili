@@ -15,6 +15,10 @@ nonisolated struct MacNativeLaunchOwnership<Payload> {
         default: return nil
         }
     }
+    func ownsPreparation(_ id:UUID)->Bool {
+        if case .preparing(let owner)=phase {return owner==id}
+        return false
+    }
     var submittedAttempt: UUID? {
         if case .submitted(let id) = phase { return id }
         return nil
@@ -86,4 +90,23 @@ nonisolated struct MacNativeLaunchOwnership<Payload> {
         }
     }
     mutating func reset(to resting: RestingPhase) { phase = .resting(resting) }
+}
+
+/// Exact value fence for an unsubmitted video listener; not an audio receipt.
+nonisolated enum MacPreNativeVideoRetentionPolicy {
+    static func sameDeclaration(_ old:MacDeclaredPlaybackPlan,_ next:MacDeclaredPlaybackPlan,
+        bvid:String?,cid:Int?,now:Date=Date())->Bool {
+        guard old.scope==next.scope,old.credentialVersion==next.credentialVersion,old.accountMID==next.accountMID,
+              old.networkSelection==next.networkSelection,old.networkSelection.isAutomatic,
+              old.streamSource==next.streamSource,old.requiresHardwareDecode==next.requiresHardwareDecode,
+              let video=old.variant.videoStream,video==next.variant.videoStream,
+              let rendition=MacRenditionKey(old.variant),rendition==MacRenditionKey(next.variant),
+              old.variant.videoURL?.absoluteString==next.variant.videoURL?.absoluteString,
+              !old.videoCandidates.isEmpty,old.videoCandidates.map(\.absoluteString)==next.videoCandidates.map(\.absoluteString),
+              let a=old.manualManifest,let b=next.manualManifest,a.bvid==b.bvid,a.cid==b.cid,
+              a.bvid==bvid,a.cid==cid,a.backup==b.backup,a.cellular==b.cellular,
+              a.expiresAt==b.expiresAt,PlayURLMediaExpiration.isReusable(expirationDate:a.expiresAt,now:now)
+        else{return false}
+        return true
+    }
 }
