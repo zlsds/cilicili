@@ -3,7 +3,7 @@ import Foundation
 /// One native launch phase, owned serially by WindowState. No runtime/Metal
 /// dependency; actual relay and task release stays with the window adapter.
 nonisolated struct MacNativeLaunchOwnership<Payload> {
-    enum RestingPhase { case idle, waitingForSurface, terminal }
+    enum RestingPhase:Equatable { case idle, waitingForSurface, terminal }
     enum RetainedAudioCompletion:Equatable {case reattach,restart,discard}
     private enum Phase {
         case resting(RestingPhase), preparing(UUID), prepared(UUID, Payload), submitted(UUID), capturing(UUID)
@@ -56,6 +56,13 @@ nonisolated struct MacNativeLaunchOwnership<Payload> {
     func preparedPayload(for id:UUID)->Payload? {
         guard case .prepared(let owner,let payload)=phase,owner==id else{return nil}
         return payload
+    }
+    /// A detached surface can only retire the prepared attempt it was armed
+    /// for. Guarded experimental plans must not lose their exact manifest
+    /// fence by reverting to an unguarded future surface restart.
+    func surfaceTimeoutDisposition(for id:UUID,requiresExactPreparationFence:(Payload)->Bool)->RestingPhase? {
+        guard let payload=preparedPayload(for:id) else{return nil}
+        return requiresExactPreparationFence(payload) ? .terminal:.waitingForSurface
     }
     /// Same exact prepared owner, still before native submission. A stale
     /// precheck can be replaced without exposing idle or retiring the video

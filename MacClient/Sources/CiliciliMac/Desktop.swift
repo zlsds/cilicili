@@ -1226,16 +1226,19 @@ nonisolated struct MacRelatedReturnStack {
         // detached/zero-size view. Expiry returns to waiting, not a codec failure.
         surfaceWaitTask=Task { @MainActor [weak self] in
             do { try await Task.sleep(for:.seconds(3)) } catch { return }
-            guard let self,self.generation==mediaID,self.nativeGeneration==attempt,
-                  self.nativeSession.submittedAttempt==nil else { return }
+            guard let self,!Task.isCancelled,self.generation==mediaID,self.nativeGeneration==attempt,
+                  let disposition=self.nativeSession.surfaceTimeoutDisposition(for:attempt,requiresExactPreparationFence:{
+                      self.preNativeRetainedPlan != nil || $0.committedCompatiblePlan != nil
+                  }) else{return}
             self.surfaceWaitTask=nil
-            // A guarded hedge/recheck cannot be silently converted into an
-            // unfenced ordinary attempt after the surface budget expires.
-            if self.nativeSession.preparedPayload(for:attempt)?.committedCompatiblePlan != nil {
+            // An exact retained video or committed hedge/recheck can expire
+            // during an unbounded detached interval. Do not drop its fence and
+            // start the same signed manifest on a future attachment.
+            if disposition == .terminal {
                 self.stopRelay(next:.terminal);self.loadingPlayback=false
                 self.playbackIssue=DASHAudioRecovery.exhausted;return
             }
-            self.stopRelay(next:.waitingForSurface)
+            self.stopRelay(next:disposition)
             self.startNativeIfReady()
         }
     }
