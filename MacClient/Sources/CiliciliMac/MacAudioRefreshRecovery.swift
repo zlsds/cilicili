@@ -119,9 +119,11 @@ nonisolated enum MacAudioRefreshRecoveryBudget {
 /// exhausted all admitted signed URLs. Unattempted/ambiguous URLs never count.
 nonisolated enum MacCompatibleHedgePreparedAdmission {
     enum Decision:Equatable {case submit,recheck,discard}
-    static func decide(ownerMatches:Bool,manifestReusable:Bool,declared:Bool,proofFresh:Bool)->Decision {
+    static func decide(ownerMatches:Bool,manifestReusable:Bool,declared:Bool,proofFresh:Bool?)->Decision {
         guard ownerMatches,manifestReusable,declared else{return .discard}
-        return proofFresh ? .submit:.recheck
+        // nil is the result of the one ordinary recheck; the committed
+        // declaration is still checked, but never issue another recheck.
+        return proofFresh == false ? .recheck:.submit
     }
 }
 

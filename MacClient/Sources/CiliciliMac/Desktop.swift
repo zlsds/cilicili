@@ -69,7 +69,7 @@ private struct MacCompatibleHedgePreparation:Sendable {
         // and only the existing native adapter can later settle them.
         outcome.unconfirmedProbeURLs=Set(fallback)
         return .init(outcome:outcome,transportFailures:[:],candidates:diagnostics,verifiedPlayableURLs:[proof.url],
-            consumedCompatibleProof:proof)
+            consumedCompatibleProof:proof,committedCompatiblePlan:plan)
     }
 }
 private struct MacAudioPrecheckResult:Sendable{
@@ -79,6 +79,7 @@ private struct MacAudioPrecheckResult:Sendable{
     let verifiedPlayableURLs:Set<URL>
     var compatiblePrepared:MacCompatibleHedgePreparation?=nil
     var consumedCompatibleProof:MPVAudioStartupPrecheck.CompatibleHedgeProof?=nil
+    var committedCompatiblePlan:MacDeclaredPlaybackPlan?=nil
     var verifiedPrimary:URL? {
         guard let raw=outcome.deferredInitialPrimary ?? outcome.audioFiles.first,
               let url=URL(string:raw),verifiedPlayableURLs.contains(url) else{return nil}
@@ -594,7 +595,8 @@ nonisolated struct MacRelatedReturnStack {
         let deferredPrimary: URL?
         let lease: MPVAudioStartupPrecheck.BackupProbeLease?
         let audioReceipt:SharedAudioAttemptReceipt?
-        var compatiblePreparedProof:(proof:MPVAudioStartupPrecheck.CompatibleHedgeProof,plan:MacDeclaredPlaybackPlan)?=nil
+        var compatiblePreparedProof:MPVAudioStartupPrecheck.CompatibleHedgeProof?=nil
+        var committedCompatiblePlan:MacDeclaredPlaybackPlan?=nil
         var absoluteAudioDeadline:DispatchTime?=nil
         var rawRebuildAuthorization:(@Sendable ()->Bool)?=nil
     }
@@ -1078,7 +1080,22 @@ nonisolated struct MacRelatedReturnStack {
             relayStage="中继不可用 · 直连";launchNative(url:preferred,relay:nil,mediaID:mediaID,attempt:attempt)
         }
     }
-    private func launchNative(url:URL,relay:MPVStableVideoRangeRelay?,mediaID:UUID,attempt:UUID){
+    /// Same media/native attempt, exact committed declaration and signed manifest.
+    /// Used before/after a normal expiry recheck as well as at actual native take.
+    private func matchesCommittedCompatiblePlan(_ committed:MacDeclaredPlaybackPlan,relay:MPVStableVideoRangeRelay?,mediaID:UUID,attempt:UUID)->Bool{
+        guard let plan=activePlan else{return false}
+        return generation==mediaID && nativeGeneration==attempt && nativeRelay===relay
+            && !editingSeek && catalog.isCurrentSelection(plan)
+            && MacEarlyAudioRefreshOwnership.matchesPreparedPlan(committed,plan,compatibility:true)
+            && plan.manualManifest?.bvid==current?.bvid && plan.manualManifest?.cid==currentCID
+    }
+    private func launchNative(url:URL,relay:MPVStableVideoRangeRelay?,mediaID:UUID,attempt:UUID,
+        recheckedCompatiblePlan:MacDeclaredPlaybackPlan?=nil){
+        if let committed=recheckedCompatiblePlan,
+           !matchesCommittedCompatiblePlan(committed,relay:relay,mediaID:mediaID,attempt:attempt){
+            guard generation==mediaID,nativeGeneration==attempt else{return}
+            stopRelay(next:.terminal);loadingPlayback=false;playbackIssue=DASHAudioRecovery.exhausted;return
+        }
         if let plan=activePlan,plan.expectsExternalAudio{
             guard let precheck=audioPrecheckTask else{playbackIssue=DASHAudioRecovery.exhausted;loadingPlayback=false;stopRelay(next:.terminal);return}
             let round=preNativeAudioRound
@@ -1092,28 +1109,53 @@ nonisolated struct MacRelatedReturnStack {
                     result.outcome.backupProbeLease?.dispose()
                     self.loadingPlayback=false;self.playbackIssue=CatalogError.changedScope.localizedDescription;self.stopRelay(next:.terminal);return
                 }
+                // Keep the committed declaration even when normal precheck
+                // replaces the expired proof. No new proof can be supplied
+                // by the recheck, and the original plan must still own it.
+                let committedCompatiblePlan=recheckedCompatiblePlan ?? result.committedCompatiblePlan
+                if let committed=committedCompatiblePlan {
+                    guard self.matchesCommittedCompatiblePlan(committed,relay:relay,mediaID:mediaID,attempt:attempt),
+                          MacEarlyAudioRefreshOwnership.matchesPreparedPlan(committed,plan,compatibility:true),
+                          recheckedCompatiblePlan == nil || result.consumedCompatibleProof == nil else{
+                        result.outcome.backupProbeLease?.dispose()
+                        self.loadingPlayback=false;self.playbackIssue=DASHAudioRecovery.exhausted
+                        self.stopRelay(next:.terminal);return
+                    }
+                }
                 // A newly opened video Relay/surface may have consumed the
                 // one-second proof lifetime. Retire the held proof, then use
                 // the normal committed same-spec precheck once, not a stale
                 // synthetic success or another speculative hedge.
                 if let proof=result.consumedCompatibleProof {
-                    guard plan.manualManifest.map({PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)})==true,
+                    guard committedCompatiblePlan != nil,
                           plan.audioCandidates.contains(proof.url) else{
                         self.loadingPlayback=false;self.playbackIssue=DASHAudioRecovery.exhausted
                         self.stopRelay(next:.terminal);return
                     }
                     if !proof.isFresh {
+                        result.outcome.backupProbeLease?.dispose();self.cancelExperimentalAudioProof()
                         MacPlaybackDiagLogger.write(["event":"audioCompatibleHedgeExpired","mediaGeneration":mediaID.uuidString,
                             "nativeAttemptID":attempt.uuidString])
                         result=await MacAudioPrecheckAdapter.run(plan,mediaID:mediaID,attempt:attempt,audioRound:round)
-                        guard !Task.isCancelled,self.generation==mediaID,self.nativeGeneration==attempt,self.preNativeAudioRound==round,
-                              self.catalog.isCurrentSelection(plan) else{result.outcome.backupProbeLease?.dispose();return}
+                        guard !Task.isCancelled,self.generation==mediaID,self.nativeGeneration==attempt,self.preNativeAudioRound==round else{
+                            result.outcome.backupProbeLease?.dispose();return
+                        }
+                        guard let committed=committedCompatiblePlan,
+                              self.matchesCommittedCompatiblePlan(committed,relay:relay,mediaID:mediaID,attempt:attempt),
+                              result.consumedCompatibleProof == nil else{
+                            result.outcome.backupProbeLease?.dispose()
+                            self.loadingPlayback=false;self.playbackIssue=DASHAudioRecovery.exhausted
+                            self.stopRelay(next:.terminal);return
+                        }
                     }
                 }
                 if let retained=self.preNativeRetainedPlan,
                    !self.validatesPreNativeRetention(retained,relay:relay,localURL:url) {
                     result.outcome.backupProbeLease?.dispose()
-                    self.restartInvalidPreNativeRetention(mediaID:mediaID,attempt:attempt)
+                    if committedCompatiblePlan != nil {
+                        self.stopRelay(next:.terminal);self.loadingPlayback=false
+                        self.playbackIssue=DASHAudioRecovery.exhausted
+                    }else{self.restartInvalidPreNativeRetention(mediaID:mediaID,attempt:attempt)}
                     return
                 }
                 let audioReceipt=SharedAudioAttemptReceipt(admitted:plan.audioCandidates,scopedExcluded:plan.knownFailedAudioCandidates,
@@ -1155,16 +1197,16 @@ nonisolated struct MacRelatedReturnStack {
                 // Preserve non-nil fallback sentinel even for a single playable primary: decoded audio must be verified.
                 self.stagePreparedNative(url:url,relay:relay,mediaID:mediaID,attempt:attempt,audio:audio,fallback:fallback,
                     deferredInitialPrimary:deferredPrimary,backupProbeLease:result.outcome.backupProbeLease,audioReceipt:audioReceipt,
-                    compatiblePreparedProof:result.consumedCompatibleProof.map{(proof:$0,plan:plan)})
+                    compatiblePreparedProof:result.consumedCompatibleProof,committedCompatiblePlan:committedCompatiblePlan)
             }
         }else{stagePreparedNative(url:url,relay:relay,mediaID:mediaID,attempt:attempt,audio:nil,fallback:nil,deferredInitialPrimary:nil,backupProbeLease:nil)}
     }
     private func stagePreparedNative(url:URL,relay:MPVStableVideoRangeRelay?,mediaID:UUID,attempt:UUID,audio:URL?,fallback:[URL]?,deferredInitialPrimary:URL?,backupProbeLease:MPVAudioStartupPrecheck.BackupProbeLease?,audioReceipt:SharedAudioAttemptReceipt?=nil,
-        compatiblePreparedProof:(proof:MPVAudioStartupPrecheck.CompatibleHedgeProof,plan:MacDeclaredPlaybackPlan)?=nil){
+        compatiblePreparedProof:MPVAudioStartupPrecheck.CompatibleHedgeProof?=nil,committedCompatiblePlan:MacDeclaredPlaybackPlan?=nil){
         guard generation==mediaID,nativeGeneration==attempt,
               nativeSession.prepare(.init(url:url,relay:relay,mediaID:mediaID,attempt:attempt,
                   audio:audio,fallback:fallback,deferredPrimary:deferredInitialPrimary,lease:backupProbeLease,audioReceipt:audioReceipt,
-                  compatiblePreparedProof:compatiblePreparedProof),for:attempt)
+                  compatiblePreparedProof:compatiblePreparedProof,committedCompatiblePlan:committedCompatiblePlan),for:attempt)
         else { backupProbeLease?.dispose();return }
         startupStage("macPreflightPreparedMs")
         if let intent=startupTapIntent,let measurementID=startupTapAttempt {
@@ -1187,6 +1229,12 @@ nonisolated struct MacRelatedReturnStack {
             guard let self,self.generation==mediaID,self.nativeGeneration==attempt,
                   self.nativeSession.submittedAttempt==nil else { return }
             self.surfaceWaitTask=nil
+            // A guarded hedge/recheck cannot be silently converted into an
+            // unfenced ordinary attempt after the surface budget expires.
+            if self.nativeSession.preparedPayload(for:attempt)?.committedCompatiblePlan != nil {
+                self.stopRelay(next:.terminal);self.loadingPlayback=false
+                self.playbackIssue=DASHAudioRecovery.exhausted;return
+            }
             self.stopRelay(next:.waitingForSurface)
             self.startNativeIfReady()
         }
@@ -1206,31 +1254,34 @@ nonisolated struct MacRelatedReturnStack {
         }
         if let retained=preNativeRetainedPlan,!validatesPreNativeRetention(retained,relay:prepared.relay,localURL:prepared.url){
             prepared.lease?.dispose()
-            restartInvalidPreNativeRetention(mediaID:prepared.mediaID,attempt:prepared.attempt)
+            if prepared.committedCompatiblePlan != nil {
+                stopRelay(next:.terminal);loadingPlayback=false;playbackIssue=DASHAudioRecovery.exhausted
+            }else{restartInvalidPreNativeRetention(mediaID:prepared.mediaID,attempt:prepared.attempt)}
             return
         }
         surfaceWaitTask?.cancel();surfaceWaitTask=nil
-        if let held=prepared.compatiblePreparedProof {
+        if let committed=prepared.committedCompatiblePlan {
             // Actual surface admission is the LAST non-suspending check before
             // native enqueue. The same media/attempt/plan and exact signed
             // declaration must still authorize this one held positive proof.
             guard let plan=activePlan else{
                 stopRelay(next:.terminal);loadingPlayback=false;playbackIssue=DASHAudioRecovery.exhausted;return
             }
-            let ownerMatches=prepared.attempt==attempt && generation==prepared.mediaID
-                && nativeRelay===prepared.relay && !editingSeek && catalog.isCurrentSelection(plan)
-                && MacEarlyAudioRefreshOwnership.matchesPreparedPlan(held.plan,plan,compatibility:true)
-                && plan.manualManifest?.bvid==current?.bvid && plan.manualManifest?.cid==currentCID
-            let proofURL=held.proof.url
-            let declaration=plan.variant.audioStream.map{Set([URL(string:$0.baseURL)].compactMap{$0}+$0.backupPlayURLs).contains(proofURL)} ?? false
-            let declared=declaration && plan.audioCandidates.contains(proofURL)
-                && prepared.audio==proofURL && prepared.audioReceipt?.admittedURLs==Set(plan.audioCandidates)
-                && prepared.audioReceipt?.isValid==true && BiliDeclaredMediaPolicy.acceptsRelay(proofURL)
-                && plan.networkSelection.permitsDeclaredMediaURL(proofURL)
-                && !SharedDeclaredPlaybackNetworkSelection.isBiliMCDNURL(proofURL)
+            let ownerMatches=prepared.attempt==attempt
+                && matchesCommittedCompatiblePlan(committed,relay:prepared.relay,mediaID:prepared.mediaID,attempt:attempt)
+            let declaration=plan.variant.audioStream.map{Set([URL(string:$0.baseURL)].compactMap{$0}+$0.backupPlayURLs)} ?? []
+            let candidates=[prepared.audio,prepared.deferredPrimary].compactMap{$0}+(prepared.fallback ?? [])
+            let declared = !candidates.isEmpty && candidates.allSatisfy{ candidate in
+                declaration.contains(candidate) && plan.audioCandidates.contains(candidate)
+                    && BiliDeclaredMediaPolicy.acceptsRelay(candidate)
+                    && plan.networkSelection.permitsDeclaredMediaURL(candidate)
+                    && !SharedDeclaredPlaybackNetworkSelection.isBiliMCDNURL(candidate)
+            } && prepared.audioReceipt?.admittedURLs==Set(plan.audioCandidates)
+                && prepared.audioReceipt?.isValid==true
+                && (prepared.compatiblePreparedProof.map{prepared.audio==$0.url} ?? true)
             let decision=MacCompatibleHedgePreparedAdmission.decide(ownerMatches:ownerMatches,
                 manifestReusable:plan.manualManifest.map{PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)}==true,
-                declared:declared,proofFresh:held.proof.isFresh)
+                declared:declared,proofFresh:prepared.compatiblePreparedProof?.isFresh)
             switch decision {
             case .submit:break
             case .discard:
@@ -1248,7 +1299,7 @@ nonisolated struct MacRelatedReturnStack {
                 audioPrecheckTask=Task.detached(priority:.userInitiated){
                     await MacAudioPrecheckAdapter.run(plan,mediaID:mediaID,attempt:attempt,audioRound:round)
                 }
-                launchNative(url:old.url,relay:old.relay,mediaID:mediaID,attempt:attempt)
+                launchNative(url:old.url,relay:old.relay,mediaID:mediaID,attempt:attempt,recheckedCompatiblePlan:committed)
                 return
             }
         }
