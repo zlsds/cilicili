@@ -175,6 +175,17 @@ nonisolated struct SharedAudioStartupState {
         remaining.removeAll { $0 == backup }
         remaining.insert(backup, at: 0)
     }
+    /// A retry without an expected URL is the first attach, not a failure.
+    /// Keep the precheck's verified primary first even if its backup is now ready.
+    mutating func promoteVerifiedBackupAfterFailure(_ backup: String?, failedURL: String?) {
+        guard active, pendingCommand == nil, let failedURL, failedURL == expectedURL else { return }
+        promote(backup)
+    }
+    /// First attach still needs its verified alternate if the primary later fails.
+    /// Once an actual fallback is submitted, dispose the attempt's probe lease.
+    static func keepsBackupProbeAfterAttach(failedURL: String?, firstCandidate: String?, attachedURL: String) -> Bool {
+        failedURL == nil && firstCandidate == attachedURL
+    }
     /// The shared MPV command adapter consumes the ordered candidates and
     /// returns the updated queue and last issued ID (including failed submits).
     mutating func commitBackup(remaining: [String], nextID: UInt64, attachedURL: String?, command: UInt64?) {

@@ -159,10 +159,16 @@ nonisolated struct MacNativeAudioEvidence: Sendable {
     let commandMs:Double?
     let selected:Bool?
     let exactFilename:Bool?
+    let selectedReceiptCandidateIndex:Int?
     let sampleRate:Double?
     static func index(of raw:String?,in ordered:[URL])->Int? {
         guard let raw,let url=URL(string:raw) else{return nil}
         return ordered.removingDuplicates().firstIndex(of:url)
+    }
+    static func selectedReceiptIndex(of raw:String?,in ordered:[URL],selected:Bool?,receipt:SharedAudioAttemptReceipt?)->Int? {
+        guard selected == true,let raw,let url=URL(string:raw),let receipt,receipt.isValid,
+              receipt.nativeSubmittedURLs.contains(url) else{return nil}
+        return index(of:raw,in:ordered)
     }
     var payload:[String:Any] {
         var r:[String:Any]=["phase":phase.rawValue,"audioRound":audioRound,"roundMs":roundMs]
@@ -170,6 +176,7 @@ nonisolated struct MacNativeAudioEvidence: Sendable {
         if let rc{r["nativeRC"]=rc};if let abortRequested{r["abortRequested"]=abortRequested}
         if let commandMs{r["commandMs"]=commandMs};if let selected{r["audioSelected"]=selected}
         if let exactFilename{r["exactFilenameMatch"]=exactFilename};if let sampleRate{r["decodedSampleRate"]=sampleRate}
+        if let selectedReceiptCandidateIndex {r["selectedReceiptCandidateIndex"]=selectedReceiptCandidateIndex}
         return r
     }
 }
@@ -231,15 +238,18 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         func elapsed(_ from:DispatchTime)->Double {Double(now.uptimeNanoseconds-from.uptimeNanoseconds)/1e6}
         if phase == .attachSubmitted,let id,let rc,rc>=0{audioEvidenceCommand=(id,now)}
         let cmdMs=audioEvidenceCommand.flatMap{ id==$0.id ? elapsed($0.at):nil }
-        var selected:Bool?,filename:Bool?,rate:Double?
+        var selected:Bool?,filename:Bool?,rate:Double?,selectedIndex:Int?
         if let h=readiness {
             selected=stringProperty(h,"current-tracks/audio/selected").map{$0=="yes"}
-            filename=raw.map{stringProperty(h,"current-tracks/audio/external-filename")==$0}
+            let observed=stringProperty(h,"current-tracks/audio/external-filename")
+            filename=raw.map{observed==$0}
+            selectedIndex=MacNativeAudioEvidence.selectedReceiptIndex(of:observed,in:audioEvidenceCandidates,
+                selected:selected,receipt:audioStartup.attemptReceipt)
             var sampleRate:Double=0
             if mpv_get_property(h,"audio-params/samplerate",MPV_FORMAT_DOUBLE,&sampleRate)>=0,sampleRate.isFinite,sampleRate>=0{rate=sampleRate}
         }
         return .init(phase:phase,audioRound:audioEvidenceRound,candidateIndex:MacNativeAudioEvidence.index(of:raw,in:audioEvidenceCandidates),
-            commandID:id,rc:rc,abortRequested:abort,roundMs:elapsed(start),commandMs:cmdMs,selected:selected,exactFilename:filename,sampleRate:rate)
+            commandID:id,rc:rc,abortRequested:abort,roundMs:elapsed(start),commandMs:cmdMs,selected:selected,exactFilename:filename,selectedReceiptCandidateIndex:selectedIndex,sampleRate:rate)
     }
     private func emitAudioEvidence(_ phase:MacNativeAudioEvidence.Phase,raw:String?,id:UInt64?=nil,rc:Int32?=nil,
         abort:Bool?=nil,readiness:OpaquePointer?=nil) {
@@ -742,7 +752,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         let ready=mediaMatches && (audioStartup.expectedURL.map { MPVSharedCommands.externalAudioIsReady(h,expected:$0) } ?? false)
         let selected=audioStartup.needsFailureSelection(now:now,mediaMatches:mediaMatches,exactReady:ready) && stringProperty(h,"current-tracks/audio/selected")=="yes"
         let effect=audioStartup.reduce(.check(now:now,mediaMatches:mediaMatches,exactReady:ready,selected:selected))
-        let reason: String
+        let reason: String,failedURL:String?
         switch effect {
         case .ignore: return
         case .wait: scheduleAudioCheck();return
@@ -756,16 +766,19 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             return
         case .retry(let failed,let failure):
             emitAudioEvidence(.retryDecision,raw:failed,readiness:h)
-            noteAudioFailure(failed,reason:failure);reason=failure
+            noteAudioFailure(failed,reason:failure);reason=failure;failedURL=failed
         default: return
         }
         directVideoOnlyOpenCandidate=nil;directVideoOnlyOpenEntryID=nil
-        audioStartup.promote(backupProbeLease?.verifiedBackupIfCurrent())
+        audioStartup.promoteVerifiedBackupAfterFailure(backupProbeLease?.verifiedBackupIfCurrent(),failedURL:failedURL)
         var candidates=audioStartup.remaining, nextID=audioStartup.nextCommandID
+        let firstCandidate=candidates.first
         let attachment=MPVSharedCommands.attachNextAudio(h,candidates:&candidates,nextID:&nextID,onSubmit:{url,id,rc in self.emitAudioEvidence(.attachSubmitted,raw:url,id:id,rc:rc)},onSubmitFailure:{url,rc in noteAudioFailure(url,reason:"err=\(rc)")})
         audioStartup.commitBackup(remaining:candidates,nextID:nextID,attachedURL:attachment?.url,command:attachment?.id)
         if let next=attachment {
-            backupProbeLease?.dispose();backupProbeLease=nil
+            if !SharedAudioStartupState.keepsBackupProbeAfterAttach(failedURL:failedURL,firstCandidate:firstCandidate,attachedURL:next.url) {
+                backupProbeLease?.dispose();backupProbeLease=nil
+            }
             if let host=host(next.url),let generation,let handler{handler(generation,.audioTrying(host,URL(string:next.url)))}
             let id=next.id,epoch=generation
             queue.asyncAfter(deadline:.now()+MPVAudioRecoveryTiming.attachCommandTimeout){[weak self] in

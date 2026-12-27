@@ -2450,8 +2450,9 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
             directVideoOnlyOpenCandidate = nil // No video-only proof once an audio attach may be submitted.
             var diagnosticSubmitFailures:[String]=[]
-            audioStartup.promote(backupProbeLease?.verifiedBackupIfCurrent())
+            audioStartup.promoteVerifiedBackupAfterFailure(backupProbeLease?.verifiedBackupIfCurrent(),failedURL:failedURL)
             var candidates=audioStartup.remaining,nextID=audioStartup.nextCommandID
+            let firstCandidate=candidates.first
             let attachment=MPVSharedCommands.attachNextAudio(handle,candidates:&candidates,nextID:&nextID,onSubmitFailure:{candidate,rc in
                 recordAudioHostFailure(candidate,reason:"err=\(rc)")
                 if audioStartupTrace != nil{diagnosticSubmitFailures.append("candidateHost=\(Self.diagnosticAudioHost(candidate)) rc=\(rc)")}
@@ -2459,8 +2460,10 @@ nonisolated private struct MPVLoadRequest: Sendable {
             audioStartup.commitBackup(remaining:candidates,nextID:nextID,attachedURL:attachment?.url,command:attachment?.id)
             for fields in diagnosticSubmitFailures{logAudioStartup("attachSubmitError",fields:fields,into:&batch)}
             if let attachment {
-                backupProbeLease?.dispose()
-                backupProbeLease = nil
+                if !SharedAudioStartupState.keepsBackupProbeAfterAttach(failedURL:failedURL,firstCandidate:firstCandidate,attachedURL:attachment.url) {
+                    backupProbeLease?.dispose()
+                    backupProbeLease = nil
+                }
                 let candidate=attachment.url,id=attachment.id
                 recordedFailureAudioURL = nil
                 if activeAudioStartupTrace() != nil{
