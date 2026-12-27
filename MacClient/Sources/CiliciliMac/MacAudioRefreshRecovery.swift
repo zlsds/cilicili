@@ -117,7 +117,21 @@ nonisolated enum MacAudioRefreshRecoveryBudget {
 
 /// One normal alternate, with a second distinct spec only for the confirmed pre-native redirect trap. The fresh same-spec plan has
 /// exhausted all admitted signed URLs. Unattempted/ambiguous URLs never count.
+nonisolated enum MacCompatibleHedgePreparedAdmission {
+    enum Decision:Equatable {case submit,recheck,discard}
+    static func decide(ownerMatches:Bool,manifestReusable:Bool,declared:Bool,proofFresh:Bool)->Decision {
+        guard ownerMatches,manifestReusable,declared else{return .discard}
+        return proofFresh ? .submit:.recheck
+    }
+}
+
 nonisolated enum MacAudioCompatibilityRecoveryBudget {
+    /// The same owner spends the one speculative compatibility reservation
+    /// synchronously before offering a socket. Cancellation or lack of a spare
+    /// slot never refunds it; only the established media-owner reset does.
+    static func reservePrecheck(_ spent:inout Bool)->Bool {
+        guard !spent else{return false};spent=true;return true
+    }
     /// Planning/probing only. The real commit continues to use allows() plus
     /// the current native receipt's confirmed exhaustion. No early abort.
     static func allowsPreparation(firstExhausted:Bool,freshAttempts:Int,compatibilityAttempts:Int,spent:Bool,

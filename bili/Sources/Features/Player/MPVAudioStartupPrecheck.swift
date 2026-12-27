@@ -36,6 +36,32 @@ nonisolated enum MPVAudioStartupPrecheck {
         #endif
     }
 
+    /// Independent dev ablation. The adapter offers a compatible candidate
+    /// only on a confirmed-demand fresh attempt after real original exhaustion.
+    static var experimentalCompatibleHedgeEnabled:Bool {
+        #if DEBUG
+        return UserDefaults.standard.bool(forKey:"experimentalCompatibleAudioHedge")
+        #else
+        return false
+        #endif
+    }
+    struct CompatibleHedge:Sendable {
+        let url:URL
+        /// Must verify an exact current signed strict 206 prefix + clean EOF.
+        /// No health-score or primary receipt side effects.
+        let verify:@Sendable () async->Bool
+        var onReady:(@Sendable (CompatibleHedgeProof)->Void)?=nil
+    }
+    struct CompatibleHedgeProof:Sendable {
+        let url:URL
+        let verifiedAt:ContinuousClock.Instant
+        let elapsedMs:Double
+        var isFresh:Bool {
+            let age=ContinuousClock.now-verifiedAt
+            return age >= .zero && age < .seconds(1)
+        }
+    }
+
     /// Stronger *current-URL* evidence before choosing a synchronous audio-files open.
     /// Use one comparable bounded prefix for every candidate in this exact declared
     /// audio group; otherwise keep the legacy one-byte probe for the entire group.
@@ -350,6 +376,8 @@ nonisolated enum MPVAudioStartupPrecheck {
         var confirmedRedirectFailures: Set<URL> = []
         var unconfirmedProbeURLs: Set<URL> = []
         var verifiedWinner:HLSVerifiedStartupPrefix.MacWinnerLease? = nil
+        var compatibleHedgeStarted=false
+        var compatibleHedgeProof:CompatibleHedgeProof?=nil
 
         init(
             audioFiles: [String],
@@ -438,6 +466,10 @@ nonisolated enum MPVAudioStartupPrecheck {
         let limit: Int
         let probe: @Sendable (URL) async -> ProbeDisposition
         let onTransportFailure: (@Sendable (String, String) -> Void)?
+        let compatibleHedge:CompatibleHedge?
+        var compatibleStarted=false
+        var compatibleInFlight=false
+        var compatibleProof:CompatibleHedgeProof?
 
         var continuation: CheckedContinuation<Outcome, Never>?
         var winnerResumed = false
@@ -469,7 +501,8 @@ nonisolated enum MPVAudioStartupPrecheck {
             sameTrackBackupURLs: Set<URL>,
             lease: BackupProbeLease,
             probe: @escaping @Sendable (URL) async -> ProbeDisposition,
-            onTransportFailure: (@Sendable (String, String) -> Void)?
+            onTransportFailure: (@Sendable (String, String) -> Void)?,
+            compatibleHedge:CompatibleHedge?
         ) {
             self.runnableURLs = runnableURLs
             self.knownFailedURLs = knownFailedURLs
@@ -478,9 +511,10 @@ nonisolated enum MPVAudioStartupPrecheck {
             self.firstByteEvidence = firstByteEvidence
             self.sameTrackBackupURLs = sameTrackBackupURLs
             self.lease = lease
-            self.limit = max(1, min(maxConcurrency, runnableURLs.count))
+            self.limit = max(1, min(maxConcurrency, runnableURLs.count+(compatibleHedge == nil ? 0:1)))
             self.probe = probe
             self.onTransportFailure = onTransportFailure
+            self.compatibleHedge=compatibleHedge
         }
 
         func elapsedMs() -> Double {
@@ -574,7 +608,7 @@ nonisolated enum MPVAudioStartupPrecheck {
             var toLaunch: [(index: Int, url: URL)] = []
             lock.withLock {
                 guard !winnerFrozen, !probesCompleted, !deadlineExpired, !lease.isActiveDisposed() else { return }
-                while inFlight < limit, nextIndex < runnableURLs.count {
+                while inFlight+(compatibleInFlight ? 1:0) < limit, nextIndex < runnableURLs.count {
                     let url = runnableURLs[nextIndex]
                     if url.isPCDNOrMCDNURL, inFlight > 0, !activeCleanIndices.isEmpty { break }
                     let idx = nextIndex
@@ -594,6 +628,44 @@ nonisolated enum MPVAudioStartupPrecheck {
                     self.handleProbeCompletion(index: item.index, url: item.url, disposition: disposition, completedAt: completedAt)
                 }
                 lease.registerTask(task, forIndex: item.index)
+            }
+            launchCompatibleIfSpare()
+        }
+
+        /// All primary candidates must already have been admitted. If all
+        /// three occupied the initial slots, only a confirmed failure releases
+        /// one for the hedge. It can never delay a primary probe or winner.
+        private func canLaunchCompatibleLocked()->Bool {
+            compatibleHedge != nil && !compatibleStarted && !winnerFrozen && !probesCompleted && !deadlineExpired
+                && nextIndex==runnableURLs.count && inFlight>0 && inFlight<limit
+                && (runnableURLs.count<maxConcurrency || !deadIndices.isEmpty)
+        }
+        private func launchCompatibleIfSpare(){
+            lock.withLock{
+                guard canLaunchCompatibleLocked(),!lease.isActiveDisposed(),let hedge=compatibleHedge else{return}
+                compatibleStarted=true;compatibleInFlight=true
+                let index=runnableURLs.count // disjoint from primary IDs
+                let task=Task.detached(priority:.userInitiated){[self] in
+                    let began=ContinuousClock.now
+                    guard !Task.isCancelled else{return}
+                    let verified=await hedge.verify(),completedAt=ContinuousClock.now
+                    lease.removeTask(forIndex:index)
+                    let proof:CompatibleHedgeProof?=lock.withLock{
+                        compatibleInFlight=false
+                        guard !Task.isCancelled,verified,!winnerFrozen,!probesCompleted,!deadlineExpired,
+                              !lease.isActiveDisposed(),completedAt<=deadline else{return nil}
+                        let elapsed=completedAt-began
+                        let proof=CompatibleHedgeProof(url:hedge.url,verifiedAt:completedAt,
+                            elapsedMs:Double(elapsed.components.seconds)*1000+Double(elapsed.components.attoseconds)/1e15)
+                        compatibleProof=proof
+                        return proof
+                    }
+                    if let proof{hedge.onReady?(proof)}
+                }
+                // Register while the scheduler lock owns admission, so the
+                // primary winner cannot cancel its other tasks before this one
+                // becomes visible to the same existing lease.
+                lease.registerTask(task,forIndex:index)
             }
         }
 
@@ -773,7 +845,7 @@ nonisolated enum MPVAudioStartupPrecheck {
                     unconfirmedCount += 1
                 }
 
-                if nextIndex < runnableURLs.count {
+                if nextIndex < runnableURLs.count || canLaunchCompatibleLocked() {
                     shouldLaunchMore = true
                 }
                 if inFlight == 0 && !shouldLaunchMore {
@@ -892,11 +964,20 @@ nonisolated enum MPVAudioStartupPrecheck {
         onSessionRelease: (@Sendable () -> Void)? = nil,
         excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
         verifiedWinnerOrigin:HLSVerifiedStartupPrefix.MacWinnerOrigin?=nil,
+        compatibleHedge:CompatibleHedge?=nil,
         probe: @escaping @Sendable (URL) async -> ProbeDisposition,
         onTransportFailure: (@Sendable (String, String) -> Void)? = nil
     ) async -> Outcome {
         let runnableURLs=runnableURLs.filter { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0,excludeBiliMCDN:excludeBiliMCDN) }
         let knownFailedURLs=knownFailedURLs.filter { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0,excludeBiliMCDN:excludeBiliMCDN) }
+        let compatibleHedge=compatibleHedge.flatMap{ hedge->CompatibleHedge? in
+            guard !runnableURLs.contains(hedge.url),!knownFailedURLs.contains(hedge.url),
+                  DASHAudioRecovery.accepts(hedge.url),
+                  !SharedDeclaredPlaybackNetworkSelection.isBiliMCDNURL(hedge.url),
+                  SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(hedge.url,excludeBiliMCDN:excludeBiliMCDN)
+            else{return nil}
+            return hedge
+        }
         let start = ContinuousClock.now
         let budgetDuration = Duration.milliseconds(max(50, Int((budgetSeconds * 1_000).rounded())))
         let deadline = start.advanced(by: budgetDuration)
@@ -945,7 +1026,7 @@ nonisolated enum MPVAudioStartupPrecheck {
             sameTrackBackupURLs: sameTrackBackupURLs,
             lease: lease,
             probe: probe,
-            onTransportFailure: onTransportFailure)
+            onTransportFailure: onTransportFailure,compatibleHedge:compatibleHedge)
 
         var outcome: Outcome = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -979,6 +1060,13 @@ nonisolated enum MPVAudioStartupPrecheck {
             outcome.confirmedFailedURLs=Set(evidence.0.map{runnableURLs[$0]})
             outcome.confirmedRedirectFailures=Set(evidence.1.map{runnableURLs[$0]})
             outcome.unconfirmedProbeURLs=Set(evidence.2.map{runnableURLs[$0]})
+            let speculative=state.lock.withLock{(state.compatibleStarted,state.compatibleProof)}
+            outcome.compatibleHedgeStarted=speculative.0
+            // Ready-only. Never wait for the lower probe, even on actual
+            // primary exhaustion; never return proof on unconfirmed/ready main.
+            if outcome.allConfirmedUnavailable,scopeValidator?() ?? true {
+                outcome.compatibleHedgeProof=speculative.1
+            }
         }
         if let firstByteEvidence,firstByteEvidence.retainsVerifiedPrefix {
             let winner=outcome.deferredInitialPrimary ?? outcome.audioFiles.first

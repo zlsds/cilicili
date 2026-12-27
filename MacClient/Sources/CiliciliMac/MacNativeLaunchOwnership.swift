@@ -49,6 +49,18 @@ nonisolated struct MacNativeLaunchOwnership<Payload> {
         phase = .prepared(new,payload)
         return true
     }
+    func preparedPayload(for id:UUID)->Payload? {
+        guard case .prepared(let owner,let payload)=phase,owner==id else{return nil}
+        return payload
+    }
+    /// Same exact prepared owner, still before native submission. A stale
+    /// precheck can be replaced without exposing idle or retiring the video
+    /// Relay; an already submitted/stale owner's payload cannot be reused.
+    mutating func reprepare(for id:UUID)->Payload? {
+        guard case .prepared(let owner,let payload)=phase,owner==id else{return nil}
+        phase = .preparing(id)
+        return payload
+    }
     mutating func take(for id: UUID, surfaceReady: Bool) -> Payload? {
         guard surfaceReady, case .prepared(let owner, let payload) = phase, owner == id else { return nil }
         phase = .submitted(id)
