@@ -94,6 +94,10 @@ nonisolated struct MacNativeLaunchOwnership<Payload> {
 
 /// Exact value fence for an unsubmitted video listener; not an audio receipt.
 nonisolated enum MacPreNativeVideoRetentionPolicy {
+    static func reusableManifest(_ plan:MacDeclaredPlaybackPlan,bvid:String?,cid:Int?,now:Date=Date())->Bool {
+        guard let manifest=plan.manualManifest,manifest.bvid==bvid,manifest.cid==cid else{return false}
+        return PlayURLMediaExpiration.isReusable(expirationDate:manifest.expiresAt,now:now)
+    }
     static func sameAudioRound(_ retained:MacDeclaredPlaybackPlan,_ current:MacDeclaredPlaybackPlan,
         bvid:String?,cid:Int?,now:Date=Date())->Bool {
         retained.variant==current.variant &&

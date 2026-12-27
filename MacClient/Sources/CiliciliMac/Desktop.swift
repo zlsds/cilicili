@@ -1411,7 +1411,8 @@ nonisolated struct MacRelatedReturnStack {
 
     private func restartInvalidPreNativeRetention(mediaID:UUID,attempt:UUID){
         guard generation==mediaID,nativeGeneration==attempt else{return}
-        if let plan=activePlan,catalog.isCurrentSelection(plan){
+        if let plan=activePlan,catalog.isCurrentSelection(plan),
+           MacPreNativeVideoRetentionPolicy.reusableManifest(plan,bvid:current?.bvid,cid:currentCID){
             stopRelay();startNativeIfReady()
         }else{
             stopRelay(next:.terminal);loadingPlayback=false;playbackIssue=CatalogError.changedScope.localizedDescription
