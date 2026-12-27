@@ -164,6 +164,7 @@ nonisolated struct MacNativeAudioEvidence: Sendable {
     let exactFilename:Bool?
     let selectedReceiptCandidateIndex:Int?
     let sampleRate:Double?
+    var pendingObservations:[String:Double] = [:]
     static func index(of raw:String?,in ordered:[URL])->Int? {
         guard let raw,let url=URL(string:raw) else{return nil}
         return ordered.removingDuplicates().firstIndex(of:url)
@@ -180,7 +181,53 @@ nonisolated struct MacNativeAudioEvidence: Sendable {
         if let commandMs{r["commandMs"]=commandMs};if let selected{r["audioSelected"]=selected}
         if let exactFilename{r["exactFilenameMatch"]=exactFilename};if let sampleRate{r["decodedSampleRate"]=sampleRate}
         if let selectedReceiptCandidateIndex {r["selectedReceiptCandidateIndex"]=selectedReceiptCandidateIndex}
+        for (key,value) in pendingObservations { r[key]=value }
         return r
+    }
+}
+
+/// First observed native queue boundaries, not transport/decode timestamps.
+nonisolated struct MacNativeStartupMilestones: Sendable {
+    enum Boundary: String, Sendable {
+        case startFile = "nativeFirstStartFileMs", loadfileAck = "nativeAsyncLoadfileAckMs"
+        case fileLoaded = "nativeQueueFileLoadedMs", restart = "nativeQueueRestartMs"
+        case videoReconfig = "nativeFirstVideoReconfigMs", audioReconfig = "nativeFirstAudioReconfigMs"
+        case cacheEnter = "nativeCacheStallEnterMs", cacheExit = "nativeCacheStallExitMs"
+    }
+    private var times:[Boundary:Double]=[:]
+    private var ackRC:Int32?
+    mutating func record(_ boundary:Boundary,at:Double,rc:Int32?=nil) {
+        guard at.isFinite,at>=0,times[boundary]==nil,
+            boundary != .cacheExit || times[.cacheEnter] != nil else{return}
+        times[boundary]=at
+        if boundary == .loadfileAck {ackRC=rc}
+    }
+    func fields(tapAt:Double)->[String:String] {
+        guard tapAt.isFinite else{return [:]}
+        var result:[String:String]=[:]
+        for (boundary,at) in times where at>=tapAt {
+            result[boundary.rawValue]=String(format:"%.1f",(at-tapAt)*1000)
+        }
+        if result[Boundary.loadfileAck.rawValue] != nil,let ackRC {result["nativeAsyncLoadfileAckRC"]=String(ackRC)}
+        return result
+    }
+    /// Only fixed categories leave the native backend; arbitrary strings,
+    /// including any URL returned by a property, become unknown.
+    static func container(_ raw:String?)->String{
+        let parts=Set((raw ?? "").lowercased().split(separator:",").map(String.init))
+        if !parts.isDisjoint(with:["mov","mp4","m4a","3gp","3g2","mj2"]){return "isobmff"}
+        for kind in ["flv","matroska","webm","mpegts","avi","mpeg"] where parts.contains(kind){return kind}
+        return "unknown"
+    }
+    static func videoCodec(_ raw:String?)->String{
+        let codec=raw?.lowercased() ?? ""
+        if let family=VideoCodecFamily(storageToken:codec){return family.storageToken}
+        return ["vp8","vp9","mpeg4","mpeg2video"].contains(codec) ? codec:"unknown"
+    }
+    static func audioCodec(_ raw:String?)->String{
+        let codec=raw?.lowercased() ?? ""
+        if codec.hasPrefix("pcm_"){return "pcm"}
+        return ["aac","alac","flac","mp3","ac3","eac3","opus","vorbis"].contains(codec) ? codec:"unknown"
     }
 }
 
@@ -191,7 +238,7 @@ import Libmpv
 /// A single serial queue per window ensures the prior handle releases its surface before a new
 /// handle touches that surface. The production route owner supplies validated URLs/headers.
 nonisolated final class MacMPVBackend: @unchecked Sendable {
-    enum Update: Sendable { case loaded, restart, advancing, qualifiedVideoAdvancing, ended, closed, audioExhausted(SharedAudioAttemptReceipt,UUID?), failed(Int32, HLSBridgeFailureReason), audioReady(String, URL?), audioTrying(String,URL?), audioFailed(String,String) }
+    enum Update: Sendable { case loaded(MacNativeStartupMilestones?), restart(MacNativeStartupMilestones?), advancing, qualifiedVideoAdvancing, ended, closed, audioExhausted(SharedAudioAttemptReceipt,UUID?), failed(Int32, HLSBridgeFailureReason), audioReady(String, URL?), audioTrying(String,URL?), audioFailed(String,String) }
     typealias Handler = @Sendable (UUID,Update) -> Void
     typealias StartupTimingObserver = @Sendable (UUID,StartupTiming) -> Void
     typealias AudioEvidenceObserver = @Sendable (UUID,MacNativeAudioEvidence) -> Void
@@ -230,16 +277,23 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     private var audioEvidenceRound=0
     private var audioEvidenceStart:DispatchTime?
     private var audioEvidenceCommand:(id:UInt64,at:DispatchTime)?
+    private var audioPendingEventTiming:MPVAudioPendingEventTiming?
+    private var audioEvidenceSeekEpoch:UInt64 = 0
     private func beginAudioEvidence(_ declared:[URL]) {
         audioEvidenceCandidates=declared;audioEvidenceRound+=1
-        audioEvidenceStart = .now();audioEvidenceCommand=nil
+        audioEvidenceStart = .now();audioEvidenceCommand=nil;audioPendingEventTiming=nil
     }
     private func audioEvidence(_ phase:MacNativeAudioEvidence.Phase,raw:String?,id:UInt64?=nil,rc:Int32?=nil,
         abort:Bool?=nil,readiness:OpaquePointer?=nil)->MacNativeAudioEvidence? {
         guard audioEvidenceObserver != nil,let start=audioEvidenceStart else{return nil}
         let now=DispatchTime.now()
         func elapsed(_ from:DispatchTime)->Double {Double(now.uptimeNanoseconds-from.uptimeNanoseconds)/1e6}
-        if phase == .attachSubmitted,let id,let rc,rc>=0{audioEvidenceCommand=(id,now)}
+        if phase == .attachSubmitted,let id,let rc,rc>=0{
+            audioEvidenceCommand=(id,now)
+            if audioStartup.initialPending,let generation,raw==audioStartup.expectedURL {
+                audioPendingEventTiming = .init(key:.init(attempt:.desktop(generation),seekEpoch:audioEvidenceSeekEpoch,commandID:id),submittedAt:now)
+            }
+        }
         let cmdMs=audioEvidenceCommand.flatMap{ id==$0.id ? elapsed($0.at):nil }
         var selected:Bool?,filename:Bool?,rate:Double?,selectedIndex:Int?
         if let h=readiness {
@@ -251,8 +305,12 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             var sampleRate:Double=0
             if mpv_get_property(h,"audio-params/samplerate",MPV_FORMAT_DOUBLE,&sampleRate)>=0,sampleRate.isFinite,sampleRate>=0{rate=sampleRate}
         }
+        var pendingFields:[String:Double]=[:]
+        if phase == .commandReply,let id,let generation,audioStartup.awaitingInitial(id) {
+            pendingFields=audioPendingEventTiming?.fields(for:.init(attempt:.desktop(generation),seekEpoch:audioEvidenceSeekEpoch,commandID:id)) ?? [:]
+        }
         return .init(phase:phase,audioRound:audioEvidenceRound,candidateIndex:MacNativeAudioEvidence.index(of:raw,in:audioEvidenceCandidates),
-            commandID:id,rc:rc,abortRequested:abort,roundMs:elapsed(start),commandMs:cmdMs,selected:selected,exactFilename:filename,selectedReceiptCandidateIndex:selectedIndex,sampleRate:rate)
+            commandID:id,rc:rc,abortRequested:abort,roundMs:elapsed(start),commandMs:cmdMs,selected:selected,exactFilename:filename,selectedReceiptCandidateIndex:selectedIndex,sampleRate:rate,pendingObservations:pendingFields)
     }
     private func emitAudioEvidence(_ phase:MacNativeAudioEvidence.Phase,raw:String?,id:UInt64?=nil,rc:Int32?=nil,
         abort:Bool?=nil,readiness:OpaquePointer?=nil) {
@@ -271,6 +329,8 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     private var startupVideoQualification=StartupDrawableQualification()
     private var observesStartupVideo=false
     private var startupFileLoaded=false
+    private var nativeStartupMilestones:MacNativeStartupMilestones?
+    private var didReadStartupMediaSnapshot=false
     private var directVideoOnlyOpenCandidate:URL?
     private var directVideoOnlyOpenEntryID:Int64?
     private var drawableSize: CGSize?
@@ -338,6 +398,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             destroy()
             timing?.priorDestroyDoneAt=CACurrentMediaTime()
             self.generation=generation;self.handler=callback;self.observesStartupVideo=observeStartupVideo
+            nativeStartupMilestones=onStartupTiming != nil ? MacNativeStartupMilestones():nil
             self.allowsRetainedCompatibility=allowsRetainedCompatibility
             self.drawableSize = drawableSize
             lastResizeSize = drawableSize ?? .zero
@@ -550,7 +611,10 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         queue.async{[self] in
             guard expected==nil || generation==expected,authorization?() ?? true else{return}
             if args.first=="seek",retainedAudioToken != nil {destroy();return}
-            if args.first=="seek"{backupProbeLease?.dispose();backupProbeLease=nil;audioStartup.clearAbortIntent()}
+            if args.first=="seek"{
+                audioEvidenceSeekEpoch &+= 1;audioPendingEventTiming=nil
+                backupProbeLease?.dispose();backupProbeLease=nil;audioStartup.clearAbortIntent()
+            }
             guard let handle else{return}
             // Same as iOS: a seek gates older speed commands without touching the audio route.
             if args.first=="seek"{MPVNativeSpeedABI.gate(handle,generation:&speedGeneration)}
@@ -611,8 +675,9 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         let cacheBuffering,cacheDuration,avsyncMs,containerFps,estimatedVfFps:Double?
         let hwdecCurrent:String?
         let nonref:MPVNonrefDebugSnapshot
+        let startupMediaSnapshot:[String:String]?
     }
-    func readControls(expected:UUID,callback:@escaping @Sendable(UUID,Controls?)->Void){
+    func readControls(expected:UUID,includeStartupMediaSnapshot:Bool=false,callback:@escaping @Sendable(UUID,Controls?)->Void){
         queue.async{[self] in
             guard generation==expected,let handle else{callback(expected,nil);return}
             func number(_ key:String)->Double?{var value:Double=0;return mpv_get_property(handle,key,MPV_FORMAT_DOUBLE,&value)>=0 && value.isFinite ? value:nil}
@@ -620,12 +685,24 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             func flag(_ key:String)->Bool?{var value:Int32=0;return mpv_get_property(handle,key,MPV_FORMAT_FLAG,&value)>=0 ? value != 0:nil}
             let avsyncMs=number("avsync").map{$0*1000}
             let hwdec=stringProperty(handle,"hwdec-current")
+            var startupMediaSnapshot:[String:String]?
+            // No additional control poll: the caller permits this one-time
+            // property snapshot only after qualifying the actual drawable.
+            if includeStartupMediaSnapshot,!didReadStartupMediaSnapshot,reportedAdvancing {
+                didReadStartupMediaSnapshot=true
+                startupMediaSnapshot=[
+                    "actualMediaContainer":MacNativeStartupMilestones.container(stringProperty(handle,"file-format")),
+                    "actualVideoCodecFamily":MacNativeStartupMilestones.videoCodec(stringProperty(handle,"current-tracks/video/codec")),
+                    "actualAudioCodecFamily":MacNativeStartupMilestones.audioCodec(stringProperty(handle,"current-tracks/audio/codec")),
+                    "actualMediaSpecEvidence":"postQualifiedExistingControls"
+                ]
+            }
             callback(expected,.init(
                 position:number("time-pos"),duration:number("duration"),speed:number("speed"),volume:number("volume"),paused:flag("pause"),muted:flag("mute"),
                 voDrop:integer("frame-drop-count"),decDrop:integer("decoder-frame-drop-count"),pausedForCache:flag("paused-for-cache"),
                 cacheBuffering:number("cache-buffering-state"),cacheDuration:number("demuxer-cache-duration"),
                 avsyncMs:avsyncMs,containerFps:number("container-fps"),estimatedVfFps:number("estimated-vf-fps"),hwdecCurrent:hwdec,
-                nonref:MPVNativeSpeedABI.nonrefDebugState(handle)))
+                nonref:MPVNativeSpeedABI.nonrefDebugState(handle),startupMediaSnapshot:startupMediaSnapshot))
         }
     }
     func stop(onStopped:(@Sendable ()->Void)?=nil){queue.async{[self] in destroy();onStopped?()}}
@@ -825,16 +902,42 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         let job=DispatchWorkItem{[weak self] in guard let self,self.generation==epoch,let h=self.handle else{return};self.audioTimer=nil;self.checkAudio(h)}
         audioTimer=job;queue.asyncAfter(deadline:max(when,.now() + .milliseconds(5)),execute:job)
     }
+    private func recordStartupBoundary(_ event:mpv_event) {
+        guard nativeStartupMilestones != nil,!sawRestart else{return}
+        let boundary:MacNativeStartupMilestones.Boundary
+        switch event.event_id {
+        case MPV_EVENT_START_FILE: boundary = .startFile
+        case MPV_EVENT_FILE_LOADED: boundary = .fileLoaded
+        case MPV_EVENT_PLAYBACK_RESTART: boundary = .restart
+        case MPV_EVENT_VIDEO_RECONFIG: boundary = .videoReconfig
+        case MPV_EVENT_AUDIO_RECONFIG: boundary = .audioReconfig
+        case MPV_EVENT_COMMAND_REPLY where event.reply_userdata==1:
+            nativeStartupMilestones?.record(.loadfileAck,at:CACurrentMediaTime(),rc:event.error);return
+        case MPV_EVENT_PROPERTY_CHANGE where event.reply_userdata==4:
+            guard let raw=event.data?.assumingMemoryBound(to:mpv_event_property.self).pointee,
+                raw.format==MPV_FORMAT_FLAG,let value=raw.data else{return}
+            boundary=value.assumingMemoryBound(to:Int32.self).pointee != 0 ? .cacheEnter : .cacheExit
+        default:return
+        }
+        nativeStartupMilestones?.record(boundary,at:CACurrentMediaTime())
+    }
     private func drain(){
         guard let h=handle else{return}
         while let ptr=mpv_wait_event(h,0){
             let event=ptr.pointee
             if event.event_id==MPV_EVENT_NONE{return}
+            recordStartupBoundary(event)
+            if audioPendingEventTiming != nil,startupFileLoaded,let generation,
+               let id=audioStartup.pendingCommand,audioStartup.awaitingInitial(id),let expected=audioStartup.expectedURL {
+                audioPendingEventTiming?.observeNative(event,key:.init(attempt:.desktop(generation),seekEpoch:audioEvidenceSeekEpoch,commandID:id),
+                    expected:expected,sampleRatePropertyID:2)
+            }
             if event.event_id==MPV_EVENT_COMMAND_REPLY{
                 if event.reply_userdata==1,event.error<0{fail(event.error);return}
                 let id=event.reply_userdata
                 if audioStartup.owns(id) {
                     emitAudioEvidence(.commandReply,raw:audioStartup.expectedURL,id:id,rc:event.error,abort:audioStartup.abortWasRequested(for:id))
+                    audioPendingEventTiming=nil
                     let backup=event.error<0 && audioStartup.awaitingInitial(id) ? backupProbeLease?.verifiedBackupIfCurrent():nil
                     let effect=audioStartup.reduce(.commandReply(id:id,status:event.error,now:.now(),
                         verifiedBackup:backup,policy:.preserveRecordedReason))
@@ -866,7 +969,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 directVideoOnlyOpenCandidate=nil;directVideoOnlyOpenEntryID=nil
                 startupFileLoaded=true
                 if audioStartup.active{emitAudioEvidence(.fileLoaded,raw:audioStartup.expectedURL)}
-                if let generation,let handler{handler(generation,.loaded)}
+                if let generation,let handler{handler(generation,.loaded(nativeStartupMilestones))}
                 let effect=audioStartup.reduce(.fileLoaded(selected:audioStartup.needsFileLoadedSelection && stringProperty(h,"current-tracks/audio/selected")=="yes",now:.now()))
                 switch effect {
                 case .attachDeferred(let primary):
@@ -896,7 +999,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 }
                 scheduleSurfaceResize()
             }else if event.event_id==MPV_EVENT_PLAYBACK_RESTART{
-                if !sawRestart,let generation,let handler{handler(generation,.restart)};sawRestart=true;checkAudio(h);if handle==nil{return};reportReadyIfPossible(h)
+                if !sawRestart,let generation,let handler{handler(generation,.restart(nativeStartupMilestones))};sawRestart=true;checkAudio(h);if handle==nil{return};reportReadyIfPossible(h)
                 scheduleSurfaceResize()
             }else if event.event_id==MPV_EVENT_VIDEO_RECONFIG{
                 // Wait for the VO to consume the temporary crop before restoring it.
@@ -971,10 +1074,12 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         resizeCrop = nil
         drawableSize = nil
         lastResizeSize = .zero
+        nativeStartupMilestones=nil;didReadStartupMediaSnapshot=false
         loadDeadline?.cancel();loadDeadline=nil;audioTimer?.cancel();audioTimer=nil
         if let handle,let pendingAudio=audioStartup.pendingCommand{mpv_abort_async_command(handle,pendingAudio)}
         backupProbeLease?.dispose();backupProbeLease=nil
         directVideoOnlyOpenCandidate=nil;directVideoOnlyOpenEntryID=nil
+        audioPendingEventTiming=nil;audioEvidenceSeekEpoch=0
         generation=nil;handler=nil;audioEvidenceObserver=nil;audioEvidenceCandidates=[];audioEvidenceRound=0;audioEvidenceStart=nil;audioEvidenceCommand=nil;retainedAudioToken=nil;allowsRetainedCompatibility=false;audioStartup.reset();sawRestart=false;reportedAdvancing=false;observesStartupVideo=false;startupFileLoaded=false;startupVideoQualification=StartupDrawableQualification();pausedIntent=false;completionDelivered=false;failureURLs=[]
         if let h=handle{
             mpv_set_wakeup_callback(h,nil,nil)

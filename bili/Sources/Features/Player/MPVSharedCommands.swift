@@ -19,6 +19,62 @@ nonisolated enum MPVAudioReadinessObserver: UInt64, CaseIterable {
     }
 }
 
+/// Diagnostic only: ordered native event deliveries during one exact pending
+/// initial audio-add. Property events have no command/track timestamp; these are
+/// queue observations, not physical decode, audible output, or readiness proof.
+nonisolated struct MPVAudioPendingEventTiming: Sendable {
+    struct Key: Equatable, Sendable {
+        let attempt: MPVDirectVideoOpenReceipt.Attempt
+        let seekEpoch: UInt64
+        let commandID: UInt64
+    }
+    enum Observation: Sendable {
+        case filenameMatches(Bool), selected(Bool), reconfigured, positiveSampleRate
+    }
+
+    let key: Key
+    let submittedAt: DispatchTime
+    private var exactFilename = false
+    private var exactSelected = false
+    private var filenameMs: Double?
+    private var selectedMs: Double?
+    private var reconfigMs: Double?
+    private var sampleMs: Double?
+
+    init(key: Key, submittedAt: DispatchTime) {
+        self.key = key; self.submittedAt = submittedAt
+    }
+
+    mutating func observe(_ observation: Observation, key: Key, at now: DispatchTime) {
+        guard self.key == key, now.uptimeNanoseconds >= submittedAt.uptimeNanoseconds else { return }
+        let elapsed = Double(now.uptimeNanoseconds - submittedAt.uptimeNanoseconds) / 1e6
+        switch observation {
+        case .filenameMatches(let matches):
+            exactFilename = matches
+            if !matches { exactSelected = false }
+            if matches, filenameMs == nil { filenameMs = elapsed }
+        case .selected(let selected):
+            // Never reinterpret an earlier selected event as belonging to this filename.
+            exactSelected = exactFilename && selected
+            if exactSelected, selectedMs == nil { selectedMs = elapsed }
+        case .reconfigured:
+            if exactFilename, exactSelected, reconfigMs == nil { reconfigMs = elapsed }
+        case .positiveSampleRate:
+            if exactFilename, exactSelected, sampleMs == nil { sampleMs = elapsed }
+        }
+    }
+
+    func fields(for key: Key) -> [String: Double] {
+        guard self.key == key else { return [:] }
+        var fields: [String: Double] = [:]
+        fields["pendingExactFilenameObservedMs"] = filenameMs
+        fields["pendingSelectedAfterFilenameObservedMs"] = selectedMs
+        fields["pendingReconfigAfterSelectionObservedMs"] = reconfigMs
+        fields["pendingPositiveSampleAfterSelectionObservedMs"] = sampleMs
+        return fields
+    }
+}
+
 nonisolated struct MPVHTTPHeaderConfiguration: Equatable, Sendable {
     let referrer: String?
     let userAgent: String?
@@ -272,6 +328,36 @@ nonisolated enum MPVNonrefDebugSnapshot: Equatable, Sendable {
 
 #if canImport(Libmpv)
 import Libmpv
+import Darwin
+
+nonisolated extension MPVAudioPendingEventTiming {
+    /// Reads only the event payload already delivered to the native queue.
+    /// No mpv property queries, new observers, callbacks, timers or wakeups.
+    mutating func observeNative(_ event: mpv_event, key: Key, expected: String, sampleRatePropertyID: UInt64) {
+        guard self.key == key else { return }
+        if event.event_id == MPV_EVENT_AUDIO_RECONFIG {
+            observe(.reconfigured, key: key, at: .now())
+            return
+        }
+        guard event.event_id == MPV_EVENT_PROPERTY_CHANGE,
+              let property = event.data?.assumingMemoryBound(to: mpv_event_property.self).pointee else { return }
+        if event.reply_userdata == MPVAudioReadinessObserver.externalFilename.rawValue {
+            let matches: Bool
+            if property.format == MPV_FORMAT_STRING, let data = property.data,
+               let value = data.assumingMemoryBound(to: UnsafePointer<CChar>?.self).pointee {
+                matches = expected.withCString { strcmp(value, $0) == 0 }
+            } else { matches = false }
+            observe(.filenameMatches(matches), key: key, at: .now())
+        } else if event.reply_userdata == MPVAudioReadinessObserver.selected.rawValue {
+            let selected = property.format == MPV_FORMAT_FLAG && (property.data?.load(as: Int32.self) ?? 0) != 0
+            observe(.selected(selected), key: key, at: .now())
+        } else if event.reply_userdata == sampleRatePropertyID, property.format == MPV_FORMAT_DOUBLE,
+                  let rate = property.data?.load(as: Double.self), rate.isFinite, rate > 0 {
+            observe(.positiveSampleRate, key: key, at: .now())
+        }
+    }
+}
+
 nonisolated enum MPVSharedCommands {
         @discardableResult
         static func setStringArray(_ mpv: OpaquePointer, name: String, values: [String]) -> Int32 {

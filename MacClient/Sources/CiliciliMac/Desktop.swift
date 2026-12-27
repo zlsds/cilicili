@@ -115,9 +115,11 @@ private enum MacAudioPrecheckAdapter{
             let began=ContinuousClock.now
             func elapsedMs()->Double{let d=ContinuousClock.now-began;return Double(d.components.seconds)*1000+Double(d.components.attoseconds)/1e15}
             do{
-                let result=try await SharedBoundedPrefixProbe.read(req,limit:plan.audioProbePrefixBytes,requireExactPrefix:plan.audioProbePrefixBytes>1,onVerifiedFirstByte:{firstByteEvidence?.record(url)},taskDelegate:delegate,session:session)
-                trace.result(status:result.response.statusCode,bytes:result.count,error:nil)
+                let result=try await SharedBoundedPrefixProbe.read(req,limit:plan.audioProbePrefixBytes,requireExactPrefix:plan.audioProbePrefixBytes>1,onVerifiedFirstByte:{firstByteEvidence?.record(url);trace.markStrictPrefixFirstByte()},taskDelegate:delegate,session:session)
                 let denied=evidence.deniedRedirectStatus(for:url)
+                trace.result(status:result.response.statusCode,bytes:result.count,error:nil,
+                    strictExactPrefixComplete:denied==nil && plan.audioProbePrefixBytes>1 &&
+                        result.count==plan.audioProbePrefixBytes && result.response.url?.absoluteString==url.absoluteString)
                 disposition = denied.map{.httpFailure(host:url.host?.lowercased() ?? "unknown",statusCode:$0)}
                     ?? MPVAudioStartupPrecheck.classify(response:result.response,count:result.count,requestedURL:url,requiredPrefixBytes:plan.audioProbePrefixBytes)
                 detail = .response(result.response,requestedURL:url,bytes:result.count,prefix:plan.audioProbePrefixBytes,elapsedMs:elapsedMs(),confirmedRedirectStatus:denied)
@@ -399,6 +401,7 @@ nonisolated struct MacRelatedReturnStack {
     private var searchResolveTapIntent:StartupTapIntent?
     private var startupTapIntent:StartupTapIntent?
     private var startupTapAttempt:UUID?
+    private var startupMediaSnapshotEligibleNativeID:UUID?
     private var startupSubphaseKeys=Set<String>()
     private var startupSidecarGate=MacStartupSidecarGate()
     private var startupSidecarDeadlineTask:Task<Void,Never>?
@@ -1280,6 +1283,21 @@ nonisolated struct MacRelatedReturnStack {
             plan.networkSelection.isAutomatic && SameRepresentationRouteCandidateSelector.declaresExactVideoURL(
                 url,stream:plan.variant.videoStream)
         } ?? false)
+        if let intent=startupTapIntent,let measurementID=startupTapAttempt,let plan=activePlan {
+            let routeKind=relay != nil ? "relayDASH" : (plan.variant.isProgressiveFastStart ? "directSingleDURL" : "directDASH")
+            var fields=[
+                "nativeRouteKind":routeKind,"nativeSubmittedQuality":String(plan.variant.quality),
+                "nativeSubmittedCodecFamily":plan.variant.videoStream?.videoCodecFamily.storageToken ?? "unknown",
+                "nativeSubmittedHost":relay != nil ? "ownedLoopback" : MPVStableVideoRangeRelay.strictCDNHostLabel(for:url.host),
+                "nativeSelectedDeclaredHost":MPVStableVideoRangeRelay.strictCDNHostLabel(for:selectedRoute?.host),
+                "nativeFinalOriginEvidence":relay != nil ? "relayUnobservedAtSubmit" : "directRedirectUnobserved",
+                "nativeExpectsExternalAudio":plan.expectsExternalAudio ? "1":"0"
+            ]
+            if relay==nil,let index=plan.videoCandidates.firstIndex(where:{$0.absoluteString==url.absoluteString}){
+                fields["nativeDeclaredCandidateIndex"]=String(index)
+            }
+            StartupTapMeasurementLedger.shared.evidence(intent,attempt:measurementID,values:fields)
+        }
         startupStage("macNativeEnqueueMs")
         native.start(url:url,audioURL:audio,fallbackAudio:fallback,deferredInitialPrimary:deferredInitialPrimary,backupProbeLease:backupProbeLease,declaredAudio:activePlan?.audioCandidates ?? [],audioAttemptReceipt:audioReceipt,
                     allowsRetainedCompatibility:activePlan.map(allowsRetainedAudioRecovery) ?? false,
@@ -1291,12 +1309,18 @@ nonisolated struct MacRelatedReturnStack {
                 guard let self,self.generation==mediaID,self.nativeGeneration==resultID else{return}
                 if let plan=self.activePlan,!self.catalog.isCurrent(plan){self.close();return}
                 switch status {
-                case .loaded:
+                case .loaded(let milestones):
                     self.startupStage("fileLoadedMs")
+                    if let intent=self.startupTapIntent,let id=self.startupTapAttempt,let milestones{
+                        StartupTapMeasurementLedger.shared.evidence(intent,attempt:id,values:milestones.fields(tapAt:intent.at))
+                    }
                     self.nativeStage="媒体已打开，等待播放"
                     if let submitted=self.mpvSubmitClock{self.fileLoadedMilliseconds=(CACurrentMediaTime()-submitted)*1000}
-                case .restart:
+                case .restart(let milestones):
                     self.startupStage("restartMarkerMs")
+                    if let intent=self.startupTapIntent,let id=self.startupTapAttempt,let milestones{
+                        StartupTapMeasurementLedger.shared.evidence(intent,attempt:id,values:milestones.fields(tapAt:intent.at))
+                    }
                     if let submitted=self.mpvSubmitClock{self.rawRestartMilliseconds=(CACurrentMediaTime()-submitted)*1000}
                 case .advancing:
                     self.manualRestoreControls=nil
@@ -1341,8 +1365,12 @@ nonisolated struct MacRelatedReturnStack {
                                 NSApp.isActive,let window=view.window,window.isVisible,window.occlusionState.contains(.visible),
                                 !view.isHiddenOrHasHiddenAncestor,view.alphaValue>0.01,
                                 !self.playbackPaused,!self.editingSeek,self.gesturePreviewSeconds==nil else{return}
+                            let wasActive=StartupTapMeasurementLedger.shared.active(intent,attempt:measurementID)
                             StartupTapMeasurementLedger.shared.complete(intent,attempt:measurementID,
                                 presentedAt:presentedAt,armedAt:armedAt,observedAt:observedAt)
+                            if wasActive,!StartupTapMeasurementLedger.shared.active(intent,attempt:measurementID) {
+                                self.startupMediaSnapshotEligibleNativeID=observedID
+                            }
                             self.startupTapAttempt=nil
                         }
                     }
@@ -2972,7 +3000,10 @@ nonisolated struct MacRelatedReturnStack {
     func readControls(){
 #if canImport(Libmpv)
         guard ready,!controlsPending,let attempt=nativeGeneration else{return};controlsPending=true
-        native.readControls(expected:attempt){[weak self] observed,values in Task{@MainActor [weak self] in
+        // piggyback only on a normal diagnostics sample after drawable qualification
+        let includeStartupMediaSnapshot=startupTapIntent != nil && startupMediaSnapshotEligibleNativeID==attempt
+            && CACurrentMediaTime()-lastDiagLogClock>=1.0
+        native.readControls(expected:attempt,includeStartupMediaSnapshot:includeStartupMediaSnapshot){[weak self] observed,values in Task{@MainActor [weak self] in
             guard let self,self.nativeGeneration==observed else{return};self.controlsPending=false
             guard let values else{return}
             let priorMuted=self.nativeMuted || self.volume<=0
@@ -3030,6 +3061,10 @@ nonisolated struct MacRelatedReturnStack {
                     "pos":self.position,"dur":self.duration,"speed":self.speed,"paused":self.playbackPaused,
                     "cacheStallCount":self.playbackDiagnostics.cacheStallCount,"pausedForCache":self.playbackDiagnostics.pausedForCache
                 ]
+                if let media=values.startupMediaSnapshot,let intent=self.startupTapIntent{
+                    payload["tapID"]=intent.id.uuidString;payload["nativeAttemptID"]=observed.uuidString
+                    for (key,value) in media {payload[key]=value}
+                }
                 if let v=self.apiMilliseconds{payload["apiMs"]=v}
                 if let v=self.audioPrecheckMilliseconds{payload["audioPrecheckMs"]=v}
                 if let v=self.audioReadyMilliseconds{payload["audioReadyMs"]=v}

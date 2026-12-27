@@ -1215,13 +1215,14 @@ struct PlayerNativeShelfTabs: View {
                                 .accessibilityLabel("收起视频分节").accessibilityIdentifier("ui.player.shelf.close")
                         }
                     }
+                    // Keep the 44pt press area inside the scroll viewport. The
+                    // horizontal clipping must remain enabled so offscreen tabs
+                    // and their glass cannot cover neighboring transport buttons.
+                    .padding(.vertical, 4)
                 }
             }
-            .scrollClipDisabled()
-            // Keep scrolled-off labels out of neighboring controls; only the press halo
-            // gets a little extra paint space, without expanding the scroll hit region.
-            .clipShape(Rectangle().inset(by: -8))
-            .frame(minHeight: 44)
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .clipped()
     }
 }
 

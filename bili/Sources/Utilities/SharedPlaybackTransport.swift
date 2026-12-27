@@ -61,6 +61,9 @@ nonisolated final class SharedAudioProbeTransportTrace: @unchecked Sendable {
     private let requested: URL
     private let declared: Set<URL>
     private let sink: Sink
+    private let startedAt=DispatchTime.now()
+    private let timingLock=NSLock()
+    private var firstVerifiedPrefixByteMs:Double?
     init(requested:URL,rawDeclared:[String],sink:@escaping Sink) {
         self.requested=requested
         self.declared=Set(rawDeclared.compactMap(URL.init(string:)))
@@ -174,10 +177,31 @@ nonisolated final class SharedAudioProbeTransportTrace: @unchecked Sendable {
         default: "other"
         }
     }
-    func result(status:Int?,bytes:Int?,error:Error?) {
+    private func elapsedSinceTraceStart()->Double {
+        Double(DispatchTime.now().uptimeNanoseconds-startedAt.uptimeNanoseconds)/1e6
+    }
+    /// Called only from the existing strict prefix reader's first-byte callback.
+    /// This says its bounded header was valid, not that the whole prefix is complete.
+    func markStrictPrefixFirstByte() {
+        timingLock.withLock {
+            if firstVerifiedPrefixByteMs == nil { firstVerifiedPrefixByteMs=elapsedSinceTraceStart() }
+        }
+    }
+    static func finiteMilliseconds(from start:Date?,to end:Date?)->Double? {
+        guard let start,let end else{return nil}
+        let elapsed=end.timeIntervalSince(start)*1_000
+        return elapsed.isFinite && elapsed>=0 && elapsed<=60_000 ? elapsed:nil
+    }
+    func result(status:Int?,bytes:Int?,error:Error?,strictExactPrefixComplete:Bool=false) {
         var row=Self.errorFields(error)
         if let status,(100...599).contains(status){row["status"]=String(status)}
         if let bytes{row["prefixBytes"]=String(bytes)}
+        if let first=timingLock.withLock({firstVerifiedPrefixByteMs}) {
+            row["probeStrictHeaderFirstBodyObservedMs"]=String(format:"%.1f",first)
+        }
+        if strictExactPrefixComplete,error==nil,status==206 {
+            row["probeStrictExactPrefixCompleteMs"]=String(format:"%.1f",elapsedSinceTraceStart())
+        }
         if let failing=(error as? URLError)?.failingURL {
             row["failingURLMatchesRequest"]=String(failing==requested)
             row["failingURLExactBytes"]=String(failing.absoluteString==requested.absoluteString)
@@ -235,7 +259,7 @@ nonisolated final class SharedAudioProbeTransportTrace: @unchecked Sendable {
         let tx=metrics.transactionMetrics
         func count(_ predicate:(URLSessionTaskTransactionMetrics)->Bool)->String{String(tx.filter(predicate).count)}
         let status=tx.compactMap{($0.response as? HTTPURLResponse)?.statusCode}.filter{(100...599).contains($0)}
-        emit("metrics",["transactionCount":String(tx.count),"redirectCount":String(metrics.redirectCount),
+        var row=["transactionCount":String(tx.count),"redirectCount":String(metrics.redirectCount),
             "proxyCount":count{$0.isProxyConnection},"connectionReusedCount":count{$0.isReusedConnection},
             "dnsStartedCount":count{$0.domainLookupStartDate != nil},"dnsEndedCount":count{$0.domainLookupEndDate != nil},
             "connectStartedCount":count{$0.connectStartDate != nil},"connectEndedCount":count{$0.connectEndDate != nil},
@@ -246,7 +270,24 @@ nonisolated final class SharedAudioProbeTransportTrace: @unchecked Sendable {
             "transactionRequestExactCount":count{$0.request.url?.absoluteString==requested.absoluteString},
             "transactionRequestChangedCount":count{$0.request.url != nil && $0.request.url?.absoluteString != requested.absoluteString},
             "httpStatuses":status.prefix(6).map(String.init).joined(separator:","),
-            "protocols":Set(tx.map{Self.protocolCategory($0.networkProtocolName)}).sorted().joined(separator:",")],taskID:taskID)
+            "protocols":Set(tx.map{Self.protocolCategory($0.networkProtocolName)}).sorted().joined(separator:",")]
+        // URLSessionTaskMetrics are the probe only, not native libmpv network timings.
+        // Bounded observed intervals may overlap (connect includes TLS); absent is unknown.
+        let intervals:[(String,KeyPath<URLSessionTaskTransactionMetrics,Date?>,KeyPath<URLSessionTaskTransactionMetrics,Date?>)]=[
+            ("probeDNSMs",\.domainLookupStartDate,\.domainLookupEndDate),
+            ("probeConnectMs",\.connectStartDate,\.connectEndDate),
+            ("probeTLSMs",\.secureConnectionStartDate,\.secureConnectionEndDate),
+            ("probeRequestToHeadersMs",\.requestStartDate,\.responseStartDate),
+            ("probeHeadersToEndMs",\.responseStartDate,\.responseEndDate)
+        ]
+        for (key,start,end) in intervals {
+            let observed=tx.prefix(6).compactMap{Self.finiteMilliseconds(from:$0[keyPath:start],to:$0[keyPath:end])}
+            if !observed.isEmpty {row[key]=String(format:"%.1f",observed.reduce(0,+))}
+        }
+        if let duration=Self.finiteMilliseconds(from:metrics.taskInterval.start,to:metrics.taskInterval.end) {
+            row["probeTaskIntervalMs"]=String(format:"%.1f",duration)
+        }
+        emit("metrics",row,taskID:taskID)
     }
     func completed(taskID:Int,error:Error?) {emit("completion",Self.errorFields(error),taskID:taskID)}
 }
@@ -657,7 +698,12 @@ nonisolated struct StartupQualifiedCacheOutcomes: Equatable, Sendable {
                     "audioReadyMs","videoAdvanceMs","macPreflightPreparedMs","macSurfaceStateAtPrepared",
                     "macSurfaceReadyMs","macNativeEnqueueMs","nativeQueueEnterMs",
                     "nativePriorDestroyDoneMs","nativeCreateBeginMs","nativeCreateDoneMs","nativeInitBeginMs",
-                    "nativeInitDoneMs","nativeLoadfileCallMs","nativeLoadfileReturnMs","nativeLoadfileRC"] {
+                    "nativeInitDoneMs","nativeLoadfileCallMs","nativeLoadfileReturnMs","nativeLoadfileRC",
+                    "nativeFirstStartFileMs","nativeAsyncLoadfileAckMs","nativeAsyncLoadfileAckRC",
+                    "nativeQueueFileLoadedMs","nativeQueueRestartMs","nativeFirstVideoReconfigMs","nativeFirstAudioReconfigMs",
+                    "nativeCacheStallEnterMs","nativeCacheStallExitMs","nativeRouteKind","nativeSubmittedQuality",
+                    "nativeSubmittedCodecFamily","nativeSubmittedHost","nativeSelectedDeclaredHost","nativeFinalOriginEvidence",
+                    "nativeExpectsExternalAudio","nativeDeclaredCandidateIndex"] {
             record.data[key]=nil
         }
         records[intent.id]=record;emit(record,phase:"attempt");return id

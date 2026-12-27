@@ -575,6 +575,7 @@ nonisolated struct StartupPlayURLAttempt: Sendable {
 nonisolated struct StartupPlayURLRaceResult: Sendable {
     let data: PlayURLData
     let isVerifiedUnavailablePreferredFallback: Bool
+    var responseRoute: StartupPlayURLRoute? = nil
 }
 
 nonisolated final class NonBlockingAsyncRaceQueue<Element: Sendable>: @unchecked Sendable {
@@ -860,7 +861,7 @@ nonisolated enum SharedStartupPlayURLRace {
                 if let data=attempt.data{
                     let result=StartupPlayURLRaceResult(data:data,isVerifiedUnavailablePreferredFallback:
                         SharedPlayURLCodecPolicy.canUseUnavailablePreferredStartupFallback(data,requestedQuality:requestedQuality,
-                            isAuthoritativeSource:attempt.isAuthoritativePlayURLSource))
+                            isAuthoritativeSource:attempt.isAuthoritativePlayURLSource),responseRoute:attempt.route)
                     let hasRequested=data.hasPlayableMediaQuality(requestedQuality)
                     let accepted=hasRequested || result.isVerifiedUnavailablePreferredFallback
                     best=prefer(best,result,requestedQuality:requestedQuality)

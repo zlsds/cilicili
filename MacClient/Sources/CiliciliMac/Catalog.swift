@@ -198,6 +198,14 @@ final class MacAPIRedirectFence:NSObject,URLSessionTaskDelegate,@unchecked Senda
         completionHandler(nil)
     }
 }
+/// Existing startup receipt provenance; full fallback can return retained
+/// data, so do not claim which individual endpoint won that transaction.
+nonisolated enum MacStartupResponseOrigin: String, Sendable {
+    case wbi, webpage, fallbackTransactionUnknown, pgc, unknown
+    init(route: StartupPlayURLRoute?) {
+        switch route { case .wbi: self = .wbi; case .webpage: self = .webpage; case nil: self = .unknown }
+    }
+}
 /// Desktop route handoff: ownership, signed URLs and representation come from actual shared
 /// Cilicili planner + audio recovery. No URL rewriting or fresh host invention by desktop transport.
 struct MacDeclaredPlaybackPlan:Sendable {
@@ -218,6 +226,8 @@ struct MacDeclaredPlaybackPlan:Sendable {
     var audioContinuitySettings:MacAudioContinuitySettings? = nil
     var networkSelection:SharedDeclaredPlaybackNetworkSelection = .automatic
     var streamSource:PlaybackStreamSourcePreference = .defaultValue
+    var targetDASHCandidateCount:Int? = nil
+    var targetProgressiveCandidateCount:Int? = nil
     func retaining(_ source:MacRenditionManifest) -> Self { var copy=self;copy.manualManifest=source;return copy }
     static func resolve(data:PlayURLData,scope:PlaybackCDNRouteHealthScope,credentialVersion:Int,accountMID:Int?,
         codec:VideoCodecPreference,preferredQuality:Int=SharedPlaybackQualityPreference.defaultPreferred,
@@ -232,6 +242,9 @@ struct MacDeclaredPlaybackPlan:Sendable {
             prefersBackupAudioURL:prefersBackupAudioURL,hint:probeEvidence.hint,scope:scope,avoidedAudioHosts:probeEvidence.failedHosts,health:health,isCellularNetwork:isCellularNetwork,
             declaredNetwork:networkSelection)
             .filter(\.isPlayable)
+        // Count the candidates already built by selection; no repeat planner or probe.
+        let targetDASHCount=variants.filter{$0.quality==preferredQuality && $0.videoStream != nil}.count
+        let targetProgressiveCount=variants.filter{$0.quality==preferredQuality && $0.isProgressiveFastStart}.count
         if let key=exactRendition { variants=variants.filter { MacRenditionKey($0) == key } }
         while let v = exactRendition != nil ? variants.first
             : SharedPlaybackVariantSelection.preferredDefaultVariant(in:variants,requestedQuality:preferredQuality,
@@ -254,12 +267,12 @@ struct MacDeclaredPlaybackPlan:Sendable {
                 guard !video.isEmpty,!plan.runnableURLs.isEmpty || !plan.knownFailedURLs.isEmpty else{continue}
                 let prefix=MPVAudioStartupPrecheck.initializationProbeLimit(selectedStream:audioStream,advertised:data.dash?.audio ?? [],runnableURLs:plan.runnableURLs)
                 return .init(scope:scope,credentialVersion:credentialVersion,accountMID:accountMID,videoCandidates:Array(video.prefix(3)),audioCandidates:plan.runnableURLs,knownFailedAudioCandidates:plan.knownFailedURLs,audioProbePrefixBytes:prefix,requiresHardwareDecode:requiresHardwareDecode,variant:v,
-                    redirectTrapContext:exactRendition == nil && networkSelection.isAutomatic ? MacRedirectTrapContext(data:data,codec:codec,isCellularNetwork:isCellularNetwork,probeEvidence:probeEvidence) : nil,audioCompatibilityFallbackStreamIDs:plan.compatibilityFallbackStreamIDs,networkSelection:networkSelection,streamSource:streamSource)
+                    redirectTrapContext:exactRendition == nil && networkSelection.isAutomatic ? MacRedirectTrapContext(data:data,codec:codec,isCellularNetwork:isCellularNetwork,probeEvidence:probeEvidence) : nil,audioCompatibilityFallbackStreamIDs:plan.compatibilityFallbackStreamIDs,networkSelection:networkSelection,streamSource:streamSource,targetDASHCandidateCount:targetDASHCount,targetProgressiveCandidateCount:targetProgressiveCount)
             } else if data.durl?.count==1,let d=data.durl?.first {
                 let video=BiliDeclaredMediaPolicy.candidates(primary:URL(string:d.url),backups:(d.backupURL ?? []).compactMap(URL.init(string:)))
                 guard video.contains(selected) else{continue}
                 return .init(scope:scope,credentialVersion:credentialVersion,accountMID:accountMID,
-                    videoCandidates:networkSelection.isAutomatic ? Array(([selected]+video).removingDuplicates().filter{BiliDeclaredMediaPolicy.acceptsRelay($0) && networkSelection.permitsDeclaredMediaURL($0)}.prefix(3)):[selected],audioCandidates:[],knownFailedAudioCandidates:[],audioProbePrefixBytes:1,requiresHardwareDecode:requiresHardwareDecode,variant:v,networkSelection:networkSelection,streamSource:streamSource)
+                    videoCandidates:networkSelection.isAutomatic ? Array(([selected]+video).removingDuplicates().filter{BiliDeclaredMediaPolicy.acceptsRelay($0) && networkSelection.permitsDeclaredMediaURL($0)}.prefix(3)):[selected],audioCandidates:[],knownFailedAudioCandidates:[],audioProbePrefixBytes:1,requiresHardwareDecode:requiresHardwareDecode,variant:v,networkSelection:networkSelection,streamSource:streamSource,targetDASHCandidateCount:targetDASHCount,targetProgressiveCandidateCount:targetProgressiveCount)
             }
         }
         return nil
@@ -437,6 +450,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let detailWorkMs,playURLWorkMs,completedAt:Double
         let completedDate:Date
         let requestSource:StartupPlayURLRequestSource
+        let responseOrigin:MacStartupResponseOrigin
     }
     struct StartupCacheCommit:Sendable {
         fileprivate let key:StartupWarmKey
@@ -1760,7 +1774,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 auth:auth,purpose:.playback,extraFence:fence,onRequestStarted:onDetailRequestStarted)
             return (details,(CACurrentMediaTime()-detailStart)*1000)
         }
-        let hintedTask:Task<(PlayURLData,Double),Error>?=hintedCID.map{cid in
+        let hintedTask:Task<(PlayURLData,Double,MacStartupResponseOrigin),Error>?=hintedCID.map{cid in
             Task{[self] in
                 try await fetchStartupRaw(movie,cid:cid,auth:auth,key:key,requestSource:requestSource,
                     knownPage:nil,pageAuthority:{
@@ -1778,17 +1792,17 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             if let actualBVID=details.bvid,actualBVID != movie.bvid{throw CatalogError.rejected}
             try Task.checkCancellation()
             guard snapshot()==auth,scope.isCurrent(),startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}
-            let raw:PlayURLData,playURLWorkMs:Double
+            let raw:PlayURLData,playURLWorkMs:Double,responseOrigin:MacStartupResponseOrigin
             let reuseHint=SharedStartupSeedCID.canConsume(hint:hintedCID,bvid:movie.bvid,
                 authoritativeBVID:details.bvid,authoritativeCID:cid)
             if reuseHint,let hintedTask{
-                (raw,playURLWorkMs)=try await hintedTask.value
+                (raw,playURLWorkMs,responseOrigin)=try await hintedTask.value
             }else{
                 hintedTask?.cancel()
                 let page=SharedStartupWebpageIdentity.resolve(bvid:movie.bvid,cid:cid,authoritativeBVID:details.bvid,pages:details.pages)
                 let authority:(@Sendable () async throws->SharedStartupWebpageIdentity?)?
                 if let page{authority={page}}else{authority=nil}
-                (raw,playURLWorkMs)=try await fetchStartupRaw(movie,cid:cid,auth:auth,key:key,requestSource:requestSource,
+                (raw,playURLWorkMs,responseOrigin)=try await fetchStartupRaw(movie,cid:cid,auth:auth,key:key,requestSource:requestSource,
                     knownPage:page,pageAuthority:authority)
             }
             try Task.checkCancellation()
@@ -1797,7 +1811,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 message:"startupCIDPath=\(reuseHint ? "verifiedParallel":hintedCID == nil ? "serialNoSeed":"seedRejected")")
             return StartupData(details:details,cid:cid,raw:raw,
                 expiresAt:PlayURLMediaExpiration.expirationDate(for:raw,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL),
-                detailWorkMs:detailWorkMs,playURLWorkMs:playURLWorkMs,completedAt:CACurrentMediaTime(),completedDate:Date(),requestSource:requestSource)
+                detailWorkMs:detailWorkMs,playURLWorkMs:playURLWorkMs,completedAt:CACurrentMediaTime(),completedDate:Date(),requestSource:requestSource,responseOrigin:responseOrigin)
         }onCancel:{hintedTask?.cancel();detailTask.cancel()}
     }
     private func isPlayURLRequestCurrent(_ movie:Movie,auth:BiliAccountCredentialSnapshot,key:StartupWarmKey)->Bool{
@@ -1920,7 +1934,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     }
     private func fetchStartupRaw(_ movie:Movie,cid:Int,auth:BiliAccountCredentialSnapshot,key:StartupWarmKey,
         requestSource:StartupPlayURLRequestSource,knownPage:SharedStartupWebpageIdentity?,
-        pageAuthority:(@Sendable () async throws->SharedStartupWebpageIdentity?)?) async throws->(PlayURLData,Double){
+        pageAuthority:(@Sendable () async throws->SharedStartupWebpageIdentity?)?) async throws->(PlayURLData,Double,MacStartupResponseOrigin){
         let started=CACurrentMediaTime(),quality=key.preferredQuality ?? SharedPlaybackQualityPreference.defaultPreferred
         try Task.checkCancellation();guard isPlayURLRequestCurrent(movie,auth:auth,key:key) else{throw CatalogError.changedScope}
         let routeOwner=routeOwner(for:key.scope)
@@ -1999,7 +2013,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                         isCIDBound:data.startupCIDBoundIdentity?.matches(bvid:movie.bvid,cid:cid)==true)
                 }
             }
-            return (data,(CACurrentMediaTime()-started)*1000)
+            return (data,(CACurrentMediaTime()-started)*1000,.init(route:best.responseRoute))
         }
         let terminalErrors=result.observedErrors.filter{!SharedFullPlayURLFallbackTransaction.permitsAuthenticatedContinuation(after:$0)}
         if let unsafe=terminalErrors.first(where:{!SharedFullPlayURLFallbackTransaction.permitsRetainingAuthenticatedCandidate(after:$0)}){
@@ -2010,11 +2024,11 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             // result. Do not throw it away solely because the optional route
             // timed out; do not launch a further fallback request.
             guard let best=result.best else{throw transportFailure}
-            return (best.data,(CACurrentMediaTime()-started)*1000)
+            return (best.data,(CACurrentMediaTime()-started)*1000,.init(route:best.responseRoute))
         }
         if !foreground{
             guard let best=result.best else{throw result.lastError ?? BiliAPIError.emptyPlayURL}
-            return (best.data,(CACurrentMediaTime()-started)*1000)
+            return (best.data,(CACurrentMediaTime()-started)*1000,.init(route:best.responseRoute))
         }
         let retained=result.best?.data
         let operation:@Sendable () async throws->PlayURLData = {[self] in
@@ -2029,7 +2043,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             data=try await PendingTaskDeadline.value(within:deadline,operation:operation) ?? retained
         }else{data=try await operation()}
         try Task.checkCancellation();guard isPlayURLRequestCurrent(movie,auth:auth,key:key) else{throw CatalogError.changedScope}
-        return (data,(CACurrentMediaTime()-started)*1000)
+        return (data,(CACurrentMediaTime()-started)*1000,.fallbackTransactionUnknown)
     }
     /// The existing configured/explicit web WBI and authenticated legacy lanes.
     /// No alternate identity, app access key, cross-cookie merge or webpage GET.
@@ -2182,7 +2196,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             quality:key.preferredQuality ?? SharedPlaybackQualityPreference.defaultPreferred,codec:key.scope.codec)
         return StartupData(details:details,cid:cid,raw:raw,
             expiresAt:PlayURLMediaExpiration.expirationDate(for:raw,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL),
-            detailWorkMs:detailWorkMs,playURLWorkMs:(CACurrentMediaTime()-playStart)*1000,completedAt:CACurrentMediaTime(),completedDate:Date(),requestSource:.foreground)
+            detailWorkMs:detailWorkMs,playURLWorkMs:(CACurrentMediaTime()-playStart)*1000,completedAt:CACurrentMediaTime(),completedDate:Date(),requestSource:.foreground,responseOrigin:.pgc)
     }
     /// The existing account-owned WBI transport and shared codec policy, with the
     /// dedicated PGC endpoint. Explicit API denial is terminal; no alternative API.
@@ -2384,7 +2398,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             measuredCache=value.completedAt<=intent.at ? "ready":"joined"
         }else{measuredCache=warmUse}
         recordPreloadOutcome(startupTapIntent,movie:movie,cache:measuredCache,requestSource:value.requestSource,predictionAtClaim:predictionAtClaim)
-        recordStartupTapData(startupTapIntent,movie:movie,value:value,cache:measuredCache)
+        recordStartupTapData(startupTapIntent,movie:movie,value:value,cache:measuredCache,plan:plan,requestedQuality:quality)
         return(plan.retaining(.init(bvid:movie.bvid,cid:value.cid,data:value.raw,expiresAt:value.expiresAt,backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)),value.details,value.cid,commit)
     }
     func commitOpenedStartup(_ commit:StartupCacheCommit?,movie:Movie,cid:Int){
@@ -2417,12 +2431,26 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             "cancelRate":telemetry.cancelRate,"extraAPICount":"unobserved","unusedPrefetchBytes":"unobserved"
         ])
     }
-    private func recordStartupTapData(_ intent:StartupTapIntent?,movie:Movie,value:StartupData,cache:String){
+    private func recordStartupTapData(_ intent:StartupTapIntent?,movie:Movie,value:StartupData,cache:String,
+        plan:MacDeclaredPlaybackPlan,requestedQuality:Int){
         guard let intent,StartupTapMeasurementLedger.shared.bind(intent,bvid:movie.bvid,cid:value.cid) else{return}
-        StartupTapMeasurementLedger.shared.evidence(intent,values:[
+        var fields=[
             "cache":cache,"detailWorkMs":String(format:"%.1f",value.detailWorkMs),
             "playURLWorkMs":String(format:"%.1f",value.playURLWorkMs),
-            "tapToAPIReadyMs":String(format:"%.1f",(CACurrentMediaTime()-intent.at)*1000)])
+            "tapToAPIReadyMs":String(format:"%.1f",(CACurrentMediaTime()-intent.at)*1000),
+            "playURLWinningRoute":value.responseOrigin.rawValue,"playURLRequestSource":value.requestSource.rawValue,
+            "requestedQuality":String(requestedQuality),"selectedQuality":String(plan.variant.quality),
+            "selectedDeclaredCodecFamily":plan.variant.videoStream?.videoCodecFamily.storageToken ?? "unknown",
+            "selectedDeclaredRange":plan.variant.dynamicRange.rawValue,
+            "selectedManifestKind":plan.variant.isProgressiveFastStart ? "singleDURL" : "dash",
+            "declaredDASHVideoCount":String(value.raw.dash?.video?.count ?? 0),
+            "declaredDASHAudioCount":String(value.raw.dash?.audio?.count ?? 0),
+            "declaredDURLCount":String(value.raw.durl?.count ?? 0),
+            "declaredTargetDASHVideoCount":String(value.raw.dash?.video?.filter{$0.id==requestedQuality}.count ?? 0)
+        ]
+        if let count=plan.targetDASHCandidateCount{fields["builtTargetDASHCandidateCount"]=String(count)}
+        if let count=plan.targetProgressiveCandidateCount{fields["builtTargetProgressiveCandidateCount"]=String(count)}
+        StartupTapMeasurementLedger.shared.evidence(intent,values:fields)
     }
     func generateLogin(expectedAuth:BiliAccountCredentialSnapshot) async throws->QRCodeLoginInfo{
         try await get("/x/passport-login/web/qrcode/generate",[:],QRCodeLoginInfo.self,auth:expectedAuth,purpose:.main,base:passportBase,anonymous:true).0

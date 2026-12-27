@@ -86,6 +86,12 @@ struct SharedPlayerTransportRow<Leading: View, Trailing: View, Center: View>: Vi
             ZStack {
                 PlayerEmbeddedTransportEdgeLayout(width: explicitContainerWidth, height: height, spacing: spacing) {
                     HStack(spacing: spacing) { leading() }
+                        // Report the allocated proposal even when the native glass
+                        // accessory has a larger intrinsic width. Its own scroll
+                        // viewport clips overflow; the fixed right controls keep
+                        // their measured width and independent interaction region.
+                        .frame(minWidth: yieldsWidth ? 0 : nil,
+                            maxWidth: yieldsWidth ? .infinity : nil, alignment: .leading)
                     Color.clear
                         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { onGapWidthChanged?($0) }
                         .overlay {

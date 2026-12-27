@@ -1352,6 +1352,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var audioRecoveryScope: PlaybackCDNRouteHealthScope?
         private var audioRecoveryEpoch: UInt64 = 0
         private var audioStartupTrace:MPVAudioStartupTrace?
+        private var audioPendingEventTiming:MPVAudioPendingEventTiming?
         private var audioRecoveryTimer: DispatchWorkItem?
         private var exhaustedAudioRecovery = false
         private var recoveryHeaders: MPVHTTPHeaderConfiguration?
@@ -2095,6 +2096,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
         private func cancelAudioRecovery(_ handle: OpaquePointer,preservesStartupTrace:Bool=false) {
             if !preservesStartupTrace{audioStartupTrace=nil}
+            audioPendingEventTiming=nil
             if let pendingAudioCommand=audioStartup.pendingCommand { mpv_abort_async_command(handle, pendingAudioCommand) }
             audioStartup.reset()
             audioReceiptFence=nil
@@ -2552,6 +2554,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
 
             while let eventPtr = mpv_wait_event(handle, 0) {
                 let event = eventPtr.pointee
+                if audioPendingEventTiming != nil,fileLoadedGeneration==currentGeneration,
+                   let id=audioStartup.pendingCommand,audioStartup.awaitingInitial(id),
+                   let trace=audioStartupTrace,let expected=audioStartup.expectedURL {
+                    audioPendingEventTiming?.observeNative(event,key:.init(attempt:.mobile(currentGeneration),seekEpoch:trace.seekEpoch,commandID:id),
+                        expected:expected,sampleRatePropertyID:MPVObservedProperty.audioSampleRate.rawValue)
+                }
                 switch event.event_id {
                 case MPV_EVENT_NONE:
                     if !batch.isEmpty {
@@ -2619,8 +2627,11 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         }
                         let id=audioStartup.nextCommand()
                         let rc=MPVSharedCommands.runCommand(handle,["audio-add",deferredPrimary,"select"],asyncID:id)
-                        if activeAudioStartupTrace() != nil {
+                        if let trace=activeAudioStartupTrace() {
                             audioStartupTrace?.submit(id:id,at:CACurrentMediaTime())
+                            if rc>=0 {
+                                audioPendingEventTiming = .init(key:.init(attempt:.mobile(currentGeneration),seekEpoch:trace.seekEpoch,commandID:id),submittedAt:.now())
+                            }
                             logAudioStartup("attachSubmitted",fields:"cmd=\(id) rc=\(rc) candidateHost=\(Self.diagnosticAudioHost(deferredPrimary)) initialPrimary=1",into:&batch)
                         }
                         let submitted=DispatchTime.now()
@@ -2664,9 +2675,13 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     if audioStartup.owns(id) {
                         if let trace=activeAudioStartupTrace(),trace.ownsCommand(id) {
                             let clock=CACurrentMediaTime()
-                            logAudioStartup("attachReturned",fields:"cmd=\(id) rc=\(event.error) abortRequested=\(audioStartup.abortWasRequested(for:id)==true) commandMs=\(MPVAudioStartupTrace.milliseconds(from:trace.submittedAt,to:clock))",into:&batch)
+                            let fields = audioStartup.awaitingInitial(id) ? (audioPendingEventTiming?.fields(for:.init(
+                                attempt:.mobile(currentGeneration),seekEpoch:trace.seekEpoch,commandID:id)) ?? [:]) : [:]
+                            let pending = fields.sorted { $0.key < $1.key }.map { "\($0.key)=\(String(format:"%.1f",$0.value))" }.joined(separator:" ")
+                            logAudioStartup("attachReturned",fields:"cmd=\(id) rc=\(event.error) abortRequested=\(audioStartup.abortWasRequested(for:id)==true) commandMs=\(MPVAudioStartupTrace.milliseconds(from:trace.submittedAt,to:clock)) \(pending)",into:&batch)
                             audioStartupTrace?.returned(id:id)
                         }
+                        audioPendingEventTiming=nil
                         let now=DispatchTime.now()
                         let backup=event.error<0 && audioStartup.awaitingInitial(id) ? backupProbeLease?.verifiedBackupIfCurrent():nil
                         applyAudioReceipt(audioStartup.reduce(.commandReply(id:id,status:event.error,now:now,
@@ -2677,6 +2692,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 case MPV_EVENT_VIDEO_RECONFIG:
                     batch.append(.videoReconfig)
                 case MPV_EVENT_SEEK:
+                    audioPendingEventTiming=nil
                     backupProbeLease?.dispose()
                     backupProbeLease = nil
                     audioStartup.clearAbortIntent()
@@ -3971,9 +3987,12 @@ nonisolated struct MPVStartupMilestones {
                             let req = MPVAudioStartupPrecheck.request(url: candidateURL, headers: probeHeaders, prefixBytes:audioProbePrefixBytes)
                             do {
                                 let sample = try await PlaybackBoundedPrefixProbe.read(req,limit:audioProbePrefixBytes,requireExactPrefix:audioProbePrefixBytes>1,
-                                    onVerifiedFirstByte:{firstByteEvidence?.record(candidateURL)},taskDelegate:delegate)
-                                trace.result(status:sample.response.statusCode,bytes:sample.count,error:nil)
-                                let disposition=delegate.rejectedRedirectStatus(for:candidateURL).map{
+                                    onVerifiedFirstByte:{firstByteEvidence?.record(candidateURL);trace.markStrictPrefixFirstByte()},taskDelegate:delegate)
+                                let denied=delegate.rejectedRedirectStatus(for:candidateURL)
+                                trace.result(status:sample.response.statusCode,bytes:sample.count,error:nil,
+                                    strictExactPrefixComplete:denied==nil && audioProbePrefixBytes>1 &&
+                                        sample.count==audioProbePrefixBytes && sample.response.url?.absoluteString==candidateURL.absoluteString)
+                                let disposition=denied.map{
                                     MPVAudioStartupPrecheck.ProbeDisposition.httpFailure(host:candidateURL.host?.lowercased() ?? "unknown",statusCode:$0)
                                 } ?? MPVAudioStartupPrecheck.classify(
                                     response: sample.response,
