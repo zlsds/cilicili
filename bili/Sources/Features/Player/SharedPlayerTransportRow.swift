@@ -102,7 +102,7 @@ struct SharedPlayerTransportRow<Leading: View, Trailing: View, Center: View>: Vi
                 center()
             }.frame(width: explicitContainerWidth, height: height)
         } else if usesContainerWidth {
-            // Desktop retains its existing adapter behavior.
+            // Fallback for an adapter without an authoritative canvas measurement.
             GeometryReader { proxy in
                 row.frame(width: max(0, proxy.size.width), height: height)
             }.frame(height: height)

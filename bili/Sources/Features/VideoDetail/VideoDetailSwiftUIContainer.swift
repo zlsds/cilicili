@@ -1,8 +1,46 @@
 import AVKit
 import Combine
 import CoreGraphics
+import QuartzCore
 import SwiftUI
 import UIKit
+
+/// One initial navigation observation per route controller. Independent of the
+/// native first-frame ledger, whose qualified event can precede transition end.
+nonisolated struct VideoDetailStartupTransitionObservation {
+    private var started = false
+    private var intent: StartupTapIntent?
+    private var generation: UInt64?
+    private var advancedInitialAppearance = false
+    var isPending: Bool { intent != nil }
+    mutating func begin(intent: StartupTapIntent?, generation: UInt64) -> Bool {
+        guard !started else { return false }
+        started = true
+        guard let intent else { return false }
+        self.intent = intent
+        self.generation = generation
+        return true
+    }
+    /// viewDidAppear itself advances the existing lifecycle generation once.
+    /// Only that exact initial appearance may extend the captured generation.
+    mutating func initialAppearanceAdvanced(from old: UInt64, to new: UInt64) {
+        guard intent != nil else { return }
+        guard !advancedInitialAppearance, generation == old, new == old &+ 1 else { cancel(); return }
+        advancedInitialAppearance = true
+        generation = new
+    }
+    mutating func cancel() { started = true; intent = nil; generation = nil }
+    mutating func finish(currentIntent: StartupTapIntent?, generation: UInt64, bvid: String, cid: Int?,
+        now: Double, isDestinationVisible: Bool, cancelled: Bool) -> Double?
+    {
+        defer { cancel() }
+        guard !cancelled, isDestinationVisible, let intent, intent == currentIntent,
+            self.generation == generation, intent.cid == nil || intent.cid == cid,
+            intent.matches(bvid: bvid, cid: cid, now: now)
+        else { return nil }
+        return (now - intent.at) * 1000
+    }
+}
 
 nonisolated enum VideoDetailSurfaceChromePolicy {
     static func showsFullscreenStatusControls(usesFullscreenChrome: Bool, isPortraitFullscreen: Bool) -> Bool {
@@ -2699,6 +2737,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
     private weak var collapsedHeaderBridge: VideoDetailCollapsedHeaderBridge?
     private var cancellables = Set<AnyCancellable>()
     private var isViewActive = false
+    private var startupTransitionObservation = VideoDetailStartupTransitionObservation()
+    private var startupTransitionAwaitsCoordinator = false
     private var rotationCompletionTask, rotationWatchdogTask: Task<Void, Never>?
     private var rotationGeneration = 0
     private var didPrepareForDismantle = false
@@ -3103,9 +3143,81 @@ struct VideoRotationFrameReportFloatingWindow: View {
         contentController.playerFrame.width > 16
             ? contentController.view.convert(contentController.playerFrame, to: window) : nil
     }
+    private func beginStartupTransitionObservation(animated: Bool) {
+        let vm = contentController.viewModel
+        guard startupTransitionObservation.begin(intent: vm.startupTapIntent,
+            generation: vm.navigationLifecycleGeneration) else { return }
+        guard animated, let nav = navigationController,
+            let destination = resolveDestinationHostingController(in: nav),
+            let coordinator = transitionCoordinator ?? nav.transitionCoordinator
+        else { return }
+        if coordinator.initiallyInteractive || coordinator.isInteractive {
+            startupTransitionObservation.cancel()
+            return
+        }
+        guard coordinator.isAnimated, coordinator.viewController(forKey: .to) === destination else { return }
+        startupTransitionAwaitsCoordinator = coordinator.animate(alongsideTransition: nil) {
+            [weak self, weak destination] context in
+            guard let self else { return }
+            // Only this destination's noninteractive push completion qualifies;
+            // cancellation, replacement and back navigation cannot emit a metric.
+            let matchesDestination = destination != nil && context.viewController(forKey: .to) === destination
+            self.finishStartupTransitionObservation(
+                source: "uiKitCoordinatorCompletion", animated: true,
+                cancelled: context.isCancelled || !matchesDestination,
+                coordinatorDuration: context.transitionDuration)
+        }
+    }
+    private func finishStartupTransitionObservation(source: String, animated: Bool, cancelled: Bool = false,
+        coordinatorDuration: TimeInterval? = nil)
+    {
+        guard startupTransitionObservation.isPending else { return }
+        let vm = contentController.viewModel
+        let intent = vm.startupTapIntent
+        let now = CACurrentMediaTime()
+        let isVisible: Bool
+        if let nav = navigationController,
+            let destination = resolveDestinationHostingController(in: nav)
+        {
+            isVisible = isViewActive && nav.topViewController === destination
+                && viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive
+                && !isRemovedOrLeavingNavigationHierarchy
+        } else { isVisible = false }
+        guard let elapsed = startupTransitionObservation.finish(currentIntent: intent,
+            generation: vm.navigationLifecycleGeneration, bvid: vm.detail.bvid, cid: vm.selectedCID,
+            now: now, isDestinationVisible: isVisible, cancelled: cancelled),
+            let intent else { return }
+        let phase: String
+        let timeKey: String
+        if source == "uiKitCoordinatorCompletion" {
+            phase = "settled"; timeKey = "transitionSettledMs"
+        } else {
+            phase = animated ? "appearanceFallback" : "nonanimated"
+            timeKey = "appearanceMs"
+        }
+        #if targetEnvironment(simulator)
+            let platform = "simulator"
+        #else
+            let platform = UIDevice.current.userInterfaceIdiom == .pad ? "iPadOS" : "iOS"
+        #endif
+        var fields = ["event=startupTransitionV1", "phase=\(phase)", "tapID=\(intent.id.uuidString)",
+            "platform=\(platform)",
+            "bvid=\(intent.bvid)", "cid=\(vm.selectedCID ?? 0)",
+            "navigationGeneration=\(vm.navigationLifecycleGeneration)", "animated=\(animated ? 1 : 0)",
+            "evidence=\(source)", "\(timeKey)=\(String(format: "%.1f", elapsed))",
+            "visiblePixels=unknown"]
+        if let duration = coordinatorDuration, duration.isFinite, duration >= 0 {
+            fields.append("coordinatorDurationMs=\(String(format: "%.1f", duration * 1000))")
+        }
+        if !animated { fields.append("transitionMetric=notApplicable") }
+        // Emit independently even if the qualified drawable event already retired
+        // its ledger record. The exact claimed tap UUID joins them downstream.
+        SharedRelayMetrics.record(.manifestStage, metricsID: intent.bvid, message: fields.joined(separator: " "))
+    }
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         isViewActive = true
+        beginStartupTransitionObservation(animated: animated)
         reassertPortraitFeedPresentationIfNeeded()
         updateOrientationLock()
         reconcileTransparentNavigationBarSafeAreaIfNeeded()
@@ -3166,7 +3278,13 @@ struct VideoRotationFrameReportFloatingWindow: View {
             setNeedsStatusBarAppearanceUpdate()
         }
         didRegisterNavigationStopCompletion = false
+        if !startupTransitionAwaitsCoordinator {
+            finishStartupTransitionObservation(source: "viewDidAppear", animated: animated)
+        }
+        let beforeAppearanceGeneration = contentController.viewModel.navigationLifecycleGeneration
         contentController.viewModel.clearExitingVideoDetailRoute()
+        startupTransitionObservation.initialAppearanceAdvanced(from: beforeAppearanceGeneration,
+            to: contentController.viewModel.navigationLifecycleGeneration)
         let returningViewModel = contentController.viewModel
         let returnGeneration = returningViewModel.navigationLifecycleGeneration
         Task { @MainActor [weak returningViewModel] in
@@ -3240,6 +3358,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        startupTransitionObservation.cancel()
         let isInteractiveTransition = transitionCoordinator?.isInteractive == true
         collapsedBarDragController.detach()
         navigationBarTouchPassthrough.end()

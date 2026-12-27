@@ -38,7 +38,7 @@ struct PlayerNativeControlMetrics: Equatable {
     // Wide embedded video transport follows the player container, not the
     // centered top/shelf chrome width. Insets are still applied by the host.
     var alignsWideEmbeddedTransportToContainer = false
-    /// Explicit mobile canvas width after the host's outer insets.
+    /// Explicit player canvas width after the host's outer insets.
     var embeddedTransportContentWidth: CGFloat? = nil
     var maxTransportChromeWidth: CGFloat? {
         alignsWideEmbeddedTransportToContainer ? nil : maxChromeWidth
@@ -69,7 +69,16 @@ struct PlayerNativeControlMetrics: Equatable {
         var metrics = adaptiveCore(for: containerSize, verticalCompact: false, adaptiveInset: inset,
             isFullscreen: isFullscreen, isLandscapeFullscreen: isFullscreen && containerSize.width >= containerSize.height,
             isLive: false)
-        metrics.alignsWideEmbeddedTransportToContainer = !isFullscreen && containerSize.width >= 560
+        metrics.alignsWideEmbeddedTransportToContainer =
+            !isFullscreen && containerSize.width.isFinite && containerSize.width >= 560
+        // The outer BrowserWindow player canvas already owns the real width.
+        // Remove the exact inset used by its embedded transport host so the
+        // shared edge Layout never measures a nested GlassEffectContainer's
+        // temporary intrinsic proposal during window reactivation.
+        if metrics.alignsWideEmbeddedTransportToContainer {
+            let transportInset = min(metrics.horizontalEdgeInset, 20)
+            metrics.embeddedTransportContentWidth = containerSize.width - 2 * transportInset
+        }
         return metrics
     }
     #else
