@@ -926,7 +926,9 @@ extension VideoDetailViewModel {
         if let selectedVariant,confirmedFreshAudio || freshAudioCompatibility {
             let key=currentNoDeclaredCandidatesAttemptKey(cid:cid)
             if confirmedFreshAudio {
-                noDeclaredCandidatesAttemptOwner.markFreshExactAudio(for:key,scope:currentPlaybackSourceContextScope(),variant:selectedVariant)
+                noDeclaredCandidatesAttemptOwner.markFreshExactAudio(for:key,scope:currentPlaybackSourceContextScope(),variant:selectedVariant,
+                    initialPrevious:PlaybackRecoveryLoad.request?.confirmedAudioExhaustionVariant?.audioStream,
+                    initialReceipt:PlaybackRecoveryLoad.request?.audioExhaustionReceipt)
             } else {
                 guard let request=PlaybackRecoveryLoad.request,let previous=request.confirmedAudioExhaustionVariant,
                       let receipt=request.audioExhaustionReceipt,

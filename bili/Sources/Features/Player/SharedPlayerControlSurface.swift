@@ -447,9 +447,10 @@ struct PlayerNativePlaybackControls: View {
                     }
                     if !hidesControlButtonRow {
                         if showsControlButtonRow {
-                            let container = NativePlayerGlassGroup(spacing: metrics.groupSpacing) {
-                                buttonRow(hidesTimeLabel: layout.showsProgress)
-                            }
+                            // Each button or deliberately composed pill already owns its glass.
+                            // A row-wide GlassEffectContainer merges adjacent independent pills
+                            // because groupSpacing exceeds their visual gap.
+                            let container = buttonRow(hidesTimeLabel: layout.showsProgress)
                             if !layout.showsProgress {
                                 container.anchorPreference(key: PlayerProgressBoundsPreferenceKey.self,
                                     value: .bounds) { $0 }
@@ -469,26 +470,24 @@ struct PlayerNativePlaybackControls: View {
                     .padding(.trailing, bottomEdgeButtonRowInsets.trailing)
                     .padding(.bottom, bottomEdgeButtonRowInsets.bottom).frame(maxWidth: .infinity)
             } else {
-                NativePlayerGlassGroup(spacing: metrics.groupSpacing) {
-                    VStack(spacing: metrics.stackSpacing) {
-                        if let topAccessory, !isScrubProgressOnlyActive {
-                            topAccessory.frame(maxWidth: metrics.maxChromeWidth ?? .infinity, alignment: .leading)
-                        }
-                        if layout.showsProgress {
-                            progressSection.opacity(shelfFadesProgress == true ? 0 : 1)
-                        }
-                        if !hidesControlButtonRow {
-                            if showsControlButtonRow { buttonRow(hidesTimeLabel: false) } else { placeholderRow }
-                        }
-                        if let bottomAccessory {
-                            bottomAccessory.frame(maxWidth: metrics.maxChromeWidth ?? .infinity).padding(.top, 6)
-                                .opacity(isScrubProgressOnlyActive ? 0 : 1)
-                                .allowsHitTesting(!isScrubProgressOnlyActive)
-                                .accessibilityHidden(isScrubProgressOnlyActive)
-                        }
-                    }.frame(maxWidth: metrics.maxTransportChromeWidth ?? .infinity).frame(maxWidth: .infinity,
-                        alignment: .center)
-                }
+                VStack(spacing: metrics.stackSpacing) {
+                    if let topAccessory, !isScrubProgressOnlyActive {
+                        topAccessory.frame(maxWidth: metrics.maxChromeWidth ?? .infinity, alignment: .leading)
+                    }
+                    if layout.showsProgress {
+                        progressSection.opacity(shelfFadesProgress == true ? 0 : 1)
+                    }
+                    if !hidesControlButtonRow {
+                        if showsControlButtonRow { buttonRow(hidesTimeLabel: false) } else { placeholderRow }
+                    }
+                    if let bottomAccessory {
+                        bottomAccessory.frame(maxWidth: metrics.maxChromeWidth ?? .infinity).padding(.top, 6)
+                            .opacity(isScrubProgressOnlyActive ? 0 : 1)
+                            .allowsHitTesting(!isScrubProgressOnlyActive)
+                            .accessibilityHidden(isScrubProgressOnlyActive)
+                    }
+                }.frame(maxWidth: metrics.maxTransportChromeWidth ?? .infinity).frame(maxWidth: .infinity,
+                    alignment: .center)
             }
         }.frame(maxWidth: .infinity).biliLiquidGlassForeground(shadowOpacity: 0.20).controlSize(.mini)
             // A compact row with no safe gap places the pill above all existing

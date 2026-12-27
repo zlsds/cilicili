@@ -155,6 +155,15 @@ nonisolated struct VideoDetailRotationPolicy: Equatable {
 
 nonisolated struct VideoDetailRotationRecoveryPolicy: Equatable {
     func watchdogDelay(coordinatorDuration: TimeInterval) -> TimeInterval { max(1.25, coordinatorDuration + 0.75) }
+    /// Adaptive iPad/split windows do not make fullscreen intent synonymous
+    /// with physical orientation or their aspect ratio. Recover the existing
+    /// presentation, not a new one, after a cancelled/interrupted transition.
+    func resolvesPresentationLandscape(interfaceOrientation: UIInterfaceOrientation?, fallbackBounds: CGSize,
+        preservesAdaptivePresentation: Bool, currentLandscape: Bool, preservesPortraitFeed: Bool) -> Bool {
+        if preservesPortraitFeed { return false }
+        if preservesAdaptivePresentation { return currentLandscape }
+        return resolvesLandscape(interfaceOrientation: interfaceOrientation, fallbackBounds: fallbackBounds)
+    }
     func resolvesLandscape(interfaceOrientation: UIInterfaceOrientation?, fallbackBounds: CGSize) -> Bool {
         switch interfaceOrientation {
         case .landscapeLeft, .landscapeRight: true
@@ -2769,6 +2778,11 @@ struct VideoRotationFrameReportFloatingWindow: View {
     private var startupTransitionCIDObservation: AnyCancellable?
     private var rotationCompletionTask, rotationWatchdogTask: Task<Void, Never>?
     private var rotationGeneration = 0
+    private var fullscreenIntentGeneration: UInt64 = 0
+    private var rotationFocusGeneration: UInt64 = 0
+    private var pendingAdaptiveRotationGeneration: Int?
+    private weak var settledOrientationScene: UIWindowScene?
+    private var settledInterfaceOrientation: UIInterfaceOrientation?
     private var didPrepareForDismantle = false
     private var didRegisterNavigationStopCompletion = false
     private var isImmersivePlayback = false
@@ -3302,6 +3316,10 @@ struct VideoRotationFrameReportFloatingWindow: View {
             }
             syncPortraitFeedDarkBarAppearance()
         }
+        if isViewActive, pendingAdaptiveRotationGeneration == nil,
+            !rotationCoordinator.isTransitioning, !fullscreenStage.isTransitioning {
+            rememberSettledInterfaceOrientation()
+        }
         if isViewActive, !rotationCoordinator.isTransitioning, !fullscreenStage.isActive {
             contentController.contentModel.updateUsesVerticalRailInTwoColumnSplit(
                 usesDuoVerticalRailInTwoColumnSplit(for: view.bounds.size))
@@ -3328,6 +3346,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         isViewActive = true
+        rotationFocusGeneration &+= 1
+        rememberSettledInterfaceOrientation()
         let currentHidden = prefersStatusBarHidden
         if lastObservedStatusBarHidden != currentHidden {
             lastObservedStatusBarHidden = currentHidden
@@ -3415,6 +3435,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        // Fence even a cancelled interactive disappearance synchronously.
+        rotationFocusGeneration &+= 1
+        pendingAdaptiveRotationGeneration = nil
         cancelStartupTransitionObservation()
         let isInteractiveTransition = transitionCoordinator?.isInteractive == true
         collapsedBarDragController.detach()
@@ -3558,6 +3581,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        rotationFocusGeneration &+= 1
         let isLeavingHierarchy = isRemovedOrLeavingNavigationHierarchy
         if NativePlaybackControlsExperiment.stored(), !isLeavingHierarchy, isCoveredByNativePlayerFullscreenPresentation
         {
@@ -3625,9 +3649,21 @@ struct VideoRotationFrameReportFloatingWindow: View {
     }
     override func viewWillTransition(to size: CGSize, with transitionCoordinator: UIViewControllerTransitionCoordinator)
     {
+        let previousSize = view.bounds.size
+        let transitionWindow = view.window
+        let transitionScene = transitionWindow?.windowScene
+        let startingOrientation = settledOrientationScene === transitionScene
+            ? settledInterfaceOrientation : transitionScene?.effectiveGeometry.interfaceOrientation
+        let routeGeneration = contentController.viewModel.navigationLifecycleGeneration
+        let startedForeground = isVisibleForAutomaticFullscreen(in: transitionWindow, routeGeneration: routeGeneration)
+        let focusGeneration = rotationFocusGeneration
+        let manualIntentGeneration = fullscreenIntentGeneration
+        let autoFullscreenSettingAtStart = libraryStore.videoDetailLandscapeRotationAutoFullscreenEnabled
         super.viewWillTransition(to: size, with: transitionCoordinator)
+
         if fullscreenStage.isActive {
-            if size.width <= size.height,
+            if size.width <= size.height, !rotationCoordinator.isInPlaceFullscreen,
+               !rotationCoordinator.isPortraitFullscreen,
                contentController.contentModel.activeSurfaceHost?.isScreenLocked != true
             {
                 contentController.prepareForInPlaceFullscreenPortraitExit()
@@ -3643,6 +3679,8 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 if statusBarChanged { self.setNeedsStatusBarAppearanceUpdate() }
                 self.setNeedsUpdateOfHomeIndicatorAutoHidden()
                 self.setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+            }, completion: { [weak self] _ in
+                self?.rememberSettledInterfaceOrientation()
             })
             return
         }
@@ -3651,10 +3689,10 @@ struct VideoRotationFrameReportFloatingWindow: View {
             && (traitCollection.userInterfaceIdiom == .pad
                 || AdaptiveLayoutPolicy.isDuoUnfoldedInnerDisplay(
                     containerSize: size, userInterfaceIdiom: traitCollection.userInterfaceIdiom))
-        let targetTreatsLandscapeAsSplitDetail =
-            keepsPortraitFeedAcrossResize
-            || AdaptiveLayoutPolicy.treatsLandscapeRotationAsSplitDetail(
-                containerSize: size, traitCollection: traitCollection, adaptiveEnabled: true)
+        // Even a very short or narrow iPad window must keep its chosen
+        // presentation on mere resize. This does not change the actual
+        // adaptive page layout policy for compact windows.
+        let targetTreatsLandscapeAsSplitDetail = keepsPortraitFeedAcrossResize || usesAdaptivePresentation(for: size)
         let toLandscape: Bool
         if targetTreatsLandscapeAsSplitDetail {
             toLandscape = rotationCoordinator.isLandscape
@@ -3689,27 +3727,20 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 if statusBarChanged { self.setNeedsStatusBarAppearanceUpdate() }
                 self.setNeedsUpdateOfHomeIndicatorAutoHidden()
                 self.setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+            }, completion: { [weak self] _ in
+                self?.rememberSettledInterfaceOrientation()
             })
             return
         }
-        let splitRotationAction = AdaptiveLayoutPolicy.splitDetailRotationFullscreenAction(
-            from: view.bounds.size, to: size, isCurrentlyInPlaceFullscreen: rotationCoordinator.isInPlaceFullscreen,
-            isCurrentlyPortraitFullscreen: rotationCoordinator.isPortraitFullscreen,
-            targetTreatsLandscapeAsSplitDetail: targetTreatsLandscapeAsSplitDetail,
-            autoFullscreenEnabled: contentController.viewModel.libraryStore
-                .videoDetailLandscapeRotationAutoFullscreenEnabled)
-        if (size.width > size.height) != (view.bounds.width > view.bounds.height) || splitRotationAction != .keepCurrent {
+        // Preserve the current presentation throughout an ambiguous size
+        // transition. The settled scene's actual interface orientation, not
+        // its window's aspect ratio, authorizes the optional fullscreen action.
+        if (size.width > size.height) != (previousSize.width > previousSize.height) {
             contentController.contentModel.activeSurfaceHost?.requestPlaybackControlsHideForRotation()
-        }
-        switch splitRotationAction {
-        case .enterInPlaceFullscreen: rotationCoordinator.setInPlaceFullscreen(true)
-        case .exitInPlaceFullscreen:
-            rotationCoordinator.setInPlaceFullscreen(false)
-            contentController.prepareForInPlaceFullscreenPortraitExit()
-        case .keepCurrent: break
         }
         rotationGeneration += 1
         let generation = rotationGeneration
+        pendingAdaptiveRotationGeneration = targetTreatsLandscapeAsSplitDetail ? generation : nil
         cancelRotationTasks()
         if toLandscape != rotationCoordinator.isLandscape {
             rotationCoordinator.beginSystemTransition(toLandscape: toLandscape)
@@ -3737,8 +3768,48 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 }
                 self?.contentController.view.layoutIfNeeded()
             },
-            completion: { [weak self] _ in
+            completion: { [weak self] context in
                 guard let self, self.rotationGeneration == generation else { return }
+                let currentScene = self.viewIfLoaded?.window?.windowScene
+                let orientationTransition = SplitDetailOrientationTransition.resolve(
+                    from: startingOrientation, to: currentScene?.effectiveGeometry.interfaceOrientation,
+                    completedInSameForegroundScene: !context.isCancelled && startedForeground
+                        && transitionScene != nil && transitionScene === currentScene
+                        && self.isVisibleForAutomaticFullscreen(in: transitionWindow, routeGeneration: routeGeneration)
+                        && self.rotationFocusGeneration == focusGeneration,
+                    presentationIntentUnchanged: self.fullscreenIntentGeneration == manualIntentGeneration
+                        && self.libraryStore.videoDetailLandscapeRotationAutoFullscreenEnabled == autoFullscreenSettingAtStart
+                        && !self.didPrepareForDismantle && !self.fullscreenStage.isActive)
+                self.pendingAdaptiveRotationGeneration = nil
+                self.rememberSettledInterfaceOrientation()
+                if targetTreatsLandscapeAsSplitDetail && !self.rotationCoordinator.isTransitioning {
+                    let action = AdaptiveLayoutPolicy.splitDetailRotationFullscreenAction(
+                        from: previousSize, to: size,
+                        isCurrentlyInPlaceFullscreen: self.rotationCoordinator.isInPlaceFullscreen,
+                        isCurrentlyPortraitFullscreen: self.rotationCoordinator.isPortraitFullscreen,
+                        targetTreatsLandscapeAsSplitDetail: targetTreatsLandscapeAsSplitDetail,
+                        autoFullscreenEnabled: self.libraryStore.videoDetailLandscapeRotationAutoFullscreenEnabled,
+                        orientationTransition: orientationTransition)
+                    if previousSize.width.isFinite, previousSize.height.isFinite, size.width.isFinite, size.height.isFinite,
+                        (previousSize.width > previousSize.height) != (size.width > size.height) {
+                        let evidence = String(describing: orientationTransition)
+                        let decision = String(describing: action)
+                        let fromSize = "\(previousSize.width.rounded())x\(previousSize.height.rounded())"
+                        let toSize = "\(size.width.rounded())x\(size.height.rounded())"
+                        SharedRelayMetrics.record(.manifestStage, metricsID: self.contentController.viewModel.detail.bvid,
+                            message: "event=playerPresentationTransitionV1 from=\(fromSize) to=\(toSize) evidence=\(evidence) decision=\(decision)")
+                    }
+                    switch action {
+                    case .enterInPlaceFullscreen:
+                        self.contentController.contentModel.activeSurfaceHost?.requestPlaybackControlsHideForRotation()
+                        self.rotationCoordinator.setInPlaceFullscreen(true)
+                    case .exitInPlaceFullscreen:
+                        self.contentController.contentModel.activeSurfaceHost?.requestPlaybackControlsHideForRotation()
+                        self.rotationCoordinator.setInPlaceFullscreen(false)
+                        self.contentController.prepareForInPlaceFullscreenPortraitExit()
+                    case .keepCurrent: break
+                    }
+                }
                 if self.rotationCoordinator.isTransitioning {
                     self.contentController.markSystemTransitionEnded()
                     self.scheduleRotationCompletion(
@@ -3764,6 +3835,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             })
     }
     private func requestFullscreen() {
+        fullscreenIntentGeneration &+= 1
         if !libraryStore.usesSystemNativePlaybackControlsUI,
            let surfaceHost = contentController.contentModel.activeSurfaceHost
         {
@@ -3771,8 +3843,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
                 fullscreenStage.enterInPlaceZoomFullscreen(surfaceHost: surfaceHost, isPortraitVideo: true)
                 return
             }
-            if AdaptiveLayoutPolicy.treatsLandscapeRotationAsSplitDetail(
-                containerSize: view.bounds.size, traitCollection: traitCollection, adaptiveEnabled: true)
+            if usesAdaptivePresentation(for: view.bounds.size)
             {
                 fullscreenStage.enterInPlaceZoomFullscreen(surfaceHost: surfaceHost, isPortraitVideo: false)
                 return
@@ -3794,8 +3865,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
             setNeedsUpdateOfHomeIndicatorAutoHidden()
             return
         }
-        if AdaptiveLayoutPolicy.treatsLandscapeRotationAsSplitDetail(
-            containerSize: view.bounds.size, traitCollection: traitCollection, adaptiveEnabled: true)
+        if usesAdaptivePresentation(for: view.bounds.size)
         {
             contentController.contentModel.activeSurfaceHost?.requestPlaybackControlsHideForRotation()
             setImmersivePlayback(true)
@@ -3822,6 +3892,7 @@ struct VideoRotationFrameReportFloatingWindow: View {
         }
     }
     private func requestExitFullscreen(preservesShelfCommentsRequest: Bool = false) {
+        fullscreenIntentGeneration &+= 1
         if !preservesShelfCommentsRequest { pendingFullscreenCommentsBVID = nil }
         if fullscreenStage.isActive {
             fullscreenStage.exitFullscreen()
@@ -3956,14 +4027,61 @@ struct VideoRotationFrameReportFloatingWindow: View {
         setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
         if #available(iOS 27.1, *) { setNeedsUpdateOfVerticalBarConfiguration() }
     }
+    private func usesAdaptivePresentation(for size: CGSize) -> Bool {
+        // An iPad freeform window always changes presentation in place, even
+        // when its compact height means the detail itself uses stacked layout.
+        traitCollection.userInterfaceIdiom == .pad || AdaptiveLayoutPolicy.treatsLandscapeRotationAsSplitDetail(
+            containerSize: size, traitCollection: traitCollection, adaptiveEnabled: true)
+    }
+    private func isVisibleForAutomaticFullscreen(in expectedWindow: UIWindow?, routeGeneration: UInt64) -> Bool {
+        guard let expectedWindow, let visibleView = viewIfLoaded, visibleView.window === expectedWindow,
+            isViewActive, !didPrepareForDismantle,
+            contentController.viewModel.navigationLifecycleGeneration == routeGeneration,
+            contentController.viewModel.isRouteVisibleForPlaybackReturn?() == true,
+            expectedWindow.windowScene?.activationState == .foregroundActive,
+            !expectedWindow.isHidden, expectedWindow.alpha > 0.01,
+            VideoDetailStartupTransitionObservation.hasUnhiddenAncestors(visibleView)
+        else { return false }
+        if let nav = navigationController {
+            guard let destination = resolveDestinationHostingController(in: nav) else { return false }
+            return nav.topViewController === destination && !isRemovedOrLeavingNavigationHierarchy
+        }
+        return !isMovingFromParent && !isBeingDismissed
+    }
+    private func rememberSettledInterfaceOrientation() {
+        let scene = viewIfLoaded?.window?.windowScene
+        settledOrientationScene = scene
+        let orientation = scene?.effectiveGeometry.interfaceOrientation
+        settledInterfaceOrientation = orientation?.isPortrait == true || orientation?.isLandscape == true
+            ? orientation : nil
+    }
     private func bindApplicationLifecycleForRotationRecovery() {
+        // iPad can switch the active window without resigning the whole app.
+        // Invalidate any pending automatic action, but keep the actual player
+        // and its explicit fullscreen state unchanged on these focus events.
+        NotificationCenter.default.publisher(for: UIScene.willDeactivateNotification).sink { [weak self] note in
+            guard let self, let scene = note.object as? UIWindowScene,
+                scene === self.viewIfLoaded?.window?.windowScene else { return }
+            self.rotationFocusGeneration &+= 1
+        }.store(in: &cancellables)
+        NotificationCenter.default.publisher(for: UIScene.didActivateNotification).sink { [weak self] note in
+            guard let self, let scene = note.object as? UIWindowScene,
+                scene === self.viewIfLoaded?.window?.windowScene else { return }
+            self.rotationFocusGeneration &+= 1
+            self.rememberSettledInterfaceOrientation()
+        }.store(in: &cancellables)
         NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification).sink { [weak self] _ in
+            guard let self, self.isViewActive else { return }
+            self.rotationFocusGeneration &+= 1
             Task { @MainActor [weak self] in
                 guard let self, self.isViewActive else { return }
                 self.recoverInterruptedRotationIfNeeded(reason: "applicationWillResignActive")
             }
         }.store(in: &cancellables)
         NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification).sink { [weak self] _ in
+            guard let self, self.isViewActive else { return }
+            self.rotationFocusGeneration &+= 1
+            self.rememberSettledInterfaceOrientation()
             Task { @MainActor [weak self] in
                 guard let self, self.isViewActive else { return }
                 if !self.recoverInterruptedRotationIfNeeded(reason: "applicationDidBecomeActive"),
@@ -4030,10 +4148,9 @@ struct VideoRotationFrameReportFloatingWindow: View {
         }
         guard rotationCoordinator.isTransitioning else { return false }
         rotationGeneration += 1
+        pendingAdaptiveRotationGeneration = nil
         cancelRotationTasks()
-        let landscape = !preservesIPadSwipeFeedOnRecovery && VideoDetailRotationRecoveryPolicy().resolvesLandscape(
-            interfaceOrientation: view.window?.windowScene?.effectiveGeometry.interfaceOrientation,
-            fallbackBounds: view.bounds.size)
+        let landscape = resolvedLandscapeForRecovery
         rotationCoordinator.recover(
             isLandscape: landscape, isPortraitFullscreen: rotationCoordinator.isPortraitFullscreen)
         if isViewActive, !didPrepareForDismantle {
@@ -4052,21 +4169,14 @@ struct VideoRotationFrameReportFloatingWindow: View {
             && rotationCoordinator.isPortraitFullscreen && !fullscreenStage.isActive
     }
     private var resolvedLandscapeForRecovery: Bool {
-        if preservesIPadSwipeFeedOnRecovery { return false }
-        if isPortraitFeedPresentationActive
-            && AdaptiveLayoutPolicy.isDuoUnfoldedInnerDisplay(
-                containerSize: view.bounds.size, userInterfaceIdiom: traitCollection.userInterfaceIdiom)
-        {
-            return false
-        }
-        if AdaptiveLayoutPolicy.treatsLandscapeRotationAsSplitDetail(
-            containerSize: view.bounds.size, traitCollection: traitCollection, adaptiveEnabled: true)
-        {
-            return rotationCoordinator.isLandscape
-        }
-        return VideoDetailRotationRecoveryPolicy().resolvesLandscape(
+        let preservesPortraitFeed = preservesIPadSwipeFeedOnRecovery
+            || (isPortraitFeedPresentationActive && AdaptiveLayoutPolicy.isDuoUnfoldedInnerDisplay(
+                containerSize: view.bounds.size, userInterfaceIdiom: traitCollection.userInterfaceIdiom))
+        let preservesAdaptivePresentation = usesAdaptivePresentation(for: view.bounds.size)
+        return VideoDetailRotationRecoveryPolicy().resolvesPresentationLandscape(
             interfaceOrientation: view.window?.windowScene?.effectiveGeometry.interfaceOrientation,
-            fallbackBounds: view.bounds.size)
+            fallbackBounds: view.bounds.size, preservesAdaptivePresentation: preservesAdaptivePresentation,
+            currentLandscape: rotationCoordinator.isLandscape, preservesPortraitFeed: preservesPortraitFeed)
     }
     private func expectedPortraitInlinePlayerFrame(in portraitSize: CGSize, in hostView: UIView) -> CGRect {
         let model = contentController.contentModel

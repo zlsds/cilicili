@@ -74,6 +74,23 @@ nonisolated enum SplitDetailRotationFullscreenAction: Equatable, Sendable {
     case exitInPlaceFullscreen
 }
 
+/// Size transitions also happen when Stage Manager resizes or refocuses a
+/// window. Only a completed, uninterrupted interface quarter-turn can trigger
+/// the optional automatic player presentation change.
+nonisolated enum SplitDetailOrientationTransition: Equatable, Sendable {
+    case unverified, portraitToLandscape, landscapeToPortrait
+
+    static func resolve(from: UIInterfaceOrientation?, to: UIInterfaceOrientation?,
+        completedInSameForegroundScene: Bool, presentationIntentUnchanged: Bool) -> Self {
+        guard completedInSameForegroundScene, presentationIntentUnchanged, let from, let to else {
+            return .unverified
+        }
+        if from.isPortrait && to.isLandscape { return .portraitToLandscape }
+        if from.isLandscape && to.isPortrait { return .landscapeToPortrait }
+        return .unverified
+    }
+}
+
 nonisolated enum AdaptiveLayoutPolicy {
     static let compactSmallHorizontalInset: CGFloat = LibraryStore.compactPageHorizontalInset
     static let compactHorizontalInset: CGFloat = LibraryStore.regularPageHorizontalInset
@@ -584,7 +601,8 @@ nonisolated enum AdaptiveLayoutPolicy {
     }
     static func splitDetailRotationFullscreenAction(
         from currentSize: CGSize, to targetSize: CGSize, isCurrentlyInPlaceFullscreen: Bool,
-        isCurrentlyPortraitFullscreen: Bool, targetTreatsLandscapeAsSplitDetail: Bool, autoFullscreenEnabled: Bool
+        isCurrentlyPortraitFullscreen: Bool, targetTreatsLandscapeAsSplitDetail: Bool, autoFullscreenEnabled: Bool,
+        orientationTransition: SplitDetailOrientationTransition
     ) -> SplitDetailRotationFullscreenAction {
         guard currentSize.width > 0, currentSize.height > 0, targetSize.width > 0, targetSize.height > 0 else {
             return .keepCurrent
@@ -595,10 +613,12 @@ nonisolated enum AdaptiveLayoutPolicy {
         }
         let wasLandscape = currentSize.width > currentSize.height
         let isTargetLandscape = targetSize.width > targetSize.height
-        if !wasLandscape, isTargetLandscape, autoFullscreenEnabled, targetTreatsLandscapeAsSplitDetail {
+        if orientationTransition == .portraitToLandscape, !wasLandscape, isTargetLandscape,
+            autoFullscreenEnabled, targetTreatsLandscapeAsSplitDetail {
             return isCurrentlyInPlaceFullscreen ? .keepCurrent : .enterInPlaceFullscreen
         }
-        if wasLandscape, !isTargetLandscape, isCurrentlyInPlaceFullscreen { return .exitInPlaceFullscreen }
+        if orientationTransition == .landscapeToPortrait, wasLandscape, !isTargetLandscape,
+            isCurrentlyInPlaceFullscreen { return .exitInPlaceFullscreen }
         return .keepCurrent
     }
     static func restrictsHomeFeedLayoutToAdaptiveGrid(

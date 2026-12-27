@@ -240,102 +240,277 @@ nonisolated enum PlayerSurfacePortraitFeedZonePolicy {
     static func reservesSystemBackEdge(touchX: CGFloat) -> Bool { touchX <= systemBackEdgeWidth }
 }
 
+nonisolated struct PlayerSystemVolumeWriteEvidence: Equatable {
+    enum Result: String { case reached, unchanged, changed }
+    let before, requested: Float
+    func result(observed: Float) -> Result {
+        if abs(observed-requested) <= 0.035 { return .reached }
+        if abs(observed-before) <= 0.001 { return .unchanged }
+        return .changed
+    }
+}
+
 @MainActor final class PlayerSystemControlsController: ObservableObject {
     static let defaultVolumeSuppressionCooldown: TimeInterval = 0.5
     private let suppressionOwnerID = UUID()
-    private weak var volumeView: MPVolumeView?
+    private weak var anchor: PlayerSystemControlsAnchorView?
+    private var suppressionCoordinator: PlayerWindowVolumeHostCoordinator?
     private weak var hostWindow: UIWindow?
     private weak var screen: UIScreen?
-    private var outputVolumeCancellable: AnyCancellable?
-    private var suppressionReleaseTask: Task<Void, Never>?
+    private var outputVolumeCancellable, routeChangeCancellable: AnyCancellable?
+    private var suppressionReleaseTask, volumeObservationTask: Task<Void, Never>?
     private var isVolumeAdjustmentActive = false
+    private weak var gesturePlayer: PlayerStateViewModel?
+    private var verifiesGesturePlayer = false
+    private var gestureRoute: [String]?
+    private var retrySpent = false
+    private struct PendingWrite {
+        let id = UUID()
+        let evidence: PlayerSystemVolumeWriteEvidence
+        let windowID, anchorID: ObjectIdentifier
+        let route: [String]
+    }
+    private var pendingWrite: PendingWrite?
+    private let readSystemVolume: @MainActor () -> Float
+    private let dispatchVolume: @MainActor (MPVolumeView, Float, Bool) -> Bool
+    private let windowIsEligible: @MainActor (UIWindow) -> Bool
+    private let readRouteIdentity: @MainActor () -> [String]
     @Published private(set) var outputVolume: Float
-    init() {
+    @Published private(set) var volumeRequestUnconfirmed = false
+
+    init(readSystemVolume: (@MainActor () -> Float)? = nil,
+         dispatchVolume: (@MainActor (MPVolumeView, Float, Bool) -> Bool)? = nil,
+         windowIsEligible: (@MainActor (UIWindow) -> Bool)? = nil,
+         readRouteIdentity: (@MainActor () -> [String])? = nil) {
         let audioSession = AVAudioSession.sharedInstance()
-        outputVolume = audioSession.outputVolume
-        outputVolumeCancellable = audioSession.publisher(for: \.outputVolume, options: [.new]).removeDuplicates()
-            .receive(on: DispatchQueue.main).sink { [weak self] value in self?.outputVolume = value }
+        let readVolume = readSystemVolume ?? { audioSession.outputVolume }
+        self.readSystemVolume = readVolume
+        self.dispatchVolume = dispatchVolume ?? Self.dispatchSliderValue
+        self.windowIsEligible = windowIsEligible ?? {
+            !$0.isHidden && $0.alpha > 0.01 && $0.windowScene?.activationState == .foregroundActive
+        }
+        self.readRouteIdentity = readRouteIdentity ?? {
+            // In-memory route identity only; never log an output UID.
+            audioSession.currentRoute.outputs.map { $0.portType.rawValue + ":" + $0.uid }.sorted()
+        }
+        outputVolume = readVolume()
+        outputVolumeCancellable = audioSession.publisher(for: \.outputVolume, options: [.new])
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in _ = self?.refreshOutputVolume() }
+        routeChangeCancellable = NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in
+                self?.endVolumeAdjustment(cooldown: 0)
+                _ = self?.refreshOutputVolume()
+            }
     }
     isolated deinit {
         suppressionReleaseTask?.cancel()
-        if let hostWindow {
-            PlayerWindowVolumeHostCoordinator.shared.setVolumeSuppressionActive(
-                false, ownerID: suppressionOwnerID, in: hostWindow)
-        }
+        volumeObservationTask?.cancel()
+        if let hostWindow { suppressionCoordinator?.setVolumeSuppressionActive(false, ownerID: suppressionOwnerID, in: hostWindow) }
     }
     var displayBrightness: Float? { screen.map { Float($0.brightness) } }
-    func attach(volumeView: MPVolumeView?, window: UIWindow?, screen: UIScreen?) {
-        if let previousWindow = self.hostWindow, previousWindow !== window {
-            suppressionReleaseTask?.cancel()
-            suppressionReleaseTask = nil
-            isVolumeAdjustmentActive = false
-            PlayerWindowVolumeHostCoordinator.shared.setVolumeSuppressionActive(
-                false, ownerID: suppressionOwnerID, in: previousWindow)
+    private func readValidOutputVolume() -> Float? {
+        let observed = readSystemVolume()
+        guard observed.isFinite, observed >= 0, observed <= 1 else { return nil }
+        if observed != outputVolume { outputVolume = observed }
+        return observed
+    }
+    @discardableResult func refreshOutputVolume() -> Float {
+        readValidOutputVolume() ?? outputVolume
+    }
+    func bind(to anchor: PlayerSystemControlsAnchorView) {
+        if self.anchor !== anchor || anchor.boundVolumeController !== self {
+            endVolumeAdjustment(cooldown: 0)
+            if self.anchor?.boundVolumeController === self { self.anchor?.boundVolumeController = nil }
+            anchor.boundVolumeController?.endVolumeAdjustment(cooldown: 0)
+            self.anchor = anchor
+            suppressionCoordinator = anchor.volumeHostCoordinator
+            anchor.boundVolumeController = self
+            anchor.onAttachmentChange = { [weak self, weak anchor] _, window, screen in
+                guard let self, let anchor, self.anchor === anchor, anchor.boundVolumeController === self else { return }
+                self.attach(window: window, screen: screen)
+            }
         }
-        self.volumeView = volumeView
+        anchor.syncWindowAttachment()
+    }
+    private func attach(window: UIWindow?, screen: UIScreen?) {
+        if hostWindow !== window { endVolumeAdjustment(cooldown: 0) }
         self.hostWindow = window
         self.screen = screen
     }
-    func attach(volumeView: MPVolumeView, screen: UIScreen?) {
-        attach(volumeView: volumeView, window: volumeView.window, screen: screen)
-    }
-    func beginVolumeAdjustment() {
+    func beginVolumeAdjustment(for player: PlayerStateViewModel? = nil) {
+        gesturePlayer = player
+        verifiesGesturePlayer = player != nil
+        gestureRoute = currentRouteIdentity()
         suppressionReleaseTask?.cancel()
         suppressionReleaseTask = nil
+        cancelPendingVolumeWrite()
+        retrySpent = false
+        volumeRequestUnconfirmed = false
         isVolumeAdjustmentActive = true
-        prepareForVolumeAdjustment()
+        _ = refreshOutputVolume()
+        _ = liveVolumeView()
     }
     func endVolumeAdjustment(cooldown: TimeInterval = defaultVolumeSuppressionCooldown) {
         isVolumeAdjustmentActive = false
         suppressionReleaseTask?.cancel()
         suppressionReleaseTask = nil
-        guard let hostWindow else {
-            if let volumeView {
-                PlayerSystemControlsHostView.configureHiddenVolumeView(volumeView, isVisibleForSuppression: false)
-            }
-            return
+        if !cooldown.isFinite || cooldown <= 0 {
+            cancelPendingVolumeWrite()
+            gesturePlayer = nil
+            verifiesGesturePlayer = false
+            gestureRoute = nil
+        } else if let id = pendingWrite?.id {
+            scheduleVolumeObservation(for: id)
         }
+        guard let hostWindow, let coordinator = suppressionCoordinator else { return }
         guard cooldown.isFinite, cooldown > 0 else {
-            PlayerWindowVolumeHostCoordinator.shared.setVolumeSuppressionActive(
-                false, ownerID: suppressionOwnerID, in: hostWindow)
+            coordinator.setVolumeSuppressionActive(false, ownerID: suppressionOwnerID, in: hostWindow)
             return
         }
-        let clampedCooldown = min(cooldown, 10)
-        let nanoseconds = UInt64(clampedCooldown * 1_000_000_000)
+        let nanoseconds = UInt64(min(cooldown, 10) * 1_000_000_000)
         let ownerID = suppressionOwnerID
-        suppressionReleaseTask = Task { @MainActor [weak self, weak hostWindow] in
+        suppressionReleaseTask = Task { @MainActor [weak self, weak hostWindow, weak coordinator] in
             try? await Task.sleep(nanoseconds: nanoseconds)
-            guard !Task.isCancelled, let self, !self.isVolumeAdjustmentActive, let hostWindow else { return }
-            PlayerWindowVolumeHostCoordinator.shared.setVolumeSuppressionActive(
-                false, ownerID: ownerID, in: hostWindow)
+            guard !Task.isCancelled, let self, !self.isVolumeAdjustmentActive, let hostWindow, let coordinator else { return }
+            coordinator.setVolumeSuppressionActive(false, ownerID: ownerID, in: hostWindow)
             self.suppressionReleaseTask = nil
         }
     }
-    func prepareForVolumeAdjustment() {
-        if let hostWindow,
-           let host = PlayerWindowVolumeHostCoordinator.shared.ensureMountedAndLaidOut(
-               in: hostWindow, suppressingSystemHUD: true, suppressionOwnerID: suppressionOwnerID)
-        {
-            self.volumeView = host.volumeView
-        }
-        if let volumeView {
-            PlayerSystemControlsHostView.configureHiddenVolumeView(volumeView, isVisibleForSuppression: true)
-            volumeView.layoutIfNeeded()
-        }
+
+    private var gesturePlayerIsCurrent: Bool {
+        guard verifiesGesturePlayer else { return true }
+        guard let gesturePlayer, !gesturePlayer.isTerminated else { return false }
+        let active = ActivePlaybackCoordinator.shared.currentActivePlayer()
+        return active == nil || active === gesturePlayer
     }
-    @discardableResult func setOutputVolume(_ value: Float) -> Bool {
-        prepareForVolumeAdjustment()
-        guard let volumeView, let slider = Self.findVolumeSlider(in: volumeView) else {
-            if !isVolumeAdjustmentActive {
-                endVolumeAdjustment(cooldown: 0)
-            }
+    // A system-wide write may only use the current attached foreground anchor.
+    private func liveVolumeView(renew: Bool = false) -> MPVolumeView? {
+        guard let anchor, anchor.boundVolumeController === self, let window = anchor.window,
+            windowIsEligible(window), !anchor.isExplicitlyDetached else { return nil }
+        if hostWindow !== window { anchor.syncWindowAttachment() }
+        guard hostWindow === window else { return nil }
+        var mounted = anchor.volumeViewForAdjustment(ownerID: suppressionOwnerID, renew: renew)
+        if mounted == nil, !renew {
+            // Recover an anchor registration lost during surface reparenting.
+            // Only the real, still-attached window may reacquire it.
+            anchor.syncWindowAttachment()
+            guard anchor.window === window, hostWindow === window,
+                !anchor.isExplicitlyDetached else { return nil }
+            mounted = anchor.volumeViewForAdjustment(ownerID: suppressionOwnerID, renew: false)
+        }
+        guard let view = mounted, view.window === window, !view.isHidden else { return nil }
+        return view
+    }
+    @discardableResult func setOutputVolume(_ value: Float, requiresActiveGesture: Bool = false) -> Bool {
+        guard value.isFinite, (!requiresActiveGesture || isVolumeAdjustmentActive), gesturePlayerIsCurrent else { return false }
+        let currentRoute = currentRouteIdentity()
+        // Route-change notification delivery can lag actual hardware routing.
+        // A continuing finger gesture must never control a newly selected output.
+        if isVolumeAdjustmentActive, gestureRoute != currentRoute {
+            endVolumeAdjustment(cooldown: 0)
             return false
         }
-        slider.setValue(min(max(value, 0), 1), animated: false)
-        slider.sendActions(for: .valueChanged)
-        if !isVolumeAdjustmentActive {
-            endVolumeAdjustment()
+        let admittedRoute = isVolumeAdjustmentActive ? gestureRoute ?? currentRoute : currentRoute
+        if !isVolumeAdjustmentActive { retrySpent = false }
+        cancelPendingVolumeWrite()
+        volumeRequestUnconfirmed = false
+        let target = min(max(value, 0), 1)
+        guard let before = readValidOutputVolume(), let anchor, let window = anchor.window, let volumeView = liveVolumeView() else {
+            volumeRequestUnconfirmed = true
+            if !isVolumeAdjustmentActive { endVolumeAdjustment(cooldown: 0) }
+            return false
         }
+        if abs(target-before) <= 0.001 {
+            if !isVolumeAdjustmentActive { endVolumeAdjustment() }
+            return true
+        }
+        guard (!requiresActiveGesture || isVolumeAdjustmentActive), gesturePlayerIsCurrent,
+            admittedRoute == currentRouteIdentity(),
+            !isVolumeAdjustmentActive || gestureRoute == admittedRoute else {
+            endVolumeAdjustment(cooldown: 0)
+            return false
+        }
+        let pending = PendingWrite(evidence: .init(before: before, requested: target),
+            windowID: ObjectIdentifier(window), anchorID: ObjectIdentifier(anchor), route: admittedRoute)
+        let submitted = dispatchVolume(volumeView, target, false)
+        _ = refreshOutputVolume()
+        // Local thumb movement is not system-volume confirmation.
+        pendingWrite = pending
+        if !submitted { volumeRequestUnconfirmed = true }
+        // KVO drives the HUD during the drag. Debounce verification to its
+        // release instead of allocating a timer for every touch movement.
+        if !isVolumeAdjustmentActive { endVolumeAdjustment() }
+        return submitted
+    }
+    private func currentRouteIdentity() -> [String] { readRouteIdentity() }
+    private func cancelPendingVolumeWrite() {
+        volumeObservationTask?.cancel()
+        volumeObservationTask = nil
+        pendingWrite = nil
+    }
+    private func scheduleVolumeObservation(for id: UUID) {
+        volumeObservationTask?.cancel()
+        volumeObservationTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
+            self?.observePendingVolumeWrite(id: id)
+        }
+    }
+    private func observePendingVolumeWrite(id: UUID) {
+        guard let pending = pendingWrite, pending.id == id else { return }
+        guard let anchor, let window = anchor.window, anchor.boundVolumeController === self,
+            ObjectIdentifier(anchor) == pending.anchorID, ObjectIdentifier(window) == pending.windowID,
+            hostWindow === window, windowIsEligible(window), !anchor.isExplicitlyDetached, gesturePlayerIsCurrent,
+            pending.route == currentRouteIdentity() else {
+            cancelPendingVolumeWrite()
+            return
+        }
+        guard let actual = readValidOutputVolume() else {
+            volumeRequestUnconfirmed = true
+            cancelPendingVolumeWrite()
+            return
+        }
+        let result = pending.evidence.result(observed: actual)
+        if result == .unchanged, !retrySpent {
+            retrySpent = true
+            // Renew only an exclusively-owned current MPVolumeView. No global
+            // gain workaround, cross-window control, or repeated writes.
+            if let volumeView = liveVolumeView(renew: true),
+                pendingWrite?.id == id, gesturePlayerIsCurrent, anchor.window === window,
+                pending.route == currentRouteIdentity(), let afterRenew = readValidOutputVolume(),
+                pending.evidence.result(observed: afterRenew) == .unchanged {
+                _ = dispatchVolume(volumeView, pending.evidence.requested, true)
+                _ = refreshOutputVolume()
+                scheduleVolumeObservation(for: id)
+                return
+            }
+            // Renewing UIKit's control can itself expose a delayed readback.
+            // Never overwrite that result or a newly selected route/owner.
+            if pendingWrite?.id != id || pending.route != currentRouteIdentity() || !gesturePlayerIsCurrent {
+                cancelPendingVolumeWrite()
+                return
+            }
+        }
+        guard let finalActual = readValidOutputVolume() else {
+            volumeRequestUnconfirmed = true
+            cancelPendingVolumeWrite()
+            return
+        }
+        let finalResult = pending.evidence.result(observed: finalActual)
+        volumeRequestUnconfirmed = finalResult == .unchanged
+        PlayerMetricsLog.diagnostic("systemVolumeGestureV1 requested=\(pending.evidence.requested) before=\(pending.evidence.before) observed=\(finalActual) result=\(finalResult.rawValue) retried=\(retrySpent ? 1 : 0)")
+        cancelPendingVolumeWrite()
+    }
+    #if DEBUG
+    func debugObservePendingVolumeWrite() {
+        if let id = pendingWrite?.id { observePendingVolumeWrite(id: id) }
+    }
+    #endif
+    private static func dispatchSliderValue(_ volumeView: MPVolumeView, _ value: Float, _ isRetry: Bool) -> Bool {
+        guard let slider = findVolumeSlider(in: volumeView), slider.window === volumeView.window, slider.isEnabled else { return false }
+        slider.setValue(value, animated: false)
+        slider.sendActions(for: .valueChanged)
+        if isRetry { slider.sendActions(for: .touchUpInside) }
         return true
     }
     private static func findVolumeSlider(in view: UIView) -> UISlider? {
@@ -424,6 +599,19 @@ nonisolated enum PlayerSurfacePortraitFeedZonePolicy {
         mountAtBack(entry.hostView, in: window, suppressingSystemHUD: entry.isSuppressionActive)
     }
 
+    func ownedVolumeView(anchorID: UUID, suppressionOwnerID: UUID, in window: UIWindow, renew: Bool) -> MPVolumeView? {
+        let windowID = ObjectIdentifier(window)
+        guard windowIDByOwnerID[anchorID] == windowID,
+            let entry = entriesByWindowID[windowID], entry.window === window, entry.ownerIDs.contains(anchorID),
+            let host = ensureMountedAndLaidOut(in: window, suppressingSystemHUD: true, suppressionOwnerID: suppressionOwnerID)
+        else { return nil }
+        if renew {
+            guard entriesByWindowID[windowID]?.suppressionOwnerIDs == Set([suppressionOwnerID]) else { return nil }
+            host.renewVolumeView()
+        }
+        return host.volumeView
+    }
+
     func isVolumeSuppressionActive(in window: UIWindow) -> Bool {
         pruneDeadWindows()
         let windowID = ObjectIdentifier(window)
@@ -503,6 +691,9 @@ nonisolated enum PlayerSurfacePortraitFeedZonePolicy {
 final class PlayerSystemControlsAnchorView: UIView {
     private let ownerID = UUID()
     private let coordinator: PlayerWindowVolumeHostCoordinator
+    var volumeHostCoordinator: PlayerWindowVolumeHostCoordinator { coordinator }
+    weak var boundVolumeController: PlayerSystemControlsController?
+    private(set) var isExplicitlyDetached = false
     var onAttachmentChange: ((MPVolumeView?, UIWindow?, UIScreen?) -> Void)?
 
     init(coordinator: PlayerWindowVolumeHostCoordinator = .shared) {
@@ -526,11 +717,12 @@ final class PlayerSystemControlsAnchorView: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        if window != nil { isExplicitlyDetached = false }
         syncWindowAttachment(deferReleaseWhenWindowMissing: true)
     }
 
     func syncWindowAttachment(fallbackWindow: UIWindow? = nil, deferReleaseWhenWindowMissing: Bool = false) {
-        if let resolvedWindow = window ?? fallbackWindow {
+        if let resolvedWindow = window ?? fallbackWindow, !isExplicitlyDetached {
             let host = coordinator.acquire(ownerID: ownerID, in: resolvedWindow)
             onAttachmentChange?(host.volumeView, resolvedWindow, resolvedWindow.windowScene?.screen)
         } else {
@@ -543,7 +735,12 @@ final class PlayerSystemControlsAnchorView: UIView {
         }
     }
 
+    func volumeViewForAdjustment(ownerID suppressionOwnerID: UUID, renew: Bool) -> MPVolumeView? {
+        guard let window, !isExplicitlyDetached else { return nil }
+        return coordinator.ownedVolumeView(anchorID: ownerID, suppressionOwnerID: suppressionOwnerID, in: window, renew: renew)
+    }
     func detachFromCoordinator() {
+        isExplicitlyDetached = true
         coordinator.release(ownerID: ownerID)
         onAttachmentChange?(nil, nil, nil)
     }
@@ -553,17 +750,11 @@ struct PlayerSystemControlsHost: UIViewRepresentable {
     let controller: PlayerSystemControlsController
     func makeUIView(context _: Context) -> PlayerSystemControlsAnchorView {
         let view = PlayerSystemControlsAnchorView()
-        view.onAttachmentChange = { [weak controller] volumeView, window, screen in
-            controller?.attach(volumeView: volumeView, window: window, screen: screen)
-        }
-        view.syncWindowAttachment()
+        controller.bind(to: view)
         return view
     }
     func updateUIView(_ uiView: PlayerSystemControlsAnchorView, context _: Context) {
-        uiView.onAttachmentChange = { [weak controller] volumeView, window, screen in
-            controller?.attach(volumeView: volumeView, window: window, screen: screen)
-        }
-        uiView.syncWindowAttachment()
+        controller.bind(to: uiView)
     }
     static func dismantleUIView(_ uiView: PlayerSystemControlsAnchorView, coordinator _: ()) {
         uiView.detachFromCoordinator()
@@ -586,7 +777,15 @@ final class PlayerSystemControlsHostView: UIView {
         volumeView.setMaximumVolumeSliderImage(UIImage(), for: .normal)
         volumeView.setVolumeThumbImage(UIImage(), for: .normal)
     }
-    let volumeView = MPVolumeView(frame: PlayerSystemControlsHostView.hiddenVolumeViewFrame)
+    private(set) var volumeView = MPVolumeView(frame: PlayerSystemControlsHostView.hiddenVolumeViewFrame)
+    func renewVolumeView() {
+        volumeView.removeFromSuperview()
+        volumeView = MPVolumeView(frame: bounds.isEmpty ? Self.hiddenVolumeViewFrame : bounds)
+        Self.configureHiddenVolumeView(volumeView, isVisibleForSuppression: !isHidden)
+        addSubview(volumeView)
+        setNeedsLayout()
+        layoutIfNeeded()
+    }
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
@@ -726,11 +925,11 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                 onLockedSingleTap: onLockedSingleTap, onRequestFullscreen: onRequestFullscreen,
                 onExitFullscreen: onExitFullscreen, systemValueProvider: { target in
                     target == .brightness ? systemControlsController.displayBrightness
-                        : systemControlsController.outputVolume
+                        : systemControlsController.refreshOutputVolume()
                 }, onVerticalAdjustmentBegan: { target, value in
                     dismissDanmakuToggleFeedback()
                     if target == .volume {
-                        systemControlsController.beginVolumeAdjustment()
+                        systemControlsController.beginVolumeAdjustment(for: viewModel)
                     }
                     volumeHUDDismissTask?.cancel()
                     volumeHUDDismissTask = nil
@@ -741,7 +940,7 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
                     verticalAdjustmentValue = value
                     switch target {
                     case .brightness: systemControlsController.setDisplayBrightness(value)
-                    case .volume: systemControlsController.setOutputVolume(value)
+                    case .volume: systemControlsController.setOutputVolume(value, requiresActiveGesture: true)
                     }
                 }, onVerticalAdjustmentEnded: { immediateRelease in
                     let wasVolume = verticalAdjustmentTarget == .volume
@@ -769,7 +968,8 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
             ).frame(maxWidth: .infinity, maxHeight: .infinity).accessibilityHidden(true)
             if let verticalAdjustmentTarget, let verticalAdjustmentValue {
                 PlayerSurfaceVerticalAdjustmentIndicator(
-                    target: verticalAdjustmentTarget, value: verticalAdjustmentValue
+                    target: verticalAdjustmentTarget,
+                    value: verticalAdjustmentTarget == .volume ? systemControlsController.outputVolume : verticalAdjustmentValue
                 )
                 .allowsHitTesting(false)
                 .transition(.opacity)
@@ -784,6 +984,11 @@ struct BiliPlayerSurfaceGestureLayerHost<Content: View>: View {
             }
             .onReceive(dependencies.libraryStore.$playerPinchFullscreenGestureEnabled.removeDuplicates()) { enabled in
                 if pinchFullscreenGestureOverride != enabled { pinchFullscreenGestureOverride = enabled }
+            }.onChange(of: ObjectIdentifier(viewModel)) { _, _ in
+                systemControlsController.endVolumeAdjustment(cooldown: 0)
+                clearReleasedVolumeHUD()
+                verticalAdjustmentTarget = nil
+                verticalAdjustmentValue = nil
             }.onDisappear {
                 clearReleasedVolumeHUD()
                 verticalAdjustmentTarget = nil

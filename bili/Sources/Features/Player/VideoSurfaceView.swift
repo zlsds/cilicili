@@ -899,7 +899,7 @@ extension UIView {
     private var isCustomGestureSuppressingControls = false
     private var didGestureHideVisibleNativeControls = false
     private var directRestoredShowsPlaybackControls: Bool?
-    private var resignActiveCancellable: AnyCancellable?
+    private var resignActiveCancellable, volumeReadbackCancellable: AnyCancellable?
     private var isPanInteractionActive: Bool {
         switch panMode {
         case .seeking, .adjusting: true
@@ -908,6 +908,10 @@ extension UIView {
     }
     override init() {
         super.init()
+        volumeReadbackCancellable = systemControlsController.$outputVolume.removeDuplicates().sink { [weak self] value in
+            guard let self, case .adjustment(target: .volume, value: _)? = self.hudModel.presentation else { return }
+            self.hudModel.presentation = .adjustment(target: .volume, value: value)
+        }
         resignActiveCancellable = NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in self?.cancelActiveInteraction(speedBoostReason: .background) }
@@ -944,6 +948,7 @@ extension UIView {
     func attach(to playerViewController: AVPlayerViewController, viewModel: PlayerStateViewModel) {
         if self.viewModel !== viewModel {
             cancelActiveInteraction(speedBoostReason: .playerChanged)
+            systemControlsController.endVolumeAdjustment(cooldown: 0)
             self.viewModel = viewModel
             hostingController.rootView = makeHUDRootView()
         }
@@ -974,9 +979,7 @@ extension UIView {
             hostedView.topAnchor.constraint(equalTo: containerView.topAnchor),
             hostedView.bottomAnchor.constraint(equalTo: containerView.bottomAnchor), ])
         volumeAnchorView.translatesAutoresizingMaskIntoConstraints = false
-        volumeAnchorView.onAttachmentChange = { [weak systemControlsController] volumeView, window, screen in
-            systemControlsController?.attach(volumeView: volumeView, window: window, screen: screen)
-        }
+        systemControlsController.bind(to: volumeAnchorView)
         containerView.addSubview(volumeAnchorView)
         NSLayoutConstraint.activate([volumeAnchorView.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
             volumeAnchorView.topAnchor.constraint(equalTo: containerView.topAnchor),
@@ -1020,8 +1023,7 @@ extension UIView {
         }
     }
     private func refreshSystemControlsAttachment() {
-        volumeAnchorView.syncWindowAttachment(
-            fallbackWindow: playerViewController?.view.window ?? hostingController.view.window)
+        volumeAnchorView.syncWindowAttachment()
     }
     @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
         guard gesture.state == .ended, let view = gesture.view, let viewModel, !viewModel.isTerminated,
@@ -1143,7 +1145,7 @@ extension UIView {
                 panMode = .ignored
                 return }
             if target == .volume {
-                systemControlsController.beginVolumeAdjustment()
+                systemControlsController.beginVolumeAdjustment(for: viewModel)
             }
             panMode = .adjusting(target: target, initialValue: initialValue, didApplyValue: false)
             beginCustomGestureControlsSuppressionIfNeeded()
@@ -1167,7 +1169,8 @@ extension UIView {
                 initialValue: initialValue, verticalTranslation: translation.y, height: size.height)
             panMode = .adjusting(target: target, initialValue: initialValue, didApplyValue: true)
             applySystemValue(value, for: target)
-            hudModel.presentation = .adjustment(target: target, value: value)
+            hudModel.presentation = .adjustment(target: target,
+                value: target == .volume ? systemControlsController.outputVolume : value)
         case .undecided, .ignored: break
         }
     }
@@ -1323,14 +1326,13 @@ extension UIView {
         viewModel.playbackClock.duration ?? viewModel.displayDuration
     }
     private func systemValue(for target: PlayerSurfaceVerticalAdjustmentTarget) -> Float? {
-        target == .brightness ? systemControlsController.displayBrightness : systemControlsController.outputVolume
+        target == .brightness ? systemControlsController.displayBrightness : systemControlsController.refreshOutputVolume()
     }
     private func applySystemValue(_ value: Float, for target: PlayerSurfaceVerticalAdjustmentTarget) {
         if target == .brightness {
             systemControlsController.setDisplayBrightness(value)
         } else {
-            refreshSystemControlsAttachment()
-            systemControlsController.setOutputVolume(value)
+            systemControlsController.setOutputVolume(value, requiresActiveGesture: true)
         }
     }
     private func removeHostedViews() {

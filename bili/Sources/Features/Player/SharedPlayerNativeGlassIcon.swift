@@ -35,20 +35,30 @@ struct PlayerNativeControlMetrics: Equatable {
     let qualityHorizontalPadding: CGFloat
     var horizontalEdgeInset: CGFloat = 20
     var maxChromeWidth: CGFloat? = nil
-    // Every ordinary embedded video follows its actual player canvas.
-    // Density, pause state and control titles never change its edge placement.
+    // Ordinary embedded video and wide landscape fullscreen use the same
+    // explicit edge-row layout. Historical field names remain stable for the
+    // existing desktop adapter and regression fixtures.
     var alignsEmbeddedTransportToContainer = false
     /// Explicit player canvas width after the host's outer insets.
     var embeddedTransportContentWidth: CGFloat? = nil
     var maxTransportChromeWidth: CGFloat? {
         alignsEmbeddedTransportToContainer ? nil : maxChromeWidth
     }
+    nonisolated static func shouldAlignWideLandscapeFullscreen(containerWidth: CGFloat,
+        isLandscapeFullscreen: Bool, isRegularWidth: Bool, isPad: Bool) -> Bool {
+        guard isLandscapeFullscreen, isRegularWidth || isPad else { return false }
+        // A transient invalid/zero canvas keeps the explicit-width path; the
+        // shared row waits for real geometry rather than flashing centered.
+        return !containerWidth.isFinite || containerWidth <= 0 || containerWidth >= 560
+    }
     /// A missing/zero canvas measurement must not fall back to a centered row.
-    /// Special presentations retain their own existing chrome.
+    /// Compact phone fullscreen, portrait feed, listen mode and live retain
+    /// their existing chrome; wide regular landscape restores the 1087 design.
     nonisolated mutating func configureEmbeddedTransport(containerWidth: CGFloat, leadingPad: CGFloat,
         trailingPad: CGFloat, isPresentedFullscreen: Bool, isAudioOnly: Bool = false,
-        isPortraitFeed: Bool = false, isLive: Bool = false) {
-        alignsEmbeddedTransportToContainer = !isPresentedFullscreen && !isAudioOnly && !isPortraitFeed && !isLive
+        isPortraitFeed: Bool = false, isLive: Bool = false, alignsWideLandscapeFullscreen: Bool = false) {
+        alignsEmbeddedTransportToContainer = (!isPresentedFullscreen || alignsWideLandscapeFullscreen)
+            && !isAudioOnly && !isPortraitFeed && !isLive
         embeddedTransportContentWidth = nil
         guard alignsEmbeddedTransportToContainer, containerWidth.isFinite,
             leadingPad.isFinite, trailingPad.isFinite, leadingPad >= 0, trailingPad >= 0,

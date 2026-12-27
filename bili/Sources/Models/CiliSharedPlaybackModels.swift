@@ -270,6 +270,9 @@ nonisolated struct PlayURLData: Decodable, Sendable {
     // Normal decoding and merging stream responses deliberately leave it nil.
     var verifiedStartupFallback: VerifiedStartupFallbackProof? = nil
     var startupCIDBoundIdentity:StartupCIDBoundIdentity?=nil
+    // In-process proof from the actual authenticated request; never decoded
+    // from JSON or synthesized by a fallback transaction.
+    var audioRecoveryLaneOrigin:MPVExhaustedAudioLaneRecovery.ResponseOrigin?=nil
     enum CodingKeys: String, CodingKey {
         case code, message, durl, dash, quality, acceptQuality = "accept_quality"
         case acceptDescription = "accept_description", supportFormats = "support_formats"
@@ -395,6 +398,24 @@ nonisolated struct DASHStream: Decodable, Hashable, Sendable {
         frameRate = c.lossyStr(.frameRate, .frameRateAlt)
         mimeType = c.lossyStr(.mimeType, .mimeTypeAlt)
         segmentBase = try c.firstOpt(.segmentBase, .segmentBaseAlt)
+    }
+    /// Select a subset of actual server-declared signed addresses. Keep their
+    /// literal strings and every representation field; never synthesize a URL.
+    private init(declaredSubsetOf stream:DASHStream, primary:String, backups:[String]) {
+        id=stream.id; baseURL=primary; backupURL=backups
+        bandwidth=stream.bandwidth; codecs=stream.codecs; codecid=stream.codecid
+        width=stream.width; height=stream.height; frameRate=stream.frameRate
+        mimeType=stream.mimeType; segmentBase=stream.segmentBase
+    }
+    nonisolated func restrictingDeclaredURLs(to ordered:[URL])->DASHStream? {
+        let raw=[baseURL]+(backupURL ?? [])
+        var seen=Set<URL>()
+        let strings=ordered.compactMap { url->String? in
+            guard seen.insert(url).inserted else{return nil}
+            return raw.first{URL(string:$0)==url}
+        }
+        guard strings.count==Set(ordered).count,let primary=strings.first else{return nil}
+        return .init(declaredSubsetOf:self,primary:primary,backups:Array(strings.dropFirst()))
     }
     nonisolated var backupPlayURLs: [URL] { backupURL?.compactMap(URL.init(string:)) ?? [] }
     nonisolated var codecLabel: String? { Self.codecLabel(for: codecs, codecid: codecid) }
@@ -876,11 +897,15 @@ nonisolated extension PlayURLData {
             supportFormats: mergedSupportFormats(primary: supportFormats, secondary: other.supportFormats),
             lastPlayTime: lastPlayTime ?? other.lastPlayTime, lastPlayCID: lastPlayCID ?? other.lastPlayCID)
     }
+    nonisolated func withoutAudioRecoveryLaneOrigin()->PlayURLData {
+        var copy=self;copy.audioRecoveryLaneOrigin=nil;return copy
+    }
     nonisolated func removingHistoryMetadata() -> PlayURLData {
         PlayURLData(
             code: code, message: message, durl: durl, dash: dash, quality: quality, acceptQuality: acceptQuality,
             acceptDescription: acceptDescription, supportFormats: supportFormats, lastPlayTime: nil, lastPlayCID: nil,
-            verifiedStartupFallback: verifiedStartupFallback,startupCIDBoundIdentity:startupCIDBoundIdentity)
+            verifiedStartupFallback: verifiedStartupFallback,startupCIDBoundIdentity:startupCIDBoundIdentity,
+            audioRecoveryLaneOrigin:audioRecoveryLaneOrigin)
     }
     nonisolated func resumeTime(duration: TimeInterval?,
         minimumProgress: TimeInterval = TimeInterval(BiliSharedHistoryPolicy.defaultPlaybackHistorySyncThresholdSeconds)
@@ -2217,7 +2242,7 @@ nonisolated enum SharedFullPlayURLFallbackTransaction {
                 case .configuredWBI,.webWBI,.configuredLegacy:
                     if data.hasPlayableMediaQuality(requestedQuality){
                         onFeedback(.init(stage:stage,disposition:.target,data:data,error:nil))
-                        return data
+                        return stage == .configuredWBI ? data:data.withoutAudioRecoveryLaneOrigin()
                     }
                     best=SharedPlayURLCodecPolicy.preferredPlayURLCandidate(best,data,requestedQuality:requestedQuality)
                     onFeedback(.init(stage:stage,disposition:.qualityMiss,data:data,error:nil))
@@ -2251,14 +2276,14 @@ nonisolated enum SharedFullPlayURLFallbackTransaction {
                 if stage == .webpage{
                     if let best{
                         onFeedback(.init(stage:stage,disposition:.bestFallback,data:best,error:error))
-                        return best
+                        return best.withoutAudioRecoveryLaneOrigin()
                     }
                     throw lastError ?? error
                 }
                 lastError=error
             }
         }
-        if let best{return best}
+        if let best{return best.withoutAudioRecoveryLaneOrigin()}
         throw lastError ?? BiliAPIError.emptyPlayURL
     }
 }

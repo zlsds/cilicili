@@ -1435,6 +1435,120 @@ nonisolated enum MPVAudioCompatibilityPolicy {
 
 }
 
+/// The existing authenticated PlayURL endpoints, but exactly one distinct
+/// request after the observed all-spec, pre-native redirect exhaustion.
+nonisolated enum MPVExhaustedAudioLaneRecovery {
+    enum Lane:String,Sendable {
+        case webWBI, configuredLegacy
+        init(configured:PlaybackStreamSourcePreference){self=configured == .app ? .webWBI:.configuredLegacy}
+        var source:PlaybackStreamSourcePreference{.web}
+        var path:String{self == .webWBI ? "/x/player/wbi/playurl":BiliContentEndpoint.playURLPath}
+        var requiresWBI:Bool{self == .webWBI}
+    }
+    /// Actual authenticated response profile, not a setting nor an assumed
+    /// winner. PiliPlus WBI has no platform query; standard web WBI explicitly
+    /// requests platform=pc. Unknown/anonymous/merged payloads have no origin.
+    enum ResponseProfile:Equatable,Sendable {
+        case standardWBI(PlaybackStreamSourcePreference),piliPlusWBI,legacy(PlaybackStreamSourcePreference)
+    }
+    struct OriginScope:Equatable,Sendable {
+        let bvid:String
+        let cid:Int
+        let accountMID:Int
+        let credentialVersion:Int
+        let networkGeneration:UInt64
+        let configured:PlaybackStreamSourcePreference
+        init?(bvid:String,cid:Int,accountMID:Int?,credentialVersion:Int,networkGeneration:UInt64,
+            configured:PlaybackStreamSourcePreference,authenticated:Bool) {
+            guard authenticated,let accountMID,accountMID>0,!bvid.isEmpty,cid>0 else{return nil}
+            self.bvid=bvid;self.cid=cid;self.accountMID=accountMID;self.credentialVersion=credentialVersion
+            self.networkGeneration=networkGeneration;self.configured=configured
+        }
+    }
+    struct ResponseOrigin:Sendable,Equatable {
+        let scope:OriginScope
+        let profile:ResponseProfile
+        let requestStartedAt:UInt64
+        // A coalesced read can join an older actual transport, so the caller's
+        // timestamp alone never proves a fresh independently issued response.
+        var transportUncoalesced:Bool=false
+    }
+    /// The original lane may have been PiliPlus (distinct query profile), but
+    /// the actual fresh response must prove configured standard WBI. The
+    /// requested alternate cannot equal a prior successful profile.
+    static func provenDistinctLane(scope:OriginScope,initial:ResponseOrigin?,fresh:ResponseOrigin?,
+        freshNotBefore:UInt64)->Lane? {
+        guard let initial,let fresh,initial.scope==scope,fresh.scope==scope,
+              fresh.transportUncoalesced,fresh.requestStartedAt>=freshNotBefore,
+              fresh.profile == .standardWBI(scope.configured) else{return nil}
+        let alternate=Lane(configured:scope.configured)
+        let profile:ResponseProfile=alternate.requiresWBI ? .standardWBI(alternate.source):.legacy(alternate.source)
+        guard initial.profile != profile,fresh.profile != profile else{return nil}
+        return alternate
+    }
+    struct Reservation:Sendable {
+        let originScope:OriginScope
+        let lane:Lane
+        let configuredSource:PlaybackStreamSourcePreference
+        let preferredAudio:MPVAudioCompatibilityPolicy.SpecKey
+        let failedURLs:Set<URL>
+    }
+    struct Selection:Sendable {
+        let data:PlayURLData
+        let audio:DASHStream
+        let firstAudioURL:URL
+    }
+    static func sameVideoSpec(_ a:DASHStream,_ b:DASHStream)->Bool {
+        a.id != nil && a.id==b.id && a.videoCodecFamily != .unknown && a.videoCodecFamily==b.videoCodecFamily
+            && (a.width ?? 0)>0 && (a.height ?? 0)>0 && (a.bandwidth ?? 0)>0
+            && DASHStream.numericFrameRate(from:a.frameRate).map{$0>0}==true
+            && a.codecs?.lowercased()==b.codecs?.lowercased() && a.codecid==b.codecid
+            && a.width==b.width && a.height==b.height && a.frameRate==b.frameRate
+            && a.bandwidth==b.bandwidth && a.mimeType?.lowercased()==b.mimeType?.lowercased()
+    }
+    /// Only the returned independent manifest is eligible. Narrow its actual
+    /// declared addresses locally; the native planner cannot re-admit old URLs
+    /// through other audio specs, stale cache, or an advertised backup.
+    static func selection(data:PlayURLData,previous:PlayVariant,reservation:Reservation,
+        scope:PlaybackCDNRouteHealthScope,knownFailedHosts:Set<String>,softDemotedHosts:Set<String>,
+        preferredVideoHost:String?,prefersBackupAudioURL:Bool,isCellularNetwork:Bool,
+        network:SharedDeclaredPlaybackNetworkSelection)->Selection? {
+        guard network.isAutomatic,let old=previous.videoStream,let dash=data.dash else{return nil}
+        let video=(dash.video ?? []).compactMap { stream->DASHStream? in
+            guard sameVideoSpec(stream,old),stream.isHardwareDecodingCompatibleVideo else{return nil}
+            let urls=BiliDeclaredMediaPolicy.candidates(primary:URL(string:stream.baseURL),backups:stream.backupPlayURLs)
+                .filter{BiliDeclaredMediaPolicy.acceptsRelay($0) && network.permitsDeclaredMediaURL($0)
+                    && !SharedDeclaredPlaybackNetworkSelection.isBiliMCDNURL($0)}
+            return stream.restrictingDeclaredURLs(to:urls)
+        }
+        guard !video.isEmpty else{return nil}
+        let ranked=dash.rankedAudioStreams
+        let requested=ranked.filter{MPVAudioCompatibilityPolicy.SpecKey($0)==reservation.preferredAudio}
+        let alternatives=ranked.filter{MPVAudioCompatibilityPolicy.SpecKey($0) != reservation.preferredAudio}
+        for stream in requested+alternatives {
+            guard MPVAudioCompatibilityPolicy.SpecKey(stream) != nil else{continue}
+            let plan=MPVDeclaredAudioCandidatePlanner.plan(selectedStream:stream,selectedURL:nil,advertised:[stream],
+                isAutomaticSelection:true,scope:scope,knownFailedHosts:knownFailedHosts,softDemotedHosts:softDemotedHosts,
+                preferredHealthyVideoHost:preferredVideoHost,prefersBackupAudioURL:prefersBackupAudioURL,
+                isCellularNetwork:isCellularNetwork,excludeBiliMCDN:network.excludeBiliMCDN)
+            let urls=plan.runnableURLs.filter{!reservation.failedURLs.contains($0) && !SharedDeclaredPlaybackNetworkSelection.isBiliMCDNURL($0)
+                && BiliDeclaredMediaPolicy.acceptsRelay($0) && network.permitsDeclaredMediaURL($0)}
+            guard let first=urls.first,let audio=stream.restrictingDeclaredURLs(to:urls) else{continue}
+            let narrowed=PlayURLData(code:data.code,message:data.message,durl:nil,
+                dash:.init(duration:dash.duration,video:video,audio:[audio]),quality:data.quality,
+                acceptQuality:data.acceptQuality,acceptDescription:data.acceptDescription,supportFormats:data.supportFormats,
+                lastPlayTime:data.lastPlayTime,lastPlayCID:data.lastPlayCID)
+            return .init(data:narrowed,audio:audio,firstAudioURL:first)
+        }
+        return nil
+    }
+    static func preservesVideo(_ next:PlayVariant,previous:PlayVariant)->Bool {
+        guard let new=next.videoStream,let old=previous.videoStream else{return false}
+        return next.isPlayable && next.quality==previous.quality && next.dynamicRange==previous.dynamicRange
+            && sameVideoSpec(new,old)
+    }
+}
+
 /// Per-existing-owner monotonic sequence, not another refresh or retry manager.
 /// The first compatibility policy is unchanged; a second requires only the
 /// exact observed pre-native redirect trap and never revisits a spec/address.
@@ -1443,6 +1557,44 @@ nonisolated struct MPVAudioCompatibilityHistory:Sendable {
     private(set) var visitedSpecs=Set<MPVAudioCompatibilityPolicy.SpecKey>()
     private(set) var failedURLs=Set<URL>()
     private var currentSpec:MPVAudioCompatibilityPolicy.SpecKey?
+    private var initialRedirectSpec:MPVAudioCompatibilityPolicy.SpecKey?
+    private var initialRedirectFailures=Set<URL>()
+    private var initialLaneOrigin:MPVExhaustedAudioLaneRecovery.ResponseOrigin?
+    private var freshRequestNotBefore:UInt64?
+    private var priorCompatibilityWasRedirectOnly=true
+    private(set) var alternateLaneSpent=false
+
+    mutating func noteInitialRefreshExhaustion(failed:DASHStream,receipt:SharedAudioAttemptReceipt,
+        origin:MPVExhaustedAudioLaneRecovery.ResponseOrigin?=nil,
+        freshNotBefore:UInt64=DispatchTime.now().uptimeNanoseconds) {
+        guard attempts==0,initialRedirectSpec==nil,receipt.authorizesSecondCompatibleAudio(for:failed),
+              let spec=MPVAudioCompatibilityPolicy.SpecKey(failed) else{return}
+        initialRedirectSpec=spec;initialRedirectFailures=receipt.exactFailedURLs
+        initialLaneOrigin=origin;freshRequestNotBefore=freshNotBefore
+    }
+
+    mutating func reserveAlternateLane(failed:DASHStream,receipt:SharedAudioAttemptReceipt,
+        originScope:MPVExhaustedAudioLaneRecovery.OriginScope,
+        freshOrigin:MPVExhaustedAudioLaneRecovery.ResponseOrigin?,advertised:[DASHStream],excludeBiliMCDN:Bool)
+        ->MPVExhaustedAudioLaneRecovery.Reservation? {
+        // This extra lane is confined to the observed complete three-spec
+        // trap. A fourth untried eligible spec is not proof of all-exhaustion.
+        let permitted=advertised.filter{$0.isHardwareDecodingCompatibleAudio &&
+            !MPVAudioCompatibilityPolicy.permittedDeclaredURLs(for:$0,excludeBiliMCDN:excludeBiliMCDN).isEmpty}
+        let specs=Set(permitted.compactMap{MPVAudioCompatibilityPolicy.SpecKey($0)})
+        guard !specs.isEmpty,permitted.allSatisfy({MPVAudioCompatibilityPolicy.SpecKey($0) != nil}),
+              specs.isSubset(of:visitedSpecs),let currentSpec,specs.contains(currentSpec),
+              !alternateLaneSpent,attempts==2,priorCompatibilityWasRedirectOnly,
+              let original=initialRedirectSpec,visitedSpecs.contains(original),visitedSpecs.count==3,
+              currentSpec==MPVAudioCompatibilityPolicy.SpecKey(failed),receipt.authorizesSecondCompatibleAudio(for:failed),
+              let freshRequestNotBefore,
+              let lane=MPVExhaustedAudioLaneRecovery.provenDistinctLane(scope:originScope,initial:initialLaneOrigin,
+                fresh:freshOrigin,freshNotBefore:freshRequestNotBefore)
+        else{return nil}
+        alternateLaneSpent=true
+        return .init(originScope:originScope,lane:lane,configuredSource:originScope.configured,preferredAudio:original,
+            failedURLs:initialRedirectFailures.union(failedURLs).union(receipt.exactFailedURLs))
+    }
 
     func mayConsider(failed:DASHStream,receipt:SharedAudioAttemptReceipt)->Bool {
         guard let key=MPVAudioCompatibilityPolicy.SpecKey(failed),attempts<2,receipt.authorizesCompatibleAudio(for:failed) else{return false}
@@ -1461,6 +1613,7 @@ nonisolated struct MPVAudioCompatibilityHistory:Sendable {
     mutating func commit(failed:DASHStream,replacement:DASHStream,receipt:SharedAudioAttemptReceipt)->Bool {
         guard mayCommit(failed:failed,replacement:replacement,receipt:receipt),
               let old=MPVAudioCompatibilityPolicy.SpecKey(failed),let new=MPVAudioCompatibilityPolicy.SpecKey(replacement) else{return false}
+        priorCompatibilityWasRedirectOnly=priorCompatibilityWasRedirectOnly && receipt.authorizesSecondCompatibleAudio(for:failed)
         visitedSpecs.formUnion([old,new]);failedURLs.formUnion(receipt.exactFailedURLs);currentSpec=new;attempts+=1
         return true
     }

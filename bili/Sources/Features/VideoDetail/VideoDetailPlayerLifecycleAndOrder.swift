@@ -263,7 +263,7 @@ extension VideoDetailViewModel {
     func updateStablePlayerViewModelIfNeeded(
         resumeTimeOverride: TimeInterval? = nil, shouldResumePlayback: Bool? = nil,
         playbackRateOverride: BiliPlaybackRate? = nil, preservesPreviousPlayerUntilFirstFrame: Bool = false,
-        usesSeamlessPlaybackHandoff: Bool = false
+        usesSeamlessPlaybackHandoff: Bool = false, audioControlsOverride: PlaybackRecoveryLoad.AudioControls? = nil
     ) {
         guard !isPlaybackInvalidatedForNavigation else { return }
         guard let variant = selectedPlayVariant, variant.isPlayable else {
@@ -311,6 +311,7 @@ extension VideoDetailViewModel {
             playerViewModel.stop(reason: .navigation)
             return
         }
+        audioControlsOverride?.apply(to: playerViewModel)
         installStablePlayerViewModel(
             playerViewModel, variant: variant, resumeCandidate: resumeCandidate, resumeTime: resumeTime,
             playbackRate: playbackRate, shouldAutoplay: shouldAutoplay, playbackHandoffSource: playbackHandoffSource)

@@ -592,6 +592,9 @@ extension UIView {
         @Published var playerViewModel: PlayerStateViewModel
         @Published var videoAspectRatio: CGFloat = 16.0 / 9.0
         @Published var danmakuCanvasSize: CGSize?
+        /// The actual hosted canvas survives stage loan/reclaim. Its window,
+        /// not the app's currently key window, owns fullscreen safe insets.
+        weak var controlCanvasView: UIView?
         @Published var pageColorScheme: ColorScheme?
         weak var chapterInlineHost: VideoDetailSplitColumnOverlayController?
         @Published var allowsInlineChapters = false
@@ -771,6 +774,7 @@ extension UIView {
         ).ignoresSafeArea()
         self.overlayHostingController = UIHostingController(rootView: AnyView(overlayRoot))
         super.init(frame: .zero)
+        state.controlCanvasView = playerContentContainerView
         backgroundColor = .clear
         isOpaque = false
         playerClipContainerView.backgroundColor = .clear
@@ -2956,8 +2960,15 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         }
     }
 
+    private func usesWideLandscapeFullscreenEdges(in size: CGSize) -> Bool {
+        PlayerNativeControlMetrics.shouldAlignWideLandscapeFullscreen(containerWidth: size.width,
+            isLandscapeFullscreen: fullscreenMode?.isLandscape == true,
+            isRegularWidth: horizontalSizeClass == .regular,
+            isPad: (state.controlCanvasView?.traitCollection.userInterfaceIdiom ?? UIDevice.current.userInterfaceIdiom) == .pad)
+    }
     private func playbackCanvasLayout(in size: CGSize, picker: VideoChapterPresentationIdentity?) -> PlaybackCanvasLayout {
-        let fullscreenInsets = fullscreenSafeAreaInsets()
+        let fullscreenInsets = usesWideLandscapeFullscreenEdges(in: size)
+            ? (state.controlCanvasView?.window?.safeAreaInsets ?? .zero) : fullscreenSafeAreaInsets()
         // Chapters always present as a native bottom sheet in both portrait and landscape;
         // never shrink, shift, clip, or resize the video viewport / MPV drawable surface.
         let videoInsets = visibleVideoInsets(in: size)
@@ -2998,16 +3009,20 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             context: render.context, renderState: render.state,
             contentInsets: chromeContentInsets,
             containerSize: layout.playerSize)
-        // Embedded custom chrome has no fullscreen safe-area override. Measure
-        // once from this actual UIKit-hosted canvas before AnyView/glass layout.
+        // Measure once from the actual UIKit-hosted canvas before AnyView/glass
+        // layout. The fullscreen overlay consumes this same safe-area snapshot,
+        // so asymmetric window insets are accounted for exactly once.
+        let wideLandscapeEdges = usesWideLandscapeFullscreenEdges(in: layout.playerSize)
         let baseTransportInset = dynamicMetrics.horizontalEdgeInset + chromeState.controlsHorizontalInset
         dynamicMetrics.configureEmbeddedTransport(
             containerWidth: layout.playerSize.width,
-            leadingPad: baseTransportInset + chromeState.contentInsets.leading,
-            trailingPad: baseTransportInset + chromeState.contentInsets.trailing,
+            leadingPad: baseTransportInset + max(chromeState.contentInsets.leading,
+                wideLandscapeEdges ? layout.fullscreenInsets.left : 0),
+            trailingPad: baseTransportInset + max(chromeState.contentInsets.trailing,
+                wideLandscapeEdges ? (layout.split == nil ? layout.fullscreenInsets.right : 0) : 0),
             isPresentedFullscreen: isFullscreenOverlayActive,
             isAudioOnly: isAudioOnlyPlayback, isPortraitFeed: isPortraitFeedChromeActive,
-            isLive: viewModel.isLiveStream)
+            isLive: viewModel.isLiveStream, alignsWideLandscapeFullscreen: wideLandscapeEdges)
         let proposedChapterPlacement = !usesFullscreenChapterShelf && render.picker != nil
             ? chapterBottomPlacement(layout: layout, chromeState: chromeState, metrics: dynamicMetrics,
                 layoutSpec: layoutSpec, configuration: render.context.configuration)
@@ -3263,10 +3278,10 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         chapterPlacement: VideoChapterBottomPlacementPolicy.Placement?
     ) -> some View {
         let renderContext = render.context
-        let fullscreenSafeAreaOverride: EdgeInsets? = layout.split.map { _ in
-            EdgeInsets(top: layout.fullscreenInsets.top, leading: layout.fullscreenInsets.left,
-                bottom: layout.fullscreenInsets.bottom, trailing: 0)
-        }
+        let fullscreenSafeAreaOverride: EdgeInsets? = layout.split != nil || usesWideLandscapeFullscreenEdges(in: layout.playerSize)
+            ? EdgeInsets(top: layout.fullscreenInsets.top, leading: layout.fullscreenInsets.left,
+                bottom: layout.fullscreenInsets.bottom, trailing: layout.split == nil ? layout.fullscreenInsets.right : 0)
+            : nil
         let layoutSpec = controlBarLayoutSpec(for: layout.playerSize)
         var resolvedConfig = renderContext.configuration
         // Resolve the bottom controls with the same live presentation that
@@ -3412,7 +3427,8 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             .environment(\.playerPortraitFeedEntry, portraitFeedEntry)
             .environment(\.playerControlsTopAccessory, portraitFeedUploaderAccessory)
             .environment(\.playerControlsLeadingAccessory, shelfLeadingChips ?? chapterRowChip)
-            .environment(\.playerControlsLeadingAccessoryYieldsWidth, chapterRowChip != nil)
+            .environment(\.playerControlsLeadingAccessoryYieldsWidth,
+                chapterRowChip != nil || (shelfLeadingChips != nil && dynamicMetrics.alignsEmbeddedTransportToContainer))
             .environment(\.playerControlsProgressLeadingAccessory, chapterProgressChip)
             .environment(\.playerControlsBottomAccessory, bottomAccessory)
             .environment(

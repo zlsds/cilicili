@@ -631,8 +631,15 @@ struct VideoDetailDanmakuComposerTarget: Identifiable, Equatable {
     let cid: Int
     let bvid: String
     let progressMilliseconds: Int
-    let wasPlayingBeforeOpen: Bool
+    var wasPlayingBeforeOpen: Bool
+    var playbackOwnerID: ObjectIdentifier? = nil
+    var navigationGeneration: UInt64? = nil
     var id: String { "\(bvid)-\(cid)-\(progressMilliseconds)" }
+    func sharesPlaybackOwner(with other: Self) -> Bool {
+        guard let playbackOwnerID, let navigationGeneration else { return false }
+        return bvid == other.bvid && cid == other.cid && playbackOwnerID == other.playbackOwnerID
+            && navigationGeneration == other.navigationGeneration
+    }
 }
 
 private final class VideoDetailDanmakuComposerHostViewController: UIHostingController<AnyView> {
@@ -731,13 +738,23 @@ struct VideoDetailDanmakuComposerPresenter: UIViewControllerRepresentable {
     @MainActor final class Coordinator: NSObject, UIAdaptivePresentationControllerDelegate {
         private weak var presentedController: VideoDetailDanmakuComposerHostViewController?
         private var activeTarget: VideoDetailDanmakuComposerTarget?
+        private var activeTargetSession = UUID()
+        private var presentedControllerSession: UUID?
+        private var playbackResumeIntent: VideoDetailDanmakuComposerTarget?
+        // Production completes synchronously once UIKit dismisses; inject only
+        // completion scheduling to exercise the same race deterministically.
+        private let deliverDismissal: (@escaping () -> Void) -> Void
+        init(deliverDismissal: @escaping (@escaping () -> Void) -> Void = { $0() }) {
+            self.deliverDismissal = deliverDismissal
+            super.init()
+        }
         private var pendingPresentationTask: Task<Void, Never>?
         private weak var activeSplitOverlay: VideoDetailSplitColumnOverlayController?
-        private var onDismissHandler: ((VideoDetailDanmakuComposerTarget, Bool) -> Void)?
         private var didSendCurrentTarget = false
         private func dismissPresentedController(animated: Bool, completion: (() -> Void)? = nil) -> Bool {
             guard let host = presentedController else { return false }
             presentedController = nil
+            presentedControllerSession = nil
             guard host.presentingViewController != nil || host.isBeingPresented else { return false }
             host.dismiss(animated: animated, completion: completion)
             return true
@@ -749,6 +766,15 @@ struct VideoDetailDanmakuComposerPresenter: UIViewControllerRepresentable {
             pendingPresentationTask = nil
             _ = dismissPresentedController(animated: false)
             activeTarget = nil
+            activeTargetSession = UUID()
+            playbackResumeIntent = nil
+        }
+        private func releaseSplitOverlay(_ overlay: VideoDetailSplitColumnOverlayController, ownerID: ObjectIdentifier) {
+            activeSplitOverlay = nil
+            DispatchQueue.main.async { [weak self, weak overlay] in
+                guard let overlay, self?.activeSplitOverlay !== overlay else { return }
+                overlay.dismissInlineComposerIfOwned(by: ownerID)
+            }
         }
         func update(
             target: VideoDetailDanmakuComposerTarget?, colorScheme: ColorScheme,
@@ -760,28 +786,51 @@ struct VideoDetailDanmakuComposerPresenter: UIViewControllerRepresentable {
             targetBinding: Binding<VideoDetailDanmakuComposerTarget?>,
             splitColumnOverlay: VideoDetailSplitColumnOverlayController?
         ) {
-            onDismissHandler = onDismiss
             let ownerID = ObjectIdentifier(self)
             guard let target else {
                 pendingPresentationTask?.cancel()
                 pendingPresentationTask = nil
-                if let overlay = splitColumnOverlay ?? activeSplitOverlay {
-                    DispatchQueue.main.async { overlay.dismissInlineComposerIfOwned(by: ownerID) }
+                if let overlay = activeSplitOverlay {
+                    releaseSplitOverlay(overlay, ownerID: ownerID)
                 }
-                activeSplitOverlay = nil
                 let (dismissedTarget, didSend) = (activeTarget, didSendCurrentTarget)
+                // Repeated nil updates must not supersede an in-flight dismissal.
+                guard let dismissedTarget else { return }
                 activeTarget = nil
+                activeTargetSession = UUID()
+                let closingSession = activeTargetSession
                 didSendCurrentTarget = false
-                let notifyDismiss = { if let dismissedTarget { onDismiss(dismissedTarget, didSend) } }
+                let notifyDismiss = { [weak self] in
+                    guard let self else { return }
+                    self.deliverDismissal { [weak self] in
+                        guard let self, self.activeTargetSession == closingSession,
+                            self.activeTarget == nil, targetBinding.wrappedValue == nil else { return }
+                        var result = dismissedTarget
+                        result.wasPlayingBeforeOpen = self.playbackResumeIntent?.sharesPlaybackOwner(with: result) == true
+                        self.playbackResumeIntent = nil
+                        onDismiss(result, didSend)
+                    }
+                }
                 if !dismissPresentedController(animated: true, completion: notifyDismiss) { notifyDismiss() }
                 return
             }
-            if activeTarget?.id != target.id {
+            if activeTarget != target {
+                // If a replacement opens while the old modal is dismissing, its
+                // observed player is already paused. Preserve the original
+                // intent only for the same actual playback/navigation owner.
+                if playbackResumeIntent?.sharesPlaybackOwner(with: target) != true {
+                    playbackResumeIntent = nil
+                }
+                if target.wasPlayingBeforeOpen { playbackResumeIntent = target }
                 activeTarget = target
+                activeTargetSession = UUID()
                 didSendCurrentTarget = false
             }
+            let session = activeTargetSession
             let closeComposer: (Bool) -> Void = { [weak self] didSend in
-                if didSend { self?.didSendCurrentTarget = true }
+                guard let self, self.activeTargetSession == session,
+                    targetBinding.wrappedValue == target else { return }
+                if didSend { self.didSendCurrentTarget = true }
                 targetBinding.wrappedValue = nil
             }
             let effectiveHorizontalPadding: CGFloat =
@@ -804,20 +853,26 @@ struct VideoDetailDanmakuComposerPresenter: UIViewControllerRepresentable {
                 ).environment(\.appContentColorScheme, colorScheme).preferredColorScheme(colorScheme))
             if let splitColumnOverlay, splitColumnOverlay.isSplitColumnMode {
                 _ = dismissPresentedController(animated: false)
+                if let previous = activeSplitOverlay, previous !== splitColumnOverlay {
+                    releaseSplitOverlay(previous, ownerID: ownerID)
+                }
                 activeSplitOverlay = splitColumnOverlay
-                let targetID = "danmaku-\(target.id)"
-                DispatchQueue.main.async {
+                let targetID = "danmaku-\(target.id)-\(session.uuidString)"
+                DispatchQueue.main.async { [weak self, weak splitColumnOverlay] in
+                    guard let self, let splitColumnOverlay, self.activeSplitOverlay === splitColumnOverlay,
+                        self.activeTargetSession == session, targetBinding.wrappedValue == target,
+                        splitColumnOverlay.isSplitColumnMode else { return }
                     splitColumnOverlay.presentInlineComposer(
                         ownerID: ownerID, targetID: targetID, content: rootView,
-                        onDismiss: { targetBinding.wrappedValue = nil })
+                        onDismiss: { closeComposer(false) })
                 }
                 return
             }
             if let overlay = activeSplitOverlay {
-                DispatchQueue.main.async { overlay.dismissInlineComposerIfOwned(by: ownerID) }
-                activeSplitOverlay = nil
+                releaseSplitOverlay(overlay, ownerID: ownerID)
             }
             if let presentedController {
+                presentedControllerSession = session
                 presentedController.onEscapeDismiss = { closeComposer(false) }
                 presentedController.overrideUserInterfaceStyle = colorScheme == .dark ? .dark : .light
                 presentedController.rootView = rootView
@@ -833,6 +888,7 @@ struct VideoDetailDanmakuComposerPresenter: UIViewControllerRepresentable {
             host.modalTransitionStyle = .crossDissolve
             host.presentationController?.delegate = self
             presentedController = host
+            presentedControllerSession = session
             presentWhenAvailable(host, from: presenter)
         }
         private func presentWhenAvailable(
@@ -869,15 +925,15 @@ struct VideoDetailDanmakuComposerPresenter: UIViewControllerRepresentable {
             }
         }
         func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            guard let host = presentedController, presentationController.presentedViewController === host,
+                presentedControllerSession == activeTargetSession else { return }
             pendingPresentationTask?.cancel()
             pendingPresentationTask = nil
             presentedController = nil
-            if let dismissedTarget = activeTarget {
-                let didSend = didSendCurrentTarget
-                activeTarget = nil
-                didSendCurrentTarget = false
-                onDismissHandler?(dismissedTarget, didSend)
-            }
+            presentedControllerSession = nil
+            // Use the same binding/close path as the backdrop or Escape. A
+            // stale native delegate must not clear another composer session.
+            host.onEscapeDismiss?()
         }
     }
 }

@@ -1263,10 +1263,18 @@ private struct VideoDetailViewContentResolver: View {
         let progressMS = max(0, Int(((player?.currentTime ?? 0) * 1_000).rounded()))
         if wasPlaying { player?.pause() }
         danmakuComposerTarget = VideoDetailDanmakuComposerTarget(
-            cid: cid, bvid: viewModel.detail.bvid, progressMilliseconds: progressMS, wasPlayingBeforeOpen: wasPlaying)
+            cid: cid, bvid: viewModel.detail.bvid, progressMilliseconds: progressMS, wasPlayingBeforeOpen: wasPlaying,
+            playbackOwnerID: player.map(ObjectIdentifier.init),
+            navigationGeneration: viewModel.navigationLifecycleGeneration)
     }
     private func handleDanmakuComposerDismiss(_ dismissedTarget: VideoDetailDanmakuComposerTarget, didSend: Bool) {
-        if dismissedTarget.wasPlayingBeforeOpen { viewModel.stablePlayerViewModel?.play() }
+        if dismissedTarget.wasPlayingBeforeOpen, let player = viewModel.stablePlayerViewModel,
+            dismissedTarget.playbackOwnerID == ObjectIdentifier(player),
+            dismissedTarget.navigationGeneration == viewModel.navigationLifecycleGeneration,
+            dismissedTarget.bvid == viewModel.detail.bvid, dismissedTarget.cid == viewModel.selectedCID,
+            !viewModel.isExitingVideoDetailRoute, viewModel.isRouteVisibleForPlaybackReturn?() != false {
+            player.play()
+        }
         if didSend {
             let windowSize = UIApplication.shared.playbackDetailForegroundKeyWindow?.bounds.size
             let isLandscape = windowSize.map { $0.width > $0.height } ?? false

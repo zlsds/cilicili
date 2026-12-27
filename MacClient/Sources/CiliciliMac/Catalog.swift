@@ -990,6 +990,65 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         return compatible
     }
 
+    /// Exactly one distinct, authenticated request after the owner reserved
+    /// the complete pre-native redirect-exhaustion receipt. No full fallback
+    /// transaction, codec loop, risk retry, alternate identity, or cache.
+    func alternateExhaustedAudioPlan(movie:Movie,cid:Int,original:MacDeclaredPlaybackPlan,
+        reservation:MPVExhaustedAudioLaneRecovery.Reservation,cdnConfiguration:MacAudioRecoveryCDNConfiguration,
+        preferredAudioVideoHost:String?,ownerIsCurrent:@escaping @MainActor @Sendable ()->Bool) async throws -> MacDeclaredPlaybackPlan {
+        guard !movie.isPGC,isCurrentSelection(original),cdnConfiguration.permits(.current()),
+            reservation.configuredSource==original.streamSource,
+            original.manualManifest?.bvid==movie.bvid,original.manualManifest?.cid==cid,
+            let requested=MacRenditionKey(original.variant) else{throw CatalogError.changedScope}
+        let auth=snapshot(),key=startupKey(movie,auth:auth)
+        let fence:@MainActor @Sendable ()->Bool = {[weak self] in
+            self?.isPlayURLRequestCurrent(movie,auth:auth,key:key)==true
+                && self?.isCurrentSelection(original)==true && cdnConfiguration.permits(.current())
+                && ownerIsCurrent()
+        }
+        try Task.checkCancellation()
+        guard fence(),let proofScope=MPVExhaustedAudioLaneRecovery.OriginScope(bvid:movie.bvid,cid:cid,
+            accountMID:auth.accountMID,credentialVersion:auth.version,networkGeneration:key.scope.network.networkGeneration,
+            configured:key.scope.streamSource,authenticated:auth.isLoggedIn),proofScope==reservation.originScope
+        else{throw CatalogError.changedScope}
+        let lane=reservation.lane
+        var query=BiliSharedPlayURLQuery.standard(bvid:movie.bvid,cid:cid,qn:requested.quality,
+            streamSource:lane.source,codecPreference:.automatic,tryLook:false)
+        if lane.requiresWBI {
+            let keys=try await wbi(auth,purpose:.playback,extraFence:fence)
+            try Task.checkCancellation();guard fence() else{throw CatalogError.changedScope}
+            query=WBISigner.sign(query,keys:keys)
+        }
+        let raw=try await get(lane.path,query,PlayURLData.self,auth:auth,purpose:.playback,
+            referer:"https://www.bilibili.com/video/\(BiliVideoID.canonicalPlayableID(movie.bvid))",
+            userAgent:BiliSharedPlayURLQuery.userAgent(for:lane.source),extraFence:fence).0
+        try Task.checkCancellation();guard fence() else{throw CatalogError.changedScope}
+        let known=MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:key.scope.network)
+            .union(currentLiveProbeEvidence().failedHosts)
+        let soft=MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:key.scope.network)
+        guard let selection=MPVExhaustedAudioLaneRecovery.selection(data:raw,previous:original.variant,reservation:reservation,
+              scope:key.scope.network,knownFailedHosts:known,softDemotedHosts:soft,
+              preferredVideoHost:preferredAudioVideoHost,prefersBackupAudioURL:key.scope.backupAudio,
+              isCellularNetwork:key.scope.isCellularNetwork,network:key.scope.networkSelection) else{throw CatalogError.unsupported}
+        let expiry=PlayURLMediaExpiration.expirationDate(for:selection.data,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL)
+        let manifest=MacRenditionManifest(bvid:movie.bvid,cid:cid,data:selection.data,expiresAt:expiry,
+            backup:key.scope.backupAudio,cellular:key.scope.isCellularNetwork)
+        guard PlayURLMediaExpiration.isReusable(expirationDate:expiry),
+            let base=MacDeclaredPlaybackPlan.resolve(data:selection.data,scope:key.scope.network,
+                credentialVersion:auth.version,accountMID:auth.accountMID,codec:.init(codecOrder:[requested.codec]),
+                preferredQuality:requested.quality,requiresHardwareDecode:key.scope.requiresHardwareDecode,
+                prefersBackupAudioURL:key.scope.backupAudio,isCellularNetwork:key.scope.isCellularNetwork,
+                exactRendition:requested,networkSelection:key.scope.networkSelection,streamSource:key.scope.streamSource,
+                probeEvidence:currentLiveProbeEvidence(),preferredAudioVideoHost:preferredAudioVideoHost),
+            MPVExhaustedAudioLaneRecovery.preservesVideo(base.variant,previous:original.variant),
+            base.audioCandidates.contains(selection.firstAudioURL),
+            let selected=base.retaining(manifest).replacingRecoveryAudio(stream:selection.audio,
+                candidates:.init(runnableURLs:([selection.firstAudioURL]+base.audioCandidates).removingDuplicates(),
+                    knownFailedURLs:base.knownFailedAudioCandidates),excluded:reservation.failedURLs,compatibility:true)
+        else{throw CatalogError.unsupported}
+        return selected
+    }
+
     /// Pure planning can also prepare a compatible prefix while an owned fresh
     /// same-spec attempt is pending. Only the exhaustion-gated media owner may
     /// commit this plan. No network, PlayURL refresh, or active video mutation here.
@@ -1836,6 +1895,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         do{
             try Task.checkCancellation();guard fence() else{throw CatalogError.changedScope}
             let params=BiliSharedPlayURLQuery.piliPlusStyle(bvid:movie.bvid,cid:cid,qn:queryQuality,tryLook:!auth.isLoggedIn)
+            let requestStartedAt=DispatchTime.now().uptimeNanoseconds
             let response=try await get("/x/player/wbi/playurl",WBISigner.sign(params,keys:keys),PlayURLData.self,
                 auth:auth,purpose:.playback,referer:"https://www.bilibili.com/video/\(BiliVideoID.canonicalPlayableID(movie.bvid))",
                 userAgent:BiliSharedPlayURLQuery.userAgent(for:.web),extraFence:fence).0
@@ -1847,7 +1907,13 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             let validated=try SharedPlayURLCodecPolicy.validatedPiliPlusResponse(data,selectedQuality:selected,
                 requestedQuality:requestedQuality,bvid:movie.bvid,cid:cid)
             try Task.checkCancellation();guard fence() else{throw CatalogError.changedScope}
-            return .init(queryQuality:queryQuality,selectedQuality:validated.quality,data:validated.data,
+            var proven=validated.data
+            if let scope=MPVExhaustedAudioLaneRecovery.OriginScope(bvid:movie.bvid,cid:cid,accountMID:auth.accountMID,
+                credentialVersion:auth.version,networkGeneration:key.scope.network.networkGeneration,
+                configured:key.scope.streamSource,authenticated:auth.isLoggedIn) {
+                proven.audioRecoveryLaneOrigin = .init(scope:scope,profile:.piliPlusWBI,requestStartedAt:requestStartedAt)
+            }
+            return .init(queryQuality:queryQuality,selectedQuality:validated.quality,data:proven,
                 elapsedMilliseconds:(CACurrentMediaTime()-started)*1000,selectionElapsedMilliseconds:selectionElapsed,
                 responseDiagnostic:nil,error:nil)
         }catch{
@@ -2051,7 +2117,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             data=try await PendingTaskDeadline.value(within:deadline,operation:operation) ?? retained
         }else{data=try await operation()}
         try Task.checkCancellation();guard isPlayURLRequestCurrent(movie,auth:auth,key:key) else{throw CatalogError.changedScope}
-        return (data,(CACurrentMediaTime()-started)*1000,.fallbackTransactionUnknown)
+        return (data.withoutAudioRecoveryLaneOrigin(),(CACurrentMediaTime()-started)*1000,.fallbackTransactionUnknown)
     }
     /// The existing configured/explicit web WBI and authenticated legacy lanes.
     /// No alternate identity, app access key, cross-cookie merge or webpage GET.
@@ -2110,11 +2176,21 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let keys=try await wbi(auth,purpose:.playback,extraFence:fence)
         let params=BiliSharedPlayURLQuery.standard(bvid:movie.bvid,cid:cid,qn:quality,streamSource:key.scope.streamSource,
             codecPreference:.automatic,tryLook:!auth.isLoggedIn)
+        let requestStartedAt=DispatchTime.now().uptimeNanoseconds
         let response=try await get("/x/player/wbi/playurl",WBISigner.sign(params,keys:keys),PlayURLData.self,
             auth:auth,purpose:.playback,referer:"https://www.bilibili.com/video/\(BiliVideoID.canonicalPlayableID(movie.bvid))",
             userAgent:BiliSharedPlayURLQuery.userAgent(for:key.scope.streamSource),extraFence:fence).0
         try Task.checkCancellation();guard fence() else{throw CatalogError.changedScope}
-        return try SharedPlayURLCodecPolicy.requirePlayablePayload(response,required:false)
+        var verified=try SharedPlayURLCodecPolicy.requirePlayablePayload(response,required:false)
+        if let scope=MPVExhaustedAudioLaneRecovery.OriginScope(bvid:movie.bvid,cid:cid,accountMID:auth.accountMID,
+            credentialVersion:auth.version,networkGeneration:key.scope.network.networkGeneration,
+            configured:key.scope.streamSource,authenticated:auth.isLoggedIn) {
+            // Catalog.get owns one actual credential-epoch URLSession task; no
+            // generic read coalescer is used in this exact recovery endpoint.
+            verified.audioRecoveryLaneOrigin = .init(scope:scope,profile:.standardWBI(key.scope.streamSource),
+                requestStartedAt:requestStartedAt,transportUncoalesced:true)
+        }
+        return verified
     }
     private func fetchPGCSeason(route:PgcSeasonRoute,auth:BiliAccountCredentialSnapshot,
         scope:PlaybackCDNRouteHealthScope) async throws -> PgcSeasonInfo {

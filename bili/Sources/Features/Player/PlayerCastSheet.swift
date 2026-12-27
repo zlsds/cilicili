@@ -762,7 +762,7 @@ private struct PlayerCastAirPlayVolumeRow: View {
                         set: { newValue in
                             let clamped = min(max(newValue, 0), 1)
                             draggingVolume = clamped
-                            let applied = systemControls.setOutputVolume(Float(clamped))
+                            let applied = systemControls.setOutputVolume(Float(clamped), requiresActiveGesture: isDragging)
                             if applied {
                                 if showsHardwareVolumeHint { showsHardwareVolumeHint = false }
                             } else if !showsHardwareVolumeHint {
@@ -792,6 +792,9 @@ private struct PlayerCastAirPlayVolumeRow: View {
             }
             .onDisappear {
                 systemControls.endVolumeAdjustment(cooldown: 0)
+            }
+            .onChange(of: systemControls.volumeRequestUnconfirmed) { _, unconfirmed in
+                showsHardwareVolumeHint = unconfirmed
             }
 
             if showsHardwareVolumeHint {

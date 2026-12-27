@@ -1079,6 +1079,10 @@ nonisolated struct MacRelatedReturnStack {
            let loadID=playURLLoadCoordinator.begin(entryIntent:.recovery) {
             // Reserve the single budget synchronously, before any suspension.
             audioRefreshHadGenuineExhaustion=hasConfirmedExhaustion
+            if let stream=plan.variant.audioStream,receipt.admittedURLs==Set(plan.audioCandidates){
+                audioRecoveryCompatibilityHistory.noteInitialRefreshExhaustion(failed:stream,receipt:receipt,
+                    origin:plan.manualManifest?.data.audioRecoveryLaneOrigin)
+            }
             audioRecoveryRefreshAttempts += 1
             let earlyToken=earlyAudioRefreshOwner.transfer(attempt:attempt)
             let earlyTask=earlyToken != nil ? earlyAudioFreshTask:nil
@@ -1165,6 +1169,60 @@ nonisolated struct MacRelatedReturnStack {
                         "previousNativeAttemptID":attempt.uuidString,"mediaGeneration":mediaID.uuidString,
                         "elapsedMs":(CACurrentMediaTime()-refreshStart)*1000,
                         "reason":(!cdnConfiguration.permits(.current()) || !self.catalog.isCurrentSelection(plan)) ? "scopeChanged":"requestOrExactRenditionUnavailable"])
+                }
+            }
+            return
+        }
+        if decision.action == .exhausted,secondProbeOnlyExhaustion,audioRefreshHadGenuineExhaustion,
+           audioRecoveryRefreshAttempts==1,audioRecoveryRefreshTask==nil,!editingSeek,
+           let movie,!movie.isPGC,let cid,let failed=plan.variant.audioStream,
+           let manifest=plan.manualManifest,manifest.bvid==movie.bvid,manifest.cid==cid,
+           receipt.admittedURLs==Set(plan.audioCandidates),
+           let originScope=MPVExhaustedAudioLaneRecovery.OriginScope(bvid:movie.bvid,cid:cid,
+               accountMID:plan.accountMID,credentialVersion:plan.credentialVersion,networkGeneration:plan.scope.networkGeneration,
+               configured:plan.streamSource,authenticated:catalog.snapshot().isLoggedIn),
+           let reservation=audioRecoveryCompatibilityHistory.reserveAlternateLane(failed:failed,receipt:receipt,originScope:originScope,
+               freshOrigin:manifest.data.audioRecoveryLaneOrigin,advertised:manifest.data.dash?.audio ?? [],
+               excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN),
+           let loadID=playURLLoadCoordinator.begin(entryIntent:.recovery) {
+            if retainedToken != nil{native.stop()}
+            let priorRate=speed,priorVolume=volume
+            pendingNativeURL=nil;stopRelay();ready=false;loadingPlayback=true;playbackIssue=nil
+            nativeStage="已穷尽音频线路，尝试一次其他官方取流接口"
+            MacPlaybackDiagLogger.write(["event":"audioAlternateLaneRequested","bvid":movie.bvid,"cid":cid,
+                "mediaGeneration":mediaID.uuidString,"lane":reservation.lane.rawValue,
+                "excludedExactCount":reservation.failedURLs.count])
+            audioRecoveryRefreshTask=Task{@MainActor [weak self] in
+                guard let self else{return}
+                let ownerIsCurrent:@MainActor @Sendable ()->Bool={[weak self] in
+                    guard let self else{return false}
+                    return self.generation==mediaID && self.playURLLoadCoordinator.owns(loadID,entryIntent:.recovery)
+                        && self.current?.bvid==movie.bvid && self.currentCID==cid && self.activePlan?.variant==plan.variant
+                        && !self.editingSeek && self.catalog.isCurrentSelection(plan) && cdnConfiguration.permits(.current())
+                }
+                do {
+                    let next=try await self.catalog.alternateExhaustedAudioPlan(movie:movie,cid:cid,original:plan,
+                        reservation:reservation,cdnConfiguration:cdnConfiguration,
+                        preferredAudioVideoHost:verifiedVideoHost,ownerIsCurrent:ownerIsCurrent)
+                    try Task.checkCancellation()
+                    guard ownerIsCurrent(),let url=next.videoCandidates.first else{throw CatalogError.changedScope}
+                    self.audioRecoveryRefreshTask=nil;self.audioRecoveryCDNConfiguration=cdnConfiguration
+                    self.activePlan=next;self.pendingNativeURL=url;self.selectedRoute = .selected(url:url)
+                    self.manualRestoreControls=(rate:priorRate,volume:priorVolume)
+                    MacPlaybackDiagLogger.write(["event":"audioAlternateLaneCommitted","bvid":movie.bvid,"cid":cid,
+                        "lane":reservation.lane.rawValue,"eligibleAudioCount":next.audioCandidates.count,
+                        "audioStreamID":next.variant.audioStream?.id ?? -1])
+                    self.startNativeIfReady()
+                }catch{
+                    guard self.generation==mediaID,self.playURLLoadCoordinator.owns(loadID,entryIntent:.recovery),
+                          self.current?.bvid==movie.bvid,self.currentCID==cid else{return}
+                    self.audioRecoveryRefreshTask=nil
+                    guard !Task.isCancelled else{return}
+                    self.invalidateStartupTap("audioAlternateLaneFailed")
+                    self.ready=false;self.loadingPlayback=false;self.nativeStage="独立音频不可用"
+                    self.playbackIssue=DASHAudioRecovery.exhausted;self.stopRelay(next:.terminal)
+                    MacPlaybackDiagLogger.write(["event":"audioAlternateLaneFailed","bvid":movie.bvid,"cid":cid,
+                        "lane":reservation.lane.rawValue,"reason":"requestOrExactRenditionUnavailable"])
                 }
             }
             return

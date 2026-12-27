@@ -266,9 +266,31 @@ final class MPVNoDeclaredCandidatesAttemptOwner {
         cancelActiveRefresh = nil
     }
 
-    func markFreshExactAudio(for key:MPVNoDeclaredCandidatesAttemptKey,scope:PlaybackSourceContextScope,variant:PlayVariant) {
+    /// Capture the initial response proof before clearing the old playback
+    /// manifest for the single existing fresh recovery request.
+    func noteInitialExhaustionOrigin(for token:MPVNoDeclaredCandidatesRefreshToken,failed:DASHStream,
+        receipt:SharedAudioAttemptReceipt,origin:MPVExhaustedAudioLaneRecovery.ResponseOrigin?) {
+        guard let key=activeKey,isCurrent(token,against:key) else{return}
+        audioCompatibilityHistory.noteInitialRefreshExhaustion(failed:failed,receipt:receipt,origin:origin)
+    }
+    func markFreshExactAudio(for key:MPVNoDeclaredCandidatesAttemptKey,scope:PlaybackSourceContextScope,variant:PlayVariant,
+        initialPrevious:DASHStream?=nil,initialReceipt:SharedAudioAttemptReceipt?=nil) {
         guard activeKey==key,hasConsumedRefresh,audioCompatibilityHistory.attempts==0 else{return}
+        if let initialPrevious,let initialReceipt {
+            audioCompatibilityHistory.noteInitialRefreshExhaustion(failed:initialPrevious,receipt:initialReceipt)
+        }
         confirmedFreshAudio=(scope,variant)
+    }
+    func reserveAlternateExhaustedAudio(for key:MPVNoDeclaredCandidatesAttemptKey,scope:PlaybackSourceContextScope,
+        variant:PlayVariant,receipt:SharedAudioAttemptReceipt,originScope:MPVExhaustedAudioLaneRecovery.OriginScope,
+        freshOrigin:MPVExhaustedAudioLaneRecovery.ResponseOrigin?,advertised:[DASHStream],excludeBiliMCDN:Bool) -> MPVExhaustedAudioLaneRecovery.Reservation? {
+        guard compatibilityHistory(for:key,scope:scope,variant:variant) != nil,let failed=variant.audioStream else{return nil}
+        return audioCompatibilityHistory.reserveAlternateLane(failed:failed,receipt:receipt,originScope:originScope,
+            freshOrigin:freshOrigin,advertised:advertised,excludeBiliMCDN:excludeBiliMCDN)
+    }
+    func ownsAlternateExhaustedAudio(for key:MPVNoDeclaredCandidatesAttemptKey,scope:PlaybackSourceContextScope,
+        variant:PlayVariant)->Bool {
+        compatibilityHistory(for:key,scope:scope,variant:variant)?.alternateLaneSpent==true
     }
 
     func compatibilityHistory(for key:MPVNoDeclaredCandidatesAttemptKey,scope:PlaybackSourceContextScope,
@@ -292,7 +314,9 @@ final class MPVNoDeclaredCandidatesAttemptOwner {
         previous:PlayVariant,variant:PlayVariant,receipt:SharedAudioAttemptReceipt)->Bool {
         guard activeKey==key,hasConsumedRefresh,audioCompatibilityHistory.attempts==0,
               let failed=previous.audioStream,let next=variant.audioStream,
-              audioCompatibilityHistory.commit(failed:failed,replacement:next,receipt:receipt) else{return false}
+              audioCompatibilityHistory.mayCommit(failed:failed,replacement:next,receipt:receipt) else{return false}
+        audioCompatibilityHistory.noteInitialRefreshExhaustion(failed:failed,receipt:receipt)
+        guard audioCompatibilityHistory.commit(failed:failed,replacement:next,receipt:receipt) else{return false}
         confirmedFreshAudio=(scope,variant)
         return true
     }
@@ -399,6 +423,22 @@ nonisolated struct PlaybackReconnectFence: Equatable, Sendable {
 }
 
 nonisolated enum PlaybackRecoveryLoad {
+    /// User-level player gain/mute, never the system output volume or temporary
+    /// suppression on a stopped engine. Captured before replacing this media.
+    struct AudioControls: Sendable, Equatable {
+        let volume: Float
+        let isMuted: Bool
+        @MainActor init?(_ player: PlayerStateViewModel?) {
+            guard let player else { return nil }
+            volume = player.volume
+            isMuted = player.isMuted
+        }
+        @MainActor func apply(to player: PlayerStateViewModel) {
+            // setVolume may unmute, so restore the explicit mute last.
+            player.setVolume(volume)
+            player.setMuted(isMuted)
+        }
+    }
     struct Request: Sendable {
         let account: String
         let bvid: String
@@ -413,6 +453,7 @@ nonisolated enum PlaybackRecoveryLoad {
         var audioExhaustionFailedURLs:Set<URL> = []
         var audioHasConfirmedExhaustion = false
         var audioExhaustionReceipt:SharedAudioAttemptReceipt? = nil
+        var audioControls: AudioControls? = nil
     }
     @TaskLocal static var request: Request?
 }
@@ -774,9 +815,12 @@ extension VideoDetailViewModel {
                     }
                     return
                 case .exhausted:
-                    if let receipt=reason?.audioAttemptReceipt,
-                        tryConfirmedAudioCompatibility(failedVariant:failedVariant,receipt:receipt,
+                    if let receipt=reason?.audioAttemptReceipt {
+                        if tryConfirmedAudioCompatibility(failedVariant:failedVariant,receipt:receipt,
                             preservedPlaybackIntent:preservedPlaybackIntent) {return}
+                        if tryAlternateExhaustedAudioLane(failedVariant:failedVariant,receipt:receipt,
+                            preservedPlaybackIntent:preservedPlaybackIntent) {return}
+                    }
                     playbackFallbackMessage = DASHAudioRecovery.exhausted
                     return
                 }
@@ -1080,7 +1124,14 @@ extension VideoDetailViewModel {
         // were unattempted. Only exhausted evidence authorizes compatibility.
         let confirmedAudioExhaustionVariant = audioExhaustionStream != nil && selectedPlayVariant==failedVariant
             && currentPlayURLContextScope==audioExhaustionScope ? failedVariant:nil
+        // This still owns the initial manifest. Capture actual authenticated
+        // lane provenance before cache invalidation and the existing fresh task.
+        if let noDeclaredCandidatesToken,let audioReceipt,let stream=confirmedAudioExhaustionVariant?.audioStream {
+            noDeclaredCandidatesAttemptOwner.noteInitialExhaustionOrigin(for:noDeclaredCandidatesToken,failed:stream,
+                receipt:audioReceipt,origin:currentPlayURLData?.audioRecoveryLaneOrigin)
+        }
         let playbackRate = stablePlayerViewModel?.playbackRate ?? .x10
+        let audioControls = confirmedAudioExhaustionVariant != nil ? PlaybackRecoveryLoad.AudioControls(stablePlayerViewModel) : nil
         let (aid, bvid, cid, failedVariantID) = (detail.aid, detail.bvid, selectedCID, failedVariant.id)
         cancelPlaybackRecoveryReloadTask(advancesGeneration: false)
         playbackRecoveryReloadGeneration += 1
@@ -1156,7 +1207,7 @@ extension VideoDetailViewModel {
                 confirmedAudioExhaustionVariant:confirmedAudioExhaustionVariant,
                 audioExhaustionFailedURLs:audioReceipt?.exactFailedURLs ?? [],
                 audioHasConfirmedExhaustion:audioReceipt?.authorizesCompatibleAudio(for:audioExhaustionStream)==true,
-                audioExhaustionReceipt:audioReceipt)
+                audioExhaustionReceipt:audioReceipt, audioControls:audioControls)
             await PlaybackRecoveryLoad.$request.withValue(request) {
                 await self.loadPlayURL(entryIntent: .recovery)
             }
@@ -1510,11 +1561,112 @@ extension VideoDetailViewModel {
             replacement:variant,receipt:receipt) else{return false}
         let time=currentPlaybackResumeTime(),rate=stablePlayerViewModel?.playbackRate ?? .x10
         let intent=preservedPlaybackIntent ?? currentPlaybackIntent()
+        let audioControls=PlaybackRecoveryLoad.AudioControls(stablePlayerViewModel)
         stopAndClearStablePlayer()
         selectedPlayVariant=variant
         playVariants=playVariants.map{$0.id==variant.id ? variant:$0}
         recordSelectedAudioCompatibility(variant,reason:history.attempts==1 ? "secondDistinctProbeExhausted":"freshExactConfirmedExhausted")
-        updateStablePlayerViewModelIfNeeded(resumeTimeOverride:time,shouldResumePlayback:intent,playbackRateOverride:rate)
+        updateStablePlayerViewModelIfNeeded(resumeTimeOverride:time,shouldResumePlayback:intent,playbackRateOverride:rate,
+            audioControlsOverride:audioControls)
+        return true
+    }
+
+    /// The same existing playback recovery task/owner, but no normal PlayURL
+    /// load transaction (which could cache/merge/retry another rendition).
+    private func tryAlternateExhaustedAudioLane(failedVariant:PlayVariant,receipt:SharedAudioAttemptReceipt,
+        preservedPlaybackIntent:Bool?)->Bool {
+        let scope=currentPlaybackSourceContextScope(),key=currentNoDeclaredCandidatesAttemptKey(cid:selectedCID ?? 0)
+        let network=SharedDeclaredPlaybackNetworkSelection.current()
+        let origin=api.requestSnapshot(purpose:.playback)
+        guard isMPVAutoDeclaredMode,network.isAutomatic,hasCurrentRecoveryOwner,
+              !detail.isPGCEpisode,!isPlaybackInvalidatedForNavigation,!hasPendingNavigationInterruption,
+              !playURLState.isLoading,NetworkPathSnapshot.shared.networkUnavailable != true,
+              currentPlayURLContextScope==scope,selectedPlayVariant==failedVariant,
+              origin.isLoggedIn,!origin.guestModeEnabled,
+              let cid=selectedCID,cid>0,
+              let advertised=currentPlayURLData?.dash?.audio,
+              let originScope=MPVExhaustedAudioLaneRecovery.OriginScope(bvid:detail.bvid,cid:cid,
+                accountMID:origin.currentUserMID,credentialVersion:origin.playbackCredentialVersion,
+                networkGeneration:scope.networkGeneration,configured:origin.playbackStreamSourcePreference,
+                authenticated:origin.isLoggedIn && !origin.guestModeEnabled),
+              let reservation=noDeclaredCandidatesAttemptOwner.reserveAlternateExhaustedAudio(for:key,scope:scope,
+                variant:failedVariant,receipt:receipt,originScope:originScope,freshOrigin:currentPlayURLData?.audioRecoveryLaneOrigin,
+                advertised:advertised,excludeBiliMCDN:network.excludeBiliMCDN) else{return false}
+        let bvid=detail.bvid,aid=detail.aid
+        let time=currentPlaybackResumeTime(),rate=stablePlayerViewModel?.playbackRate ?? .x10
+        let intent=preservedPlaybackIntent ?? currentPlaybackIntent()
+        let priorVideoHost=failedVariant.videoURL?.host
+        let audioControls=PlaybackRecoveryLoad.AudioControls(stablePlayerViewModel)
+        cancelPlaybackRecoveryReloadTask(advancesGeneration:false)
+        playbackRecoveryReloadGeneration += 1
+        let generation=playbackRecoveryReloadGeneration
+        cancelStartupPlayURLTask()
+        let videoGeneration=startupPlayURLGeneration
+        selectedPlayVariant=nil
+        stopAndClearStablePlayer();finishPlaybackStartupWaiters(with:nil)
+        playURLState = .loading
+        playbackFallbackMessage="已穷尽音频线路，尝试一次其他官方取流接口"
+        PlayerMetricsLog.record(.manifestStage,metricsID:bvid,title:detail.title,
+            message:"audioAlternateLaneRequested lane=\(reservation.lane.rawValue) excludedExactCount=\(reservation.failedURLs.count)")
+        playbackRecoveryReloadTask=Task{@MainActor [weak self] in
+            guard let self else{return}
+            defer{if self.playbackRecoveryReloadGeneration==generation{self.playbackRecoveryReloadTask=nil}}
+            let ownsMedia = {
+                self.playbackRecoveryReloadGeneration==generation && self.startupPlayURLGeneration==videoGeneration
+                    && self.isCurrentVideoContext(aid:aid,bvid:bvid) && self.selectedCID==cid
+                    && !self.isPlaybackInvalidatedForNavigation && self.stablePlayerViewModel==nil
+                    && self.selectedPlayVariant==nil && !self.hasPendingNavigationInterruption
+                    && self.hasCurrentRecoveryOwner
+            }
+            let ownerIsCurrent = {
+                ownsMedia() && self.currentPlaybackSourceContextScope()==scope && network == .current()
+                    && self.noDeclaredCandidatesAttemptOwner.ownsAlternateExhaustedAudio(for:key,scope:scope,variant:failedVariant)
+                    && self.currentNoDeclaredCandidatesAttemptKey(cid:cid)==key
+            }
+            do {
+                try Task.checkCancellation();guard ownerIsCurrent() else{throw CancellationError()}
+                let raw=try await self.api.fetchAlternateExhaustedAudioPlayURL(bvid:bvid,cid:cid,
+                    quality:failedVariant.quality,reservation:reservation,origin:origin,networkGeneration:scope.networkGeneration)
+                try Task.checkCancellation();guard ownerIsCurrent() else{throw CancellationError()}
+                let routeScope=PlaybackCDNRouteHealthScope.current()
+                guard let selection=MPVExhaustedAudioLaneRecovery.selection(data:raw,previous:failedVariant,
+                    reservation:reservation,scope:routeScope,
+                    knownFailedHosts:self.libraryStore.liveFailedRealProbeHosts()
+                        .union(MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:routeScope)),
+                    softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:routeScope),
+                    preferredVideoHost:priorVideoHost,prefersBackupAudioURL:self.libraryStore.prefersBackupAudioURL,
+                    isCellularNetwork:CellularBiliTrafficCompatibility.currentState.isCellularNetwork,network:network),
+                    PlayURLMediaExpiration.isReusable(expirationDate:PlayURLMediaExpiration.expirationDate(
+                        for:selection.data,storedAt:Date(),fallbackTTL:StartupSpeculationPolicy.readyTTL)),
+                    let base=self.playVariants(from:selection.data).first(where:{
+                        MPVExhaustedAudioLaneRecovery.preservesVideo($0,previous:failedVariant)
+                    }),base.audioStream==selection.audio
+                else{throw BiliAPIError.emptyPlayURL}
+                // The narrowed actual declaration explicitly excludes every old
+                // failed URL. The existing external-audio gate proves readiness.
+                let variant=base.replacingAudio(stream:selection.audio,url:selection.firstAudioURL)
+                guard ownerIsCurrent(),!Task.isCancelled else{throw CancellationError()}
+                self.currentPlayURLData=selection.data;self.currentPlayURLContextScope=scope
+                self.applyVideoListenAudioVariants(from:selection.data)
+                self.playVariants=[variant];self.selectedPlayVariant=variant;self.lastPlayURLSource="network"
+                self.playURLState = .loaded
+                self.playbackFallbackMessage="已切换官方取流接口，正在验证音频"
+                PlaybackCDNProbeCoordinator.shared.bindPlaybackSource(self)
+                self.logSelectedPlayVariant(variant,availableVariants:[variant],source:"audioAlternateLane")
+                PlayerMetricsLog.record(.manifestStage,metricsID:bvid,title:self.detail.title,
+                    message:"audioAlternateLaneCommitted lane=\(reservation.lane.rawValue) audioID=\(selection.audio.id ?? -1)")
+                self.updateStablePlayerViewModelIfNeeded(resumeTimeOverride:time,shouldResumePlayback:intent,
+                    playbackRateOverride:rate,audioControlsOverride:audioControls)
+            } catch {
+                guard !Task.isCancelled,ownsMedia() else{return}
+                self.currentPlayURLData=nil;self.currentPlayURLContextScope=nil
+                self.clearVideoListenAudioVariants();self.playVariants=[]
+                self.playURLState = .failed(DASHAudioRecovery.exhausted)
+                self.playbackFallbackMessage=DASHAudioRecovery.exhausted
+                PlayerMetricsLog.record(.manifestStage,metricsID:bvid,title:self.detail.title,
+                    message:"audioAlternateLaneFailed lane=\(reservation.lane.rawValue) reason=requestOrExactRenditionUnavailable")
+            }
+        }
         return true
     }
 
@@ -1532,7 +1684,7 @@ extension VideoDetailViewModel {
         _ = consumePendingNavigationReturnState()
         updateStablePlayerViewModelIfNeeded(
             resumeTimeOverride: request.resumeTime, shouldResumePlayback: request.autoplay,
-            playbackRateOverride: BiliPlaybackRate(rawValue: request.rate))
+            playbackRateOverride: BiliPlaybackRate(rawValue: request.rate), audioControlsOverride: request.audioControls)
     }
 
     func playbackResumeCandidate(resumeTimeOverride: TimeInterval?, localResumeTime: TimeInterval)

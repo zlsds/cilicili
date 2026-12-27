@@ -2356,8 +2356,16 @@ extension EnvironmentValues {
         notifyOverlayVisibilityIfNeeded()
     }
     private func bindOverlayState() {
-        overlay.$inlineComposer.receive(on: RunLoop.main).sink { [weak self] in self?.syncInlineComposer($0) }.store(
-            in: &cancellables)
+        // @Published emits before storage changes; reconcile current state when
+        // queued delivery runs instead of replaying stale presentation payloads.
+        overlay.$inlineComposer.receive(on: RunLoop.main).sink { [weak self] _ in
+            guard let self else { return }
+            self.syncInlineComposer(self.overlay.inlineComposer)
+        }.store(in: &cancellables)
+        overlay.$isSplitColumnMode.receive(on: RunLoop.main).sink { [weak self] _ in
+            guard let self else { return }
+            self.syncInlineComposer(self.overlay.inlineComposer)
+        }.store(in: &cancellables)
         overlay.$commentDialogSheet.receive(on: RunLoop.main).sink { [weak self] _ in
             self?.notifyOverlayVisibilityIfNeeded()
         }.store(in: &cancellables)
@@ -2416,7 +2424,10 @@ extension EnvironmentValues {
         reorderOverlayLayers()
     }
     private func removeInlineComposerHost() {
-        guard let host = inlineComposerHost else { return }
+        guard let host = inlineComposerHost else {
+            notifyOverlayVisibilityIfNeeded()
+            return
+        }
         inlineComposerHost = nil
         host.willMove(toParent: nil)
         host.view.removeFromSuperview()
