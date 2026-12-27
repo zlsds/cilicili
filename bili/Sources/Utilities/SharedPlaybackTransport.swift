@@ -80,10 +80,15 @@ nonisolated final class SharedAudioProbeTransportTrace: @unchecked Sendable {
         func belongs(_ suffix:String)->Bool{name==suffix || name.hasSuffix("."+suffix)}
         if belongs("mcdn.bilivideo.cn") || belongs("mcdn.bilivideo.com"){return "biliMCDN"}
         if belongs("bilivideo.cn") || belongs("bilivideo.com"){return name.hasPrefix("upos-") ? "biliUPOS":"biliMedia"}
+        if belongs("bilivideo.net"){return "bilivideoNet"}
+        if belongs("biliapi.net"){return "biliAPI"}
+        if belongs("hdslb.com"){return "biliStatic"}
         if belongs("acgvideo.cn") || belongs("acgvideo.com"){return "acgvideo"}
         if belongs("edge.mountaintoys.cn") || belongs("nexusedgeio.com") || belongs("ahdohpiechei.com") || belongs("szbdyd.com"){return "knownPeerEdge"}
+        if belongs("mountaintoys.cn"){return "knownPeerDomain"}
         if belongs("bilibili.com") || belongs("bilibili.cn"){return "biliService"}
         if PlaybackCDNPreference.akamaiSignedHosts.contains(name){return "akamai"}
+        if belongs("akamaized.net"){return "akamaiOther"}
         if !name.isEmpty,name.utf8.allSatisfy({(48...57).contains($0)||$0==46}){return "numericHostOther"}
         return "otherDNS"
     }
@@ -121,6 +126,11 @@ nonisolated final class SharedAudioProbeTransportTrace: @unchecked Sendable {
             "fragmentPresent":String(requested.fragment != nil),
             "userinfoPresent":String(requested.user != nil || requested.password != nil),
             "legacyInput":matching.isEmpty ? "requested":"declared","legacyURLParsed":String(cfURL != nil)]
+        // The numeric port alone is recorded only for an exact server-declared
+        // Bili MCDN URL; no peer address, host label, signed path or query.
+        if exact != nil,hostKind(requested.host)=="biliMCDN",let port=requested.port,(1...65535).contains(port) {
+            row["declaredBiliMCDNPort"]=String(port)
+        }
         if let cfURL {
             let legacyHost=CFURLCopyHostName(cfURL).map{($0 as String).lowercased()}
             let legacyPort=CFURLGetPortNumber(cfURL)

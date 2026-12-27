@@ -872,13 +872,17 @@ extension VideoDetailViewModel {
                 networkGeneration: capturedScope.networkGeneration)
             chainFailedVideoURLMemory.validate(against: failedVideoChainKey)
             var failedVideoURLs = stablePlayerViewModel?.currentStartConfirmedFailedVideoURLs ?? []
-            if let failedURL = failedVariant.videoURL {
+            let provenDirectURL = (reason?.directVideoOpenReceipt?.exactURL).flatMap { url in
+                SameRepresentationRouteCandidateSelector.declaresExactVideoURL(url, stream: failedVariant.videoStream) ? url : nil
+            }
+            if let failedURL = provenDirectURL ?? failedVariant.videoURL {
                 failedVideoURLs.insert(failedURL)
             }
             chainFailedVideoURLMemory.record(failedVideoURLs, for: failedVideoChainKey)
             if !sameRepresentationRouteRetryBudget.hasSpent(for: routeRetryKey),
                let alternateVariant = SameRepresentationRouteCandidateSelector.selectAlternateVariant(
                     for: failedVariant,
+                    confirmedFailedDirectURL: provenDirectURL,
                     usesAutomaticCDNSelection: usesAutomaticCDN,
                     excludedURLs: chainFailedVideoURLMemory.urls(for: failedVideoChainKey),
                     rankCandidates: { candidates in
@@ -893,13 +897,15 @@ extension VideoDetailViewModel {
                 let resumeTime = currentPlaybackResumeTime()
                 let shouldResumePlayback = preservedPlaybackIntent ?? currentPlaybackIntent()
                 let playbackRate = stablePlayerViewModel?.playbackRate ?? .x10
-                let fromHost = PlayerPerformanceCopyTextFormatter.redactedURLHost(from: failedVariant.videoURL?.absoluteString ?? "") ?? "-"
+                let fromHost = provenDirectURL.map { SharedAudioProbeTransportTrace.hostKind($0.host) }
+                    ?? PlayerPerformanceCopyTextFormatter.redactedURLHost(from: failedVariant.videoURL?.absoluteString ?? "") ?? "-"
                 let toHost = PlayerPerformanceCopyTextFormatter.redactedURLHost(from: alternateVariant.videoURL?.absoluteString ?? "") ?? "-"
                 recordPlaybackRecoveryStage(
                     "sameRepRouteRetry", status: "done", attempt: playbackRecoveryAttemptCount,
                     failedVariant: failedVariant, reason: reason,
                     extraParts: [
                         "source=\(source.rawValue)",
+                        "videoOnlyProof=\(provenDirectURL != nil)",
                         "fromHost=\(diagnosticToken(fromHost))",
                         "toHost=\(diagnosticToken(toHost))",
                         "resume=\(String(format: "%.2fs", resumeTime))",

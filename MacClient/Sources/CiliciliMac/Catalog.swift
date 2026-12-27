@@ -937,8 +937,9 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         return compatible
     }
 
-    /// Called only by the media owner after the single fresh same-spec attempt is exhausted.
-    /// No network, no second PlayURL refresh, and no changes to the active video representation.
+    /// Pure planning can also prepare a compatible prefix while an owned fresh
+    /// same-spec attempt is pending. Only the exhaustion-gated media owner may
+    /// commit this plan. No network, PlayURL refresh, or active video mutation here.
     func compatibilityAudioRecoveryPlan(movie:Movie,cid:Int,original:MacDeclaredPlaybackPlan,
         excludedAudioURLs:Set<URL>,cdnConfiguration:MacAudioRecoveryCDNConfiguration)->MacDeclaredPlaybackPlan? {
         guard (!original.usesAudioCompatibilityFallback || original.audioContinuitySettings != nil),isCurrentSelection(original),let source=original.manualManifest,

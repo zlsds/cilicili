@@ -1,5 +1,25 @@
 import Foundation
 
+/// Exact attempt-local proof of a video-only native open failure. A general
+/// load command failure or a combined A/V open is not proof against a video URL.
+nonisolated struct MPVDirectVideoOpenReceipt: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
+    enum Attempt: Sendable, Equatable { case mobile(Int), desktop(UUID) }
+    let exactURL: URL
+    let attempt: Attempt
+    let playlistEntryID: Int64
+    var description: String { "MPVDirectVideoOpenReceipt(redacted)" }
+    var debugDescription: String { description }
+
+    static func make(candidate: URL?, attempt: Attempt, expectedEntryID: Int64?, activeEntryID: Int64?,
+        endingEntryID: Int64, errorCode: Int32, fileLoaded: Bool, externalAttachPending: Bool) -> Self? {
+        guard errorCode == MPVEndFileErrorCode.loadingFailed, !fileLoaded, !externalAttachPending,
+              let candidate, BiliDeclaredMediaPolicy.acceptsRelay(candidate),
+              endingEntryID > 0, expectedEntryID == endingEntryID, activeEntryID == endingEntryID
+        else { return nil }
+        return .init(exactURL: candidate, attempt: attempt, playlistEntryID: endingEntryID)
+    }
+}
+
 nonisolated enum MPVEndFileErrorCode {
     static let nomem: Int32 = -2
     static let loadingFailed: Int32 = -13

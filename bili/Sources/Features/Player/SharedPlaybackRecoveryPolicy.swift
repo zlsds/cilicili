@@ -138,8 +138,15 @@ nonisolated struct MPVChainFailedVideoURLMemory: Equatable, Sendable {
 }
 
 nonisolated enum SameRepresentationRouteCandidateSelector {
+    static func declaresExactVideoURL(_ url: URL, stream: DASHStream?) -> Bool {
+        guard let stream, DASHAudioRecovery.accepts(url) else { return false }
+        return ([URL(string: stream.baseURL)].compactMap { $0 } + stream.backupPlayURLs)
+            .contains { $0.absoluteString == url.absoluteString }
+    }
+
     static func selectAlternateVariant(
         for failedVariant: PlayVariant,
+        confirmedFailedDirectURL: URL? = nil,
         usesAutomaticCDNSelection: Bool,
         excludedURLs: Set<URL> = [],
         rankCandidates: ([URL]) -> [URL] = { $0 }
@@ -147,8 +154,10 @@ nonisolated enum SameRepresentationRouteCandidateSelector {
         guard usesAutomaticCDNSelection,
               !failedVariant.isProgressiveFastStart,
               let videoStream = failedVariant.videoStream,
-              let failedURL = failedVariant.videoURL
+              let failedURL = confirmedFailedDirectURL ?? failedVariant.videoURL
         else { return nil }
+        if let confirmedFailedDirectURL,
+           !declaresExactVideoURL(confirmedFailedDirectURL, stream: videoStream) { return nil }
 
         let declared = ([URL(string: videoStream.baseURL)].compactMap { $0 } + videoStream.backupPlayURLs)
             .removingDuplicates()

@@ -43,6 +43,8 @@ extension MacDeclaredPlaybackPlan {
 /// One speculative same-spec request is the existing recovery request, not a
 /// new budget. Transfer keeps its owner valid while the old handle is retired.
 nonisolated struct MacEarlyAudioRefreshOwnership {
+    // One in-memory preparation slot, keyed by the exact owner and phase.
+    enum PreparedOwner: Equatable,Sendable {case fresh(UUID),compatibility(UUID)}
     private enum Phase { case idle, reserved(token:UUID,attempt:UUID), transferred(UUID), spent }
     private var phase:Phase = .idle
     func canStartOrConsume(attempt:UUID)->Bool { switch phase {case .idle:return true;case .reserved(_,let native):return native==attempt;default:return false} }
@@ -64,7 +66,8 @@ nonisolated struct MacEarlyAudioRefreshOwnership {
         guard let verified else{return false}
         return !previous.contains(verified) && admitted.contains(verified) && DASHAudioRecovery.accepts(verified)
     }
-    static func matchesPreparedPlan(_ prepared:MacDeclaredPlaybackPlan,_ next:MacDeclaredPlaybackPlan)->Bool {
+    static func matchesPreparedPlan(_ prepared:MacDeclaredPlaybackPlan,_ next:MacDeclaredPlaybackPlan,
+        compatibility:Bool=false)->Bool {
         prepared.variant==next.variant && prepared.scope==next.scope
             && prepared.credentialVersion==next.credentialVersion && prepared.accountMID==next.accountMID
             && prepared.networkSelection==next.networkSelection && prepared.streamSource==next.streamSource
@@ -76,7 +79,9 @@ nonisolated struct MacEarlyAudioRefreshOwnership {
             && prepared.manualManifest?.cid==next.manualManifest?.cid
             && prepared.manualManifest?.expiresAt==next.manualManifest?.expiresAt
             && next.manualManifest.map{PlayURLMediaExpiration.isReusable(expirationDate:$0.expiresAt)}==true
-            && !next.usesAudioCompatibilityFallback
+            && prepared.audioCompatibilityFallbackStreamIDs==next.audioCompatibilityFallbackStreamIDs
+            && prepared.audioContinuitySettings==next.audioContinuitySettings
+            && prepared.usesAudioCompatibilityFallback==compatibility && next.usesAudioCompatibilityFallback==compatibility
     }
 }
 
@@ -113,6 +118,15 @@ nonisolated enum MacAudioRefreshRecoveryBudget {
 /// One alternate spec only, after the authoritative fresh same-spec plan has
 /// exhausted all admitted signed URLs. Unattempted/ambiguous URLs never count.
 nonisolated enum MacAudioCompatibilityRecoveryBudget {
+    /// Planning/probing only. The real commit continues to use allows() plus
+    /// the current native receipt's confirmed exhaustion. No early abort.
+    static func allowsPreparation(firstExhausted:Bool,freshAttempts:Int,compatibilityAttempts:Int,spent:Bool,
+        receipt:SharedAudioAttemptReceipt?,stream:DASHStream?,pendingURL:URL?)->Bool {
+        guard firstExhausted,freshAttempts==1,compatibilityAttempts==0,!spent,
+            let receipt,let pendingURL,receipt.unconfirmedProbeURLs==[pendingURL],
+            receipt.qualifiesEarlySameSpecRefresh(stream:stream) else{return false}
+        return true
+    }
     static func allows(freshAttempts:Int,compatibilityAttempts:Int,current:Bool,automatic:Bool,
         networkUnavailable:Bool,runnable:[URL],attemptedFailures:Set<URL>,knownFailed:[URL])->Bool {
         freshAttempts==1 && compatibilityAttempts==0 && current && automatic && !networkUnavailable

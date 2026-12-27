@@ -128,12 +128,14 @@ nonisolated enum MacMPVRecoveryPolicy {
 
     static func selectSameRepresentationAlternate(
         for variant: PlayVariant,
+        confirmedFailedDirectURL: URL? = nil,
         usesAutomaticCDNSelection: Bool,
         excludedURLs: Set<URL>,
         healthSummary: (String?) -> PlaybackCDNRouteHealthSummary
     ) -> PlayVariant? {
         SameRepresentationRouteCandidateSelector.selectAlternateVariant(
             for: variant,
+            confirmedFailedDirectURL: confirmedFailedDirectURL,
             usesAutomaticCDNSelection: usesAutomaticCDNSelection,
             excludedURLs: excludedURLs,
             rankCandidates: { candidates in
@@ -256,6 +258,8 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
     private var startupVideoQualification=StartupDrawableQualification()
     private var observesStartupVideo=false
     private var startupFileLoaded=false
+    private var directVideoOnlyOpenCandidate:URL?
+    private var directVideoOnlyOpenEntryID:Int64?
     private var drawableSize: CGSize?
     private var lastResizeSize = CGSize.zero
     private var resizeWork: DispatchWorkItem?
@@ -313,7 +317,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             queue.async{orphan.dispose()}
         }
     }
-    func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, deferredInitialPrimary:URL? = nil, backupProbeLease lease:MPVAudioStartupPrecheck.BackupProbeLease? = nil, outerAudioBudgetSeconds:TimeInterval = 6.7, declaredAudio:[URL] = [], audioAttemptReceipt:SharedAudioAttemptReceipt?=nil, allowsRetainedCompatibility:Bool=false, resumeTime:Double=0, paused:Bool=false, restoreControls:(rate:Double,volume:Double)?=nil, forceHardwareDecode:Bool=true, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, drawableSize:CGSize?, generation:UUID, observeStartupVideo:Bool=false, onStartupTiming:StartupTimingObserver?=nil, onAudioEvidence:AudioEvidenceObserver?=nil, callback:@escaping Handler){
+    func start(url:URL, audioURL:URL? = nil, fallbackAudio:[URL]? = nil, deferredInitialPrimary:URL? = nil, backupProbeLease lease:MPVAudioStartupPrecheck.BackupProbeLease? = nil, outerAudioBudgetSeconds:TimeInterval = 6.7, declaredAudio:[URL] = [], audioAttemptReceipt:SharedAudioAttemptReceipt?=nil, allowsRetainedCompatibility:Bool=false, directVideoEvidenceEligible:Bool=false, resumeTime:Double=0, paused:Bool=false, restoreControls:(rate:Double,volume:Double)?=nil, forceHardwareDecode:Bool=true, relay:MPVStableVideoRangeRelay?=nil, layer:CAMetalLayer, drawableSize:CGSize?, generation:UUID, observeStartupVideo:Bool=false, onStartupTiming:StartupTimingObserver?=nil, onAudioEvidence:AudioEvidenceObserver?=nil, callback:@escaping Handler){
         let box=SurfaceBox(layer)
         queue.async {[self,box] in
             var timing=onStartupTiming.map{_ in StartupTiming(queueEnteredAt:CACurrentMediaTime())}
@@ -434,6 +438,12 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             if audioStartup.active{emitAudioEvidence(.loadfileSubmitted,raw:nil,rc:rc)}
             if audioStartup.active,!audioStartup.initialPending,audioStartup.expectedURL != nil{emitAudioEvidence(.syncLoadSubmitted,raw:audioStartup.expectedURL,id:1,rc:rc)}
             guard rc>=0 else {fail(rc);return}
+            // The empty audio-files property was already successfully applied.
+            // Confirm the exact native playlist entry at START_FILE, not an
+            // async submission/option failure or a local relay URL.
+            if directVideoEvidenceEligible,hasDeferredPrimary,!isLocal,relay==nil {
+                directVideoOnlyOpenCandidate=url
+            }
             audioStartup.markInitialLoadSubmitted()
             let deadline=DispatchWorkItem{[weak self] in
                 guard let self,self.generation == generation,self.loadDeadline != nil else{return}
@@ -622,17 +632,25 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             destroy();callback(p && pos.isFinite ? pos:nil,d && duration.isFinite ? duration:nil,pausedValue)
         }
     }
-    private func fail(_ code:Int32,message:String=""){
+    private func fail(_ code:Int32,message:String="",videoReceipt:MPVDirectVideoOpenReceipt?=nil){
         // A parked handle belongs to the outstanding compatibility owner.
         // If its video dies, reattach declines and the owner rebuilds once.
         if retainedAudioToken != nil {destroy();return}
         let resolvedMessage = message.isEmpty ? (mpv_error_string(code).map{String(cString:$0)} ?? "libmpv error (\(code))") : message
-        let reason = MacMPVRecoveryPolicy.classifyFailure(
+        var reason = MacMPVRecoveryPolicy.classifyFailure(
             code:code,
             message:resolvedMessage,
             hasFileLoaded:startupFileLoaded,
             didReportFirstFrame:reportedAdvancing)
+        if let generation,let videoReceipt,videoReceipt.attempt == .desktop(generation),
+           !startupFileLoaded,!reportedAdvancing {
+            reason.directVideoOpenReceipt=videoReceipt
+        }
         if let generation,let handler{handler(generation,.failed(code,reason))};destroy()
+    }
+    private func int64Property(_ h:OpaquePointer,_ name:String)->Int64? {
+        var value:Int64=0
+        return mpv_get_property(h,name,MPV_FORMAT_INT64,&value)>=0 ? value:nil
     }
     private func stringProperty(_ h:OpaquePointer,_ name:String)->String?{guard let p=mpv_get_property_string(h,name) else{return nil};defer{mpv_free(p)};return String(cString:p)}
     private func host(_ raw:String?)->String?{raw.flatMap{URL(string:$0)?.host?.lowercased()}}
@@ -741,6 +759,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             noteAudioFailure(failed,reason:failure);reason=failure
         default: return
         }
+        directVideoOnlyOpenCandidate=nil;directVideoOnlyOpenEntryID=nil
         audioStartup.promote(backupProbeLease?.verifiedBackupIfCurrent())
         var candidates=audioStartup.remaining, nextID=audioStartup.nextCommandID
         let attachment=MPVSharedCommands.attachNextAudio(h,candidates:&candidates,nextID:&nextID,onSubmit:{url,id,rc in self.emitAudioEvidence(.attachSubmitted,raw:url,id:id,rc:rc)},onSubmitFailure:{url,rc in noteAudioFailure(url,reason:"err=\(rc)")})
@@ -819,7 +838,15 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                     checkAudio(h);if handle==nil{return}
                     if audioStartup.active{scheduleAudioCheck()}
                 }
+            }else if event.event_id==MPV_EVENT_START_FILE{
+                let entry=event.data?.assumingMemoryBound(to:mpv_event_start_file.self).pointee.playlist_entry_id ?? 0
+                if directVideoOnlyOpenCandidate != nil,entry>0,int64Property(h,"playlist-count")==1,
+                   int64Property(h,"playlist/0/id")==entry,
+                   directVideoOnlyOpenEntryID==nil || directVideoOnlyOpenEntryID==entry {
+                    directVideoOnlyOpenEntryID=entry
+                }else{directVideoOnlyOpenCandidate=nil;directVideoOnlyOpenEntryID=nil}
             }else if event.event_id==MPV_EVENT_FILE_LOADED{
+                directVideoOnlyOpenCandidate=nil;directVideoOnlyOpenEntryID=nil
                 startupFileLoaded=true
                 if audioStartup.active{emitAudioEvidence(.fileLoaded,raw:audioStartup.expectedURL)}
                 if let generation,let handler{handler(generation,.loaded)}
@@ -900,8 +927,14 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             }else if event.event_id==MPV_EVENT_END_FILE{
                 let e=event.data?.assumingMemoryBound(to:mpv_event_end_file.self).pointee
                 if let e,e.reason==MPV_END_FILE_REASON_ERROR{
+                    let receipt=generation.flatMap { owner in
+                        MPVDirectVideoOpenReceipt.make(candidate:directVideoOnlyOpenCandidate,
+                            attempt:.desktop(owner),expectedEntryID:directVideoOnlyOpenEntryID,
+                            activeEntryID:directVideoOnlyOpenEntryID,endingEntryID:e.playlist_entry_id,
+                            errorCode:e.error,fileLoaded:startupFileLoaded,externalAttachPending:audioStartup.pendingCommand != nil)
+                    }
                     let message = mpv_error_string(e.error).map{String(cString:$0)} ?? "libmpv error (\(e.error))"
-                    fail(e.error,message:message);return
+                    fail(e.error,message:message,videoReceipt:receipt);return
                 }
                 if audioStartup.active{finishAudioExhausted(reason:"endBeforeAudioReady");return}
                 if let generation,let handler{handler(generation,.closed)};destroy();return
@@ -924,6 +957,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
         loadDeadline?.cancel();loadDeadline=nil;audioTimer?.cancel();audioTimer=nil
         if let handle,let pendingAudio=audioStartup.pendingCommand{mpv_abort_async_command(handle,pendingAudio)}
         backupProbeLease?.dispose();backupProbeLease=nil
+        directVideoOnlyOpenCandidate=nil;directVideoOnlyOpenEntryID=nil
         generation=nil;handler=nil;audioEvidenceObserver=nil;audioEvidenceCandidates=[];audioEvidenceRound=0;audioEvidenceStart=nil;audioEvidenceCommand=nil;retainedAudioToken=nil;allowsRetainedCompatibility=false;audioStartup.reset();sawRestart=false;reportedAdvancing=false;observesStartupVideo=false;startupFileLoaded=false;startupVideoQualification=StartupDrawableQualification();pausedIntent=false;completionDelivered=false;failureURLs=[]
         if let h=handle{
             mpv_set_wakeup_callback(h,nil,nil)

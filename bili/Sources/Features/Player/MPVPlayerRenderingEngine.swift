@@ -1213,7 +1213,7 @@ nonisolated private enum MPVRuntimeEvent: Sendable {
     case videoReconfig
     case playbackRestart(UInt64)
     case endFileEOF
-    case endFileError(code: Int32, message: String)
+    case endFileError(code: Int32, message: String, videoReceipt: MPVDirectVideoOpenReceipt?)
     case loadCommandResult(code: Int32, message: String, submittedAt: CFTimeInterval)
     case timePos(Double, UInt64)
     // No media-time payload: the receiver takes a current-generation native cache snapshot.
@@ -1231,6 +1231,7 @@ nonisolated private enum MPVRuntimeEvent: Sendable {
 
 nonisolated private struct MPVLoadRequest: Sendable {
     let primaryURL: String
+    let directVideoOpenCandidate: URL?
     let audioFiles: [String]
     let fallbackAudio: [String]?
     let deferredInitialPrimary: String?
@@ -1337,6 +1338,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
         private var currentGeneration: Int = 0
         private var fileLoadedGeneration: Int?
         private var playlistLoadEpoch = MPVPlaylistLoadEpochState()
+        private var directVideoOnlyOpenCandidate: URL?
         // Demuxer range-map reads are demand-driven; property changes merely
         // mark dirty. Coalesce frequent consumers, with a forced load/restart refresh.
         private var lastCacheObservationAt: CFTimeInterval = -.infinity
@@ -1711,6 +1713,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 self.audioRecoveryScope = verifiesExternalAudio ? request.audioRecoveryScope : nil
                 self.exhaustedAudioRecovery = false
                 self.recoveryHeaders = request.recoveryHeaders
+                self.directVideoOnlyOpenCandidate = nil
                 self.playlistLoadEpoch.beginLoad(
                     generation: request.generation,
                     expectedPath: request.primaryURL,
@@ -1735,7 +1738,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     Self.setPropertyString(handle, "user-agent", userAgent)
                 }
                 Self.setStringArray(handle, name: "http-header-fields", values: request.headers.headerFields)
-                Self.setStringArray(handle, name: "audio-files", values: hasDeferredPrimary ? [] : request.audioFiles)
+                let audioFilesStatus = Self.setStringArray(handle, name: "audio-files", values: hasDeferredPrimary ? [] : request.audioFiles)
 
                 let startValue: String
                 if let benchStart = self.autoBenchConfig?.startSeconds {
@@ -1768,9 +1771,12 @@ nonisolated private struct MPVLoadRequest: Sendable {
                     self.audioStartup.markInitialLoadSubmitted()
                     let count = Self.int64Property(handle, "playlist-count")
                     let firstEntryID = count == 1 ? Self.int64Property(handle, "playlist/0/id") : nil
-                    _ = self.playlistLoadEpoch.confirmExpectedEntryID(
+                    let entryConfirmed = self.playlistLoadEpoch.confirmExpectedEntryID(
                         playlistCount: count,
                         firstEntryID: firstEntryID)
+                    if entryConfirmed, hasDeferredPrimary, audioFilesStatus >= 0, request.isVideoEnabled {
+                        self.directVideoOnlyOpenCandidate = request.directVideoOpenCandidate
+                    }
                 } else {
                     self.fileLoadedGeneration = nil
                     self.audioStartupTrace = nil
@@ -2042,6 +2048,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 self.isShutDown = true
                 self.fileLoadedGeneration = nil
                 self.playlistLoadEpoch = MPVPlaylistLoadEpochState()
+                self.directVideoOnlyOpenCandidate = nil
                 self.cacheObservationWorkItem?.cancel()
                 self.cacheObservationWorkItem = nil
                 self.cancelAutoBench()
@@ -2441,6 +2448,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 }
                 recoveryHeaders = nil
             }
+            directVideoOnlyOpenCandidate = nil // No video-only proof once an audio attach may be submitted.
             var diagnosticSubmitFailures:[String]=[]
             audioStartup.promote(backupProbeLease?.verifiedBackupIfCurrent())
             var candidates=audioStartup.remaining,nextID=audioStartup.nextCommandID
@@ -2557,6 +2565,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         }
                     }
                 case MPV_EVENT_FILE_LOADED:
+                    directVideoOnlyOpenCandidate = nil
                     // Native identity gate applies strictly to cache mapping; never suppress
                     // normal playback `.fileLoaded`, property seeding, or audio recovery.
                     let observedPath = Self.stringProperty(handle, "path")
@@ -2678,6 +2687,16 @@ nonisolated private struct MPVLoadRequest: Sendable {
                 case MPV_EVENT_END_FILE:
                     let endFile = event.data?.assumingMemoryBound(to: mpv_event_end_file.self).pointee
                     let entryID = endFile?.playlist_entry_id ?? 0
+                    let videoReceipt = endFile.flatMap { end -> MPVDirectVideoOpenReceipt? in
+                        guard end.reason == MPV_END_FILE_REASON_ERROR,
+                              playlistLoadEpoch.currentGeneration == currentGeneration else { return nil }
+                        return MPVDirectVideoOpenReceipt.make(candidate: directVideoOnlyOpenCandidate,
+                            attempt: .mobile(currentGeneration), expectedEntryID: playlistLoadEpoch.expectedEntryID,
+                            activeEntryID: playlistLoadEpoch.activeEntryID, endingEntryID: entryID,
+                            errorCode: end.error, fileLoaded: fileLoadedGeneration == currentGeneration,
+                            externalAttachPending: audioStartup.pendingCommand != nil)
+                    }
+                    if playlistLoadEpoch.expectedEntryID == entryID { directVideoOnlyOpenCandidate = nil }
                     // Gate cache invalidation by exact entry ID, while preserving 1088's
                     // normal `.endFileEOF` / `.endFileError` delivery without swallowing events.
                     if playlistLoadEpoch.handleEndFile(playlistEntryID: entryID) {
@@ -2692,7 +2711,7 @@ nonisolated private struct MPVLoadRequest: Sendable {
                         case MPV_END_FILE_REASON_EOF:
                             batch.append(.endFileEOF)
                         case MPV_END_FILE_REASON_ERROR:
-                            batch.append(.endFileError(code: endFile.error, message: Self.errorString(endFile.error)))
+                            batch.append(.endFileError(code: endFile.error, message: Self.errorString(endFile.error), videoReceipt: videoReceipt))
                         default:
                             break
                         }
@@ -4288,6 +4307,13 @@ nonisolated struct MPVStartupMilestones {
                 .init(generation:generation,seekEpoch:currentSeekFenceGeneration))
             let request = MPVLoadRequest(
                 primaryURL: resolvedPrimaryURLString,
+                directVideoOpenCandidate: attemptedDirectVideoURL.flatMap { candidate in
+                    guard source.usesAutomaticCDNSelection, !source.isLiveStream, !isAudioOnly,
+                          candidate.absoluteString == resolvedPrimaryURLString,
+                          SameRepresentationRouteCandidateSelector.declaresExactVideoURL(candidate, stream: source.videoStream)
+                    else { return nil }
+                    return candidate
+                },
                 audioFiles: resolvedAudioFiles,
                 fallbackAudio: fallbackAudioURLStrings,
                 deferredInitialPrimary: deferredInitialPrimary,
@@ -5117,7 +5143,7 @@ nonisolated struct MPVStartupMilestones {
                     startupMilestones?.record(.loadCommandAccepted, at: submittedAt)
                 }
 
-            case let .endFileError(code, message):
+            case let .endFileError(code, message, videoReceipt):
                 invalidateTapMeasurement(reason: "endFileError")
                 hasFailedCurrentMedia = true
                 isWaitingForExternalAudio = false
@@ -5127,11 +5153,15 @@ nonisolated struct MPVStartupMilestones {
                 wantsPlayback = false
                 cancelPresentationWindow()
                 let redactedMessage = PlayerPerformanceCopyTextFormatter.redactedDiagnosticText(message)
-                let classifiedReason = Self.classifyEndFileError(
+                var classifiedReason = Self.classifyEndFileError(
                     code: code,
                     message: redactedMessage,
                     hasFileLoaded: hasFileLoaded,
                     didReportFirstFrame: didReportFirstFrame)
+                if let videoReceipt, videoReceipt.attempt == .mobile(generation), !hasFileLoaded, !didReportFirstFrame,
+                   videoReceipt.exactURL.absoluteString == attemptedDirectVideoURL?.absoluteString {
+                    classifiedReason.directVideoOpenReceipt = videoReceipt
+                }
                 lastErrorMessage = redactedMessage
                 lastPlaybackFailureReason = classifiedReason
                 if !hasFileLoaded, let attemptedDirectVideoURL {
@@ -5141,7 +5171,7 @@ nonisolated struct MPVStartupMilestones {
                     outcome: .failed,
                     at: CACurrentMediaTime(),
                     sawPlaybackRestart: hasObservedPlaybackRestart,
-                    failureType: "endFileError(\(code),\(classifiedReason.category.rawValue))",
+                    failureType: "endFileError(\(code),\(classifiedReason.category.rawValue),videoOnlyProof=\(classifiedReason.directVideoOpenReceipt != nil))",
                     recoveryAction: "none")
                 Self.logger.error("mpv playback error code=\(code, privacy: .public) category=\(classifiedReason.category.rawValue, privacy: .public) error=\(redactedMessage, privacy: .public)")
                 publishPlaybackState(.failed(redactedMessage))
