@@ -75,6 +75,45 @@ nonisolated enum MacStartupMetadataExperiment {
     }
 }
 
+/// Demand detail observations use the actual single request; no new
+/// network request, owner, or cooldown bypass. Actual resume already has
+/// macDetailRequestStartedMs in the startup tap ledger.
+nonisolated enum MacDemandDetailPhase:String,CaseIterable,Sendable {
+    case taskEntered="macDetailTaskEnteredMs"
+    case requestBuilt="macDetailRequestBuiltMs"
+    case riskEpochSynced="macDetailRiskEpochSyncedMs"
+    case cooldownReturned="macDetailCooldownReturnedMs"
+}
+typealias MacDemandDetailObserver = @MainActor @Sendable (MacDemandDetailPhase,Double)->Void
+
+#if DEBUG
+/// One bounded diagnostic stream per visible-feed generation. Deduplication
+/// prevents repeated geometry updates or repeated identical skips flooding logs.
+nonisolated enum MacViewportStartupDecision:String,Hashable,Sendable {
+    case appInactive,detailOpenOrLoading,hoverOwns,environmentBlocked
+    case readyCoverageFull,fastScroll,noVisibleCandidate,readyOrBudgetBlocked
+    case dwellScheduled,dwellElapsed,admitted,joined,coalescedReady,declined,ready,notReady
+    case eligibilityLost,replaced,cancelled
+}
+nonisolated struct MacViewportStartupDiagnosticBudget {
+    private struct Key:Hashable {
+        let decision:MacViewportStartupDecision
+        let bvid:String?
+        let ticket:UUID?
+    }
+    private var generation:UUID?
+    private var seen=Set<Key>()
+    static let limit=32
+    mutating func shouldEmit(generation:UUID,currentGeneration:UUID,decision:MacViewportStartupDecision,
+        bvid:String?=nil,ticket:UUID?=nil)->Bool {
+        guard generation==currentGeneration else{return false}
+        if self.generation != generation {self.generation=generation;seen.removeAll(keepingCapacity:true)}
+        guard seen.count<Self.limit else{return false}
+        return seen.insert(.init(decision:decision,bvid:bvid,ticket:ticket)).inserted
+    }
+}
+#endif
+
 /// Native geometry adapter for passive visible candidates. Pointer hover/press
 /// are explicit input edges; the shared mobile admission budget owns dwell.
 nonisolated struct MacFeedPreloadCandidate: Equatable, Sendable {

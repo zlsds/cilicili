@@ -1183,7 +1183,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             base:URL?=nil,anonymous:Bool=false,allowGuestNav:Bool=false,emptyPayload:T?=nil,
             referer:String?=nil,userAgent:String?=nil,
             appRecommendHeaders:[String:String]=[:],extraFence:(@MainActor @Sendable ()->Bool)?=nil,
-            onRequestStarted:(@MainActor @Sendable ()->Void)?=nil) async throws -> (T,HTTPURLResponse){
+            onRequestStarted:(@MainActor @Sendable ()->Void)?=nil,
+            demandDetailObserver:MacDemandDetailObserver?=nil) async throws -> (T,HTTPURLResponse){
         let url=try BiliContentEndpoint.resolvedURL(base:base ?? apiBase,path:route,query:params)
         let appRecommendation=base==appRecommendBase && route==BiliAppRecommendRequestPolicy.path && purpose == .main
         guard url.scheme=="https",["api.bilibili.com","passport.bilibili.com"].contains(url.host ?? "") ||
@@ -1207,8 +1208,17 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             req.setValue("no-cache",forHTTPHeaderField:"Pragma")
         }
         let epoch=try context(for:auth,purpose:purpose)
+        #if DEBUG
+        demandDetailObserver?(.requestBuilt,CACurrentMediaTime())
+        #endif
         await synchronizeRiskEpoch()
+        #if DEBUG
+        demandDetailObserver?(.riskEpochSynced,CACurrentMediaTime())
+        #endif
         let fence=await risk.checkCooldownAndEpoch(for:req)
+        #if DEBUG
+        demandDetailObserver?(.cooldownReturned,CACurrentMediaTime())
+        #endif
         try validate(epoch)
         guard extraFence?() ?? true else{throw CatalogError.changedScope}
         if fence.decision.isCoolingDown{throw BiliAPIError.api(code:fence.decision.reasonCode,message:"接口冷却中，请稍后重试。")}
@@ -1743,6 +1753,16 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             thermal:env.isThermallyElevated,focusedOther:isFocusedOtherPlayback,
             pressureUntil:startupPressureUntil,lowDataMode:env.isLowDataModeEnabled)
     }
+    #if DEBUG
+    /// Observed environment at a denied scheduler decision; does not change
+    /// the existing eligibility predicate or wake/reschedule the candidate.
+    func viewportStartupEnvironmentObservation()->[String:Any] {
+        let env=PlaybackEnvironment.current
+        return ["observedNetworkClass":env.networkClass.rawValue,"observedLowPower":env.isLowPowerModeEnabled,
+            "observedThermalElevated":env.isThermallyElevated,"observedLowDataMode":env.isLowDataModeEnabled,
+            "observedPressureCooldown":startupPressureUntil.map{$0 > Date()} ?? false]
+    }
+    #endif
     func resourceMetadataCacheCounts() async -> (ready: Int, pending: Int, related: Int) {
         trimReadyStartupPackages()
         let related = await relatedBroker.readyCacheCount()
@@ -1863,7 +1883,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     private func fetchStartupData(_ movie:Movie,selectedCID:Int?,auth:BiliAccountCredentialSnapshot,
         key:StartupWarmKey,requestSource:StartupPlayURLRequestSource = .foreground,
         resolvedSearchDetails:Details?=nil,onDetailRequestStarted:(@MainActor @Sendable ()->Void)?=nil,
-        reusedDetailWorkMs:Double=0,pendingDetail:PendingStartupDetail?=nil,immediateAdmission:Bool=false) async throws -> StartupData {
+        reusedDetailWorkMs:Double=0,pendingDetail:PendingStartupDetail?=nil,immediateAdmission:Bool=false,
+        demandDetailObserver:MacDemandDetailObserver?=nil) async throws -> StartupData {
         let scope=key.scope.network
         if movie.isPGC{return try await fetchPGCStartupData(movie,selectedCID:selectedCID,auth:auth,key:key)}
         let hintedCID=SharedStartupSeedCID.requestHint(bvid:movie.bvid,seedCID:movie.startupCID,selectedCID:selectedCID)
@@ -1877,8 +1898,12 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             let fence:@MainActor @Sendable ()->Bool = {[weak self] in
                 self?.isPlayURLRequestCurrent(movie,auth:auth,key:key)==true
             }
+            #if DEBUG
+            demandDetailObserver?(.taskEntered,CACurrentMediaTime())
+            #endif
             let (details,_)=try await get(BiliContentEndpoint.detailPath,["bvid":movie.bvid],Details.self,
-                auth:auth,purpose:.playback,extraFence:fence,onRequestStarted:onDetailRequestStarted)
+                auth:auth,purpose:.playback,extraFence:fence,onRequestStarted:onDetailRequestStarted,
+                demandDetailObserver:demandDetailObserver)
             let elapsed=(CACurrentMediaTime()-detailStart)*1000
             if let pendingDetail{
                 try Task.checkCancellation()
@@ -2422,7 +2447,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     }
     func stream(_ movie:Movie,selectedCID:Int? = nil,entryIntent:PlaybackLoadEntryIntent = .newOpen,expectedAuth:BiliAccountCredentialSnapshot?=nil,startupTapIntent:StartupTapIntent?=nil,
         resolvedSearchReceipt:ResolvedSearchDetailReceipt?=nil,
-        onDetailRequestStarted:(@MainActor @Sendable ()->Void)?=nil,immediateAdmission:Bool=false) async throws->(MacDeclaredPlaybackPlan,Details,Int,StartupCacheCommit?){
+        onDetailRequestStarted:(@MainActor @Sendable ()->Void)?=nil,immediateAdmission:Bool=false,
+        demandDetailObserver:MacDemandDetailObserver?=nil) async throws->(MacDeclaredPlaybackPlan,Details,Int,StartupCacheCommit?){
         try Task.checkCancellation()
         guard Self.watchPage(movie) != nil else{throw CatalogError.rejected}
         let auth=expectedAuth ?? snapshot(),key=startupKey(movie,auth:auth)
@@ -2515,7 +2541,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             do{
                 value=try await fetchStartupData(movie,selectedCID:selectedCID,auth:auth,key:key,
                     resolvedSearchDetails:resolvedDetails ?? reclaimedDetail?.0,onDetailRequestStarted:onDetailRequestStarted,
-                    reusedDetailWorkMs:resolvedDetails == nil ? reclaimedDetail?.1 ?? 0:0,immediateAdmission:immediateAdmission)
+                    reusedDetailWorkMs:resolvedDetails == nil ? reclaimedDetail?.1 ?? 0:0,immediateAdmission:immediateAdmission,
+                    demandDetailObserver:demandDetailObserver)
                 reusedOwner=nil;predictionAtClaim=false
                 try Task.checkCancellation()
                 guard snapshot()==auth,key.scope.network.isCurrent(),startupKey(movie,auth:auth)==key else{throw CatalogError.changedScope}

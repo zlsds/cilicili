@@ -53,7 +53,7 @@ nonisolated enum MacStartupSurfaceAdmissionState:String {
 nonisolated enum MacStartupExperimentFlagSnapshot {
     enum Flag:UInt16,CaseIterable {
         case audioPrefix=0,audioOwner=1,audioNative=2,compatibleAudio=3,videoOpenRange=4,preNativeRetention=5
-        case viewport=6,immediateAdmission=7,pendingDetailReuse=8,rawDrawable=9
+        case viewport=6,immediateAdmission=7,pendingDetailReuse=8,rawDrawable=9,earlyTerminalAudioFirst=10
     }
     static func mask(_ flags:[Flag])->UInt16 {flags.reduce(0){$0 | (UInt16(1)<<$1.rawValue)}}
     static func current()->UInt16 {
@@ -67,6 +67,7 @@ nonisolated enum MacStartupExperimentFlagSnapshot {
         if MPVVideoOpenRangeHandoff.enabled{flags.append(.videoOpenRange)}
         if UserDefaults.standard.bool(forKey:"experimentalPreNativeVideoRelayRetention"){flags.append(.preNativeRetention)}
         if MacRawDrawableObservation.experimentEnabled{flags.append(.rawDrawable)}
+        if MacEarlyTerminalAudioFirstPolicy.enabled{flags.append(.earlyTerminalAudioFirst)}
 #endif
         if MacStartupMetadataExperiment.enabled(MacStartupMetadataExperiment.viewportKey){flags.append(.viewport)}
         if MacStartupMetadataExperiment.enabled(MacStartupMetadataExperiment.earlyAdmissionKey){flags.append(.immediateAdmission)}
@@ -2492,6 +2493,34 @@ nonisolated struct MacRelatedReturnStack {
     private var visibleFeedMovies:[String:Movie]=[:]
     private var visibleFeedCandidates:[String:MacFeedPreloadCandidate]=[:]
     private var feedScrollState:MacFeedPreloadScrollState = .settled
+    #if DEBUG
+    private var viewportDiagnosticBudget=MacViewportStartupDiagnosticBudget()
+    private func noteViewportStartupDecision(_ decision:MacViewportStartupDecision,generation owner:UUID,
+        movie:Movie?=nil,bvid:String?=nil,candidate:MacFeedPreloadCandidate?=nil,ticket:UUID?=nil,rank:Int?=nil,
+        extra:[String:Any]=[:],now:Double=CACurrentMediaTime()){
+        let target=movie?.bvid ?? bvid
+        guard viewportDiagnosticBudget.shouldEmit(generation:owner,currentGeneration:visibleFeedGeneration,
+            decision:decision,bvid:target,ticket:ticket) else{return}
+        let lane:String=switch section{case .recommend:"home";case .popular:"popular";case .dynamic:"dynamic";default:"other"}
+        var fields:[String:Any]=["event":"preloadViewportDecisionV1","decision":decision.rawValue,
+            "feedGeneration":owner.uuidString,"source":"viewport","feedLane":lane]
+        if let target{fields["bvid"]=target}
+        if let movie{fields["hasDeclaredCID"]=(movie.startupCID ?? 0)>0}
+        if let candidate {
+            if candidate.visibleRatio.isFinite{fields["visibleRatio"]=candidate.visibleRatio}
+            let dwell=(now-candidate.firstVisibleAt)*1000
+            if dwell.isFinite,dwell>=0{fields["continuousDwellMs"]=dwell}
+        }
+        if let ticket{fields["ticketID"]=ticket.uuidString}
+        if let rank{fields["eligibleRank"]=rank}
+        if decision == .environmentBlocked {
+            fields.merge(catalog.viewportStartupEnvironmentObservation()){left,_ in left}
+            fields["observedPlaybackBandwidthConstrained"]=playbackDiagnostics.pausedForCache
+        }
+        for (key,value) in extra{fields[key]=value}
+        MacPlaybackDiagLogger.write(fields)
+    }
+    #endif
     func prepareCardStartup(_ movie:Movie,intent:PlaybackEntryIntent){
         // During current-source startup the active playback owns resources.
         guard intent.isSpeculative,NSApp.isActive,!loadingPlayback,current?.bvid != movie.bvid,
@@ -2600,7 +2629,15 @@ nonisolated struct MacRelatedReturnStack {
     private func scheduleVisibleTop1Preload(){
         guard NSApp.isActive,current==nil,fileTitle==nil,!loadingPlayback,startupHoverID==nil,
             catalog.allowsOrdinaryStartupSpeculation(activePlaybackBandwidthConstrained:playbackDiagnostics.pausedForCache,
-                isFocusedOtherPlayback:false) else{cancelVisibleTop1Preload();return}
+                isFocusedOtherPlayback:false) else{
+            #if DEBUG
+            let reason:MacViewportStartupDecision = !NSApp.isActive ? .appInactive:
+                (current != nil || fileTitle != nil || loadingPlayback) ? .detailOpenOrLoading:
+                startupHoverID != nil ? .hoverOwns:.environmentBlocked
+            noteViewportStartupDecision(reason,generation:visibleFeedGeneration)
+            #endif
+            cancelVisibleTop1Preload();return
+        }
         let now=CACurrentMediaTime()
         let scroll=(now-feedScrollState.lastChangedAt)>0.25 ? MacFeedPreloadScrollState.settled : feedScrollState
         let candidates=Array(visibleFeedCandidates.values)
@@ -2620,22 +2657,52 @@ nonisolated struct MacRelatedReturnStack {
             // because completion invokes this scheduler again. An opened item
             // leaves the prediction lane; other visible candidates then qualify.
             guard coverage.predictions.intersection(visible).count<StartupReadyRetentionClass.predictionCapacity
-            else{cancelVisibleTop1Preload();return}
+            else{
+                #if DEBUG
+                noteViewportStartupDecision(.readyCoverageFull,generation:visibleFeedGeneration)
+                #endif
+                cancelVisibleTop1Preload();return
+            }
             ranked=MacFeedPreloadRanker.eligibleTopTwo(candidates:candidates,scrollState:scroll,now:now){
                 !coverage.ready.contains($0) && stableVisiblePreloadBudget.canRecord($0,now:now) && visibleFeedMovies[$0] != nil
             }
         }else{
             guard let first=MacFeedPreloadRanker.selectTop1(candidates:candidates,scrollState:scroll,minimumDwellSeconds:0,now:now)
-            else{cancelVisibleTop1Preload();return}
+            else{
+                #if DEBUG
+                noteViewportStartupDecision(abs(scroll.velocityPointsPerSecond)>MacFeedPreloadRanker.maximumScrollVelocityPointsPerSecond
+                    ? .fastScroll:.noVisibleCandidate,generation:visibleFeedGeneration)
+                #endif
+                cancelVisibleTop1Preload();return
+            }
             let second=MacFeedPreloadRanker.selectTop1(candidates:candidates.filter{$0.bvid != first.bvid},scrollState:scroll,minimumDwellSeconds:0,now:now)
             ranked=StableVisiblePreloadWindow.topTwo([first.bvid]+[second?.bvid].compactMap{$0})
         }
         guard let bvid=ranked.first(where:{stableVisiblePreloadBudget.canRecord($0)}),let movie=visibleFeedMovies[bvid],
-              let initialCandidate=visibleFeedCandidates[bvid] else{cancelVisibleTop1Preload();return}
+              let initialCandidate=visibleFeedCandidates[bvid] else{
+            #if DEBUG
+            let reason:MacViewportStartupDecision = abs(scroll.velocityPointsPerSecond)>MacFeedPreloadRanker.maximumScrollVelocityPointsPerSecond
+                ? .fastScroll : candidates.contains(where:{$0.visibleRatio>=MacFeedPreloadRanker.minimumVisibleRatio})
+                ? .readyOrBudgetBlocked:.noVisibleCandidate
+            noteViewportStartupDecision(reason,generation:visibleFeedGeneration)
+            #endif
+            cancelVisibleTop1Preload();return
+        }
         let delay=eligibleDwell ? MacFeedPreloadRanker.remainingDwellNanoseconds(firstVisibleAt:initialCandidate.firstVisibleAt,now:now)
             : StableVisiblePreloadBudget.dwellNanoseconds
         let identity=catalog.startupSpeculationIdentity(movie),owner=visibleFeedGeneration
+        #if DEBUG
+        let priorTicket=visiblePreloadSelection.active
+        #endif
         guard let ticket=visiblePreloadSelection.select(identity) else{return}
+        #if DEBUG
+        if let priorTicket {
+            noteViewportStartupDecision(.replaced,generation:owner,movie:visibleFeedMovies[priorTicket.key.bvid],bvid:priorTicket.key.bvid,
+                candidate:visibleFeedCandidates[priorTicket.key.bvid],ticket:priorTicket.id)
+        }
+        noteViewportStartupDecision(.dwellScheduled,generation:owner,movie:movie,candidate:initialCandidate,
+            ticket:ticket.id,rank:ranked.firstIndex(of:bvid).map{$0+1},extra:["remainingDwellMs":Double(delay)/1_000_000],now:now)
+        #endif
         visiblePreloadTask?.cancel()
         visiblePreloadTask=Task(priority:.utility){[weak self] in
             if delay>0 {do{try await Task.sleep(nanoseconds:delay)}catch{return}}
@@ -2655,17 +2722,46 @@ nonisolated struct MacRelatedReturnStack {
                 (now-self.feedScrollState.lastChangedAt)>0.25 || abs(self.feedScrollState.velocityPointsPerSecond)<=MacFeedPreloadRanker.maximumScrollVelocityPointsPerSecond,
                 let liveMovie=self.visibleFeedMovies[movie.bvid],self.catalog.startupSpeculationIdentity(liveMovie)==identity,
                 self.catalog.allowsOrdinaryStartupSpeculation(activePlaybackBandwidthConstrained:self.playbackDiagnostics.pausedForCache,
-                    isFocusedOtherPlayback:false),self.stableVisiblePreloadBudget.canRecord(movie.bvid) else{return}
-            if eligibleDwell,self.catalog.visibleStartupCoverage().ready.contains(liveMovie.bvid){advance=true;return}
+                    isFocusedOtherPlayback:false),self.stableVisiblePreloadBudget.canRecord(movie.bvid) else{
+                #if DEBUG
+                if self.visiblePreloadSelection.owns(ticket){
+                    self.noteViewportStartupDecision(.eligibilityLost,generation:owner,movie:movie,
+                        candidate:self.visibleFeedCandidates[movie.bvid],ticket:ticket.id,now:now)
+                }
+                #endif
+                return
+            }
+            #if DEBUG
+            self.noteViewportStartupDecision(.dwellElapsed,generation:owner,movie:liveMovie,candidate:candidate,ticket:ticket.id,now:now)
+            #endif
+            if eligibleDwell,self.catalog.visibleStartupCoverage().ready.contains(liveMovie.bvid){
+                #if DEBUG
+                self.noteViewportStartupDecision(.coalescedReady,generation:owner,movie:liveMovie,candidate:candidate,ticket:ticket.id,now:now)
+                #endif
+                advance=true;return
+            }
             let outcome=self.catalog.prewarmStartup(liveMovie,intent:.visibleCandidate,
                 activePlaybackBandwidthConstrained:self.playbackDiagnostics.pausedForCache,isFocusedOtherPlayback:false,source:"viewport",sequential:true)
             self.stableVisiblePreloadBudget.recordAdmission(outcome,for:movie.bvid)
+            #if DEBUG
+            let decision:MacViewportStartupDecision = switch outcome {
+            case .admitted:.admitted
+            case .joined:.joined
+            case .ready:.coalescedReady
+            case .declined:.declined
+            }
+            self.noteViewportStartupDecision(decision,generation:owner,movie:liveMovie,candidate:candidate,ticket:ticket.id)
+            #endif
             if outcome == .declined {advance=true;return}
             guard self.visiblePreloadSelection.markAwaitingCompletion(ticket) else{return}
             let completed=await self.catalog.awaitVisibleStartupReady(liveMovie,identity:identity)
             guard !Task.isCancelled,self.visibleFeedGeneration==owner,self.visiblePreloadSelection.owns(ticket),
                   self.catalog.startupSpeculationIdentity(liveMovie)==identity else{return}
             self.stableVisiblePreloadBudget.recordCompletion(for:movie.bvid,completed:completed)
+            #if DEBUG
+            self.noteViewportStartupDecision(completed ? .ready:.notReady,generation:owner,movie:liveMovie,
+                candidate:self.visibleFeedCandidates[movie.bvid],ticket:ticket.id)
+            #endif
             // A terminal miss cools down this BVID and advances to the next eligible Top-2.
             advance=true
         }
@@ -2676,6 +2772,12 @@ nonisolated struct MacRelatedReturnStack {
         if let ticket=visiblePreloadSelection.awaitingCompletion,visiblePreloadSelection.owns(ticket){
             stableVisiblePreloadBudget.recordCompletion(for:ticket.key.bvid,completed:false)
         }
+        #if DEBUG
+        if let ticket=visiblePreloadSelection.active {
+            noteViewportStartupDecision(.cancelled,generation:visibleFeedGeneration,movie:visibleFeedMovies[ticket.key.bvid],bvid:ticket.key.bvid,
+                candidate:visibleFeedCandidates[ticket.key.bvid],ticket:ticket.id)
+        }
+        #endif
         visiblePreloadTask?.cancel();visiblePreloadTask=nil;visiblePreloadSelection.clear()
     }
     private func retireViewportStartup(){
@@ -3712,13 +3814,26 @@ nonisolated struct MacRelatedReturnStack {
                         let requestKey=catalog.startupSpeculationIdentity(movie)
                         let apiStarted=CACurrentMediaTime()
                         self.noteStartupSubphase("macAPIAdmittedMs",at:apiStarted)
+                        let detailObserver:MacDemandDetailObserver?
+                        #if DEBUG
+                        if let tap=self.startupTapIntent {
+                            detailObserver={[weak self] phase,at in
+                                guard let self,!Task.isCancelled,self.generation==id,self.playURLLoadCoordinator.owns(loadID,entryIntent:entryIntent),
+                                      self.catalog.snapshot()==auth,self.catalog.startupSpeculationIdentity(movie)==requestKey,
+                                      self.startupTapIntent?.id==tap.id else{return}
+                                self.noteStartupSubphase(phase.rawValue,at:at)
+                            }
+                        }else{detailObserver=nil}
+                        #else
+                        detailObserver=nil
+                        #endif
                         let (plan,details,cid,cacheCommit)=try await catalog.stream(movie,selectedCID:requestedCID,entryIntent:entryIntent,
                             expectedAuth:auth,startupTapIntent:self.startupTapIntent,resolvedSearchReceipt:resolvedSearchReceipt,
                             onDetailRequestStarted:{[weak self] in
                                 guard let self,self.generation==id,self.playURLLoadCoordinator.owns(loadID,entryIntent:entryIntent),
                                       self.catalog.snapshot()==auth else{return}
                                 self.noteStartupSubphase("macDetailRequestStartedMs")
-                            },immediateAdmission:immediateAdmission)
+                            },immediateAdmission:immediateAdmission,demandDetailObserver:detailObserver)
                         try validateOwner()
                         let apiReceived=CACurrentMediaTime()
                         self.noteStartupSubphase("macAPIResultReceivedMs",at:apiReceived)
