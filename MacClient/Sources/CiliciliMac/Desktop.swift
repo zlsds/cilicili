@@ -48,6 +48,34 @@ nonisolated enum MacStartupSurfaceAdmissionState:String {
     }
 }
 
+/// Actual enabled settings at a claimed tap, not requested CLI switches or a
+/// claim that a particular media attempt was eligible for every experiment.
+nonisolated enum MacStartupExperimentFlagSnapshot {
+    enum Flag:UInt16,CaseIterable {
+        case audioPrefix=0,audioOwner=1,audioNative=2,compatibleAudio=3,videoOpenRange=4,preNativeRetention=5
+        case viewport=6,immediateAdmission=7,pendingDetailReuse=8,rawDrawable=9
+    }
+    static func mask(_ flags:[Flag])->UInt16 {flags.reduce(0){$0 | (UInt16(1)<<$1.rawValue)}}
+    static func current()->UInt16 {
+        var flags=[Flag]()
+#if DEBUG
+#if canImport(Libmpv)
+        if MPVAudioStartupPrecheck.experimentalPrefixRetentionEnabled{flags.append(.audioPrefix)}
+        if MPVAudioStartupPrecheck.experimentalOwnerBoundHandoffEnabled{flags.append(.audioOwner)}
+        if MPVAudioStartupPrecheck.experimentalNativeAudioAttachmentEnabled{flags.append(.audioNative)}
+        if MPVAudioStartupPrecheck.experimentalCompatibleHedgeEnabled{flags.append(.compatibleAudio)}
+        if MPVVideoOpenRangeHandoff.enabled{flags.append(.videoOpenRange)}
+        if UserDefaults.standard.bool(forKey:"experimentalPreNativeVideoRelayRetention"){flags.append(.preNativeRetention)}
+        if MacRawDrawableObservation.experimentEnabled{flags.append(.rawDrawable)}
+#endif
+        if MacStartupMetadataExperiment.enabled(MacStartupMetadataExperiment.viewportKey){flags.append(.viewport)}
+        if MacStartupMetadataExperiment.enabled(MacStartupMetadataExperiment.earlyAdmissionKey){flags.append(.immediateAdmission)}
+        if MacStartupMetadataExperiment.enabled(MacStartupMetadataExperiment.pendingDetailKey){flags.append(.pendingDetailReuse)}
+#endif
+        return mask(flags)
+    }
+}
+
 /// Small owner gate for automatic detail sidecars, not a new task scheduler.
 /// Manual panel/refresh actions are never blocked; stale releases do nothing.
 nonisolated struct MacStartupSidecarGate {
@@ -3462,7 +3490,8 @@ nonisolated struct MacRelatedReturnStack {
                let claimed=StartupTapMeasurementLedger.shared.claim(bvid:movie.bvid,cid:preferredCID,
                     ownerID:startupMeasurementOwner),claimed.id==measurement.id {
                 startupTapIntent=claimed
-                noteStartupSubphase("macCloseReturnedMs",at:closeReturnedAt)
+                noteStartupSubphase("macCloseReturnedMs",at:closeReturnedAt,
+                    extra:["macStartupExperimentFlags":String(MacStartupExperimentFlagSnapshot.current())])
             }else{
                 StartupTapMeasurementLedger.shared.invalidate(measurement,
                     reason:nextWantsPlayback ? "tapClaimRejected":"autoplayDisabled")
