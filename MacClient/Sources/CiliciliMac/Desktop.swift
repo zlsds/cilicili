@@ -1654,12 +1654,17 @@ nonisolated struct MacRelatedReturnStack {
         }
     }
     private func cancelVisibleTop1Preload(){
+        // Account for cancellation while the exact viewport ticket is still owned.
+        // A late completion cannot refresh the cooldown of a replacement ticket.
+        if let ticket=visiblePreloadSelection.awaitingCompletion,visiblePreloadSelection.owns(ticket){
+            stableVisiblePreloadBudget.recordCompletion(for:ticket.key.bvid,completed:false)
+        }
         visiblePreloadTask?.cancel();visiblePreloadTask=nil;visiblePreloadSelection.clear()
     }
     private func retireViewportStartup(){
+        cancelVisibleTop1Preload()
         visibleFeedGeneration=UUID()
         startupHoverTask?.cancel();startupHoverTask=nil;startupHoverID=nil
-        cancelVisibleTop1Preload()
         feedScrollSettleTask?.cancel();feedScrollSettleTask=nil
         visibleFeedCandidates.removeAll();visibleFeedMovies.removeAll()
         lastFeedScrollOffsetSample=nil;feedScrollState = .settled

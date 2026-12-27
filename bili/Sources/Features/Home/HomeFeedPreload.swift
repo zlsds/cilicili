@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SwiftUI
 import UIKit
 
@@ -457,7 +458,7 @@ struct HomeFeedImageLookaheadRequest: Equatable {
             try? await Task.sleep(nanoseconds: StableVisiblePreloadBudget.dwellNanoseconds)
             guard !Task.isCancelled, let self else { return }
             var advance=false
-            func ownsSelection() -> Bool {
+            @MainActor func ownsSelection() -> Bool {
                 !Task.isCancelled && !self.isPaused && self.speculativeOwner == owner
                     && self.stableVisibleSelection.owns(ticket) && self.stableVisibleFeedRootBVID == feedRootBVID
                     && self.stableVisibleCandidates[candidateBVID] != nil
@@ -489,8 +490,17 @@ struct HomeFeedImageLookaheadRequest: Equatable {
                 candidate.video, api: context.api, preferredQuality: context.preferredQuality,
                 cdnPreference: context.cdnPreference, intent: .visibleCandidate, expectedAccountScope: accountScope,
                 source: "\(prefix)Visible", speculationOwner: owner,sequential:true,admissionID:ticket.id)
+            // The actor may have admitted real network work just before a
+            // cancellation. Account for it within the same feed owner even
+            // when the visible ticket is no longer current.
+            if outcome == .admitted, self.speculativeOwner == owner,
+                self.stableVisibleFeedRootBVID == feedRootBVID {
+                self.stableVisibleBudget.recordAdmission(outcome,for:candidateBVID)
+            }
             guard ownsSelection() else{return}
-            self.stableVisibleBudget.recordAdmission(outcome,for:candidateBVID)
+            if outcome != .admitted {
+                self.stableVisibleBudget.recordAdmission(outcome,for:candidateBVID)
+            }
             // Cooling candidates are skipped, never drained; a decline does not
             // prevent advancing to the next eligible visible candidate.
             if outcome == .declined {
@@ -506,6 +516,11 @@ struct HomeFeedImageLookaheadRequest: Equatable {
         }
     }
     private func cancelStableVisiblePreload() {
+        // Bump cooldown synchronously while this ticket is still owned. A later
+        // cancellation callback must never update a replacement ticket.
+        if let waiting = stableVisibleSelection.awaitingCompletion {
+            stableVisibleBudget.recordCompletion(for: waiting.key, completed: false)
+        }
         stableVisiblePreloadTask?.cancel()
         stableVisiblePreloadTask = nil
         stableVisibleSelection.clear()

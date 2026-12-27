@@ -2,6 +2,15 @@ import Foundation
 import QuartzCore
 import Combine
 
+// A default-key speculative package is claimable for an explicit part only
+// after authoritative identity has resolved; a miss leaves ownership intact.
+extension SharedStartupRequestBroker {
+    mutating func claimMatchingReadyPart(_ key:Key,now:Date,matches:(Value)->Bool)->Claim {
+        guard case .ready(let ready)=eligible(key,now:now),matches(ready.value) else{return .miss}
+        return claim(key,now:now)
+    }
+}
+
 // A persisted presentation snapshot, not a second service model. Older v3 history remains decodable.
 struct Movie: Codable, Identifiable, Hashable, Sendable {
     let bvid: String
@@ -2276,12 +2285,12 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         if !movie.isPGC, entryIntent.allowsStartupCache {
             if selectedCID==nil {
                 claimed=startupBroker.claim(key,now:claimTime,maximumPendingAge:StartupSpeculationPolicy.maximumPendingAge)
-            } else if case .ready(let ready)=startupBroker.eligible(key,now:claimTime),
-                      ready.value.cid==selectedCID,ready.value.details.bvid==movie.bvid {
+            } else {
                 // Only an already resolved authoritative part may be claimed.
                 // Never consume or wait for an unknown-part pending package.
-                claimed=startupBroker.claim(key,now:claimTime,maximumPendingAge:StartupSpeculationPolicy.maximumPendingAge)
-            } else{claimed = .miss}
+                claimed=startupBroker.claimMatchingReadyPart(key,now:claimTime,
+                    matches:{$0.cid==selectedCID && $0.details.bvid==movie.bvid})
+            }
         } else { claimed = .miss }
         cancelPendingStartupWarmup()
         switch claimed {

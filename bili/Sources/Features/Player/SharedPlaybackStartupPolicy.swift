@@ -49,7 +49,8 @@ nonisolated struct StableVisiblePreloadBudget {
         case .admitted:
             admissions.append(now)
             candidates[bvid, default: Candidate()].admissions.append(now)
-            candidates[bvid, default: Candidate()].skipUntil = now + Self.retryCooldown
+            let cooldown = max(candidates[bvid]?.skipUntil ?? 0, now + Self.retryCooldown)
+            candidates[bvid, default: Candidate()].skipUntil = cooldown
         case .ready:
             candidates[bvid, default: Candidate()].skipUntil = now + Self.readyRecheckInterval
         case .joined, .declined:
