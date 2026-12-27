@@ -753,7 +753,8 @@ nonisolated struct StartupQualifiedCacheOutcomes: Equatable, Sendable {
         let id=UUID();record.attempt=id;record.attemptIndex+=1
         for key in ["prepareMs","prepareWorkMs","relayPreflightMs","loadSubmittedMs","fileLoadedMs","restartMarkerMs",
                     "audioReadyMs","videoAdvanceMs","rawFirstDrawableMs","rawAfterReadyDrawableMs","nativeRawDrawableArmedMs",
-                    "nativeReadyGateMs","nativeVideoAdvanceGateMs","macPreflightPreparedMs","macSurfaceStateAtPrepared",
+                    "nativeReadyGateMs","nativeVideoAdvanceGateMs","mediaGeneration","nativeAttemptID","networkGeneration",
+                    "macPreflightPreparedMs","macSurfaceStateAtPrepared",
                     "macSurfaceReadyMs","macNativeEnqueueMs","nativeQueueEnterMs",
                     "nativePriorDestroyDoneMs","nativeCreateBeginMs","nativeCreateDoneMs","nativeInitBeginMs",
                     "nativeInitDoneMs","nativeLoadfileCallMs","nativeLoadfileReturnMs","nativeLoadfileRC",

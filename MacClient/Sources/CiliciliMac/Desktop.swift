@@ -2021,6 +2021,15 @@ nonisolated struct MacRelatedReturnStack {
             if relay==nil,let index=plan.videoCandidates.firstIndex(where:{$0.absoluteString==url.absoluteString}){
                 fields["nativeDeclaredCandidateIndex"]=String(index)
             }
+            if MacRawDrawableObservation.experimentEnabled {
+                // A raw sidecar may be delivered after the qualified terminal
+                // row. Publish the immutable submit owner on that row before
+                // launching native playback; the offline collector joins
+                // both events by exact owner/epoch, never BVID or arrival time.
+                fields["mediaGeneration"]=mediaID.uuidString
+                fields["nativeAttemptID"]=attempt.uuidString
+                fields["networkGeneration"]=String(plan.scope.networkGeneration)
+            }
             StartupTapMeasurementLedger.shared.evidence(intent,attempt:measurementID,values:fields)
         }
         let rawObserver: (@Sendable(MacRawDrawableObservation.Sample)->Void)?
@@ -2054,6 +2063,7 @@ nonisolated struct MacRelatedReturnStack {
                         "event":"startupRawDrawableV1","clockBasis":"tapMonotonic","rawKind":sample.kind.rawValue,
                         "bvid":bvid,"cid":cid,"tapID":intent.id.uuidString,"attemptID":measurementID.uuidString,
                         "mediaGeneration":mediaID.uuidString,"nativeAttemptID":attempt.uuidString,
+                        "networkGeneration":String(measuredPlan.scope.networkGeneration),
                         "rawDrawableMs":offset(sample.presentedAt),"rawDrawableCheckoutMs":offset(sample.checkoutAt),
                         "rawDrawableObservedMs":offset(sample.observedAt),"rawDrawableArmedMs":offset(sample.ticket.armedAt),
                         "rawDrawableMainDeliveryMs":offset(CACurrentMediaTime()),
