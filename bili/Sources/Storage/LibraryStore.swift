@@ -1216,6 +1216,21 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         userDefaults.set(preference.rawValue, forKey: Self.playbackCDNPreferenceKey)
         if changed { invalidateActiveProbeHintAndEpoch() }
     }
+    func regionalCDNPreference(for lane:PlaybackCDNRegionalPreference.NetworkLane)->PlaybackCDNRegionalPreference {
+        .stored(for:lane,defaults:userDefaults)
+    }
+    var currentRegionalCDNPreference:PlaybackCDNRegionalPreference {
+        guard playbackCDNPreference == .automatic else{return .automatic}
+        return regionalCDNPreference(for:.current(isCellularNetwork:CellularBiliTrafficCompatibility.currentState.isCellularNetwork))
+    }
+    func setRegionalCDNPreference(_ preference:PlaybackCDNRegionalPreference,for lane:PlaybackCDNRegionalPreference.NetworkLane){
+        guard regionalCDNPreference(for:lane) != preference else{return}
+        objectWillChange.send()
+        preference.save(for:lane,defaults:userDefaults)
+        // Real probe/route evidence is independent of this soft ordering.
+        // PlaybackSourceContextScope captures the current preference, so old
+        // in-flight variant selection cannot commit after a change.
+    }
     func setExcludeBiliMCDN(_ enabled: Bool) {
         guard excludeBiliMCDN != enabled else { return }
         userDefaults.set(enabled, forKey: SharedDeclaredPlaybackNetworkSelection.excludeBiliMCDNStorageKey)

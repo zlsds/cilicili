@@ -336,6 +336,106 @@ enum PlaybackCDNPreference: String, CaseIterable, Identifiable, Codable, Sendabl
     }
 }
 
+/// Soft preference for region/carrier labels in the actual signed PlayURL.
+/// A label is not evidence of the server's physical POP.
+/// No location lookup, host generation, DNS query or media probe is added.
+nonisolated struct PlaybackCDNRegionalPreference: Hashable, Sendable {
+    enum NetworkLane: String, CaseIterable, Identifiable, Sendable {
+        case local, cellular
+        var id: Self {self}
+        var title: String {self == .local ? "Wi-Fi / 有线网络":"蜂窝网络"}
+        var storageKey: String {"cc.bili.playback.regionalCDN.\(rawValue).v1"}
+        static func current(isCellularNetwork:Bool)->Self {isCellularNetwork ? .cellular:.local}
+    }
+    struct DeclaredRegion: Equatable, Sendable {
+        let region,carrier:String
+        static func parse(_ url:URL)->Self? {
+            guard BiliDeclaredMediaPolicy.acceptsRelay(url),!url.isPCDNOrMCDNURL,
+                  !SharedDeclaredPlaybackNetworkSelection.isBiliMCDNURL(url),
+                  let host=url.host?.lowercased(),host.hasSuffix(".bilivideo.com")
+            else{return nil}
+            let label=String(host.dropLast(".bilivideo.com".count))
+            // Match one exact host label, never a nested attacker-controlled
+            // label or a general upos-sz mirror/provider-name heuristic.
+            guard !label.contains(".") else{return nil}
+            let parts=label.split(separator:"-",omittingEmptySubsequences:false).map(String.init)
+            guard parts.count>=4,parts[0]=="cn",let region=PlaybackCDNRegionalPreference.normalizedRegion(parts[1]),
+                  let carrier=PlaybackCDNRegionalPreference.normalizedCode(parts[2]),parts.dropFirst(3).allSatisfy({!$0.isEmpty && $0.utf8.allSatisfy(PlaybackCDNRegionalPreference.isASCIICodeByte)})
+            else{return nil}
+            return .init(region:region,carrier:carrier)
+        }
+    }
+    let regionCodes:[String]
+    let carrierCode:String?
+    static let automatic=Self(regionCodes:[],carrierCode:nil)
+    var isAutomatic:Bool {regionCodes.isEmpty}
+    var storageValue:String {regionCodes.joined(separator:",")+"|"+(carrierCode ?? "")}
+    var displayTitle:String {isAutomatic ? "自动":regionCodes.joined(separator:", ") + (carrierCode.map{" / "+$0} ?? "")}
+
+    private static func isASCIICodeByte(_ byte:UInt8)->Bool {
+        (97...122).contains(byte) || (48...57).contains(byte)
+    }
+    private static func normalizedCode(_ code:String)->String? {
+        let normalized=code.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+        guard (2...12).contains(normalized.utf8.count),normalized.utf8.allSatisfy(isASCIICodeByte) else{return nil}
+        return normalized
+    }
+    private static func normalizedRegion(_ code:String)->String? {
+        guard let code=normalizedCode(code),!["hk","mo","tw","hkg","macau","taiwan","hongkong","ov","overseas","global"].contains(code) else{return nil}
+        return code
+    }
+    static func configuration(regions:String,carrier:String)->Self? {
+        let raw=regions.trimmingCharacters(in:.whitespacesAndNewlines)
+        let carrier=carrier.trimmingCharacters(in:.whitespacesAndNewlines)
+        if raw.isEmpty{return carrier.isEmpty ? .automatic:nil}
+        let tokens=raw.split(separator:",",omittingEmptySubsequences:false).map(String.init)
+        guard tokens.count<=8,tokens.allSatisfy({normalizedRegion($0) != nil}),
+              carrier.isEmpty || normalizedCode(carrier) != nil else{return nil}
+        var seen=Set<String>()
+        return .init(regionCodes:tokens.compactMap(normalizedRegion).filter{seen.insert($0).inserted},
+            carrierCode:carrier.isEmpty ? nil:normalizedCode(carrier))
+    }
+    static func stored(for lane:NetworkLane,defaults:UserDefaults = .standard)->Self {
+        guard let raw=defaults.string(forKey:lane.storageKey) else{return .automatic}
+        let pieces=raw.split(separator:"|",omittingEmptySubsequences:false)
+        guard pieces.count==2 else{return .automatic}
+        return configuration(regions:String(pieces[0]),carrier:String(pieces[1])) ?? .automatic
+    }
+    static func current(isCellularNetwork:Bool=CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+        defaults:UserDefaults = .standard)->Self {
+        stored(for:.current(isCellularNetwork:isCellularNetwork),defaults:defaults)
+    }
+    func save(for lane:NetworkLane,defaults:UserDefaults = .standard){
+        defaults.set(storageValue,forKey:lane.storageKey)
+    }
+    /// Only compare candidates already in the same existing eligibility /
+    /// health tier. Nonmatching/unknown regions stay usable in original order.
+    func rank(_ url:URL)->Int {
+        guard !isAutomatic,let route=DeclaredRegion.parse(url),let index=regionCodes.firstIndex(of:route.region) else{return Int.max}
+        return index*2+(carrierCode==nil || carrierCode==route.carrier ? 0:1)
+    }
+    func preferredUnknownOrder(_ urls:[URL],isUnobserved:(URL)->Bool={_ in true})->[URL] {
+        guard !isAutomatic,urls.count>1 else{return urls}
+        let unknownIndices=urls.indices.filter{isUnobserved(urls[$0])}
+        let sorted=unknownIndices.sorted{
+            let a=rank(urls[$0]),b=rank(urls[$1])
+            return a==b ? $0<$1:a<b
+        }
+        var result=urls
+        for (target,source) in zip(unknownIndices,sorted){result[target]=urls[source]}
+        return result
+    }
+    func status(for urls:[URL],selected:URL?)->String {
+        guard !isAutomatic else{return "automatic"}
+        guard urls.contains(where:{rank($0) != Int.max}) else{return "unavailable"}
+        return selected.map{rank($0) != Int.max}==true ? "selectedDeclared":"availableNotSelected"
+    }
+    static func isUnobserved(_ health:PlaybackCDNRouteHealthSummary)->Bool{
+        health.trustedSamples==0 && health.recentFailures==0 &&
+            health.averageStartupMilliseconds==nil && !health.isDegraded
+    }
+}
+
 /// One immutable network selection for startup/cache/recovery ownership.
 /// Manual MPV selection never manufactures a signed route or promotes a foreign host.
 nonisolated struct SharedDeclaredPlaybackNetworkSelection: Hashable, Sendable {
@@ -349,12 +449,15 @@ nonisolated struct SharedDeclaredPlaybackNetworkSelection: Hashable, Sendable {
     let customHost: String?
     let protocolFamily: String
     let excludeBiliMCDN: Bool
+    let regionalPreference: PlaybackCDNRegionalPreference
 
-    init(mode: String, customHost: String?, protocolFamily: String, excludeBiliMCDN: Bool = true) {
+    init(mode: String, customHost: String?, protocolFamily: String, excludeBiliMCDN: Bool = true,
+        regionalPreference:PlaybackCDNRegionalPreference = .automatic) {
         self.mode = mode
         self.customHost = customHost
         self.protocolFamily = protocolFamily
         self.excludeBiliMCDN = excludeBiliMCDN
+        self.regionalPreference=mode==PlaybackCDNPreference.automatic.rawValue ? regionalPreference:.automatic
     }
 
     static func excludesBiliMCDN(defaults: UserDefaults = .standard) -> Bool {
@@ -381,7 +484,8 @@ nonisolated struct SharedDeclaredPlaybackNetworkSelection: Hashable, Sendable {
         Self.allowsDeclaredMediaURL(url, excludeBiliMCDN: excludeBiliMCDN)
     }
 
-    static func current(defaults: UserDefaults = .standard) -> Self {
+    static func current(defaults: UserDefaults = .standard,
+        isCellularNetwork:Bool=CellularBiliTrafficCompatibility.currentState.isCellularNetwork) -> Self {
         let preference = defaults.string(forKey: storageKey)
             .flatMap(PlaybackCDNPreference.init(rawValue:)) ?? .automatic
         let family = defaults.string(forKey: protocolStorageKey)
@@ -389,7 +493,8 @@ nonisolated struct SharedDeclaredPlaybackNetworkSelection: Hashable, Sendable {
         return Self(mode: preference.rawValue,
             customHost: preference == .custom
                 ? PlaybackCDNPreference.normalizedCustomHost(defaults.string(forKey: PlaybackCDNPreference.customHostStorageKey)) : nil,
-            protocolFamily: family.rawValue, excludeBiliMCDN: excludesBiliMCDN(defaults: defaults))
+            protocolFamily: family.rawValue, excludeBiliMCDN: excludesBiliMCDN(defaults: defaults),
+            regionalPreference:.current(isCellularNetwork:isCellularNetwork,defaults:defaults))
     }
 
     static func supportsMacSelection(_ preference: PlaybackCDNPreference) -> Bool {
@@ -485,6 +590,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
     let scopeSummary: String
     let usedAllDeclaredFailedUPOSRescue: Bool
     let approvedRescueURLs: [URL]
+    let regionalPreference:PlaybackCDNRegionalPreference
 
     init(
         orderedURLs: [URL],
@@ -497,7 +603,8 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
         hintAgeSeconds: TimeInterval?,
         scopeSummary: String,
         usedAllDeclaredFailedUPOSRescue: Bool = false,
-        approvedRescueURLs: [URL] = []
+        approvedRescueURLs: [URL] = [],
+        regionalPreference:PlaybackCDNRegionalPreference = .automatic
     ) {
         self.orderedURLs = orderedURLs
         self.relayEligibleURLs = relayEligibleURLs
@@ -510,8 +617,10 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
         self.scopeSummary = scopeSummary
         self.usedAllDeclaredFailedUPOSRescue = usedAllDeclaredFailedUPOSRescue
         self.approvedRescueURLs = approvedRescueURLs
+        self.regionalPreference=regionalPreference
     }
 
+    var regionalStatus:String {regionalPreference.status(for:orderedURLs,selected:primaryURL)}
     var primaryURL: URL? { orderedURLs.first }
     var backupURLs: [URL] { Array(orderedURLs.dropFirst()) }
     var backupStateLabel: String {
@@ -533,7 +642,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             "mode=\(mode.rawValue)",
             "rescue=\(usedAllDeclaredFailedUPOSRescue ? 1 : 0)",
             "origin=\(originHostLabel)",
-        ].joined(separator: " ")
+        ].joined(separator: " ")+(regionalPreference.isAutomatic ? "":" regionPreferenceStatus=\(regionalStatus)")
     }
 
     func anchored(at selectedURL: URL, isRelayEligible: (URL) -> Bool = { DASHAudioRecovery.accepts($0) })
@@ -561,7 +670,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             hintAgeSeconds: hintAgeSeconds,
             scopeSummary: scopeSummary,
             usedAllDeclaredFailedUPOSRescue: usedAllDeclaredFailedUPOSRescue,
-            approvedRescueURLs: approvedRescueURLs)
+            approvedRescueURLs: approvedRescueURLs,regionalPreference:regionalPreference)
     }
 
     /// Removes exact previously failed video URLs for the current playback chain before
@@ -586,7 +695,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
                 hintAgeSeconds: hintAgeSeconds,
                 scopeSummary: scopeSummary,
                 usedAllDeclaredFailedUPOSRescue: false,
-                approvedRescueURLs: [])
+                approvedRescueURLs: [],regionalPreference:regionalPreference)
         }
         let relayEligible = remaining.filter(isRelayEligible)
         let remainingRescue = usedAllDeclaredFailedUPOSRescue
@@ -612,7 +721,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             hintAgeSeconds: hintAgeSeconds,
             scopeSummary: scopeSummary,
             usedAllDeclaredFailedUPOSRescue: !remainingRescue.isEmpty,
-            approvedRescueURLs: remainingRescue)
+            approvedRescueURLs: remainingRescue,regionalPreference:regionalPreference)
     }
 
     /// Strict eligibility check for Bilibili UPOS mirror hosts used as rescue sources or targets.
@@ -683,6 +792,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         isRelayEligible: (URL) -> Bool = { DASHAudioRecovery.accepts($0) },
         excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
+        regionalPreference:PlaybackCDNRegionalPreference = .automatic,
         now: Date = Date()
     ) -> MPVDeclaredAutoRoutePlan {
         let allDeclared = BiliDeclaredMediaPolicy.candidates(primary: primary, backups: backups)
@@ -690,6 +800,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0, excludeBiliMCDN: excludeBiliMCDN)
         }
         let scopeText = scopeSummary(for: scope)
+        let effectiveRegionalPreference=requestedPreference == .automatic ? regionalPreference:.automatic
         let hintPreference = (hint.isFresh && hint.isVerifiedRealURL)
             ? hint.preference.flatMap { $0.isManualHost ? $0 : nil }
             : nil
@@ -705,7 +816,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
                 mode: .noDeclaredCandidates,
                 hintHost: hintHostLabel,
                 hintAgeSeconds: hint.ageSeconds,
-                scopeSummary: scopeText)
+                scopeSummary: scopeText,regionalPreference:effectiveRegionalPreference)
         }
 
         let normalizedFailedHosts = Set(
@@ -735,17 +846,26 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             }
             func sortGroup(_ items: [(index: Int, url: URL, tier: Int, score: Double)]) -> [URL] {
                 let sorted = items.sorted { lhs, rhs in
-                    if lhs.tier == 1 {
-                        return lhs.index < rhs.index
-                    }
-                    if abs(lhs.score - rhs.score) > 0.01 {
+                    if lhs.tier != 1,abs(lhs.score - rhs.score) > 0.01 {
                         return lhs.score < rhs.score
+                    }
+                    if lhs.tier==0 {
+                        let a=effectiveRegionalPreference.rank(lhs.url),b=effectiveRegionalPreference.rank(rhs.url)
+                        if a != b{return a<b}
                     }
                     return lhs.index < rhs.index
                 }.map(\.url)
+                // Prefer region only among genuinely unobserved slots; a
+                // partially measured route retains its baseline position.
+                let preferred:[URL]
+                if items.first?.tier==1 {
+                    preferred=effectiveRegionalPreference.preferredUnknownOrder(sorted){
+                        PlaybackCDNRegionalPreference.isUnobserved(lookupHealth($0))
+                    }
+                } else {preferred=sorted}
                 return isCellularNetwork
-                    ? CellularBiliTrafficCompatibility.prioritizedURLs(sorted, isCellularNetwork: true)
-                    : sorted
+                    ? CellularBiliTrafficCompatibility.prioritizedURLs(preferred, isCellularNetwork: true)
+                    : preferred
             }
             return sortGroup(entries.filter { $0.tier == 0 })
                 + sortGroup(entries.filter { $0.tier == 1 })
@@ -812,7 +932,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             mode: mode,
             hintHost: hintHostLabel,
             hintAgeSeconds: hint.ageSeconds,
-            scopeSummary: scopeText)
+            scopeSummary: scopeText,regionalPreference:effectiveRegionalPreference)
     }
 }
 
@@ -831,6 +951,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
+        regionalPreference:PlaybackCDNRegionalPreference = .automatic,
         now: Date = Date()
     ) -> [PlayVariant] {
         let rankedAudio = data.dash?.rankedAudioStreams ?? []
@@ -870,6 +991,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                     healthSummary: healthSummary,
                     isCellularNetwork: isCellularNetwork,
                     excludeBiliMCDN: excludeBiliMCDN,
+                    regionalPreference:regionalPreference,
                     now: now).primaryURL,
                   let bestAudio = DASHInfo.firstRoutableAudio(in: rankedAudio, resolveURL: { audio in
                     resolveAudioURL(
@@ -883,6 +1005,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                         healthSummary: healthSummary,
                         isCellularNetwork: isCellularNetwork,
                         excludeBiliMCDN: excludeBiliMCDN,
+                        regionalPreference:regionalPreference,
                         now: now)
                   })
             else { continue }
@@ -912,6 +1035,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                     healthSummary: healthSummary,
                     isCellularNetwork: isCellularNetwork,
                     excludeBiliMCDN: excludeBiliMCDN,
+                    regionalPreference:regionalPreference,
                     now: now).primaryURL,
                     !variants.contains(where: { $0.videoURL == streamURL })
                 else { continue }
@@ -952,6 +1076,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
+        regionalPreference:PlaybackCDNRegionalPreference = .automatic,
         now: Date = Date()
     ) -> [VideoListenAudioVariant] {
         var seen = Set<String>()
@@ -967,6 +1092,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                 healthSummary: healthSummary,
                 isCellularNetwork: isCellularNetwork,
                 excludeBiliMCDN: excludeBiliMCDN,
+                regionalPreference:regionalPreference,
                 now: now)
             else { return nil }
             let variant = VideoListenAudioVariant(stream: stream, url: url)
@@ -988,6 +1114,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
+        regionalPreference:PlaybackCDNRegionalPreference = .automatic,
         now: Date = Date()
     ) -> URL? {
         orderedAudioURLs(
@@ -1001,6 +1128,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
             healthSummary: healthSummary,
             isCellularNetwork: isCellularNetwork,
             excludeBiliMCDN: excludeBiliMCDN,
+            regionalPreference:regionalPreference,
             now: now
         ).first
     }
@@ -1021,6 +1149,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
+        regionalPreference:PlaybackCDNRegionalPreference = .automatic,
         now: Date = Date()
     ) -> [URL] {
         resolveAudioRoute(
@@ -1034,6 +1163,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
             healthSummary: healthSummary,
             isCellularNetwork: isCellularNetwork,
             excludeBiliMCDN: excludeBiliMCDN,
+            regionalPreference:regionalPreference,
             now: now
         ).urls
     }
@@ -1049,6 +1179,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
+        regionalPreference:PlaybackCDNRegionalPreference = .automatic,
         now: Date = Date()
     ) -> (urls: [URL], approvedRescueURLs: [URL]) {
         let primary = URL(string: stream.baseURL)
@@ -1077,6 +1208,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                 healthSummary: healthSummary,
                 isCellularNetwork: isCellularNetwork,
                 excludeBiliMCDN: excludeBiliMCDN,
+                regionalPreference:regionalPreference,
                 now: now)
             rankedDeclared = rankDeclaredAudioURLs(
                 basePlan.orderedURLs,
@@ -1254,6 +1386,7 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
+        regionalPreference:PlaybackCDNRegionalPreference = .automatic,
         now: Date = Date()
     ) -> Plan {
         let allows: (URL) -> Bool = { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0, excludeBiliMCDN: excludeBiliMCDN) }
@@ -1332,8 +1465,15 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
                 tier2UnprovenClean.append(url)
             }
         }
+        let regionalNeutral:[URL]
+        if prefersBackupAudioURL {regionalNeutral=tier2UnprovenClean}
+        else {
+            regionalNeutral=regionalPreference.preferredUnknownOrder(tier2UnprovenClean){
+                PlaybackCDNRegionalPreference.isUnobserved(lookupHealth(($0.host ?? "").lowercased()))
+            }
+        }
         return Plan(
-            runnableURLs: tier0Common + tier1TrustedClean + tier2UnprovenClean
+            runnableURLs: tier0Common + tier1TrustedClean + regionalNeutral
                 + tier3UnprovenMCDN + tier4DemotedClean + tier5DemotedMCDN,
             knownFailedURLs: knownFailed)
     }

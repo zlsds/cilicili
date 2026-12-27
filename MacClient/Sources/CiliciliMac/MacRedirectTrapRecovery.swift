@@ -41,7 +41,7 @@ extension MacDeclaredPlaybackPlan {
             { stream in
                 let route = MPVDeclaredAutoRoutePlan.resolve(primary: URL(string: stream.baseURL), backups: stream.backupPlayURLs,
                     requestedPreference: .automatic, hint: context.probeEvidence.hint, scope: scope,
-                    liveFailedHosts: context.probeEvidence.failedHosts, healthSummary: health, isCellularNetwork: context.isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN)
+                    liveFailedHosts: context.probeEvidence.failedHosts, healthSummary: health, isCellularNetwork: context.isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN,regionalPreference:networkSelection.regionalPreference)
                 return route.orderedURLs.first { url in
                     guard !excludingFailedURLs.contains(url), !url.isPCDNOrMCDNURL,
                           BiliDeclaredMediaPolicy.acceptsRelay(url), let host = url.host,
@@ -65,7 +65,7 @@ extension MacDeclaredPlaybackPlan {
         guard !summary.isDegraded, summary.recentFailures == 0 else { return nil }
         let route = MPVDeclaredAutoRoutePlan.resolve(primary: URL(string: stream.baseURL), backups: stream.backupPlayURLs,
             requestedPreference: .automatic, hint: context.probeEvidence.hint, scope: scope,
-            liveFailedHosts: context.probeEvidence.failedHosts, healthSummary: health, isCellularNetwork: context.isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN)
+            liveFailedHosts: context.probeEvidence.failedHosts, healthSummary: health, isCellularNetwork: context.isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN,regionalPreference:networkSelection.regionalPreference)
         guard route.orderedURLs.contains(url) else { return nil }
         let candidates = ([url] + route.orderedURLs).removingDuplicates().filter {
             BiliDeclaredMediaPolicy.acceptsRelay($0) && !excludingFailedURLs.contains($0) && networkSelection.permitsDeclaredMediaURL($0)

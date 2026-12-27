@@ -289,6 +289,8 @@ struct MacPreferencesPane: View {
                     Toggle("排除 MCDN 线路", isOn: Binding(get: { excludeBiliMCDN }, set: {
                         DesktopCatalog.shared.setExcludeBiliMCDN($0)
                     })).accessibilityIdentifier("mine.settings.playback.excludeBiliMCDN")
+                    PlaybackRegionalCDNPreferenceEditor(read:{.stored(for:$0)},
+                        save:{DesktopCatalog.shared.setRegionalCDNPreference($0,for:$1)})
                     Text("开启时视频和音频均不使用 MCDN 地址；关闭后允许接口下发的 MCDN 备用地址。")
                         .font(.caption).foregroundStyle(.secondary)
                     Toggle("音频不跟随手动 CDN", isOn: $backupAudio)

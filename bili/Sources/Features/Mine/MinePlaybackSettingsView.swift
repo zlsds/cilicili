@@ -818,6 +818,10 @@ struct PlaybackCDNSelectionSettingsView: View {
                     get: { libraryStore.excludeBiliMCDN }, set: { libraryStore.setExcludeBiliMCDN($0) })
                     .accessibilityIdentifier("mine.settings.playback.excludeBiliMCDN")
             }
+            Section("国内地区偏好"){
+                PlaybackRegionalCDNPreferenceEditor(read:{libraryStore.regionalCDNPreference(for:$0)},
+                    save:{libraryStore.setRegionalCDNPreference($0,for:$1)})
+            }
             Section("音频线路") {
                 MineSettingsToggle(
                     "音频不跟随手动 CDN", info: "音频改用接口下发的纯净备用镜像，可减少部分视频无声或 403。", get: { libraryStore.prefersBackupAudioURL },

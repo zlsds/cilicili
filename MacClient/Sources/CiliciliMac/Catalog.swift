@@ -259,12 +259,12 @@ struct MacDeclaredPlaybackPlan:Sendable {
                 let video:[URL]
                 if networkSelection.isAutomatic {
                     let route=MPVDeclaredAutoRoutePlan.resolve(primary:URL(string:stream.baseURL),backups:stream.backupPlayURLs,
-                        requestedPreference:.automatic,hint:probeEvidence.hint,scope:scope,liveFailedHosts:probeEvidence.failedHosts,healthSummary:health,isCellularNetwork:isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN)
+                        requestedPreference:.automatic,hint:probeEvidence.hint,scope:scope,liveFailedHosts:probeEvidence.failedHosts,healthSummary:health,isCellularNetwork:isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN,regionalPreference:networkSelection.regionalPreference)
                     video=([selected]+route.orderedURLs).removingDuplicates().filter{BiliDeclaredMediaPolicy.acceptsRelay($0) && networkSelection.permitsDeclaredMediaURL($0)}
                 } else { video=[selected] }
                 guard let audio=v.audioURL,let audioStream=v.audioStream,networkSelection.permitsDeclaredMediaURL(audio) else{continue}
                 let plan=MPVDeclaredAudioCandidatePlanner.plan(selectedStream:audioStream,selectedURL:audio,advertised:data.dash?.audio ?? [],isAutomaticSelection:networkSelection.isAutomatic,scope:scope,
-                    knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope).union(probeEvidence.failedHosts),softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:scope),preferredHealthyVideoHost:preferredAudioVideoHost ?? selected.host,prefersBackupAudioURL:prefersBackupAudioURL,healthSummary:health,isCellularNetwork:isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN)
+                    knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope).union(probeEvidence.failedHosts),softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:scope),preferredHealthyVideoHost:preferredAudioVideoHost ?? selected.host,prefersBackupAudioURL:prefersBackupAudioURL,healthSummary:health,isCellularNetwork:isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN,regionalPreference:networkSelection.regionalPreference)
                 guard !video.isEmpty,!plan.runnableURLs.isEmpty || !plan.knownFailedURLs.isEmpty else{continue}
                 let prefix=MPVAudioStartupPrecheck.initializationProbeLimit(selectedStream:audioStream,advertised:data.dash?.audio ?? [],runnableURLs:plan.runnableURLs)
                 return .init(scope:scope,credentialVersion:credentialVersion,accountMID:accountMID,videoCandidates:Array(video.prefix(3)),audioCandidates:plan.runnableURLs,knownFailedAudioCandidates:plan.knownFailedURLs,audioProbePrefixBytes:prefix,requiresHardwareDecode:requiresHardwareDecode,variant:v,
@@ -1122,6 +1122,16 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             SharedDeclaredPlaybackNetworkSelection.current().preference != preference else{return}
         UserDefaults.standard.set(preference.rawValue,forKey:SharedDeclaredPlaybackNetworkSelection.storageKey)
         cancelStartupWarmup();retireLiveCDNProbe(invalidateEvidence:true)
+    }
+    func setRegionalCDNPreference(_ preference:PlaybackCDNRegionalPreference,for lane:PlaybackCDNRegionalPreference.NetworkLane){
+        guard PlaybackCDNRegionalPreference.stored(for:lane) != preference else{return}
+        preference.save(for:lane)
+        if lane == .current(isCellularNetwork:CellularBiliTrafficCompatibility.currentState.isCellularNetwork),
+           SharedDeclaredPlaybackNetworkSelection.current().isAutomatic {
+            // New startup selection owns the new preference. Real route
+            // evidence from this network remains valid and outranks region.
+            cancelStartupWarmup()
+        }
     }
     func setExcludeBiliMCDN(_ enabled:Bool){
         guard SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN() != enabled else{return}
@@ -2587,6 +2597,21 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         ]
         if let count=plan.targetDASHCandidateCount{fields["builtTargetDASHCandidateCount"]=String(count)}
         if let count=plan.targetProgressiveCandidateCount{fields["builtTargetProgressiveCandidateCount"]=String(count)}
+        let regional=plan.networkSelection.regionalPreference
+        if !regional.isAutomatic {
+            let allowed:(URL)->Bool={BiliDeclaredMediaPolicy.acceptsRelay($0) && plan.networkSelection.permitsDeclaredMediaURL($0)}
+            let videoDeclared:[URL]
+            if let stream=plan.variant.videoStream {
+                videoDeclared=BiliDeclaredMediaPolicy.candidates(primary:URL(string:stream.baseURL),backups:stream.backupPlayURLs)
+            } else if let items=value.raw.durl,items.count==1,let item=items.first {
+                videoDeclared=BiliDeclaredMediaPolicy.candidates(primary:URL(string:item.url),backups:item.backupURL?.compactMap(URL.init(string:)) ?? [])
+            } else {videoDeclared=[]}
+            fields["videoRegionPreferenceStatus"]=regional.status(for:videoDeclared.filter(allowed),selected:plan.variant.videoURL)
+            if let stream=plan.variant.audioStream {
+                let declared=BiliDeclaredMediaPolicy.candidates(primary:URL(string:stream.baseURL),backups:stream.backupPlayURLs)
+                fields["audioRegionPreferenceStatus"]=regional.status(for:declared.filter(allowed),selected:plan.variant.audioURL)
+            }
+        }
         StartupTapMeasurementLedger.shared.evidence(intent,values:fields)
     }
     func generateLogin(expectedAuth:BiliAccountCredentialSnapshot) async throws->QRCodeLoginInfo{

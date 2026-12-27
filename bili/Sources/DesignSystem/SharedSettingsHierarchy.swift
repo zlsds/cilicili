@@ -309,3 +309,58 @@ nonisolated enum CiliKeywordPreferencePolicy {
         normalized(defaults.stringArray(forKey: CiliDynamicFilterStorage.keywords) ?? [])
     }
 }
+
+
+/// Native controls shared across iOS and macOS. These are user-entered
+/// declared region labels and optional carrier, not hostnames or GPS data.
+struct PlaybackRegionalCDNPreferenceEditor:View {
+    let read:(PlaybackCDNRegionalPreference.NetworkLane)->PlaybackCDNRegionalPreference
+    let save:(PlaybackCDNRegionalPreference,PlaybackCDNRegionalPreference.NetworkLane)->Void
+    @State private var lane=PlaybackCDNRegionalPreference.NetworkLane.local
+    @State private var regions=""
+    @State private var carrier=""
+    @State private var saved=PlaybackCDNRegionalPreference.automatic
+    private var draft:PlaybackCDNRegionalPreference? {
+        .configuration(regions:regions,carrier:carrier)
+    }
+    private func loadDraft(){
+        let value=read(lane)
+        saved=value
+        regions=value.regionCodes.joined(separator:", ")
+        carrier=value.carrierCode ?? ""
+    }
+    var body:some View {
+        VStack(alignment:.leading,spacing:10){
+            Picker("地区偏好网络",selection:$lane){
+                ForEach(PlaybackCDNRegionalPreference.NetworkLane.allCases){item in
+                    Text(item.title).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            TextField("地区代码（如 bj,tj）",text:$regions)
+                .accessibilityIdentifier("playback.cdn.regional.regions")
+            TextField("运营商代码（可留空）",text:$carrier)
+                .accessibilityIdentifier("playback.cdn.regional.carrier")
+            HStack {
+                Text("当前："+saved.displayTitle).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("保存"){
+                    if let draft {save(draft,lane);loadDraft()}
+                }
+                .disabled(draft==nil || draft==saved)
+                .accessibilityIdentifier("playback.cdn.regional.save")
+            }
+            if draft==nil{
+                Text("请输入逗号分隔的国内地区代码；留空地区和运营商可恢复自动。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Text("仅在自动选择线路时生效。优先使用已下发的地区线路；实际播放稳定性、测速和健康记录优先。当前视频若未下发对应签名地址，则继续正常自动选择，不生成线路。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .onAppear {
+            lane = .current(isCellularNetwork:CellularBiliTrafficCompatibility.currentState.isCellularNetwork)
+            loadDraft()
+        }
+        .onChange(of:lane){_,_ in loadDraft()}
+    }
+}

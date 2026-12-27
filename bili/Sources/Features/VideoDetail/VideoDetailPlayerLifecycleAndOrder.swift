@@ -477,7 +477,8 @@ extension VideoDetailViewModel {
                     hint: hint,
                     scope: scope,
                     liveFailedHosts: liveFailedHosts,
-                    liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts)
+                    liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
+                    regionalPreference: libraryStore.currentRegionalCDNPreference)
                 // Consult chain-scoped failed exact video URLs BEFORE selecting an anchor so a
                 // previously failed basePlan.primaryURL cannot re-enter when the chosen alternate
                 // is filtered out by a newer live hint/health probe.
@@ -507,7 +508,8 @@ extension VideoDetailViewModel {
                     scope: scope,
                     prefersBackupAudioURL: libraryStore.prefersBackupAudioURL,
                     avoidedHosts: liveFailedHosts,
-                    preferredHealthyVideoHost: nil)
+                    preferredHealthyVideoHost: nil,
+                    regionalPreference: libraryStore.currentRegionalCDNPreference)
             }
             let exactFreshAudioRecheck: DASHStream? = {
                 guard let request=PlaybackRecoveryLoad.request,isCurrentRecoveryLoad,

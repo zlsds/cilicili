@@ -6,7 +6,8 @@ nonisolated enum HLSVideoRenditionPlanner {
         startupVariant: PlayVariant, playURLData: PlayURLData?, cdnPreference: PlaybackCDNPreference,
         codecPreference: VideoCodecPreference, declaredAutoHint: MPVDeclaredAutoHostHint? = nil,
         avoidedAudioHosts: Set<String> = [],
-        liveHealthyUPOSRescueHosts: [String] = []
+        liveHealthyUPOSRescueHosts: [String] = [],
+        regionalPreference: PlaybackCDNRegionalPreference = .automatic
     ) -> PlayVariant? {
         HLSVideoRenditionSelection.progressiveFallbackVariant(
             startupVariant: startupVariant, playURLData: playURLData
@@ -20,7 +21,8 @@ nonisolated enum HLSVideoRenditionPlanner {
                     requiresHardwareDecode: false,
                     prefersBackupAudioURL: PlaybackAudioURLPolicy.stored(),
                     avoidedAudioHosts: avoidedAudioHosts,
-                    liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts)
+                    liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
+                    regionalPreference: regionalPreference)
             }
             return playURLData.playVariants(
                 cdnPreference: cdnPreference, codecPreference: codecPreference, requiresHardwareDecode: false)
@@ -31,7 +33,8 @@ nonisolated enum HLSVideoRenditionPlanner {
         codecPreference: VideoCodecPreference, allowsHDRStartupFallback: Bool = false,
         declaredAutoHint: MPVDeclaredAutoHostHint? = nil,
         liveFailedHosts: Set<String> = [],
-        liveHealthyUPOSRescueHosts: [String] = []
+        liveHealthyUPOSRescueHosts: [String] = [],
+        regionalPreference: PlaybackCDNRegionalPreference = .automatic
     ) -> PlayVariant? {
         HLSVideoRenditionSelection.codecFallbackVariant(
             startupVariant: startupVariant,
@@ -40,7 +43,8 @@ nonisolated enum HLSVideoRenditionPlanner {
                 codecPreference: codecPreference, limit: 1, allowsHDRStartupFallback: allowsHDRStartupFallback,
                 declaredAutoHint: declaredAutoHint,
                 liveFailedHosts: liveFailedHosts,
-                liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts
+                liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
+                regionalPreference: regionalPreference
             ).first)
     }
     static func codecFallbackRenditions(
@@ -48,7 +52,8 @@ nonisolated enum HLSVideoRenditionPlanner {
         codecPreference: VideoCodecPreference, limit: Int, allowsHDRStartupFallback: Bool = false,
         declaredAutoHint: MPVDeclaredAutoHostHint? = nil,
         liveFailedHosts: Set<String> = [],
-        liveHealthyUPOSRescueHosts: [String] = []
+        liveHealthyUPOSRescueHosts: [String] = [],
+        regionalPreference: PlaybackCDNRegionalPreference = .automatic
     ) -> [PlayerVideoRenditionSource] {
         HLSVideoRenditionSelection.codecFallbackRenditions(
             startupVariant: startupVariant, playURLData: playURLData, codecPreference: codecPreference,
@@ -64,7 +69,8 @@ nonisolated enum HLSVideoRenditionPlanner {
                         hint: declaredAutoHint,
                         scope: scope,
                         liveFailedHosts: liveFailedHosts,
-                        liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts).primaryURL
+                        liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
+                        regionalPreference: regionalPreference).primaryURL
                 }
                 return stream.playURL(cdnPreference: cdnPreference)
             }
@@ -382,7 +388,8 @@ extension VideoDetailViewModel {
             prefersBackupAudioURL: libraryStore.prefersBackupAudioURL,
             hint: usesDeclaredAutomaticMPV ? libraryStore.automaticPlaybackCDNHostHint() : .none, scope: .current(),
             avoidedAudioHosts: usesDeclaredAutomaticMPV ? libraryStore.liveFailedRealProbeHosts() : [],
-            liveHealthyUPOSRescueHosts: usesDeclaredAutomaticMPV ? libraryStore.liveHealthyUPOSRescueHosts() : [])
+            liveHealthyUPOSRescueHosts: usesDeclaredAutomaticMPV ? libraryStore.liveHealthyUPOSRescueHosts() : [],
+            regionalPreference: usesDeclaredAutomaticMPV ? libraryStore.currentRegionalCDNPreference:.automatic)
     }
     func shouldRefetchForPreferredQuality(_ data: PlayURLData) -> Bool {
         guard let preferredQuality = targetPlaybackPreferredQuality else { return false }

@@ -657,15 +657,16 @@ extension VideoDetailViewModel {
     }
 
     func currentPlaybackSourceContextScope() -> PlaybackSourceContextScope {
-        PlaybackSourceContextScope(
-            accountScope: playbackAccountScope,
-            networkGeneration: NetworkPathSnapshot.shared.networkGeneration,
-            probeConfiguration: [
+        let region=libraryStore.currentRegionalCDNPreference
+        let baseConfig=[
                 libraryStore.playbackCDNPreference.rawValue, libraryStore.effectivePlaybackCDNPreference.rawValue,
                 libraryStore.currentPlaybackCDNProbeContextKey, libraryStore.playbackStreamSourcePreference.rawValue,
                 libraryStore.videoCodecPreference.rawValue, String(libraryStore.forceHardwareDecodeEnabled),
                 libraryStore.effectivePlaybackCDNPreference.cacheKey, String(libraryStore.prefersBackupAudioURL),
-            ].joined(separator: "|"))
+            ].joined(separator: "|")
+        return PlaybackSourceContextScope(accountScope:playbackAccountScope,
+            networkGeneration:NetworkPathSnapshot.shared.networkGeneration,
+            probeConfiguration:region.isAutomatic ? baseConfig:baseConfig+"|region="+region.storageValue)
     }
     /// Only an actually advertised, hardware-compatible same-quality alternative,
     /// selected by the existing codec preference planner with the original audio track.
@@ -684,7 +685,8 @@ extension VideoDetailViewModel {
                 codecPreference: libraryStore.videoCodecPreference, allowsHDRStartupFallback: false,
                 declaredAutoHint: libraryStore.automaticPlaybackCDNHostHint(),
                 liveFailedHosts: libraryStore.liveFailedRealProbeHosts(),
-                liveHealthyUPOSRescueHosts: libraryStore.liveHealthyUPOSRescueHosts()),
+                liveHealthyUPOSRescueHosts: libraryStore.liveHealthyUPOSRescueHosts(),
+                regionalPreference: libraryStore.currentRegionalCDNPreference),
               fallback.id != failed.id, !failedPlayVariantIDs.contains(fallback.id),
               fallback.quality == failed.quality, fallback.dynamicRange == failed.dynamicRange,
               fallback.audioURL == failed.audioURL, fallback.audioStream == failed.audioStream,
@@ -697,7 +699,8 @@ extension VideoDetailViewModel {
             primary: URL(string: stream.baseURL), backups: stream.backupPlayURLs, requestedPreference: .automatic,
             hint: libraryStore.automaticPlaybackCDNHostHint(), scope: PlaybackCDNRouteHealthScope.current(),
             liveFailedHosts: libraryStore.liveFailedRealProbeHosts(),
-            liveHealthyUPOSRescueHosts: libraryStore.liveHealthyUPOSRescueHosts())
+            liveHealthyUPOSRescueHosts: libraryStore.liveHealthyUPOSRescueHosts(),
+                regionalPreference: libraryStore.currentRegionalCDNPreference)
         guard plan.orderedURLs.contains(url),
               !libraryStore.liveFailedRealProbeHosts().contains(url.host?.lowercased() ?? "") else { return nil }
         return fallback
@@ -718,13 +721,15 @@ extension VideoDetailViewModel {
         let liveHealthyUPOSRescueHosts: [String] = usesMPVAutoDeclared
             ? libraryStore.liveHealthyUPOSRescueHosts()
             : []
+        let regionalPreference=usesMPVAutoDeclared ? libraryStore.currentRegionalCDNPreference:.automatic
         if let progressive = HLSVideoRenditionPlanner.progressiveFallbackVariant(
             startupVariant: failedVariant, playURLData: currentPlayURLData,
             cdnPreference: cdnPreference,
             codecPreference: libraryStore.videoCodecPreference,
             declaredAutoHint: declaredAutoHint,
             avoidedAudioHosts: avoidedAudioHosts,
-            liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts), !failedPlayVariantIDs.contains(progressive.id)
+            liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
+            regionalPreference:regionalPreference), !failedPlayVariantIDs.contains(progressive.id)
         {
             return progressive
         }
@@ -734,7 +739,8 @@ extension VideoDetailViewModel {
             codecPreference: libraryStore.videoCodecPreference, allowsHDRStartupFallback: true,
             declaredAutoHint: declaredAutoHint,
             liveFailedHosts: avoidedAudioHosts,
-            liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts),
+            liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
+            regionalPreference:regionalPreference),
             !failedPlayVariantIDs.contains(codecFallback.id)
         {
             return codecFallback

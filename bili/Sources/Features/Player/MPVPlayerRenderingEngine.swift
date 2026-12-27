@@ -3780,6 +3780,11 @@ nonisolated struct MPVStartupMilestones {
             : []
         let freshAudioRecheck=oneFreshAudioRecheck
         oneFreshAudioRecheck=nil
+        // Explicit backup-audio policy outranks this new soft regional order.
+        // Keep the old native queue ordering when region is disabled, rather
+        // than making an unrelated change to the existing backup path.
+        let audioRegionalPreference:PlaybackCDNRegionalPreference =
+            PlaybackAudioURLPolicy.stored() ? .automatic : (declaredAutoVideoPlan?.regionalPreference ?? .current())
         var rawAudioCandidatePlan: MPVDeclaredAudioCandidatePlanner.Plan? = preliminaryAutoAudioPrecheck
             ? MPVDeclaredAudioCandidatePlanner.plan(
                 selectedStream: source.audioStream,
@@ -3789,7 +3794,8 @@ nonisolated struct MPVStartupMilestones {
                 scope: audioRecoveryScope,
                 knownFailedHosts: confirmedFailedAudioHosts,
                 softDemotedHosts: softDemotedAudioHosts,
-                preferredHealthyVideoHost: primaryURL.host)
+                preferredHealthyVideoHost: primaryURL.host,
+                regionalPreference: audioRegionalPreference)
             : nil
         var previousExactAudioFailures=Set<URL>()
         if let retry=freshAudioRecheck,let current=source.audioStream,let plan=rawAudioCandidatePlan,
@@ -3929,7 +3935,8 @@ nonisolated struct MPVStartupMilestones {
                 backups: videoStream.backupPlayURLs,
                 requestedPreference: .automatic,
                 hint: .none,
-                scope: .current())
+                scope: .current(),
+                regionalPreference: .current())
             return basePlan.orderedURLs.contains(primaryURL) ? basePlan.anchored(at: primaryURL) : basePlan
         }()
 

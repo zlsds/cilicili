@@ -420,7 +420,8 @@ extension VideoDetailViewModel {
                 scope: .current(),
                 prefersBackupAudioURL: libraryStore.prefersBackupAudioURL,
                 avoidedAudioHosts: libraryStore.liveFailedRealProbeHosts(),
-                liveHealthyUPOSRescueHosts: libraryStore.liveHealthyUPOSRescueHosts())
+                liveHealthyUPOSRescueHosts: libraryStore.liveHealthyUPOSRescueHosts(),
+                regionalPreference:libraryStore.currentRegionalCDNPreference)
         } else {
             variants = data.videoListenAudioVariants(
                 cdnPreference: libraryStore.effectivePlaybackCDNPreference,

@@ -10,14 +10,16 @@ nonisolated enum SharedPlaybackVariantSelection {
         avoidedAudioHosts: Set<String> = [], liveHealthyUPOSRescueHosts: [String] = [],
         health: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
-        declaredNetwork: SharedDeclaredPlaybackNetworkSelection? = nil) -> [PlayVariant] {
+        declaredNetwork: SharedDeclaredPlaybackNetworkSelection? = nil,
+        regionalPreference:PlaybackCDNRegionalPreference = .automatic) -> [PlayVariant] {
         if usesDeclaredAutomaticMPV {
             return MPVDeclaredAutoVariantBuilder.playVariants(from: data, hint: hint, scope: scope,
                 codecPreference: codecPreference, requiresHardwareDecode: requiresHardwareDecode,
                 prefersBackupAudioURL: prefersBackupAudioURL, avoidedAudioHosts: avoidedAudioHosts,
                 liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts, healthSummary: health,
                 isCellularNetwork: isCellularNetwork,
-                excludeBiliMCDN: declaredNetwork?.excludeBiliMCDN ?? SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN())
+                excludeBiliMCDN: declaredNetwork?.excludeBiliMCDN ?? SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
+                regionalPreference:declaredNetwork?.regionalPreference ?? regionalPreference)
         }
         return data.playVariants(cdnPreference: cdnPreference, codecPreference: codecPreference,
             requiresHardwareDecode: requiresHardwareDecode, prefersBackupAudioURL: prefersBackupAudioURL,
