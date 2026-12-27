@@ -540,10 +540,12 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
         return await withTaskCancellationHandler {
             defer{abandon()}
             do {
-                guard let response=try await stream.response() as? HTTPURLResponse else{return nil}
+                guard let response=try await stream.response() as? HTTPURLResponse,
+                      !Task.isCancelled,authorization.permits(url),CACurrentMediaTime()<deadlineAt,
+                      response.url?.absoluteString==url.absoluteString else{return nil}
                 if MPVStableVideoRangeRelay.isDisallowedRedirectResponse(response,requestURL:url) {
                     let target=response.value(forHTTPHeaderField:"Location").flatMap{URL(string:$0.trimmingCharacters(in:.whitespacesAndNewlines),relativeTo:response.url ?? url)?.absoluteURL}
-                    if !Task.isCancelled,authorization.permits(url) {
+                    if !Task.isCancelled,authorization.permits(url),CACurrentMediaTime()<deadlineAt {
                         let error=MPVStableVideoRangeRelay.HLSRemoteDisallowedRedirectError(statusCode:response.statusCode,targetHostLabel:MPVStableVideoRangeRelay.strictCDNHostLabel(for:target?.host),
                             excludedByMCDNPolicy:target.map{!SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0)}==true)
                         onDisallowedRedirect(error);onFailure(error,false)
@@ -551,7 +553,10 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                     return nil
                 }
                 if response.statusCode>=400 {
-                    onFailure(HLSBridgeRemoteFailure.httpStatus(response.statusCode,url:response.url,range:.init(start:0,endInclusive:0)),false);return nil
+                    if !Task.isCancelled,authorization.permits(url),CACurrentMediaTime()<deadlineAt {
+                        onFailure(HLSBridgeRemoteFailure.httpStatus(response.statusCode,url:response.url,range:.init(start:0,endInclusive:0)),false)
+                    }
+                    return nil
                 }
                 guard response.url?.absoluteString==url.absoluteString,response.statusCode==206,
                       let parsed=HLSRemoteObjectIdentityValidator.strictContentRange(response.value(forHTTPHeaderField:"Content-Range")),
@@ -572,7 +577,7 @@ nonisolated final class MPVVideoOpenRangeHandoff: HLSRemoteRangeTransport, @unch
                 Task.detached{[weak lease] in try? await Task.sleep(for:.seconds(1));lease?.cancelUnused(reason:3)}
                 return lease
             }catch let error as URLError{
-                if error.code != .cancelled,!Task.isCancelled,authorization.permits(url){onFailure(error,false)}
+                if error.code != .cancelled,!Task.isCancelled,authorization.permits(url),CACurrentMediaTime()<deadlineAt{onFailure(error,false)}
                 return nil
             }catch{return nil}
         }onCancel:{abandon()}
@@ -2044,8 +2049,10 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         // existing strict 0-0 probe owns failures and all backup admission.
         let trialBudget=min(0.9,max(0,primaryTimeout-0.25))
         let trialFailure=OSAllocatedUnfairLock<(Error,Bool)?>(initialState:nil)
+        var trialWasAdmitted=false
         if let auth=experimentalVideoAuthorization,scope.isAutomaticSelection,trialBudget>0.1,
            auth.permits(primaryURL),!Task.isCancelled {
+            trialWasAdmitted=true
             let trialSample=metricsID.map{MPVRelayStartupRangeSample(metricsID:$0,index:0,requestAt:primaryStart,requestSinceRelayMilliseconds:0)}
             do {
                 let trialResult=try await PendingTaskDeadline.value(within:UInt64(trialBudget*1_000_000_000),operation:{[upstreamHeaders,transport] in
@@ -2084,6 +2091,13 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         let baselineProbeStart=CACurrentMediaTime()
         let remainingPrimary=experimentalVideoAuthorization==nil ? primaryTimeout:primaryStart+primaryTimeout-baselineProbeStart
         guard !Task.isCancelled,!stateLock.withLock({$0.isClosed}) else{return ProbeResult(failureCategory:"cancelled")}
+        // A trial can complete just as its account/network/manifest owner
+        // retires. Do not rank or score that result, nor re-probe its expired
+        // declaration under the obsolete startup owner.
+        if trialWasAdmitted,experimentalVideoAuthorization?.permits(primaryURL) != true {
+            discardVideoStartupHandoff()
+            return ProbeResult(failureCategory:"cancelled")
+        }
         let exactTrialFailure=trialFailure.withLock{$0}
         let primaryOutcome:SingleProbeOutcome
         if let failure=exactTrialFailure {primaryOutcome = .failure(error:failure.0,isDeterministicIdentity:failure.1)}
