@@ -71,15 +71,15 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         bvid = try c.req(.bvid)
-        aid = try c.opt(.aid)
+        aid = CatalogMetadata.positive(c.lossyInt(.aid))
         title = try c.req(.title)
         pic = try c.opt(.pic)
         desc = try c.opt(.desc)
-        duration = try c.opt(.duration)
-        pubdate = (try c.opt(.pubdate) as Int?).flatMap { $0 > 0 ? $0 : nil }
+        duration = CatalogMetadata.duration(c.lossyStr(.duration))
+        pubdate = CatalogMetadata.publication(c.lossyInt(.pubdate))
         owner = try c.opt(.owner)
         stat = try c.opt(.stat)
-        cid = try c.opt(.cid)
+        cid = CatalogMetadata.positive(c.lossyInt(.cid))
         pages = try c.opt(.pages)
         dimension = try c.opt(.dimension)
         historyResumeTime = try c.opt(.historyResumeTime)
@@ -139,15 +139,15 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
         self.prefersPGCPlaceholder = prefersPGCPlaceholder
         self.staff = (staff?.isEmpty == false) ? staff : nil
         self.bvid = bvid
-        self.aid = aid
+        self.aid = CatalogMetadata.positive(aid)
         self.title = title
         self.pic = pic
         self.desc = desc
-        self.duration = duration
-        self.pubdate = pubdate
+        self.duration = CatalogMetadata.positive(duration)
+        self.pubdate = CatalogMetadata.publication(pubdate)
         self.owner = owner
         self.stat = stat
-        self.cid = cid
+        self.cid = CatalogMetadata.positive(cid)
         self.pages = pages
         self.dimension = dimension
         self.historyResumeTime = historyResumeTime
@@ -197,8 +197,8 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
         let mergedStaff = (fullDetail.staff?.isEmpty == false) ? fullDetail.staff : staff
         return VideoItem(bvid: fullDetail.bvid.isEmpty ? bvid : fullDetail.bvid, aid: fullDetail.aid ?? aid,
             title: fullDetail.title.isEmpty ? title : fullDetail.title, pic: fullDetail.pic ?? pic,
-            desc: mergedDescription, duration: fullDetail.duration ?? duration,
-            pubdate: fullDetail.pubdate.flatMap { $0 > 0 ? $0 : nil } ?? pubdate.flatMap { $0 > 0 ? $0 : nil },
+            desc: mergedDescription, duration: CatalogMetadata.positive(fullDetail.duration) ?? duration,
+            pubdate: CatalogMetadata.publication(fullDetail.pubdate) ?? pubdate,
             owner: mergedOwner, stat: fullDetail.stat ?? stat, cid: cid ?? fullDetail.cid,
             pages: fullDetail.pages ?? pages, dimension: fullDetail.dimension ?? dimension,
             historyResumeTime: historyResumeTime ?? fullDetail.historyResumeTime,
@@ -211,6 +211,44 @@ nonisolated struct VideoItem: Identifiable, Decodable, Hashable, Sendable {
             contentNotice: fullDetail.contentNotice ?? contentNotice,
             prefersPGCPlaceholder: fullDetail.prefersPGCPlaceholder,
             staff: mergedStaff)
+    }
+    nonisolated var needsRecommendMetadata: Bool {
+        aid != nil && (duration == nil || pubdate == nil)
+    }
+    /// BVID aliases may canonicalize, but a conflicting positive AID must not be
+    /// allowed to fill another card or change its startup identity.
+    nonisolated func matchesCatalogIdentity(_ other: VideoItem) -> Bool {
+        if let aid, let otherAID = other.aid, aid != otherAID { return false }
+        let lhs = BiliVideoID.canonicalPlayableID(bvid)
+        let rhs = BiliVideoID.canonicalPlayableID(other.bvid)
+        if !lhs.isEmpty, !rhs.isEmpty { return lhs == rhs }
+        return aid != nil && aid == other.aid
+    }
+    /// Preserve fresh recommendation order, feedback and changing statistics;
+    /// reuse only missing stable metadata from a proven matching catalog item.
+    nonisolated func fillingMissingCatalogMetadata(from other: VideoItem) -> VideoItem {
+        guard matchesCatalogIdentity(other) else { return self }
+        let stableOwner: VideoOwner? = {
+            guard let owner else { return other.owner }
+            guard let candidate = other.owner,
+                owner.mid <= 0 || candidate.mid <= 0 || owner.mid == candidate.mid else { return owner }
+            return VideoOwner(mid: owner.mid > 0 ? owner.mid : candidate.mid,
+                name: owner.name.trimmedNil.flatMap { $0 != "Unknown" ? $0 : nil } ?? candidate.name,
+                face: owner.face?.trimmedNil ?? candidate.face)
+        }()
+        let samePart = cid == nil || other.cid == nil || cid == other.cid
+        let stableDimension = dimension.flatMap { ($0.width ?? 0) > 0 && ($0.height ?? 0) > 0 ? $0 : nil }
+        let otherDimension = other.dimension.flatMap { ($0.width ?? 0) > 0 && ($0.height ?? 0) > 0 ? $0 : nil }
+        return VideoItem(bvid: bvid, aid: aid ?? other.aid, title: title,
+            pic: pic?.trimmedNil ?? other.pic, desc: desc?.trimmedNil ?? other.desc,
+            duration: duration ?? other.duration, pubdate: pubdate ?? other.pubdate,
+            owner: stableOwner, stat: stat, cid: cid ?? other.cid, pages: pages ?? (samePart ? other.pages : nil),
+            dimension: stableDimension ?? (samePart ? otherDimension : nil), historyResumeTime: historyResumeTime, historyCID: historyCID,
+            recommendReason: recommendReason, recommendationFeedback: recommendationFeedback,
+            pgcSeasonID: pgcSeasonID ?? other.pgcSeasonID, pgcEpisodeID: pgcEpisodeID ?? other.pgcEpisodeID,
+            ugcSeason: ugcSeason ?? other.ugcSeason, isChargingExclusive: isChargingExclusive || other.isChargingExclusive,
+            contentNotice: contentNotice ?? other.contentNotice, prefersPGCPlaceholder: prefersPGCPlaceholder,
+            staff: staff ?? other.staff)
     }
     nonisolated var isPGCEpisode: Bool {
         if (pgcEpisodeID ?? 0) > 0 || (pgcSeasonID ?? 0) > 0 { return true }
@@ -338,12 +376,12 @@ nonisolated struct VideoStat: Decodable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey { case view, danmaku, reply, like, coin, favorite }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        view = try c.opt(.view)
+        view = Self.parseCoverCount(c.lossyStr(.view))
         danmaku = Self.parseCoverCount(c.lossyStr(.danmaku))
-        reply = try c.opt(.reply)
-        like = try c.opt(.like)
-        coin = try c.opt(.coin)
-        favorite = try c.opt(.favorite)
+        reply = Self.parseCoverCount(c.lossyStr(.reply))
+        like = Self.parseCoverCount(c.lossyStr(.like))
+        coin = Self.parseCoverCount(c.lossyStr(.coin))
+        favorite = Self.parseCoverCount(c.lossyStr(.favorite))
     }
     static func parseCoverCount(_ text: String?) -> Int? {
         guard let text else { return nil }
@@ -464,18 +502,46 @@ nonisolated struct UgcSeasonEpisode: Decodable, Hashable, Sendable {
     }
 }
 
+nonisolated enum CatalogMetadata {
+    static func positive(_ value: Int?) -> Int? { value.flatMap { $0 > 0 ? $0 : nil } }
+    static func duration(_ value: String?) -> Int? {
+        guard let value = value?.trimmedNil else { return nil }
+        return positive(Int(value)) ?? parseColonDurationSeconds(value)
+    }
+    /// The ordinary video publication fields are Unix seconds; accept explicit
+    /// 13-digit millisecond timestamps too, never interpreting invalid future
+    /// values as "just now". The upload timestamp cannot precede the Unix epoch.
+    static func publication(_ value: Int?, now: Date = Date()) -> Int? {
+        guard let value = positive(value) else { return nil }
+        let seconds = value >= 100_000_000_000 ? value / 1_000 : value
+        guard seconds > 0, Double(seconds) <= now.timeIntervalSince1970 + 60 else { return nil }
+        return seconds
+    }
+}
+
 nonisolated func parseColonDurationSeconds(_ value: String?) -> Int? {
-    guard let value, !value.isEmpty else { return nil }
-    let parts = value.split(separator: ":").compactMap { Int($0) }
-    if parts.count == 2 { return parts[0] * 60 + parts[1] }
-    if parts.count == 3 { return parts[0] * 3600 + parts[1] * 60 + parts[2] }
-    return nil
+    guard let value = value?.trimmedNil else { return nil }
+    let components = value.split(separator: ":", omittingEmptySubsequences: false)
+    guard components.count == 2 || components.count == 3 else { return nil }
+    var total = 0
+    for (index, component) in components.enumerated() {
+        guard !component.isEmpty, component.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }),
+              let number = Int(component), index == 0 || number < 60 else { return nil }
+        let (scaled, overflow) = total.multipliedReportingOverflow(by: 60)
+        let (next, additionOverflow) = scaled.addingReportingOverflow(number)
+        guard !overflow, !additionOverflow else { return nil }
+        total = next
+    }
+    return CatalogMetadata.positive(total)
 }
 
 nonisolated struct RecommendFeedData: Decodable, Sendable {
     let item, items: [RecommendFeedItem]?
     let config: RecommendFeedConfig?
-    nonisolated var feedItems: [RecommendFeedItem] { item ?? items ?? [] }
+    nonisolated var feedItems: [RecommendFeedItem] {
+        if let item, !item.isEmpty { return item }
+        return items ?? []
+    }
     nonisolated func appNextIndexResult(after requestedIndex: Int) -> AppRecommendNextIndexResult {
         if let configIndex = config?.preferredNextIndex { return configIndex }
         if let lastIndex = feedItems.compactMap(\.idx).filter({ $0 > 0 }).last {
@@ -565,10 +631,11 @@ nonisolated struct RecommendFeedItem: Identifiable, Decodable, Hashable, Sendabl
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let pa = try? c.nestedContainer(keyedBy: PlayerArgsCodingKeys.self, forKey: .playerArgs)
-        idValue = c.lossyInt(.idValue)
-        aid = c.lossyInt(.aid) ?? pa?.lossyInt(.aid) ?? c.lossyInt(.param)
-        bvid = c.lossyStr(.bvid)
-        cid = c.lossyInt(.cid) ?? pa?.lossyInt(.cid)
+        idValue = CatalogMetadata.positive(c.lossyInt(.idValue))
+        aid = CatalogMetadata.positive(c.lossyInt(.aid)) ?? CatalogMetadata.positive(pa?.lossyInt(.aid))
+            ?? idValue ?? CatalogMetadata.positive(c.lossyInt(.param))
+        bvid = c.lossyStr(.bvid)?.trimmedNil
+        cid = CatalogMetadata.positive(c.lossyInt(.cid)) ?? CatalogMetadata.positive(pa?.lossyInt(.cid))
         title = c.lossyStr(.title)
         pic = c.lossyStr(.pic)
         cover = c.lossyStr(.cover)
@@ -577,9 +644,10 @@ nonisolated struct RecommendFeedItem: Identifiable, Decodable, Hashable, Sendabl
         goto = c.lossyStr(.goto)
         cardGoto = c.lossyStr(.cardGoto)
         idx = c.lossyInt(.idx)
-        duration = c.lossyInt(.duration) ?? pa?.lossyInt(.duration)
-            ?? parseColonDurationSeconds(c.lossyStr(.coverRightText))
-        pubdate = c.lossyInt(.pubdate, .pubDate, .publishTime, .ctime).flatMap { $0 > 0 ? $0 : nil }
+        duration = CatalogMetadata.duration(c.lossyStr(.duration)) ?? CatalogMetadata.duration(pa?.lossyStr(.duration))
+            ?? CatalogMetadata.duration(c.lossyStr(.coverRightText))
+        pubdate = CatalogMetadata.publication(c.lossyInt(.pubdate)) ?? CatalogMetadata.publication(c.lossyInt(.pubDate))
+            ?? CatalogMetadata.publication(c.lossyInt(.publishTime)) ?? CatalogMetadata.publication(c.lossyInt(.ctime))
         owner = try c.opt(.owner)
         ownerInfo = try c.opt(.ownerInfo)
         args = try c.opt(.args)
@@ -591,7 +659,7 @@ nonisolated struct RecommendFeedItem: Identifiable, Decodable, Hashable, Sendabl
         recommendReasonStyle = try c.opt(.recommendReasonStyle)
         bottomRecommendReasonStyle = try c.opt(.bottomRecommendReasonStyle)
         topRecommendReasonStyle = try c.opt(.topRecommendReasonStyle)
-        let stats: VideoStat? = try c.opt(.stat)
+        let stats: VideoStat? = c.soft(.stat)
         let view = stats?.view ?? VideoStat.parseCoverCount(c.lossyStr(.coverLeftText1))
         let danmaku = stats?.danmaku ?? VideoStat.parseCoverCount(c.lossyStr(.coverLeftText2))
         stat = (stats != nil || view != nil || danmaku != nil)
@@ -614,7 +682,7 @@ nonisolated struct RecommendFeedItem: Identifiable, Decodable, Hashable, Sendabl
         let resolvedBVID: String? =
             if let bvid, !bvid.isEmpty { BiliVideoID.canonicalPlayableID(bvid) }
             else if let extracted = BiliVideoID.extractBVID(from: uri) { extracted }
-            else if let aid = idValue ?? aid, aid > 0 { BiliVideoID.avToBV(aid) ?? "av\(aid)" }
+            else if let aid { BiliVideoID.avToBV(aid) ?? "av\(aid)" }
             else { nil }
         guard let resolvedBVID else { return nil }
         let owners = [owner, ownerInfo, args?.owner, descButton?.owner].compactMap { $0 }
@@ -624,7 +692,7 @@ nonisolated struct RecommendFeedItem: Identifiable, Decodable, Hashable, Sendabl
             face: owners.compactMap { $0.face?.trimmedNil }.first)
         let feedback: HomeRecommendationFeedbackMetadata? = {
             guard let points = threePointV2, !points.isEmpty, let target = cardGoto ?? goto,
-                let id = param.flatMap(Int.init) ?? idValue ?? aid, id > 0
+                let id = CatalogMetadata.positive(param.flatMap(Int.init)) ?? idValue ?? aid
             else { return nil }
             return HomeRecommendationFeedbackMetadata(goto: target, targetID: id, threePointV2: points)
         }()
@@ -632,7 +700,7 @@ nonisolated struct RecommendFeedItem: Identifiable, Decodable, Hashable, Sendabl
             recommendReason?.content, bottomRecommendReason?.content, topRecommendReason?.content,
             recommendReasonStyle?.content, bottomRecommendReasonStyle?.content, topRecommendReasonStyle?.content,
         ].compactMap { $0?.trimmedNil }.first { $0 != "已关注" && $0 != "新关注" }
-        return VideoItem(bvid: resolvedBVID, aid: idValue ?? aid, title: title,
+        return VideoItem(bvid: resolvedBVID, aid: aid, title: title,
             pic: (pic ?? cover)?.normalizedBiliURL(), desc: desc, duration: duration, pubdate: pubdate,
             owner: mergedOwner, stat: stat, cid: cid, pages: nil, dimension: dimension, recommendReason: reason,
             recommendationFeedback: feedback, isChargingExclusive: isChargingExclusive)
@@ -729,7 +797,7 @@ nonisolated struct SearchVideoItem: Identifiable, Decodable, Hashable, Sendable 
     func asVideoItem() -> VideoItem {
         VideoItem(
             bvid: bvid, aid: aid, title: title.removingHTMLTags(), pic: pic?.normalizedBiliURL(), desc: description,
-            duration: duration.map { parseColonDurationSeconds($0) ?? 0 }, pubdate: pubdate,
+            duration: CatalogMetadata.duration(duration), pubdate: CatalogMetadata.publication(pubdate),
             owner: VideoOwner(mid: mid ?? 0, name: author ?? "", face: nil),
             stat: VideoStat(view: play, danmaku: danmaku, reply: nil, like: nil, coin: nil, favorite: nil), cid: nil,
             pages: nil, dimension: nil, isChargingExclusive: isChargingExclusive)

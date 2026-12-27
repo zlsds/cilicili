@@ -104,7 +104,7 @@ extension KeyedDecodingContainer {
     }
     nonisolated func decodeLossyIntIfPresent(forKey key: Key) -> Int? {
         if let v = try? decodeIfPresent(Int.self, forKey: key) { return v }
-        if let v = try? decodeIfPresent(Double.self, forKey: key) { return Int(v) }
+        if let v = try? decodeIfPresent(Double.self, forKey: key) { return Int(exactly: v.rounded(.towardZero)) }
         return (try? decodeIfPresent(String.self, forKey: key)).flatMap(Int.init)
     }
 }
@@ -1538,7 +1538,7 @@ nonisolated struct VideoPage: Identifiable, Decodable, Hashable, Sendable {
     let dimension: VideoDimension?
 }
 
-nonisolated struct VideoDimension: Decodable, Hashable, Sendable {
+nonisolated struct VideoDimension: Codable, Hashable, Sendable {
     let width, height, rotate: Int?
     var aspectRatio: Double? {
         guard var width, var height, width > 0, height > 0 else { return nil }

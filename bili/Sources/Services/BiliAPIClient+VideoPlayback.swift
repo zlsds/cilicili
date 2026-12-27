@@ -57,10 +57,13 @@ nonisolated final class StartupPlayURLWBIStageTracker: Sendable {
     var current: String { lock.withLock { $0 } }
 }
 
-nonisolated struct VideoContentRequestContext: Sendable {
+nonisolated struct VideoContentRequestContext: Equatable, Sendable {
     let cookieHeader: String
     let guestModeCookieHeader: String?
     let credentialVersion: Int
+    let identityKey:String
+    var contentCookieHeader:String {guestModeCookieHeader ?? cookieHeader}
+    var taskScope:String {"credential:\(credentialVersion)|identity:\(identityKey)|guest:\(guestModeCookieHeader != nil)"}
 }
 
 nonisolated struct PlaybackAPIRequestContext: Sendable {
@@ -113,19 +116,28 @@ extension BiliAPIClient {
     }
     func clearVideoContentDetailTask(for key: String) async { await state.clearVideoDetailTask(for: key) }
     func fetchPopularVideos(page: Int = 1, bypassCache: Bool = false) async throws -> [VideoItem] {
-        let taskKey = bypassCache ? "popular|\(page)|fresh" : "popular|\(page)"
-        if let task = await videoContentListTask(for: taskKey) { return try await task.value }
+        let context=await videoContentRequestContext()
+        let taskKey = "popular|\(page)|\(bypassCache ? "fresh":"cached")|\(context.taskScope)"
+        if let task = await videoContentListTask(for: taskKey) {
+            let videos=try await task.value
+            try await validateVideoContentContext(context)
+            return videos
+        }
         let task = Task<[VideoItem], Error>(priority: .userInitiated) { [self] in
+            try await validateVideoContentContext(context)
             let response: BiliResponse<BiliPage<VideoItem>> = try await get(
                 base: baseURL, path: BiliContentEndpoint.popularPath, query: BiliContentEndpoint.popularQuery(page: page),
+                cookieHeader:context.contentCookieHeader,
                 cachePolicy: bypassCache ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy,
                 responseCachePolicy: bypassCache ? nil : .brief)
             try response.checkCode()
+            try await validateVideoContentContext(context)
             return response.payload?.list ?? []
         }
         await setVideoContentListTask(task, for: taskKey)
         do {
             let videos = try await task.value
+            try await validateVideoContentContext(context)
             await clearVideoContentListTask(for: taskKey)
             return videos
         } catch {
@@ -133,16 +145,28 @@ extension BiliAPIClient {
             throw error
         }
     }
+    private func validateVideoContentContext(_ expected:VideoContentRequestContext) async throws {
+        try Task.checkCancellation()
+        guard await videoContentRequestContext()==expected else{throw CancellationError()}
+    }
     private func coalescedVideoDetail(taskKey: String, priority: TaskPriority, query: [String: String],
-        cookieHeader: String, urlPriority: Float = URLSessionTask.defaultPriority) async throws -> VideoItem {
-        if let task = await videoContentDetailTask(for: taskKey) { return try await task.value }
+        context: VideoContentRequestContext, urlPriority: Float = URLSessionTask.defaultPriority) async throws -> VideoItem {
+        if let task = await videoContentDetailTask(for: taskKey) {
+            let item=try await task.value
+            try await validateVideoContentContext(context)
+            return item
+        }
         let task = Task<VideoItem, Error>(priority: priority) { [self] in
-            try await getPayload(path: BiliContentEndpoint.detailPath, query: query, cookieHeader: cookieHeader,
-                responseCachePolicy: .detail, priority: urlPriority)
+            try await validateVideoContentContext(context)
+            let item:VideoItem=try await getPayload(path:BiliContentEndpoint.detailPath,query:query,cookieHeader:context.contentCookieHeader,
+                responseCachePolicy:.detail,priority:urlPriority)
+            try await validateVideoContentContext(context)
+            return item
         }
         await setVideoContentDetailTask(task, for: taskKey)
         do {
             let item = try await task.value
+            try await validateVideoContentContext(context)
             await clearVideoContentDetailTask(for: taskKey)
             return item
         } catch {
@@ -154,19 +178,22 @@ extension BiliAPIClient {
         let context = await videoContentRequestContext()
         let idParam = BiliVideoID.webViewIdentifierQueryItem(for: bvid)
         if bypassesCache {
-            return try await getPayload(
-                path: BiliContentEndpoint.detailPath, query: [idParam.key: idParam.value], cookieHeader: context.cookieHeader,
-                cachePolicy: .reloadIgnoringLocalCacheData, priority: URLSessionTask.highPriority)
+            try await validateVideoContentContext(context)
+            let item:VideoItem=try await getPayload(
+                path:BiliContentEndpoint.detailPath,query:[idParam.key:idParam.value],cookieHeader:context.contentCookieHeader,
+                cachePolicy:.reloadIgnoringLocalCacheData,priority:URLSessionTask.highPriority)
+            try await validateVideoContentContext(context)
+            return item
         }
         return try await coalescedVideoDetail(
-            taskKey: "\(idParam.key):\(idParam.value)|credential:\(context.credentialVersion)",
-            priority: .userInitiated, query: [idParam.key: idParam.value], cookieHeader: context.cookieHeader)
+            taskKey:"\(idParam.key):\(idParam.value)|\(context.taskScope)",
+            priority:.userInitiated,query:[idParam.key:idParam.value],context:context)
     }
     func fetchVideoDetail(aid: Int, priority: Float = URLSessionTask.defaultPriority) async throws -> VideoItem {
         let context = await videoContentRequestContext()
-        return try await coalescedVideoDetail(taskKey: "aid:\(aid)|credential:\(context.credentialVersion)",
-            priority: priority <= URLSessionTask.lowPriority ? .utility : .userInitiated, query: ["aid": String(aid)],
-            cookieHeader: context.cookieHeader, urlPriority: priority)
+        return try await coalescedVideoDetail(taskKey:"aid:\(aid)|\(context.taskScope)",
+            priority:priority <= URLSessionTask.lowPriority ? .utility : .userInitiated,query:["aid":String(aid)],
+            context:context,urlPriority:priority)
     }
     func fetchVideoRelated(bvid: String, forceRefresh: Bool = false, sharedBrokerOwnsCache: Bool = false)
         async throws -> [VideoItem] {

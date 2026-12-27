@@ -879,11 +879,11 @@ nonisolated enum PortraitFeedPagingPolicy {
         let missing = videos.filter { $0.aid != nil && HomePortraitPlaybackPolicy.metadataAspectRatio(for: $0) == nil }
         guard !missing.isEmpty else { return videos }
         let hydrated = await api.hydrateRecommendMetadataIfNeeded(
-            missing, policy: AppRecommendHydrationPolicy(candidateLimit: missing.count, concurrencyLimit: 4))
+            missing, requiresDimensions: true)
         let byID = Dictionary(hydrated.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return videos.map { video in
             guard let enriched = byID[video.id] else { return video }
-            return video.mergingFilledValues(from: enriched)
+            return video.fillingMissingCatalogMetadata(from: enriched)
         }
     }
 }

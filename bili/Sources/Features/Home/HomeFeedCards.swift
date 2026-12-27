@@ -53,7 +53,7 @@ struct HomeFeedCellStore {
         let cells = videos.enumerated().map { index, video in
             let signature = HomeVideoCellSignature(video: video)
             if let cached = cache[video.id], cached.signature == signature {
-                if cached.cell.index == index {
+                if cached.cell.index == index, cached.cell.video == video {
                     nextCache[video.id] = cached
                     return cached.cell
                 }

@@ -55,8 +55,8 @@ private enum RecommendationUndoRecord {
     let mediaPreloadCoordinator: HomeFeedMediaPreloadCoordinator
     var cellStore = HomeFeedCellStore()
     var recommendMetadataHydrationTasks: [String: Task<Void, Never>] = [:]
-    private var recommendMetadataLookaheadTask: Task<Void, Never>?
-    private var recommendMetadataHydratingIDs = Set<String>()
+    private(set) var recommendMetadataLookaheadTask: Task<Void, Never>?
+    private var pendingMetadataCandidates = [VideoItem]()
     private var recommendMetadataHydrationAttemptCounts: [String: Int] = [:]
     private var recommendContextCancellable: AnyCancellable?
     private var recommendationFilterCancellable: AnyCancellable?
@@ -73,12 +73,23 @@ private enum RecommendationUndoRecord {
             libraryStore: libraryStore, sessionStore: sessionStore, storage: snapshotStorage)
         mediaPreloadCoordinator = HomeFeedMediaPreloadCoordinator(api: api, libraryStore: libraryStore)
         mode = initialMode
+        var previousContext = (
+            libraryStore.guestModeEnabled, libraryStore.homeRecommendFeedSourcePreference, sessionStore.sessdata,
+            sessionStore.accessKey
+        )
         recommendContextCancellable = Publishers.CombineLatest4(
             libraryStore.$guestModeEnabled, libraryStore.$homeRecommendFeedSourcePreference, sessionStore.$sessdata,
             sessionStore.$accessKey
         ).removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 && $0.2 == $1.2 && $0.3 == $1.3 }.dropFirst().sink {
-            [weak self] _ in
+            [weak self] next in
+            let accountOrGuestChanged = previousContext.0 != next.0 || previousContext.2 != next.2 || previousContext.3 != next.3
+            previousContext = next
             guard let self else { return }
+            guard self.mode == .recommend || accountOrGuestChanged else {
+                self.retainedRecommendVideos.removeAll()
+                self.retainedRecommendLastSeenMarkerIndex = nil
+                return
+            }
             Task { await self.reloadForRecommendContextChange() }
         }
         recommendationFilterCancellable = libraryStore.$blockedHomeRecommendationUPMIDs.dropFirst().sink {
@@ -150,11 +161,23 @@ private enum RecommendationUndoRecord {
             HomeGuestRecommendState.recordExposure(Array(items.prefix(80)))
         }
     }
+    private func requestOwnership(mode requestedMode: HomeFeedMode, revision: Int,
+        scope: HomeFeedSnapshotContext, credential: Int) -> @MainActor @Sendable () -> Bool {
+        { [weak self] in
+            guard let self else { return false }
+            return !Task.isCancelled && revision == self.requestRevision && self.mode == requestedMode
+                && credential == self.sessionStore.playbackCredentialVersion
+                && scope == self.snapshotCoordinator.context(mode: requestedMode)
+        }
+    }
     func loadInitial() async {
         guard videos.isEmpty else { return }
         let requestedMode = mode
+        let scope = self.snapshotCoordinator.context(mode: requestedMode)
+        let credential = sessionStore.playbackCredentialVersion
         requestRevision += 1
         let revision = requestRevision
+        let current = requestOwnership(mode: requestedMode, revision: revision, scope: scope, credential: credential)
         cancelRecommendMetadataHydrationTasks()
         clearColdStartPendingState()
         loadMoreErrorMessage = nil
@@ -176,8 +199,7 @@ private enum RecommendationUndoRecord {
         let snapshotTask = Task(priority: .userInitiated) { @MainActor [weak self] () -> Bool in
             guard let self else { return false }
             let coldStart = await snapshotCoordinator.loadForColdStart(mode: requestedMode)
-            guard !Task.isCancelled, revision == self.requestRevision,
-                self.mode == requestedMode, self.videos.isEmpty
+            guard current(), self.videos.isEmpty
             else { return false }
             var resolvedRestore: HomeFeedSnapshotRestore?
             var consumedStandby = false
@@ -189,8 +211,7 @@ private enum RecommendationUndoRecord {
                 } else if coldStart.isFromNextLaunchStandby {
                     snapshotCoordinator.clearNextLaunchStandby(mode: requestedMode)
                     if let fallback = await snapshotCoordinator.load(mode: requestedMode),
-                        !Task.isCancelled, revision == self.requestRevision,
-                        self.mode == requestedMode, self.videos.isEmpty
+                        current(), self.videos.isEmpty
                     {
                         let filteredFallback=self.filteredSnapshot(fallback,for:requestedMode)
                         if !filteredFallback.videos.isEmpty {
@@ -208,24 +229,28 @@ private enum RecommendationUndoRecord {
                 snapshotCoordinator.clearNextLaunchStandby(mode: requestedMode)
                 snapshotCoordinator.save(
                     videos: self.videos, mode: requestedMode, lastSeenMarkerIndex: self.lastSeenMarkerIndex)
-                self.scheduleRecommendMetadataHydration(
-                    for: self.videos, revision: revision, reason: "standbyColdStart")
             }
+            self.scheduleRecommendMetadataHydration(for: self.videos, revision: revision, reason: "coldStart")
             self.mediaPreloadCoordinator.scheduleImagePrefetch(for: self.videos)
             return true
         }
         do {
             let refreshed = try await pageCoordinator.fetchFreshPage(
-                for: requestedMode, replacing: [], minimumFreshCount: nil, maximumFreshCount: nil)
+                for: requestedMode, replacing: [], minimumFreshCount: nil, maximumFreshCount: nil, isCurrent: current)
             snapshotTask.cancel()
-            guard revision == requestRevision, mode == requestedMode, !Task.isCancelled else { return }
-            let filteredFresh = filteredIncomingVideos(refreshed, for: requestedMode)
+            guard current() else { return }
+            let filteredFresh = HomeFeedMergePolicy.enriched(filteredIncomingVideos(refreshed, for: requestedMode), with: videos)
             guard !filteredFresh.isEmpty else {
                 isDisplayingColdStartSnapshot = false
                 state = videos.isEmpty ? .failed("暂无内容") : .loaded
                 return
             }
             if isDisplayingColdStartSnapshot, !videos.isEmpty {
+                let richer = HomeFeedMergePolicy.enriched(videos, with: filteredFresh)
+                if richer != videos {
+                    updateFeed(richer)
+                    snapshotCoordinator.save(videos: videos, mode: requestedMode, lastSeenMarkerIndex: lastSeenMarkerIndex)
+                }
                 let currentIDs = Set(videos.map(\.id))
                 let hasNovelFreshContent = filteredFresh.contains { !currentIDs.contains($0.id) }
                 if hasNovelFreshContent {
@@ -246,7 +271,7 @@ private enum RecommendationUndoRecord {
             state = .loaded
         } catch {
             _ = await snapshotTask.value
-            guard revision == requestRevision, mode == requestedMode, !Task.isCancelled else { return }
+            guard current() else { return }
             isDisplayingColdStartSnapshot = false
             state = videos.isEmpty ? .failed(error.localizedDescription) : .loaded
         }
@@ -256,7 +281,8 @@ private enum RecommendationUndoRecord {
         preservingExistingRecommendations shouldPreserveExistingRecommendations: Bool = false
     ) async {
         let requestedMode = mode
-        let usesNativeAppRecommend = pageCoordinator.usesNativeAppRecommendSource(for: requestedMode)
+        let scope = self.snapshotCoordinator.context(mode: requestedMode)
+        let credential = sessionStore.playbackCredentialVersion
         let preservesExisting = shouldPreserveExistingRecommendations && requestedMode == .recommend
         let previousVideos = videos
         let previousMarker = lastSeenMarkerIndex
@@ -266,6 +292,7 @@ private enum RecommendationUndoRecord {
         clearColdStartPendingState()
         if loadMoreErrorMessage != nil { loadMoreErrorMessage = nil }
         let revision = requestRevision
+        let current = requestOwnership(mode: requestedMode, revision: revision, scope: scope, credential: credential)
         isRefreshing = true
         if videos.isEmpty { state = .loading }
         defer { if revision == requestRevision { isRefreshing = false } }
@@ -277,22 +304,22 @@ private enum RecommendationUndoRecord {
         do {
             let refreshLimit = preservesExisting ? Self.userRefreshRecommendationCount : nil
             let refreshed = try await pageCoordinator.fetchFreshPage(
-                for: requestedMode, replacing: previousIDs, minimumFreshCount: refreshLimit, maximumFreshCount: refreshLimit)
-            guard revision == requestRevision, mode == requestedMode else { return }
+                for: requestedMode, replacing: previousIDs, minimumFreshCount: refreshLimit, maximumFreshCount: refreshLimit, isCurrent: current)
+            guard current() else { return }
             guard !refreshed.isEmpty else {
                 if previousVideos.isEmpty { await restoreCachedVideosIfAvailable() }
-                guard revision == requestRevision, mode == requestedMode, !Task.isCancelled else { return }
+                guard current() else { return }
                 let nextState: LoadingState = videos.isEmpty ? .failed("暂无内容") : .loaded
                 if state != nextState { state = nextState }
                 return
             }
             replaceVideos(
-                refreshed, previousVideos: previousVideos, preservingExistingRecommendations: preservesExisting)
+                refreshed, previousVideos: videos, preservingExistingRecommendations: preservesExisting)
             snapshotCoordinator.clearNextLaunchStandby(mode: requestedMode)
             snapshotCoordinator.save(videos: videos, mode: requestedMode, lastSeenMarkerIndex: lastSeenMarkerIndex)
             if state != .loaded { state = .loaded }
         } catch {
-            guard revision == requestRevision, mode == requestedMode else { return }
+            guard current() else { return }
             if preservesExisting, !previousVideos.isEmpty {
                 updateFeed(previousVideos)
                 updateLastSeenMarkerIndex(previousMarker)
@@ -300,7 +327,7 @@ private enum RecommendationUndoRecord {
                 return
             }
             if videos.isEmpty { await restoreCachedVideosIfAvailable() }
-            guard revision == requestRevision, mode == requestedMode, !Task.isCancelled else { return }
+            guard current() else { return }
             let nextState: LoadingState = videos.isEmpty ? .failed(error.localizedDescription) : .loaded
             if state != nextState { state = nextState }
         }
@@ -367,7 +394,7 @@ private enum RecommendationUndoRecord {
         hiddenRecommendationIDs.removeAll()
         retainedRecommendVideos.removeAll()
         retainedRecommendLastSeenMarkerIndex = nil
-        guard mode == .recommend else { cancelPagination(); return }
+        let hadContentOrRefresh = !videos.isEmpty || isRefreshing
         updateLastSeenMarkerIndex(nil)
         updateFeed([])
         requestRevision += 1
@@ -375,6 +402,7 @@ private enum RecommendationUndoRecord {
         cancelRecommendMetadataHydrationTasks()
         clearColdStartPendingState()
         loadMoreErrorMessage = nil
+        guard mode == .recommend || hadContentOrRefresh else { return }
         state = .loading
         guard revision == requestRevision, !Task.isCancelled else { return }
         await refresh(resetCursor: true)
@@ -458,9 +486,11 @@ private enum RecommendationUndoRecord {
         scheduleRecommendMetadataHydration(for: mergedFeed.videos, revision: requestRevision, reason: "refresh")
     }
     @discardableResult func appendUnique(_ more: [VideoItem]) -> Int {
-        let unique = HomeFeedMergePolicy.uniqueAppendVideos(filteredIncomingVideos(more, for: mode), to: videos)
-        guard !unique.isEmpty else { return 0 }
-        updateFeed(videos + unique)
+        let incoming = filteredIncomingVideos(more, for: mode)
+        let unique = HomeFeedMergePolicy.uniqueAppendVideos(incoming, to: videos)
+        let enriched = HomeFeedMergePolicy.enriched(videos, with: incoming)
+        guard !unique.isEmpty || enriched != videos else { return 0 }
+        updateFeed(enriched + unique)
         recordGuestExposureIfNeeded(unique)
         updateLastSeenMarkerIndex(lastSeenMarkerIndex)
         snapshotCoordinator.save(videos: videos, mode: mode, lastSeenMarkerIndex: lastSeenMarkerIndex)
@@ -699,6 +729,8 @@ private enum RecommendationUndoRecord {
         clearColdStartPendingState()
         snapshotCoordinator.clearNextLaunchStandby(mode: mode)
         guard !fresh.isEmpty else { return }
+        requestRevision += 1
+        cancelRecommendMetadataHydrationTasks()
         let previousVideos = videos
         replaceVideos(fresh, previousVideos: previousVideos, preservingExistingRecommendations: mode == .recommend)
         snapshotCoordinator.save(videos: videos, mode: mode, lastSeenMarkerIndex: lastSeenMarkerIndex)
@@ -748,21 +780,25 @@ private enum RecommendationUndoRecord {
         recommendMetadataLookaheadTask = nil
         recommendMetadataHydrationTasks.values.forEach { $0.cancel() }
         recommendMetadataHydrationTasks.removeAll()
-        recommendMetadataHydratingIDs.removeAll()
+        pendingMetadataCandidates.removeAll()
         recommendMetadataHydrationAttemptCounts.removeAll()
     }
     func scheduleRecommendMetadataHydration(for candidates: [VideoItem], revision: Int, reason: String) {
-        guard mode == .recommend, pageCoordinator.usesNativeAppRecommendSource(for: mode) else { return }
+        guard revision == requestRevision, mode == .recommend, pageCoordinator.usesNativeAppRecommendSource(for: mode) else { return }
         let policy = AppRecommendHydrationPolicy.resolve(
             isConservativeNetwork: PlaybackEnvironment.current.shouldPreferConservativePlayback)
         guard policy.candidateLimit > 0 else { return }
+        if !recommendMetadataHydrationTasks.isEmpty {
+            // Keep only the latest demand window, not one task group per scroll or append.
+            pendingMetadataCandidates = Array(candidates.lazy.filter(\.needsRecommendMetadata).prefix(policy.candidateLimit))
+            return
+        }
         var seenIDs = Set<String>()
         var batchCandidates = [VideoItem]()
         batchCandidates.reserveCapacity(min(candidates.count, policy.candidateLimit))
         for video in candidates {
-            guard video.aid != nil, (video.pubdate ?? 0) <= 0 else { continue }
+            guard video.needsRecommendMetadata else { continue }
             guard seenIDs.insert(video.id).inserted else { continue }
-            guard !recommendMetadataHydratingIDs.contains(video.id) else { continue }
             guard (recommendMetadataHydrationAttemptCounts[video.id] ?? 0) < Self.maxMetadataHydrationAttemptsPerVideo
             else { continue }
             batchCandidates.append(video)
@@ -770,50 +806,46 @@ private enum RecommendationUndoRecord {
         }
         guard !batchCandidates.isEmpty else { return }
         let batchIDs = batchCandidates.map(\.id)
-        for id in batchIDs { recommendMetadataHydratingIDs.insert(id) }
-        let taskKey = [
-            String(revision), reason, batchIDs.prefix(4).joined(separator: ","), String(batchCandidates.count),
-        ].joined(separator: "|")
+        let taskKey = UUID().uuidString
+        let scope = snapshotCoordinator.context(mode: mode)
+        let credential = sessionStore.playbackCredentialVersion
         let api = pageCoordinator.api
-        recommendMetadataHydrationTasks[taskKey]?.cancel()
-        recommendMetadataHydrationTasks[taskKey] = Task(priority: .utility) {
-            [weak self, api, batchCandidates, batchIDs, policy, revision, taskKey] in
-            let foregroundDelay = await ResourceLoadingForegroundPriorityGate.shared.backgroundDelayNanoseconds(
-                for: .home)
-            if foregroundDelay > 0 { try? await Task.sleep(nanoseconds: foregroundDelay) }
-            guard !Task.isCancelled else {
-                await MainActor.run { [weak self] in
-                    self?.finishRecommendMetadataHydration(
-                        taskKey: taskKey, batchIDs: batchIDs, completed: false)
-                }
-                return
+        recommendMetadataHydrationTasks[taskKey] = Task(priority: .utility) { @MainActor [weak self, batchCandidates] in
+            let delay = await ResourceLoadingForegroundPriorityGate.shared.backgroundDelayNanoseconds(for: .home)
+            if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+            guard let self else { return }
+            let current: @MainActor @Sendable () -> Bool = {
+                !Task.isCancelled && self.recommendMetadataHydrationTasks[taskKey] != nil
+                    && self.requestRevision == revision && self.mode == .recommend
+                    && self.snapshotCoordinator.context(mode: self.mode) == scope
+                    && self.sessionStore.playbackCredentialVersion == credential
             }
-            let hydratedVideos = await api.hydrateRecommendMetadataIfNeeded(batchCandidates, policy: policy) { batch in
+            defer {
+                if self.recommendMetadataHydrationTasks.removeValue(forKey: taskKey) != nil {
+                    let pending = self.pendingMetadataCandidates
+                    self.pendingMetadataCandidates.removeAll()
+                    if !Task.isCancelled, self.requestRevision == revision,
+                        self.snapshotCoordinator.context(mode: self.mode) == scope,
+                        self.sessionStore.playbackCredentialVersion == credential, !pending.isEmpty {
+                        let ids = Set(pending.map(\.id))
+                        self.scheduleRecommendMetadataHydration(for: self.videos.filter { ids.contains($0.id) },
+                            revision: revision, reason: "pending")
+                    }
+                }
+            }
+            guard current() else { return }
+            // Save every changed streamed batch via the existing debounced writer.
+            // The final return contains the same rows, so it cannot be used as a dirty flag.
+            _ = await api.hydrateRecommendMetadataIfNeeded(batchCandidates, policy: policy) { @MainActor [weak self] batch in
+                guard current() else { return }
                 await RemoteImageLoadSuppressionGate.shared.waitUntilAllowed(priority: .prefetch)
-                guard !Task.isCancelled else { return }
-                await MainActor.run { [weak self] in _ = self?.mergeHydratedVideosIfNeeded(batch, revision: revision) }
-            }
-            let completed = !Task.isCancelled
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                defer {
-                    self.finishRecommendMetadataHydration(
-                        taskKey: taskKey, batchIDs: batchIDs, completed: completed)
+                guard let self, current() else { return }
+                if !self.mergeHydratedVideosIfNeeded(batch, revision: revision).isEmpty {
+                    self.snapshotCoordinator.save(videos: self.videos, mode: self.mode, lastSeenMarkerIndex: self.lastSeenMarkerIndex)
                 }
-                guard completed else { return }
-                let changed = self.mergeHydratedVideosIfNeeded(hydratedVideos, revision: revision)
-                guard !changed.isEmpty else { return }
-                self.snapshotCoordinator.save(
-                    videos: self.videos, mode: self.mode, lastSeenMarkerIndex: self.lastSeenMarkerIndex)
-                self.mediaPreloadCoordinator.scheduleImagePrefetch(for: Array(changed.prefix(8)))
             }
-        }
-    }
-    private func finishRecommendMetadataHydration(taskKey: String, batchIDs: [String], completed: Bool) {
-        recommendMetadataHydrationTasks[taskKey] = nil
-        for id in batchIDs {
-            recommendMetadataHydratingIDs.remove(id)
-            if completed { recommendMetadataHydrationAttemptCounts[id, default: 0] += 1 }
+            guard current() else { return }
+            for id in batchIDs { self.recommendMetadataHydrationAttemptCounts[id, default: 0] += 1 }
         }
     }
     @discardableResult private func mergeHydratedVideosIfNeeded(_ hydratedVideos: [VideoItem], revision: Int)
@@ -831,7 +863,8 @@ private enum RecommendationUndoRecord {
             guard let hydrated = hydratedByID[video.id] ?? video.aid.flatMap({ hydratedByAID[$0] }) else {
                 return video
             }
-            let merged = video.mergingFilledValues(from: hydrated)
+            guard video.matchesCatalogIdentity(hydrated) else { return video }
+            let merged = video.fillingMissingCatalogMetadata(from: hydrated)
             if merged != video {
                 didChange = true
                 changed.append(merged)

@@ -114,6 +114,15 @@ extension BiliAPIClient {
         return context.guestModeEnabled ? context.anonymousCookieHeader : nil
     }
     func resetHomeRecommendState() async { await clearHomeRecommendState() }
+    /// Credential notifications can arrive after the new feed has already been
+    /// admitted. Reconcile idempotently, and validate the captured scope again
+    /// inside the actor so a delayed A→B→C notification cannot retire C.
+    func reconcileHomeRecommendScope() async {
+        let context=captureHomeRecommendRequestContext()
+        _=await state.admitRecommendScope(context.scopeKey,isCurrent:{
+            self.captureHomeRecommendRequestContext()==context
+        })
+    }
     func prewarmInitialRecommendFeed() async {
         let context = await homeRecommendRequestContext()
         guard !(context.feedSource == .web && context.guestModeEnabled) else { return }
@@ -147,7 +156,7 @@ extension BiliAPIClient {
             guard let normalized = video.pic?.normalizedBiliURL() else { return nil }
             return profile.source(for: normalized)
         }
-        guard !coverSources.isEmpty else { return }
+        guard !coverSources.isEmpty,await homeRecommendRequestContext()==context else{return}
         let targetPixelSize = profile.targetPixelSize
         Task(priority: .userInitiated) {
             await RemoteImageCache.shared.prefetch(
@@ -159,15 +168,23 @@ extension BiliAPIClient {
     {
         try await fetchRecommendFeed(freshIndex: freshIndex, limit: limit, isPrewarm: false, cursorScope: cursorScope)
     }
+    private func validateRecommendOwner(_ context:HomeRecommendRequestContext,epoch:UInt64) async throws {
+        try Task.checkCancellation()
+        guard await homeRecommendRequestContext()==context,await state.homeRecommendEpoch==epoch else{throw CancellationError()}
+    }
     private func fetchRecommendFeed(
         freshIndex: Int, limit: Int?, isPrewarm: Bool, cursorScope: RecommendFeedCursorScope
     ) async throws -> [VideoItem] {
         let context = await homeRecommendRequestContext()
+        guard let epoch=await state.admitRecommendScope(context.scopeKey,isCurrent:{
+            self.captureHomeRecommendRequestContext()==context
+        }) else{throw CancellationError()}
+        try await validateRecommendOwner(context,epoch:epoch)
         let feedSource = context.feedSource
         let requestLimit = Self.normalizedRecommendLimit(limit)
         var taskKeyParts = ["recommend", feedSource.rawValue, "idx-\(freshIndex)",
             "limit-\(requestLimit.map(String.init) ?? "default")", "guest-\(context.guestModeEnabled ? "1" : "0")",
-            "identity-\(context.identityKey)", "accessKey-\(context.appAccessKey == nil ? "0" : "1")"]
+            "identity-\(context.identityKey)","credential-\(context.credentialVersion)","epoch-\(epoch)","accessKey-\(context.appAccessKey == nil ? "0" : "1")"]
         // A separate stream never joins a home request in flight or takes the home feed's prewarmed page.
         if cursorScope != .home { taskKeyParts.append("scope-\(cursorScope.rawValue)") }
         let taskKey = taskKeyParts.joined(separator: "|")
@@ -176,15 +193,19 @@ extension BiliAPIClient {
         } else {
             switch await state.claimPrewarmOrActiveRecommendTask(
                 for: taskKey, allowPrewarmHandoff: freshIndex == 0 && requestLimit == nil && cursorScope == .home) {
-            case .prewarmedVideos(let videos): return videos
-            case .inFlightTask(let task): return try await task.value
+            case .prewarmedVideos(let videos):
+                try await validateRecommendOwner(context,epoch:epoch);return videos
+            case .inFlightTask(let task):
+                let videos=try await task.value
+                try await validateRecommendOwner(context,epoch:epoch);return videos
             case .none: break
             }
         }
         let task = Task<[VideoItem], Error>(priority: .userInitiated) { [self] in
+            try await validateRecommendOwner(context,epoch:epoch)
             switch feedSource {
             case .web:
-                let videos = try await fetchWebRecommendFeed(freshIndex: freshIndex, limit: requestLimit)
+                let videos = try await fetchWebRecommendFeed(freshIndex:freshIndex,limit:requestLimit,context:context,epoch:epoch)
                 Self.recommendLogger.info(
                     "source=web endpoint=/x/web-interface/wbi/index/top/feed/rcmd freshIndex=\(freshIndex, privacy: .public) limit=\(requestLimit ?? 0, privacy: .public) count=\(videos.count, privacy: .public)"
                 )
@@ -193,7 +214,7 @@ extension BiliAPIClient {
                 let fallbackContext: RecommendFallbackContext
                 do {
                     let videos = try await fetchAppRecommendFeed(
-                        freshIndex: freshIndex, limit: requestLimit, cursorScope: cursorScope)
+                        freshIndex:freshIndex,limit:requestLimit,cursorScope:cursorScope,context:context,epoch:epoch)
                     if !videos.isEmpty {
                         Self.recommendLogger.info(
                             "source=app primaryProfile=\(Self.primaryAppRecommendProfile.displayName, privacy: .public) signed=1 endpoint=/x/v2/feed/index host=app.bilibili.com freshIndex=\(freshIndex, privacy: .public) limit=\(requestLimit ?? 0, privacy: .public) count=\(videos.count, privacy: .public)"
@@ -212,9 +233,10 @@ extension BiliAPIClient {
                     fallbackContext = RecommendFallbackContext(
                         fromSource: .app, reason: "app-error", errorMessage: error.localizedDescription)
                 }
-                let fallbackFreshIndex = await state.nextAppFallbackWebFreshIndex(for: freshIndex, scope: cursorScope)
+                try await validateRecommendOwner(context,epoch:epoch)
+                guard let fallbackFreshIndex=await state.ownedNextAppFallbackWebFreshIndex(for:freshIndex,scope:cursorScope,epoch:epoch) else{throw CancellationError()}
                 let fallbackVideos = try await fetchWebRecommendFeed(
-                    freshIndex: fallbackFreshIndex, limit: requestLimit, fallbackContext: fallbackContext)
+                    freshIndex:fallbackFreshIndex,limit:requestLimit,context:context,epoch:epoch,fallbackContext:fallbackContext)
                 Self.recommendLogger.info(
                     "source=web fallbackFrom=app endpoint=/x/web-interface/wbi/index/top/feed/rcmd freshIndex=\(freshIndex, privacy: .public) count=\(fallbackVideos.count, privacy: .public)"
                 )
@@ -224,8 +246,9 @@ extension BiliAPIClient {
         await setHomeRecommendTask(task, for: taskKey)
         do {
             let videos = try await task.value
+            try await validateRecommendOwner(context,epoch:epoch)
             if isPrewarm {
-                await state.finishPrewarmRecommendTask(for: taskKey, videos: videos)
+                await state.finishPrewarmRecommendTask(for:taskKey,videos:videos,expectedEpoch:epoch)
             } else { await clearHomeRecommendTask(for: taskKey) }
             return videos
         } catch {
@@ -240,15 +263,16 @@ extension BiliAPIClient {
             rawCount: nil, videoCardCount: nil, videoCount: nil, liveCardCount: nil, droppedCardCount: nil,
             recommendReasonCount: nil, errorMessage: message, requestID: requestID)
     }
-    private func fetchWebRecommendFeed(freshIndex: Int, limit: Int?, fallbackContext: RecommendFallbackContext? = nil)
-        async throws -> [VideoItem] {
-        let context = await homeRecommendRequestContext()
+    private func fetchWebRecommendFeed(freshIndex:Int,limit:Int?,context:HomeRecommendRequestContext,epoch:UInt64,
+        fallbackContext:RecommendFallbackContext?=nil) async throws -> [VideoItem] {
+        try await validateRecommendOwner(context,epoch:epoch)
         let cookieHeader=BiliAppRecommendRequestPolicy.credentials(cookie:context.cookieHeader,
             anonymousCookie:context.anonymousCookieHeader,accessKey:nil,guestMode:context.guestModeEnabled).cookie
         let authDiagnostics = Self.recommendAuthDiagnostics(
             cookieHeader: cookieHeader, accessKey: nil, isLoggedIn: context.isLoggedIn,
             guestModeEnabled: context.guestModeEnabled)
         let keys = try await fetchWBIKeys(priority: URLSessionTask.highPriority)
+        try await validateRecommendOwner(context,epoch:epoch)
         let pageSize = Self.recommendRequestPageSize(limit)
         let signed = WBISigner.sign(BiliContentEndpoint.recommendQuery(freshIndex: freshIndex, pageSize: pageSize), keys: keys)
         let diagnosticsRequestID = UUID()
@@ -279,6 +303,7 @@ extension BiliAPIClient {
             recordRecommendFailure(response.displayMessage, requestID: diagnosticsRequestID)
             throw BiliAPIError.api(code: response.code, message: response.displayMessage)
         }
+        try await validateRecommendOwner(context,epoch:epoch)
         let allVideos = response.payload?.feedItems.compactMap { $0.asVideoItem() } ?? []
         let videos = Self.limitedRecommendVideos(allVideos, limit: limit)
         let rawCount = response.payload?.feedItems.count ?? 0
@@ -291,10 +316,9 @@ extension BiliAPIClient {
             requestID: diagnosticsRequestID)
         return videos
     }
-    private func fetchAppRecommendFeed(freshIndex: Int, limit: Int?, cursorScope: RecommendFeedCursorScope)
-        async throws -> [VideoItem]
-    {
-        let context = await homeRecommendRequestContext()
+    private func fetchAppRecommendFeed(freshIndex:Int,limit:Int?,cursorScope:RecommendFeedCursorScope,
+        context:HomeRecommendRequestContext,epoch:UInt64) async throws -> [VideoItem] {
+        try await validateRecommendOwner(context,epoch:epoch)
         let credentials=BiliAppRecommendRequestPolicy.credentials(cookie:context.cookieHeader,
             anonymousCookie:context.anonymousCookieHeader,accessKey:context.appAccessKey,guestMode:context.guestModeEnabled)
         let cookieHeader=credentials.cookie,accessKey=credentials.accessKey
@@ -303,9 +327,10 @@ extension BiliAPIClient {
             guestModeEnabled: context.guestModeEnabled)
         let requestedIndex: Int
         if freshIndex <= 0 {
-            await setHomeRecommendAppFeedIndex(nil, scope: cursorScope)
-            requestedIndex = 0
-        } else { requestedIndex = await homeRecommendAppFeedIndex(defaulting: freshIndex, scope: cursorScope) }
+            await state.setAppRecommendFeedIndex(nil,scope:cursorScope,expectedEpoch:epoch)
+            requestedIndex=0
+        }else{requestedIndex=await homeRecommendAppFeedIndex(defaulting:freshIndex,scope:cursorScope)}
+        try await validateRecommendOwner(context,epoch:epoch)
         var lastError: Error?
         for (attemptIndex, profile) in Self.appRecommendProfiles.enumerated() {
             do {
@@ -313,7 +338,7 @@ extension BiliAPIClient {
                     requestedIndex: requestedIndex, cookieHeader: cookieHeader, accessKey: accessKey, limit: limit,
                     authDiagnostics: authDiagnostics, context: context, profile: profile,
                     fallbackProfile: attemptIndex == 0 ? nil : Self.appRecommendProfiles.first,
-                    cursorScope: cursorScope)
+                    cursorScope:cursorScope,epoch:epoch)
                 if !videos.isEmpty || attemptIndex == Self.appRecommendProfiles.count - 1 { return videos }
                 Self.recommendLogger.error(
                     "source=app profileFallback reason=empty from=\(profile.displayName, privacy: .public) idx=\(requestedIndex, privacy: .public)"
@@ -330,8 +355,9 @@ extension BiliAPIClient {
     }
     private func fetchAppRecommendFeed(requestedIndex: Int, cookieHeader: String, accessKey: String?, limit: Int?,
         authDiagnostics: RecommendAuthDiagnostics, context: HomeRecommendRequestContext,
-        profile: BiliAppSigner.Profile, fallbackProfile: BiliAppSigner.Profile?, cursorScope: RecommendFeedCursorScope
+        profile:BiliAppSigner.Profile,fallbackProfile:BiliAppSigner.Profile?,cursorScope:RecommendFeedCursorScope,epoch:UInt64
     ) async throws -> [VideoItem] {
+        try await validateRecommendOwner(context,epoch:epoch)
         let query = Self.piliPlusStyleAppRecommendQuery(
             freshIndex: requestedIndex, accessKey: accessKey, limit: limit, profile: profile)
         let headerContext = Self.piliPodStyleAppRecommendHeaders(cookieHeader: cookieHeader, profile: profile)
@@ -375,6 +401,7 @@ extension BiliAPIClient {
                 liveCardCount: 0, droppedCardCount: 0, recommendReasonCount: 0, requestID: diagnosticsRequestID)
             return []
         }
+        try await validateRecommendOwner(context,epoch:epoch)
         let allVideos = payload.feedItems.compactMap { $0.asVideoItem() }
         let videos = Self.limitedRecommendVideos(allVideos, limit: limit)
         let nextIndexResult = payload.appNextIndexResult(after: requestedIndex)
@@ -385,7 +412,8 @@ extension BiliAPIClient {
         }.count
         let droppedCardCount = max(0, payload.feedItems.count - videoCardCount)
         let recommendReasonCount = videos.filter { $0.recommendReason?.isEmpty == false }.count
-        await setHomeRecommendAppFeedIndex(nextIndex, scope: cursorScope)
+        await state.setAppRecommendFeedIndex(nextIndex,scope:cursorScope,expectedEpoch:epoch)
+        try await validateRecommendOwner(context,epoch:epoch)
         homeRecommendDiagnosticsStore.recordResponse(status: .succeeded, nextIndex: nextIndex,
             nextIndexSource: nextIndexResult.source, rawCount: payload.feedItems.count, videoCardCount: videoCardCount,
             videoCount: videos.count, liveCardCount: liveCardCount, droppedCardCount: droppedCardCount,
@@ -517,7 +545,7 @@ extension BiliAPIClient {
         return RecommendAuthDiagnostics(mode: mode, isLoggedIn: isLoggedIn, hasSESSDATA: hasSESSDATA,
             hasAccessKey: hasAccessKey, hasDedeUserID: hasDedeUserID, hasBuvid: hasBuvid, hasBuvidFP: hasBuvidFP)
     }
-    func hydrateRecommendMetadataIfNeeded(_ videos: [VideoItem], policy: AppRecommendHydrationPolicy? = nil,
+    func hydrateRecommendMetadataIfNeeded(_ videos: [VideoItem], policy: AppRecommendHydrationPolicy? = nil, requiresDimensions: Bool = false,
         onBatchHydrated: (@Sendable ([VideoItem]) async -> Void)? = nil) async -> [VideoItem] {
         guard !Task.isCancelled else { return videos }
         let effectivePolicy = policy ?? AppRecommendHydrationPolicy.resolve(
@@ -526,7 +554,7 @@ extension BiliAPIClient {
         let concurrencyLimit = max(1, effectivePolicy.concurrencyLimit)
         guard candidateLimit > 0 else { return videos }
         let hydrationCandidates = Array(
-            videos.enumerated().filter { $0.element.aid != nil && ($0.element.pubdate ?? 0) <= 0 }.prefix(candidateLimit))
+            videos.enumerated().filter { $0.element.needsRecommendMetadata || (requiresDimensions && ($0.element.aid ?? 0) > 0 && $0.element.dimension?.aspectRatio == nil) }.prefix(candidateLimit))
         guard !hydrationCandidates.isEmpty else { return videos }
         let hydratedPairs = await withTaskGroup(of: (Int, VideoItem)?.self) { group in
             var nextIndex = 0
@@ -537,7 +565,8 @@ extension BiliAPIClient {
                     guard !Task.isCancelled, let aid = video.aid,
                         let full = try? await fetchVideoDetail(aid: aid, priority: URLSessionTask.defaultPriority)
                     else { return nil }
-                    return (index, video.mergingFilledValues(from: full))
+                    guard video.matchesCatalogIdentity(full) else { return nil }
+                    return (index, video.fillingMissingCatalogMetadata(from: full))
                 }
             }
             for _ in 0..<min(concurrencyLimit, hydrationCandidates.count) { enqueueNext() }

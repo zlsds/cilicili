@@ -125,7 +125,7 @@ import UIKit
                 await PlayURLCache.shared.invalidateForLoginStateChange()
                 await VideoPreloadCenter.shared.clearPlayURLCache()
                 await self?.api.resetPlaybackAuthorizationState()
-                await self?.api.resetHomeRecommendState()
+                await self?.api.reconcileHomeRecommendScope()
                 self?.homeRecommendDiagnosticsStore.reset()
                 HomeRecommendFeedbackCenter.shared.reset()
             }

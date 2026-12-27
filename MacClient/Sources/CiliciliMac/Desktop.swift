@@ -190,6 +190,8 @@ enum MacPlaybackDiagLogger{
     @Published private(set) var recommendationActualSource:HomeRecommendFeedSourcePreference?
     // Raw, display-only snapshot inputs; bounded by the shared disk policy, never a playback URL cache.
     private var recommendSnapshotVideos=[VideoItem]()
+    private var recommendationSnapshotEligible=true
+    private var attemptedRecommendationColdStart=false
     // Current recommendation/search raw pool, including filtered items. It is
     // scoped to this browse generation; the disk snapshot remains separately capped.
     private var browseRawVideos=[VideoItem]()
@@ -1533,7 +1535,7 @@ enum MacPlaybackDiagLogger{
         guard source != activeRecommendSource else{return}
         activeRecommendSource=source
         recommendIndex=0;recommendCursor=BiliAppRecommendCursor()
-        recommendationActualSource=nil;recommendSnapshotVideos=[]
+        recommendationActualSource=nil;recommendSnapshotVideos=[];recommendationSnapshotEligible=true
         if section == .recommend{
             clearCardStartup();listGeneration=UUID();browseRawVideos=[];listing=[];loading=false;canLoadMore=false
         }
@@ -1579,6 +1581,10 @@ enum MacPlaybackDiagLogger{
         if !append{
             clearCardStartup()
             listGeneration=UUID();page=1;dynamicOffset=nil;canLoadMore=false
+            if section == .recommend {
+                // Explicit refresh/return starts a new server recommendation chain.
+                recommendIndex=0;recommendCursor=BiliAppRecommendCursor()
+            }
             if let context=dynamicContext{
                 retainedDynamicFeeds.invalidate(hostMID:context.hostMID)
                 clearDynamicFeedLane()
@@ -1587,6 +1593,7 @@ enum MacPlaybackDiagLogger{
         let purpose:BiliAccountPurpose=section == .dynamic ? .dynamicFeed:.main
         let id=listGeneration,auth=catalog.snapshot(purpose),hostMID=dynamicHostMID;loading=true;listIssue=nil
         let query=submittedSearch
+        var restoredRecommendation=false
         defer{if listGeneration==id{loading=false}}
         do{
             if section == .profile{_ = try await catalog.profile();return}
@@ -1597,7 +1604,6 @@ enum MacPlaybackDiagLogger{
             var rawBrowse:[VideoItem]?
             var nextPageIndex=page+1,nextRecommendIndex=recommendIndex+1
             let previousBVIDs=Set((append ? browseRawVideos:[]).map(\.bvid))
-            var restoredRecommendation=false
             let requestedSource=activeRecommendSource
             var nextCursor=recommendCursor
             var actualSource:HomeRecommendFeedSourcePreference?
@@ -1614,7 +1620,9 @@ enum MacPlaybackDiagLogger{
                 let firstIndex=recommendIndex,firstCursor=nextCursor
                 async let fetched=catalog.recommendedPage(index:firstIndex,cursor:firstCursor,
                     expectedAuth:auth,expectedSource:requestedSource,ownerIsCurrent:recommendationOwnerIsCurrent)
-                if let context=snapshotContext,!append,listing.isEmpty,browseRawVideos.isEmpty,
+                let coldStart = !append && !attemptedRecommendationColdStart
+                if !append{attemptedRecommendationColdStart=true}
+                if let context=snapshotContext,coldStart,listing.isEmpty,browseRawVideos.isEmpty,
                     let restored=await HomeFeedSnapshotStorage.shared.loadForColdStart(context:context){
                     try Task.checkCancellation()
                     guard recommendationOwnerIsCurrent(),catalog.snapshot(purpose)==auth,
@@ -1622,9 +1630,9 @@ enum MacPlaybackDiagLogger{
                     let restoredVideos=restored.restore.videos.filter{DesktopCatalog.watchPage(Movie($0)) != nil}
                     browseRawVideos=restoredVideos
                     listing=filteredBrowseVideos(restoredVideos,section:.recommend).map(Movie.init)
-                    recommendSnapshotVideos=restoredVideos
+                    recommendSnapshotVideos=restoredVideos;recommendationSnapshotEligible=true
                     restoredRecommendation = !listing.isEmpty
-                    if restoredRecommendation{recommendationActualSource=requestedSource}
+                    if restoredRecommendation{recommendationActualSource=requestedSource;canLoadMore=true}
                     if restored.isFromNextLaunchStandby,restoredRecommendation{
                         HomeFeedSnapshotStorage.shared.save(videos:restoredVideos,context:context,lastSeenMarkerIndex:nil)
                         HomeFeedSnapshotStorage.shared.clearNextLaunchStandby(context:context)
@@ -1645,7 +1653,8 @@ enum MacPlaybackDiagLogger{
                         do {
                             let fresh=try await catalog.recommendedPage(index:nextRecommendIndex,cursor:nextCursor,
                                 expectedAuth:auth,expectedSource:requestedSource,ownerIsCurrent:recommendationOwnerIsCurrent)
-                            nextCursor=fresh.cursor;actualSource=fresh.actualSource
+                            nextCursor=fresh.cursor
+                            if actualSource != fresh.actualSource{actualSource=nil}
                             allRecommendationPagesMatchSource = allRecommendationPagesMatchSource && fresh.actualSource==requestedSource
                             nextRecommendIndex+=1;more = !fresh.videos.isEmpty
                             videos += fresh.videos
@@ -1661,7 +1670,7 @@ enum MacPlaybackDiagLogger{
                 videos=videos.filter{fetchedIDs.insert($0.bvid).inserted}
                 rawRecommendation=videos;rawBrowse=videos
                 result=filteredBrowseVideos(videos,section:section).map(Movie.init)
-            case .popular: result=try await catalog.popular(page:page)
+            case .popular: result=try await catalog.popular(page:page,expectedAuth:auth)
             case .search:
                 var videos=try await catalog.searchVideos(query,page:page,expectedAuth:auth)
                 more = !videos.isEmpty
@@ -1733,7 +1742,9 @@ enum MacPlaybackDiagLogger{
             if section == .recommend{
                 guard recommendationOwnerIsCurrent() else{return}
                 recommendCursor=nextCursor
-                if !restoredRecommendation {recommendationActualSource=actualSource}
+                if !restoredRecommendation {
+                    recommendationActualSource = append && recommendationActualSource != actualSource ? nil:actualSource
+                }
             }
             if let context=snapshotContext,let raw=rawRecommendation {
                 guard catalog.recommendationSnapshotContext(expectedSource:requestedSource)==context else{return}
@@ -1747,15 +1758,17 @@ enum MacPlaybackDiagLogger{
                     canLoadMore=more
                     return
                 }
-                // Do not persist web fallback/mixed pages under the requested app key.
-                if allRecommendationPagesMatchSource,append{
+                // No later app page can make an earlier mixed-source chain safe to persist.
+                recommendationSnapshotEligible=allRecommendationPagesMatchSource && (!append || recommendationSnapshotEligible)
+                if !recommendationSnapshotEligible{recommendSnapshotVideos=[]}
+                if recommendationSnapshotEligible,append{
                     var present=Set(recommendSnapshotVideos.map(\.bvid))
                     recommendSnapshotVideos=Array((recommendSnapshotVideos+raw.filter{present.insert($0.bvid).inserted}).prefix(HomeFeedSnapshotCache.maximumStoredVideos))
-                }else if allRecommendationPagesMatchSource{
+                }else if recommendationSnapshotEligible{
                     recommendSnapshotVideos=Array(raw.prefix(HomeFeedSnapshotCache.maximumStoredVideos))
                     HomeFeedSnapshotStorage.shared.clearNextLaunchStandby(context:context)
                 }
-                if allRecommendationPagesMatchSource,!recommendSnapshotVideos.isEmpty{
+                if recommendationSnapshotEligible,!recommendSnapshotVideos.isEmpty{
                     HomeFeedSnapshotStorage.shared.save(videos:recommendSnapshotVideos,context:context,lastSeenMarkerIndex:nil)
                 }
             }
@@ -1775,8 +1788,16 @@ enum MacPlaybackDiagLogger{
             if section == .recommend{recommendIndex=nextRecommendIndex}
         }catch{
             if !Task.isCancelled,listGeneration==id,self.section==section,catalog.snapshot(purpose)==auth,
-               dynamicContext.map({dynamicBrowseContext()==$0}) ?? true{listIssue=error.localizedDescription}
+               dynamicContext.map({dynamicBrowseContext()==$0}) ?? true{
+                applyBrowseFailure(error.localizedDescription,restoredRecommendation:restoredRecommendation)
+            }
         }
+    }
+    /// Keep a readable cold-start list and the first-page cursor after a failed
+    /// background refresh. An explicit refresh/append failure still reports.
+    func applyBrowseFailure(_ message:String,restoredRecommendation:Bool){
+        if restoredRecommendation{canLoadMore=true;listIssue=nil}
+        else{listIssue=message}
     }
     private func cancelSearchResolution() {
         if let intent=searchResolveTapIntent{
@@ -2169,7 +2190,7 @@ enum MacPlaybackDiagLogger{
         case .recommend,.popular,.search,.profile:.main
         }
         let browseChanged=activeBrowsePurpose.map{previous[$0] != current[$0]} ?? false
-        if mainChanged{recommendIndex=0;recommendCursor=BiliAppRecommendCursor();recommendationActualSource=nil;recommendSnapshotVideos=[];browseRawVideos=[]}
+        if mainChanged{recommendIndex=0;recommendCursor=BiliAppRecommendCursor();recommendationActualSource=nil;recommendSnapshotVideos=[];recommendationSnapshotEligible=true;browseRawVideos=[]}
         if previous[.dynamicFeed] != current[.dynamicFeed]{
             followingDirectory.reset();retainedDynamicFeeds.reset();dynamicHostMID=nil;browseAccountEpoch &+= 1
             clearDynamicFeedLane()
@@ -2272,7 +2293,7 @@ enum MacPlaybackDiagLogger{
         cancelSearchResolution()
         if s==section{if current != nil || fileTitle != nil{close()};return}
         clearCardStartup();close();listGeneration=UUID();listing=[];browseRawVideos=[]
-        clearDynamicFeedLane();listIssue=nil;loading=false;recommendSnapshotVideos=[];section=s
+        clearDynamicFeedLane();listIssue=nil;loading=false;recommendSnapshotVideos=[];recommendationSnapshotEligible=true;recommendationActualSource=nil;canLoadMore=false;section=s
         if s == .dynamic{_ = restoreDynamicFeedIfPresent(dynamicBrowseContext())}
         if s == .history{reloadHistory()}
     }
@@ -4005,7 +4026,7 @@ struct DesktopFeedCard:View{
             }
         }
         Text(movie.title).font(typography.font(.homeCardTitle, weight: .semibold)).lineLimit(2,reservesSpace:true).frame(maxWidth:.infinity,alignment:.leading)
-        Text([movie.owner?.name,movie.viewCount.map{Self.count($0)+" 播放"}].compactMap{$0}.joined(separator:" · ")).font(typography.font(.homeCardMeta)).foregroundStyle(.secondary).lineLimit(1)
+        Text([movie.owner?.name,movie.viewCount.map{Self.count($0)+" 播放"},BiliFormatters.relativeTime(movie.pubdate).trimmedNil].compactMap{$0}.joined(separator:" · ")).font(typography.font(.homeCardMeta)).foregroundStyle(.secondary).lineLimit(1)
         if let reason=movie.reason,!reason.isEmpty{Text(reason).font(.caption2).foregroundStyle(.secondary).lineLimit(1)}
     }.contentShape(Rectangle())}
 }

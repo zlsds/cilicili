@@ -404,15 +404,16 @@ struct AdaptiveVideoCoverImage: View {
                 if dimmingOpacity > 0 {
                     Color.black.opacity(dimmingOpacity).allowsHitTesting(false).accessibilityHidden(true)
                 }
-            }.overlay {
-                VideoCoverMetaOverlay(
-                    viewText: showsViewCount ? display.viewText : "",
-                    durationText: showsDurationBadge && display.durationText != "--:--" ? display.durationText : "",
-                    usesLightweightDuration: usesLightweightDuration, horizontalPadding: metadataInset,
-                    bottomPadding: max(metadataInset - 2, 0), playBadge: playBadge)
             }
         } phasePlaceholder: { phase, _ in
             BiliMediaPlaceholder(style: .video, phase: phase, showsSpinner: phase == .loading, iconSize: 18)
+        }.overlay {
+            // Feed metadata is independent of image download/decode/fade.
+            VideoCoverMetaOverlay(
+                viewText: showsViewCount ? display.viewText : "",
+                durationText: showsDurationBadge && display.durationText != "--:--" ? display.durationText : "",
+                usesLightweightDuration: usesLightweightDuration, horizontalPadding: metadataInset,
+                bottomPadding: max(metadataInset - 2, 0), playBadge: playBadge)
         }
     }
 }

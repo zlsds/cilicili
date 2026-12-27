@@ -9,6 +9,7 @@ struct Movie: Codable, Identifiable, Hashable, Sendable {
     let pic: String?
     let owner: Owner?
     let duration: Int?
+    let pubdate: Int?
     let viewCount: Int?
     let aid: Int?
     let reason: String?
@@ -30,11 +31,11 @@ struct Movie: Codable, Identifiable, Hashable, Sendable {
             self.init(name: owner.name, mid: owner.mid > 0 ? owner.mid : nil, face: owner.face)
         }
     }
-    init(bvid:String,title:String,pic:String?,owner:Owner?,duration:Int?=nil,viewCount:Int?=nil,aid:Int?=nil,reason:String?=nil,startupCID:Int?=nil,pgcSeasonID:Int?=nil,pgcEpisodeID:Int?=nil){
-        self.bvid=bvid;self.title=title;self.pic=pic;self.owner=owner;self.duration=duration;self.viewCount=viewCount;self.aid=aid;self.reason=reason;self.startupCID=startupCID
+    init(bvid:String,title:String,pic:String?,owner:Owner?,duration:Int?=nil,pubdate:Int?=nil,viewCount:Int?=nil,aid:Int?=nil,reason:String?=nil,startupCID:Int?=nil,pgcSeasonID:Int?=nil,pgcEpisodeID:Int?=nil){
+        self.bvid=bvid;self.title=title;self.pic=pic;self.owner=owner;self.duration=duration;self.pubdate=pubdate;self.viewCount=viewCount;self.aid=aid;self.reason=reason;self.startupCID=startupCID
         self.pgcSeasonID=pgcSeasonID;self.pgcEpisodeID=pgcEpisodeID
     }
-    init(_ video:VideoItem){self.init(bvid:video.bvid,title:video.title,pic:video.pic,owner:video.owner.map(Owner.init),duration:video.duration,viewCount:video.stat?.view,aid:video.aid,reason:video.recommendReason,startupCID:video.cid ?? video.pages?.first?.cid,pgcSeasonID:video.pgcSeasonID,pgcEpisodeID:video.pgcEpisodeID)}
+    init(_ video:VideoItem){self.init(bvid:video.bvid,title:video.title,pic:video.pic,owner:video.owner.map(Owner.init),duration:video.duration,pubdate:video.pubdate,viewCount:video.stat?.view,aid:video.aid,reason:video.recommendReason,startupCID:video.cid ?? video.pages?.first?.cid,pgcSeasonID:video.pgcSeasonID,pgcEpisodeID:video.pgcEpisodeID)}
 }
 // Desktop-specific projection of rich dynamic feed cards. Unsupported cards remain omitted.
 struct MacDynamicVideoPage:Decodable,Sendable{
@@ -319,6 +320,8 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             maxReceivedBytes:4*1024*1024,allowsRedirects:false)
     }()
     private let risk=BiliAPIRiskControl()
+    private var riskAccountConfigurationVersion:Int?
+    private var riskEpochSyncTask:Task<UInt64,Never>?
     private let relatedBroker=SharedRelatedVideoBroker<VideoItem>(identity:{$0.bvid})
     private var accountObserver:AnyCancellable?
     private let apiBase=URL(string:"https://api.bilibili.com")!
@@ -703,6 +706,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         }
         req.httpBody = try submission.encodedBody()
         req.networkServiceType = .background
+        await synchronizeRiskEpoch()
         let fence = await risk.checkCooldownAndEpoch(for: req)
         try validateHistoryWriteOwner(owner, playbackIsCurrent: playbackIsCurrent); try validate(epoch)
         if fence.decision.isCoolingDown {
@@ -722,7 +726,22 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             throw error
         }
     }
+    private func scheduleRiskEpochSync(){
+        let version=account.accountConfigurationVersion
+        guard riskAccountConfigurationVersion != version else{return}
+        riskAccountConfigurationVersion=version
+        let prior=riskEpochSyncTask
+        riskEpochSyncTask=Task { [risk] in
+            _ = await prior?.value
+            return await risk.advanceSessionEpoch()
+        }
+    }
+    private func synchronizeRiskEpoch() async {
+        scheduleRiskEpochSync()
+        _ = await riskEpochSyncTask?.value
+    }
     private func invalidateChangedAccountScopes(previousPlayback:BiliRequestAccountScope?=nil){
+        scheduleRiskEpochSync()
         let currentPlayback=requestScope(.playback)
         let probeContext=currentLiveProbeContext()
         if let running=liveCDNProbeTaskContext,running != probeContext{retireLiveCDNProbe(invalidateEvidence:true)}
@@ -1030,6 +1049,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             req.setValue("no-cache",forHTTPHeaderField:"Pragma")
         }
         let epoch=try context(for:auth,purpose:purpose)
+        await synchronizeRiskEpoch()
         let fence=await risk.checkCooldownAndEpoch(for:req)
         try validate(epoch)
         guard extraFence?() ?? true else{throw CatalogError.changedScope}
@@ -1069,8 +1089,9 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         var seen=Set<String>();return videos.filter{Self.watchPage(Movie($0)) != nil && seen.insert($0.bvid).inserted}
     }
     private func movies(_ videos:[VideoItem])->[Movie]{playableVideos(videos).map(Movie.init)}
-    func popular(page:Int=1) async throws->[Movie]{
-        let (data,_)=try await get(BiliContentEndpoint.popularPath,BiliContentEndpoint.popularQuery(page:page),BiliPage<VideoItem>.self,auth:snapshot(.main),purpose:.main)
+    func popular(page:Int=1,expectedAuth:BiliAccountCredentialSnapshot?=nil) async throws->[Movie]{
+        let auth=expectedAuth ?? snapshot(.main)
+        let (data,_)=try await get(BiliContentEndpoint.popularPath,BiliContentEndpoint.popularQuery(page:page),BiliPage<VideoItem>.self,auth:auth,purpose:.main)
         return movies(data.list ?? [])
     }
     struct RecommendationPage:Sendable {
@@ -1389,6 +1410,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             else { throw CatalogError.rejected }
             return "\(key)=\(encoded)"
         }.joined(separator: "&").utf8)
+        await synchronizeRiskEpoch()
         let fence = await risk.checkCooldownAndEpoch(for: req)
         try validate(epoch)
         if fence.decision.isCoolingDown {
@@ -1516,6 +1538,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     private func refreshPlaybackWBIKeysAfterRiskControl(_ auth:BiliAccountCredentialSnapshot,
         fence:@escaping @MainActor @Sendable ()->Bool) async throws->WBIKeys{
         let owner=try context(for:auth,purpose:.playback)
+        await synchronizeRiskEpoch()
         let riskEpoch=await risk.currentEpoch
         try validate(owner);guard fence() else{throw CatalogError.changedScope}
         let now=Date()
@@ -1815,6 +1838,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         request.setValue("zh-CN,zh;q=0.9",forHTTPHeaderField:"Accept-Language")
         request.setValue(SharedBiliImageTransport.responseCompressionHeader,forHTTPHeaderField:"Accept-Encoding")
         let epoch=try context(for:auth,purpose:.playback)
+        await synchronizeRiskEpoch()
         let riskFence=await risk.checkCooldownAndEpoch(for:request)
         try validate(epoch);guard fence() else{throw CatalogError.changedScope}
         if riskFence.decision.isCoolingDown{throw BiliAPIError.api(code:riskFence.decision.reasonCode,message:"接口冷却中，请稍后重试。")}

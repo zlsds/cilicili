@@ -60,6 +60,8 @@ nonisolated struct HomeFeedCachedVideo: Codable, Sendable {
     let owner: HomeFeedCachedOwner?
     let stat: HomeFeedCachedStat?
     let cid: Int?
+    let dimension: VideoDimension?
+    let pgcSeasonID, pgcEpisodeID: Int?
     let recommendReason: String?
     let recommendationFeedback: HomeRecommendationFeedbackMetadata?
     // nil is an older snapshot without this metadata, not a non-charging video.
@@ -74,6 +76,9 @@ nonisolated struct HomeFeedCachedVideo: Codable, Sendable {
         pubdate = video.pubdate
         owner = video.owner.map(HomeFeedCachedOwner.init(owner:))
         stat = video.stat.map(HomeFeedCachedStat.init(stat:))
+        dimension = video.dimension
+        pgcSeasonID = video.pgcSeasonID
+        pgcEpisodeID = video.pgcEpisodeID
         cid = video.cid
         recommendReason = video.recommendReason
         recommendationFeedback = video.recommendationFeedback
@@ -82,9 +87,9 @@ nonisolated struct HomeFeedCachedVideo: Codable, Sendable {
     var videoItem: VideoItem {
         VideoItem(
             bvid: bvid, aid: aid, title: title, pic: pic, desc: desc, duration: duration, pubdate: pubdate,
-            owner: owner?.videoOwner, stat: stat?.videoStat, cid: cid, pages: nil, dimension: nil,
+            owner: owner?.videoOwner, stat: stat?.videoStat, cid: cid, pages: nil, dimension: dimension,
             recommendReason: recommendReason, recommendationFeedback: recommendationFeedback,
-            isChargingExclusive:isChargingExclusive ?? false)
+            pgcSeasonID: pgcSeasonID, pgcEpisodeID: pgcEpisodeID, isChargingExclusive:isChargingExclusive ?? false)
     }
 }
 

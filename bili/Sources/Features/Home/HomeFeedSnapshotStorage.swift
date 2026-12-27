@@ -7,7 +7,7 @@ import Foundation
     func context(mode: HomeFeedMode) -> HomeFeedSnapshotContext {
         HomeFeedSnapshotContext(
             mode: mode, guestModeEnabled: libraryStore.guestModeEnabled,
-            recommendSource: libraryStore.homeRecommendFeedSourcePreference,
+            recommendSource: mode == .recommend ? libraryStore.homeRecommendFeedSourcePreference : .web,
             accountIdentityKey: sessionStore.recommendCacheIdentityKey(guestModeEnabled: libraryStore.guestModeEnabled))
     }
     func load(mode: HomeFeedMode) async -> HomeFeedSnapshotRestore? {

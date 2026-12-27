@@ -63,6 +63,15 @@ actor BiliAPIClientState {
     private var videoDetailTasks: [String: Task<VideoItem, Error>] = [:]
     private var uploaderProfileTasks: [Int: Task<UploaderProfile, Error>] = [:]
     private var homeRecommendCursor=BiliAppRecommendCursor()
+    private var recommendEpoch:UInt64=0
+    private var recommendScopeKey:String?
+    var homeRecommendEpoch:UInt64{recommendEpoch}
+    func admitRecommendScope(_ key:String,isCurrent:@Sendable ()->Bool)->UInt64? {
+        guard isCurrent() else{return nil}
+        if let previous=recommendScopeKey,previous != key{clearHomeRecommendState()}
+        recommendScopeKey=key
+        return recommendEpoch
+    }
     /// The portrait player's own recommendation cursor (Issue #78), kept apart from the home feed's.
     private var portraitRecommendCursor=BiliAppRecommendCursor()
     private let startupWBIHealth = StartupWBIHealthStore()
@@ -164,6 +173,9 @@ actor BiliAPIClientState {
     func setVideoListTask(_ task: Task<[VideoItem], Error>, for key: String) { videoListTasks[key] = task }
     func clearVideoListTask(for key: String) { videoListTasks[key] = nil }
     func clearHomeRecommendState() {
+        recommendEpoch &+= 1
+        recommendScopeKey=nil
+        for (key,task) in videoListTasks where key.hasPrefix("recommend|"){task.cancel()}
         homeRecommendCursor=BiliAppRecommendCursor()
         portraitRecommendCursor=BiliAppRecommendCursor()
         prewarmedHomeRecommend = nil
@@ -172,11 +184,11 @@ actor BiliAPIClientState {
     }
     func claimPrewarmOrActiveRecommendTask(for key: String, allowPrewarmHandoff: Bool, maxAge: TimeInterval = 8)
         -> HomeRecommendClaimResult {
-        if allowPrewarmHandoff, let entry = prewarmedHomeRecommend {
-            prewarmedHomeRecommend = nil
-            if entry.key == key, Date().timeIntervalSince(entry.storedAt) <= maxAge {
-                return .prewarmedVideos(entry.videos)
-            }
+        if allowPrewarmHandoff,let entry=prewarmedHomeRecommend {
+            if entry.key==key {
+                prewarmedHomeRecommend=nil
+                if Date().timeIntervalSince(entry.storedAt)<=maxAge{return .prewarmedVideos(entry.videos)}
+            }else if Date().timeIntervalSince(entry.storedAt)>maxAge{prewarmedHomeRecommend=nil}
         }
         if let task = videoListTasks[key] {
             foregroundClaimedPrewarmKeys.insert(key)
@@ -184,7 +196,8 @@ actor BiliAPIClientState {
         }
         return .none
     }
-    func finishPrewarmRecommendTask(for key: String, videos: [VideoItem]) {
+    func finishPrewarmRecommendTask(for key:String,videos:[VideoItem],expectedEpoch:UInt64?=nil) {
+        guard expectedEpoch == nil || expectedEpoch == recommendEpoch else{return}
         videoListTasks[key] = nil
         if foregroundClaimedPrewarmKeys.remove(key) == nil, !videos.isEmpty {
             prewarmedHomeRecommend = PrewarmedHomeRecommendResult(key: key, videos: videos, storedAt: Date())
@@ -200,11 +213,16 @@ actor BiliAPIClientState {
         case .portraitFeed: portraitRecommendCursor.index(defaulting:defaultIndex)
         }
     }
-    func setAppRecommendFeedIndex(_ index: Int?, scope: RecommendFeedCursorScope = .home) {
+    func setAppRecommendFeedIndex(_ index: Int?, scope: RecommendFeedCursorScope = .home, expectedEpoch:UInt64?=nil) {
+        guard expectedEpoch == nil || expectedEpoch == recommendEpoch else{return}
         switch scope {
         case .home: homeRecommendCursor.setIndex(index)
         case .portraitFeed: portraitRecommendCursor.setIndex(index)
         }
+    }
+    func ownedNextAppFallbackWebFreshIndex(for index:Int,scope:RecommendFeedCursorScope,epoch:UInt64)->Int? {
+        guard epoch==recommendEpoch else{return nil}
+        return nextAppFallbackWebFreshIndex(for:index,scope:scope)
     }
     func nextAppFallbackWebFreshIndex(for requestedFreshIndex: Int, scope: RecommendFeedCursorScope = .home) -> Int {
         switch scope {
@@ -341,12 +359,14 @@ nonisolated struct AccountLibraryRequestContext: Sendable {
     let currentUserMID: Int?
 }
 
-nonisolated struct HomeRecommendRequestContext: Sendable {
+nonisolated struct HomeRecommendRequestContext: Equatable, Sendable {
     let cookieHeader, anonymousCookieHeader: String
     let appAccessKey: String?
     let identityKey: String
     let isLoggedIn, guestModeEnabled: Bool
     let feedSource: HomeRecommendFeedSourcePreference
+    let credentialVersion:Int
+    var scopeKey:String {"\(credentialVersion)|\(identityKey)|\(guestModeEnabled)|\(feedSource.rawValue)"}
 }
 
 nonisolated struct VideoListenPlaylistRequestContext: Sendable {
@@ -548,8 +568,10 @@ nonisolated extension BiliAPIClient {
                 }
                 if let keys = await state.freshCachedWBIKeys() { return keys }
             }
+            let snapshot=requestSnapshot()
             let response: BiliResponse<NavUserInfo> = try await get(
                 base: baseURL, path: "/x/web-interface/nav", query: [:],
+                cookieHeader:snapshot.guestModeEnabled ? snapshot.anonymousCookieHeader:nil,
                 cachePolicy: policy == .normal ? .useProtocolCachePolicy : .reloadIgnoringLocalCacheData,
                 priority: priority)
             guard response.code != -352, let image = response.payload?.wbiImg else {
@@ -612,14 +634,17 @@ nonisolated extension BiliAPIClient {
         let s = requestSnapshot()
         return VideoContentRequestContext(
             cookieHeader: s.cookieHeader, guestModeCookieHeader: s.guestModeEnabled ? s.anonymousCookieHeader : nil,
-            credentialVersion: s.playbackCredentialVersion)
+            credentialVersion:s.playbackCredentialVersion,identityKey:s.homeRecommendIdentityKey)
     }
     func homeRecommendRequestContext() async -> HomeRecommendRequestContext {
-        let s = requestSnapshot()
+        captureHomeRecommendRequestContext()
+    }
+    nonisolated func captureHomeRecommendRequestContext()->HomeRecommendRequestContext {
+        let s=requestSnapshot()
         return HomeRecommendRequestContext(
             cookieHeader: s.cookieHeader, anonymousCookieHeader: s.anonymousCookieHeader, appAccessKey: s.appAccessKey,
             identityKey: s.homeRecommendIdentityKey, isLoggedIn: s.isLoggedIn, guestModeEnabled: s.guestModeEnabled,
-            feedSource: s.homeRecommendFeedSourcePreference)
+            feedSource:s.homeRecommendFeedSourcePreference,credentialVersion:s.playbackCredentialVersion)
     }
     func accountLibraryRequestContext(purpose: BiliAccountPurpose) async -> AccountLibraryRequestContext {
         let s = requestSnapshot(purpose: purpose)

@@ -7,10 +7,16 @@ struct HomeFeedRefreshMergeResult {
 }
 
 enum HomeFeedMergePolicy {
+    static func enriched(_ rows: [VideoItem], with other: [VideoItem]) -> [VideoItem] {
+        guard !rows.isEmpty, !other.isEmpty else { return rows }
+        let byID = Dictionary(other.map { ($0.id, $0) }, uniquingKeysWith: { $0.fillingMissingCatalogMetadata(from: $1) })
+        return rows.map { video in byID[video.id].map { video.fillingMissingCatalogMetadata(from: $0) } ?? video }
+    }
     static func refreshedFeed(
         fresh: [VideoItem], previousVideos: [VideoItem], mode: HomeFeedMode, preservesExistingRecommendations: Bool,
         usesNativeReplacement: Bool = false
     ) -> HomeFeedRefreshMergeResult {
+        let fresh = enriched(fresh, with: previousVideos)
         if usesNativeReplacement && !preservesExistingRecommendations {
             return HomeFeedRefreshMergeResult(videos: fresh, lastSeenMarkerIndex: nil)
         }
@@ -166,8 +172,9 @@ nonisolated enum HomeFeedVisibleChangeDetector {
     }
     func fetchFreshPage(
         for mode: HomeFeedMode, replacing previousIDs: [String], minimumFreshCount: Int? = nil,
-        maximumFreshCount: Int? = nil
+        maximumFreshCount: Int? = nil, isCurrent: @MainActor () -> Bool = { true }
     ) async throws -> [VideoItem] {
+        guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
         switch mode {
         case .popular: return try await api.fetchPopularVideos(page: popularPage, bypassCache: !previousIDs.isEmpty)
         case .recommend:
@@ -197,6 +204,7 @@ nonisolated enum HomeFeedVisibleChangeDetector {
                     let filtered = filterFeedRecommendations(
                         try await api.fetchRecommendFeed(
                             freshIndex: freshIndex, limit: maximumFreshCount, cursorScope: recommendCursorScope))
+                    guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
                     lastFiltered = filtered
                     guard !excluded.isEmpty else { return filtered }
                     for video in filtered where !video.id.isEmpty && !excluded.contains(video.id) {
@@ -225,13 +233,13 @@ nonisolated enum HomeFeedVisibleChangeDetector {
                     try await fetchGuestRecommendPage(
                         excluding: Set(previousIDs),
                         minimumFreshCount: minimumFreshCount ?? (previousIDs.isEmpty ? 14 : 10),
-                        maximumFreshCount: maximumFreshCount, maximumAttempts: 5))
+                        maximumFreshCount: maximumFreshCount, maximumAttempts: 5, isCurrent: isCurrent))
             }
             if let minimumFreshCount {
                 return filterFeedRecommendations(
                     try await fetchUniqueRecommendRefreshPage(
                         excluding: Set(previousIDs), minimumFreshCount: minimumFreshCount,
-                        maximumFreshCount: maximumFreshCount, maximumAttempts: 5))
+                        maximumFreshCount: maximumFreshCount, maximumAttempts: 5, isCurrent: isCurrent))
             }
             var lastPage = [VideoItem]()
             for attempt in 0..<5 {
@@ -239,6 +247,7 @@ nonisolated enum HomeFeedVisibleChangeDetector {
                 let filtered = filterFeedRecommendations(
                     try await api.fetchRecommendFeed(
                         freshIndex: freshIndex, limit: maximumFreshCount, cursorScope: recommendCursorScope))
+                guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
                 lastPage = filtered
                 if HomeFeedVisibleChangeDetector.hasVisibleChange(in: filtered, comparedTo: previousIDs) {
                     return filtered
@@ -281,7 +290,8 @@ nonisolated enum HomeFeedVisibleChangeDetector {
         return (accumulator.resolvedPage(lastRawPage: lastRawPage), candidateIndex)
     }
     func fetchUniqueRecommendRefreshPage(
-        excluding excludedIDs: Set<String>, minimumFreshCount: Int, maximumFreshCount: Int? = nil, maximumAttempts: Int
+        excluding excludedIDs: Set<String>, minimumFreshCount: Int, maximumFreshCount: Int? = nil, maximumAttempts: Int,
+        isCurrent: @MainActor () -> Bool = { true }
     ) async throws -> [VideoItem] {
         let limit = maximumFreshCount ?? minimumFreshCount
         var freshVideos = [VideoItem]()
@@ -291,6 +301,7 @@ nonisolated enum HomeFeedVisibleChangeDetector {
             if attempt > 0 { freshIndex += 1 }
             let page = try await api.fetchRecommendFeed(
                 freshIndex: freshIndex, limit: maximumFreshCount, cursorScope: recommendCursorScope)
+            guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
             lastRawPage = page
             for video in page where !video.id.isEmpty && !excludedIDs.contains(video.id) {
                 if freshIDs.insert(video.id).inserted {
