@@ -993,6 +993,7 @@ nonisolated extension PlayURLData {
             }
             return stream.playURL(cdnPreference: cdnPreference, prefersBackup: prefersBackupAudioURL)
         }
+        let excludeBiliMCDN=declaredNetwork?.excludeBiliMCDN ?? SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()
         let bestAudio = DASHInfo.firstRoutableAudio(
             in: dash?.rankedAudioStreams ?? [],
             fallbackAllowed: { url in
@@ -1013,7 +1014,9 @@ nonisolated extension PlayURLData {
         var variants = [PlayVariant]()
         for q in orderedQualities {
             let support = supportByQuality[q]
-            let candidates = (videosByQuality[q] ?? []).filter(\.isHardwareDecodingCompatibleVideo)
+            let candidates = (videosByQuality[q] ?? []).filter { stream in
+                stream.isHardwareDecodingCompatibleVideo && (!excludeBiliMCDN || videoURL(stream).map { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0,excludeBiliMCDN:excludeBiliMCDN) } == true)
+            }
             guard let stream = DashStreamDispatcher.selectBestStream(
                 from: candidates, preference: codecPreference, canPromoteHighFrameRate: { candidate in
                     guard let url = videoURL(candidate),
@@ -1299,12 +1302,13 @@ nonisolated extension DASHStream {
     nonisolated func backupPlayURLs(cdnPreference: PlaybackCDNPreference, prefersBackup: Bool) -> [URL] {
         backupPlayURLs(cdnPreference: prefersBackup ? .backupURL : cdnPreference)
     }
-    nonisolated func playbackURLCandidates(cdnPreference: PlaybackCDNPreference) -> [URL] {
+    nonisolated func playbackURLCandidates(cdnPreference: PlaybackCDNPreference,excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()) -> [URL] {
         let primary = URL(string: baseURL)
-        let preferred = cdnPreference.preferredURLs(primary: primary, backups: backupPlayURLs)
+        let preferred = cdnPreference.preferredURLs(primary: primary, backups: backupPlayURLs,excludeBiliMCDN:excludeBiliMCDN)
         return (
             [preferred.primary].compactMap { $0 } + preferred.backups + [primary].compactMap { $0 } + backupPlayURLs
         )
+            .filter { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0,excludeBiliMCDN:excludeBiliMCDN) }
             .removingDuplicates()
     }
     nonisolated func fallbackPlayURLs(cdnPreference: PlaybackCDNPreference, selectedURL: URL?) -> [URL] {

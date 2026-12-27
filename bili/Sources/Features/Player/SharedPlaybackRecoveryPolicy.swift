@@ -149,6 +149,7 @@ nonisolated enum SameRepresentationRouteCandidateSelector {
         confirmedFailedDirectURL: URL? = nil,
         usesAutomaticCDNSelection: Bool,
         excludedURLs: Set<URL> = [],
+        excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
         rankCandidates: ([URL]) -> [URL] = { $0 }
     ) -> PlayVariant? {
         guard usesAutomaticCDNSelection,
@@ -163,6 +164,7 @@ nonisolated enum SameRepresentationRouteCandidateSelector {
             .removingDuplicates()
         let eligible = declared.filter { candidate in
             candidate != failedURL && !excludedURLs.contains(candidate) && DASHAudioRecovery.accepts(candidate)
+                && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(candidate,excludeBiliMCDN:excludeBiliMCDN)
         }
         guard !eligible.isEmpty else { return nil }
 

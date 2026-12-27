@@ -81,7 +81,7 @@ private enum MacAudioPrecheckAdapter{
             return Set([URL(string: audioStream.baseURL)].compactMap { $0 } + audioStream.backupPlayURLs)
         }()
         let capturedScope = plan.scope
-        let outcome=await MPVAudioStartupPrecheck.run(runnableURLs:plan.audioCandidates,knownFailedURLs:plan.knownFailedAudioCandidates,firstByteEvidence:firstByteEvidence,sameTrackBackupURLs:sameTrackBackupURLs,ownedSession:session,scopeValidator:{capturedScope.isCurrent() && plan.networkSelection == .current()},probe:{url in
+        let outcome=await MPVAudioStartupPrecheck.run(runnableURLs:plan.audioCandidates,knownFailedURLs:plan.knownFailedAudioCandidates,firstByteEvidence:firstByteEvidence,sameTrackBackupURLs:sameTrackBackupURLs,ownedSession:session,scopeValidator:{capturedScope.isCurrent() && plan.networkSelection == .current()},excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,probe:{url in
             evidence.begin(url)
             let rawDeclared=[plan.variant.audioStream?.baseURL].compactMap{$0}+(plan.variant.audioStream?.backupURL ?? [])
             let index=plan.audioCandidates.firstIndex(of:url) ?? -1
@@ -626,7 +626,7 @@ nonisolated struct MacRelatedReturnStack {
             excluded.formUnion(chainFailedVideoURLMemory.urls(for:key))
         }
         let eligible=MacMPVRecoveryPolicy.startupRouteCandidates(preferred:url,planned:plan.networkSelection.isAutomatic ? plan.videoCandidates : plan.videoCandidates.filter{$0==url},
-            stream:stream,excluded:excluded)
+            stream:stream,excluded:excluded,excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN)
         guard let preferred=eligible.first else{
             stopRelay(next:.terminal)
             playbackIssue="没有其他可用的已声明视频线路。";loadingPlayback=false;return
@@ -635,7 +635,7 @@ nonisolated struct MacRelatedReturnStack {
             stream:stream,selectedVideoURL:preferred,sessionID:attempt.uuidString,
             accountScope:accountScope,
             cdnPreference:plan.networkSelection.preference,usesAutomaticSelection:plan.networkSelection.isAutomatic,approvedDeclaredOrder:eligible,
-            excludedFailedURLs:excluded)
+            excludedFailedURLs:excluded,excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN)
         guard case .success(let rawScope)=resolution else{
             // Exact shared scope disallowed/foreign source: do not silently bypass it.
             stopRelay(next:.terminal)
@@ -1417,6 +1417,7 @@ nonisolated struct MacRelatedReturnStack {
                                 confirmedFailedDirectURL:provenDirectURL,
                                 usesAutomaticCDNSelection:plan.networkSelection.isAutomatic,
                                 excludedURLs:excluded,
+                                excludeBiliMCDN:plan.networkSelection.excludeBiliMCDN,
                                 healthSummary:{host in PlaybackCDNRouteHealthStore.shared.summary(host:host,scope:plan.scope)})
                             if let alternateURL=alternate?.videoURL,BiliDeclaredMediaPolicy.acceptsRelay(alternateURL){
                                 self.routeRetryBudget.markSpent(for:retryKey)

@@ -215,14 +215,20 @@ enum PlaybackCDNPreference: String, CaseIterable, Identifiable, Codable, Sendabl
         else { return nil }
         return host
     }
-    nonisolated func preferredURLs(primary: URL?, backups: [URL]) -> (primary: URL?, backups: [URL]) {
+    nonisolated func preferredURLs(primary: URL?, backups: [URL],
+        excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()) -> (primary: URL?, backups: [URL]) {
         preferredURLs(primary: primary, backups: backups,
-            isCellularNetwork: CellularBiliTrafficCompatibility.currentState.isCellularNetwork)
+            isCellularNetwork: CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+            excludeBiliMCDN: excludeBiliMCDN)
     }
-    nonisolated func preferredURLs(primary: URL?, backups: [URL], isCellularNetwork: Bool) -> (
+    nonisolated func preferredURLs(primary: URL?, backups: [URL], isCellularNetwork: Bool,
+        excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()) -> (
         primary: URL?, backups: [URL]) {
+        let allows: (URL) -> Bool = { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0, excludeBiliMCDN: excludeBiliMCDN) }
+        let primary = primary.flatMap { allows($0) ? $0 : nil }
+        let backups = backups.filter(allows)
         let candidates = ([primary].compactMap { $0 } + backups).removingDuplicates()
-        guard !candidates.isEmpty else { return (primary, backups) }
+        guard !candidates.isEmpty else { return (nil, []) }
         let ordered: [URL]
         switch self {
         case .automatic: ordered = Self.automaticCleanOrderedURLs(candidates: candidates)
@@ -248,7 +254,8 @@ enum PlaybackCDNPreference: String, CaseIterable, Identifiable, Codable, Sendabl
             compatibleOrder = CellularBiliTrafficCompatibility.prioritizedURLs(ordered,
                 isCellularNetwork: isCellularNetwork)
         }
-        return (compatibleOrder.first, Array(compatibleOrder.dropFirst()))
+        let allowedOrder = compatibleOrder.filter(allows)
+        return (allowedOrder.first, Array(allowedOrder.dropFirst()))
     }
     nonisolated private static func automaticCleanOrderedURLs(candidates: [URL]) -> [URL] {
         let store = PlaybackURLPreferenceStore.shared
@@ -334,12 +341,45 @@ enum PlaybackCDNPreference: String, CaseIterable, Identifiable, Codable, Sendabl
 nonisolated struct SharedDeclaredPlaybackNetworkSelection: Hashable, Sendable {
     static let storageKey = "cc.bili.playback.cdnPreference.v1"
     static let protocolStorageKey = "cc.bili.playback.networkAddressFamilyPreference.v1"
+    static let excludeBiliMCDNStorageKey = "excludeBiliMCDN"
     static let automatic = Self(mode: PlaybackCDNPreference.automatic.rawValue,
         customHost: nil, protocolFamily: PlaybackNetworkAddressFamilyPreference.automatic.rawValue)
 
     let mode: String
     let customHost: String?
     let protocolFamily: String
+    let excludeBiliMCDN: Bool
+
+    init(mode: String, customHost: String?, protocolFamily: String, excludeBiliMCDN: Bool = true) {
+        self.mode = mode
+        self.customHost = customHost
+        self.protocolFamily = protocolFamily
+        self.excludeBiliMCDN = excludeBiliMCDN
+    }
+
+    static func excludesBiliMCDN(defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: excludeBiliMCDNStorageKey) as? Bool ?? true
+    }
+
+    /// The explicit Bili MCDN DNS namespace only. Do not equate ordinary signed mirrors,
+    /// query flags, IP literals or unrelated PCDN providers with the user-excluded route.
+    static func isBiliMCDNURL(_ url: URL) -> Bool {
+        guard let raw = url.host?.lowercased(), !raw.isEmpty else { return false }
+        let host = raw.hasSuffix(".") ? String(raw.dropLast()) : raw
+        return ["mcdn.bilivideo.cn", "mcdn.bilivideo.com"].contains {
+            host == $0 || host.hasSuffix("." + $0)
+        }
+    }
+
+    /// A policy filter only, not a declaration, TLS or redirect authorization check.
+    static func allowsDeclaredMediaURL(_ url: URL,
+        excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()) -> Bool {
+        !excludeBiliMCDN || !isBiliMCDNURL(url)
+    }
+
+    func permitsDeclaredMediaURL(_ url: URL) -> Bool {
+        Self.allowsDeclaredMediaURL(url, excludeBiliMCDN: excludeBiliMCDN)
+    }
 
     static func current(defaults: UserDefaults = .standard) -> Self {
         let preference = defaults.string(forKey: storageKey)
@@ -349,7 +389,7 @@ nonisolated struct SharedDeclaredPlaybackNetworkSelection: Hashable, Sendable {
         return Self(mode: preference.rawValue,
             customHost: preference == .custom
                 ? PlaybackCDNPreference.normalizedCustomHost(defaults.string(forKey: PlaybackCDNPreference.customHostStorageKey)) : nil,
-            protocolFamily: family.rawValue)
+            protocolFamily: family.rawValue, excludeBiliMCDN: excludesBiliMCDN(defaults: defaults))
     }
 
     static func supportsMacSelection(_ preference: PlaybackCDNPreference) -> Bool {
@@ -373,8 +413,10 @@ nonisolated struct SharedDeclaredPlaybackNetworkSelection: Hashable, Sendable {
                            isCellularNetwork: Bool) -> URL? {
         guard !isAutomatic else { return nil }
         let raw = BiliDeclaredMediaPolicy.candidates(primary: primary, backups: backups)
-            .filter(BiliDeclaredMediaPolicy.acceptsRelay)
-        let uniqueBackups = backups.removingDuplicates().filter(BiliDeclaredMediaPolicy.acceptsRelay)
+            .filter { BiliDeclaredMediaPolicy.acceptsRelay($0) && permitsDeclaredMediaURL($0) }
+        let uniqueBackups = backups.removingDuplicates().filter {
+            BiliDeclaredMediaPolicy.acceptsRelay($0) && permitsDeclaredMediaURL($0)
+        }
         let ordered: [URL]
         // The mobile backup-audio setting explicitly decouples audio from a
         // manually selected video CDN. It still chooses only a declared URL.
@@ -385,7 +427,7 @@ nonisolated struct SharedDeclaredPlaybackNetworkSelection: Hashable, Sendable {
             if effectivePreference == .backupURL {
                 // Reuse the existing clean-backup tiers, excluding host rewriting.
                 ordered = PlaybackCDNPreference.cleanBackupURLs(primary: primary.flatMap {
-                    BiliDeclaredMediaPolicy.acceptsRelay($0) ? $0 : nil
+                    BiliDeclaredMediaPolicy.acceptsRelay($0) && permitsDeclaredMediaURL($0) ? $0 : nil
                 }, backups: uniqueBackups, allowHostRewrite: false)
             } else { ordered = raw }
         default:
@@ -640,9 +682,13 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
         isRelayEligible: (URL) -> Bool = { DASHAudioRecovery.accepts($0) },
+        excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
         now: Date = Date()
     ) -> MPVDeclaredAutoRoutePlan {
-        let declared = BiliDeclaredMediaPolicy.candidates(primary: primary, backups: backups)
+        let allDeclared = BiliDeclaredMediaPolicy.candidates(primary: primary, backups: backups)
+        let declared = allDeclared.filter {
+            SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0, excludeBiliMCDN: excludeBiliMCDN)
+        }
         let scopeText = scopeSummary(for: scope)
         let hintPreference = (hint.isFresh && hint.isVerifiedRealURL)
             ? hint.preference.flatMap { $0.isManualHost ? $0 : nil }
@@ -654,7 +700,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
                 orderedURLs: [],
                 relayEligibleURLs: [],
                 preferredHostMissing: hintPreference != nil,
-                declaredCount: 0,
+                declaredCount: allDeclared.count,
                 eligibleCount: 0,
                 mode: .noDeclaredCandidates,
                 hintHost: hintHostLabel,
@@ -761,7 +807,7 @@ nonisolated struct MPVDeclaredAutoRoutePlan: Equatable, Sendable {
             orderedURLs: ordered,
             relayEligibleURLs: relayEligible,
             preferredHostMissing: preferredHostMissing,
-            declaredCount: declared.count,
+            declaredCount: allDeclared.count,
             eligibleCount: relayEligible.count,
             mode: mode,
             hintHost: hintHostLabel,
@@ -784,6 +830,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         liveHealthyUPOSRescueHosts: [String] = [],
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+        excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
         now: Date = Date()
     ) -> [PlayVariant] {
         let rankedAudio = data.dash?.rankedAudioStreams ?? []
@@ -804,7 +851,13 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         var variants = [PlayVariant]()
         for q in orderedQualities {
             let support = supportByQuality[q]
-            let candidates = (videosByQuality[q] ?? []).filter(\.isHardwareDecodingCompatibleVideo)
+            // Preserve the requested quality: a blocked preferred codec must not
+            // hide another compatible representation of the same quality.
+            let candidates = (videosByQuality[q] ?? []).filter { stream in
+                stream.isHardwareDecodingCompatibleVideo && (!excludeBiliMCDN ||
+                    BiliDeclaredMediaPolicy.candidates(primary: URL(string: stream.baseURL), backups: stream.backupPlayURLs)
+                    .contains { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0, excludeBiliMCDN: excludeBiliMCDN) })
+            }
             guard let stream = DashStreamDispatcher.selectBestStream(from: candidates, preference: codecPreference),
                   let videoURL = MPVDeclaredAutoRoutePlan.resolve(
                     primary: URL(string: stream.baseURL),
@@ -816,6 +869,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                     liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts,
                     healthSummary: healthSummary,
                     isCellularNetwork: isCellularNetwork,
+                    excludeBiliMCDN: excludeBiliMCDN,
                     now: now).primaryURL,
                   let bestAudio = DASHInfo.firstRoutableAudio(in: rankedAudio, resolveURL: { audio in
                     resolveAudioURL(
@@ -828,6 +882,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                         preferredHealthyVideoHost: videoURL.host,
                         healthSummary: healthSummary,
                         isCellularNetwork: isCellularNetwork,
+                        excludeBiliMCDN: excludeBiliMCDN,
                         now: now)
                   })
             else { continue }
@@ -856,6 +911,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                     scope: scope,
                     healthSummary: healthSummary,
                     isCellularNetwork: isCellularNetwork,
+                    excludeBiliMCDN: excludeBiliMCDN,
                     now: now).primaryURL,
                     !variants.contains(where: { $0.videoURL == streamURL })
                 else { continue }
@@ -895,6 +951,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         liveHealthyUPOSRescueHosts: [String] = [],
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+        excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
         now: Date = Date()
     ) -> [VideoListenAudioVariant] {
         var seen = Set<String>()
@@ -909,6 +966,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                 preferredHealthyVideoHost: nil,
                 healthSummary: healthSummary,
                 isCellularNetwork: isCellularNetwork,
+                excludeBiliMCDN: excludeBiliMCDN,
                 now: now)
             else { return nil }
             let variant = VideoListenAudioVariant(stream: stream, url: url)
@@ -929,6 +987,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         preferredHealthyVideoHost: String? = nil,
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+        excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
         now: Date = Date()
     ) -> URL? {
         orderedAudioURLs(
@@ -941,6 +1000,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
             preferredHealthyVideoHost: preferredHealthyVideoHost,
             healthSummary: healthSummary,
             isCellularNetwork: isCellularNetwork,
+            excludeBiliMCDN: excludeBiliMCDN,
             now: now
         ).first
     }
@@ -960,6 +1020,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         preferredHealthyVideoHost: String? = nil,
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+        excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
         now: Date = Date()
     ) -> [URL] {
         resolveAudioRoute(
@@ -972,6 +1033,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
             preferredHealthyVideoHost: preferredHealthyVideoHost,
             healthSummary: healthSummary,
             isCellularNetwork: isCellularNetwork,
+            excludeBiliMCDN: excludeBiliMCDN,
             now: now
         ).urls
     }
@@ -986,6 +1048,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         preferredHealthyVideoHost: String? = nil,
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+        excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
         now: Date = Date()
     ) -> (urls: [URL], approvedRescueURLs: [URL]) {
         let primary = URL(string: stream.baseURL)
@@ -1000,6 +1063,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                 preferredHealthyVideoHost: preferredHealthyVideoHost,
                 healthSummary: healthSummary,
                 isCellularNetwork: isCellularNetwork,
+                excludeBiliMCDN: excludeBiliMCDN,
                 now: now)
         } else {
             let basePlan = MPVDeclaredAutoRoutePlan.resolve(
@@ -1012,6 +1076,7 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
                 liveHealthyUPOSRescueHosts: [],
                 healthSummary: healthSummary,
                 isCellularNetwork: isCellularNetwork,
+                excludeBiliMCDN: excludeBiliMCDN,
                 now: now)
             rankedDeclared = rankDeclaredAudioURLs(
                 basePlan.orderedURLs,
@@ -1033,16 +1098,19 @@ nonisolated enum MPVDeclaredAutoVariantBuilder {
         preferredHealthyVideoHost: String?,
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)?,
         isCellularNetwork: Bool,
+        excludeBiliMCDN: Bool,
         now: Date
     ) -> [URL] {
         let uniqueBackups = backups.removingDuplicates().filter {
-            guard let scheme = $0.scheme?.lowercased(), scheme == "https" || scheme == "http",
+            guard SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0, excludeBiliMCDN: excludeBiliMCDN),
+                  let scheme = $0.scheme?.lowercased(), scheme == "https" || scheme == "http",
                   $0.user == nil, $0.password == nil, let host = $0.host, !host.isEmpty
             else { return false }
             return true
         }
         let primaryList = [primary].compactMap { $0 }.filter {
-            guard let scheme = $0.scheme?.lowercased(), scheme == "https" || scheme == "http",
+            guard SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0, excludeBiliMCDN: excludeBiliMCDN),
+                  let scheme = $0.scheme?.lowercased(), scheme == "https" || scheme == "http",
                   $0.user == nil, $0.password == nil, let host = $0.host, !host.isEmpty
             else { return false }
             return true
@@ -1155,13 +1223,21 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         /// A fresh signed address from the *same* representation may recheck
         /// one old host-level transport exclusion in the existing probe budget.
         /// Never retry an old exact address or change the shared host evidence.
-        func recheckingOneFreshExactURL(previous: DASHStream, current: DASHStream) -> Self {
-            guard MPVAudioCompatibilityPolicy.sameSpec(previous,current) else{return self}
+        func recheckingOneFreshExactURL(previous: DASHStream, current: DASHStream,
+            excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()) -> Self {
+            let allows: (URL) -> Bool = { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0, excludeBiliMCDN: excludeBiliMCDN) }
+            let sameSpec = sameSpecRunnableURLs.filter(allows)
+            let compatible = compatibilityFallbackRunnableURLs.filter(allows)
+            let failures = knownFailedURLs.filter(allows)
+            let allowedPlan = Self(runnableURLs: sameSpec + compatible, knownFailedURLs: failures,
+                sameSpecRunnableCount: sameSpec.count, compatibilityFallbackStreamIDs: compatibilityFallbackStreamIDs.filter { allows($0.key) })
+            guard MPVAudioCompatibilityPolicy.sameSpec(previous,current) else{return allowedPlan}
             let oldURLs=Set([URL(string:previous.baseURL)].compactMap{$0}+previous.backupPlayURLs)
             let newURLs=Set([URL(string:current.baseURL)].compactMap{$0}+current.backupPlayURLs)
-            let eligible=knownFailedURLs.filter{newURLs.contains($0) && !oldURLs.contains($0)}
-            guard let retry=eligible.first(where:{!$0.isPCDNOrMCDNURL}) ?? eligible.first else{return self}
-            return .init(runnableURLs:runnableURLs+[retry],knownFailedURLs:knownFailedURLs.filter{$0 != retry})
+            let eligible=failures.filter{newURLs.contains($0) && !oldURLs.contains($0)}
+            guard let retry=eligible.first(where:{!$0.isPCDNOrMCDNURL}) ?? eligible.first else{return allowedPlan}
+            return .init(runnableURLs:sameSpec+[retry]+compatible,knownFailedURLs:failures.filter{$0 != retry},
+                sameSpecRunnableCount:sameSpec.count+1,compatibilityFallbackStreamIDs:allowedPlan.compatibilityFallbackStreamIDs)
         }
     }
 
@@ -1177,20 +1253,25 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         prefersBackupAudioURL: Bool = false,
         healthSummary: ((String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary)? = nil,
         isCellularNetwork: Bool = CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
+        excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
         now: Date = Date()
     ) -> Plan {
+        let allows: (URL) -> Bool = { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0, excludeBiliMCDN: excludeBiliMCDN) }
         guard let selectedStream else {
-            if let selectedURL, selectedURL.isFileURL || DASHAudioRecovery.accepts(selectedURL) {
+            if let selectedURL, allows(selectedURL), selectedURL.isFileURL || DASHAudioRecovery.accepts(selectedURL) {
                 return Plan(runnableURLs: [selectedURL], knownFailedURLs: [], sameSpecRunnableCount: 1)
             }
             return Plan(runnableURLs: [], knownFailedURLs: [], sameSpecRunnableCount: 0)
         }
         // Manual CDN selection pins the exact chosen stream and URL; never auto-skip to other hosts.
         if !isAutomaticSelection {
+            if let selectedURL, !allows(selectedURL) {
+                return Plan(runnableURLs: [], knownFailedURLs: [], sameSpecRunnableCount: 0)
+            }
             let pinned: [URL] = selectedURL.flatMap {
                 ($0.isFileURL || DASHAudioRecovery.accepts($0)) ? [$0] : nil
             } ?? [URL(string: selectedStream.baseURL)].compactMap { $0 }.filter {
-                $0.isFileURL || DASHAudioRecovery.accepts($0)
+                allows($0) && ($0.isFileURL || DASHAudioRecovery.accepts($0))
             }
             return Plan(runnableURLs: pinned, knownFailedURLs: [], sameSpecRunnableCount: pinned.count)
         }
@@ -1230,7 +1311,7 @@ nonisolated enum MPVDeclaredAudioCandidatePlanner {
         let cellularOrdered = isCellularNetwork
             ? CellularBiliTrafficCompatibility.prioritizedURLs(rawList, isCellularNetwork: true)
             : rawList
-        for url in cellularOrdered where DASHAudioRecovery.accepts(url) && seen.insert(url).inserted {
+        for url in cellularOrdered where allows(url) && DASHAudioRecovery.accepts(url) && seen.insert(url).inserted {
             let host = (url.host ?? "").lowercased()
             let summary = lookupHealth(host)
             if normalizedConfirmedFailed.contains(host) {
@@ -1286,7 +1367,8 @@ nonisolated enum MPVAudioCompatibilityPolicy {
     static func candidate(in data:PlayURLData,excluding failed:DASHStream,
         scope:PlaybackCDNRouteHealthScope,knownFailedHosts:Set<String>,
         softDemotedHosts:Set<String>=[],preferredVideoHost:String?,
-        prefersBackupAudioURL:Bool=false,isCellularNetwork:Bool=false)->(stream:DASHStream,url:URL)? {
+        prefersBackupAudioURL:Bool=false,isCellularNetwork:Bool=false,
+        excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN())->(stream:DASHStream,url:URL)? {
         let previous=Set([URL(string:failed.baseURL)].compactMap{$0}+failed.backupPlayURLs)
         for stream in data.dash?.rankedAudioStreams ?? [] {
             guard stream.id != nil,(stream.bandwidth ?? 0)>0,!sameSpec(failed,stream) else{continue}
@@ -1295,7 +1377,8 @@ nonisolated enum MPVAudioCompatibilityPolicy {
             let plan=MPVDeclaredAudioCandidatePlanner.plan(selectedStream:stream,selectedURL:nil,
                 advertised:[stream],isAutomaticSelection:true,scope:scope,knownFailedHosts:knownFailedHosts,
                 softDemotedHosts:softDemotedHosts,preferredHealthyVideoHost:preferredVideoHost,
-                prefersBackupAudioURL:prefersBackupAudioURL,isCellularNetwork:isCellularNetwork)
+                prefersBackupAudioURL:prefersBackupAudioURL,isCellularNetwork:isCellularNetwork,
+                excludeBiliMCDN:excludeBiliMCDN)
             if let url=plan.runnableURLs.first,declared.contains(url){return(stream,url)}
         }
         return nil

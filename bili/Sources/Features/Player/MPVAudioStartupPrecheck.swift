@@ -831,9 +831,12 @@ nonisolated enum MPVAudioStartupPrecheck {
         ownedSession: URLSession? = nil,
         scopeValidator: (@Sendable () -> Bool)? = nil,
         onSessionRelease: (@Sendable () -> Void)? = nil,
+        excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
         probe: @escaping @Sendable (URL) async -> ProbeDisposition,
         onTransportFailure: (@Sendable (String, String) -> Void)? = nil
     ) async -> Outcome {
+        let runnableURLs=runnableURLs.filter { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0,excludeBiliMCDN:excludeBiliMCDN) }
+        let knownFailedURLs=knownFailedURLs.filter { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0,excludeBiliMCDN:excludeBiliMCDN) }
         let start = ContinuousClock.now
         let budgetDuration = Duration.milliseconds(max(50, Int((budgetSeconds * 1_000).rounded())))
         let deadline = start.advanced(by: budgetDuration)

@@ -16,7 +16,8 @@ nonisolated enum SharedPlaybackVariantSelection {
                 codecPreference: codecPreference, requiresHardwareDecode: requiresHardwareDecode,
                 prefersBackupAudioURL: prefersBackupAudioURL, avoidedAudioHosts: avoidedAudioHosts,
                 liveHealthyUPOSRescueHosts: liveHealthyUPOSRescueHosts, healthSummary: health,
-                isCellularNetwork: isCellularNetwork)
+                isCellularNetwork: isCellularNetwork,
+                excludeBiliMCDN: declaredNetwork?.excludeBiliMCDN ?? SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN())
         }
         return data.playVariants(cdnPreference: cdnPreference, codecPreference: codecPreference,
             requiresHardwareDecode: requiresHardwareDecode, prefersBackupAudioURL: prefersBackupAudioURL,

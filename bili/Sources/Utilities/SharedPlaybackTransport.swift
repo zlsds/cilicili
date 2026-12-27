@@ -288,17 +288,19 @@ nonisolated final class SharedMediaProbeRedirectFence:NSObject,URLSessionTaskDel
     }
 
     enum RedirectVerdict:String,Sendable {
-        case allowedSameOrigin,allowedBiliDefaultPort,missingURL,nonHTTPS,userinfo,missingHost,portMismatch,nonDefaultCrossOrigin,outsideMediaAllowlist
+        case allowedSameOrigin,allowedBiliDefaultPort,missingURL,nonHTTPS,userinfo,missingHost,portMismatch,nonDefaultCrossOrigin,outsideMediaAllowlist,excludedBiliMCDN
         var allowed:Bool{self == .allowedSameOrigin || self == .allowedBiliDefaultPort}
     }
     /// Preserve the existing allowlist exactly; the typed verdict explains why
     /// a hop was rejected, but does not broaden the set of approved targets.
-    static func redirectVerdict(original:URL?,target:URL?)->RedirectVerdict {
+    static func redirectVerdict(original:URL?,target:URL?,excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN())->RedirectVerdict {
         guard let original,let target else{return .missingURL}
         guard original.scheme?.lowercased()=="https",target.scheme?.lowercased()=="https" else{return .nonHTTPS}
         guard original.user==nil,original.password==nil,target.user==nil,target.password==nil else{return .userinfo}
         guard let originalHost=original.host?.lowercased(),!originalHost.isEmpty,
               let targetHost=target.host?.lowercased(),!targetHost.isEmpty else{return .missingHost}
+        guard SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(original,excludeBiliMCDN:excludeBiliMCDN),
+              SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(target,excludeBiliMCDN:excludeBiliMCDN) else { return .excludedBiliMCDN }
         let originalPort=original.port ?? 443,targetPort=target.port ?? 443
         if BiliDeclaredMediaPolicy.acceptsRelay(original),BiliDeclaredMediaPolicy.acceptsRelay(target),
            originalPort==443,targetPort==443{return .allowedBiliDefaultPort}
@@ -306,8 +308,8 @@ nonisolated final class SharedMediaProbeRedirectFence:NSObject,URLSessionTaskDel
         if BiliDeclaredMediaPolicy.acceptsRelay(original),BiliDeclaredMediaPolicy.acceptsRelay(target){return .nonDefaultCrossOrigin}
         return .outsideMediaAllowlist
     }
-    static func permitsRedirect(original:URL?,target:URL?)->Bool {
-        redirectVerdict(original:original,target:target).allowed
+    static func permitsRedirect(original:URL?,target:URL?,excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN())->Bool {
+        redirectVerdict(original:original,target:target,excludeBiliMCDN:excludeBiliMCDN).allowed
     }
 
     static func sanitized(_ request:URLRequest)->URLRequest {

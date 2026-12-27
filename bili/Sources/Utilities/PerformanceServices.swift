@@ -113,11 +113,13 @@ actor VideoPreloadCenter {
         let cdnKey, codecKey: String
         let streamSource:PlaybackStreamSourcePreference
         let prefersBackupAudioURL: Bool
+        let excludeBiliMCDN: Bool
         let networkProtocolKey: String
         let networkClass: String
         let requiresHardwareDecode, usesCellularCompatibility: Bool
     }
     private let networkEpochProvider: @Sendable () -> UInt64
+    private let excludeMCDNProvider: @Sendable () -> Bool
     private var scopeGeneration: UInt64 = 0
     private var accountScope: String?
     private var networkEpoch: UInt64
@@ -125,6 +127,7 @@ actor VideoPreloadCenter {
     private var codecKey = VideoCodecPreference.stored().rawValue
     private var streamSource=PlaybackStreamSourcePreference.stored()
     private var audioPolicy = PlaybackAudioURLPolicy.stored()
+    private var excludeMCDN: Bool
     private var protocolKey = PlaybackCDNRouteHealthScope.current().protocolFamily
     private var speculativeCandidate: (bvid: String, intent: PlaybackEntryIntent, startedAt: Date, owner: UUID?)?
     private var speculationPressureUntil: Date?
@@ -140,8 +143,11 @@ actor VideoPreloadCenter {
     private var focusedPlaybackUntil: Date?
     private var latestPlaybackPriorityUptime: TimeInterval = -1
     private var defaultCDNPreference: PlaybackCDNPreference = .automatic
-    init(networkEpochProvider: @escaping @Sendable () -> UInt64 = { NetworkPathSnapshot.shared.networkGeneration }) {
+    init(excludeMCDNProvider: @escaping @Sendable () -> Bool = { SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN() },
+        networkEpochProvider: @escaping @Sendable () -> UInt64 = { NetworkPathSnapshot.shared.networkGeneration }) {
+        self.excludeMCDNProvider = excludeMCDNProvider
         self.networkEpochProvider = networkEpochProvider
+        excludeMCDN = excludeMCDNProvider()
         networkEpoch = networkEpochProvider()
     }
 
@@ -153,6 +159,7 @@ actor VideoPreloadCenter {
         let cdn = defaultCDNPreference.cacheKey
         let codec = VideoCodecPreference.stored().rawValue
         let audio = PlaybackAudioURLPolicy.stored()
+        let exclusion = excludeMCDNProvider()
         let selectedSource=PlaybackStreamSourcePreference.stored()
         let selectedProtocol = PlaybackCDNRouteHealthScope.current().protocolFamily
         var accountChanged = false
@@ -167,11 +174,12 @@ actor VideoPreloadCenter {
                 self.accountScope = requestedAccount
             }
         }
-        if accountChanged || epoch != networkEpoch || cdn != cdnKey || codec != codecKey || audio != audioPolicy || selectedProtocol != protocolKey || selectedSource != streamSource {
+        if accountChanged || epoch != networkEpoch || cdn != cdnKey || codec != codecKey || audio != audioPolicy || exclusion != excludeMCDN || selectedProtocol != protocolKey || selectedSource != streamSource {
             networkEpoch = epoch
             cdnKey = cdn
             codecKey = codec
             audioPolicy = audio
+            excludeMCDN = exclusion
             protocolKey = selectedProtocol
             streamSource=selectedSource
             clearPlayURLCache(clearsDetails: accountChanged)
@@ -181,7 +189,7 @@ actor VideoPreloadCenter {
     private func boundScopeToken() -> ScopeToken {
         ScopeToken(accountScope: self.accountScope ?? "", scopeGeneration: scopeGeneration,
             networkEpoch: networkEpoch, cdnKey: cdnKey, codecKey: codecKey, streamSource:streamSource,prefersBackupAudioURL: audioPolicy,
-            networkProtocolKey: protocolKey, networkClass: PlaybackEnvironment.current.networkClass.rawValue,
+            excludeBiliMCDN: excludeMCDN, networkProtocolKey: protocolKey, networkClass: PlaybackEnvironment.current.networkClass.rawValue,
             requiresHardwareDecode: PlaybackHardwareDecodePolicy.stored(),
             usesCellularCompatibility: CellularBiliTrafficCompatibility.currentState.isCellularNetwork)
     }

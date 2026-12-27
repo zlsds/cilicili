@@ -599,6 +599,9 @@ import UIKit
             preservesCurrentItemUntilReplacement: shouldPreserveCurrentItemForActiveSessionRecovery)
     }
     private func prepare(source: PlayerStreamSource, preservesCurrentItemUntilReplacement: Bool) async throws {
+        guard [source.videoURL,source.audioURL].compactMap({$0}).allSatisfy({ SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) }) else {
+            throw PlayerEngineError.unsupportedMedia
+        }
         let prepareStart = CACurrentMediaTime()
         let signpostState = PlayerMetricsLog.beginSignpostedInterval(
             "AVPlayerBridgePrepare", message: "id=\(source.metricsID) dash=\(source.audioURL != nil)")

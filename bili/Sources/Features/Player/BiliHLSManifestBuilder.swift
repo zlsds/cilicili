@@ -36,6 +36,9 @@ enum BiliHLSManifestBuilder {
     static func make(source: PlayerStreamSource, shouldValidateHardwareDecoding: Bool = true,
         includesAlternateVideoRenditions: Bool = true, onRemoteFailure: HLSRemoteFailureHandler? = nil
     ) async throws -> BiliHLSPlaybackManifest {
+        guard [source.videoURL,source.audioURL].compactMap({$0}).allSatisfy({ SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) }) else {
+            throw PlayerEngineError.unsupportedMedia
+        }
         if source.playbackContentMode == .audioOnly {
             return try await makeAudioOnlyManifest(
                 source: source, shouldValidateHardwareDecoding: shouldValidateHardwareDecoding,
@@ -54,7 +57,7 @@ enum BiliHLSManifestBuilder {
                 fallbackURLs: source.videoStream?.backupPlayURLs(cdnPreference: source.cdnPreference) ?? [],
                 stream: source.videoStream, mediaType: .video, dynamicRange: source.dynamicRange)
             let alternateVideoTracks = includesAlternateVideoRenditions
-                ? source.alternateVideoRenditions.map { rendition in
+                ? source.alternateVideoRenditions.filter { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0.videoURL) }.map { rendition in
                     HLSBridgeTrack(url: rendition.videoURL,
                         fallbackURLs: rendition.videoStream.backupPlayURLs(cdnPreference: source.cdnPreference),
                         stream: rendition.videoStream, mediaType: .video, dynamicRange: rendition.dynamicRange)
@@ -182,7 +185,7 @@ struct HLSBridgeTrack: Sendable {
     nonisolated init(url: URL, fallbackURLs: [URL] = [], stream: DASHStream?, mediaType: MediaType,
         dynamicRange: BiliVideoDynamicRange = .sdr) {
         self.url = url
-        self.fallbackURLs = fallbackURLs.filter { $0 != url }
+        self.fallbackURLs = fallbackURLs.filter { $0 != url && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) }
         self.stream = stream
         self.mediaType = mediaType
         self.dynamicRange = mediaType == .video ? dynamicRange : .sdr

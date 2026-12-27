@@ -813,6 +813,11 @@ struct PlaybackCDNSelectionSettingsView: View {
                 }
             }
             customSection
+            Section("线路策略") {
+                MineSettingsToggle("排除 MCDN 线路", info: "开启时视频和音频均不使用 MCDN 地址；关闭后允许接口下发的 MCDN 备用地址。",
+                    get: { libraryStore.excludeBiliMCDN }, set: { libraryStore.setExcludeBiliMCDN($0) })
+                    .accessibilityIdentifier("mine.settings.playback.excludeBiliMCDN")
+            }
             Section("音频线路") {
                 MineSettingsToggle(
                     "音频不跟随手动 CDN", info: "音频改用接口下发的纯净备用镜像，可减少部分视频无声或 403。", get: { libraryStore.prefersBackupAudioURL },

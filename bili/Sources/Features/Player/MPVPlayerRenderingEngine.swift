@@ -1230,6 +1230,7 @@ nonisolated private enum MPVRuntimeEvent: Sendable {
 }
 
 nonisolated private struct MPVLoadRequest: Sendable {
+    static let mediaPolicyExcludedMessage="当前线路已按播放设置排除 MCDN"
     let primaryURL: String
     let directVideoOpenCandidate: URL?
     let audioFiles: [String]
@@ -1669,6 +1670,14 @@ nonisolated private struct MPVLoadRequest: Sendable {
             }
             queue.async { [weak self] in
                 guard let self, !self.isShutDown, let handle = self.mpv else { return }
+                let submittedURLs=[request.primaryURL]+request.audioFiles+(request.fallbackAudio ?? [])+[request.deferredInitialPrimary].compactMap{$0}
+                guard submittedURLs.compactMap(URL.init(string:)).allSatisfy({ SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) }) else {
+                    request.backupProbeLease?.dispose()
+                    self.cancelAudioRecovery(handle)
+                    _=Self.runCommand(handle,["stop"])
+                    self.eventHandler(request.generation,[.loadCommandResult(code:-1,message:MPVLoadRequest.mediaPolicyExcludedMessage,submittedAt:CACurrentMediaTime())])
+                    return
+                }
                 // Discard stale events from any prior load before advancing generation.
                 var drainedPriorEntryID: Int64 = 0
                 while let event = mpv_wait_event(handle, 0), event.pointee.event_id != MPV_EVENT_NONE {
@@ -3727,6 +3736,11 @@ nonisolated struct MPVStartupMilestones {
             audioFiles = source.audioURL.map { [$0.absoluteString] } ?? []
         }
 
+        // Reject a stale/externally constructed selected URL before probes or loadfile.
+        guard SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(primaryURL),
+              source.audioURL.map({ SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) }) != false else {
+            throw PlayerEngineError.unsupportedMedia
+        }
         // Capture scope once so prepare, fallback ordering, and retry share the exact same epoch.
         let audioRecoveryScope = PlaybackCDNRouteHealthScope.current()
         // Only run automatic remote precheck for eligible HTTPS bilivideo DASH audio, or
@@ -4301,6 +4315,11 @@ nonisolated struct MPVStartupMilestones {
                 } else {
                     fallbackAudioURLStrings = nil
                 }
+            }
+            // Final URL admission: a policy change while awaiting precheck must not start blocked routes.
+            let submittedURLs=[resolvedPrimaryURLString]+resolvedAudioFiles+(fallbackAudioURLStrings ?? [])+[deferredInitialPrimary].compactMap{$0}
+            guard submittedURLs.compactMap(URL.init(string:)).allSatisfy({ SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) }) else {
+                throw PlayerEngineError.unsupportedMedia
             }
             // Exact 1-to-1 invariant with EngineRuntime.loadMedia (`audioRecoveryURL = (request.fallbackAudio == nil && deferred == nil) ? nil : ...`).
             let hasExternalAudioToVerify = (fallbackAudioURLStrings != nil || deferredInitialPrimary != nil)
@@ -5120,7 +5139,8 @@ nonisolated struct MPVStartupMilestones {
                         message: redactedMessage,
                         hasFileLoaded: hasFileLoaded,
                         didReportFirstFrame: didReportFirstFrame)
-                    let reason: HLSBridgeFailureReason = (classified.layer == .stream && classified.category == .unknown)
+                    let policyExcluded=message==MPVLoadRequest.mediaPolicyExcludedMessage
+                    let reason: HLSBridgeFailureReason = (policyExcluded || (classified.layer == .stream && classified.category == .unknown))
                         ? HLSBridgeFailureReason(
                             layer: .local,
                             category: .unknown,
@@ -5131,7 +5151,7 @@ nonisolated struct MPVStartupMilestones {
                         : classified
                     lastErrorMessage = redactedMessage
                     lastPlaybackFailureReason = reason
-                    if let attemptedDirectVideoURL {
+                    if !policyExcluded,let attemptedDirectVideoURL {
                         confirmedFailedDirectVideoURLs.insert(attemptedDirectVideoURL)
                     }
                     emitAndClearStartupMilestones(

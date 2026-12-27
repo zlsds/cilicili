@@ -11,9 +11,11 @@ nonisolated enum DASHAudioRecovery {
     static func tracks(
         selected: DASHStream?,
         selectedURL: URL?,
-        advertised: [DASHStream]
+        advertised: [DASHStream],
+        excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()
     ) -> [Track] {
-        guard let selected, let selectedURL, accepts(selectedURL) else { return [] }
+        func allowed(_ url:URL)->Bool { accepts(url) && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url,excludeBiliMCDN:excludeBiliMCDN) }
+        guard let selected, let selectedURL, allowed(selectedURL) else { return [] }
         let listedSelected = [URL(string: selected.baseURL)].compactMap { $0 } + selected.backupPlayURLs
         guard listedSelected.contains(selectedURL) else {
             return []
@@ -29,10 +31,10 @@ nonisolated enum DASHAudioRecovery {
             let listed = [URL(string: stream.baseURL)].compactMap { $0 } + stream.backupPlayURLs
             if stream == selected {
                 guard seen.insert(selectedURL).inserted else { continue }
-                let remainder = listed.filter { accepts($0) && seen.insert($0).inserted }
+                let remainder = listed.filter { allowed($0) && seen.insert($0).inserted }
                 result.append(Track(stream: stream, urls: [selectedURL] + remainder))
             } else {
-                let urls = listed.filter { accepts($0) && seen.insert($0).inserted }
+                let urls = listed.filter { allowed($0) && seen.insert($0).inserted }
                 if !urls.isEmpty { result.append(Track(stream: stream, urls: urls)) }
             }
         }

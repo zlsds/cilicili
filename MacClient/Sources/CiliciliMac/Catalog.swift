@@ -221,7 +221,7 @@ struct MacDeclaredPlaybackPlan:Sendable {
         var variants=SharedPlaybackVariantSelection.variants(from:data,usesDeclaredAutomaticMPV:networkSelection.isAutomatic,
             cdnPreference:networkSelection.preference,codecPreference:codec,requiresHardwareDecode:requiresHardwareDecode,
             prefersBackupAudioURL:prefersBackupAudioURL,hint:probeEvidence.hint,scope:scope,avoidedAudioHosts:probeEvidence.failedHosts,health:health,isCellularNetwork:isCellularNetwork,
-            declaredNetwork:networkSelection.isAutomatic ? nil:networkSelection)
+            declaredNetwork:networkSelection)
             .filter(\.isPlayable)
         if let key=exactRendition { variants=variants.filter { MacRenditionKey($0) == key } }
         while let v = exactRendition != nil ? variants.first
@@ -229,19 +229,19 @@ struct MacDeclaredPlaybackPlan:Sendable {
                 shouldPreferEfficientVideo:shouldPreferEfficientVideo) {
             // A renderer-rejected candidate is skipped, never replaced by a higher quality than requested.
             variants.removeAll{$0.id==v.id}
-            guard let selected=v.videoURL,BiliDeclaredMediaPolicy.acceptsRelay(selected) else{continue}
+            guard let selected=v.videoURL,BiliDeclaredMediaPolicy.acceptsRelay(selected),networkSelection.permitsDeclaredMediaURL(selected) else{continue}
             if let stream=v.videoStream {
                 let declared=Set([URL(string:stream.baseURL)].compactMap{$0}+stream.backupPlayURLs)
                 guard networkSelection.isAutomatic || declared.contains(selected) else{continue}
                 let video:[URL]
                 if networkSelection.isAutomatic {
                     let route=MPVDeclaredAutoRoutePlan.resolve(primary:URL(string:stream.baseURL),backups:stream.backupPlayURLs,
-                        requestedPreference:.automatic,hint:probeEvidence.hint,scope:scope,liveFailedHosts:probeEvidence.failedHosts,healthSummary:health,isCellularNetwork:isCellularNetwork)
-                    video=([selected]+route.orderedURLs).removingDuplicates().filter(BiliDeclaredMediaPolicy.acceptsRelay)
+                        requestedPreference:.automatic,hint:probeEvidence.hint,scope:scope,liveFailedHosts:probeEvidence.failedHosts,healthSummary:health,isCellularNetwork:isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN)
+                    video=([selected]+route.orderedURLs).removingDuplicates().filter{BiliDeclaredMediaPolicy.acceptsRelay($0) && networkSelection.permitsDeclaredMediaURL($0)}
                 } else { video=[selected] }
-                guard let audio=v.audioURL,let audioStream=v.audioStream else{continue}
+                guard let audio=v.audioURL,let audioStream=v.audioStream,networkSelection.permitsDeclaredMediaURL(audio) else{continue}
                 let plan=MPVDeclaredAudioCandidatePlanner.plan(selectedStream:audioStream,selectedURL:audio,advertised:data.dash?.audio ?? [],isAutomaticSelection:networkSelection.isAutomatic,scope:scope,
-                    knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope).union(probeEvidence.failedHosts),softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:scope),preferredHealthyVideoHost:selected.host,prefersBackupAudioURL:prefersBackupAudioURL,healthSummary:health,isCellularNetwork:isCellularNetwork)
+                    knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope).union(probeEvidence.failedHosts),softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:scope),preferredHealthyVideoHost:selected.host,prefersBackupAudioURL:prefersBackupAudioURL,healthSummary:health,isCellularNetwork:isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN)
                 guard !video.isEmpty,!plan.runnableURLs.isEmpty || !plan.knownFailedURLs.isEmpty else{continue}
                 let prefix=MPVAudioStartupPrecheck.initializationProbeLimit(selectedStream:audioStream,advertised:data.dash?.audio ?? [],runnableURLs:plan.runnableURLs)
                 return .init(scope:scope,credentialVersion:credentialVersion,accountMID:accountMID,videoCandidates:Array(video.prefix(3)),audioCandidates:plan.runnableURLs,knownFailedAudioCandidates:plan.knownFailedURLs,audioProbePrefixBytes:prefix,requiresHardwareDecode:requiresHardwareDecode,variant:v,
@@ -250,7 +250,7 @@ struct MacDeclaredPlaybackPlan:Sendable {
                 let video=BiliDeclaredMediaPolicy.candidates(primary:URL(string:d.url),backups:(d.backupURL ?? []).compactMap(URL.init(string:)))
                 guard video.contains(selected) else{continue}
                 return .init(scope:scope,credentialVersion:credentialVersion,accountMID:accountMID,
-                    videoCandidates:networkSelection.isAutomatic ? Array(([selected]+video).removingDuplicates().filter(BiliDeclaredMediaPolicy.acceptsRelay).prefix(3)):[selected],audioCandidates:[],knownFailedAudioCandidates:[],audioProbePrefixBytes:1,requiresHardwareDecode:requiresHardwareDecode,variant:v,networkSelection:networkSelection,streamSource:streamSource)
+                    videoCandidates:networkSelection.isAutomatic ? Array(([selected]+video).removingDuplicates().filter{BiliDeclaredMediaPolicy.acceptsRelay($0) && networkSelection.permitsDeclaredMediaURL($0)}.prefix(3)):[selected],audioCandidates:[],knownFailedAudioCandidates:[],audioProbePrefixBytes:1,requiresHardwareDecode:requiresHardwareDecode,variant:v,networkSelection:networkSelection,streamSource:streamSource)
             }
         }
         return nil
@@ -449,7 +449,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     private func currentLiveProbeContext()->SharedPlaybackCDNLiveProbeOwner.Context{
         let auth=snapshot(), network=SharedDeclaredPlaybackNetworkSelection.current()
         let accountScope="\(auth.version)|\(auth.accountMID.map(String.init) ?? "guest")|\(auth.isLoggedIn)|\(auth.isPurposeEnabled)"
-        let settings=[network.mode,network.customHost ?? "-",network.protocolFamily,PlaybackStreamSourcePreference.stored().rawValue,
+        let settings=[network.mode,network.customHost ?? "-",network.protocolFamily,network.excludeBiliMCDN ? "excludeMCDN1":"excludeMCDN0",PlaybackStreamSourcePreference.stored().rawValue,
             VideoCodecPreference.stored().rawValue,PlaybackHardwareDecodePolicy.stored() ? "hw1":"hw0",
             PlaybackAudioURLPolicy.stored() ? "backup1":"backup0"].joined(separator:"|")
         return .init(scope:.current(),accountScope:accountScope,settingsConfigToken:settings,usesAutomaticCDN:network.isAutomatic)
@@ -787,6 +787,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         // A video rendition switch does not request a new audio spec. Reuse the exact
         // verified signed address only if this fresh or retained manifest still declares it.
         if let receipt=retainedAudio,receipt.matchesContext(plan:original,bvid:movie.bvid,cid:cid),
+            key.scope.networkSelection.permitsDeclaredMediaURL(receipt.url),
             let stream=receipt.matchingStream(in:source),let data=source.exactData(for:requested,matchingAudio:stream),
             let base=MacDeclaredPlaybackPlan.resolve(data:data,scope:key.scope.network,credentialVersion:auth.version,accountMID:auth.accountMID,
                 codec:.init(codecOrder:[requested.codec]),preferredQuality:requested.quality,requiresHardwareDecode:key.scope.requiresHardwareDecode,
@@ -795,7 +796,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 isAutomaticSelection:true,scope:key.scope.network,
                 knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:key.scope.network),
                 softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:key.scope.network),
-                preferredHealthyVideoHost:base.variant.videoURL?.host,prefersBackupAudioURL:key.scope.backupAudio,isCellularNetwork:key.scope.isCellularNetwork)
+                preferredHealthyVideoHost:base.variant.videoURL?.host,prefersBackupAudioURL:key.scope.backupAudio,isCellularNetwork:key.scope.isCellularNetwork,excludeBiliMCDN:key.scope.networkSelection.excludeBiliMCDN)
             if plan.runnableURLs.contains(receipt.url) {
                 let preferred=MPVDeclaredAudioCandidatePlanner.Plan(runnableURLs:([receipt.url]+plan.runnableURLs).removingDuplicates(),knownFailedURLs:plan.knownFailedURLs)
                 if let retained=base.retaining(source).replacingRecoveryAudio(stream:stream,candidates:preferred,excluded:[],compatibility:true,continuity:receipt.settings){return retained}
@@ -925,7 +926,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         guard audioHasConfirmedExhaustion,let candidate=MPVAudioCompatibilityPolicy.candidate(in:source.data,excluding:originalAudio,
             scope:key.scope.network,knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:key.scope.network),
             softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:key.scope.network),
-            preferredVideoHost:original.variant.videoURL?.host,prefersBackupAudioURL:key.scope.backupAudio,isCellularNetwork:key.scope.isCellularNetwork),
+            preferredVideoHost:original.variant.videoURL?.host,prefersBackupAudioURL:key.scope.backupAudio,isCellularNetwork:key.scope.isCellularNetwork,excludeBiliMCDN:key.scope.networkSelection.excludeBiliMCDN),
             let candidateData=scopedExactVideo(source.exactData(for:requested,matchingAudio:candidate.stream)),
             let base=MacDeclaredPlaybackPlan.resolve(data:candidateData,scope:key.scope.network,credentialVersion:auth.version,
                 accountMID:auth.accountMID,codec:.init(codecOrder:[requested.codec]),preferredQuality:requested.quality,
@@ -959,11 +960,11 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         let videoHost=videoPlan.variant.videoURL?.host
         guard let candidate=MPVAudioCompatibilityPolicy.candidate(in:source.data,excluding:failed,scope:scope,
             knownFailedHosts:knownFailed,softDemotedHosts:soft,preferredVideoHost:videoHost,
-            prefersBackupAudioURL:source.backup,isCellularNetwork:source.cellular),
+            prefersBackupAudioURL:source.backup,isCellularNetwork:source.cellular,excludeBiliMCDN:videoPlan.networkSelection.excludeBiliMCDN),
             !MPVAudioCompatibilityPolicy.sameSpec(candidate.stream,failed) else{return nil}
         let plan=MPVDeclaredAudioCandidatePlanner.plan(selectedStream:candidate.stream,selectedURL:candidate.url,
             advertised:[candidate.stream],isAutomaticSelection:true,scope:scope,knownFailedHosts:knownFailed,
-            softDemotedHosts:soft,preferredHealthyVideoHost:videoHost,prefersBackupAudioURL:source.backup,isCellularNetwork:source.cellular)
+            softDemotedHosts:soft,preferredHealthyVideoHost:videoHost,prefersBackupAudioURL:source.backup,isCellularNetwork:source.cellular,excludeBiliMCDN:videoPlan.networkSelection.excludeBiliMCDN)
         return videoPlan.replacingRecoveryAudio(stream:candidate.stream,candidates:plan,excluded:excluded,compatibility:true)
     }
     func isCurrent(_ plan:MacDeclaredPlaybackPlan)->Bool{
@@ -982,6 +983,11 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         guard SharedDeclaredPlaybackNetworkSelection.supportsMacSelection(preference),
             SharedDeclaredPlaybackNetworkSelection.current().preference != preference else{return}
         UserDefaults.standard.set(preference.rawValue,forKey:SharedDeclaredPlaybackNetworkSelection.storageKey)
+        cancelStartupWarmup();retireLiveCDNProbe(invalidateEvidence:true)
+    }
+    func setExcludeBiliMCDN(_ enabled:Bool){
+        guard SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN() != enabled else{return}
+        UserDefaults.standard.set(enabled,forKey:SharedDeclaredPlaybackNetworkSelection.excludeBiliMCDNStorageKey)
         cancelStartupWarmup();retireLiveCDNProbe(invalidateEvidence:true)
     }
     func setPlaybackNetworkAddressFamilyPreference(_ preference:PlaybackNetworkAddressFamilyPreference){

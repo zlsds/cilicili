@@ -218,6 +218,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     @Published private(set) var playerThreeZoneVerticalGestureEnabled = false
     @Published private(set) var playerPinchFullscreenGestureEnabled = false
     @Published private(set) var playbackCDNPreference: PlaybackCDNPreference = .automatic
+    @Published private(set) var excludeBiliMCDN = true
     @Published private(set) var playbackCustomCDNHost: String?
     @Published private(set) var playbackCDNProbeRefreshPolicy: PlaybackCDNProbeRefreshPolicy = .interval
     @Published private(set) var playbackCDNProbeRefreshIntervalMinutes = defaultPlaybackCDNProbeRefreshIntervalMinutes
@@ -718,7 +719,9 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             }
     }
     func reloadPreferencesFromUserDefaults() {
+        let previousExclusion = excludeBiliMCDN
         loadPreferencesFromDefaults(settleClarityMigration: false, skipCodecPreferenceRead: false)
+        if previousExclusion != excludeBiliMCDN { clearPlaybackCDNProbeSnapshots() }
         syncThreadSafeRequestSettings()
         PlayerSettings.shared.reload()
     }
@@ -752,7 +755,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
             let snapshots = try? JSONDecoder.bili.decode([String: PlaybackCDNProbeSnapshot].self, from: data) {
             playbackCDNProbeSnapshotsByContext = snapshots
             playbackCDNProbeSnapshot = snapshots[contextKey]
-        } else if let data = userDefaults.data(forKey: Self.playbackCDNProbeSnapshotKey),
+        } else if !excludeBiliMCDN, let data = userDefaults.data(forKey: Self.playbackCDNProbeSnapshotKey),
             let snapshot = try? JSONDecoder.bili.decode(PlaybackCDNProbeSnapshot.self, from: data) {
             playbackCDNProbeSnapshotsByContext = [contextKey: snapshot]
             playbackCDNProbeSnapshot = snapshot
@@ -811,6 +814,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         playerThreeZoneVerticalGestureEnabled = userDefaults.bool(forKey: Self.playerThreeZoneVerticalGestureKey)
         playerPinchFullscreenGestureEnabled = userDefaults.bool(forKey: Self.playerPinchFullscreenGestureKey)
         playbackCDNPreference = readRaw(Self.playbackCDNPreferenceKey, default: .automatic)
+        excludeBiliMCDN = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(defaults: userDefaults)
         playbackCustomCDNHost = PlaybackCDNPreference.normalizedCustomHost(
             userDefaults.string(forKey: Self.playbackCustomCDNHostKey))
         playbackCDNProbeRefreshPolicy = readRaw(Self.playbackCDNProbeRefreshPolicyKey, default: .interval)
@@ -1212,6 +1216,12 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         userDefaults.set(preference.rawValue, forKey: Self.playbackCDNPreferenceKey)
         if changed { invalidateActiveProbeHintAndEpoch() }
     }
+    func setExcludeBiliMCDN(_ enabled: Bool) {
+        guard excludeBiliMCDN != enabled else { return }
+        userDefaults.set(enabled, forKey: SharedDeclaredPlaybackNetworkSelection.excludeBiliMCDNStorageKey)
+        excludeBiliMCDN = enabled
+        clearPlaybackCDNProbeSnapshots()
+    }
     func setPlaybackCustomCDNHost(_ host: String?) {
         let normalizedHost = PlaybackCDNPreference.normalizedCustomHost(host)
         guard playbackCustomCDNHost != normalizedHost else { return }
@@ -1267,6 +1277,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
     var currentPlaybackCDNProbeSettingsConfigToken: String {
         [
             playbackCDNPreference.cacheKey,
+            excludeBiliMCDN ? "excludeMCDN1" : "excludeMCDN0",
             playbackNetworkAddressFamilyPreference.rawValue,
             playbackStreamSourcePreference.rawValue,
             videoCodecPreference.rawValue,
@@ -1384,7 +1395,7 @@ nonisolated enum CommentReplySheetViewMode: String, CaseIterable, Identifiable, 
         return fresh.first?.preference
     }
     var currentPlaybackCDNProbeContextKey: String {
-        "\(PlaybackEnvironment.current.networkClass.rawValue)|\(playbackNetworkAddressFamilyPreference.rawValue)"
+        "\(PlaybackEnvironment.current.networkClass.rawValue)|\(playbackNetworkAddressFamilyPreference.rawValue)|excludeMCDN\(excludeBiliMCDN ? 1 : 0)"
     }
     private func clearPlaybackCDNProbeSnapshots() {
         invalidateActiveProbeHintAndEpoch()

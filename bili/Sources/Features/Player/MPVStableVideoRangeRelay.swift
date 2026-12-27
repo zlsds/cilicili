@@ -143,9 +143,11 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
         cdnPreference:PlaybackCDNPreference,usesAutomaticSelection:Bool,
         approvedDeclaredOrder:[URL]?=nil,approvedUPOSAllDeclaredFailedRescueURLs:[URL]=[],
         routeSummary:RouteSummary?=nil,
-        excludedFailedURLs:Set<URL>=[]
+        excludedFailedURLs:Set<URL>=[],
+        excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()
     )->Result<Self,Rejection>{
-        guard DASHAudioRecovery.accepts(selectedVideoURL) else { return .failure(.selectedURLDisallowed) }
+        func allowed(_ url:URL)->Bool { DASHAudioRecovery.accepts(url) && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url,excludeBiliMCDN:excludeBiliMCDN) }
+        guard allowed(selectedVideoURL) else { return .failure(.selectedURLDisallowed) }
 
         let advertised = ([URL(string: stream.baseURL)].compactMap { $0 } + stream.backupPlayURLs)
         // An earlier host hint (or legacy approved-rescue argument) is
@@ -161,7 +163,7 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
                   let preferredHost = cdnPreference.host?.lowercased(),
                   preferredHost == selectedVideoURL.host?.lowercased(),
                   let declared = advertised.first(where: { candidate in
-                    guard DASHAudioRecovery.accepts(candidate),
+                    guard allowed(candidate),
                           let item = URLComponents(url: candidate, resolvingAgainstBaseURL: false)
                     else { return false }
                     return item.host?.lowercased() == preferredHost
@@ -177,14 +179,14 @@ nonisolated struct MPVStableVideoRangeRelayScope: Equatable, Sendable {
         if let approvedDeclaredOrder {
             preferredOrder = approvedDeclaredOrder.filter { advertisedSet.contains($0) }
         } else {
-            preferredOrder = stream.playbackURLCandidates(cdnPreference: cdnPreference)
+            preferredOrder = stream.playbackURLCandidates(cdnPreference: cdnPreference,excludeBiliMCDN:excludeBiliMCDN)
                 .filter { advertisedSet.contains($0) }
         }
         let restoredManualAnchor = anchor != selectedVideoURL && !usesAutomaticSelection
         let shouldFilterFailed = usesAutomaticSelection && !excludedFailedURLs.isEmpty
         var seen = Set<URL>()
         let approved = ([anchor] + preferredOrder + advertised).filter {
-            DASHAudioRecovery.accepts($0)
+            allowed($0)
                 && (!shouldFilterFailed || $0 == anchor || !excludedFailedURLs.contains($0))
                 && (!restoredManualAnchor || ($0.host?.lowercased() == anchor.host?.lowercased() && ($0.port ?? 443) == (anchor.port ?? 443)))
                 && seen.insert($0).inserted
@@ -604,12 +606,13 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
               !rawLocation.isEmpty,
               let targetURL = URL(string: rawLocation, relativeTo: response.url ?? requestURL)?.absoluteURL
         else { return false }
-        return !DASHAudioRecovery.accepts(targetURL)
+        return !DASHAudioRecovery.accepts(targetURL) || !SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(targetURL)
     }
 
     struct HLSRemoteDisallowedRedirectError: Error, Equatable, Sendable {
         let statusCode: Int
         var targetHostLabel: String? = nil
+        var excludedByMCDNPolicy:Bool = false
     }
 
     private func recordStartSummaryIfNeeded(
@@ -675,13 +678,14 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         approvedURLs: [URL],
         evidence: [URL: MPVStableVideoRangeRelay.RelayStartCandidateEvidence],
         excludedURLs: Set<URL> = [],
-        isAutomaticSelection: Bool = true
+        isAutomaticSelection: Bool = true,
+        excludeBiliMCDN: Bool = SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()
     ) -> URL? {
-        guard isAutomaticSelection,
-              evidence[primaryURL]?.disposition == .confirmedUnplayable
-        else { return primaryURL }
+        let primaryAllowed=SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(primaryURL,excludeBiliMCDN:excludeBiliMCDN)
+        if primaryAllowed,evidence[primaryURL]?.disposition != .confirmedUnplayable { return primaryURL }
+        guard isAutomaticSelection else { return primaryAllowed ? primaryURL : nil }
         let eligible = approvedURLs.filter { url in
-            url != primaryURL
+            url != primaryURL && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url,excludeBiliMCDN:excludeBiliMCDN)
                 && !excludedURLs.contains(url)
                 && evidence[url]?.disposition != .confirmedUnplayable
         }
@@ -803,7 +807,7 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         statusCode: Int?, error: Error? = nil, elapsedMilliseconds: Int? = nil
     ) {
         if let redirect = error as? HLSRemoteDisallowedRedirectError {
-            Self.emitLog(metricsID: metricsID, message: "relayPolicyReject kind=disallowedRedirect status=\(redirect.statusCode) source=\(Self.strictCDNHostLabel(for: url.host)) target=\(redirect.targetHostLabel ?? "unknown")")
+            Self.emitLog(metricsID: metricsID, message: "relayPolicyReject kind=\(redirect.excludedByMCDNPolicy ? "excludedBiliMCDN" : "disallowedRedirect") status=\(redirect.statusCode) source=\(Self.strictCDNHostLabel(for: url.host)) target=\(redirect.targetHostLabel ?? "unknown")")
         }
         let entry = RelayStartCandidateEvidence(
             url: url, disposition: disposition, reason: reason, statusCode: statusCode, elapsedMilliseconds: elapsedMilliseconds)
@@ -1504,10 +1508,11 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
             if let http = response as? HTTPURLResponse,
                Self.isDisallowedRedirectResponse(http, requestURL: url)
             {
+                let target=http.value(forHTTPHeaderField:"Location").flatMap { URL(string:$0.trimmingCharacters(in:.whitespacesAndNewlines),relativeTo:http.url ?? url)?.absoluteURL }
                 return .failure(
                     error: HLSRemoteDisallowedRedirectError(statusCode: http.statusCode,
-                        targetHostLabel: Self.strictCDNHostLabel(for: http.value(forHTTPHeaderField: "Location")
-                            .flatMap { URL(string: $0, relativeTo: http.url ?? url)?.absoluteURL.host })),
+                        targetHostLabel: Self.strictCDNHostLabel(for:target?.host),
+                        excludedByMCDNPolicy:target.map { !SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) } == true),
                     isDeterministicIdentity: false)
             }
             let validated = try HLSRemoteObjectIdentityValidator.validateStrict(
@@ -1729,7 +1734,7 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
         var seenOrigins = Set<String>()
         var candidates: [(origin: String, request: URLRequest)] = []
         for url in urls {
-            guard DASHAudioRecovery.accepts(url),
+            guard DASHAudioRecovery.accepts(url),SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url),
                   let scheme = url.scheme?.lowercased(), !scheme.isEmpty,
                   let host = url.host?.lowercased(), !host.isEmpty
             else { continue }
@@ -1893,7 +1898,8 @@ nonisolated final class MPVRelaySharedSessionPool: NSObject, URLSessionDataDeleg
         _: URLSession, task: URLSessionTask, willPerformHTTPRedirection _: HTTPURLResponse,
         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        guard let targetURL = request.url, DASHAudioRecovery.accepts(targetURL) else {
+        guard let targetURL = request.url, DASHAudioRecovery.accepts(targetURL),
+              SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(targetURL) else {
             return completionHandler(nil)
         }
         let allowed = stateLock.withLock { state -> Bool in
@@ -2012,7 +2018,8 @@ nonisolated private final class MPVRelayRangeTransport: HLSRemoteRangeTransport,
     }
 
     func start(request: URLRequest) -> any HLSRemoteRangeTransportStream {
-        guard !registry.withLock({ $0.isInvalidated }) else {
+        guard request.url.map({ SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) }) != false,
+              !registry.withLock({ $0.isInvalidated }) else {
             return CancelledStreamHandle()
         }
         let handleBox = WeakStreamHandleBox()

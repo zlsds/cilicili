@@ -118,10 +118,11 @@ nonisolated enum MacMPVRecoveryPolicy {
     /// initial three preferred routes. Carry that exact selection into preflight,
     /// not an unrelated prior address. Do not increase the initial plan budget.
     static func startupRouteCandidates(preferred: URL, planned: [URL], stream: DASHStream,
-        excluded: Set<URL>) -> [URL] {
+        excluded: Set<URL>,excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()) -> [URL] {
         let declared = Set(([URL(string:stream.baseURL)].compactMap{$0} + stream.backupPlayURLs))
         let eligible = ([preferred] + planned).removingDuplicates().filter {
             declared.contains($0) && !excluded.contains($0) && BiliDeclaredMediaPolicy.acceptsRelay($0)
+                && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0,excludeBiliMCDN:excludeBiliMCDN)
         }
         return Array(eligible.prefix(min(3, planned.count)))
     }
@@ -131,6 +132,7 @@ nonisolated enum MacMPVRecoveryPolicy {
         confirmedFailedDirectURL: URL? = nil,
         usesAutomaticCDNSelection: Bool,
         excludedURLs: Set<URL>,
+        excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
         healthSummary: (String?) -> PlaybackCDNRouteHealthSummary
     ) -> PlayVariant? {
         SameRepresentationRouteCandidateSelector.selectAlternateVariant(
@@ -138,6 +140,7 @@ nonisolated enum MacMPVRecoveryPolicy {
             confirmedFailedDirectURL: confirmedFailedDirectURL,
             usesAutomaticCDNSelection: usesAutomaticCDNSelection,
             excludedURLs: excludedURLs,
+            excludeBiliMCDN:excludeBiliMCDN,
             rankCandidates: { candidates in
                 SameRepresentationRouteCandidateSelector.rankByReadOnlyHealth(
                     candidates, healthSummary: healthSummary)
@@ -341,10 +344,11 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
             // Avoid MPVKit's patched insecure TLS default. GnuTLS needs an explicit CA file.
             let isLocal=url.isFileURL
             let ownedLoopback=relay?.authorizesLocalPlaybackURL(url)==true
-            guard isLocal || ((ownedLoopback || BiliDeclaredMediaPolicy.acceptsRelay(url)) && FileManager.default.isReadableFile(atPath:"/etc/ssl/cert.pem"))
+            guard SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url),
+                  isLocal || ((ownedLoopback || BiliDeclaredMediaPolicy.acceptsRelay(url)) && FileManager.default.isReadableFile(atPath:"/etc/ssl/cert.pem"))
             else {lease?.dispose();callback(generation,.failed(-1,MacMPVRecoveryPolicy.classifyFailure(code:-1,message:"invalidMediaPolicy",hasFileLoaded:false,didReportFirstFrame:false)));return}
             let proposed=[audioURL,deferredInitialPrimary].compactMap{$0}+(fallbackAudio ?? [])
-            guard proposed.allSatisfy({!isLocal && BiliDeclaredMediaPolicy.acceptsRelay($0) && declaredAudio.contains($0)}),(fallbackAudio==nil && deferredInitialPrimary==nil) || !proposed.isEmpty else{lease?.dispose();callback(generation,.failed(-1,MacMPVRecoveryPolicy.classifyFailure(code:-1,message:"invalidAudioPolicy",hasFileLoaded:false,didReportFirstFrame:false)));return}
+            guard proposed.allSatisfy({!isLocal && BiliDeclaredMediaPolicy.acceptsRelay($0) && declaredAudio.contains($0) && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0)}),(fallbackAudio==nil && deferredInitialPrimary==nil) || !proposed.isEmpty else{lease?.dispose();callback(generation,.failed(-1,MacMPVRecoveryPolicy.classifyFailure(code:-1,message:"invalidAudioPolicy",hasFileLoaded:false,didReportFirstFrame:false)));return}
             let hasDeferredPrimary=deferredInitialPrimary != nil
             self.backupProbeLease=lease
             audioStartup.begin(mediaURL:(fallbackAudio != nil || hasDeferredPrimary) ? (isLocal ? url.path:url.absoluteString):nil,
@@ -801,7 +805,7 @@ nonisolated final class MacMPVBackend: @unchecked Sendable {
                 let media=audioStartup.mediaURL,stringProperty(h,"path")==media,
                 stringProperty(h,"current-tracks/video/selected")=="yes",stringProperty(h,"pause")=="yes",hasNoSelectedDecodedAudio(h),receipt.isValid,
                 receipt.admittedURLs==Set(declaredAudio),!ordered.isEmpty,
-                ordered.allSatisfy({declaredAudio.contains($0) && DASHAudioRecovery.accepts($0) && !receipt.exactFailedURLs.contains($0)}) else{
+                ordered.allSatisfy({declaredAudio.contains($0) && DASHAudioRecovery.accepts($0) && !receipt.exactFailedURLs.contains($0) && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0)}) else{
                     lease?.dispose();completion(false);return
                 }
             retainedAudioToken=nil;backupProbeLease=lease

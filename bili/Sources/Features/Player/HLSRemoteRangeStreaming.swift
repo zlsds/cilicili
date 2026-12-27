@@ -2531,6 +2531,12 @@ nonisolated final class HLSRemoteRangeStreamingSession: NSObject, URLSessionData
         lock.lock()
         let task = session!.dataTask(with: request)
         let handler = HLSRemoteRangeStreamHandler(task: task)
+        if let url=request.url,!SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url) {
+            lock.unlock()
+            handler.complete(error:CancellationError())
+            task.cancel()
+            return (task,handler)
+        }
         handlers[ObjectIdentifier(task)] = handler
         lock.unlock()
         task.resume()
@@ -2563,6 +2569,13 @@ nonisolated final class HLSRemoteRangeStreamingSession: NSObject, URLSessionData
             handler.complete(error: transitionError)
         }
         oldSession.invalidateAndCancel()
+    }
+    func urlSession(_:URLSession,task:URLSessionTask,willPerformHTTPRedirection _:HTTPURLResponse,
+        newRequest request:URLRequest,completionHandler:@escaping @Sendable(URLRequest?)->Void) {
+        guard let url=request.url,SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url) else {
+            completionHandler(nil);return
+        }
+        completionHandler(request)
     }
     func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {

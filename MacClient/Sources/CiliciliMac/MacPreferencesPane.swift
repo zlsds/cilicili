@@ -46,6 +46,7 @@ struct MacPreferencesPane: View {
     @AppStorage(VideoRecommendationFilterStorage.minimumLikeRatio) private var minimumLikeRatio = 0
     @AppStorage(VideoRecommendationFilterStorage.appliesToRelated) private var appliesToRelated = false
     @AppStorage(SharedDeclaredPlaybackNetworkSelection.storageKey) private var cdnRaw = PlaybackCDNPreference.automatic.rawValue
+    @AppStorage(SharedDeclaredPlaybackNetworkSelection.excludeBiliMCDNStorageKey) private var excludeBiliMCDN = true
     @AppStorage(SharedDeclaredPlaybackNetworkSelection.protocolStorageKey) private var protocolRaw = PlaybackNetworkAddressFamilyPreference.automatic.rawValue
     @AppStorage(VideoPlaybackPreferenceStorage.autoplayEnabledKey) private var autoplay = VideoPlaybackPreferenceStorage.autoplayEnabled()
     @AppStorage(VideoPlaybackPreferenceStorage.playbackOrderKey) private var order = VideoPlaybackPreferenceStorage.playbackOrder()
@@ -285,6 +286,11 @@ struct MacPreferencesPane: View {
                             }
                         }
                     }.accessibilityIdentifier("mine.settings.playback.cdnPreference")
+                    Toggle("排除 MCDN 线路", isOn: Binding(get: { excludeBiliMCDN }, set: {
+                        DesktopCatalog.shared.setExcludeBiliMCDN($0)
+                    })).accessibilityIdentifier("mine.settings.playback.excludeBiliMCDN")
+                    Text("开启时视频和音频均不使用 MCDN 地址；关闭后允许接口下发的 MCDN 备用地址。")
+                        .font(.caption).foregroundStyle(.secondary)
                     Toggle("音频不跟随手动 CDN", isOn: $backupAudio)
                     Text("仅从接口实际下发的签名媒体地址选线。不改写 Host；所选线路未下发地址时明确提示不可用。手动视频线路不运行自动线路恢复；可独立选择接口已下发的纯净备用音频。")
                         .font(.caption).foregroundStyle(.secondary)

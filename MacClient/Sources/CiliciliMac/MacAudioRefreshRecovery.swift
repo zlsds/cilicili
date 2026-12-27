@@ -5,7 +5,7 @@ extension MacDeclaredPlaybackPlan {
     /// A fresh URL on the same host is allowed. Do not retain a second codec shortcut.
     func excludingFailedAudioForRecovery(_ excluded: Set<URL>, matching requested: MacRenditionKey) -> Self? {
         guard MacRenditionKey(variant) == requested, expectsExternalAudio else { return nil }
-        let runnable = audioCandidates.filter { !excluded.contains($0) }
+        let runnable = audioCandidates.filter { !excluded.contains($0) && networkSelection.permitsDeclaredMediaURL($0) }
         guard !runnable.isEmpty else { return nil }
         return .init(scope: scope, credentialVersion: credentialVersion, accountMID: accountMID,
             videoCandidates: videoCandidates, audioCandidates: runnable,
@@ -24,14 +24,14 @@ extension MacDeclaredPlaybackPlan {
         excluded: Set<URL>, compatibility: Bool, continuity:MacAudioContinuitySettings?=nil) -> Self? {
         guard expectsExternalAudio, let id=stream.id else{return nil}
         let declared=Set([URL(string:stream.baseURL)].compactMap{$0}+stream.backupPlayURLs)
-        let runnable=candidates.runnableURLs.filter{declared.contains($0) && !excluded.contains($0) && DASHAudioRecovery.accepts($0)}
+        let runnable=candidates.runnableURLs.filter{declared.contains($0) && !excluded.contains($0) && DASHAudioRecovery.accepts($0) && networkSelection.permitsDeclaredMediaURL($0)}
         guard let url=runnable.first else{return nil}
         let precheck=MPVAudioStartupPrecheck.initializationProbeLimit(selectedStream:stream,advertised:[stream],runnableURLs:runnable)
         let replacement=variant.replacingAudio(stream:stream,url:url)
         guard MacRenditionKey(replacement)==MacRenditionKey(variant) else{return nil}
         return .init(scope:scope,credentialVersion:credentialVersion,accountMID:accountMID,
             videoCandidates:videoCandidates,audioCandidates:runnable,
-            knownFailedAudioCandidates:candidates.knownFailedURLs.filter{declared.contains($0)},
+            knownFailedAudioCandidates:candidates.knownFailedURLs.filter{declared.contains($0) && networkSelection.permitsDeclaredMediaURL($0)},
             audioProbePrefixBytes:precheck,requiresHardwareDecode:requiresHardwareDecode,variant:replacement,
             redirectTrapContext:nil,manualManifest:manualManifest,
             audioCompatibilityFallbackStreamIDs:compatibility ? Dictionary(uniqueKeysWithValues:runnable.map{($0,id)}):[:],
@@ -64,7 +64,7 @@ nonisolated struct MacEarlyAudioRefreshOwnership {
     mutating func reset(){phase = .idle}
     static func maySupersede(verified:URL?,previous:Set<URL>,admitted:[URL])->Bool {
         guard let verified else{return false}
-        return !previous.contains(verified) && admitted.contains(verified) && DASHAudioRecovery.accepts(verified)
+        return !previous.contains(verified) && admitted.contains(verified) && DASHAudioRecovery.accepts(verified) && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(verified)
     }
     static func matchesPreparedPlan(_ prepared:MacDeclaredPlaybackPlan,_ next:MacDeclaredPlaybackPlan,
         compatibility:Bool=false)->Bool {
@@ -184,7 +184,7 @@ nonisolated struct MacAudioContinuityReceipt:Equatable,Sendable {
             let source=plan.manualManifest,source.bvid==bvid,source.cid==cid,
             source.backup==settings.backup,source.cellular==settings.cellular,
             plan.requiresHardwareDecode==settings.requiresHardwareDecode,
-            PlayURLMediaExpiration.isReusable(expirationDate:source.expiresAt),DASHAudioRecovery.accepts(url),
+            PlayURLMediaExpiration.isReusable(expirationDate:source.expiresAt),DASHAudioRecovery.accepts(url),plan.networkSelection.permitsDeclaredMediaURL(url),
             source.data.dash?.audio?.contains(where:{MPVAudioCompatibilityPolicy.sameSpec($0,stream) && Self.declares(url,in:$0)})==true
         else{return nil}
         self.mediaID=mediaID;self.nativeAttempt=nativeAttempt;self.bvid=bvid;self.cid=cid

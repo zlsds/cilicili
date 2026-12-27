@@ -432,7 +432,7 @@ nonisolated struct SharedPlaybackCDNLiveProbeOwner: Sendable {
 /// Candidate extraction is shared by both adapters; only the declared URLs of
 /// the active variant may be probed under a still-valid playback owner.
 nonisolated enum SharedCDNPlaybackProbeCandidates {
-    static func urls(for variant: PlayVariant?) -> [URL] {
+    static func urls(for variant: PlayVariant?,excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()) -> [URL] {
         guard let variant else { return [] }
         var urls = [variant.videoURL, variant.audioURL].compactMap { $0 }
         for stream in [variant.videoStream, variant.audioStream].compactMap({ $0 }) {
@@ -440,11 +440,11 @@ nonisolated enum SharedCDNPlaybackProbeCandidates {
             urls += stream.backupPlayURLs
         }
         var seen = Set<String>()
-        return urls.filter { seen.insert($0.absoluteString).inserted }
+        return urls.filter { SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0,excludeBiliMCDN:excludeBiliMCDN) && seen.insert($0.absoluteString).inserted }
     }
-    static func declaredURLs(for variant: PlayVariant?, data: PlayURLData) -> [URL] {
+    static func declaredURLs(for variant: PlayVariant?, data: PlayURLData,excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN()) -> [URL] {
         let declared = data.playbackMediaURLStrings
-        return urls(for: variant).filter {
+        return urls(for: variant,excludeBiliMCDN:excludeBiliMCDN).filter {
             declared.contains($0.absoluteString) && isValidRealURL($0)
         }
     }
@@ -518,6 +518,7 @@ nonisolated struct PlaybackProbeLease: Sendable {
         observe(owner.sessionStore.$accountConfigurationVersion, invalidatesActiveHint: true)
         observe(store.$guestModeEnabled, invalidatesActiveHint: true)
         observe(store.$playbackCDNPreference, invalidatesActiveHint: true)
+        observe(store.$excludeBiliMCDN, invalidatesActiveHint: true)
         observe(store.$playbackNetworkAddressFamilyPreference, invalidatesActiveHint: true)
         observe(store.$playbackStreamSourcePreference, invalidatesActiveHint: true)
         observe(store.$videoCodecPreference, invalidatesActiveHint: true)
@@ -555,7 +556,7 @@ nonisolated struct PlaybackProbeLease: Sendable {
             invalidatePlaybackSource()
             return []
         }
-        return SharedCDNPlaybackProbeCandidates.declaredURLs(for: source.selectedPlayVariant, data: data)
+        return SharedCDNPlaybackProbeCandidates.declaredURLs(for: source.selectedPlayVariant, data: data,excludeBiliMCDN:store.excludeBiliMCDN)
     }
 
     func currentManualPlaybackURLs(libraryStore: LibraryStore, metricsID: String) -> [URL] {
@@ -941,6 +942,10 @@ nonisolated enum PlaybackCDNProbeService {
                 errorDescription: "没有可测速 Host", probeMode: .bareHostFallback, failureKind: .offlineOrLocal)
         }
         let defaultMode: PlaybackCDNProbeMode = playbackURLs.isEmpty ? .bareHostFallback : .realPlaybackURL
+        if let hostURL=URL(string:"https://"+host),!SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(hostURL) {
+            return PlaybackCDNProbeResult(preference:preference,elapsedMilliseconds:nil,didSucceed:false,
+                errorDescription:"已按播放设置排除 MCDN",probeMode:defaultMode,isCandidateCompatible:false,failureKind:.offlineOrLocal)
+        }
         guard let target = probeTarget(preference: preference, host: host, playbackURLs: playbackURLs) else {
             let reason = playbackURLs.isEmpty ? "没有可测速 Host"
                 : (preference.requiresIntactSignedHost ? "当前视频未下发 Akamai 签名地址" : "当前视频未下发该 CDN 地址")
@@ -1069,14 +1074,15 @@ nonisolated enum PlaybackCDNProbeService {
         -> ProbeTarget? {
         let playbackURLs = playbackURLs.removingDuplicates()
         if !playbackURLs.isEmpty {
-            if let url = preference.matchingPlaybackURL(in: playbackURLs.filter(SharedCDNPlaybackProbeCandidates.isValidRealURL)) {
+            if let url = preference.matchingPlaybackURL(in: playbackURLs.filter { SharedCDNPlaybackProbeCandidates.isValidRealURL($0) && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) }) {
                 return ProbeTarget(url: url, mode: .realPlaybackURL, hostWasRewritten: false, isWeakReference: false)
             }
             // A host substitution would send this signature to an undeclared endpoint.
             return nil
         }
-        return URL(string: "https://\(host)\(probePath)").map {
-            ProbeTarget(url: $0, mode: .bareHostFallback, hostWasRewritten: false, isWeakReference: true)
+        return URL(string: "https://\(host)\(probePath)").flatMap { url in
+            guard SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url) else { return nil }
+            return ProbeTarget(url: url, mode: .bareHostFallback, hostWasRewritten: false, isWeakReference: true)
         }
     }
     private static func httpFailureDescription(statusCode: Int, mode: PlaybackCDNProbeMode) -> String {
