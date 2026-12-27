@@ -106,6 +106,33 @@ nonisolated enum MacRetainedAudioCompatibilityPolicy {
     }
 }
 
+/// Opt-in policy change: a complete observed 302 denial of every exact clean
+/// audio route can consume the *existing* one fresh exact PlayURL request
+/// before video preflight finishes. No incomplete/timeout/native evidence.
+nonisolated enum MacEarlyTerminalAudioFirstPolicy {
+    static var enabled:Bool {
+#if DEBUG
+        UserDefaults.standard.bool(forKey:"experimentalEarlyTerminalAudioFirst")
+#else
+        false
+#endif
+    }
+    static func provesZeroByteDenied302(delegateStatus:Int?,detailStatus:Int?,observedDenied:Bool,bytes:Int?)->Bool {
+        delegateStatus==302 && detailStatus==302 && observedDenied && bytes==0
+    }
+    static func allows(receipt:SharedAudioAttemptReceipt,stream:DASHStream?,runnable:[URL],
+        denied302:Set<URL>,allUnavailable:Bool,ownerPreparing:Bool,ordinaryJoinStarted:Bool,
+        exactContext:Bool,refreshBudgetAvailable:Bool,now:Double,deadline:Double)->Bool {
+        guard ownerPreparing,!ordinaryJoinStarted,exactContext,refreshBudgetAvailable,
+              now.isFinite,deadline.isFinite,now<deadline,allUnavailable,!runnable.isEmpty,
+              receipt.admittedURLs==Set(runnable),receipt.scopedExcludedURLs.isEmpty,
+              receipt.unconfirmedProbeURLs.isEmpty,receipt.confirmedProbeFailures==receipt.admittedURLs,
+              denied302==receipt.admittedURLs,receipt.authorizesSecondCompatibleAudio(for:stream),
+              runnable.allSatisfy({DASHAudioRecovery.accepts($0) && SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL($0) && !$0.isPCDNOrMCDNURL}) else{return false}
+        return true
+    }
+}
+
 nonisolated enum MacAudioRefreshRecoveryBudget {
     static func allows(attempts: Int, isLoading: Bool, current: Bool, automatic: Bool,
                        networkUnavailable: Bool, hasExactRepresentation: Bool) -> Bool {
