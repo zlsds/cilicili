@@ -383,26 +383,29 @@ struct PlayerNativePlaybackControls: View {
     @ViewBuilder private var seekUndoPill: some View {
         if let entry = seekUndoEntry, !isScrubProgressOnlyActive, let onReturn = actions.onUndoSeek {
             let timestamp = BiliFormatters.duration(Int(min(entry.originalTime.rounded(), Double(Int32.max))))
-            Button {
-                guard let scope = actions.seekUndoScope?(),
-                      let progress = seekUndo.take(duration: clock.nativeControlDuration ?? 0, scope: scope) else { return }
-                NativePlayerTactile.light()
-                onReturn(progress)
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "arrow.uturn.backward")
-                    Text(timestamp).monospacedDigit()
+            // Same standalone native selector capsule as quality and speed.
+            // The timestamp keeps its natural width; only the existing shared
+            // hit halo extends to at least 44pt, not the visible glass.
+            PlayerNativeSelectorPill(metrics: metrics) {
+                Button {
+                    guard let scope = actions.seekUndoScope?(),
+                          let progress = seekUndo.take(duration: clock.nativeControlDuration ?? 0, scope: scope) else { return }
+                    NativePlayerTactile.light()
+                    onReturn(progress)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.uturn.backward")
+                        Text(timestamp).monospacedDigit()
+                    }
+                    .font(.system(size: PlayerNativeSelectorPresentation.fontSize(iconSize: metrics.iconSize),
+                                  weight: .semibold))
+                    .foregroundStyle(.white).lineLimit(1)
+                    .padding(.horizontal, metrics.qualityHorizontalPadding)
+                    .frame(minWidth: metrics.controlHeight, minHeight: metrics.controlHeight)
+                    .contentShape(Capsule())
                 }
-                .font(.footnote.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
-                .padding(.horizontal, 11)
-                .frame(minWidth: PlayerSeekUndoPlacementPolicy.touchHeight, minHeight: 28, maxHeight: 28)
-                .fixedSize(horizontal: true, vertical: false)
-                .biliLiquidGlassForeground(shadowOpacity: 0.30)
-                .biliPlayerLegibleClearGlass(interactive: true, in: Capsule())
-                .frame(height: PlayerSeekUndoPlacementPolicy.touchHeight)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
             .accessibilityIdentifier("ui.player.seekUndo")
             .accessibilityLabel("返回 \(timestamp)")
             .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)))
