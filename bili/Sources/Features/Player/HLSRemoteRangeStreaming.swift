@@ -800,10 +800,18 @@ nonisolated protocol HLSRemoteRangeTransportStream: Sendable {
     func response() async throws -> URLResponse
     var chunks: AsyncThrowingStream<Data, Error> { get }
     func cancel()
+    func releaseParkedLimit()->Bool
+}
+nonisolated extension HLSRemoteRangeTransportStream {
+    func releaseParkedLimit()->Bool {false}
 }
 
 nonisolated protocol HLSRemoteRangeTransport: Sendable {
     func start(request: URLRequest) -> any HLSRemoteRangeTransportStream
+    func startParked(request:URLRequest,maximumBytes:Int)->(any HLSRemoteRangeTransportStream)?
+}
+nonisolated extension HLSRemoteRangeTransport {
+    func startParked(request:URLRequest,maximumBytes:Int)->(any HLSRemoteRangeTransportStream)? {nil}
 }
 
 nonisolated protocol HLSRangeOutputSink: Sendable {
@@ -848,6 +856,7 @@ nonisolated private final class HLSRemoteRangeSessionTransportStream: HLSRemoteR
             cancel()
         }
     }
+    func releaseParkedLimit()->Bool {handler.releaseParkedLimit()}
     func cancel() {
         let shouldCancel = cancelled.withLock { state -> Bool in
             guard !state else { return false }
@@ -864,6 +873,10 @@ nonisolated private final class HLSRemoteRangeSessionTransportStream: HLSRemoteR
 
 nonisolated struct HLSRemoteRangeSystemTransport: HLSRemoteRangeTransport {
     static let shared = HLSRemoteRangeSystemTransport()
+    func startParked(request:URLRequest,maximumBytes:Int)->(any HLSRemoteRangeTransportStream)? {
+        let started=HLSRemoteRangeStreamingSession.shared.start(request:request,maximumParkedBytes:maximumBytes)
+        return HLSRemoteRangeSessionTransportStream(task:started.task,handler:started.handler)
+    }
     func start(request: URLRequest) -> any HLSRemoteRangeTransportStream {
         let started = HLSRemoteRangeStreamingSession.shared.start(request: request)
         return HLSRemoteRangeSessionTransportStream(task: started.task, handler: started.handler)
@@ -3144,10 +3157,10 @@ nonisolated final class HLSRemoteRangeStreamingSession: NSObject, URLSessionData
         session = URLSession(configuration: SharedPlaybackTransport.makePlaybackStreamingConfiguration(), delegate: self,
             delegateQueue: delegateQueue)
     }
-    func start(request: URLRequest) -> (task: URLSessionDataTask, handler: HLSRemoteRangeStreamHandler) {
+    func start(request: URLRequest,maximumParkedBytes:Int?=nil) -> (task: URLSessionDataTask, handler: HLSRemoteRangeStreamHandler) {
         lock.lock()
         let task = session!.dataTask(with: request)
-        let handler = HLSRemoteRangeStreamHandler(task: task)
+        let handler = HLSRemoteRangeStreamHandler(task:task,maximumParkedBytes:maximumParkedBytes)
         if let url=request.url,!SharedDeclaredPlaybackNetworkSelection.allowsDeclaredMediaURL(url) {
             lock.unlock()
             handler.complete(error:HLSBridgeRemoteFailure.excludedMCDN())
@@ -3245,8 +3258,23 @@ nonisolated final class HLSRemoteRangeStreamHandler: @unchecked Sendable {
     private var isFinished = false
     private var terminalError: Error?
     private var consumerContinuation: CheckedContinuation<Data?, Error>?
-    init(task: URLSessionDataTask) {
-        self.dataTask = task
+    // Count all parked bytes, including the prefix already consumed by a lease.
+    // A racing oversized delegate chunk is discarded, not retained.
+    private var maximumParkedBytes:Int?
+    private var parkedBytes=0
+    private var parkedLimitFailed=false
+    init(task: URLSessionDataTask,maximumParkedBytes:Int?=nil) {
+        self.dataTask=task;self.maximumParkedBytes=maximumParkedBytes
+    }
+    func releaseParkedLimit()->Bool {
+        lock.lock()
+        guard maximumParkedBytes != nil,!parkedLimitFailed,terminalError==nil else{lock.unlock();return false}
+        maximumParkedBytes=nil
+        let resume=desiredSuspended && !isFinished && queuedBytes<=Self.lowWaterMarkBytes
+        if resume{desiredSuspended=false}
+        lock.unlock()
+        if resume{syncTaskSuspensionIfNeeded()}
+        return true
     }
     var chunks: AsyncThrowingStream<Data, Error> {
         lock.lock()
@@ -3283,6 +3311,16 @@ nonisolated final class HLSRemoteRangeStreamHandler: @unchecked Sendable {
         if isFinished {
             lock.unlock()
             return
+        }
+        if let limit=maximumParkedBytes {
+            guard data.count<=limit-parkedBytes else{
+                parkedLimitFailed=true;lock.unlock();cancelStream();return
+            }
+            parkedBytes+=data.count
+            // Preserve room for in-flight delegate delivery after suspend.
+            if !desiredSuspended,parkedBytes>=max(1,limit/2){
+                desiredSuspended=true;shouldSyncSuspension=true
+            }
         }
         if let consumer = consumerContinuation {
             consumerContinuation = nil
@@ -3382,7 +3420,7 @@ nonisolated final class HLSRemoteRangeStreamHandler: @unchecked Sendable {
                         bufferHeadIndex = 0
                     }
                     queuedBytes = max(0, queuedBytes - chunk.count)
-                    if desiredSuspended, !isFinished, queuedBytes <= Self.lowWaterMarkBytes {
+                    if desiredSuspended, maximumParkedBytes==nil, !isFinished, queuedBytes <= Self.lowWaterMarkBytes {
                         desiredSuspended = false
                         shouldSyncSuspension = true
                     }
