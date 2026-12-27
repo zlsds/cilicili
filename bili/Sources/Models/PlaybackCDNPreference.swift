@@ -1359,6 +1359,17 @@ nonisolated extension SharedAudioAttemptReceipt {
 /// recovery budget. A candidate is one declared representation, never a URL race
 /// across differing specifications or a synthesized host.
 nonisolated enum MPVAudioCompatibilityPolicy {
+    struct SpecKey:Hashable,Sendable {
+        let id:Int
+        let codecs:String?
+        let bandwidth:Int?
+        let codecid:Int?
+        init?(_ stream:DASHStream) {
+            guard let id=stream.id,(stream.bandwidth ?? 0)>0 else{return nil}
+            self.id=id;codecs=stream.codecs?.lowercased();bandwidth=stream.bandwidth;codecid=stream.codecid
+        }
+    }
+
     static func sameSpec(_ lhs:DASHStream,_ rhs:DASHStream)->Bool {
         guard let id=lhs.id else{return false}
         return rhs.id==id && lhs.codecs?.lowercased()==rhs.codecs?.lowercased()
@@ -1382,20 +1393,76 @@ nonisolated enum MPVAudioCompatibilityPolicy {
         scope:PlaybackCDNRouteHealthScope,knownFailedHosts:Set<String>,
         softDemotedHosts:Set<String>=[],preferredVideoHost:String?,
         prefersBackupAudioURL:Bool=false,isCellularNetwork:Bool=false,
-        excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN())->(stream:DASHStream,url:URL)? {
+        excludeBiliMCDN:Bool=SharedDeclaredPlaybackNetworkSelection.excludesBiliMCDN(),
+        excludedExactURLs:Set<URL>=[],excludedSpecs:Set<SpecKey>=[],
+        requireDisjointFailedAddresses:Bool=false,reportEligibility:((String)->Void)?=nil)->(stream:DASHStream,url:URL)? {
         let previous=Set([URL(string:failed.baseURL)].compactMap{$0}+failed.backupPlayURLs)
-        for stream in data.dash?.rankedAudioStreams ?? [] {
-            guard stream.id != nil,(stream.bandwidth ?? 0)>0,!sameSpec(failed,stream) else{continue}
+        var selected:(stream:DASHStream,url:URL)?
+        let ranked=data.dash?.rankedAudioStreams ?? []
+        for stream in ranked {
             let declared=Set([URL(string:stream.baseURL)].compactMap{$0}+stream.backupPlayURLs)
-            guard previous.isDisjoint(with:declared) else{continue}
+            let allowed=Set(permittedDeclaredURLs(for:stream,excludeBiliMCDN:excludeBiliMCDN))
+            let key=SpecKey(stream)
+            func report(_ reason:String,_ runnable:[URL]=[],_ hostFailed:Int=0) {
+                guard let reportEligibility else{return}
+                let sameHost=runnable.filter{$0.host?.lowercased()==preferredVideoHost?.lowercased() && preferredVideoHost != nil}.count
+                reportEligibility("id=\(stream.id ?? -1) bitrate=\(stream.bandwidth ?? -1) declared=\(declared.count) permitted=\(allowed.count) exactExcluded=\(allowed.intersection(excludedExactURLs).count) hostFailed=\(hostFailed) eligible=\(runnable.count) videoHostMatches=\(sameHost) reason=\(reason)")
+            }
+            guard let key,!sameSpec(failed,stream),!excludedSpecs.contains(key) else{report("attemptedOrInvalid");continue}
+            guard previous.isDisjoint(with:declared),
+                  !requireDisjointFailedAddresses || excludedExactURLs.isDisjoint(with:declared)
+            else{report("ambiguousPriorURL");continue}
             let plan=MPVDeclaredAudioCandidatePlanner.plan(selectedStream:stream,selectedURL:nil,
                 advertised:[stream],isAutomaticSelection:true,scope:scope,knownFailedHosts:knownFailedHosts,
                 softDemotedHosts:softDemotedHosts,preferredHealthyVideoHost:preferredVideoHost,
                 prefersBackupAudioURL:prefersBackupAudioURL,isCellularNetwork:isCellularNetwork,
                 excludeBiliMCDN:excludeBiliMCDN)
-            if let url=plan.runnableURLs.first,declared.contains(url){return(stream,url)}
+            let eligible=plan.runnableURLs.filter{declared.contains($0) && !excludedExactURLs.contains($0)}
+            if selected==nil,let url=eligible.first {
+                selected=(stream,url)
+                if reportEligibility==nil{return selected}
+                report("selected",eligible,plan.knownFailedURLs.count)
+            }else{report(eligible.isEmpty ? "noEligibleRoute":"lowerRank",eligible,plan.knownFailedURLs.count)}
         }
-        return nil
+        if let reportEligibility {
+            for stream in data.dash?.audio ?? [] where !ranked.contains(stream) {
+                let declared=Set([URL(string:stream.baseURL)].compactMap{$0}+stream.backupPlayURLs)
+                reportEligibility("id=\(stream.id ?? -1) bitrate=\(stream.bandwidth ?? -1) declared=\(declared.count) eligible=0 reason=unsupportedCodec")
+            }
+        }
+        return selected
+    }
+
+}
+
+/// Per-existing-owner monotonic sequence, not another refresh or retry manager.
+/// The first compatibility policy is unchanged; a second requires only the
+/// exact observed pre-native redirect trap and never revisits a spec/address.
+nonisolated struct MPVAudioCompatibilityHistory:Sendable {
+    private(set) var attempts=0
+    private(set) var visitedSpecs=Set<MPVAudioCompatibilityPolicy.SpecKey>()
+    private(set) var failedURLs=Set<URL>()
+    private var currentSpec:MPVAudioCompatibilityPolicy.SpecKey?
+
+    func mayConsider(failed:DASHStream,receipt:SharedAudioAttemptReceipt)->Bool {
+        guard let key=MPVAudioCompatibilityPolicy.SpecKey(failed),attempts<2,receipt.authorizesCompatibleAudio(for:failed) else{return false}
+        return attempts==0 || (currentSpec==key && receipt.authorizesSecondCompatibleAudio(for:failed))
+    }
+    func mayCommit(failed:DASHStream,replacement:DASHStream,receipt:SharedAudioAttemptReceipt)->Bool {
+        guard mayConsider(failed:failed,receipt:receipt),
+              let old=MPVAudioCompatibilityPolicy.SpecKey(failed),
+              let new=MPVAudioCompatibilityPolicy.SpecKey(replacement),old != new,!visitedSpecs.contains(new) else{return false}
+        if attempts>0 {
+            let declared=Set([URL(string:replacement.baseURL)].compactMap{$0}+replacement.backupPlayURLs)
+            guard failedURLs.union(receipt.exactFailedURLs).isDisjoint(with:declared) else{return false}
+        }
+        return true
+    }
+    mutating func commit(failed:DASHStream,replacement:DASHStream,receipt:SharedAudioAttemptReceipt)->Bool {
+        guard mayCommit(failed:failed,replacement:replacement,receipt:receipt),
+              let old=MPVAudioCompatibilityPolicy.SpecKey(failed),let new=MPVAudioCompatibilityPolicy.SpecKey(replacement) else{return false}
+        visitedSpecs.formUnion([old,new]);failedURLs.formUnion(receipt.exactFailedURLs);currentSpec=new;attempts+=1
+        return true
     }
 }
 

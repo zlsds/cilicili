@@ -234,7 +234,8 @@ struct MacDeclaredPlaybackPlan:Sendable {
         requiresHardwareDecode:Bool=PlaybackHardwareDecodePolicy.defaultValue,
         prefersBackupAudioURL:Bool=PlaybackAudioURLPolicy.defaultValue,shouldPreferEfficientVideo:Bool=false,
         isCellularNetwork:Bool=CellularBiliTrafficCompatibility.currentState.isCellularNetwork,
-        exactRendition: MacRenditionKey? = nil, networkSelection:SharedDeclaredPlaybackNetworkSelection = .automatic, streamSource:PlaybackStreamSourcePreference = .defaultValue, probeEvidence:SharedPlaybackCDNLiveProbeOwner.Evidence = .empty, health:((String,PlaybackCDNRouteHealthScope)->PlaybackCDNRouteHealthSummary)?=nil) -> Self? {
+        exactRendition: MacRenditionKey? = nil, networkSelection:SharedDeclaredPlaybackNetworkSelection = .automatic, streamSource:PlaybackStreamSourcePreference = .defaultValue, probeEvidence:SharedPlaybackCDNLiveProbeOwner.Evidence = .empty, health:((String,PlaybackCDNRouteHealthScope)->PlaybackCDNRouteHealthSummary)?=nil,
+        preferredAudioVideoHost:String?=nil) -> Self? {
         // Same variant/quality/codec/HFR policy as mobile; only native admission differs.
         // Do not treat one fragment of a multipart durl as the entire video.
         var variants=SharedPlaybackVariantSelection.variants(from:data,usesDeclaredAutomaticMPV:networkSelection.isAutomatic,
@@ -263,7 +264,7 @@ struct MacDeclaredPlaybackPlan:Sendable {
                 } else { video=[selected] }
                 guard let audio=v.audioURL,let audioStream=v.audioStream,networkSelection.permitsDeclaredMediaURL(audio) else{continue}
                 let plan=MPVDeclaredAudioCandidatePlanner.plan(selectedStream:audioStream,selectedURL:audio,advertised:data.dash?.audio ?? [],isAutomaticSelection:networkSelection.isAutomatic,scope:scope,
-                    knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope).union(probeEvidence.failedHosts),softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:scope),preferredHealthyVideoHost:selected.host,prefersBackupAudioURL:prefersBackupAudioURL,healthSummary:health,isCellularNetwork:isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN)
+                    knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope).union(probeEvidence.failedHosts),softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:scope),preferredHealthyVideoHost:preferredAudioVideoHost ?? selected.host,prefersBackupAudioURL:prefersBackupAudioURL,healthSummary:health,isCellularNetwork:isCellularNetwork,excludeBiliMCDN:networkSelection.excludeBiliMCDN)
                 guard !video.isEmpty,!plan.runnableURLs.isEmpty || !plan.knownFailedURLs.isEmpty else{continue}
                 let prefix=MPVAudioStartupPrecheck.initializationProbeLimit(selectedStream:audioStream,advertised:data.dash?.audio ?? [],runnableURLs:plan.runnableURLs)
                 return .init(scope:scope,credentialVersion:credentialVersion,accountMID:accountMID,videoCandidates:Array(video.prefix(3)),audioCandidates:plan.runnableURLs,knownFailedAudioCandidates:plan.knownFailedURLs,audioProbePrefixBytes:prefix,requiresHardwareDecode:requiresHardwareDecode,variant:v,
@@ -900,7 +901,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     func freshAudioRecoveryPlan(movie: Movie, cid: Int, original: MacDeclaredPlaybackPlan,
         excludedAudioURLs: Set<URL>, cdnConfiguration: MacAudioRecoveryCDNConfiguration,
         entryIntent: PlaybackLoadEntryIntent, audioHasConfirmedExhaustion:Bool,
-        prefetched:MacEarlyAudioFreshResult?=nil) async throws -> MacDeclaredPlaybackPlan {
+        prefetched:MacEarlyAudioFreshResult?=nil,preferredAudioVideoHost:String?=nil) async throws -> MacDeclaredPlaybackPlan {
         // Recovery uses an authoritative fresh signed PlayURL for this exact representation.
         guard entryIntent == .recovery, !entryIntent.allowsStartupCache, isCurrentSelection(original), let stored = original.manualManifest,
               stored.bvid == movie.bvid, stored.cid == cid,
@@ -955,7 +956,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                   let base=MacDeclaredPlaybackPlan.resolve(data:sameData,scope:key.scope.network,
                     credentialVersion:auth.version,accountMID:auth.accountMID,codec:.init(codecOrder:[requested.codec]),
                     preferredQuality:requested.quality,requiresHardwareDecode:key.scope.requiresHardwareDecode,
-                    prefersBackupAudioURL:key.scope.backupAudio,isCellularNetwork:key.scope.isCellularNetwork,exactRendition:requested,networkSelection:key.scope.networkSelection,streamSource:key.scope.streamSource,probeEvidence:currentLiveProbeEvidence()),
+                    prefersBackupAudioURL:key.scope.backupAudio,isCellularNetwork:key.scope.isCellularNetwork,exactRendition:requested,networkSelection:key.scope.networkSelection,streamSource:key.scope.streamSource,probeEvidence:currentLiveProbeEvidence(),preferredAudioVideoHost:preferredAudioVideoHost),
                   let freshAudio=base.variant.audioStream,MPVAudioCompatibilityPolicy.sameSpec(freshAudio,originalAudio) else{throw CatalogError.unsupported}
             let declared=MPVDeclaredAudioCandidatePlanner.Plan(runnableURLs:base.audioCandidates,knownFailedURLs:base.knownFailedAudioCandidates)
                 .recheckingOneFreshExactURL(previous:originalAudio,current:freshAudio,
@@ -968,7 +969,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
             guard !declared.runnableURLs.isEmpty || !declared.knownFailedURLs.isEmpty,
                   Set(declared.runnableURLs).isSubset(of:excludedAudioURLs) else{throw CatalogError.unsupported}
             if audioHasConfirmedExhaustion,let compatible=compatibilityAudioPlan(source:source,videoPlan:freshBase,failed:originalAudio,
-                requested:requested,excluded:excludedAudioURLs,cdnConfiguration:cdnConfiguration){return compatible}
+                requested:requested,excluded:excludedAudioURLs,cdnConfiguration:cdnConfiguration,preferredAudioVideoHost:preferredAudioVideoHost){return compatible}
             throw CatalogError.unsupported
         }
         // The original spec is not advertised with a permitted declared URL.
@@ -976,15 +977,16 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         guard audioHasConfirmedExhaustion,let candidate=MPVAudioCompatibilityPolicy.candidate(in:source.data,excluding:originalAudio,
             scope:key.scope.network,knownFailedHosts:MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:key.scope.network),
             softDemotedHosts:MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:key.scope.network),
-            preferredVideoHost:original.variant.videoURL?.host,prefersBackupAudioURL:key.scope.backupAudio,isCellularNetwork:key.scope.isCellularNetwork,excludeBiliMCDN:key.scope.networkSelection.excludeBiliMCDN),
+            preferredVideoHost:preferredAudioVideoHost ?? original.variant.videoURL?.host,prefersBackupAudioURL:key.scope.backupAudio,isCellularNetwork:key.scope.isCellularNetwork,excludeBiliMCDN:key.scope.networkSelection.excludeBiliMCDN,
+            excludedExactURLs:excludedAudioURLs),
             let candidateData=scopedExactVideo(source.exactData(for:requested,matchingAudio:candidate.stream)),
             let base=MacDeclaredPlaybackPlan.resolve(data:candidateData,scope:key.scope.network,credentialVersion:auth.version,
                 accountMID:auth.accountMID,codec:.init(codecOrder:[requested.codec]),preferredQuality:requested.quality,
                 requiresHardwareDecode:key.scope.requiresHardwareDecode,prefersBackupAudioURL:key.scope.backupAudio,
-                isCellularNetwork:key.scope.isCellularNetwork,exactRendition:requested,networkSelection:key.scope.networkSelection,streamSource:key.scope.streamSource,probeEvidence:currentLiveProbeEvidence()),
+                isCellularNetwork:key.scope.isCellularNetwork,exactRendition:requested,networkSelection:key.scope.networkSelection,streamSource:key.scope.streamSource,probeEvidence:currentLiveProbeEvidence(),preferredAudioVideoHost:preferredAudioVideoHost),
             let selectedAudio=base.variant.audioStream,MPVAudioCompatibilityPolicy.sameSpec(selectedAudio,candidate.stream),
             let compatible=compatibilityAudioPlan(source:source,videoPlan:base.retaining(source),failed:originalAudio,
-                requested:requested,excluded:excludedAudioURLs,cdnConfiguration:cdnConfiguration) else{throw CatalogError.unsupported}
+                requested:requested,excluded:excludedAudioURLs,cdnConfiguration:cdnConfiguration,preferredAudioVideoHost:preferredAudioVideoHost) else{throw CatalogError.unsupported}
         return compatible
     }
 
@@ -992,25 +994,31 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
     /// same-spec attempt is pending. Only the exhaustion-gated media owner may
     /// commit this plan. No network, PlayURL refresh, or active video mutation here.
     func compatibilityAudioRecoveryPlan(movie:Movie,cid:Int,original:MacDeclaredPlaybackPlan,
-        excludedAudioURLs:Set<URL>,cdnConfiguration:MacAudioRecoveryCDNConfiguration)->MacDeclaredPlaybackPlan? {
-        guard (!original.usesAudioCompatibilityFallback || original.audioContinuitySettings != nil),isCurrentSelection(original),let source=original.manualManifest,
+        excludedAudioURLs:Set<URL>,cdnConfiguration:MacAudioRecoveryCDNConfiguration,
+        excludedSpecs:Set<MPVAudioCompatibilityPolicy.SpecKey>=[],allowSecond:Bool=false,preferredAudioVideoHost:String?=nil,
+        reportEligibility:((String)->Void)?=nil)->MacDeclaredPlaybackPlan? {
+        guard (!original.usesAudioCompatibilityFallback || original.audioContinuitySettings != nil || allowSecond),isCurrentSelection(original),let source=original.manualManifest,
               source.bvid==movie.bvid,source.cid==cid,let failed=original.variant.audioStream,
               let requested=MacRenditionKey(original.variant) else{return nil}
         return compatibilityAudioPlan(source:source,videoPlan:original,failed:failed,requested:requested,
-            excluded:excludedAudioURLs,cdnConfiguration:cdnConfiguration)
+            excluded:excludedAudioURLs,cdnConfiguration:cdnConfiguration,preferredAudioVideoHost:preferredAudioVideoHost,
+            excludedSpecs:excludedSpecs,allowSecond:allowSecond,reportEligibility:reportEligibility)
     }
 
     private func compatibilityAudioPlan(source:MacRenditionManifest,videoPlan:MacDeclaredPlaybackPlan,failed:DASHStream,
-        requested:MacRenditionKey,excluded:Set<URL>,cdnConfiguration:MacAudioRecoveryCDNConfiguration)->MacDeclaredPlaybackPlan? {
+        requested:MacRenditionKey,excluded:Set<URL>,cdnConfiguration:MacAudioRecoveryCDNConfiguration,
+        preferredAudioVideoHost:String?=nil,excludedSpecs:Set<MPVAudioCompatibilityPolicy.SpecKey>=[],
+        allowSecond:Bool=false,reportEligibility:((String)->Void)?=nil)->MacDeclaredPlaybackPlan? {
         guard isCurrentSelection(videoPlan),cdnConfiguration.permits(.current()),MacRenditionKey(videoPlan.variant)==requested,
               PlayURLMediaExpiration.isReusable(expirationDate:source.expiresAt) else{return nil}
         let scope=videoPlan.scope
         let knownFailed=MPVExternalAudioHostAvoidance.shared.confirmedTransportFailedHosts(scope:scope)
         let soft=MPVExternalAudioHostAvoidance.shared.softAvoidedHosts(scope:scope)
-        let videoHost=videoPlan.variant.videoURL?.host
+        let videoHost=preferredAudioVideoHost ?? videoPlan.variant.videoURL?.host
         guard let candidate=MPVAudioCompatibilityPolicy.candidate(in:source.data,excluding:failed,scope:scope,
             knownFailedHosts:knownFailed,softDemotedHosts:soft,preferredVideoHost:videoHost,
-            prefersBackupAudioURL:source.backup,isCellularNetwork:source.cellular,excludeBiliMCDN:videoPlan.networkSelection.excludeBiliMCDN),
+            prefersBackupAudioURL:source.backup,isCellularNetwork:source.cellular,excludeBiliMCDN:videoPlan.networkSelection.excludeBiliMCDN,
+            excludedExactURLs:excluded,excludedSpecs:excludedSpecs,requireDisjointFailedAddresses:allowSecond,reportEligibility:reportEligibility),
             !MPVAudioCompatibilityPolicy.sameSpec(candidate.stream,failed) else{return nil}
         let plan=MPVDeclaredAudioCandidatePlanner.plan(selectedStream:candidate.stream,selectedURL:candidate.url,
             advertised:[candidate.stream],isAutomaticSelection:true,scope:scope,knownFailedHosts:knownFailed,

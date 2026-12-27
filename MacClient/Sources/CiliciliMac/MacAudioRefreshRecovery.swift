@@ -115,7 +115,7 @@ nonisolated enum MacAudioRefreshRecoveryBudget {
     }
 }
 
-/// One alternate spec only, after the authoritative fresh same-spec plan has
+/// One normal alternate, with a second distinct spec only for the confirmed pre-native redirect trap. The fresh same-spec plan has
 /// exhausted all admitted signed URLs. Unattempted/ambiguous URLs never count.
 nonisolated enum MacAudioCompatibilityRecoveryBudget {
     /// Planning/probing only. The real commit continues to use allows() plus
@@ -128,8 +128,9 @@ nonisolated enum MacAudioCompatibilityRecoveryBudget {
         return true
     }
     static func allows(freshAttempts:Int,compatibilityAttempts:Int,current:Bool,automatic:Bool,
-        networkUnavailable:Bool,runnable:[URL],attemptedFailures:Set<URL>,knownFailed:[URL])->Bool {
-        freshAttempts==1 && compatibilityAttempts==0 && current && automatic && !networkUnavailable
+        networkUnavailable:Bool,runnable:[URL],attemptedFailures:Set<URL>,knownFailed:[URL],
+        secondProbeOnlyExhaustion:Bool=false)->Bool {
+        freshAttempts==1 && (compatibilityAttempts==0 || (compatibilityAttempts==1 && secondProbeOnlyExhaustion)) && current && automatic && !networkUnavailable
             && (!runnable.isEmpty || !knownFailed.isEmpty) && Set(runnable).isSubset(of:attemptedFailures)
     }
 }

@@ -167,44 +167,6 @@ nonisolated enum PlayerControlBarLayoutPolicy {
     /// Below this width on iPad (Slide Over / narrow split), always fall back to compact inline 1B layout.
     static let slideOverCompactMaxWidth: CGFloat = 500
 
-    /// Density and placement are independent. An iPad split player may be
-    /// 480–559 pt wide while its compact actions still fit at opposite edges.
-    static let padEmbeddedEdgeAlignmentMinWidth: CGFloat = 480
-    /// Compact VOD's fixed controls are play, danmaku, optional portrait
-    /// entry, fullscreen and the native quality pill. Reserve four 44pt
-    /// touch targets plus the existing quality width and spacing so the
-    /// optional chapter chip can yield to the established geometry.
-    static func minimumCompactPhoneTransportWidth(controlHeight: CGFloat, qualityWidth: CGFloat,
-        spacing: CGFloat) -> CGFloat {
-        guard controlHeight.isFinite, qualityWidth.isFinite, spacing.isFinite,
-            controlHeight > 0, qualityWidth > 0, spacing >= 0 else { return .infinity }
-        return 4 * max(44, controlHeight) + max(44, qualityWidth) + 2 * spacing
-    }
-
-    static func alignsEmbeddedTransportToContainer(containerWidth: CGFloat, mode: PlayerControlBarLayoutMode,
-        isPad: Bool, isFullscreen: Bool, isAudioOnly: Bool, isPortraitFeed: Bool, isLive: Bool,
-        compactPhoneAvailableWidth: CGFloat? = nil, compactPhoneMinimumWidth: CGFloat? = nil) -> Bool {
-        guard containerWidth.isFinite, containerWidth > 0, !isFullscreen, !isAudioOnly, !isPortraitFeed, !isLive
-        else { return false }
-        if mode == .wideEmbedded { return true }
-        guard mode == .compactInline else { return false }
-        if isPad { return containerWidth >= padEmbeddedEdgeAlignmentMinWidth }
-        guard let available = compactPhoneAvailableWidth, let minimum = compactPhoneMinimumWidth,
-            available.isFinite, minimum.isFinite, minimum > 0 else { return false }
-        return available >= minimum
-    }
-
-    /// Subtract exactly the same edge insets applied outside the controls.
-    /// The measured canvas width is authoritative, never the picture aspect
-    /// ratio or a proposal originating inside GlassEffectContainer.
-    static func embeddedTransportContentWidth(containerWidth: CGFloat?, leadingPad: CGFloat,
-        trailingPad: CGFloat, alignsToContainer: Bool) -> CGFloat? {
-        guard alignsToContainer, let containerWidth, containerWidth.isFinite,
-              leadingPad.isFinite, trailingPad.isFinite, leadingPad >= 0, trailingPad >= 0,
-              containerWidth > leadingPad + trailingPad else { return nil }
-        return containerWidth - leadingPad - trailingPad
-    }
-
     static func resolveMode(
         containerWidth: CGFloat,
         isFullscreen: Bool,

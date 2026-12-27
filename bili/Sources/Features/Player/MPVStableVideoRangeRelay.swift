@@ -586,6 +586,17 @@ nonisolated final class MPVStableVideoRangeRelay: @unchecked Sendable {
         }
     }
 
+    /// Pinned strict 206 + actual anchor body proof, NOT native playback or
+    /// throughput evidence. Rank a declared same-host audio route only.
+    var currentVerifiedAnchorHostForAudioPreference:String? {
+        let epoch=NetworkPathSnapshot.shared.networkGeneration
+        return stateLock.withLock {state in
+            guard !state.isClosed,state.stickyEpoch==epoch,let anchor=state.pinnedDescriptor?.anchorURL,
+                  state.invalidCandidateEpochs[anchor] != epoch else{return nil}
+            return anchor.host?.lowercased()
+        }
+    }
+
     var telemetrySnapshot: TelemetrySnapshot {
         stateLock.withLock { $0.telemetry }
     }

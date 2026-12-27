@@ -46,6 +46,19 @@ nonisolated struct SharedAudioAttemptReceipt: Equatable, Sendable, CustomStringC
         let considered=admittedURLs.union(scopedExcludedURLs)
         return !considered.isEmpty && considered.isSubset(of:declared)
     }
+    /// Caller still must own the current media/account/scope and recovery budget.
+    /// A matching signed spec without actual exhaustion is not a compatibility receipt.
+    func authorizesCompatibleAudio(for stream:DASHStream?) -> Bool {
+        hasExhaustedEligible && matchesDeclaredStream(stream)
+    }
+
+    /// A second compatible spec is reserved for the observed zero-media-byte
+    /// redirect trap: every admitted URL was rejected before native submission.
+    func authorizesSecondCompatibleAudio(for stream:DASHStream?) -> Bool {
+        authorizesCompatibleAudio(for:stream) && !admittedURLs.isEmpty &&
+            admittedURLs.isSubset(of:confirmedRedirectFailures) && nativeSubmittedURLs.isEmpty
+    }
+
     mutating func submitted(_ raw: String?) {
         guard isValid, let raw, let url=URL(string:raw), admittedURLs.contains(url) else{return}
         nativeSubmittedURLs.insert(url)

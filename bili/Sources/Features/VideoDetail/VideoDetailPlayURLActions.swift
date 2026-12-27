@@ -848,7 +848,8 @@ extension VideoDetailViewModel {
             if let exact=MPVAudioCompatibilityPolicy.firstPermittedSameSpecAudio(in:advertisedAudio,matching:oldAudio,
                 excludeBiliMCDN:excludeMCDN) {
                 chosenAudio=exact;compatibleURL=nil;confirmedFreshAudio=true
-            } else if request.audioHasConfirmedExhaustion,let compatible=confirmedAudioCompatibilityCandidate(in:data,excluding:oldAudio,videoHost:previous.videoURL?.host) {
+            } else if request.audioHasConfirmedExhaustion,let compatible=confirmedAudioCompatibilityCandidate(in:data,excluding:oldAudio,videoHost:previous.videoURL?.host,
+                excludedExactURLs:request.audioExhaustionFailedURLs) {
                 chosenAudio=compatible.stream;compatibleURL=compatible.url;freshAudioCompatibility=true
                 if advertisedAudio.contains(where:{MPVAudioCompatibilityPolicy.sameSpec(oldAudio,$0)}) {
                     freshAudioCompatibilityReason="freshExactNoPermittedDeclaredURL"
@@ -922,17 +923,24 @@ extension VideoDetailViewModel {
             }
             return .failed
         }
-        playVariants = variants
-        selectedPlayVariant = selectedVariant
         if let selectedVariant,confirmedFreshAudio || freshAudioCompatibility {
             let key=currentNoDeclaredCandidatesAttemptKey(cid:cid)
             if confirmedFreshAudio {
                 noDeclaredCandidatesAttemptOwner.markFreshExactAudio(for:key,scope:currentPlaybackSourceContextScope(),variant:selectedVariant)
             } else {
-                noDeclaredCandidatesAttemptOwner.markAudioCompatibilitySpent(for:key)
+                guard let request=PlaybackRecoveryLoad.request,let previous=request.confirmedAudioExhaustionVariant,
+                      let receipt=request.audioExhaustionReceipt,
+                      noDeclaredCandidatesAttemptOwner.markFreshAudioCompatibility(for:key,scope:currentPlaybackSourceContextScope(),
+                        previous:previous,variant:selectedVariant,receipt:receipt) else {
+                    playURLState = .failed(DASHAudioRecovery.exhausted)
+                    playbackFallbackMessage=DASHAudioRecovery.exhausted
+                    return .failed
+                }
                 recordSelectedAudioCompatibility(selectedVariant,reason:freshAudioCompatibilityReason)
             }
         }
+        playVariants = variants
+        selectedPlayVariant = selectedVariant
         PlaybackCDNProbeCoordinator.shared.bindPlaybackSource(self)
         logSelectedPlayVariant(selectedVariant, availableVariants: variants, source: source)
         #if DEBUG

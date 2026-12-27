@@ -24,7 +24,8 @@ nonisolated enum MPVAudioReadinessObserver: UInt64, CaseIterable {
 /// queue observations, not physical decode, audible output, or readiness proof.
 nonisolated struct MPVAudioPendingEventTiming: Sendable {
     struct Key: Equatable, Sendable {
-        let attempt: MPVDirectVideoOpenReceipt.Attempt
+        enum Attempt: Equatable, Sendable { case mobile(Int), desktop(UUID) }
+        let attempt: Attempt
         let seekEpoch: UInt64
         let commandID: UInt64
     }

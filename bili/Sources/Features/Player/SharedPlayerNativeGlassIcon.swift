@@ -35,13 +35,25 @@ struct PlayerNativeControlMetrics: Equatable {
     let qualityHorizontalPadding: CGFloat
     var horizontalEdgeInset: CGFloat = 20
     var maxChromeWidth: CGFloat? = nil
-    // Wide embedded video transport follows the player container, not the
-    // centered top/shelf chrome width. Insets are still applied by the host.
-    var alignsWideEmbeddedTransportToContainer = false
+    // Every ordinary embedded video follows its actual player canvas.
+    // Density, pause state and control titles never change its edge placement.
+    var alignsEmbeddedTransportToContainer = false
     /// Explicit player canvas width after the host's outer insets.
     var embeddedTransportContentWidth: CGFloat? = nil
     var maxTransportChromeWidth: CGFloat? {
-        alignsWideEmbeddedTransportToContainer ? nil : maxChromeWidth
+        alignsEmbeddedTransportToContainer ? nil : maxChromeWidth
+    }
+    /// A missing/zero canvas measurement must not fall back to a centered row.
+    /// Special presentations retain their own existing chrome.
+    nonisolated mutating func configureEmbeddedTransport(containerWidth: CGFloat, leadingPad: CGFloat,
+        trailingPad: CGFloat, isPresentedFullscreen: Bool, isAudioOnly: Bool = false,
+        isPortraitFeed: Bool = false, isLive: Bool = false) {
+        alignsEmbeddedTransportToContainer = !isPresentedFullscreen && !isAudioOnly && !isPortraitFeed && !isLive
+        embeddedTransportContentWidth = nil
+        guard alignsEmbeddedTransportToContainer, containerWidth.isFinite,
+            leadingPad.isFinite, trailingPad.isFinite, leadingPad >= 0, trailingPad >= 0,
+            containerWidth > leadingPad + trailingPad else { return }
+        embeddedTransportContentWidth = containerWidth - leadingPad - trailingPad
     }
     static let portrait = PlayerNativeControlMetrics(
         controlHeight: 34, progressControlHeight: 26, sliderVisualScale: 0.90, iconSize: 15,
@@ -69,16 +81,10 @@ struct PlayerNativeControlMetrics: Equatable {
         var metrics = adaptiveCore(for: containerSize, verticalCompact: false, adaptiveInset: inset,
             isFullscreen: isFullscreen, isLandscapeFullscreen: isFullscreen && containerSize.width >= containerSize.height,
             isLive: false)
-        metrics.alignsWideEmbeddedTransportToContainer =
-            !isFullscreen && containerSize.width.isFinite && containerSize.width >= 560
-        // The outer BrowserWindow player canvas already owns the real width.
-        // Remove the exact inset used by its embedded transport host so the
-        // shared edge Layout never measures a nested GlassEffectContainer's
-        // temporary intrinsic proposal during window reactivation.
-        if metrics.alignsWideEmbeddedTransportToContainer {
-            let transportInset = min(metrics.horizontalEdgeInset, 20)
-            metrics.embeddedTransportContentWidth = containerSize.width - 2 * transportInset
-        }
+        // Subtract the exact outer BrowserWindow transport inset.
+        let transportInset = min(metrics.horizontalEdgeInset, 20)
+        metrics.configureEmbeddedTransport(containerWidth: containerSize.width,
+            leadingPad: transportInset, trailingPad: transportInset, isPresentedFullscreen: isFullscreen)
         return metrics
     }
     #else
@@ -142,7 +148,7 @@ struct PlayerNativeControlMetrics: Equatable {
             groupSpacing: groupSpacing, controlSpacing: controlSpacing, timeLabelWidth: timeLabelWidth,
             qualityButtonMaxWidth: qualityButtonMaxWidth, qualityHorizontalPadding: qualityHorizontalPadding,
             horizontalEdgeInset: horizontalEdgeInset, maxChromeWidth: maxChromeWidth,
-            alignsWideEmbeddedTransportToContainer: alignsWideEmbeddedTransportToContainer,
+            alignsEmbeddedTransportToContainer: alignsEmbeddedTransportToContainer,
             embeddedTransportContentWidth: embeddedTransportContentWidth)
     }
 }

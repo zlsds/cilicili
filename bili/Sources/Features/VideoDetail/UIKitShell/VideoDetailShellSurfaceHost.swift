@@ -2945,7 +2945,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             seekPreviewContext: renderContext.seekPreviewContext, holdCurrentFrameForSeek: holdCurrentFrameForSeek,
             prepareUserSeekWarmup: prepareUserSeekWarmupIfNeeded,
             resetPreparedScrubProgress: { lastPreparedScrubProgress = -1 },
-            isFullscreenActiveOverride: isPortraitFullscreen ? true : nil
+            isFullscreenActiveOverride: fullscreenMode != nil
         ).actions
         let shouldKeepChromeMounted = keepsChromeMounted && !isCollapsedChromeActive
         let render = PlaybackCanvasRender(
@@ -2986,7 +2986,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             ? PlayerNativeControlMetrics.portrait
             : PlayerNativeControlMetrics.adaptive(
                 for: layout.playerSize, horizontalSizeClass: horizontalSizeClass, verticalSizeClass: verticalSizeClass,
-                isFullscreen: fullscreenMode != nil || render.context.configuration.isFullscreenActive,
+                isFullscreen: isFullscreenOverlayActive,
                 isLandscapeFullscreen: fullscreenMode?.isLandscape == true, isLive: false)
         let chromeContentInsets: EdgeInsets = (isPortraitFullscreen && !isPortraitFeedChromeActive)
             ? EdgeInsets(
@@ -3001,41 +3001,13 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         // Embedded custom chrome has no fullscreen safe-area override. Measure
         // once from this actual UIKit-hosted canvas before AnyView/glass layout.
         let baseTransportInset = dynamicMetrics.horizontalEdgeInset + chromeState.controlsHorizontalInset
-        let embeddedContentWidth = PlayerControlBarLayoutPolicy.embeddedTransportContentWidth(
+        dynamicMetrics.configureEmbeddedTransport(
             containerWidth: layout.playerSize.width,
             leadingPad: baseTransportInset + chromeState.contentInsets.leading,
             trailingPad: baseTransportInset + chromeState.contentInsets.trailing,
-            alignsToContainer: true)
-        let phoneMinimumWidth: CGFloat?
-        if UIDevice.current.userInterfaceIdiom == .phone,
-            layoutSpec.mode == .compactInline, !render.context.configuration.isFullscreenActive,
-            !isFullscreenOverlayActive, !isAudioOnlyPlayback, !isPortraitFeedChromeActive, !viewModel.isLiveStream {
-            // Match the native quality UIButton's actual font and input label.
-            // Its required intrinsic width is not capped by qualityButtonMaxWidth.
-            let qualityStore = detailViewModel.playbackRenderStore.qualityControlStore
-            let titles = [qualityStore.qualityInlineButtonTitle] + qualityStore.qualityMenuItems.map {
-                $0.variant.compactAccessoryTitle
-            }
-            let font = UIFont.systemFont(
-                ofSize: PlayerNativeSelectorPresentation.fontSize(iconSize: dynamicMetrics.iconSize), weight: .semibold)
-            let widestTitle = titles.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
-            let qualityWidth = max(dynamicMetrics.qualityButtonMaxWidth,
-                ceil(widestTitle) + 2 * dynamicMetrics.qualityHorizontalPadding + 6)
-            phoneMinimumWidth = PlayerControlBarLayoutPolicy.minimumCompactPhoneTransportWidth(
-                controlHeight: dynamicMetrics.controlHeight, qualityWidth: qualityWidth,
-                spacing: dynamicMetrics.controlSpacing)
-        } else { phoneMinimumWidth = nil }
-        dynamicMetrics.alignsWideEmbeddedTransportToContainer =
-            PlayerControlBarLayoutPolicy.alignsEmbeddedTransportToContainer(
-                containerWidth: layout.playerSize.width, mode: layoutSpec.mode,
-                isPad: UIDevice.current.userInterfaceIdiom == .pad,
-                isFullscreen: render.context.configuration.isFullscreenActive || isFullscreenOverlayActive,
-                isAudioOnly: isAudioOnlyPlayback, isPortraitFeed: isPortraitFeedChromeActive,
-                isLive: viewModel.isLiveStream,
-                compactPhoneAvailableWidth: UIDevice.current.userInterfaceIdiom == .phone ? embeddedContentWidth : nil,
-                compactPhoneMinimumWidth: phoneMinimumWidth)
-        dynamicMetrics.embeddedTransportContentWidth = dynamicMetrics.alignsWideEmbeddedTransportToContainer
-            ? embeddedContentWidth : nil
+            isPresentedFullscreen: isFullscreenOverlayActive,
+            isAudioOnly: isAudioOnlyPlayback, isPortraitFeed: isPortraitFeedChromeActive,
+            isLive: viewModel.isLiveStream)
         let proposedChapterPlacement = !usesFullscreenChapterShelf && render.picker != nil
             ? chapterBottomPlacement(layout: layout, chromeState: chromeState, metrics: dynamicMetrics,
                 layoutSpec: layoutSpec, configuration: render.context.configuration)
@@ -3297,6 +3269,10 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
         }
         let layoutSpec = controlBarLayoutSpec(for: layout.playerSize)
         var resolvedConfig = renderContext.configuration
+        // Resolve the bottom controls with the same live presentation that
+        // sized the host canvas, not the render snapshot's previous mode.
+        resolvedConfig.presentation = isLandscape ? .fullScreen : .embedded
+        resolvedConfig.fullscreenMode = fullscreenMode
         if !isAudioOnlyPlayback {
             resolvedConfig.controlsLeadingAccessory = nil
             resolvedConfig.controlsAccessory = AnyView(trailingVODControlsAccessory(layoutSpec: layoutSpec))
@@ -3320,7 +3296,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             resetPreparedScrubProgress: renderContext.resetPreparedScrubProgress)
         let nativeControls = BiliPlayerNativeControlsHost(
             context: resolvedContext, renderState: render.state, actions: render.nativeActions,
-            progressStyle: resolvedProgressStyle, isFullscreenActiveOverride: isPortraitFullscreen ? true : nil,
+            progressStyle: resolvedProgressStyle, isFullscreenActiveOverride: fullscreenMode != nil,
             usesEnvironmentControlMetrics: true, controlMetricsOverride: dynamicMetrics)
         let resolvedDuration = surfaceState.snapshot.clockDuration ?? viewModel.playbackClock.duration ?? 0
         let hasDuration = resolvedDuration.isFinite && resolvedDuration > 0
@@ -4532,7 +4508,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             }
         }
         return BiliPlayerSurfaceChromeState(
-            presentation: context.configuration.presentation, surfaceOverlay: context.configuration.surfaceOverlay,
+            presentation: isLandscape ? .fullScreen : .embedded, surfaceOverlay: context.configuration.surfaceOverlay,
             rotationSnapshot: nil, seekSnapshot: seekTransitionSnapshotModel.snapshot,
             appBackgroundRecoverySnapshot: appBackgroundRecoverySnapshotModel.snapshot, rotationFallbackCoverURL: nil,
             rotationSnapshotOpacity: 0, seekSnapshotOpacity: seekTransitionSnapshotModel.opacity,
@@ -4549,7 +4525,7 @@ private struct SurfaceOnlyPlayerOverlayRoot: View {
             topLeadingControlsAccessory: topLeadingAccessory,
             topCenterControlsAccessory: topCenterAccessory,
             topTrailingControlsAccessory: topTrailingAccessory,
-            isFullscreenActive: context.configuration.isFullscreenActive,
+            isFullscreenActive: fullscreenMode != nil,
             controlsBottomLift: isPortraitSwipeFeedActive
                 ? PortraitFeedChromePolicy.swipeFeedBottomClearance(
                     usesVerticalRightRail: isPortraitFeedVerticalRailActive(for: containerSize))
