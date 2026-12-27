@@ -4,6 +4,14 @@ import UIKit
 #endif
 import Foundation
 
+/// A common hard budget for CDN latency and throughput probes. URLRequest
+/// supplies its stage-specific idle timeout; the service also enforces wall time.
+nonisolated enum PlaybackCDNProbeTiming {
+    static let latency: TimeInterval = 2.2
+    static let throughput: TimeInterval = 3.8
+    static let sessionResource: TimeInterval = 4.0
+}
+
 nonisolated enum SharedPlaybackTransport {
     static let mobileUserAgent =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
@@ -21,9 +29,10 @@ nonisolated enum SharedPlaybackTransport {
         if let headers { config.httpAdditionalHeaders = headers }
         return config
     }
-    static func makePlaybackCDNProbeSession() -> URLSession {
+    static func makePlaybackCDNProbeSession(speedTest: Bool = false) -> URLSession {
         let configuration=makeEphemeralConfig(maxConnections:8,serviceType:.responsiveData,
-            requestTimeout:0.8,resourceTimeout:2,headers:[
+            requestTimeout:speedTest ? PlaybackCDNProbeTiming.throughput : 0.8,
+            resourceTimeout:speedTest ? PlaybackCDNProbeTiming.sessionResource : 2,headers:[
             "User-Agent":mobileUserAgent,"Accept":"*/*","Accept-Encoding":SharedBiliImageTransport.responseCompressionHeader,
             "Accept-Language":"zh-CN,zh;q=0.9","Referer":"https://www.bilibili.com/"])
         configuration.httpShouldSetCookies=false

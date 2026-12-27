@@ -1069,24 +1069,32 @@ struct PlaybackNetworkDiagnosticsSheet: View {
         let token = UUID()
         let metricsID = diagnosticsStore.metricsID
         let family = libraryStore.playbackNetworkAddressFamilyPreference
-        let probeToken = libraryStore.beginPlaybackCDNProbeAttempt()
-        var probeURLs: [URL] = []
-        var seen = Set<String>()
-        for url in [variant?.videoURL, variant?.audioURL].compactMap({ $0 })
-        where seen.insert(url.absoluteString).inserted { probeURLs.append(url) }
+        let probeURLs = PlaybackCDNProbeCoordinator.shared.currentManualPlaybackURLs(libraryStore: libraryStore, metricsID: metricsID)
+        guard !probeURLs.isEmpty else {
+            probeMessage = "当前视频没有可用的已授权播放地址，请在取流成功后测速。"; return
+        }
+        guard let probeToken = PlaybackCDNProbeCoordinator.shared.beginManualProbe(libraryStore: libraryStore) else {
+            probeMessage = "正在启动或已有测速任务，请稍后重试。"; return
+        }
         playbackCDNProbeTask?.cancel()
         playbackCDNProbeToken = token
         isProbingPlaybackCDN = true
         probeMessage = "正在测试 CDN 线路..."
         playbackCDNProbeTask = Task { @MainActor in
-            let snapshot = await PlaybackCDNProbeService.recommendedSnapshot(
-                addressFamilyPreference: family, playbackURLs: probeURLs)
-            let (recommended, message): (PlaybackCDNPreference?, String) =
+            defer { PlaybackCDNProbeCoordinator.shared.endManualProbe(probeToken) }
+            let authorized: @MainActor @Sendable () -> Bool = {
+                PlaybackCDNProbeCoordinator.shared.manualProbeAuthorized(probeToken, libraryStore: libraryStore)
+                    && diagnosticsStore.metricsID == metricsID && PlaybackCDNProbeCoordinator.shared.currentManualPlaybackURLs(libraryStore: libraryStore, metricsID: metricsID) == probeURLs
+            }
+            let snapshot = await PlaybackCDNProbeService.$isAuthorized.withValue(authorized) {
+                await PlaybackCDNProbeService.recommendedSnapshot(addressFamilyPreference: family, playbackURLs: probeURLs)
+            }
+            let message: String =
                 if snapshot.isWeakReferenceOnly {
-                    (nil, "没有当前播放地址，本次只做 Host 弱参考；403/959 不代表真实播放失败。")
+                    "没有当前播放地址，本次只做 Host 弱参考；403/959 不代表真实播放失败。"
                 } else if let pref = snapshot.recommendedPreference, let res = snapshot.result(for: pref) {
-                    (pref, "已推荐 \(pref.title)，\(res.formattedMetricsSummary)")
-                } else { (nil, "未找到可用 CDN，已保留当前设置") }
+                    "测速参考 \(pref.title)，\(res.formattedMetricsSummary)"
+                } else { "本次未找到可推荐的 CDN，已保留当前设置" }
             defer {
                 if playbackCDNProbeToken == token {
                     isProbingPlaybackCDN = false
@@ -1096,15 +1104,15 @@ struct PlaybackNetworkDiagnosticsSheet: View {
             }
             guard !Task.isCancelled, playbackCDNProbeToken == token, diagnosticsStore.metricsID == metricsID
             else { return }
-            guard libraryStore.isPlaybackCDNProbeAttemptCurrent(probeToken) else {
+            guard authorized() else {
                 probeMessage = "网络或协议设置已改变，请重新测速。"
                 return
             }
-            guard libraryStore.commitPlaybackCDNProbeSnapshot(snapshot, token: probeToken) else {
+            guard libraryStore.commitPlaybackCDNProbeSnapshot(snapshot, displaySnapshot: snapshot, token: probeToken) else {
                 probeMessage = "网络或协议设置已改变，请重新测速。"
                 return
             }
-            if let recommended { libraryStore.setPlaybackCDNPreference(recommended) }
+            // A measurement is evidence, never an instruction to pin the CDN.
             probeMessage = message
             AccessibilityNotification.Announcement(message).post()
             let capturedRefreshKey = refreshKey

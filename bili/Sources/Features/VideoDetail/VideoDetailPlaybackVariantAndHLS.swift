@@ -240,7 +240,7 @@ extension VideoDetailViewModel {
         PlayerMetricsLog.record(
             .network, metricsID: bvid, title: title,
             message: "bufferingPressure count=\(count) reason=\(resolvedReason) cdnRefresh=requested cdnAvoid=unattributed")
-        PlaybackCDNProbeCoordinator.shared.refreshForPlaybackPressure(libraryStore: libraryStore)
+        PlaybackCDNProbeCoordinator.shared.refreshForPlaybackPressure(libraryStore: libraryStore, owner: self)
         cancelBufferingCDNRefreshTask(advancesGeneration: false)
         bufferingCDNRefreshGeneration += 1
         let refreshGeneration = bufferingCDNRefreshGeneration

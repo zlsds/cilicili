@@ -242,6 +242,54 @@ nonisolated final class BiliNetworkTaskPriorityHandle: @unchecked Sendable {
     }
 }
 
+/// The existing request digest still owns method/URL/headers/account. This
+/// admission prefix prevents a different client or a newer observed network
+/// path from joining the old owner's in-flight read.
+nonisolated struct BiliReadCoalescingScope: Hashable, Sendable {
+    let sourceID: UUID
+    let networkGeneration: UInt64
+    func key(for digest: String) -> String { "\(sourceID.uuidString)|\(networkGeneration)|\(digest)" }
+}
+
+/// Fixed endpoint labels only. Never log a URL, query, cookie, account ID,
+/// response body, or server-provided error message.
+nonisolated enum BiliAPIReadEndpointDiagnostics {
+    private static let logger = Logger(subsystem: "cc.bili", category: "APIReadTransport")
+    enum Endpoint: String, Sendable { case homeApp, homeWeb, popular, dynamic, dynamicPortal,
+        dynamicFollowing, search, nav, spi, history }
+    enum RejectionStage: String, Sendable { case apiResponse, riskCooldown }
+    static func endpoint(for request: URLRequest) -> Endpoint? {
+        guard (request.httpMethod ?? "GET").uppercased() == "GET",
+              let url = request.url, url.scheme == "https" else { return nil }
+        switch (url.host?.lowercased(), url.path) {
+        case ("app.bilibili.com", "/x/v2/feed/index"): return .homeApp
+        case ("api.bilibili.com", "/x/web-interface/wbi/index/top/feed/rcmd"): return .homeWeb
+        case ("api.bilibili.com", "/x/web-interface/popular"): return .popular
+        case ("api.bilibili.com", "/x/polymer/web-dynamic/v1/feed/all"): return .dynamic
+        case ("api.bilibili.com", "/x/polymer/web-dynamic/v1/portal"): return .dynamicPortal
+        case ("api.bilibili.com", "/x/relation/followings"): return .dynamicFollowing
+        case ("api.bilibili.com", "/x/web-interface/wbi/search/type"): return .search
+        case ("api.bilibili.com", "/x/web-interface/nav"): return .nav
+        case ("api.bilibili.com", "/x/web-interface/spi"): return .spi
+        case ("api.bilibili.com", "/x/web-interface/history/cursor"): return .history
+        default: return nil
+        }
+    }
+    static func shouldLogMetrics(totalMS: Int, httpStatus: Int, urlErrorCode: Int, hasTransaction: Bool) -> Bool {
+        totalMS >= 1000 || !(200..<300).contains(httpStatus) || urlErrorCode != 0 || !hasTransaction
+    }
+    static func recordMetrics(endpoint: Endpoint, totalMS: Int, queueMS: Int, dnsMS: Int,
+        connectMS: Int, tlsMS: Int, ttfbMS: Int, httpStatus: Int, urlErrorCode: Int,
+        hasTransaction: Bool, completionGeneration: UInt64) {
+        guard shouldLogMetrics(totalMS: totalMS, httpStatus: httpStatus,
+            urlErrorCode: urlErrorCode, hasTransaction: hasTransaction) else { return }
+        logger.info("endpoint=\(endpoint.rawValue, privacy: .public) stage=transport totalMs=\(totalMS, privacy: .public) queueMs=\(queueMS, privacy: .public) dnsMs=\(dnsMS, privacy: .public) connMs=\(connectMS, privacy: .public) tlsMs=\(tlsMS, privacy: .public) ttfbMs=\(ttfbMS, privacy: .public) http=\(httpStatus, privacy: .public) urlError=\(urlErrorCode, privacy: .public) tx=\(hasTransaction, privacy: .public) completionGeneration=\(completionGeneration, privacy: .public)")
+    }
+    static func recordAPIRejection(endpoint: Endpoint, code: Int, stage: RejectionStage) {
+        logger.info("endpoint=\(endpoint.rawValue, privacy: .public) stage=\(stage.rawValue, privacy: .public) apiCode=\(code, privacy: .public)")
+    }
+}
+
 actor BiliReadRequestCoalescer {
     static let shared = BiliReadRequestCoalescer()
     private struct Waiter {

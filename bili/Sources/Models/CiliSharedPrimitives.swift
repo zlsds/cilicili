@@ -64,7 +64,10 @@ nonisolated enum BiliAPIError: LocalizedError, Sendable {
     }
 }
 
-nonisolated protocol BiliCacheableAPIResponse { var shouldCacheResponseData: Bool { get } }
+nonisolated protocol BiliCacheableAPIResponse {
+    var code: Int { get }
+    var shouldCacheResponseData: Bool { get }
+}
 nonisolated protocol BiliUnwrappableAPIResponse { var hasUnwrappablePayload: Bool { get } }
 
 nonisolated extension BiliResponse: BiliCacheableAPIResponse, BiliUnwrappableAPIResponse {

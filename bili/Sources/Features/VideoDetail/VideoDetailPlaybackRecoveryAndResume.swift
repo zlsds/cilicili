@@ -1633,6 +1633,7 @@ extension VideoDetailViewModel {
     }
     func prioritizeCurrentPlaybackForStartup() async {
         guard !Task.isCancelled, !isPlaybackInvalidatedForNavigation else { return }
+        PlaybackCDNProbeCoordinator.shared.cancelForPlaybackDemand(self)
         let accountScope = PlaybackAccountScopeIdentity.make(
             libraryStore: libraryStore, sessionStore: api.sessionStore)
         let preferredQuality = adaptiveStartupPreferredQuality

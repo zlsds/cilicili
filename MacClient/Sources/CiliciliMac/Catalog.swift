@@ -461,7 +461,7 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
                 return self.liveCDNProbe.isCurrent(token,context:context)
             }
             guard !Task.isCancelled,authorized() else{return}
-            let session=SharedPlaybackTransport.makePlaybackCDNProbeSession()
+            let session=SharedPlaybackTransport.makePlaybackCDNProbeSession(speedTest:true)
             defer{session.invalidateAndCancel()}
             let result=await PlaybackCDNProbeService.$isAuthorized.withValue(authorized){
                 await PlaybackCDNProbeService.$allowedPreferences.withValue(preferences){
@@ -1760,8 +1760,16 @@ private final class DesktopRequestCancellation: @unchecked Sendable{
         if let best=result.best,best.data.hasPlayableMediaQuality(quality) || best.isVerifiedUnavailablePreferredFallback {
             return (best.data,(CACurrentMediaTime()-started)*1000)
         }
-        if let terminal=result.observedErrors.first(where:{!SharedFullPlayURLFallbackTransaction.permitsAuthenticatedContinuation(after:$0)}){
-            throw terminal
+        let terminalErrors=result.observedErrors.filter{!SharedFullPlayURLFallbackTransaction.permitsAuthenticatedContinuation(after:$0)}
+        if let unsafe=terminalErrors.first(where:{!SharedFullPlayURLFallbackTransaction.permitsRetainingAuthenticatedCandidate(after:$0)}){
+            throw unsafe
+        }
+        if let transportFailure=terminalErrors.first{
+            // The authenticated race already selected a playable, current-scope
+            // result. Do not throw it away solely because the optional route
+            // timed out; do not launch a further fallback request.
+            guard let best=result.best else{throw transportFailure}
+            return (best.data,(CACurrentMediaTime()-started)*1000)
         }
         if !foreground{
             guard let best=result.best else{throw result.lastError ?? BiliAPIError.emptyPlayURL}

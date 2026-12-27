@@ -577,7 +577,7 @@ enum MacPlaybackDiagLogger{
                     primaryURL: preferred, directURL: candidate, approvedURLs: scope.approvedURLs,
                     evidence: evidence, excludedURLs: self.confirmedUnplayableVideoURLs,
                     isAutomaticSelection: scope.isAutomaticSelection, hasSameQualityCleanAlternative: true),
-                   let replacement = plan.sameQualityCleanRedirectAlternative(),
+                   let replacement = plan.sameQualityCleanRedirectAlternative(excludingFailedURLs: self.confirmedUnplayableVideoURLs),
                    self.catalog.isCurrentSelection(replacement), let alternateURL = replacement.videoCandidates.first
                 {
                     // No native handle was submitted for this attempt. Keep the exact

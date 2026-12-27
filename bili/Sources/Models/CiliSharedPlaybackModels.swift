@@ -2175,6 +2175,16 @@ nonisolated enum SharedFullPlayURLFallbackTransaction {
         return SharedPiliPlusWBIStartupPolicy.shouldRescue(after:error)
             || SharedPlayURLCodecPolicy.shouldTryAlternatePlayURLCodec(after:error)
     }
+    /// A completed scoped candidate can survive an ordinary transport failure of the
+    /// optional route. No new request, authentication change, or security exception.
+    static func permitsRetainingAuthenticatedCandidate(after error:Error)->Bool {
+        guard let urlError=error as? URLError else{return false}
+        switch urlError.code {
+        case .timedOut,.cannotFindHost,.dnsLookupFailed,.cannotConnectToHost,.networkConnectionLost,.notConnectedToInternet:
+            return true
+        default:return false
+        }
+    }
     static func run(source:PlaybackStreamSourcePreference,requestedQuality:Int,admission:Admission,
         initialBest:PlayURLData?=nil,request:@Sendable (Stage) async throws->PlayURLData,
         onFeedback:@Sendable (Feedback)->Void={_ in}) async throws->PlayURLData{

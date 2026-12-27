@@ -66,9 +66,7 @@ struct MinePlaybackSettingsView: View {
             guard mode == .developer else { return }
             playbackCustomCDNHostDraft = libraryStore.playbackCustomCDNHost ?? ""
             refreshPlaybackURLPreferenceSnapshots()
-            if playbackCDNProbeTask == nil, libraryStore.needsPlaybackCDNProbeRefresh {
-                startPlaybackCDNProbe(isAutomatic: true)
-            }
+            // Explicit user action owns settings speed tests; opening this page is not a request.
         }.onChange(of: libraryStore.playbackCustomCDNHost) { _, host in playbackCustomCDNHostDraft = host ?? "" }
             .onDisappear {
                 playbackCDNProbeTask?.cancel()
@@ -568,7 +566,9 @@ struct MinePlaybackSettingsView: View {
     private func startPlaybackCDNProbe(isAutomatic: Bool) {
         guard !isProbingPlaybackCDN else { return }
         let resolved = libraryStore.resolvedPlaybackCDNProbeVideo
-        let probeToken = libraryStore.beginPlaybackCDNProbeAttempt()
+        guard let probeToken = PlaybackCDNProbeCoordinator.shared.beginManualProbe(libraryStore: libraryStore) else {
+            playbackCDNProbeMessage = "正在启动或已有测速任务，请稍后重试。"; return
+        }
         let addressFamilyPreference = libraryStore.playbackNetworkAddressFamilyPreference
         let depth: PlaybackCDNProbeDepth = isAutomatic ? .adaptiveThroughput : .fullThroughput
         isProbingPlaybackCDN = true
@@ -580,18 +580,23 @@ struct MinePlaybackSettingsView: View {
         playbackCDNProbeTask?.cancel()
         playbackCDNProbeTask = Task { @MainActor in
             defer {
+                PlaybackCDNProbeCoordinator.shared.endManualProbe(probeToken)
                 if !Task.isCancelled {
                     isProbingPlaybackCDN = false
                     playbackCDNProbeTask = nil
                 }
             }
             do {
-                let snapshot = try await PlaybackCDNSettingsProbe.run(
-                    video: resolved.video, addressFamilyPreference: addressFamilyPreference, depth: depth,
-                    fetchPlayURL: { [api] video in try await api.fetchPlayURLUncached(bvid: video.bvid, cid: video.cid)
-                    })
+                let authorized: @MainActor @Sendable () -> Bool = {
+                    PlaybackCDNProbeCoordinator.shared.manualProbeAuthorized(probeToken, libraryStore: libraryStore)
+                }
+                let snapshot = try await PlaybackCDNProbeService.$isAuthorized.withValue(authorized) {
+                    try await PlaybackCDNSettingsProbe.run(
+                        video: resolved.video, addressFamilyPreference: addressFamilyPreference, depth: depth,
+                        fetchPlayURL: { [api] video in try await api.fetchPlayURLUncached(bvid: video.bvid, cid: video.cid) })
+                }
                 try Task.checkCancellation()
-                guard libraryStore.isPlaybackCDNProbeAttemptCurrent(probeToken) else {
+                guard authorized() else {
                     playbackCDNProbeMessage = "网络或协议设置已改变，请重新测试 CDN。"
                     return
                 }
@@ -650,7 +655,9 @@ struct MinePlaybackSettingsView: View {
     func startProbe(libraryStore: LibraryStore, api: BiliAPIClient) {
         guard !isProbing else { return }
         let resolved = libraryStore.resolvedPlaybackCDNProbeVideo
-        let probeToken = libraryStore.beginPlaybackCDNProbeAttempt()
+        guard let probeToken = PlaybackCDNProbeCoordinator.shared.beginManualProbe(libraryStore: libraryStore) else {
+            probeMessage = "正在启动或已有测速任务，请稍后重试。"; return
+        }
         let addressFamilyPreference = libraryStore.playbackNetworkAddressFamilyPreference
         let scope = probeScope
         let candidates = scope.candidates
@@ -665,13 +672,19 @@ struct MinePlaybackSettingsView: View {
         probeTask?.cancel()
         probeTask = Task { [weak self, weak libraryStore, api] in
             defer {
+                PlaybackCDNProbeCoordinator.shared.endManualProbe(probeToken)
                 if let self, !Task.isCancelled {
                     self.isProbing = false
                     self.probeTask = nil
                 }
             }
             do {
-                let snapshot = try await PlaybackCDNSettingsProbe.run(
+                let authorized: @MainActor @Sendable () -> Bool = { [weak libraryStore] in
+                    guard let libraryStore else { return false }
+                    return PlaybackCDNProbeCoordinator.shared.manualProbeAuthorized(probeToken, libraryStore: libraryStore)
+                }
+                let snapshot = try await PlaybackCDNProbeService.$isAuthorized.withValue(authorized) {
+                    try await PlaybackCDNSettingsProbe.run(
                     video: resolved.video, addressFamilyPreference: addressFamilyPreference, scope: scope,
                     depth: .fullThroughput,
                     onProgress: { [weak self, weak libraryStore] result in
@@ -682,9 +695,10 @@ struct MinePlaybackSettingsView: View {
                             self.completedCount = min(self.completedCount + 1, self.totalCount)
                         }
                     }, fetchPlayURL: { video in try await api.fetchPlayURLUncached(bvid: video.bvid, cid: video.cid) })
+                }
                 try Task.checkCancellation()
                 guard let self, let libraryStore else { return }
-                guard libraryStore.isPlaybackCDNProbeAttemptCurrent(probeToken) else {
+                guard authorized() else {
                     self.probeMessage = "网络或协议设置已变更，请重新测速。"
                     return
                 }

@@ -1,13 +1,15 @@
 import Foundation
 
-/// Retained only in memory on the initial plan. A replacement plan deliberately
-/// has no context, so the early shortcut cannot cycle across representations.
+/// Retained only in the current playback owner. Two monotonic user-ordered
+/// codec transitions at most; the original creation time is never renewed.
 struct MacRedirectTrapContext: Sendable {
     let data: PlayURLData
     let codec: VideoCodecPreference
     let isCellularNetwork: Bool
     var probeEvidence: SharedPlaybackCDNLiveProbeOwner.Evidence = .empty
     let createdAt = Date()
+    var consumedAlternates = 0
+    static let maxAlternates = 2
 }
 
 extension MacDeclaredPlaybackPlan {
@@ -15,12 +17,14 @@ extension MacDeclaredPlaybackPlan {
         health: @escaping (String, PlaybackCDNRouteHealthScope) -> PlaybackCDNRouteHealthSummary = {
             PlaybackCDNRouteHealthStore.shared.summary(host: $0, scope: $1)
         },
+        excludingFailedURLs: Set<URL> = [],
         now: Date = Date(),
         currentScope: PlaybackCDNRouteHealthScope = .current(),
         currentCodec: VideoCodecPreference = .stored(),
         isAutomaticSelection: Bool = SharedDeclaredPlaybackNetworkSelection.current().isAutomatic
     ) -> MacDeclaredPlaybackPlan? {
-        guard let context = redirectTrapContext, scope == currentScope, !scope.isUnknown,
+        guard var context = redirectTrapContext, context.consumedAlternates < MacRedirectTrapContext.maxAlternates,
+              scope == currentScope, !scope.isUnknown,
               now.timeIntervalSince(context.createdAt) >= 0,
               now.timeIntervalSince(context.createdAt) <= 30,
               context.codec == currentCodec,
@@ -35,9 +39,16 @@ extension MacDeclaredPlaybackPlan {
             limit: 1, allowsHDRStartupFallback: false
         ) {
             { stream in
-                MPVDeclaredAutoRoutePlan.resolve(primary: URL(string: stream.baseURL), backups: stream.backupPlayURLs,
+                let route = MPVDeclaredAutoRoutePlan.resolve(primary: URL(string: stream.baseURL), backups: stream.backupPlayURLs,
                     requestedPreference: .automatic, hint: context.probeEvidence.hint, scope: scope,
-                    liveFailedHosts: context.probeEvidence.failedHosts, healthSummary: health, isCellularNetwork: context.isCellularNetwork).primaryURL
+                    liveFailedHosts: context.probeEvidence.failedHosts, healthSummary: health, isCellularNetwork: context.isCellularNetwork)
+                return route.orderedURLs.first { url in
+                    guard !excludingFailedURLs.contains(url), !url.isPCDNOrMCDNURL,
+                          BiliDeclaredMediaPolicy.acceptsRelay(url), let host = url.host,
+                          !context.probeEvidence.failedHosts.contains(host.lowercased()) else { return false }
+                    let summary = health(host, scope)
+                    return !summary.isDegraded && summary.recentFailures == 0
+                }
             }
         }.first
         guard let alternate = HLSVideoRenditionSelection.codecFallbackVariant(startupVariant: variant, rendition: rendition),
@@ -56,13 +67,16 @@ extension MacDeclaredPlaybackPlan {
             requestedPreference: .automatic, hint: context.probeEvidence.hint, scope: scope,
             liveFailedHosts: context.probeEvidence.failedHosts, healthSummary: health, isCellularNetwork: context.isCellularNetwork)
         guard route.orderedURLs.contains(url) else { return nil }
-        let candidates = ([url] + route.orderedURLs).removingDuplicates().filter(BiliDeclaredMediaPolicy.acceptsRelay)
+        let candidates = ([url] + route.orderedURLs).removingDuplicates().filter {
+            BiliDeclaredMediaPolicy.acceptsRelay($0) && !excludingFailedURLs.contains($0)
+        }
         guard candidates.first == url else { return nil }
 
+        context.consumedAlternates += 1
         return MacDeclaredPlaybackPlan(scope: scope, credentialVersion: credentialVersion, accountMID: accountMID,
             videoCandidates: Array(candidates.prefix(3)), audioCandidates: audioCandidates,
             knownFailedAudioCandidates: knownFailedAudioCandidates, audioProbePrefixBytes: audioProbePrefixBytes,
-            requiresHardwareDecode: requiresHardwareDecode, variant: alternate, redirectTrapContext: nil,
+            requiresHardwareDecode: requiresHardwareDecode, variant: alternate, redirectTrapContext: context.consumedAlternates < MacRedirectTrapContext.maxAlternates ? context : nil,
             manualManifest: manualManifest,audioCompatibilityFallbackStreamIDs:audioCompatibilityFallbackStreamIDs,
             audioContinuitySettings:audioContinuitySettings,networkSelection:networkSelection,streamSource:streamSource)
     }

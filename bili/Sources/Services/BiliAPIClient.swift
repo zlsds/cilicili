@@ -377,6 +377,7 @@ nonisolated final class BiliAPIClient: @unchecked Sendable {
     let webPagePlayInfoStreamFetch: @Sendable (URLRequest, Float) async throws -> BiliWebPagePlayInfoStreamResult
     let state = BiliAPIClientState()
     let riskControl = BiliAPIRiskControl()
+    private let readCoalescingSourceID = UUID()
     static let uploaderLogger = Logger(subsystem: "cc.bili", category: "Uploader")
     init(
         session: URLSession = .shared, sessionStore: SessionStore, libraryStore: LibraryStore,
@@ -783,6 +784,10 @@ nonisolated extension BiliAPIClient {
             let data = try await readData(for: request, priority: priority, coalesceRead: coalesceRead)
             guard !data.isEmpty else { throw BiliAPIError.emptyData }
             let decoded: T = try await Self.decode(data, priority: priority)
+            if let endpoint = BiliAPIReadEndpointDiagnostics.endpoint(for: request),
+                let code = (decoded as? any BiliCacheableAPIResponse)?.code, code != 0 {
+                BiliAPIReadEndpointDiagnostics.recordAPIRejection(endpoint: endpoint, code: code, stage: .apiResponse)
+            }
             let shouldCache = (decoded as? any BiliCacheableAPIResponse)?.shouldCacheResponseData ?? true
             if shouldCache, let responseCachePolicy, let responseCacheKey {
                 await BiliAPIResponseMemoryCache.shared.store(data, for: responseCacheKey, policy: responseCachePolicy)
@@ -957,6 +962,10 @@ nonisolated extension BiliAPIClient {
                 ? min(max(0, rawSeconds), BiliAPIRiskControl.maxCooldownSeconds)
                 : BiliAPIRiskControl.defaultCooldownSeconds
             let waitSeconds = max(1, Int(ceil(safeSeconds)))
+            if let endpoint = BiliAPIReadEndpointDiagnostics.endpoint(for: request) {
+                BiliAPIReadEndpointDiagnostics.recordAPIRejection(endpoint: endpoint,
+                    code: cooldown.reasonCode == 0 ? -412 : cooldown.reasonCode, stage: .riskCooldown)
+            }
             throw BiliAPIError.api(
                 code: cooldown.reasonCode == 0 ? -412 : cooldown.reasonCode,
                 message: "接口触发风控冷却，请 \(waitSeconds) 秒后重试")
@@ -1088,10 +1097,12 @@ nonisolated extension BiliAPIClient {
         }
     }
     func readData(for request: URLRequest, priority: Float, coalesceRead: Bool = true) async throws -> Data {
-        guard coalesceRead, let key = Self.readRequestCoalescingKey(for: request) else {
+        guard coalesceRead, let digest = Self.readRequestCoalescingKey(for: request) else {
             return try await data(for: request, priority: priority).0
         }
-        return try await BiliReadRequestCoalescer.shared.data(for: key, priority: priority) { [self] priorityHandle in
+        let scope = BiliReadCoalescingScope(sourceID: readCoalescingSourceID,
+            networkGeneration: NetworkPathSnapshot.shared.networkGeneration)
+        return try await BiliReadRequestCoalescer.shared.data(for: scope.key(for: digest), priority: priority) { [self] priorityHandle in
             let (data, _) = try await self.executeTransportRequest(
                 request, priority: priority, priorityHandle: priorityHandle, retryPolicy: .api)
             return data
@@ -1231,7 +1242,25 @@ nonisolated extension BiliAPIClient {
 nonisolated final class BiliNetworkMetricsRecorder: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let logger = Logger(subsystem: "cc.bili", category: "NetworkMetrics")
     func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
-        guard let tx = metrics.transactionMetrics.last, let url = tx.request.url else { return }
+        let transaction = metrics.transactionMetrics.last
+        if let request = task.originalRequest,
+            let endpoint = BiliAPIReadEndpointDiagnostics.endpoint(for: request) {
+            let ms = { (s: Date?, e: Date?) -> Int in
+                guard let s, let e else { return -1 }
+                return max(0, Int((e.timeIntervalSince(s) * 1000).rounded()))
+            }
+            BiliAPIReadEndpointDiagnostics.recordMetrics(endpoint: endpoint,
+                totalMS: max(0, Int((metrics.taskInterval.duration * 1000).rounded())),
+                queueMS: ms(metrics.taskInterval.start, transaction?.fetchStartDate),
+                dnsMS: ms(transaction?.domainLookupStartDate, transaction?.domainLookupEndDate),
+                connectMS: ms(transaction?.connectStartDate, transaction?.connectEndDate),
+                tlsMS: ms(transaction?.secureConnectionStartDate, transaction?.secureConnectionEndDate),
+                ttfbMS: ms(transaction?.requestStartDate, transaction?.responseStartDate),
+                httpStatus: ((transaction?.response ?? task.response) as? HTTPURLResponse)?.statusCode ?? 0,
+                urlErrorCode: (task.error as? URLError)?.code.rawValue ?? 0,
+                hasTransaction: transaction != nil, completionGeneration: NetworkPathSnapshot.shared.networkGeneration)
+        }
+        guard let tx = transaction, let url = tx.request.url else { return }
         let resolvedMetricsID = Self.metricsID(for: url)
         #if !DEBUG
             guard let metricsID = resolvedMetricsID else { return }
